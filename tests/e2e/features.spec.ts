@@ -230,7 +230,7 @@ test('tool file paths open the file preview overlay', async ({ page, request }) 
     await openAllProcessGroups(page);
 
     // A single-file tool puts the file name on its row as a link.
-    const link = page.locator(`.tool-head .tool-file-link[title="${picked!.file}"]`).first();
+    const link = page.locator(`.tool-head .tool-file-link[aria-label="${picked!.file}"]`).first();
     await expect(link).toBeVisible();
     await link.click();
     await expect(page.locator('.file-preview')).toBeVisible();
@@ -1205,14 +1205,12 @@ test.describe('mobile layout', () => {
     const tabs = page.locator('.rsb-tabbar .rsb-tab');
     await expect(tabs).toHaveCount(1);
     await expect(page.locator('.right-sidebar .terminal-host')).toHaveCount(1);
-    // The "+" paints the same tab-height square as a tab pill; its touch
-    // target still grows to 44px without enlarging the visible box.
+    // The "+" stays a square header-height control beside the shorter tab
+    // pills; its touch target still grows to 44px without enlarging the box.
     const plus = page.locator('.rsb-tabbar button[aria-label="新建标签页"]');
     const plusBox = await plus.boundingBox();
-    const tabBox = await tabs.first().boundingBox();
-    if (!plusBox || !tabBox) throw new Error('tab strip boxes missing');
+    if (!plusBox) throw new Error('tab strip boxes missing');
     expect(Math.abs(plusBox.width - plusBox.height)).toBeLessThan(0.5);
-    expect(Math.abs(plusBox.height - tabBox.height)).toBeLessThan(0.5);
     // The phone has no bottom terminal at all.
     await expect(page.locator('.terminal-shell')).toHaveCount(0);
 
@@ -1503,7 +1501,7 @@ test.describe('mobile layout', () => {
       await loadWholeTranscript(page);
       await openAllTurns(page);
       await openAllProcessGroups(page);
-      const link = page.locator(`.tool-head .tool-file-link[title="${picked!.file}"]`).first();
+      const link = page.locator(`.tool-head .tool-file-link[aria-label="${picked!.file}"]`).first();
       await expect(link).toBeVisible();
       await link.click();
       await expect(page.locator('.file-preview')).toBeVisible();

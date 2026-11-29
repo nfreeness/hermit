@@ -192,6 +192,7 @@ function ToolBlock({
               <Tip text={filePath} side="top" wide>
                 <button
                   className="tool-label tool-file-link"
+                  aria-label={filePath}
                   onClick={(event) => {
                     event.stopPropagation();
                     onPreviewFile(filePath);
