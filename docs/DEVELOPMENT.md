@@ -61,6 +61,16 @@ e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，
 
 语料要改形状时，改 `tests/e2e/corpus.ts` 并同步本节的语料说明；固定会话 id 是 spec 的契约，新增形状优先加会话，不要改已有 id 的语义。用例不应退回「读本机碰运气」：需要新形状就在语料里造，`test.skip` 只作为生成器缺数据的兜底，CI 上应保持 0 skip。
 
+全量 e2e 约 13–15 分钟。只调一条用例时不要推 PR 等全量，推到没有 PR 的临时分支后手动指定 spec：
+
+```bash
+gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts
+```
+
+`spec` 非空时 verify 跳过，只跑指定文件，job 名为 `e2e (single spec)`，不会被当成 PR 必需的 `e2e` 检查；一轮约 2–3 分钟。确认后再推 PR 跑全量。
+
+布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
+
 终端起不来时的 `node-pty` 修复见 [OPERATIONS.md](OPERATIONS.md#终端起不来)。
 
 ### 一个测试是否值得存在
