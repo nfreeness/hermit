@@ -1491,6 +1491,10 @@ export default function App() {
   // Reading position to put back after a session switch; null means "follow
   // the newest row" (the default for a conversation opened for the first time).
   const restoreRef = useRef<SessionView | null>(null);
+  // The scrollport position the remembered view was captured at. A scroll after
+  // that capture has not updated the view yet, so the view no longer describes
+  // the row on screen until the capture lands.
+  const rememberedTopRef = useRef(0);
   /**
    * Where the reader is in the transcript's content space, captured when an
    * older page is consumed. Content coordinates survive a prepend: the row's
@@ -1802,6 +1806,9 @@ export default function App() {
     };
     const result = resolveOlderAnchorDelta(anchor, tops, geometry, streamingRef.current);
     if (Math.abs(result.delta) > 1) writeViewport(element, element.scrollTop + result.delta);
+    // The correction moves the scrollport, not the row: the remembered view
+    // still describes what is on screen, at its new offset.
+    rememberedTopRef.current = element.scrollTop;
     // Every pass rebases the height fallback; otherwise a row disappearing
     // later would replay a prepend this pass already corrected.
     anchor.heightBaseline = result.baseline;
@@ -1904,7 +1911,42 @@ export default function App() {
     const view = captureView(element);
     if (!view) return;
     writeSessionView(id, view);
+    rememberedTopRef.current = element.scrollTop;
   }, []);
+
+  /**
+   * Keep the remembered row where the reader saw it while the layout above it
+   * settles on its own. An off-screen prompt is laid out at a placeholder
+   * height until it is measured; when the real row is shorter, everything
+   * below — the row the reader is looking at, and the one "return to this
+   * conversation" will restore — jumps up. The view is the baseline: it is
+   * written from what is on screen, so a late change above the reading position
+   * is a correction, not reader movement.
+   *
+   * Skipped while an older page or a restore owns the correction, and while a
+   * scroll has not reached the view yet: the remembered offsets then describe
+   * the previous position, not the row on screen.
+   */
+  const holdReadingPosition = useCallback(
+    (element: HTMLElement) => {
+      const id = activeSessionRef.current;
+      if (!id || detailIdRef.current !== id) return;
+      if (stickRef.current || pendingBottomRef.current || restoreRef.current || destinationRef.current) return;
+      if (olderAnchorRef.current || touchActiveRef.current || scrollbarDragRef.current !== null) return;
+      if (Math.abs(element.scrollTop - rememberedTopRef.current) > 0.5) return;
+      const saved = readSessionView(id);
+      if (!saved) return;
+      const inner = saved.innerId ? findTimelineRow(element, saved.innerId) : null;
+      const node = inner ?? findAnchor(element, saved.anchorId);
+      if (!node) return;
+      const savedOffset = inner ? (saved.innerOffset ?? saved.anchorOffset) : saved.anchorOffset;
+      const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - savedOffset;
+      if (Math.abs(delta) <= 1) return;
+      writeViewport(element, element.scrollTop + delta);
+      rememberedTopRef.current = element.scrollTop;
+    },
+    [writeViewport],
+  );
 
   /**
    * Close a destination. The offset it settled on becomes the acknowledged
@@ -3041,6 +3083,7 @@ export default function App() {
     // The previous conversation's position says nothing about this one.
     lastScrollTopRef.current = 0;
     ackTopRef.current = 0;
+    rememberedTopRef.current = 0;
     // Switching tabs unmounts the scroller without changing the session, so
     // the remembered row has to be read again when the transcript comes back.
   }, [activeSessionId, isMobile, mobileChatOpen, transcriptVisible, releaseOlderAnchor, cancelDestination]);
@@ -4504,6 +4547,9 @@ export default function App() {
       if (node) {
         const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - savedOffset;
         if (Math.abs(delta) > 1) writeViewport(element, element.scrollTop + delta);
+        // The row is back at its remembered offset; a layout change from here
+        // on is measured against where the scrollport landed.
+        rememberedTopRef.current = element.scrollTop;
       } else if (pass < 5) {
         // Rows can mount a frame after the detail lands; give the anchor room
         // to appear before deciding it is gone.
@@ -4766,6 +4812,10 @@ export default function App() {
       // rows measure themselves, images decode, highlighting rewrites spans.
       // Keep the reader's row at the same content offset until it settles.
       if (olderAnchorRef.current) compensateOlderAnchor();
+      // Everything else that changes the layout above the reading position on
+      // its own (placeholders measuring, images decoding, highlighting) must
+      // not move the row the reader is looking at.
+      else holdReadingPosition(element);
       // Late layout (images, content-visibility measurement, code highlight)
       // must not leave a freshly opened session short of the bottom.
       if (stickRef.current) pinToBottom(element);
@@ -4799,6 +4849,7 @@ export default function App() {
     sessionsData.loading,
     pinToBottom,
     compensateOlderAnchor,
+    holdReadingPosition,
     mobileChatOpen,
     transcriptVisible,
   ]);
