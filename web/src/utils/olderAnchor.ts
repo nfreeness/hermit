@@ -121,9 +121,12 @@ export interface OlderAnchorDelta {
  * that does move is still used; when none does, only the scroll height can
  * decide.
  *
- * Growth above zero is prepended height. A negative growth is a placeholder
- * being replaced by its real measurement, not content arriving; a stationary
- * row means nothing moved at the reading position. Both are zero correction.
+ * Growth above zero is content prepended above the reading position. A row
+ * that measures smaller than it did moves the reader the same way: a
+ * placeholder standing in for a shorter real row (`content-visibility`'s
+ * intrinsic size) collapses above them, and everything on screen jumps up. The
+ * correction is therefore signed. A stationary row means nothing moved at the
+ * reading position, and gives zero correction.
  * The scroll height is trusted when no row resolves at all, and when rows above
  * the viewport stay put after a turn header was skipped. It is skipped while a
  * run is streaming: growth below the viewport must not be mistaken for content
@@ -154,12 +157,13 @@ export function resolveOlderAnchorDelta(
   for (const { current, captured, header } of ordered) {
     if (current === null || captured === null) continue;
     const growth = current - captured;
-    if (header && growth <= 1) {
+    const moved = Math.abs(growth) > 1;
+    if (header && !moved) {
       skippedHeader = true;
       continue;
     }
-    if (skippedHeader && growth <= 1) continue;
-    const delta = growth > 1 ? growth - (geometry.scrollTop - anchor.scrollTop) : 0;
+    if (skippedHeader && !moved) continue;
+    const delta = moved ? growth - (geometry.scrollTop - anchor.scrollTop) : 0;
     return { delta, baseline: geometry.scrollHeight, usedRow: true };
   }
   if (streaming) {

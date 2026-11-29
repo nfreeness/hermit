@@ -95,6 +95,43 @@ test('a missing row falls back to the next one, measured against its own offset'
   assert.deepEqual(byUser, { delta: 200, baseline: 2000, usedRow: true });
 });
 
+test('a row that measures smaller than its placeholder moves the reader back', () => {
+  // An off-screen row above the reading position is laid out at its
+  // `content-visibility` placeholder height until it is measured. When the real
+  // content is shorter, everything below — including the reader's row — jumps
+  // up by the difference. That is a lost position like any other, so the
+  // correction is the signed growth.
+  const inside = resolveOlderAnchorDelta(anchor(), top({ inner: [672] }), geometry(), false);
+  assert.deepEqual(inside, { delta: -28, baseline: 2000, usedRow: true });
+  const above = resolveOlderAnchorDelta(anchor(), top({ view: 772 }), geometry(), false);
+  assert.deepEqual(above, { delta: -28, baseline: 2000, usedRow: true });
+});
+
+test('a shrink after a prepend is the net growth above the reader', () => {
+  // The page arrived and a placeholder above it collapsed in the same pass; only
+  // the net change moves the row the reader is looking at.
+  const result = resolveOlderAnchorDelta(
+    anchor({ scrollTop: 700 }),
+    top({ view: 1200 }),
+    geometry({ scrollTop: 700, scrollHeight: 2400 }),
+    false,
+  );
+  assert.equal(result.delta, 400);
+});
+
+test('a shrink while the reader moved keeps their newer position', () => {
+  // Captured at 1000; the reader scrolled down to 100 (the row is 900px further
+  // down the content than the capture point) while a row above shrank by 28.
+  // The write restores the captured position plus the reader's own movement.
+  const result = resolveOlderAnchorDelta(
+    anchor({ scrollTop: 1000 }),
+    top({ view: 772 }),
+    geometry({ scrollTop: 100 }),
+    false,
+  );
+  assert.equal(result.delta, 872);
+});
+
 test('a stationary row at the reading position wins over a moving row below it', () => {
   // The row under the viewport top did not move; a lower row is still
   // measuring and must not pull the reader away.
