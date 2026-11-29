@@ -4716,10 +4716,6 @@ msgstr "開啟：{0}"
 msgid "打开“提示音”或“系统通知”后可测试。"
 msgstr "開啟「提示音」或「系統通知」後可測試。"
 
-#: src/components/costs/tables.tsx
-msgid "打开会话"
-msgstr "開啟工作階段"
-
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "打开底部终端"
 msgstr "開啟底部終端機"
@@ -7125,10 +7121,6 @@ msgstr "目錄"
 #: src/i18n/server-errors.ts
 msgid "目录不存在"
 msgstr "資料夾不存在"
-
-#: src/components/NewChatView.tsx
-msgid "目录不存在，无法在这里新建会话"
-msgstr "目錄不存在，無法在這裡新增工作階段。"
 
 #: src/components/Sidebar.tsx
 msgid "目录不存在，无法新建会话"

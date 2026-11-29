@@ -293,19 +293,13 @@ function ToolRow({
   onClick: () => void;
 }) {
   return (
-    <button
-      className="rsb-tool-card"
-      data-tool={name}
-      onClick={onClick}
-      disabled={disabled}
-      // A disabled card cannot show the shared tooltip; this is the only place
-      // it still needs a reason.
-      title={disabled ? t`先选择一个项目` : undefined}
-    >
-      <span className="rsb-tool-icon">{icon}</span>
-      <span className="rsb-tool-title">{title}</span>
-      {shortcut && <Kbd className="rsb-tool-kbd">{shortcut}</Kbd>}
-    </button>
+    <Tip text={disabled ? t`先选择一个项目` : undefined}>
+      <button className="rsb-tool-card" data-tool={name} onClick={onClick} disabled={disabled}>
+        <span className="rsb-tool-icon">{icon}</span>
+        <span className="rsb-tool-title">{title}</span>
+        {shortcut && <Kbd className="rsb-tool-kbd">{shortcut}</Kbd>}
+      </button>
+    </Tip>
   );
 }
 

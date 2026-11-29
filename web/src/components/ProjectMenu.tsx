@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef } from 'react';
 import type { ProjectInfo } from '@hermit/protocol';
 import { ArrowDownIcon, ArrowUpIcon, FolderOpenIcon, LayersIcon, PencilIcon, SquarePenIcon, TrashIcon } from './Icons';
 import { Sheet } from './ui/Sheet';
+import { Tip } from './ui/Tooltip';
 import { PopoverLayer, pointAnchor } from './ui/PopoverLayer';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { canShowFileManagerActions, fileManagerPlatform } from '../desktop';
@@ -129,16 +130,12 @@ export function ProjectMenu({
         </>
       )}
       {onMerge && (
-        <button
-          className={rowClass}
-          role="menuitem"
-          disabled={!canMerge}
-          title={canMerge ? undefined : t`已合并其他项目，项目合并只支持一层`}
-          onClick={onMerge}
-        >
-          <LayersIcon size={iconSize} />
-          {t`合并到项目…`}
-        </button>
+        <Tip text={canMerge ? undefined : t`已合并其他项目，项目合并只支持一层`}>
+          <button className={rowClass} role="menuitem" disabled={!canMerge} onClick={onMerge}>
+            <LayersIcon size={iconSize} />
+            {t`合并到项目…`}
+          </button>
+        </Tip>
       )}
       <button className={rowClass} role="menuitem" onClick={onRename}>
         <PencilIcon size={iconSize} />

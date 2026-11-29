@@ -8,6 +8,7 @@
 import { Fragment } from 'react';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { MessageIcon } from '../Icons';
+import { Tip } from './Tooltip';
 
 /** Open the conversation behind a mention. */
 export type SessionOpenHandler = (sessionId: string) => void;
@@ -51,21 +52,24 @@ export function SessionReferenceChip({
   const title = sessionReferenceLabel(label);
   if (!onOpen || !sessionId) {
     return (
-      <span className="ref message-session-ref" title={title} data-session-id={sessionId}>
-        <SessionReferenceBody label={label} />
-      </span>
+      <Tip text={title} side="top" wide>
+        <span className="ref message-session-ref" data-session-id={sessionId}>
+          <SessionReferenceBody label={label} />
+        </span>
+      </Tip>
     );
   }
   return (
-    <button
-      type="button"
-      className="ref message-session-ref"
-      data-session-id={sessionId}
-      title={title}
-      onClick={() => onOpen(sessionId)}
-    >
-      <SessionReferenceBody label={label} />
-    </button>
+    <Tip text={title} side="top" wide>
+      <button
+        type="button"
+        className="ref message-session-ref"
+        data-session-id={sessionId}
+        onClick={() => onOpen(sessionId)}
+      >
+        <SessionReferenceBody label={label} />
+      </button>
+    </Tip>
   );
 }
 

@@ -4,10 +4,10 @@ import { Tip } from './Tooltip';
 interface SegmentedTab<T extends string> {
   id: T;
   label: ReactNode;
-  /** Tooltip on hover; disabled items pass an empty string. */
+  /** Tooltip on hover; disabled items still show it through `Tip`'s wrapper. */
   tip?: ReactNode;
-  /** Native title, for disabled items whose tooltip cannot open. */
-  title?: string;
+  /** Native titles are gone: a disabled tab explains itself through `tip`. */
+  title?: never;
   disabled?: boolean;
 }
 
@@ -119,7 +119,6 @@ export function SegmentedTabs<T extends string>({ items, value, onChange, label,
             aria-selected={value === item.id}
             className={`hm-segmented-item ${value === item.id ? 'active' : ''}`}
             disabled={item.disabled}
-            title={item.title}
             onClick={() => {
               setInteractive(true);
               onChange(item.id);
@@ -128,8 +127,8 @@ export function SegmentedTabs<T extends string>({ items, value, onChange, label,
             {item.label}
           </button>
         );
-        // Tabs without a tip (and the disabled ones, whose tooltip cannot open)
-        // render bare; the rest reuse the shared tooltip.
+        // Tabs without a tip render bare; the rest reuse the shared tooltip,
+        // which also carries the message for a disabled tab.
         return item.tip === undefined ? (
           button
         ) : (

@@ -440,15 +440,11 @@ export function CostsView({
                     : updatedText
                   : ''}
               </span>
-              <Button
-                variant="icon"
-                aria-label={t`刷新用量`}
-                title={t`刷新`}
-                disabled={loading || refreshing}
-                onClick={refreshAll}
-              >
-                <RefreshIcon size={16} className={busy ? 'costs-spin' : undefined} />
-              </Button>
+              <Tip text={t`刷新`}>
+                <Button variant="icon" aria-label={t`刷新用量`} disabled={loading || refreshing} onClick={refreshAll}>
+                  <RefreshIcon size={16} className={busy ? 'costs-spin' : undefined} />
+                </Button>
+              </Tip>
             </div>
           </div>
 
@@ -541,15 +537,17 @@ export function CostsView({
                 <section className="costs-card">
                   <div className="costs-card-head">
                     <h2>{showLocalWindows ? t`本机 5 小时费用` : t`时段分布`}</h2>
-                    <span
-                      title={
+                    <Tip
+                      side="top"
+                      wide
+                      text={
                         showLocalWindows
                           ? t`每个 5 小时窗口从这台电脑的第一条消息起算。这里只算这台电脑的记录，不等于账号订阅窗口的用量`
                           : dayZoneLabel
                       }
                     >
-                      {showLocalWindows ? windowHeadText(summary, false) : dayZoneLabel}
-                    </span>
+                      <span>{showLocalWindows ? windowHeadText(summary, false) : dayZoneLabel}</span>
+                    </Tip>
                   </div>
                   {showLocalWindows ? <WindowBars summary={summary} /> : <HourlyBars days={summary.days} />}
                 </section>

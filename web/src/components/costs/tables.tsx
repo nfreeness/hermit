@@ -6,6 +6,7 @@ import type { CostDayPoint, CostModelBreakdown, CostSessionSummary } from '@herm
 import { formatDateTime, formatSessionListTime } from '../../utils/time';
 import { t } from '@lingui/core/macro';
 import { compact, dayMonth, exact, money, spansYears, totalTokens } from './format';
+import { Tip } from '../ui/Tooltip';
 
 export function ModelTable({
   models,
@@ -155,17 +156,12 @@ export function SessionTable({
         </thead>
         <tbody>
           {sessions.map((session) => (
-            <tr
-              key={session.sessionId}
-              className="clickable"
-              onClick={() => onOpen(session.sessionId)}
-              title={t`打开会话`}
-            >
+            <tr key={session.sessionId} className="clickable" onClick={() => onOpen(session.sessionId)}>
               <td className="muted">{session.lastAt ? formatDateTime(session.lastAt) : '—'}</td>
               <td className="title">{session.title || t`未命名会话`}</td>
-              <td className="muted project" title={session.projectName}>
-                {session.projectName}
-              </td>
+              <Tip text={session.projectName} side="top" wide>
+                <td className="muted project">{session.projectName}</td>
+              </Tip>
               <td className="muted">{session.model ?? '—'}</td>
               <td className="num">{exact(session.messageCount)}</td>
               <td className="num">{compact(totalTokens(session))}</td>

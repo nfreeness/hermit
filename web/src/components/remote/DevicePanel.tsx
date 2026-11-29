@@ -145,12 +145,13 @@ export function DevicePanel({
                 <>
                   <div className="remote-device-text">
                     <span className="remote-device-name">{deviceName(device)}</span>
-                    <span
-                      className="remote-device-meta"
-                      title={t`${identity ? `${identity} · ` : ''}添加于 ${dateOf(device.createdAt)}`}
+                    <Tip
+                      text={t`${identity ? `${identity} · ` : ''}添加于 ${dateOf(device.createdAt)}`}
+                      side="top"
+                      wide
                     >
-                      {identity || t`添加于 ${dateOf(device.createdAt)}`}
-                    </span>
+                      <span className="remote-device-meta">{identity || t`添加于 ${dateOf(device.createdAt)}`}</span>
+                    </Tip>
                   </div>
                   <span className="remote-device-state">{state.label}</span>
                   <div className="remote-device-actions">

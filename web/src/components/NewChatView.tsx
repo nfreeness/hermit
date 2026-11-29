@@ -126,7 +126,6 @@ export function NewChatView({ projects, projectPath, fallbackSource, onSelectPro
                   role="option"
                   aria-selected={selected}
                   disabled={missing}
-                  title={missing ? t`目录不存在，无法在这里新建会话` : undefined}
                   onClick={() => {
                     setOpen(false);
                     onSelectProject(project.path);

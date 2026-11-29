@@ -22,7 +22,6 @@ export type ExtensionModule = 'plugins' | 'skills' | 'hooks' | 'mcp';
 export interface ExtModuleMeta {
   id: ExtensionModule;
   label: string;
-  title: string;
   subtitle: string;
   searchPlaceholder: string;
 }
@@ -90,28 +89,24 @@ function buildModuleTabs(): ExtModuleMeta[] {
     {
       id: 'plugins',
       label: t`插件`,
-      title: t`插件`,
       subtitle: t`管理全局与各项目安装的插件。`,
       searchPlaceholder: t`搜索插件`,
     },
     {
       id: 'skills',
       label: t`技能`,
-      title: t`技能`,
       subtitle: t`查看全局、插件与各项目的技能。`,
       searchPlaceholder: t`搜索技能`,
     },
     {
       id: 'hooks',
       label: 'Hooks',
-      title: 'Hooks',
       subtitle: t`查看全局、插件与各项目的 Hooks。`,
       searchPlaceholder: t`搜索 Hooks`,
     },
     {
       id: 'mcp',
       label: 'MCP',
-      title: 'MCP',
       subtitle: t`查看为 Claude Code 提供外部工具的服务器。`,
       searchPlaceholder: t`搜索 MCP 服务器`,
     },

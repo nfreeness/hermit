@@ -38,6 +38,17 @@ interface Position {
 const GAP = 4;
 const MARGIN = 8;
 
+/**
+ * A disabled control fires no pointer events, so its tip hangs off a
+ * `display: contents` wrapper. That wrapper has no box of its own; measure the
+ * child it wraps instead.
+ */
+function anchorRect(node: HTMLElement): DOMRect {
+  const rect = node.getBoundingClientRect();
+  if (rect.width || rect.height) return rect;
+  return node.firstElementChild?.getBoundingClientRect() ?? rect;
+}
+
 function place(anchor: DOMRect, side: Side, node: HTMLElement): Position {
   const box = node.getBoundingClientRect();
   const width = box.width;
@@ -98,7 +109,7 @@ export function Tip({ text, children, side = 'top', disabled, wide, rich, touch 
     const node = tipRef.current;
     const anchor = anchorRef.current;
     if (!node || !anchor) return;
-    setPosition(place(anchor.getBoundingClientRect(), side, node));
+    setPosition(place(anchorRect(anchor), side, node));
   }, [open, side, text]);
 
   useEffect(() => {
@@ -144,17 +155,7 @@ export function Tip({ text, children, side = 'top', disabled, wide, rich, touch 
     setOpen(true);
   };
 
-  const anchor = cloneElement(children as ReactElement<Record<string, unknown>>, {
-    ref: (node: HTMLElement | null) => {
-      anchorRef.current = node;
-      // React 19 exposes ref as a regular prop; reading element.ref warns.
-      const original = childProps.ref;
-      if (typeof original === 'function') (original as (node: unknown) => void)(node);
-      else if (original && typeof original === 'object') {
-        (original as { current: unknown }).current = node;
-      }
-    },
-    'aria-describedby': open ? id : undefined,
+  const handlers = {
     onPointerEnter: (event: React.PointerEvent) => {
       (childProps.onPointerEnter as ((event: React.PointerEvent) => void) | undefined)?.(event);
       if (event.pointerType === 'mouse') show({ x: event.clientX, y: event.clientY });
@@ -178,7 +179,39 @@ export function Tip({ text, children, side = 'top', disabled, wide, rich, touch 
       (childProps.onBlur as ((event: React.FocusEvent) => void) | undefined)?.(event);
       hide();
     },
-  });
+  };
+
+  // A disabled control fires no pointer events, so the wrapper carries the
+  // hover instead. `display: contents` keeps the control as the real layout
+  // box, and `anchorRect` measures through the wrapper.
+  const anchor =
+    childProps.disabled === true ? (
+      <span
+        ref={(node) => {
+          anchorRef.current = node;
+        }}
+        className="ui-tip-anchor"
+        {...handlers}
+      >
+        {cloneElement(children as ReactElement<Record<string, unknown>>, {
+          'aria-describedby': open ? id : undefined,
+        })}
+      </span>
+    ) : (
+      cloneElement(children as ReactElement<Record<string, unknown>>, {
+        ref: (node: HTMLElement | null) => {
+          anchorRef.current = node;
+          // React 19 exposes ref as a regular prop; reading element.ref warns.
+          const original = childProps.ref;
+          if (typeof original === 'function') (original as (node: unknown) => void)(node);
+          else if (original && typeof original === 'object') {
+            (original as { current: unknown }).current = node;
+          }
+        },
+        'aria-describedby': open ? id : undefined,
+        ...handlers,
+      })
+    );
 
   return (
     <>

@@ -3,6 +3,7 @@
 import type { ReactNode } from 'react';
 import { DecoratorNode, type LexicalNode, type NodeKey, type SerializedLexicalNode, type Spread } from 'lexical';
 import { FileIcon, FolderIcon } from '../Icons';
+import { Tip } from './Tooltip';
 
 export type FileChipKind = 'file' | 'dir';
 
@@ -59,12 +60,10 @@ export class FileChipNode extends DecoratorNode<ReactNode> {
     const element = document.createElement('span');
     element.className = 'ref composer-file-ref';
     element.contentEditable = 'false';
-    element.title = this.__path;
     return element;
   }
 
-  updateDOM(previous: FileChipNode, dom: HTMLElement): boolean {
-    if (previous.__path !== this.__path) dom.title = this.__path;
+  updateDOM(): boolean {
     return false;
   }
 
@@ -74,7 +73,9 @@ export class FileChipNode extends DecoratorNode<ReactNode> {
     return (
       <>
         <Icon className="ref-icon" aria-hidden="true" />
-        <span className="ref-label">{fileChipLabel(this.__path, this.__kind)}</span>
+        <Tip text={this.__path} side="top" wide>
+          <span className="ref-label">{fileChipLabel(this.__path, this.__kind)}</span>
+        </Tip>
       </>
     );
   }

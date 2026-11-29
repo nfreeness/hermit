@@ -3,6 +3,7 @@ import { api, setToken, type DeviceInfo } from '../../api';
 import { clearTokenFromNative, isMobileApp, openMobileConnect } from '../../mobile';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { CopyAction, selectContents } from './CopyAction';
+import { Tip } from '../ui/Tooltip';
 import { dateOf, deviceName, identityLine } from './device-format';
 import { t } from '@lingui/core/macro';
 
@@ -64,9 +65,9 @@ export function PhonePanel({ self, origin }: Props) {
             <span className="remote-dot" data-tone="success" />
             <span className="remote-status-title">{t`已连接`}</span>
             {origin?.startsWith('http://') && (
-              <span className="remote-chip" title={t`不能安装到主屏幕或离线打开`}>
-                HTTP
-              </span>
+              <Tip text={t`不能安装到主屏幕或离线打开`}>
+                <span className="remote-chip">HTTP</span>
+              </Tip>
             )}
           </div>
           {origin && (

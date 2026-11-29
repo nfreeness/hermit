@@ -4,6 +4,7 @@ import { api } from '../../api';
 import { Button } from '../ui/Button';
 import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { Tip } from '../ui/Tooltip';
 import { ChevronLeftIcon } from '../Icons';
 import { Markdown } from '../Markdown';
 import { copyTextToClipboard } from '../../utils/clipboard';
@@ -109,9 +110,11 @@ export function SkillDetail({
   return (
     <div className="ext-skill-detail">
       <div className="ext-skill-head">
-        <Button variant="icon" className="ext-skill-back" aria-label={t`返回技能列表`} title={t`返回`} onClick={onBack}>
-          <ChevronLeftIcon size={18} />
-        </Button>
+        <Tip text={t`返回`}>
+          <Button variant="icon" className="ext-skill-back" aria-label={t`返回技能列表`} onClick={onBack}>
+            <ChevronLeftIcon size={18} />
+          </Button>
+        </Tip>
         <div className="ext-skill-heading">
           <h3 className="ext-skill-title">
             {skill.name}
@@ -163,8 +166,7 @@ export function SkillDetail({
               // A write only lands when the scan comes back; until then the
               // pills still show the old mode, so accepting another click
               // would let the last click lose to the write already in flight.
-              tip: busy ? '' : item.description,
-              title: busy ? t`保存中…` : undefined,
+              tip: busy ? t`保存中…` : item.description,
               disabled: busy,
             }))}
             value={mode}

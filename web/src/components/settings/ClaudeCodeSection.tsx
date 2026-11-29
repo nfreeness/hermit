@@ -476,10 +476,8 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                 </>
               ),
               disabled,
-              // Disabled controls do not dispatch pointer events, so their
-              // explanation has to stay a native title.
-              tip: disabled ? '' : item.hint,
-              title: disabled ? t`先在主侧栏选择一个项目` : undefined,
+              // `Tip` carries the explanation for a disabled tab too.
+              tip: disabled ? t`先在主侧栏选择一个项目` : item.hint,
             };
           })}
           value={scope}
@@ -494,10 +492,12 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
             aria-label={t`搜索 Claude Code 设置`}
             onChange={(event) => setQuery(event.target.value)}
           />
-          <button type="button" className="btn-ghost small" onClick={() => void load()} title={t`重新加载`}>
-            <RefreshIcon size={13} />
-            {t`刷新`}
-          </button>
+          <Tip text={t`重新加载`}>
+            <button type="button" className="btn-ghost small" onClick={() => void load()}>
+              <RefreshIcon size={13} />
+              {t`刷新`}
+            </button>
+          </Tip>
           <button type="button" className="btn-ghost small" onClick={openRaw}>
             <FolderIcon size={13} />
             {t`原始 JSON`}

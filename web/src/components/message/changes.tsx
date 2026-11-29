@@ -9,6 +9,7 @@ import type { TurnChanges, TurnFileDiff } from '@hermit/protocol';
 import { diffRows } from '../diff-rows';
 import { ArrowUpRightIcon, ChevronDown, ChevronUpIcon, FileDiffIcon } from '../Icons';
 import { MOBILE_QUERY, isPhoneLayout } from '../../utils/media';
+import { Tip } from '../ui/Tooltip';
 import { t } from '@lingui/core/macro';
 
 // Tool-routed edits are marked opaque by the transcript, but the card is a
@@ -317,9 +318,9 @@ export function TurnChangesCard({
             onMouseLeave={scheduleClosePreview}
           >
             <div className="tc-preview-head">
-              <span className="tc-preview-path" title={previewPath}>
-                {previewPath}
-              </span>
+              <Tip text={previewPath} side="top" wide>
+                <span className="tc-preview-path">{previewPath}</span>
+              </Tip>
               {previewDiff && (
                 <span className="tc-preview-stat">
                   <span className="tc-add">+{previewDiff.additions}</span>{' '}
@@ -354,9 +355,11 @@ export function TurnChangesCard({
           </span>
           <span className="tc-head-text">
             <span className="tc-title">{singlePath ? t`已编辑 ${singleName}` : t`已编辑 ${total} 个文件`}</span>
-            <span className="tc-stats" title={t`累计增删行数，同一文件多次编辑按次累加`}>
-              <span className="tc-add">+{additions}</span> <span className="tc-del">−{deletions}</span>
-            </span>
+            <Tip text={t`累计增删行数，同一文件多次编辑按次累加`} wide>
+              <span className="tc-stats">
+                <span className="tc-add">+{additions}</span> <span className="tc-del">−{deletions}</span>
+              </span>
+            </Tip>
             <span className="tc-hint">
               {t`在侧边栏查看`}
               <ArrowUpRightIcon size={12} />

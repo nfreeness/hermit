@@ -149,9 +149,9 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
           <span className="file-preview-icon">
             <FileSearchIcon size={15} />
           </span>
-          <span className="file-preview-path" title={target.path}>
-            {target.path}
-          </span>
+          <Tip text={target.path} side="top" wide>
+            <span className="file-preview-path">{target.path}</span>
+          </Tip>
           {file && <span className="file-preview-meta">{language(file.path)}</span>}
           <div className="file-preview-actions">
             <Tip text={t`复制路径`} side="bottom">

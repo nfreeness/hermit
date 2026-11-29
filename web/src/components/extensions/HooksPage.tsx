@@ -1,6 +1,7 @@
 import type { ExtensionScope, HookInfo } from '@hermit/protocol';
 import { Button } from '../ui/Button';
 import { Switch } from '../ui/Switch';
+import { Tip } from '../ui/Tooltip';
 import { ZapIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 import {
@@ -47,9 +48,9 @@ function HookRow({ hook, plugins }: { hook: HookInfo; plugins: ExtPageContext['o
       </div>
       <div className="ext-hook-cell ext-hook-command-cell">
         <span className="ext-hook-label">{t`命令`}</span>
-        <code className="ext-hook-code ext-hook-command" title={hook.command ?? undefined}>
-          {hook.command ?? t`暂无命令`}
-        </code>
+        <Tip text={hook.command ?? undefined} side="top" wide>
+          <code className="ext-hook-code ext-hook-command">{hook.command ?? t`暂无命令`}</code>
+        </Tip>
       </div>
     </div>
   );

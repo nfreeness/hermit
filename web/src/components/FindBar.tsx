@@ -9,6 +9,7 @@ import {
 import type { Item } from '@hermit/protocol';
 import { isDialogOpen } from './ui/Dialog';
 import { Input } from './ui/Input';
+import { Tip } from './ui/Tooltip';
 import { ChevronDown, ChevronUpIcon, SearchIcon, XIcon } from './Icons';
 import { useAppShortcut, useShortcutLabel } from '../shortcuts/useShortcut';
 import {
@@ -246,43 +247,39 @@ export function FindBar({ sessionId, items, scrollRef, focusRequest, onClose, on
         }}
         onKeyDown={onKeyDown}
       />
-      <span
-        className={`find-bar-count${query.trim() && total === 0 ? ' empty' : ''}`}
-        aria-live="polite"
-        title={total >= 500 ? t`最多显示 500 个匹配` : undefined}
-      >
-        {count}
-      </span>
-      <button
-        type="button"
-        className="btn-icon is-compact find-bar-btn"
-        aria-label={t`上一个匹配`}
-        title={t`上一个匹配 (Shift+Enter${previousKey ? ` / ${previousKey}` : ''})`}
-        disabled={total === 0}
-        onClick={() => step(-1)}
-      >
-        <ChevronUpIcon size={14} />
-      </button>
-      <button
-        type="button"
-        className="btn-icon is-compact find-bar-btn"
-        aria-label={t`下一个匹配`}
-        title={t`下一个匹配 (Enter${nextKey ? ` / ${nextKey}` : ''})`}
-        disabled={total === 0}
-        onClick={() => step(1)}
-      >
-        <ChevronDown size={14} />
-      </button>
+      <Tip text={total >= 500 ? t`最多显示 500 个匹配` : undefined}>
+        <span className={`find-bar-count${query.trim() && total === 0 ? ' empty' : ''}`} aria-live="polite">
+          {count}
+        </span>
+      </Tip>
+      <Tip text={t`上一个匹配 (Shift+Enter${previousKey ? ` / ${previousKey}` : ''})`}>
+        <button
+          type="button"
+          className="btn-icon is-compact find-bar-btn"
+          aria-label={t`上一个匹配`}
+          disabled={total === 0}
+          onClick={() => step(-1)}
+        >
+          <ChevronUpIcon size={14} />
+        </button>
+      </Tip>
+      <Tip text={t`下一个匹配 (Enter${nextKey ? ` / ${nextKey}` : ''})`}>
+        <button
+          type="button"
+          className="btn-icon is-compact find-bar-btn"
+          aria-label={t`下一个匹配`}
+          disabled={total === 0}
+          onClick={() => step(1)}
+        >
+          <ChevronDown size={14} />
+        </button>
+      </Tip>
       <span className="find-bar-sep" aria-hidden />
-      <button
-        type="button"
-        className="btn-icon is-compact find-bar-btn"
-        aria-label={t`关闭查找`}
-        title={t`关闭 (Esc)`}
-        onClick={onClose}
-      >
-        <XIcon size={14} />
-      </button>
+      <Tip text={t`关闭 (Esc)`}>
+        <button type="button" className="btn-icon is-compact find-bar-btn" aria-label={t`关闭查找`} onClick={onClose}>
+          <XIcon size={14} />
+        </button>
+      </Tip>
     </div>
   );
 }

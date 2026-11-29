@@ -2,6 +2,7 @@ import { useEffect, useId, useRef } from 'react';
 import type { Item } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { ChevronDown, ChevronRight } from '../Icons';
+import { Tip } from '../ui/Tooltip';
 import { ProcessIcon } from './ProcessIcon';
 import { blankAnswerLabel, questionReply, type QuestionReply } from '../../utils/questionReply';
 import { questionRowKey, useRowDisclosure, useTurnViewStore } from '../../state/turnView';
@@ -101,9 +102,9 @@ function QuestionReplyCard({ reply }: { reply: QuestionReply }) {
             {waiting && pair.options.length > 0 && (
               <dd className="question-review-options">
                 {pair.options.map((option) => (
-                  <span className="question-review-chip" key={option.label} title={option.description}>
-                    {option.label}
-                  </span>
+                  <Tip key={option.label} text={option.description} side="top" wide>
+                    <span className="question-review-chip">{option.label}</span>
+                  </Tip>
                 ))}
               </dd>
             )}

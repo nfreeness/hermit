@@ -102,9 +102,9 @@ export function FsPicker({ open, onClose, onPick }: Props) {
       </div>
 
       <div className="modal-foot">
-        <div className="selected-path" title={listing?.path}>
-          {listing?.path || ''}
-        </div>
+        <Tip text={listing?.path} side="top" wide>
+          <div className="selected-path">{listing?.path || ''}</div>
+        </Tip>
         <div className="modal-actions">
           <button className="btn-ghost" onClick={onClose}>
             {t`取消`}

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import type { PlanUsageErrorCode, PlanUsageExtra, PlanUsageRow, PlanUsageSnapshot } from '@hermit/protocol';
 import { Button } from '../ui/Button';
+import { Tip } from '../ui/Tooltip';
 import {
   formatDateTime,
   formatDurationMinutes,
@@ -163,9 +164,11 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
           </span>
         </div>
         <div className="costs-plan-meta">
-          <small title={formatDateTime(plan.dataAt)}>
-            {freshness} {formatSessionListTime(plan.dataAt)}
-          </small>
+          <Tip text={formatDateTime(plan.dataAt)}>
+            <small>
+              {freshness} {formatSessionListTime(plan.dataAt)}
+            </small>
+          </Tip>
           {refreshing && <small>{t`正在刷新…`}</small>}
         </div>
       </div>

@@ -40,6 +40,7 @@ import { SessionMenu, type MoveTarget } from './SessionMenu';
 import { SidebarBlankMenu } from './SidebarBlankMenu';
 import { SidebarMenu } from './SidebarMenu';
 import { hiddenGroupAttention, isUnseenExternalWaiting, sessionStatus, type GroupAttention } from '../state/attention';
+import { Tip } from './ui/Tooltip';
 import { TipGroup, TipItem } from './ui/TooltipGroup';
 import { Kbd } from './ui/Kbd';
 import { useHeldModifier, useShortcutLabel } from '../shortcuts/useShortcut';
@@ -1304,12 +1305,13 @@ export function Sidebar({
 
   const attentionDot = (attention: GroupAttention) =>
     attention === null ? null : (
-      <span
-        className={attention === 'waiting' ? 'session-waiting' : 'session-unread'}
-        role="img"
-        aria-label={attention === 'waiting' ? t`其中有等待你处理的会话` : t`其中有未读会话`}
-        title={attention === 'waiting' ? t`其中有等待你处理的会话` : t`其中有未读会话`}
-      />
+      <Tip text={attention === 'waiting' ? t`其中有等待你处理的会话` : t`其中有未读会话`}>
+        <span
+          className={attention === 'waiting' ? 'session-waiting' : 'session-unread'}
+          role="img"
+          aria-label={attention === 'waiting' ? t`其中有等待你处理的会话` : t`其中有未读会话`}
+        />
+      </Tip>
     );
 
   const sessionRow = (
@@ -1387,19 +1389,20 @@ export function Sidebar({
       <span className="session-slot" aria-hidden={pending === 0 && !running && !externalWaiting && !unread}>
         {running && <LoaderCircleIcon size={13} className="session-spinner" />}
         {pending > 0 && (
-          <span className="session-pending" title={t`${pending} 个待处理`}>
-            {pending > 99 ? '99+' : pending}
-          </span>
+          <Tip text={t`${pending} 个待处理`}>
+            <span className="session-pending">{pending > 99 ? '99+' : pending}</span>
+          </Tip>
         )}
         {externalWaiting && pending === 0 && (
-          <span
-            className="session-waiting"
-            role="img"
-            aria-label={t`外部会话正在等待你`}
-            title={t`外部会话正在等待你`}
-          />
+          <Tip text={t`外部会话正在等待你`}>
+            <span className="session-waiting" role="img" aria-label={t`外部会话正在等待你`} />
+          </Tip>
         )}
-        {unread && <span className="session-unread" role="img" aria-label={t`未读`} title={t`未读`} />}
+        {unread && (
+          <Tip text={t`未读`}>
+            <span className="session-unread" role="img" aria-label={t`未读`} />
+          </Tip>
+        )}
       </span>
     );
     // The activity view has no project heading above the row, so the project
@@ -1407,9 +1410,9 @@ export function Sidebar({
     // two-line row and therefore shows the latest message instead.
     const projectLabel =
       activity && !page ? (
-        <span className="session-project" title={projectName}>
-          {projectName}
-        </span>
+        <Tip text={projectName} wide>
+          <span className="session-project">{projectName}</span>
+        </Tip>
       ) : null;
     const renameField = (
       <input

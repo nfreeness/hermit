@@ -9,6 +9,7 @@ import {
 } from 'react';
 import { createPortal } from 'react-dom';
 import { holdModalOpen } from './Dialog';
+import { Tip } from './Tooltip';
 import { useOverlayBack } from '../../utils/overlayBack';
 import { t } from '@lingui/core/macro';
 
@@ -225,9 +226,9 @@ export function Sheet({ title, label, onClose, children }: Props) {
         onClickCapture={onSheetClickCapture}
       >
         <div className="session-sheet-handle" aria-hidden="true" />
-        <div className="session-sheet-title" title={title}>
-          {title}
-        </div>
+        <Tip text={title} side="top" wide>
+          <div className="session-sheet-title">{title}</div>
+        </Tip>
         <div
           ref={scrollRef}
           className={`session-sheet-scroll${scrollable ? '' : ' is-static'}`}

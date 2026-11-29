@@ -1,6 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { CheckIcon, ChevronDown, ChevronRight, InfoIcon, LoaderCircleIcon, SquareIcon, XIcon } from '../Icons';
 import { formatDuration } from '../../utils/duration';
+import { Tip } from '../ui/Tooltip';
 import { serverNowMs } from '../../state/serverClock';
 import { PROCESS_KIND_LABEL, type ProcessKind } from '../../utils/process';
 import type { SubagentStatus } from '@hermit/protocol';
@@ -124,9 +125,9 @@ export function ProcessRow({
         <span className="process-body">
           <span className="process-label">{label}</span>
           {detail && (
-            <span className="process-detail" title={detail}>
-              {detail}
-            </span>
+            <Tip text={detail} side="top" wide>
+              <span className="process-detail">{detail}</span>
+            </Tip>
           )}
         </span>
         {/* The leading slot belongs to the kind, so identity never disappears.

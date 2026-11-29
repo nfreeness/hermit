@@ -112,6 +112,7 @@ import { MobileChatHeader, MobileDetailHeader, MobileShell, type MobileTab } fro
 import { TokenGate } from './components/TokenGate';
 import { Toast, type ToastContent } from './components/ui/Toast';
 import { ScrollArea } from './components/ui/ScrollArea';
+import { Tip } from './components/ui/Tooltip';
 import { MOBILE_QUERY } from './utils/media';
 import { consumeOverlayBack, dismissPhoneOverlays } from './utils/overlayBack';
 import {
@@ -7832,19 +7833,20 @@ export default function App() {
           {/* Geometry, not a remembered flag: there is content below the
             viewport to scroll to. Collapsing the transcript removes it. */}
           {moreBelow && items.length > 0 && (
-            <button
-              className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
-              aria-label={bottomLabel}
-              title={t`回到底部`}
-              onClick={() => {
-                const element = scrollRef.current;
-                followBottomIntent();
-                if (element) pinToBottom(element, true);
-              }}
-            >
-              <ArrowDownIcon size={16} />
-              {newContentCount > 0 && <span className="scroll-bottom-count">{newContentText}</span>}
-            </button>
+            <Tip text={t`回到底部`}>
+              <button
+                className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
+                aria-label={bottomLabel}
+                onClick={() => {
+                  const element = scrollRef.current;
+                  followBottomIntent();
+                  if (element) pinToBottom(element, true);
+                }}
+              >
+                <ArrowDownIcon size={16} />
+                {newContentCount > 0 && <span className="scroll-bottom-count">{newContentText}</span>}
+              </button>
+            </Tip>
           )}
 
           {viewRun && viewRun.approvals.length > 0 && (

@@ -103,7 +103,9 @@ export function SummaryCards({ summary, mode }: { summary: CostSummary; mode: Bi
               <FolderIcon size={26} className="costs-stat-icon" />
             </div>
             <strong>{topProject ? money(topProject.costUsd) : '—'}</strong>
-            <small title={topProject?.projectPath}>{topProject ? topProject.projectName : t`暂无项目数据`}</small>
+            <Tip text={topProject?.projectPath} wide>
+              <small>{topProject ? topProject.projectName : t`暂无项目数据`}</small>
+            </Tip>
             {topProject && (
               <small className="costs-stat-pct">
                 {t`占总额 ${
@@ -309,10 +311,12 @@ export function ProjectBars({
         const canMerge = Boolean(onMerge) && project.canMerge;
         return (
           <div className="costs-bar-row" key={project.projectPath}>
-            <div className="costs-bar-label" title={project.projectPath}>
-              {project.projectName}
-              {!project.configured && <span className="costs-tag">{t`未添加项目`}</span>}
-            </div>
+            <Tip text={project.projectPath} side="top" wide>
+              <div className="costs-bar-label">
+                {project.projectName}
+                {!project.configured && <span className="costs-tag">{t`未添加项目`}</span>}
+              </div>
+            </Tip>
             <div className="costs-bar-action">
               {onMerge && (
                 <Tip side="top" text={canMerge ? t`合并到项目…` : t`这个项目不能作为合并源`}>
@@ -382,14 +386,16 @@ export function HourlyBars({ days }: { days: CostDayPoint[] }) {
     <div className="costs-hours">
       <div className="costs-hours-bars">
         {hours.map((cost, hour) => (
-          <div className="costs-hour" key={hour} title={`${hour}:00 · ${money(cost)}`}>
-            <div className="costs-hour-bar">
-              <div
-                className="costs-hour-fill"
-                style={{ height: `${Math.max(cost > 0 ? 2 : 0, (cost / max) * 100)}%` }}
-              />
+          <Tip key={hour} text={`${hour}:00 · ${money(cost)}`}>
+            <div className="costs-hour">
+              <div className="costs-hour-bar">
+                <div
+                  className="costs-hour-fill"
+                  style={{ height: `${Math.max(cost > 0 ? 2 : 0, (cost / max) * 100)}%` }}
+                />
+              </div>
             </div>
-          </div>
+          </Tip>
         ))}
       </div>
       <div className="costs-hours-axis" aria-hidden="true">
@@ -438,11 +444,9 @@ export function WeekHeatmap({ days }: { days: CostDayPoint[] }) {
           {row.map((cost, hour) => {
             const level = cost <= 0 ? 0 : Math.min(5, Math.ceil((cost / max) * 5));
             return (
-              <span
-                key={hour}
-                className={`costs-heat-cell l${level}`}
-                title={`${WEEKDAYS[index]} ${hour}:00 · ${money(cost)}`}
-              />
+              <Tip key={hour} text={`${WEEKDAYS[index]} ${hour}:00 · ${money(cost)}`}>
+                <span className={`costs-heat-cell l${level}`} />
+              </Tip>
             );
           })}
         </div>

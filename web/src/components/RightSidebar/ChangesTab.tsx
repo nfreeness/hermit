@@ -14,6 +14,7 @@ import { errorText } from '../../i18n/server-errors';
 import { Columns2Icon, FileDiffIcon, GitBranchIcon, RefreshIcon, Rows2Icon, WrapTextIcon } from '../Icons';
 import { Button } from '../ui/Button';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { Tip } from '../ui/Tooltip';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
 import { binaryPatch, diffRows, parsePatch, patchStats, splitRows, type SplitCell } from '../diff-rows';
 
@@ -521,9 +522,11 @@ export function ChangesTab({
             {status.branch}
           </span>
         )}
-        <button className="btn-icon" onClick={refreshDiff} title={t`刷新`} aria-label={t`刷新`}>
-          <RefreshIcon size={14} />
-        </button>
+        <Tip text={t`刷新`}>
+          <button className="btn-icon" onClick={refreshDiff} aria-label={t`刷新`}>
+            <RefreshIcon size={14} />
+          </button>
+        </Tip>
       </div>
 
       {source === 'turn' ? (
@@ -621,9 +624,11 @@ export function ChangesTab({
             <div className="rsb-placeholder small">
               <FileDiffIcon size={22} />
               <span>{t`当前项目不是 git 仓库`}</span>
-              <span className="rsb-placeholder-sub" title={status.detail}>
-                {status.error ? errorText(status.code, status.error, status.detail) : null}
-              </span>
+              <Tip text={status.detail} side="top" wide>
+                <span className="rsb-placeholder-sub">
+                  {status.error ? errorText(status.code, status.error, status.detail) : null}
+                </span>
+              </Tip>
             </div>
           )}
           {status && status.isRepo && status.files.length === 0 && (

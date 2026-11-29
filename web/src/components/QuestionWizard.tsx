@@ -4,6 +4,7 @@ import { buildQuestionAnswers, visibleAskOptions, type AnswerDraft } from '../ut
 import { advancesOnPick, chatRowNumber, hasPreviewPanel, needsReview, otherRowNumber } from '../utils/questionFlow';
 import { loadQuestionDraft, saveQuestionDraft, clearQuestionDraft, type WizardDraft } from '../state/questionDrafts';
 import { Button } from './ui/Button';
+import { Tip } from './ui/Tooltip';
 import { Textarea } from './ui/Textarea';
 import { Markdown } from './Markdown';
 import { QuestionReviewList, type QuestionReviewEntry } from './QuestionReview';
@@ -459,16 +460,16 @@ function QuestionWizardBody({
                 const current = !reviewing && itemIndex === index;
                 const done = hasResponse(draft.answers[itemIndex]);
                 return (
-                  <button
-                    key={`${item.question}:${itemIndex}`}
-                    type="button"
-                    className={`ask-dot ${current ? 'current' : ''} ${done ? 'answered' : ''}`}
-                    aria-label={item.header ? `${itemIndex + 1}. ${item.header}` : t`第 ${itemIndex + 1} 题`}
-                    title={item.header || undefined}
-                    aria-current={current ? 'step' : undefined}
-                    disabled={submitting}
-                    onClick={() => jump(itemIndex)}
-                  />
+                  <Tip key={`${item.question}:${itemIndex}`} text={item.header || undefined}>
+                    <button
+                      type="button"
+                      className={`ask-dot ${current ? 'current' : ''} ${done ? 'answered' : ''}`}
+                      aria-label={item.header ? `${itemIndex + 1}. ${item.header}` : t`第 ${itemIndex + 1} 题`}
+                      aria-current={current ? 'step' : undefined}
+                      disabled={submitting}
+                      onClick={() => jump(itemIndex)}
+                    />
+                  </Tip>
                 );
               })}
               <button

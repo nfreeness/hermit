@@ -218,14 +218,14 @@ export const MessageItem = memo(function MessageItem({
               {item.images.map((image, index) => {
                 const sources = (item.images ?? []).map((entry) => imageUrl(entry));
                 return (
-                  <button
-                    key={`${image.id}:${index}`}
-                    className="user-image"
-                    onClick={() => onPreviewImage?.(sources, index, image.name || t`附加图片`)}
-                    title={image.name || t`查看图片`}
-                  >
-                    <img src={imageUrl(image)} alt={image.name || t`附加图片`} loading="lazy" />
-                  </button>
+                  <Tip key={`${image.id}:${index}`} text={image.name || t`查看图片`} wide>
+                    <button
+                      className="user-image"
+                      onClick={() => onPreviewImage?.(sources, index, image.name || t`附加图片`)}
+                    >
+                      <img src={imageUrl(image)} alt={image.name || t`附加图片`} loading="lazy" />
+                    </button>
+                  </Tip>
                 );
               })}
             </div>
@@ -1744,9 +1744,9 @@ export function TurnMeta({
   return (
     <div className="turn-meta error">
       {t`本轮失败`}
-      <span className="turn-error" title={text}>
-        {text}
-      </span>
+      <Tip text={text} side="top" wide>
+        <span className="turn-error">{text}</span>
+      </Tip>
     </div>
   );
 }

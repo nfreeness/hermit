@@ -4,6 +4,7 @@ import { SessionMenu } from '../SessionMenu';
 import { HistoryControls } from './HistoryControls';
 import { Kbd } from '../ui/Kbd';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
+import { Tip } from '../ui/Tooltip';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
 import { EllipsisIcon, FileSearchIcon, PanelLeftIcon, PanelRightIcon, SquarePenIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
@@ -245,28 +246,31 @@ export function WorkspaceHeader({
               }}
             />
           ) : (
-            <div
-              className="head-title"
-              ref={titleRef}
-              title={session ? t`${title}（双击重命名）` : title}
-              onDoubleClick={() => {
-                if (!session) return;
-                setValue(title);
-                setRenaming(true);
-              }}
-            >
-              {shownTitle}
-            </div>
+            <Tip text={session ? t`${title}（双击重命名）` : title} side="top" wide>
+              <div
+                className="head-title"
+                ref={titleRef}
+                onDoubleClick={() => {
+                  if (!session) return;
+                  setValue(title);
+                  setRenaming(true);
+                }}
+              >
+                {shownTitle}
+              </div>
+            </Tip>
           )}
         </div>
       )}
 
       <div className="head-right">
         {pendingCount > 0 && (
-          <button className="pending-pill" onClick={onOpenPending} title={t`查看待处理的会话`}>
-            <span className="pending-dot" />
-            {pendingCount} {t`个待处理`}
-          </button>
+          <Tip text={t`查看待处理的会话`}>
+            <button className="pending-pill" onClick={onOpenPending}>
+              <span className="pending-dot" />
+              {pendingCount} {t`个待处理`}
+            </button>
+          </Tip>
         )}
         {/* One bubble for the header's icon row: moving between the session
             menu, 查找 and the panel toggle slides the same tip instead of

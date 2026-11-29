@@ -1,5 +1,6 @@
 import type { ExtensionScope, ExtensionToggleRequest, McpServerInfo, McpTransport, PluginInfo } from '@hermit/protocol';
 import { Switch } from '../ui/Switch';
+import { Tip } from '../ui/Tooltip';
 import { ServerIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 import {
@@ -78,9 +79,9 @@ function McpCard({
         )}
       </div>
 
-      <code className="ext-mcp-endpoint" title={endpoint}>
-        {endpoint}
-      </code>
+      <Tip text={endpoint} side="top" wide>
+        <code className="ext-mcp-endpoint">{endpoint}</code>
+      </Tip>
 
       {state.note && !readOnly && <p className="ext-mcp-note">{state.note}</p>}
 

@@ -9,6 +9,7 @@ import type {
 } from '@hermit/protocol';
 import { api, type DevStatus } from '../../api';
 import { Button } from '../ui/Button';
+import { Tip } from '../ui/Tooltip';
 import { ArrowLeftIcon, ChevronRight } from '../Icons';
 import { cachedDevStatus, loadDevStatus, rememberDevStatus } from '../../dev-status';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
@@ -126,10 +127,12 @@ export function GeneralSection({
             projectMerges.map((merge) => (
               <div className="settings-row" key={merge.from}>
                 <div className="settings-row-label">
-                  <div title={merge.from}>
-                    {folderName(merge.from)} → {projectName(merge.to)}
-                  </div>
-                  <p title={merge.from}>{merge.from}</p>
+                  <Tip text={merge.from} side="top" wide>
+                    <div>
+                      {folderName(merge.from)} → {projectName(merge.to)}
+                    </div>
+                  </Tip>
+                  <p>{merge.from}</p>
                 </div>
                 <Button variant="ghost" size="sm" onClick={() => onUnmergeProject(merge.from)}>
                   {t`取消合并`}

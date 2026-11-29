@@ -175,6 +175,12 @@
   min-width: 0;
 }
 
+/* A disabled control emits no pointer events, so `Tip` hangs its handlers on
+   this wrapper. `display: contents` leaves the control as the real layout box. */
+.ui-tip-anchor {
+  display: contents;
+}
+
 .ui-tip {
   position: fixed;
   /* Above every full-screen layer: the previews, dialogs and menus all carry

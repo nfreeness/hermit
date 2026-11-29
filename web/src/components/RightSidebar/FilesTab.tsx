@@ -11,6 +11,7 @@ import type { CodeLine } from '../../utils/tool-code';
 import { CodeBlock } from '../ui/CodeBlock';
 import { ArrowLeftIcon, ChevronRight, FileIcon, FolderIcon, FoldersIcon, RefreshIcon, SearchIcon } from '../Icons';
 import { Markdown } from '../Markdown';
+import { Tip } from '../ui/Tooltip';
 import { t } from '@lingui/core/macro';
 
 function formatBytes(value: number | undefined): string {
@@ -125,9 +126,9 @@ export function FilesTab({
           >
             <ArrowLeftIcon size={15} />
           </button>
-          <span className="file-preview-name" title={file.path}>
-            {file.name}
-          </span>
+          <Tip text={file.path} side="top" wide>
+            <span className="file-preview-name">{file.name}</span>
+          </Tip>
           <span className="file-preview-size">{formatBytes(file.size)}</span>
         </div>
         {file.truncated && <div className="file-note">{t`文件超过 1 MB，只显示前 1 MB`}</div>}
@@ -154,21 +155,24 @@ export function FilesTab({
   return (
     <div className="rsb-pane files-pane">
       <div className="files-toolbar">
-        <button
-          className="btn-icon"
-          disabled={!listing || listing.parent === null}
-          onClick={() => listing?.parent && void loadDir(listing.parent)}
-          title={t`上一级`}
-          aria-label={t`上一级`}
-        >
-          <ArrowLeftIcon size={14} />
-        </button>
-        <span className="files-path" title={dir}>
-          {dir === '.' ? t`项目根目录` : dir}
-        </span>
-        <button className="btn-icon" onClick={() => void loadDir(dir)} title={t`刷新`} aria-label={t`刷新`}>
-          <RefreshIcon size={14} />
-        </button>
+        <Tip text={t`上一级`}>
+          <button
+            className="btn-icon"
+            disabled={!listing || listing.parent === null}
+            onClick={() => listing?.parent && void loadDir(listing.parent)}
+            aria-label={t`上一级`}
+          >
+            <ArrowLeftIcon size={14} />
+          </button>
+        </Tip>
+        <Tip text={dir} side="top" wide>
+          <span className="files-path">{dir === '.' ? t`项目根目录` : dir}</span>
+        </Tip>
+        <Tip text={t`刷新`}>
+          <button className="btn-icon" onClick={() => void loadDir(dir)} aria-label={t`刷新`}>
+            <RefreshIcon size={14} />
+          </button>
+        </Tip>
       </div>
       <div className="files-search">
         <SearchIcon size={13} />

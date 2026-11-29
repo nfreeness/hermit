@@ -248,6 +248,8 @@ CSS 约定：
 
 允许 `variant`（primary / ghost / danger）和 `size`，**不允许每个页面新写一套按钮**。
 
+悬停提示只用 `components/ui/Tooltip.tsx` 的 `Tip`，不写原生 `title`：原生提示的样式、延迟和触屏行为都不跟主题与控件走。禁用控件同样用 `Tip`，它把事件挂到 `display: contents` 包裹层；一排相邻按钮共用一个气泡时用 `TipGroup` / `TipItem`。
+
 进程行（工具、思考、子代理、后台任务）：
 
 - 实现按上下文分开：子代理/后台任务由 `components/process/ProcessRow.tsx` 实现，样式在 `styles/process.css`；对话里的工具卡与思考块是各自的 `.tool-*` / `.thinking-*` 行。共同点是 16px 前导槽与单行省略，行高、字号和箭头槽随上下文（工具卡与思考行都是 24px / 13px / 18px，ProcessRow 用 13px 正文 / 16px 箭头），前导字形统一由 `components/process/ProcessIcon.tsx` 按 `processGlyph.ts` 的表取。对话里的过程分组头 `.turn-segment-head` 同样是 24px，前导字形由 `ProcessIcon` 按状态取：已结束的分组固定用分组字形，运行中的分组换成当前步骤的类别字形，展开箭头是标题之后独立的槽位。

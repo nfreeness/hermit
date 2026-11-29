@@ -37,7 +37,7 @@ export function ExtensionsView({ revision, projects, onToast, phone = false }: P
   const pageContext: ExtPageContext | null = ext.overview
     ? {
         overview: ext.overview,
-        title: meta.title,
+        title: meta.label,
         subtitle: meta.subtitle,
         query,
         pending: ext.pending,

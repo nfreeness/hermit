@@ -4716,10 +4716,6 @@ msgstr "Open: {0}"
 msgid "打开“提示音”或“系统通知”后可测试。"
 msgstr "Turn on Sound or System notifications to test."
 
-#: src/components/costs/tables.tsx
-msgid "打开会话"
-msgstr "Open session"
-
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "打开底部终端"
 msgstr "Open bottom terminal"
@@ -7125,10 +7121,6 @@ msgstr "Directory"
 #: src/i18n/server-errors.ts
 msgid "目录不存在"
 msgstr "Folder not found"
-
-#: src/components/NewChatView.tsx
-msgid "目录不存在，无法在这里新建会话"
-msgstr "Directory not found. You can't start a session here."
 
 #: src/components/Sidebar.tsx
 msgid "目录不存在，无法新建会话"

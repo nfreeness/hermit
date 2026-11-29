@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { DecoratorNode, type LexicalNode, type NodeKey, type SerializedLexicalNode, type Spread } from 'lexical';
-import { SessionReferenceBody, sessionReferenceLabel } from './SessionReference';
+import { SessionReferenceBody } from './SessionReference';
 
 export type SerializedSessionChipNode = Spread<
   { token: string; label: string; sessionId: string },
@@ -56,12 +56,10 @@ export class SessionChipNode extends DecoratorNode<ReactNode> {
     element.className = 'ref composer-session-ref';
     element.contentEditable = 'false';
     element.dataset.sessionId = this.__sessionId;
-    element.title = sessionReferenceLabel(this.__label);
     return element;
   }
 
   updateDOM(previous: SessionChipNode, dom: HTMLElement): boolean {
-    if (previous.__label !== this.__label) dom.title = sessionReferenceLabel(this.__label);
     if (previous.__sessionId !== this.__sessionId) dom.dataset.sessionId = this.__sessionId;
     return false;
   }

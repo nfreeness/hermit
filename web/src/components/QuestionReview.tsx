@@ -1,6 +1,7 @@
 import type { UserQuestion } from '@hermit/protocol';
 import { visibleAskOptions } from '../utils/questions';
 import { CheckIcon } from './Icons';
+import { Tip } from './ui/Tooltip';
 import { t } from '@lingui/core/macro';
 
 export interface QuestionReviewEntry {
@@ -52,14 +53,12 @@ export function QuestionReviewList({
               {options.map((option) => {
                 const on = selected.has(option.label);
                 return (
-                  <span
-                    key={option.label}
-                    className={`question-review-chip ${on ? 'selected' : ''}`}
-                    title={option.description}
-                  >
-                    {on && <CheckIcon size={10} />}
-                    {option.label}
-                  </span>
+                  <Tip key={option.label} text={option.description} side="top" wide>
+                    <span className={`question-review-chip ${on ? 'selected' : ''}`}>
+                      {on && <CheckIcon size={10} />}
+                      {option.label}
+                    </span>
+                  </Tip>
                 );
               })}
               {custom && (

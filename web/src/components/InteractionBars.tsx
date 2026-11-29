@@ -57,9 +57,9 @@ export function GoalBar({
     <div className={`interaction-bar goal-bar ${working ? '' : 'goal-paused'}`}>
       <TargetIcon size={14} strokeWidth={2} className="interaction-icon" />
       <span className="interaction-title">{working ? t`目标运行中` : t`已暂停`}</span>
-      <span className="goal-condition" title={goal.condition}>
-        {goal.condition}
-      </span>
+      <Tip text={goal.condition} side="top" wide>
+        <span className="goal-condition">{goal.condition}</span>
+      </Tip>
       {/* The turn counter is always shown, including `0 轮` right after the
           goal is set; the native event carries it too. */}
       {typeof goal.iterations === 'number' && (
@@ -68,9 +68,9 @@ export function GoalBar({
         </span>
       )}
       {elapsed !== null && (
-        <span className="goal-meta goal-elapsed" title={t`已运行时长`}>
-          {formatElapsed(elapsed)}
-        </span>
+        <Tip text={t`已运行时长`}>
+          <span className="goal-meta goal-elapsed">{formatElapsed(elapsed)}</span>
+        </Tip>
       )}
       <Tip text={t`编辑目标`} side="top">
         <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
