@@ -1,0 +1,68 @@
+appId: dev.hermitai.hermit
+productName: Hermit
+directories:
+  output: dist
+  buildResources: build
+files:
+  - electron/dist/**/*
+  - assets/**/*
+  - package.json
+extraResources:
+  # MIT 与 Anthropic 条款都要求随二进制保留版权与许可声明。
+  - from: ../LICENSE
+    to: LICENSE
+  - from: ../THIRD_PARTY_NOTICES.md
+    to: THIRD_PARTY_NOTICES.md
+  # Shown after an upgrade, so the notes match the installed binary and work
+  # offline. Read from Contents/Resources at runtime.
+  - from: ../CHANGELOG.md
+    to: CHANGELOG.md
+  # electron-updater reads this from Contents/Resources/app-update.yml. It is
+  # signed with the app, so the feed location is part of the trust unit.
+  - from: app-update.yml
+    to: app-update.yml
+  # dist.mjs 每次都会设置 HERMIT_STAGE_DIR（默认 desktop/stage，并行构建时是
+  # desktop/stage-<arch>）。两个架构共用一份 stage 会互相 rmSync，所以目录按
+  # 架构隔离；直接跑 electron-builder 时必须自己设置这个变量。
+  - from: ${env.HERMIT_STAGE_DIR}
+    to: stage
+asar: true
+# Electron fuses (electron-builder flips them before signing):
+# - runAsNode stays ON: the desktop shell starts the local server with
+#   ELECTRON_RUN_AS_NODE=1 and process.execPath. Turning it off would leave the
+#   app with no server; every other debug entry point is closed instead.
+# - asar integrity + onlyLoadAppFromAsar make a modified app.asar fail to load.
+electronFuses:
+  runAsNode: true
+  enableCookieEncryption: true
+  enableNodeOptionsEnvironmentVariable: false
+  enableNodeCliInspectArguments: false
+  enableEmbeddedAsarIntegrityValidation: true
+  onlyLoadAppFromAsar: true
+  grantFileProtocolExtraPrivileges: false
+npmRebuild: false
+mac:
+  target: [dir]
+  category: public.app-category.developer-tools
+  # 签名身份由 dist.mjs 通过 CSC_NAME 传入；没有证书时它传
+  # --config.mac.identity=null 退回 ad-hoc。
+  hardenedRuntime: true
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  gatekeeperAssess: false
+  # 公证由 dist.mjs 控制（先公证 app、再打 dmg、再公证 dmg）；
+  # electron-builder 自己的自动公证会插在 dmg 之前，重复且顺序不对。
+  notarize: false
+  # claude 由 Anthropic 用 Developer ID 签名，已带 hardened runtime 和
+  # secure timestamp，满足 Apple 的公证要求。重签会把它的 entitlements
+  # （automation.apple-events、device.audio-input）换成我们的，所以保留原签名。
+  signIgnore:
+    - 'claude-agent-sdk-darwin-(arm64|x64)/claude$'
+    # osx-sign 把「含 NUL 字节的文件」一律当成要签名的对象，Electron Framework
+    # 的 Resources 下有 227 个这种数据文件（locale.pak、icudtl.dat…），每个都会
+    # 单独走一次 --timestamp 的 Apple 往返，实测约 1 秒，合计近 4 分钟。上游
+    # Electron 发行包里它们本来就没签名（code object is not signed at all），
+    # 内容由 framework 的资源封印覆盖，所以跳过不影响公证。
+    # 路径要同时盖住三种形态：walkAsync 用 fs.stat 跟随符号链接，
+    # Versions/A、Versions/Current 和框架根下的 Resources 会各走一遍同一批文件。
+    - 'Electron Framework\.framework/(Versions/[^/]+/)?Resources/'

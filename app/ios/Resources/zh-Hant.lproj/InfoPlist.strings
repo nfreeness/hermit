@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "掃描 Hermit 配對 QR Code 需要相機權限。";
+"NSLocalNetworkUsageDescription" = "偵錯時連線區域網路內的 Hermit 電腦。";

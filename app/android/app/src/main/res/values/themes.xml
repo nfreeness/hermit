@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android WebView derives `prefers-color-scheme` from the Activity
+         theme's isLightTheme, not from the system setting directly. This base
+         theme is the light half; values-night/ supplies the dark half so the
+         WebView's signal follows the phone's appearance. -->
+    <style name="Theme.Hermit" parent="@android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/hermit_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">@color/hermit_text</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+
+    <!-- Launch theme: the system shows this window background before the first
+         frame, so a cold start never flashes an empty black window. -->
+    <style name="Theme.Hermit.Starting" parent="Theme.Hermit">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <!-- The splash is paper-colored, so its status/nav icons must be dark. -->
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+
+    <style name="Theme.Hermit.Scanner" parent="Theme.Hermit">
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">@android:color/black</item>
+        <!-- The scanner is always a black screen, even when Theme.Hermit's
+             light variant would otherwise ask for dark system-bar icons. -->
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+    </style>
+</resources>

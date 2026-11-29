@@ -1,0 +1,2741 @@
+/* Header, transcript add-ons, composer, dialogs. */
+
+/* -------------------------------- header --------------------------------- */
+
+/* The header is the title bar's content, not a row inside the chat pane. It
+   fills the 44px bar and paints nothing of its own. */
+.workspace-header {
+  position: relative;
+  height: 100%;
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0 12px;
+  background: transparent;
+  z-index: 14;
+  /* The window controls are 30px squares with 9px gaps, the same rhythm as
+     the row. The history pair is two of them side by side, 2px apart like the
+     sidebar header's activity/search pair it lines up with; collapsed, the
+     whole lead uses one 5px rhythm, matching the trailing header group. */
+  --lead-button: 30px;
+  --lead-gap: 9px;
+  --lead-history-gap: 2px;
+  --lead-history: calc(2 * var(--lead-button) + var(--lead-history-gap));
+}
+
+.workspace-header .sidebar-toggle {
+  flex: 0 0 auto;
+}
+
+/* Window controls and the tab's back/forward pair. Expanded, the lead spans
+   the conversation sidebar's column and stops one gap short of its right edge,
+   so the trail lines up with the sidebar header; collapsed, it shrinks to its
+   controls and the title follows them. */
+.titlebar-lead {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: var(--lead-gap);
+  /* The column is width-animated, so the lead must be too; both ends are
+     explicit lengths (see below) for the transition to run in both
+     directions. */
+  transition: width var(--motion-enter) var(--motion-ease-move);
+}
+
+.titlebar-history {
+  display: flex;
+  align-items: center;
+  /* The 2px rhythm of the sidebar header's activity/search pair: with the pair
+     pushed to the column's right edge, back sits under activity and forward
+     under search. */
+  gap: var(--lead-history-gap);
+  /* Only meaningful while the lead is wider than its controls (expanded
+     sidebar): pushes the pair to the end of the column, before the title. */
+  margin-left: auto;
+}
+
+/* With the conversation sidebar open the lead ends one title gap before the
+   column edge: its trail pair then lands under the sidebar header's
+   activity/search pair. The 12px inset the rest of the bar keeps is added on
+   the lead's right instead, so the title starts 12px past the divider rather
+   than sitting on it. The bar's own left inset — macOS traffic lights — is
+   subtracted because the header box already starts past it. */
+.app-shell:not(.sidebar-collapsed) .workspace-header.has-lead > .titlebar-lead {
+  width: calc(
+    var(--rail-width) + var(--sidebar-width) - var(--traffic-light-inset, 0px) - 12px -
+      var(--lead-gap)
+  );
+  margin-right: 12px;
+}
+
+/* Collapsed, the sidebar trigger, back, forward and new chat read as one
+   group, spaced like the trailing header controls. */
+.app-shell.sidebar-collapsed .workspace-header {
+  --lead-gap: 5px;
+  --lead-history-gap: 5px;
+}
+
+/* Collapsed, the title follows the controls in the bar's left corner. The
+   widths are the controls' own flow width, spelled out so the collapse
+   animates instead of jumping from `auto`. */
+.app-shell.sidebar-collapsed .workspace-header.has-lead > .titlebar-lead {
+  width: var(--lead-button);
+}
+
+.app-shell.sidebar-collapsed .workspace-header.has-lead.has-history > .titlebar-lead {
+  width: calc(var(--lead-button) + var(--lead-gap) + var(--lead-history));
+}
+
+.app-shell.sidebar-collapsed .workspace-header.has-lead.has-new-chat > .titlebar-lead {
+  width: calc(var(--lead-button) + var(--lead-gap) + var(--lead-button));
+}
+
+.app-shell.sidebar-collapsed .workspace-header.has-lead.has-history.has-new-chat > .titlebar-lead {
+  width: calc(
+    var(--lead-button) + var(--lead-gap) + var(--lead-history) + var(--lead-gap) +
+      var(--lead-button)
+  );
+}
+
+.head-titles {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin-right: auto;
+}
+
+.head-title {
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.012em;
+  max-width: min(40vw, 520px);
+  overflow: hidden;
+  white-space: nowrap;
+  /* The cut mark is a literal "..." added by WorkspaceHeader, not CSS's "…". */
+}
+
+/* 重命名不套输入框外观：和标题同一套字号、字重、位置，只把文字变成可编辑。
+   画边框或内边距会让标题在进入编辑的瞬间跳位。 */
+.head-title-input {
+  width: min(40vw, 420px);
+  min-width: 120px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  outline: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 620;
+  letter-spacing: -0.012em;
+}
+
+/* 同上：标题本身已经是唯一的编辑目标，不再叠一圈焦点环。 */
+.head-title-input:focus-visible {
+  outline: none;
+}
+
+.head-right {
+  /* Keeps the controls at the right edge when there is no title to push them. */
+  margin-left: auto;
+  gap: 5px;
+  min-width: 0;
+}
+
+.pending-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 25px;
+  padding: 0 9px;
+  border: var(--line-width) solid transparent;
+  border-radius: var(--radius-pill);
+  font-size: 11.3px;
+  white-space: nowrap;
+}
+
+.pending-pill {
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 20%, transparent);
+}
+
+.pending-pill:hover {
+  border-color: color-mix(in srgb, var(--warning) 45%, transparent);
+}
+
+.pending-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-circle);
+  background: var(--warning);
+  animation: pulse-warn 1.8s infinite;
+}
+
+@keyframes pulse-warn {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.workspace-header .btn-icon.active {
+  color: var(--accent-text);
+  background: var(--accent-soft);
+}
+
+/* ------------------------------- transcript ------------------------------ */
+
+.messages {
+  position: relative;
+  /* The dock floats over the transcript, so the scroll content reserves the
+     measured dock height. Inline gutters match the composer's padding, and the
+     scrollbar gutter reserved by ScrollArea is left to the scrollbar. */
+  padding: 22px var(--chat-gutter) calc(var(--chat-dock-height, 0px) + 12px);
+  scroll-padding-bottom: var(--chat-dock-height, 0px);
+  overscroll-behavior: contain;
+  /* The transcript owns its bottom pinning in App.tsx; native anchoring would
+     fight it while a streamed turn or a growing dock changes the scroll size. */
+  overflow-anchor: none;
+}
+
+/* Once the transcript scrolls, fade its top edge out so rows disappear under
+   the header instead of being sliced by it. The bottom fade lives on the dock
+   (layout.css) so it cannot dim the scrollbar. */
+.messages.scrolled-top {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+}
+
+.message-list {
+  max-width: var(--chat-column-width);
+  margin: 0 auto;
+  gap: 17px;
+  padding-bottom: 6px;
+}
+
+.chat-welcome {
+  margin-top: min(12vh, 110px);
+}
+
+.message {
+  min-width: 0;
+}
+
+.message-footer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 22px;
+}
+
+/* The changes card's lower edge otherwise sits on the copy/fork row; the
+   footer takes the same 10px rhythm as the card's own top margin. */
+.message-assistant > .turn-changes + .message-footer {
+  margin-top: 10px;
+}
+
+/* User bubbles and assistant turns both reveal their actions and timestamp on
+   hover; nothing in the footer shows at rest. */
+.message-footer .message-action {
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+/* A disabled action has its own opacity, which would otherwise keep it on
+   screen at rest even though it can't be clicked — hide it like the rest. */
+.message-footer .message-action:disabled {
+  opacity: 0;
+}
+
+.message:focus-within .message-footer .message-action {
+  opacity: 1;
+}
+
+.message:focus-within .message-footer .message-action:disabled {
+  opacity: 0.4;
+}
+
+/* Hover is a pointer affordance only. A touch screen reveals the footer with a
+   tap (`.revealed`); keeping the hover rule out of `(hover: none)` stops the
+   browser's sticky emulated :hover from pinning it open after a tap. */
+@media (hover: hover) {
+  .message:hover .message-footer .message-action {
+    opacity: 1;
+  }
+
+  .message:hover .message-footer .message-action:disabled {
+    opacity: 0.4;
+  }
+}
+
+.message-time {
+  display: inline;
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  user-select: none;
+}
+
+:is(.message, .focus-group):focus-within .message-time {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  :is(.message, .focus-group):hover .message-time {
+    opacity: 1;
+  }
+}
+
+.user-stack .message-footer {
+  justify-content: flex-end;
+}
+
+.focus-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* The group keeps a message wrapper so hover/footer rules and the transcript
+   structure stay the same as a plain assistant message. */
+.focus-group .message-assistant {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* ----------------------------- turn timeline ----------------------------- */
+
+/* Same running mark as the sidebar session row. */
+.focus-spinner {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  animation: spin 1.3s linear infinite;
+}
+
+/* An external CLI has the turn open and is blocked on the reader: nothing is
+   spinning, so the same slot carries the question mark instead. */
+.focus-waiting {
+  flex: 0 0 auto;
+  color: var(--warning);
+}
+
+/* A live row sweeps one highlight across all of its text at once. The class is
+   applied to the row container (see `.row-shimmer` in process.css); only these
+   keyframes live here because the message timeline owns the timing. */
+@keyframes shimmer-sweep {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: 0% 0;
+  }
+}
+
+/* Prose, every tool call, and thinking in transcript order. Process rows keep
+   a 4px rhythm; prose gets 12px on either side (the gap plus 8px). */
+.turn-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+/* The turn's control — running status or completed digest — is the turn's
+   header: 16px to the first row. The message column contributes 4px, so the
+   timeline adds the remaining 12px. */
+.turn-running-block + .turn-timeline {
+  margin-top: 12px;
+}
+
+.turn-timeline > :not(.turn-text) + .turn-text,
+.turn-timeline > .turn-text + :not(.turn-text),
+.turn-fold-run > :not(.turn-text) + .turn-text,
+.turn-fold-run > .turn-text + :not(.turn-text) {
+  margin-top: 8px;
+}
+
+.turn-text {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+}
+
+/*
+ * Copy affordance for markdown code blocks and tables.
+ *
+ * The wrapper owns the block margin and positioning; the `<pre>` / table
+ * scroll container stays an inner node so the button never scrolls or gets
+ * clipped with the content. The button is invisible until the block is hovered
+ * or holds keyboard focus, and stays visible on touch screens where hover does
+ * not exist.
+ */
+.md-block {
+  position: relative;
+  margin: var(--md-paragraph-gap) 0;
+}
+
+.md-block > pre {
+  margin: 0;
+}
+
+.md-table-scroll {
+  overflow-x: auto;
+}
+
+.md-table-scroll > table {
+  display: table;
+  width: 100%;
+  margin: 0;
+  overflow-x: visible;
+}
+
+.md-block-copy {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  border: var(--line-width) solid var(--border-default);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  opacity: 0;
+  pointer-events: none;
+  user-select: none;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.md-block:hover .md-block-copy,
+.md-block:focus-within .md-block-copy {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+@media (hover: none) {
+  .md-block-copy {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}
+
+/* Transcript bookkeeping: one grey line, the raw row on demand. */
+.internal-event {
+  min-width: 0;
+}
+
+/* Consecutive events form one dense log, not a stack of conversation rows. */
+.internal-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.internal-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: calc(100% + 12px);
+  /* The negative margin widens the hover target; the padding cancels it so
+     the bullet starts on the prose edge, in line with the digest. */
+  margin: 0 -6px;
+  padding: 1px 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: 11px;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+/* Log line: a plain list bullet, no chip or surface. */
+.internal-head::before {
+  content: '•';
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1;
+}
+
+/* No surface on hover: the row is a log line, so only the text deepens. */
+.internal-head:not(:disabled):hover {
+  color: var(--text-secondary);
+}
+
+.internal-head:disabled {
+  cursor: default;
+}
+
+.internal-type {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-family: var(--mono);
+  font-size: 10px;
+}
+
+.internal-head:not(:disabled):hover .internal-type {
+  color: var(--text-secondary);
+}
+
+.internal-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.internal-raw {
+  max-height: 320px;
+  margin: 2px 0 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--md-pre-bg);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+
+/* The raw row is read when the disclosure opens; this holds its place. */
+.internal-raw-hint {
+  margin: 2px 0 6px;
+  padding: 0 10px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+/* A recap or steered message inside the turn is a card and gets its own air. */
+.turn-divider {
+  margin: 10px 0;
+}
+
+/* Compression is a marker on the timeline, not a card: it keeps the process
+   rows' 4px rhythm on both sides instead of the card margin. */
+.turn-divider:has(> .compact-item) {
+  margin: 0;
+}
+
+.turn-divider > .compact-item,
+.turn-divider > .recap-item,
+.turn-divider > .plan-card,
+.turn-divider > .wrapup-card,
+.turn-divider > .message-user {
+  margin: 0;
+}
+
+/* A turn's worked time rides the status line as one ink with it. In a status
+   row it is a fixed slot: the step label gives up width instead, so a long
+   description can never wrap `2m 12s` onto a second line. */
+.message-worked {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: inherit;
+  font-size: var(--md-font-size);
+  font-variant-numeric: tabular-nums;
+  user-select: none;
+}
+
+/* No hover on a phone: a tap reveals the row's time and actions, and a second
+   tap — or a tap elsewhere — puts them away. The row is marked `.revealed` by
+   the transcript's click handler (App.tsx). */
+@media (hover: none) {
+  /* The hidden footer is not a tap target on its own: a tap there belongs to
+     the row, which reveals the footer first, so an invisible copy/edit button
+     can never take a stray tap. */
+  .message-footer {
+    pointer-events: none;
+  }
+
+  .message.revealed .message-footer,
+  .focus-group.revealed .message-footer {
+    pointer-events: auto;
+  }
+
+  .message.revealed .message-footer .message-action,
+  .focus-group.revealed .message-footer .message-action,
+  .message.revealed .message-time,
+  .focus-group.revealed .message-time {
+    opacity: 1;
+  }
+
+  .message.revealed .message-footer .message-action:disabled,
+  .focus-group.revealed .message-footer .message-action:disabled {
+    opacity: 0.4;
+  }
+}
+
+/* ----------------------------- message nav rail --------------------------- */
+
+.message-nav {
+  position: absolute;
+  /* The chat header lives in the window title bar, outside the chat column, so
+     the rail starts 20px below the column's own top edge. The bottom edge
+     follows the measured dock instead of assuming a composer height. */
+  top: 20px;
+  bottom: calc(var(--chat-dock-height, 130px) + 16px);
+  left: 2px;
+  width: 34px;
+  z-index: 6;
+  pointer-events: auto;
+}
+
+/* Hidden when the content column's left gutter is narrower than the rail. */
+.message-nav.hidden {
+  display: none;
+}
+
+.message-rail {
+  position: absolute;
+  top: 50%;
+  left: 6px;
+  width: 28px;
+  max-height: 460px;
+  transform: translateY(-50%);
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.message-tick {
+  position: relative;
+  flex: 0 0 9px;
+  width: 28px;
+  height: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  pointer-events: auto;
+}
+
+.message-tick::before {
+  content: '';
+  position: absolute;
+  top: 3px;
+  left: 0;
+  width: 26px;
+  height: 2px;
+  border-radius: 2px;
+  background: var(--text-secondary);
+  /* Off-screen ticks are the map's background: present but quiet, so the
+     active and on-screen ticks carry the signal. */
+  opacity: 0.3;
+  transform-origin: left center;
+  transform: scaleX(var(--tick-scale, 0.2308));
+  transition:
+    transform var(--motion-base) var(--motion-ease-move),
+    background-color var(--motion-fast) var(--motion-ease-out),
+    opacity var(--motion-fast) var(--motion-ease-out);
+}
+
+/* Turns whose content is on screen right now. A short tail cannot lift its
+   prompt to the active line, so the previous turn stays visible; both ticks
+   light up, with the active one still the strongest. */
+.message-tick.in-view::before {
+  background: var(--text-primary);
+  opacity: 0.5;
+}
+
+.message-tick.active::before {
+  background: var(--text-primary);
+  opacity: 0.9;
+}
+
+.message-tick.hovered::before {
+  background: var(--text-primary);
+  opacity: 1;
+}
+
+.message-rail.interacting .message-tick:not(.hovered):not(.active)::before {
+  opacity: 0.5;
+}
+
+.message-nav-preview {
+  position: fixed;
+  z-index: 60;
+  width: 300px;
+  max-width: calc(100vw - 48px);
+  padding: 10px 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  pointer-events: none;
+}
+
+.message-nav-preview .preview-question {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 560;
+  line-height: 1.45;
+}
+
+.message-nav-preview .preview-answer {
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 3px;
+  padding: 0;
+  border-top: 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.user-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  max-width: 88%;
+}
+
+.user-images {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.user-image {
+  display: block;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  border: var(--line-width) solid var(--border);
+  background: var(--bg-subtle);
+}
+
+.user-image img {
+  display: block;
+  width: auto;
+  max-width: min(220px, 52vw);
+  max-height: 180px;
+  object-fit: cover;
+}
+
+.user-bubble {
+  max-width: 100%;
+}
+
+.assistant-body {
+  gap: 9px;
+}
+
+.message-action {
+  width: 24px;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
+  font-size: 11.3px;
+}
+
+.message-action:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.message-action:hover {
+  background: var(--hover);
+  color: var(--text-soft);
+}
+
+.notice {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  line-height: 1.4;
+  padding: 6px 12px;
+}
+
+.notice-success {
+  /* Goal completion is a status line, not a celebration: keep it in the same
+     neutral chip language as the other status bars. */
+  color: var(--text-secondary);
+  background: var(--surface-chip);
+  border-color: var(--border-default);
+}
+
+.notice-warning {
+  color: var(--warning);
+  background: var(--warning-soft);
+  border-color: color-mix(in srgb, var(--warning) 24%, transparent);
+}
+
+.notice-info {
+  color: var(--text-soft);
+}
+
+/* Compression is a marker on the timeline, not a card: same 24px rhythm,
+   16px leading slot and grey ink as a process row, so it interrupts the
+   transcript without competing with the messages on either side. */
+.compact-item {
+  align-self: stretch;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.compact-head {
+  width: 100%;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+/* The marker is a process row: hover takes the body ink, same as a group
+   header or an activity row. */
+.compact-head:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.compact-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.compact-head:disabled {
+  cursor: default;
+}
+
+.compact-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+}
+
+/* The marker reads as one process line: name and stats share the row's ink,
+   the same as a tool or thinking head, instead of a title over a subtitle. */
+.compact-title {
+  flex: 0 0 auto;
+  color: inherit;
+}
+
+/* Same slot as a tool target: only as wide as its text, so the caret follows
+   the meta instead of sitting on the row's far edge. The parts and dots use
+   the process row's 6px gap and 2px dot margin, so the stats read at the same
+   rhythm as a thinking or tool line. */
+.compact-meta {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  color: inherit;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Each part clips on its own: the long token range gives way before the
+   duration does. */
+.compact-part {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* The same 2px dot a process row puts between its title and detail. */
+.compact-dot {
+  flex: 0 0 2px;
+  width: 2px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  opacity: 0.65;
+}
+
+/* The leading chevron and the trailing caret share one slot: the export
+   document keeps the text mark, the transcript uses the caret. */
+.compact-chevron {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+
+.compact-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.compact-head:focus-visible .compact-caret,
+.compact-item.open .compact-caret {
+  opacity: 1;
+}
+
+.compact-head:hover:not(:disabled) .compact-caret {
+  color: inherit;
+}
+
+@media (hover: hover) {
+  .compact-head:hover .compact-caret {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .compact-caret {
+    opacity: 1;
+  }
+}
+
+/* The summary sits under the title like a process row's body, indented to the
+   16px leading slot. */
+.compact-summary {
+  max-height: 280px;
+  overflow: auto;
+  padding: 2px 8px 6px 22px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.recap-item {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 10px 13px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-item-radius);
+  background: color-mix(in srgb, var(--surface-chip) 42%, transparent);
+}
+
+.recap-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.recap-body {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.recap-body > :first-child {
+  margin-top: 0;
+}
+
+.recap-body > :last-child {
+  margin-bottom: 0;
+}
+
+/* Desktop's session-level plan, snapshotted at the end of each turn. */
+.plan-card {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 10px 13px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-item-radius);
+  background: color-mix(in srgb, var(--surface-chip) 42%, transparent);
+}
+
+.plan-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 6px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.plan-scope {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 400;
+}
+
+.plan-count {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  font-weight: 400;
+}
+
+.plan-items {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.plan-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  line-height: 1.5;
+}
+
+.plan-marker {
+  flex: 0 0 auto;
+  width: 14px;
+  height: 1.5em;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--accent-cta-bg);
+}
+
+.plan-item.pending .plan-marker::before {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-circle);
+  border: var(--line-width) solid var(--border-strong);
+}
+
+.plan-item.in_progress .plan-marker::before {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-circle);
+  background: var(--accent-cta-bg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-cta-bg) 16%, transparent);
+}
+
+.plan-item.completed .plan-text {
+  color: var(--text-tertiary);
+  text-decoration: line-through;
+  text-decoration-color: var(--border-strong);
+}
+
+/* Desktop's end-of-turn summary; `ask` is the open question underneath. */
+.wrapup-card {
+  align-self: stretch;
+  max-width: 100%;
+  padding: 10px 13px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-item-radius);
+  background: color-mix(in srgb, var(--surface-chip) 42%, transparent);
+}
+
+/* The closing card sits at the bottom of the turn, after its footer. */
+.turn-wrapups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 2px;
+}
+
+.wrapup-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 5px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.wrapup-head .wrapup-dismiss {
+  margin-left: auto;
+  color: var(--text-tertiary);
+}
+
+.wrapup-body {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.wrapup-body > :first-child {
+  margin-top: 0;
+}
+
+.wrapup-body > :last-child {
+  margin-bottom: 0;
+}
+
+.wrapup-ask {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-default);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.wrapup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 9px;
+}
+
+/* Once the question is answered every option stops accepting input; the one
+   the user chose stays readable and keeps its mark. */
+.wrapup-actions .btn:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.wrapup-actions .btn.selected,
+.wrapup-actions .btn.selected:disabled {
+  opacity: 1;
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+  color: var(--text-secondary);
+}
+
+/* Files a turn edited: one card at the end of the reply. The header opens the
+   review panel; a file row previews its diff in a floating read-only panel.
+   Only the list footer folds it, matching the conversation affordance
+   readers already know. */
+.turn-changes {
+  position: relative;
+  margin-top: 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.tc-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: var(--radius-surface) var(--radius-surface) 0 0;
+  background: transparent;
+  transition: background-color 120ms ease;
+}
+
+/* A one-file card is only the header, so the header also owns the bottom
+   corners; without them its hover fill squares off the card's rounded bottom. */
+.tc-head:last-child {
+  border-radius: var(--radius-surface);
+}
+
+/* The header reads as plain until pointed at; the counts then yield their line
+   to the open hint, so the card keeps one call to action. */
+.tc-head:hover,
+.tc-head:focus-within {
+  background: var(--surface-hover-soft);
+}
+
+.tc-head:hover .tc-stats,
+.tc-head:focus-within .tc-stats {
+  display: none;
+}
+
+.tc-head:hover .tc-hint,
+.tc-head:focus-within .tc-hint {
+  display: inline-flex;
+}
+
+.tc-head-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.tc-icon {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 36px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-surface);
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+}
+
+.tc-head-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.tc-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.tc-stats {
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.tc-hint {
+  display: none;
+  align-items: center;
+  gap: 3px;
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.tc-hint svg {
+  flex: none;
+}
+
+.tc-open {
+  flex: 0 0 auto;
+  height: 28px;
+  padding: 0 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.tc-open:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.tc-files {
+  border-top: var(--line-width) solid var(--border);
+  border-radius: 0 0 var(--radius-surface) var(--radius-surface);
+  overflow: hidden;
+}
+
+.tc-file {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  text-align: left;
+}
+
+.tc-file:hover {
+  background: var(--surface-hover-soft);
+}
+
+.tc-file-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.tc-file-stat {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tc-more {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.tc-more:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.tc-sub {
+  color: var(--text-tertiary);
+}
+
+.tc-note {
+  border-top: var(--line-width) solid var(--border);
+  border-radius: 0 0 var(--radius-surface) var(--radius-surface);
+  padding: 8px 14px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+/* Diff preview: anchored to the hovered row and clamped to the viewport by
+   the component, so it never pushes a long file list out of view. It is
+   portalled to the body. */
+.tc-preview {
+  position: fixed;
+  z-index: 50;
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.tc-preview-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border-bottom: var(--line-width) solid var(--border);
+}
+
+.tc-preview-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.tc-preview-stat {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.tc-preview-body {
+  min-height: 56px;
+  overflow: auto;
+}
+
+.tc-preview-loading {
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.tc-preview-note {
+  padding: 12px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.tc-diff {
+  width: max-content;
+  min-width: 100%;
+  padding: 6px 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.tc-diff-line {
+  display: grid;
+  grid-template-columns: 42px 42px 16px minmax(0, 1fr);
+}
+
+.tc-diff-line.diff-add {
+  background: var(--diff-add-bg);
+  box-shadow: inset 3px 0 0 var(--diff-add-text);
+}
+
+.tc-diff-line.diff-del {
+  background: var(--diff-del-bg);
+  box-shadow: inset 3px 0 0 var(--diff-del-text);
+}
+
+.tc-diff-line.diff-add :is(.tc-diff-no, .tc-diff-mark, .tc-diff-text) {
+  color: var(--diff-add-text);
+}
+
+.tc-diff-line.diff-del :is(.tc-diff-no, .tc-diff-mark, .tc-diff-text) {
+  color: var(--diff-del-text);
+}
+
+.tc-diff-mark {
+  color: var(--text-tertiary);
+  user-select: none;
+}
+
+.tc-diff-no {
+  padding: 0 8px;
+  color: var(--text-tertiary);
+  text-align: right;
+  user-select: none;
+}
+
+.tc-diff-text {
+  padding: 0 12px 0 4px;
+  white-space: pre;
+}
+
+.tc-diff-gap {
+  height: 8px;
+  background: var(--surface-hover-soft);
+}
+
+/* A turn the user stopped before any row landed: it has no turn header to
+   carry the stop, so this line stands in for it. Same ink, size and leading as
+   the header's finished state — it is that turn's status, not a footnote. */
+.turn-cancelled {
+  margin-top: 6px;
+  color: var(--text-tertiary);
+  font-size: var(--md-font-size);
+  line-height: 24px;
+}
+
+.turn-meta {
+  align-self: center;
+  color: var(--muted);
+  font-size: 10.8px;
+  letter-spacing: 0.01em;
+  padding: 1px 0 3px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  max-width: 100%;
+}
+
+.turn-meta.error {
+  color: var(--danger);
+}
+
+.turn-error {
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  opacity: 0.8;
+}
+
+.scroll-bottom {
+  position: absolute;
+  left: 50%;
+  bottom: calc(100% + 6px);
+  transform: translateX(-50%);
+  z-index: 8;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: var(--line-width) solid var(--border-strong);
+  border-radius: var(--radius-circle);
+  background: var(--card);
+  color: var(--text-soft);
+  box-shadow: 0 4px 16px rgba(20, 20, 18, 0.12);
+}
+
+/* Rows arrived while the reader was away: the pill widens to say how many. */
+.scroll-bottom.has-count {
+  width: auto;
+  min-width: 32px;
+  gap: 6px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  line-height: 1;
+}
+
+.scroll-bottom-count {
+  white-space: nowrap;
+}
+
+/* --------------------------------- todo ---------------------------------- */
+
+.todo-card {
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.todo-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 8px 11px;
+  border-bottom: var(--line-width) solid var(--border);
+  font-size: 12.3px;
+  font-weight: 600;
+  color: var(--text-soft);
+}
+
+.todo-count {
+  margin-left: auto;
+  font-size: 10.8px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.todo-list {
+  padding: 6px 8px 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.todo-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 4px 4px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-soft);
+}
+
+.todo-check {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin-top: 1px;
+  display: grid;
+  place-items: center;
+}
+
+.todo-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: var(--radius-circle);
+  background: var(--border-strong);
+}
+
+.todo-completed {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.todo-completed .todo-check {
+  color: var(--success);
+}
+
+.todo-in_progress {
+  color: var(--text);
+}
+
+.todo-in_progress .todo-check {
+  color: var(--accent);
+}
+
+/* ---------------------------- permission requests ------------------------ */
+
+.permission-stack {
+  width: 100%;
+  max-width: var(--chat-dock-width);
+  margin: 0 auto;
+  padding: 0 var(--chat-gutter) 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.permission-card {
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--request-card-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+  animation: fade-in 0.18s ease-out;
+}
+
+.permission-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 40px;
+  padding: 0 14px;
+}
+
+.permission-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+
+.permission-title {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+.permission-tool {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  color: var(--text-tertiary);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 16px;
+}
+
+.permission-body {
+  padding: 12px 14px 0;
+}
+
+.permission-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: 1.55;
+}
+
+.permission-desc + .permission-desc {
+  margin-top: 4px;
+}
+
+.permission-input {
+  margin: 10px 0 0;
+  padding: 10px 12px;
+  max-height: 180px;
+  overflow: auto;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.permission-body > .permission-input:first-child {
+  margin-top: 0;
+}
+
+.permission-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 12px 14px;
+}
+
+.permission-more {
+  padding: 0 2px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  text-align: right;
+}
+
+/* ------------------------------ interaction ------------------------------ */
+
+/* The context status bar above the composer (goal + background tasks). It
+   shares the request cards' surface, border and type scale: one line, 36px
+   high, 12px radius. The whole bar is the control when it is clickable. */
+.interaction-bar {
+  width: 100%;
+  min-height: 36px;
+  margin: 0 0 6px;
+  padding: 0 6px 0 12px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: 1.4;
+  user-select: none;
+}
+
+/* Sits above the composer but outside its card, aligned to the same column. */
+.background-tasks-dock {
+  position: relative;
+  width: 100%;
+  max-width: var(--chat-dock-width);
+  margin: 0 auto;
+  padding: 0 var(--chat-gutter);
+}
+
+.background-tasks-bar {
+  text-align: left;
+  font: inherit;
+  transition:
+    background var(--motion-fast),
+    border-color var(--motion-fast);
+}
+
+.background-tasks-bar:hover {
+  background: var(--surface-hover-soft);
+  border-color: var(--border-strong);
+}
+
+/* The title takes the free width so "查看" and the chevron sit at the end. */
+.background-tasks-bar .interaction-title {
+  flex: 1;
+}
+
+.interaction-icon {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-secondary);
+}
+
+.interaction-title {
+  flex: 0 0 auto;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.interaction-meta {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.interaction-chevron {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+}
+
+/* The description/condition is the only thing that shrinks. */
+.goal-condition {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.goal-meta {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Icon-only controls, 28×28 round buttons. */
+.interaction-btn {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-tertiary);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.interaction-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.interaction-btn.danger:hover {
+  color: var(--danger);
+}
+
+/* The resume control uses the accent CTA ink. */
+.interaction-btn.continue {
+  color: var(--accent-cta-bg);
+  filter: none;
+}
+
+.interaction-btn.continue:hover {
+  background: var(--surface-hover);
+  color: var(--accent-cta-bg);
+}
+
+@media (pointer: coarse) {
+  .interaction-bar {
+    min-height: 44px;
+  }
+
+  .interaction-btn {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+/* -------------------------------- composer ------------------------------- */
+
+/* The composer card, bar and image chips live in composer.css. Only the model
+   selector, the popovers it opens and the drop overlay are still declared
+   here. */
+
+/* The cap belongs on the flex item, not on the pill, and it must be a
+   definite length: a percentage max-width does not clamp this wrapper's
+   intrinsic contribution, so `.composer-right` still sized itself to the
+   untruncated model name and pushed the send pair left. Flex shrink still
+   narrows the chip when the bar runs out of room. */
+.model-selector {
+  position: relative;
+  min-width: 0;
+  max-width: 280px;
+}
+
+.composer-popover {
+  width: 252px;
+  overflow-y: auto;
+  animation: pop-in 0.13s ease-out;
+}
+
+.model-chip {
+  /* Long provider/model names ellipsize instead of squeezing the send pair. */
+  max-width: 100%;
+  min-width: 0;
+}
+
+.model-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  /* The pill sets line-height: 1; with overflow hidden that clips descenders
+     (the bottom of "g", "p", "y"). A normal leading keeps the ellipsis while
+     letting the glyphs paint inside the label box. */
+  line-height: 1.25;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The effort suffix is a fixed-width tag next to the truncating model name:
+   the model name gives up space first, the level stays readable. */
+.model-effort-sep {
+  flex: 0 0 auto;
+  color: var(--muted);
+  opacity: 0.75;
+}
+
+.model-effort {
+  flex: 0 0 auto;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.model-popover {
+  display: flex;
+  flex-direction: column;
+  width: 272px;
+  overflow: hidden;
+  animation: pop-in 0.13s ease-out;
+}
+
+/* Only the options scroll. The search field and the effort entry keep their
+   place, so a long model list never hides the controls that narrow it. The
+   shared panel rule makes direct children `flex: 0 0 auto` so rows keep their
+   height; this row wrapper must be allowed to shrink below its content or the
+   footer gets pushed out of the capped panel. */
+.model-popover > .model-popover-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  gap: var(--menu-gap);
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.model-search {
+  padding: 0 var(--menu-inline-inset) 4px;
+}
+
+.model-search input {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  outline: 0;
+  background: var(--bg-subtle);
+  font-size: 12px;
+}
+
+.model-search input:focus {
+  border-color: var(--accent);
+}
+
+.model-option > svg {
+  flex: 0 0 auto;
+}
+
+.model-effort-entry {
+  margin-top: 2px;
+}
+
+.model-effort-label {
+  /* The label never shrinks: a long value ellipsizes instead of squeezing the
+     field name out of the row. */
+  flex: 1 0 auto;
+}
+
+.model-popover-divider {
+  height: var(--line-width);
+  /* Inset to the shared text column, not the hover fill, so the rule lines up
+     with the labels above and below it. */
+  margin: 4px var(--menu-inline-inset);
+  background: var(--border-default);
+}
+
+.model-effort-value {
+  flex: 0 1 auto;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-effort-chevron {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.model-effort-note {
+  padding: 6px var(--menu-inline-inset) 4px;
+  font-size: 10.8px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.model-popover .empty-hint {
+  padding: 6px var(--menu-inline-inset);
+}
+
+.model-refresh {
+  width: calc(100% - var(--menu-inline-inset) * 2);
+  margin: 4px var(--menu-inline-inset) 2px;
+}
+
+/* The `/` panel shell and rows come from menus.css, the same ones the `@`
+   panel uses. */
+
+.composer-drop {
+  position: absolute;
+  inset: 3px;
+  z-index: 45;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  border: 1.5px dashed var(--accent);
+  border-radius: var(--radius-surface);
+  background: color-mix(in srgb, var(--card) 88%, transparent);
+  color: var(--accent-text);
+  font-size: 12.5px;
+  pointer-events: none;
+}
+
+/* --------------------------- approvals / cards --------------------------- */
+
+.approval-stack {
+  width: 100%;
+  max-width: var(--chat-dock-width);
+  margin: 0 auto;
+  padding: 0 var(--chat-gutter) 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.approval-card {
+  border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--border));
+  background: color-mix(in srgb, var(--accent-soft) 45%, var(--card));
+  border-radius: var(--radius-surface);
+  padding: 10px 12px;
+  box-shadow: 0 6px 20px rgba(20, 40, 90, 0.07);
+  animation: fade-in 0.18s ease-out;
+}
+
+.approval-goal {
+  border-color: color-mix(in srgb, var(--warning) 35%, var(--border));
+  background: color-mix(in srgb, var(--warning-soft) 55%, var(--card));
+}
+
+.approval-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.approval-icon {
+  display: grid;
+  place-items: center;
+  color: var(--accent-text);
+}
+
+.approval-goal .approval-icon {
+  color: var(--warning);
+}
+
+.approval-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.approval-tag {
+  flex: 0 0 auto;
+  font-size: 10.5px;
+  color: var(--muted);
+  background: var(--card);
+  border: var(--line-width) solid var(--border);
+  padding: 2px 6px;
+  border-radius: var(--radius-pill);
+}
+
+/* Plan approvals share the question card's shell: neutral surface, one 40px
+   header row with a status chip, a scrolling body, and a footer action bar.
+   The goal card keeps its own treatment. */
+.approval-plan {
+  padding: 0 14px 12px;
+  border-color: var(--border-default);
+  border-radius: var(--request-card-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+}
+
+.approval-plan .approval-head {
+  min-height: 40px;
+  gap: 8px;
+  font-size: var(--text-base);
+  font-weight: 500;
+}
+
+.approval-plan .approval-icon {
+  color: var(--text-secondary);
+}
+
+.approval-plan .approval-tag {
+  padding: 2px 8px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+}
+
+.approval-plan .plan-body {
+  /* The markdown rules read these tokens, so the card owns its own type ramp:
+     a step below the transcript, with headings pulled in to match. */
+  --md-font-size: var(--text-base);
+  --md-line-height: 1.64;
+  --md-h1-size: var(--text-xl);
+  --md-h2-size: var(--text-lg);
+  --md-h3-size: var(--text-md);
+  --md-h4-size: var(--text-base);
+  --md-code-font-size: var(--text-sm);
+  max-height: min(420px, 48vh);
+  overflow-y: auto;
+  /* Part of the transcript flow: at an edge the wheel keeps moving the
+     transcript instead of stopping at the plan's cap. */
+  overscroll-behavior: auto;
+  margin: 0;
+  padding: 12px 0 2px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.approval-plan .approval-file {
+  margin-top: 14px;
+  padding-top: 10px;
+  border-top: var(--line-width) solid var(--border-default);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.approval-plan .approval-feedback {
+  margin: 10px 0 0;
+  border-color: var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-base);
+}
+
+.approval-plan .approval-feedback:focus {
+  border-color: var(--text-tertiary-stone);
+}
+
+.approval-plan .approval-actions {
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.approval-condition {
+  margin: 8px 0;
+  padding: 9px 11px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-surface);
+  background: var(--card);
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.approval-feedback {
+  width: 100%;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border: var(--line-width) solid var(--border-strong);
+  border-radius: var(--radius-control);
+  outline: 0;
+  resize: vertical;
+  background: var(--card);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.approval-feedback:focus {
+  border-color: var(--accent);
+}
+
+.approval-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 7px;
+}
+
+.btn-ghost.small,
+.btn-primary.small {
+  height: 28px;
+  padding: 0 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  font-size: 12px;
+}
+
+.btn-ghost.small {
+  background: var(--card);
+}
+
+.btn-ghost.danger,
+.btn-primary.danger-btn {
+  color: var(--danger);
+}
+
+.btn-primary.danger-btn {
+  color: var(--text-inverse);
+  background: var(--danger);
+}
+
+.permission-stack,
+.approval-stack {
+  padding-bottom: 5px;
+}
+
+/* -------------------------------- context -------------------------------- */
+
+.context-ring-wrap {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.context-ring {
+  position: relative;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+
+.context-ring:hover {
+  background: var(--hover);
+}
+
+.context-ring svg {
+  position: absolute;
+  /* A 30px hit target with a ~14px ring, matching the model chip's text
+     weight instead of reading as its own button. The SVG's width/height
+     attributes are an intrinsic size, so both have to be set here. */
+  left: 8px;
+  top: 8px;
+  width: 14px;
+  height: 14px;
+}
+
+.ring-track {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 2.6;
+}
+
+.ring-value {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  transition: stroke-dasharray 0.25s;
+}
+
+/* Placed above the ring by `PopoverLayer`; the shared menu contract caps its
+   height against the app viewport and this scrolls the overflow, so category
+   lists never push the panel past the top of the window. */
+.context-popover {
+  width: 274px;
+  padding: 11px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--menu-radius);
+  background: var(--card);
+  box-shadow: var(--shadow);
+  animation: pop-in 0.13s ease-out;
+}
+
+.context-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 12.3px;
+  font-weight: 600;
+}
+
+.context-percent {
+  font-size: 11.5px;
+}
+
+.context-percent.ok {
+  color: var(--success);
+}
+
+.context-percent.warn {
+  color: var(--warning);
+}
+
+.context-percent.danger {
+  color: var(--danger);
+}
+
+.context-numbers {
+  margin-top: 8px;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.context-bar {
+  height: 5px;
+  margin: 7px 0;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.context-bar span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent);
+}
+
+.context-meta {
+  margin-top: 6px;
+  font-size: 10.7px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* Hover tooltip: title / percentage / token counts on separate rows. */
+.context-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 184px;
+  white-space: nowrap;
+}
+
+.context-tip-title {
+  align-self: center;
+  color: color-mix(in srgb, var(--tooltip-fg) 62%, transparent);
+  font-size: 11.5px;
+}
+
+.context-tip-value {
+  font-size: 13.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-tip-meta {
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.context-categories {
+  margin: 8px 0;
+  padding-top: 7px;
+  border-top: var(--line-width) solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.context-category {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.8px;
+  color: var(--text-soft);
+}
+
+.context-category span:last-child {
+  font-family: var(--mono);
+  color: var(--muted);
+}
+
+.context-compact {
+  width: 100%;
+  margin-top: 9px;
+  justify-content: center;
+}
+
+.context-note {
+  margin-top: 6px;
+  font-size: 10.2px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+/* -------------------------------- dialogs -------------------------------- */
+
+.confirm-scrim {
+  z-index: 90;
+}
+
+.confirm-dialog {
+  width: min(430px, 100%);
+  padding: 15px 17px 16px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--dialog-radius);
+  background: var(--card);
+  box-shadow: var(--shadow-dialog);
+  animation: pop-in 0.15s ease-out;
+}
+
+.confirm-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 9px;
+}
+
+.confirm-head h2 {
+  flex: 1;
+  margin: 2px 0 0;
+  font-size: 15.5px;
+  letter-spacing: -0.015em;
+}
+
+.confirm-head .btn-icon {
+  margin: -4px -5px 0 0;
+}
+
+.confirm-message {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.58;
+  color: var(--text-soft);
+}
+
+.confirm-detail {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+
+.confirm-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 15px;
+}
+
+/* Post-update release notes. Header and footer reuse the confirm dialog's
+   classes; only the body scrolls, so a changelog covering several versions
+   never pushes the buttons off screen. */
+.whats-new-dialog {
+  width: min(560px, 100%);
+}
+
+.whats-new-body {
+  max-height: min(52vh, 480px);
+  overflow-y: auto;
+  padding-right: 4px;
+  color: var(--text-secondary);
+}
+
+.whats-new-release + .whats-new-release {
+  margin-top: 18px;
+  padding-top: 16px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.whats-new-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.whats-new-version {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.whats-new-meta time {
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+}
+
+/* Section name field spans the dialog so it lines up with the title. */
+.section-name-field {
+  width: 100%;
+}
+
+.section-name-error {
+  margin-top: 8px;
+}
+
+/* The goal dialog (modal-panel): 460px, 12px radius,
+   card surface, 16px padding, 15px title, pill actions. */
+.goal-scrim {
+  z-index: 90;
+  background: var(--overlay-modal);
+  backdrop-filter: blur(4px);
+  animation: goal-scrim-in var(--motion-enter) var(--motion-ease-out);
+}
+
+/* The modal-panel-in animation: fade in while rising 8px and scaling 0.96 → 1. */
+@keyframes goal-scrim-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@keyframes goal-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.96);
+  }
+}
+
+.goal-dialog {
+  width: min(460px, 100%);
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 16px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--dialog-radius);
+  background: var(--surface-card-ivory);
+  box-shadow: var(--shadow-dialog);
+  animation: goal-panel-in var(--motion-enter) var(--motion-ease-out);
+}
+
+.goal-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+}
+
+.goal-desc {
+  margin: 0;
+  font-size: var(--text-sm);
+  line-height: 1.6;
+  /* The `--confirm-desc` tier is stone, not the lighter tertiary. */
+  color: var(--text-tertiary-stone);
+}
+
+/* The label and its textarea are one field with a 6px rhythm; the create
+   mode has no label, only the description above the textarea. */
+.goal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.goal-label {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+/* Frame, surface, placeholder and focus tint come from the shared field
+   contract in `controls.css`. The dialog opens with the textarea already
+   focused and draws no focus ring on it, which the shared rule keeps. */
+.goal-input {
+  width: 100%;
+  min-height: 112px;
+  padding: 10px;
+  border-radius: var(--radius-control);
+  resize: none;
+  font-size: var(--text-base);
+  line-height: 1.55;
+}
+
+.goal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+/* The secondary/cta button pair: pill, 32px tall, 13px medium, and the
+   compact face (`px-3`) the dialogs use. Hover darkens the face toward the text
+   colour rather than swapping in the chip tint, which stays visible in both
+   themes. */
+.goal-btn {
+  height: 32px;
+  padding: 0 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.goal-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--surface-elevated) 92%, var(--text-primary));
+}
+
+.goal-btn.cta {
+  border-color: var(--accent-cta-bg);
+  background: var(--accent-cta-bg);
+  color: var(--accent-cta-fg);
+}
+
+.goal-btn.cta:hover:not(:disabled) {
+  border-color: var(--accent-cta-bg-hover);
+  background: var(--accent-cta-bg-hover);
+}
+
+.goal-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* The scrim already dims the page; disable the enter motion for reduced
+   motion without dropping the dialog itself. */
+@media (prefers-reduced-motion: reduce) {
+  .goal-scrim,
+  .goal-dialog {
+    animation: none;
+  }
+}
+
+.confirm-message code {
+  padding: 1px 5px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  font-family: var(--mono);
+  font-size: 11.5px;
+}
+
+/* Off-screen user-message rows skip layout/paint; the fallback height keeps the
+   scrollbar stable until they have been measured once. The direct children of
+   the list are the row wrappers (`.message-anchor`, `.focus-group`), not
+   `.message`.
+
+   Turn rows stay laid out. A fold animates their height, and `content-visibility`
+   defers each off-screen turn's first layout to the frame it scrolls into view —
+   inside the animation that is a 30–50ms frame per turn. The transcript is paged
+   (about eight turns), so laying every turn out once at load is cheaper than
+   re-measuring during motion. */
+.message-list > .message-anchor {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 96px;
+}
+
+/* Inline edit of an earlier prompt: the box replaces the bubble in place and
+   keeps the message surface, with a chrome-less textarea that grows with its
+   content (the max-height hands overflow to scrolling). */
+.user-edit {
+  width: min(760px, 100%);
+  margin-left: auto;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 16px 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--bubble);
+}
+
+.user-edit textarea {
+  display: block;
+  width: 100%;
+  max-height: 40vh;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-md);
+  line-height: 1.6;
+  resize: none;
+  outline: none;
+  overflow-y: auto;
+}
+
+.user-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.user-edit-btn {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 12px;
+  border: var(--line-width) solid transparent;
+  border-radius: var(--radius-control);
+  font-family: inherit;
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.user-edit-btn.secondary {
+  border-color: var(--border-default);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+}
+
+.user-edit-btn.secondary:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.user-edit-btn.cta {
+  background: var(--accent-cta-bg);
+  color: var(--accent-cta-fg);
+}
+
+.user-edit-btn.cta:hover:not(:disabled) {
+  background: var(--accent-cta-bg-hover);
+}
+
+.user-edit-btn.cta:active:not(:disabled) {
+  background: var(--accent-cta-bg-pressed);
+}
+
+.user-edit-btn:disabled {
+  opacity: 0.6;
+}

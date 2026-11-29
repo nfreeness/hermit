@@ -1,0 +1,379 @@
+import { execFile } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { CLAUDE_CONFIG_DIR } from '../config.js';
+import { processAlive } from '../process/alive.js';
+import { list as ownProcesses } from '../process/registry.js';
+
+/**
+ * Where an external writer comes from, for the status label the UI shows.
+ * `sdk-ts` / `sdk-py` only say "the Agent SDK started this" — Hermit uses it,
+ * but so does every other SDK app — so it gets the neutral `external` rather
+ * than being called another Hermit. An SDK row whose process has a controlling
+ * terminal is a CLI running in a terminal, not another SDK app; see
+ * `probeInteractiveTty()`.
+ */
+type ExternalSource = 'terminal' | 'desktop' | 'external' | 'unknown';
+
+const DESKTOP_ENTRYPOINTS = new Set([
+  'claude-desktop',
+  'claude-desktop-3p',
+  'local-agent',
+  'local_agent',
+  'remote_desktop',
+  'remote_mobile',
+]);
+const EXTERNAL_ENTRYPOINTS = new Set(['sdk-ts', 'sdk-py', 'sdk-cli']);
+const TERMINAL_ENTRYPOINTS = new Set([
+  'cli',
+  'mcp',
+  'claude-vscode',
+  'ssh-remote',
+  'claude-code-github-action',
+  'claude-coworker',
+  'claude-coworker-terminal',
+  'claude_in_slack',
+  'claude-in-slack',
+  'claude-in-teams',
+]);
+
+export function externalSource(entrypoint: string | undefined): ExternalSource {
+  if (!entrypoint) return 'unknown';
+  if (DESKTOP_ENTRYPOINTS.has(entrypoint)) return 'desktop';
+  if (EXTERNAL_ENTRYPOINTS.has(entrypoint)) return 'external';
+  if (TERMINAL_ENTRYPOINTS.has(entrypoint)) return 'terminal';
+  return 'unknown';
+}
+
+export interface ExternalSession {
+  sessionId: string;
+  cwd: string;
+  pid: number;
+  status: string;
+  entrypoint: string;
+  source: ExternalSource;
+  /** The CLI process is generating (`busy`). */
+  busy: boolean;
+  /**
+   * The process owns the turn, whether it is generating or blocked on a
+   * question/permission prompt. A CLI sitting on `waiting` still holds the
+   * transcript, so starting a Hermit run would write the same jsonl twice.
+   */
+  held: boolean;
+  /** The pending prompt the CLI is blocked on, when the registry names it. */
+  waitingFor: string | null;
+  /**
+   * The process exists, even while it is idle. An idle app still manages the
+   * background tasks it started, so its session must not be read as dead.
+   */
+  alive: boolean;
+  /**
+   * When that process started (ms epoch). Background tasks and subagents die
+   * with the process that launched them, so anything older than this belongs
+   * to a previous writer and must not be revived as live.
+   */
+  startedAt: number | null;
+  /** Any registry write. Advances while a CLI sits on a prompt. */
+  updatedAt: number;
+  /**
+   * The last time the status (or its waiting reason) changed. Unlike
+   * `updatedAt`, this does not move while the CLI heartbeats, so it delimits
+   * one stay on a prompt.
+   */
+  statusUpdatedAt: number;
+  /**
+   * Whether the process has a controlling terminal. `null` means it has not
+   * been probed yet (or cannot be: no `startedAt`, or the process is dead).
+   * Hermit's own SDK children run with pipes, so they have no tty even though
+   * they write `kind: "interactive"` like the CLI in a terminal does.
+   */
+  hasTty: boolean | null;
+  /**
+   * `source` became `terminal` because of the tty probe rather than the
+   * entrypoint. Used to keep completion fallbacks from treating a Hermit turn
+   * that merely shares the transcript as an external writer's turn.
+   */
+  interactiveByTty: boolean;
+}
+
+interface RegistryRow {
+  sessionId?: unknown;
+  cwd?: unknown;
+  pid?: unknown;
+  status?: unknown;
+  entrypoint?: unknown;
+  kind?: unknown;
+  waitingFor?: unknown;
+  startedAt?: unknown;
+  updatedAt?: unknown;
+  statusUpdatedAt?: unknown;
+}
+
+interface RegistryEntry {
+  sessionId: string;
+  cwd: string;
+  pid: number;
+  status: string;
+  entrypoint: string;
+  kind: string | null;
+  waitingFor: string | null;
+  updatedAt: number;
+  startedAt: number | null;
+  statusUpdatedAt: number;
+}
+
+const REGISTRY_DIR = path.join(CLAUDE_CONFIG_DIR, 'sessions');
+const CACHE_MS = 400;
+
+let cached: { at: number; rows: Map<string, ExternalSession> } | null = null;
+/** `pid:startedAt` → has a controlling terminal. A process's tty never changes. */
+const ttyCache = new Map<string, boolean>();
+let ttyProbe: Promise<boolean> | null = null;
+
+function ttyKey(pid: number, startedAt: number): string {
+  return `${pid}:${startedAt}`;
+}
+
+/** Terminal devices worth treating as a person's terminal; `?` and `ttyS0` are not. */
+export function hasControllingTty(tty: string): boolean {
+  return /^(?:ttys\d+|pts\/\d+|tty\d+|console)$/.test(tty);
+}
+
+/** Parse the two whitespace-separated columns of `ps -A -o pid=,tty=`. */
+export function parseTtyTable(output: string): Map<number, string> {
+  const table = new Map<number, string>();
+  for (const line of output.split('\n')) {
+    const match = /^\s*(\d+)\s+(\S+)\s*$/.exec(line);
+    if (!match) continue;
+    table.set(Number(match[1]), match[2]);
+  }
+  return table;
+}
+
+function runPs(): Promise<string> {
+  return new Promise((resolve, reject) => {
+    execFile(
+      'ps',
+      ['-A', '-o', 'pid=,tty='],
+      { timeout: 2_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } },
+      (error, stdout) => {
+        if (error) reject(error);
+        else resolve(stdout);
+      },
+    );
+  });
+}
+
+/** Pids of CLIs this server spawned; those rows are Hermit itself, not an external writer. */
+function ownPids(): Set<number> {
+  return new Set(
+    ownProcesses()
+      .filter((record) => record.kind === 'claude')
+      .map((record) => record.pid),
+  );
+}
+
+function readRegistryEntries(): RegistryEntry[] {
+  const entries: RegistryEntry[] = [];
+  if (!existsSync(REGISTRY_DIR)) return entries;
+  let files: string[] = [];
+  try {
+    files = readdirSync(REGISTRY_DIR).filter((file) => file.endsWith('.json'));
+  } catch {
+    return entries;
+  }
+  for (const file of files) {
+    const full = path.join(REGISTRY_DIR, file);
+    try {
+      const row = JSON.parse(readFileSync(full, 'utf8')) as RegistryRow;
+      if (typeof row.sessionId !== 'string' || !row.sessionId) continue;
+      const pid = Number(row.pid);
+      const updatedAt = Number(row.updatedAt) || statSync(full).mtimeMs;
+      const startedAt = Number(row.startedAt);
+      entries.push({
+        sessionId: row.sessionId,
+        cwd: typeof row.cwd === 'string' ? row.cwd : '',
+        pid,
+        status: typeof row.status === 'string' ? row.status : '',
+        entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : '',
+        kind: typeof row.kind === 'string' ? row.kind : null,
+        waitingFor:
+          typeof row.waitingFor === 'string' && row.waitingFor.trim() ? row.waitingFor.trim().slice(0, 128) : null,
+        updatedAt,
+        startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : null,
+        // Older rows predate `statusUpdatedAt`; falling back to `updatedAt`
+        // keeps them working, at the cost of a heartbeat looking like a new
+        // prompt.
+        statusUpdatedAt: Number(row.statusUpdatedAt) || updatedAt,
+      });
+    } catch {
+      // A registry file can be mid-write.
+    }
+  }
+  return entries;
+}
+
+/**
+ * One transcript can have several registry rows: a desktop app keeps its
+ * process open while the same session is resumed from a terminal, so both
+ * write a row for the same id. The row that owns the turn describes the
+ * session; when neither does, a live process outranks a dead one — a crashed
+ * row is not the current writer and must not hide the app that still holds the
+ * session. Only then does freshness decide, so `readdir` order can never pick
+ * which app the UI names.
+ */
+function outranks(candidate: ExternalSession, current: ExternalSession): boolean {
+  if (candidate.held !== current.held) return candidate.held;
+  if (candidate.alive !== current.alive) return candidate.alive;
+  return candidate.updatedAt >= current.updatedAt;
+}
+
+/** Sessions currently held by a terminal Claude Code process. */
+export function externalSessions(): Map<string, ExternalSession> {
+  const now = Date.now();
+  if (cached && now - cached.at < CACHE_MS) return cached.rows;
+  const rows = new Map<string, ExternalSession>();
+  // A registry row for a CLI this server spawned is Hermit itself. `sdk-ts`
+  // cannot tell its own child from another SDK app, but the process
+  // breadcrumb can: without this, a run that just ended (or is paused on
+  // background work) would be reported as an external writer, and the UI
+  // would label its turns "由外部会话发起".
+  const own = ownPids();
+  for (const entry of readRegistryEntries()) {
+    if (own.has(entry.pid)) continue;
+    const alive = processAlive(entry.pid);
+    const baseSource = externalSource(entry.entrypoint);
+    // Only probe results for live rows count. A dead pid's stale row must keep
+    // reading as a vanished writer, not inherit a terminal verdict from before.
+    const hasTty =
+      alive && entry.startedAt !== null ? (ttyCache.get(ttyKey(entry.pid, entry.startedAt)) ?? null) : null;
+    const interactiveByTty = (baseSource === 'external' || baseSource === 'unknown') && hasTty === true;
+    const source: ExternalSource = interactiveByTty ? 'terminal' : baseSource;
+    const busy = entry.status === 'busy' && alive;
+    const held = alive && (entry.status === 'busy' || entry.status === 'waiting');
+    const candidate: ExternalSession = {
+      sessionId: entry.sessionId,
+      cwd: entry.cwd,
+      pid: entry.pid,
+      status: entry.status,
+      entrypoint: entry.entrypoint,
+      source,
+      busy,
+      held,
+      waitingFor: entry.waitingFor,
+      alive,
+      startedAt: entry.startedAt,
+      updatedAt: entry.updatedAt,
+      statusUpdatedAt: entry.statusUpdatedAt,
+      hasTty,
+      interactiveByTty,
+    };
+    const existing = rows.get(candidate.sessionId);
+    if (!existing || outranks(candidate, existing)) rows.set(candidate.sessionId, candidate);
+  }
+  cached = { at: now, rows };
+  return rows;
+}
+
+export interface TtyProbe {
+  /** Test seam: returns raw `ps -A -o pid=,tty=` output. */
+  runPs?: () => Promise<string>;
+}
+
+/**
+ * Resolve whether SDK / unknown registry writers have a controlling terminal.
+ *
+ * `kind: "interactive"` cannot answer this: Hermit's own SDK children write the
+ * same value with pipes instead of a tty. The tty is the only direct signal, so
+ * this reads the whole process table once (never `ps -p <pids>`: all-dead pids
+ * make it exit 1, which would look like a failed probe).
+ *
+ * Only rows with a `startedAt` are probed; without it the pid could be reused
+ * between reads and a cached answer would describe a different process. The
+ * result is cached per `pid:startedAt`, and a failed probe changes nothing.
+ */
+export function probeInteractiveTty(deps: TtyProbe = {}): Promise<boolean> {
+  if (ttyProbe) return ttyProbe;
+  const run = runTtyProbe(deps);
+  ttyProbe = run;
+  void run.finally(() => {
+    if (ttyProbe === run) ttyProbe = null;
+  });
+  return run;
+}
+
+async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
+  try {
+    const own = ownPids();
+    const candidates = readRegistryEntries().flatMap((entry) => {
+      if (own.has(entry.pid)) return [];
+      if (entry.startedAt === null) return [];
+      if (entry.kind !== null && entry.kind !== 'interactive') return [];
+      const baseSource = externalSource(entry.entrypoint);
+      if (baseSource !== 'external' && baseSource !== 'unknown') return [];
+      if (!processAlive(entry.pid)) return [];
+      const key = ttyKey(entry.pid, entry.startedAt);
+      return ttyCache.has(key) ? [] : [{ entry, key }];
+    });
+    // Nothing to learn: do not start a process, and leave the cache alone.
+    if (candidates.length === 0) return false;
+
+    const table = parseTtyTable(deps.runPs ? await deps.runPs() : await runPs());
+    // Drop answers for pids that are gone, so a reused pid cannot inherit one.
+    for (const key of ttyCache.keys()) {
+      const pid = Number(key.slice(0, key.indexOf(':')));
+      if (!table.has(pid)) ttyCache.delete(key);
+    }
+    let changed = false;
+    for (const { entry, key } of candidates) {
+      const tty = table.get(entry.pid);
+      // A live pid missing from the table is a race, not an answer.
+      if (tty === undefined) continue;
+      const value = hasControllingTty(tty);
+      if (ttyCache.get(key) !== value) {
+        ttyCache.set(key, value);
+        changed = true;
+      }
+    }
+    if (changed) cached = null;
+    return changed;
+  } catch {
+    // `ps` missing, timed out or unparsable: keep the previous conclusions.
+    return false;
+  }
+}
+
+/**
+ * Another Claude Code process owns this session's turn. Waiting counts: a CLI
+ * blocked on a prompt is still the writer of that transcript.
+ */
+export function isExternallyHolding(sessionId: string): boolean {
+  return externalSessions().get(sessionId)?.held === true;
+}
+
+/**
+ * Force a registry read, bypassing the short shared cache. The waiting-notice
+ * timer runs 3s after the transition and must not be answered by a snapshot
+ * another caller filled moments earlier.
+ */
+export function externalSessionsFresh(): Map<string, ExternalSession> {
+  cached = null;
+  return externalSessions();
+}
+
+/**
+ * An interactive Claude Code process (terminal or desktop) owns this turn.
+ * A real CLI writes `sdk-ts` like any SDK app; the tty probe is what puts it in
+ * this set, and Hermit's own children are already filtered out of
+ * `externalSessions()`. `updatedAt` is not a freshness gate either — a long
+ * turn can run for hours without touching it.
+ */
+export function isInteractiveExternalHolding(sessionId: string): boolean {
+  const row = externalSessions().get(sessionId);
+  return row !== undefined && (row.source === 'terminal' || row.source === 'desktop') && row.held;
+}
+
+/** The external process holding a session, for messages that name its source. */
+export function externalOwner(sessionId: string): ExternalSession | undefined {
+  return externalSessions().get(sessionId);
+}

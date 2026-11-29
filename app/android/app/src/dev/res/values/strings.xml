@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit Dev</string>
+
+    <string name="connect_title">连接 Hermit Dev</string>
+    <string name="connect_footnote">在电脑上打开 Hermit 的“远程连接”，点“配对设备”，然后用手机扫描二维码；也可以从相册选择二维码图片。\n开发版支持 HTTPS 和局域网 HTTP。</string>
+</resources>

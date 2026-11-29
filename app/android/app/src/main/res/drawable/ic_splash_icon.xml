@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Android 12+ splash icon: the same rounded brand tile as the in-app
+     splash, at the same on-screen size.
+
+     The platform renders windowSplashScreenAnimatedIcon in a 288dp box (108dp
+     viewport -> 288dp), while buildSplash() shows ic_brand_mark in a 96dp
+     ImageView (108dp viewport -> 96dp). Scaling this vector by 1/3 makes the
+     100dp tile 88.9dp on screen in both places, so the system splash and the
+     app splash look like one uninterrupted logo.
+
+     There is deliberately no windowSplashScreenIconBackgroundColor: the
+     160dp icon background is a circle in AOSP but a square on Huawei devices,
+     and that square was the first splash the user saw. Without it the icon
+     uses the 192dp visible circle, which is far larger than this tile. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:pivotX="54"
+        android:pivotY="54"
+        android:scaleX="0.333333"
+        android:scaleY="0.333333">
+        <path
+            android:fillColor="#2B2A27"
+            android:pathData="M28,4 H80 A24,24 0 0 1 104,28 V80 A24,24 0 0 1 80,104 H28 A24,24 0 0 1 4,80 V28 A24,24 0 0 1 28,4 Z" />
+        <path
+            android:fillColor="#FAF9F5"
+            android:pathData="M29.24,22.81 H44.05 A0.97,0.97 0 0 1 45.02,23.78 V84.10 A0.97,0.97 0 0 1 44.05,85.07 H29.24 A0.97,0.97 0 0 1 28.27,84.10 V23.78 A0.97,0.97 0 0 1 29.24,22.81 Z" />
+        <path
+            android:fillColor="#FAF9F5"
+            android:pathData="M64.09,22.81 H78.90 A0.97,0.97 0 0 1 79.87,23.78 V84.10 A0.97,0.97 0 0 1 78.90,85.07 H64.09 A0.97,0.97 0 0 1 63.12,84.10 V23.78 A0.97,0.97 0 0 1 64.09,22.81 Z" />
+        <path
+            android:fillColor="#D97757"
+            android:pathData="M46.35,45.51 H61.65 A1.21,1.21 0 0 1 62.86,46.72 V61.29 A1.21,1.21 0 0 1 61.65,62.50 H46.35 A1.21,1.21 0 0 1 45.14,61.29 V46.72 A1.21,1.21 0 0 1 46.35,45.51 Z" />
+    </group>
+</vector>

@@ -1,0 +1,413 @@
+import { execFileSync, spawnSync } from 'node:child_process';
+import {
+  accessSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
+import { createRequire } from 'node:module';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { argValue, machOFor, platformFor, resolveTargetArch } from './arch.mjs';
+import { FEED_BASE } from '../update-feed.mjs';
+
+/**
+ * Full desktop build for one architecture: stage the server, bundle main,
+ * package and sign with electron-builder, notarize the app, wrap it in a dmg,
+ * then sign and notarize the dmg.
+ *
+ *   node scripts/dist.mjs --arch=arm64        # default: this machine's arch
+ *   node scripts/dist.mjs --arch=x64          # Intel Mac, can be built on ARM
+ *   node scripts/dist.mjs --arch=x64 --no-notarize
+ *   node scripts/dist.mjs --no-notarize --no-dmg   # local verification build
+ *
+ * `--no-notarize` skips the two Apple submissions but still signs with a
+ * Developer ID. `--no-dmg` skips the disk image entirely: `install.mjs` copies
+ * the .app, so a local verification run has no use for it. `--no-zip` skips
+ * the Squirrel update archive and its blockmap (also useless for a local
+ * verification build, and expensive to hash).
+ *
+ * `dist-all.mjs` drives several of these in parallel; it passes `--stage-dir`,
+ * `--output-dir`, `--skip-web-build` and `--skip-main-build` so the shared
+ * work is done once and each architecture gets isolated working directories.
+ *
+ * Signing uses a "Developer ID Application" certificate from the Keychain
+ * (override with APPLE_SIGNING_IDENTITY). Notarization needs either
+ * APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID or
+ * APPLE_API_KEY / APPLE_API_ISSUER / APPLE_API_KEY_PATH. Without a
+ * certificate the build falls back to ad-hoc signing, and without credentials
+ * it skips notarization — both are printed so the artifact's trust level is
+ * never ambiguous.
+ */
+const desktop = fileURLToPath(new URL('..', import.meta.url));
+const repoRoot = path.dirname(desktop);
+
+// electron-builder 的 blockmap 生成器没有独立 CLI，但它就在 electron-builder
+// 自己的依赖里。用同一个实例生成，格式必然和 electron-updater 读取的一致。
+const electronBuilderRequire = createRequire(createRequire(import.meta.url).resolve('electron-builder'));
+const { buildBlockMap } = electronBuilderRequire('app-builder-lib/out/targets/blockmap/blockmap');
+
+const targetArch = resolveTargetArch(process.argv, 'dist');
+const targetPlatform = platformFor(targetArch);
+const expectedMachO = machOFor(targetArch);
+const skipNotarize = process.argv.includes('--no-notarize');
+const skipDmg = process.argv.includes('--no-dmg');
+const skipZip = process.argv.includes('--no-zip');
+const skipMainBuild = process.argv.includes('--skip-main-build');
+const skipWebBuild = process.argv.includes('--skip-web-build');
+
+// 并行构建（dist-all）给每个架构一份 stage；单架构构建沿用 desktop/stage。
+// electron-builder.yml 的 extraResources 读 HERMIT_STAGE_DIR，所以这里必须
+// 在调用它之前把最终路径定下来。
+const stageArg = argValue(process.argv, 'stage-dir');
+const stageDir = stageArg ? path.resolve(repoRoot, stageArg) : path.join(desktop, 'stage');
+
+// 并行构建时每个架构用自己的 electron-builder 输出目录，避免图标缓存和
+// builder-debug.yml 等中间文件互相覆盖；单架构构建仍是 desktop/dist。
+const outputArg = argValue(process.argv, 'output-dir');
+const outputRoot = outputArg ? path.resolve(desktop, outputArg) : path.join(desktop, 'dist');
+const outputRelative = path.relative(desktop, outputRoot);
+if (!outputRelative || outputRelative.startsWith('..') || path.isAbsolute(outputRelative)) {
+  console.error(`[dist:${targetArch}] 输出目录必须在 ${desktop} 下：${outputRoot}`);
+  process.exit(1);
+}
+const log = (message) => console.log(`[dist:${targetArch}] ${message}`);
+
+// electron-builder 把 extraResources.from 直接拼在 projectDir 后面，只接受
+// 相对路径。这里提前校验，免得 stage 构建完才失败。
+const stageForBuilder = path.relative(desktop, stageDir);
+if (stageForBuilder.startsWith('..') || path.isAbsolute(stageForBuilder)) {
+  fail(`stage 目录必须在 ${desktop} 下：${stageDir}`);
+}
+
+function run(command, args, cwd = desktop, env = process.env) {
+  execFileSync(command, args, { cwd, stdio: 'inherit', env });
+}
+
+function capture(command, args, cwd = desktop) {
+  return execFileSync(command, args, { cwd, encoding: 'utf8' });
+}
+
+function executable(file) {
+  try {
+    accessSync(file, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function fail(message) {
+  console.error(`[dist:${targetArch}] ${message}`);
+  process.exit(1);
+}
+
+/**
+ * Claude Code must ship exactly as Anthropic signed it: the Commercial Terms
+ * require an unmodified binary, and re-signing would replace its entitlements.
+ * This also catches a future signing change that silently covers the SDK's
+ * platform package.
+ */
+function assertAnthropicClaude(file) {
+  const result = spawnSync('codesign', ['-dv', '--verbose=2', file], { encoding: 'utf8' });
+  const text = `${result.stdout || ''}${result.stderr || ''}`;
+  if (result.status !== 0) fail(`claude 二进制签名无法读取：${text.trim()}`);
+  if (!text.includes('Authority=Developer ID Application: Anthropic PBC')) {
+    fail(`claude 二进制不是 Anthropic 原始签名：\n${text.trim()}`);
+  }
+  run('codesign', ['--verify', '--strict', file], repoRoot);
+  const hash = capture('shasum', ['-a', '256', file]).split(/\s+/)[0];
+  log(`claude 二进制：Anthropic Developer ID，sha256 ${hash}`);
+}
+
+function detectSigningIdentity() {
+  const configured = process.env.APPLE_SIGNING_IDENTITY;
+  if (configured) return configured;
+  try {
+    const output = capture('security', ['find-identity', '-v', '-p', 'codesigning']);
+    const line = output.split('\n').find((entry) => entry.includes('"Developer ID Application:'));
+    return line?.match(/"([^"]+)"/)?.[1] ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function notaryCredentials() {
+  if (process.env.APPLE_ID && process.env.APPLE_PASSWORD && process.env.APPLE_TEAM_ID) {
+    return {
+      args: [
+        '--apple-id',
+        process.env.APPLE_ID,
+        '--password',
+        process.env.APPLE_PASSWORD,
+        '--team-id',
+        process.env.APPLE_TEAM_ID,
+      ],
+      // 不打印账号本身：构建日志可能被贴到 issue 或公开 CI。
+      label: 'Apple ID',
+    };
+  }
+  if (process.env.APPLE_API_KEY && process.env.APPLE_API_ISSUER && process.env.APPLE_API_KEY_PATH) {
+    return {
+      args: [
+        '--key',
+        process.env.APPLE_API_KEY_PATH,
+        '--key-id',
+        process.env.APPLE_API_KEY,
+        '--issuer',
+        process.env.APPLE_API_ISSUER,
+      ],
+      label: 'API Key',
+    };
+  }
+  return null;
+}
+
+// notarytool goes through a proxy badly (MotionKeep hit this); strip the usual
+// variables for the submission only.
+function withoutProxyEnv() {
+  const env = { ...process.env };
+  for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
+    delete env[key];
+  }
+  return env;
+}
+
+function notarize(file, label, credentials, stapleTarget = file) {
+  log(`提交 ${label} 到 Apple 公证（${credentials.label}，可能需要几分钟）`);
+  run('xcrun', ['notarytool', 'submit', file, '--wait', ...credentials.args], desktop, withoutProxyEnv());
+  // 提交的是 zip 时，票据要钉在解压后的 app 上；dmg 则钉在镜像本身。
+  log(`staple ${label}`);
+  run('xcrun', ['stapler', 'staple', stapleTarget]);
+  run('xcrun', ['stapler', 'validate', stapleTarget]);
+}
+
+const identity = detectSigningIdentity();
+const credentials = notaryCredentials();
+const notarizing = Boolean(identity && credentials && !skipNotarize);
+
+log(`目标架构 ${targetArch}`);
+// app-update.yml 随签名一起发布；URL 与 release 脚本用的常量分叉会让更新
+// 悄悄指向另一个仓库，所以在打包前就对一遍。
+const feedConfig = readFileSync(path.join(desktop, 'app-update.yml'), 'utf8');
+const feedLine = feedConfig
+  .split('\n')
+  .map((line) => line.trim())
+  .find((line) => line.startsWith('url:'));
+if (feedLine?.slice('url:'.length).trim() !== FEED_BASE) {
+  fail(`app-update.yml 的 url 与 update-feed.mjs 不一致：${feedLine ?? '(缺少 url)'}`);
+}
+if (identity) {
+  log(`签名身份 ${identity}`);
+} else {
+  log('未找到 Developer ID 证书，退回 ad-hoc 签名');
+}
+if (skipNotarize) {
+  log('--no-notarize：跳过公证');
+} else if (!credentials) {
+  log('缺少公证凭据，跳过公证');
+}
+
+log(`打包 server + web（stage: ${stageDir}）`);
+const stageArgs = [
+  path.join(desktop, 'scripts', 'stage-server.mjs'),
+  `--arch=${targetArch}`,
+  `--stage-dir=${stageDir}`,
+];
+if (skipWebBuild) stageArgs.push('--skip-web-build');
+run(process.execPath, stageArgs, repoRoot);
+
+if (skipMainBuild) {
+  for (const name of ['main.js', 'preload.js']) {
+    const file = path.join(desktop, 'electron', 'dist', name);
+    if (!existsSync(file)) fail(`--skip-main-build 但缺少 ${file}`);
+  }
+  log('跳过 Electron main 编译（复用现有 electron/dist）');
+} else {
+  log('编译 Electron main');
+  run(process.execPath, [path.join(desktop, 'scripts', 'build-main.mjs')]);
+}
+
+log('electron-builder');
+const builderEnv = { ...process.env, HERMIT_STAGE_DIR: stageForBuilder };
+if (identity) {
+  // electron-builder rejects the "Developer ID Application:" prefix in
+  // CSC_NAME and picks the certificate from the remainder itself.
+  builderEnv.CSC_NAME = identity.replace(/^Developer ID Application:\s*/, '');
+} else {
+  builderEnv.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+}
+run(
+  path.join(desktop, 'node_modules', '.bin', 'electron-builder'),
+  ['--mac', 'dir', `--${targetArch}`, `--config.directories.output=${outputRoot}`],
+  desktop,
+  builderEnv,
+);
+
+// electron-builder names the x64 output `dist/mac` and arm64 `dist/mac-arm64`.
+// Normalize both to `mac-<arch>` so the two builds read the same way.
+const builtDir = path.join(outputRoot, targetArch === 'x64' ? 'mac' : `mac-${targetArch}`);
+const outputDir = path.join(outputRoot, `mac-${targetArch}`);
+if (builtDir !== outputDir) {
+  if (!existsSync(builtDir)) fail(`electron-builder 未产出 ${builtDir}`);
+  rmSync(outputDir, { recursive: true, force: true });
+  renameSync(builtDir, outputDir);
+}
+
+const appPath = path.join(outputDir, 'Hermit.app');
+const resources = path.join(appPath, 'Contents', 'Resources');
+if (!existsSync(appPath)) fail(`未找到 ${appPath}`);
+
+// node-pty cannot spawn without the executable bit. stage-server already fixed
+// the target arch's copy; this keeps a hand-copied stage working too.
+const helpers = capture('find', [path.join(resources, 'stage'), '-path', `*prebuilds/${targetPlatform}/spawn-helper`])
+  .trim()
+  .split('\n')
+  .filter(Boolean);
+if (helpers.length === 0) fail(`包内缺少 node-pty spawn-helper（${targetPlatform}）`);
+for (const helper of helpers) execFileSync('chmod', ['755', helper]);
+
+// The platform CLI binary is the one thing a missing copy would only reveal on
+// the first run.
+const claude = capture('find', [
+  path.join(resources, 'stage'),
+  '-path',
+  `*claude-agent-sdk-${targetPlatform}*`,
+  '-name',
+  'claude',
+  '-type',
+  'f',
+])
+  .trim()
+  .split('\n')
+  .filter(Boolean)[0];
+if (!claude || !executable(claude)) fail('包内缺少可执行的 claude 二进制');
+
+const claudeDescription = capture('file', ['-b', claude]);
+if (!claudeDescription.includes(expectedMachO)) {
+  fail(`claude 二进制架构不符：期望 ${expectedMachO}，实际 ${claudeDescription.trim()}`);
+}
+assertAnthropicClaude(claude);
+
+if (identity) {
+  // electron-builder signed with hardened runtime + entitlements. Verify the
+  // whole bundle, including the staged binaries it had to re-sign.
+  run('codesign', ['--verify', '--deep', '--strict', '--verbose=2', appPath], repoRoot);
+  run('codesign', ['-dv', '--verbose=4', appPath], repoRoot);
+
+  // signIgnore must leave the Claude Code binary untouched. Re-check the copy
+  // that actually ships, not just the stage.
+  const shippedClaude = capture('find', [
+    path.join(resources, 'stage'),
+    '-path',
+    `*claude-agent-sdk-${targetPlatform}*`,
+    '-name',
+    'claude',
+    '-type',
+    'f',
+  ])
+    .trim()
+    .split('\n')
+    .filter(Boolean)[0];
+  if (!shippedClaude) fail('发布包内缺少 claude 二进制');
+  assertAnthropicClaude(shippedClaude);
+} else {
+  log('ad-hoc 签名（仅本地验证，不可发布）');
+  run('codesign', ['--force', '--deep', '--sign', '-', appPath], repoRoot);
+  run('codesign', ['--verify', '--deep', '--strict', appPath], repoRoot);
+  run('codesign', ['-dv', '--verbose=4', appPath], repoRoot);
+}
+
+// Notarize the app before packaging the dmg, so the copy inside the image
+// already carries its ticket (MotionKeep's order).
+if (notarizing) {
+  const zipPath = path.join(outputRoot, `.Hermit-${targetArch}.zip`);
+  rmSync(zipPath, { force: true });
+  run('ditto', ['-c', '-k', '--keepParent', appPath, zipPath]);
+  notarize(zipPath, `${targetArch} app`, credentials, appPath);
+  rmSync(zipPath, { force: true });
+}
+
+const dmgPath = path.join(outputRoot, `Hermit-${targetArch}.dmg`);
+if (skipDmg) {
+  // 本地验证装的是 .app（install.mjs 直接 ditto bundle），镜像没有用处。
+  // 不删已有文件：上一轮公证过的 dmg 可能还要用，只是这里不再重新生成。
+  log(existsSync(dmgPath) ? '--no-dmg：跳过 dmg，保留已有文件（未重新生成）' : '--no-dmg：跳过 dmg');
+} else {
+  log('生成 dmg');
+  const dmgRoot = path.join(outputRoot, `.dmg-${targetArch}`);
+  rmSync(dmgPath, { force: true });
+  rmSync(dmgRoot, { recursive: true, force: true });
+  mkdirSync(dmgRoot, { recursive: true });
+  // clonefile：同卷上几乎不花时间，避免为 dmg 真复制一份 600MB 的 app。
+  execFileSync('cp', ['-Rc', appPath, path.join(dmgRoot, 'Hermit.app')]);
+  // 标准拖拽布局：挂载后旁边有一个 Applications 快捷方式。
+  execFileSync('ln', ['-s', '/Applications', path.join(dmgRoot, 'Applications')]);
+  try {
+    run('hdiutil', ['create', '-volname', 'Hermit', '-srcfolder', dmgRoot, '-ov', '-format', 'UDZO', dmgPath]);
+  } finally {
+    rmSync(dmgRoot, { recursive: true, force: true });
+  }
+
+  if (identity) {
+    // A notarized dmg should carry its own signature, not just the app inside.
+    run('codesign', ['--force', '--timestamp', '--sign', identity, dmgPath], repoRoot);
+  }
+  if (notarizing) {
+    notarize(dmgPath, `${targetArch} dmg`, credentials);
+  }
+}
+
+// Squirrel.Mac installs from a zip of the .app, fetched by electron-updater.
+// It must be built from the already-stapled bundle; re-zipping before
+// notarization would ship an app whose ticket only resolves online.
+if (skipZip) {
+  log('--no-zip：跳过更新归档');
+} else {
+  const version = capture('/usr/libexec/PlistBuddy', [
+    '-c',
+    'Print :CFBundleShortVersionString',
+    path.join(appPath, 'Contents', 'Info.plist'),
+  ]).trim();
+  // The filename must contain the arch: MacUpdater filters `files[]` by
+  // looking for "arm64" and otherwise assumes x64.
+  const archiveName = `Hermit-${version}-${targetArch}-mac.zip`;
+  const archivePath = path.join(outputRoot, archiveName);
+  const updateMetaPath = path.join(outputRoot, `update-mac-${targetArch}.json`);
+  log(`生成更新归档 ${archiveName}`);
+  rmSync(archivePath, { force: true });
+  rmSync(`${archivePath}.blockmap`, { force: true });
+  run('ditto', ['-c', '-k', '--sequesterRsrc', '--keepParent', appPath, archivePath], repoRoot);
+  const blockmap = await buildBlockMap(archivePath, 'gzip', `${archivePath}.blockmap`);
+  writeFileSync(
+    updateMetaPath,
+    `${JSON.stringify(
+      {
+        arch: targetArch,
+        version,
+        file: archiveName,
+        sha512: blockmap.sha512,
+        size: blockmap.size,
+        blockMapSize: statSync(`${archivePath}.blockmap`).size,
+        releaseDate: new Date().toISOString(),
+      },
+      null,
+      2,
+    )}\n`,
+  );
+  log(`更新归档 ${archivePath}（${Math.round(blockmap.size / 1024 / 1024)}MB）`);
+}
+
+console.log(`\n[dist:${targetArch}] 完成：`);
+console.log(`  stage ${stageDir}`);
+console.log(`  app  ${appPath}`);
+console.log(`  dmg  ${skipDmg ? '跳过' : dmgPath}`);
+console.log(`  zip  ${skipZip ? '跳过' : path.join(outputRoot, 'Hermit-*-mac.zip')}`);
+console.log(`  签名 ${identity ?? 'ad-hoc'}`);
+console.log(`  公证 ${notarizing ? '已提交并 staple' : '未公证'}`);
+console.log(`  claude  ${Math.round(statSync(claude).size / 1024 / 1024)}MB`);

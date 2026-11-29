@@ -1,0 +1,53 @@
+/* Connect screen */
+"connect.cancel" = "取消";
+"connect.subtitle" = "掃描電腦上的 QR Code 連線";
+"connect.button.scan" = "掃碼配對";
+"connect.retry" = "重試";
+"connect.footnote" = "在電腦上開啟 Hermit 的「遠端連線」，點選「配對裝置」產生 QR Code。也可以從相簿選擇 QR Code 圖片。\nRelease 版只連線 HTTPS 位址。區域網路 HTTP 僅 Debug 組建可用。";
+"connect.footnote_dev" = "在電腦上開啟 Hermit 的「遠端連線」，點選「配對裝置」產生 QR Code。也可以從相簿選擇 QR Code 圖片。\n開發版還可以連線區域網路 HTTP 位址。";
+"connect.invalid_qr" = "這個 QR Code 不是 Hermit 配對碼";
+"connect.wrong_server" = "這個 QR Code 指向另一台伺服器；正式版只連線 443 埠";
+"connect.checking" = "正在連線…";
+"connect.failed" = "連線失敗";
+"connect.pair_invalid" = "配對碼已過期或無效，請在電腦上重新產生 QR Code";
+"connect.pair_secret_required" = "這個入口需要完整的配對 QR Code，請重新掃描";
+"connect.pair_device_limit" = "裝置數量已達上限，請在電腦上移除一台裝置";
+"connect.pair_save_failed" = "電腦無法儲存這台裝置，請重試";
+"connect.pair_bad_response" = "配對回應無法辨識，請重新掃描";
+"connect.pair_bad_request" = "配對請求格式錯誤，請重新掃描";
+
+/* QR scanner */
+"scanner.hint" = "將電腦上的配對 QR Code 對準鏡頭";
+"scanner.close" = "關閉";
+"scanner.library" = "從相簿選擇";
+"scanner.decoding" = "正在辨識圖片…";
+"scanner.no_qr_in_image" = "圖片裡沒有找到 QR Code";
+"scanner.permission_denied" = "未取得相機權限，請在系統設定中允許 Hermit 使用相機";
+"scanner.permission_required" = "請在系統設定中允許 Hermit 使用相機";
+"scanner.no_camera" = "目前裝置沒有可用的相機";
+"scanner.no_preview" = "無法取得相機畫面";
+"scanner.failed_title" = "無法掃碼";
+
+/* WebView */
+"web.retry" = "重試";
+"web.change_server" = "更換伺服器";
+
+/* Connection errors */
+"errors.network_unavailable" = "網路無法使用，請檢查手機網路";
+"errors.host_not_found" = "找不到伺服器，請檢查電腦是否在線";
+"errors.timed_out" = "連線逾時，請檢查電腦和網路";
+"errors.cannot_connect" = "無法連線，請檢查電腦是否在線";
+"errors.tls_failed" = "TLS 憑證驗證失敗：%@";
+"errors.https_only" = "只允許連線 HTTPS 位址";
+"errors.invalid_address" = "伺服器位址無效";
+"errors.no_http_response" = "伺服器沒有傳回 HTTP 回應";
+"errors.redirect" = "伺服器要求重新導向到其他位址，請直接填寫最終位址";
+"errors.rejected" = "伺服器拒絕了這次連線（%ld），請重試或檢查位址";
+"errors.not_hermit" = "這個位址不是 Hermit 服務（404）";
+"errors.unavailable" = "伺服器暫時無法使用（%ld）";
+"errors.status" = "伺服器傳回 %ld，請重試";
+
+/* JS dialogs */
+"dialog.ok" = "好";
+"dialog.cancel" = "取消";
+"dialog.confirm" = "確定";

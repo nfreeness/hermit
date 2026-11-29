@@ -1,0 +1,1590 @@
+/* Sidebar: Hermit logo, view rows, projects and pinned sessions. */
+
+.sidebar {
+  /* Width of the list's scrollbar gutter. Shared by .sidebar-scroll and the
+     top-level view rows so both columns end on the same right edge. */
+  --sidebar-scrollbar-gutter: 10px;
+  width: var(--sidebar-width, 260px);
+  flex: 0 0 var(--sidebar-width, 260px);
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  /* 6px on the left and 2px on the right for the header and footer; the list
+     pulls itself over the 2px (see .sidebar-scroll) so its scrollbar sits next
+     to the pane hairline. No top or bottom padding: the scroll box runs to the
+     card's bottom edge like the transcript and the workbench, so its thumb
+     travels the same distance. No top padding also lets the head below centre
+     the wordmark on the rail's first button. */
+  padding: 0 2px 0 6px;
+  /* The sidebar sits inside the content card, so it reads as a slightly dimmer
+     sheet on the card's surface rather than the shell's own colour. Halfway
+     between the card (`--surface`) and the shell (`--sidebar-bg`, which the
+     rail and title bar paint) keeps the column distinct from the transcript
+     while still reading lighter than the shell around it. Rows are transparent
+     at rest, so overlays that must match the list (the number hint) use the
+     same token. */
+  --sidebar-surface: color-mix(in oklab, var(--surface) 50%, var(--sidebar-bg));
+  background: var(--sidebar-surface);
+  /* Same hairline as every other pane boundary; see --hairline in layout.css. */
+  border-right: var(--line-width) solid var(--hairline);
+  overflow: hidden;
+  z-index: 30;
+}
+
+/* The sidebar's own header row: the wordmark, search and (on phones) the
+   drawer controls. All three share one vertical centre line so the mark, the
+   wordmark text and the search button read as a single band. */
+.sidebar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: var(--sidebar-header-height);
+  flex: 0 0 var(--sidebar-header-height);
+  padding: 6px 6px 0 8px;
+  /* 品牌行与下面的分组同属一档间距：品牌、新建会话、置顶、项目四段等距。
+     flex 列已贡献 6px，这里只补差额。 */
+  margin-bottom: calc(var(--sidebar-group-gap) - 6px);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.brand-mark {
+  width: 22px;
+  height: 22px;
+  border-radius: var(--radius-control);
+  object-fit: contain;
+}
+
+/* The wordmark stays on one line: with the header's navigation pair the row
+   is tight, and a wrapped "Hermit / Dev" reads as two labels. A narrow column
+   truncates it instead. */
+.brand-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* The wordmark tracks the 15px label but stays a touch larger so the mark
+   reads as a logo. The token gate keeps the larger base size. */
+.sidebar .brand-mark {
+  width: calc(20px * var(--ui-scale));
+  height: calc(20px * var(--ui-scale));
+}
+
+/* Dev builds append "Dev"; the whole wordmark takes the dev accent so the
+   environment reads at a glance. */
+.brand-name-dev {
+  color: var(--dev-accent);
+}
+
+.sidebar-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+
+/* The compass switches between the project tree and the activity list. It
+   borrows the selected-row surface so the active view is obvious at rest. */
+.view-toggle.active {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* The wordmark is a static label, not a button: starting a chat belongs to the
+   "新建会话" row below. */
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  padding: 2px 4px;
+  margin-left: -4px;
+}
+
+/* The top-level view rows: only 新建会话 lives here now (扩展/用量分析 moved to
+   the rail), with the same row rhythm as the session list below it. */
+.sidebar-views {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  /* Match the session rows' pill width: the list pulls 2px over the sidebar's
+     right inset, then reserves the scrollbar gutter. Net inset from the
+     content box is gutter - 2px, independent of the sidebar's own padding. */
+  margin-right: calc(var(--sidebar-scrollbar-gutter) - 2px);
+  /* 新建会话与下面的列表用同一档组间距，不再是单独一档大留白。已有 6px
+     flex 间距 + 2px 列表内边距，这里只补差额。 */
+  margin-bottom: calc(var(--sidebar-group-gap) - 6px - 2px);
+}
+
+.new-chat-btn {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  width: 100%;
+  height: var(--sidebar-row-height);
+  margin: 0;
+  /* Same inset as .project-toggle, so the pen icon sits on the folder icon's
+     column and 新建会话 starts where the project name starts. */
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  /* Top nav row: text-sm / font-normal / sidebar-nav-text. */
+  color: var(--sidebar-nav-text);
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* Match .project-toggle svg: the 15px folder / pen glyph at 14px UI size,
+   scaling with the setting. */
+.new-chat-btn svg {
+  flex: 0 0 auto;
+  width: 1.0714em;
+  height: 1.0714em;
+}
+
+.new-chat-btn:hover:not(:disabled) {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
+.new-chat-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.sidebar-scroll {
+  flex: 1;
+  min-height: 0;
+  /* Pull the list over the sidebar's 2px right padding so the scrollbar can
+     sit 2px from the pane hairline while the header and footer keep their
+     inset. The rows end up 2px narrower, since the wider gutter below eats
+     those 2px back. */
+  margin: 0 -2px 0 0;
+  /* The breathing room below the last section lives inside the scroller, not
+     on the pane: the scrollport itself reaches the card's bottom edge, so the
+     thumb can bottom out where the transcript's does. */
+  /* Leave room above the first block for its insertion line: the outlined
+     dot is taller than the row boundary and the scrollport would clip it. */
+  padding: 8px 0 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* The last section's gap would otherwise leave a blank strip above the
+   footer divider. */
+.sidebar-scroll > :last-child {
+  margin-bottom: 0;
+}
+
+/* The sidebar shares the 10px gutter and the global 2px transparent edge with
+   every content pane: a 6px thumb with symmetric caps, 2px from the pane
+   hairline. It needs no thumb override — the list already pulls itself 2px
+   over the sidebar's right inset (see .sidebar-scroll), so the shared rule
+   lands the thumb on the hairline instead of 2px inside it. */
+.sidebar-scroll::-webkit-scrollbar {
+  width: var(--sidebar-scrollbar-gutter);
+}
+
+/* Top fade: once the list is scrolled, ease the first row out under
+   the fixed 新建会话 row instead of letting it be sliced at the boundary. */
+.sidebar-scroll.scrolled {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
+}
+
+/* Mirror the top fade at the bottom edge: rows dissolve under the footer
+   divider while there is still list below. */
+.sidebar-scroll.more-below {
+  mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+  -webkit-mask-image: linear-gradient(to bottom, #000 calc(100% - 24px), transparent);
+}
+
+.sidebar-scroll.scrolled.more-below {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent
+  );
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent
+  );
+}
+
+.sidebar-section {
+  margin-bottom: var(--sidebar-group-gap);
+}
+
+.section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  min-height: var(--sidebar-head-height);
+  /* 6 + the label's own 2px puts the section title on the icon column (14px),
+     the same left edge as the new-chat icon and every project row. The 2px
+     right inset lines the section actions up with the row actions below. */
+  padding: 0 2px 0 6px;
+}
+
+.section-label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  padding: 0 2px;
+  border: 0;
+  background: transparent;
+  /* Section title: text-sm / font-medium / sidebar-list-muted
+     (14px, 500, ink 44% light · 40% dark). --text-md is Hermit's 14px step. */
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: var(--sidebar-text-line);
+  letter-spacing: 0;
+  text-align: left;
+}
+
+/* Inline glyphs track the UI font setting: Lucide writes fixed px width/height
+   attributes, so override them in em to hold the 14px design ratio
+   (em = design px / 14). */
+.section-label svg {
+  width: 0.7857em;
+  height: 0.7857em;
+}
+
+/* 置顶 / 项目 的整行都是折叠开关：箭头在行 hover 时淡入，收起后箭头常驻并把方向转到朝右。 */
+.section-toggle-head {
+  user-select: none;
+}
+
+.section-toggle {
+  border-radius: var(--radius-control);
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* 行 hover 只负责让箭头/操作按钮淡入，不改变文字与按钮的颜色。 */
+.section-toggle:focus-visible {
+  color: var(--sidebar-nav-text);
+}
+
+.section-chevron {
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+/* 比标题内其它图标大一档，收起/展开的箭头要一眼可见。 */
+.section-chevron svg {
+  width: 1.1429em;
+  height: 1.1429em;
+  transition: transform var(--motion-base) var(--motion-ease-move);
+}
+
+.section-chevron.open svg {
+  transform: rotate(90deg);
+}
+
+.section-head:hover .section-chevron,
+.section-head:focus-within .section-chevron,
+.section-chevron.collapsed {
+  opacity: 1;
+}
+
+.section-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  /* Invisible at rest means unclickable as well: a fainter-than-hairline
+     button that still swallows taps is a dead zone on the row underneath. */
+  pointer-events: none;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.section-head:hover .section-actions,
+.section-head:focus-within .section-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+/* The head's own menu is a floating panel: opening it moves focus and the
+   pointer out of the row, so neither :hover nor :focus-within can hold the
+   head's controls. Keep the same state while that menu is open. The head
+   paints no surface of its own, so this only holds the chevron and actions. */
+.section-head.menu-open .section-chevron,
+.section-head.menu-open .section-actions {
+  opacity: 1;
+}
+
+.section-head.menu-open .section-actions {
+  pointer-events: auto;
+}
+
+.section-action {
+  display: grid;
+  place-items: center;
+  /* Match the session row's pin/archive buttons (22px at 14px UI) so every
+     action column keeps the same size and 4px rhythm. Buttons do not inherit
+     the page font size by default; without this the 1.5714em box falls back
+     to the UA's 13.333px and the columns drift 1–2px left. */
+  font-size: inherit;
+  width: 1.5714em;
+  height: 1.5714em;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  /* Same treatment as the session row's pin/archive actions: half-strength
+     glyph at rest, deepening on hover instead of a block behind it. */
+  color: color-mix(in srgb, var(--sidebar-nav-text) 50%, transparent);
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+.section-action:hover,
+.section-action:focus-visible {
+  background: transparent;
+  color: var(--sidebar-nav-text);
+}
+
+/* Custom section header: the name reads as the section title. */
+.section-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+
+.project-group + .project-group {
+  margin-top: var(--sidebar-project-gap);
+}
+
+/* Dragging only moves the floating copy and the insertion line; the list
+   itself keeps its rendered order until the pointer is released. */
+.section-toggle[draggable='true'] {
+  cursor: grab;
+}
+
+.section-toggle[draggable='true']:active {
+  cursor: grabbing;
+}
+
+/* Floating copy under the pointer. `setDragImage` snapshots this offscreen
+   clone so the row keeps an opaque surface in both themes. */
+.sidebar-drag-ghost {
+  position: fixed;
+  top: 0;
+  pointer-events: none;
+  overflow: hidden;
+  border-radius: var(--sidebar-row-radius);
+  background: color-mix(in oklab, var(--surface) 50%, var(--sidebar-bg));
+  box-shadow: 0 12px 28px rgb(0 0 0 / 22%);
+}
+
+.sidebar-drag-ghost > * {
+  width: 100%;
+  height: 100%;
+}
+
+/* Drop insertion line: an outlined dot joined to a 2px accent rule. It spans
+   the list width, is absolutely positioned, and never reflows the rows. */
+.session-row-wrap.drop-before::before,
+.session-row-wrap.drop-after::after,
+.project-group.drop-before::before,
+.project-group.drop-after::after,
+.sidebar-section.drop-before::before,
+.sidebar-section.drop-after::after,
+.sidebar-section.drop-session-top > .section-head::after,
+.project-group.drop-session-top > .project-row::after {
+  content: '';
+  position: absolute;
+  z-index: 3;
+  left: 2px;
+  right: 2px;
+  height: 10px;
+  pointer-events: none;
+  background:
+    radial-gradient(
+        circle at 6px 50%,
+        transparent 0 2.5px,
+        var(--focus-ring) 3px 4.5px,
+        transparent 5px
+      ),
+    linear-gradient(var(--focus-ring), var(--focus-ring)) 9px 50% / calc(100% - 9px) 2px no-repeat;
+}
+
+.session-row-wrap.drop-before::before {
+  top: -5px;
+}
+
+.session-row-wrap.drop-after::after {
+  bottom: -5px;
+}
+
+.project-group,
+.sidebar-section {
+  position: relative;
+}
+
+.project-group.drop-before::before {
+  top: -5px;
+}
+
+.project-group.drop-after::after {
+  bottom: -5px;
+}
+
+/* Blocks are separated by a 14px margin: the line sits halfway into the gap,
+   not on the section edge. */
+.sidebar-section.drop-before::before {
+  top: calc(2px - var(--sidebar-group-gap));
+}
+
+.sidebar-section.drop-after::after {
+  bottom: calc(2px - var(--sidebar-group-gap));
+}
+
+/* The first and last block have no outer gap; keep their line inside the
+   scrollport instead of folding it into the clipped margin. */
+.sidebar-scroll > .sidebar-section:first-child.drop-before::before {
+  top: -5px;
+}
+
+.sidebar-scroll > .sidebar-section:last-child.drop-after::after {
+  bottom: -5px;
+}
+
+.sidebar-section.drop-session-top > .section-head {
+  position: relative;
+}
+
+.sidebar-section.drop-session-top > .section-head::after,
+.project-group.drop-session-top > .project-row::after {
+  top: calc(100% - 4px);
+}
+
+/* The marker straddles a row boundary. Let it paint into the surrounding gap
+   while it exists instead of being clipped by the collapse animation's
+   wrapper. */
+.collapse-inner:has(.drop-before, .drop-after) {
+  overflow: visible;
+}
+
+.project-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  height: var(--sidebar-row-height);
+  border-radius: var(--sidebar-row-radius);
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.project-row:hover {
+  background: var(--sidebar-item-hover);
+}
+
+/* 重命名时行保持高亮：指针可能已经移到菜单或别处，靠底色说明改的是哪一行。 */
+.project-row.renaming {
+  background: var(--sidebar-item-hover);
+}
+
+/* The folder is gone but its transcripts remain; history stays readable. */
+.project-row.missing .project-toggle {
+  color: var(--sidebar-list-muted);
+  opacity: 0.6;
+}
+
+.project-action:disabled {
+  cursor: default;
+  opacity: 0.35;
+}
+
+.project-action:disabled:hover {
+  color: color-mix(in srgb, var(--sidebar-nav-text) 50%, transparent);
+}
+
+.project-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--sidebar-row-height);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--sidebar-row-radius);
+  background: transparent;
+  /* Project row: text-sm / font-normal / sidebar-list-muted — a step
+     fainter and lighter than the session title, so the container recedes. */
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+  user-select: none;
+}
+
+/* Hover actions overlay the row, so the title keeps the full width at rest
+   and gives up exactly the buttons' width while they are visible. Keyboard
+   focus reveals them too; a pointer click does not, so tapping the row leaves
+   the actions hidden instead of pinning them until something else is focused.
+   A touch row reserves that strip permanently, so this rule must not outrank
+   the `(hover: none)` block below. */
+@media (hover: hover) {
+  .project-row:hover .project-toggle,
+  .project-row:has(:focus-visible) .project-toggle {
+    padding-right: 52px;
+  }
+
+  /* An unread dot is a third button cell: while the strip is visible it takes
+     the rightmost column and the strip moves left by one cell plus the 4px
+     gap, exactly as on a session row. At rest only the dot's cell is
+     reserved; the hidden strip waits one cell to its left. */
+  .project-row:has(.project-toggle > .session-slot) .project-actions {
+    right: 28px;
+  }
+
+  .project-row:hover .project-toggle:has(> .session-slot),
+  .project-row:has(:focus-visible) .project-toggle:has(> .session-slot) {
+    padding-right: 76px;
+  }
+
+  .project-row:hover .project-toggle > .session-slot,
+  .project-row:has(:focus-visible) .project-toggle > .session-slot {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    margin-right: 0;
+    transform: translateY(-50%);
+  }
+}
+
+.project-toggle svg {
+  flex: 0 0 auto;
+  width: 1.0714em;
+  height: 1.0714em;
+  color: currentColor;
+}
+
+.project-folder-icon {
+  display: inline-flex;
+  flex: 0 0 auto;
+}
+
+/* 收起且项目内有进行中的会话:文件夹图标转 running 橙并呼吸。 */
+.project-folder-icon.running svg {
+  color: var(--status-running);
+}
+
+.project-folder-icon.running {
+  animation: session-status-breathing 1.5s ease-in-out infinite;
+  will-change: opacity;
+}
+
+@keyframes session-status-breathing {
+  0%,
+  100% {
+    opacity: 0.3;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .project-folder-icon.running {
+    animation: none;
+    will-change: auto;
+  }
+}
+
+.project-name {
+  flex: 1;
+  min-width: 0;
+  /* Project row is 400 (styles.css still carries the legacy 500). */
+  font-weight: 400;
+}
+
+/* A project with conversations is a live destination, so its name reads at the
+   session-title foreground; an empty project keeps the faint container label.
+   Only the name deepens — the folder glyph and the actions stay muted. */
+.project-row.has-sessions .project-name,
+.project-row.has-sessions .project-rename-input {
+  color: var(--sidebar-nav-text);
+}
+
+.project-actions {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  /* Same 4px gap as the session row's pin/archive actions. */
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.project-row:hover .project-actions,
+.project-row:has(:focus-visible) .project-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.project-action {
+  display: grid;
+  place-items: center;
+  /* Same 22px box as the session row's pin/archive actions. Buttons do not
+     inherit the page font size by default; without this the 1.5714em box
+     falls back to the UA's 13.333px and the columns drift 1–2px left. */
+  font-size: inherit;
+  width: 1.5714em;
+  height: 1.5714em;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  /* Sidebar actions: a 50% glyph that only deepens on hover, with
+     no pill behind it. */
+  background: transparent;
+  color: color-mix(in srgb, var(--sidebar-nav-text) 50%, transparent);
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+.project-action:hover,
+.project-action:focus-visible {
+  background: transparent;
+  color: var(--sidebar-nav-text);
+}
+
+/* 重命名时输入框占住项目行的标题位置，图标保留。 */
+.project-rename {
+  cursor: text;
+  padding-right: 8px;
+}
+
+.project-rename-input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+  height: var(--sidebar-row-height);
+  font-size: var(--text-md);
+  line-height: var(--sidebar-text-line);
+}
+
+/* 项目名比会话标题淡一档，重命名时保持同样的颜色，避免进入编辑时文字变亮。 */
+.project-row .project-rename-input {
+  color: var(--sidebar-list-muted);
+}
+
+/* 顶层会话列表（置顶、自定义分区、活动视图）共用一套行距：条目之间留 1px，
+   列表与分组头之间留 2px。它们都是顶层条目，不补项目会话那种图标缩进。 */
+.sidebar-session-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 2px 0 0;
+}
+
+/* A custom section starts empty and stays usable: its lead-in must not show
+   under the head until the first row arrives. */
+.sidebar-session-list:empty {
+  display: none;
+}
+
+/* 会话行的 pill 与项目行同宽（左右边缘对齐），缩进只留在行内文字上:
+   项目名起点是 8 + 图标(1.0714em) + 8，会话行自身再留 8px，图标随字号变大时仍对齐。 */
+.project-sessions {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  padding: 1px 0 0;
+  border: 0;
+  margin: 0;
+}
+
+.project-sessions .session-row {
+  padding-left: calc(1.0714 * var(--text-md) + 16px);
+}
+
+/* 标题滚动时借用左侧图标列：滚动框向左多让出一段，同值的 padding-left 把
+   文字起点钉回原来的位置。静止（含不需要滚动的短标题）文字不动，只有滚动
+   中被裁掉的开头能滑进这段加宽的区域。 */
+.project-sessions .session-title-text {
+  margin-left: calc(-1.0714 * var(--text-md) - 8px);
+  padding-left: calc(1.0714 * var(--text-md) + 8px);
+}
+
+/* 重命名输入框沿用同样的文字缩进，pill 仍铺满整行。 */
+.project-sessions .session-row-wrap.renaming {
+  padding-left: calc(1.0714 * var(--text-md) + 16px);
+}
+
+/* 列表脚的「显示全部 / 暂无会话」保持原来的文字位置，hover pill 也与项目行同宽。 */
+.project-sessions .session-show-all,
+.project-sessions .session-empty {
+  padding-left: calc(1.0714 * var(--text-md) + 16px);
+}
+
+.project-sessions:empty {
+  display: none;
+}
+
+.session-row-wrap {
+  position: relative;
+  border-radius: var(--sidebar-row-radius);
+}
+
+.session-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: var(--sidebar-row-height);
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--sidebar-row-radius);
+  background: transparent;
+  /* Sidebar row: 14px / 400 / 20px — normal weight, not medium.
+     Titles still read above projects and section labels through color. */
+  color: var(--sidebar-nav-text);
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* Leave the two hover buttons their own strip; the title shrinks only while
+   they are visible. The row
+   keeps its hover surface while the pointer is on either button, so the strip
+   never detaches from the row it belongs to. The width shrink is pointer-only:
+   on a touch screen the actions are always present and the row reserves the
+   88px strip instead.
+
+   Keyboard focus (`:focus-visible`) counts as "showing the actions"; plain
+   focus does not. Chromium leaves a clicked button focused, so `:focus-within`
+   would keep the pin/archive strip on screen after every click and hide the
+   running spinner that shares the slot. */
+/* Hover and keyboard focus paint the same surface as the selected row: one
+   background for "this row is live", with the family's own active colour so
+   light/dark stay in step. The `.active` rule below still wins for the row
+   that is actually selected. */
+.session-row-wrap:hover .session-row,
+.session-row-wrap:has(:focus-visible) .session-row {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* The row a context menu belongs to keeps its highlighted surface after the
+   pointer moves onto the menu; otherwise nothing in the list says which
+   conversation the menu is acting on. Session rows share the hover/active
+   surface; project rows keep the lighter hover tint. */
+.session-row-wrap.menu-open .session-row {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+.project-row.menu-open {
+  background: var(--sidebar-item-hover);
+}
+
+@media (hover: hover) {
+  .session-row-wrap:hover .session-row,
+  .session-row-wrap:has(:focus-visible) .session-row {
+    padding-right: 56px;
+  }
+}
+
+.session-row.active,
+.session-row-wrap.active .session-row {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* An activity row has no project heading above it, so the project name rides
+   as a muted trailing label. It hugs the title: the title takes only its
+   content width (rule below), and this label never shrinks away from it. */
+.session-project {
+  flex: 0 0 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--sidebar-list-muted);
+  font-size: calc(12px * var(--ui-scale));
+  line-height: 1.3;
+}
+
+/* The activity row's title gives way to the trailing project label instead of
+   stretching to fill the row; the status slot keeps the right edge with its
+   own auto margin. Direct-child selectors leave the phone row (title inside
+   .session-main) on its existing layout. */
+.session-row-wrap.activity .session-row > .session-title {
+  flex: 0 1 auto;
+}
+
+.session-row-wrap.activity .session-row > .session-slot {
+  margin-left: auto;
+}
+
+/* Hover hands the trailing strip to pin/archive: the project label yields so
+   only the actions show. Renaming has no actions and keeps its own layout. */
+.session-row-wrap.activity:not(.renaming):hover .session-project,
+.session-row-wrap.activity:not(.renaming):has(:focus-visible) .session-project {
+  display: none;
+}
+
+/* The active surface is darker/lighter than the list: keep the project label
+   readable instead of leaving it on the list-muted token. */
+.session-row-wrap.active .session-project {
+  color: color-mix(in srgb, var(--sidebar-item-active-fg) 65%, transparent);
+}
+
+.session-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  /* The legacy stylesheet clips here, but that is the title's text column: a clip
+     at this box would eat the strip the scrolling title borrows from the icon
+     column, and the left fade with it. Truncation lives in .scrolling-text. */
+  overflow: visible;
+  /* The text-sm step carries a 20px line box; keep it in step with the UI size. */
+  line-height: var(--sidebar-text-line);
+}
+
+.session-title-text {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 标题截断不用省略号：静止时右缘渐隐提示还有内容，hover 时内层向左滑出
+   被裁掉的尾部。外层负责裁剪与渐隐，内层才移动，否则裁切框会一起平移。 */
+.scrolling-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+
+.scrolling-text.overflowing {
+  mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 14px), transparent);
+}
+
+/* 滚动过程中两侧都渐隐，文字从左侧移出、尾部从右侧进入。滚到尾部后撤掉
+   右侧遮罩，尾部完整可见，左缘继续渐隐。 */
+.scrolling-text.scrolling {
+  mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 16px,
+    #000 calc(100% - 14px),
+    transparent
+  );
+  -webkit-mask-image: linear-gradient(
+    to right,
+    transparent 0,
+    #000 16px,
+    #000 calc(100% - 14px),
+    transparent
+  );
+}
+
+.scrolling-text.scrolling.at-end {
+  mask-image: linear-gradient(to right, transparent 0, #000 16px);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 16px);
+}
+
+.scrolling-text-inner {
+  display: inline-block;
+  white-space: nowrap;
+  transform: translateX(0);
+  transition: transform 180ms var(--motion-ease-move);
+}
+
+.scrolling-text.scrolling .scrolling-text-inner {
+  will-change: transform;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .scrolling-text-inner {
+    transition: none;
+  }
+}
+
+/* 未选中的会话有未发送草稿:标题文字前显示铅笔。 */
+.session-draft-icon {
+  flex: 0 0 auto;
+  width: 0.8571em;
+  height: 0.8571em;
+  color: var(--draft-indicator);
+}
+
+/* The status slot mirrors the hover action strip cell for cell: same 22px
+   column (1.5714em, matching .session-action) and same 4px gap. The strip is
+   anchored at right: 2px while the slot ends at the row's 8px padding, so the
+   slot is pulled 6px right — a single spinner then sits exactly on the archive
+   column, and a spinner plus count sits on pin + archive. */
+.session-slot {
+  flex: 0 0 auto;
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1.5714em;
+  align-items: center;
+  justify-items: center;
+  gap: 4px;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+@media (hover: hover) {
+  .session-slot {
+    margin-right: -6px;
+  }
+}
+
+/* Hover replaces the status slot with pin/archive. The unread / external-wait
+   dot is the one status that survives: it is a reminder the reader still owes
+   a look, not a live indicator the buttons stand in for. It sits in a full
+   22px button cell, centred like the action glyphs, and while the strip is on
+   screen it leaves exactly one 4px gap before it — a hovered dot row reads as
+   three equal buttons even though only two are clickable. Every other status
+   (spinner, pending count) yields to the buttons.
+
+   At rest only the dot's own cell is reserved; the strip is positioned one
+   cell to its left even while hidden, so a strip that is still fading out
+   cannot cross the dot while the title takes the width back.
+
+   Only a real pointer (or keyboard focus) can reveal the actions this way; a
+   clicked row keeps focus in Chromium, and hiding the status then would blank
+   out a running spinner until the row is blurred. */
+@media (hover: hover) {
+  /* The strip leaves the dot's column free: 22px cell + 4px gap. */
+  .session-row-wrap:has(.session-slot .session-unread, .session-slot .session-waiting) .session-actions {
+    right: 28px;
+  }
+
+  /* The dot holds the rightmost cell; taking it out of the flow keeps it there
+     while the title reserves the strip beside it. */
+  .session-row-wrap:hover .session-slot:has(.session-unread, .session-waiting),
+  .session-row-wrap:has(:focus-visible) .session-slot:has(.session-unread, .session-waiting) {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    margin-right: 0;
+    transform: translateY(-50%);
+  }
+
+  /* 2px inset + dot + 4px + archive + 4px + pin, so the title stops where the
+     strip starts — only while the strip is visible. */
+  .session-row-wrap:hover .session-row:has(.session-slot .session-unread),
+  .session-row-wrap:hover .session-row:has(.session-slot .session-waiting),
+  .session-row-wrap:has(:focus-visible) .session-row:has(.session-slot .session-unread),
+  .session-row-wrap:has(:focus-visible) .session-row:has(.session-slot .session-waiting) {
+    padding-right: 76px;
+  }
+
+  /* Take the replaced slot out of the flow rather than only fading it: the
+     reserved column and the flex gap would otherwise push the title left
+     compared to a row without a spinner. */
+  .session-row-wrap:hover .session-slot:not(:has(.session-unread, .session-waiting)),
+  .session-row-wrap:has(:focus-visible) .session-slot:not(:has(.session-unread, .session-waiting)) {
+    display: none;
+  }
+}
+
+.session-spinner {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  animation: spin 1.3s linear infinite;
+}
+
+.session-row.active .session-spinner,
+.session-row:hover .session-spinner {
+  color: currentColor;
+}
+
+/* Count badges: a 17px circle with the digit centred on both axes. The text
+   must be a micro size (10px), not the row's 14px, or the number is wider than
+   the box and the circle turns into an oval; weight stays normal so the count
+   does not read as a heading. Padding only applies once the label needs two
+   digits — `min-width` keeps a single digit a perfect circle. */
+.session-pending {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-primary);
+  font-size: var(--text-2xs);
+  font-weight: 400;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.session-row.active .session-pending {
+  background: color-mix(in srgb, var(--sidebar-item-active-fg) 20%, transparent);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* A finished turn the user has not looked at. Same slot as the spinner and the
+   pending count, so a row has at most one status signal. Group heads reuse the
+   same dot to point at rows they are hiding: a collapsed project, a collapsed
+   置顶/项目/分区 head, or the tail beyond "显示全部". */
+.session-unread {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-circle);
+  background: var(--focus-ring);
+}
+
+/* An interactive external CLI (terminal / Claude Desktop) is blocked on the
+   reader, or a collapsed group hides a conversation waiting for an answer.
+   Same geometry as the unread dot, but hollow: a filled dot means "read
+   later", this one means "act now". */
+.session-waiting {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-circle);
+  box-shadow: inset 0 0 0 1.5px var(--warning);
+}
+
+/* The footer's own label is left-aligned; its badge rides the right edge. */
+.session-show-all .session-unread,
+.session-show-all .session-waiting {
+  margin-left: auto;
+}
+
+.session-row-wrap .session-actions {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transform: translateY(-50%);
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.session-row-wrap:hover .session-actions,
+.session-row-wrap:has(:focus-visible) .session-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.session-action {
+  display: grid;
+  place-items: center;
+  /* Buttons do not inherit the page font size by default; without this the
+     1.5714em box falls back to the UA's 13.333px and the strip is 1px narrower
+     per cell than the status slot that mirrors it. */
+  font-size: inherit;
+  width: 1.5714em;
+  height: 1.5714em;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  /* Half-strength glyph at rest; hovering deepens it (lightens it in dark
+     mode) instead of painting a block behind it. */
+  color: color-mix(in srgb, var(--sidebar-nav-text) 50%, transparent);
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+.session-action:hover,
+.session-action:focus-visible {
+  background: transparent;
+  color: var(--sidebar-nav-text);
+}
+
+.session-row-wrap.active .session-action {
+  color: color-mix(in srgb, var(--sidebar-item-active-fg) 55%, transparent);
+}
+
+.session-row-wrap.active .session-action:hover,
+.session-row-wrap.active .session-action:focus-visible {
+  color: var(--sidebar-item-active-fg);
+}
+
+/* 只放状态（spinner / 计数）且没有内容时不占位，把宽度让给标题。 */
+.session-slot:empty {
+  display: none;
+}
+
+/* While the number-key modifier is held, the number floats over the row's
+   trailing edge instead of joining the flex line: the title and the activity
+   view's project label keep their normal width. The status slot stays in place
+   but goes invisible, so a row with a spinner does not shift either. */
+.hints-held .sidebar .session-row-wrap.number-hints .session-slot {
+  visibility: hidden;
+}
+
+/* The hint markup stays in the list and one class on the document shows it:
+   toggling that class keeps ⌘ for copy/paste from rebuilding every row. The
+   mask is opaque in the sidebar's own colour so the title or project label
+   cannot read through the number; the ::before fades that colour out to the
+   left instead of cutting the underlying text with a hard edge. */
+.session-shortcut {
+  --session-shortcut-bg: var(--sidebar-surface, var(--sidebar-bg));
+  position: absolute;
+  /* The status slot is pulled to 2px on a hover pointer; the number replaces
+     it in the same place. */
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: flex;
+  align-items: center;
+  height: calc(var(--text-sm) * 1.25);
+  padding-left: 18px;
+  background: var(--session-shortcut-bg);
+  /* Visibility, not display: the row reflow and paint swap stay away from the
+     hover transition, and the opaque mask stops painting the moment it hides. */
+  visibility: hidden;
+  opacity: 0;
+  pointer-events: none;
+}
+
+.hints-held .sidebar .session-shortcut {
+  visibility: visible;
+  opacity: 1;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+/* While the number row is held the action strip leaves instantly, so the hint
+   can fade back in on the next row without overlapping a fading button. */
+.hints-held .sidebar .session-row-wrap .session-actions {
+  transition: none;
+}
+
+.session-shortcut::before {
+  content: '';
+  position: absolute;
+  right: 100%;
+  top: 0;
+  bottom: 0;
+  width: 18px;
+  background: linear-gradient(to right, transparent, var(--session-shortcut-bg));
+}
+
+/* The shared key cap, restyled as the tooltip's quiet tag: no border, 4px
+   corners, tight micro type, on the row's own chip surface. */
+.session-shortcut .hm-kbd {
+  min-width: 19px;
+  height: 100%;
+  border: 0;
+  border-radius: 4px;
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  vertical-align: baseline;
+}
+
+/* Hover (or keyboard focus) hands the strip to pin/archive: those buttons
+   outrank every other trailing signal, including the held-modifier number.
+   Hide instantly: no mask may sit under the fading action strip. */
+.hints-held .sidebar .session-row-wrap.number-hints:hover .session-shortcut,
+.hints-held .sidebar .session-row-wrap.number-hints:has(:focus-visible) .session-shortcut {
+  visibility: hidden;
+  opacity: 0;
+  transition: none;
+}
+
+/* Selected and menu-open rows sit on the active surface, so both the mask and
+   the cap switch to that surface's colours. */
+.session-row-wrap.number-hints.active .session-shortcut,
+.session-row-wrap.number-hints.menu-open .session-shortcut {
+  --session-shortcut-bg: var(--sidebar-item-active);
+}
+
+.session-row-wrap.number-hints.active .session-shortcut .hm-kbd,
+.session-row-wrap.number-hints.menu-open .session-shortcut .hm-kbd {
+  background: color-mix(in srgb, var(--sidebar-item-active-fg) 20%, transparent);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* 重命名不换一套控件：行高、文字位置和底色都沿用条目本身，只把文字变成
+   可编辑且默认全选。输入框不再画边框和背景，否则行会被撑高、文字会跳位。 */
+.session-row-wrap.renaming {
+  padding: 0 8px;
+  border-radius: var(--sidebar-row-radius);
+  background: var(--sidebar-item-hover);
+}
+
+/* Editing an activity row keeps the same single line: the input takes the
+   title column and the status slot keeps the right edge. The project label
+   steps aside — it cannot hug a title that is now an editable field. */
+.session-row-wrap.renaming.activity {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-row-wrap.renaming.activity .session-project {
+  display: none;
+}
+
+/* The input fills the title column instead of the whole row. */
+.session-row-wrap.renaming.activity .rename-input {
+  flex: 1;
+  width: auto;
+}
+
+.session-row-wrap.renaming .session-title .rename-input {
+  height: var(--sidebar-text-line);
+}
+
+.rename-input {
+  width: 100%;
+  height: var(--sidebar-row-height);
+  padding: 0;
+  border: 0;
+  border-radius: var(--sidebar-row-radius);
+  outline: 0;
+  background: transparent;
+  color: var(--sidebar-nav-text);
+  font-size: var(--text-md);
+  line-height: var(--sidebar-text-line);
+}
+
+/* 全选高亮和光标已经说明这一行在编辑；再画焦点环就等于又把输入框画回来了。 */
+.rename-input:focus-visible {
+  outline: none;
+}
+
+.empty-hint {
+  padding: 6px 10px;
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-sm);
+}
+
+/* Floating session menu. */
+.ctx-menu {
+  position: fixed;
+  z-index: var(--z-menu);
+  min-width: 184px;
+  padding: 4px;
+  overflow-y: auto;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  animation: pop-in var(--motion-fast) var(--motion-ease-out);
+}
+
+.ctx-menu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  min-height: 32px;
+  padding: 0 9px;
+  border: 0;
+  border-radius: var(--menu-item-radius);
+  background: transparent;
+  color: inherit;
+  /* Menu rows are 14px regardless of the sidebar's compact 13px base. */
+  font-size: var(--text-md);
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+}
+
+/* Hover and highlight come from the shared menu row rule in menus.css. */
+
+.ctx-sep {
+  height: var(--line-width);
+  margin: 4px 6px;
+  background: var(--border-default);
+}
+
+/* Compact menu variant: the session and project menus are short lists opened
+   straight from a sidebar row, so their rows run tighter than the shared
+   rhythm and use the sidebar's 13px base instead of the 14px menu tier. The
+   panel, hover pill and shortcut tier are still the shared ones. Scoped to
+   `.is-compact` so no other dropdown changes. */
+.ctx-menu.is-compact {
+  min-width: 200px;
+  padding: 3px;
+}
+
+.ctx-menu.is-compact button {
+  min-height: 26px;
+  gap: 7px;
+  padding: 0 7px;
+  font-size: var(--text-base);
+}
+
+.ctx-menu.is-compact .ctx-sep {
+  margin: 1px 4px;
+}
+
+/* The labels dropped a tier, so the shortcuts drop one too and stay quiet. */
+.ctx-menu.is-compact .ctx-menu-shortcut {
+  font-size: var(--text-xs);
+}
+
+.ctx-menu .ctx-menu-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ctx-menu .ctx-menu-shortcut {
+  flex: 0 0 auto;
+  margin-left: 12px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.02em;
+}
+
+/* Nested menu -------------------------------------------------------------
+ * A submenu is one `.ctx-menu` panel anchored to its trigger row. It reuses
+ * the shared surface, row rhythm, hover and dark-mode colours; only the
+ * positioning and the trailing chevron are new. */
+
+.ctx-menu-sub {
+  position: relative;
+}
+
+.ctx-menu-chevron {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-tertiary);
+  transition: transform var(--motion-fast) var(--motion-ease-out);
+}
+
+.ctx-menu-chevron.is-flipped {
+  transform: rotate(180deg);
+}
+
+/* `top`/`left` come from the shared floating layer; this rule keeps the
+   child card's own width and lets it scroll when the viewport is short. */
+.ctx-menu.ctx-submenu {
+  min-width: 176px;
+  overflow-y: auto;
+  animation: none;
+}
+
+.session-show-all {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: var(--sidebar-foot-height);
+  margin-top: 1px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  /* The "show all N" footer: text-xs / font-normal / item-meta. */
+  color: var(--sidebar-item-meta);
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.session-show-all:hover {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
+.session-show-all svg {
+  opacity: 0.75;
+}
+
+/* 空项目的占位行与“显示全部”同一套字号/行高，只是不可点。 */
+.session-empty {
+  display: flex;
+  align-items: center;
+  height: var(--sidebar-foot-height);
+  margin-top: 1px;
+  padding: 0 10px;
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-sm);
+}
+
+/* ---------------------------- touch / coarse ----------------------------- */
+
+/* A phone has no hover, so the actions that only appear under the pointer are
+   permanently visible and permanently clickable. Their strip is reserved in
+   the row at rest as well, so titles never slide under the buttons. */
+@media (hover: none) {
+  .section-head .section-actions,
+  .project-row .project-actions,
+  .session-row-wrap .session-actions {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  .project-row .project-toggle,
+  .session-row-wrap .session-row {
+    padding-right: 88px;
+  }
+
+  /* With no hover there is nothing to swap the status slot for: a running
+     spinner or a pending count must stay on screen next to the actions. */
+  .session-row-wrap .session-slot {
+    display: grid;
+  }
+
+  /* A held number row outranks the permanently visible actions for the same
+     reason hover does: the two cannot share the trailing strip. */
+  .hints-held .sidebar .session-row-wrap.number-hints .session-actions {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+/* Fingers are imprecise: rows grow to a comfortable 44px and the row-level
+   action buttons get a 40px box (two side by side still top out at 44px
+   effective with the 4px gap). */
+@media (pointer: coarse) {
+  .project-row,
+  .project-toggle,
+  .session-row,
+  .session-show-all {
+    min-height: 44px;
+  }
+
+  .section-head {
+    min-height: 44px;
+  }
+
+  .section-action {
+    width: 34px;
+    height: 34px;
+  }
+
+  .project-action,
+  .session-action {
+    width: 40px;
+    height: 40px;
+  }
+}
+
+/* ---------------------------- touch / coarse ----------------------------- */
+/* 扩展 and 用量分析 are top-level views, so they use the same row as 新建会话
+   and borrow its selected treatment from the session list. */
+.new-chat-btn.active {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+.new-chat-btn.active:hover:not(:disabled) {
+  background: var(--sidebar-item-active);
+  color: var(--sidebar-item-active-fg);
+}
+
+/* --------------------------- drag suppresses hover ------------------------ */
+/* While a row, project or block is dragged, the pointer travels across other
+   rows. Hover feedback there would repaint pills, reveal actions and resize
+   titles under the gesture; only the insertion line and the floating copy may
+   move. Persistent states (active row, open menu, renaming, collapsed
+   chevron) keep their own styles. */
+.sidebar.dragging .session-row-wrap:hover .session-row,
+.sidebar.dragging .session-row-wrap:has(:focus-visible) .session-row {
+  padding-right: 8px;
+}
+
+.sidebar.dragging .session-row-wrap:not(.active):not(.menu-open):hover .session-row,
+.sidebar.dragging .session-row-wrap:not(.active):not(.menu-open):has(:focus-visible) .session-row {
+  background: transparent;
+  color: var(--sidebar-nav-text);
+}
+
+.sidebar.dragging .session-row-wrap:hover .session-actions,
+.sidebar.dragging .session-row-wrap:has(:focus-visible) .session-actions,
+.sidebar.dragging .project-row:hover .project-actions,
+.sidebar.dragging .project-row:has(:focus-visible) .project-actions,
+.sidebar.dragging .section-head:hover .section-actions,
+.sidebar.dragging .section-head:focus-within .section-actions {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.sidebar.dragging .session-row-wrap:hover .session-slot,
+.sidebar.dragging .session-row-wrap:has(:focus-visible) .session-slot {
+  display: grid;
+}
+
+.sidebar.dragging .session-row-wrap:hover .session-slot:empty {
+  display: none;
+}
+
+.sidebar.dragging .session-row-wrap.activity:not(.renaming):hover .session-project,
+.sidebar.dragging .session-row-wrap.activity:not(.renaming):has(:focus-visible) .session-project {
+  display: block;
+}
+
+.sidebar.dragging .project-row:not(.renaming):not(.menu-open):hover {
+  background: transparent;
+}
+
+@media (hover: hover) {
+  .sidebar.dragging .project-row:hover .project-toggle,
+  .sidebar.dragging .project-row:has(:focus-visible) .project-toggle {
+    padding-right: 8px;
+  }
+}
+
+.sidebar.dragging .section-head:hover .section-chevron:not(.collapsed),
+.sidebar.dragging .section-head:focus-within .section-chevron:not(.collapsed) {
+  opacity: 0;
+}
+
+.sidebar.dragging .session-row-wrap:not(.active):hover .session-spinner {
+  color: var(--text-tertiary);
+}
+
+.hints-held .sidebar.dragging .session-row-wrap.number-hints:hover .session-shortcut,
+.hints-held .sidebar.dragging .session-row-wrap.number-hints:has(:focus-visible) .session-shortcut {
+  visibility: visible;
+  opacity: 1;
+}
+
+.sidebar.dragging .new-chat-btn:not(.active):hover:not(:disabled),
+.sidebar.dragging .session-show-all:hover {
+  background: transparent;
+  color: var(--sidebar-nav-text);
+}

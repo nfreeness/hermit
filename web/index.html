@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#ffffff" />
+    <link rel="icon" href="/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/favicon-32.png" />
+    <link rel="icon" type="image/png" sizes="16x16" href="/favicon-16.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <script>
+      (function () {
+        try {
+          var appearance = null;
+          // The device store is the source; boot runs before modules load.
+          try {
+            var prefs = JSON.parse(localStorage.getItem('hermit.prefs.v1') || 'null');
+            if (prefs && prefs.version === 1 && prefs.values) {
+              appearance = prefs.values.appearance || null;
+            }
+          } catch (e) {}
+          // Legacy fallback for an upgrade that has not run the store migration
+          // yet (module code runs after this script).
+          if (!appearance) {
+            try {
+              appearance = JSON.parse(localStorage.getItem('hermit.appearance.v1') || 'null');
+            } catch (e) {}
+          }
+          var mode =
+            (appearance && appearance.themeMode) || localStorage.getItem('hermit.theme') || 'light';
+          if (mode !== 'light' && mode !== 'dark' && mode !== 'system') mode = 'light';
+          var dark =
+            mode === 'dark' ||
+            (mode === 'system' &&
+              window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var families = { graphite: 1, clay: 1 };
+          var family = (appearance && appearance.themeFamily) || 'graphite';
+          if (!families[family]) family = 'graphite';
+          var resolved = dark ? 'dark' : 'light';
+          var root = document.documentElement;
+          root.dataset.theme = resolved;
+          root.dataset.themeFamily = family;
+          root.dataset.themeMode = mode;
+          root.style.colorScheme = resolved;
+          // These limits match APPEARANCE_LIMITS; a unit test executes this
+          // script and compares against the protocol constants so the inline
+          // copy cannot drift.
+          var ui = Math.round(Number(appearance ? appearance.uiFontSize : undefined));
+          var code = Math.round(Number(appearance ? appearance.codeFontSize : undefined));
+          if (!isFinite(ui)) ui = 14;
+          if (!isFinite(code)) code = 12;
+          if (ui < 11) ui = 11;
+          if (ui > 16) ui = 16;
+          if (code < 8) code = 8;
+          if (code > 24) code = 24;
+          root.style.setProperty('--app-ui-font-size', ui + 'px');
+          root.style.setProperty('--app-code-font-size', code + 'px');
+          root.style.setProperty('--ui-scale', String(ui / 14));
+          root.style.setProperty('--code-scale', String(code / 14));
+          // Pre-CSS paint: mirror `tokens.*.json` surface values so the first
+          // frame and the browser chrome already match the chosen family.
+          var surfaces = {
+            graphite: { light: '#ffffff', dark: '#212121' },
+            clay: { light: '#faf9f5', dark: '#262624' },
+          };
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) meta.setAttribute('content', surfaces[family][resolved]);
+        } catch (e) {}
+      })();
+    </script>
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="Hermit" />
+    <title>Hermit</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

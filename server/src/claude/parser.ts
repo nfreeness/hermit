@@ -1,0 +1,2778 @@
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from 'node:fs';
+import path from 'node:path';
+import { weighValue } from '@hermit/protocol/weigh';
+import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
+import type {
+  BackgroundTaskInfo,
+  Block,
+  Branch,
+  ContextUsage,
+  GoalState,
+  ImageRef,
+  Item,
+  NoticeCode,
+  PermissionMode,
+  Plan,
+  PlanItem,
+  PlanStatus,
+  SessionActivity,
+  SessionSummary,
+  TurnChangePartial,
+  TurnInfo,
+  WrapUpAction,
+} from '@hermit/protocol';
+import { changeFromToolResult, foldTurnChanges, mergeFileChange, type FileChange } from './changes.js';
+import { readInformational } from './informational.js';
+import { CLAUDE_PROJECTS_DIR, isPermissionMode } from '../config.js';
+import { saveAttachmentBase64 } from '../state/attachments.js';
+import { extractUnits } from '../search/extract.js';
+import { plainText, type SearchUnit } from '../search/session-search.js';
+import { projectIdFor } from './project-id.js';
+import { parseQuestionAnswers } from './question-answers.js';
+import { normalizeQuestions } from './questions.js';
+import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from './view.js';
+
+/**
+ * Parsing one transcript file. This module owns the jsonl format and the
+ * in-process caches; it knows nothing about the read model, HTTP, or config
+ * visibility. `parseForIndex` is the cache-free entry a worker uses.
+ */
+
+/**
+ * The turn boundary an external CLI wrote, captured cheaply enough to ride
+ * along with the index parse. It is not part of `SessionSummary`: only the
+ * server's external-turn tracker reads it.
+ */
+export interface TurnEndPulse {
+  key: string;
+  at: string | null;
+  durationMs?: number;
+  pendingAgents: number;
+  pendingWorkflows: number;
+  /** The CLI still owned background work when it stamped the end. */
+  open: boolean;
+  aborted: boolean;
+  hadContent: boolean;
+  entrypoint?: string;
+}
+
+export interface TurnPulse {
+  /** A `[Request interrupted by user]` row is still the latest event. */
+  interrupted: boolean;
+  /** The current turn has produced assistant output. */
+  turnHadContent: boolean;
+  /** Last prompt/assistant row the parser saw; the registry-only path uses it. */
+  lastActivityAt: string | null;
+  lastTurnEnd: TurnEndPulse | null;
+  /**
+   * The newest turn was closed by the CLI's own terminal marker (a
+   * `turn_duration` with no open work, a stop-hook summary, or a terminal
+   * assistant stop_reason) and no newer prompt has arrived. A registry row
+   * can stay `busy` between turns; this is the transcript evidence that
+   * overrides it.
+   */
+  turnEnded: boolean;
+}
+
+export interface SessionPulse extends TurnPulse {
+  messageCount: number;
+}
+
+interface ParsedSession {
+  summary: SessionSummary;
+  items: Item[];
+  /** Turns in transcript order; drives grouping and duration in the UI. */
+  turns: TurnInfo[];
+  /** Other terminal branches on the same transcript, newest first. */
+  branches: Branch[];
+  /** Turn boundaries for the server's external-turn tracker. */
+  pulse: TurnPulse;
+  /** Background tasks the transcript has not seen settle yet. */
+  tasks?: BackgroundTaskInfo[];
+  /**
+   * A compaction seam could not be stitched, so an earlier era is missing from
+   * the transcript: Claude Code deleted those rows from the file. Absent on a
+   * summary-only read, which never builds the view.
+   */
+  historyTruncated?: boolean;
+  /** False when the transcript holds only local slash commands (e.g. /context). */
+  substantive: boolean;
+}
+
+interface CacheEntry<T> {
+  key: string;
+  value: T;
+  /** Parsed-object bytes, for the caches that share the transcript budget. */
+  weight?: number;
+}
+
+const detailCache = new Map<string, CacheEntry<ParsedSession>>();
+const summaryCache = new Map<string, CacheEntry<{ summary: SessionSummary; substantive: boolean; pulse: TurnPulse }>>();
+const DETAIL_CACHE_LIMIT = 8;
+const SUMMARY_CACHE_LIMIT = 400;
+
+import {
+  activityForBlock,
+  canonicalModel,
+  contentToText,
+  contextFromRow,
+  contextFromUsage,
+  clipMiddle,
+  laterContext,
+  looksLikeInjectedContext,
+  parseContextCommand,
+  reportedWindow,
+  TERMINAL_STOP_REASONS,
+  truncate,
+  type UsageLike,
+} from './parser-context.js';
+
+export { canonicalModel };
+
+// The patterns are anchored to the start of the result: a `cat` of another
+// transcript, or any output that happens to contain this boilerplate, must not
+// register a task the call never launched.
+const BASH_BACKGROUND_RE = /^Command running in background with ID:\s*([A-Za-z0-9_-]+)/;
+const MONITOR_START_RE = /^Monitor started \(task\s+([A-Za-z0-9_-]+)/;
+const AGENT_LAUNCH_RE = /^Async agent launched successfully[\s\S]{0,600}?\bagentId:\s*([A-Za-z0-9_-]+)/;
+const AGENT_JSON_RE = /"agentId"\s*:\s*"([A-Za-z0-9_-]+)"/;
+/** The JSON form of an async launch: a single object, not arbitrary output. */
+const AGENT_JSON_HEAD_RE = /^\{[\s\S]*?"status"\s*:\s*"async_launched"/;
+const TASK_ID_RE = /<task-id>\s*([^<\s]+)\s*<\/task-id>/g;
+const TASK_TOOL_USE_RE = /<tool-use-id>\s*([^<\s]+)\s*<\/tool-use-id>/;
+const TASK_STATUS_RE = /<status>\s*([^<\s]+)\s*<\/status>/;
+const TASK_SUMMARY_RE = /<summary>([\s\S]*?)<\/summary>/;
+/** Where the CLI writes a background task's output. */
+const TASK_OUTPUT_RE = /Output is being written to:\s*(\S+)/;
+/** The CLI's own last line, written when the task process ends. */
+const TASK_EXIT_RE = /\[exited with code (-?\d+)\]|\[killed\]/g;
+/** A monitor's result names how long it may run. */
+const TASK_TTL_RE = /expires in (\d+)m/;
+
+/** Description and agent type from the call that started a task. */
+const MAX_COMMAND_CHARS = 8 * 1024;
+
+function taskCallInfo(input: unknown): { description: string; command?: string; subagentType?: string } {
+  if (!input || typeof input !== 'object') return { description: '' };
+  const value = input as Record<string, unknown>;
+  const rawCommand = typeof value.command === 'string' && value.command.trim() ? value.command.trim() : '';
+  const command = rawCommand.length > MAX_COMMAND_CHARS ? `${rawCommand.slice(0, MAX_COMMAND_CHARS)}…` : rawCommand;
+  const description =
+    typeof value.description === 'string' && value.description.trim()
+      ? value.description.trim()
+      : command
+        ? command.split('\n')[0]!.slice(0, 120)
+        : '';
+  return {
+    description,
+    ...(command ? { command } : {}),
+    ...(typeof value.subagent_type === 'string' ? { subagentType: value.subagent_type } : {}),
+  };
+}
+
+/** The task id a tool result launched, or null when it stayed foreground. */
+function launchedTask(name: string, result: string): { taskId: string; taskType: string } | null {
+  const head = result.trimStart();
+  if (name === 'Bash') {
+    const taskId = head.match(BASH_BACKGROUND_RE)?.[1];
+    return taskId ? { taskId, taskType: 'local_bash' } : null;
+  }
+  if (name === 'Monitor') {
+    const taskId = head.match(MONITOR_START_RE)?.[1];
+    return taskId ? { taskId, taskType: 'monitor' } : null;
+  }
+  if (name === 'Task' || name === 'Agent') {
+    const taskId =
+      head.match(AGENT_LAUNCH_RE)?.[1] ?? (AGENT_JSON_HEAD_RE.test(head) ? head.match(AGENT_JSON_RE)?.[1] : undefined);
+    return taskId ? { taskId, taskType: 'local_agent' } : null;
+  }
+  return null;
+}
+
+function taskStatusFrom(value: string): BackgroundTaskInfo['status'] | null {
+  if (value === 'completed') return 'completed';
+  if (value === 'failed' || value === 'error') return 'failed';
+  if (value === 'stopped' || value === 'killed') return 'stopped';
+  return null;
+}
+
+/** A successful SendMessage receipt says the agent got new work. */
+function isResumeAckText(text: string): boolean {
+  const head = text.trimStart();
+  if (head.startsWith('{')) {
+    try {
+      const value = JSON.parse(head) as Record<string, unknown>;
+      if (value.success === false) return false;
+      if (typeof value.resumedAgentId === 'string') return true;
+      return typeof value.message === 'string' && /Resuming agent|Message queued/.test(value.message);
+    } catch {
+      return false;
+    }
+  }
+  return head.startsWith('Resuming agent') || head.startsWith('Message queued for delivery');
+}
+
+/** A terminal task drops the output-file bookkeeping that only live tasks need. */
+function settleTaskRecord(
+  state: ParseState,
+  task: BackgroundTaskInfo,
+  status: BackgroundTaskInfo['status'],
+  endedAt: string | null,
+): void {
+  // The CLI can deliver one notification twice: absorbed mid-turn as a queued
+  // command, then written again as the standalone wake-up row. The first copy
+  // carries the real end; a repeat must not push it forward and stretch the
+  // duration, so only the first settlement of a terminal status sets the time.
+  //
+  // A resume breaks that rule: the agent ran again and its new completion is a
+  // real end, even though the task already has one from the previous run.
+  const resumedAt = state.taskResumedAt.get(task.taskId) ?? null;
+  const resumedAfter = Boolean(resumedAt && task.endedAt && Date.parse(resumedAt) > Date.parse(task.endedAt));
+  const duplicate = task.status === status && Boolean(task.endedAt) && !resumedAfter;
+  task.status = status;
+  if (!duplicate) {
+    task.endedAt = endedAt;
+    if (task.startedAt && endedAt) {
+      const span = Date.parse(endedAt) - Date.parse(task.startedAt);
+      if (Number.isFinite(span) && span >= 0) task.durationMs = span;
+    }
+  }
+  state.taskOutputs.delete(task.taskId);
+  state.taskExpiry.delete(task.taskId);
+}
+
+/**
+ * One wake-up row can settle several tasks; the CLI writes a block per task.
+ * A task's `<result>` may quote another notification verbatim (an agent that
+ * cat'ed a transcript), so the scan stops at the first result: only the fields
+ * before it belong to this row, and text inside a result is never parsed.
+ */
+export interface TaskNotificationBlock {
+  /** One block may settle several tasks with the same status. */
+  taskIds: string[];
+  toolUseId: string | null;
+  status: BackgroundTaskInfo['status'] | null;
+  summary: string | null;
+}
+
+/**
+ * Read the notification blocks in one row. The CLI writes one block per wake-up
+ * but can name several task ids in it — "these agents did not finish before the
+ * previous session ended" — with a single status for all of them. `<result>`
+ * ends the block: it may quote another notification verbatim, whose ids and
+ * statuses are not this row's.
+ */
+export function parseTaskNotifications(content: string): TaskNotificationBlock[] {
+  const OPEN = '<task-notification>';
+  const CLOSE = '</task-notification>';
+  const blocks: TaskNotificationBlock[] = [];
+  let cursor = content;
+  for (;;) {
+    const start = cursor.indexOf(OPEN);
+    if (start < 0) break;
+    const rest = cursor.slice(start + OPEN.length);
+    const resultAt = rest.indexOf('<result>');
+    const closeAt = rest.indexOf(CLOSE);
+    const stop = resultAt >= 0 && (closeAt < 0 || resultAt < closeAt) ? resultAt : closeAt;
+    const body = stop >= 0 ? rest.slice(0, stop) : rest;
+    const taskIds = [...body.matchAll(TASK_ID_RE)].map((match) => match[1]!);
+    if (taskIds.length > 0) {
+      const rawStatus = body.match(TASK_STATUS_RE)?.[1];
+      blocks.push({
+        taskIds,
+        toolUseId: body.match(TASK_TOOL_USE_RE)?.[1] ?? null,
+        status: rawStatus ? taskStatusFrom(rawStatus) : null,
+        summary: body.match(TASK_SUMMARY_RE)?.[1]?.trim() || null,
+      });
+    }
+    // Nothing after a result can be trusted as a task block.
+    if (stop === resultAt) break;
+    if (closeAt < 0) break;
+    cursor = rest.slice(closeAt + CLOSE.length);
+  }
+  return blocks;
+}
+
+function applyTaskNotification(state: ParseState, content: string, timestamp: string | null): void {
+  for (const block of parseTaskNotifications(content)) {
+    if (!block.status) continue;
+    const endedAt = timestamp ?? new Date().toISOString();
+    for (const taskId of block.taskIds) {
+      const task =
+        state.tasks.get(taskId) ??
+        (block.toolUseId ? [...state.tasks.values()].find((entry) => entry.toolUseId === block.toolUseId) : undefined);
+      if (!task) continue;
+      if (block.summary) task.summary = block.summary;
+      const exit = block.summary?.match(/exit code (-?\d+)/)?.[1];
+      if (exit !== undefined) task.exitCode = Number(exit);
+      settleTaskRecord(state, task, block.status, endedAt);
+    }
+  }
+}
+
+/** The CLI's marker for a turn the user stopped from the UI or terminal. */
+const INTERRUPT_MARKER_RE = /^\[Request interrupted by user(?: for tool use)?\]$/;
+
+function isInterruptMarker(text: string): boolean {
+  return INTERRUPT_MARKER_RE.test(text.trim());
+}
+
+/**
+ * A row the CLI injects to wake the model for background work. It opens no
+ * turn the reader can see, but it does start a fresh turn for the tracker:
+ * a previous abort must not leak into this one.
+ */
+function isWakeUpNotice(text: string): boolean {
+  const trimmed = text.trimStart();
+  return trimmed.startsWith('<task-notification>') || text.includes('[SYSTEM NOTIFICATION - NOT USER INPUT]');
+}
+
+/** A fresh turn starts: neither a previous abort nor previous output carries over. */
+function resetTurnPulse(state: ParseState, at: string | null = null): void {
+  state.pulse.interrupted = false;
+  state.pulse.turnHadContent = false;
+  state.pulse.turnEnded = false;
+  state.lastActivity = null;
+  if (at) state.pulse.lastActivityAt = at;
+}
+
+/** Background work the transcript has not seen settle yet. */
+function hasLiveTasks(state: ParseState): boolean {
+  for (const task of state.tasks.values()) {
+    if (task.status === 'running') return true;
+  }
+  return false;
+}
+
+/**
+ * A terminal marker only closes the turn when no background work is still
+ * owed. The CLI writes `turn_duration` for the foreground turn even while a
+ * background shell keeps running; that is not an idle session.
+ */
+function settleTurnEnded(state: ParseState, ended: boolean): void {
+  state.pulse.turnEnded = ended && !hasLiveTasks(state);
+}
+
+/**
+ * A stop marker closes the turn without rendering a user bubble. A shutdown
+ * writes the same marker flagged `interruptedByShutdown`: the turn still did
+ * not finish, but the reader did not cancel it, so it reads as interrupted
+ * while the session's restart banner explains why.
+ */
+function markInterruptedTurn(state: ParseState, byShutdown: boolean): void {
+  const turn = state.turnState.current;
+  if (byShutdown) {
+    if (turn) {
+      touchWeight(state, turn);
+      turn.shutdown = true;
+    }
+    return;
+  }
+  // The pulse keeps only a reader's own interrupt: it can be the reason a
+  // later idle must not be reported as complete.
+  state.pulse.interrupted = true;
+  if (turn) {
+    touchWeight(state, turn);
+    turn.aborted = true;
+  }
+  // The cut itself closes the turn: no stop marker follows an interrupt.
+  settleTurnEnded(state, true);
+}
+
+/** `<command-name>/goal</command-name> ... <command-args>x</command-args>` */
+function parseSlashCommand(text: string): string | null {
+  // The CLI writes the same row in two orders: `<command-name>` first for a
+  // command the terminal handled, `<command-message>` first for a prompt the
+  // model received from a skill. Both are the reader's own message; the old
+  // prefix check dropped the second and left the session untitled.
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('<command-name>') && !trimmed.startsWith('<command-message>')) {
+    return null;
+  }
+  const name = /<command-name>([\s\S]*?)<\/command-name>/.exec(trimmed)?.[1]?.trim();
+  if (!name) return null;
+  const args = /<command-args>([\s\S]*?)<\/command-args>/.exec(trimmed)?.[1]?.trim();
+  return args ? `${name} ${args}` : name;
+}
+
+function fallbackProjectPath(dirName: string): string {
+  // ~/.claude/projects/-home-me-projects-demo -> /home/me/projects/demo
+  if (dirName.startsWith('-')) {
+    return '/' + dirName.slice(1).replace(/-/g, '/');
+  }
+  return dirName;
+}
+
+function summarizeTitle(text: string): string {
+  const cleaned = sessionReferencePlainText(text)
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  // No text means no title; the interface supplies its own localized
+  // placeholder instead of the server baking in a Chinese one.
+  return truncate(cleaned, 60);
+}
+
+function materializeImage(block: Record<string, unknown>): ImageRef | null {
+  const source = block.source as Record<string, unknown> | undefined;
+  if (!source || source.type !== 'base64') return null;
+  if (typeof source.data !== 'string' || !source.data) return null;
+  const mediaType = typeof source.media_type === 'string' ? source.media_type : undefined;
+  return saveAttachmentBase64(source.data, mediaType);
+}
+
+type GoalStatusRow = { cleared: true } | { cleared: false; goal: GoalState };
+
+/**
+ * The CLI records goal state as `goal_status` attachments. A `sentinel` row is
+ * written when /goal sets or clears the goal: `{met:false}` marks a set goal,
+ * `{met:true}` means the user cleared it — it must not read as "achieved".
+ * A non-sentinel `failed` row is a goal the checker judged impossible; it is
+ * no longer active either.
+ */
+function readGoalStatus(attachment: Record<string, unknown>): GoalStatusRow | null {
+  if (attachment.type !== 'goal_status') return null;
+  const condition = typeof attachment.condition === 'string' ? attachment.condition : '';
+  if (!condition) return null;
+  if (attachment.sentinel === true && attachment.met === true) return { cleared: true };
+  const met = attachment.met === true;
+  const failed = attachment.failed === true;
+  return {
+    cleared: false,
+    goal: {
+      condition,
+      active: !met && !failed,
+      met,
+      ...(failed ? { failed: true } : {}),
+      ...(typeof attachment.reason === 'string' && attachment.reason ? { reason: attachment.reason } : {}),
+      ...(typeof attachment.iterations === 'number' ? { iterations: attachment.iterations } : {}),
+      ...(typeof attachment.tokens === 'number' ? { tokens: attachment.tokens } : {}),
+      ...(typeof attachment.durationMs === 'number' ? { durationMs: attachment.durationMs } : {}),
+    },
+  };
+}
+
+/**
+ * Rows Claude Code writes for its own bookkeeping: queue operations, mode
+ * switches, file-history snapshots, worktree state, unhandled system subtypes,
+ * attachments Hermit has no surface for. They are kept as `internal` items so
+ * the transcript can be audited, and the client renders them only when the
+ * internal-events switch is on.
+ *
+ * Types already consumed into the summary, and transport telemetry, are not
+ * internal events: `api-request*` carries whole request bodies, so keeping
+ * them would multiply the payload for no insight.
+ */
+/**
+ * Rows that only restate a fact Hermit already shows: the user's own prompt
+ * (last-prompt is the DAG checkpoint the CLI rewrites after every request),
+ * the tool list the assistant rows already carry, and the subagent name on its
+ * own status row. Keeping them would put a second copy of the conversation in
+ * the bookkeeping log.
+ */
+const INTERNAL_SKIP_TYPES = new Set([
+  'custom-title',
+  'ai-title',
+  'permission-mode',
+  'cost-state',
+  'last-prompt',
+  'tools-used',
+  'agent-name',
+]);
+
+/**
+ * State rows: the CLI writes the same value again on later turns (the model,
+ * the environment, the working directory). Only a change adds information, so
+ * the parser emits the first value and every change, not every turn.
+ */
+const INTERNAL_STATE_TYPES = new Set([
+  'mode',
+  'relocated',
+  'worktree-state',
+  'attachment:model',
+  'attachment:environment',
+  'attachment:language',
+  'attachment:date',
+  'attachment:instructions',
+  'attachment:nested_memory',
+]);
+
+/**
+ * Context-injection attachments. The CLI rewrites the tool/agent/skill lists
+ * into the transcript over and over (one session sampled ~95
+ * `deferred_tools_record` rows); they say nothing about what happened and
+ * would dominate the internal-events view.
+ */
+const INTERNAL_SKIP_ATTACHMENTS = new Set([
+  'deferred_tools_record',
+  'deferred_tools_delta',
+  'agent_listing_delta',
+  'skill_listing',
+]);
+
+/** Hook plumbing: raw pass/fail rows, not a step the reader can act on. */
+const INTERNAL_SKIP_SUBTYPES = new Set(['hook_success', 'hook_response']);
+
+/** Enough of the row to read its shape; a transcript holds hundreds of them. */
+const INTERNAL_RAW_LIMIT = 800;
+
+function oneLine(value: string, max: number): string {
+  return truncate(value.replace(/\s+/g, ' ').trim(), max);
+}
+
+function internalEventType(row: Record<string, unknown>): string {
+  const type = typeof row.type === 'string' ? row.type : 'row';
+  if (type === 'system') {
+    const subtype = typeof row.subtype === 'string' ? row.subtype : '';
+    return subtype ? `system:${subtype}` : 'system';
+  }
+  if (type === 'attachment') {
+    const attachment = row.attachment as Record<string, unknown> | undefined;
+    const kind = typeof attachment?.type === 'string' ? attachment.type : '';
+    return kind ? `attachment:${kind}` : 'attachment';
+  }
+  return type;
+}
+
+/**
+ * The row's own value, with no translated label. The type chip already names
+ * the event (`mode`, `attachment:model`), so repeating that name in Chinese
+ * would only add a second name for the same thing. A row with no value left
+ * after that is bookkeeping without content and is dropped by the caller.
+ */
+function internalEventText(row: Record<string, unknown>): string {
+  const type = typeof row.type === 'string' ? row.type : '';
+  switch (type) {
+    case 'queue-operation':
+      return typeof row.operation === 'string' ? row.operation : '';
+    case 'mode':
+      return typeof row.mode === 'string' ? row.mode : '';
+    case 'atis-latch':
+      return typeof row.atis === 'string' ? oneLine(row.atis, 80) : '';
+    case 'file-history-snapshot': {
+      const snapshot = row.snapshot as Record<string, unknown> | undefined;
+      const tracked = snapshot?.trackedFileBackups;
+      const files = tracked && typeof tracked === 'object' ? Object.keys(tracked) : [];
+      return files.length > 0 ? oneLine(files.join(', '), 120) : '';
+    }
+    case 'file-history-delta':
+      return typeof row.trackingPath === 'string' ? oneLine(row.trackingPath, 120) : '';
+    case 'relocated':
+      return typeof row.relocatedCwd === 'string' ? oneLine(row.relocatedCwd, 120) : '';
+    case 'worktree-state': {
+      const state = row.worktreeSession as Record<string, unknown> | undefined;
+      const name = typeof state?.worktreeName === 'string' ? state.worktreeName : '';
+      const branch = typeof state?.worktreeBranch === 'string' ? state.worktreeBranch : '';
+      return [name, branch].filter(Boolean).join(' · ');
+    }
+    case 'attachment':
+      return attachmentValue(row.attachment);
+    case 'system':
+      return typeof row.content === 'string' ? oneLine(row.content, 120) : '';
+    default:
+      return oneLine(JSON.stringify(row), 160);
+  }
+}
+
+/** The payload a reader can use, per attachment kind; empty when it is only
+ *  context the CLI re-injects (a session snapshot, an empty prompt skeleton). */
+function attachmentValue(attachment: unknown): string {
+  if (!attachment || typeof attachment !== 'object') return '';
+  const value = attachment as Record<string, unknown>;
+  const text = (key: string) => (typeof value[key] === 'string' ? oneLine(value[key] as string, 120) : '');
+  switch (value.type) {
+    case 'environment': {
+      const snapshot = value.snapshot as Record<string, unknown> | undefined;
+      return typeof snapshot?.workingDirectory === 'string' ? oneLine(snapshot.workingDirectory, 120) : '';
+    }
+    case 'model': {
+      const identity = value.identity as Record<string, unknown> | undefined;
+      return typeof identity?.modelId === 'string' ? identity.modelId : '';
+    }
+    case 'language':
+      return text('language');
+    case 'date':
+      return text('date');
+    case 'instructions': {
+      const files = Array.isArray(value.files) ? value.files : [];
+      const paths = files
+        .map((file) => (file && typeof file === 'object' ? (file as Record<string, unknown>).path : ''))
+        .filter((path): path is string => typeof path === 'string');
+      return oneLine(paths.join(', '), 120);
+    }
+    case 'nested_memory':
+      return text('displayPath') || text('path');
+    case 'file':
+      return text('filename');
+    case 'compact_file_reference':
+      return text('displayPath') || text('filename');
+    case 'edited_text_file':
+      return text('filename');
+    case 'command_permissions': {
+      const tools = Array.isArray(value.allowedTools)
+        ? value.allowedTools.filter((tool): tool is string => typeof tool === 'string')
+        : [];
+      return tools.join('、');
+    }
+    case 'invoked_skills': {
+      const skills = Array.isArray(value.skills) ? value.skills : [];
+      return skills
+        .map((skill) => (skill && typeof skill === 'object' ? (skill as Record<string, unknown>).name : ''))
+        .filter((name): name is string => typeof name === 'string')
+        .join('、');
+    }
+    case 'queued_command':
+      return text('prompt') || text('commandMode');
+    case 'task_status':
+      return [text('description'), text('status')].filter(Boolean).join(' · ');
+    default:
+      return '';
+  }
+}
+
+/**
+ * Build the internal item for one transcript row, or null when the row is
+ * already represented elsewhere or carries no signal (an empty `atis-latch`
+ * is written after every tool result).
+ */
+function internalEvent(
+  row: Record<string, unknown>,
+  seed: string,
+  line: number,
+): Extract<Item, { kind: 'internal' }> | null {
+  const type = row.type;
+  if (typeof type !== 'string' || INTERNAL_SKIP_TYPES.has(type)) return null;
+  // The CLI adds transport variants (`api-request-shape`, …) over time; none
+  // of them belong in a transcript.
+  if (type.startsWith('api-request')) return null;
+  if (type === 'atis-latch' && !row.atis) return null;
+  if (type === 'attachment') {
+    const attachment = row.attachment as Record<string, unknown> | undefined;
+    const kind = typeof attachment?.type === 'string' ? attachment.type : '';
+    if (INTERNAL_SKIP_ATTACHMENTS.has(kind)) return null;
+  }
+  if (type === 'system' && typeof row.subtype === 'string') {
+    if (INTERNAL_SKIP_SUBTYPES.has(row.subtype)) return null;
+  }
+  const text = internalEventText(row);
+  if (!text) return null;
+  let raw = '';
+  try {
+    raw = JSON.stringify(row, null, 2);
+  } catch {
+    raw = '';
+  }
+  return {
+    kind: 'internal',
+    id: `internal-${seed}`,
+    timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+    type: internalEventType(row),
+    text,
+    /** Physical position in the transcript; the raw row is read from here. */
+    line,
+    ...(raw ? { raw: truncate(raw, INTERNAL_RAW_LIMIT) } : {}),
+  };
+}
+
+interface ParseResult extends ParsedSession {
+  goal: GoalState | null;
+}
+
+type RowEntry = { row: Record<string, unknown>; line: number };
+
+function isCompactBoundary(row: Record<string, unknown>): boolean {
+  return row.type === 'system' && row.subtype === 'compact_boundary';
+}
+
+/**
+ * Build the lightweight graph the view resolver needs. Keeping this separate
+ * from the parsed items is what lets an appended transcript be re-resolved
+ * without re-reading the rows before it.
+ */
+export function buildViewGraph(rows: RowEntry[]): ViewGraph {
+  const graph: ViewGraph = { rows: new Map(), checkpoints: [], boundaries: [] };
+  for (const entry of rows) appendViewRow(graph, entry);
+  return graph;
+}
+
+function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
+  const row = entry.row;
+  const type = String(row.type ?? '');
+
+  if (type === 'last-prompt') {
+    const leafUuid = row.leafUuid === null ? null : typeof row.leafUuid === 'string' ? row.leafUuid : undefined;
+    if (leafUuid !== undefined) {
+      graph.checkpoints.push({
+        leafUuid,
+        explicit: row.explicit === true,
+        line: entry.line,
+      });
+    }
+    return;
+  }
+
+  const uuid = typeof row.uuid === 'string' ? row.uuid : null;
+  if (!uuid) return;
+  // A transcript can contain a replayed block: the same row written twice,
+  // sometimes with a rewritten parent. The uuid is the identity, and the first
+  // occurrence is the one in the original timeline, so later copies are
+  // dropped. This is also what keeps the history walk from following a
+  // replayed `parentUuid` back into a boundary it is expanding.
+  if (graph.rows.has(uuid)) return;
+
+  if (isCompactBoundary(row)) {
+    graph.boundaries.push({
+      line: entry.line,
+      uuid,
+      preserved: readPreserved(row),
+    });
+  }
+
+  const attachment = row.attachment as Record<string, unknown> | undefined;
+  const attachmentType = typeof attachment?.type === 'string' ? attachment.type : undefined;
+  const message = row.message as Record<string, unknown> | undefined;
+  const text = contentToText(message?.content).trim();
+  const isQueued = attachmentType === 'queued_command';
+  const queuedText = isQueued ? contentToText(attachment?.prompt).trim() : '';
+  const preview = truncate(sessionReferencePlainText(isQueued ? queuedText : text), 200);
+
+  graph.rows.set(uuid, {
+    uuid,
+    parent: typeof row.parentUuid === 'string' ? row.parentUuid : null,
+    type,
+    ...(typeof row.subtype === 'string' ? { subtype: row.subtype } : {}),
+    timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+    entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : null,
+    isSidechain: row.isSidechain === true,
+    line: entry.line,
+    isPrompt: isQueued
+      ? Boolean(queuedText) && !looksLikeInjectedContext(queuedText)
+      : type === 'user' && isPromptRow(row),
+    isAssistant: type === 'assistant',
+    ...(type === 'assistant' && typeof message?.id === 'string' && message.id ? { messageId: message.id } : {}),
+    preview,
+    excludeFromLastRow:
+      (type === 'system' && row.subtype === 'file_snapshot') ||
+      (type === 'attachment' && attachmentType === 'fork_briefing'),
+  });
+}
+
+/**
+ * Everything a parse accumulates. It stays alive between requests so an
+ * appended transcript can be consumed row by row: a large conversation costs
+ * one full parse, then only the rows written after it.
+ */
+interface ParseState {
+  collectItems: boolean;
+  includeSidechain: boolean;
+  items: Item[];
+  toolBlocks: Map<string, Extract<Block, { kind: 'tool' }>>;
+  questionItems: Map<string, Extract<Item, { kind: 'question' }>>;
+  assistantMessageIds: Set<string>;
+  title: string;
+  firstUserText: string;
+  cwd: string | null;
+  model: string | null;
+  permissionMode: string | null;
+  /**
+   * The last non-plan mode seen before the active plan. It is the transcript's
+   * answer to "what should plan resume to" when Hermit has no stored base.
+   */
+  planBaseMode: PermissionMode | null;
+  /** This session ever ran with bypass (launch fact or a switch row). */
+  bypassAvailable: boolean;
+  costUsd: number | null;
+  createdAt: string | null;
+  /**
+   * Latest human-authored prompt time, the value the sidebar sorts and groups
+   * by. CLI bookkeeping rows (`cost-state`, `mode`, `last-prompt`) and resume
+   * writes carry no prompt and must not move a session to the top.
+   */
+  lastPromptAt: string | null;
+  messageCount: number;
+  hasRealUserContent: boolean;
+  hasAssistantContent: boolean;
+  index: number;
+  goal: GoalState | null;
+  contextSnapshot: ContextUsage | null;
+  lastUsage: { usage: UsageLike; timestamp: string | null; model: string | null } | null;
+  lastCompact: Extract<Item, { kind: 'compact' }> | null;
+  /**
+   * A manual compaction marker whose place is not decided yet: the boundary row
+   * comes before the `/compact` row it belongs to. `flushPendingCompact` files
+   * it against the next visible item.
+   */
+  pendingCompact: Extract<Item, { kind: 'compact' }> | null;
+  pendingCompactSummary: string | null;
+  recaps: Extract<Item, { kind: 'recap' }>[];
+  turns: TurnInfo[];
+  turnState: { current: TurnInfo | null };
+  promptTurns: Map<string, TurnInfo>;
+  /**
+   * File edits per turn, folded as tool results arrive. Kept separate from
+   * `TurnInfo.changes` (the wire shape) because it carries the absolute path
+   * and edit count the parser needs to merge repeated edits to one file.
+   */
+  turnChanges: Map<string, Map<string, FileChange>>;
+  /** Turns that ran a tool whose writes cannot be seen (Bash, MCP). */
+  turnOpaque: Set<string>;
+  /** Uuids already turned into an item, so a replayed row is not emitted twice. */
+  seenUuids: Set<string>;
+  /** Last emitted value per state row type; repeats are not events. */
+  internalValues: Map<string, string>;
+  /**
+   * Background tasks the transcript records, settled ones included. A session
+   * driven by another client has no live event stream here, so the tool result
+   * that starts a task and the `<task-notification>` that settles it are the
+   * only record — the same two rows the CLI writes for any host.
+   */
+  tasks: Map<string, BackgroundTaskInfo>;
+  /** Output file of each live task, for the CLI's exit marker. */
+  taskOutputs: Map<string, string>;
+  /**
+   * When a SendMessage resumed each agent. A second completion after a resume
+   * is a real new end, not the CLI delivering one notification twice.
+   */
+  taskResumedAt: Map<string, string>;
+  /** Wall-clock end a monitor announced for itself, when it named one. */
+  taskExpiry: Map<string, number>;
+  /** Session-level plan; desktop keeps it across turns, not per turn. */
+  plan: Plan | null;
+  /** The card for the current turn, updated until the turn ends. */
+  planItem: Extract<Item, { kind: 'plan' }> | null;
+  planItemTurnId: string | null;
+  /**
+   * Turn-boundary state for the external-tracker. It lives in the same parse
+   * state so an incremental read keeps it current without a second reader, and
+   * it is updated even when `collectItems` is false.
+   */
+  pulse: TurnPulse;
+  /**
+   * The newest visible step of the open turn (last assistant block). Sent to
+   * lists of sessions Hermit does not run, whose clients only see the
+   * transcript, so their second line can name the step instead of repeating
+   * a generic "正在思考".
+   */
+  lastActivity: SessionActivity | null;
+  /**
+   * Weight of each object that already existed when the current append
+   * started, recorded the first time a row mutates it. Appending does not only
+   * create items: it pushes blocks onto the open assistant row, fills in tool
+   * results and question answers, and closes the open turn. Those bytes belong
+   * to objects the incremental path never weighs again, so they are weighed
+   * once before the first mutation and once after. Null outside an append.
+   */
+  pendingWeights: Map<object, number> | null;
+}
+
+function createParseState(collectItems: boolean, includeSidechain: boolean): ParseState {
+  return {
+    collectItems,
+    includeSidechain,
+    items: [],
+    toolBlocks: new Map(),
+    questionItems: new Map(),
+    assistantMessageIds: new Set(),
+    title: '',
+    firstUserText: '',
+    cwd: null,
+    model: null,
+    permissionMode: null,
+    planBaseMode: null,
+    bypassAvailable: false,
+    costUsd: null,
+    createdAt: null,
+    lastPromptAt: null,
+    messageCount: 0,
+    hasRealUserContent: false,
+    hasAssistantContent: false,
+    index: 0,
+    goal: null,
+    contextSnapshot: null,
+    lastUsage: null,
+    lastCompact: null,
+    pendingCompact: null,
+    pendingCompactSummary: null,
+    recaps: [],
+    turns: [],
+    turnState: { current: null },
+    promptTurns: new Map(),
+    turnChanges: new Map(),
+    turnOpaque: new Set(),
+    seenUuids: new Set(),
+    internalValues: new Map(),
+    tasks: new Map(),
+    taskOutputs: new Map(),
+    taskResumedAt: new Map(),
+    taskExpiry: new Map(),
+    plan: null,
+    planItem: null,
+    planItemTurnId: null,
+    pulse: {
+      interrupted: false,
+      turnHadContent: false,
+      lastActivityAt: null,
+      lastTurnEnd: null,
+      turnEnded: false,
+    },
+    lastActivity: null,
+    pendingWeights: null,
+  };
+}
+
+/**
+ * A row that only carries tool results. Parallel calls write one result row
+ * each, and the CLI chains only the last of them: the others hang off their
+ * own tool_use row as siblings. They are still answers to a call the reader
+ * can see, so they belong to the branch — see `isActiveRow`.
+ */
+function isToolResultOnlyRow(row: Record<string, unknown>): boolean {
+  const message = row.message as Record<string, unknown> | undefined;
+  const content = message?.content;
+  if (!Array.isArray(content) || content.length === 0) return false;
+  return content.every(
+    (block) => Boolean(block) && typeof block === 'object' && (block as Record<string, unknown>).type === 'tool_result',
+  );
+}
+
+function isActiveRow(entry: RowEntry, view: ResolvedView): boolean {
+  const uuid = entry.row.uuid;
+  const inHistory = typeof uuid === 'string' && view.history.has(uuid);
+  // A parallel call's result row is a sibling of the branch, not an ancestor
+  // of the leaf: the chain follows only the last result of the group. Keep it
+  // when the call it answers is itself on the branch — without this the tool
+  // row stays unresolved, and a reader looking at a live session sees that
+  // call as still running long after it returned. This runs before the era
+  // check below: the same sibling shape appears inside a stitched era, and
+  // the answer to a visible call belongs to it wherever the row sits.
+  if (entry.row.type === 'user' && !inHistory && !view.cleared && isToolResultOnlyRow(entry.row)) {
+    const parent = entry.row.parentUuid;
+    if (typeof parent === 'string' && view.history.has(parent)) return true;
+  }
+  // Rows cropped by a compaction stay out — unless the history is stitched
+  // through them, in which case they are exactly the rows to keep. Only rows
+  // with a uuid can be named by `n_o`: the bookkeeping rows (`last-prompt`,
+  // `mode`, file snapshots) have none, are never deleted, and are emitted in
+  // file order as before.
+  if (
+    typeof uuid === 'string' &&
+    !inHistory &&
+    view.deletedBefore !== null &&
+    entry.line < view.deletedBefore &&
+    !view.preserved.has(uuid)
+  ) {
+    return false;
+  }
+  // A rewind to empty hides every conversation row. A transcript that simply
+  // has no resolvable leaf yet (metadata only, a fresh session) keeps its
+  // bookkeeping rows visible, as before.
+  if (!view.leaf) return !view.cleared;
+  if (view.cleared) return false;
+  if (typeof uuid !== 'string') return true;
+  if (inHistory) return true;
+  const type = entry.row.type;
+  if (type !== 'system' && type !== 'attachment') return false;
+  // A compaction boundary is an era marker, not a conversation row: the new
+  // era may parent its first rows to the boundary (then it is in the history),
+  // or the CLI may record the seam in `logicalParentUuid` instead.
+  if (type === 'system' && entry.row.subtype === 'compact_boundary') {
+    const logical = entry.row.logicalParentUuid;
+    return typeof logical === 'string' && view.history.has(logical);
+  }
+  return reachesSelectedChain(uuid, view);
+}
+
+/**
+ * A metadata row belongs to the selected branch when its ancestors reach the
+ * chain without passing through an abandoned user/assistant row. Stopping at
+ * that row is what keeps a discarded branch's turn_duration / attachments out
+ * (an ancestor-chain check alone would accept them at the divergence point).
+ */
+function reachesSelectedChain(uuid: string, view: ResolvedView): boolean {
+  // The history spans every era, so this walks the unpruned parent map: a
+  // metadata row from an earlier era must still be able to reach it.
+  let cursor = view.allParents.get(uuid) ?? null;
+  const seen = new Set<string>();
+  for (let hops = 0; cursor && hops < 200_000; hops += 1) {
+    if (view.history.has(cursor)) return true;
+    if (seen.has(cursor)) return false;
+    seen.add(cursor);
+    const row = view.rows.get(cursor);
+    if (!row) return false;
+    if ((row.type === 'user' || row.type === 'assistant') && !view.history.has(cursor)) {
+      return false;
+    }
+    cursor = view.allParents.get(cursor) ?? null;
+  }
+  return false;
+}
+
+function openTurn(state: ParseState, id: string, timestamp: string | null): TurnInfo {
+  const turn: TurnInfo = { id, startedAt: timestamp, endedAt: null, source: 'span' };
+  state.turns.push(turn);
+  state.turnState.current = turn;
+  return turn;
+}
+
+function attachTurn<T extends Item>(state: ParseState, item: T): T {
+  const turn = state.turnState.current;
+  if (!turn) return item;
+  item.turnId = turn.id;
+  if (item.timestamp && (!turn.endedAt || item.timestamp > turn.endedAt)) {
+    touchWeight(state, turn);
+    turn.endedAt = item.timestamp;
+  }
+  return item;
+}
+
+/**
+ * Files the manual compaction marker a boundary row left waiting.
+ *
+ * The CLI writes a manual compaction's boundary before the rows that explain
+ * it: the summary and the `/compact` row the reader sent come after the
+ * boundary in the file even though the command's timestamp is earlier. Filing
+ * the marker when its own row was read put it at the end of the finished turn
+ * above the bubble that produced it, and stretched that turn's span to the
+ * compaction. The marker therefore waits for the next visible item — normally
+ * the command bubble, which files it after itself.
+ *
+ * `extendTurn` is false when a non-compact prompt is about to open the next
+ * turn: the command row never arrived (a rewind dropped it, or the writer died
+ * mid-compaction), so the marker falls back to the turn it followed without
+ * borrowing that new turn's id or stretching the old turn's span.
+ */
+function flushPendingCompact(state: ParseState, extendTurn = true): void {
+  const pending = state.pendingCompact;
+  if (!pending) return;
+  state.pendingCompact = null;
+  if (!state.collectItems) return;
+  if (extendTurn) {
+    state.items.push(attachTurn(state, pending));
+    return;
+  }
+  const turn = state.turnState.current;
+  if (turn) {
+    touchWeight(state, pending);
+    pending.turnId = turn.id;
+  }
+  state.items.push(pending);
+}
+
+/** Appends a visible item, filing a waiting compaction marker before it. */
+function pushItem<T extends Item>(state: ParseState, item: T): void {
+  flushPendingCompact(state);
+  if (state.collectItems) state.items.push(attachTurn(state, item));
+}
+
+/**
+ * Appends the `/compact` bubble, then the marker the command produced: the
+ * reader issued the command before the CLI rewrote the context, so the timeline
+ * reads command, then compaction, then whatever comes next.
+ */
+function pushCompactCommandItem(state: ParseState, item: Extract<Item, { kind: 'user' }>): void {
+  if (state.collectItems) state.items.push(attachTurn(state, item));
+  flushPendingCompact(state);
+}
+
+/**
+ * Records an object's weight before the first time this append mutates it, so
+ * the incremental path can add the delta afterwards. No-op outside an append
+ * (the full path weighs the whole state once it is done).
+ */
+function touchWeight(state: ParseState, value: object): void {
+  if (!state.pendingWeights || state.pendingWeights.has(value)) return;
+  state.pendingWeights.set(value, weighValue(value));
+}
+
+/** Rebuilds one turn's wire-level change summary from the folded edits. */
+function recomputeTurnChanges(state: ParseState, turnId: string): void {
+  const turn =
+    state.turnState.current?.id === turnId
+      ? state.turnState.current
+      : state.turns.find((candidate) => candidate.id === turnId);
+  const files = state.turnChanges.get(turnId);
+  if (!turn || !files || files.size === 0) return;
+  const partials: TurnChangePartial[] = [];
+  if (state.turnOpaque.has(turnId)) partials.push('opaque-tool');
+  if (turn.aborted) partials.push('interrupted');
+  touchWeight(state, turn);
+  const next = foldTurnChanges(turnId, files.values(), state.cwd, partials);
+  if (next) turn.changes = next;
+}
+
+function applyTurnChange(state: ParseState, turn: TurnInfo | undefined, change: FileChange): void {
+  if (!turn) return;
+  let files = state.turnChanges.get(turn.id);
+  if (!files) {
+    files = new Map();
+    state.turnChanges.set(turn.id, files);
+  }
+  const existing = files.get(change.absolutePath);
+  files.set(change.absolutePath, existing ? mergeFileChange(existing, change) : change);
+  recomputeTurnChanges(state, turn.id);
+}
+
+function clonePlan(plan: Plan): Plan {
+  return { scope: plan.scope, items: plan.items.map((item) => ({ ...item })) };
+}
+
+function normalizePlanItems(raw: unknown[]): PlanItem[] {
+  const items: PlanItem[] = [];
+  for (const value of raw) {
+    if (!value || typeof value !== 'object') continue;
+    const entry = value as Record<string, unknown>;
+    if (typeof entry.content !== 'string' || !entry.content.trim()) continue;
+    const status: PlanStatus =
+      entry.status === 'in_progress' || entry.status === 'completed' ? entry.status : 'pending';
+    items.push({ content: entry.content, status });
+  }
+  return items;
+}
+
+function setPlanStatus(items: PlanItem[], index: number, status: PlanStatus): void {
+  if (!Number.isInteger(index) || index < 0 || index >= items.length) return;
+  items[index]!.status = status;
+}
+
+/** `advance`: close the current item, then start the first pending one. */
+function advancePlan(items: PlanItem[]): void {
+  const current = items.findIndex((item) => item.status === 'in_progress');
+  if (current >= 0) items[current]!.status = 'completed';
+  const next = items.findIndex((item) => item.status === 'pending');
+  if (next >= 0) items[next]!.status = 'in_progress';
+}
+
+/**
+ * Fold one `mcp__ccd_turn__update_plan` event. The plan is session-level, so
+ * an `advance` in turn 463 still applies to the snapshot from turn 12. The
+ * card is created at the first update of a turn and rewritten until the turn
+ * ends, so it shows the turn-end snapshot rather than the first event.
+ */
+function applyPlan(state: ParseState, input: unknown, timestamp: string | null, seed: string): void {
+  if (!input || typeof input !== 'object') return;
+  const value = input as Record<string, unknown>;
+  let plan = state.plan;
+
+  if (Array.isArray(value.items)) {
+    // The desktop app rejects `items` without a scope; do not invent one.
+    if (typeof value.scope !== 'string' || !value.scope.trim()) return;
+    plan = { scope: value.scope, items: normalizePlanItems(value.items) };
+  } else if (plan) {
+    // `done` and `start` are independent and both 1-based; apply them in
+    // that order, then advance.
+    if (Array.isArray(value.done)) {
+      for (const raw of value.done) {
+        setPlanStatus(plan.items, Number(raw) - 1, 'completed');
+      }
+    }
+    if (typeof value.start === 'number') {
+      setPlanStatus(plan.items, value.start - 1, 'in_progress');
+    }
+    if (value.advance === true) advancePlan(plan.items);
+  } else {
+    // An incremental event before the first snapshot has nothing to act on.
+    return;
+  }
+
+  state.plan = plan;
+  const turnId = state.turnState.current?.id ?? null;
+  if (!state.planItem || state.planItemTurnId !== turnId) {
+    const item: Extract<Item, { kind: 'plan' }> = {
+      kind: 'plan',
+      id: `plan-${seed}-${state.index}`,
+      timestamp,
+      plan: clonePlan(plan),
+      ...(turnId ? { turnId } : {}),
+    };
+    state.planItem = item;
+    state.planItemTurnId = turnId;
+    if (state.collectItems) pushItem(state, item);
+    state.index += 1;
+    return;
+  }
+  touchWeight(state, state.planItem);
+  state.planItem.plan = clonePlan(plan);
+}
+
+function pushWrapUp(state: ParseState, input: unknown, timestamp: string | null, seed: string): void {
+  if (!input || typeof input !== 'object') return;
+  const value = input as Record<string, unknown>;
+  const recap = typeof value.recap === 'string' ? value.recap.trim() : '';
+  if (!recap) return;
+  const ask = typeof value.ask === 'string' && value.ask.trim() ? value.ask.trim() : undefined;
+  const actions: WrapUpAction[] = [];
+  if (Array.isArray(value.actions)) {
+    for (const raw of value.actions) {
+      if (!raw || typeof raw !== 'object') continue;
+      const action = raw as Record<string, unknown>;
+      const label = typeof action.label === 'string' ? action.label.trim() : '';
+      const name = typeof action.action === 'string' ? action.action.trim() : '';
+      if (name) actions.push({ action: name, ...(label ? { label } : {}) });
+      else if (label) actions.push({ label });
+    }
+  }
+  const item: Extract<Item, { kind: 'wrap_up' }> = {
+    kind: 'wrap_up',
+    id: `wrap-${seed}-${state.index}`,
+    timestamp,
+    recap,
+    ...(ask ? { ask } : {}),
+    ...(actions.length > 0 ? { actions } : {}),
+  };
+  if (state.collectItems) pushItem(state, item);
+  state.index += 1;
+}
+
+/**
+ * A user row opens or continues a turn. Claude Code keeps `promptId` stable
+ * for every row of one turn — including the rows written after a compaction
+ * — so a repeated id means "still the same turn" (e.g. a queued message
+ * folded in mid-turn, or a slash command appended to the running turn).
+ */
+function enterUserTurn(
+  state: ParseState,
+  row: Record<string, unknown>,
+  itemId: string,
+  timestamp: string | null,
+): TurnInfo {
+  const promptId = typeof row.promptId === 'string' ? row.promptId : null;
+  const known = promptId ? state.promptTurns.get(promptId) : undefined;
+  if (known) {
+    state.turnState.current = known;
+    return known;
+  }
+  const turn = openTurn(state, itemId, timestamp);
+  if (promptId) state.promptTurns.set(promptId, turn);
+  return turn;
+}
+
+function pushNoticeItem(state: ParseState, item: Extract<Item, { kind: 'notice' }>): void {
+  if (!state.collectItems) return;
+  pushItem(state, item);
+  state.index++;
+}
+
+function pushNotice(
+  state: ParseState,
+  text: string,
+  level: 'info' | 'success' | 'warning' | 'error',
+  timestamp: string | null,
+  idSeed: string,
+  worded?: { code: NoticeCode; detail?: string },
+): void {
+  pushNoticeItem(state, {
+    kind: 'notice',
+    id: `notice-${idSeed}-${state.index}`,
+    timestamp,
+    text,
+    level,
+    ...(worded ? { code: worded.code, ...(worded.detail ? { detail: worded.detail } : {}) } : {}),
+  });
+}
+
+/**
+ * Bookkeeping rows stay out of turn accounting: they neither extend a turn's
+ * duration nor count as messages. They keep their place in the transcript so
+ * the reader can see when Claude Code wrote them.
+ */
+function pushInternal(state: ParseState, row: Record<string, unknown>, seed: string, line: number): void {
+  if (!state.collectItems) return;
+  const event = internalEvent(row, `${seed}-${state.index}`, line);
+  if (!event) return;
+  // A state row rewritten with the same value on a later turn says nothing new;
+  // the first value and every change are enough. Action rows never collapse:
+  // each occurrence is a moment in the transcript.
+  if (INTERNAL_STATE_TYPES.has(event.type)) {
+    if (state.internalValues.get(event.type) === event.text) return;
+    state.internalValues.set(event.type, event.text);
+  }
+  // A run of identical action rows is still one line; the CLI can write the
+  // same queue or file-history row twice in a row.
+  const last = state.items[state.items.length - 1];
+  if (last?.kind === 'internal' && last.type === event.type && last.text === event.text) {
+    return;
+  }
+  state.items.push(event);
+  state.index++;
+}
+
+/**
+ * Record one mode observation. The transcript has two shapes: an explicit
+ * `permission-mode` row (a mid-session switch, no timestamp) and the mode
+ * snapshot every prompt row carries. Both are observations of the same state,
+ * so they share this update. A plan observation remembers the last real mode
+ * before it; a non-plan observation clears that base.
+ */
+function recordPermissionMode(state: ParseState, next: string): void {
+  const previous = state.permissionMode;
+  if (next === 'plan') {
+    if (previous && previous !== 'plan' && isPermissionMode(previous)) state.planBaseMode = previous;
+  } else {
+    state.planBaseMode = null;
+  }
+  if (next === 'bypassPermissions') state.bypassAvailable = true;
+  state.permissionMode = next;
+}
+
+/** Feed one transcript row into the running parse. */
+function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): void {
+  const row = entry.row;
+  const type = row.type as string | undefined;
+  const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+  const active = isActiveRow(entry, view);
+  // A transcript can contain a replayed block: the same uuid twice. Only the
+  // first active occurrence becomes an item — otherwise the transcript shows
+  // the row twice and the client sees duplicate item ids.
+  if (active && typeof row.uuid === 'string') {
+    if (state.seenUuids.has(row.uuid)) return;
+    state.seenUuids.add(row.uuid);
+  }
+  if (timestamp) {
+    if (!state.createdAt) state.createdAt = timestamp;
+    // Only a human prompt advances "last updated". Assistant replies, tool
+    // results, sidechain rows and CLI bookkeeping are not list activity.
+    if (
+      type === 'user' &&
+      row.isSidechain !== true &&
+      isPromptRow(row) &&
+      (!state.lastPromptAt || timestamp > state.lastPromptAt)
+    ) {
+      state.lastPromptAt = timestamp;
+    }
+  }
+
+  if (type === 'custom-title' && typeof row.customTitle === 'string' && row.customTitle.trim()) {
+    state.title = row.customTitle.trim();
+    return;
+  }
+  if (type === 'ai-title' && typeof row.aiTitle === 'string' && row.aiTitle.trim()) {
+    if (!state.title) state.title = row.aiTitle.trim();
+    return;
+  }
+  if (type === 'permission-mode' && typeof row.permissionMode === 'string') {
+    recordPermissionMode(state, row.permissionMode);
+    return;
+  }
+  if (type === 'cost-state' && typeof row.totalCostUSD === 'number') {
+    state.costUsd = row.totalCostUSD;
+    return;
+  }
+
+  if (type === 'attachment') {
+    const attachment = row.attachment as Record<string, unknown> | undefined;
+    if (!attachment) return;
+    // A message the user sent mid-turn. The CLI folds it into the running
+    // turn instead of starting a new one, so it belongs to whichever turn is
+    // open; its `source_uuid` is the uuid the client minted for the send,
+    // which is why the live bubble and the transcript row share an id.
+    if (attachment.type === 'queued_command' && active) {
+      const text = contentToText(attachment.prompt).trim();
+      const sourceUuid = typeof attachment.source_uuid === 'string' ? attachment.source_uuid : null;
+      // Background-task wake-ups are absorbed as queued commands too. They
+      // are addressed to the model, not typed by the user, so they must not
+      // become a bubble or count as a prompt. A notification in this shape is
+      // also the only end-of-task signal when the task finished mid-turn:
+      // without settling it here, a finished agent stays `running` in the
+      // transcript for as long as the session exists.
+      if (text && looksLikeInjectedContext(text)) {
+        if (text.trimStart().startsWith('<task-notification>')) {
+          applyTaskNotification(state, text, timestamp);
+        }
+        if (isWakeUpNotice(text)) resetTurnPulse(state, timestamp);
+        return;
+      }
+      if (text || sourceUuid) {
+        state.hasRealUserContent = true;
+        state.messageCount++;
+        if (state.collectItems && (text || sourceUuid)) {
+          const id = sourceUuid ?? `queued-${String(row.uuid ?? state.index)}`;
+          pushItem(state, {
+            kind: 'user',
+            id,
+            timestamp,
+            text,
+          });
+          state.index++;
+        }
+      }
+      return;
+    }
+    const nextGoal = readGoalStatus(attachment);
+    if (nextGoal) {
+      if (nextGoal.cleared) state.goal = null;
+      else {
+        const value = nextGoal.goal;
+        if (value.met && (!state.goal || state.goal.active)) {
+          pushNotice(state, `目标已达成：${value.condition}`, 'success', timestamp, String(row.uuid ?? 'goal'), {
+            code: 'goal_met',
+            detail: value.condition,
+          });
+        } else if (value.failed && (!state.goal || state.goal.active)) {
+          pushNotice(
+            state,
+            `目标未达成：${value.condition}${value.reason ? ` · ${value.reason}` : ''}`,
+            'warning',
+            timestamp,
+            String(row.uuid ?? 'goal'),
+            {
+              code: 'goal_failed',
+              detail: value.reason ? `${value.condition} · ${value.reason}` : value.condition,
+            },
+          );
+        }
+        state.goal = value;
+      }
+      // The goal row already became a notice (or updated the goal silently);
+      // it must not also appear as an internal event.
+      return;
+    }
+    // Any other attachment is bookkeeping Hermit has no surface for.
+    if (active) pushInternal(state, row, String(row.uuid ?? 'attachment'), entry.line);
+    return;
+  }
+
+  if (type === 'system') {
+    const subtype = row.subtype as string | undefined;
+    if (!active) return;
+    // A subagent's system rows describe the subagent's turn, not this one.
+    if (row.isSidechain === true && !state.includeSidechain) return;
+    if (subtype === 'compact_boundary') {
+      const metadata = (row.compactMetadata ?? {}) as Record<string, unknown>;
+      const trigger = metadata.trigger === 'auto' ? 'auto' : 'manual';
+      const compact: Extract<Item, { kind: 'compact' }> = {
+        kind: 'compact',
+        id: `compact-${String(row.uuid ?? state.index)}`,
+        timestamp,
+        trigger,
+        ...(typeof metadata.preTokens === 'number' ? { preTokens: metadata.preTokens } : {}),
+        ...(typeof metadata.postTokens === 'number' ? { postTokens: metadata.postTokens } : {}),
+        ...(typeof metadata.durationMs === 'number' ? { durationMs: metadata.durationMs } : {}),
+        ...(state.pendingCompactSummary ? { summary: state.pendingCompactSummary } : {}),
+      };
+      state.pendingCompactSummary = null;
+      state.lastCompact = compact;
+      if (trigger === 'auto') {
+        // Automatic compaction happens inside the open turn, so the boundary
+        // row already sits where the context was rewritten.
+        pushItem(state, compact);
+      } else {
+        // A manual compaction's `/compact` row is written after the boundary
+        // (with an earlier timestamp) and opens the turn it belongs to, so the
+        // marker waits for that bubble instead of landing in the turn above.
+        state.pendingCompact = compact;
+      }
+      state.index++;
+    } else if (subtype === 'away_summary' && typeof row.content === 'string') {
+      const text = row.content.replace(/\s*\(disable recaps in \/config\)\s*$/i, '').trim();
+      if (text) {
+        const recap: Extract<Item, { kind: 'recap' }> = {
+          kind: 'recap',
+          id: `recap-${String(row.uuid ?? state.index)}`,
+          timestamp,
+          text,
+        };
+        state.recaps.push(recap);
+        if (state.collectItems) pushItem(state, recap);
+        state.index++;
+      }
+    } else if (subtype === 'turn_duration') {
+      // Native end-of-turn accounting: the duration comes straight from the
+      // CLI, so the UI never has to subtract timestamps. The row has no
+      // promptId, so it closes whichever turn is currently open.
+      //
+      // A turn that waits on background work can be written in more than one
+      // stretch, and each stretch's work belongs to the turn, so the values
+      // add up. But not every value is activity: real transcripts carry
+      // wake-up rows whose `durationMs` spans the wait (or the whole chain
+      // behind the background task) — a 31-second turn was seen reporting 12
+      // minutes. A turn cannot have worked longer than it has existed, so a
+      // value that would push the total past the turn's own wall span is not
+      // activity and is dropped.
+      const durationMs = typeof row.durationMs === 'number' ? row.durationMs : undefined;
+      const turn = state.turnState.current;
+      if (turn) {
+        touchWeight(state, turn);
+        turn.endedAt = timestamp ?? turn.endedAt;
+        if (durationMs !== undefined) {
+          const spanMs =
+            turn.startedAt !== null && timestamp !== null
+              ? Date.parse(timestamp) - Date.parse(turn.startedAt)
+              : Number.NaN;
+          const next = (turn.durationMs ?? 0) + durationMs;
+          // Only a span we can read bounds the value; without one, keep the
+          // CLI's number rather than inventing a rejection rule.
+          if (!Number.isFinite(spanMs) || spanMs < 0 || next <= spanMs + Math.max(5_000, spanMs * 0.1)) {
+            turn.durationMs = next;
+            turn.source = 'native';
+          }
+        }
+      }
+      const pendingAgents = typeof row.pendingBackgroundAgentCount === 'number' ? row.pendingBackgroundAgentCount : 0;
+      const pendingWorkflows = typeof row.pendingWorkflowCount === 'number' ? row.pendingWorkflowCount : 0;
+      const open = pendingAgents > 0 || pendingWorkflows > 0;
+      state.pulse.lastTurnEnd = {
+        key: typeof row.uuid === 'string' && row.uuid ? row.uuid : (timestamp ?? `idx:${state.index}`),
+        at: timestamp,
+        ...(durationMs !== undefined ? { durationMs } : {}),
+        pendingAgents,
+        pendingWorkflows,
+        open,
+        aborted: state.pulse.interrupted,
+        hadContent: state.pulse.turnHadContent,
+        ...(typeof row.entrypoint === 'string' && row.entrypoint ? { entrypoint: row.entrypoint } : {}),
+      };
+      // The same row is also the transcript's end-of-turn marker. `open`
+      // says the CLI still owes background work; that turn has not ended.
+      settleTurnEnded(state, !open);
+      state.pulse.interrupted = false;
+    } else if ((subtype === 'local_command_output' || subtype === 'local_command') && typeof row.content === 'string') {
+      const text = row.content.trim();
+      // The CLI writes the structured snapshot beside the box-drawing text;
+      // it is exact, while the text has to be re-parsed.
+      const parsed = contextFromRow(row, timestamp) ?? parseContextCommand(text, timestamp);
+      if (parsed) {
+        state.contextSnapshot = laterContext(state.contextSnapshot, parsed);
+      } else if (subtype === 'local_command_output' && text) {
+        pushNotice(state, text, 'info', timestamp, String(row.uuid ?? 'local'));
+      }
+    } else if (subtype === 'informational') {
+      // Status lines and hook feedback. Keep the same levels as the live
+      // runner so a notice survives a refresh or a run snapshot removal.
+      const feedback = readInformational(row);
+      if (feedback) {
+        pushNoticeItem(state, {
+          kind: 'notice',
+          id: feedback.id,
+          timestamp,
+          text: feedback.text,
+          level: feedback.level,
+        });
+      } else {
+        // `info` is transcript-only in the CLI; it stays in the internal lane.
+        pushInternal(state, row, String(row.uuid ?? 'system'), entry.line);
+      }
+    } else if (subtype === 'stop_hook_summary') {
+      // The CLI stamps this once its stop hooks finish, after the last
+      // assistant row. A turn that owns live background work is still open.
+      settleTurnEnded(state, true);
+      pushInternal(state, row, String(row.uuid ?? 'system'), entry.line);
+    } else {
+      // An unhandled system subtype (hook summaries, stop reasons…).
+      pushInternal(state, row, String(row.uuid ?? 'system'), entry.line);
+    }
+    return;
+  }
+
+  if (type !== 'user' && type !== 'assistant') {
+    if (active) pushInternal(state, row, String(row.uuid ?? 'row'), entry.line);
+    return;
+  }
+  if (!active) return;
+  if (row.isSidechain === true && !state.includeSidechain) return;
+  if (row.isMeta === true) return;
+
+  // Every prompt row carries the permission mode in force for its turn. A
+  // conversation whose modes only ever came from the CLI launch argument has
+  // no `permission-mode` row at all (that row is written on a mid-session
+  // switch), so the prompts are the only record — without this the summary
+  // reports null and clients fall back to the default mode for a session
+  // that has been running with bypassPermissions all along.
+  if (type === 'user' && typeof row.permissionMode === 'string' && isPromptRow(row)) {
+    recordPermissionMode(state, row.permissionMode);
+  }
+
+  // A session belongs to the directory it was started in. Later rows can
+  // carry a different cwd when the agent works in a subdirectory (or another
+  // project), so never let the last row re-home the conversation.
+  if (!state.cwd && typeof row.cwd === 'string' && row.cwd) state.cwd = row.cwd;
+
+  const message = row.message as Record<string, unknown> | undefined;
+  if (!message) return;
+  const content = message.content;
+
+  // The compact summary is a synthetic user row. It belongs to the compact
+  // boundary above, not to the visible conversation.
+  if (type === 'user' && row.isCompactSummary === true) {
+    const summary = contentToText(content).trim();
+    if (summary) {
+      if (state.lastCompact) state.lastCompact.summary = summary;
+      else state.pendingCompactSummary = summary;
+    }
+    return;
+  }
+
+  if (type === 'assistant') {
+    const modelName = typeof message.model === 'string' ? message.model : '';
+    // The CLI's repair row for a turn that had nothing to answer. It is not
+    // model output, so it must not render as a reply — the turn stays
+    // unanswered until the user says something.
+    if (modelName === '<synthetic>' && contentToText(content).trim() === 'No response requested.') {
+      return;
+    }
+    // Synthetic rows are CLI repairs and do not make a command-only
+    // transcript a real conversation, nor do they name the session's model.
+    if (modelName !== '<synthetic>') {
+      state.hasAssistantContent = true;
+      state.pulse.turnHadContent = true;
+      if (timestamp) state.pulse.lastActivityAt = timestamp;
+    }
+    if (modelName && modelName !== '<synthetic>') state.model = modelName;
+    const usage = message.usage as UsageLike | undefined;
+    // Only the newest era is the live context window. Usage from an earlier
+    // era — including the rows a compaction kept — would report a stale token
+    // total as the current one.
+    const preservedUsage =
+      (view.lastBoundaryLine !== null && entry.line < view.lastBoundaryLine) ||
+      (typeof row.uuid === 'string' && view.zeroUsage.has(row.uuid));
+    if (usage && modelName !== '<synthetic>' && !preservedUsage) {
+      state.lastUsage = {
+        usage,
+        timestamp,
+        model: modelName || state.model,
+      };
+    }
+    const messageId = typeof message.id === 'string' && message.id ? message.id : null;
+    // Fork points need the transcript row uuid, not the Anthropic message id.
+    const rowUuid = typeof row.uuid === 'string' && row.uuid ? row.uuid : undefined;
+    const blocks: Block[] = [];
+    const flushBlocks = () => {
+      if (blocks.length === 0) return;
+      state.messageCount++;
+      if (state.collectItems) {
+        const last = state.items[state.items.length - 1];
+        if (messageId && last?.kind === 'assistant' && last.messageId === messageId) {
+          // The transcript splits one API message into multiple rows
+          // (thinking / text / tool_use). Keep them as one item so live
+          // SDK items and on-disk items share a stable identity.
+          touchWeight(state, last);
+          last.blocks.push(...blocks.splice(0));
+          if (rowUuid) last.chainUuid = rowUuid;
+        } else {
+          const id = messageId
+            ? state.assistantMessageIds.has(messageId)
+              ? `${messageId}:${state.index}`
+              : messageId
+            : `${String(row.uuid ?? 'assistant')}:${state.index}`;
+          if (messageId) state.assistantMessageIds.add(messageId);
+          pushItem(state, {
+            kind: 'assistant',
+            id,
+            timestamp,
+            blocks: blocks.splice(0),
+            ...(messageId ? { messageId } : {}),
+            ...(rowUuid ? { chainUuid: rowUuid } : {}),
+          });
+        }
+      } else {
+        blocks.length = 0;
+      }
+      state.index++;
+    };
+    const noteActivity = (block: Block) => {
+      if (modelName === '<synthetic>') return;
+      const activity = activityForBlock(block);
+      if (activity) state.lastActivity = activity;
+    };
+    if (typeof content === 'string') {
+      if (content.trim()) {
+        blocks.push({ kind: 'text', text: content });
+        noteActivity(blocks[blocks.length - 1]!);
+      }
+    } else if (Array.isArray(content)) {
+      for (const rawBlock of content) {
+        if (!rawBlock || typeof rawBlock !== 'object') continue;
+        const block = rawBlock as Record<string, unknown>;
+        if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+          blocks.push({ kind: 'text', text: block.text });
+          noteActivity(blocks[blocks.length - 1]!);
+        } else if (block.type === 'thinking' && typeof block.thinking === 'string' && block.thinking.trim()) {
+          blocks.push({ kind: 'thinking', text: block.thinking, done: true });
+          noteActivity(blocks[blocks.length - 1]!);
+        } else if (block.type === 'tool_use') {
+          const toolUseId = String(block.id ?? '');
+          if (block.name === 'mcp__ccd_turn__update_plan') {
+            flushBlocks();
+            applyPlan(state, block.input, timestamp, toolUseId || String(row.uuid ?? 'plan'));
+            continue;
+          }
+          if (block.name === 'mcp__ccd_turn__wrap_up') {
+            flushBlocks();
+            pushWrapUp(state, block.input, timestamp, toolUseId || String(row.uuid ?? 'wrap'));
+            continue;
+          }
+          if (block.name === 'AskUserQuestion') {
+            const questions = normalizeQuestions(block.input);
+            if (questions.length > 0) {
+              flushBlocks();
+              const questionItem: Extract<Item, { kind: 'question' }> = {
+                kind: 'question',
+                id: `${String(row.uuid ?? 'assistant')}:${state.index}`,
+                timestamp,
+                questions,
+                ...(messageId ? { messageId } : {}),
+                ...(toolUseId ? { toolUseId } : {}),
+              };
+              state.questionItems.set(toolUseId, questionItem);
+              if (state.collectItems) pushItem(state, questionItem);
+              state.messageCount++;
+              state.index++;
+              continue;
+            }
+          }
+          const tool: Extract<Block, { kind: 'tool' }> = {
+            kind: 'tool',
+            id: toolUseId || `tool-${state.index}-${blocks.length}`,
+            name: String(block.name ?? 'tool'),
+            input: block.input ?? {},
+            running: false,
+          };
+          state.toolBlocks.set(tool.id, tool);
+          blocks.push(tool);
+          noteActivity(tool);
+        }
+      }
+    }
+    // A terminal stop reason is the per-message end the CLI also reports via
+    // turn_duration; older writers (and Claude Desktop) may only write this.
+    const stopReason = typeof message.stop_reason === 'string' ? message.stop_reason : null;
+    if (stopReason && TERMINAL_STOP_REASONS.has(stopReason) && modelName !== '<synthetic>') {
+      settleTurnEnded(state, true);
+    }
+    flushBlocks();
+    return;
+  }
+
+  // user rows: real prompts, slash commands, images or tool results
+  const parentId = typeof row.parentUuid === 'string' && row.parentUuid ? row.parentUuid : undefined;
+  if (typeof content === 'string') {
+    // A stopped turn writes this row in place of a prompt. It is not
+    // something the user said: mark the open turn cancelled and keep it out
+    // of the transcript.
+    if (isInterruptMarker(content)) {
+      markInterruptedTurn(state, row.interruptedByShutdown === true);
+      return;
+    }
+    const command = parseSlashCommand(content);
+    if (command) {
+      resetTurnPulse(state, timestamp);
+      state.messageCount++;
+      if (!state.firstUserText) state.firstUserText = command;
+      if (/^\/goal\s+clear\b/i.test(command)) state.goal = null;
+      if (state.collectItems) {
+        const id = String(row.uuid ?? `user-${state.index}`);
+        const item: Extract<Item, { kind: 'user' }> = {
+          kind: 'user',
+          id,
+          timestamp,
+          text: command,
+          ...(parentId ? { parentId } : {}),
+        };
+        if (/^\/compact(?:\s|$)/.test(command)) {
+          enterUserTurn(state, row, id, timestamp);
+          pushCompactCommandItem(state, item);
+        } else {
+          // No `/compact` row will follow; file a waiting marker before this
+          // prompt opens its own turn.
+          flushPendingCompact(state, false);
+          enterUserTurn(state, row, id, timestamp);
+          pushItem(state, item);
+        }
+      }
+      state.index++;
+      return;
+    }
+    // A task's wake-up row names the task it settles. It stays out of the
+    // conversation, but it is the only end-of-task signal an externally
+    // driven session writes. Settled tasks stay in `state.tasks` as history.
+    if (content.trimStart().startsWith('<task-notification>')) {
+      applyTaskNotification(state, content, timestamp);
+      resetTurnPulse(state, timestamp);
+    }
+    if (looksLikeInjectedContext(content)) {
+      if (isWakeUpNotice(content) && !content.trimStart().startsWith('<task-notification>')) {
+        resetTurnPulse(state, timestamp);
+      }
+      return;
+    }
+    resetTurnPulse(state, timestamp);
+    state.hasRealUserContent = true;
+    state.messageCount++;
+    if (!state.firstUserText) state.firstUserText = content;
+    if (state.collectItems) {
+      const id = String(row.uuid ?? `user-${state.index}`);
+      // A waiting compaction marker belongs above this prompt, not inside the
+      // turn it opens.
+      flushPendingCompact(state, false);
+      enterUserTurn(state, row, id, timestamp);
+      pushItem(state, {
+        kind: 'user',
+        id,
+        timestamp,
+        text: content,
+        ...(parentId ? { parentId } : {}),
+      });
+    }
+    state.index++;
+    return;
+  }
+
+  if (!Array.isArray(content)) return;
+  const texts: string[] = [];
+  const images: ImageRef[] = [];
+  let hasToolResult = false;
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as Record<string, unknown>;
+    if (block.type === 'tool_result') {
+      hasToolResult = true;
+      const toolUseId = String(block.tool_use_id ?? '');
+      const questionItem = state.questionItems.get(toolUseId);
+      if (questionItem) {
+        const parsed = parseQuestionAnswers(contentToText(block.content), questionItem.questions);
+        touchWeight(state, questionItem);
+        if (parsed.answers) questionItem.answers = parsed.answers;
+        if (parsed.annotations) questionItem.annotations = parsed.annotations;
+        if (parsed.skipped) questionItem.skipped = true;
+        // A denied AskUserQuestion comes back as an error result; the user
+        // cancelled or chose "Chat about this" rather than skipping a page.
+        if (block.is_error === true) questionItem.rejected = true;
+        continue;
+      }
+      const target = state.toolBlocks.get(toolUseId);
+      if (target) {
+        touchWeight(state, target);
+        target.result = clipMiddle(contentToText(block.content), 20000);
+        target.isError = block.is_error === true;
+        target.running = false;
+        if (Array.isArray(block.content)) {
+          const resultImages: ImageRef[] = [];
+          for (const part of block.content) {
+            if (!part || typeof part !== 'object') continue;
+            const imageBlock = part as Record<string, unknown>;
+            if (imageBlock.type !== 'image') continue;
+            const image = materializeImage(imageBlock);
+            if (image) resultImages.push(image);
+          }
+          if (resultImages.length > 0) target.images = resultImages;
+        }
+      }
+      // File-writing tools carry their patch on the result row; that is the
+      // only record of what this turn did after the working tree moves on.
+      if (target) {
+        // Results can land long after their turn closed (background Bash, a
+        // queued MCP call), so attribute them by the row's promptId rather
+        // than by whichever turn happens to be current now.
+        const resultPromptId = typeof row.promptId === 'string' ? row.promptId : null;
+        const owner = (resultPromptId ? state.promptTurns.get(resultPromptId) : undefined) ?? state.turnState.current;
+        const name = target.name;
+        if (name === 'Bash' || name.startsWith('mcp__')) {
+          // Shells and MCP servers can write files with no structured patch.
+          // The card stays accurate by marking the list as incomplete.
+          if (owner) {
+            state.turnOpaque.add(owner.id);
+            if (state.turnChanges.get(owner.id)?.size) recomputeTurnChanges(state, owner.id);
+          }
+        } else if (block.is_error !== true) {
+          const change = changeFromToolResult(name, row.toolUseResult);
+          if (change) applyTurnChange(state, owner ?? undefined, change);
+        }
+      }
+      // The result, not the call's input, says whether it moved to the
+      // background. This also catches Ctrl+B and async Agents whose input has
+      // no `run_in_background`.
+      if (target) {
+        const text = contentToText(block.content);
+        // A successful SendMessage starts a new run of an existing agent. The
+        // receipt time is what lets a later completion count as a new end.
+        if (target.name === 'SendMessage' && block.is_error !== true && timestamp) {
+          const input = target.input as Record<string, unknown> | null;
+          const to = input && typeof input.to === 'string' ? input.to : null;
+          if (to && isResumeAckText(text)) state.taskResumedAt.set(to, timestamp);
+        }
+        const launched = launchedTask(target.name, text);
+        if (launched) {
+          const info = taskCallInfo(target.input);
+          state.tasks.set(launched.taskId, {
+            taskId: launched.taskId,
+            taskType: launched.taskType,
+            description: info.description,
+            status: 'running',
+            toolUseId,
+            startedAt: timestamp,
+            ...(info.command ? { command: info.command } : {}),
+            ...(info.subagentType ? { subagentType: info.subagentType } : {}),
+          });
+          // Only a shell writes a meaningful output file for the exit marker.
+          if (launched.taskType === 'local_bash') {
+            const output = text.match(TASK_OUTPUT_RE)?.[1]?.replace(/\.$/, '');
+            if (output) state.taskOutputs.set(launched.taskId, output);
+          }
+          // A monitor has no output file of its own here; it names the time
+          // it will stop instead.
+          if (launched.taskType === 'monitor') {
+            const ttl = text.match(TASK_TTL_RE)?.[1];
+            if (ttl) {
+              const started = timestamp ? Date.parse(timestamp) : Number.NaN;
+              const base = Number.isFinite(started) ? started : Date.now();
+              state.taskExpiry.set(launched.taskId, base + Number(ttl) * 60_000);
+            }
+          }
+        }
+      }
+    } else if (block.type === 'text' && typeof block.text === 'string') {
+      texts.push(block.text);
+    } else if (block.type === 'image' && state.collectItems) {
+      const image = materializeImage(block);
+      if (image) images.push(image);
+    }
+  }
+  const joined = texts.join('\n').trim();
+  if (isInterruptMarker(joined)) {
+    markInterruptedTurn(state, row.interruptedByShutdown === true);
+    return;
+  }
+  const command = parseSlashCommand(joined);
+  const text = command ?? joined;
+  if (command && /^\/goal\s+clear\b/i.test(command)) state.goal = null;
+  if (!hasToolResult && (text || images.length > 0)) {
+    const realText = looksLikeInjectedContext(text) && !command ? '' : text;
+    if (!realText && images.length === 0) {
+      if (isWakeUpNotice(text)) resetTurnPulse(state, timestamp);
+      return;
+    }
+    resetTurnPulse(state, timestamp);
+    state.hasRealUserContent = true;
+    state.messageCount++;
+    if (!state.firstUserText) {
+      // An image-only message has no text to title the session with. Leave it
+      // empty so the interface supplies its own localized placeholder instead
+      // of the server baking in a Chinese one.
+      state.firstUserText = realText;
+    }
+    if (state.collectItems) {
+      const id = String(row.uuid ?? `user-${state.index}`);
+      const item: Extract<Item, { kind: 'user' }> = {
+        kind: 'user',
+        id,
+        timestamp,
+        text: realText,
+        ...(images.length > 0 ? { images } : {}),
+        ...(parentId ? { parentId } : {}),
+      };
+      if (command && /^\/compact(?:\s|$)/.test(command)) {
+        enterUserTurn(state, row, id, timestamp);
+        pushCompactCommandItem(state, item);
+      } else {
+        // No `/compact` row will follow; file a waiting marker before this
+        // prompt opens its own turn.
+        flushPendingCompact(state, false);
+        enterUserTurn(state, row, id, timestamp);
+        pushItem(state, item);
+      }
+    }
+    state.index++;
+  }
+}
+
+/** Turn the accumulated state into the shape the rest of the server expects. */
+/**
+ * The transcript may not carry a settlement notification (a killed process does
+ * not always write one). The task's output file does — its last line is the
+ * CLI's exit marker — and a monitor names its own expiry. Mark those tasks
+ * settled instead of dropping them: the tasks panel keeps the history.
+ *
+ * Only a detail read calls this. A summary/index read never needs output-file
+ * stats, and must not mutate the cached parse state on behalf of one request.
+ */
+function pruneSettledTasks(state: ParseState): void {
+  const now = Date.now();
+  for (const task of state.tasks.values()) {
+    if (task.status !== 'running') continue;
+    const expiry = state.taskExpiry.get(task.taskId);
+    if (expiry !== undefined && now > expiry) {
+      settleTaskRecord(state, task, 'completed', new Date(expiry).toISOString());
+      continue;
+    }
+    // An agent's output file is not a command stream; only shell and monitor
+    // tasks write the CLI's exit marker.
+    if (task.taskType !== 'local_bash' && task.taskType !== 'monitor') continue;
+    const file = state.taskOutputs.get(task.taskId);
+    if (!file) continue;
+    let tail = '';
+    let mtimeMs = now;
+    try {
+      const stat = statSync(file);
+      mtimeMs = stat.mtimeMs;
+      const size = stat.size;
+      const fd = openSync(file, 'r');
+      try {
+        const length = Math.min(size, 200);
+        const buffer = Buffer.alloc(length);
+        readSync(fd, buffer, 0, length, Math.max(0, size - length));
+        tail = buffer.toString('utf8');
+      } finally {
+        closeSync(fd);
+      }
+    } catch {
+      // No output file (yet, or any more): nothing to learn from it.
+      continue;
+    }
+    let match: RegExpExecArray | null = null;
+    for (const candidate of tail.matchAll(TASK_EXIT_RE)) match = candidate;
+    if (!match) continue;
+    const endedAt = new Date(mtimeMs).toISOString();
+    if (match[1] !== undefined) {
+      task.exitCode = Number(match[1]);
+      settleTaskRecord(state, task, task.exitCode === 0 ? 'completed' : 'failed', endedAt);
+    } else {
+      settleTaskRecord(state, task, 'stopped', endedAt);
+    }
+  }
+}
+
+/** Keep the task map bounded; running tasks are never evicted. */
+function trimTaskHistory(state: ParseState): void {
+  const settled = [...state.tasks.values()]
+    .filter((task) => task.status !== 'running')
+    .sort((a, b) => (a.endedAt ?? '').localeCompare(b.endedAt ?? ''));
+  for (const task of settled.slice(0, Math.max(0, settled.length - 100))) {
+    state.tasks.delete(task.taskId);
+    state.taskOutputs.delete(task.taskId);
+    state.taskExpiry.delete(task.taskId);
+  }
+}
+
+/** Running first, then settled newest-first; the panel's own order. */
+function taskSnapshot(state: ParseState): BackgroundTaskInfo[] | undefined {
+  if (state.tasks.size === 0) return undefined;
+  const running: BackgroundTaskInfo[] = [];
+  const settled: BackgroundTaskInfo[] = [];
+  for (const task of state.tasks.values()) {
+    (task.status === 'running' ? running : settled).push({ ...task });
+  }
+  settled.sort((a, b) => (b.endedAt ?? '').localeCompare(a.endedAt ?? ''));
+  const tasks = [...running, ...settled.slice(0, 100)];
+  return tasks.length > 0 ? tasks : undefined;
+}
+
+/**
+ * Text of the newest message on the active branch, for the phone's second
+ * line. Walking back from the leaf skips tool-only rows and metadata, and it
+ * costs only the tail between the leaf and the last row that carried text —
+ * the same rows a user would call "the last message".
+ */
+function latestMessagePreview(view: ResolvedView): string | undefined {
+  let cursor = view.leaf;
+  // A corrupt file could make the parent map cyclic; the bound keeps a bad
+  // input from hanging the whole server.
+  for (let hops = 0; cursor && hops < 200_000; hops += 1) {
+    const row = view.rows.get(cursor);
+    if (row && !row.isSidechain && row.preview && (row.isAssistant || row.isPrompt)) {
+      // The list reads like the rendered message, not its Markdown source.
+      const text = plainText(row.preview);
+      if (text) return truncate(text, 200);
+    }
+    cursor = view.parents.get(cursor) ?? null;
+  }
+  // After a compaction the leaf chain can be rewritten and stop reaching a
+  // row that carries text; the history still has the last assistant row. Only
+  // the cleared era is skipped — a message from a branch the user rewound away
+  // must not reappear as the list subtitle.
+  if (view.cleared) return undefined;
+  let best: { line: number; preview: string } | null = null;
+  for (const row of view.rows.values()) {
+    if (row.isSidechain || !row.preview || !(row.isAssistant || row.isPrompt)) continue;
+    if (best === null || row.line > best.line) best = { line: row.line, preview: row.preview };
+  }
+  if (!best) return undefined;
+  const text = plainText(best.preview);
+  return text ? truncate(text, 200) : undefined;
+}
+
+/**
+ * The list's "last updated": the latest human prompt, or the creation time
+ * when the transcript holds none. mtime is a non-empty fallback only — a
+ * resume rewrites `cost-state`/`mode` rows without new conversation content,
+ * and those writes must not reorder the sidebar.
+ */
+function sessionUpdatedAt(state: ParseState, mtimeMs: number): string {
+  const fallback = state.createdAt ?? new Date(mtimeMs).toISOString();
+  return state.lastPromptAt && state.lastPromptAt > fallback ? state.lastPromptAt : fallback;
+}
+
+function finishParse(
+  state: ParseState,
+  stat: { size: number; mtimeMs: number },
+  file: string,
+  id: string,
+  view: ResolvedView,
+): ParsedSession {
+  const projectPath = state.cwd || fallbackProjectPath(path.basename(path.dirname(file)));
+  if (state.collectItems) {
+    pruneSettledTasks(state);
+    trimTaskHistory(state);
+  }
+
+  // Claude Code only shows the newest recap; older ones remain in the file.
+  if (state.recaps.length > 1) {
+    const keep = state.recaps[state.recaps.length - 1]?.id;
+    for (let i = state.items.length - 1; i >= 0; i--) {
+      const item = state.items[i];
+      if (item.kind === 'recap' && item.id !== keep) state.items.splice(i, 1);
+    }
+  }
+  const contextDerived = state.lastUsage
+    ? contextFromUsage(
+        state.lastUsage.usage,
+        state.lastUsage.model,
+        state.lastUsage.timestamp,
+        reportedWindow(state.contextSnapshot, state.lastUsage.model ?? state.model),
+      )
+    : null;
+  const context = laterContext(state.contextSnapshot, contextDerived);
+  const preview = latestMessagePreview(view);
+  // A step describes the open turn only. Once the CLI stamped the end, the
+  // list shows the reply preview again — a stale tool name next to a stopped
+  // spinner reads as work that is still happening.
+  const activity = state.pulse.turnEnded ? null : state.lastActivity;
+
+  const lastTurn = state.turns[state.turns.length - 1];
+  const summary: SessionSummary = {
+    id,
+    projectId: projectIdFor(projectPath),
+    projectPath,
+    title: state.title || summarizeTitle(state.firstUserText),
+    createdAt: state.createdAt,
+    updatedAt: sessionUpdatedAt(state, stat.mtimeMs),
+    messageCount: state.messageCount,
+    model: state.model,
+    permissionMode: state.permissionMode,
+    planBaseMode: state.planBaseMode,
+    bypassAvailable: state.bypassAvailable,
+    costUsd: state.costUsd,
+    size: stat.size,
+    goal: state.goal,
+    context,
+    ...(preview ? { preview } : {}),
+    ...(activity ? { activity } : {}),
+    ...(state.pulse.turnEnded ? { turnEnded: true } : {}),
+    ...(lastTurn ? { lastTurnId: lastTurn.id } : {}),
+    ...(view.branches.length > 0 ? { branchCount: view.branches.length } : {}),
+  };
+
+  // A turn can be cancelled or run an opaque tool after its last recorded
+  // edit; both are facts about the list, so settle them once here.
+  for (const turn of state.turns) {
+    if (!turn.changes) continue;
+    const partial: TurnChangePartial[] = [];
+    if (state.turnOpaque.has(turn.id)) partial.push('opaque-tool');
+    if (turn.aborted) partial.push('interrupted');
+    const previous = turn.changes.partial ?? [];
+    if (partial.length !== previous.length || partial.some((item, i) => item !== previous[i])) {
+      // Incremental parsing only re-weighs mutated values; this replacement
+      // must count like every other one or the cached weight drifts.
+      touchWeight(state, turn);
+      turn.changes = { ...turn.changes, ...(partial.length > 0 ? { partial } : {}) };
+      if (partial.length === 0) delete turn.changes.partial;
+    }
+  }
+
+  const tasks = taskSnapshot(state);
+  return {
+    summary,
+    items: state.items,
+    turns: state.turns,
+    branches: view.branches,
+    pulse: state.pulse,
+    ...(tasks ? { tasks } : {}),
+    historyTruncated: view.historyTruncated,
+    substantive: state.hasRealUserContent || state.hasAssistantContent,
+  };
+}
+
+interface TranscriptCacheEntry {
+  file: string;
+  id: string;
+  includeSidechain: boolean;
+  size: number;
+  /**
+   * Retained size of the parsed objects, in bytes. Source bytes understate it
+   * badly (items, turns, tool payloads and the parent map all outlive the
+   * text), so the budget is charged against this instead.
+   */
+  weight: number;
+  mtimeMs: number;
+  /** Byte position just past the last consumed newline. */
+  offset: number;
+  /** Whether `offset` sits on a line boundary, so appending can resume there. */
+  endsWithNewline: boolean;
+  tail: Buffer;
+  state: ParseState;
+  consumedRows: number;
+  /** Lightweight DAG used to re-resolve the view on the next append. */
+  graph: ViewGraph;
+  /** The resolved view the cached items were built with. */
+  view: ResolvedView;
+}
+
+const transcriptCache = new Map<string, TranscriptCacheEntry>();
+const TRANSCRIPT_CACHE_LIMIT = 8;
+/** Parsed objects only; measured by `weighTranscript`, not by source bytes. */
+const TRANSCRIPT_CACHE_BYTES = 128 * 1024 * 1024;
+const TAIL_BYTES = 256;
+
+function trimTranscriptCache(): void {
+  while (transcriptCache.size > TRANSCRIPT_CACHE_LIMIT) {
+    const first = transcriptCache.keys().next().value;
+    if (first === undefined) break;
+    transcriptCache.delete(first);
+  }
+  let total = 0;
+  for (const entry of transcriptCache.values()) total += entry.weight;
+  while (total > TRANSCRIPT_CACHE_BYTES && transcriptCache.size > 1) {
+    const first = transcriptCache.keys().next().value;
+    if (first === undefined) break;
+    const removed = transcriptCache.get(first);
+    transcriptCache.delete(first);
+    total -= removed?.weight ?? 0;
+  }
+}
+
+/**
+ * Parsed-object weight the transcript cache holds for a file. The incremental
+ * path maintains this by delta, so a test can compare it with a full read of
+ * the same bytes.
+ */
+export function __transcriptWeightForTests(file: string): number | null {
+  return transcriptCache.get(file)?.weight ?? null;
+}
+
+function rememberParsed(
+  id: string,
+  cacheKey: string,
+  parsed: ParsedSession,
+  collectItems: boolean,
+  weight: number,
+): void {
+  summaryCache.set(id, {
+    key: cacheKey,
+    value: { summary: parsed.summary, substantive: parsed.substantive, pulse: parsed.pulse },
+  });
+  while (summaryCache.size > SUMMARY_CACHE_LIMIT) {
+    const first = summaryCache.keys().next().value;
+    if (first === undefined) break;
+    summaryCache.delete(first);
+  }
+  if (!collectItems) return;
+  // A detail entry holds the same items array the transcript entry does, so
+  // evicting the transcript frees nothing while this still points at it. It
+  // therefore carries the same weight and lives under the same byte budget.
+  detailCache.set(id, { key: cacheKey, value: parsed, weight });
+  let total = 0;
+  for (const entry of detailCache.values()) total += entry.weight ?? 0;
+  while (detailCache.size > DETAIL_CACHE_LIMIT) {
+    const first = detailCache.keys().next().value;
+    if (first === undefined) break;
+    const removed = detailCache.get(first);
+    detailCache.delete(first);
+    total -= removed?.weight ?? 0;
+  }
+  while (total > TRANSCRIPT_CACHE_BYTES && detailCache.size > 1) {
+    const first = detailCache.keys().next().value;
+    if (first === undefined) break;
+    const removed = detailCache.get(first);
+    detailCache.delete(first);
+    total -= removed?.weight ?? 0;
+  }
+}
+
+function weighTranscript(state: ParseState, view: ResolvedView, graphRows: number): number {
+  let total = 0;
+  for (const item of state.items) total += weighValue(item);
+  for (const turn of state.turns) total += weighValue(turn);
+  // Map entries are two string references plus bucket overhead.
+  total += view.parents.size * 96;
+  // One lightweight row per uuid; this is what lets an append re-resolve the
+  // view without re-reading the whole file.
+  total += graphRows * 160;
+  total += state.assistantMessageIds.size * 48;
+  total += state.toolBlocks.size * 64;
+  total += state.questionItems.size * 64;
+  return total;
+}
+
+function rememberTranscript(
+  file: string,
+  id: string,
+  stat: { size: number; mtimeMs: number },
+  includeSidechain: boolean,
+  state: ParseState,
+  graph: ViewGraph,
+  view: ResolvedView,
+  consumedRows: number,
+  endsWithNewline: boolean,
+): number {
+  const weight = weighTranscript(state, view, graph.rows.size);
+  transcriptCache.delete(file);
+  transcriptCache.set(file, {
+    file,
+    id,
+    includeSidechain,
+    size: stat.size,
+    weight,
+    mtimeMs: stat.mtimeMs,
+    offset: stat.size,
+    endsWithNewline,
+    tail: readTail(file, stat.size),
+    state,
+    consumedRows,
+    graph,
+    view,
+  });
+  trimTranscriptCache();
+  return weight;
+}
+
+function readTail(file: string, end: number): Buffer {
+  const length = Math.min(TAIL_BYTES, end);
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  const fd = openSync(file, 'r');
+  let total = 0;
+  try {
+    while (total < length) {
+      const read = readSync(fd, buffer, total, length - total, end - length + total);
+      if (read <= 0) break;
+      total += read;
+    }
+  } finally {
+    closeSync(fd);
+  }
+  // A short tail is still a valid tail; the caller compares lengths.
+  return total === length ? buffer : buffer.subarray(0, total);
+}
+
+/**
+ * Read `[from, size)` after proving the bytes before `from` are unchanged.
+ * A transcript is append-only in normal use, but a rewind or a fresh session
+ * that reused the id rewrites it — the tail check turns that into a full read
+ * instead of a silently corrupted parse.
+ */
+function readAppended(file: string, from: number, size: number, tail: Buffer): Buffer | null {
+  const length = size - from;
+  if (length <= 0) return null;
+  const fd = openSync(file, 'r');
+  try {
+    if (tail.length > 0) {
+      const actual = Buffer.allocUnsafe(tail.length);
+      const read = readSync(fd, actual, 0, tail.length, from - tail.length);
+      if (read !== tail.length || !actual.equals(tail)) return null;
+    }
+    const buffer = Buffer.allocUnsafe(length);
+    let total = 0;
+    while (total < length) {
+      const read = readSync(fd, buffer, total, length - total, from + total);
+      if (read <= 0) break;
+      total += read;
+    }
+    return total === length ? buffer : buffer.subarray(0, total);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function isAncestor(ancestor: string, node: string, parents: Map<string, string | null>): boolean {
+  let cursor: string | null = node;
+  // A corrupt file could make this cyclic; the bound keeps a bad input from
+  // hanging the whole server.
+  for (let hops = 0; cursor && hops < 200_000; hops += 1) {
+    if (cursor === ancestor) return true;
+    cursor = parents.get(cursor) ?? null;
+  }
+  return false;
+}
+
+function tryIncrementalParse(
+  file: string,
+  id: string,
+  stat: { size: number; mtimeMs: number },
+  includeSidechain: boolean,
+): { parsed: ParsedSession; weight: number } | null {
+  const cached = transcriptCache.get(file);
+  if (!cached) return null;
+  if (cached.includeSidechain !== includeSidechain) return null;
+  if (!cached.endsWithNewline) return null;
+  if (stat.size <= cached.size) return null;
+
+  const appended = readAppended(file, cached.offset, stat.size, cached.tail);
+  if (!appended) return null;
+  const text = appended.toString('utf8');
+  const lastNewline = text.lastIndexOf('\n');
+  if (lastNewline < 0) return null;
+  const complete = text.slice(0, lastNewline + 1);
+  const consumedBytes = Buffer.byteLength(complete, 'utf8');
+
+  const rows: RowEntry[] = [];
+  let line = cached.consumedRows;
+  for (const rawLine of complete.split('\n')) {
+    if (!rawLine.trim()) continue;
+    try {
+      rows.push({ row: JSON.parse(rawLine) as Record<string, unknown>, line });
+      line += 1;
+    } catch {
+      // A half-written line stays for the next append.
+    }
+  }
+  if (rows.length === 0) return null;
+  // A compaction can rewrite branch semantics (and its seam walks backwards
+  // through the file), so the cheap path does not apply.
+  if (rows.some((entry) => isCompactBoundary(entry.row))) return null;
+  // Re-resolve the view on a lightweight copy of the graph. Appending can
+  // move the leaf forward (a new turn), but must never switch branches: a
+  // rewind or a sibling branch needs the full read to rebuild every item.
+  const graph: ViewGraph = {
+    rows: new Map(cached.graph.rows),
+    checkpoints: [...cached.graph.checkpoints],
+    boundaries: [...cached.graph.boundaries],
+  };
+  for (const entry of rows) appendViewRow(graph, entry);
+  const view = resolveView(graph, { agent: includeSidechain });
+  if (!view.leaf) return null;
+  // A cached empty view cannot be extended incrementally: rows that were
+  // inactive before (metadata, an old turn the new checkpoint promotes) would
+  // need to be re-consumed, and the append path only replays the new rows.
+  if (!cached.view.leaf) return null;
+  if (!isAncestor(cached.view.leaf, view.leaf, view.parents)) {
+    return null;
+  }
+  for (const uuid of cached.view.history) {
+    if (!view.history.has(uuid)) return null;
+  }
+  // The append may only *extend* the displayed history with rows from this
+  // append. A checkpoint that promotes an existing row, or D1 picking an older
+  // row, changes what the old rows mean and needs a full rebuild.
+  const appendedUuids = new Set<string>();
+  for (const entry of rows) {
+    if (typeof entry.row.uuid === 'string') appendedUuids.add(entry.row.uuid);
+  }
+  for (const uuid of view.history) {
+    if (!cached.view.history.has(uuid) && !appendedUuids.has(uuid)) return null;
+  }
+  // A child row can be written before its parent (A18). If an existing row's
+  // parent arrives in this append, the child may flip from inactive to active
+  // without being in the chain — and the append path would not re-consume it.
+  for (const row of cached.graph.rows.values()) {
+    if (row.parent !== null && appendedUuids.has(row.parent)) return null;
+  }
+
+  // `cached.state` is shared with the cache, and consuming mutates it in place.
+  // If a row throws halfway through, the state is neither the old transcript
+  // nor the new one: drop the entry so the caller rebuilds it in full instead
+  // of replaying the same rows on the next request.
+  const state = cached.state;
+  const itemsBefore = state.items.length;
+  const turnsBefore = state.turns.length;
+  const messageIdsBefore = state.assistantMessageIds.size;
+  const toolBlocksBefore = state.toolBlocks.size;
+  const questionItemsBefore = state.questionItems.size;
+  const parentsBefore = cached.view.parents.size;
+  const graphRowsBefore = cached.graph.rows.size;
+  const addedItems: Item[] = [];
+  const addedTurns: TurnInfo[] = [];
+  const pending = new Map<object, number>();
+  state.pendingWeights = pending;
+  let parsed: ParsedSession;
+  try {
+    for (const entry of rows) consumeEntry(state, entry, view);
+    // Weigh before `finishParse`, which drops older recaps and shifts indices.
+    for (let i = itemsBefore; i < state.items.length; i += 1) addedItems.push(state.items[i]);
+    for (let i = turnsBefore; i < state.turns.length; i += 1) addedTurns.push(state.turns[i]);
+    parsed = finishParse(state, stat, file, id, view);
+  } catch {
+    transcriptCache.delete(file);
+    return null;
+  } finally {
+    state.pendingWeights = null;
+  }
+
+  // Only the rows just consumed need weighing. Re-walking the whole transcript
+  // would make every append O(history) and give back what this path saves.
+  let weight = cached.weight;
+  for (const item of addedItems) weight += weighValue(item);
+  for (const turn of addedTurns) weight += weighValue(turn);
+  // Rows also fill in objects that were already there (a split assistant row,
+  // a tool result, question answers, the open turn). Those were weighed once
+  // before their first mutation, so the difference is what they now add.
+  // Objects this append created are already weighed in full; anything older
+  // contributes only its delta. A tool block counts as created here even when
+  // it lands inside an older item (the transcript splits one message across
+  // rows, so a tool_use can join an item from an earlier append), and its
+  // weight already reaches the total through that item's delta — counting its
+  // own delta as well would add the result twice.
+  const fresh = new Set<object>(addedTurns);
+  for (const item of addedItems) fresh.add(item);
+  const blocks = [...state.toolBlocks.values()];
+  for (let i = toolBlocksBefore; i < blocks.length; i += 1) fresh.add(blocks[i]!);
+  for (const [value, before] of pending) {
+    if (fresh.has(value)) continue;
+    weight += weighValue(value) - before;
+  }
+  // Per-entry overhead of the index maps, counted the same way `weighTranscript`
+  // counts them so an appended transcript weighs what a full read would.
+  weight += (view.parents.size - parentsBefore) * 96;
+  weight += (graph.rows.size - graphRowsBefore) * 160;
+  weight += (state.assistantMessageIds.size - messageIdsBefore) * 48;
+  weight += (state.toolBlocks.size - toolBlocksBefore) * 64;
+  weight += (state.questionItems.size - questionItemsBefore) * 64;
+
+  const nextOffset = cached.offset + consumedBytes;
+  transcriptCache.delete(file);
+  transcriptCache.set(file, {
+    ...cached,
+    size: stat.size,
+    weight,
+    mtimeMs: stat.mtimeMs,
+    offset: nextOffset,
+    endsWithNewline: true,
+    tail: readTail(file, nextOffset),
+    state,
+    consumedRows: line,
+    graph,
+    view,
+  });
+  trimTranscriptCache();
+  return { parsed, weight };
+}
+
+export function parseSessionFile(file: string, id: string, collectItems = true, includeSidechain = false): ParseResult {
+  const stat = statSync(file);
+  const cacheKey = `${stat.mtimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
+  const detail = detailCache.get(id);
+  if (collectItems && detail && detail.key === cacheKey) {
+    detailCache.delete(id);
+    detailCache.set(id, detail);
+    return { ...detail.value, goal: detail.value.summary.goal ?? null };
+  }
+  const summaryCached = summaryCache.get(id);
+  if (!collectItems && summaryCached && summaryCached.key === cacheKey) {
+    summaryCache.delete(id);
+    summaryCache.set(id, summaryCached);
+    const cached = summaryCached.value;
+    return {
+      summary: cached.summary,
+      items: [],
+      turns: [],
+      branches: [],
+      pulse: cached.pulse,
+      goal: cached.summary.goal ?? null,
+      substantive: cached.substantive,
+    };
+  }
+
+  // The transcript was read before and the file only grew: consume the new
+  // rows instead of re-parsing (and re-sending) the whole conversation.
+  if (collectItems) {
+    const incremental = tryIncrementalParse(file, id, stat, includeSidechain);
+    if (incremental) {
+      rememberParsed(id, cacheKey, incremental.parsed, true, incremental.weight);
+      return { ...incremental.parsed, goal: incremental.parsed.summary.goal ?? null };
+    }
+  }
+
+  const { parsed, weight } = parseFresh(file, id, stat, collectItems, includeSidechain, true);
+  rememberParsed(id, cacheKey, parsed, collectItems, weight);
+  return { ...parsed, goal: parsed.summary.goal ?? null };
+}
+
+/**
+ * A full read with no cache reads. `parseSessionFile` calls this after its
+ * caches miss; the read model's worker calls it with `remember = false`,
+ * because a worker that retained parsed transcripts would multiply the main
+ * process's cache budget by the pool size.
+ */
+function parseFresh(
+  file: string,
+  id: string,
+  stat: { size: number; mtimeMs: number },
+  collectItems: boolean,
+  includeSidechain: boolean,
+  remember: boolean,
+): { parsed: ParsedSession; weight: number } {
+  const raw = readFileSync(file, 'utf8');
+  // The CLI appends while this runs, so the file can grow between `statSync`
+  // and `readFileSync`. `raw` is what was actually parsed: cache its byte
+  // length as the offset, or the next append would re-consume the extra rows
+  // and duplicate them in the transcript.
+  const parsedStat = { size: Buffer.byteLength(raw, 'utf8'), mtimeMs: stat.mtimeMs };
+
+  // Parse once so we can reconstruct the active branch. A transcript can keep
+  // rows from an older /rewind or /branch; `last-prompt.leafUuid` points at the
+  // current leaf, and only its ancestors (plus rows appended after it) belong
+  // to what the CLI shows now.
+  const rows: RowEntry[] = [];
+  for (const line of raw.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      rows.push({ row: JSON.parse(line) as Record<string, unknown>, line: rows.length });
+    } catch {
+      // Skip a half-written line.
+    }
+  }
+
+  const graph = buildViewGraph(rows);
+  const view = resolveView(graph, { agent: includeSidechain });
+
+  const state = createParseState(collectItems, includeSidechain);
+  for (const entry of rows) {
+    consumeEntry(state, entry, view);
+  }
+  const parsed = finishParse(state, parsedStat, file, id, view);
+
+  const weight =
+    remember && collectItems
+      ? rememberTranscript(file, id, parsedStat, includeSidechain, state, graph, view, rows.length, raw.endsWith('\n'))
+      : 0;
+  return { parsed, weight };
+}
+
+/**
+ * What the read model needs from one file: the summary every list query uses,
+ * and (for a visible project) the text units search reads. No cache is touched
+ * in either direction — the caller owns the projection.
+ */
+export interface IndexParseResult {
+  summary: SessionSummary;
+  substantive: boolean;
+  units: SearchUnit[] | null;
+  /** Turn boundary for the external-turn tracker; no wire cost. */
+  pulse: SessionPulse;
+}
+
+export function parseForIndex(
+  file: string,
+  id: string,
+  collectText: boolean,
+  includeSidechain = false,
+): IndexParseResult {
+  const stat = statSync(file);
+  const { parsed } = parseFresh(file, id, stat, collectText, includeSidechain, false);
+  return {
+    summary: parsed.summary,
+    substantive: parsed.substantive,
+    units: collectText ? extractUnits(parsed.items) : null,
+    pulse: { ...parsed.pulse, messageCount: parsed.summary.messageCount },
+  };
+}
+
+/** Whether the transcript root can be listed at all. A missing/unreadable root
+ * is not an empty corpus: callers must skip deletion passes in that case. */
+export function sessionsRootReadable(): boolean {
+  try {
+    readdirSync(CLAUDE_PROJECTS_DIR);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface SessionScan {
+  files: { file: string; id: string; mtimeMs: number; size: number }[];
+  /** Project directories that exist but could not be listed. */
+  unreadableDirs: Set<string>;
+}
+
+/**
+ * Enumerate transcripts and report which project directories could not be
+ * read. A directory that fails `readdir` is not empty: callers must not delete
+ * the sessions it holds just because they are missing from this scan.
+ */
+export function sessionScan(): SessionScan {
+  const unreadableDirs = new Set<string>();
+  if (!existsSync(CLAUDE_PROJECTS_DIR)) return { files: [], unreadableDirs };
+  let dirs: Dirent[] | null = null;
+  try {
+    dirs = readdirSync(CLAUDE_PROJECTS_DIR, { withFileTypes: true });
+  } catch {
+    unreadableDirs.add(CLAUDE_PROJECTS_DIR);
+    return { files: [], unreadableDirs };
+  }
+  const out: { file: string; id: string; mtimeMs: number; size: number }[] = [];
+  for (const dir of dirs) {
+    if (!dir.isDirectory()) continue;
+    const dirPath = path.join(CLAUDE_PROJECTS_DIR, dir.name);
+    let files: string[] = [];
+    try {
+      files = readdirSync(dirPath).filter((f) => f.endsWith('.jsonl'));
+    } catch {
+      unreadableDirs.add(dirPath);
+      continue;
+    }
+    for (const file of files) {
+      const full = path.join(dirPath, file);
+      let mtimeMs = 0;
+      let size = 0;
+      try {
+        const stat = statSync(full);
+        mtimeMs = stat.mtimeMs;
+        size = stat.size;
+      } catch {
+        continue;
+      }
+      out.push({ file: full, id: file.slice(0, -'.jsonl'.length), mtimeMs, size });
+    }
+  }
+  // Claude Code treats the id as the identity; keep the newest physical copy
+  // when a project was moved or copied.
+  const byId = new Map<string, { file: string; id: string; mtimeMs: number; size: number }>();
+  for (const entry of out) {
+    const current = byId.get(entry.id);
+    if (!current || entry.mtimeMs > current.mtimeMs) byId.set(entry.id, entry);
+  }
+  return { files: [...byId.values()], unreadableDirs };
+}
+
+/** The physical file for a session id, without parsing anything. */
+export function findSessionFile(id: string): string | null {
+  const entry = sessionScan().files.find((item) => item.id === id);
+  return entry?.file ?? null;
+}
+
+/** A real prompt starts a new turn; tool results and metadata rows do not. */
+export function isPromptRow(row: Record<string, unknown>): boolean {
+  if (row.type !== 'user') return false;
+  if (row.isMeta === true || row.isCompactSummary === true) return false;
+  const message = row.message as Record<string, unknown> | undefined;
+  const content = message?.content;
+  if (typeof content === 'string') {
+    if (!content.trim()) return false;
+    // A slash command is a prompt the reader typed, in either row order; it
+    // feeds the list's last-prompt clock just like a plain message.
+    return parseSlashCommand(content) !== null || !looksLikeInjectedContext(content);
+  }
+  if (!Array.isArray(content)) return false;
+  let hasToolResult = false;
+  let hasPrompt = false;
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as Record<string, unknown>;
+    if (block.type === 'tool_result') hasToolResult = true;
+    else if (block.type === 'image') hasPrompt = true;
+    else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+      hasPrompt = true;
+    }
+  }
+  return !hasToolResult && hasPrompt;
+}
+
+export function invalidateSession(id: string): void {
+  detailCache.delete(id);
+  summaryCache.delete(id);
+  for (const [file, entry] of transcriptCache) {
+    if (entry.id === id) transcriptCache.delete(file);
+  }
+}
+
+/** Test hook: cache identity without exposing the maps themselves. */
+export function __cachedSummaryKeyForTests(id: string): string | null {
+  return summaryCache.get(id)?.key ?? null;
+}

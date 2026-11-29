@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 安全漏洞
+    url: https://github.com/nfreeness/hermit/security/advisories/new
+    about: 请走私密报告，不要开公开 issue

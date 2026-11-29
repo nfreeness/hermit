@@ -1,0 +1,47 @@
+{
+  "name": "@hermit/web",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node tokens/build.mjs && vite",
+    "tokens": "node tokens/build.mjs",
+    "check:shape": "node scripts/check-shape.mjs",
+    "check:scrollbar": "node scripts/check-scrollbar.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
+    "build": "node tokens/build.mjs && node scripts/check-shape.mjs && node scripts/check-scrollbar.mjs && node scripts/check-i18n.mjs && tsc --noEmit && vite build",
+    "build:watch": "node tokens/build.mjs && vite build --watch --clearScreen false",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@floating-ui/react-dom": "^2.1.9",
+    "@hermit/protocol": "workspace:*",
+    "@lexical/react": "^0.49.0",
+    "@lingui/core": "^6.12.0",
+    "@lingui/react": "^6.12.0",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
+    "diff": "^9.0.0",
+    "lexical": "^0.49.0",
+    "lowlight": "^3.3.0",
+    "lucide-react": "^1.76.0",
+    "qrcode": "^1.5.4",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "react-markdown": "^10.1.0",
+    "rehype-highlight": "^7.0.2",
+    "remark-gfm": "^4.0.0"
+  },
+  "devDependencies": {
+    "@lingui/cli": "^6.12.0",
+    "@lingui/format-po": "^6.12.0",
+    "@lingui/vite-plugin": "^6.12.0",
+    "@types/qrcode": "^1.5.6",
+    "@types/react": "^19.0.7",
+    "@types/react-dom": "^19.0.3",
+    "@vitejs/plugin-react": "^6.3.0",
+    "style-dictionary": "^5.8.0",
+    "typescript": "^5.7.3",
+    "vite": "^8.3.8"
+  }
+}

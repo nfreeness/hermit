@@ -1,0 +1,120 @@
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import type { ImageMediaType, ImageRef, ServerErrorCode } from '@hermit/protocol';
+import { ATTACHMENTS_DIR, ensureStateDir } from '../config.js';
+import { attachmentUrl } from '../http/attachment-signature.js';
+
+const MAX_BYTES = 10 * 1024 * 1024;
+const ID_PATTERN = /^[a-f0-9]{64}$/;
+
+export function sniffImageType(buffer: Buffer): ImageMediaType | null {
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47 &&
+    buffer[4] === 0x0d &&
+    buffer[5] === 0x0a &&
+    buffer[6] === 0x1a &&
+    buffer[7] === 0x0a
+  ) {
+    return 'image/png';
+  }
+  if (buffer.length >= 6 && buffer.subarray(0, 4).toString('ascii') === 'GIF8') {
+    return 'image/gif';
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function attachmentPath(id: string): string {
+  return path.join(ATTACHMENTS_DIR, id);
+}
+
+function ensureDir(): void {
+  ensureStateDir();
+  if (!existsSync(ATTACHMENTS_DIR)) mkdirSync(ATTACHMENTS_DIR, { recursive: true, mode: 0o700 });
+}
+
+function refFor(id: string, mediaType: ImageMediaType, byteLength: number, name?: string): ImageRef {
+  return {
+    id,
+    url: attachmentUrl(id),
+    mediaType,
+    byteLength,
+    ...(name ? { name } : {}),
+  };
+}
+
+interface SaveResult {
+  image?: ImageRef;
+  error?: string;
+  code?: ServerErrorCode;
+}
+
+export function saveAttachmentBuffer(buffer: Buffer, name?: string): SaveResult {
+  if (!buffer.length) return { error: '图片为空', code: 'image_empty' };
+  if (buffer.length > MAX_BYTES) {
+    return { error: '单张图片不能超过 10MB', code: 'image_too_large' };
+  }
+  const mediaType = sniffImageType(buffer);
+  if (!mediaType) {
+    return { error: '只支持 jpeg/png/gif/webp 图片', code: 'image_type_unsupported' };
+  }
+  ensureDir();
+  const id = createHash('sha256').update(buffer).digest('hex');
+  const file = attachmentPath(id);
+  if (!existsSync(file)) writeFileSync(file, buffer, { mode: 0o600 });
+  return { image: refFor(id, mediaType, buffer.length, name) };
+}
+
+export function saveAttachmentBase64(base64: string, mediaTypeHint?: string, name?: string): ImageRef | null {
+  let buffer: Buffer;
+  try {
+    buffer = Buffer.from(base64, 'base64');
+  } catch {
+    return null;
+  }
+  if (!buffer.length || buffer.length > MAX_BYTES) return null;
+  const mediaType = sniffImageType(buffer);
+  if (!mediaType) return null;
+  if (mediaTypeHint && mediaType !== mediaTypeHint) {
+    // Trust the magic bytes; the hint is only advisory.
+  }
+  ensureDir();
+  const id = createHash('sha256').update(buffer).digest('hex');
+  const file = attachmentPath(id);
+  if (!existsSync(file)) writeFileSync(file, buffer, { mode: 0o600 });
+  return refFor(id, mediaType, buffer.length, name);
+}
+
+export function readAttachment(id: string): { buffer: Buffer; mediaType: ImageMediaType } | null {
+  if (!ID_PATTERN.test(id)) return null;
+  const file = attachmentPath(id);
+  if (!existsSync(file)) return null;
+  try {
+    const buffer = readFileSync(file);
+    const mediaType = sniffImageType(buffer);
+    if (!mediaType) return null;
+    return { buffer, mediaType };
+  } catch {
+    return null;
+  }
+}
+
+export function attachmentById(id: string): ImageRef | null {
+  const read = readAttachment(id);
+  if (!read) return null;
+  return refFor(id, read.mediaType, read.buffer.length);
+}

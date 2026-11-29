@@ -1,0 +1,784 @@
+import type {
+  AgentBackend,
+  AttachmentUpload,
+  Capabilities,
+  ClaudeSettingsScope,
+  ClaudeExtensions,
+  ClaudeExtensionsOverview,
+  ClaudeSettingsSnapshot,
+  CostPeriodKind,
+  CostStatus,
+  CostSummary,
+  EffortLevel,
+  ExtensionToggleRequest,
+  ExtensionUninstallRequest,
+  FileContent,
+  FileListing,
+  FileSearchResult,
+  FsListing,
+  GitDiff,
+  GitStatus,
+  ImageRef,
+  PlanUsageSnapshot,
+  Preferences,
+  ProjectInfo,
+  SessionDetail,
+  SessionDetailDelta,
+  SessionSearchResponse,
+  SessionSummary,
+  ShortcutPatch,
+  SidebarCommand,
+  SkillContent,
+  SubagentDetail,
+  SubagentInfo,
+  SystemPromptDetail,
+  SystemPromptInfo,
+  SystemPromptsResponse,
+  TaskOutput,
+  TurnFileDiff,
+} from '@hermit/protocol';
+import { clearTokenFromNative, saveTokenToNative } from './mobile';
+import { t } from '@lingui/core/macro';
+import { errorText } from './i18n/server-errors';
+
+const TOKEN_KEY = 'hermit.token';
+const CLIENT_KEY = 'hermit.client-id';
+
+/**
+ * Identifies this tab to the server so a settings write it made is not handed
+ * back to it as a change from elsewhere. Kept in `sessionStorage`: a reload
+ * keeps the same identity, a second tab gets its own.
+ */
+export const clientId: string = (() => {
+  try {
+    const existing = sessionStorage.getItem(CLIENT_KEY);
+    if (existing) return existing;
+    const bytes = crypto.getRandomValues(new Uint8Array(9));
+    const created = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+    sessionStorage.setItem(CLIENT_KEY, created);
+    return created;
+  } catch {
+    // Blocked storage: the id only saves a redundant refetch, so an ephemeral
+    // value is enough.
+    return Math.random().toString(36).slice(2, 14);
+  }
+})();
+
+/** The native shell's token bridge; absent in a plain browser. */
+interface DesktopTokenBridge {
+  getToken?: () => string;
+  /** Read the shell's key file again; used after a rotation closed the socket. */
+  refreshToken?: () => string;
+  onTokenChange?: (listener: (token: string) => void) => () => void;
+}
+
+function desktopTokenBridge(): DesktopTokenBridge | null {
+  const bridge = (window as unknown as { hermitDesktop?: DesktopTokenBridge }).hermitDesktop;
+  return bridge && typeof bridge.getToken === 'function' ? bridge : null;
+}
+
+/**
+ * A desktop page clears the key for this window only; the file the shell owns
+ * is still the source. `null` means "ask the shell", `''` means "this window
+ * has no key".
+ */
+let desktopTokenOverride: string | null = null;
+
+export function getToken(): string {
+  const desktop = desktopTokenBridge();
+  if (desktop) {
+    if (desktopTokenOverride !== null) return desktopTokenOverride;
+    try {
+      return desktop.getToken?.() ?? '';
+    } catch {
+      return '';
+    }
+  }
+  try {
+    return localStorage.getItem(TOKEN_KEY) || '';
+  } catch {
+    // Storage can be blocked outright (Safari's block-all-cookies, a sandboxed
+    // frame). That is "no token", not a crash on the pairing page.
+    return '';
+  }
+}
+
+/**
+ * Everything derived from this browser's key — the cache scope, the sockets —
+ * has to drop what it held for the old one. Registered by the modules that own
+ * that state so a key change anywhere is handled once.
+ */
+const tokenListeners = new Set<() => void>();
+
+/**
+ * Ask the desktop shell to read its key file again. A rotation writes a new
+ * key and closes the socket with 4001; without this the window would sit on
+ * the token gate even though the shell already knows the replacement.
+ */
+export function refreshDesktopToken(): string | null {
+  const bridge = (window as unknown as { hermitDesktop?: DesktopTokenBridge }).hermitDesktop;
+  if (!bridge || typeof bridge.refreshToken !== 'function') return null;
+  try {
+    const token = bridge.refreshToken() || '';
+    desktopTokenOverride = null;
+    return token || null;
+  } catch {
+    return null;
+  }
+}
+
+export function onTokenChange(listener: () => void): void {
+  tokenListeners.add(listener);
+}
+
+/**
+ * Store or clear this browser's key. Returns false when storage refused the
+ * write (quota, storage blocked outright): a caller that just received a
+ * one-time key must know, because that response is the only copy of it.
+ */
+export function setToken(token: string): boolean {
+  const previous = getToken();
+  const desktop = desktopTokenBridge();
+  if (desktop) {
+    // The shell owns the canonical key; this window only overrides it. A
+    // reload asks the shell again, which is also how a rotation reaches us.
+    desktopTokenOverride = token;
+  } else {
+    try {
+      if (token) localStorage.setItem(TOKEN_KEY, token);
+      else localStorage.removeItem(TOKEN_KEY);
+    } catch {
+      return false;
+    }
+  }
+  if (previous !== token) {
+    // In a native shell the server profile owns the canonical copy; keep it in
+    // step with pairing, pasted-token and revocation paths.
+    if (typeof location !== 'undefined') {
+      if (token) saveTokenToNative(location.origin, token);
+      else clearTokenFromNative(location.origin);
+    }
+    for (const listener of tokenListeners) {
+      try {
+        listener();
+      } catch {
+        // A listener must never break pairing, which is the only way back in.
+      }
+    }
+  }
+  return true;
+}
+
+export class UnauthorizedError extends Error {}
+
+export class ApiError extends Error {
+  status: number;
+  /** The server's structured body, which carries versions on a 409. */
+  body?: Record<string, unknown>;
+  constructor(message: string, status: number, body?: Record<string, unknown>) {
+    super(message);
+    this.status = status;
+    this.body = body;
+  }
+}
+
+async function parseError(response: Response): Promise<never> {
+  let message = t`请求失败 (${response.status})`;
+  let body: Record<string, unknown> | undefined;
+  try {
+    body = (await response.json()) as Record<string, unknown>;
+    if (typeof body?.error === 'string') {
+      message = errorText(body.code, body.error, typeof body.detail === 'string' ? body.detail : undefined);
+    }
+  } catch {
+    /* ignore */
+  }
+  if (response.status === 401) throw new UnauthorizedError('unauthorized');
+  throw new ApiError(message, response.status, body);
+}
+
+/**
+ * A GET that may be answered with `304 Not Modified`. `data` is null exactly
+ * then: the caller already holds the body that produced `etag`.
+ */
+interface CachedResult<T> {
+  data: T | null;
+  etag: string | null;
+  /** Read-model progress at the moment this body was produced. */
+  index: IndexHeader | null;
+}
+
+/**
+ * The `X-Hermit-Index` header: a list response built while `building` is set
+ * is partial, and the client merges it with what it already has instead of
+ * replacing (or caching) it.
+ */
+export interface IndexHeader {
+  epoch: number;
+  building: boolean;
+  phase: 'summary' | 'text' | 'idle';
+  ready: boolean;
+}
+
+function parseIndexHeader(value: string | null): IndexHeader | null {
+  if (!value) return null;
+  const epoch = /(?:^|;)epoch=(\d+)/.exec(value)?.[1];
+  const building = /(?:^|;)building=([01])/.exec(value)?.[1];
+  const phase = /(?:^|;)phase=(summary|text|idle)/.exec(value)?.[1];
+  const ready = /(?:^|;)ready=([01])/.exec(value)?.[1];
+  if (!epoch || building === undefined || !phase || ready === undefined) return null;
+  return {
+    epoch: Number(epoch),
+    building: building === '1',
+    phase: phase as IndexHeader['phase'],
+    ready: ready === '1',
+  };
+}
+
+async function requestCached<T>(path: string, etag: string | null, signal?: AbortSignal): Promise<CachedResult<T>> {
+  const token = getToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (etag) headers.set('If-None-Match', etag);
+  const response = await fetch(path, { headers, signal });
+  const index = parseIndexHeader(response.headers.get('x-hermit-index'));
+  if (response.status === 304) return { data: null, etag, index };
+  if (!response.ok) await parseError(response);
+  return {
+    data: (await response.json()) as T,
+    etag: response.headers.get('etag'),
+    index,
+  };
+}
+
+async function requestWithIndex<T>(
+  path: string,
+  signal?: AbortSignal,
+): Promise<{ data: T; index: IndexHeader | null }> {
+  const token = getToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  const response = await fetch(path, { headers, signal });
+  if (!response.ok) await parseError(response);
+  return {
+    data: (await response.json()) as T,
+    index: parseIndexHeader(response.headers.get('x-hermit-index')),
+  };
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getToken();
+  const headers = new Headers(init?.headers);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (init?.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('X-Hermit-Client', clientId);
+
+  const response = await fetch(path, { ...init, headers });
+  if (!response.ok) await parseError(response);
+  if (response.status === 204) return undefined as T;
+  return (await response.json()) as T;
+}
+
+/** What every settings write returns: the file as written, and its new version. */
+interface ClaudeSettingsWriteResult {
+  ok: true;
+  path: string;
+  settings: Record<string, unknown>;
+  /** Fingerprint of the bytes now on disk, usable as the next `ifVersion`. */
+  version?: string | null;
+  /** The CLI could not verify the write; the client words the warning. */
+  unverified?: boolean;
+}
+
+/** Mirrors `server/src/http/api.ts` `/api/dev`. */
+export interface DevStatus {
+  /** The persisted switch. */
+  shareData: boolean;
+  /** What this process actually booted with. */
+  applied: boolean;
+  /** The switch changed since boot; restart the dev server to apply it. */
+  restartRequired: boolean;
+  /** `HERMIT_DATA_DIR` is set, so the switch has no effect. */
+  overriddenByEnv: boolean;
+  dataDir: string;
+  productionDataDir: string;
+}
+
+interface MetaInfo {
+  tokenRequired: boolean;
+  home: string;
+  projectsDir: string;
+  version: number | string;
+  port: number;
+  agentSdkVersion?: string;
+}
+
+/** Mirrors `server/src/http/remote.ts`; the server probes, the UI only shows. */
+export interface RemoteStatus {
+  owner: string;
+  port: number;
+  /** The server only listens on loopback; no other device can reach it. */
+  loopbackOnly: boolean;
+  tailscale: {
+    installed: boolean;
+    online: boolean;
+    ip4?: string;
+    ip6?: string;
+    dnsName?: string;
+  };
+  https: {
+    available: boolean;
+    origin?: string;
+    /** A serve rule that still names the host this node had before a rename. */
+    staleHost?: string;
+  };
+  http: {
+    available: boolean;
+    origin?: string;
+    /** Why there is no direct address, when there is none. */
+    reason?: 'loopback' | 'bound' | 'not-allowed';
+  };
+  /**
+   * A public entry (Funnel or `HERMIT_PUBLIC_ORIGINS`). `enabled` is
+   * fail-closed: it can be true while `probeOk` is false, which means the CLI
+   * could not prove Funnel is off.
+   */
+  funnel: { enabled: boolean; origin?: string; probeOk: boolean };
+  /** Whether a six-digit code alone is accepted right now. */
+  pairing: { secretRequired: boolean };
+}
+
+/** A paired key, as the settings page shows it. Mirrors `state/devices.ts`. */
+export interface DeviceInfo {
+  id: string;
+  label: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  online: boolean;
+  /** Connected *and* in the foreground; a locked phone is online but not this. */
+  visible: boolean;
+  /** Source address the server saw; null on records from before it kept one. */
+  address: string | null;
+  /** Paired from this machine. */
+  local: boolean;
+  /** What the user agent claimed; null when the device sent none. */
+  platform: string | null;
+  browser: string | null;
+  /** Tailscale peer name and OS, when the source address belongs to one. */
+  host: string | null;
+  os: string | null;
+  /** Live sockets authorized by this key. */
+  connections: number;
+}
+
+interface DevicesResponse {
+  devices: DeviceInfo[];
+}
+
+export interface PairingCode {
+  code: string;
+  /**
+   * Required while the public entry is on. The QR code carries it; six digits
+   * alone are refused when anyone on the internet can reach this server.
+   */
+  secret: string;
+  /** Whether the panel must say "scan the QR code" instead of "type the code". */
+  secretRequired: boolean;
+  formatted: string;
+  /** Server clock; a device created at or after this came from this code. */
+  createdAt: string;
+  expiresAt: string;
+}
+
+export const api = {
+  meta: () => request<MetaInfo>('/api/meta'),
+  /** Local only. Each paired device has its own key. */
+  devices: () => request<DevicesResponse>('/api/devices'),
+  /** Any key may read its own row — a phone's settings page names itself. */
+  deviceSelf: () => request<{ device: DeviceInfo | null }>('/api/devices/self'),
+  /** Local only. Five minutes, one code at a time, one use. */
+  createPairingCode: () => request<PairingCode>('/api/devices/pair-code', { method: 'POST' }),
+  /** Cancelling the panel spends the code now instead of leaving it live. */
+  clearPairingCode: () => request<{ ok: true }>('/api/devices/pair-code', { method: 'DELETE' }),
+  renameDevice: (id: string, label: string) =>
+    request<{ device: DeviceInfo }>(`/api/devices/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ label }),
+    }),
+  revokeDevice: (id: string) =>
+    request<{ ok: true; closed: number; runs: number; terminals: number }>(`/api/devices/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    }),
+  /** The one call that works without a key: exchanges a code for this device's token. */
+  pair: (code: string, secret?: string | null) =>
+    request<{ token: string; device: { id: string; label: string } }>('/api/pair', {
+      method: 'POST',
+      body: JSON.stringify(secret ? { code, secret } : { code }),
+      // A captive portal or a black-holed tunnel can hold the request open
+      // forever; the page needs an error state to offer a retry.
+      signal: AbortSignal.timeout(15_000),
+    }),
+  /**
+   * `force` skips the server's one-minute probe cache. The retry control must
+   * use it: after installing Tailscale the cached answer would otherwise keep
+   * saying "not reachable" for up to a minute.
+   */
+  remote: (force = false) => request<RemoteStatus>(force ? '/api/remote?refresh=1' : '/api/remote'),
+  /** Projects plus the index header; list refreshes need to know if partial. */
+  projectsWithIndex: (signal?: AbortSignal) => requestWithIndex<ProjectInfo[]>('/api/projects', signal),
+  /** Small enough to always transfer, but usually unchanged: `etag` yields a 304. */
+  sessions: (etag: string | null = null, projectId?: string, signal?: AbortSignal) =>
+    requestCached<SessionSummary[]>(
+      projectId ? `/api/sessions?projectId=${encodeURIComponent(projectId)}` : '/api/sessions',
+      etag,
+      signal,
+    ),
+  session: (id: string, etag: string | null = null, signal?: AbortSignal) =>
+    requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal),
+  /**
+   * A window of the transcript: the tail when `before` is null, otherwise the
+   * page in front of that cursor. Opening a conversation asks for this, not
+   * the whole file.
+   */
+  sessionPage: (
+    id: string,
+    options: {
+      before?: string | null;
+      limit?: number;
+      maxBytes?: number;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
+    const params = new URLSearchParams({ limit: String(options.limit ?? 160) });
+    if (options.before) params.set('before', options.before);
+    // A byte budget is opt-in: the server ignores it when absent, and a phone
+    // on a slow link asks for less than a full screenful of rows.
+    if (options.maxBytes) params.set('maxBytes', String(options.maxBytes));
+    return request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}?${params.toString()}`, {
+      signal: options.signal,
+    });
+  },
+  /** Only the rows written after `after`; see SessionDetailDelta. */
+  sessionDelta: (id: string, after: string, signal?: AbortSignal) =>
+    request<SessionDetailDelta>(`/api/sessions/${encodeURIComponent(id)}?after=${encodeURIComponent(after)}`, {
+      signal,
+    }),
+  /** Titles and message text across every configured project. */
+  searchSessions: (
+    query: string,
+    options: {
+      limit?: number;
+      offset?: number;
+      signal?: AbortSignal;
+      /** `false` on a retry: read the index without starting a refresh. */
+      refresh?: boolean;
+    } = {},
+  ) => {
+    const params = new URLSearchParams({ q: query });
+    if (options.limit != null) params.set('limit', String(options.limit));
+    if (options.offset) params.set('offset', String(options.offset));
+    if (options.refresh === false) params.set('refresh', '0');
+    return request<SessionSearchResponse>(`/api/search/sessions?${params.toString()}`, {
+      signal: options.signal,
+    });
+  },
+  forkSession: (id: string, options: { upToMessageId?: string; title?: string } = {}) =>
+    request<{
+      ok: true;
+      sessionId: string;
+      projectPath: string;
+      /** The fork exists but its prompt binding could not be written. */
+      systemPromptWarning?: 'binding_write_failed';
+    }>(`/api/sessions/${encodeURIComponent(id)}/fork`, {
+      method: 'POST',
+      body: JSON.stringify(options),
+    }),
+  /** Desktop shell only: select the session's transcript file in the file manager. */
+  revealSessionFile: (id: string) =>
+    request<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/reveal`, { method: 'POST' }),
+  subagents: (id: string) => request<SubagentInfo[]>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
+  turnDiff: (id: string, turnId: string, filePath: string, agentId?: string) =>
+    request<TurnFileDiff>(
+      `/api/sessions/${encodeURIComponent(id)}/turn-diff?turnId=${encodeURIComponent(turnId)}&path=${encodeURIComponent(filePath)}${
+        agentId ? `&agentId=${encodeURIComponent(agentId)}` : ''
+      }`,
+    ),
+  subagent: (id: string, agentId: string) =>
+    request<SubagentDetail>(`/api/sessions/${encodeURIComponent(id)}/subagents/${encodeURIComponent(agentId)}`),
+  taskOutput: (id: string, taskId: string) =>
+    request<TaskOutput>(`/api/sessions/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/output`),
+  /** The raw JSON behind one bookkeeping row, read when it is disclosed. */
+  internalRaw: (id: string, line: number) =>
+    request<{ raw: string }>(`/api/sessions/${encodeURIComponent(id)}/internal/${line}`),
+  renameSession: (id: string, title: string) =>
+    request<{ ok: true; sessionId: string; title: string }>(`/api/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ title }),
+    }),
+  deleteSession: (id: string, force = false) =>
+    request<{ ok: true; sessionId: string; preferences: Preferences }>(
+      `/api/sessions/${encodeURIComponent(id)}${force ? '?force=1' : ''}`,
+      { method: 'DELETE' },
+    ),
+  clearSessionPromptBinding: (id: string) =>
+    request<{ ok: true; sessionId: string }>(`/api/sessions/${encodeURIComponent(id)}/system-prompt-binding`, {
+      method: 'DELETE',
+    }),
+  pinSession: (id: string, pinned: boolean) =>
+    request<{ ok: true; session: SessionSummary; preferences: Preferences }>(
+      `/api/sessions/${encodeURIComponent(id)}/pin`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ pinned }),
+      },
+    ),
+  archiveSession: (id: string, archived: boolean) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ archived }),
+    }),
+  /**
+   * `at` is the mark being acknowledged. The server only clears when it still
+   * matches, so a turn that lands mid-request is not swallowed. Omit it for a
+   * manual "mark read", which clears whatever is there.
+   */
+  setSessionUnread: (id: string, unread: boolean, at?: string) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/unread`, {
+      method: 'POST',
+      body: JSON.stringify({ unread, ...(at ? { at } : {}) }),
+    }),
+  /**
+   * Acknowledge the external waiting episode the user has seen. The server
+   * only stores it when it still matches the prompt pending now, and answers
+   * with the current summary either way — a newer prompt stays unacknowledged.
+   */
+  ackSessionWaiting: (id: string, episode: string) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/waiting-ack`, {
+      method: 'POST',
+      body: JSON.stringify({ episode }),
+    }),
+  setSessionModel: (id: string, model: string | null) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/model`, {
+      method: 'POST',
+      body: JSON.stringify({ model }),
+    }),
+  setSessionEffort: (id: string, effort: EffortLevel | null) =>
+    request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/effort`, {
+      method: 'POST',
+      body: JSON.stringify({ effort }),
+    }),
+  addProject: (projectPath: string) =>
+    request<{ id: string; path: string; name: string }>('/api/projects', {
+      method: 'POST',
+      body: JSON.stringify({ path: projectPath }),
+    }),
+  removeProject: (id: string) =>
+    request<{ ok: true; unmerged: number }>(`/api/projects/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  mergeProject: (from: string, to: string) =>
+    request<Preferences>('/api/projects/merge', {
+      method: 'POST',
+      body: JSON.stringify({ from, to }),
+    }),
+  unmergeProject: (from: string) =>
+    request<Preferences>('/api/projects/unmerge', {
+      method: 'POST',
+      body: JSON.stringify({ from }),
+    }),
+  renameProject: (id: string, name: string) =>
+    request<{ id: string; path: string; name: string }>(`/api/projects/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    }),
+  openProjectInFileManager: (id: string) =>
+    request<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}/open`, { method: 'POST' }),
+  fs: (dir: string) => request<FsListing>(`/api/fs?path=${encodeURIComponent(dir)}`),
+  /** Dev instances only; a production server answers 404. */
+  dev: () => request<DevStatus>('/api/dev'),
+  setDev: (shareData: boolean) =>
+    request<DevStatus>('/api/dev', {
+      method: 'PATCH',
+      body: JSON.stringify({ shareData }),
+    }),
+  preferences: () => request<Preferences>('/api/preferences'),
+  savePreferences: (
+    patch: Preferences & {
+      shortcutsPatch?: ShortcutPatch;
+      defaultSystemPromptIdsPatch?: Partial<Record<AgentBackend, string | null>>;
+    },
+  ) =>
+    request<Preferences>('/api/preferences', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  systemPrompts: () => request<SystemPromptsResponse>('/api/system-prompts'),
+  systemPrompt: (id: string) => request<SystemPromptDetail>(`/api/system-prompts/${encodeURIComponent(id)}`),
+  createSystemPrompt: (input: { name: string; text: string }) =>
+    request<SystemPromptInfo>('/api/system-prompts', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateSystemPrompt: (id: string, patch: { name?: string; text?: string }) =>
+    request<SystemPromptInfo>(`/api/system-prompts/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteSystemPrompt: (id: string) =>
+    request<{ ok: true }>(`/api/system-prompts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  sidebarCommand: (command: SidebarCommand) =>
+    request<Preferences>('/api/preferences/sidebar', {
+      method: 'POST',
+      body: JSON.stringify({ command }),
+    }),
+  capabilities: (cwd: string, options?: { warm?: boolean; refresh?: boolean }) =>
+    request<Capabilities>(
+      `/api/capabilities?cwd=${encodeURIComponent(cwd)}${options?.warm ? '&warm=1' : ''}${
+        options?.refresh ? '&refresh=1' : ''
+      }`,
+    ),
+  claudeSettings: (cwd: string | null) =>
+    request<ClaudeSettingsSnapshot>(`/api/claude-settings${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
+  saveClaudeSettings: (body: {
+    scope: ClaudeSettingsScope;
+    cwd: string | null;
+    patch?: Record<string, unknown>;
+    unset?: string[];
+    /** Version the edit was based on; a stale one is refused with 409. */
+    ifVersion?: string | null;
+  }) =>
+    request<ClaudeSettingsWriteResult>('/api/claude-settings', {
+      method: 'PATCH',
+      body: JSON.stringify(body),
+    }),
+  writeClaudeSettingsFile: (body: {
+    scope: ClaudeSettingsScope;
+    cwd: string | null;
+    text: string;
+    ifVersion?: string | null;
+  }) =>
+    request<ClaudeSettingsWriteResult>('/api/claude-settings/file', {
+      method: 'PUT',
+      body: JSON.stringify(body),
+    }),
+  claudeSettingsHistory: (scope: ClaudeSettingsScope, cwd: string | null) =>
+    request<{
+      scope: ClaudeSettingsScope;
+      path: string;
+      snapshots: { id: string; at: string; bytes: number }[];
+    }>(`/api/claude-settings/history?scope=${scope}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}`),
+  restoreClaudeSettings: (body: {
+    scope: ClaudeSettingsScope;
+    cwd: string | null;
+    id: string;
+    ifVersion?: string | null;
+  }) =>
+    request<ClaudeSettingsWriteResult>('/api/claude-settings/restore', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    }),
+  uploadAttachment: async (file: File | Blob, name?: string): Promise<AttachmentUpload> => {
+    const token = getToken();
+    const headers = new Headers();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    headers.set('Content-Type', file.type || 'application/octet-stream');
+    const query = name ? `?name=${encodeURIComponent(name)}` : '';
+    const response = await fetch(`/api/attachments${query}`, {
+      method: 'POST',
+      headers,
+      body: file,
+    });
+    if (!response.ok) await parseError(response);
+    return (await response.json()) as AttachmentUpload;
+  },
+  costSummary: (
+    period: CostPeriodKind,
+    start?: string,
+    end?: string,
+    project?: string,
+    force?: boolean,
+    timeZone?: 'local' | 'utc',
+    limit?: number,
+    offset?: number,
+  ) => {
+    const query = new URLSearchParams({ period });
+    if (start) query.set('start', start);
+    if (end) query.set('end', end);
+    if (project) query.set('project', project);
+    // The day boundary is part of the query: a provider's export cuts days at
+    // UTC, the page defaults to the server zone.
+    if (timeZone) query.set('tz', timeZone);
+    if (force) query.set('force', '1');
+    if (limit) query.set('limit', String(limit));
+    if (offset) query.set('offset', String(offset));
+    return request<CostSummary>(`/api/costs/summary?${query.toString()}`);
+  },
+  costStatus: () => request<CostStatus>('/api/costs/status'),
+  planUsage: (force?: boolean) => request<PlanUsageSnapshot>(`/api/usage/plan${force ? '?force=1' : ''}`),
+  extensions: (cwd: string | null) =>
+    request<ClaudeExtensions>(`/api/claude-extensions${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
+  extensionsOverview: () => request<ClaudeExtensionsOverview>('/api/claude-extensions/overview'),
+  toggleExtension: (requestBody: ExtensionToggleRequest) =>
+    request<{ ok: true; extensions: ClaudeExtensions }>('/api/claude-extensions/toggle', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
+  uninstallExtension: (requestBody: ExtensionUninstallRequest) =>
+    request<{ ok: true; extensions: ClaudeExtensions }>('/api/claude-extensions/uninstall', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
+  skillContent: (filePath: string, cwd: string | null) =>
+    request<SkillContent>(
+      `/api/claude-extensions/skill?path=${encodeURIComponent(filePath)}${
+        cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''
+      }`,
+    ),
+  files: (cwd: string, dir = '.') =>
+    request<FileListing>(`/api/files?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(dir)}`),
+  readFile: (cwd: string, filePath: string) =>
+    request<FileContent>(`/api/files/read?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(filePath)}`),
+  /**
+   * The absolute path a prose reference names. Resolution matches preview and
+   * open, so "copy path" copies the file that a click would actually open.
+   */
+  resolveFilePath: (cwd: string, filePath: string) =>
+    request<{ path: string }>(`/api/files/resolve?cwd=${encodeURIComponent(cwd)}&path=${encodeURIComponent(filePath)}`),
+  /** Select the file in the host file manager without launching it. */
+  revealFile: (cwd: string, filePath: string) =>
+    request<{ ok: true }>('/api/files/reveal', {
+      method: 'POST',
+      body: JSON.stringify({ cwd, path: filePath }),
+    }),
+  searchFiles: (cwd: string, query: string, limit = 50) =>
+    request<FileSearchResult>(
+      `/api/files/search?cwd=${encodeURIComponent(cwd)}&q=${encodeURIComponent(query)}&limit=${limit}`,
+    ),
+  /**
+   * Open a file with the host's default application. Web documents answer
+   * `needsConfirmation` first; the caller repeats the request with `confirmed`.
+   */
+  openFile: (cwd: string, filePath: string, confirmed = false) =>
+    request<{ ok: true; revealed?: boolean; needsConfirmation?: 'web_document' }>('/api/files/open', {
+      method: 'POST',
+      body: JSON.stringify({ cwd, path: filePath, ...(confirmed ? { confirmed: true } : {}) }),
+    }),
+  gitStatus: (cwd: string) => request<GitStatus>(`/api/git/status?cwd=${encodeURIComponent(cwd)}`),
+  gitDiff: (cwd: string, filePath?: string) =>
+    request<GitDiff>(
+      `/api/git/diff?cwd=${encodeURIComponent(cwd)}${filePath ? `&path=${encodeURIComponent(filePath)}` : ''}`,
+    ),
+};
+
+export function imageUrl(image: ImageRef): string {
+  return image.url;
+}
+
+/**
+ * Trade the stored key for a one-shot ticket the WebSocket handshake can
+ * carry. The long-lived key never appears in a socket URL.
+ */
+export async function createWsTicket(): Promise<string> {
+  const result = await request<{ ticket: string }>('/api/ws-ticket', { method: 'POST' });
+  return result.ticket;
+}

@@ -1,0 +1,622 @@
+/*
+ * Shared control primitives.
+ *
+ * Everything in this file is the visual contract for a control kind. Pages
+ * compose these classes (or the React wrapper in `components/ui/Button.tsx`)
+ * and must not redeclare a button/field from scratch.
+ *
+ * Naming: `.btn-<variant>` are the variants the app actually uses; `.btn` is
+ * the neutral base that new code may combine with a variant. Legacy callers
+ * keep the same class names they always had — this file only moved them.
+ */
+
+:is(.btn, .btn-primary, .btn-ghost, .btn-icon) {
+  border: 0;
+  border-radius: var(--radius-control);
+  font-family: inherit;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.btn {
+  /* Marker class. Variant classes carry the visual; `.btn` only exists so new
+     code reads as a button and can add shared modifiers later. */
+}
+
+/* An anchor can wear a button class when the action is a navigation (an
+   external download link). Give it the button's layout, or it keeps inline
+   text metrics: an underlined label sitting on the baseline instead of
+   centred in the control. */
+:is(a.btn, a.btn-primary, a.btn-ghost) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  text-decoration: none;
+}
+
+/* ------------------------------- icon ---------------------------------- */
+
+.btn-icon {
+  width: 30px;
+  height: 30px;
+  background: transparent;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+
+.btn-icon:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+/* A dead control stays visible but reads as unavailable: back/forward at the
+   ends of a tab's trail. */
+.btn-icon:disabled {
+  background: transparent;
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* Touch targets are finger-sized. The chat header (38px) and the terminal bar
+   (36px) size their own icons and get an invisible 44px hit area from
+   mobile.css instead — forcing 44 there would overflow their bars. The
+   workbench "+" is the same kind of control: it paints a tab-height square and
+   gets its 44px target below. */
+@media (pointer: coarse) {
+  .btn-icon:not(.workspace-header .btn-icon):not(.terminal-actions .btn-icon):not(.rsb-new):not(.is-compact) {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+/* Compact variant for floating chrome (find bar, palette header) that cannot
+   grow to a 44px row. The touch target still grows a little on a phone. */
+.btn-icon.is-compact {
+  width: 28px;
+  height: 28px;
+}
+
+@media (pointer: coarse) {
+  .btn-icon.is-compact {
+    min-width: 36px;
+    min-height: 36px;
+  }
+}
+
+/* ------------------------------ ghost ---------------------------------- */
+
+.btn-ghost {
+  height: 31px;
+  padding: 0 12px;
+  border: var(--line-width) solid var(--border-strong);
+  background: var(--card);
+  font-size: 12.5px;
+  color: var(--text-soft);
+}
+
+/* Secondary buttons deepen their fill on hover and again on press, the way
+   the outlined pill does; the border stays put so the shape is stable. */
+.btn-ghost:hover:not(:disabled) {
+  background: var(--button-secondary-hover);
+  color: var(--text-primary);
+}
+
+.btn-ghost:active:not(:disabled) {
+  background: var(--button-secondary-pressed);
+}
+
+.btn-ghost.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 30%, var(--border-strong));
+}
+
+.btn-ghost.danger:hover:not(:disabled) {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+/* ----------------------------- primary --------------------------------- */
+
+.btn-primary {
+  height: 32px;
+  padding: 0 14px;
+  background: var(--accent);
+  color: var(--accent-cta-fg);
+  font-size: 12.8px;
+  font-weight: 550;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-cta-bg-hover);
+}
+
+.btn-primary:active:not(:disabled) {
+  background: var(--accent-cta-bg-pressed);
+}
+
+/* ------------------------------- fields --------------------------------- */
+
+/*
+ * One field contract: bordered surface, inherited type, no outline of its own
+ * (layout.css draws the global focus ring; boxed fields replace it with a
+ * border tint below). `.hm-input` / `.hm-textarea` are the app's fields; the
+ * goal dialog's `.goal-input` joins the same contract until it migrates.
+ */
+:is(.hm-input, .hm-textarea, .goal-input) {
+  border: var(--line-width) solid var(--border-default);
+  background: var(--surface-card-ivory);
+  color: var(--text-primary);
+  font: inherit;
+  outline: 0;
+  transition: border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+:is(.hm-input, .hm-textarea, .goal-input):focus {
+  border-color: var(--text-tertiary-stone);
+  box-shadow: none;
+  outline: none;
+}
+
+:is(.hm-input, .hm-textarea, .goal-input)::placeholder {
+  color: var(--text-placeholder);
+}
+
+.hm-input {
+  height: 30px;
+  min-width: 0;
+  padding: 0 10px;
+  border-radius: var(--field-radius);
+  font-size: var(--text-sm);
+}
+
+.hm-input.mono {
+  font-family: var(--mono);
+  font-size: calc(11.5px * var(--code-scale));
+}
+
+/* A field whose surrounding surface is the chrome: command palette header,
+   in-conversation find bar. The field keeps the shared font/placeholder
+   contract but drops the box; any focus tint belongs to the surrounding
+   chrome (the find bar in search.css), never to the field. */
+.hm-input.is-seamless,
+.hm-input.is-seamless:focus,
+.hm-input.is-seamless:focus-visible {
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+  outline: none;
+}
+
+.hm-textarea {
+  min-height: 72px;
+  padding: 8px 10px;
+  border-radius: var(--radius-control);
+  font-size: var(--text-base);
+  line-height: 1.55;
+  resize: vertical;
+}
+
+.hm-textarea.mono {
+  font-family: var(--mono);
+  font-size: calc(11.5px * var(--code-scale));
+}
+
+/* ------------------------------- switch --------------------------------- */
+
+/*
+ * One binary switch for the settings page and Claude Code's native settings.
+ * Callers own layout only; the track, thumb and on-state live here.
+ */
+.hm-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 36px;
+  height: 20px;
+  padding: 0;
+  border: var(--line-width) solid var(--border-strong);
+  background: var(--surface-chip);
+  transition:
+    background 120ms ease,
+    border-color 120ms ease;
+}
+
+.hm-switch-thumb {
+  position: absolute;
+  /* Offsets are measured from the padding box, so subtract the border to keep
+     a 3px gap from the outer edge at every line width. */
+  top: calc(3px - var(--line-width));
+  left: calc(3px - var(--line-width));
+  width: 14px;
+  height: 14px;
+  border-radius: var(--radius-circle);
+  background: var(--text-tertiary);
+  transition:
+    transform 120ms ease,
+    background 120ms ease;
+}
+
+.hm-switch.on {
+  border-color: transparent;
+  background: var(--accent-cta-bg);
+}
+
+.hm-switch.on .hm-switch-thumb {
+  transform: translateX(16px);
+  background: var(--accent-cta-fg);
+}
+
+/*
+ * An absent key whose native default is decided per account/plan/install. The
+ * thumb sits in the middle with a track-coloured dash, so the switch reads as
+ * "no explicit choice" rather than off. Clicking picks on explicitly.
+ */
+.hm-switch.indeterminate {
+  border-color: var(--border-strong);
+  background: var(--surface-chip);
+}
+
+.hm-switch.indeterminate .hm-switch-thumb {
+  left: 50%;
+  transform: translateX(-50%);
+  background: var(--text-tertiary);
+}
+
+.hm-switch.indeterminate .hm-switch-thumb::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 1.5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  transform: translate(-50%, -50%);
+}
+
+/* --------------------------- segmented tabs ------------------------------ */
+
+/* The single tab-strip primitive. The outer group is a borderless inset track;
+   one absolutely positioned pill slides to the active tab, so switching
+   animates instead of repainting a background per cell. */
+.hm-segmented {
+  --segmented-pad: 2px;
+  position: relative;
+  display: inline-flex;
+  gap: 2px;
+  padding: var(--segmented-pad);
+  border-radius: var(--radius-surface);
+  background: var(--surface-chip);
+}
+
+.hm-segmented.small {
+  --segmented-pad: 1px;
+}
+
+.hm-segmented-indicator {
+  position: absolute;
+  top: var(--segmented-pad);
+  bottom: var(--segmented-pad);
+  left: 0;
+  z-index: 0;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: calc(var(--radius-surface) - var(--segmented-pad));
+  background: var(--surface-elevated);
+  pointer-events: none;
+}
+
+/* Only animate after the first selection. The pill is measured as data
+   arrives, and a tab gaining its status dot would otherwise make the pill
+   expand from the left on first paint. Switching still slides. */
+.hm-segmented.interactive .hm-segmented-indicator {
+  transition:
+    transform var(--motion-base) var(--motion-ease-move),
+    width var(--motion-base) var(--motion-ease-move);
+}
+
+.hm-segmented-item {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: calc(var(--radius-surface) - var(--segmented-pad));
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-base) var(--motion-ease-move);
+}
+
+.hm-segmented-item.active {
+  color: var(--text-primary);
+}
+
+.hm-segmented-item:disabled {
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+/* ------------------------------- dialog --------------------------------- */
+
+/*
+ * Dialog surface shared by ConfirmDialog, FsPicker, the goal dialog and the
+ * Claude Code raw editor. `.hm-dialog` is the base new code gets; the legacy
+ * classes keep their own width/padding/radius on top.
+ */
+.hm-dialog {
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--dialog-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-dialog);
+  color: var(--text-primary);
+}
+
+/* -------------------------------- toast --------------------------------- */
+
+/*
+ * Transient feedback (`components/ui/Toast.tsx`). One surface for both
+ * placements: `.is-floating` pins it to the top-centre of the window, the
+ * in-flow `.cs-toast` keeps the same pill inside settings.
+ */
+.hm-toast {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: var(--toast-padding);
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--toast-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-toast);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+}
+
+.hm-toast-icon {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+/* A result confirms the action; the icon carries the outcome colour instead of
+   tinting the whole pill, which would read as a warning surface. */
+.hm-toast-icon .hm-toast-success-icon {
+  color: var(--success);
+}
+
+.hm-toast-message {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+/* An action that reads inside the sentence instead of as a pill next to it. */
+.hm-toast-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--link);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.hm-toast-link:hover {
+  text-decoration: underline;
+}
+
+.hm-toast-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.hm-toast-action {
+  height: 30px;
+  padding: 0 13px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-hover-strong);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 550;
+  white-space: nowrap;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.hm-toast-action:hover {
+  background: color-mix(in srgb, var(--surface-elevated) 88%, var(--text-primary));
+}
+
+.hm-toast-action.is-primary {
+  background: var(--accent);
+  color: var(--accent-cta-fg);
+}
+
+.hm-toast-action.is-primary:hover {
+  background: var(--accent-cta-bg-hover);
+}
+
+.hm-toast-close {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-tertiary);
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.hm-toast-close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.hm-toast.tone-success {
+  border-color: color-mix(in srgb, var(--success) 32%, transparent);
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.hm-toast.tone-success .hm-toast-icon,
+.hm-toast.tone-success .hm-toast-close {
+  color: var(--success);
+}
+
+/* A refused action must read as a refusal, not as a save that happened. */
+.hm-toast.tone-error {
+  border-color: color-mix(in srgb, var(--danger) 32%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.hm-toast.tone-error .hm-toast-icon,
+.hm-toast.tone-error .hm-toast-close {
+  color: var(--danger);
+}
+
+.hm-toast.is-floating {
+  position: fixed;
+  top: 50px;
+  left: 50%;
+  bottom: auto;
+  /* `left: 50%` alone leaves only half the viewport as the shrink-to-fit
+     width; a toast with actions then wraps to one character per line. Size to
+     the content instead and let `max-width` do the wrapping. */
+  width: max-content;
+  transform: translateX(-50%);
+  max-width: min(560px, calc(100vw - 32px));
+  padding: 8px 10px 8px 14px;
+  box-shadow: var(--shadow-popover);
+  z-index: var(--z-toast);
+  animation: toast-in 0.22s var(--motion-ease-out);
+}
+
+.hm-toast.is-floating.is-leaving {
+  animation: toast-out 0.16s var(--motion-ease-move) forwards;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes toast-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -6px) scale(0.97);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hm-toast.is-floating,
+  .hm-toast.is-floating.is-leaving {
+    animation: none;
+  }
+}
+
+/* One key cap. Used in tooltips, the shortcut sheet and the settings list;
+   it must read as a key, not as a button, so it has no hover/active state. */
+.hm-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 19px;
+  height: 20px;
+  padding: 0 5px;
+  border: var(--line-width) solid var(--border-default);
+  border-bottom-color: var(--border-strong);
+  border-radius: 5px;
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: var(--text-xs);
+  font-weight: 550;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  vertical-align: 1px;
+}
+
+/* Inside a tooltip the cap is a quiet pill on the dark surface, not a
+   bordered key: the tooltip's own foreground at low alpha, text inheriting
+   the tooltip colour. Its height is pinned to the tooltip's line box so a
+   tip with a shortcut is exactly as tall as one without. */
+.ui-tip .hm-kbd,
+.ui-tip-group .hm-kbd {
+  min-width: 0;
+  height: calc(var(--text-sm) * 1.25);
+  padding: 0 5px;
+  border: 0;
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--tooltip-fg) 20%, transparent);
+  color: inherit;
+  font-size: var(--text-xs);
+  font-weight: 600;
+  vertical-align: baseline;
+}
+
+/* ------------------------------ status tag ------------------------------- */
+
+/* One short state capsule: the dot carries the tone, the text names the fact.
+   The dot is aria-hidden, so the text must read on its own. Fixed height and
+   no wrap keep it a capsule inside a 24px process row. The tint alone marks
+   the state; no outline. */
+.hm-status-tag {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  padding: 0 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1;
+  white-space: nowrap;
+}
+
+/* A failure is the dot's red; the capsule stays quiet so a settled row keeps
+   one text tone and the status reads at a glance. */
+.hm-status-tag-danger .hm-status-tag-dot {
+  background: var(--danger);
+}
+
+.hm-status-tag-dot {
+  flex: none;
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+}

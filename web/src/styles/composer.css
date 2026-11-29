@@ -1,0 +1,772 @@
+/* Composer card, queue, mentions and the new-chat hero. */
+
+.composer {
+  width: 100%;
+  /* The inline padding is the shared chat gutter, so the card inside is exactly
+     `--chat-column-width` and lines up with the transcript. */
+  max-width: var(--chat-dock-width);
+  margin: 0 auto;
+  padding: 4px var(--chat-gutter) calc(10px + var(--safe-bottom));
+}
+
+/* The draft page shares the session column, so the input does not resize when
+   the first message is sent; only its height differs. */
+.composer.composer-draft {
+  max-width: var(--chat-dock-width);
+}
+
+.composer-box {
+  position: relative;
+  min-height: calc(86px * var(--ui-scale));
+  padding: 11px 11px 6px;
+  /* The card is drawn, not boxed: a hairline ring plus the composer shadow
+     reads as one floating surface, and the ring follows the corner radius
+     without the 1px inset a solid border adds to the text column. */
+  border: 0;
+  /* 输入卡片是所有主题共用的一种内容表面，固定用 `--composer-radius`；
+     组件本身不读主题家族。 */
+  border-radius: var(--composer-radius);
+  background: var(--chat-input-bg);
+  box-shadow:
+    0 0 0 var(--line-width) var(--border-default),
+    var(--shadow-composer);
+  transition: box-shadow var(--motion-base) var(--motion-ease-out);
+}
+
+.composer-draft .composer-box {
+  min-height: calc(140px * var(--ui-scale));
+}
+
+.composer-box.drag-over {
+  box-shadow:
+    0 0 0 var(--line-width) var(--text-secondary),
+    0 0 0 3px color-mix(in srgb, var(--text-primary) 6%, transparent),
+    var(--shadow-composer);
+}
+
+/* The editor root Lexical renders into; the card owns the border and shadow.
+   The placeholder shares the same grid cell, so it wraps with the editor's
+   width, padding and line height instead of being an absolute overlay. */
+.composer-input-wrap {
+  display: grid;
+}
+
+.composer-input {
+  display: block;
+  grid-area: 1 / 1;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: calc(38px * var(--ui-scale));
+  padding: 2px 2px 6px;
+  border: 0;
+  outline: 0;
+  overflow-y: auto;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-md);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 186px;
+}
+
+/* Lexical wraps each block in a paragraph; the card is the only box. */
+.composer-input p {
+  margin: 0;
+}
+
+.composer-draft .composer-input {
+  min-height: calc(92px * var(--ui-scale));
+}
+
+.composer-placeholder {
+  grid-area: 1 / 1;
+  align-self: start;
+  box-sizing: border-box;
+  width: 100%;
+  padding: 2px 2px 6px;
+  color: var(--text-placeholder);
+  font-size: var(--text-md);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  pointer-events: none;
+}
+
+/* A session mention, kept atomic so Backspace removes the whole reference. */
+.composer-session-ref,
+.composer-file-ref {
+  margin: 0 1px;
+  font-size: inherit;
+  line-height: inherit;
+  vertical-align: baseline;
+}
+
+.composer-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 30px;
+  justify-content: space-between;
+  /* The bar is the query container for its own chips: the permission label
+     must yield before the model chip and the send buttons get squeezed.
+     Coarse pointers keep normal containment because their popovers are fixed
+     to the viewport, and a container would become their containing block. */
+  container-type: inline-size;
+}
+
+@media (pointer: coarse) {
+  .composer-bar {
+    container-type: normal;
+  }
+}
+
+.composer-left,
+.composer-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.composer-left {
+  /* The left cluster keeps its controls intact; the model chip is the item
+     that gives up width, so the bar never wraps just to save 11px. */
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+}
+
+/* toolbar pills: add / permission / model share one shell ---------------- */
+
+.composer-menu {
+  position: relative;
+  min-width: 0;
+}
+
+.composer-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 9px;
+  border: var(--line-width) solid transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 400;
+  line-height: 1;
+  white-space: nowrap;
+  transition:
+    background var(--motion-fast),
+    border-color var(--motion-fast),
+    color var(--motion-fast);
+}
+
+/* Hover is a fill, not an outline: the transparent border stays for layout,
+   so the pill never shifts when the background appears. */
+.composer-pill:hover:not(:disabled),
+.composer-pill.active,
+.composer-pill[aria-expanded='true'] {
+  background: var(--hover);
+}
+
+.composer-pill:disabled {
+  color: var(--text-disabled);
+}
+
+.composer-pill svg {
+  flex: 0 0 auto;
+}
+
+.composer-plus {
+  width: 30px;
+  padding: 0;
+}
+
+/* Plan mode occupies the permission chip's slot, matching the CLI footer:
+   one mode entry at a time, and the chip itself is the exit action. It uses
+   the same shell as the permission chip; only the icon swaps to a round close
+   mark on hover, while the whole chip stays the click target. */
+.plan-glyph {
+  display: block;
+}
+
+.plan-exit-glyph {
+  display: none;
+  width: 14px;
+  height: 14px;
+  padding: 2px;
+  border-radius: var(--radius-circle);
+  background: var(--text-primary);
+  color: var(--surface-elevated);
+}
+
+.plan-chip:hover .plan-glyph {
+  display: none;
+}
+
+.plan-chip:hover .plan-exit-glyph {
+  display: block;
+}
+
+.composer-popover.plus-menu {
+  width: 288px;
+  animation: pop-in 0.13s var(--motion-ease-out);
+}
+
+.permission-chip {
+  max-width: 168px;
+}
+
+.permission-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Below this width the permission chip keeps only its icon. A capsule wider
+   than it is tall still reads as a rounded rectangle, so the chip becomes a
+   circle once its label is gone. */
+@container (max-width: 460px) {
+  .permission-label {
+    display: none;
+  }
+
+  .permission-chip,
+  .plan-chip {
+    width: 30px;
+    padding: 0;
+    border-radius: var(--radius-circle);
+  }
+}
+
+/* Coarse pointers have no container query to lean on (their popovers are fixed
+   to the viewport, see `.composer-bar`), so the same narrow-bar behaviour is
+   keyed off the touch layout: the chip keeps its icon and the bar stays on one
+   line. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .permission-label {
+    display: none;
+  }
+
+  .permission-chip,
+  .plan-chip {
+    width: 30px;
+    padding: 0;
+    border-radius: var(--radius-circle);
+  }
+}
+
+.permission-tone-auto {
+  color: var(--perm-auto-selected-text);
+}
+
+.permission-tone-bypass {
+  color: var(--perm-bypass-selected-text);
+}
+
+.permission-popover {
+  width: 278px;
+}
+
+/* send / stop ----------------------------------------------------------- */
+
+.send-btn {
+  width: 30px;
+  height: 30px;
+  /* Never a flex casualty: a squeezed row may shrink the model chip, but the
+     stop/send pair must stay circular. */
+  flex: 0 0 30px;
+  min-width: 30px;
+  aspect-ratio: 1;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: var(--send-btn-bg);
+  color: var(--send-btn-icon);
+  display: grid;
+  place-items: center;
+  transition:
+    background var(--motion-fast),
+    opacity var(--motion-fast),
+    transform var(--motion-fast);
+}
+
+.send-btn:hover:not(:disabled) {
+  background: var(--send-btn-hover-bg);
+  transform: none;
+}
+
+.send-btn:active:not(:disabled) {
+  background: var(--send-btn-pressed-bg);
+}
+
+.send-btn:disabled {
+  background: var(--send-btn-disabled-bg);
+  color: var(--send-btn-disabled-icon);
+}
+
+/* A tooltip wrapper is only present inside a tooltip group, but when it is,
+   the wrapper must not shrink the circle it holds. */
+.composer-right > .ui-tip-item:has(.send-btn) {
+  flex: 0 0 auto;
+}
+
+/* Stop keeps the exact same shell as Send; only the glyph changes. */
+.stop-glyph {
+  width: 10px;
+  height: 10px;
+  border-radius: 1.5px;
+  background: currentColor;
+}
+
+/* attachments ----------------------------------------------------------- */
+
+.attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 0 8px;
+}
+
+.image-chip {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: var(--radius-control);
+  overflow: hidden;
+  border: var(--line-width) solid var(--border-default);
+  background: var(--surface-elevated-soft);
+}
+
+.image-preview-btn {
+  display: block;
+  width: 100%;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.image-chip img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.image-chip.uploading {
+  display: grid;
+  place-items: center;
+}
+
+.image-remove {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  width: 17px;
+  height: 17px;
+  display: grid;
+  place-items: center;
+  /* UA button padding (1px 6px) leaves a 5px content box, so the wider icon
+     stops being centered and drifts right. */
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  color: var(--text-inverse);
+  background: rgba(0, 0, 0, 0.6);
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.image-chip:hover .image-remove,
+.image-remove:focus-visible {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .image-remove {
+    opacity: 1;
+  }
+}
+
+/* queue ----------------------------------------------------------------- */
+
+.queue-panel {
+  margin: -10px -11px 9px;
+  padding: 8px 11px 6px;
+  border-bottom: var(--line-width) solid var(--border-default);
+  /* 和输入卡片共用 `--composer-radius`：卡片用 24px 大圆角时，队列背景也
+     跟着收进同一个内圆角，不会从左上/右上探出卡片轮廓。减去卡片的发丝线
+     宽度；`max()` 保证圆角为 0 时不会算出负值。 */
+  border-radius: max(0px, calc(var(--composer-radius) - var(--line-width))) max(0px, calc(var(--composer-radius) - var(--line-width))) 0 0;
+  background: var(--surface-elevated-soft);
+}
+
+.queue-list {
+  max-height: 180px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+
+.queue-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 3px;
+}
+
+.queue-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 550;
+}
+
+.queue-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-circle);
+  background: var(--text-tertiary);
+}
+
+.queue-paused {
+  padding: 0 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-tertiary);
+  font-weight: 500;
+  font-size: var(--text-2xs);
+}
+
+.queue-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.queue-text-btn {
+  padding: 2px 7px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.queue-text-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.queue-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 28px;
+  padding: 3px 2px 3px 10px;
+  border-radius: var(--radius-control);
+}
+
+.queue-item:hover {
+  background: var(--surface-hover-soft);
+}
+
+.queue-text {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.queue-edit {
+  flex: 1;
+  min-width: 0;
+  width: 100%;
+  resize: none;
+  padding: 4px 6px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.queue-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.queue-item:hover .queue-item-actions,
+.queue-item:focus-within .queue-item-actions {
+  opacity: 1;
+}
+
+.queue-item-actions button {
+  height: 22px;
+  padding: 0 6px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.queue-item-actions button:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.queue-more {
+  margin: 2px 0 0 10px;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.queue-more:hover {
+  color: var(--text-primary);
+}
+
+@media (hover: none) {
+  .queue-item-actions {
+    opacity: 1;
+  }
+}
+
+/* @ mentions and slash palette share the popover layer ------------------ */
+
+/* The `@` panel shell, its rows and the Tab hint come from menus.css; this
+   file only owns the crumbs and the empty state. */
+
+/* Breadcrumbs above a drilled folder: every step climbs back out. */
+.mention-crumbs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px 6px;
+  overflow: hidden;
+}
+
+.mention-crumb {
+  padding: 0 2px;
+  border: 0;
+  background: none;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+@media (hover: hover) {
+  .mention-crumb:hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+}
+
+.mention-crumb.current,
+.mention-crumb:disabled {
+  color: var(--text-primary);
+}
+
+.mention-crumb-sep {
+  flex: none;
+  color: var(--text-tertiary);
+}
+
+/* The bare `@`: recent sessions, then the hint that typing searches files. */
+.mention-empty {
+  padding: 6px 8px 8px;
+}
+
+.mention-empty-title {
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.mention-empty-hint {
+  margin-top: 4px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+/* new chat -------------------------------------------------------------- */
+
+.new-chat-view {
+  width: 100%;
+  max-width: var(--chat-column-width);
+  margin: 0 auto 15px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 0;
+}
+
+.new-chat-brand {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.new-chat-mark {
+  width: calc(50px * var(--ui-scale));
+  height: calc(50px * var(--ui-scale));
+  border-radius: calc(14px * var(--ui-scale));
+  object-fit: contain;
+}
+
+.new-chat-wordmark {
+  color: var(--text-primary);
+  font-size: calc(30px * var(--ui-scale));
+  font-weight: 600;
+  letter-spacing: -0.03em;
+  line-height: 1;
+}
+
+.new-chat-project {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  min-width: 0;
+}
+
+.new-chat-note {
+  max-width: 320px;
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  text-align: right;
+}
+
+.project-pill {
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 80px;
+  max-width: 220px;
+  padding: 0 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--composer-pill-bg);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 1.167;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* The create-page control (#FFFFFA / ink 8% border). Hover and press
+   replace the fill with the shared ink layers; the border stays put. */
+.project-pill:hover,
+.project-pill.active {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.project-pill:active {
+  background: var(--surface-hover-soft);
+}
+
+.project-pill-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Portaled to the body and placed with fixed coordinates by NewChatView: the
+   list must not be clipped by the transcript's fade mask or share its stacking
+   context with the composer. */
+.project-popover {
+  position: fixed;
+  z-index: 50;
+  width: 300px;
+  overflow-y: auto;
+  padding: 5px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  animation: pop-in 0.13s var(--motion-ease-out);
+}
+
+.project-popover-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.project-popover-name {
+  font-size: var(--text-sm);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.project-popover-path {
+  color: var(--text-tertiary);
+  font-size: var(--text-2xs);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+
+@media (max-width: 640px) {
+  .composer-popover.plus-menu {
+    width: min(288px, calc(100vw - 56px));
+  }
+
+  .project-popover {
+    width: min(300px, calc(100vw - 48px));
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .composer-box,
+  .composer-plus,
+  .send-btn {
+    transition: none;
+  }
+}
+
+/* 16px is the threshold below which iOS zooms the whole page when the field
+   gets focus; it also reads better on a phone. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .composer-input,
+  .composer-draft .composer-input,
+  .composer-placeholder {
+    font-size: max(16px, var(--text-md));
+  }
+}

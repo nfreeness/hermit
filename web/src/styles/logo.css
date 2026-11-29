@@ -1,0 +1,18 @@
+/*
+ * Product mark colourway.
+ *
+ * The pebble has two versions: ink on paper for light surfaces, paper on ink
+ * for dark ones. `LogoMark` renders both images and this file picks one by the
+ * resolved theme, so a theme switch repaints without React re-rendering.
+ *
+ * Only the hidden copy is ever given a `display`, and the rules are scoped to
+ * the theme that hides them — the visible image keeps whatever `display` its
+ * component rule sets.
+ */
+:root:not([data-theme='dark']) .logo-mark-dark {
+  display: none;
+}
+
+:root[data-theme='dark'] .logo-mark-light {
+  display: none;
+}

@@ -1,0 +1,32 @@
+{
+  "name": "@hermit/desktop",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Hermit 桌面外壳：拉起本地 server，给它一个窗口和托盘",
+  "main": "electron/dist/main.js",
+  "scripts": {
+    "stage": "node scripts/stage-server.mjs",
+    "build:main": "node scripts/build-main.mjs",
+    "typecheck": "tsc --noEmit",
+    "dev": "node scripts/build-main.mjs && HERMIT_DESKTOP_URL=${HERMIT_DESKTOP_URL:-http://localhost:5173} electron .",
+    "dist": "node scripts/dist.mjs",
+    "dist:arm64": "node scripts/dist.mjs --arch=arm64",
+    "dist:x64": "node scripts/dist.mjs --arch=x64",
+    "dist:all": "node scripts/dist-all.mjs",
+    "dist:fast": "node scripts/dist.mjs --no-notarize --no-dmg --no-zip",
+    "dist:arm64:fast": "node scripts/dist.mjs --arch=arm64 --no-notarize --no-dmg --no-zip",
+    "dist:x64:fast": "node scripts/dist.mjs --arch=x64 --no-notarize --no-dmg --no-zip",
+    "dist:all:fast": "node scripts/dist-all.mjs --fast",
+    "release": "node scripts/dist-all.mjs",
+    "manifest": "node scripts/update-manifest.mjs",
+    "install:app": "node scripts/install.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "electron": "45.4.1",
+    "electron-builder": "26.18.0",
+    "electron-updater": "^6.8.11",
+    "esbuild": "^0.28.0",
+    "typescript": "^5.7.3"
+  }
+}

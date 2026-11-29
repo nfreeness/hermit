@@ -1,0 +1,2554 @@
+// Shared wire types between server and web.
+
+import type { SearchRange } from './search.js';
+
+export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' | 'dontAsk' | 'auto';
+
+/**
+ * Reasoning effort Claude Code accepts. `max` is session-only: the CLI never
+ * writes it to a settings file, so Hermit keeps it in its own state.
+ */
+export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === 'string' && (EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
+export type NoticeLevel = 'info' | 'success' | 'warning' | 'error';
+
+/**
+ * A notice the server worded. The Chinese `text` stays the fallback; the UI
+ * translates from this code at render time so a notice still on screen follows
+ * a language switch.
+ */
+export type NoticeCode = 'goal_met' | 'goal_failed';
+
+export type ImageMediaType = 'image/jpeg' | 'image/png' | 'image/gif' | 'image/webp';
+
+export interface ImageRef {
+  id: string;
+  url: string;
+  mediaType: ImageMediaType;
+  byteLength: number;
+  name?: string;
+}
+
+export interface ContextUsage {
+  usedTokens: number;
+  maxTokens: number;
+  percentage: number;
+  autoCompactThreshold?: number;
+  isAutoCompactEnabled?: boolean;
+  categories?: { name: string; tokens: number; kind: string }[];
+  /** Where this figure came from: live SDK, transcript usage, or /context output. */
+  source?: 'sdk' | 'transcript' | 'context-command';
+  /** True when maxTokens/usage is inferred from the transcript rather than reported. */
+  estimated?: boolean;
+  model?: string;
+  contextAt?: string;
+}
+
+export interface ModelInfo {
+  value: string;
+  displayName: string;
+  description?: string;
+  resolvedModel?: string;
+  supportsEffort?: boolean;
+  /** Levels the CLI reports for this model; unknown models commonly report all five. */
+  supportedEffortLevels?: EffortLevel[];
+  supportsAdaptiveThinking?: boolean;
+  supportsFastMode?: boolean;
+  supportsAutoMode?: boolean;
+}
+
+export interface SlashCommandInfo {
+  name: string;
+  /** Other names the CLI accepts for this command (`/review` for `code-review`). */
+  aliases?: string[];
+  description?: string;
+  argumentHint?: string;
+  source?: string;
+}
+
+export interface AgentInfo {
+  name: string;
+  description?: string;
+  source?: string;
+}
+
+export interface GoalState {
+  condition: string;
+  active: boolean;
+  met?: boolean;
+  /** The goal's check was judged impossible (the native `failed` row). */
+  failed?: boolean;
+  reason?: string;
+  iterations?: number;
+  tokens?: number;
+  durationMs?: number;
+  /** `set_at` from the native `active_goal` event (epoch ms). Reset on resume. */
+  setAt?: number;
+  /** `tokens_at_start` from the native `active_goal` event. */
+  tokensAtStart?: number;
+}
+
+export interface ProjectInfo {
+  id: string;
+  path: string;
+  name: string;
+  sessionCount: number;
+  lastActiveAt: string | null;
+  /**
+   * Every spelling of every folder grouped into this project: the project
+   * itself, linked worktrees of the same checkout, and any source merged into
+   * it. `path` is always first. Absent or one entry means no multi-folder
+   * group; clients treat `[path]` as the fallback. More than one entry does
+   * NOT mean a manual merge: symlink, moved, or worktree spellings also land
+   * here. Use `mergedSources` for that question.
+   */
+  paths?: string[];
+  /**
+   * Every known spelling of the sources merged into this project (the config
+   * `from` value plus transcript spellings that resolve to the same folder).
+   * Linked worktrees folded into the main checkout are not merge sources.
+   * Empty or absent means this project has no sources, so it can still be
+   * merged into another project.
+   */
+  mergedSources?: string[];
+  /**
+   * Number of distinct folders merged into this project. `mergedSources`
+   * repeats a source once per known spelling, so its length is not a project
+   * count; use this field for user-facing numbers.
+   */
+  mergedSourceCount?: number;
+  /**
+   * Spellings from `paths` whose directory no longer exists. A merged source
+   * listed here is shown as missing; a worktree listed here is a historical
+   * execution location, not a source the user has to be warned about. The
+   * client keeps a new chat's real cwd only while that spelling is on disk.
+   */
+  missingPaths?: string[];
+  /**
+   * The directory still exists on disk. A transcript outlives its folder, so a
+   * discovered project can be listed with nothing left to start a chat in.
+   */
+  exists: boolean;
+}
+
+/**
+ * A one-way, single-level project merge: sessions whose transcript cwd resolves
+ * to `from` are shown, counted and searched as `to`. Execution still uses the
+ * real cwd. A project can be the source of at most one entry and a source can
+ * never also be a target (no chains).
+ */
+export interface ProjectMerge {
+  from: string;
+  to: string;
+}
+
+/**
+ * Which projects the sidebar lists.
+ *
+ * - `manual`: only projects the user added (or renamed) — the claimed set.
+ * - `all`: also every working directory a transcript records, minus the ones
+ *   the user removed.
+ *
+ * Discovery is derived on every read; it is never written back into the
+ * claimed list.
+ */
+export type ProjectVisibility = 'manual' | 'all';
+
+/**
+ * The last step of an externally written turn, as the transcript records it.
+ * `input` is a small whitelist projection (description, command, path, …), not
+ * the raw tool payload: the list is sent on every refresh and cached.
+ */
+export type SessionActivity =
+  | { kind: 'tool'; name: string; input: Record<string, string> }
+  | { kind: 'thinking'; text: string }
+  | { kind: 'reply'; text: string };
+
+export type AgentBackend = 'claude-code';
+
+export type PromptKind = 'preset' | 'none' | 'custom' | 'append';
+
+export interface SystemPromptInfo {
+  id: string;
+  kind: PromptKind;
+  /** User prompts always have a name; builtins are localized by id. */
+  name?: string;
+  /** User prompts only: JS string length and UTF-8 byte size. */
+  charCount?: number;
+  byteSize?: number;
+  builtin: boolean;
+  updatedAt?: string;
+}
+
+export interface SystemPromptDetail extends SystemPromptInfo {
+  text: string;
+}
+
+export interface SystemPromptsResponse {
+  backend: AgentBackend;
+  prompts: SystemPromptInfo[];
+  /** The user prompt store is unreadable; builtins are still usable. */
+  corrupt?: true;
+}
+
+export interface SessionPromptSummary {
+  id: string;
+  kind: PromptKind;
+  /** Name captured when the session was created; builtins omit it. */
+  name?: string;
+}
+
+export interface SessionSummary {
+  id: string;
+  projectId: string;
+  projectPath: string;
+  title: string;
+  createdAt: string | null;
+  /**
+   * The latest human prompt's time; creation time when the transcript has
+   * none. This is the sidebar's "last updated" key. File writes such as a
+   * resume's `cost-state`/`mode` rows deliberately do not advance it.
+   */
+  updatedAt: string;
+  messageCount: number;
+  model: string | null;
+  preferredModel?: string | null;
+  /**
+   * The effort the CLI was last observed to apply. Absent means Hermit has no
+   * observation (external session, old state); `null` means the model sends no
+   * effort parameter.
+   */
+  effort?: EffortLevel | null;
+  /**
+   * Hermit's session choice. Absent means this is not a Hermit-managed session
+   * or no choice was recorded; `null` means the user chose not to override the
+   * CLI.
+   */
+  preferredEffort?: EffortLevel | null;
+  /**
+   * The system prompt fixed when the session was created. Absent for sessions
+   * Hermit did not bind (old or external sessions); an explicit "minimal"
+   * choice is present with kind `none`.
+   */
+  systemPrompt?: SessionPromptSummary;
+  permissionMode: string | null;
+  /**
+   * The mode plan is layered on. Only meaningful while `permissionMode` is
+   * `plan`; null/absent for a non-plan session or when the transcript never
+   * recorded the pre-plan mode.
+   */
+  planBaseMode?: PermissionMode | null;
+  /**
+   * This session has used bypass at some point (started with it or switched to
+   * it). A plan approval may offer bypass only for such a session, matching the
+   * CLI's session-level bypass fact.
+   */
+  bypassAvailable?: boolean;
+  costUsd: number | null;
+  size: number;
+  /**
+   * A turn is being worked on now. A Hermit run paused on background tasks
+   * keeps its session open but is not running, exactly as in the CLI.
+   */
+  running?: boolean;
+  /**
+   * A turn is still open on this session, whether its writer is generating or
+   * blocked on a question/permission prompt. `running` is narrower — a CLI on
+   * `waiting` holds the transcript without working — and the transcript fold
+   * follows this one, so a turn does not collapse while its writer waits.
+   */
+  held?: boolean;
+  /**
+   * Who owns the current turn: a Hermit run, a terminal Claude Code process,
+   * another Hermit instance, or an unclassified external process. `external` is
+   * the fallback for a registry row whose entrypoint we cannot classify.
+   * A real CLI writes `sdk-ts`; one with a controlling terminal is `terminal`.
+   */
+  runningSource?: 'hermit' | 'external' | 'terminal' | 'desktop';
+  /**
+   * Who owns an open turn when it is not a Hermit run. `terminal` and
+   * `desktop` are interactive writers the user can be reminded about,
+   * including an SDK row whose process has a controlling terminal; SDK rows
+   * without one stay unset because Hermit cannot distinguish itself from them.
+   */
+  heldBy?: 'hermit' | 'terminal' | 'desktop';
+  /**
+   * Live only. The last step of an external turn while it is open. Phones show
+   * it on the second line; it is never persisted as transcript history.
+   */
+  activity?: SessionActivity;
+  /**
+   * Live only. The transcript records that the last turn ended (a stop marker
+   * or a terminal assistant row). SDK registry rows describe the process, not
+   * the turn, so this is what stops them from looking busy forever.
+   */
+  turnEnded?: boolean;
+  /**
+   * The id of the last turn on the active branch. A delta compares it against
+   * the turn its window ends on: a branch switch (an edited prompt, a rewind)
+   * drops that turn from the list, while a normal append keeps it.
+   */
+  lastTurnId?: string;
+  /**
+   * Live only. Identifies one continuous stay on a prompt by an interactive
+   * external writer (terminal or Claude Desktop). A registry heartbeat does
+   * not change it; a new prompt or a resuming process does.
+   */
+  waitingEpisode?: string;
+  /**
+   * Live only. A visible window has already shown `waitingEpisode`, so the
+   * reminder layer (sidebar dot, Dock badge, title count, notification) stays
+   * quiet for this stay. The conversation's own waiting status ignores it.
+   */
+  waitingAcked?: boolean;
+  /** Other terminal branches on the same transcript, besides the selected one. */
+  branchCount?: number;
+  /**
+   * One-line text of the newest user or assistant message on the active
+   * branch. Phones show it under the title; a transcript with no message text
+   * (only tool calls) leaves it absent.
+   */
+  preview?: string;
+  pinnedAt?: string;
+  archivedAt?: string;
+  /**
+   * Something in this conversation arrived while no Hermit client was looking
+   * at it. Present means unread; the server owns this state so every window
+   * and device agrees.
+   */
+  unreadAt?: string;
+  goal?: GoalState | null;
+  context?: ContextUsage | null;
+}
+
+export interface QuestionOption {
+  label: string;
+  description: string;
+  preview?: string;
+}
+
+export interface UserQuestion {
+  question: string;
+  header: string;
+  multiSelect: boolean;
+  options: QuestionOption[];
+}
+
+/**
+ * Text a middle-truncated tool result leaves where the omitted span was. The
+ * two ends of the result survive, since a failure usually explains itself at
+ * the end; readers see the mark rendered as a localized notice.
+ */
+export const TOOL_RESULT_OMISSION_MARKER = '\n\n⋯\n\n';
+
+export type Block =
+  | { kind: 'text'; text: string }
+  | {
+      kind: 'thinking';
+      text: string;
+      done?: boolean;
+      /**
+       * When this block started, on the writer's clock. Hermit runs set it at
+       * `content_block_start`; a transcript read has no block timing, so only
+       * the live row can show a running duration.
+       */
+      startedAt?: string;
+    }
+  | {
+      kind: 'tool';
+      id: string;
+      name: string;
+      input: unknown;
+      result?: string;
+      isError?: boolean;
+      running?: boolean;
+      /** Images returned by the tool (e.g. Read on a screenshot). */
+      images?: ImageRef[];
+    };
+
+export type TurnChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed';
+
+/**
+ * One file a turn wrote. Counts come from the tool result's own
+ * `structuredPatch`, so they are line counts of the edits that ran, not a
+ * reconstruction from the working tree (which may have moved on since).
+ */
+export interface TurnChangeFile {
+  /** Relative to the session cwd when the file is inside it. */
+  path: string;
+  oldPath?: string;
+  status: TurnChangeStatus;
+  additions: number;
+  deletions: number;
+  /** How many tool edits were folded into these counts. */
+  edits?: number;
+  binary?: true;
+  /** The CLI saw the file change outside the edit (a concurrent user save). */
+  userModified?: true;
+}
+
+/**
+ * A subagent the turn launched, with the files it wrote. The list is merged
+ * across the agent's turns, so one path edited several times appears once.
+ */
+export interface TurnChangeSubagent {
+  agentId: string;
+  toolUseId: string;
+  files: TurnChangeFile[];
+  additions: number;
+  deletions: number;
+}
+
+/**
+ * A known gap in `files`. Bash and MCP tools can write files without a
+ * structured patch; the card says so instead of claiming the list is complete.
+ */
+export type TurnChangePartial = 'opaque-tool' | 'interrupted' | 'binary' | 'diff-too-large';
+
+/** What one turn changed, folded from the tool results it produced. */
+export interface TurnChanges {
+  turnId: string;
+  files: TurnChangeFile[];
+  total: number;
+  additions: number;
+  deletions: number;
+  subagents?: TurnChangeSubagent[];
+  partial?: TurnChangePartial[];
+}
+
+/** One unified-diff hunk; `lines` keep their `' ' | '+' | '-'` prefix. */
+export interface TurnDiffHunk {
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: string[];
+}
+
+/** The diff of one file as the turn's tool results recorded it. */
+export interface TurnFileDiff {
+  path: string;
+  status: TurnChangeStatus;
+  additions: number;
+  deletions: number;
+  binary?: true;
+  /** Number of tool edits folded into this diff. */
+  edits: number;
+  hunks: TurnDiffHunk[];
+  truncated?: true;
+}
+
+/**
+ * One user prompt and everything that ran for it. Claude Code already knows
+ * this: the opening user row carries `promptId` (stable across a compaction)
+ * and the turn ends with a `system/turn_duration` row. `id` is the uuid of the
+ * opening user row, which is also the client uuid Hermit sent, so live items and
+ * transcript items share it.
+ */
+export interface TurnInfo {
+  id: string;
+  startedAt: string | null;
+  endedAt: string | null;
+  /** Native `turn_duration.durationMs` when the turn is finished. */
+  durationMs?: number;
+  /**
+   * The user cut this turn short. Claude Code writes a
+   * `[Request interrupted by user]` row instead of a normal prompt; the UI
+   * turns that into a cancelled turn rather than a user bubble.
+   */
+  aborted?: boolean;
+  /**
+   * The writer shut down before the turn finished. Claude Code writes the same
+   * interrupt marker as a user stop, flagged `interruptedByShutdown`; the
+   * reader did not cancel this turn, so it must not read as cancelled.
+   */
+  shutdown?: boolean;
+  /** `native` = reported by Claude Code; `span` = derived from row timestamps. */
+  source: 'native' | 'span';
+  /** Files the turn's main agent edited. Absent when it changed nothing. */
+  changes?: TurnChanges;
+}
+
+/** A desktop plan item, folded from `mcp__ccd_turn__update_plan`. */
+export type PlanStatus = 'pending' | 'in_progress' | 'completed';
+
+export interface PlanItem {
+  content: string;
+  status: PlanStatus;
+}
+
+/** The session-level plan as of the end of the turn that produced the card. */
+export interface Plan {
+  scope: string;
+  items: PlanItem[];
+}
+
+/**
+ * `mcp__ccd_turn__wrap_up` actions. `label` alone fills the composer; an
+ * `action` is a desktop app command Hermit cannot run.
+ */
+export type WrapUpAction = { label: string; action?: undefined } | { action: string; label?: string };
+
+export type Item =
+  | {
+      kind: 'user';
+      id: string;
+      text: string;
+      timestamp: string | null;
+      images?: ImageRef[];
+      /** parentUuid of this row; used to resume just before editing this prompt. */
+      parentId?: string;
+      /** The turn this item belongs to (see TurnInfo). */
+      turnId?: string;
+    }
+  | {
+      kind: 'assistant';
+      id: string;
+      timestamp: string | null;
+      blocks: Block[];
+      /** Anthropic message id; live SDK items and transcript rows share it. */
+      messageId?: string;
+      /**
+       * uuid of the last transcript row behind this item. Forking needs a chain
+       * entry UUID, not the Anthropic message id; live SDK items have none.
+       */
+      chainUuid?: string;
+      turnId?: string;
+    }
+  | {
+      kind: 'notice';
+      id: string;
+      timestamp: string | null;
+      text: string;
+      level: NoticeLevel;
+      /**
+       * Set when the server worded this notice. `text` then stays the fallback
+       * and the UI translates from the code at render time, so switching
+       * language updates a notice that is still on screen.
+       */
+      code?: ServerErrorCode | NoticeCode;
+      detail?: string;
+      turnId?: string;
+    }
+  | {
+      kind: 'compact';
+      id: string;
+      timestamp: string | null;
+      trigger: 'auto' | 'manual';
+      preTokens?: number;
+      postTokens?: number;
+      durationMs?: number;
+      summary?: string;
+      turnId?: string;
+    }
+  | {
+      kind: 'recap';
+      id: string;
+      timestamp: string | null;
+      text: string;
+      turnId?: string;
+    }
+  | {
+      kind: 'plan';
+      id: string;
+      timestamp: string | null;
+      /** Snapshot at the end of the turn; later turns may update the plan. */
+      plan: Plan;
+      turnId?: string;
+    }
+  | {
+      kind: 'wrap_up';
+      id: string;
+      timestamp: string | null;
+      recap: string;
+      ask?: string;
+      actions?: WrapUpAction[];
+      turnId?: string;
+    }
+  | {
+      kind: 'question';
+      id: string;
+      timestamp: string | null;
+      questions: UserQuestion[];
+      answers?: Record<string, string>;
+      /** Per-question notes / previews Claude Code stores alongside answers. */
+      annotations?: Record<string, { preview?: string; notes?: string }>;
+      skipped?: boolean;
+      /** The user declined the question (Esc / cancel / Chat about this). */
+      rejected?: boolean;
+      /** Assistant message / tool_use this question belongs to. */
+      messageId?: string;
+      toolUseId?: string;
+      turnId?: string;
+    }
+  /**
+   * A transcript row Claude Code writes for its own bookkeeping: attachments,
+   * queue operations, mode changes, file-history snapshots, cost snapshots…
+   * Hermit has no product surface for these, so they are kept verbatim as a
+   * single line with the raw JSON behind a disclosure. They are only rendered
+   * when the reader turns internal events on.
+   */
+  | {
+      kind: 'internal';
+      id: string;
+      timestamp: string | null;
+      /** Raw `type` from the JSONL row (or `system:<subtype>`). */
+      type: string;
+      /** Flattened one-line summary. */
+      text: string;
+      /**
+       * Physical row in the transcript. The raw JSON is read from here on
+       * demand, so the detail payload carries summaries only.
+       */
+      line?: number;
+      /**
+       * Pretty JSON, already truncated by the server. Kept for subagent
+       * transcripts, whose rows are read whole with the detail.
+       */
+      raw?: string;
+      turnId?: string;
+    };
+
+export interface SessionDetail {
+  summary: SessionSummary;
+  items: Item[];
+  /** Turns in transcript order; the last one may still be running. */
+  turns?: TurnInfo[];
+  /**
+   * Other terminal branches on the same transcript, newest first. The selected
+   * branch is not included; its identity is `summary` + `items`.
+   */
+  branches?: Branch[];
+  /**
+   * Background tasks the transcript records, settled ones included. An
+   * externally driven session has no event stream here, so these come from the
+   * rows the CLI writes: the tool result that started the task and the
+   * wake-up row that settled it.
+   */
+  tasks?: BackgroundTaskInfo[];
+  /**
+   * `items` starts mid-transcript: older rows exist before it. A paginated
+   * read sets this; a full detail leaves it undefined, which reads as false.
+   */
+  hasMoreBefore?: boolean;
+  /** Cursor for the next older page: the id of `items[0]`. */
+  before?: string | null;
+  /**
+   * A compaction seam could not be stitched: Claude Code deleted the rows of an
+   * earlier era, so the transcript stops there even though `hasMoreBefore` is
+   * false at the top. The client says so instead of implying the conversation
+   * started at the first item.
+   */
+  historyTruncated?: boolean;
+  /** The requested page cursor is gone; the caller must reload from the tail. */
+  reset?: boolean;
+}
+
+/** A terminal branch that diverged from the selected chain. */
+export interface Branch {
+  /** The branch's leaf (always a user/assistant row). */
+  tipUuid: string;
+  /** The selected-chain row it diverged from; for display grouping only. */
+  divergenceUuid: string;
+  lastAt: string | null;
+  preview: string;
+  entrypoint: string | null;
+  messageCount: number;
+}
+
+/**
+ * What was written after the client's cursor (`GET /api/sessions/:id?after=`).
+ * The transcript mostly grows, so the client appends `items` instead of
+ * parsing a whole session again. A compaction is not an exception: every era
+ * stays in the transcript, so the view only appends. Only a cursor that no
+ * longer exists (a rewind, a branch switch) comes back as `reset`.
+ */
+export interface SessionDetailDelta {
+  summary: SessionSummary;
+  /** The cursor this delta continues; null when reset. */
+  after: string | null;
+  /** Rows from the cursor on, in transcript order (the cursor row is re-sent). */
+  items: Item[];
+  /**
+   * Rows before the cursor that changed in place (the open turn's plan card is
+   * rewritten on every `update_plan`). Clients replace by id instead of
+   * appending, otherwise a second device keeps the first snapshot.
+   */
+  updatedItems?: Item[];
+  /** The whole turn list, small enough to send each time. */
+  turns?: TurnInfo[];
+  /**
+   * Background tasks of an externally driven session, replaced whole. Settled
+   * tasks stay in the list; an empty list means the session has none.
+   */
+  tasks?: BackgroundTaskInfo[];
+  /** Branches of the selected view; the badge follows this without a reload. */
+  branches?: Branch[];
+  reset?: boolean;
+}
+
+/* ------------------------------ session search --------------------------- */
+
+export type { SearchRange } from './search.js';
+
+/** One matched message inside a conversation. */
+export interface SessionSearchHit {
+  sessionId: string;
+  /** The transcript row the hit came from. Assistant rows are not anchored. */
+  itemId: string;
+  /** The opening prompt of the turn; the palette prefers it as the jump target. */
+  turnId?: string;
+  role: 'user' | 'assistant' | 'recap';
+  timestamp: string | null;
+  snippet: string;
+  /** Offsets into `snippet`. */
+  ranges: SearchRange[];
+}
+
+/** One conversation that matched, with its best content hits. */
+export interface SessionSearchGroup {
+  session: {
+    id: string;
+    projectId: string;
+    projectPath: string;
+    title: string;
+    createdAt: string | null;
+    updatedAt: string;
+    pinnedAt?: string;
+    archivedAt?: string;
+  };
+  /** Offsets into the session title. */
+  titleRanges: SearchRange[];
+  /** Best hits first; the palette opens `hits[0]`. */
+  hits: SessionSearchHit[];
+  /** All occurrences in the conversation, even those not returned in `hits`. */
+  totalHits: number;
+}
+
+export interface SessionSearchIndexStatus {
+  /** The first pass over the transcripts has finished. */
+  ready: boolean;
+  building: boolean;
+  indexed: number;
+  total: number;
+  /** Pass 2 (search text) is still running. */
+  textBuilding?: boolean;
+  textIndexed?: number;
+  textTotal?: number;
+  /** Incremental work waiting for a worker. */
+  pending?: number;
+  /** Worker failures pushed the read model into a backoff state. */
+  degraded?: boolean;
+  builtAt?: string | null;
+}
+
+/** `GET /api/index/status`: the same metadata the list response header carries. */
+export interface IndexStatus {
+  ready: boolean;
+  /** Pass 1 (summaries) or a visibility rebuild is running. */
+  building: boolean;
+  /** Pass 2 (search text) is running. */
+  textBuilding: boolean;
+  indexed: number;
+  total: number;
+  textIndexed: number;
+  textTotal: number;
+  pending: number;
+  degraded: boolean;
+  builtAt: string | null;
+}
+
+export interface SessionSearchResponse {
+  query: string;
+  terms: string[];
+  groups: SessionSearchGroup[];
+  /** Every matching conversation, before `limit` was applied. */
+  totalGroups: number;
+  truncated: boolean;
+  tookMs: number;
+  index: SessionSearchIndexStatus;
+}
+
+/**
+ * How an agent ended. `stopped` is the CLI's own word for an agent that was
+ * cut short (the user stopped it, or the process it ran in went away) — it is
+ * not a failure, and it is not a completion. `unknown` says the transcript
+ * carries no terminal evidence: the honest answer for an agent left over from
+ * an earlier run, never a claim that it is still working.
+ */
+export type SubagentStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'unknown';
+
+/** Why an agent reached its terminal state, when the evidence can say. */
+export type SubagentTerminalReason = 'completed' | 'failed' | 'stopped' | 'interrupted' | 'unknown';
+
+export interface SubagentInfo {
+  agentId: string;
+  sessionId: string;
+  description: string;
+  agentType: string;
+  status: SubagentStatus;
+  terminalReason?: SubagentTerminalReason;
+  startedAt: string | null;
+  endedAt: string | null;
+  durationMs: number | null;
+  messageCount: number;
+  toolUses: number;
+  tokens: number | null;
+  toolUseId?: string;
+  /** The skill this agent was forked from, for skills launched with `/name`. */
+  skillName?: string;
+  /**
+   * Only the launch record survives: the agent ran before this session was
+   * forked or copied, so its transcript is not in this session's directory.
+   */
+  transcriptMissing?: boolean;
+}
+
+export interface SubagentDetail {
+  info: SubagentInfo;
+  items: Item[];
+  /** Turns of the agent transcript, for the same grouping the main chat uses. */
+  turns?: TurnInfo[];
+}
+
+export interface SubagentEvent {
+  agentId?: string;
+  toolUseId?: string;
+  description?: string;
+  agentType?: string;
+  /** Set when the agent is a skill launched in the background. */
+  skillName?: string;
+  status: SubagentStatus;
+  timestamp?: string;
+}
+
+/**
+ * How a background task ended. The values match `SubagentStatus`: `stopped`
+ * is a kill or a lost process, not a failure. `unknown` means the transcript
+ * still says `running` but no live writer can be proven to own the task — an
+ * external process may have outlived it, so calling it running would revive a
+ * task from an earlier run.
+ */
+export type BackgroundTaskStatus = 'running' | 'completed' | 'failed' | 'stopped' | 'unknown';
+
+/**
+ * A task the CLI owns (an agent, a background shell, a monitor, a workflow).
+ * A run's snapshot keeps settled tasks as history: `status` is the terminal
+ * state, and the list is what the tasks panel shows after the work is gone.
+ */
+export interface BackgroundTaskInfo {
+  taskId: string;
+  /** CLI task type, such as `local_agent`, `local_bash`, `monitor`. */
+  taskType: string;
+  description: string;
+  /** The command a shell or Monitor task runs, when the launch call named it. */
+  command?: string;
+  /** Live tasks are `running`; settled tasks keep their terminal state. */
+  status: BackgroundTaskStatus;
+  /** Why a settled task ended, when the server's evidence can say. */
+  terminalReason?: SubagentTerminalReason;
+  /** The tool call that started this task, for the transcript's inline entry. */
+  toolUseId?: string;
+  /**
+   * SDK task run id. A resumed task keeps `taskId` and gets a new one; it is
+   * how a live record is distinguished from an older settled one.
+   */
+  runId?: string;
+  /** Agent type of a `local_agent` task, when the CLI names one. */
+  subagentType?: string;
+  /** The subagent that launched this task, when it was not the main thread. */
+  parentTaskId?: string;
+  /**
+   * The CLI asks hosts to keep this task out of activity indicators (watchers,
+   * skip-transcript tasks); it still keeps the process, and therefore the run,
+   * alive.
+   */
+  ambient?: boolean;
+  startedAt?: string | null;
+  endedAt?: string | null;
+  durationMs?: number | null;
+  /** The CLI's one-line settlement summary. */
+  summary?: string;
+  /** `task_updated.patch.error`, when the task failed. */
+  error?: string;
+  exitCode?: number | null;
+  /** Token and tool counts reported by `task_notification.usage`. */
+  tokens?: number | null;
+  toolUses?: number | null;
+  /** Latest one-line progress from `task_progress`. */
+  progress?: string;
+}
+
+/**
+ * The readable end of a shell or Monitor task's output. The CLI keeps only
+ * the tail; `truncated` says earlier bytes were dropped, and `source` says
+ * whether the text came from the live CLI or a retained output file.
+ */
+export interface TaskOutput {
+  output: string;
+  totalBytes: number;
+  truncated: boolean;
+  source: 'live' | 'file';
+}
+
+export interface DirEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface FsListing {
+  path: string;
+  parent: string | null;
+  entries: DirEntry[];
+}
+
+/* ------------------------------- files/git ------------------------------- */
+
+export interface FileEntry {
+  name: string;
+  path: string;
+  type: 'dir' | 'file' | 'symlink';
+  size?: number;
+}
+
+export interface FileListing {
+  path: string;
+  parent: string | null;
+  entries: FileEntry[];
+}
+
+export interface FileContent {
+  path: string;
+  name: string;
+  kind: 'text' | 'markdown' | 'image' | 'binary';
+  content?: string;
+  dataUrl?: string;
+  truncated: boolean;
+  size: number;
+  mediaType?: string;
+}
+
+export interface FileSearchItem {
+  /** Path relative to the project root. */
+  path: string;
+  name: string;
+  dir: string;
+  /** A directory is offered as a reference too; directories list, not read. */
+  kind: 'file' | 'dir';
+}
+
+export interface FileSearchResult {
+  files: FileSearchItem[];
+  truncated: boolean;
+}
+
+export interface GitFile {
+  path: string;
+  status: string;
+  staged: boolean;
+}
+
+export interface GitStatus {
+  isRepo: boolean;
+  branch?: string;
+  upstream?: string;
+  ahead?: number;
+  behind?: number;
+  files: GitFile[];
+  error?: string;
+  code?: ServerErrorCode;
+  /** git's stderr when the directory is not a repository. */
+  detail?: string;
+}
+
+export interface GitDiff {
+  path: string | null;
+  diff: string;
+  truncated: boolean;
+  error?: string;
+}
+
+/* ------------------------------- approvals ------------------------------- */
+
+/**
+ * One way to leave plan mode. The server computes these from the session's
+ * bypass fact and the CLI settings that disable auto/bypass; the client sends
+ * back only `id`, never a mode, so a card cannot widen permissions by itself.
+ */
+export interface PlanApprovalOption {
+  id: 'primary' | 'secondary';
+  targetMode: PermissionMode;
+}
+
+export interface ApprovalRequest {
+  id: string;
+  runId: string;
+  sessionId?: string | null;
+  kind: 'plan' | 'goal';
+  payload: {
+    plan?: string;
+    planFilePath?: string;
+    allowedPrompts?: unknown[];
+    condition?: string;
+  };
+  /** Plan only: the approve choices, primary first. Empty plan has one. */
+  options?: PlanApprovalOption[];
+  /** Plan only: the CLI's raw `ExitPlanMode` payload was empty. */
+  planEmpty?: boolean;
+  toolUseId?: string;
+  dialogKind?: string;
+  createdAt: string;
+}
+
+export type PermissionPersistScope = 'session' | 'project' | 'user';
+
+export interface PendingPermission {
+  requestId: string;
+  runId: string;
+  toolName: string;
+  toolUseId: string | null;
+  input: unknown;
+  title?: string;
+  description?: string;
+  /** False when the ask carries no rule to persist: hide "always allow". */
+  canPersistAllow?: boolean;
+  /** Why the ask needs confirmation, in Claude Code's own words. */
+  decisionReason?: string;
+  /** Where "always allow" would write its rule; names the button. */
+  persistScope?: PermissionPersistScope;
+}
+
+export interface PendingQuestion {
+  requestId: string;
+  runId: string;
+  toolUseId: string | null;
+  questions: UserQuestion[];
+}
+
+/* -------------------------------- live runs ------------------------------ */
+
+export interface RunSnapshot {
+  runId: string;
+  sessionId: string | null;
+  cwd: string;
+  startedAt: string;
+  /**
+   * When the turn this run is on now began. It stays put while a message sent
+   * mid-turn joins that turn, and moves only when a message sent after the
+   * previous turn ended opens a new one.
+   */
+  turnStartedAt?: string;
+  /** Working time the current turn has accumulated, including its open segment. */
+  turnActiveMs?: number;
+  status: 'running' | 'requires_action' | 'idle';
+  /**
+   * The turn is over but the run is still open on background work. The model
+   * is not working; a new message steers into this run (the CLI's prompt
+   * behavior) and the tasks keep running.
+   */
+  paused?: boolean;
+  /**
+   * The mode and model the run is on now. A change made while the run was live
+   * is only broadcast, never recorded as an event, so a reconnecting client
+   * would otherwise rebuild the run from the launch values alone.
+   */
+  permissionMode?: PermissionMode;
+  /** While in plan, the mode the plan is layered on. */
+  planBaseMode?: PermissionMode | null;
+  model?: string;
+  /** The effort this run last applied, for reconnect hydration. */
+  effort?: EffortLevel | null;
+  /**
+   * The user message this run replaced (edit-and-resend). The client trims
+   * the transcript at this row until the new branch is confirmed on disk.
+   */
+  editFrom?: string;
+  /**
+   * The replaced row's timestamp. A window that never loaded the row (an old
+   * page, a second window) uses it to cut everything written after the edit
+   * point on the old branch.
+   */
+  editFromAt?: string;
+  /**
+   * The run's opening prompt, when the event log may have evicted it. A long
+   * run drops the oldest events; without this the client could rebuild the
+   * stream with an answer and no question.
+   */
+  seedItems?: Item[];
+  events: ServerMsg[];
+  seq: number;
+}
+
+export interface Telemetry {
+  totalCostUsd: number;
+  turns: number;
+  durationMs: number;
+}
+
+/* ------------------------------- rest types ------------------------------ */
+
+export const LOCALES = ['zh-CN', 'en', 'zh-TW'] as const;
+
+export type AppLocale = (typeof LOCALES)[number];
+
+export type ThemeMode = 'system' | 'light' | 'dark';
+
+/**
+ * Visual family. Each family owns a complete palette; light/dark are modes of
+ * that family, not separate families.
+ */
+export type ThemeFamily = 'graphite' | 'clay';
+
+export interface AppearancePreferences {
+  themeFamily: ThemeFamily;
+  themeMode: ThemeMode;
+  /** Interface text size; 11–16px, default 14. */
+  uiFontSize: number;
+  /** Code/terminal text size; 8–24px, default 12. */
+  codeFontSize: number;
+}
+
+/**
+ * Canonical appearance limits and defaults.
+ *
+ * Server, web runtime and the first-paint boot script must agree. The boot
+ * script cannot import this module, so a unit test executes it and asserts the
+ * literals stay in sync.
+ */
+export const APPEARANCE_LIMITS = {
+  uiFontSize: { min: 11, max: 16, default: 14 },
+  codeFontSize: { min: 8, max: 24, default: 12 },
+} as const;
+
+export const DEFAULT_APPEARANCE: AppearancePreferences = {
+  themeFamily: 'graphite',
+  themeMode: 'light',
+  uiFontSize: APPEARANCE_LIMITS.uiFontSize.default,
+  codeFontSize: APPEARANCE_LIMITS.codeFontSize.default,
+};
+
+/**
+ * How much room a turn's process takes by default.
+ *
+ * The level only picks defaults; every level can be folded and opened by hand,
+ * and every row's body still opens on click. The three values are one axis —
+ * how much process the reader sees before acting:
+ *
+ * - `concise`: a running turn starts folded to its status line; an opened turn
+ *   shows group titles only, with the bodies closed.
+ * - `standard`: a running turn starts open with every group body open and
+ *   capped, then folds to the digest when the turn finishes.
+ * - `detailed`: a running turn starts open with every group body open and
+ *   uncapped, and a finished turn stays open; its digest is the manual fold
+ *   control.
+ *
+ * Folding a running turn hides process only, never prose; `foldedReplies`
+ * governs a finished turn.
+ */
+export type TimelineDetail = 'concise' | 'standard' | 'detailed';
+
+/**
+ * Which assistant prose stays visible while a finished turn is folded.
+ *
+ * - `all`: every paragraph stays visible; folding only hides the process rows.
+ * - `final`: only the turn's closing answer stays visible; intermediate prose
+ *   folds with the process. Opening the turn restores the whole timeline.
+ */
+export type FoldedReplies = 'all' | 'final';
+
+export interface DisplayPreferences {
+  /** Default transcript detail level; see {@link TimelineDetail}. */
+  timeline: TimelineDetail;
+  /** Prose kept visible in a folded turn; see {@link FoldedReplies}. */
+  foldedReplies: FoldedReplies;
+  /**
+   * Show the transcript rows Claude Code writes for its own bookkeeping
+   * (attachments, queue operations, mode changes, file-history snapshots…).
+   * Off by default: they are not part of the conversation.
+   */
+  showInternalEvents: boolean;
+}
+
+export const DEFAULT_DISPLAY: DisplayPreferences = {
+  timeline: 'standard',
+  foldedReplies: 'final',
+  showInternalEvents: false,
+};
+
+export interface NotificationPreferences {
+  /** A short in-app chime when a turn finishes. */
+  sound: boolean;
+  /** System (OS / browser) notification. */
+  system: boolean;
+  /** Claude stopped to ask for permission, an answer or a plan decision. */
+  needsReply: boolean;
+  /** An external CLI turn finished; a Hermit run uses the same switch. */
+  done: boolean;
+  /** A turn ended with an error. */
+  errors: boolean;
+}
+
+export const DEFAULT_NOTIFICATIONS: NotificationPreferences = {
+  sound: true,
+  system: true,
+  needsReply: true,
+  done: true,
+  errors: true,
+};
+
+function clampFont(value: unknown, min: number, max: number, fallback: number): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.round(number)));
+}
+
+export function normalizeAppearance(value: unknown): AppearancePreferences {
+  const raw = (value ?? {}) as Partial<AppearancePreferences>;
+  const themeMode: ThemeMode =
+    raw.themeMode === 'light' || raw.themeMode === 'dark' || raw.themeMode === 'system'
+      ? raw.themeMode
+      : DEFAULT_APPEARANCE.themeMode;
+  const themeFamily: ThemeFamily =
+    raw.themeFamily === 'graphite' || raw.themeFamily === 'clay' ? raw.themeFamily : DEFAULT_APPEARANCE.themeFamily;
+  return {
+    themeFamily,
+    themeMode,
+    uiFontSize: clampFont(
+      raw.uiFontSize,
+      APPEARANCE_LIMITS.uiFontSize.min,
+      APPEARANCE_LIMITS.uiFontSize.max,
+      DEFAULT_APPEARANCE.uiFontSize,
+    ),
+    codeFontSize: clampFont(
+      raw.codeFontSize,
+      APPEARANCE_LIMITS.codeFontSize.min,
+      APPEARANCE_LIMITS.codeFontSize.max,
+      DEFAULT_APPEARANCE.codeFontSize,
+    ),
+  };
+}
+
+export function normalizeDisplay(value: unknown): DisplayPreferences {
+  const raw = (value ?? {}) as Partial<DisplayPreferences> & { compact?: unknown };
+  // `compact` was the old two-state fold switch. Keep a reader who had turned
+  // it off on the level that still starts expanded, rather than snapping them
+  // back to the default.
+  const legacyTimeline: TimelineDetail | undefined =
+    typeof raw.compact === 'boolean' ? (raw.compact ? 'standard' : 'detailed') : undefined;
+  const timeline: TimelineDetail =
+    raw.timeline === 'concise' || raw.timeline === 'standard' || raw.timeline === 'detailed'
+      ? raw.timeline
+      : (legacyTimeline ?? DEFAULT_DISPLAY.timeline);
+  return {
+    timeline,
+    foldedReplies: raw.foldedReplies === 'all' ? 'all' : DEFAULT_DISPLAY.foldedReplies,
+    showInternalEvents:
+      typeof raw.showInternalEvents === 'boolean' ? raw.showInternalEvents : DEFAULT_DISPLAY.showInternalEvents,
+  };
+}
+
+export function normalizeNotifications(value: unknown): NotificationPreferences {
+  const raw = (value ?? {}) as Partial<NotificationPreferences>;
+  return {
+    sound: typeof raw.sound === 'boolean' ? raw.sound : DEFAULT_NOTIFICATIONS.sound,
+    system: typeof raw.system === 'boolean' ? raw.system : DEFAULT_NOTIFICATIONS.system,
+    needsReply: typeof raw.needsReply === 'boolean' ? raw.needsReply : DEFAULT_NOTIFICATIONS.needsReply,
+    done: typeof raw.done === 'boolean' ? raw.done : DEFAULT_NOTIFICATIONS.done,
+    errors: typeof raw.errors === 'boolean' ? raw.errors : DEFAULT_NOTIFICATIONS.errors,
+  };
+}
+
+export function normalizeNumberShortcutTarget(value: unknown): NumberShortcutTarget {
+  return value === 'tabs' ? 'tabs' : 'chats';
+}
+
+/**
+ * One keyboard binding. `code` is the W3C `KeyboardEvent.code` (physical key,
+ * layout independent); `key` is only a display fallback. Matching uses `code`
+ * plus the four modifier flags, so a binding means the same thing on every
+ * keyboard layout.
+ */
+export interface ShortcutBinding {
+  code: string;
+  key?: string;
+  meta: boolean;
+  ctrl: boolean;
+  alt: boolean;
+  shift: boolean;
+}
+
+/**
+ * The binding for one shortcut. `null` means "explicitly unbound"; only ids
+ * the user changed appear in the table, so `undefined` means "use the default".
+ *
+ * Older clients stored a list of bindings here. The server and the renderer
+ * both accept that shape on read and keep the first valid entry, so an
+ * existing config keeps working.
+ */
+export type ShortcutOverride = ShortcutBinding | null;
+
+/**
+ * User rebinds, keyed by shortcut id. Only ids the user changed appear here;
+ * `null` means "explicitly unbound". The renderer owns the id registry and
+ * normalizes stale entries away; the server only validates the shape.
+ *
+ * A preferences write that includes `shortcuts` replaces the whole table for
+ * older clients; new clients send `ShortcutPatch` instead.
+ */
+export type ShortcutOverrides = Record<string, ShortcutOverride>;
+
+/**
+ * An explicit shortcut edit. The legacy `shortcuts` field still replaces the
+ * whole table; new clients send this shape instead so one client cannot wipe
+ * another platform's bindings.
+ *
+ * - `set`: set or override the listed ids (`null` means explicitly unbound).
+ * - `remove`: drop overrides and fall back to the default binding.
+ * - `replaceAll`: replace the whole table (bulk import); `{}` clears it.
+ * - `clearAll`: drop every override.
+ */
+export interface ShortcutPatch {
+  set?: ShortcutOverrides;
+  remove?: string[];
+  replaceAll?: ShortcutOverrides;
+  clearAll?: boolean;
+}
+
+/**
+ * Apply a patch to the table a client currently shows. The server applies the
+ * same rule under its config lock; both sides normalize afterwards, so this
+ * function only decides which keys survive.
+ *
+ * `replaceAll` and `clearAll` define the whole table and therefore ignore
+ * `remove`; the API rejects that combination instead of letting precedence
+ * decide silently.
+ */
+export function applyShortcutPatch(current: ShortcutOverrides | undefined, patch: ShortcutPatch): ShortcutOverrides {
+  if (patch.clearAll) return {};
+  if (patch.replaceAll !== undefined) return { ...patch.replaceAll };
+  const next: ShortcutOverrides = { ...(current ?? {}) };
+  for (const id of patch.remove ?? []) delete next[id];
+  return { ...next, ...(patch.set ?? {}) };
+}
+
+/** Which surface the primary number keys (⌘1–9 / Ctrl+1–9) drive. */
+export type NumberShortcutTarget = 'chats' | 'tabs';
+
+/** Project lists follow recency or a saved manual order. */
+export type SessionSortMode = 'updated' | 'manual';
+
+/** A user-named sidebar section; `sessionIds` carries membership and order. */
+export interface SidebarSection {
+  id: string;
+  name: string;
+  sessionIds: string[];
+}
+
+/**
+ * Reserved ids in the top-level sidebar order. Section ids are UUIDs, so the
+ * `@` prefix cannot collide with a user-created section.
+ */
+export const SIDEBAR_BLOCK_PINNED = '@pinned';
+export const SIDEBAR_BLOCK_PROJECTS = '@projects';
+
+export interface Preferences {
+  defaultModel?: string | null;
+  lastModel?: string | null;
+  /**
+   * Permission mode the user last picked in the UI. A fresh conversation starts
+   * from it, or from `auto` when null (the CLI's built-in starting mode; the
+   * server falls back to `default` when settings disable auto). Existing
+   * conversations still resolve their own recorded mode.
+   * `permissions.defaultMode` in Claude Code settings only seeds sessions that
+   * are not given an explicit mode (e.g. a plain `claude` in the terminal).
+   */
+  lastPermissionMode?: PermissionMode | null;
+  /**
+   * Effort the user last picked in Hermit. A fresh conversation starts from it;
+   * existing conversations keep their own recorded choice. This never writes
+   * Claude Code's settings file.
+   */
+  lastEffort?: EffortLevel | null;
+  /** Default system prompt for new conversations, per harness backend. */
+  defaultSystemPromptIds?: Partial<Record<AgentBackend, string>>;
+  appearance?: AppearancePreferences;
+  display?: DisplayPreferences;
+  notifications?: NotificationPreferences;
+  /** User keyboard rebinds; absent ids keep their defaults. */
+  shortcuts?: ShortcutOverrides;
+  /**
+   * Whether ⌘1–9 (Ctrl+1–9) selects conversations or the right workbench's
+   * tabs. The secondary number row does the other one.
+   */
+  primaryNumberShortcutTarget?: NumberShortcutTarget;
+  /** Manual order of project paths in the sidebar (drag to reorder). */
+  projectOrder?: string[];
+  /** Manual order of pinned session ids in the sidebar (drag to reorder). */
+  pinnedOrder?: string[];
+  /** Project session ordering mode; sections are always manual. */
+  sessionSortMode?: SessionSortMode;
+  /**
+   * Ranked session ids per project path. Switching back to "updated" keeps the
+   * data, so switching to manual again restores the saved order.
+   */
+  projectSessionOrder?: Record<string, string[]>;
+  /** User sections, ordered as displayed; membership is exclusive with pinned. */
+  sidebarSections?: SidebarSection[];
+  /**
+   * Top-level sidebar order: `@pinned`, `@projects`, and custom section ids.
+   * Missing ids append in the default order; unknown ids are dropped.
+   */
+  sidebarBlockOrder?: string[];
+  /** Server-maintained snapshot revision; clients discard older snapshots. */
+  preferencesRevision?: number;
+  /** Server-process identity; a change means a new authoritative source. */
+  preferencesEpoch?: string;
+  /** Whether discovered projects appear beside the claimed ones. */
+  projectVisibility?: ProjectVisibility;
+  /**
+   * Projects the user removed from the sidebar. A tombstone, not a claim:
+   * discovery never resurrects one, and adding the project again clears it.
+   */
+  hiddenProjects?: string[];
+  /** Manual project grouping; written only through the merge endpoints. */
+  projectMerges?: ProjectMerge[];
+}
+
+/** Bounds a sidebar layout; a human cannot curate anywhere near this many. */
+export const SIDEBAR_LIMITS = {
+  sections: 100,
+  sectionName: 120,
+  sectionSessions: 5000,
+  projectOrderKeys: 200,
+  projectSessions: 5000,
+  totalSessions: 20_000,
+} as const;
+
+const DANGEROUS_ORDER_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
+function uniqueIds(value: unknown, limit: number): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const id = item.trim();
+    if (!id || id.length > 200 || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+export function normalizeSessionSortMode(value: unknown): SessionSortMode {
+  return value === 'manual' ? 'manual' : 'updated';
+}
+
+/** Unknown shapes and dangerous keys never reach the sidebar derivation. */
+export function normalizeProjectSessionOrder(value: unknown): Record<string, string[]> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Record<string, string[]> = {};
+  for (const [key, raw] of Object.entries(value as Record<string, unknown>)) {
+    if (Object.keys(out).length >= SIDEBAR_LIMITS.projectOrderKeys) break;
+    if (typeof key !== 'string' || !isSafeSidebarKey(key)) continue;
+    out[key] = uniqueIds(raw, SIDEBAR_LIMITS.projectSessions);
+  }
+  return out;
+}
+
+export function normalizeSidebarSections(value: unknown): SidebarSection[] {
+  if (!Array.isArray(value)) return [];
+  const out: SidebarSection[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    if (out.length >= SIDEBAR_LIMITS.sections) break;
+    if (!raw || typeof raw !== 'object') continue;
+    const item = raw as Partial<SidebarSection>;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    if (!id || id.length > 64 || !/^[A-Za-z0-9_-]+$/.test(id) || seen.has(id)) continue;
+    const name = typeof item.name === 'string' ? item.name.trim() : '';
+    if (!name || name.length > SIDEBAR_LIMITS.sectionName) continue;
+    seen.add(id);
+    out.push({ id, name, sessionIds: uniqueIds(item.sessionIds, SIDEBAR_LIMITS.sectionSessions) });
+  }
+  return out;
+}
+
+/**
+ * A complete, de-duplicated top-level block order. The default keeps the
+ * historical layout — 置顶, every custom section in creation order, then 项目 —
+ * so upgrading without a stored order never moves anything, and a section
+ * created by an older peer lands just above 项目 instead of after it.
+ */
+export function normalizeSidebarBlockOrder(value: unknown, sections: readonly { id: string }[]): string[] {
+  const sectionIds = sections.map((section) => section.id);
+  const known = new Set([SIDEBAR_BLOCK_PINNED, SIDEBAR_BLOCK_PROJECTS, ...sectionIds]);
+  const out: string[] = [];
+  const seen = new Set<string>();
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item !== 'string') continue;
+      const id = item.trim();
+      if (!known.has(id) || seen.has(id)) continue;
+      seen.add(id);
+      out.push(id);
+      if (out.length >= SIDEBAR_LIMITS.sections + 2) break;
+    }
+  }
+  if (!seen.has(SIDEBAR_BLOCK_PINNED)) {
+    seen.add(SIDEBAR_BLOCK_PINNED);
+    out.unshift(SIDEBAR_BLOCK_PINNED);
+  }
+  for (const id of sectionIds) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const projects = out.indexOf(SIDEBAR_BLOCK_PROJECTS);
+    if (projects >= 0) out.splice(projects, 0, id);
+    else out.push(id);
+  }
+  if (!seen.has(SIDEBAR_BLOCK_PROJECTS)) out.push(SIDEBAR_BLOCK_PROJECTS);
+  return out;
+}
+
+/**
+ * Normalize both halves of the sidebar layout under one total budget. Sections
+ * are user-curated and win; project ranks fill whatever budget remains.
+ */
+export function normalizeSidebarLayout(value: { projectSessionOrder?: unknown; sidebarSections?: unknown }): {
+  projectSessionOrder: Record<string, string[]>;
+  sidebarSections: SidebarSection[];
+} {
+  const projectSessionOrder = normalizeProjectSessionOrder(value.projectSessionOrder);
+  const sidebarSections = normalizeSidebarSections(value.sidebarSections);
+  let remaining = SIDEBAR_LIMITS.totalSessions;
+  for (const section of sidebarSections) {
+    section.sessionIds = section.sessionIds.slice(0, Math.max(0, remaining));
+    remaining -= section.sessionIds.length;
+  }
+  const kept: Record<string, string[]> = {};
+  for (const [key, ids] of Object.entries(projectSessionOrder)) {
+    if (remaining <= 0) break;
+    const next = ids.slice(0, remaining);
+    kept[key] = next;
+    remaining -= next.length;
+  }
+  return { projectSessionOrder: kept, sidebarSections };
+}
+
+export function countSidebarIds(
+  projectSessionOrder: Record<string, string[]>,
+  sidebarSections: SidebarSection[],
+  pinnedOrder: string[] = [],
+): number {
+  let total = pinnedOrder.length;
+  for (const ids of Object.values(projectSessionOrder)) total += ids.length;
+  for (const section of sidebarSections) total += section.sessionIds.length;
+  return total;
+}
+
+/** Keys that must never be used as a project-order path. */
+export function isSafeSidebarKey(key: string): boolean {
+  return Boolean(key) && key.length <= 4096 && !DANGEROUS_ORDER_KEYS.has(key) && !(key in Object.prototype);
+}
+
+/**
+ * Reorder a container while keeping members that are not on screen (pinned,
+ * archived, or currently in a section) at their existing positions.
+ *
+ * `submitted` is the client's intended order. Ids already present are matched
+ * to their current slots; ids that are new are inserted before the next
+ * existing id in `submitted` (or appended). Inserting is the only operation
+ * that moves an invisible member, because it changes the length before it.
+ */
+export function mergeProjectOrder(current: string[], submitted: string[]): string[] {
+  const currentSet = new Set(current);
+  const existing: string[] = [];
+  const existingSeen = new Set<string>();
+  for (const id of submitted) {
+    if (!currentSet.has(id) || existingSeen.has(id)) continue;
+    existingSeen.add(id);
+    existing.push(id);
+  }
+  const existingSet = new Set(existing);
+  const out = [...current];
+  const slots: number[] = [];
+  out.forEach((id, index) => {
+    if (existingSet.has(id)) slots.push(index);
+  });
+  slots.forEach((slot, index) => {
+    out[slot] = existing[index] ?? current[slot]!;
+  });
+
+  const groups: { anchor: string | null; ids: string[] }[] = [];
+  let pending: string[] = [];
+  const pendingSet = new Set<string>();
+  for (const id of submitted) {
+    if (currentSet.has(id)) {
+      if (pending.length > 0) {
+        groups.push({ anchor: id, ids: pending });
+        pending = [];
+        pendingSet.clear();
+      }
+    } else if (!pendingSet.has(id)) {
+      pending.push(id);
+      pendingSet.add(id);
+    }
+  }
+  if (pending.length > 0) groups.push({ anchor: null, ids: pending });
+
+  // Insert from right to left so earlier anchors keep their indices.
+  for (let index = groups.length - 1; index >= 0; index -= 1) {
+    const group = groups[index]!;
+    const at = group.anchor ? out.indexOf(group.anchor) : out.length;
+    out.splice(at < 0 ? out.length : at, 0, ...group.ids);
+  }
+  return [...new Set(out)];
+}
+
+/**
+ * Sections own membership. A submitted id that is no longer a member is a
+ * stale client view and must not be resurrected; current-only members keep
+ * their slots, and the intersection is reordered.
+ */
+export function mergeSectionOrder(current: string[], submitted: string[]): string[] {
+  const currentSet = new Set(current);
+  const ranked: string[] = [];
+  const seen = new Set<string>();
+  for (const id of submitted) {
+    if (!currentSet.has(id) || seen.has(id)) continue;
+    seen.add(id);
+    ranked.push(id);
+  }
+  const rankedSet = new Set(ranked);
+  const out: string[] = [];
+  let cursor = 0;
+  for (const id of current) {
+    if (rankedSet.has(id)) out.push(ranked[cursor++] ?? id);
+    else out.push(id);
+  }
+  return [...new Set(out)];
+}
+
+/** Replace the slots of `nextVisible` inside `full`, leaving other slots alone. */
+export function reorderSubsequence(full: string[], nextVisible: string[]): string[] {
+  // A member can leave the container while a drag is in flight (another
+  // device archived, pinned or moved it). Drop such ids before slotting, or
+  // the cursor misaligns and the submitted order loses rows.
+  const present = new Set(full);
+  const visible = nextVisible.filter((id) => present.has(id));
+  const visibleSet = new Set(visible);
+  let cursor = 0;
+  return full.map((id) => (visibleSet.has(id) ? (visible[cursor++] ?? id) : id));
+}
+
+/** One write path for sidebar layout; each command touches one container. */
+export type SidebarCommand =
+  | { type: 'set-sort-mode'; mode: SessionSortMode }
+  | { type: 'reorder-project-sessions'; projectPath: string; order: string[] }
+  | { type: 'restore-project-sort'; projectPath: string; mode: SessionSortMode; order: string[] | null }
+  | { type: 'reorder-pinned'; order: string[] }
+  | { type: 'reorder-section-sessions'; sectionId: string; order: string[] }
+  | { type: 'create-section'; name: string }
+  | { type: 'rename-section'; sectionId: string; name: string }
+  | { type: 'delete-section'; sectionId: string }
+  | { type: 'reorder-sections'; order: string[] }
+  | { type: 'reorder-blocks'; order: string[] }
+  | { type: 'move-session-to-section'; sessionId: string; sectionId: string }
+  | { type: 'move-session-to-project'; sessionId: string };
+
+/**
+ * The part of `Preferences` that describes a device rather than the account.
+ * The server persists these as defaults; each client owns its own copy and
+ * only reads the server value when it has never written that field locally.
+ */
+export type DeviceDefaults = Partial<
+  Pick<Preferences, 'appearance' | 'display' | 'notifications' | 'primaryNumberShortcutTarget'>
+>;
+
+/** Everything else in `Preferences` is account-scoped and safe to broadcast. */
+export type AccountPreferences = Omit<Preferences, keyof DeviceDefaults>;
+
+/**
+ * Split a server preference object into the account fields every client
+ * follows and the device defaults a client may seed itself from. Pure by
+ * design: the web layer is responsible for persisting the device part.
+ */
+export function splitPreferences(next: Preferences | null): {
+  account: AccountPreferences | null;
+  device: DeviceDefaults;
+} {
+  if (!next) return { account: null, device: {} };
+  const { appearance, display, notifications, primaryNumberShortcutTarget, ...account } = next;
+  const device: DeviceDefaults = {};
+  if (appearance !== undefined) device.appearance = appearance;
+  if (display !== undefined) device.display = display;
+  if (notifications !== undefined) device.notifications = notifications;
+  if (primaryNumberShortcutTarget !== undefined) {
+    device.primaryNumberShortcutTarget = primaryNumberShortcutTarget;
+  }
+  return { account, device };
+}
+
+/* ---------------------------- Claude Code settings ----------------------- */
+
+/** Filesystem tiers Claude Code merges: user < project < local. */
+export type ClaudeSettingsScope = 'user' | 'project' | 'local';
+
+export interface ClaudeSettingsFile {
+  scope: ClaudeSettingsScope;
+  path: string;
+  exists: boolean;
+  /** Raw file text, for the raw JSON editor. */
+  text: string;
+  /** Parsed object (comments/trailing commas tolerated), empty when unreadable. */
+  value: Record<string, unknown>;
+  /** Parse error of an existing file; the effective view falls back to user settings. */
+  error?: string;
+  /**
+   * The file parses only after stripping comments/trailing commas. The CLI reads
+   * strict JSON, so it drops this tier; the editor says so and never writes back
+   * through the patch path.
+   */
+  relaxed?: boolean;
+  /**
+   * Fingerprint of the file's current bytes. A write that carries a stale
+   * version is refused instead of overwriting a concurrent edit.
+   */
+  version?: string;
+  /**
+   * Dotted key paths that make Claude Code reject this whole file, found by
+   * testing the file's content against the CLI's own resolver in a sandbox.
+   * Absent when nothing is wrong, or when the probes hit their budget.
+   */
+  invalidKeys?: string[];
+}
+
+export interface ClaudeSettingsProvenance {
+  source: 'user' | 'project' | 'local' | 'flag' | 'managed';
+  path?: string;
+}
+
+export interface ClaudeSettingsSnapshot {
+  /** Registered project the project/local tiers were resolved against. */
+  cwd: string | null;
+  /** Fully merged settings as the CLI would see them. */
+  effective: Record<string, unknown>;
+  /** Top-level key -> source that supplied it. */
+  provenance: Record<string, ClaudeSettingsProvenance>;
+  files: ClaudeSettingsFile[];
+  updatedAt: string;
+}
+
+export interface Capabilities {
+  cwd: string;
+  models: ModelInfo[];
+  commands: SlashCommandInfo[];
+  agents: AgentInfo[];
+  updatedAt: string | null;
+}
+
+export interface AttachmentUpload {
+  image: ImageRef;
+}
+
+/* ------------------------------- queues ---------------------------------- */
+
+export interface QueuedMessage {
+  id: string;
+  /** null while the first turn has not produced a session id yet. */
+  sessionId: string | null;
+  /** Set for draft queues until the session id is known. */
+  runId?: string;
+  cwd: string;
+  text: string;
+  imageIds: string[];
+  permissionMode: PermissionMode;
+  /** Draft plan: the pre-plan base captured with the queued message. */
+  planBaseMode?: PermissionMode | null;
+  model?: string;
+  effort?: EffortLevel | null;
+  createdAt: string;
+  /**
+   * The key that queued this message, kept server-side so revoking a device
+   * also stops what it queued. Stripped before the state is broadcast.
+   */
+  deviceId?: string | null;
+}
+
+export interface QueueState {
+  sessionId: string | null;
+  runId?: string;
+  items: QueuedMessage[];
+  paused: boolean;
+}
+
+export interface InterruptedRun {
+  sessionId: string;
+  reason: 'server_restart';
+}
+
+/* ------------------------------- ws messages ----------------------------- */
+
+export type ClientMsg =
+  | {
+      type: 'run';
+      runId: string;
+      sessionId: string | null;
+      cwd: string;
+      text: string;
+      /**
+       * Client-minted uuid for this prompt. It becomes the jsonl user row's
+       * `uuid`, so live items and the transcript agree on the turn id.
+       */
+      uuid?: string;
+      permissionMode: PermissionMode;
+      /**
+       * Draft only: the mode plan is layered on when this first run enters
+       * plan. An existing session ignores it and uses the server's stored base.
+       */
+      planBaseMode?: PermissionMode | null;
+      images?: string[];
+      model?: string;
+      effort?: EffortLevel | null;
+      /** Draft only: the system prompt chosen for this first run. */
+      systemPromptId?: string;
+      /** Resume only the transcript ending at this message uuid. */
+      resumeSessionAt?: string;
+      /**
+       * The user message this prompt replaces. Only meaningful with
+       * `resumeSessionAt` and a known session; it lets every client trim the
+       * old branch immediately, before the CLI stamps the new leaf.
+       */
+      editFrom?: string;
+      /** The replaced row's timestamp, for windows without that row loaded. */
+      editFromAt?: string;
+    }
+  | {
+      type: 'side_question';
+      requestId: string;
+      sessionId: string;
+      cwd: string;
+      text: string;
+    }
+  | {
+      type: 'permission_answer';
+      requestId: string;
+      allow: boolean;
+      remember?: boolean;
+      message?: string;
+    }
+  | {
+      type: 'question_answer';
+      requestId: string;
+      /** question text -> answer; multi-select answers are comma-separated */
+      answers: Record<string, string> | null;
+      annotations?: Record<string, { preview?: string; notes?: string }>;
+    }
+  /**
+   * Decline an AskUserQuestion instead of answering it. `chat` is Claude
+   * Code's "Chat about this": the tool call is denied, but the partial
+   * answers and notes ride along so the model can pick the topic up.
+   */
+  | {
+      type: 'question_reject';
+      requestId: string;
+      /** `chat` = Chat about this; omitted = plain cancel. */
+      kind?: 'chat';
+      answers?: Record<string, string> | null;
+      annotations?: Record<string, { preview?: string; notes?: string }>;
+    }
+  | {
+      type: 'approval_answer';
+      approvalId: string;
+      approved: boolean;
+      message?: string;
+      /** Plan only: which server-offered target the user picked. */
+      optionId?: string;
+    }
+  | { type: 'set_permission_mode'; runId: string; permissionMode: PermissionMode }
+  /**
+   * Session-level mode choice. The server routes it to the live run when one
+   * exists and otherwise persists it; the client never needs to guess.
+   */
+  | { type: 'set_session_mode'; sessionId: string; permissionMode: PermissionMode }
+  /**
+   * Leave plan mode. `sessionId` or `runId` is required; the server computes
+   * the target from the session's bypass fact and CLI availability.
+   */
+  | { type: 'exit_plan'; sessionId?: string; runId?: string }
+  | { type: 'set_model'; runId: string; model: string }
+  | { type: 'set_effort'; runId: string; effort: EffortLevel | null }
+  | { type: 'refresh_capabilities'; runId?: string; cwd: string }
+  | {
+      type: 'abort';
+      runId: string;
+      /**
+       * Stop the whole run the hard way (close stdin, abort the process).
+       * Without it the CLI gets an interrupt: the current turn ends, while
+       * background tasks it started keep running, as in the terminal.
+       */
+      hard?: boolean;
+    }
+  | {
+      type: 'stop_task';
+      runId: string;
+      /** A task id from the run's `background_tasks`. */
+      taskId: string;
+    }
+  | {
+      type: 'interject';
+      clientId: string;
+      sessionId: string | null;
+      runId?: string;
+      cwd: string;
+      text: string;
+      images?: string[];
+      permissionMode: PermissionMode;
+      /** Draft only: the pre-plan base carried by a first-turn plan send. */
+      planBaseMode?: PermissionMode | null;
+      model?: string;
+      effort?: EffortLevel | null;
+      /** Draft only, and only when the server can no longer find the run. */
+      systemPromptId?: string;
+      /**
+       * The two ways to send while a turn runs. `now` is Claude Code's send
+       * now: the in-flight request is cut and this message opens the next turn
+       * at once, in the same process. `queue` waits for the running turn to
+       * finish and then runs on its own, the way a queued prompt does.
+       */
+      mode: 'now' | 'queue';
+    }
+  | { type: 'queue_edit'; sessionId: string | null; runId?: string; itemId: string; text: string }
+  | { type: 'queue_remove'; sessionId: string | null; runId?: string; itemId: string }
+  | {
+      type: 'queue_send_now';
+      sessionId: string | null;
+      runId?: string;
+      itemId?: string;
+    }
+  | { type: 'queue_resume'; sessionId: string | null; runId?: string }
+  | { type: 'queue_clear'; sessionId: string | null; runId?: string }
+  /**
+   * Whether the page is in the foreground. A socket says the browser is still
+   * running, not that anyone is looking: a locked phone keeps its timers and
+   * its connection, and the device list must not call that "online".
+   */
+  | {
+      type: 'client_state';
+      visible: boolean;
+      /**
+       * The conversation this page has on screen, or null when it is not
+       * reading one. Absent from older clients, which only report visibility.
+       */
+      sessionId?: string | null;
+    }
+  | { type: 'ping'; t?: number }
+  | { type: 'pong'; t?: number };
+
+export type ServerMsg =
+  | {
+      type: 'hello';
+      tokenRequired: boolean;
+      revision: number;
+      runs: RunSnapshot[];
+      approvals: ApprovalRequest[];
+      questions: PendingQuestion[];
+      telemetry: Telemetry;
+      models: Record<string, ModelInfo[]>;
+      preferences?: Preferences;
+      queues?: QueueState[];
+      interrupted?: InterruptedRun[];
+      /**
+       * The app's clock. Every timestamp on the wire is UTC ISO; these two let
+       * a client in another zone render the server's days and times instead of
+       * its own, and compute "x minutes left" without trusting a local clock.
+       */
+      serverTime?: string;
+      timeZone?: string;
+    }
+  | { type: 'session_started'; runId: string; sessionId: string }
+  | { type: 'system_prompts_update'; prompts: SystemPromptInfo[] }
+  | {
+      type: 'user_item';
+      runId: string;
+      item: Extract<Item, { kind: 'user' }>;
+      /**
+       * When the item's turn began. The UI clock starts here, not at the run's
+       * start: a message sent after the previous turn ended opens a turn of
+       * its own inside the same run.
+       */
+      turnStartedAt?: string;
+      /**
+       * Working time the turn had accumulated when the message arrived. It is
+       * zero for a message that opens a turn; for one that joins a turn still
+       * working it includes the segment that is open right now, so the client
+       * can keep counting without losing the part that already ran.
+       */
+      turnActiveMs?: number;
+    }
+  | {
+      type: 'assistant_started';
+      runId: string;
+      itemId: string;
+      timestamp: string | null;
+      /** Turn the item belongs to; mirrors `Item.turnId` on the transcript. */
+      turnId?: string;
+      /**
+       * Working time the turn has accumulated up to this event, including the
+       * activity segment that is open now; the client re-bases its clock here.
+       */
+      turnActiveMs?: number;
+    }
+  | {
+      type: 'block_started';
+      runId: string;
+      itemId: string;
+      blockId: string;
+      block: Block;
+    }
+  | {
+      type: 'block_delta';
+      runId: string;
+      itemId: string;
+      blockId: string;
+      channel: 'text' | 'thinking';
+      text: string;
+    }
+  | {
+      type: 'tool_input';
+      runId: string;
+      itemId: string;
+      blockId: string;
+      input: unknown;
+    }
+  | {
+      type: 'tool_result';
+      runId: string;
+      itemId: string;
+      blockId: string;
+      result: string;
+      isError: boolean;
+      images?: ImageRef[];
+    }
+  | {
+      type: 'permission_request';
+      runId: string;
+      requestId: string;
+      toolName: string;
+      toolUseId: string | null;
+      input: unknown;
+      title?: string;
+      description?: string;
+      canPersistAllow?: boolean;
+      decisionReason?: string;
+      persistScope?: PermissionPersistScope;
+    }
+  | {
+      type: 'permission_resolved';
+      requestId: string;
+      allow: boolean;
+      runId?: string;
+    }
+  | {
+      type: 'question_request';
+      runId: string;
+      requestId: string;
+      toolUseId: string | null;
+      questions: UserQuestion[];
+    }
+  | {
+      type: 'question_resolved';
+      requestId: string;
+      runId?: string;
+      /** Answers and annotations the user submitted, for the optimistic card. */
+      answers?: Record<string, string> | null;
+      annotations?: Record<string, { preview?: string; notes?: string }>;
+      /** The user declined the question instead of answering it. */
+      rejected?: boolean;
+    }
+  | { type: 'approval_request'; runId: string; approvals: ApprovalRequest[] }
+  | { type: 'approval_resolved'; approvalId: string; runId: string; approved: boolean }
+  | {
+      type: 'notice';
+      runId: string;
+      item: Extract<Item, { kind: 'notice' }>;
+    }
+  | {
+      type: 'session_init';
+      runId: string;
+      sessionId: string;
+      model?: string;
+      permissionMode?: string;
+      cwd: string;
+      commands?: SlashCommandInfo[];
+    }
+  | {
+      type: 'run_status';
+      runId: string;
+      sessionId: string | null;
+      state: 'idle' | 'running' | 'requires_action';
+      permissionMode?: PermissionMode;
+      /** Present while the run is in plan; the mode the plan is layered on. */
+      planBaseMode?: PermissionMode | null;
+      model?: string;
+      queuedCount?: number;
+      /** Present while this run is the edit that replaced another prompt. */
+      editFrom?: string;
+      /** The replaced row's timestamp, for windows without that row loaded. */
+      editFromAt?: string;
+    }
+  | {
+      /**
+       * The session's stored mode changed while no live run could carry it
+       * (idle switch, plan approval at run teardown, another window's write).
+       */
+      type: 'session_mode';
+      sessionId: string;
+      permissionMode: PermissionMode;
+      planBaseMode?: PermissionMode | null;
+    }
+  | {
+      type: 'effort_update';
+      runId: string;
+      sessionId: string | null;
+      /**
+       * What the CLI will send on its next request. `undefined` means Hermit
+       * could not read it; `null` means the model sends no effort parameter.
+       */
+      effort?: EffortLevel | null;
+      /** Filled in by the run manager; the runner only reports `effort`. */
+      preferredEffort?: EffortLevel | null;
+    }
+  | { type: 'queue_state'; state: QueueState }
+  | {
+      type: 'queue_ack';
+      clientId: string;
+      itemId?: string;
+      runId?: string;
+      /** Target conversation when the ack fails and the client may repair it. */
+      sessionId?: string;
+      error?: string;
+      code?: ServerErrorCode;
+      detail?: string;
+    }
+  | { type: 'run_interrupted'; sessionId: string; reason: 'server_restart' }
+  | {
+      /**
+       * An interactive external CLI (terminal or Claude Desktop) finished a
+       * turn or is blocked on a prompt. Hermit's own runs use `turn_end` and
+       * the permission/question events instead.
+       */
+      type: 'session_attention';
+      sessionId: string;
+      kind: 'done' | 'needs-reply';
+      reason: 'external-turn-end' | 'external-waiting';
+      /** Stable across duplicate evaluations; clients use it as the toast key. */
+      key: string;
+      durationMs?: number;
+      waitKind?: 'input' | 'approval';
+    }
+  | { type: 'goal_update'; sessionId: string; goal: GoalState | null }
+  | { type: 'context_update'; sessionId: string; usage: ContextUsage }
+  | { type: 'side_started'; requestId: string; sessionId: string }
+  | { type: 'side_delta'; requestId: string; text: string }
+  | {
+      type: 'side_done';
+      requestId: string;
+      sessionId: string;
+      text?: string;
+      error?: string;
+      code?: ServerErrorCode;
+      detail?: string;
+      aborted?: boolean;
+    }
+  | { type: 'subagent_event'; sessionId: string; event: SubagentEvent }
+  | {
+      /**
+       * Every task this run has seen, settled ones included. Level state, not
+       * an edge: every message replaces the reader's list. `status` tells live
+       * tasks from history, so a settled task is not dropped from the panel.
+       */
+      type: 'background_tasks';
+      runId: string;
+      sessionId: string | null;
+      tasks: BackgroundTaskInfo[];
+    }
+  | { type: 'commands_update'; cwd: string; commands: SlashCommandInfo[] }
+  | { type: 'models_update'; cwd: string; models: ModelInfo[] }
+  | { type: 'local_output'; runId: string; sessionId: string | null; command?: string; output: string }
+  | {
+      type: 'turn_end';
+      runId: string;
+      sessionId: string | null;
+      costUsd?: number;
+      durationMs?: number;
+      usage?: unknown;
+      error?: string;
+      /**
+       * Code for failures Hermit itself words. A failure whose text came from
+       * the CLI stays raw: model/CLI output is not translated.
+       */
+      errorCode?: ServerErrorCode;
+      detail?: string;
+      aborted?: boolean;
+    }
+  | {
+      /**
+       * The turn's reply is finished, but the CLI still owns background work
+       * (agents, shells, monitors) and will wake this session when it settles.
+       * The run — and its process — stay open; this is not the run's end.
+       */
+      type: 'turn_pause';
+      runId: string;
+      sessionId: string | null;
+      /** Live background tasks the session is waiting on. */
+      backgroundTasks: number;
+      costUsd?: number;
+      /** The paused turn was cut by the user, not finished normally. */
+      aborted?: boolean;
+      /** Working time the turn had accumulated when it paused. */
+      turnActiveMs?: number;
+    }
+  | {
+      type: 'error';
+      runId?: string;
+      requestId?: string;
+      /**
+       * The conversation this error belongs to, when it is not tied to a run
+       * the client started (for example a queued message that failed to
+       * start). Lets the client offer a session-scoped repair action.
+       */
+      sessionId?: string;
+      message: string;
+      /** Stable code; `message` is the fallback for logs and unknown codes. */
+      code?: ServerErrorCode;
+      /** Dynamic part of the message, kept for detail-aware translations. */
+      detail?: string;
+      /**
+       * The run this error carries was never accepted (bad cwd, unknown
+       * session, busy session, …). The client drops the run it optimistically
+       * created and puts the text back in the composer; without the flag it
+       * would stay "running" forever.
+       */
+      rejected?: boolean;
+    }
+  | { type: 'run_removed'; runId: string; sessionId: string | null }
+  | { type: 'sessions_changed'; revision: number; ids: string[] }
+  /**
+   * A subagent transcript under `<session>/subagents/` changed. The parent
+   * jsonl is untouched, so this is not `sessions_changed`: listeners only
+   * refetch the session's agent list.
+   */
+  | { type: 'subagents_changed'; sessionId: string }
+  /**
+   * A paired device appeared, was renamed or revoked, or its socket opened or
+   * closed. The payload is deliberately empty: the settings page refetches
+   * `/api/devices`, and a paired device that is not allowed to list devices
+   * learns nothing from the event itself.
+   */
+  | { type: 'devices_changed' }
+  | { type: 'preferences_changed'; preferences: Preferences }
+  | {
+      type: 'claude_settings_changed';
+      scope: ClaudeSettingsScope;
+      cwd: string | null;
+      path: string;
+      /** Version of the bytes just written; a client holding it can skip the refetch. */
+      version?: string | null;
+      /** Client that performed the write, when the server can identify it. */
+      origin?: string | null;
+    }
+  | { type: 'session_deleted'; sessionId: string }
+  | { type: 'ping'; t?: number }
+  | { type: 'pong'; t?: number };
+
+/* ------------------------------- terminal -------------------------------- */
+
+export interface TerminalInfo {
+  terminalId: string;
+  cwd: string;
+  title?: string;
+  cols: number;
+  rows: number;
+  running: boolean;
+  createdAt: string;
+}
+
+export type TermClientMsg =
+  | {
+      type: 'terminal_create';
+      terminalId: string;
+      cwd: string;
+      cols: number;
+      rows: number;
+      title?: string;
+    }
+  | { type: 'terminal_attach'; terminalId: string }
+  | { type: 'terminal_input'; terminalId: string; data: string }
+  | { type: 'terminal_resize'; terminalId: string; cols: number; rows: number }
+  | { type: 'terminal_detach'; terminalId: string }
+  | { type: 'terminal_terminate'; terminalId: string }
+  | { type: 'terminal_restart'; terminalId: string; cols: number; rows: number }
+  | { type: 'terminal_list' }
+  /** Same foreground signal as the chat socket: both belong to one page. */
+  | { type: 'client_state'; visible: boolean }
+  | { type: 'ping'; t?: number }
+  | { type: 'pong'; t?: number };
+
+/**
+ * Stable reason for an error the UI shows. The server still sends the Chinese
+ * human message as a fallback: logs, older clients and any code the client does
+ * not know yet keep rendering it unchanged.
+ */
+export type ServerErrorCode =
+  // Requests and sessions.
+  | 'project_required'
+  | 'project_not_registered'
+  | 'project_missing'
+  | 'project_path_invalid'
+  | 'project_merge_invalid'
+  | 'project_merge_chain'
+  | 'project_merge_limit'
+  | 'project_merge_source_unknown'
+  | 'project_merge_target_unknown'
+  | 'project_merged'
+  | 'session_missing'
+  | 'session_title_required'
+  | 'session_running'
+  | 'session_busy'
+  | 'edit_confirming'
+  | 'edit_confirm_failed'
+  | 'session_project_missing'
+  | 'session_stop_timeout'
+  | 'session_terminal_busy'
+  | 'waiting_episode_invalid'
+  | 'session_fork_failed'
+  | 'session_rename_failed'
+  | 'session_delete_failed'
+  | 'session_archived'
+  | 'section_missing'
+  | 'section_limit'
+  | 'section_duplicate'
+  | 'section_name_required'
+  | 'section_order_invalid'
+  | 'sidebar_limit'
+  | 'run_not_active'
+  | 'run_exists'
+  | 'run_id_invalid'
+  | 'queue_missing'
+  | 'queue_start_failed'
+  | 'queue_empty'
+  | 'queued_message_expired'
+  | 'queued_message_required'
+  | 'message_required'
+  | 'question_required'
+  | 'question_expired'
+  | 'permission_request_expired'
+  | 'approval_expired'
+  | 'approval_option_invalid'
+  | 'permission_mode_unknown'
+  | 'permission_mode_disabled'
+  | 'permission_mode_not_applied'
+  | 'permission_mode_persist_failed'
+  | 'exit_plan_not_in_plan'
+  | 'model_required'
+  | 'effort_level_unknown'
+  | 'effort_state_unknown'
+  | 'models_need_turn'
+  | 'task_id_invalid'
+  | 'task_ended'
+  | 'task_stop_failed'
+  | 'attachments_limit'
+  | 'attachment_ref_invalid'
+  | 'attachment_missing'
+  // Runs that ended without a result the client can display as-is.
+  | 'execution_failed'
+  | 'turn_no_reply'
+  | 'compact_failed'
+  | 'process_ended'
+  | 'run_crashed'
+  // HTTP-level failures.
+  | 'body_empty'
+  | 'request_too_large'
+  | 'request_malformed'
+  | 'internal_error'
+  | 'unauthorized'
+  | 'remote_probe_failed'
+  | 'upload_too_large'
+  | 'upload_failed'
+  | 'image_empty'
+  | 'image_too_large'
+  | 'image_type_unsupported'
+  | 'dev_only'
+  | 'local_only'
+  | 'devices_unavailable'
+  | 'devices_load_failed'
+  | 'device_info_load_failed'
+  | 'device_rename_failed'
+  | 'device_revoke_failed'
+  | 'device_save_failed'
+  | 'device_missing'
+  | 'device_name_required'
+  | 'device_limit'
+  | 'pairing_revoke_forbidden'
+  | 'pair_code_invalid'
+  | 'pair_secret_required'
+  | 'local_token_not_revocable'
+  | 'token_env_managed'
+  | 'file_outside_project'
+  | 'path_forbidden'
+  | 'dir_missing'
+  | 'not_directory'
+  | 'dir_unreadable'
+  | 'dir_read_failed'
+  | 'file_missing'
+  | 'file_ambiguous'
+  | 'file_unreadable'
+  | 'open_failed'
+  | 'diff_missing'
+  | 'not_file'
+  | 'not_git_repo'
+  | 'settings_scope_invalid'
+  | 'settings_project_required'
+  | 'settings_patch_invalid'
+  | 'settings_empty'
+  | 'settings_write_failed'
+  | 'settings_restore_failed'
+  | 'settings_file_relaxed'
+  | 'settings_file_unparseable'
+  | 'settings_conflict'
+  | 'settings_rejected'
+  | 'extension_type_unknown'
+  | 'extension_id_required'
+  | 'plugin_id_required'
+  | 'skill_read_failed'
+  | 'extension_update_failed'
+  | 'plugin_uninstall_failed'
+  | 'costs_range_required'
+  | 'costs_unavailable'
+  | 'costs_patch_required'
+  | 'usage_unavailable'
+  | 'side_question_busy'
+  | 'side_question_failed'
+  | 'subagent_missing'
+  | 'output_missing'
+  | 'row_missing'
+  // System prompts.
+  | 'system_prompt_unknown'
+  | 'system_prompt_builtin'
+  | 'system_prompt_is_default'
+  | 'system_prompt_too_large'
+  | 'system_prompt_limit'
+  | 'system_prompt_name_invalid'
+  | 'system_prompt_text_empty'
+  | 'system_prompt_reserved_marker'
+  | 'system_prompt_store_corrupt'
+  | 'system_prompt_blob_write_failed'
+  | 'system_prompt_blob_missing'
+  | 'system_prompt_blob_corrupt'
+  | 'system_prompt_binding_write_failed'
+  | 'system_prompt_binding_corrupt';
+
+/**
+ * The JSON body of a non-2xx HTTP response.
+ *
+ * `error` is the server's Chinese fallback; `detail` carries the dynamic part
+ * (a parse error, a filesystem message, a CLI subtype) so a translated
+ * sentence can keep it instead of replacing the whole message.
+ */
+export interface ApiErrorBody {
+  error: string;
+  code?: ServerErrorCode;
+  detail?: string;
+  [key: string]: unknown;
+}
+
+/** Programmatic reason for a terminal error; the message is for display. */
+export type TermErrorCode =
+  | 'terminal_forbidden'
+  | 'terminal_missing'
+  | 'terminal_limit'
+  | 'terminal_limit_window'
+  | 'terminal_exists'
+  | 'terminal_id_invalid'
+  | 'terminal_not_attached'
+  | 'terminal_start_failed'
+  | 'terminal_server_closing'
+  | 'input_too_large';
+
+export type TermServerMsg =
+  /** Terminals owned by this window; another window's list never appears. */
+  | { type: 'hello'; terminals: TerminalInfo[] }
+  /** Only sent to the owning window. */
+  | { type: 'terminal_created'; terminal: TerminalInfo }
+  | { type: 'terminal_attached'; terminal: TerminalInfo; data: string }
+  | { type: 'terminal_data'; terminalId: string; data: string }
+  | { type: 'terminal_exit'; terminalId: string; exitCode: number | null; signal?: number | null }
+  /** The owning window's terminals only. */
+  | { type: 'terminal_list'; terminals: TerminalInfo[] }
+  | { type: 'terminal_removed'; terminalId: string }
+  | { type: 'error'; message: string; requestId?: string; code?: TermErrorCode; detail?: string }
+  | { type: 'ping'; t?: number }
+  | { type: 'pong'; t?: number };
+
+/* ------------------------------- costs ----------------------------------- */
+
+export type {
+  CostCoverage,
+  CostDayPoint,
+  CostModelBreakdown,
+  CostPeriod,
+  CostPeriodKind,
+  CostPricingInfo,
+  CostPricingOverride,
+  CostProjectSummary,
+  CostProviderRoute,
+  CostSessionSummary,
+  CostStatus,
+  CostSummary,
+  CostTokens,
+  CostToolUsage,
+  CostWindow,
+} from './costs.js';
+
+/* ----------------------------- plan usage -------------------------------- */
+
+export type {
+  BillingMode,
+  PlanUsageErrorCode,
+  PlanUsageExtra,
+  PlanUsageRow,
+  PlanUsageSnapshot,
+} from './plan-usage.js';
+
+/* ----------------------------- extensions -------------------------------- */
+
+export type {
+  ClaudeExtensions,
+  ClaudeExtensionsOverview,
+  ExtensionProjectOverview,
+  ExtensionScope,
+  ExtensionSettingsFiles,
+  ExtensionToggleRequest,
+  ExtensionToggleResult,
+  ExtensionUninstallRequest,
+  ExtensionUninstallResult,
+  HookInfo,
+  McpServerInfo,
+  McpTransport,
+  PluginComponents,
+  PluginInfo,
+  PluginInstall,
+  PluginSource,
+  SkillContent,
+  SkillInfo,
+  SkillOverride,
+} from './extensions.js';

@@ -1,0 +1,41 @@
+import type { GoalState, PermissionMode, ProjectInfo, SessionDetail, SessionSummary } from '@hermit/protocol';
+
+/**
+ * The read-only view of a harness's conversation history that the rest of the
+ * server is allowed to see.
+ *
+ * `claude/store.ts` implements this by parsing the jsonl files under
+ * `~/.claude/projects`.
+ * A second harness brings its own implementation; the WebSocket hub and the
+ * HTTP API only ever talk to this interface, so neither has to know how a
+ * harness lays its transcripts out on disk.
+ *
+ * This is deliberately narrower than what the store can do. Row-level helpers
+ * (`parseSessionFile`, fork points, search indexing) stay inside `claude/`:
+ * they encode that harness's file format and have no meaning elsewhere.
+ */
+export interface TranscriptSource {
+  listSessions(): SessionSummary[];
+  getSession(id: string): SessionDetail | null;
+  /** Whether this harness has a transcript for the session. */
+  hasSession(id: string): boolean;
+  /**
+   * The file holding this session's transcript, when the harness stores one
+   * as a file. The desktop shell's "show in file manager" action needs a real
+   * path; a harness without files leaves this method undefined.
+   */
+  transcriptFile?(id: string): string | null;
+  listProjects(): ProjectInfo[];
+  sessionsForProject(projectPath: string): SessionSummary[];
+  /** Stable id for a project directory, as used in HTTP routes. */
+  projectIdFor(projectPath: string): string;
+  projectPathFromId(id: string): string | null;
+  /** Directories this harness knows about; used to validate a requested cwd. */
+  knownProjectPaths(): Set<string>;
+  /**
+   * Goal recorded in the transcript. `undefined` means the transcript is not
+   * readable yet, as opposed to `null` for "no goal".
+   */
+  readGoal(id: string): GoalState | null | undefined;
+  readSessionPermissionMode(id: string): PermissionMode | null;
+}

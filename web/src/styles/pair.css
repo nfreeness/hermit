@@ -1,0 +1,49 @@
+/*
+ * Gate pages: the pairing field and the shared token/pairing entry form.
+ * Layout only for the page chrome; the two forms intentionally share one
+ * filled field and one 48px control row.
+ */
+.gate-card input.pair-code {
+  height: 32px;
+  text-align: center;
+  font-size: 18px;
+  letter-spacing: 0.24em;
+  /* The tracking adds a trailing gap; pull it back so the group looks centred. */
+  text-indent: 0.24em;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Both gate forms use the app's normal control height; the token and pairing
+   entries only add the shared filled field, not a taller row. */
+.gate-form :is(.btn-primary, .btn-ghost) {
+  flex: 0 0 auto;
+  height: 32px;
+}
+
+.gate-form .hm-input {
+  height: 32px;
+  /* Same filled field as the pairing code: one gate, one input look. */
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.pair-error {
+  margin: 12px 0 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--danger);
+}
+
+/* The token gate's way out for a phone that cannot read the token file. */
+.gate-pair-link {
+  margin-top: 14px;
+  width: 100%;
+  justify-content: center;
+}
+
+/* On a remote gate, pairing is the primary path and the token form is the
+   fallback, so the form needs a lead-in line of its own. */
+.gate-or {
+  margin: 16px 0 8px;
+  font-size: 12px;
+}

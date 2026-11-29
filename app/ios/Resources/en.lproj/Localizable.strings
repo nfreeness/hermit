@@ -1,0 +1,53 @@
+/* Connect screen */
+"connect.cancel" = "Cancel";
+"connect.subtitle" = "Scan the QR code on your computer to connect";
+"connect.button.scan" = "Scan to pair";
+"connect.retry" = "Retry";
+"connect.footnote" = "Open Remote access in Hermit on your computer and choose Pair device to show the QR code. You can also pick a QR image from your album.\nRelease builds connect over HTTPS only. LAN HTTP is available in debug builds.";
+"connect.footnote_dev" = "Open Remote access in Hermit on your computer and choose Pair device to show the QR code. You can also pick a QR image from your album.\nDev builds can also connect to a LAN HTTP address.";
+"connect.invalid_qr" = "This QR code is not a Hermit pairing code";
+"connect.wrong_server" = "This QR code points at a different server. The release app connects to port 443";
+"connect.checking" = "Connecting…";
+"connect.failed" = "Connection failed";
+"connect.pair_invalid" = "The pairing code expired or is invalid. Create a new QR code on your computer";
+"connect.pair_secret_required" = "This entry needs the full pairing QR code. Scan it again";
+"connect.pair_device_limit" = "The device limit has been reached. Remove a device on your computer";
+"connect.pair_save_failed" = "The computer could not save this device. Try again";
+"connect.pair_bad_response" = "The pairing response was not recognized. Scan again";
+"connect.pair_bad_request" = "The server rejected the pairing request. Scan again";
+
+/* QR scanner */
+"scanner.hint" = "Point the camera at the pairing QR code on your computer";
+"scanner.close" = "Close";
+"scanner.library" = "Choose from album";
+"scanner.decoding" = "Reading the image…";
+"scanner.no_qr_in_image" = "No QR code found in this image";
+"scanner.permission_denied" = "Camera access was not granted. Allow Hermit to use the camera in Settings";
+"scanner.permission_required" = "Allow Hermit to use the camera in Settings";
+"scanner.no_camera" = "No camera is available on this device";
+"scanner.no_preview" = "Could not get the camera feed";
+"scanner.failed_title" = "Cannot scan";
+
+/* WebView */
+"web.retry" = "Retry";
+"web.change_server" = "Change server";
+
+/* Connection errors */
+"errors.network_unavailable" = "Network unavailable. Check the phone's connection";
+"errors.host_not_found" = "Cannot find the server. Check that the computer is online";
+"errors.timed_out" = "Connection timed out. Check the computer and network";
+"errors.cannot_connect" = "Cannot connect. Check that the computer is online";
+"errors.tls_failed" = "TLS certificate check failed: %@";
+"errors.https_only" = "Only HTTPS addresses are allowed";
+"errors.invalid_address" = "Invalid server address";
+"errors.no_http_response" = "The server did not return an HTTP response";
+"errors.redirect" = "The server redirected to another address. Enter the final address instead";
+"errors.rejected" = "The server rejected this connection (%ld). Try again or check the address";
+"errors.not_hermit" = "This address is not a Hermit server (404)";
+"errors.unavailable" = "The server is temporarily unavailable (%ld)";
+"errors.status" = "The server returned %ld. Try again";
+
+/* JS dialogs */
+"dialog.ok" = "OK";
+"dialog.cancel" = "Cancel";
+"dialog.confirm" = "OK";

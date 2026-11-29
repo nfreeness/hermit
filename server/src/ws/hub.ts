@@ -1,0 +1,822 @@
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
+import type { ClientMsg, ImageRef, InterruptedRun, PermissionMode, ServerErrorCode, ServerMsg } from '@hermit/protocol';
+import { isEffortLevel } from '@hermit/protocol';
+import type { RunManager } from '../agent/run-manager.js';
+import { SideQuestionManager } from '../agent/side-question.js';
+import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
+import type { TranscriptSource } from '../agent/transcript.js';
+import { getCapabilities, allModelCaches } from '../claude/capabilities.js';
+import { externalOwner, isExternallyHolding } from '../claude/session-registry.js';
+import { getPreferences } from '../config.js';
+import { SERVER_TIME_ZONE, serverNow } from '../time.js';
+import { setSessionModel } from '../state/app-state.js';
+import { attachmentById } from '../state/attachments.js';
+import { getTelemetry } from '../state/telemetry.js';
+import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
+import { parseClientMessage } from './parse-client-message.js';
+import { registeredProjectPath } from '../http/paths.js';
+import {
+  CONNECTION_TIMEOUT_MS,
+  closeConnection,
+  isLiveConnection,
+  openConnection,
+  setConnectionViewing,
+  setConnectionVisible,
+  touchConnection,
+  type ConnectionRecord,
+} from '../state/connections.js';
+import { takeInterruptedRuns } from '../state/run-state.js';
+import { errorMessage } from '../coded-error.js';
+
+const HEARTBEAT_MS = 25_000;
+const CLIENT_TIMEOUT_MS = CONNECTION_TIMEOUT_MS;
+const PERMISSION_MODES = new Set<PermissionMode>([
+  'default',
+  'acceptEdits',
+  'plan',
+  'bypassPermissions',
+  'dontAsk',
+  'auto',
+]);
+
+interface ClientState {
+  lastSeen: number;
+  record: ConnectionRecord;
+}
+
+export class Hub {
+  private wss = new WebSocketServer({ noServer: true });
+  private clients = new Map<WebSocket, ClientState>();
+  private heartbeat: NodeJS.Timeout;
+  private revision = 0;
+  private runManager: RunManager;
+  private sideQuestions = new SideQuestionManager();
+  private interrupted: InterruptedRun[];
+
+  constructor(
+    runManager: RunManager,
+    private transcript: TranscriptSource,
+    private prompts: PromptStore,
+  ) {
+    this.runManager = runManager;
+    this.interrupted = takeInterruptedRuns().map((run) => ({
+      sessionId: run.sessionId,
+      reason: 'server_restart' as const,
+    }));
+    this.wss.on('connection', (ws, req) => this.onConnection(ws, req));
+    this.heartbeat = setInterval(() => this.tick(), HEARTBEAT_MS);
+    this.heartbeat.unref?.();
+  }
+
+  broadcast(message: ServerMsg): void {
+    const payload = JSON.stringify(message);
+    for (const client of this.clients.keys()) {
+      if (client.readyState === WebSocket.OPEN) {
+        try {
+          client.send(payload);
+        } catch {
+          /* ignore broken socket */
+        }
+      }
+    }
+  }
+
+  send(client: WebSocket, message: ServerMsg): void {
+    if (client.readyState !== WebSocket.OPEN) return;
+    try {
+      client.send(JSON.stringify(message));
+    } catch {
+      /* ignore broken socket */
+    }
+  }
+
+  notifySessionsChanged(ids: string[]): void {
+    this.revision += 1;
+    this.broadcast({
+      type: 'sessions_changed',
+      revision: this.revision,
+      ids: [...new Set(ids)],
+    });
+  }
+
+  /** A subagent transcript appeared or grew; only its session's list changes. */
+  notifySubagentsChanged(sessionId: string): void {
+    this.broadcast({ type: 'subagents_changed', sessionId });
+  }
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.wss.emit('connection', ws, req);
+    });
+  }
+
+  close(): void {
+    clearInterval(this.heartbeat);
+    this.sideQuestions.close();
+    for (const client of [...this.clients.keys()]) {
+      this.dropClient(client);
+      try {
+        client.close(1001, 'server shutdown');
+      } catch {
+        /* ignore */
+      }
+    }
+    this.wss.close();
+  }
+
+  private onConnection(ws: WebSocket, req: IncomingMessage): void {
+    const record = openConnection({
+      kind: 'chat',
+      deviceId: identityOf(req)?.deviceId ?? null,
+      address: clientAddress(req) ?? null,
+      local: isLocalRequest(req),
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      close: () => ws.close(1013, 'too many connections'),
+    });
+    this.clients.set(ws, { lastSeen: Date.now(), record });
+
+    const hello: ServerMsg = {
+      type: 'hello',
+      tokenRequired: true,
+      revision: this.revision,
+      runs: this.runManager.snapshots(),
+      approvals: this.runManager.pendingApprovals(),
+      questions: this.runManager.pendingQuestions(),
+      telemetry: getTelemetry(),
+      models: allModelCaches(),
+      preferences: getPreferences(),
+      queues: this.runManager.allQueues(),
+      interrupted: this.interrupted,
+      serverTime: serverNow(),
+      timeZone: SERVER_TIME_ZONE,
+    };
+    this.send(ws, hello);
+
+    ws.on('message', (raw) => {
+      this.touch(ws);
+      // The socket is a wire boundary: TypeScript types do not validate JSON.
+      const message = parseClientMessage(raw.toString());
+      if (!message) return;
+      void this.onMessage(ws, message);
+    });
+
+    ws.on('pong', () => this.touch(ws));
+
+    ws.on('close', () => this.dropClient(ws));
+    ws.on('error', () => this.dropClient(ws));
+  }
+
+  /**
+   * Revoke one key: stop the runs it started, then close its sockets. Order
+   * matters for the same reason as token rotation — the key is already gone
+   * when the sockets close, so a reconnect cannot come back.
+   */
+  disconnectDevice(deviceId: string, code = 4002, reason = 'device revoked'): { closed: number; runs: number } {
+    // The run manager owns attribution: a run can outlive the socket that
+    // started it (queued messages are released later), so "which key started
+    // this" has to live on the run, not on the connection. Teardown is
+    // exception-safe: a run that fails to abort must not keep the key's
+    // sockets open (the key is already gone from disk by now).
+    let runs = 0;
+    try {
+      runs = this.runManager.abortDevice(deviceId);
+      this.runManager.dropQueuedByDevice(deviceId);
+    } catch (error) {
+      console.error('[ws] 撤销设备时中止运行失败', error);
+    }
+
+    let closed = 0;
+    for (const [ws, state] of [...this.clients]) {
+      if (state.record.deviceId !== deviceId) continue;
+      this.dropClient(ws);
+      closed += 1;
+      try {
+        ws.close(code, reason);
+      } catch {
+        /* ignore */
+      }
+    }
+    return { closed, runs };
+  }
+
+  private touch(ws: WebSocket): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    state.lastSeen = Date.now();
+    touchConnection(state.record);
+  }
+
+  private dropClient(ws: WebSocket): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    this.clients.delete(ws);
+    closeConnection(state.record);
+  }
+
+  private tick(): void {
+    const now = Date.now();
+    for (const [client, state] of this.clients) {
+      if (now - state.lastSeen > CLIENT_TIMEOUT_MS) {
+        this.dropClient(client);
+        try {
+          client.terminate();
+        } catch {
+          /* ignore */
+        }
+        continue;
+      }
+      this.send(client, { type: 'ping', t: now });
+    }
+  }
+
+  private fail(
+    ws: WebSocket,
+    message: string,
+    extra?: {
+      runId?: string;
+      requestId?: string;
+      sessionId?: string;
+      rejected?: boolean;
+      code?: ServerErrorCode;
+      detail?: string;
+    },
+  ): void {
+    this.send(ws, {
+      type: 'error',
+      ...(extra?.runId ? { runId: extra.runId } : {}),
+      ...(extra?.requestId ? { requestId: extra.requestId } : {}),
+      ...(extra?.sessionId ? { sessionId: extra.sessionId } : {}),
+      ...(extra?.rejected ? { rejected: true } : {}),
+      ...(extra?.code ? { code: extra.code } : {}),
+      ...(extra?.detail ? { detail: extra.detail } : {}),
+      message,
+    });
+  }
+
+  /** A run the server never accepted: the client drops it and restores input. */
+  private reject(ws: WebSocket, message: string, runId: string, code?: ServerErrorCode): void {
+    this.fail(ws, message, { runId, rejected: true, ...(code ? { code } : {}) });
+  }
+
+  /**
+   * A message named a session nothing can resolve. It is rejected before it
+   * reaches the transcript or the run manager, so neither keeps a record; this
+   * line is the only place the next occurrence can be identified from.
+   */
+  private logMissingSession(ws: WebSocket, kind: string, sessionId: string): void {
+    const device = this.clients.get(ws)?.record.deviceId ?? 'unknown';
+    // The id comes from the client: bound it and let JSON escape control
+    // characters so a crafted id cannot forge or bloat the log line.
+    const label = JSON.stringify(sessionId.slice(0, 200));
+    console.warn(`[ws] session_missing kind=${kind} session=${label} device=${device}`);
+  }
+
+  private async onMessage(ws: WebSocket, message: ClientMsg): Promise<void> {
+    // A message can already be buffered when the socket is dropped (revoked,
+    // rotated, evicted). The close frame is asynchronous, so re-check here:
+    // a revoked key must not start a run in that window. The registry check
+    // covers eviction, where the hub still holds the socket until the close
+    // handshake finishes.
+    if (!this.clients.has(ws)) return;
+    const state = this.clients.get(ws);
+    if (state && !isLiveConnection(state.record)) return;
+    switch (message.type) {
+      case 'ping':
+        this.send(ws, { type: 'pong', t: message.t });
+        return;
+      case 'pong':
+        return;
+      case 'client_state': {
+        const state = this.clients.get(ws);
+        if (!state) return;
+        setConnectionVisible(state.record, message.visible === true);
+        // Older clients send visibility only; they must not clear the session
+        // another part of this page reported.
+        if (typeof message.sessionId === 'string' && message.sessionId.length <= 200) {
+          setConnectionViewing(state.record, message.sessionId);
+        } else if (message.sessionId === null) {
+          setConnectionViewing(state.record, null);
+        }
+        return;
+      }
+      case 'run':
+        this.startRun(ws, message);
+        return;
+      case 'permission_answer': {
+        const ok = this.runManager.answerPermission(
+          message.requestId,
+          message.allow,
+          message.remember === true,
+          message.message,
+        );
+        if (!ok)
+          this.fail(ws, '这条权限请求已失效', { requestId: message.requestId, code: 'permission_request_expired' });
+        return;
+      }
+      case 'question_answer': {
+        const ok = this.runManager.answerQuestion(message.requestId, message.answers, message.annotations);
+        if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+        return;
+      }
+      case 'question_reject': {
+        const ok = this.runManager.rejectQuestion(
+          message.requestId,
+          message.kind,
+          message.answers,
+          message.annotations,
+        );
+        if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+        return;
+      }
+      case 'approval_answer': {
+        const result = await this.runManager.answerApproval(
+          message.approvalId,
+          message.approved,
+          message.message,
+          message.optionId,
+        );
+        if (!result.ok) this.fail(ws, result.error, { requestId: message.approvalId, code: result.code });
+        return;
+      }
+      case 'set_permission_mode': {
+        if (!PERMISSION_MODES.has(message.permissionMode)) {
+          this.fail(ws, '未知的权限模式', { runId: message.runId, code: 'permission_mode_unknown' });
+          return;
+        }
+        try {
+          const ok = await this.runManager.setPermissionMode(message.runId, message.permissionMode);
+          if (!ok) this.fail(ws, '运行已结束，无法切换权限模式', { runId: message.runId, code: 'run_not_active' });
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+          });
+        }
+        return;
+      }
+      case 'set_session_mode': {
+        if (typeof message.sessionId !== 'string' || !message.sessionId) {
+          this.fail(ws, '会话不存在', { code: 'session_missing' });
+          return;
+        }
+        if (!PERMISSION_MODES.has(message.permissionMode)) {
+          this.fail(ws, '未知的权限模式', { sessionId: message.sessionId, code: 'permission_mode_unknown' });
+          return;
+        }
+        try {
+          const result = await this.runManager.setSessionMode(message.sessionId, message.permissionMode);
+          if (!result.ok) {
+            this.fail(ws, result.error, { sessionId: message.sessionId, code: result.code });
+            return;
+          }
+          this.notifySessionsChanged([message.sessionId]);
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            sessionId: message.sessionId,
+          });
+        }
+        return;
+      }
+      case 'exit_plan': {
+        const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
+        const runId = typeof message.runId === 'string' && message.runId ? message.runId : null;
+        try {
+          const result = await this.runManager.exitPlan(sessionId, runId);
+          if (!result.ok) {
+            this.fail(ws, result.error, {
+              ...(runId ? { runId } : {}),
+              ...(sessionId ? { sessionId } : {}),
+              code: result.code,
+            });
+            return;
+          }
+          const changed = sessionId ?? (runId ? this.runManager.sessionForRun(runId) : null);
+          if (changed) this.notifySessionsChanged([changed]);
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            ...(runId ? { runId } : {}),
+            ...(sessionId ? { sessionId } : {}),
+          });
+        }
+        return;
+      }
+      case 'set_model': {
+        if (typeof message.model !== 'string' || !message.model) {
+          this.fail(ws, '模型不能为空', { runId: message.runId, code: 'model_required' });
+          return;
+        }
+        try {
+          const ok = await this.runManager.setModel(message.runId, message.model);
+          if (!ok) {
+            this.fail(ws, '运行已结束，无法切换模型', { runId: message.runId, code: 'run_not_active' });
+            return;
+          }
+          const sessionId = this.runManager.sessionForRun(message.runId);
+          if (sessionId) {
+            void setSessionModel(sessionId, message.model).catch((error) => {
+              console.warn('[state] 保存会话模型失败', error);
+            });
+            this.notifySessionsChanged([sessionId]);
+          }
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+          });
+        }
+        return;
+      }
+      case 'set_effort': {
+        if (message.effort !== null && !isEffortLevel(message.effort)) {
+          this.fail(ws, '未知的推理等级', { runId: message.runId, code: 'effort_level_unknown' });
+          return;
+        }
+        try {
+          const ok = await this.runManager.setEffort(message.runId, message.effort);
+          if (!ok) {
+            this.fail(ws, '运行已结束，无法切换推理等级', {
+              runId: message.runId,
+              code: 'run_not_active',
+            });
+            return;
+          }
+          // RunManager persists preferred/applied through onEffortChanged and
+          // notifies the read model; a second write here would race that one.
+        } catch (error) {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+            code: 'effort_state_unknown',
+          });
+        }
+        return;
+      }
+      case 'refresh_capabilities': {
+        const cwd = registeredProjectPath(message.cwd, () => this.transcript.knownProjectPaths());
+        if (!cwd) {
+          this.fail(ws, '请选择一个已添加的项目', { code: 'project_required' });
+          return;
+        }
+        try {
+          const refreshed = await this.runManager.refreshCapabilities(cwd, message.runId);
+          if (!refreshed) {
+            const cached = getCapabilities(cwd);
+            this.send(ws, { type: 'models_update', cwd, models: cached.models });
+            this.send(ws, { type: 'commands_update', cwd, commands: cached.commands });
+            if (cached.models.length === 0) {
+              this.fail(ws, '需要先发送一轮消息才能获取模型列表', { code: 'models_need_turn' });
+            }
+          }
+        } catch (error) {
+          this.fail(ws, errorMessage(error));
+        }
+        return;
+      }
+      case 'side_question': {
+        const session = this.transcript.getSession(message.sessionId);
+        // A live run can own the id before the transcript is readable; its
+        // directory is what the side question has to run beside.
+        const sessionPath = session ? session.summary.projectPath : this.runManager.sessionCwd(message.sessionId);
+        if (!session && !sessionPath) {
+          this.logMissingSession(ws, 'side_question', message.sessionId);
+          this.fail(ws, '会话不存在', { requestId: message.requestId, code: 'session_missing' });
+          return;
+        }
+        const cwd = registeredProjectPath(sessionPath || message.cwd, () => this.transcript.knownProjectPaths());
+        if (!cwd) {
+          this.fail(ws, '会话所属项目不在列表中', {
+            requestId: message.requestId,
+            code: 'session_project_missing',
+          });
+          return;
+        }
+        if (!message.text.trim()) {
+          this.fail(ws, '问题不能为空', { requestId: message.requestId, code: 'question_required' });
+          return;
+        }
+        let prompt: ReturnType<typeof this.prompts.bindingForRun>['resolved'];
+        try {
+          prompt = this.prompts.bindingForRun({ sessionId: message.sessionId }).resolved;
+        } catch (error) {
+          // The client already added the optimistic side-chat entry when it
+          // sent this request. Only `side_done` clears its pending state, so a
+          // bare error frame would leave the panel spinning forever.
+          const messageText = error instanceof Error ? error.message : '系统提示词不可用';
+          this.broadcast({
+            type: 'side_done',
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            error: messageText,
+            code: error instanceof PromptStoreError ? error.code : 'system_prompt_unknown',
+            detail: messageText,
+          });
+          return;
+        }
+        void this.sideQuestions
+          .ask(
+            {
+              requestId: message.requestId,
+              sessionId: message.sessionId,
+              cwd: sessionPath || cwd,
+              text: message.text.trim(),
+              prompt,
+            },
+            (payload) => this.broadcast(payload),
+            () => this.runManager.isRunning(message.sessionId),
+          )
+          .catch(() => {
+            /* ask reports its own failures through side_done */
+          });
+        return;
+      }
+      case 'abort': {
+        if (
+          !this.runManager.abort(message.runId, {
+            hard: message.hard === true,
+            reason: 'client',
+          })
+        ) {
+          this.fail(ws, '运行已结束', { runId: message.runId, code: 'run_not_active' });
+        }
+        return;
+      }
+      case 'stop_task': {
+        const taskId = typeof message.taskId === 'string' ? message.taskId.trim() : '';
+        if (!taskId) {
+          this.fail(ws, '无效的任务 id', { runId: message.runId, code: 'task_id_invalid' });
+          return;
+        }
+        try {
+          const ok = await this.runManager.stopTask(message.runId, taskId);
+          if (!ok) this.fail(ws, '这个任务已经结束', { runId: message.runId, code: 'task_ended' });
+        } catch (error) {
+          this.fail(ws, error instanceof Error ? error.message : '停止任务失败', {
+            runId: message.runId,
+            code: 'task_stop_failed',
+          });
+        }
+        return;
+      }
+      case 'interject': {
+        const ack = (extra: {
+          itemId?: string;
+          runId?: string;
+          sessionId?: string;
+          error?: string;
+          code?: ServerErrorCode;
+          detail?: string;
+        }) => this.send(ws, { type: 'queue_ack', clientId: message.clientId, ...extra });
+        const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
+        const session = sessionId ? this.transcript.getSession(sessionId) : null;
+        // The transcript can lag behind the id a live run already owns; the
+        // run's own directory then stands in for the transcript's.
+        const sessionPath = session
+          ? session.summary.projectPath
+          : sessionId
+            ? this.runManager.sessionCwd(sessionId)
+            : null;
+        if (sessionId && !session && !sessionPath) {
+          this.logMissingSession(ws, 'interject', sessionId);
+          ack({ error: '会话不存在', code: 'session_missing' });
+          return;
+        }
+        // A session owns its directory: the next turn runs where the transcript
+        // was written, whatever cwd this client happens to be showing. Only a
+        // draft, which has no transcript yet, chooses its project here.
+        const cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
+        if (!cwd) {
+          ack({
+            error: sessionId ? '会话所属项目不在列表中' : '请选择一个已添加的项目',
+            code: sessionId ? 'session_project_missing' : 'project_required',
+          });
+          return;
+        }
+        if (!PERMISSION_MODES.has(message.permissionMode)) {
+          ack({ error: '未知的权限模式', code: 'permission_mode_unknown' });
+          return;
+        }
+        if (message.effort !== undefined && message.effort !== null && !isEffortLevel(message.effort)) {
+          ack({ error: '未知的推理等级', code: 'effort_level_unknown' });
+          return;
+        }
+        const requested = Array.isArray(message.images) ? message.images : [];
+        if (requested.length > 10) {
+          ack({ error: '一次最多附带 10 张图片', code: 'attachments_limit' });
+          return;
+        }
+        const images: ImageRef[] = [];
+        for (const id of [...new Set(requested)]) {
+          if (typeof id !== 'string') {
+            ack({ error: '无效的图片引用', code: 'attachment_ref_invalid' });
+            return;
+          }
+          const image = attachmentById(id);
+          if (!image) {
+            ack({ error: '图片附件不存在，请重新上传', code: 'attachment_missing' });
+            return;
+          }
+          images.push(image);
+        }
+        if (!message.text.trim() && images.length === 0) {
+          ack({ error: '消息不能为空', code: 'message_required' });
+          return;
+        }
+        const result = this.runManager.interject({
+          ...(typeof message.clientId === 'string' && message.clientId ? { clientId: message.clientId } : {}),
+          sessionId,
+          ...(typeof message.runId === 'string' && message.runId ? { runId: message.runId } : {}),
+          cwd,
+          text: message.text,
+          images,
+          permissionMode: message.permissionMode,
+          ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
+          ...(typeof message.model === 'string' && message.model.trim() ? { model: message.model.trim() } : {}),
+          ...(message.effort !== undefined ? { effort: message.effort } : {}),
+          ...(!sessionId && typeof message.systemPromptId === 'string' && message.systemPromptId
+            ? { systemPromptId: message.systemPromptId }
+            : {}),
+          mode: message.mode === 'queue' ? 'queue' : 'now',
+          deviceId: this.clients.get(ws)?.record.deviceId ?? null,
+        });
+        if (!result.ok) {
+          ack({
+            error: result.error,
+            code: result.code,
+            ...(sessionId ? { sessionId } : {}),
+            ...(result.code === 'queue_start_failed' ? { detail: result.error } : {}),
+          });
+        } else
+          ack({
+            ...(result.itemId ? { itemId: result.itemId } : {}),
+            ...(result.runId ? { runId: result.runId } : {}),
+          });
+        return;
+      }
+      case 'queue_edit': {
+        if (!message.text.trim()) {
+          this.fail(ws, '排队消息不能为空', { code: 'queued_message_required' });
+          return;
+        }
+        if (!this.runManager.queueEdit(message.sessionId, message.runId ?? null, message.itemId, message.text)) {
+          this.fail(ws, '这条排队消息已失效', { code: 'queued_message_expired' });
+        }
+        return;
+      }
+      case 'queue_remove': {
+        if (!this.runManager.queueRemove(message.sessionId, message.runId ?? null, message.itemId)) {
+          this.fail(ws, '这条排队消息已失效', { code: 'queued_message_expired' });
+        }
+        return;
+      }
+      case 'queue_send_now': {
+        const sent = this.runManager.queueSendNow(message.sessionId, message.runId ?? null, message.itemId);
+        if (!sent.ok) {
+          this.fail(ws, sent.error, {
+            code: sent.code,
+            ...(message.sessionId ? { sessionId: message.sessionId } : {}),
+            ...(sent.code === 'queue_start_failed' || sent.code.startsWith('system_prompt_')
+              ? { detail: sent.error }
+              : {}),
+          });
+        }
+        return;
+      }
+      case 'queue_resume': {
+        this.runManager.queueResume(message.sessionId, message.runId ?? null);
+        return;
+      }
+      case 'queue_clear': {
+        this.runManager.queueClear(message.sessionId, message.runId ?? null);
+        return;
+      }
+      default:
+        return;
+    }
+  }
+
+  private startRun(ws: WebSocket, message: Extract<ClientMsg, { type: 'run' }>): void {
+    if (typeof message.runId !== 'string' || !message.runId || message.runId.length > 120) {
+      this.fail(ws, '无效的运行 id', { code: 'run_id_invalid' });
+      return;
+    }
+    const text = typeof message.text === 'string' ? message.text : '';
+    const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
+    const session = sessionId ? this.transcript.getSession(sessionId) : null;
+    // The CLI announces the id at init and writes the transcript at prompt
+    // delivery. A client that already adopted the id can send in between; the
+    // live run still owns the directory, so the message is not for a missing
+    // session.
+    const sessionPath = session
+      ? session.summary.projectPath
+      : sessionId
+        ? this.runManager.sessionCwd(sessionId)
+        : null;
+    if (sessionId && !session && !sessionPath) {
+      this.logMissingSession(ws, 'run', sessionId);
+      this.reject(ws, '会话不存在', message.runId, 'session_missing');
+      return;
+    }
+    // A session owns its directory: resuming runs where the transcript was
+    // written, whatever cwd this client happens to be showing. A draft has no
+    // transcript yet, so it names its project here.
+    const cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
+    if (!cwd) {
+      this.reject(
+        ws,
+        sessionId ? '会话所属项目不在列表中' : '请选择一个已添加的项目',
+        message.runId,
+        sessionId ? 'session_project_missing' : 'project_required',
+      );
+      return;
+    }
+    if (!PERMISSION_MODES.has(message.permissionMode)) {
+      this.reject(ws, '未知的权限模式', message.runId, 'permission_mode_unknown');
+      return;
+    }
+
+    const images: ImageRef[] = [];
+    const requested = Array.isArray(message.images) ? message.images : [];
+    if (requested.length > 10) {
+      this.reject(ws, '一次最多附带 10 张图片', message.runId, 'attachments_limit');
+      return;
+    }
+    for (const id of [...new Set(requested)]) {
+      if (typeof id !== 'string') {
+        this.reject(ws, '无效的图片引用', message.runId, 'attachment_ref_invalid');
+        return;
+      }
+      const image = attachmentById(id);
+      if (!image) {
+        this.reject(ws, '图片附件不存在，请重新上传', message.runId, 'attachment_missing');
+        return;
+      }
+      images.push(image);
+    }
+
+    if (!text.trim() && images.length === 0) {
+      this.reject(ws, '消息不能为空', message.runId, 'message_required');
+      return;
+    }
+
+    if (sessionId && isExternallyHolding(sessionId)) {
+      const source = externalOwner(sessionId)?.source;
+      const where = source === 'desktop' ? 'Claude Desktop' : source === 'terminal' ? '终端' : '别处';
+      this.reject(ws, `该会话正在${where}运行，请先在那里结束或退出`, message.runId, 'session_busy');
+      return;
+    }
+
+    const model = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
+    if (message.effort !== undefined && message.effort !== null && !isEffortLevel(message.effort)) {
+      this.reject(ws, '未知的推理等级', message.runId, 'effort_level_unknown');
+      return;
+    }
+
+    const result = this.runManager.start({
+      runId: message.runId,
+      sessionId,
+      cwd,
+      text,
+      permissionMode: message.permissionMode,
+      ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
+      images,
+      ...(typeof message.uuid === 'string' && message.uuid ? { turnUuid: message.uuid } : {}),
+      ...(model ? { model } : {}),
+      ...(message.effort !== undefined ? { effort: message.effort } : {}),
+      ...(typeof message.systemPromptId === 'string' && message.systemPromptId
+        ? { systemPromptId: message.systemPromptId }
+        : {}),
+      ...(typeof message.resumeSessionAt === 'string' && message.resumeSessionAt
+        ? { resumeSessionAt: message.resumeSessionAt }
+        : {}),
+      ...(typeof message.editFrom === 'string' &&
+      message.editFrom &&
+      typeof message.resumeSessionAt === 'string' &&
+      message.resumeSessionAt
+        ? {
+            editFrom: message.editFrom,
+            ...(typeof message.editFromAt === 'string' && message.editFromAt ? { editFromAt: message.editFromAt } : {}),
+          }
+        : {}),
+      deviceId: this.clients.get(ws)?.record.deviceId ?? null,
+    });
+    if (!result.ok) {
+      this.reject(ws, result.error, message.runId, result.code);
+      return;
+    }
+
+    // A brand-new run's cwd may not have been queried before; seed the
+    // per-project capabilities so model/command pickers have something.
+    const cached = getCapabilities(cwd);
+    if (cached.models.length > 0 || cached.commands.length > 0) {
+      this.send(ws, {
+        type: 'models_update',
+        cwd,
+        models: cached.models,
+      });
+      this.send(ws, {
+        type: 'commands_update',
+        cwd,
+        commands: cached.commands,
+      });
+    }
+  }
+}

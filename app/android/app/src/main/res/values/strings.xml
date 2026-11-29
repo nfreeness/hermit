@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit</string>
+
+    <!-- Connect -->
+    <string name="connect_title">连接 Hermit</string>
+    <string name="connect_active_server">当前服务器 · %1$s</string>
+    <string name="connect_scan_hint">扫描电脑上的配对二维码。</string>
+    <string name="connect_scan_action">扫码连接</string>
+    <string name="connect_change_server_action">扫码更换服务器</string>
+    <string name="connect_footnote">在电脑上打开 Hermit 的“远程连接”，点“配对设备”，然后用手机扫描二维码；也可以从相册选择二维码图片。\nRelease 版只连接 HTTPS 地址。局域网 HTTP 仅 Debug 构建可用。</string>
+    <string name="connect_invalid_qr">二维码不是 Hermit 配对码</string>
+    <string name="connect_wrong_server">这个二维码不是正式版服务器（只接受 443 端口的 HTTPS 地址）</string>
+    <string name="connect_checking_current">正在检查当前服务器…</string>
+    <string name="connect_current_ok">当前服务器可连接</string>
+    <string name="connect_current_failed">当前服务器不可用：%1$s</string>
+    <string name="connect_pairing">正在连接…</string>
+    <string name="connect_retry">重试</string>
+    <string name="connect_failed">连接失败</string>
+    <string name="connect_pair_invalid">配对码无效或已过期，请重新扫描电脑上的二维码</string>
+    <string name="connect_pair_secret_required">请重新扫描电脑上的二维码</string>
+    <string name="connect_pair_device_limit">设备数量已达上限，请先在电脑上解除不用的设备</string>
+    <string name="connect_pair_save_failed">保存设备失败，请稍后重试</string>
+    <string name="connect_pair_bad_response">服务器返回了无法识别的配对结果</string>
+    <string name="connect_pair_bad_request">配对请求格式错误，请重新扫码</string>
+
+    <!-- Scanner -->
+    <string name="scanner_title">扫描配对二维码</string>
+    <string name="scanner_hint">对准电脑上的二维码</string>
+    <string name="scanner_library">从相册选择</string>
+    <string name="scanner_decoding">正在识别图片…</string>
+    <string name="scanner_no_qr_in_image">没有在图片中找到二维码</string>
+    <string name="scanner_cancel">取消</string>
+    <string name="scanner_camera_failed">无法启动相机：%1$s</string>
+    <string name="scanner_camera_unknown">未知原因</string>
+    <string name="scanner_permission_required">需要相机权限才能扫码</string>
+
+    <!-- WebView -->
+    <string name="web_load_failed">页面加载失败</string>
+    <string name="web_renderer_crashed">页面渲染进程多次崩溃，请重试</string>
+    <string name="web_retry">重试</string>
+    <string name="web_change_server">更换服务器</string>
+    <string name="web_back_to_exit">再按一次返回退出</string>
+
+    <!-- Server probe -->
+    <string name="server_host_not_found">找不到服务器，检查电脑是否在线</string>
+    <string name="server_timeout">连接超时，检查电脑和网络</string>
+    <string name="server_unreachable">无法连接，检查电脑是否在线</string>
+    <string name="server_tls_failed">TLS 证书校验失败：%1$s</string>
+    <string name="server_tls_unavailable">无法建立安全连接</string>
+    <string name="server_connection_failed">连接失败</string>
+    <string name="server_rejected">服务器拒绝了这次连接（%1$d），请重试或检查地址</string>
+    <string name="server_not_hermit">这个地址不是 Hermit 服务（404）</string>
+    <string name="server_unavailable">服务器暂时不可用（%1$d）</string>
+    <string name="server_status">服务器返回 %1$d，请重试</string>
+</resources>

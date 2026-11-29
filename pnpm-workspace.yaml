@@ -1,0 +1,24 @@
+packages:
+  - server
+  - web
+  - desktop
+  - packages/*
+
+onlyBuiltDependencies:
+  - node-pty
+  - electron
+
+# 桌面端要同时产出 arm64 和 x64 两个包。claude-agent-sdk 和 esbuild 用
+# optionalDependencies 按平台分发原生二进制，只装本机架构的话，在 Apple
+# Silicon 上就打不出能在 Intel Mac 运行的包。这个对象配置没有可靠的 CLI
+# 覆盖方式（--config 只接受标量），所以只能全局声明；stage 打包时会删掉
+# 非目标架构的那一份，产物体积不受影响。
+# os 必须带 current：写成 [darwin] 会让 Linux/Windows 上的 install 完全
+# 装不到本平台的原生包（Vite 的 rollup、tsx 的 esbuild 都会缺）。
+supportedArchitectures:
+  os:
+    - current
+  cpu:
+    - current
+    - arm64
+    - x64

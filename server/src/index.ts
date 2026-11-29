@@ -1,0 +1,1105 @@
+import './bootstrap.js';
+import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createServer } from 'node:http';
+import { networkInterfaces } from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import compression from 'compression';
+import express from 'express';
+import type { ServerMsg } from '@hermit/protocol';
+import { startClaudeRun } from './agent/claude-runner.js';
+import { RunManager } from './agent/run-manager.js';
+import { buildSessionReferenceContext } from './agent/session-reference.js';
+import { PromptStore } from './agent/system-prompts.js';
+import { markCapabilitiesStale, warmCapabilities } from './claude/capabilities.js';
+import {
+  CLAUDE_CONFIG_DIR,
+  CLAUDE_PROJECTS_DIR,
+  DATA_DIR,
+  HOST,
+  KEEP_AWAKE,
+  LOG_FILE,
+  PORT,
+  STATE_DIR,
+  TERMINAL_DISABLED,
+  ensureStateDir,
+  getToken,
+  loadConfig,
+} from './config.js';
+import { claudeTranscript, invalidateSession, readSessionModeInfo, readSessionPulse } from './claude/store.js';
+import { readPermissionModeAvailability } from './claude/settings.js';
+import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
+import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
+import { watchTarget } from './claude/watch-policy.js';
+import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
+import { getSessionState, setSessionAppliedEffort, setSessionEffort, setUnread } from './state/app-state.js';
+import { hasVisibleViewer } from './state/connections.js';
+import { notifyCostsChanged, scheduleCostsWarmStart, shutdownCosts, warmPricing } from './costs/index.js';
+import {
+  hasListedSession,
+  notifySessionsChanged as notifyReadModel,
+  shutdownReadModel,
+  startReadModel,
+} from './read-model/index.js';
+import { shutdownScanPool } from './costs/worker-pool.js';
+import { apiRouter } from './http/api.js';
+import {
+  attachIdentity,
+  checkHttpAccess,
+  checkPairAccess,
+  checkUpgrade,
+  rotateTokenUnlessDuplicate,
+  setDynamicOrigins,
+  setOriginRejectedHandler,
+} from './http/auth.js';
+import { staticSourceGuard } from './http/static-guard.js';
+import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
+import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
+import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
+import { killGroupNow, collectGroups, snapshot, type ProcessSnapshot } from './process/tree.js';
+import { audit } from './state/audit.js';
+import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice } from './state/devices.js';
+import { discardLegacyWsTickets } from './state/ws-tickets.js';
+import {
+  SHUTDOWN_HEADER,
+  assertNoLiveInstance,
+  claimInstance,
+  packageVersion,
+  releaseInstance,
+  type ServerRuntime,
+} from './state/instance.js';
+import { TerminalGateway } from './terminal/gateway.js';
+import type { TrackedTerminal } from './terminal/manager.js';
+import { Hub } from './ws/hub.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const WEB_DIST = path.resolve(__dirname, '../../web/dist');
+
+/**
+ * The shell has one inline `<script>`: the pre-paint theme bootstrap. Hashing
+ * it keeps `script-src` at `'self'`, so a markdown-injected inline handler has
+ * no path to execution.
+ */
+const SHELL_INDEX = path.join(WEB_DIST, 'index.html');
+const SHELL_HASHES = existsSync(SHELL_INDEX) ? inlineScriptHashes(readFileSync(SHELL_INDEX, 'utf8')) : [];
+const SHELL_CSP = contentSecurityPolicy(SHELL_HASHES);
+const PLAIN_CSP = contentSecurityPolicy();
+const DEV_CSP = contentSecurityPolicy([...SHELL_HASHES, scriptHash('window.__HERMIT_DEV__=true')]);
+
+ensureStateDir();
+// Make sure the token exists (first run), but never print its value.
+getToken();
+
+const runtime: ServerRuntime = {
+  version: packageVersion(),
+  buildId: process.env.HERMIT_BUILD_ID || '',
+  pid: process.pid,
+  pgid: process.pid,
+  port: PORT,
+  host: HOST,
+  startedAt: new Date().toISOString(),
+  owner:
+    process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli',
+  logFile: LOG_FILE,
+};
+
+// Tailscale / serve origins are added in a later stage; the hook exists now so
+// the Origin allow-list has one owner.
+setDynamicOrigins([]);
+
+// A tailnet that is still coming up, or a laptop that changed networks, must
+// not leave the phone with a 403 it cannot clear. Refresh the allow-list on a
+// light timer (the probe is cached; the HTTPS self-probe is not involved), and
+// shorten the interval while Tailscale is installed but not Running — the
+// usual boot race.
+const REMOTE_REFRESH_ONLINE_MS = 60_000;
+const REMOTE_REFRESH_OFFLINE_MS = 15_000;
+
+let remoteRefreshTimer: NodeJS.Timeout | null = null;
+let lastOnDemandRefresh = 0;
+
+function scheduleRemoteRefresh(delayMs: number, force = false): void {
+  if (remoteRefreshTimer) clearTimeout(remoteRefreshTimer);
+  remoteRefreshTimer = setTimeout(() => {
+    remoteRefreshTimer = null;
+    void refreshRemoteOrigins(force);
+  }, delayMs);
+  remoteRefreshTimer.unref();
+}
+
+/**
+ * `force` re-runs `tailscale status` even inside its one-minute cache. Only an
+ * on-demand refresh (a rejected Origin) needs that; the periodic tick must not
+ * spawn a probe every 15s on a machine where Tailscale is installed but down.
+ */
+async function refreshRemoteOrigins(force = false): Promise<void> {
+  try {
+    const status = await refreshAllowedOrigins(PORT, force);
+    scheduleRemoteRefresh(status.installed && !status.online ? REMOTE_REFRESH_OFFLINE_MS : REMOTE_REFRESH_ONLINE_MS);
+  } catch (error) {
+    console.warn('[remote] 刷新远程入口失败', error);
+    scheduleRemoteRefresh(REMOTE_REFRESH_OFFLINE_MS);
+  }
+}
+
+// A rejected Origin is most often a phone holding a link whose hostname became
+// valid seconds ago; re-probe now instead of waiting for the next tick. The
+// 5s floor keeps a stream of bogus Origins from spawning probes.
+setOriginRejectedHandler(() => {
+  const now = Date.now();
+  if (now - lastOnDemandRefresh < 5_000) return;
+  lastOnDemandRefresh = now;
+  scheduleRemoteRefresh(0, true);
+});
+
+let hub: Hub;
+// One store for the process: the run manager, the hub (side questions), the
+// fork route and the HTTP API all read and write the same bindings.
+const promptStore = new PromptStore();
+const runManager = new RunManager(
+  {
+    broadcast: (message: ServerMsg) => hub?.broadcast(message),
+    // A run wrote jsonl rows: reparse those sessions before broadcasting.
+    onSessionChanged: (ids: string[]) => notifyReadModel(ids, { reparse: true }),
+    onTurnEnd: (sessionId, info) => {
+      // The final jsonl write of this turn can arrive after the watcher's
+      // debounce. Suppress it before the aborted/viewer checks: it is Hermit's
+      // own write, not an external turn.
+      suppressAutoUnread(sessionId);
+      // A turn the user stopped, or one aborted because the server is going
+      // down, is not new content. `abortAllAndWait` fires this for every run.
+      if (info.aborted || shuttingDown) return;
+      try {
+        if (hasVisibleViewer(sessionId)) return;
+        const state = getSessionState(sessionId);
+        if (state.unreadAt || state.archivedAt) return;
+        void setUnread(sessionId, true).catch((error) => {
+          console.error('[unread] 标记失败', error);
+        });
+      } catch (error) {
+        console.error('[unread] 标记失败', error);
+      }
+    },
+    readGoal: (sessionId: string) => claudeTranscript.readGoal(sessionId),
+    readSessionModeInfo: (sessionId: string) => readSessionModeInfo(sessionId),
+    readModeAvailability: (cwd: string) => readPermissionModeAvailability(cwd),
+    readSessionCwd: (sessionId: string) => claudeTranscript.getSession(sessionId)?.summary.projectPath ?? null,
+    // A prompt that names other conversations gets a bounded snapshot of each
+    // one through the SDK's UserPromptSubmit hook; the user's text stays as typed.
+    referenceContext: async (text, sessionId) =>
+      buildSessionReferenceContext(text, sessionId, (id) => claudeTranscript.getSession(id)),
+    // Edit-and-resend: the CLI exit stamp must be on disk before the session
+    // is released. Drop the parser copy so this read sees the new branch.
+    verifyEditCheckpoint: (sessionId, turnUuid) => {
+      invalidateSession(sessionId);
+      const detail = claudeTranscript.getSession(sessionId);
+      return detail?.items.some((item) => item.kind === 'user' && item.id === turnUuid) ?? false;
+    },
+    readSessionEffort: (sessionId: string) => {
+      const state = getSessionState(sessionId);
+      return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
+    },
+    onEffortChanged: (sessionId, value) => {
+      const current = getSessionState(sessionId);
+      const preferredChanged = value.preferredEffort !== undefined && current.preferredEffort !== value.preferredEffort;
+      const appliedChanged = value.effort !== undefined && current.effort !== value.effort;
+      if (!preferredChanged && !appliedChanged) return;
+      if (preferredChanged) {
+        void setSessionEffort(sessionId, value.preferredEffort ?? null).catch((error) => {
+          console.warn('[state] 保存会话推理等级失败', error);
+        });
+      }
+      if (appliedChanged) {
+        void setSessionAppliedEffort(sessionId, value.effort ?? null).catch((error) => {
+          console.warn('[state] 保存实际推理等级失败', error);
+        });
+      }
+      notifyReadModel([sessionId], { reparse: false });
+    },
+  },
+  startClaudeRun,
+  promptStore,
+);
+hub = new Hub(runManager, claudeTranscript, promptStore);
+/**
+ * External turns are tracked from the transcript and the CLI registry, not
+ * from Hermit's event stream. It only starts after the hub exists, because a
+ * completion is broadcast like any other server message.
+ */
+const externalTracker = new ExternalTurnTracker({
+  externalSessions,
+  externalSessionsFresh,
+  isLocalRunning: (sessionId) => runManager.isRunning(sessionId),
+  readPulse: readSessionPulse,
+  hasVisibleViewer,
+  getSessionState,
+  setUnread: (sessionId, unread) => setUnread(sessionId, unread),
+  notifyReadModel: (ids) => notifyReadModel(ids, { reparse: true }),
+  broadcast: (message) => hub.broadcast(message),
+  log: (message, error) => console.warn(`[attention] ${message}`, error ?? ''),
+});
+// The device list is live: a socket opening or closing, a pairing, a rename or
+// a revoke all reach every settings page as one event, so none of them polls.
+// Coalesced: a phone reconnecting fires one per socket (and per visibility
+// change), and each broadcast makes every open settings page re-read the list.
+let devicesBroadcastTimer: NodeJS.Timeout | null = null;
+onDevicesChanged(() => {
+  if (devicesBroadcastTimer) return;
+  devicesBroadcastTimer = setTimeout(() => {
+    devicesBroadcastTimer = null;
+    hub.broadcast({ type: 'devices_changed' });
+  }, 150);
+  devicesBroadcastTimer.unref();
+});
+const terminal = new TerminalGateway();
+
+/**
+ * Revoke everything the **owner** key authorized. Order matters: the token is
+ * already dead when the sockets close, so a client that reconnects mid-teardown
+ * cannot come back with it. Runs started with it are aborted too.
+ *
+ * Paired devices are deliberately untouched: they have their own keys, and
+ * "reset my desktop token" must not sign the phone out — that is what the
+ * per-device revoke is for.
+ */
+async function rotateAccessToken(presented: string | null): Promise<{ token: string }> {
+  // A duplicate click from another tab returns the token that is already
+  // current; only a genuine rotation revokes anything.
+  const { token, rotated } = rotateTokenUnlessDuplicate(presented);
+  if (!rotated) return { token };
+  discardLegacyWsTickets();
+  const chat = hub.disconnectDevice(LEGACY_DEVICE_ID, 4001, 'token rotated');
+  const term = terminal.disconnectDevice(LEGACY_DEVICE_ID, 4001, 'token rotated');
+  audit('token.rotated', {
+    connections: chat.closed + term.closed,
+    runs: chat.runs,
+    terminals: term.terminals,
+  });
+  return { token };
+}
+
+/**
+ * Revoke one paired key. The key is removed first, so a reconnect racing this
+ * call cannot slip through the disconnect and survive; then its runs stop and
+ * its sockets close, then the shells it opened are killed.
+ */
+function revokeDevice(id: string): {
+  closed: number;
+  runs: number;
+  terminals: number;
+} | null {
+  if (!removeDevice(id)) return null;
+  const chat = hub.disconnectDevice(id);
+  const term = terminal.disconnectDevice(id);
+  return {
+    closed: chat.closed + term.closed,
+    runs: chat.runs,
+    terminals: term.terminals,
+  };
+}
+
+// Set before any route closes: during shutdown, no new run or terminal may
+// start in the window where the old children are still being reaped.
+let shuttingDown = false;
+let exiting = false;
+
+const app = express();
+app.disable('x-powered-by');
+// The bundle is ~1.4 MB of JavaScript; over a phone connection the transfer,
+// not the parse, is what makes a cold start feel slow. API JSON already
+// compresses itself in sendJson, so this only adds static assets.
+app.use(compression());
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+  // HTML responses replace this with the variant that hashes the shell's
+  // inline script; a non-document response ignores CSP anyway.
+  res.setHeader('Content-Security-Policy', PLAIN_CSP);
+  next();
+});
+
+app.use('/api', (req, res, next) => {
+  const draining = shuttingDown;
+  // Health stays readable so a peer can tell "draining Hermit" from "a stranger
+  // took the port": the desktop shell waits for us instead of adopting or
+  // sweeping, and a second server refuses to start. Everything that could
+  // create work is refused. The token is still required.
+  if (draining && req.path !== '/health') {
+    res.status(503).json({ error: 'server shutting down' });
+    return;
+  }
+  // The one route that must work before a key exists. It still passes the
+  // source allow-list and the Origin check, and it is the only path exempted:
+  // an exact method + path match, not a prefix.
+  if (req.method === 'POST' && req.path === '/pair') {
+    const pairAccess = checkPairAccess(req);
+    if (!pairAccess.ok) {
+      res.status(pairAccess.status).json({ error: pairAccess.error ?? 'forbidden' });
+      return;
+    }
+    next();
+    return;
+  }
+  // The token gate asks this before it holds a key, to tell "a browser on the
+  // owner's machine" from "another device". It exposes only that boolean and
+  // passes the same source/origin checks as pairing.
+  if (req.method === 'GET' && req.path === '/local') {
+    const localAccess = checkPairAccess(req);
+    if (!localAccess.ok) {
+      res.status(localAccess.status).json({ error: localAccess.error ?? 'forbidden' });
+      return;
+    }
+    next();
+    return;
+  }
+  const access = checkHttpAccess(req);
+  if (!access.ok) {
+    res.status(access.status).json({ error: access.error ?? 'unauthorized' });
+    return;
+  }
+  // Carry the key's identity to the route (the ticket mint needs to know which
+  // device the short-lived credential will speak for).
+  attachIdentity(req, access.identity);
+  if (draining) res.setHeader(SHUTDOWN_HEADER, '1');
+  next();
+});
+
+app.use(
+  '/api',
+  apiRouter({
+    runManager,
+    transcript: claudeTranscript,
+    prompts: promptStore,
+    broadcast: (message) => hub.broadcast(message),
+    notifySessionsChanged: (ids, options) => notifyReadModel(ids, options),
+    runtime,
+    rotateAccessToken,
+    revokeDevice,
+    refreshPublicMode: () => refreshPublicMode(PORT),
+  }),
+);
+
+app.use((error: unknown, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) return next(error);
+  const type = (error as { type?: string }).type;
+  const status = type === 'entity.too.large' ? 413 : 400;
+  const code = type === 'entity.too.large' ? 'request_too_large' : 'request_malformed';
+  res.status(status).json({
+    error: type === 'entity.too.large' ? '请求体过大' : '请求格式错误',
+    code,
+  });
+});
+
+if (existsSync(WEB_DIST)) {
+  app.use(staticSourceGuard);
+  // Vite writes content-hashed files under /assets, so they can never go stale.
+  // The shell itself must revalidate: a cached index.html would pin an old
+  // bundle after an update.
+  app.use(
+    '/assets',
+    express.static(path.join(WEB_DIST, 'assets'), {
+      index: false,
+      immutable: true,
+      maxAge: '1y',
+    }),
+  );
+  app.use(
+    express.static(WEB_DIST, {
+      index: false,
+      maxAge: '1h',
+      setHeaders(res, filePath) {
+        if (filePath.endsWith('.html')) {
+          res.setHeader('Cache-Control', 'no-cache');
+          res.setHeader('Content-Security-Policy', SHELL_CSP);
+        }
+      },
+    }),
+  );
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api') || req.path === '/index.html' || path.extname(req.path)) {
+      return next();
+    }
+    const file = path.join(WEB_DIST, 'index.html');
+    // The shell is the only file whose name never changes. Without an explicit
+    // revalidation header a browser may heuristically cache `/` and keep
+    // pointing at an old, immutable asset hash after a rebuild — which looks
+    // exactly like "the phone never picked up the new CSS".
+    res.setHeader('Cache-Control', 'no-cache');
+    // The dev supervisor sets HERMIT_OWNER=dev for both shells, so the dev web
+    // build marks itself the same way the Vite page does. The packaged app and
+    // a plain `pnpm start` keep the plain wordmark.
+    if (runtime.owner !== 'dev') {
+      res.setHeader('Content-Security-Policy', SHELL_CSP);
+      return res.sendFile(file);
+    }
+    res.setHeader('Content-Security-Policy', DEV_CSP);
+    const html = readFileSync(file, 'utf8').replace('</head>', '<script>window.__HERMIT_DEV__=true</script></head>');
+    res.type('html').send(html);
+  });
+}
+
+app.use((_req, res) => {
+  res.status(404).json({ error: 'not found' });
+});
+
+const server = createServer(app);
+
+server.on('upgrade', (req, socket, head) => {
+  if (shuttingDown) {
+    socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+    socket.destroy();
+    return;
+  }
+  let pathname = '/';
+  try {
+    pathname = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`).pathname;
+  } catch {
+    socket.destroy();
+    return;
+  }
+  if (pathname !== '/ws' && pathname !== '/ws/term') {
+    socket.destroy();
+    return;
+  }
+  const access = checkUpgrade(req);
+  if (!access.ok) {
+    socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
+    socket.destroy();
+    return;
+  }
+  // The connection handler reads the key this handshake was authorized with,
+  // so a revocation between here and there cannot leave an anonymous socket.
+  attachIdentity(req, access.identity);
+  if (pathname === '/ws/term') {
+    if (TERMINAL_DISABLED) {
+      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    terminal.handleUpgrade(req, socket, head);
+    return;
+  }
+  hub.handleUpgrade(req, socket, head);
+});
+
+/* --------------------------- projects fs watcher -------------------------- */
+
+let watcher: FSWatcher | null = null;
+let watchTimer: NodeJS.Timeout | null = null;
+let subagentWatchTimer: NodeJS.Timeout | null = null;
+const pendingWatchIds = new Set<string>();
+const pendingSubagentIds = new Set<string>();
+/** The in-flight flush, so shutdown can wait for a mark it already started. */
+let flushingWatch: Promise<void> | null = null;
+
+function flushWatch(): Promise<void> {
+  // A flush awaits worker parses; a second timer must not interleave with it.
+  if (flushingWatch) return flushingWatch;
+  if (pendingWatchIds.size === 0) return Promise.resolve();
+  const ids = [...pendingWatchIds];
+  pendingWatchIds.clear();
+  const run = runWatchFlush(ids);
+  flushingWatch = run;
+  const done = (): void => {
+    if (flushingWatch === run) flushingWatch = null;
+    // Writes that arrived while this flush waited for a worker.
+    if (!shuttingDown && pendingWatchIds.size > 0) scheduleWatchFlush();
+  };
+  run.then(done, done);
+  return run;
+}
+
+async function runWatchFlush(ids: string[]): Promise<void> {
+  // A rename or title row Hermit wrote itself must not be read as an external
+  // turn. The suppression is one-shot and only covers the watcher's first
+  // observation of that write.
+  const eligible = ids.filter((id) => !consumeUnreadSuppression(id));
+  // The tracker owns the transcript read: it needs the turn pulse, not just a
+  // message count, and its state machine decides whether anything is news.
+  if (eligible.length > 0) {
+    await externalTracker.onProjectFlush(eligible, externalSessions());
+  }
+  // The final jsonl write of an external turn can arrive after the registry
+  // went idle; flushing here covers watchers that miss the status change.
+  runManager.flushIdleExternalQueues();
+  notifyReadModel(ids, { reparse: true });
+}
+
+function scheduleWatchFlush(): void {
+  if (shuttingDown) return;
+  if (watchTimer) clearTimeout(watchTimer);
+  watchTimer = setTimeout(() => {
+    watchTimer = null;
+    // A timer callback must not surface an unhandled rejection.
+    void flushWatch().catch((error) => {
+      console.error('[unread] 监听刷新失败', error);
+    });
+  }, 800);
+  watchTimer.unref?.();
+}
+
+/**
+ * An external session's subagent transcript is its only live signal: this
+ * instance never sees its SDK events. Coalesce the burst of writes and ask
+ * clients to refetch that session's agent list. Unlike a parent transcript
+ * write, nothing here needs a reparse.
+ */
+function scheduleSubagentNotify(): void {
+  if (shuttingDown) return;
+  // Throttle, not a trailing debounce: a long external agent writes for
+  // minutes, and resetting the timer on every write would starve the refresh
+  // until it stopped. One pending timer batches the ids seen this window.
+  if (subagentWatchTimer) return;
+  subagentWatchTimer = setTimeout(() => {
+    subagentWatchTimer = null;
+    const ids = [...pendingSubagentIds];
+    pendingSubagentIds.clear();
+    for (const id of ids) hub.notifySubagentsChanged(id);
+  }, 800);
+  subagentWatchTimer.unref?.();
+}
+
+function sessionIdFromProjectFile(filename: string): string | null {
+  const parts = filename.split(path.sep).filter(Boolean);
+  if (parts.length === 2 && parts[1].endsWith('.jsonl')) {
+    return parts[1].slice(0, -'.jsonl'.length);
+  }
+  // `<project>/<sessionId>/subagents/agent-*.jsonl` belongs to the parent
+  // session; never treat the agent id as a session of its own.
+  if (isSubagentProjectFile(filename)) return parts[1];
+  return null;
+}
+
+function isSubagentProjectFile(filename: string): boolean {
+  const parts = filename.split(path.sep).filter(Boolean);
+  return parts.length >= 4 && parts[2] === 'subagents';
+}
+
+function onProjectWatchEvent(filename: string | null): void {
+  if (!filename) return;
+  // Costs needs the event before the session-id filter: subagent transcripts
+  // are billed too, and the indexer discovers files itself.
+  if (String(filename).endsWith('.jsonl')) notifyCostsChanged();
+  const id = sessionIdFromProjectFile(String(filename));
+  if (!id) return;
+  const target = watchTarget({
+    running: runManager.isRunning(id),
+    subagentFile: isSubagentProjectFile(String(filename)),
+    listed: hasListedSession(id),
+  });
+  if (target === 'skip') return;
+  if (target === 'subagent') {
+    // A subagent's own files do not change the parent transcript. Broadcasting
+    // `sessions_changed` would reparse it for nothing; the agent list is the
+    // only reader that changed.
+    pendingSubagentIds.add(id);
+    scheduleSubagentNotify();
+    return;
+  }
+  pendingWatchIds.add(id);
+  scheduleWatchFlush();
+}
+
+let watchRetryDelay = 1_000;
+let watchRetryTimer: NodeJS.Timeout | null = null;
+
+function scheduleWatchRetry(): void {
+  if (shuttingDown || watchRetryTimer) return;
+  const delay = watchRetryDelay;
+  watchRetryDelay = Math.min(30_000, watchRetryDelay * 2);
+  watchRetryTimer = setTimeout(() => {
+    watchRetryTimer = null;
+    ensureProjectWatcher();
+  }, delay);
+  watchRetryTimer.unref?.();
+}
+
+function dropProjectWatcher(instance: FSWatcher): void {
+  if (watcher !== instance) return;
+  watcher = null;
+  try {
+    instance.close();
+  } catch {
+    /* ignore */
+  }
+  scheduleWatchRetry();
+}
+
+function ensureProjectWatcher(): void {
+  if (shuttingDown || watcher) return;
+  if (!existsSync(CLAUDE_PROJECTS_DIR)) {
+    scheduleWatchRetry();
+    return;
+  }
+  try {
+    const instance = watch(CLAUDE_PROJECTS_DIR, { recursive: true }, (_event, filename) => {
+      onProjectWatchEvent(filename ? String(filename) : null);
+    });
+    watcher = instance;
+    watchRetryDelay = 1_000;
+    instance.on('error', () => dropProjectWatcher(instance));
+    instance.on('close', () => dropProjectWatcher(instance));
+  } catch {
+    watcher = null;
+    scheduleWatchRetry();
+  }
+}
+
+/* -------------------- external terminal session registry ------------------ */
+
+const SESSIONS_DIR = path.join(CLAUDE_CONFIG_DIR, 'sessions');
+let registryWatcher: FSWatcher | null = null;
+let registryRetryTimer: NodeJS.Timeout | null = null;
+let registryRetryDelay = 1_000;
+let registryNotifyTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Reclassify SDK rows that are really CLIs in a terminal. `kind` cannot do it:
+ * Hermit's own SDK children write the same value without a tty. A probe that
+ * learned something can flip `heldBy` and the waiting reminder on or off, so
+ * the tracker and the list are refreshed with the new snapshot.
+ */
+function probeInteractiveTtyAndRefresh(): void {
+  void probeInteractiveTty().then((changed) => {
+    if (!changed || shuttingDown) return;
+    void externalTracker.onRegistryChange().catch((error) => {
+      console.error('[attention] 外部状态评估失败', error);
+    });
+    hub.notifySessionsChanged([]);
+  });
+}
+
+function scheduleRegistryNotify(): void {
+  if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
+  registryNotifyTimer = setTimeout(() => {
+    registryNotifyTimer = null;
+    // A terminal turn ending is the signal to release messages queued for
+    // that session while the CLI held it.
+    runManager.flushIdleExternalQueues();
+    // The tracker needs the status transition before the list refresh: it
+    // decides completion/waiting from the same registry snapshot.
+    void externalTracker.onRegistryChange().catch((error) => {
+      console.error('[attention] 外部状态评估失败', error);
+    });
+    // Status changes can flip `running` on any session; refresh the list.
+    hub.notifySessionsChanged([]);
+    probeInteractiveTtyAndRefresh();
+  }, 1_200);
+  registryNotifyTimer.unref?.();
+}
+
+function scheduleRegistryRetry(): void {
+  if (shuttingDown || registryRetryTimer) return;
+  const delay = registryRetryDelay;
+  registryRetryDelay = Math.min(30_000, registryRetryDelay * 2);
+  registryRetryTimer = setTimeout(() => {
+    registryRetryTimer = null;
+    ensureRegistryWatcher();
+  }, delay);
+  registryRetryTimer.unref?.();
+}
+
+function dropRegistryWatcher(instance: FSWatcher): void {
+  if (registryWatcher !== instance) return;
+  registryWatcher = null;
+  try {
+    instance.close();
+  } catch {
+    /* ignore */
+  }
+  scheduleRegistryRetry();
+}
+
+function ensureRegistryWatcher(): void {
+  if (shuttingDown || registryWatcher) return;
+  if (!existsSync(SESSIONS_DIR)) {
+    // The directory is created lazily by Claude Code; the config-dir watcher
+    // below retries quickly when it appears.
+    scheduleRegistryRetry();
+    return;
+  }
+  try {
+    const instance = watch(SESSIONS_DIR, { recursive: false }, (_event, filename) => {
+      if (!filename) {
+        scheduleRegistryNotify();
+        return;
+      }
+      const name = String(filename);
+      if (name.endsWith('.json') || name === 'sessions') scheduleRegistryNotify();
+    });
+    registryWatcher = instance;
+    registryRetryDelay = 1_000;
+    instance.on('error', () => dropRegistryWatcher(instance));
+    instance.on('close', () => dropRegistryWatcher(instance));
+  } catch {
+    registryWatcher = null;
+    scheduleRegistryRetry();
+  }
+}
+
+// Watch the config dir so a lazily-created `sessions/` directory is picked up
+// without polling.
+let configWatcher: FSWatcher | null = null;
+let settingsNotifyTimer: NodeJS.Timeout | null = null;
+const USER_SETTINGS_FILE = path.join(CLAUDE_CONFIG_DIR, 'settings.json');
+
+/**
+ * A CLI-facing editor writes the user settings without going through Hermit.
+ * The model list is only read during a CLI init, so mark the cache stale and
+ * let connected clients force one warm instead of waiting for the next turn.
+ */
+function scheduleSettingsNotify(): void {
+  if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
+  settingsNotifyTimer = setTimeout(() => {
+    settingsNotifyTimer = null;
+    markCapabilitiesStale();
+    hub.broadcast({
+      type: 'claude_settings_changed',
+      scope: 'user',
+      cwd: null,
+      path: USER_SETTINGS_FILE,
+      version: null,
+    });
+  }, 250);
+  settingsNotifyTimer.unref?.();
+}
+
+function ensureConfigWatcher(): void {
+  if (shuttingDown || configWatcher) return;
+  if (!existsSync(CLAUDE_CONFIG_DIR)) return;
+  try {
+    const instance = watch(CLAUDE_CONFIG_DIR, { recursive: false }, (_event, filename) => {
+      if (!filename) return;
+      const name = String(filename);
+      if (name === 'sessions') {
+        ensureRegistryWatcher();
+        scheduleRegistryNotify();
+      } else if (name === 'settings.json') {
+        scheduleSettingsNotify();
+      }
+    });
+    configWatcher = instance;
+    instance.on('error', () => {
+      if (configWatcher !== instance) return;
+      configWatcher = null;
+      try {
+        instance.close();
+      } catch {
+        /* ignore */
+      }
+    });
+  } catch {
+    configWatcher = null;
+  }
+}
+
+function startWatching(): void {
+  ensureConfigWatcher();
+  ensureProjectWatcher();
+  ensureRegistryWatcher();
+  // Existing registry rows are classified before the first list snapshot
+  // reaches a client; later registry writes re-probe through the notify above.
+  probeInteractiveTtyAndRefresh();
+}
+
+/* --------------------------------- start --------------------------------- */
+
+let caffeinate: ChildProcess | null = null;
+
+/**
+ * `-w` ties the assertion to this pid so it disappears with the server;
+ * `-i` blocks idle sleep and `-s` blocks system sleep while on power.
+ */
+function startKeepAwake(): void {
+  if (!KEEP_AWAKE || process.platform !== 'darwin') return;
+  try {
+    caffeinate = spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    caffeinate.unref();
+  } catch {
+    caffeinate = null;
+  }
+}
+
+function stopKeepAwake(): void {
+  if (!caffeinate) return;
+  try {
+    caffeinate.kill();
+  } catch {
+    /* -w already released it */
+  }
+  caffeinate = null;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(null), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(null);
+      },
+    );
+  });
+}
+
+/**
+ * Final deadline path. Too late for graceful waits, but not for the one
+ * guarantee that matters: do not exit while our own groups are still alive.
+ * The shutdown-start snapshot supplies groups the recorded pgids cannot reach
+ * (a terminal's foreground job runs in its own group), and the fresh table
+ * rejects a recycled pgid before anything is signalled.
+ */
+async function hardExit(
+  exitCode: number,
+  records: ProcessRecord[],
+  terminals: TrackedTerminal[],
+  earlyTree: Promise<ProcessSnapshot | null>,
+): Promise<void> {
+  if (exiting) return;
+  exiting = true;
+  try {
+    const recorded = [
+      ...records.map((record) => ({
+        pid: record.pid,
+        pgid: record.pgid,
+        startedAt: Date.parse(record.startedAt),
+      })),
+      ...terminals.map((entry) => ({
+        pid: entry.pid,
+        pgid: entry.pgid,
+        startedAt: entry.startedAt,
+      })),
+    ];
+    const groups = new Map<number, number>();
+    for (const target of recorded) groups.set(target.pgid, target.startedAt);
+    const early = await earlyTree;
+    if (early) {
+      for (const target of collectGroups(early, recorded)) {
+        if (!groups.has(target.pgid)) groups.set(target.pgid, target.startedAt);
+      }
+    }
+    const table = await withTimeout(snapshot(), 600);
+    if (!table) {
+      console.warn('[process] 关机时读不到进程表，跳过兜底 SIGKILL');
+    } else {
+      for (const [pgid, startedAt] of groups) killGroupNow(pgid, startedAt, table);
+    }
+  } catch {
+    /* exit anyway */
+  }
+  try {
+    releaseInstance();
+  } catch {
+    /* ignore */
+  }
+  process.exit(exitCode);
+}
+
+async function shutdown(signal: string, exitCode = 0): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n[${signal}] 正在关闭…`);
+
+  // In-memory copies for the deadline path: the registry may be cleared while
+  // the graceful waits are still running.
+  const records = listProcessRecords();
+  const terminals = terminal.processes();
+  // Taken now, while every shell is still alive: a terminal's foreground job
+  // leaves the ancestry once its shell dies. The deadline path uses it only to
+  // find groups; each one is still verified against a fresh table.
+  const earlyTree = withTimeout(snapshot(), 600);
+
+  // Hard cap below the desktop shell's 8s stop budget (plus this path's own
+  // 600ms verification), so our audited SIGKILL wins the race. Unlike the old
+  // unref()ed timer this one stays referenced, so it still fires after
+  // server.close() removed the last handle.
+  setTimeout(() => {
+    void hardExit(exitCode, records, terminals, earlyTree);
+  }, 6500);
+
+  if (watchTimer) clearTimeout(watchTimer);
+  if (subagentWatchTimer) clearTimeout(subagentWatchTimer);
+  if (watchRetryTimer) clearTimeout(watchRetryTimer);
+  if (registryRetryTimer) clearTimeout(registryRetryTimer);
+  if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
+  if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
+  externalTracker.shutdown();
+  // A flush already reading counts may be about to mark a session; let it
+  // finish before the process exits. The parses are worker jobs, so this is
+  // bounded — and capped here in case a worker hangs.
+  if (flushingWatch) await withTimeout(flushingWatch, 1500);
+  for (const instance of [watcher, registryWatcher, configWatcher]) {
+    try {
+      instance?.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  stopKeepAwake();
+
+  // Stop taking new terminal/WS work immediately. Terminal reaping starts now
+  // and runs parallel to the SDK's graceful window; the SDK gets its 5s, then
+  // whatever it left gets a short group grace.
+  const terminalClose = terminal.close();
+  const abort = runManager.abortAllAndWait(5000);
+  const readModelClose = shutdownReadModel();
+  const costsClose = shutdownCosts();
+  try {
+    hub.close();
+  } catch {
+    /* ignore */
+  }
+
+  await Promise.allSettled([abort, terminalClose, readModelClose, costsClose]);
+  // Workers are only terminated after the projection stopped queueing jobs.
+  await shutdownScanPool();
+
+  try {
+    await reapAll({ graceMs: 500 });
+  } catch {
+    /* the deadline path still runs */
+  }
+
+  releaseInstance();
+  // Exit through the same audited path: a bare process.exit() here could win
+  // the race against a hardExit that is still verifying identities.
+  server.close(() => {
+    void hardExit(exitCode, records, terminals, earlyTree);
+  });
+  // If a client keeps the HTTP server open, the same deadline path runs
+  // instead of exiting with children still alive.
+  setTimeout(() => {
+    void hardExit(exitCode, records, terminals, earlyTree);
+  }, 2000);
+}
+
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('uncaughtException', (error) => {
+  console.error('[uncaught]', error);
+  // Leaving a zombie listener behind is worse than restarting: the dev
+  // supervisor and the desktop shell both treat exit as "start again".
+  void shutdown('uncaught', 1);
+});
+process.on('unhandledRejection', (error) => {
+  console.error('[unhandled]', error);
+});
+
+server.on('error', (error: NodeJS.ErrnoException) => {
+  if (error.code === 'EADDRINUSE') {
+    console.error(`[hermit] 端口 ${PORT} 已被占用（EADDRINUSE），换一个 PORT 或停止占用它的进程。`);
+  } else if (error.code === 'EACCES') {
+    console.error(`[hermit] 没有权限监听 ${HOST}:${PORT}（EACCES）。`);
+  } else {
+    console.error('[hermit] server 启动失败', error);
+  }
+  process.exit(1);
+});
+
+// One server owns a STATE_DIR. The claim and orphan sweep must both happen
+// before listen: sweeping a live instance's children would kill its runs.
+await assertNoLiveInstance();
+await sweepOrphans();
+
+// Seed the Host/Origin allow-list before the first request can arrive: a phone
+// holding the MagicDNS URL reconnects immediately after a restart, and a
+// missing origin turns a still-valid pairing code into a 403. Bounded, though:
+// a wedged `tailscale` CLI must not hold the port shut — the probe keeps
+// running in the background and the periodic refresh picks its answer up.
+await Promise.race([
+  refreshAllowedOrigins(PORT).catch((error: unknown) => {
+    console.warn('[remote] 启动时探测远程入口失败', error);
+  }),
+  new Promise((resolve) => setTimeout(resolve, 750)),
+]);
+
+server.listen(PORT, HOST, () => {
+  claimInstance(runtime);
+  startKeepAwake();
+
+  // Fetching and indexing the remote price snapshot is a one-time cost that
+  // would otherwise land on the first cost page, competing with its scan.
+  warmPricing();
+
+  // The ledger catches up in the background: transcript changes made while the
+  // page was closed are indexed now, not when the user first opens it.
+  scheduleCostsWarmStart();
+
+  // Build the read model in the background. The first list/search can answer
+  // from the persisted projection while the passes catch up.
+  startReadModel({
+    notifySessionsChanged: (ids) => hub.notifySessionsChanged(ids),
+  });
+
+  // Non-blocking: probe the tailnet so its origins are allow-listed (and the
+  // HTTPS self-probe can pass) before the first settings request arrives. The
+  // timer keeps them current afterwards.
+  void remoteStatus(runtime.owner, PORT)
+    .then((status) => {
+      scheduleRemoteRefresh(
+        status.tailscale.installed && !status.tailscale.online ? REMOTE_REFRESH_OFFLINE_MS : REMOTE_REFRESH_ONLINE_MS,
+      );
+    })
+    .catch((error: unknown) => {
+      console.warn('[remote] 远程入口探测失败', error);
+      scheduleRemoteRefresh(REMOTE_REFRESH_OFFLINE_MS);
+    });
+
+  const loopbackOnly = loopbackOnlyListener();
+  const urls: string[] = [`http://localhost:${PORT}`, `http://127.0.0.1:${PORT}`];
+  if (!loopbackOnly) {
+    for (const list of Object.values(networkInterfaces())) {
+      for (const net of list ?? []) {
+        if (net.internal) continue;
+        const address = net.family === 'IPv6' ? `[${net.address}]` : net.address;
+        urls.push(`http://${address}:${PORT}`);
+      }
+    }
+  }
+  console.log(`\nHermit server ${runtime.version}${runtime.buildId ? ` (${runtime.buildId})` : ''}`);
+  console.log(`  pid=${process.pid} port=${PORT} host=${HOST} owner=${runtime.owner}`);
+  console.log(
+    `  state=${STATE_DIR}${DATA_DIR !== STATE_DIR ? ` data=${DATA_DIR}` : ''}${runtime.logFile ? ` log=${runtime.logFile}` : ''}`,
+  );
+  for (const url of urls) console.log(`  ${url}`);
+  if (loopbackOnly) {
+    console.log(
+      '\n仅本机可访问。需要远程访问时用 HERMIT_REMOTE=1 启动：仍要令牌，且只接受本机与 Tailscale 网段的连接。',
+    );
+  } else {
+    console.log(
+      '\n远程访问：其他设备在左侧主菜单的“远程连接”页点“配对设备”，用配对码接入。本机令牌只在本机有效，不要发到其他设备。',
+    );
+    console.log(
+      '来源限制：默认只接受本机与 Tailscale 网段。局域网设备需要 HERMIT_ALLOWED_SOURCES=192.168.1.0/24 这类白名单。',
+    );
+  }
+  if (!TERMINAL_DISABLED) {
+    console.log('终端：开启（服务器端 shell，仅限受信设备使用。可用 HERMIT_TERMINAL_DISABLED=1 关闭）');
+  } else {
+    console.log('终端：已按要求关闭');
+  }
+
+  // Watchers rebuild themselves with backoff if the directory is missing or
+  // the underlying handle is lost.
+  startWatching();
+
+  // Warm the model/command list for configured projects, one at a time, so
+  // the new-conversation model picker is ready before the first run.
+  setTimeout(() => {
+    void (async () => {
+      for (const project of loadConfig().projects) {
+        await warmCapabilities(project.path).catch(() => null);
+      }
+    })();
+  }, 600).unref?.();
+});

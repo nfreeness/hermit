@@ -1,0 +1,95 @@
+/* Tab pills shared by every tab strip: the right workbench and the terminal
+   panel. The chip variant — a 30px floating pill with full rounding; the
+   active pill carries the same solid fill as hover (no outline), the others
+   are text only. The close button stays visible so the title stays optically
+   centred, and the pill keeps its own padding so the strips only add width
+   limits. */
+
+.hm-tab {
+  /* Size to the title and shrink only when the strip runs out of room: a wide
+     panel shows every name in full, a crowded one squeezes the pills. */
+  flex: 0 1 auto;
+  min-width: 0;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* Tighter than the old 10px: the icon hugs the left edge and the close
+     button's own 20px hit area supplies the right inset. */
+  padding: 0 2px 0 6px;
+  border: var(--line-width) solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1;
+  cursor: default;
+  user-select: none;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.hm-tab:hover {
+  background: var(--surface-hover);
+}
+
+.hm-tab.active {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.hm-tab-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  /* No ellipsis: a squeezed title fades at the clipped edge instead. */
+  text-overflow: clip;
+  white-space: nowrap;
+  text-align: left;
+}
+
+/* Only while the title is actually clipped — a strip with room shows the whole
+   name, so the mask must not sit on it permanently. */
+.hm-tab-label.overflowing {
+  mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent);
+}
+
+.hm-tab-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+.hm-tab.active .hm-tab-icon {
+  color: var(--text-primary);
+}
+
+.hm-tab-close {
+  /* 20px is the touch target; the icon inside stays small so the pill still
+     reads as compact. */
+  flex: 0 0 20px;
+  width: 20px;
+  height: 20px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* Stronger than the pill's hover fill, so the close target separates from the
+   tab it sits on in both light and dark modes. */
+.hm-tab-close:hover {
+  background: var(--surface-hover-strong);
+  color: var(--text-primary);
+}

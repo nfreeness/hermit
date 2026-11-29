@@ -1,0 +1,64 @@
+/*
+ * Cascade entry point.
+ *
+ * Layer order is declared by first appearance and must not change:
+ *
+ *   vendor   third-party CSS (xterm) — lowest
+ *   tokens   design tokens; always wins over component rules
+ *   legacy   `styles.css` + `ui.css`; kept below the split files so the
+ *            component files always override their old copies
+ *            regardless of import order
+ *   components  the split component styles
+ *   overrides   reserved for themes/user skins
+ *
+ * Unlayered CSS outranks every layered rule, so all imports must stay layered.
+ * Anything imported unlayered elsewhere will silently beat this file.
+ */
+@import '@xterm/xterm/css/xterm.css' layer(vendor);
+@import './tokens.light.css' layer(tokens);
+@import './tokens.dark.css' layer(tokens);
+/* Structural tokens come before the family skins. A family is a colour-only
+   skin: shape, type, layout and elevation live in tokens.css and are shared by
+   every family, so the later family rules only override colour. */
+@import './tokens.css' layer(tokens);
+/* Family colour overrides paint on `:root[data-theme-family='…']`. They must
+   stay after the base dark block; the family dark selector wins on specificity. */
+@import './tokens.graphite.css' layer(tokens);
+@import './tokens.graphite.dark.css' layer(tokens);
+@import './tokens.clay.css' layer(tokens);
+@import './tokens.clay.dark.css' layer(tokens);
+@import './ui.css' layer(legacy);
+@import '../styles.css' layer(legacy);
+@import './controls.css' layer(components);
+@import './logo.css' layer(components);
+@import './boot.css' layer(components);
+@import './scroll-area.css' layer(components);
+@import './layout.css' layer(components);
+@import './tabs.css' layer(components);
+@import './sidebar.css' layer(components);
+@import './workspace.css' layer(components);
+@import './process.css' layer(components);
+@import './code.css' layer(components);
+@import './composer.css' layer(components);
+@import './preview.css' layer(components);
+@import './right-sidebar.css' layer(components);
+@import './terminal.css' layer(components);
+@import './settings.css' layer(components);
+@import './remote.css' layer(components);
+@import './pair.css' layer(components);
+@import './costs.css' layer(components);
+@import './extensions.css' layer(components);
+@import './question.css' layer(components);
+@import './menus.css' layer(components);
+@import './search.css' layer(components);
+@import './mobile.css' layer(components);
+@import './mobile-shell.css' layer(components);
+@import './desktop.css' layer(components);
+
+/* Touch browsers paint their own translucent rectangle over whatever is
+   tapped. The app's pressed and focus states already carry that feedback, and
+   the overlay just sits on top of the control being pressed. Unlayered on
+   purpose so no component rule can re-enable it. */
+html {
+  -webkit-tap-highlight-color: transparent;
+}

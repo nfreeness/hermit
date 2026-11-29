@@ -1,0 +1,81 @@
+// Consume `?focus=1` before App and its stores evaluate: a new window must not
+// inherit cloned panel state or the opener's terminal view id.
+import './state/focusedWindow';
+// Read the device preference copy before i18n evaluates `detectLocale`.
+import './prefs/store';
+import { i18n, initialLocale } from './i18n';
+import { LocaleProvider } from './i18n/LocaleProvider';
+import { I18nProvider } from '@lingui/react';
+import { flushSync } from 'react-dom';
+import { createRoot } from 'react-dom/client';
+import App from './App';
+import { PairPage } from './PairPage';
+import { setToken } from './api';
+import { desktopBridge, isDesktopShell, isMacDesktopShell, isWindowsDesktopShell } from './desktop';
+import { getMobileBridge, installMobileThemeSync, loadNativeToken } from './mobile';
+import { installVisualViewportMetrics } from './utils/viewport';
+import './focus-modality';
+import './styles/index.css';
+
+// Keep the shell sized to the visible area while a phone keyboard is open.
+installVisualViewportMetrics();
+
+// The window has no title bar in the desktop shell: `desktop-shell` turns the
+// header strip into the drag region, `desktop-mac` reserves the traffic lights.
+if (isDesktopShell) {
+  document.documentElement.classList.add('desktop-shell');
+  desktopBridge?.setLocale?.(initialLocale);
+  if (isMacDesktopShell) document.documentElement.classList.add('desktop-mac');
+  if (isWindowsDesktopShell) document.documentElement.classList.add('desktop-win');
+}
+
+// One-time token handoff for phones: /?token=xxx
+const params = new URLSearchParams(location.search);
+const urlToken = params.get('token');
+if (urlToken) {
+  setToken(urlToken);
+  params.delete('token');
+  const next = `${location.pathname}${params.toString() ? `?${params}` : ''}`;
+  history.replaceState(null, '', next);
+}
+
+// `/pair` is the phone's entry point and has no session of its own: render it
+// instead of the app, so nothing tries to open a socket before a key exists.
+const pairing = location.pathname.replace(/\/+$/, '') === '/pair';
+
+/**
+ * A native shell keeps the device token in Keychain/Keystore, and that copy is
+ * authoritative: re-pairing the same origin mints a new key while the WebView's
+ * localStorage still holds the old one, so restore the native copy on every
+ * load instead of only when localStorage is empty. A one-time `?token=` in this
+ * load already carries the freshest key; leave it alone.
+ * Browsers resolve immediately: there is no bridge.
+ */
+async function start() {
+  installMobileThemeSync();
+  if (getMobileBridge() && !urlToken) {
+    const token = await loadNativeToken(location.origin);
+    if (token) setToken(token);
+  }
+  const root = createRoot(document.getElementById('root')!);
+  // Commit the first React tree synchronously: the double rAF below must land
+  // after real content exists, or the native splash hides over a blank page.
+  flushSync(() =>
+    root.render(
+      <I18nProvider i18n={i18n}>
+        <LocaleProvider>{pairing ? <PairPage /> : <App />}</LocaleProvider>
+      </I18nProvider>,
+    ),
+  );
+  // Let the native splash go only after the first painted frame, not merely
+  // after the HTML finished parsing.
+  window.requestAnimationFrame(() => {
+    window.requestAnimationFrame(() => {
+      void getMobileBridge()
+        ?.pageReady?.()
+        .catch(() => undefined);
+    });
+  });
+}
+
+void start();

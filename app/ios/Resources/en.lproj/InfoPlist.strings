@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "Hermit uses the camera to scan pairing QR codes.";
+"NSLocalNetworkUsageDescription" = "Connect to a Hermit computer on your local network while debugging.";

@@ -1,0 +1,488 @@
+import type { IncomingMessage } from 'node:http';
+import type { Duplex } from 'node:stream';
+import { WebSocket, WebSocketServer } from 'ws';
+import type { TermClientMsg, TermErrorCode, TermServerMsg } from '@hermit/protocol';
+import { TERMINAL_OWNER_GRACE_MS } from '../config.js';
+import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
+import { terminalCwd } from '../http/paths.js';
+import {
+  closeConnection,
+  isLiveConnection,
+  openConnection,
+  setConnectionVisible,
+  touchConnection,
+  type ConnectionRecord,
+} from '../state/connections.js';
+import { TerminalManager, type TerminalOwner, type TrackedTerminal } from './manager.js';
+import { parseTermClientMessage } from '../ws/parse-client-message.js';
+
+const HEARTBEAT_MS = 25_000;
+const CLIENT_TIMEOUT_MS = 70_000;
+const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const MAX_INPUT = 64 * 1024;
+
+interface ClientState {
+  lastSeen: number;
+  record: ConnectionRecord;
+  owner: TerminalOwner;
+}
+
+interface ViewTimer {
+  timer: NodeJS.Timeout;
+  owner: TerminalOwner;
+}
+
+/** A view id is a window identity, not a credential; this is its scope key. */
+function ownerKey(owner: TerminalOwner): string {
+  return JSON.stringify([owner.deviceId ?? null, owner.viewId]);
+}
+
+export class TerminalGateway {
+  private wss = new WebSocketServer({ noServer: true });
+  private clients = new Map<WebSocket, ClientState>();
+  private attached = new Map<WebSocket, Set<string>>();
+  private manager: TerminalManager;
+  private heartbeat: NodeJS.Timeout;
+  private closing = false;
+  /** One timer per window, armed when its last socket goes away. */
+  private viewTimers = new Map<string, ViewTimer>();
+  private ownerGraceMs: number;
+
+  constructor(options: { ownerGraceMs?: number } = {}) {
+    this.ownerGraceMs = options.ownerGraceMs ?? TERMINAL_OWNER_GRACE_MS;
+    this.manager = new TerminalManager({
+      onData: (terminalId, data) => this.broadcastData(terminalId, data),
+      onExit: (terminalId, exitCode, signal, owner) => {
+        this.sendToView(owner, {
+          type: 'terminal_exit',
+          terminalId,
+          exitCode,
+          ...(signal !== null ? { signal } : {}),
+        });
+      },
+      onRemove: (terminalId, owner) => {
+        // The id may be reused by another view later; never leave a stale
+        // attachment behind that would receive its output.
+        for (const ids of this.attached.values()) ids.delete(terminalId);
+        this.sendToView(owner, { type: 'terminal_removed', terminalId });
+      },
+    });
+    this.wss.on('connection', (ws, req) => this.onConnection(ws, req));
+    this.heartbeat = setInterval(() => this.tick(), HEARTBEAT_MS);
+    this.heartbeat.unref?.();
+  }
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.closing) {
+      socket.destroy();
+      return;
+    }
+    this.wss.handleUpgrade(req, socket, head, (ws) => {
+      this.wss.emit('connection', ws, req);
+    });
+  }
+
+  /**
+   * Revoke one key: close its sockets, then kill the shells it opened. The
+   * shells go last so the UI never shows a live tab with no client able to
+   * stop it; a shell opened by another device is left alone.
+   */
+  disconnectDevice(deviceId: string, code = 4002, reason = 'device revoked'): { closed: number; terminals: number } {
+    let closed = 0;
+    for (const [ws, state] of [...this.clients]) {
+      if (state.record.deviceId !== deviceId) continue;
+      this.dropClient(ws);
+      closed += 1;
+      try {
+        ws.close(code, reason);
+      } catch {
+        /* ignore */
+      }
+    }
+    // dropClient may have armed a reconnect timer for the revoked device;
+    // there is nothing left to reconnect to, so drop those too.
+    this.clearViewTimersForDevice(deviceId);
+    const terminals = this.manager.terminateByDevice(deviceId).length;
+    return { closed, terminals };
+  }
+
+  /** In-memory terminals for the shutdown deadline; call before close(). */
+  processes(): TrackedTerminal[] {
+    return this.manager.processes();
+  }
+
+  async close(): Promise<void> {
+    this.closing = true;
+    clearInterval(this.heartbeat);
+    for (const { timer } of this.viewTimers.values()) clearTimeout(timer);
+    this.viewTimers.clear();
+    const clients = [...this.clients.keys()];
+    for (const client of clients) this.dropClient(client);
+    for (const client of clients) {
+      try {
+        client.close(1001, 'server shutdown');
+      } catch {
+        /* ignore */
+      }
+    }
+    await this.manager.shutdown();
+    this.wss.close();
+  }
+
+  private send(ws: WebSocket, message: TermServerMsg): void {
+    if (ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify(message));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /** Terminal events belong to one window; another window never sees them. */
+  private sendToView(owner: TerminalOwner, message: TermServerMsg): void {
+    const key = ownerKey(owner);
+    const payload = JSON.stringify(message);
+    for (const [client, state] of this.clients) {
+      if (ownerKey(state.owner) !== key) continue;
+      if (client.readyState !== WebSocket.OPEN) continue;
+      try {
+        client.send(payload);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private hasViewSocket(owner: TerminalOwner, except?: WebSocket): boolean {
+    const key = ownerKey(owner);
+    for (const [client, state] of this.clients) {
+      if (client === except) continue;
+      if (client.readyState !== WebSocket.OPEN) continue;
+      if (ownerKey(state.owner) === key) return true;
+    }
+    return false;
+  }
+
+  private scheduleViewTermination(owner: TerminalOwner): void {
+    if (this.closing) return;
+    const key = ownerKey(owner);
+    const existing = this.viewTimers.get(key);
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      const current = this.viewTimers.get(key);
+      // A reconnect cancels the entry; this guard also rejects a stale timer
+      // that was replaced before it fired.
+      if (!current || current.timer !== timer) return;
+      this.viewTimers.delete(key);
+      this.manager.terminateByView(current.owner);
+    }, this.ownerGraceMs);
+    timer.unref?.();
+    this.viewTimers.set(key, { timer, owner });
+  }
+
+  private cancelViewTermination(owner: TerminalOwner): void {
+    const key = ownerKey(owner);
+    const existing = this.viewTimers.get(key);
+    if (!existing) return;
+    clearTimeout(existing.timer);
+    this.viewTimers.delete(key);
+  }
+
+  private clearViewTimersForDevice(deviceId: string): void {
+    for (const [key, entry] of this.viewTimers) {
+      if (entry.owner.deviceId !== deviceId) continue;
+      clearTimeout(entry.timer);
+      this.viewTimers.delete(key);
+    }
+  }
+
+  /**
+   * The window id travels in the query string so it is known before `hello`.
+   * A client that omits it (an older page) gets a connection-scoped owner: it
+   * still works, but a reconnect cannot reclaim the previous shells.
+   */
+  private viewOf(req: IncomingMessage, record: ConnectionRecord): TerminalOwner {
+    let view = '';
+    try {
+      const url = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      view = url.searchParams.get('view') ?? '';
+    } catch {
+      /* malformed URL: fall through to the connection-scoped owner */
+    }
+    return {
+      deviceId: record.deviceId ?? null,
+      viewId: ID_PATTERN.test(view) ? view : `conn_${record.id}`,
+    };
+  }
+
+  private broadcastData(terminalId: string, data: string): void {
+    const payload = JSON.stringify({ type: 'terminal_data', terminalId, data } satisfies TermServerMsg);
+    for (const [client, ids] of this.attached) {
+      if (!ids.has(terminalId)) continue;
+      if (client.readyState !== WebSocket.OPEN) continue;
+      try {
+        client.send(payload);
+      } catch {
+        /* ignore */
+      }
+    }
+  }
+
+  private onConnection(ws: WebSocket, req: IncomingMessage): void {
+    const record = openConnection({
+      kind: 'terminal',
+      deviceId: identityOf(req)?.deviceId ?? null,
+      address: clientAddress(req) ?? null,
+      local: isLocalRequest(req),
+      userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+      close: () => ws.close(1013, 'too many connections'),
+    });
+    const owner = this.viewOf(req, record);
+    this.clients.set(ws, { lastSeen: Date.now(), record, owner });
+    this.attached.set(ws, new Set());
+    // A refresh reconnects with the same view id; its shells must survive.
+    this.cancelViewTermination(owner);
+    this.send(ws, { type: 'hello', terminals: this.manager.listForView(owner) });
+
+    ws.on('message', (raw) => {
+      const state = this.clients.get(ws);
+      if (state) {
+        state.lastSeen = Date.now();
+        touchConnection(state.record);
+      }
+      const message = parseTermClientMessage(raw.toString());
+      if (!message) return;
+      this.onMessage(ws, message);
+    });
+    ws.on('pong', () => {
+      const state = this.clients.get(ws);
+      if (state) {
+        state.lastSeen = Date.now();
+        touchConnection(state.record);
+      }
+    });
+    ws.on('close', () => this.dropClient(ws));
+    ws.on('error', () => this.dropClient(ws));
+  }
+
+  private dropClient(ws: WebSocket): void {
+    const state = this.clients.get(ws);
+    // close and error can both fire; only the first one owns the teardown.
+    if (!state) return;
+    this.attached.delete(ws);
+    this.clients.delete(ws);
+    closeConnection(state.record);
+    // The last socket of a window gets a short reconnect budget. Another
+    // socket of the same window (a duplicated tab) keeps the shells alive.
+    if (!this.closing && !this.hasViewSocket(state.owner)) {
+      this.scheduleViewTermination(state.owner);
+    }
+  }
+
+  private tick(): void {
+    const now = Date.now();
+    for (const [client, state] of this.clients) {
+      if (now - state.lastSeen > CLIENT_TIMEOUT_MS) {
+        this.dropClient(client);
+        try {
+          client.terminate();
+        } catch {
+          /* ignore */
+        }
+        continue;
+      }
+      this.send(client, { type: 'ping', t: now });
+    }
+  }
+
+  private fail(ws: WebSocket, message: string, requestId?: string, code?: TermErrorCode): void {
+    this.send(ws, {
+      type: 'error',
+      message,
+      ...(requestId ? { requestId } : {}),
+      ...(code ? { code } : {}),
+    });
+  }
+
+  private onMessage(ws: WebSocket, message: TermClientMsg): void {
+    if (this.closing) return;
+    const state = this.clients.get(ws);
+    const ids = this.attached.get(ws);
+    if (!state || !ids) return;
+    // Same guard as the chat hub: a record evicted by the connection cap has
+    // already had `ws.close()` called, but the close handshake takes time and
+    // messages buffered in that window must not spawn a PTY or write input for
+    // a device that no longer has a record.
+    if (!isLiveConnection(state.record)) return;
+    const owner = state.owner;
+
+    switch (message.type) {
+      case 'ping':
+        this.send(ws, { type: 'pong', t: message.t });
+        return;
+      case 'pong':
+        return;
+      case 'client_state':
+        setConnectionVisible(state.record, message.visible === true);
+        return;
+      case 'terminal_list':
+        this.send(ws, { type: 'terminal_list', terminals: this.manager.listForView(owner) });
+        return;
+      case 'terminal_create': {
+        if (!ID_PATTERN.test(message.terminalId)) {
+          this.fail(ws, '无效的终端 id', message.terminalId, 'terminal_id_invalid');
+          return;
+        }
+        // create-or-attach: a retried create (a reconnect racing its first
+        // message) must not surface "terminal already exists" to the same
+        // window. Another window asking for the same id gets nothing.
+        if (this.manager.get(message.terminalId)) {
+          if (!this.manager.owns(message.terminalId, owner)) {
+            this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_forbidden');
+            return;
+          }
+          const attached = this.manager.attach(message.terminalId, owner);
+          if (!attached) {
+            this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_missing');
+            return;
+          }
+          ids.add(message.terminalId);
+          this.send(ws, {
+            type: 'terminal_attached',
+            terminal: attached.info,
+            data: attached.data,
+          });
+          return;
+        }
+        const cwd = terminalCwd(message.cwd);
+        const result = this.manager.create({
+          terminalId: message.terminalId,
+          cwd,
+          cols: message.cols,
+          rows: message.rows,
+          ...(message.title ? { title: message.title } : {}),
+          owner,
+        });
+        if (!result.ok) {
+          this.fail(ws, result.error, message.terminalId, result.code);
+          return;
+        }
+        ids.add(message.terminalId);
+        this.sendToView(owner, { type: 'terminal_created', terminal: result.terminal });
+        const attached = this.manager.attach(message.terminalId, owner);
+        this.send(ws, {
+          type: 'terminal_attached',
+          terminal: result.terminal,
+          data: attached?.data ?? '',
+        });
+        return;
+      }
+      case 'terminal_attach': {
+        if (!ID_PATTERN.test(message.terminalId)) {
+          this.fail(ws, '无效的终端 id', message.terminalId, 'terminal_id_invalid');
+          return;
+        }
+        const attached = this.manager.attach(message.terminalId, owner);
+        if (!attached) {
+          this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_missing');
+          return;
+        }
+        ids.add(message.terminalId);
+        this.send(ws, {
+          type: 'terminal_attached',
+          terminal: attached.info,
+          data: attached.data,
+        });
+        return;
+      }
+      case 'terminal_input': {
+        if (!ids.has(message.terminalId) || !this.manager.owns(message.terminalId, owner)) {
+          this.fail(ws, '请先连接终端', message.terminalId, 'terminal_not_attached');
+          return;
+        }
+        if (typeof message.data !== 'string' || message.data.length > MAX_INPUT) {
+          this.fail(ws, '终端输入过大', message.terminalId, 'input_too_large');
+          return;
+        }
+        this.manager.write(message.terminalId, owner, message.data);
+        return;
+      }
+      case 'terminal_resize': {
+        // The view fits itself on mount, which can beat the attach response
+        // after a reload or a conversation switch. A resize for a terminal
+        // this socket has not attached yet is stale, not an error; the client
+        // re-fits once attach lands. Check attachment before ownership: a
+        // tab whose shell does not exist (or belongs to another window) must
+        // stay silent instead of toasting on every switch — only a socket
+        // that already holds the terminal can be told it lost it.
+        if (!ids.has(message.terminalId)) return;
+        if (!this.manager.owns(message.terminalId, owner)) {
+          this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_forbidden');
+          return;
+        }
+        this.manager.resize(message.terminalId, owner, message.cols, message.rows);
+        return;
+      }
+      case 'terminal_detach': {
+        // Idempotent: a tab that already disappeared is not an error.
+        if (!this.manager.get(message.terminalId)) return;
+        if (!this.manager.owns(message.terminalId, owner)) {
+          this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_forbidden');
+          return;
+        }
+        ids.delete(message.terminalId);
+        let stillAttached = false;
+        for (const other of this.attached.values()) {
+          if (other.has(message.terminalId)) {
+            stillAttached = true;
+            break;
+          }
+        }
+        if (!stillAttached) this.manager.detach(message.terminalId, owner);
+        return;
+      }
+      case 'terminal_terminate': {
+        // The shell is gone, so this socket is no longer attached to it: a
+        // later detach must not try to detach a terminal that no longer exists.
+        ids.delete(message.terminalId);
+        // Closing a tab that already disappeared is success, not a toast.
+        if (!this.manager.get(message.terminalId)) return;
+        if (!this.manager.owns(message.terminalId, owner)) {
+          this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_forbidden');
+          return;
+        }
+        this.manager.terminate(message.terminalId, owner);
+        return;
+      }
+      case 'terminal_restart': {
+        const info = this.manager.get(message.terminalId);
+        if (!info || !this.manager.owns(message.terminalId, owner)) {
+          this.fail(ws, '终端不存在或无权访问', message.terminalId, 'terminal_missing');
+          return;
+        }
+        const result = this.manager.restart(
+          message.terminalId,
+          owner,
+          message.cols,
+          message.rows,
+          terminalCwd(info.cwd),
+        );
+        if (!result.ok) {
+          this.fail(ws, result.error, message.terminalId, result.code);
+          return;
+        }
+        ids.add(message.terminalId);
+        this.sendToView(owner, { type: 'terminal_created', terminal: result.terminal });
+        const attached = this.manager.attach(message.terminalId, owner);
+        this.send(ws, {
+          type: 'terminal_attached',
+          terminal: result.terminal,
+          data: attached?.data ?? '',
+        });
+        return;
+      }
+      default:
+        return;
+    }
+  }
+}

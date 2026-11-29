@@ -1,0 +1,116 @@
+# 开发与测试
+
+## 1. 环境
+
+- Node.js 22.19+（Node 24 / 26 已验证）
+- pnpm
+- Claude Code CLI 已安装并登录（终端里 `claude` 能直接用）
+- macOS / Linux；Windows 的 PTY 支持未验证
+
+## 2. 常用命令
+
+```bash
+pnpm install
+pnpm verify             # 提交前全量检查（CI 跑同一组命令）
+pnpm check              # Biome 格式与 lint
+pnpm format             # 自动格式化
+pnpm dev                # server :8788 + vite :5173 + 桌面窗口
+pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
+HERMIT_NO_DESKTOP=1 pnpm dev   # 只起 server + vite（无窗口环境）
+pnpm dev:fast           # 只起 server watch + vite，不拉桌面窗口
+
+pnpm app:android          # Android App assembleDebug
+pnpm app:android:install  # 装到已连接的 adb 设备
+pnpm app:apk              # Android App assembleRelease
+pnpm app:ios:gen          # 生成 Xcode 工程（XcodeGen）
+pnpm app:ios              # iOS 真机 Debug 构建（自动签名）
+pnpm app:ios:sim          # iOS 模拟器构建（无签名）
+```
+
+原生壳的前置条件（XcodeGen、Android SDK、签名）见 [MOBILE-APP.md](MOBILE-APP.md)。
+
+生产启动与构建见 [OPERATIONS.md](OPERATIONS.md#3-构建与安装)。
+
+开发实例与正式实例默认互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788。需要共用正式数据时，在「设置 → 通用 → 共用正式环境数据」打开开关并重启 dev 服务；显式 `HERMIT_DATA_DIR` 会覆盖该开关。
+
+同一状态目录与端口只能有一套 dev 环境。不带 `--takeover` 时，`pnpm dev` 发现同一状态目录的 supervisor（状态目录下的 `supervisor.json`）或端口被占用就直接退出并给出提示；`--takeover`（`HERMIT_DEV_TAKEOVER=1` 同义）会先停掉旧的 dev 环境再启动：锁文件给出 supervisor 和它拉起的进程组（记录 pid + 启动时间，按 pid 复用时不会被误杀），发 `SIGTERM` 后最多等约 9 秒（server 自身的关闭上限），端口释放后仍存活的残留（桌面壳不响应 SIGTERM）直接 `SIGKILL`；supervisor 已死、子进程还在的残留按「命令行 + cwd 在本仓库 + 同一 `HERMIT_STATE_DIR`」识别后清理。worktree 或另一个状态目录的 dev 环境不会被碰；端口上认不出的进程会让接管放弃。旧环境里未结束的运行会被中断——另一终端有长任务时用普通 `pnpm dev` 让它拒绝启动。接管依赖 `ps`/`lsof`，Windows 上会直接报错而不是假装成功。
+
+桌面窗口由 dev 脚本在 Vite 就绪后拉起，和打包版是同一个壳。关窗口只是隐藏（macOS/Windows 都收进托盘），server 和 web 继续跑；**退出应用**（Cmd+Q 或托盘「退出」）才会停掉 server、web 和窗口本身。`pnpm desktop:dev` 只开开发壳窗口，不归 supervisor 管。
+
+## 3. 测试
+
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。
+
+```bash
+pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
+node --import ./tests/unit/lingui-setup.mjs --test tests/unit/<file>.test.ts   # 单文件
+pnpm test:server        # server 内的 *.test.ts
+pnpm typecheck:tests    # tests/ 的类型检查（单测与 e2e 不在子包 tsconfig 里）
+pnpm test:e2e           # e2e；自带隔离的 server :8898 + Vite :5174
+```
+
+测试布局：
+
+- `tests/unit/`：不依赖 server 进程的纯函数与状态机（快捷键注册表、角标集合运算、缓存 core、两阶段绘制、增量尾页合并），以及 fast-check 属性用例。
+- `server/src/**/*.test.ts`：与实现同目录，覆盖鉴权/Origin、进程登记与回收、run 路由、后台任务、会话分页、增量解析、未读状态与 presence、设置写入等。
+- `tests/e2e/`：Playwright；默认自带隔离的 server + Vite，不需要先跑 `pnpm dev`。
+
+e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，Vite 用 `:5174`（`strictPort`，端口被占直接失败而不是漂移），每次运行前清空。Hermit 自己的配置、状态、附件、令牌和会话语料都在沙箱内。会话不是从本机复制的：`tests/e2e/corpus.ts` 生成一份确定性语料（项目、compact 边界、目标已达成、子代理、长消息、分页长会话等），`CLAUDE_CONFIG_DIR` 指向它，所以干净检出和 CI 跑的断言与开发者本机完全一致，也不会读写 `~/.claude`。项目列表与置顶/归档状态同样由生成器写入。偏好（详细程度、外观、快捷键、上次权限模式等）**不复制**，从默认值开始——用例改偏好只影响沙箱。语言、外观、详细程度、通知、数字键目标是设备级：用例用 `page.addInitScript` 在页面启动前写设备 store（`tests/e2e/display.ts`），Playwright 每个 test 一个新 context，所以设备状态天然隔离，不需要服务端 PATCH 恢复。跑完可以直接删 `tmp/e2e-sandbox`；沙箱目录必须位于仓库 `tmp/` 下，指到别处（比如 `~/.hermit-ai`）会直接拒绝启动。
+
+想对已经在跑的实例跑测试时，设置 `HERMIT_URL`（例如 `HERMIT_URL=http://127.0.0.1:5173 pnpm test:e2e`，指向 `pnpm dev` 的 Vite），此时不再启动沙箱，也不再生成语料。令牌优先用 `HERMIT_E2E_TOKEN`，否则按端口从 `~/.hermit-ai-dev/token` / `~/.hermit-ai/token` 里找。注意这条路径会让用例直接写该实例的偏好，用例也会按该实例的真实会话查找目标，缺少某种形状时会 `test.skip`。
+
+语料要改形状时，改 `tests/e2e/corpus.ts` 并同步本节的语料说明；固定会话 id 是 spec 的契约，新增形状优先加会话，不要改已有 id 的语义。用例不应退回「读本机碰运气」：需要新形状就在语料里造，`test.skip` 只作为生成器缺数据的兜底，CI 上应保持 0 skip。
+
+终端起不来时的 `node-pty` 修复见 [OPERATIONS.md](OPERATIONS.md#终端起不来)。
+
+### 一个测试是否值得存在
+
+新增测试前回答四个问题：
+
+1. 它保护哪个生产入口、哪个可观察结果？
+2. 依据是哪条行为、缺陷或规则？
+3. 现有测试为什么覆盖不到？
+4. 最小的失败输入是什么，放在哪一层？
+
+答不上来就不加。测试走真实入口，断言可观察结果；只 mock 昂贵或不确定的边界（网络、时钟、子进程），不要 mock 被测逻辑本身。回归测试先让新用例失败，再修到通过。
+
+性能预算：单文件 <5s，不出现 ≥100ms 的真实等待，模块只加载一次；需要等待时用条件轮询，不用固定 sleep。
+
+验证真实运行：
+
+- 命令通过不等于交互正确。UI、桌面壳、原生壳改动按 `docs/VERIFY.md` 在真实运行的应用上走一遍，截图和关键响应放 `artifacts/`。
+- 属性测试用 fast-check（`server/src/claude/view.property.test.ts`、`tests/unit/` 里的 `property:` 用例）。生成式用例限制 `numRuns`，失败时保留 fast-check 打印的 seed。
+- 解析器改动跑 `pnpm -C server view:corpus`：把本机真实会话截成前缀 + 追加，比较增量解析与全量重读的 items、turns、branches 与 summary。改行为前先 `--dump tmp/view-baseline.json`，改完 `--compare tmp/view-baseline.json`；只比较字节内容未变的会话。它读 `~/.claude/projects`，只写临时目录；dump 含会话原文，只放 `tmp/`，不进 CI。
+- 工作流门禁在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 调用，其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
+- e2e 的固定等待只用于动画/防抖窗口；新用例优先条件断言。用例不稳定先找根因，不要靠 sleep、重试或 skip 变绿；确实修不了就删除并写明原因。
+
+## 4. 代码约定
+
+长期不变量与工作流以根目录 [AGENTS.md](../AGENTS.md) 为准，这里不重复。只补几条测试/协议/提交约定：
+
+- **协议改动**：先改 `packages/protocol/src/index.ts`，再同步 server 与 web；避免两端各写一份类型。
+- **测试位置**：纯逻辑放 `tests/unit/`；与实现耦合的放 `server/src/**/*.test.ts`；跨进程/UI 走 `tests/e2e/`。
+- **注释**：写契约、原因和取舍，不写逐行旁白；能从代码直接读出的不复述。
+- **不制造共享追加点**：一项内容一个文件；顺序、计数和清单尽量派生，不靠多处同时维护同一个列表或计数器。
+- **提交**：`type(scope): 中文描述`，按逻辑拆分；格式化与功能改动分开提交。详见 [CONTRIBUTING.md](../CONTRIBUTING.md#提交规范)。
+
+## 5. 调试
+
+- `GET /api/health`：实例 pid、owner、buildId、活跃 run/task 计数；排空期间仍可读。
+- `GET /api/meta`：运行时元信息。
+- server 日志：桌面壳写入 `~/.hermit-ai/logs/server.log`；`HERMIT_LOG_FILE` 可覆盖。
+- 状态目录：默认 `~/.hermit-ai`；dev 是 `~/.hermit-ai-dev`。排查时可以临时指向空目录，避免污染真实状态。
+- 进程残留：`processes.json` 记录 server 启动的 run 与终端；下次启动会清扫。
+- 端口冲突：server 与 Vite 端口都可配置（`PORT`、`HERMIT_API_PORT`、`HERMIT_WEB_PORT`）。
+
+## 6. 文档维护
+
+分工与分层见 [docs/README.md](README.md) 和根目录 [AGENTS.md](../AGENTS.md)。当前行为写 `docs/`，决定理由写 `docs/decisions/`，计划、调研与验收证据放 `tmp/`。改代码导致文档失真时，同一次提交里一起改，至少保证链接不失效。
+
+## 7. 依赖升级
+
+`@anthropic-ai/claude-agent-sdk` 决定内置的 Claude Code CLI：SDK `0.3.x` 对应 CLI `2.1.x`，升级 SDK 会同时换掉各平台包里的 CLI 二进制。
+
+- 日常跟 Dependabot 的 `npm-minor-patch` PR（每周一巡检）。`0.x` 的 caret 只放行 patch，跨 minor 要手动改 `server/package.json` 的范围。
+- 合并前 `pnpm install`，确认 `node_modules/.pnpm/@anthropic-ai+claude-agent-sdk-<platform>-*` 里各平台包版本一致，再跑 `pnpm verify`。
+- CI 覆盖不到 CLI 的启动行为。SDK 升级后要实际新建一个会话发两轮：第一轮的工具集里应有 MCP 入口工具（`mcp__*`），第二轮的 `cache_read_input_tokens` 命中上一轮的前缀。用隔离实例验证（`HERMIT_STATE_DIR=tmp/<name> PORT=8892 pnpm -C server start`），避免写到正式状态。

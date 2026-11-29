@@ -1,0 +1,41 @@
+{
+  "name": "@hermit/server",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "files": [
+    "src",
+    "scripts",
+    "tsconfig.json",
+    "!src/**/*.test.ts",
+    "!src/**/testdata"
+  ],
+  "scripts": {
+    "dev": "HERMIT_OWNER=dev tsx src/index.ts",
+    "dev:watch": "HERMIT_OWNER=dev tsx watch src/index.ts",
+    "start": "tsx src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --experimental-test-module-mocks --test $(find src -name '*.test.ts' | sort)",
+    "view:corpus": "tsx scripts/view-corpus.ts",
+    "costs:fixture": "tsx scripts/costs-fixture.ts",
+    "costs:bench": "tsx scripts/costs-bench.ts",
+    "postinstall": "node scripts/fix-node-pty.mjs"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@hermit/protocol": "workspace:*",
+    "compression": "^1.8.2",
+    "express": "^4.21.2",
+    "node-pty": "^1.0.0",
+    "tsx": "^4.19.2",
+    "ws": "^8.23.0"
+  },
+  "devDependencies": {
+    "@types/compression": "^1.8.1",
+    "@types/express": "^5.0.0",
+    "@types/node": "^22.10.5",
+    "@types/ws": "^8.5.13",
+    "fast-check": "^4.10.3",
+    "typescript": "^5.7.3"
+  }
+}

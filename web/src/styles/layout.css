@@ -1,0 +1,780 @@
+/* App shell: sidebar + chat + right sidebar + bottom terminal. */
+
+:root {
+  --sidebar-width: 260px;
+  --rsb-width: 380px;
+  --term-height: 240px;
+  --resizer-size: 5px;
+  /* Divider hover line: a hairline rule that lands on the pane hairline, fading
+     to transparent at both ends so it reads as an affordance rather than a
+     second border. The colour is the theme's secondary ink, not an accent. */
+  --resizer-line-width: var(--line-width);
+  --resizer-line-vertical: linear-gradient(
+    180deg,
+    transparent 0%,
+    var(--text-secondary) 50%,
+    transparent 100%
+  );
+  --resizer-line-horizontal: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--text-secondary) 50%,
+    transparent 100%
+  );
+  /* `--hairline` lives in tokens.css (token layer) so a family skin can
+     redraw pane boundaries along with the rest of its palette. */
+}
+
+.app-shell {
+  display: flex;
+  flex-direction: column;
+  /* `--app-view-height` is the visual viewport minus the keyboard; the Android
+     shell drives it per IME frame without resizing the WebView. */
+  height: var(--app-view-height);
+  width: 100%;
+  overflow: hidden;
+  /* The shell paints the window behind the title bar, the rail and the card's
+     4px gutter. Every pane inside the card supplies its own surface. */
+  background: var(--sidebar-bg);
+}
+
+/* The title bar spans the full window, rail included. Its slots are the only
+   place window-level controls live; panes register into it instead of drawing
+   their own header row. */
+.app-titlebar {
+  position: relative;
+  z-index: 30;
+  flex: 0 0 var(--titlebar-height);
+  height: var(--titlebar-height);
+  min-height: var(--titlebar-height);
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* The workbench's tab strip lives in the title bar, directly above the pane it
+   controls, so its header and the conversation title share one row. The strip
+   stops at the card's right gutter like the pane below it, and its left rule is
+   the bar's half of that pane boundary. It stays mounted while the workbench is
+   closed at zero width, so the rule slides out with the pane instead of
+   popping. */
+.app-titlebar-panel {
+  position: relative;
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  margin-right: 0;
+  display: flex;
+  align-items: stretch;
+  transition:
+    flex-basis var(--motion-enter) var(--motion-ease-move),
+    width var(--motion-enter) var(--motion-ease-move),
+    margin-right var(--motion-enter) var(--motion-ease-move);
+}
+
+.app-titlebar-panel.open {
+  flex-basis: var(--rsb-width);
+  width: var(--rsb-width);
+  margin-right: var(--card-gap);
+}
+
+.app-titlebar-panel::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: var(--line-width);
+  height: 16px;
+  transform: translateY(-50%);
+  background: var(--hairline);
+  opacity: 1;
+  transition: opacity var(--motion-enter) var(--motion-ease-move);
+}
+
+.app-titlebar-panel:not(.open)::before {
+  opacity: 0;
+}
+
+.app-titlebar-panel .rsb-tabbar {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  border-bottom: 0;
+  background: transparent;
+}
+
+.app-shell-row {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+  align-items: stretch;
+}
+
+/* One card holds the conversation sidebar, chat, workbench and terminal. It
+   floats 4px off the right and bottom edges and casts a soft ring all around,
+   so the rail and the gutter read as the shell underneath it. All four corners
+   stay rounded even with the sidebar open: the card is one sheet, not a
+   surface welded to the rail. */
+.app-card {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  margin: 0 var(--card-gap) var(--card-gap) 0;
+  border-radius: var(--radius-surface);
+  background: var(--surface);
+  box-shadow: var(--shadow-shell);
+  overflow: hidden;
+}
+
+/* The title bar's half of the conversation sidebar's right edge: same x as the
+   hairline in the card below, and it follows the column when it is resized.
+   A short rule, like the pane dividers it continues — it does not touch the
+   bar's top and bottom edges. It stays mounted while the sidebar is collapsed
+   so it can slide out with the column instead of popping. */
+.titlebar-edge {
+  position: absolute;
+  left: calc(var(--rail-width) + var(--sidebar-width) - var(--line-width));
+  top: 50%;
+  width: var(--line-width);
+  height: 16px;
+  transform: translateY(-50%);
+  background: var(--hairline);
+  pointer-events: none;
+  transition:
+    left var(--motion-enter) var(--motion-ease-move),
+    opacity var(--motion-enter) var(--motion-ease-move);
+}
+
+.app-shell.sidebar-collapsed .titlebar-edge {
+  left: calc(var(--rail-width) - var(--line-width));
+  opacity: 0;
+}
+
+/* A maximized panel covers the window, so its own bar takes over the title bar
+   and needs the same short rule between the window controls and the panel's
+   own buttons. A browser tab has nothing on either side to separate, so the
+   rule stays out there; desktop.css places it against the traffic lights or
+   the caption buttons. */
+.panel-bar-divider {
+  display: none;
+  position: absolute;
+  top: 50%;
+  width: var(--line-width);
+  height: 16px;
+  transform: translateY(-50%);
+  background: var(--hairline);
+  pointer-events: none;
+}
+
+/* While a panel is maximized its sheet is the window: the chrome and the panes
+   it covers are hidden from focus and from assistive tech instead of staying
+   clickable-but-invisible underneath. `visibility` rather than `display` keeps
+   the layout the sheet was maximized against, so restoring it lands exactly
+   where the user left it. The workbench only owns the window on desktop — on a
+   phone it is already a full-screen overlay. */
+@media (min-width: 861px), (pointer: fine) {
+  .app-shell.right-maximized > .app-titlebar,
+  .app-shell.right-maximized > .app-shell-row > .app-rail,
+  .app-shell.right-maximized > .app-shell-row > .app-card > .sidebar,
+  .app-shell.right-maximized .terminal-shell {
+    visibility: hidden;
+  }
+}
+
+.app-card > .sidebar {
+  width: var(--sidebar-width);
+  flex: 0 0 var(--sidebar-width);
+  min-width: 220px;
+  transition:
+    width var(--motion-enter) var(--motion-ease-move),
+    flex-basis var(--motion-enter) var(--motion-ease-move),
+    padding var(--motion-enter) var(--motion-ease-move),
+    border-color var(--motion-enter) var(--motion-ease-move);
+}
+
+.app-shell.sidebar-collapsed > .app-shell-row > .app-card > .sidebar {
+  width: 0;
+  flex-basis: 0;
+  min-width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  /* The sidebar's right hairline is a border, so it has to go with the column. */
+  border-right-width: 0;
+  border-right-color: transparent;
+}
+
+.app-shell.sidebar-collapsed > .app-shell-row > .app-card > .sidebar > * {
+  min-width: var(--sidebar-width);
+}
+
+/* A closing float was out of flow, so the transcript already had the full
+   width. The collapsed column must land at zero in the same paint instead of
+   animating from the sheet's width and shoving the transcript sideways. */
+.app-shell.sidebar-snap > .app-shell-row > .app-card > .sidebar {
+  transition: none;
+}
+
+/* Hover peek / pinned narrow sheet: while the conversation sidebar is
+   collapsed, the rail (or an explicit open inside the compact band) shows the
+   same panel as a floating sheet over the chat. It is absolutely positioned, so
+   the transcript does not move; App.tsx owns the pointer intent.
+
+   The sheet is inset on the top, left and bottom so its surface lifts off the
+   card, while its right edge stays on the docked divider. The 4px left notch
+   comes out of the width and the left padding (2px instead of 6px), and the
+   vertical one is absorbed by pulling the first child up, so every row keeps
+   the docked column's coordinates. Docking therefore only squares the corners,
+   drops the shadow, and turns the divider visible — nothing inside moves. */
+/* A pinned sheet is modal to the card: the transparent layer takes an outside
+   press without dimming the transcript, and sits below the right workbench so
+   opening that panel stays possible. */
+.sidebar-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  background: transparent;
+}
+
+.app-shell.sidebar-floating > .app-shell-row > .app-card > .sidebar {
+  position: absolute;
+  left: 4px;
+  top: 4px;
+  bottom: 4px;
+  z-index: 60;
+  width: min(calc(var(--sidebar-width) - 4px), calc(100% - 12px));
+  height: auto;
+  flex-basis: auto;
+  min-width: 0;
+  /* Same content box as the docked column: the left notch comes out of the
+     width and padding, and the right edge stays on the docked divider. */
+  padding: 0 2px 0 2px;
+  border-right: var(--line-width) solid transparent;
+  border-radius: var(--radius-surface);
+  background: color-mix(in oklab, var(--surface) 65%, var(--sidebar-bg));
+  box-shadow: var(--shadow-popover);
+  animation: sidebar-peek-in var(--motion-fast) var(--motion-ease-move);
+}
+
+.app-shell.sidebar-floating > .app-shell-row > .app-card > .sidebar > * {
+  min-width: 0;
+}
+
+/* The top notch is absorbed here so the head row keeps the docked column's y;
+   the clipped part is the head's own empty padding above the wordmark. */
+.app-shell.sidebar-floating > .app-shell-row > .app-card > .sidebar > :first-child {
+  margin-top: -4px;
+}
+
+@keyframes sidebar-peek-in {
+  from {
+    opacity: 0;
+    transform: translateX(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.workspace {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.workspace-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  position: relative;
+}
+
+.chat-pane {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.chat-pane-inner {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.chat-pane-inner > .messages {
+  flex: 1;
+  min-height: 0;
+}
+
+.chat-pane-inner.draft > .messages {
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: visible;
+  padding: max(96px, 28vh) var(--chat-gutter) 0;
+}
+
+/* Bottom dock. It is a floating layer over a full-height transcript, so the
+   scrollbar runs to the bottom of the pane instead of stopping above the
+   composer. The dock steps inside the scrollbar gutters on both sides, which
+   keeps it centred and leaves both scrollbar columns visible. Its height is
+   measured into `--chat-dock-height` (see App.tsx); the transcript reserves the
+   same space as bottom padding. */
+.chat-pane-inner > .chat-bottom {
+  position: relative;
+  flex: 0 0 auto;
+  min-width: 0;
+}
+
+.chat-pane-inner:not(.draft) > .chat-bottom {
+  position: absolute;
+  left: var(--scrollbar-gutter-width);
+  right: var(--scrollbar-gutter-width);
+  bottom: 0;
+  z-index: 8;
+  background: var(--bg);
+}
+
+/* A hard edge at the dock is only right when the transcript has reached its
+   end. While rows still continue underneath, fade them into the dock. */
+.chat-pane-inner.more-below:not(.draft) > .chat-bottom::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 100%;
+  height: 28px;
+  pointer-events: none;
+  background: linear-gradient(to bottom, transparent, var(--bg));
+}
+
+/* ---------------------- animated side / bottom panels -------------------- */
+
+.right-shell {
+  position: relative;
+  display: flex;
+  flex: 0 0 0;
+  width: 0;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
+  transition:
+    width var(--motion-enter) var(--motion-ease-move),
+    flex-basis var(--motion-enter) var(--motion-ease-move),
+    opacity var(--motion-base) var(--motion-ease-move);
+  opacity: 0;
+}
+
+.right-shell.open {
+  flex-basis: var(--rsb-width);
+  width: var(--rsb-width);
+  opacity: 1;
+  /* The workbench is its own region down to the divider. Panes share a
+     fractional edge, so the chat header's box can end half a pixel past it and
+     its tinted background would dim — or erase — the divider across the header
+     row only. Painting the whole shell above the header (z 14) keeps the line
+     uniform from top to bottom; inside the shell the resizer (12) still sits
+     over the sidebar (10) so its grab strip keeps working. */
+  z-index: 20;
+}
+
+/* The pane keeps its own width inside the animated shell: the shell's width is
+   the reveal, so the content must not reflow frame by frame while it opens.
+   On a phone the workbench is a full-screen overlay, not this column. */
+@media (min-width: 861px), (pointer: fine) {
+  .right-shell > .right-sidebar {
+    flex: 0 0 var(--rsb-width);
+    width: var(--rsb-width);
+    min-width: 0;
+    height: 100%;
+  }
+}
+
+/* Maximized workbench: the chat column steps aside instead of being squeezed
+   past its 320px floor, so the workbench holds the whole workspace body. The
+   left sidebar and the terminal keep their space — only the chat is traded. */
+@media (min-width: 861px), (pointer: fine) {
+  .app-shell.right-maximized.right-open .chat-pane {
+    display: none;
+  }
+
+  .app-shell.right-maximized.right-open .right-shell.open {
+    flex: 1 1 auto;
+    width: auto;
+  }
+
+  /* Nothing left to divide, and the left sidebar already draws that edge. */
+  .app-shell.right-maximized.right-open .right-sidebar {
+    border-left-color: transparent;
+  }
+}
+
+.right-shell > .right-resizer {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  margin: 0;
+}
+
+.terminal-shell {
+  position: relative;
+  flex: 0 0 0;
+  height: 0;
+  min-height: 0;
+  overflow: hidden;
+  transition:
+    height var(--motion-enter) var(--motion-ease-move),
+    flex-basis var(--motion-enter) var(--motion-ease-move),
+    opacity var(--motion-base) var(--motion-ease-move);
+  opacity: 0;
+}
+
+.terminal-shell.open {
+  flex-basis: var(--term-height);
+  height: var(--term-height);
+  opacity: 1;
+}
+
+.terminal-shell > .terminal-panel {
+  flex: 1 1 100%;
+  height: 100%;
+  min-height: 0;
+}
+
+.terminal-shell > .terminal-resizer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  margin: 0;
+  z-index: 14;
+}
+
+/* Switching conversations restores that conversation's panels in one paint.
+   The flags and widths are not a layout gesture the user made, so the animated
+   columns must land at their new geometry instead of sliding there. On narrow
+   screens the sidebar is a drawer: its transform is the user's own open/close
+   gesture, so only the desktop column is held still. */
+.app-shell.layout-instant .right-shell,
+.app-shell.layout-instant .app-titlebar-panel,
+.app-shell.layout-instant .app-titlebar-panel::before,
+.app-shell.layout-instant .titlebar-edge,
+.app-shell.layout-instant .workspace-header,
+.app-shell.layout-instant .workspace-header > .titlebar-lead,
+.app-shell.layout-instant .terminal-shell {
+  transition: none;
+}
+
+@media (min-width: 861px), (pointer: fine) {
+  .app-shell.layout-instant > .app-shell-row > .app-card > .sidebar {
+    transition: none;
+  }
+}
+
+/* ------------------------------- rail ----------------------------------- */
+
+/* The fixed 52px destination rail. It owns the window's left edge, sits on the
+   shell surface next to the title bar, and holds its own vertical scroll so a
+   long menu never squeezes the card. */
+.app-rail {
+  flex: 0 0 var(--rail-width);
+  width: var(--rail-width);
+  min-width: var(--rail-width);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0 0 10px;
+  gap: var(--rail-gap);
+  user-select: none;
+}
+
+.rail-scroll {
+  flex: 1;
+  min-height: 0;
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--rail-gap);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  /* The rail's first button centres on the sidebar's wordmark row. */
+  padding-top: var(--rail-gap);
+}
+
+.rail-footer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--rail-gap);
+}
+
+.rail-item {
+  flex: 0 0 var(--rail-button);
+  width: var(--rail-button);
+  height: var(--rail-button);
+  position: relative;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: default;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.rail-icon {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+}
+
+/* The update download runs in place: a thin ring around the destination icon,
+   never a second progress surface floating over the app. */
+.rail-progress {
+  position: absolute;
+  inset: 7px;
+  width: 22px;
+  height: 22px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.rail-progress-track {
+  fill: none;
+  stroke: color-mix(in srgb, var(--text-secondary) 22%, transparent);
+  stroke-width: 1.5;
+}
+
+.rail-progress-value {
+  fill: none;
+  stroke: var(--accent);
+  stroke-width: 1.5;
+  stroke-linecap: round;
+  transition: stroke-dasharray var(--motion-fast) linear;
+}
+
+.rail-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-circle);
+  box-shadow: 0 0 0 2px var(--sidebar-bg);
+}
+
+.rail-badge[data-tone='accent'] {
+  background: var(--accent);
+}
+
+.rail-badge[data-tone='success'] {
+  background: var(--success);
+}
+
+.rail-badge[data-tone='danger'] {
+  background: var(--danger);
+}
+
+.rail-item:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.rail-item.active {
+  background: var(--surface-hover-strong);
+  color: var(--text-primary);
+}
+
+/* -------------------------------- resizers ------------------------------- */
+
+.resizer {
+  flex: 0 0 var(--resizer-size);
+  position: relative;
+  z-index: 12;
+  background: transparent;
+  touch-action: none;
+}
+
+.resizer-vertical {
+  width: var(--resizer-size);
+  cursor: col-resize;
+}
+
+/* While a divider is dragged the panes have to track the pointer exactly: the
+   250ms size transition would trail a frame behind, and the stop at the chat
+   column's floor would look like the pane keeps sliding after the pointer
+   stops. */
+body.resizing-x .right-shell,
+body.resizing-x .app-shell .app-card > .sidebar,
+body.resizing-x .app-titlebar-panel,
+body.resizing-x .titlebar-edge,
+body.resizing-x .workspace-header,
+body.resizing-x .workspace-header > .titlebar-lead,
+body.resizing-y .terminal-shell {
+  transition: none;
+}
+
+/* Once a dragged panel collapses the pointer travels over the chat instead of
+   the divider. Keep one cursor for the rest of the gesture and stop the drag
+   from selecting text or activating whatever the pointer passes over. The
+   full-screen layer waits for actual drag travel: a click or double-click on
+   the divider must still land on the divider. */
+body.resizing-x,
+body.resizing-y {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+body.resizing-x {
+  cursor: col-resize;
+}
+
+body.resizing-y {
+  cursor: row-resize;
+}
+
+body.resizing-x.resizing-overlay::after,
+body.resizing-y.resizing-overlay::after {
+  content: '';
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-overlay);
+}
+
+body.resizing-x.resizing-overlay::after {
+  cursor: col-resize;
+}
+
+body.resizing-y.resizing-overlay::after {
+  cursor: row-resize;
+}
+
+.resizer-horizontal {
+  height: var(--resizer-size);
+  cursor: row-resize;
+}
+
+/* The hover rule lives on the resizer, not the pane. The sidebar and terminal
+   clip to their padding box, so a line drawn over their hairline border is cut
+   in half; the resizer paints above the pane and can cover the full hairline.
+   The resizer box stays on the chat side, so only the line reaches back over
+   the divider. */
+.resizer::after {
+  content: '';
+  position: absolute;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.resizer-vertical::after {
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: var(--resizer-line-width);
+  background: var(--resizer-line-vertical);
+}
+
+.resizer-horizontal::after {
+  top: 0;
+  left: 0;
+  right: 0;
+  height: var(--resizer-line-width);
+  background: var(--resizer-line-horizontal);
+}
+
+.resizer:hover::after,
+.resizer.dragging::after,
+.resizer:focus-visible::after {
+  opacity: 1;
+}
+
+.resizer:focus-visible {
+  outline: none;
+}
+
+.resizer-grip {
+  display: none;
+}
+
+/* Keep the grab strip on the chat side of the boundary: the sidebar's last
+   5px hold its scrollbar, so a strip pulled over the pane would swallow
+   scrollbar drags. The negative right margin keeps the strip out of the flex
+   flow. The strip paints above the sidebar so its line can cover the hairline
+   instead of being clipped by the sidebar's padding box. */
+.sidebar-resizer {
+  z-index: 31;
+  margin-right: calc(var(--resizer-size) * -1);
+}
+
+/* Reach back over the sidebar's hairline border: the line starts one line
+   width before the boundary and covers the resting hairline exactly. */
+.sidebar-resizer::after {
+  left: calc(var(--line-width) * -1);
+}
+
+.right-resizer {
+  margin-left: calc(var(--resizer-size) * -1);
+}
+
+.terminal-resizer {
+  margin-top: calc(var(--resizer-size) * -1);
+}
+
+/* Keep the hit area from stealing normal scroll gestures. */
+.resizer::before {
+  content: '';
+  position: absolute;
+  inset: -3px;
+}
+
+/* The sidebar strip already paints above the pane; growing its grab area back
+   over the sidebar would cover the scrollbar it sits next to. */
+.sidebar-resizer::before {
+  inset: -3px -3px -3px 0;
+}
+
+.app-empty {
+  height: 100dvh;
+  overflow-y: auto;
+  background: var(--surface);
+}
+
+/* One focus ring, and only for keyboard traversal. Text fields match
+   `:focus-visible` even when tapped, so `focus-modality.ts` records whether
+   the last interaction was Tab; pointer focus clears rings everywhere. */
+:where(button, [role='tab'], input, textarea, select, a):focus,
+:where(button, [role='tab'], input, textarea, select, a):focus-visible {
+  outline: none;
+}
+
+html:not([data-focus-modality='keyboard'])
+  :is(button, [role='tab'], input, textarea, select, a):focus-visible {
+  outline: none !important;
+}
+
+:where(html[data-focus-modality='keyboard'])
+  :where(button, [role='tab'], input, textarea, select, a):focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+}

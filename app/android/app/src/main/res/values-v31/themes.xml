@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android 12+ draws the splash screen itself. Its icon is the same
+         rounded tile at the same size as the in-app splash; a browser window
+         background matches its paper so the hand-off is invisible. Do not set
+         windowSplashScreenIconBackgroundColor: AOSP draws it as a circle, but
+         Huawei draws the same 160dp background as a square. -->
+    <style name="Theme.Hermit.Starting" parent="Theme.Hermit">
+        <item name="android:windowBackground">@drawable/splash_background</item>
+        <item name="android:windowSplashScreenBackground">@color/hermit_splash_bg</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/ic_splash_icon</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+    </style>
+</resources>

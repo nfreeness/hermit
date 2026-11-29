@@ -1,0 +1,82 @@
+name: Bug 报告
+description: 报告一个可复现的问题
+title: "[Bug] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        安全漏洞不要走公开 issue，请按 [SECURITY.md](https://github.com/nfreeness/hermit/blob/main/SECURITY.md) 的私密渠道报告。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: 发生了什么
+      description: 实际行为和预期行为分别是什么
+      placeholder: 实际：…… / 预期：……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 打开……
+        2. 点击……
+        3. 看到……
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: 版本
+      description: 设置页或 `package.json` 里的版本；从源码运行时附上 commit
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: 运行方式
+      options:
+        - macOS 桌面 App
+        - 浏览器（本机）
+        - 浏览器（远程 / Tailscale）
+        - iOS App
+        - Android App
+        - 其他
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: 操作系统与版本
+      placeholder: macOS 15.3 / Ubuntu 24.04 / iOS 18
+    validations:
+      required: true
+
+  - type: textarea
+    id: health
+    attributes:
+      label: /api/health 输出
+      description: 打开 `http://localhost:8787/api/health`（端口按实际修改）并粘贴 JSON。不要包含令牌。
+      render: json
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志
+      description: 桌面 App 的日志在 `~/.hermit-ai/logs/server.log`，粘贴最后 30 行。粘贴前删掉令牌、路径中的用户名等个人信息。
+      render: text
+
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 已搜索现有 issue，没有重复
+          required: true
+        - label: 已移除日志和配置里的令牌与个人信息
+          required: true

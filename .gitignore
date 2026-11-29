@@ -1,0 +1,57 @@
+node_modules/
+dist/
+/reference/
+.vite/
+
+# Lingui compiled catalogs (built from the .po sources)
+/web/src/locales/*.js
+coverage/
+*.tsbuildinfo
+*.log
+.DS_Store
+.env
+.env.*
+
+# local test output
+/artifacts/
+/test-results/
+/playwright-report/
+/blob-report/
+
+# local Claude Code settings (absolute paths and command history)
+/.claude/settings.local.json
+
+# local-only project instructions
+/CLAUDE.local.md
+
+# desktop build output
+/desktop/stage/
+/desktop/stage-*/
+/desktop/dist/
+/desktop/dist-*/
+/desktop/electron/dist/
+
+# local stage output left under server/ by a manual --stage-dir run
+/server/desktop/
+
+# Android app build output and local signing material
+/app/android/.gradle/
+/app/android/build/
+/app/android/app/build/
+/app/android/local.properties
+/app/android/.idea/
+/app/android/keystore.properties
+/app/android/*.jks
+/app/android/*.keystore
+
+# iOS app build output and generated project
+/app/ios/*.xcodeproj/
+/app/ios/build/
+/app/ios/DerivedData/
+/app/ios/idb-applications/
+
+# agent worktrees
+/.claude/worktrees/
+
+# expired / scratch documentation (not tracked)
+/tmp/
