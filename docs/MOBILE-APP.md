@@ -1,0 +1,205 @@
+# 手机 App
+
+手机 App 是 server 提供的那份 web 的原生薄壳，不打包第二套 UI。壳只补浏览器做不了的部分：扫码配对、按 origin 的令牌存储、返回、回前台探活、文件选择、外链和系统栏安全区。远程 UI 仍随 server 更新。
+
+Android 与 iOS 都已有可用构建，两端共用 `web/src/mobile.ts` 的桥契约。
+
+正式版和 dev 版是两个独立 App（`dev.hermitai.hermit` / `dev.hermitai.hermit.dev`），可以同时安装：名称、图标和服务器约定都不同，和桌面壳的 Hermit / Hermit Dev 一致。两端 App 都只是 server 下发 web 的薄壳，不打包第二套 UI。
+
+## 0. 职责边界
+
+- **共用 Web**（`web/`）：业务界面、状态、样式和手机壳 `MobileShell`。iOS/Android 加载的是 server 下发的同一份 `web/dist`，手机浏览器与原生 App 共用这套布局。
+- **原生壳**（`app/ios`、`app/android`）：只补浏览器做不到的能力，见第 4 节；不复制页面、列表、表单或业务逻辑。
+- **macOS 桌面壳**（`desktop/`）：窗口、托盘、通知、角标与本地 server 生命周期，和手机壳无关。
+- **server**（`server/`）：执行、会话、权限和广播；原生壳不直接跑 Claude。
+
+改一处功能时的落点：
+
+1. 界面、状态、交互 → `web/`。
+2. 手机布局差异 → `MobileShell` + `mobile-shell.css`；不要为 iOS/Android 各写一套。
+3. 相机、钥匙串、系统返回、回前台、文件选择、安全区、状态栏主题 → 桥 + `app/ios` / `app/android`。
+4. 只有 macOS 窗口/托盘/通知/角标 → `desktop/`。
+5. 桥契约变更 → 同时改 `web/src/mobile.ts`、两端原生实现和本文第 4 节。
+
+## 1. 工程与命令
+
+```
+app/android/
+  gradle.mjs                  # 补齐 JAVA_HOME / ANDROID_HOME 后跑 gradlew
+  app/src/main/java/com/hermit/app/
+    MainActivity.kt           # WebView、桥、导航、返回、resume、文件选择、insets/IME
+    ConnectActivity.kt        # 原生未连接页：扫码 / 重试 / 原生配对
+    ScannerActivity.kt        # CameraX + ZXing（含相册兜底）
+    QrAnalyzer.kt
+    SecureStore.kt            # profiles + Keystore 令牌
+    ServerCheck.kt            # /api/pair 与 /api/local、origin 与配对链接解析
+    Ui.kt                     # edge-to-edge、安全区、基础控件样式
+  app/src/main/res/
+    values/strings.xml        # 原生文案（zh-CN，默认回退）
+    values-en/strings.xml     # 英文
+    values-b+zh+Hant/strings.xml # 繁体中文（zh-TW / zh-HK）
+app/ios/
+  project.yml                 # XcodeGen spec；Hermit.xcodeproj 是生成物，不入库
+  Info.plist                  # 相机/局域网用途、启动画面、iPad 方向
+  Sources/
+    AppDelegate.swift         # AppDelegate + AppRouter（Connect / WebView 根切换）
+    WebViewController.swift   # WKWebView、桥、导航、resume、文件选择、insets
+    ConnectViewController.swift # 原生未连接页：扫码 / 重试 / 原生配对
+    ScannerViewController.swift # AVFoundation（含相册兜底）
+    SecureStore.swift         # profiles + Keychain 令牌
+    ServerCheck.swift         # /api/pair 与 /api/local、origin 与配对链接解析
+    Ui.swift                  # 颜色与基础控件
+  UITests/HermitUITests.swift # 真机连接与扫码冒烟（XCUITest）
+  Resources/Assets.xcassets   # AppIcon、启动图、logo
+  Resources/{en,zh-Hans,zh-Hant}.lproj/
+    Localizable.strings       # 原生文案；InfoPlist.strings 放权限说明
+
+```
+
+```bash
+pnpm app:android          # assembleProdDebug
+pnpm app:android:dev      # assembleDevDebug
+pnpm app:android:install  # installProdDebug（adb 设备需已连接）
+pnpm app:android:dev:install
+pnpm app:apk              # 两个已签名 Release APK，收集到 artifacts/mobile/
+pnpm app:apk:prod
+pnpm app:apk:dev
+
+pnpm app:ios:gen          # xcodegen generate
+pnpm app:ios              # 正式版真机 Debug 构建（自动签名）
+pnpm app:ios:dev          # dev 版真机 Debug 构建
+pnpm app:ios:ipa          # 两个 Development 签名 .ipa（artifacts/mobile/）
+pnpm app:ios:ipa:prod
+pnpm app:ios:ipa:dev
+pnpm app:ios:sim          # 模拟器构建（无签名）
+pnpm app:ios:sim:dev
+```
+
+`gradle.mjs` 在未设置 `JAVA_HOME` / `ANDROID_HOME` 时回退到 `/usr/libexec/java_home -v 21`、Homebrew JDK 和常见 SDK 路径。Android 构建需要 JDK 21 和 Android SDK Platform 37（AGP 9.5.1、compileSdk 37）。Release 用本机 `app/android/keystore.properties`（已 gitignore）签名；文件不存在时产物保持未签名，外部贡献者仍可编译。两个 flavor 的产物在 `app/build/outputs/apk/{prod,dev}/release/`，`collect-apks.mjs` 负责复制到 `artifacts/mobile/`。
+
+iOS 需要 XcodeGen 2.46+；bundle id 为 `dev.hermitai.hermit` / `dev.hermitai.hermit.dev`。`Hermit.xcodeproj` 由 `pnpm app:ios:gen` 生成，不提交。Team ID 不写入仓库：`app/ios/build.mjs` 依次从 `DEVELOPMENT_TEAM`、已生成工程和本机 Apple Development 证书推导，再传给 `xcodebuild`。真机安装可用 Xcode，或 `xcrun devicectl device install app --device <UDID> <Hermit.app>`。UITests 需要先在设备上允许 UI Automation（首次要输入设备密码）。
+
+### 图标与启动画面
+
+三端共用一套几何，基准是 `desktop/build/icon.png`：H 的宽 51.6%、高 62.3%，横条宽 16.75%、间隙 18.1%，中心色块 17.7% × 17.0%，都相对 tile（或满画布）计算。圆角由各系统决定：Android 交给 launcher mask，iOS 由系统裁圆角，桌面版自己画。改图标时以这组比例为准，不要只在某一端微调间距。
+
+Dev 版沿用桌面 `desktop/assets/dock-dev.png` 的橙色 DEV 横条，不另画一套：iOS 用 `AppIconDev.appiconset`，连接页 logo 用 `LogoDarkDev`；Android 在 `app/src/dev/res/` 覆盖 legacy 方图/圆图、adaptive foreground、`ic_brand_mark` 和 `ic_splash_icon`。adaptive foreground 把整个 dev tile 缩进 72dp 安全区，H 的比例与正式版一致；DEV 横条随 tile 一起落在安全区内，避免被圆形 mask 裁掉。
+
+- Android 自适应图标：`mipmap-anydpi-v26/ic_launcher.xml`，background 是满画布的 `#2b2a27`，foreground 的 H 按上面比例落在 **72dp 可见区**（108dp 画布减去四周 18dp），不贴上下边缘；另外提供 monochrome 层，支持 Android 13+ 主题图标。
+- 不在 foreground 里预渲染圆角牌、边框或阴影；形状交给 launcher 的 mask。legacy/round PNG 用同一比例重新生成（方图圆角 22%，round 为圆形），只作为老 launcher 的回退。
+- `Theme.Hermit.Starting`：pre-31 用 `windowBackground` 的 layer-list（纸色 + 96dp 品牌 mark）；API 31+ 的 `windowSplashScreenAnimatedIcon` 用 `ic_splash_icon`，把 108dp 的品牌 mark 绕中心缩到 1/3。系统按 288dp 渲染该层，1/3 正好得到 88.9dp 的圆角牌面。不要设 `windowSplashScreenIconBackgroundColor`：AOSP 画成 160dp 圆形，华为画成同尺寸方形，那个方块曾经就是开屏第一帧；不设时图标按 192dp 圆形可见区裁切，远大于这块牌面。
+- iOS `AppIcon` 是 1024 全画布：深色 `#2b2a27` + 纸色 H + salmon 中心，无 alpha；不预渲染圆角牌或黑色外框，圆角由系统裁。
+- iOS 启动图 `LaunchLogo` 是不透明纸色 `#f2f2ed` 背景 + 深色圆角 tile + H，尺寸 96/192/288；Connect 页的 `LogoDark` 反过来是纸色 tile、H 镂空、外部透明。两者都用同一套 tile / H 比例。
+- 系统 splash 之后的 App 内 splash 不再显示 logo：只有居中的 `Hermit` 字样，窗口出现即开始 200ms 淡入并上移 6dp，避免名字动画与 `pageReady` 的整层淡出叠在一起。系统 splash 淡出时 logo 随之消失、名字出现，同一块 logo 不会在两屏重复。Android 叠在 WebView 上，iOS 由 `WebViewController.buildSplash()` 叠在 WKWebView 上；WebView 背景都是纸色，避免加载期间黑屏。
+- iOS 的 `UILaunchScreen` 把 `LaunchLogo` 放在屏幕中心；App 内 splash 只把 `Hermit` 字样约束到容器中心，不再放 logo。
+- 网页首次 React 提交后（`main.tsx` 用 `flushSync` 渲染，再等两帧）调用桥的 `pageReady`，原生收到后 220ms 淡出；6 秒兜底，加载失败立即隐藏。
+- 状态栏/导航栏图标初始为深色（纸色背景），web 主题确定后由 `setTheme` 切换。
+
+## 1.1 原生文案与语言
+
+原生壳只负责浏览器做不到的界面（未连接页、扫码、错误层、系统对话框），这些文案跟**系统语言**走，不读 Web 设置里的界面语言，也不走 `hermit:set-locale`；进入 WebView 后的界面语言仍由 `detectLocale()` 决定。
+
+Web 设置里的语言、外观、详细程度、通知和数字键目标都是**设备级**（`localStorage`，每个 origin 独立），手机和桌面互不影响；原生壳文案的语言与 Web 界面语言也互相独立。通知能力按 Web 的实际投递路径检测：当前桥没有 `notify`，因此手机设置页不显示「系统通知」，测试按钮只播放提示音，不申请浏览器权限。`notificationCapability()` 以桥方法为判据；增加 `notify` 时必须同时把 `notifyEvent` / `sendTestNotification` 接到该桥，只加桥方法不会改变设置页。服务端切换仍是单 server：Android 重新配对会清理其他 profile 与令牌，iOS 保留记录但 Web 没有切换入口。
+
+- 语言集合与 Web 一致：en / zh-CN（源语言，也是其他语言的默认回退）/ zh-TW。
+- Android：文案在 `app/src/main/res/values/strings.xml`（zh-CN），`values-en/`、`values-b+zh+Hant/` 各一份；Kotlin 里不写中文字面量，参数用 `getString(R.string.x, arg)`。新增文案必须同时补三个文件。繁体用 BCP 47 限定符覆盖 zh-TW 与 zh-HK/zh-MO，`values-zh-rTW` 匹配不到香港设备。
+- iOS：文案在 `Resources/{en,zh-Hans,zh-Hant}.lproj/Localizable.strings`，权限说明在各自的 `InfoPlist.strings`；Swift 里统一 `NSLocalizedString("key", comment:)`。`project.yml` 的 `developmentLanguage` 是 zh-Hans，XcodeGen 会把 `.lproj` 打成 variant group。
+- 繁体按台湾用语（伺服器、專案、工作階段、終端機、裝置、資料夾、權杖），不做简繁机械转换。
+- UITest 用 `connect.scan`、`connect.retry`、`scanner.close`、`scanner.library` 等 accessibility identifier 定位控件，不按当前语言下的标题查找；模拟器语言可以任意切换。
+
+## 2. 连接与配对
+
+1. 启动主 WebView。没有 active profile、或 active profile 没有令牌时，转到原生连接页（Android `ConnectActivity`，iOS `ConnectViewController`）：只有扫码按钮；连接失败且可重试时出现「重试」。不再提供地址输入或配对码输入。
+2. 扫码读取 `${origin}/pair?code=NNNNNN`；公网入口开启时链接还带 `k=<secret>`。两端 `parsePairTarget` 都要求严格的 6 位 ASCII 数字和 base64url secret。相册选择是扫码的兜底（Android ZXing 解码图片，iOS CoreImage `CIDetector`），识别失败留在扫码页提示。
+3. 原生直接 `POST /api/pair` 换令牌，不再加载 web 的 `/pair` 页面：正式版 Release 只接受 HTTPS 且只连 443 入口；dev 版（含 Release）接受 HTTPS 和局域网 HTTP，不限端口；Debug 构建始终允许 HTTP。新 MagicDNS 首次 403 会重试一次。超时、网络错误和 5xx 显示「重试」；`pair_code_invalid`、`pair_secret_required`、`device_limit` 提示重新扫码；其余错误码由客户端按稳定 code 本地化，不显示服务端原文。
+4. 配对成功：原生把令牌写 Keystore / Keychain，profile 标为 paired 并设为 active，然后加载 `${origin}/`。只有原生存储失败时才退回现有的 `?token=` 一次性交接；冷启动不再经过 `/pair`。即使配对进行中用户取消，返回的成功结果也会先写入原生存储（服务端已创建设备并作废配对码），只跳过导航。
+5. 冷启动：document-start 注入桥 → `main.tsx` 在本次加载不是 `?token=` 交接时总是 `loadToken(location.origin)` → `setToken` 覆盖 localStorage → 正常渲染 App。原生存储是权威，重配同一台服务器后旧令牌不会继续生效。不使用 `?token=` 时不清除原生令牌。
+6. Web 的 `/pair` 只服务浏览器：打开带 code 的链接时自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框；带裸 code 且浏览器已有令牌时先确认再替换。4002（设备撤销）时主 socket 在 App 里打开原生连接页、浏览器回到 `/pair`；终端 socket 两条路径都回 `/pair`；`setToken('')` 会同步清掉原生令牌。
+7. 退出这台设备后手机没有令牌，下一次冷启动回到原生连接页，必须重新扫码。当前 UI 只保留一台服务器，换服务器即替换，成功配对后旧 profile 和令牌会被删除。
+
+## 3. 令牌与 profile
+
+- profile 列表：Android 在 `SharedPreferences`，iOS 在 `UserDefaults`（键 `servers`）。两端 JSON 形状一致。
+- 令牌单独按 origin 存：Android 用 Keystore 的 AES-256-GCM（密钥不可导出）；iOS 用 Keychain generic password，service 由当前 bundle id 加 `.token` 派生、account 为 origin、`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`。
+- Android `allowBackup=false`；iOS 令牌不进 iCloud Keychain（`ThisDeviceOnly`）。
+- 一个 origin 一条令牌；切换服务器只注入 active profile 的令牌。当前 UI 只暴露一台服务器，配对成功后 `saveToken` 删除其他 profile 和令牌。
+
+## 4. 桥契约
+
+网页通过 `window.hermitMobile` 能力检测；没有桥时所有适配都是 no-op，浏览器/PWA 行为不变。
+
+桥方法：`loadToken`、`saveToken`、`clearToken`、`listServers`、`setActiveServer`、`removeServer`、`openConnect`、`openExternal`、`scanPairingCode`、`setTheme`、`pageReady`、`onResume`、`ping`。`setTheme(dark, background)` 的 `background` 是页面当前的 `--bg` 解析色，Android 壳用它绘制 WebView 背后的底色；iOS 只使用 `dark`。
+
+安全边界：
+
+- 桥脚本只在主框架安装（`window.top === window`），document-start 只对 active origin 生效。
+- Android：`HermitNative` 的 Java 对象对所有 frame 可见，因此每次调用都带一个只存在于主框架脚本里的随机 secret；跨域 iframe 拿不到它。
+- iOS：`WKUserScript` 在 document-start 只注入主框架，脚本自己校验 `location.origin`；`WKScriptMessageHandler` 再校验 `message.frameInfo.isMainFrame`、`WKSecurityOrigin`、secret 和当前页面 URL。注意 WebKit 对默认端口（443/80）的 `securityOrigin.port` 报 0，判定时要把它当作默认端口。
+- 原生对每个方法校验当前主页面 origin 必须是 active profile origin；`loadToken` 还要求请求的 origin 与 active origin 一致。
+- origin 进入壳前统一成 `scheme://host[:port]`：默认端口（443/80）去掉，否则 `location.origin` 永远不相等；IPv6 比较时剥掉方括号，因为 `WKSecurityOrigin.host` 保留而 `URL.host` 去掉。
+- iOS 的 message handler 用弱引用代理挂到 `WKUserContentController`，避免 `userContentController` 强引用 controller、换服务器后旧 WebView 不释放。
+- 不新增 `onBack`。返回由原生 `canGoBack()` / `goBack()`（Android）或 `allowsBackForwardNavigationGestures`（iOS）触发现有的 history/popstate。
+
+## 5. Web 适配
+
+- `web/src/mobile.ts`：桥类型、能力检测、令牌镜像、原生 Connect、主题同步。
+- `main.tsx`：首帧前从 Keystore 恢复令牌；`flushSync` 提交首棵 React 树后调 `pageReady`；安装 `hermit:appearance` → `setTheme`。
+- `api.ts`：`setToken` 成功/清空时同步原生，覆盖配对、粘贴令牌、撤销三条路径。
+- `PairPage`：浏览器兜底页。带 `code` 的链接（含 `k`）自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框。App 不会加载这个页面，App 的配对由原生 `ServerCheck.pair` 完成。
+- `TokenGate`：App 模式显示扫码入口，调原生 `openConnect`；浏览器远程模式提示用手机 App 扫码，不再显示配对入口。
+- `PhonePanel`：App 模式下增加「更换服务器」（进入同一个原生未连接页）和「退出这台设备」（撤销自己的配对令牌，随后 App 回原生连接页、浏览器回 `/pair`）。退出只影响本机：服务端 `mayRevokeDevice` 只允许配对设备删除自己的 id，删除其他设备仍是主人操作。先清 localStorage 与原生令牌（等待 Keychain/Keystore 删除完成再跳转，避免冷启动把已撤销的令牌恢复回来）；请求失败时关闭确认框，把错误显示在卡片里。
+- `ws.ts` / `useTerminalSocket.ts`：监听原生 `hermit:resume`；终端额外做一次 5 秒 ping 探活，避免后台冻结后等 25 秒心跳。
+- **远端界面更新**：手机 App 在启动、回前台（`hermit:resume` / visibilitychange）、`pageshow`/`online` 和主 socket 重连时，用 `fetch('/index.html', { cache: 'no-store' })` 比较服务端与当前页面的 `/assets/*` 集合——比较整个资源集合而不是入口 JS，CSS-only 重建也能发现。发现不同后弹一次 toast，带「刷新」；关掉后设置页的「刷新页面」行显示「有新版本」。刷新就是 `location.reload()`。只在原生壳里启用：浏览器有自己的刷新入口，桌面壳的 Web 随 App 打包；检查是事件驱动，没有轮询。
+- `components/ui/Dialog.tsx`：遮罩与面板 `createPortal` 到 `document.body`。手机壳的四页在同一条 `translate3d` 滑轨上，留在原树的 `position: fixed` 会以滑轨列为包含块，弹窗被推到屏幕外。
+- server `describeUserAgent`：识别 UA 末尾的 `HermitApp/<version>`；配对和每次连接都从**完整** UA 解析出 `platform` / `browser` 存进设备记录，列表只读这两个字段。落盘的 `userAgent` 只为诊断而截断，不能当身份来源——安卓 WebView 的 UA 恰好会在 160 字符处切掉末尾的 app 标识。
+
+## 6. 标题栏、挖孔屏与安全区
+
+- `MainActivity` 使用 edge-to-edge：`setDecorFitsSystemWindows(false)`，状态栏/导航栏透明，`layoutInDisplayCutoutMode=shortEdges`。
+- iOS 的 `WKWebView` 也贴满窗口，`env(safe-area-inset-*)` 本身就有值（iPad 横屏实测 24/0/25/0）；两端仍把 `safeAreaInsets` 换算成 CSS px 写入 `--hermit-inset-*`，由 CSS 取 max，保证 WebView 不给 env 时也不压系统栏。
+- 原生把 `systemBars ∪ displayCutout` 换算成 CSS px，写入 `--hermit-inset-top/right/bottom/left`；旋转、分屏、键盘引起变化时重新注入。
+- CSS 只消费语义变量 `--safe-top/right/bottom/left`，定义在 `web/src/styles/tokens.css`：
+  `max(env(safe-area-inset-*), var(--hermit-inset-*))`。浏览器 PWA 继续走 `env()`，Android WebView 即使 `env()` 为 0 也能避开挖孔和手势条。
+- 标题栏高度、抽屉顶部、底部 dock、composer 都因此自动让出系统栏区域；原生页（Connect/Scanner）用 `Ui.padForSystemBars`（iOS 用 safe area 约束）自己加边距。
+- 键盘：Android 11+ 的 IME inset 是动画的，`onApplyWindowInsets` 只看得到终态（动画一开始就会派发一次终态值）。`MainActivity` 用 `WindowInsetsAnimationCompat.Callback`，按方向分别处理。展开时布局保持「键盘收起」状态，只在 `onEnd` 和 transform 清零同一帧原子写入终态，逐帧把贴底的会话正文（`.messages` 距底 ≤2px 才选中）与底部 dock（`.chat-bottom`、`.mobile-tabbar`）按同一进度向上平移。收起相反：壳把子节点裁剪在 `--app-view-height` 内，布局若仍是「键盘展开」的高度，下移的图层会被裁掉、露出页面底色（白块），所以第一帧就把布局原子切到终态（`--hermit-ime`、`--hermit-inset-*`），同时给两组图层等量反向 offset 保持画面不变，再逐帧把 offset 收回 0；贴底正文在切换时把 `scrollTop` 跟到新的最大值。原生只给标准组算一个位移量：`(终态高度 − 当前高度) − (safeStart − safeEnd)`。正文的底部留白就是 dock 自身高度（`--chat-dock-height`），提交时两者一起减掉导航条 padding，所以标准两组必须等量平移，否则提交帧最后一条消息会跳一个导航条高度；`composer` 卡片底边因此全程贴着键盘，开、关两个方向的提交帧都不跳。新建会话页是第三组：品牌行在不可滚动的 `.messages` 内，composer 紧随其后在正常流里，二者的终点由 28% 可视高度与 composer 高度决定，不是键盘高度。注入脚本在动画第一帧把目标 `--app-view-height`、`--chat-pane-height`、`--chat-dock-height` 临时写在 `.messages` 上，让 CSS 公式只在 pane 内算出目标 padding，用 `offsetTop` 量出布局位移后恢复；正式布局仍只在提交帧写 `--hermit-ime`。这一组按同一 fraction 从当前 offset 插值到测得的位移，草稿页的 `.chat-bottom` 同时从标准 dock 组排除，避免被平移两次；反向动画从当前 offset 起步。原生发帧的去重键同时包含 offset 和 fraction，fraction 变化时也会发。动画开始时那次终态派发只记进 `imeTarget`；若动画被取消、`onEnd` 没来，1.2 秒的兜底定时器用 `getRootWindowInsets` 的终态提交。非贴底正文刻意不平移：布局变化不移动用户正在读的位置，平移反而会在提交时跳。提交后页面高度取 `--app-view-height = min(visual viewport, 100dvh - --hermit-ime)`，`--hermit-inset-bottom` 在键盘可见时为 0。壳把页面 `--bg` 设为 `root`/WebView 的背景，任何一帧露出的都是页面底色。因为 WebView 不随键盘变矮，`position: fixed` 的面板要自己按 `--app-view-height` 收口（composer popover、slash 面板、工作台 sheet、通用 modal 遮罩）。`ConnectActivity` 没有输入框，不需要为 IME 预留空间（`includeIme = false`）；两者都不写厂商分支。
+- 主题切换：Android 通过 `setTheme` 切状态栏/导航栏图标深浅；iOS 通过 `setTheme` 切 `preferredStatusBarStyle`，避免浅色标题栏上出现白色图标。
+- 跟随系统（Android）：WebView 的 `prefers-color-scheme` 取自 Activity 主题的 `isLightTheme`，不是系统设置本身。`Theme.Hermit` 因此是 day/night 资源（`values` 用 `Theme.Material.Light`，`values-night` 用 `Theme.Material`，含 `-v28` 两份）；`MainActivity.onConfigurationChanged` 在 uiMode 变化时先重新 `setTheme` 再交给框架分发，WebView 收到新的 isLightTheme 后媒体查询立即翻转，页面不用刷新。iOS 的 `WKWebView` 直接跟随 trait collection，无需同样处理。
+
+## 7. 能力与限制
+
+当前能力：
+
+- 硬件返回（Android）：先 `goBack()`，根页二次返回退出；iOS 用 `allowsBackForwardNavigationGestures` 的边缘返回，触发同一套 history/popstate。
+- 回前台：派发 `hermit:resume`，主 socket 与终端 socket 各自探活。
+- 外链：非 active origin 的 http/https/mailto/tel 交给系统；`target=_blank` 不开第二个 WebView（同 origin 在当前 WebView 打开）。
+- 文件选择：Android `WebChromeClient.onShowFileChooser` + `ActivityResultContracts`；iOS `WKUIDelegate.runOpenPanelWith` + `UIDocumentPickerViewController`。两端都支持 multiple。
+- 下载：交给系统浏览器打开（iOS 按主 frame 的 `Content-Disposition: attachment` 取消导航并交给系统）。web 的 blob 导出（会话导出、图片另存为）在 App 内暂不落地。
+- 扫码：Android CameraX + ZXing，不依赖 Google Play services；iOS AVFoundation `AVCaptureMetadataOutput`。
+- 退出配对：设置 → 远程连接 →「退出这台设备」，二次确认后 `DELETE /api/devices/:id`（服务端只放行设备自己），清 localStorage 与 Keychain/Keystore，回 `/pair`；服务端同时以 4002 关闭这条 socket。
+- 启动画面：系统 splash 显示圆角 logo，App 内 splash 只居中显示 `Hermit` 字样；名字在首帧后淡入，web `pageReady` 后整层 220ms 淡出，6 秒兜底；加载失败立即隐藏。
+- 加载失败：原生错误层，可重试或更换服务器。
+- 渲染进程崩溃（Android）：WebView renderer 是独立进程，内存耗尽等情况下会自行退出；没有客户端接管时 Chromium 会终止整个 App。壳在 `WebViewClient.onRenderProcessGone` 返回 `true`，丢弃旧 WebView（死掉的 renderer 不能复用），重建实例并重载当前页面 URL（含 `history.pushState` 切换的会话页）。60 秒内两次自动重启后仍崩溃就不再重载，错误层显示「页面渲染进程多次崩溃」，由「重试」驱动下一次加载。
+- UA：两端末尾追加 `HermitApp/0.1.0`；server 在截断前解析，列表显示「Android · Hermit App」「iPad · Hermit App」。
+- 文本选择工具栏（Android）：选中的文字被页面更新移除、滑出视口或随手机壳切到另一页后，系统浮动工具栏不会自行消失。壳在 `HermitWebView.startActionMode` 里记下 ActionMode，用 400ms 的选区探针检查可见性（横向与纵向视口都算，输入框自己的选区除外），连续两轮失效后 `finish()`。只覆盖主框架；iOS 的 WKWebView 没有这套系统工具栏。
+
+已知缺口：
+
+- Android WebView renderer 仍可能因长会话页面内存占用过高而 OOM（12 GB 机型实测单 renderer PSS 约 500 MB）；壳只负责崩溃后恢复，页面级内存控制（长会话 DOM 上限、图片懒加载）尚未做。
+- iOS 文件选择依赖 `runOpenPanelWith`，只在 iOS 18.4+ 存在；17–18.3 的 `<input type=file>` 仍不会弹选择器。
+- 应用内下载保存、分享、触觉、常亮、多服务器管理 UI。
+- 锁屏/后台推送。
+- iPad/大屏横屏仍走 web 的 `MOBILE_QUERY` 规则（横屏 1194px 会落到桌面布局）。
+
+## 8. 验证状态
+
+已实际验证：
+
+- Android 14 模拟器与 Android 12 真机（HUAWEI ALN-AL00，WebView 114）：正式版/dev 版并存、扫码与相册兜底、网络失败重试、冷启动恢复令牌、键盘 inset 动画、图标与启动画面、挖孔屏安全区、会话/对话/返回/外链/文件选择、UA 识别、文本选择工具栏。
+- Android 14 模拟器：用 DevTools `Page.crash` 连续触发 renderer 崩溃，确认 App 进程不退出、WebView 重建并重载；同分钟内第三次崩溃显示错误层，「重试」可恢复。
+- iOS 18.7.2（iPad Pro 11-inch）：Debug/Release 模拟器与真机签名构建、dev 版模拟器启动、XCUITest 扫码页冒烟、Keychain 冷启动恢复、桥方法往返、安全区与 UA。
+- iPad 模拟器（iOS 26.3）：图标与启动图、退出配对、手机弹窗挂载。
+
+未验证：
+
+- iOS 真机完整配对流程；iOS 17–18.3 的 `<input type=file>`（依赖 iOS 18.4+ 的 `runOpenPanelWith`）。
+- 真实二维码识别、Android 13+ 主题图标切换、Android 应用内下载保存、iOS 文件选择器与边缘返回的真实触摸。

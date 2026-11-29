@@ -1,0 +1,8387 @@
+import {
+  Fragment,
+  lazy,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from 'react';
+import {
+  DEFAULT_DISPLAY,
+  DEFAULT_NOTIFICATIONS,
+  applyShortcutPatch,
+  mergeProjectOrder,
+  mergeSectionOrder,
+} from '@hermit/protocol';
+import type {
+  AccountPreferences,
+  Capabilities,
+  ClientMsg,
+  DisplayPreferences,
+  EffortLevel,
+  GoalState,
+  ImageRef,
+  Item,
+  NotificationPreferences,
+  NumberShortcutTarget,
+  PermissionMode,
+  ProjectInfo,
+  ProjectVisibility,
+  ServerMsg,
+  SessionSortMode,
+  SessionPromptSummary,
+  SessionSummary,
+  ShortcutPatch,
+  SidebarCommand,
+  SubagentInfo,
+  SystemPromptsResponse,
+  TurnInfo,
+} from '@hermit/protocol';
+import { api, ApiError, clientId } from './api';
+import {
+  setDisplay as persistDisplay,
+  setNotifications as persistNotifications,
+  setPrimaryNumberShortcutTarget,
+} from './prefs/store';
+import { useDevicePrefs } from './prefs/useDevicePrefs';
+import { useLocale } from './i18n/LocaleProvider';
+import { errorText } from './i18n/server-errors';
+import { loadDevStatus } from './dev-status';
+import type { ExportFormat } from './export/session-export';
+import { ApprovalCards } from './components/ApprovalCards';
+import { Composer, type ChatMode } from './components/Composer';
+import { ConfirmDialog } from './components/ConfirmDialog';
+import { UpdateReadyDialog } from './components/UpdateReadyDialog';
+import { WhatsNewDialog } from './components/WhatsNewDialog';
+import { FsPicker } from './components/FsPicker';
+import { GoalDialog } from './components/InteractionBars';
+import { AppShell } from './components/layout/AppShell';
+import { Rail } from './components/layout/Rail';
+import { WorkspaceHeader } from './components/layout/WorkspaceHeader';
+import { MessageItem, TurnMeta, TurnView } from './components/Message';
+import { MessageNav, NAV_JUMP_TOP_OFFSET_PX } from './components/MessageNav';
+import { LogoMark } from './components/LogoMark';
+import { BootSplash } from './components/BootSplash';
+import { NewChatView } from './components/NewChatView';
+import { MergeProjectDialog } from './components/MergeProjectDialog';
+import { PermissionCards } from './components/PermissionCards';
+import { FilePreviewOverlay, type FileTarget } from './components/preview/FilePreviewOverlay';
+import { FileLinkMenu } from './components/FileLinkMenu';
+import { ImageLightbox, type LightboxState } from './components/preview/ImageLightbox';
+import { ShortcutHelpDialog } from './components/ShortcutHelpDialog';
+import { LazyBoundary } from './components/ui/LazyBoundary';
+import { QuestionWizard } from './components/QuestionWizard';
+import { SearchPalette } from './components/SearchPalette';
+import { FindBar } from './components/FindBar';
+import { RightSidebar } from './components/RightSidebar/RightSidebar';
+import type { SideChatState } from './components/RightSidebar/SideChatTab';
+import type { SettingsTab } from './components/settings/SettingsView';
+import {
+  activitySessionOrder,
+  buildActivitySections,
+  buildSidebarSections,
+  orderSidebarBlocks,
+} from './components/sidebar/grouping';
+import { loadSidebarMode, saveSidebarMode, type SidebarMode } from './components/sidebar/mode';
+import { serverNowMs, serverTimeZone } from './state/serverClock';
+import { notifyEvent, setAttentionBadge, setNotificationOpenHandler } from './notify';
+import { canShowFileManagerActions, desktopBridge, fileManagerPlatform, type DesktopCommand } from './desktop';
+import { SESSION_SLOT_IDS, matchesKeyboardEvent, secondaryNumberCombo } from './shortcuts/registry';
+import { getShortcutOverrides, isShortcutRecording, setShortcutOverrides } from './shortcuts/store';
+import {
+  commitNavigation,
+  initNavigation,
+  moveNavigation,
+  reconcileNavigation,
+  registerNavigationTab,
+  replaceNavigation,
+} from './state/navigation';
+import { useHistoryMouseButtons } from './state/useNavigationHistory';
+import { isDialogOpen } from './components/ui/Dialog';
+import { useAppShortcut, useAppShortcuts, useSessionNumberHints, useShortcutState } from './shortcuts/useShortcut';
+import { attentionSessionIds, invisibleSessionIds, isExternalWaiting, notificationGate } from './state/attention';
+import { Sidebar, type SidebarSessionTarget } from './components/Sidebar';
+import { TerminalPanel } from './components/terminal/TerminalPanel';
+import { TerminalEngineProvider, requestTerminalTab } from './components/terminal/TerminalEngine';
+import { MobileChatHeader, MobileDetailHeader, MobileShell, type MobileTab } from './components/mobile/MobileShell';
+import { TokenGate } from './components/TokenGate';
+import { Toast, type ToastContent } from './components/ui/Toast';
+import { ScrollArea } from './components/ui/ScrollArea';
+import { MOBILE_QUERY } from './utils/media';
+import { consumeOverlayBack, dismissPhoneOverlays } from './utils/overlayBack';
+import {
+  activeRunForSession,
+  editAnchorForSession,
+  emptyRuns,
+  mergeItems,
+  pendingCountsForSessions,
+  pendingSessions,
+  queueKey,
+  runForSession,
+  runItemsForSession,
+  runsReducer,
+  sameSessionActivities,
+  sessionActivities,
+  totalPending,
+  trimFromEdit,
+} from './state/runs';
+import {
+  clearComposerDraft,
+  draftSessionIds as listDraftSessionIds,
+  getComposerDraft,
+  hasComposerDraft,
+  isDraftStorageKey,
+  saveComposerDraft,
+} from './state/drafts';
+import { useSessionsData, type OlderPageSource } from './state/sessions';
+import { isSessionWatchedNow, usePresence } from './state/presence';
+import { rightSidebarKey, useLayout } from './state/layout';
+import { START_FOCUSED } from './state/focusedWindow';
+import type { RsbTabKind } from './state/layout';
+import {
+  DRAFT_SESSION_KEY,
+  adoptDraftTerminals,
+  forgetSessionTabs,
+  moveSessionTabsToPanel,
+} from './state/terminalTabs';
+import { sendTermMessage } from './components/terminal/useTerminalSocket';
+import {
+  captureAnchor,
+  clearSessionView,
+  findAnchor,
+  findTimelineRow,
+  firstAnchorRow,
+  readSessionView,
+  timelineRowsAtTop,
+  writeSessionView,
+  type SessionView,
+} from './state/viewState';
+import {
+  contentTopOf,
+  rebaseOlderAnchor,
+  resolveOlderAnchorDelta,
+  type AnchorRowTops,
+  type OlderAnchor,
+} from './utils/olderAnchor';
+import {
+  countNewContent,
+  distanceFromBottom,
+  foreignScrollLeavesTail,
+  isScrollable,
+  movedByReader,
+  resolveFollowOnScroll,
+  scrollBehaviorFor,
+  scrollsNestedElement,
+  selectionTouches,
+  shouldDetachOnScrollbarDrag,
+  shouldDetachOnUpIntent,
+  shouldDetachOnWheel,
+  tailAnchorOf,
+  viewportMetrics,
+  type TailAnchor,
+  type ViewportMetrics,
+} from './utils/scrollFollow';
+import { useAppearance } from './theme/useAppearance';
+import { useDesktopTitleBar } from './theme/useDesktopTitleBar';
+import { copyTextToClipboard } from './utils/clipboard';
+import { fileManagerActionLabel, fileManagerRevealedToast } from './utils/file-manager';
+import {
+  pushSessionPath as pushSessionPathRaw,
+  pushViewPath as pushViewPathRaw,
+  sessionIdFromPath,
+  viewFromPath,
+  type ShellView,
+} from './utils/route';
+import { serverNowIso, syncServerClock } from './state/serverClock';
+import { useWebUpdate } from './state/webUpdate';
+import { isUpdateVisible, runDesktopUpdateAction, useDesktopUpdate } from './state/desktopUpdate';
+import { closeUpdateReadyPrompt, openUpdateReadyPrompt } from './state/updatePrompt';
+import { updateRailLabel } from './i18n/desktop-update';
+import { buildSessionActivities, type TurnActivity } from './utils/activity';
+import { mergeTasks } from './utils/tasks';
+import { projectForPath, resolveNewChatTarget } from './utils/projectPaths';
+import { BackgroundTasksDock } from './components/BackgroundTasksDock';
+import { groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
+import { activityLabel } from './utils/tools';
+import { lastOpenQuestionId } from './utils/questions';
+import { useSocket } from './ws';
+import {
+  ArrowDownIcon,
+  CheckIcon,
+  CostIcon,
+  DownloadIcon,
+  ExtensionsIcon,
+  LoaderCircleIcon,
+  MessageIcon,
+  MonitorSmartphoneIcon,
+  SettingsIcon,
+  TrashIcon,
+} from './components/Icons';
+import { ProseLinkProvider } from './components/Markdown';
+import { t } from '@lingui/core/macro';
+import { Trans } from '@lingui/react/macro';
+
+/**
+ * Views that are never on the first screen: the first paint on a phone is the
+ * conversation list, and a cold start over Funnel pays for every byte. Each
+ * import below is its own chunk, fetched when the view is actually shown.
+ * Keep the chat transcript (`Message`, markdown) static: a deep link opens a
+ * conversation immediately and a lazy fallback there would read as blank.
+ */
+const SettingsView = lazy(() =>
+  import('./components/settings/SettingsView').then((module) => ({
+    default: module.SettingsView,
+  })),
+);
+const CostsView = lazy(() =>
+  import('./components/costs/CostsView').then((module) => ({
+    default: module.CostsView,
+  })),
+);
+const ExtensionsView = lazy(() =>
+  import('./components/extensions/ExtensionsView').then((module) => ({
+    default: module.ExtensionsView,
+  })),
+);
+const RemoteView = lazy(() =>
+  import('./components/remote/RemoteView').then((module) => ({
+    default: module.RemoteView,
+  })),
+);
+/*
+ * The lightbox, file preview and shortcut sheet stay in the main bundle: each
+ * is under 2 KB gzipped, and a lazy chunk would make the first open wait a
+ * round trip with nothing on screen. Only the full-page views above pay that.
+ */
+
+/** How long streamed deltas wait before the batch is applied; see App. */
+const DELTA_FLUSH_MS = 32;
+
+/** A full-page view that has not arrived yet: the same hint the transcript uses. */
+function ViewLoading() {
+  return (
+    <div className="center-hint">
+      <LoaderCircleIcon size={14} className="focus-spinner" />
+      <span>{t`正在加载…`}</span>
+    </div>
+  );
+}
+
+const ACTIVE_KEY = 'hermit.active.v1';
+const DRAFT_KEY = 'hermit.draft.v1';
+
+/**
+ * `?new=1` is how a new window asks for an empty conversation instead of the
+ * last one. Consume it once at module load; a later session switch keeps the
+ * remaining query string untouched.
+ */
+function consumeFreshWindow(): boolean {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('new') !== '1') return false;
+    params.delete('new');
+    const query = params.toString();
+    history.replaceState(null, '', `${window.location.pathname}${query ? `?${query}` : ''}${window.location.hash}`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const START_FRESH = consumeFreshWindow();
+
+function readStoredActive(storage: Storage): { projectPath: string | null; sessionId: string | null } | null {
+  try {
+    const raw = storage.getItem(ACTIVE_KEY);
+    if (!raw) return null;
+    const value = JSON.parse(raw) as { projectPath?: unknown; sessionId?: unknown };
+    return {
+      projectPath: typeof value.projectPath === 'string' ? value.projectPath : null,
+      sessionId: typeof value.sessionId === 'string' ? value.sessionId : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readActiveFrom(kind: 'local' | 'session'): { projectPath: string | null; sessionId: string | null } | null {
+  try {
+    return readStoredActive(kind === 'local' ? localStorage : sessionStorage);
+  } catch {
+    return null;
+  }
+}
+/** A run before its first assistant row: the status line has no timeline. */
+const EMPTY_TURN_PARTS: Parameters<typeof TurnView>[0]['parts'] = [];
+const EMPTY_TURNS: TurnInfo[] = [];
+/**
+ * How much content must still sit above the viewport before the next older
+ * page is asked for. One and a half screens means the request normally lands
+ * before the reader reaches the top, so the insert happens above a reader who
+ * is still moving through loaded rows. A fixed 240px threshold made every
+ * page a fresh wait at the edge.
+ */
+const OLDER_PREFETCH_SCREENS = 1.5;
+
+/**
+ * How long a jump or find match may own the viewport. A destination normally
+ * ends when its correction loop settles; the timeout only catches a target row
+ * that never mounts, so the transcript cannot stay un-pinnable forever.
+ */
+const DESTINATION_LEASE_MS = 3000;
+
+/** Who is settling the transcript offset; the reader is not in this list. */
+type DestinationKind = 'jump' | 'find';
+
+/** The viewport is close enough to the loaded window's start to fetch more. */
+function nearOlderEdge(metrics: ViewportMetrics): boolean {
+  return metrics.top < metrics.height * OLDER_PREFETCH_SCREENS;
+}
+// Compact display used to be a per-session list stored here. It is now a
+// global preference (Settings → 通用); drop the stale key once.
+try {
+  localStorage.removeItem('hermit.focus.v1');
+} catch {
+  /* blocked storage: nothing to migrate */
+}
+const VALID_MODES: PermissionMode[] = ['default', 'plan', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto'];
+
+function isMode(value: unknown): value is PermissionMode {
+  return typeof value === 'string' && (VALID_MODES as string[]).includes(value);
+}
+
+/**
+ * What a fresh conversation falls back to: the mode last picked in the UI, or
+ * the CLI's built-in `auto` when nothing was ever picked.
+ */
+function resolveLastPicked(
+  preferences: { lastPermissionMode?: PermissionMode | null } | null | undefined,
+): PermissionMode {
+  return isMode(preferences?.lastPermissionMode) ? preferences.lastPermissionMode : 'auto';
+}
+
+interface ConversationModes {
+  chatMode: ChatMode;
+  permissionMode: PermissionMode;
+}
+
+/**
+ * Claude Code records the permission mode on the session itself and plan mode
+ * is one of its values. Hermit's server owns that record now: the transcript is
+ * only a fallback for sessions written elsewhere. The composer's plan switch is
+ * a view on top of the mode, so plan carries the base it will resume to.
+ *
+ * `fallback` is what the CLI itself would use for a session that has recorded
+ * nothing: the mode currently chosen in the settings, which the server keeps as
+ * the last pick, or the CLI's built-in `auto` when nothing was ever picked. It
+ * must not be a hardcoded `default` — that would silently reset a
+ * bypassPermissions session as soon as its run leaves the replay window.
+ */
+function modesFromRecorded(
+  recorded: string | null | undefined,
+  planBase: string | null | undefined,
+  fallback: PermissionMode,
+): ConversationModes {
+  const permissionMode = isMode(recorded) ? recorded : fallback;
+  if (recorded === 'plan') {
+    const base = isMode(planBase) && planBase !== 'plan' ? planBase : 'default';
+    return { chatMode: 'plan', permissionMode: base };
+  }
+  return { chatMode: 'normal', permissionMode };
+}
+
+function uid(): string {
+  if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
+    const random = (Math.random() * 16) | 0;
+    const value = char === 'x' ? random : (random & 0x3) | 0x8;
+    return value.toString(16);
+  });
+}
+
+function baseName(value: string | null): string {
+  if (!value) return '';
+  return value.split('/').filter(Boolean).pop() || value;
+}
+
+/**
+ * Same cleaning and truncation as the server's `summarizeTitle`, used only for
+ * the short window between `session_started` and the first transcript read.
+ */
+function draftSessionTitle(text: string): string {
+  const cleaned = text
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > 60 ? `${cleaned.slice(0, 60)}…` : cleaned;
+}
+
+function loadActive(): { projectPath: string | null; sessionId: string | null } {
+  const pathSessionId = sessionIdFromPath();
+  if (START_FRESH && !pathSessionId) return { projectPath: null, sessionId: null };
+  // This window's own last view wins over the shared default, so a new window
+  // does not follow another window's session switches.
+  const stored = readActiveFrom('session') ?? readActiveFrom('local');
+  const sessionId = pathSessionId ?? stored?.sessionId ?? null;
+  return {
+    // A deep link for another session must not inherit the old project.
+    projectPath: stored && stored.sessionId === sessionId ? stored.projectPath : null,
+    sessionId,
+  };
+}
+
+interface Draft {
+  text: string;
+  images: ImageRef[];
+}
+
+function isImageRef(value: unknown): value is ImageRef {
+  if (!value || typeof value !== 'object') return false;
+  const image = value as Partial<ImageRef>;
+  return (
+    typeof image.id === 'string' &&
+    typeof image.url === 'string' &&
+    typeof image.mediaType === 'string' &&
+    typeof image.byteLength === 'number'
+  );
+}
+
+function loadDraft(): Draft {
+  try {
+    const raw = localStorage.getItem(DRAFT_KEY);
+    if (!raw) return { text: '', images: [] };
+    const value = JSON.parse(raw) as { text?: unknown; images?: unknown };
+    return {
+      text: typeof value.text === 'string' ? value.text : '',
+      images: Array.isArray(value.images) ? value.images.filter(isImageRef) : [],
+    };
+  } catch {
+    return { text: '', images: [] };
+  }
+}
+
+function saveDraft(draft: Draft): void {
+  try {
+    if (!draft.text && draft.images.length === 0) localStorage.removeItem(DRAFT_KEY);
+    else localStorage.setItem(DRAFT_KEY, JSON.stringify(draft));
+  } catch {
+    /* ignore */
+  }
+}
+
+function clearDraft(): void {
+  try {
+    // The prompt pick is kept until the draft is actually promoted: a rejected
+    // first run must still match the composer that comes back.
+    localStorage.removeItem(DRAFT_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+const DRAFT_PROMPT_KEY = 'rqnvzu.prompt.draft';
+
+/** The prompt pick rides with the freeform draft across reloads. */
+function loadDraftSystemPromptId(): string | undefined {
+  try {
+    const value = localStorage.getItem(DRAFT_PROMPT_KEY);
+    return value && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveDraftSystemPromptId(id: string | undefined): void {
+  try {
+    if (id) localStorage.setItem(DRAFT_PROMPT_KEY, id);
+    else localStorage.removeItem(DRAFT_PROMPT_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+const PROMPT_REPAIR_CODES = new Set([
+  'system_prompt_binding_corrupt',
+  'system_prompt_binding_write_failed',
+  'system_prompt_blob_missing',
+  'system_prompt_blob_corrupt',
+]);
+
+/** Errors that leave a session-level binding the user can clear and retry. */
+function promptBindingNeedsRepair(code: string | undefined): boolean {
+  return code !== undefined && PROMPT_REPAIR_CODES.has(code);
+}
+
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window === 'undefined' ? false : window.matchMedia(query).matches,
+  );
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const onChange = () => setMatches(media.matches);
+    media.addEventListener('change', onChange);
+    setMatches(media.matches);
+    return () => media.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
+
+/** The address a bottom-bar destination owns. */
+function mobileRootPath(view: 'chat' | 'settings' | 'costs' | 'extensions' | 'remote'): string {
+  if (view === 'settings') return '/settings';
+  if (view === 'costs') return '/costs';
+  if (view === 'extensions') return '/extensions';
+  return '/';
+}
+
+/**
+ * Every in-app push goes through these two. A phone overlay owns a shared
+ * history guard; pushing a page above it would leave the guard underneath, so
+ * the next back would close the overlay while the screen already moved on.
+ * `replace` keeps the same entry and needs no hand-off.
+ */
+function pushSessionPath(id: string | null, replace = false): void {
+  if (!replace) dismissPhoneOverlays();
+  pushSessionPathRaw(id, replace);
+}
+
+function pushViewPath(view: ShellView | null, replace = false): void {
+  if (!replace) dismissPhoneOverlays();
+  pushViewPathRaw(view, replace);
+}
+
+type ConfirmState =
+  | { kind: 'delete-session'; session: SessionSummary }
+  | { kind: 'remove-project'; project: ProjectInfo }
+  | { kind: 'clear-goal' }
+  | { kind: 'open-web-document'; path: string }
+  | null;
+
+/**
+ * One place in the 会话 tab's trail. A conversation is identified by its id; a
+ * draft carries the project it was started in, or restoring it would follow
+ * whichever project happens to be active at that moment and send the first
+ * message somewhere else.
+ */
+type ChatNavigationState = {
+  sessionId: string | null;
+  projectPath?: string;
+  fallbackSource?: string;
+};
+
+const chatNavigationKey = (state: ChatNavigationState): string => state.sessionId ?? `draft:${state.projectPath ?? ''}`;
+
+/**
+ * `command`: Hermit sends a local CLI command on the user's behalf (the context
+ * ring, the goal bar). It is not composed from the box, so it carries no
+ * attachments and leaves the draft alone. `preserveInput` keeps the draft for
+ * actions that are still invoked from the composer, like forking.
+ */
+type SendChatOptions = { preserveInput?: boolean; command?: boolean };
+
+/**
+ * The context rewrite is matched by exact command name, not by a leading `/`:
+ * a pasted absolute path is not a command, and other commands may accept
+ * images. `/compact <instructions>` is still the same command.
+ */
+const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
+
+const ACTIVITY_DWELL_MS = 650;
+
+/**
+ * Slow the list's live step down enough to read. The first text for a session
+ * shows immediately; a replacement waits until the current text has been
+ * visible for `dwellMs`, and only the newest replacement in that window
+ * survives. Clearing is immediate — a finished run must not leave its last
+ * label under a stopped spinner.
+ */
+function useDwelledActivity(
+  source: ReadonlyMap<string, string>,
+  dwellMs: number = ACTIVITY_DWELL_MS,
+): ReadonlyMap<string, string> {
+  const [shown, setShown] = useState<ReadonlyMap<string, string>>(source);
+  const shownRef = useRef(shown);
+  const sourceRef = useRef(source);
+  const sinceRef = useRef(new Map<string, number>());
+  const timersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  sourceRef.current = source;
+
+  const commit = useCallback((id: string) => {
+    const target = sourceRef.current.get(id);
+    if (target === shownRef.current.get(id)) return;
+    const next = new Map(shownRef.current);
+    if (target === undefined) next.delete(id);
+    else next.set(id, target);
+    shownRef.current = next;
+    sinceRef.current.set(id, Date.now());
+    setShown(next);
+  }, []);
+
+  useEffect(() => {
+    const now = Date.now();
+    const timers = timersRef.current;
+    for (const [id, text] of source) {
+      if (shownRef.current.get(id) === text) {
+        const timer = timers.get(id);
+        if (timer) {
+          clearTimeout(timer);
+          timers.delete(id);
+        }
+        continue;
+      }
+      if (!shownRef.current.has(id)) {
+        commit(id);
+        continue;
+      }
+      if (timers.has(id)) continue;
+      const visibleFor = now - (sinceRef.current.get(id) ?? now);
+      const timer = setTimeout(
+        () => {
+          timers.delete(id);
+          commit(id);
+        },
+        Math.max(0, dwellMs - visibleFor),
+      );
+      timers.set(id, timer);
+    }
+    for (const id of [...shownRef.current.keys()]) {
+      if (source.has(id)) continue;
+      const timer = timers.get(id);
+      if (timer) {
+        clearTimeout(timer);
+        timers.delete(id);
+      }
+      commit(id);
+    }
+  }, [source, dwellMs, commit]);
+
+  useEffect(() => {
+    const timers = timersRef.current;
+    return () => {
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+    };
+  }, []);
+
+  return shown;
+}
+
+export default function App() {
+  // Subscribe the whole tree to language changes; every label re-renders.
+  useLocale();
+  // Device-scoped display and notification preferences.
+  const devicePrefs = useDevicePrefs();
+  const shortcutState = useShortcutState();
+  // A phone/tablet uses the independent phone shell and its full-screen
+  // sheets. A narrow desktop window stays on the desktop shell and collapses
+  // panels by width instead; `pointer: coarse` separates the two, not width.
+  const isMobile = useMediaQuery(MOBILE_QUERY);
+
+  const initialActive = useRef(loadActive());
+  /** The shared "last session" default, updated only when the user switches. */
+  const lastSessionRef = useRef(initialActive.current.sessionId);
+  const hasWrittenActive = useRef(false);
+  const initialDraft = useRef<Draft>(
+    initialActive.current.sessionId ? getComposerDraft(initialActive.current.sessionId) : loadDraft(),
+  );
+  const [activeProjectPath, setActiveProjectPath] = useState<string | null>(initialActive.current.projectPath);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(initialActive.current.sessionId);
+  /** Source of the merge dialog; null closes it. */
+  const [mergeSource, setMergeSource] = useState<{ path: string; name: string } | null>(null);
+  /** A new chat was placed in the merge target because its source directory is gone. */
+  const [newChatFallbackSource, setNewChatFallbackSource] = useState<string | null>(null);
+  // The trail records this with a draft entry; effects that read it from an
+  // older render (the popstate handler) must not see a stale value.
+  const newChatFallbackSourceRef = useRef(newChatFallbackSource);
+  newChatFallbackSourceRef.current = newChatFallbackSource;
+  // The frame is window-level; the right sidebar and terminal are per conversation. See `layout.ts`.
+  const layoutState = useLayout(activeSessionId, { startFocused: START_FOCUSED });
+  const { layout } = layoutState;
+  /**
+   * Switching conversations swaps the whole panel layout at once. That is a
+   * hard cut, not a resize the user asked for: hold the column transitions off
+   * until the new layout has painted, or the panels would slide over from the
+   * previous conversation's state.
+   */
+  const [instantLayout, setInstantLayout] = useState(false);
+  const layoutSessionRef = useRef(activeSessionId);
+  useLayoutEffect(() => {
+    if (layoutSessionRef.current === activeSessionId) return;
+    layoutSessionRef.current = activeSessionId;
+    setInstantLayout(true);
+  }, [activeSessionId]);
+  useEffect(() => {
+    if (!instantLayout) return;
+    const frame = requestAnimationFrame(() => setInstantLayout(false));
+    return () => cancelAnimationFrame(frame);
+  }, [instantLayout]);
+  const [draftRunId, setDraftRunId] = useState<string | null>(null);
+  const [input, setInput] = useState(initialDraft.current.text);
+  const [images, setImages] = useState<ImageRef[]>(initialDraft.current.images);
+  /**
+   * Whether the composer holds input this window actually produced. Loading a
+   * conversation fills the composer from storage; without this flag, switching
+   * away would write that (possibly empty) value back and delete a draft
+   * another window wrote in the meantime.
+   */
+  const composerDirtyRef = useRef(false);
+  // Session ids currently holding an unsent draft; drives the sidebar pencil.
+  const [draftSessionIds, setDraftSessionIds] = useState<Set<string>>(() => new Set(listDraftSessionIds()));
+  const [chatMode, setChatMode] = useState<ChatMode>('normal');
+  const [permissionMode, setPermissionMode] = useState<PermissionMode>('auto');
+  const [draftModel, setDraftModel] = useState<string | null | undefined>(undefined);
+  const [draftEffort, setDraftEffort] = useState<EffortLevel | null | undefined>(undefined);
+  const [systemPrompts, setSystemPrompts] = useState<SystemPromptsResponse | null>(null);
+  // A library GET and a `system_prompts_update` broadcast can overlap. Only the
+  // newest source may write state; a slow GET must not resurrect an old list.
+  const systemPromptsSeqRef = useRef(0);
+  // Only the prompt this draft explicitly picked. Undefined follows the
+  // account's new-conversation default, so changing that default in settings
+  // takes effect in the current draft without a reload.
+  const [draftSystemPromptPick, setDraftSystemPromptPick] = useState<string | undefined>(() =>
+    loadDraftSystemPromptId(),
+  );
+  const [sessionModelOverrides, setSessionModelOverrides] = useState<Record<string, string | null>>({});
+  const [sessionEffortOverrides, setSessionEffortOverrides] = useState<
+    Record<string, { value: EffortLevel | null; pending: boolean }>
+  >({});
+  // Serializes an optimistic effort pick with its response: a slower earlier
+  // request must not overwrite a newer click (or another window's write).
+  const effortRequestSeq = useRef<Record<string, number>>({});
+  // ---------------------------------------------------------------------------
+  // Responsive panel visibility.
+  //
+  // Auto-collapse is derived from the window width on every render; it never
+  // writes the persisted open flags. That is what lets a widened window restore
+  // the layout the user left. A manual open of the left sidebar inside the
+  // collapsed band is a transient override (and records the preference for the
+  // wide layout), but crossing the breakpoint again re-applies auto-collapse —
+  // the "opened once at 700px, never collapses again" bug is
+  // specifically avoided. The workbench is different: in the narrow band there
+  // is no useful docked width, so opening it goes straight to maximize and
+  // leaving maximize closes it instead of dropping to a cramped floating
+  // column.
+  // ---------------------------------------------------------------------------
+  const rightCompactMedia = useMediaQuery('(max-width: 960px)');
+  const leftCompactMedia = useMediaQuery('(max-width: 720px)');
+  const [leftOverride, setLeftOverride] = useState<boolean | null>(null);
+  const [sidebarPeek, setSidebarPeek] = useState(false);
+  const [sidebarSnap, setSidebarSnap] = useState(false);
+  const wasSidebarFloating = useRef(false);
+  const peekTimerRef = useRef<number | null>(null);
+
+  const rightAutoCollapsed = !isMobile && !layout.rightMaximized && rightCompactMedia;
+  const leftAutoCollapsed = !isMobile && leftCompactMedia;
+  // The docked column, without the hover sheet or a pinned narrow-window sheet.
+  const leftColumnOpen = leftAutoCollapsed ? false : (leftOverride ?? layout.sidebarOpen);
+  // Inside the collapsed band a manual open is a sheet, not a docked column:
+  // the transcript keeps its width and the sidebar floats over it.
+  const leftPinned = !isMobile && leftAutoCollapsed && leftOverride === true;
+  const leftFloating = sidebarPeek || leftPinned;
+  // Whether the sidebar is open in any form, for the toggle's own behaviour.
+  // The title bar reflects only the docked column: a hover peek and a pinned
+  // narrow-window sheet are overlays and must not move its controls.
+  const leftDockedOpen = leftColumnOpen || leftPinned;
+  const rightVisible = layout.rightOpen && !rightAutoCollapsed;
+
+  // Entering/leaving a band invalidates a manual override from the other side.
+  useLayoutEffect(() => {
+    setLeftOverride(null);
+    setSidebarPeek(false);
+  }, [leftCompactMedia, isMobile]);
+
+  // A restored docked column or a pinned sheet takes over from a hover sheet.
+  useEffect(() => {
+    if (leftColumnOpen || leftPinned) setSidebarPeek(false);
+  }, [leftColumnOpen, leftPinned]);
+
+  // A floating sheet is out of flow, so the transcript already has the full
+  // width. Closing it must not animate the collapsed column from the sheet's
+  // width back to zero: that shoves the transcript sideways for one transition
+  // even though the sheet never took a column. Snap that one paint.
+  useLayoutEffect(() => {
+    const wasFloating = wasSidebarFloating.current;
+    wasSidebarFloating.current = leftFloating;
+    if (!wasFloating || leftFloating || leftColumnOpen) return;
+    setSidebarSnap(true);
+    // Hold through one paint: the collapsed width must land while the
+    // transition is still disabled, not in the same style recalc that drops
+    // the class.
+    let second = 0;
+    const first = requestAnimationFrame(() => {
+      second = requestAnimationFrame(() => setSidebarSnap(false));
+    });
+    return () => {
+      cancelAnimationFrame(first);
+      if (second) cancelAnimationFrame(second);
+    };
+  }, [leftFloating, leftColumnOpen]);
+
+  /**
+   * The phone workbench and terminal are surfaces pushed over the
+   * conversation. Each visible surface owns one history entry, so the system
+   * back gesture closes it and lands on the transcript instead of popping the
+   * session. One entry is enough: only one of the two is shown at a time.
+   */
+  /**
+   * The guard carries a token. Navigation can push another entry above it
+   * (a notification opens another session, a shortcut opens settings), so the
+   * close path must only call `back()` while its own entry is on top. The
+   * previous entry also records the token, which lets popstate recognise the
+   * guard's own pop instead of guessing from a ref.
+   */
+  const mobileSurfaceRef = useRef<{
+    token: string;
+    surface: 'right' | 'terminal';
+  } | null>(null);
+  const mobileSurfaceBackRef = useRef<string | null>(null);
+
+  const surfaceGuardOnTop = (token: string) =>
+    (window.history.state as { mobileSurface?: string } | null)?.mobileSurface === token;
+
+  const enterMobileSurface = useCallback(
+    (surface: 'right' | 'terminal') => {
+      if (!isMobile) return;
+      const current = mobileSurfaceRef.current;
+      if (current && surfaceGuardOnTop(current.token)) {
+        current.surface = surface;
+        return;
+      }
+      // A guard that is no longer on top belongs to a page the user already
+      // navigated away from; leave it as a normal history step and start a
+      // fresh guard for the surface that is visible now.
+      mobileSurfaceRef.current = null;
+      // A menu or preview opened before the surface must not own the back
+      // gesture across these two entries: the first back would close it and
+      // leave the surface on screen.
+      dismissPhoneOverlays();
+      const token = uid();
+      // A surface can be opened from an overlay (the file preview's "open in
+      // the workbench"): the overlay's history guard belongs to the entry the
+      // surface replaces, not to the two entries this pushes.
+      const base = { ...((window.history.state ?? {}) as Record<string, unknown>) };
+      delete base.mobileOverlay;
+      window.history.replaceState({ ...base, mobileSurfaceReturn: token }, '', window.location.href);
+      window.history.pushState({ ...base, mobileSurface: token }, '', window.location.href);
+      mobileSurfaceRef.current = { token, surface };
+    },
+    [isMobile],
+  );
+
+  const closeSurfaceState = useCallback(
+    (surface: 'right' | 'terminal') => {
+      if (surface === 'right') {
+        layoutState.patch({ rightOpen: false, rightMaximized: false });
+      } else {
+        // No phone surface uses the bottom panel anymore; keep the branch so a
+        // history guard left by an older code path still dismisses cleanly.
+        layoutState.patch({ terminalOpen: false });
+      }
+    },
+    [layoutState.patch],
+  );
+
+  /** Close from a control: also drop the history guard the open pushed. */
+  const closeMobileSurface = useCallback(
+    (surface: 'right' | 'terminal') => {
+      closeSurfaceState(surface);
+      const guard = mobileSurfaceRef.current;
+      if (!guard || guard.surface !== surface) return;
+      mobileSurfaceRef.current = null;
+      // If navigation pushed on top of the guard, popping now would remove
+      // that newer page instead. The stale guard stays in history and reads
+      // as one ordinary back step.
+      if (!surfaceGuardOnTop(guard.token)) return;
+      mobileSurfaceBackRef.current = guard.token;
+      window.history.back();
+    },
+    [closeSurfaceState],
+  );
+
+  const dismissMobileSurface = useCallback(() => {
+    const guard = mobileSurfaceRef.current;
+    if (!guard) return false;
+    closeMobileSurface(guard.surface);
+    return true;
+  }, [closeMobileSurface]);
+
+  const openRight = useCallback(() => {
+    if (isMobile) {
+      // Opening either surface closes the other: the back gesture then has a
+      // single thing to dismiss and lands on the conversation.
+      enterMobileSurface('right');
+      layoutState.patch({ rightOpen: true, terminalOpen: false });
+      return;
+    }
+    // In the narrow band the workbench opens maximized: a 380px column would
+    // leave neither the chat nor the panel usable.
+    if (rightCompactMedia) {
+      layoutState.patch({ rightOpen: true, rightMaximized: true });
+      return;
+    }
+    layoutState.patch({ rightOpen: true });
+  }, [enterMobileSurface, isMobile, layoutState.patch, rightCompactMedia]);
+
+  const closeRight = useCallback(() => {
+    closeMobileSurface('right');
+  }, [closeMobileSurface]);
+
+  /** The tool list's terminal card: always a tab in the workbench. */
+  const openRightTerminal = useCallback(() => {
+    openRight();
+    requestTerminalTab('right');
+  }, [openRight]);
+
+  /** The terminal row's options menu and ⌘J: always the bottom panel. */
+  const openBottomTerminal = useCallback(() => {
+    if (isMobile) return;
+    layoutState.patch({ terminalOpen: true, rightMaximized: false });
+    requestTerminalTab('bottom');
+  }, [isMobile, layoutState.patch]);
+
+  const closeTerminal = useCallback(() => {
+    layoutState.patch({ terminalOpen: false });
+  }, [layoutState.patch]);
+
+  /** The same drag reversing out of the closed zone brings the panel back. */
+  const expandTerminal = useCallback(() => {
+    layoutState.patch({ terminalOpen: true });
+  }, [layoutState.patch]);
+
+  const toggleRight = useCallback(() => {
+    if (rightVisible) closeRight();
+    else openRight();
+  }, [rightVisible, closeRight, openRight]);
+
+  const toggleRightMaximized = useCallback(() => {
+    layoutState.toggleRightMaximized();
+  }, [layoutState.toggleRightMaximized]);
+
+  const maximizeRight = useCallback(() => {
+    layoutState.patch({ rightMaximized: true });
+  }, [layoutState.patch]);
+
+  const restoreRight = useCallback(() => {
+    layoutState.patch({ rightMaximized: false });
+  }, [layoutState.patch]);
+
+  /** A drag that closed the workbench reopens it without the compact-band policy. */
+  const expandRight = useCallback(() => {
+    layoutState.patch({ rightOpen: true, rightMaximized: false });
+  }, [layoutState.patch]);
+
+  const openSidebar = useCallback(() => {
+    if (leftColumnOpen || leftPinned) return;
+    setSidebarPeek(false);
+    setLeftOverride(leftAutoCollapsed ? true : null);
+    layoutState.patch({ sidebarOpen: true });
+  }, [leftColumnOpen, leftPinned, leftAutoCollapsed, layoutState.patch]);
+
+  const toggleSidebar = useCallback(() => {
+    // The phone shell has no sidebar column or drawer; its root page is the list.
+    if (isMobile) return;
+    if (leftDockedOpen) {
+      setSidebarPeek(false);
+      setLeftOverride(leftAutoCollapsed ? false : null);
+      layoutState.patch({ sidebarOpen: false });
+    } else {
+      // A hover peek is not the column: the shortcut/button opens the real
+      // panel (docked or pinned) instead of only dismissing the preview.
+      openSidebar();
+    }
+  }, [isMobile, leftDockedOpen, leftAutoCollapsed, layoutState.patch, openSidebar]);
+
+  const closeSidebar = useCallback(() => {
+    setSidebarPeek(false);
+    setLeftOverride(leftAutoCollapsed ? false : null);
+    layoutState.patch({ sidebarOpen: false });
+  }, [leftAutoCollapsed, layoutState.patch]);
+
+  /**
+   * Reopen from a drag that closed the column. Unlike `openSidebar` this has no
+   * "already open" guard: the close may still be in flight when the pointer
+   * reverses, and the drag must win over that stale render.
+   */
+  const expandSidebar = useCallback(() => {
+    setSidebarPeek(false);
+    setLeftOverride(leftAutoCollapsed ? true : null);
+    layoutState.patch({ sidebarOpen: true });
+  }, [leftAutoCollapsed, layoutState.patch]);
+
+  const clearPeekTimer = useCallback(() => {
+    if (peekTimerRef.current === null) return;
+    window.clearTimeout(peekTimerRef.current);
+    peekTimerRef.current = null;
+  }, []);
+
+  const schedulePeek = useCallback(
+    (open: boolean) => {
+      clearPeekTimer();
+      peekTimerRef.current = window.setTimeout(
+        () => {
+          peekTimerRef.current = null;
+          setSidebarPeek(open);
+        },
+        open ? 100 : 120,
+      );
+    },
+    [clearPeekTimer],
+  );
+
+  const onPeekPanelEnter = useCallback(() => {
+    clearPeekTimer();
+  }, [clearPeekTimer]);
+
+  useEffect(() => clearPeekTimer, [clearPeekTimer]);
+
+  // Dismiss the sheet with Escape. A pinned sheet also gets a transparent
+  // scrim inside the card (AppShell), so an outside press cannot hit a
+  // portaled menu by mistake.
+  useEffect(() => {
+    if (!sidebarPeek && !leftPinned) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (leftPinned) closeSidebar();
+      else setSidebarPeek(false);
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => window.removeEventListener('keydown', onKey, true);
+  }, [sidebarPeek, leftPinned, closeSidebar]);
+
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [toast, setToastState] = useState<(ToastContent & { id: number }) | null>(null);
+  const toastSeq = useRef(0);
+  /** Id of the toast currently on screen, so a stale edit only dismisses its own. */
+  const toastIdRef = useRef<number | null>(null);
+  /**
+   * Strings keep the old call shape; objects carry tone/icons/actions. Every
+   * call bumps `id`, so re-showing the same text replays the enter animation.
+   */
+  const setToast = useCallback((next: ToastContent | string | null): number | null => {
+    if (next === null) {
+      toastIdRef.current = null;
+      setToastState(null);
+      return null;
+    }
+    toastSeq.current += 1;
+    toastIdRef.current = toastSeq.current;
+    setToastState(
+      typeof next === 'string' ? { message: next, id: toastSeq.current } : { ...next, id: toastSeq.current },
+    );
+    return toastSeq.current;
+  }, []);
+  const [goalDialog, setGoalDialog] = useState<{ open: boolean; initial?: string }>({
+    open: false,
+  });
+  const [confirm, setConfirm] = useState<ConfirmState>(null);
+  const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
+  const [confirmBusy, setConfirmBusy] = useState(false);
+  const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  const [refreshingModels, setRefreshingModels] = useState(false);
+  const [rsbIntent, setRsbIntent] = useState<{
+    kind: RsbTabKind;
+    nonce: number;
+    filePath?: string;
+    line?: number;
+    /** Open this agent in the subagents tab, or its edits in the changes tab. */
+    agentId?: string;
+    /** Focus this task in the tasks tab. */
+    taskId?: string;
+    /** Focus this turn in the changes tab. */
+    turnId?: string;
+    /** The panel was already open: a second click on the same entry closes it. */
+    toggle?: boolean;
+  } | null>(null);
+
+  // An activity target names one object in one session. Once the panel closes
+  // or the session changes it is consumed; leaving it set would replay the
+  // focus on the next mount, in a session that may not contain that id.
+  useEffect(() => {
+    if (rightVisible) return;
+    setRsbIntent((intent) =>
+      intent && (intent.agentId || intent.taskId) ? { kind: intent.kind, nonce: intent.nonce } : intent,
+    );
+  }, [rightVisible]);
+
+  // A focus target names a turn or agent in one session; switching sessions
+  // drops the whole intent so it cannot replay in a transcript that has no
+  // such id.
+  useEffect(() => {
+    setRsbIntent(null);
+  }, [activeSessionId]);
+  const [scrolledFromTop, setScrolledFromTop] = useState(false);
+  // Mirrors the header's top fade at the composer edge: rows dissolve while
+  // there is still transcript below, instead of being sliced by the dock.
+  const [moreBelow, setMoreBelow] = useState(false);
+  // Conversation rows that arrived after the reader left the tail. Derived from
+  // `newSinceRef`, never incremented: a live row settling into its transcript
+  // copy changes ids, and a counter would drift.
+  const [newContentCount, setNewContentCount] = useState(0);
+  // A phone has no hover, so its footer (time + actions) is opened by a tap
+  // instead. This is the row currently showing it.
+  const [revealedMessage, setRevealedMessage] = useState<string | null>(null);
+  const [view, setView] = useState<'chat' | 'settings' | 'costs' | 'extensions' | 'remote'>(viewFromPath() ?? 'chat');
+  // Phone navigation is a stack inside the conversation tab: the session list
+  // is the root, a conversation is pushed on top. Desktop derives the same
+  // state from `activeSessionId`, so this only decides what a phone shows.
+  const [mobileChatOpen, setMobileChatOpen] = useState<boolean>(() => Boolean(sessionIdFromPath()));
+  // The pushed page has to survive its exit animation; the list underneath is
+  // always mounted, so a back gesture reveals the same scroll position.
+  const [mobileChatMounted, setMobileChatMounted] = useState(false);
+  const [mobileChatClosing, setMobileChatClosing] = useState(false);
+  // Settings uses an index page on a phone; `null` is the index itself.
+  const [mobileSettingsPage, setMobileSettingsPage] = useState<SettingsTab | null>(null);
+
+  useEffect(() => {
+    if (!isMobile) return;
+    if (mobileChatOpen) {
+      setMobileChatMounted(true);
+      setMobileChatClosing(false);
+      return;
+    }
+    if (!mobileChatMounted) return;
+    setMobileChatClosing(true);
+    // Matches the 220ms exit animation below; the page unmounts after it.
+    const timer = window.setTimeout(() => {
+      setMobileChatMounted(false);
+      setMobileChatClosing(false);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [isMobile, mobileChatOpen, mobileChatMounted]);
+
+  // A restored layout can open the workbench without a click. Give that
+  // surface the same back guard, so the gesture still closes the sheet and
+  // lands on the conversation. The phone has no bottom terminal: every
+  // terminal lives inside the workbench.
+  const mobileSurfaceOpen: 'right' | 'terminal' | null =
+    view === 'chat' && mobileChatOpen && activeSessionId && rightVisible ? 'right' : null;
+  // A layout restored from the desktop shell can still hold the bottom panel
+  // flag. The phone has no such surface, so clear it and move any bottom tabs
+  // into the workbench where they stay reachable.
+  useEffect(() => {
+    if (!isMobile) return;
+    if (layout.terminalOpen) layoutState.patch({ terminalOpen: false });
+    moveSessionTabsToPanel(activeSessionId ?? DRAFT_SESSION_KEY, 'right');
+  }, [isMobile, activeSessionId, layout.terminalOpen, layoutState.patch]);
+
+  useEffect(() => {
+    if (!isMobile) {
+      // A rotation into the desktop shell abandons the phone guard; the extra
+      // entry is harmless (same URL), but the ref must not leak into a later
+      // phone session.
+      mobileSurfaceRef.current = null;
+      mobileSurfaceBackRef.current = null;
+      return;
+    }
+    if (mobileSurfaceBackRef.current) return;
+    if (mobileSurfaceOpen) {
+      enterMobileSurface(mobileSurfaceOpen);
+      return;
+    }
+    // The surface went away without its own control (a session switch, a tab
+    // change): drop the guard only while it is still the current entry.
+    const guard = mobileSurfaceRef.current;
+    if (!guard) return;
+    mobileSurfaceRef.current = null;
+    if (!surfaceGuardOnTop(guard.token)) return;
+    mobileSurfaceBackRef.current = guard.token;
+    window.history.back();
+  }, [isMobile, mobileSurfaceOpen, enterMobileSurface]);
+
+  // Hovering the conversation entry previews the sidebar only where that is
+  // useful: on the full-page destinations, which have no sidebar column, and
+  // in the narrow chat band where the title bar button also floats it. In a
+  // docked chat view the rail entry is the current destination, not a panel
+  // gesture.
+  const sidebarPeekAllowed = !isMobile && (view !== 'chat' || (!leftColumnOpen && !leftPinned));
+
+  const onRailPeekEnter = useCallback(() => {
+    if (!sidebarPeekAllowed) return;
+    schedulePeek(true);
+  }, [sidebarPeekAllowed, schedulePeek]);
+
+  const onRailPeekLeave = useCallback(() => {
+    if (!sidebarPeekAllowed) return;
+    schedulePeek(false);
+  }, [sidebarPeekAllowed, schedulePeek]);
+
+  const onPeekPanelLeave = useCallback(() => {
+    if (!sidebarPeekAllowed) return;
+    schedulePeek(false);
+  }, [sidebarPeekAllowed, schedulePeek]);
+
+  // A destination change ends any preview from the old view. Clear the pending
+  // hover timers too, so a scheduled open cannot land on the destination after
+  // the click (for example, hovering 会话 and then clicking it).
+  useLayoutEffect(() => {
+    clearPeekTimer();
+    setSidebarPeek(false);
+    setLeftOverride(null);
+  }, [view, clearPeekTimer]);
+
+  // Every rail destination is a view change, not a resize the user asked for.
+  // Hold the pane transitions off for the first frame so the destination lands
+  // whole: without this, the workbench (and the other animated columns) slide
+  // in or out underneath the new page.
+  const viewChangeRef = useRef(view);
+  useLayoutEffect(() => {
+    if (viewChangeRef.current === view) return;
+    viewChangeRef.current = view;
+    setInstantLayout(true);
+  }, [view]);
+
+  // Start the dev-status read now, not when settings mounts: the dev card
+  // would otherwise appear (and push its last hint open) after first paint.
+  useEffect(() => {
+    void loadDevStatus();
+  }, []);
+
+  // A draft written in another window updates this sidebar's pencil mark. The
+  // composer itself stays per-window; it picks the draft up on the next open.
+  useEffect(() => {
+    const onStorage = (event: StorageEvent) => {
+      if (!isDraftStorageKey(event.key)) return;
+      setDraftSessionIds(new Set(listDraftSessionIds()));
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [settingsRevision, setSettingsRevision] = useState(0);
+  /** Bumped when a paired device appeared, left, or changed its name. */
+  const [devicesRevision, setDevicesRevision] = useState(0);
+  const [sessionsRevision, setSessionsRevision] = useState(0);
+  const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const [filePreview, setFilePreview] = useState<FileTarget | null>(null);
+  const [fileLinkMenu, setFileLinkMenu] = useState<{
+    path: string;
+    line?: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [subagentVersion, setSubagentVersion] = useState(0);
+  // The session's agents, shared by the right panel and the chat's inline
+  // entries. Fetching at the app level is what keeps both views consistent.
+  const [subagents, setSubagents] = useState<SubagentInfo[]>([]);
+  const [subagentsLoading, setSubagentsLoading] = useState(false);
+  const subagentFetchSeq = useRef(0);
+  const subagentSessionRef = useRef<string | null>(null);
+  /** Agent ids the task snapshot knew before the subagent list did. */
+  const subagentMissingRef = useRef(new Set<string>());
+  const [sideChats, setSideChats] = useState<Record<string, SideChatState>>({});
+
+  // Touch screens have no hover: tapping a row shows its timestamp and actions
+  // (`.revealed` in workspace.css), and tapping it again — or anywhere else in
+  // the transcript — hides them. A pointer device keeps the hover behaviour.
+  const revealMessageMeta = (event: ReactMouseEvent<HTMLDivElement>) => {
+    if (!window.matchMedia('(hover: none)').matches) return;
+    const target = event.target as HTMLElement;
+    // A control inside the row still owns its tap; expanding a tool or copying
+    // a code block must not also toggle the footer.
+    if (target.closest('button, a, input, textarea, select, [role="button"]')) return;
+    const host = target.closest<HTMLElement>('[data-message-id]');
+    const id = host?.dataset.messageId ?? null;
+    setRevealedMessage((current) => (current === id ? null : id));
+  };
+
+  useEffect(() => {
+    setRevealedMessage(null);
+  }, [activeSessionId]);
+
+  const sessionsData = useSessionsData(activeSessionId);
+  // The popstate handler registered below outlives preference updates, so the
+  // last-picked fallback must come from a ref that every render refreshes.
+  const preferencesSnapshotRef = useRef(sessionsData.preferences);
+  preferencesSnapshotRef.current = sessionsData.preferences;
+  // The active cwd is the real execution directory; this is the merged project
+  // it belongs to. Only highlighting and new-chat targeting use the group.
+  const activeProjectGroupPath = useMemo(
+    () => projectForPath(sessionsData.projects, activeProjectPath)?.path ?? activeProjectPath,
+    [sessionsData.projects, activeProjectPath],
+  );
+  // The list changes often; the acknowledgement callbacks below must not be
+  // re-created (and their effects re-run) on every refresh.
+  const sessionsSnapshotRef = useRef(sessionsData.sessions);
+  sessionsSnapshotRef.current = sessionsData.sessions;
+  const projectsSnapshotRef = useRef(sessionsData.projects);
+  projectsSnapshotRef.current = sessionsData.projects;
+  const clearingRead = useRef(new Set<string>());
+  // A manual "mark unread" on the conversation already on screen must survive
+  // the list refresh it triggers. Switching away and back clears it, because
+  // that is what "opening reads it" means.
+  const manualUnreadRef = useRef(new Set<string>());
+  const lastActiveSessionRef = useRef<string | null>(null);
+  // One acknowledgement attempt per server mark. Without this, a failed POST
+  // restores the summary, the list changes, and the effect retries forever.
+  const readAttemptedRef = useRef(new Map<string, string>());
+  // Same idea for an external CLI waiting on the reader, but per episode: a
+  // failed request may be retried when the window regains focus, and a new
+  // prompt is always attempted.
+  const waitingAckAttemptedRef = useRef(new Map<string, string>());
+  const waitingAckingRef = useRef(new Set<string>());
+  const markSessionRead = useCallback(
+    async (id: string) => {
+      if (clearingRead.current.has(id)) return;
+      const summary = sessionsSnapshotRef.current.find((session) => session.id === id);
+      // A conversation the list already knows is read needs no round trip; one
+      // it does not know yet (cold start, deep link) still must be acknowledged,
+      // so an absent summary is not a reason to skip.
+      if (summary && !summary.unreadAt) return;
+      clearingRead.current.add(id);
+      if (summary) sessionsData.updateSessionLocal({ ...summary, unreadAt: undefined });
+      try {
+        // Send the mark we are clearing: a newer turn can land while this
+        // request is in flight, and an unconditional clear would swallow it.
+        const result = await api.setSessionUnread(id, false, summary?.unreadAt);
+        sessionsData.updateSessionLocal(result.session);
+      } catch {
+        // Undo the optimistic removal: the next list refresh may be a 304 that
+        // keeps the locally edited copy, and the dot would never come back.
+        if (summary) sessionsData.updateSessionLocal(summary);
+        // Re-sync the list cache too; the 304 write-back may already hold the
+        // optimistic copy.
+        void sessionsData.refreshList();
+      } finally {
+        clearingRead.current.delete(id);
+      }
+    },
+    [sessionsData.updateSessionLocal, sessionsData.refreshList],
+  );
+
+  /**
+   * Acknowledge the external waiting reminder. The server keys it to the
+   * episode, so an answer (or a new prompt) cannot be swallowed by a late
+   * request; the response is the server's current summary, including a newer
+   * episode.
+   */
+  const acknowledgeExternalWaiting = useCallback(
+    async (id: string, episode: string) => {
+      if (waitingAckingRef.current.has(id)) return;
+      waitingAckingRef.current.add(id);
+      waitingAckAttemptedRef.current.set(id, episode);
+      try {
+        const result = await api.ackSessionWaiting(id, episode);
+        sessionsData.updateSessionLocal(result.session);
+      } catch {
+        // A transient failure must not silence the reminder; leave the episode
+        // unattempted so regaining focus can try again.
+        if (waitingAckAttemptedRef.current.get(id) === episode) {
+          waitingAckAttemptedRef.current.delete(id);
+        }
+      } finally {
+        waitingAckingRef.current.delete(id);
+      }
+    },
+    [sessionsData.updateSessionLocal],
+  );
+  const appearance = useAppearance(sessionsData.deviceDefaults?.appearance);
+  useDesktopTitleBar(appearance.appearance, appearance.resolved);
+  const [runsState, dispatch] = useReducer(runsReducer, emptyRuns);
+
+  // Mode choices made here that the transcript has not confirmed yet. Keyed by
+  // session so an unsent plan/goal pick survives switching conversations; the
+  // pick is dropped as soon as a newer run/transcript value contradicts it.
+  const localModesRef = useRef<Record<string, { modes: ConversationModes; recorded: string | null }>>({});
+  const modeSyncRef = useRef<string | null>(null);
+  // What the last sync saw for the active session, used as a pick's baseline.
+  const modeSourceRef = useRef<{ sessionId: string | null; recorded: string | null } | null>(null);
+
+  const activeSessionRef = useRef(activeSessionId);
+  const activeProjectRef = useRef(activeProjectPath);
+  // One export at a time: a double-click must not start two image fetches and
+  // two downloads for the same conversation.
+  const exportInFlightRef = useRef(false);
+  // The message handler outlives renders, and "am I looking at the transcript"
+  // is part of whether an event deserves a notification.
+  const viewRef = useRef(view);
+  viewRef.current = view;
+  // A phone keeps the chat view selected while the conversation list is on
+  // screen. "View is chat" alone would claim the unmounted transcript is being
+  // read and swallow notifications for the conversation underneath it.
+  const transcriptVisible = view === 'chat' && (!isMobile || mobileChatOpen);
+  const transcriptVisibleRef = useRef(transcriptVisible);
+  transcriptVisibleRef.current = transcriptVisible;
+  // Tell the other windows what this one is looking at. A hidden window uses
+  // it to avoid marking a conversation unread that another window is reading.
+  // The phone list keeps a conversation applied underneath, but that is not
+  // reading it: publishing the id would silence that conversation's alerts.
+  usePresence(transcriptVisible ? activeSessionId : null, view);
+  // A bottom-bar destination, as opposed to a pushed page (a conversation, a
+  // settings section, 远程连接). Root tabs are siblings: back must not walk
+  // from one tab to another.
+  const mobileRootActive =
+    view === 'chat'
+      ? !mobileChatOpen
+      : view === 'settings'
+        ? mobileSettingsPage === null
+        : view === 'costs' || view === 'extensions';
+  const mobileRootActiveRef = useRef(mobileRootActive);
+  mobileRootActiveRef.current = mobileRootActive;
+  // Notification handlers are plain callbacks registered once; they read the
+  // device store through this ref so the current device's choices apply.
+  const devicePrefsRef = useRef(devicePrefs);
+  devicePrefsRef.current = devicePrefs;
+  const sessionsRef = useRef(sessionsData.sessions);
+  sessionsRef.current = sessionsData.sessions;
+  const invisibleIdsRef = useRef<Set<string>>(new Set());
+  const sessionTitleRef = useRef('');
+  const draftRef = useRef<{ runId: string; cwd: string } | null>(null);
+  // The transcript writes question answers back onto an earlier row, which a
+  // cursor-based delta cannot see. Reload the whole detail once the turn ends.
+  // One slot per answered run: several runs can finish before their reloads.
+  const answeredQuestionRunsRef = useRef(new Set<string>());
+  const queuedCommandRef = useRef<string | null>(null);
+  // A just-promoted session's jsonl is written lazily. While the run is alive a
+  // 404 means "not flushed yet", not "deleted"; retry briefly instead of
+  // kicking the user back to the draft page.
+  const missingRetryRef = useRef<{ id: string; attempt: number; timer: number | null }>({
+    id: '',
+    attempt: 0,
+    timer: null,
+  });
+  const sendRef = useRef<(message: ClientMsg) => boolean>(() => false);
+  const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
+  const pendingInterjects = useRef(new Map<string, { text: string; images: ImageRef[] }>());
+  const forkRef = useRef<(title?: string) => void>(() => {});
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const chatPaneInnerRef = useRef<HTMLDivElement | null>(null);
+  const chatDockRef = useRef<HTMLDivElement | null>(null);
+  const stickRef = useRef(true);
+  /**
+   * The row the reader left the tail at, and the rows shown when it was taken.
+   * `stopFollowing` records it; the count is always derived from the current
+   * list so a merged live row cannot leave a stale counter behind.
+   */
+  const newSinceRef = useRef<TailAnchor | null>(null);
+  const itemsRef = useRef<Item[]>([]);
+  // Set while a session switch is in flight: intermediate scroll events must
+  // not clear "stick to bottom" before the new transcript finishes loading.
+  const pendingBottomRef = useRef(false);
+  /**
+   * The one writer allowed to own the offset besides the reader: a nav-rail
+   * jump, a find match or a search hit. While a lease is live, bottom pins,
+   * older-page landings and prepend compensation stay off — otherwise the next
+   * streamed token pins the transcript back and fights the destination.
+   *
+   * `seq` makes a stale settle or a replaced destination inert; `until` is the
+   * hard release for a target row that never mounts.
+   */
+  const destinationRef = useRef<{ kind: DestinationKind; seq: number; until: number } | null>(null);
+  /** Monotonic id for destinations. A newer one makes the previous stale. */
+  const destinationSeqRef = useRef(0);
+  // The offset our own writes (pin, restore, older-page compensation) last
+  // left the scroller at. A shrink clamps onto the new floor and therefore
+  // compares equal; content growth does not move the offset at all. Both must
+  // stay out of follow-intent decisions.
+  const ackTopRef = useRef(0);
+  // Scroll position at the previous scroll event, for the direction guard.
+  const lastScrollTopRef = useRef(0);
+  // Finger position at the start of a touch scroll, for `onTouchMove`.
+  const touchStartYRef = useRef<number | null>(null);
+  // Vertical scrollbar drag in progress, and where the thumb started. A drag
+  // is the one gesture with no wheel/touch/key event of its own.
+  const scrollbarDragRef = useRef<{ startTop: number } | null>(null);
+  // Reading position to put back after a session switch; null means "follow
+  // the newest row" (the default for a conversation opened for the first time).
+  const restoreRef = useRef<SessionView | null>(null);
+  /**
+   * Where the reader is in the transcript's content space, captured when an
+   * older page is consumed. Content coordinates survive a prepend: the row's
+   * offset changes on screen, not in the scroll content.
+   */
+  const olderAnchorRef = useRef<OlderAnchor | null>(null);
+  // Settling is over once no layout change has arrived for this long, with a
+  // hard release for pages that keep resizing (a stream below the viewport).
+  const olderReleaseTimerRef = useRef<number | null>(null);
+  const olderHardReleaseRef = useRef<number | null>(null);
+  /** A finger is on the transcript; inertia and taps must not consume a page. */
+  const touchActiveRef = useRef(false);
+  /** A live run keeps growing below the viewport; height alone proves nothing. */
+  const streamingRef = useRef(false);
+  /** The transcript state an anchor is captured against. */
+  const sessionDetailRef = useRef(sessionsData.detail);
+  sessionDetailRef.current = sessionsData.detail;
+  /** Source of the page waiting to be consumed, readable from stable callbacks. */
+  const pendingOlderSourceRef = useRef<OlderPageSource | null>(null);
+  pendingOlderSourceRef.current = sessionsData.pendingOlder?.source ?? null;
+  /** The loaded window an anchor belongs to; a wholesale replacement invalidates it. */
+  const windowEpochRef = useRef(sessionsData.windowEpoch);
+  windowEpochRef.current = sessionsData.windowEpoch;
+  const olderAnchorEpochRef = useRef(-1);
+  /** The last automatic fill attempt; keyed so a failed one is not retried in a loop. */
+  const autoOlderKeyRef = useRef<string | null>(null);
+  /** The last upward-buffer fill attempt, keyed like the short-window one. */
+  const olderFillKeyRef = useRef<string | null>(null);
+  // The transcript on screen belongs to this session. `activeSessionRef` moves
+  // before the previous transcript is replaced, so writes need both.
+  const detailIdRef = useRef<string | null>(null);
+  // Throttles the anchor measurement: scroll events fire far more often than
+  // the position needs to be remembered.
+  const captureFrameRef = useRef<number | null>(null);
+  /**
+   * Release the destination lease. A reader gesture, a newer destination or a
+   * session switch cancels instead of settling: the offset stays where it is,
+   * and that position becomes the acknowledged one so the echoes of the write
+   * are never mistaken for reader movement.
+   */
+  const cancelDestination = useCallback((seq?: number) => {
+    const current = destinationRef.current;
+    if (!current) return;
+    // A stale loop cancelling must not release the destination that replaced it.
+    if (seq !== undefined && current.seq !== seq) return;
+    destinationRef.current = null;
+    const element = scrollRef.current;
+    if (!element) return;
+    ackTopRef.current = element.scrollTop;
+    lastScrollTopRef.current = element.scrollTop;
+  }, []);
+
+  /** Claim the offset for a jump or a find match; returns its generation. */
+  const beginDestination = useCallback((kind: DestinationKind): number => {
+    const seq = ++destinationSeqRef.current;
+    destinationRef.current = { kind, seq, until: Date.now() + DESTINATION_LEASE_MS };
+    return seq;
+  }, []);
+
+  /**
+   * Whether this generation still owns the viewport. The hard release covers a
+   * target row that never mounts, so a lease cannot leave the transcript
+   * un-pinnable forever.
+   */
+  const ownsDestination = useCallback(
+    (seq: number): boolean => {
+      const current = destinationRef.current;
+      if (!current) return false;
+      if (Date.now() > current.until) {
+        cancelDestination(seq);
+        return false;
+      }
+      return current.seq === seq;
+    },
+    [cancelDestination],
+  );
+
+  /**
+   * Leave the tail. Only a reader gesture or an explicit navigation calls
+   * this; a scroll event alone never does, because layout clamps and content
+   * growth look identical there. A destination in flight is cancelled: the
+   * reader has taken the viewport back.
+   */
+  const stopFollowing = useCallback(() => {
+    // The reader moved on their own: a restore still settling must not pull
+    // the transcript back to the remembered row.
+    restoreRef.current = null;
+    pendingBottomRef.current = false;
+    stickRef.current = false;
+    // New rows are counted from here. The anchor prefers the turn and message
+    // ids so a live row replaced by its transcript copy does not erase it.
+    newSinceRef.current = tailAnchorOf(itemsRef.current);
+    setNewContentCount(0);
+    cancelDestination();
+  }, [cancelDestination]);
+
+  /**
+   * Write the transcript offset and acknowledge it as ours. Every writer goes
+   * through here, so the scroll event the write leaves behind compares equal
+   * to the acknowledged position instead of reading as reader movement.
+   */
+  const writeViewport = useCallback((element: HTMLElement, top: number, behavior: ScrollBehavior = 'auto') => {
+    const reduceMotion = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    const resolved = scrollBehaviorFor(behavior, reduceMotion);
+    if (resolved === 'smooth') element.scrollTo({ top, behavior: resolved });
+    else element.scrollTop = top;
+    // A smooth scroll leaves the offset where it was; acknowledging it is
+    // still right — the animation's events belong to the destination, which
+    // owns the viewport until it settles.
+    ackTopRef.current = element.scrollTop;
+    lastScrollTopRef.current = element.scrollTop;
+  }, []);
+
+  /**
+   * A turn scrolled itself (the auto-fold bringing its digest back into view).
+   * Record where that write landed without writing again: a same-value
+   * `scrollTop` assignment would cancel a smooth jump or find scroll.
+   */
+  const acknowledgeViewport = useCallback((element: HTMLElement) => {
+    ackTopRef.current = element.scrollTop;
+    lastScrollTopRef.current = element.scrollTop;
+  }, []);
+
+  /**
+   * Pin the transcript to the bottom. The offset this leaves behind is ours,
+   * not the reader's: acknowledge it before the browser dispatches the scroll
+   * event, or the next event would look like reader movement.
+   *
+   * A destination owns the viewport while it settles, and a reader who moved
+   * it away (native find, Tab focus, selection autoscroll) has the tail: the
+   * pin yields instead of taking it back. `force` is only for the explicit
+   * requests that mean "show me the newest row" — send, the return button, a
+   * session switch landing, and a restore whose row is gone.
+   *
+   * Rows above the viewport are measured during that scroll
+   * (`content-visibility: auto`), so the list can still grow after we land;
+   * `stickRef` must survive that frame, and the resize observer re-pins once
+   * the height settles.
+   */
+  const pinToBottom = useCallback(
+    (element: HTMLElement, force = false) => {
+      // A scrollbar drag owns the offset while the pointer is down, and a
+      // destination is settling its own target.
+      if (scrollbarDragRef.current) return;
+      if (destinationRef.current) return;
+      if (!force) {
+        // A reader dragging a selection inside the transcript owns the offset.
+        // A pin would move the text out from under the selection; detach and
+        // let the return pill be the way back.
+        if (selectionTouches(element)) {
+          stopFollowing();
+          return;
+        }
+        // A restore is applying the remembered row frame by frame.
+        if (restoreRef.current) return;
+        if (foreignScrollLeavesTail(viewportMetrics(element), ackTopRef.current)) {
+          stopFollowing();
+          return;
+        }
+      }
+      writeViewport(element, element.scrollHeight);
+    },
+    [stopFollowing, writeViewport],
+  );
+
+  const releaseOlderAnchor = useCallback(() => {
+    olderAnchorRef.current = null;
+    if (olderReleaseTimerRef.current !== null) {
+      window.clearTimeout(olderReleaseTimerRef.current);
+      olderReleaseTimerRef.current = null;
+    }
+    if (olderHardReleaseRef.current !== null) {
+      window.clearTimeout(olderHardReleaseRef.current);
+      olderHardReleaseRef.current = null;
+    }
+  }, []);
+
+  /** Restart the settle window: the next resize re-arms it. */
+  const keepOlderAnchor = useCallback(() => {
+    if (olderReleaseTimerRef.current !== null) window.clearTimeout(olderReleaseTimerRef.current);
+    olderReleaseTimerRef.current = window.setTimeout(() => {
+      olderReleaseTimerRef.current = null;
+      releaseOlderAnchor();
+    }, 500);
+  }, [releaseOlderAnchor]);
+
+  const armOlderAnchor = useCallback(
+    (anchor: OlderAnchor) => {
+      olderAnchorRef.current = anchor;
+      if (olderHardReleaseRef.current !== null) window.clearTimeout(olderHardReleaseRef.current);
+      olderHardReleaseRef.current = window.setTimeout(() => {
+        olderHardReleaseRef.current = null;
+        if (olderAnchorRef.current === anchor) releaseOlderAnchor();
+      }, 3000);
+    },
+    [releaseOlderAnchor],
+  );
+
+  /**
+   * Record the reader's place before a prepend. The row under the viewport top
+   * is the first candidate, but a prepend can land inside the turn under it:
+   * that turn's own box stays put while its body and everything below moves.
+   * The row inside the body, the window's first row, and its first prompt are
+   * recorded too, so the compensation can use whichever row actually moved.
+   */
+  const captureOlderAnchor = useCallback((element: HTMLElement): OlderAnchor | null => {
+    const sessionId = activeSessionRef.current;
+    if (!sessionId) return null;
+    const scrollerTop = element.getBoundingClientRect().top;
+    const contentTop = (row: HTMLElement | null) =>
+      row ? contentTopOf(row.getBoundingClientRect().top, scrollerTop, element.scrollTop) : null;
+    const view = captureAnchor(element);
+    const viewRow = view ? findAnchor(element, view.id) : null;
+    const inner = timelineRowsAtTop(element);
+    const items = sessionDetailRef.current?.items ?? [];
+    const edgeItem = items[0];
+    let edgeKey = edgeItem ? `i:${edgeItem.id}` : null;
+    let edgeRow = edgeKey ? findAnchor(element, edgeKey) : null;
+    if (!edgeRow) {
+      // The window's first item can be filtered out of the timeline; what is
+      // rendered first is then the only row guaranteed to stay put.
+      const first = firstAnchorRow(element);
+      edgeKey = first?.id ?? null;
+      edgeRow = first?.row ?? null;
+    }
+    const userItem = items.find((item) => item.kind === 'user');
+    const userKey = userItem ? `i:${userItem.id}` : null;
+    const userRow = userKey ? findAnchor(element, userKey) : null;
+    // The anchor starts from where the reader is now; a scroll event that has
+    // not been dispatched yet must not be mistaken for movement after capture.
+    ackTopRef.current = element.scrollTop;
+    olderAnchorEpochRef.current = windowEpochRef.current;
+    const anchor: OlderAnchor = {
+      sessionId,
+      viewId: viewRow && view ? view.id : null,
+      edgeId: edgeRow ? edgeKey : null,
+      userId: userRow ? userKey : null,
+      inner: inner.flatMap((row) => {
+        const top = contentTop(row.row);
+        return top === null ? [] : [{ id: row.id, contentTop: top }];
+      }),
+      viewContentTop: contentTop(viewRow),
+      edgeContentTop: contentTop(edgeRow),
+      userContentTop: contentTop(userRow),
+      scrollTop: element.scrollTop,
+      heightBaseline: element.scrollHeight,
+      expiresAt: Date.now() + 3000,
+    };
+    return anchor;
+  }, []);
+
+  /**
+   * Put the anchored row back where it was. Rows above the viewport are
+   * placeholders until measured, so this runs again on every list resize until
+   * the layout settles, not only on the first frame.
+   */
+  const compensateOlderAnchor = useCallback(() => {
+    const anchor = olderAnchorRef.current;
+    if (!anchor) return;
+    if (Date.now() > anchor.expiresAt) {
+      releaseOlderAnchor();
+      return;
+    }
+    const element = scrollRef.current;
+    if (!element || anchor.sessionId !== activeSessionRef.current) {
+      releaseOlderAnchor();
+      return;
+    }
+    // A wholesale replacement (reload, full load, branch switch) lands in the
+    // same commit as the new rows. This layout effect runs before the passive
+    // effect that releases on `windowEpoch`, so the epoch has to be checked
+    // here: the old row offsets describe a window that no longer exists.
+    if (olderAnchorEpochRef.current !== windowEpochRef.current) {
+      releaseOlderAnchor();
+      return;
+    }
+    // A finger or a scrollbar drag owns the scrollport while it is down. Wheel
+    // and key gestures keep arriving while a page settles, so they must not
+    // release the anchor: the placeholders above the viewport are still
+    // measuring, and their growth has to be compensated. Reader movement is
+    // folded into the anchor below instead.
+    if (touchActiveRef.current || scrollbarDragRef.current !== null || destinationRef.current) {
+      releaseOlderAnchor();
+      return;
+    }
+    const geometry = {
+      scrollTop: element.scrollTop,
+      scrollHeight: element.scrollHeight,
+      clientHeight: element.clientHeight,
+    };
+    // The correction is absolute: it restores the captured position plus the
+    // content growth above it. When the reader has moved since our last write,
+    // advance the captured position by that movement first, or the correction
+    // would undo their scroll. A shrink clamp lands on the floor and compares
+    // equal, so it is not reader movement.
+    const floor = Math.max(0, geometry.scrollHeight - geometry.clientHeight);
+    rebaseOlderAnchor(anchor, geometry.scrollTop, ackTopRef.current, floor);
+    const scrollerTop = element.getBoundingClientRect().top;
+    const topOf = (key: string | null, find: typeof findAnchor = findAnchor) => {
+      if (!key) return null;
+      const row = find(element, key);
+      return row ? contentTopOf(row.getBoundingClientRect().top, scrollerTop, element.scrollTop) : null;
+    };
+    const tops: AnchorRowTops = {
+      view: topOf(anchor.viewId),
+      edge: topOf(anchor.edgeId),
+      user: topOf(anchor.userId),
+      inner: anchor.inner.map((candidate) => topOf(candidate.id, findTimelineRow)),
+    };
+    const result = resolveOlderAnchorDelta(anchor, tops, geometry, streamingRef.current);
+    if (Math.abs(result.delta) > 1) writeViewport(element, element.scrollTop + result.delta);
+    // Every pass rebases the height fallback; otherwise a row disappearing
+    // later would replay a prepend this pass already corrected.
+    anchor.heightBaseline = result.baseline;
+    ackTopRef.current = element.scrollTop;
+    lastScrollTopRef.current = element.scrollTop;
+    keepOlderAnchor();
+  }, [keepOlderAnchor, releaseOlderAnchor, writeViewport]);
+
+  /**
+   * Prepend the page the reader's scroll asked for. `pin` means the window is
+   * too short to read above: there is no position to keep, so follow the tail
+   * instead.
+   */
+  const commitOlder = useCallback(
+    (pin = false) => {
+      const element = scrollRef.current;
+      const id = activeSessionRef.current;
+      if (!element || !id) {
+        sessionsData.discardOlder();
+        releaseOlderAnchor();
+        return;
+      }
+      if (pin) {
+        releaseOlderAnchor();
+        stickRef.current = true;
+        clearSessionView(id);
+      } else if (stickRef.current) {
+        releaseOlderAnchor();
+      } else {
+        const anchor = captureOlderAnchor(element);
+        if (anchor) armOlderAnchor(anchor);
+        else releaseOlderAnchor();
+      }
+      if (!sessionsData.consumeOlder(id)) {
+        releaseOlderAnchor();
+        return;
+      }
+      if (stickRef.current) pinToBottom(element);
+    },
+    [
+      armOlderAnchor,
+      captureOlderAnchor,
+      pinToBottom,
+      releaseOlderAnchor,
+      sessionsData.consumeOlder,
+      sessionsData.discardOlder,
+    ],
+  );
+
+  /**
+   * A reader who opens a finished turn wants to read the process from its
+   * header, not the newest row. Stop following the bottom, or the resize
+   * observer below would re-pin and the timeline would grow upward, off
+   * screen. Collapsing is left alone: it only removes rows.
+   */
+  const detachFromBottom = useCallback(
+    (next: boolean) => {
+      if (next) stopFollowing();
+    },
+    [stopFollowing],
+  );
+
+  /**
+   * Follow the newest row from now on. Sending, jumping back and clicking the
+   * pill are explicit requests; so is arriving at the floor. Any destination
+   * still in flight is cancelled — an explicit "newest row" beats it.
+   */
+  const followBottomIntent = useCallback(() => {
+    restoreRef.current = null;
+    stickRef.current = true;
+    newSinceRef.current = null;
+    setNewContentCount(0);
+    cancelDestination();
+    const id = activeSessionRef.current;
+    if (id) clearSessionView(id);
+    releaseOlderAnchor();
+    // A page already on the wire follows the same rule as the scheduler: a
+    // short-window fill is applied and pinned, a reader page is dropped — the
+    // reader has just asked for the newest row instead.
+    const source = pendingOlderSourceRef.current;
+    if (source === 'auto') commitOlder(true);
+    else if (source === 'reader') {
+      sessionsData.discardOlder();
+    }
+  }, [cancelDestination, commitOlder, releaseOlderAnchor, sessionsData.discardOlder]);
+
+  /**
+   * Remember where the reader is, as a row anchor rather than a pixel offset.
+   * A follow state clears the entry instead: absence means "open at the bottom".
+   */
+  const rememberReadingPosition = useCallback((id: string) => {
+    const element = scrollRef.current;
+    if (!element) return;
+    if (activeSessionRef.current !== id || detailIdRef.current !== id) return;
+    if (stickRef.current) {
+      clearSessionView(id);
+      return;
+    }
+    if (pendingBottomRef.current || restoreRef.current) return;
+    const anchor = captureAnchor(element);
+    if (!anchor) return;
+    writeSessionView(id, { anchorId: anchor.id, anchorOffset: anchor.offset });
+  }, []);
+
+  /**
+   * Close a destination. The offset it settled on becomes the acknowledged
+   * one, so the scroll events it left behind are not mistaken for reader
+   * movement. Landing on the floor means the reader is effectively back at the
+   * newest row and following resumes; anywhere else the tail stays left alone.
+   */
+  const endDestination = useCallback(
+    (seq: number) => {
+      const current = destinationRef.current;
+      if (!current || current.seq !== seq) return;
+      destinationRef.current = null;
+      const element = scrollRef.current;
+      if (!element) return;
+      const metrics = viewportMetrics(element);
+      ackTopRef.current = metrics.top;
+      lastScrollTopRef.current = metrics.top;
+      if (distanceFromBottom(metrics) <= 4) {
+        followBottomIntent();
+        return;
+      }
+      // The destination is the reader's new place; a streamed token must not
+      // silently change what "return to this conversation" restores.
+      const id = activeSessionRef.current;
+      if (id) window.requestAnimationFrame(() => rememberReadingPosition(id));
+    },
+    [followBottomIntent, rememberReadingPosition],
+  );
+
+  // A scrollbar drag has no gesture event on the transcript itself; releasing
+  // the pointer ends it. A press that never moved must resume the pin the drag
+  // briefly suppressed.
+  useEffect(() => {
+    const endDrag = () => {
+      const wasDragging = scrollbarDragRef.current !== null;
+      scrollbarDragRef.current = null;
+      const element = scrollRef.current;
+      if (wasDragging && element && stickRef.current) pinToBottom(element);
+    };
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+    window.addEventListener('blur', endDrag);
+    return () => {
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      window.removeEventListener('blur', endDrag);
+    };
+  }, [pinToBottom]);
+
+  /**
+   * Ask for the page above the loaded window. The page is fetched here and
+   * prepended as soon as no finger or scrollbar drag owns the scroller; the
+   * anchor correction keeps the reading position across the insert.
+   */
+  const requestOlder = useCallback(
+    (source: OlderPageSource = 'reader') => {
+      const element = scrollRef.current;
+      if (!element) return;
+      const view = sessionsData.detail;
+      if (!view || view.summary.id !== activeSessionRef.current || !view.hasMoreBefore) return;
+      if (sessionsData.loadingOlder || sessionsData.pendingOlder) return;
+      void sessionsData.loadOlder(source);
+    },
+    [sessionsData.detail, sessionsData.loadOlder, sessionsData.loadingOlder, sessionsData.pendingOlder],
+  );
+
+  activeSessionRef.current = activeSessionId;
+  activeProjectRef.current = activeProjectPath;
+  const runsRef = useRef(runsState);
+  runsRef.current = runsState;
+  const inputRef = useRef(input);
+  const imagesRef = useRef(images);
+  inputRef.current = input;
+  imagesRef.current = images;
+
+  // Apply a mode change to the current conversation only. Without a session
+  // (a fresh chat) the value lives in component state until the transcript
+  // gives the new session its identity.
+  const rememberModes = (next: Partial<ConversationModes>) => {
+    const merged: ConversationModes = {
+      chatMode: next.chatMode ?? chatMode,
+      permissionMode: next.permissionMode ?? permissionMode,
+    };
+    const sessionId = activeSessionRef.current;
+    if (sessionId) {
+      const source = modeSourceRef.current;
+      localModesRef.current[sessionId] = {
+        modes: merged,
+        recorded: source?.sessionId === sessionId ? source.recorded : null,
+      };
+    }
+    setChatMode(merged.chatMode);
+    setPermissionMode(merged.permissionMode);
+    // A permission mode the user picked is also the default for the next new
+    // conversation. Existing conversations keep resolving their own recorded
+    // mode, so this never leaks into one of them. Plan mode is a chat mode and
+    // is deliberately not stored here.
+    if (next.permissionMode !== undefined && merged.permissionMode !== permissionMode) {
+      void api
+        .savePreferences({ lastPermissionMode: merged.permissionMode })
+        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .catch(() => {
+          /* remembering is best effort */
+        });
+    }
+  };
+
+  const changeInput = useCallback((value: string) => {
+    composerDirtyRef.current = true;
+    setInput(value);
+  }, []);
+
+  const changeImages = useCallback((next: ImageRef[]) => {
+    composerDirtyRef.current = true;
+    setImages(next);
+  }, []);
+
+  const syncDraftPresence = useCallback((sessionId: string) => {
+    setDraftSessionIds((prev) => {
+      const has = hasComposerDraft(sessionId);
+      if (has === prev.has(sessionId)) return prev;
+      const next = new Set(prev);
+      if (has) next.add(sessionId);
+      else next.delete(sessionId);
+      return next;
+    });
+  }, []);
+
+  /**
+   * Write this window's composer state for one session. Only called when the
+   * composer is dirty, so an empty value means the user cleared it and the
+   * stored draft should go away. An unedited window never reaches here.
+   */
+  const persistSessionDraft = useCallback((sessionId: string, text: string, images: ImageRef[]) => {
+    if (!text && images.length === 0) clearComposerDraft(sessionId);
+    else saveComposerDraft(sessionId, { text, images });
+  }, []);
+
+  /**
+   * Retry a transcript read that raced the CLI's lazy jsonl write. Live runs
+   * get a few short attempts; after they settle only two, so a deleted session
+   * still resolves to "missing" instead of looping. This is a bounded catch-up,
+   * not polling: once the attempts are spent we wait for `sessions_changed`.
+   */
+  const retryMissingDetail = useCallback(
+    (id: string, live: boolean) => {
+      const current = missingRetryRef.current;
+      const attempt = current.id === id ? current.attempt : 0;
+      const maxAttempts = live ? 5 : 2;
+      if (attempt >= maxAttempts) return false;
+      if (current.timer) window.clearTimeout(current.timer);
+      const delay = [300, 800, 1500, 2500][Math.min(attempt, 3)]!;
+      missingRetryRef.current = {
+        id,
+        attempt: attempt + 1,
+        timer: window.setTimeout(() => {
+          missingRetryRef.current.timer = null;
+          if (activeSessionRef.current !== id) return;
+          void (async () => {
+            await sessionsData.refreshList();
+            if (activeSessionRef.current !== id) return;
+            void sessionsData.reloadDetail(id);
+          })();
+        }, delay),
+      };
+      return true;
+    },
+    [sessionsData.refreshList, sessionsData.reloadDetail],
+  );
+
+  /**
+   * A fresh chat gets its identity from the CLI's init event, not from the
+   * send. Promote it the moment the server announces it: the URL, header and
+   * sidebar then all point at the real session while the first turn is still
+   * streaming, instead of waiting for `turn_end`.
+   */
+  const promoteDraftSession = useCallback(
+    (sessionId: string, cwd: string) => {
+      if (activeSessionRef.current) return;
+      const retry = missingRetryRef.current;
+      if (retry.timer) window.clearTimeout(retry.timer);
+      missingRetryRef.current = { id: '', attempt: 0, timer: null };
+      if (inputRef.current || imagesRef.current.length > 0) {
+        saveComposerDraft(sessionId, {
+          text: inputRef.current,
+          images: imagesRef.current,
+        });
+        syncDraftPresence(sessionId);
+      }
+      // The draft now belongs to the session. Without this, a compact turn
+      // that deliberately kept its images would leave a copy in the global
+      // new-conversation draft, and the next reload would restore them there.
+      clearDraft();
+      draftRef.current = null;
+      setDraftRunId(null);
+      // The draft became a conversation: the next draft starts with the
+      // configured default rather than this pick.
+      saveDraftSystemPromptId(undefined);
+      layoutState.adoptDraftLayout(sessionId);
+      adoptDraftTerminals(sessionId);
+      activeSessionRef.current = sessionId;
+      activeProjectRef.current = cwd;
+      setActiveProjectPath(cwd);
+      setActiveSessionId(sessionId);
+      // The transcript may not be on disk yet; this request is retried by
+      // `missingRetryRef` while the run is alive.
+      void sessionsData.refreshList();
+      void sessionsData.reloadDetail(sessionId);
+    },
+    [sessionsData.refreshList, sessionsData.reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
+  );
+
+  // Keep the per-conversation draft in sync with what this window typed.
+  // Loading a session also changes `input`, but that value came from storage:
+  // writing it back would race another window that edited the same draft.
+  useEffect(() => {
+    if (!composerDirtyRef.current) return;
+    const sessionId = activeSessionRef.current;
+    if (sessionId) {
+      persistSessionDraft(sessionId, input, images);
+      syncDraftPresence(sessionId);
+    } else if (!draftRef.current) {
+      saveDraft({ text: input, images });
+    }
+  }, [input, images, syncDraftPresence, persistSessionDraft]);
+
+  useEffect(() => {
+    const value = JSON.stringify({
+      projectPath: activeProjectPath,
+      sessionId: activeSessionId,
+    });
+    // This window's live view. A new window starts without it and therefore
+    // does not follow another window's switches.
+    try {
+      sessionStorage.setItem(ACTIVE_KEY, value);
+    } catch {
+      /* ignore */
+    }
+    // The shared default follows deliberate switches, not the session a deep
+    // link or a restored window happened to start on.
+    const switched = activeSessionId !== null && activeSessionId !== lastSessionRef.current;
+    if (switched) {
+      lastSessionRef.current = activeSessionId;
+      hasWrittenActive.current = true;
+    }
+    if (!activeSessionId || (!switched && !hasWrittenActive.current)) return;
+    try {
+      localStorage.setItem(ACTIVE_KEY, value);
+    } catch {
+      /* ignore */
+    }
+  }, [activeProjectPath, activeSessionId]);
+
+  const notify = useCallback((message: string) => setToast(message), []);
+
+  // Subagent events arrive in bursts (one per status change, parallel agents at
+  // once). A short debounce plus a request sequence keeps only the latest
+  // response for the session the reader is actually looking at.
+  useEffect(() => {
+    const sessionId = activeSessionId;
+    const seq = ++subagentFetchSeq.current;
+    const changed = subagentSessionRef.current !== sessionId;
+    subagentSessionRef.current = sessionId;
+    if (changed) {
+      setSubagents([]);
+      subagentMissingRef.current.clear();
+    }
+    if (!sessionId) {
+      setSubagentsLoading(false);
+      return;
+    }
+    setSubagentsLoading(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .subagents(sessionId)
+        .then((list) => {
+          if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
+          setSubagents(list);
+        })
+        .catch((error: unknown) => {
+          if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
+          notify(error instanceof Error ? error.message : t`加载子代理失败`);
+        })
+        .finally(() => {
+          if (seq === subagentFetchSeq.current && activeSessionRef.current === sessionId) {
+            setSubagentsLoading(false);
+          }
+        });
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [activeSessionId, subagentVersion, notify]);
+
+  const notificationPreferences = devicePrefs.values.notifications ?? DEFAULT_NOTIFICATIONS;
+  const displayPreferences = devicePrefs.values.display ?? DEFAULT_DISPLAY;
+  const saveDisplay = useCallback(
+    (patch: Partial<DisplayPreferences>) => {
+      // Display detail is per device: it stays local and never round-trips to
+      // the account, so another client's device keeps its own verbosity.
+      persistDisplay({ ...displayPreferences, ...patch });
+    },
+    [displayPreferences],
+  );
+  /** The project a fresh conversation should start in. */
+  const newChatProjectPath = useCallback(
+    (): { path: string; fallbackSource?: string } =>
+      resolveNewChatTarget(sessionsData.projects, activeProjectRef.current),
+    [sessionsData.projects],
+  );
+  const mergeProject = useCallback((source: { path: string; name: string }) => {
+    setMergeSource(source);
+  }, []);
+  const unmergeProject = useCallback(
+    (from: string) => {
+      void api
+        .unmergeProject(from)
+        .then((saved) => {
+          sessionsData.applyServerPreferences(saved);
+          void sessionsData.refreshList();
+          setToast(t`已取消项目合并`);
+        })
+        .catch((error: unknown) => {
+          setToast(error instanceof Error ? error.message : t`取消合并失败`);
+        });
+    },
+    [sessionsData.applyServerPreferences, sessionsData.refreshList],
+  );
+  const projectVisibility = sessionsData.preferences?.projectVisibility ?? 'manual';
+  const saveProjectVisibility = useCallback(
+    (value: ProjectVisibility) => {
+      const current = sessionsData.preferences;
+      // Optimistic: the sidebar re-reads its list from the server broadcast,
+      // which the preferences write triggers.
+      if (current) sessionsData.applyServerPreferences({ ...current, projectVisibility: value });
+      void api
+        .savePreferences({ projectVisibility: value })
+        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .catch((error: unknown) => {
+          if (current) sessionsData.applyServerPreferences(current);
+          setToast(error instanceof Error ? error.message : t`保存项目显示设置失败`);
+        });
+    },
+    [sessionsData.preferences, sessionsData.applyServerPreferences, setToast],
+  );
+  const projectOrder = sessionsData.preferences?.projectOrder ?? [];
+  const pinnedOrder = sessionsData.preferences?.pinnedOrder ?? [];
+  const sessionSortMode = sessionsData.preferences?.sessionSortMode ?? 'updated';
+  const projectSessionOrder = sessionsData.preferences?.projectSessionOrder ?? {};
+  const sidebarSections = sessionsData.preferences?.sidebarSections ?? [];
+  const sidebarBlockOrder = sessionsData.preferences?.sidebarBlockOrder ?? [];
+  const sidebarEditSeqRef = useRef(0);
+  const sidebarUndoRef = useRef<{ seq: number; command: SidebarCommand } | null>(null);
+  /** Toast that carries the current undo action, if any. */
+  const sidebarUndoToastRef = useRef<number | null>(null);
+
+  /** Invalidate the pending undo and dismiss its toast, but leave other toasts alone. */
+  const clearSidebarUndo = useCallback(() => {
+    sidebarUndoRef.current = null;
+    const id = sidebarUndoToastRef.current;
+    sidebarUndoToastRef.current = null;
+    if (id !== null && toastIdRef.current === id) setToast(null);
+  }, [setToast]);
+
+  /**
+   * One write path for sidebar order and sections. The optimistic update only
+   * touches local state; the command response is the authoritative snapshot,
+   * and a newer external snapshot can never be rolled back by an older one.
+   */
+  const runSidebarCommand = useCallback(
+    async (
+      command: SidebarCommand,
+      optimistic?: (current: AccountPreferences | null) => AccountPreferences | null,
+    ): Promise<{ ok: boolean; seq: number }> => {
+      sidebarEditSeqRef.current += 1;
+      const seq = sidebarEditSeqRef.current;
+      clearSidebarUndo();
+      sessionsData.beginSidebarOp();
+      if (optimistic) sessionsData.applyOptimisticPreferences(optimistic);
+      try {
+        const saved = await api.sidebarCommand(command);
+        // A newer edit already owns the local state; applying this snapshot
+        // would flash its optimistic change away until the newer response.
+        if (seq === sidebarEditSeqRef.current) sessionsData.applyServerPreferences(saved, 'command');
+        return { ok: true, seq };
+      } catch (error) {
+        // The optimistic step may have touched local session summaries (moves
+        // clear `pinnedAt`); the preferences snapshot alone cannot undo that.
+        const [fresh] = await Promise.all([
+          api.preferences().catch(() => null),
+          sessionsData.refreshList().catch(() => null),
+        ]);
+        if (fresh && seq === sidebarEditSeqRef.current) sessionsData.applyServerPreferences(fresh, 'command');
+        setToast(error instanceof Error ? error.message : t`保存侧栏设置失败`);
+        return { ok: false, seq };
+      } finally {
+        sessionsData.endSidebarOp();
+      }
+    },
+    [
+      clearSidebarUndo,
+      sessionsData.applyOptimisticPreferences,
+      sessionsData.applyServerPreferences,
+      sessionsData.beginSidebarOp,
+      sessionsData.endSidebarOp,
+      sessionsData.refreshList,
+      setToast,
+    ],
+  );
+
+  const saveProjectOrder = useCallback(
+    (order: string[]) => {
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      const current = sessionsData.preferences;
+      // The sidebar only renders visible projects. Writing its list verbatim
+      // would drop the rank of a merged-away source, so merge the visible
+      // order into the saved slots instead.
+      const saved = mergeProjectOrder(current?.projectOrder ?? [], order);
+      if (current)
+        sessionsData.applyOptimisticPreferences((value) => (value ? { ...value, projectOrder: saved } : value));
+      void api
+        .savePreferences({ projectOrder: saved })
+        .then((savedPreferences) => sessionsData.applyServerPreferences(savedPreferences))
+        .catch((error: unknown) => setToast(error instanceof Error ? error.message : t`保存项目排序失败`));
+    },
+    [
+      clearSidebarUndo,
+      sessionsData.preferences,
+      sessionsData.applyOptimisticPreferences,
+      sessionsData.applyServerPreferences,
+      setToast,
+    ],
+  );
+
+  const reorderProjectSessions = useCallback(
+    async (path: string, order: string[], options: { undo?: boolean } = {}) => {
+      const current = sessionsData.preferences;
+      const previousMode: SessionSortMode = current?.sessionSortMode ?? 'updated';
+      const map = current?.projectSessionOrder;
+      const hadKey = map ? Object.hasOwn(map, path) : false;
+      const previousOrder = map?.[path] ?? null;
+      const { ok, seq } = await runSidebarCommand(
+        { type: 'reorder-project-sessions', projectPath: path, order },
+        (value) =>
+          value
+            ? {
+                ...value,
+                sessionSortMode: 'manual',
+                projectSessionOrder: {
+                  ...value.projectSessionOrder,
+                  [path]: mergeProjectOrder(value.projectSessionOrder?.[path] ?? [], order),
+                },
+              }
+            : value,
+      );
+      // A newer edit (or an undo) owns the toast now; a stale response must
+      // not replace a valid undo with a dead one.
+      if (!ok || previousMode !== 'updated' || seq !== sidebarEditSeqRef.current) return;
+      // A cross-container drag also moved membership; the sort undo could not
+      // restore that, so report the mode switch without offering a misleading
+      // one-command undo.
+      if (options.undo === false) {
+        sidebarUndoToastRef.current = setToast({ message: t`已切换为手动排序（所有项目）` });
+        return;
+      }
+      sidebarUndoRef.current = {
+        seq,
+        command: {
+          type: 'restore-project-sort',
+          projectPath: path,
+          mode: previousMode,
+          order: hadKey ? previousOrder : null,
+        },
+      };
+      sidebarUndoToastRef.current = setToast({
+        message: t`已切换为手动排序（所有项目）`,
+        actions: [
+          {
+            label: t`撤销`,
+            onClick: () => {
+              const undo = sidebarUndoRef.current;
+              if (!undo || undo.seq !== sidebarEditSeqRef.current) return;
+              sidebarUndoRef.current = null;
+              void runSidebarCommand(undo.command);
+            },
+          },
+        ],
+      });
+    },
+    [runSidebarCommand, sessionsData.preferences, setToast],
+  );
+
+  const saveSessionSortMode = useCallback(
+    (mode: SessionSortMode) => {
+      void runSidebarCommand({ type: 'set-sort-mode', mode });
+    },
+    [runSidebarCommand],
+  );
+
+  const reorderPinnedOrder = useCallback(
+    async (order: string[]) => {
+      await runSidebarCommand({ type: 'reorder-pinned', order }, (value) =>
+        value ? { ...value, pinnedOrder: mergeProjectOrder(value.pinnedOrder ?? [], order) } : value,
+      );
+    },
+    [runSidebarCommand],
+  );
+
+  const reorderSectionSessions = useCallback(
+    async (sectionId: string, order: string[]) => {
+      await runSidebarCommand({ type: 'reorder-section-sessions', sectionId, order }, (value) =>
+        value
+          ? {
+              ...value,
+              sidebarSections: value.sidebarSections?.map((section) =>
+                section.id === sectionId
+                  ? { ...section, sessionIds: mergeSectionOrder(section.sessionIds, order) }
+                  : section,
+              ),
+            }
+          : value,
+      );
+    },
+    [runSidebarCommand],
+  );
+
+  const createSidebarSection = useCallback(
+    (name: string) => {
+      void runSidebarCommand({ type: 'create-section', name });
+    },
+    [runSidebarCommand],
+  );
+
+  const renameSidebarSection = useCallback(
+    (sectionId: string, name: string) => {
+      void runSidebarCommand({ type: 'rename-section', sectionId, name });
+    },
+    [runSidebarCommand],
+  );
+
+  const deleteSidebarSection = useCallback(
+    (sectionId: string) => {
+      void runSidebarCommand({ type: 'delete-section', sectionId });
+    },
+    [runSidebarCommand],
+  );
+
+  const reorderSidebarBlocks = useCallback(
+    (order: string[]) => {
+      void runSidebarCommand({ type: 'reorder-blocks', order }, (value) =>
+        value ? { ...value, sidebarBlockOrder: order } : value,
+      );
+    },
+    [runSidebarCommand],
+  );
+
+  const moveSessionToSection = useCallback(
+    async (session: SessionSummary, sectionId: string, order?: string[]) => {
+      sessionsData.updateSessionLocal({ ...session, pinnedAt: undefined });
+      const { ok } = await runSidebarCommand(
+        { type: 'move-session-to-section', sessionId: session.id, sectionId },
+        (value) =>
+          value
+            ? {
+                ...value,
+                pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
+                sidebarSections: value.sidebarSections?.map((section) => ({
+                  ...section,
+                  sessionIds:
+                    section.id === sectionId
+                      ? [session.id, ...section.sessionIds.filter((id) => id !== session.id)]
+                      : section.sessionIds.filter((id) => id !== session.id),
+                })),
+              }
+            : value,
+      );
+      // A drag commits membership first, then the exact drop position. The
+      // server merge keeps rows the submitting client did not render.
+      if (ok && order) await reorderSectionSessions(sectionId, order);
+    },
+    [reorderSectionSessions, runSidebarCommand, sessionsData.updateSessionLocal],
+  );
+
+  const moveSessionToProject = useCallback(
+    async (session: SessionSummary, order?: string[], projectPath?: string) => {
+      sessionsData.updateSessionLocal({ ...session, pinnedAt: undefined });
+      const { ok } = await runSidebarCommand({ type: 'move-session-to-project', sessionId: session.id }, (value) =>
+        value
+          ? {
+              ...value,
+              pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
+              sidebarSections: value.sidebarSections?.map((section) => ({
+                ...section,
+                sessionIds: section.sessionIds.filter((id) => id !== session.id),
+              })),
+            }
+          : value,
+      );
+      if (ok && order && projectPath) {
+        await reorderProjectSessions(projectPath, order, { undo: false });
+      }
+    },
+    [reorderProjectSessions, runSidebarCommand, sessionsData.updateSessionLocal],
+  );
+
+  /**
+   * A drag into 置顶 changes session state first (`pinnedAt`) and then writes
+   * the rank at the drop position. The pin route starts unranked, so the
+   * second command only has to place it relative to the rendered pinned rows.
+   */
+  const moveSessionToPinned = useCallback(
+    async (session: SessionSummary, order: string[]) => {
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      sessionsData.beginSidebarOp();
+      try {
+        const result = await api.pinSession(session.id, true);
+        sessionsData.updateSessionLocal(result.session);
+        sessionsData.applyServerPreferences(result.preferences, 'command');
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : String(error));
+        return;
+      } finally {
+        sessionsData.endSidebarOp();
+      }
+      await reorderPinnedOrder(order);
+    },
+    [
+      clearSidebarUndo,
+      reorderPinnedOrder,
+      sessionsData.applyServerPreferences,
+      sessionsData.beginSidebarOp,
+      sessionsData.endSidebarOp,
+      sessionsData.updateSessionLocal,
+      setToast,
+    ],
+  );
+
+  const moveSessionToContainer = useCallback(
+    (session: SessionSummary, target: SidebarSessionTarget, order: string[]) => {
+      if (target.kind === 'pinned') void moveSessionToPinned(session, order);
+      else if (target.kind === 'section') void moveSessionToSection(session, target.id, order);
+      else void moveSessionToProject(session, order, target.id);
+    },
+    [moveSessionToPinned, moveSessionToProject, moveSessionToSection],
+  );
+  const saveNotifications = useCallback(
+    (patch: Partial<NotificationPreferences>) => {
+      // Whether a machine may interrupt you is per device.
+      persistNotifications({ ...notificationPreferences, ...patch });
+    },
+    [notificationPreferences],
+  );
+
+  const saveDefaultSystemPrompt = useCallback(
+    (id: string) => {
+      // Account-wide: every device starts new conversations the same way.
+      void api
+        .savePreferences({ defaultSystemPromptIdsPatch: { 'claude-code': id } })
+        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .catch((error: unknown) => {
+          setToast(error instanceof Error ? error.message : t`保存默认提示词失败`);
+        });
+    },
+    [sessionsData.applyServerPreferences, setToast],
+  );
+
+  const saveShortcut = useCallback(
+    (patch: ShortcutPatch) => {
+      // Optimistic: the key should work on the very next press. Only this id
+      // changes, so two clients editing different ids cannot clobber each
+      // other; the server merges the patch under its config lock.
+      const current = getShortcutOverrides();
+      setShortcutOverrides(applyShortcutPatch(current, patch));
+      void api
+        .savePreferences({ shortcutsPatch: patch })
+        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .catch((error: unknown) => {
+          setShortcutOverrides(sessionsData.preferences?.shortcuts);
+          setToast(error instanceof Error ? error.message : t`保存快捷键失败`);
+        });
+    },
+    [sessionsData.preferences?.shortcuts, sessionsData.applyServerPreferences],
+  );
+
+  // Preferences are the single source: initial load and another device's edit
+  // both land here, so every client shares one shortcut table.
+  useEffect(() => {
+    setShortcutOverrides(sessionsData.preferences?.shortcuts);
+  }, [sessionsData.preferences?.shortcuts]);
+
+  // Seeded from the account once, then owned by this device.
+  const primaryNumberTarget: NumberShortcutTarget =
+    devicePrefs.values.primaryNumberShortcutTarget === 'tabs' ? 'tabs' : 'chats';
+
+  const saveNumberShortcutTarget = useCallback((target: NumberShortcutTarget) => {
+    setPrimaryNumberShortcutTarget(target);
+  }, []);
+
+  /** Imperative requests the shortcut handlers hand to child panes. */
+  const [composerFocusRequest, setComposerFocusRequest] = useState(0);
+  // Entering a conversation (or the new-chat page) puts the caret in the
+  // composer: those pages have one place to type, so picking a session should
+  // be enough to start writing. A field the reader chose — a rename box, the
+  // palette, the terminal — keeps its focus, and the caret inside the
+  // composer is moved to the end of the new draft. Phones have no hardware
+  // keyboard: focusing on entry would pop the software keyboard over the page
+  // the reader just opened, so the phone shell leaves entry alone.
+  const enteredChatPageRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (view !== 'chat' || isMobile) {
+      enteredChatPageRef.current = null;
+      return;
+    }
+    const page = activeSessionId ?? DRAFT_SESSION_KEY;
+    if (enteredChatPageRef.current === page) return;
+    enteredChatPageRef.current = page;
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      !chatPaneInnerRef.current?.contains(active) &&
+      active.closest('input, textarea, select, [contenteditable="true"], .xterm')
+    ) {
+      return;
+    }
+    setComposerFocusRequest((value) => value + 1);
+  }, [view, activeSessionId, isMobile]);
+  const [sidebarRenameRequest, setSidebarRenameRequest] = useState(0);
+  const [searchOpen, setSearchOpen] = useState(false);
+  // On a phone the palette fills the screen, so it is a pushed page: system
+  // back must close it instead of leaving the app. The marker lives in history
+  // only while the palette is open; the URL stays the same.
+  const searchHistoryRef = useRef<'open' | 'closing' | 'navigating' | null>(null);
+  const searchNavRef = useRef<(() => void) | null>(null);
+  const [findOpen, setFindOpen] = useState(false);
+  const [findFocusRequest, setFindFocusRequest] = useState(0);
+  const pendingSearchJumpRef = useRef<{ sessionId: string; itemId: string } | null>(null);
+  /** One full load per jump target; the effect re-runs as the window changes. */
+  const searchJumpFullRef = useRef<string | null>(null);
+  const flashTimerRef = useRef<number | null>(null);
+  const [rsbTabRequest, setRsbTabRequest] = useState<{ index: number; nonce: number } | null>(null);
+
+  /** A wrap-up `{label}` action fills the composer; sending stays manual. */
+  const usePrompt = useCallback((text: string) => {
+    // Programmatic fills are still this window's draft: without the dirty flag
+    // switching away or reloading would drop the text the user was handed.
+    composerDirtyRef.current = true;
+    setInput(text);
+    setComposerFocusRequest((value) => value + 1);
+  }, []);
+
+  /**
+   * The order ⌘1–⌘9 follows: the same top-level blocks the sidebar renders,
+   * with each block's rows flattened. Archived conversations are excluded,
+   * exactly like the list.
+   */
+  const sidebarSessionOrder = useMemo(() => {
+    const sections = buildSidebarSections({
+      projects: sessionsData.projects,
+      sessions: sessionsData.sessions,
+      projectOrder,
+      pinnedOrder,
+      sessionSortMode,
+      projectSessionOrder,
+      sidebarSections,
+    });
+    return orderSidebarBlocks(sections, sidebarBlockOrder).flatMap((block) => {
+      if (block.kind === 'pinned') return block.sessions;
+      if (block.kind === 'section') return block.section.sessions;
+      return block.projects.flatMap((section) => section.sessions);
+    });
+  }, [
+    sessionsData.projects,
+    sessionsData.sessions,
+    projectOrder,
+    pinnedOrder,
+    sessionSortMode,
+    projectSessionOrder,
+    sidebarSections,
+    sidebarBlockOrder,
+  ]);
+
+  // The mode is window view state, but the app-level shortcut and the number
+  // slots need it too, so App owns it and the Sidebar renders it.
+  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(loadSidebarMode);
+  const toggleSidebarMode = useCallback(() => {
+    setSidebarMode((current) => {
+      const next: SidebarMode = current === 'activity' ? 'projects' : 'activity';
+      saveSidebarMode(next);
+      return next;
+    });
+  }, []);
+
+  const sessionSummary = useMemo(() => {
+    if (!activeSessionId) return null;
+    const fromList = sessionsData.sessions.find((session) => session.id === activeSessionId);
+    if (fromList) return fromList;
+    if (sessionsData.detail?.summary.id === activeSessionId) return sessionsData.detail.summary;
+    return null;
+  }, [activeSessionId, sessionsData.sessions, sessionsData.detail]);
+  sessionTitleRef.current = sessionSummary?.title ?? '';
+
+  const draftRun = draftRunId ? (runsState.runs[draftRunId] ?? null) : null;
+  const viewRun = activeSessionId ? runForSession(runsState, activeSessionId) : draftRun;
+  // Between promotion and the first transcript read there is no summary yet.
+  // Show what the user just wrote instead of a generic "会话" header.
+  const provisionalTitle = useMemo(() => {
+    if (!activeSessionId || sessionSummary?.title) return null;
+    const first = viewRun?.items.find((item) => item.kind === 'user' && item.text.trim());
+    return first?.kind === 'user' ? draftSessionTitle(first.text) || null : null;
+  }, [activeSessionId, sessionSummary?.title, viewRun]);
+  const focusSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
+  const cwd = activeProjectPath ?? sessionsData.detail?.summary.projectPath ?? null;
+  const detail = activeSessionId ? sessionsData.detail : null;
+  // Which session the transcript on screen belongs to. `activeSessionRef` moves
+  // as soon as the reader picks a conversation; the scroller keeps the old
+  // rows until the new detail lands.
+  detailIdRef.current = detail?.summary.id ?? null;
+  // The run knows what the CLI reported live; the transcript knows what an
+  // earlier read (or another app) recorded. Keep both: a finished task must
+  // survive `turn_end`, and a stale terminal row must not hide a resumed run.
+  const sessionTasks = useMemo(() => mergeTasks(viewRun?.tasks, detail?.tasks), [viewRun?.tasks, detail?.tasks]);
+  // An external session has no `subagent_event` stream: the task snapshot is
+  // the first thing that says a new agent exists. Pull the list once per id
+  // the list does not know yet.
+  const missingAgents = useMemo(() => {
+    const known = new Set(subagents.map((agent) => agent.agentId));
+    return sessionTasks
+      .filter(
+        (task) =>
+          task.taskType === 'local_agent' && task.status === 'running' && !task.ambient && !known.has(task.taskId),
+      )
+      .map((task) => task.taskId);
+  }, [sessionTasks, subagents]);
+  useEffect(() => {
+    const fresh = missingAgents.filter((id) => !subagentMissingRef.current.has(id));
+    if (fresh.length === 0) return;
+    for (const id of fresh) subagentMissingRef.current.add(id);
+    const timer = window.setTimeout(() => setSubagentVersion((value) => value + 1), 300);
+    return () => window.clearTimeout(timer);
+  }, [missingAgents]);
+
+  const hasLiveGoal = focusSessionId !== null && Object.hasOwn(runsState.goals, focusSessionId);
+  const goal: GoalState | null = focusSessionId
+    ? hasLiveGoal
+      ? runsState.goals[focusSessionId]
+      : (detail?.summary.goal ?? null)
+    : null;
+
+  // Claude Code stores the permission mode on the session, so switching
+  // conversations must show that conversation's mode rather than the one just
+  // picked elsewhere. The live run and the transcript decide; a pick made here
+  // only stands until either of them records something newer. A fresh chat has
+  // no transcript yet, so it starts from the mode last picked in the UI (kept
+  // in server preferences), or `auto` when nothing was ever picked. `auto` is
+  // the CLI's built-in starting mode; the server normalizes it to `default`
+  // when settings disable auto.
+  useLayoutEffect(() => {
+    // The server remembers the last pick; a session that recorded no mode of
+    // its own resolves to it, exactly as the CLI falls back to the settings.
+    const lastPicked = resolveLastPicked(sessionsData.preferences);
+    if (!activeSessionId) {
+      // Until preferences arrive a fresh chat still falls back to `auto` rather
+      // than inheriting the mode of the conversation we just left.
+      const key = `draft:${activeProjectPath ?? ''}|${lastPicked}`;
+      if (modeSyncRef.current === key) return;
+      modeSyncRef.current = key;
+      setChatMode('normal');
+      setPermissionMode(lastPicked);
+      return;
+    }
+    const summary =
+      (sessionsData.detail?.summary.id === activeSessionId ? sessionsData.detail.summary : null) ??
+      sessionsData.sessions.find((session) => session.id === activeSessionId) ??
+      null;
+    const live = activeRunForSession(runsState, activeSessionId);
+    const recorded =
+      live?.permissionMode ??
+      summary?.permissionMode ??
+      runForSession(runsState, activeSessionId)?.permissionMode ??
+      null;
+    const planBase =
+      live?.planBaseMode ?? summary?.planBaseMode ?? runForSession(runsState, activeSessionId)?.planBaseMode ?? null;
+    const key = `${activeSessionId}|${recorded ?? `fallback:${lastPicked}`}|${planBase ?? ''}`;
+    if (modeSyncRef.current === key) return;
+    modeSyncRef.current = key;
+    modeSourceRef.current = { sessionId: activeSessionId, recorded };
+    const pick = localModesRef.current[activeSessionId];
+    let next: ConversationModes;
+    if (pick && pick.recorded === recorded) {
+      // Nothing the session recorded has moved since the pick was made.
+      next = pick.modes;
+    } else {
+      // The server or a run from another client moved on; it wins.
+      if (pick) delete localModesRef.current[activeSessionId];
+      next = modesFromRecorded(recorded, planBase, lastPicked);
+    }
+    setChatMode(next.chatMode);
+    setPermissionMode(next.permissionMode);
+  }, [
+    activeSessionId,
+    activeProjectPath,
+    sessionsData.preferences,
+    sessionsData.sessions,
+    sessionsData.detail,
+    runsState,
+  ]);
+
+  const hasLiveContext = focusSessionId !== null && Object.hasOwn(runsState.contexts, focusSessionId);
+  const context = focusSessionId
+    ? hasLiveContext
+      ? runsState.contexts[focusSessionId]
+      : (detail?.summary.context ?? null)
+    : null;
+
+  const models = useMemo(() => {
+    if (!cwd) return [];
+    const live = runsState.models[cwd];
+    if (live && live.length > 0) return live;
+    return capabilities?.models ?? live ?? [];
+  }, [cwd, runsState.models, capabilities]);
+
+  const commands = useMemo(() => {
+    if (!cwd) return [];
+    const live = runsState.commands[cwd];
+    if (live && live.length > 0) return live;
+    return capabilities?.commands ?? live ?? [];
+  }, [cwd, runsState.commands, capabilities]);
+
+  const selectedModel = activeSessionId
+    ? Object.hasOwn(sessionModelOverrides, activeSessionId)
+      ? sessionModelOverrides[activeSessionId]
+      : sessionSummary
+        ? (sessionSummary.preferredModel ?? null)
+        : draftModel !== undefined
+          ? draftModel
+          : (sessionsData.preferences?.lastModel ?? null)
+    : draftModel !== undefined
+      ? draftModel
+      : (sessionsData.preferences?.lastModel ?? null);
+  const effectiveModel = viewRun?.model ?? sessionSummary?.model ?? null;
+  const selectedEffort = activeSessionId
+    ? Object.hasOwn(sessionEffortOverrides, activeSessionId)
+      ? sessionEffortOverrides[activeSessionId].value
+      : sessionSummary
+        ? (sessionSummary.preferredEffort ?? null)
+        : draftEffort !== undefined
+          ? draftEffort
+          : (sessionsData.preferences?.lastEffort ?? null)
+    : draftEffort !== undefined
+      ? draftEffort
+      : (sessionsData.preferences?.lastEffort ?? null);
+  // `null` is a real applied value (the model sends no effort parameter), so
+  // it must not fall through to the preference; only `undefined` means unknown.
+  const effectiveEffort = viewRun?.effort !== undefined ? viewRun.effort : sessionSummary?.effort;
+
+  const refreshSystemPrompts = useCallback(async () => {
+    const seq = ++systemPromptsSeqRef.current;
+    try {
+      const next = await api.systemPrompts();
+      if (seq === systemPromptsSeqRef.current) setSystemPrompts(next);
+    } catch (error) {
+      if (seq === systemPromptsSeqRef.current) {
+        setToast(error instanceof Error ? error.message : String(error));
+      }
+    }
+  }, [setToast]);
+
+  useEffect(() => {
+    void refreshSystemPrompts();
+  }, [refreshSystemPrompts]);
+
+  // The configured default. A user default that is not in the library means
+  // the store is corrupt (deletion of the default is refused), so the builtin
+  // preset is the only safe fallback.
+  const defaultSystemPromptForDraft = useCallback((): string => {
+    const configured = sessionsData.preferences?.defaultSystemPromptIds?.['claude-code'];
+    if (!configured) return 'claude_code';
+    if (configured === 'claude_code' || configured === 'none') return configured;
+    return systemPrompts?.prompts.some((prompt) => prompt.id === configured) ? configured : 'claude_code';
+  }, [sessionsData.preferences, systemPrompts]);
+
+  // Only an explicit pick is stored; otherwise the draft follows the account
+  // default live. A settings change therefore reaches the current draft
+  // without a reload, and a send without a pick lets the server resolve the
+  // default when the run starts.
+  const defaultDraftSystemPromptId =
+    sessionsData.preferences && systemPrompts ? defaultSystemPromptForDraft() : undefined;
+  const draftSystemPromptId = draftSystemPromptPick ?? defaultDraftSystemPromptId;
+
+  // A corrupted library cannot offer the configured user prompt, so the
+  // configured default falls back to Claude Code's preset. Say so once; this
+  // is about the default, not an explicit pick this draft may have.
+  const corruptPromptWarningShownRef = useRef(false);
+  useEffect(() => {
+    if (corruptPromptWarningShownRef.current) return;
+    if (activeSessionId || !sessionsData.preferences || !systemPrompts) return;
+    const configured = sessionsData.preferences.defaultSystemPromptIds?.['claude-code'];
+    if (configured && configured !== 'claude_code' && configured !== 'none' && systemPrompts.corrupt) {
+      corruptPromptWarningShownRef.current = true;
+      setToast(t`提示词库已损坏，新会话默认已改用 Claude Code 默认提示词`);
+    }
+  }, [activeSessionId, sessionsData.preferences, systemPrompts, setToast]);
+
+  const selectedSystemPrompt: SessionPromptSummary | undefined = activeSessionId
+    ? sessionSummary?.systemPrompt
+    : draftSystemPromptId
+      ? (systemPrompts?.prompts.find((item) => item.id === draftSystemPromptId) ?? {
+          id: draftSystemPromptId,
+          kind: 'preset',
+        })
+      : undefined;
+
+  // Another window edited the library: a draft explicitly pointing at a prompt
+  // that no longer exists clears the pick and follows the configured default
+  // instead of failing the first run.
+  useEffect(() => {
+    if (!systemPrompts || activeSessionId || draftSystemPromptPick === undefined) return;
+    if (draftSystemPromptPick === 'claude_code' || draftSystemPromptPick === 'none') return;
+    if (systemPrompts.prompts.some((prompt) => prompt.id === draftSystemPromptPick)) return;
+    setDraftSystemPromptPick(undefined);
+    saveDraftSystemPromptId(undefined);
+    if (!systemPrompts.corrupt) setToast(t`原提示词已被删除，已改用默认提示词`);
+  }, [activeSessionId, draftSystemPromptPick, systemPrompts, setToast]);
+
+  // Drop the optimistic pick once the session summary echoes it, so another
+  // window's later change is not pinned by this one.
+  useEffect(() => {
+    if (!activeSessionId) return;
+    const override = sessionEffortOverrides[activeSessionId];
+    if (!override || override.pending) return;
+    if ((sessionSummary?.preferredEffort ?? null) !== override.value) return;
+    setSessionEffortOverrides((current) => {
+      if (current[activeSessionId]?.value !== override.value) return current;
+      const next = { ...current };
+      delete next[activeSessionId];
+      return next;
+    });
+  }, [activeSessionId, sessionEffortOverrides, sessionSummary?.preferredEffort]);
+
+  /**
+   * A live edit-and-resend run owns the tail of the conversation: the old
+   * branch after the edited row is hidden until the transcript follows the new
+   * branch. `editAnchor` is set for as long as that run (or a later run in the
+   * same session) is known to this window.
+   */
+  const editAnchor = useMemo(() => editAnchorForSession(runsState, activeSessionId), [runsState, activeSessionId]);
+
+  const items: Item[] = useMemo(() => {
+    const detailItems = detail?.items ?? [];
+    if (!editAnchor) return mergeItems(detailItems, viewRun?.items ?? []);
+    const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
+    const trimmed = base !== detailItems;
+    const live = trimmed
+      ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
+      : (viewRun?.items ?? []);
+    // Same text, different row: during an anchor only the id distinguishes the
+    // replacement prompt from the one it replaced.
+    return mergeItems(base, live, { userDedupe: 'id' });
+  }, [detail, viewRun, editAnchor, runsState, activeSessionId]);
+
+  /**
+   * Turn metadata by id. The transcript is authoritative once it has the row;
+   * a live run has not been written yet, so the run itself supplies the open
+   * turn's start and the streamed duration.
+   */
+  const turnsById = useMemo(() => {
+    const map = new Map<string, TurnInfo>();
+    for (const turn of detail?.turns ?? []) map.set(turn.id, turn);
+    const liveId = viewRun
+      ? [...viewRun.items].reverse().find((item) => item.kind === 'user' && item.turnId)?.turnId
+      : undefined;
+    if (viewRun && liveId) {
+      const known = map.get(liveId);
+      // The turn's own start, never the run's: a message sent after the last
+      // turn ended opens a new turn inside the same run. When the server has
+      // not named it (older server, a snapshot without it), leave the clock
+      // without an origin rather than borrowing the run's start.
+      const liveStartedAt = liveTurnStartedAt(viewRun.turnStartedAt);
+      map.set(liveId, {
+        id: liveId,
+        startedAt: known?.startedAt ?? liveStartedAt,
+        endedAt: viewRun.ended ? (known?.endedAt ?? serverNowIso()) : (known?.endedAt ?? null),
+        ...(known?.durationMs !== undefined ? { durationMs: known.durationMs } : {}),
+        // A paused turn shows its finished digest, not a live clock, so its
+        // banked activity is what the line reports. Waiting on background
+        // work is not working time.
+        ...(viewRun.paused && viewRun.turnActiveMs !== undefined ? { durationMs: viewRun.turnActiveMs } : {}),
+        ...(viewRun.ended && viewRun.durationMs !== undefined ? { durationMs: viewRun.durationMs } : {}),
+        ...(known?.aborted || ((viewRun.ended || viewRun.paused) && viewRun.aborted) ? { aborted: true } : {}),
+        ...(known?.shutdown ? { shutdown: true } : {}),
+        ...(known?.changes ? { changes: known.changes } : {}),
+        source: known?.source ?? 'span',
+      });
+    }
+    return map;
+  }, [detail, viewRun]);
+  useLayoutEffect(() => {
+    // A conversation the reader has already been in returns to where they
+    // left it; one opened for the first time starts at its newest row. The
+    // position lives in memory (`state/viewState.ts`), so a restart starts
+    // every conversation at the bottom again while panel layout survives.
+    //
+    // On a phone the transcript unmounts behind the list, so re-opening the
+    // same conversation must run this again: `activeSessionId` alone does not
+    // change, and the new scroller would otherwise start at the top.
+    // An anchor from a request that was in flight belongs to the old mount and
+    // must not drag the re-opened transcript back to it.
+    releaseOlderAnchor();
+    olderFillKeyRef.current = null;
+    autoOlderKeyRef.current = null;
+    // A destination belongs to the transcript being replaced.
+    cancelDestination();
+    if (isMobile && !mobileChatOpen) return;
+    // A queued anchor measurement belongs to the transcript being replaced.
+    if (captureFrameRef.current !== null) {
+      cancelAnimationFrame(captureFrameRef.current);
+      captureFrameRef.current = null;
+    }
+    const saved = activeSessionId ? readSessionView(activeSessionId) : undefined;
+    // Absence means the reader was following the newest row; presence is a
+    // real reading position saved only after a gesture left the bottom.
+    restoreRef.current = saved ?? null;
+    // The previous conversation's new-content count says nothing about this one.
+    newSinceRef.current = null;
+    setNewContentCount(0);
+    if (restoreRef.current) {
+      pendingBottomRef.current = false;
+      stickRef.current = false;
+    } else {
+      pendingBottomRef.current = true;
+      stickRef.current = true;
+    }
+    // The previous conversation's position says nothing about this one.
+    lastScrollTopRef.current = 0;
+    ackTopRef.current = 0;
+    // Switching tabs unmounts the scroller without changing the session, so
+    // the remembered row has to be read again when the transcript comes back.
+  }, [activeSessionId, isMobile, mobileChatOpen, transcriptVisible, releaseOlderAnchor, cancelDestination]);
+
+  const timeline = displayPreferences.timeline;
+  // Internal events are transcript bookkeeping, not conversation. They are
+  // always delivered (the toggle is instant) and filtered out of the timeline
+  // unless the reader asks for them.
+  const visibleItems = useMemo(
+    () => (displayPreferences.showInternalEvents ? items : items.filter((item) => item.kind !== 'internal')),
+    [items, displayPreferences.showInternalEvents],
+  );
+  itemsRef.current = visibleItems;
+  // Derive the new-row count from the anchor and the current list. A live row
+  // becoming its transcript copy changes ids; an incrementing counter would
+  // keep counting from a row that no longer exists. Restored sessions start
+  // from the first tail they render.
+  useEffect(() => {
+    if (stickRef.current) {
+      newSinceRef.current = null;
+      setNewContentCount(0);
+      return;
+    }
+    if (!newSinceRef.current) newSinceRef.current = tailAnchorOf(visibleItems);
+    setNewContentCount(countNewContent(visibleItems, newSinceRef.current));
+  }, [visibleItems]);
+
+  // Tool calls that own a subagent or a background task render as a status row
+  // in the timeline. Both lists are already loaded for the right panel, so the
+  // chat and the panel always describe the same object.
+  const activities = useMemo(
+    () => buildSessionActivities(visibleItems, subagents, sessionTasks),
+    [visibleItems, subagents, sessionTasks],
+  );
+
+  const openTurnReview = useCallback(
+    (turnId: string, filePath?: string, agentId?: string) => {
+      openRight();
+      setRsbIntent({
+        kind: 'changes',
+        nonce: Date.now(),
+        turnId,
+        ...(filePath ? { filePath } : {}),
+        ...(agentId ? { agentId } : {}),
+      });
+    },
+    [openRight],
+  );
+
+  const previewTurnDiff = useCallback(
+    (turnId: string, filePath: string) => {
+      if (!activeSessionId) return Promise.resolve(null);
+      return api.turnDiff(activeSessionId, turnId, filePath);
+    },
+    [activeSessionId],
+  );
+
+  const openActivity = useCallback(
+    (activity: TurnActivity) => {
+      const wasVisible = rightVisible;
+      const targetId = activity.agentId ?? activity.task?.taskId ?? null;
+      openRight();
+      setRsbIntent({
+        kind: 'tasks',
+        nonce: Date.now(),
+        /* A row opens or switches to its own detail; only a second click on
+           the same row collapses the panel. */
+        toggle: wasVisible && Boolean(targetId),
+        ...(activity.kind === 'agent' && activity.agentId
+          ? { agentId: activity.agentId }
+          : activity.task
+            ? { taskId: activity.task.taskId }
+            : {}),
+      });
+    },
+    [openRight, rightVisible],
+  );
+
+  const renderEntries = useMemo(() => groupTurns(visibleItems, turnsById), [visibleItems, turnsById]);
+
+  // The user's next prompt tells a wrap-up card whether its question was
+  // answered (and which option was chosen).
+  const followUpByEntry = useMemo(() => {
+    const map = new Map<number, string>();
+    let next: string | null = null;
+    for (let index = renderEntries.length - 1; index >= 0; index -= 1) {
+      if (next !== null) map.set(index, next);
+      const entry = renderEntries[index];
+      if (entry?.kind === 'single' && entry.item.kind === 'user') next = entry.item.text;
+    }
+    return map;
+  }, [renderEntries]);
+
+  // A cancelled turn normally renders its own annotation inside TurnView. A
+  // turn stopped before any assistant row has no TurnView (groupTurns only
+  // opens a turn once process exists), so annotate its last prompt row instead
+  // and keep the stop visible.
+  const cancelledPromptIds = useMemo(() => {
+    const turnEntryIds = new Set(
+      renderEntries.flatMap((entry) => (entry.kind === 'turn' && entry.turnId ? [entry.turnId] : [])),
+    );
+    const lastPrompt = new Map<string, string>();
+    for (const item of visibleItems) {
+      if (item.kind === 'user' && item.turnId && turnsById.get(item.turnId)?.aborted === true) {
+        lastPrompt.set(item.turnId, item.id);
+      }
+    }
+    const ids = new Set<string>();
+    for (const [turnId, itemId] of lastPrompt) {
+      if (!turnEntryIds.has(turnId)) ids.add(itemId);
+    }
+    return ids;
+  }, [renderEntries, visibleItems, turnsById]);
+
+  // Bookkeeping rows between turns form one tight log instead of inheriting
+  // the conversation's 17px gap between every pair.
+  const renderRows = useMemo(() => {
+    type Row =
+      | { kind: 'entry'; key: string; entry: RenderEntry; index: number }
+      | { kind: 'internal'; key: string; items: Extract<Item, { kind: 'internal' }>[] };
+    // A turn's key must survive an older page prepending rows to it; see
+    // `rowKey`. Duplicate turn ids fall back to the entry id.
+    const turnCounts = new Map<string, number>();
+    for (const entry of renderEntries) {
+      if (entry.kind === 'turn' && entry.turnId) {
+        turnCounts.set(entry.turnId, (turnCounts.get(entry.turnId) ?? 0) + 1);
+      }
+    }
+    const rows: Row[] = [];
+    renderEntries.forEach((entry, index) => {
+      if (entry.kind === 'single' && entry.item.kind === 'internal') {
+        const last = rows[rows.length - 1];
+        if (last?.kind === 'internal') {
+          last.items.push(entry.item);
+          return;
+        }
+        rows.push({ kind: 'internal', key: entry.item.id, items: [entry.item] });
+        return;
+      }
+      rows.push({
+        kind: 'entry',
+        key: rowKey(entry, turnCounts),
+        entry,
+        index,
+      });
+    });
+    return rows;
+  }, [renderEntries]);
+
+  const jumpToItem = useCallback(
+    (itemId: string) => {
+      const root = scrollRef.current;
+      if (!root) return;
+      const item = items.find((entry) => entry.id === itemId);
+      if (!item) return;
+      // A rail click is the reader leaving the tail. The jump owns the
+      // viewport until it settles: the stream must not pin the transcript back
+      // underneath it, and a pending session landing must not either.
+      restoreRef.current = null;
+      pendingBottomRef.current = false;
+      stickRef.current = false;
+      newSinceRef.current = tailAnchorOf(itemsRef.current);
+      setNewContentCount(0);
+      const seq = beginDestination('jump');
+      // A page fetched for the old reading position is stale, and its anchor
+      // must not fight the jump corrections.
+      releaseOlderAnchor();
+      sessionsData.discardOlder();
+      // A fill dropped by the jump must be allowed to start again once the
+      // destination is reached and the window still lacks a buffer.
+      autoOlderKeyRef.current = null;
+      olderFillKeyRef.current = null;
+
+      const selector = `[data-item-id="${CSS.escape(itemId)}"]`;
+      // A user divider inside a folded turn still renders (foldableGroup never
+      // folds it), but a tick can name a row the loaded window no longer
+      // renders (filtered internal rows, an edit window). The turn's own row is
+      // the guaranteed fallback, so a tick always has somewhere to land.
+      const turnId = 'turnId' in item ? item.turnId : undefined;
+      const turnSelector = turnId ? `[data-turn-id="${CSS.escape(turnId)}"]` : null;
+      const align = (behavior: ScrollBehavior): boolean => {
+        let node = root.querySelector<HTMLElement>(selector);
+        let fellBack = false;
+        if (!node && turnSelector) {
+          node = root.querySelector<HTMLElement>(turnSelector);
+          fellBack = node !== null;
+        }
+        if (!node) return false;
+        // Park the prompt just below the viewport top instead of centring it:
+        // the rail's "current" line is 40px down, so centring made every jump
+        // highlight the previous question. A folded turn lands on its header.
+        const anchor = fellBack ? (node.querySelector<HTMLElement>('.turn-digest') ?? node) : node;
+        const delta = anchor.getBoundingClientRect().top - root.getBoundingClientRect().top - NAV_JUMP_TOP_OFFSET_PX;
+        if (behavior === 'smooth') {
+          writeViewport(root, Math.max(0, root.scrollTop + delta), 'smooth');
+        } else if (Math.abs(delta) > 1) {
+          // Off-screen rows carry a placeholder height (`content-visibility:
+          // auto`); rows that lay out while the smooth scroll travels move the
+          // target. Re-measure and correct once the scroll settles.
+          writeViewport(root, root.scrollTop + delta);
+        }
+        return true;
+      };
+
+      let cancelled = false;
+      const timers: number[] = [];
+      /** Stop the loop; the offset stays wherever the destination left it. */
+      const detach = () => {
+        cancelled = true;
+        for (const timer of timers) window.clearTimeout(timer);
+        timers.length = 0;
+        root.removeEventListener('wheel', onUserIntent);
+        root.removeEventListener('touchstart', onUserIntent);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+      /** A newer destination owns the offset; this one is only stale. */
+      const superseded = () => !ownsDestination(seq);
+      const cancel = () => {
+        detach();
+        cancelDestination(seq);
+      };
+      const finish = () => {
+        detach();
+        endDestination(seq);
+      };
+      // A deliberate scroll during the flight wins; never snap the reader back.
+      const onUserIntent = () => cancel();
+      const onKeyDown = (event: KeyboardEvent) => {
+        // Typing in the composer is not a navigation intent; only the keys a
+        // reader uses to move the transcript cancel the jump.
+        const target = event.target;
+        if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) {
+          return;
+        }
+        if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+          return;
+        }
+        cancel();
+      };
+      const settle = () => {
+        if (cancelled || superseded()) return cancel();
+        let pass = 0;
+        const correct = () => {
+          if (cancelled || superseded()) return cancel();
+          align('auto');
+          pass += 1;
+          if (pass < 3) timers.push(window.setTimeout(correct, 80));
+          else finish();
+        };
+        correct();
+      };
+      // Poll for the smooth scroll to stop instead of listening for
+      // `scrollend`: that event can still arrive from an earlier scroll and
+      // would run the correction before this jump has moved at all.
+      let lastTop = root.scrollTop;
+      let still = 0;
+      let polls = 0;
+      const poll = () => {
+        if (cancelled || superseded()) return cancel();
+        const top = root.scrollTop;
+        if (Math.abs(top - lastTop) < 1) still += 1;
+        else still = 0;
+        lastTop = top;
+        polls += 1;
+        if (still >= 2 || polls >= 15) return settle();
+        timers.push(window.setTimeout(poll, 100));
+      };
+
+      root.addEventListener('wheel', onUserIntent, { passive: true });
+      root.addEventListener('touchstart', onUserIntent, { passive: true });
+      window.addEventListener('keydown', onKeyDown);
+
+      window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        if (superseded()) return cancel();
+        if (!align('smooth')) {
+          // The row mounts a frame later (a turn just folded or unfolded).
+          timers.push(
+            window.setTimeout(() => {
+              if (cancelled) return;
+              if (superseded()) return cancel();
+              align('smooth');
+            }, 120),
+          );
+        }
+        lastTop = root.scrollTop;
+        timers.push(window.setTimeout(poll, 160));
+      });
+    },
+    [
+      items,
+      beginDestination,
+      cancelDestination,
+      endDestination,
+      ownsDestination,
+      releaseOlderAnchor,
+      sessionsData.discardOlder,
+      writeViewport,
+    ],
+  );
+
+  const running = Boolean(viewRun && !viewRun.ended);
+  streamingRef.current = running;
+  // A run paused on background work still owns its session — a new message
+  // steers into it — but the model is not working: the turn is over and only
+  // the tasks the CLI keeps alive remain.
+  const paused = Boolean(viewRun && !viewRun.ended && viewRun.paused);
+  const working = running && !paused;
+  // `running` on the summary also covers sessions owned by a terminal CLI,
+  // a desktop app or another Hermit; only Hermit runs have a live run state.
+  // External turns accept messages through the queue.
+  const externalRunningSource = sessionSummary?.runningSource;
+  // Any writer that is not Hermit itself. The server names it whenever the
+  // summary is `running` or `held` (at worst `external`), so these two flags
+  // only ever read the summary's own booleans: `busy` is generating, `held`
+  // is the whole open turn, waiting on the reader included.
+  const externalOwner = externalRunningSource === 'hermit' ? undefined : externalRunningSource;
+  const externalBusy = Boolean(activeSessionId && !running && externalOwner && sessionSummary?.running);
+  // The turn is still open — being worked on, or a CLI blocked on a permission
+  // or question prompt. The transcript fold follows this: `working` already
+  // excludes a run paused on background tasks (its reply is done, the wake-up
+  // turn is a new one), and `held` covers the CLI waiting on the reader.
+  const externalHeld = Boolean(
+    activeSessionId && !running && externalOwner && (sessionSummary?.held ?? sessionSummary?.running),
+  );
+  // Held, but not generating: an interactive CLI is blocked on the reader.
+  // The turn stays live (and its fold must not close), yet "运行中" would be
+  // wrong and the pending question cannot be answered here.
+  const externalWaiting = Boolean(!running && sessionSummary && isExternalWaiting(sessionSummary));
+  // The one question the external CLI is blocked on. Only the last question
+  // counts: an older unanswered call (interrupted before its result landed)
+  // must not borrow the current wait. TurnView further limits it to the live
+  // turn; standalone rows limit it to the last rendered entry.
+  const pendingQuestionId = useMemo(
+    () => (externalWaiting ? lastOpenQuestionId(items) : null),
+    [externalWaiting, items],
+  );
+  const turnLive = working || externalHeld;
+  // `sdk-ts` only says the Agent SDK started the writer; Hermit is one such
+  // app among many, so anything we cannot name stays a generic external session.
+  const externalLabel =
+    externalRunningSource === 'desktop'
+      ? t`Claude Desktop 正在运行`
+      : externalRunningSource === 'terminal'
+        ? t`终端正在运行`
+        : t`外部会话正在运行`;
+  // Shown as a note under the step, so the step itself keeps the room.
+  const externalSourceName =
+    externalRunningSource === 'desktop'
+      ? 'Claude Desktop'
+      : externalRunningSource === 'terminal'
+        ? t`外部终端`
+        : t`外部会话`;
+  // A run that has not produced an assistant row yet has no turn to render,
+  // so the transcript would show nothing while the model is thinking. Give
+  // that gap its own status line; once rows arrive the turn owns it.
+  const lastRenderedEntry = renderEntries[renderEntries.length - 1];
+  const showRunningIndicator = (working || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
+  const runningStartedAt = viewRun
+    ? liveTurnStartedAt(viewRun.turnStartedAt)
+    : (detail?.turns?.[detail.turns.length - 1]?.startedAt ?? null);
+  const totalPendingCount = totalPending(runsState);
+
+  const pendingCounts = useMemo(
+    () =>
+      pendingCountsForSessions(
+        runsState,
+        sessionsData.sessions.map((session) => session.id),
+      ),
+    [runsState, sessionsData.sessions],
+  );
+
+  const queueSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
+  const queueStateKey = queueKey(queueSessionId, viewRun?.runId ?? null);
+  const queue = queueStateKey ? (runsState.queues[queueStateKey] ?? null) : null;
+
+  const queuedCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const [key, state] of Object.entries(runsState.queues)) {
+      if (!key.startsWith('s:') || state.items.length === 0) continue;
+      counts[key.slice(2)] = state.items.length;
+    }
+    return counts;
+  }, [runsState.queues]);
+
+  // The spinner means the model is working, not that a process is alive: a
+  // run paused on background tasks is idle in the list, as in the CLI.
+  const runningSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const session of sessionsData.sessions) {
+      if (session.running) ids.add(session.id);
+    }
+    for (const run of Object.values(runsState.runs)) {
+      if (!run.ended && !run.paused && run.sessionId) ids.add(run.sessionId);
+    }
+    return ids;
+  }, [sessionsData.sessions, runsState.runs]);
+
+  // The activity view is rebuilt from the same source list; `nowMs` is read at
+  // render time so a list refresh crossing midnight lands in the right group.
+  // It lives here, not in the Sidebar, so the number slots resolve against
+  // exactly the rows the window is showing.
+  const activitySections = useMemo(
+    () =>
+      buildActivitySections({
+        projects: sessionsData.projects,
+        sessions: sessionsData.sessions,
+        runningSessionIds,
+        nowMs: serverNowMs(),
+        timeZone: serverTimeZone(),
+      }),
+    [sessionsData.projects, sessionsData.sessions, runningSessionIds],
+  );
+
+  /**
+   * The order navigation follows: the list the sidebar is showing. Badges,
+   * notifications and unread clearing keep using `sidebarSessionOrder`, which
+   * also contains conversations the activity view hides (older than 7 days).
+   */
+  const activeViewSessionOrder = useMemo(
+    () => (sidebarMode === 'activity' ? activitySessionOrder(activitySections) : sidebarSessionOrder),
+    [sidebarMode, activitySections, sidebarSessionOrder],
+  );
+
+  // Holding the row's modifier reveals its slot number. The labels follow the
+  // same effective bindings the handlers use, so a rebinding still matches.
+  const sessionNumberHintState = useSessionNumberHints(primaryNumberTarget, shortcutState);
+  const sessionShortcutHints = useMemo(() => {
+    const hints = new Map<string, string>();
+    activeViewSessionOrder.slice(0, 9).forEach((session, index) => {
+      const label = sessionNumberHintState.labels[index];
+      if (label) hints.set(session.id, label);
+    });
+    return hints;
+  }, [activeViewSessionOrder, sessionNumberHintState.labels]);
+
+  // A paused run still owns its session: it must be force-stopped before the
+  // session can be deleted, even though it is not shown as running.
+  const busySessionIds = useMemo(() => {
+    const ids = new Set(runningSessionIds);
+    for (const run of Object.values(runsState.runs)) {
+      if (!run.ended && run.sessionId) ids.add(run.sessionId);
+    }
+    return ids;
+  }, [runningSessionIds, runsState.runs]);
+
+  // What each running session is doing, for the phone list's second line. The
+  // map is rebuilt from run state on every event; keep its identity when the
+  // texts are unchanged so list memoization is not defeated by a new Map.
+  const activityMapRef = useRef<Map<string, string> | null>(null);
+  const sessionActivity = useMemo(() => {
+    const next = sessionActivities(runsState);
+    // A session Hermit does not run has no live item stream in this window.
+    // The server derives its newest step from the transcript tail, and that
+    // is the best second line available — not the last message of the turn.
+    for (const session of sessionsData.sessions) {
+      if (next.has(session.id) || session.running !== true || session.turnEnded) continue;
+      const activity = session.activity;
+      if (!activity) continue;
+      const text = activityLabel(activity);
+      if (text) next.set(session.id, text);
+    }
+    const previous = activityMapRef.current;
+    if (previous && sameSessionActivities(previous, next)) return previous;
+    activityMapRef.current = next;
+    return next;
+  }, [runsState, sessionsData.sessions]);
+  // Steps that flash past would make the row unreadable; the dwell buffer
+  // keeps each one visible long enough to be seen, and drops the ones that
+  // only lasted a moment.
+  const displayedActivity = useDwelledActivity(sessionActivity);
+
+  const projectName = useMemo(() => {
+    const project = projectForPath(sessionsData.projects, cwd);
+    return project?.name || baseName(cwd);
+  }, [sessionsData.projects, cwd]);
+
+  useEffect(() => {
+    if (!cwd) {
+      setCapabilities(null);
+      return;
+    }
+    let cancelled = false;
+    setCapabilities(null);
+    void api
+      .capabilities(cwd, { warm: true })
+      .then((result) => {
+        if (!cancelled) setCapabilities(result);
+      })
+      .catch(() => {
+        if (!cancelled) setCapabilities(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [cwd]);
+
+  useEffect(() => {
+    if (sessionsData.loading) return;
+    // A project whose folder is gone can still be browsed for its history,
+    // but it must not become the default for a new conversation.
+    const firstUsable = sessionsData.projects.find((project) => project.exists !== false);
+    if (!activeProjectPath) {
+      if (firstUsable) setActiveProjectPath(firstUsable.path);
+      return;
+    }
+    if (!projectForPath(sessionsData.projects, activeProjectPath)) {
+      if (firstUsable) setActiveProjectPath(firstUsable.path);
+    }
+  }, [sessionsData.loading, sessionsData.projects, activeProjectPath]);
+
+  useEffect(() => {
+    const summary = detail?.summary;
+    if (!summary) return;
+    if (summary.projectPath !== activeProjectRef.current) {
+      setActiveProjectPath(summary.projectPath);
+    }
+  }, [detail?.summary.id, detail?.summary.permissionMode]);
+
+  useEffect(() => {
+    const missing = sessionsData.missingSessionId;
+    if (!missing) return;
+    if (activeSessionRef.current !== missing) {
+      sessionsData.clearMissing();
+      return;
+    }
+    // A fresh session's jsonl is materialized lazily, after init. A 404 while
+    // that run is alive is a write race, not a deleted session.
+    const live = Object.values(runsRef.current.runs).some((run) => !run.ended && run.sessionId === missing);
+    if (retryMissingDetail(missing, live)) {
+      sessionsData.clearMissing();
+      return;
+    }
+    const known = sessionsData.sessions.some((session) => session.id === missing);
+    if (!known) {
+      activeSessionRef.current = null;
+      setActiveSessionId(null);
+      setDraftSystemPromptPick(undefined);
+      saveDraftSystemPromptId(undefined);
+      setToast(t`会话不存在或已被删除`);
+    } else {
+      setToast(t`会话暂时无法加载，请稍后重试`);
+    }
+    sessionsData.clearMissing();
+  }, [sessionsData.missingSessionId, sessionsData.sessions, retryMissingDetail]);
+
+  // Stop retrying once the transcript on screen is the session we were waiting
+  // for, or after the user moved to another conversation.
+  useEffect(() => {
+    const retry = missingRetryRef.current;
+    if (!retry.id) return;
+    const loaded = sessionsData.detail?.summary.id === retry.id;
+    if (!loaded && retry.id === activeSessionId) return;
+    if (retry.timer) window.clearTimeout(retry.timer);
+    missingRetryRef.current = { id: '', attempt: 0, timer: null };
+  }, [activeSessionId, sessionsData.detail?.summary.id]);
+
+  useEffect(
+    () => () => {
+      const retry = missingRetryRef.current;
+      if (retry.timer) window.clearTimeout(retry.timer);
+    },
+    [],
+  );
+
+  /**
+   * Ids this client knows about but the sidebar does not show: archived
+   * conversations, and conversations whose project was removed. They must not
+   * hold the badge hostage — a number pointing at nothing is worse than none.
+   */
+  const invisibleIds = useMemo(
+    () =>
+      invisibleSessionIds(
+        sessionsData.sessions.map((session) => session.id),
+        sidebarSessionOrder.map((session) => session.id),
+      ),
+    [sessionsData.sessions, sidebarSessionOrder],
+  );
+  invisibleIdsRef.current = invisibleIds;
+
+  // The server owns the mark; every window and device derives the same set.
+  const unreadSessionIds = useMemo(
+    () => new Set(sessionsData.sessions.filter((session) => session.unreadAt).map((session) => session.id)),
+    [sessionsData.sessions],
+  );
+
+  // Attention = conversations waiting for an answer + conversations that
+  // finished while the user was elsewhere. It drives the Dock badge and the
+  // tab-title prefix; the set semantics live in `state/attention.ts`.
+  const attentionIds = useMemo(
+    () =>
+      attentionSessionIds({
+        sessions: sessionsData.sessions,
+        unread: [...unreadSessionIds],
+        pendingCounts,
+        queuedCounts,
+        running: runningSessionIds,
+        invisible: invisibleIds,
+      }),
+    [sessionsData.sessions, unreadSessionIds, pendingCounts, queuedCounts, runningSessionIds, invisibleIds],
+  );
+  const attentionCount = attentionIds.length;
+
+  // A conversation that leaves the sidebar stops being unread, however it left.
+  // Archive and project removal clear it on the server; this covers the one
+  // case the server cannot see — a project hidden by the current visibility
+  // mode while its transcript keeps being written.
+  const clearingInvisible = useRef(new Set<string>());
+  useEffect(() => {
+    // Before the first list arrives every known id looks invisible; clearing
+    // then would erase marks the user has not seen yet. A partial read-model
+    // list is just as misleading: a session can be present before its project
+    // is, so the sidebar drops it and it would look removed.
+    if (sessionsData.loading || sessionsData.indexBuilding) return;
+    if (sessionsData.projects.length === 0) return;
+    if (invisibleIds.size === 0) return;
+    for (const session of sessionsData.sessions) {
+      if (!session.unreadAt || !invisibleIds.has(session.id)) continue;
+      const key = `${session.id}:${session.unreadAt}`;
+      if (clearingInvisible.current.has(key)) continue;
+      clearingInvisible.current.add(key);
+      void api.setSessionUnread(session.id, false, session.unreadAt).then(
+        () => clearingInvisible.current.delete(key),
+        () => clearingInvisible.current.delete(key),
+      );
+    }
+  }, [
+    invisibleIds,
+    sessionsData.sessions,
+    sessionsData.loading,
+    sessionsData.indexBuilding,
+    sessionsData.projects.length,
+  ]);
+
+  useEffect(() => {
+    const title = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : viewRun ? t`新会话` : '');
+    document.title = attentionCount > 0 ? `(${attentionCount}) ${title || 'Hermit'}` : title || 'Hermit';
+  }, [sessionSummary?.title, provisionalTitle, activeSessionId, viewRun, attentionCount]);
+
+  useEffect(() => {
+    setAttentionBadge(attentionCount);
+  }, [attentionCount]);
+
+  const sendChat = useCallback(
+    (text: string, options?: SendChatOptions) => {
+      const trimmed = text.trim();
+      // A compact turn is the command alone. The draft's images stay in the
+      // composer: sending the command does not consume them.
+      const compactTurn = COMPACT_COMMAND.test(trimmed);
+      const attachments = options?.command || compactTurn ? [] : images;
+      if (!trimmed && attachments.length === 0) return false;
+      const projectPath = activeProjectRef.current;
+      const sessionId = activeSessionRef.current;
+      if (!projectPath) {
+        setToast(t`先选择一个项目`);
+        return false;
+      }
+      if (trimmed === '/branch' || trimmed.startsWith('/branch ')) {
+        if (!sessionId) {
+          setToast(t`先打开一个会话再分叉`);
+          return false;
+        }
+        const title = trimmed.replace(/^\/branch\s*/, '').trim();
+        if (!options?.preserveInput) {
+          setInput('');
+          setImages([]);
+          clearComposerDraft(sessionId);
+          syncDraftPresence(sessionId);
+          composerDirtyRef.current = false;
+        }
+        forkRef.current(title || undefined);
+        return true;
+      }
+      if (trimmed === '/cd' || trimmed.startsWith('/cd ')) {
+        setToast(t`请到底部终端执行 /cd；Hermit 会按新目录自动归类会话`);
+        return false;
+      }
+      const runId = uid();
+      // One uuid, three consumers: the server stamps it on the jsonl user row,
+      // the live echo reuses it as the turn id, and the optimistic bubble below
+      // is the same item.
+      const turnUuid = uid();
+      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      const model = selectedModel ?? undefined;
+      const sent = sendRef.current({
+        type: 'run',
+        runId,
+        sessionId,
+        cwd: projectPath,
+        text: trimmed,
+        uuid: turnUuid,
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(attachments.length > 0 ? { images: attachments.map((image) => image.id) } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+        ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+      });
+      if (!sent) {
+        setToast(t`连接已断开，正在重连，输入已保留`);
+        return false;
+      }
+      dispatch({
+        type: 'local-run',
+        runId,
+        uuid: turnUuid,
+        sessionId,
+        cwd: projectPath,
+        text: trimmed,
+        images: attachments,
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+      });
+      if (!sessionId) {
+        draftRef.current = { runId, cwd: projectPath };
+        setDraftRunId(runId);
+      }
+      followBottomIntent();
+      if (!options?.preserveInput) {
+        setInput('');
+        // A compact turn carried no attachments, so the draft keeps its images.
+        const keptImages = compactTurn && images.length > 0;
+        if (keptImages) {
+          // An images-only draft remains; the sync effect persists it for an
+          // open session, and a new draft has no run-bound effect to do that.
+          if (!sessionId) saveDraft({ text: '', images });
+        } else {
+          setImages([]);
+          if (sessionId) {
+            clearComposerDraft(sessionId);
+            syncDraftPresence(sessionId);
+          } else {
+            clearDraft();
+          }
+        }
+        composerDirtyRef.current = keptImages;
+      }
+      return true;
+    },
+    [
+      chatMode,
+      permissionMode,
+      selectedModel,
+      selectedEffort,
+      images,
+      // Only an explicit pick rides with the send; without one the server
+      // resolves the current new-conversation default when the run starts.
+      draftSystemPromptPick,
+      syncDraftPresence,
+      followBottomIntent,
+    ],
+  );
+
+  sendChatRef.current = sendChat;
+
+  /**
+   * A run the server refused never happened. Drop the optimistic bubble and
+   * put the text back, the way the CLI leaves a rejected prompt in the editor.
+   * Only fills an empty composer so a newer draft wins, and only in the window
+   * that sent it: another window gets the message without a stray draft.
+   */
+  const restoreRejectedRun = useCallback((runId: string, message: string, actions?: ToastContent['actions']) => {
+    const run = runsRef.current.runs[runId];
+    const sent = run?.items.find((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user');
+    // The error can arrive after the user switched conversations; never paste
+    // the rejected text into a different one.
+    const stillViewing = run?.sessionId
+      ? activeSessionRef.current === run.sessionId
+      : draftRef.current?.runId === runId;
+    // A compact turn deliberately keeps the composer's images, so a non-empty
+    // composer no longer means the draft changed after sending. Restore the
+    // text unless the rejected item carried images that are already back.
+    const sentImages = sent?.images ?? [];
+    const canRestore = imagesRef.current.length === 0 || sentImages.length === 0;
+    if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore) {
+      composerDirtyRef.current = true;
+      setInput(sent.text);
+      if (sentImages.length > 0 && imagesRef.current.length === 0) setImages(sentImages);
+    }
+    if (draftRef.current?.runId === runId) {
+      draftRef.current = null;
+      setDraftRunId(null);
+    }
+    setToast({ message, ...(actions ? { actions } : {}) });
+  }, []);
+
+  const repairPromptBinding = useCallback(
+    async (sessionId: string) => {
+      try {
+        await api.clearSessionPromptBinding(sessionId);
+        await sessionsData.refreshList();
+        setToast(t`已清除损坏的提示词绑定，可以重新发送`);
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [sessionsData.refreshList, setToast],
+  );
+
+  const promptRepairActions = useCallback(
+    (code: string | undefined, sessionId: string | null | undefined): ToastContent['actions'] | undefined => {
+      if (!sessionId || !promptBindingNeedsRepair(code)) return undefined;
+      return [
+        {
+          label: code === 'system_prompt_binding_write_failed' ? t`清除写入失败的绑定` : t`清除损坏的绑定`,
+          tone: 'primary',
+          onClick: () => void repairPromptBinding(sessionId),
+        },
+      ];
+    },
+    [repairPromptBinding],
+  );
+
+  const queueCommand = useCallback(
+    (command: string) => {
+      const target = activeSessionRef.current;
+      const current = target ? activeRunForSession(runsState, target) : draftRun;
+      if (current && !current.ended) {
+        queuedCommandRef.current = command;
+        // A command replaces the run, so it takes the background tasks with it;
+        // an interrupt alone would leave the session busy with nothing to run
+        // the command in.
+        sendRef.current({ type: 'abort', runId: current.runId, hard: true });
+        setToast(t`正在停止当前运行，随后执行命令`);
+        return;
+      }
+      sendChatRef.current(command, { preserveInput: true, command: true });
+    },
+    [draftRun, runsState],
+  );
+
+  // Stream deltas are folded into one dispatch per window. 32ms is below what
+  // the eye resolves, and a timer (unlike an animation frame) still fires while
+  // the window is hidden, so a backgrounded tab never holds a half-written row.
+  const pendingDeltas = useRef<ServerMsg[]>([]);
+  const deltaTimer = useRef<number | null>(null);
+  const flushBlockDeltas = useCallback(() => {
+    if (deltaTimer.current !== null) {
+      window.clearTimeout(deltaTimer.current);
+      deltaTimer.current = null;
+    }
+    const messages = pendingDeltas.current;
+    if (messages.length === 0) return;
+    pendingDeltas.current = [];
+    dispatch({ type: 'events', messages });
+  }, []);
+
+  const handleServerMessage = useCallback(
+    (message: ServerMsg) => {
+      // Stream deltas are the only per-token traffic. Fold one frame window
+      // into one reducer action; every other message flushes the queue first,
+      // so a batch never overtakes a tool input, a block end or a turn end.
+      if (message.type === 'block_delta') {
+        pendingDeltas.current.push(message);
+        if (deltaTimer.current === null) {
+          deltaTimer.current = window.setTimeout(() => {
+            deltaTimer.current = null;
+            flushBlockDeltas();
+          }, DELTA_FLUSH_MS);
+        }
+        return;
+      }
+      flushBlockDeltas();
+      if (message.type === 'hello') {
+        syncServerClock(message.serverTime, message.timeZone);
+        dispatch({ type: 'hello', message });
+        if (message.preferences) sessionsData.applyServerPreferences(message.preferences, 'hello');
+        // Anything that changed while the socket was down (a phone paired,
+        // left, or was revoked) is only known now.
+        setDevicesRevision((value) => value + 1);
+        void sessionsData.refreshList();
+        // Another window may have edited the prompt library while the socket
+        // was down; the picker must show the current list.
+        void refreshSystemPrompts();
+        // Reconnected: catch up on what was written while the socket was down
+        // instead of reloading a transcript that is almost all unchanged.
+        if (activeSessionRef.current) {
+          void sessionsData.refreshDetail();
+          // The detail carries the transcript and task records, not the
+          // subagent list. That list refreshes on SDK events, and every one
+          // of them was missed while the socket was down.
+          setSubagentVersion((value) => value + 1);
+        }
+        const interrupted = message.interrupted ?? [];
+        if (interrupted.some((entry) => entry.sessionId === activeSessionRef.current)) {
+          setToast(t`上次生成因服务端重启中断`);
+        }
+        return;
+      }
+      if (message.type === 'preferences_changed') {
+        sessionsData.applyServerPreferences(message.preferences, 'external');
+        return;
+      }
+      if (message.type === 'system_prompts_update') {
+        // Only written through a healthy store, so `corrupt` no longer applies.
+        // Invalidate any GET that was already in flight when this write landed.
+        systemPromptsSeqRef.current += 1;
+        setSystemPrompts({ backend: 'claude-code', prompts: message.prompts });
+        return;
+      }
+      if (message.type === 'claude_settings_changed') {
+        // A settings file can add, remove or rename models without a turn, and
+        // CLI-facing editors write it outside Hermit. Re-read the
+        // capabilities for the project on screen so the model menu does not
+        // wait for the next init.
+        const project = activeProjectRef.current;
+        const affectsModels = message.scope === 'user' || (message.cwd !== null && message.cwd === project);
+        if (project && affectsModels) {
+          void api
+            .capabilities(project, { warm: true, refresh: true })
+            .then((result) => {
+              if (activeProjectRef.current === project) setCapabilities(result);
+            })
+            .catch(() => {
+              // The old list stays usable; the next run's init retries.
+            });
+        }
+        // Another tab (or the CLI-facing editor) wrote a settings file; the
+        // settings page refetches the merged view instead of polling. This tab's
+        // own writes are skipped: it already applied the result, and re-reading
+        // would re-run the resolver (and a broken file's probe) for nothing.
+        if (message.origin === clientId) return;
+        setSettingsRevision((value) => value + 1);
+        return;
+      }
+      if (message.type === 'devices_changed') {
+        // Pairing, rename, revoke, a socket opening or closing: the settings
+        // page refetches its list instead of polling or asking for a refresh.
+        setDevicesRevision((value) => value + 1);
+        return;
+      }
+      if (message.type === 'queue_ack') {
+        const pending = pendingInterjects.current.get(message.clientId);
+        pendingInterjects.current.delete(message.clientId);
+        if (message.error) {
+          if (pending) {
+            composerDirtyRef.current = true;
+            setInput(pending.text);
+            setImages(pending.images);
+          }
+          const actions = promptRepairActions(message.code, message.sessionId);
+          setToast({
+            message: errorText(message.code, message.error, message.detail),
+            ...(actions ? { actions } : {}),
+          });
+        }
+        return;
+      }
+      if (message.type === 'run_interrupted') {
+        dispatch({ type: 'event', message });
+        if (activeSessionRef.current === message.sessionId) {
+          setToast(t`上次生成因服务端重启中断`);
+        }
+        return;
+      }
+      if (message.type === 'subagents_changed') {
+        // Another app owns this session and wrote a subagent transcript; this
+        // instance sees no SDK events for it. Refetch only the open list.
+        if (message.sessionId === activeSessionRef.current) {
+          setSubagentVersion((value) => value + 1);
+        }
+        return;
+      }
+      if (message.type === 'session_mode') {
+        // The server owns the mode; patch the cached summary before the run
+        // reducer so the composer effect never falls back to a stale value.
+        sessionsData.patchSessionLocal(message.sessionId, {
+          permissionMode: message.permissionMode,
+          planBaseMode: message.planBaseMode ?? null,
+        });
+        dispatch({ type: 'event', message });
+        return;
+      }
+      if (message.type === 'sessions_changed') {
+        setSessionsRevision((value) => value + 1);
+        void sessionsData.refreshList();
+        const active = activeSessionRef.current;
+        // Empty ids mean the server saw an external write it cannot attribute
+        // to one session (a terminal CLI): refresh whatever is open. Otherwise
+        // only the listed sessions changed, and only the open one is displayed.
+        if (active && (message.ids.length === 0 || message.ids.includes(active))) {
+          void sessionsData.refreshDetail(active);
+        }
+        return;
+      }
+      if (message.type === 'session_deleted') {
+        dispatch({ type: 'event', message });
+        clearComposerDraft(message.sessionId);
+        syncDraftPresence(message.sessionId);
+        if (activeSessionRef.current === message.sessionId) {
+          activeSessionRef.current = null;
+          setActiveSessionId(null);
+          setDraftSystemPromptPick(undefined);
+          saveDraftSystemPromptId(undefined);
+          setToast(t`当前会话已被删除`);
+        }
+        void sessionsData.refreshList();
+        return;
+      }
+      if (message.type === 'side_started') {
+        setSideChats((prev) => {
+          const current = prev[message.sessionId];
+          if (!current || current.activeRequestId !== message.requestId) return prev;
+          return { ...prev, [message.sessionId]: { ...current, pending: true } };
+        });
+        return;
+      }
+      if (message.type === 'side_delta') {
+        setSideChats((prev) => {
+          let changed = false;
+          const next: Record<string, SideChatState> = { ...prev };
+          for (const [sessionId, chat] of Object.entries(prev)) {
+            if (chat.activeRequestId !== message.requestId) continue;
+            next[sessionId] = {
+              ...chat,
+              messages: chat.messages.map((entry) =>
+                entry.id === message.requestId ? { ...entry, text: entry.text + message.text } : entry,
+              ),
+            };
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+        return;
+      }
+      if (message.type === 'side_done') {
+        setSideChats((prev) => {
+          let changed = false;
+          const next: Record<string, SideChatState> = { ...prev };
+          for (const [sessionId, chat] of Object.entries(prev)) {
+            if (chat.activeRequestId !== message.requestId) continue;
+            next[sessionId] = {
+              ...chat,
+              pending: false,
+              activeRequestId: null,
+              messages: chat.messages.map((entry) =>
+                entry.id === message.requestId
+                  ? {
+                      ...entry,
+                      text: message.text || entry.text,
+                      ...(message.error
+                        ? {
+                            error: message.error,
+                            ...(message.code ? { code: message.code } : {}),
+                            ...(message.detail ? { detail: message.detail } : {}),
+                          }
+                        : {}),
+                    }
+                  : entry,
+              ),
+            };
+            changed = true;
+          }
+          return changed ? next : prev;
+        });
+        return;
+      }
+      if (message.type === 'subagent_event') {
+        if (!message.sessionId || message.sessionId === activeSessionRef.current) {
+          setSubagentVersion((value) => value + 1);
+        }
+        return;
+      }
+      if (message.type === 'question_resolved') {
+        if (message.runId) answeredQuestionRunsRef.current.add(message.runId);
+        dispatch({ type: 'event', message });
+        return;
+      }
+      if (message.type === 'session_attention') {
+        // An external terminal/desktop CLI finished or is blocked. The server
+        // already marked unread and refreshed the list; this branch only turns
+        // it into a notification. Invisible sessions are dropped outright.
+        const sessionId = message.sessionId;
+        if (invisibleIdsRef.current.has(sessionId)) return;
+        const known = sessionsRef.current.find((session) => session.id === sessionId);
+        const title = known?.title || 'Claude Code';
+        const prefs = devicePrefsRef.current.values.notifications;
+        const { hidden, away } = notificationGate({
+          sessionId,
+          activeSessionId: activeSessionRef.current,
+          view: viewRef.current,
+          transcriptVisible: transcriptVisibleRef.current,
+          documentHidden: document.visibilityState === 'hidden',
+          windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
+        });
+        const awayGlobal = away && !isSessionWatchedNow(sessionId);
+        if (!awayGlobal) return;
+        if (message.kind === 'done') {
+          if (!(prefs?.done ?? true)) return;
+          const seconds =
+            typeof message.durationMs === 'number' ? Math.max(1, Math.round(message.durationMs / 1000)) : null;
+          notifyEvent({
+            key: `attention:${message.key}`,
+            kind: 'done',
+            title: 'Hermit',
+            body: t`${title} · 已完成${seconds ? t` · 用时 ${seconds} 秒` : ''}`,
+            sessionId,
+            preferences: prefs,
+            sound: true,
+            system: hidden,
+          });
+        } else if (prefs?.needsReply ?? true) {
+          notifyEvent({
+            key: `attention:${message.key}`,
+            kind: 'needs-reply',
+            title: 'Hermit',
+            body: t`${title} · 外部终端正在等待你的${message.waitKind === 'approval' ? t`允许` : t`输入`}`,
+            sessionId,
+            preferences: prefs,
+            sound: true,
+            system: hidden,
+          });
+        }
+        return;
+      }
+      if (message.type === 'turn_end') {
+        dispatch({ type: 'event', message });
+        if (!message.sessionId || message.sessionId === activeSessionRef.current) {
+          setSubagentVersion((value) => value + 1);
+        }
+        if (!message.aborted) {
+          const sessionId = message.sessionId ?? undefined;
+          const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
+          const title = known?.title || (sessionId ? 'Claude Code' : sessionTitleRef.current) || 'Claude Code';
+          const prefs = devicePrefsRef.current.values.notifications;
+          const { hidden, away } = notificationGate({
+            sessionId: sessionId ?? null,
+            activeSessionId: activeSessionRef.current,
+            view: viewRef.current,
+            transcriptVisible: transcriptVisibleRef.current,
+            documentHidden: document.visibilityState === 'hidden',
+            windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
+          });
+          // Another window may already be reading this conversation; this
+          // window being away is not the same as the application being away.
+          const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
+          if (message.error) {
+            if (prefs?.errors ?? true) {
+              notifyEvent({
+                key: `turn:${message.runId}:error`,
+                kind: 'error',
+                title: 'Hermit',
+                body: t`${title} · 运行失败`,
+                ...(sessionId ? { sessionId } : {}),
+                preferences: prefs,
+                sound: awayGlobal,
+                system: hidden && awayGlobal,
+              });
+            }
+          } else if (prefs?.done ?? true) {
+            const seconds =
+              typeof message.durationMs === 'number' ? Math.max(1, Math.round(message.durationMs / 1000)) : null;
+            notifyEvent({
+              key: `turn:${message.runId}`,
+              kind: 'done',
+              title: 'Hermit',
+              body: t`${title}${seconds ? t` · 用时 ${seconds} 秒` : ''} 已完成`,
+              ...(sessionId ? { sessionId } : {}),
+              preferences: prefs,
+              sound: awayGlobal,
+              system: hidden && awayGlobal,
+            });
+          }
+        }
+        const endedSessionId = message.sessionId;
+        const draft = draftRef.current;
+        if (draft && draft.runId === message.runId) {
+          // A brand-new conversation that failed before it produced a session
+          // never became anything: give the text back instead of leaving an
+          // empty bubble behind.
+          if (!endedSessionId && message.error) {
+            restoreRejectedRun(message.runId, message.error);
+            return;
+          }
+          if (endedSessionId && !activeSessionRef.current) {
+            // Fallback for a client that missed `session_started` (for example
+            // an older server): the transcript exists now, so the list can be
+            // refreshed before promoting.
+            const promotedCwd = draft.cwd;
+            void (async () => {
+              await sessionsData.refreshList();
+              if (activeSessionRef.current) return;
+              promoteDraftSession(endedSessionId, promotedCwd);
+            })();
+          } else {
+            draftRef.current = null;
+            setDraftRunId(null);
+          }
+        } else if (endedSessionId) {
+          // Consume the marker here: a turn that ends in a background session
+          // is loaded in full when the user switches to it anyway.
+          const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
+          window.setTimeout(() => {
+            void sessionsData.refreshList();
+            if (activeSessionRef.current === endedSessionId) {
+              if (answered) {
+                void sessionsData.reloadDetail(endedSessionId);
+              } else {
+                void sessionsData.refreshDetail();
+              }
+            }
+          }, 550);
+        }
+        const queued = queuedCommandRef.current;
+        if (queued) {
+          queuedCommandRef.current = null;
+          window.setTimeout(() => {
+            sendChatRef.current(queued, { preserveInput: true, command: true });
+          }, 900);
+        }
+        return;
+      }
+      if (message.type === 'error' && message.rejected && message.runId) {
+        // The run remembers the session it was sent to; the toast may outlive a
+        // switch to another conversation, so never repair the one now active.
+        const repairTarget = runsRef.current.runs[message.runId]?.sessionId ?? message.sessionId;
+        restoreRejectedRun(
+          message.runId,
+          errorText(message.code, message.message, message.detail),
+          promptRepairActions(message.code, repairTarget),
+        );
+        dispatch({ type: 'event', message });
+        return;
+      }
+      if (message.type === 'error' && !message.runId) {
+        const actions = promptRepairActions(message.code, message.sessionId);
+        setToast({
+          message: errorText(message.code, message.message, message.detail),
+          ...(actions ? { actions } : {}),
+        });
+      }
+      if (message.type === 'session_started') {
+        dispatch({ type: 'event', message });
+        const draft = draftRef.current;
+        // Only the client that sent the prompt owns the draft. Other clients
+        // update their sidebar through `sessions_changed` and stay where they
+        // are, and a user who navigated away keeps the conversation they chose.
+        if (draft && draft.runId === message.runId && !activeSessionRef.current) {
+          promoteDraftSession(message.sessionId, draft.cwd);
+        }
+        return;
+      }
+      // Claude Code stopped and is waiting for the user. The cards are in the
+      // transcript; away from that conversation, say so out loud.
+      if (
+        message.type === 'permission_request' ||
+        message.type === 'question_request' ||
+        message.type === 'approval_request'
+      ) {
+        const run = runsRef.current.runs[message.runId];
+        const sessionId = run?.sessionId ?? undefined;
+        const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
+        const title = known?.title || (sessionId ? 'Claude Code' : sessionTitleRef.current) || 'Claude Code';
+        const prefs = devicePrefsRef.current.values.notifications;
+        const { hidden, away } = notificationGate({
+          sessionId: sessionId ?? null,
+          activeSessionId: activeSessionRef.current,
+          view: viewRef.current,
+          transcriptVisible: transcriptVisibleRef.current,
+          documentHidden: document.visibilityState === 'hidden',
+          windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
+        });
+        const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
+        if ((prefs?.needsReply ?? true) && awayGlobal) {
+          const base = {
+            kind: 'needs-reply' as const,
+            title: 'Hermit',
+            ...(sessionId ? { sessionId } : {}),
+            preferences: prefs,
+            sound: true,
+            system: hidden && awayGlobal,
+          };
+          if (message.type === 'permission_request') {
+            notifyEvent({
+              ...base,
+              key: `permission:${message.requestId}`,
+              body: t`${title} · 等待你允许“${message.toolName}”`,
+            });
+          } else if (message.type === 'question_request') {
+            notifyEvent({
+              ...base,
+              key: `question:${message.requestId}`,
+              body: t`${title} · 等待你回答`,
+            });
+          } else {
+            const first = message.approvals[0];
+            if (first) {
+              notifyEvent({
+                ...base,
+                key: `approval:${first.id}`,
+                body: t`${title} · 等待你确认计划`,
+              });
+            }
+          }
+        }
+      }
+      // A binding failure after the CLI created the session is not a rejection:
+      // the turn is aborted but the conversation exists. Surface it as a toast
+      // too, because the run feed entry disappears with the run.
+      if (message.type === 'error' && message.runId && !message.rejected) {
+        const repairTarget = message.sessionId ?? runsRef.current.runs[message.runId]?.sessionId;
+        const actions = promptRepairActions(message.code, repairTarget);
+        if (actions) setToast({ message: errorText(message.code, message.message, message.detail), actions });
+      }
+      dispatch({ type: 'event', message });
+    },
+    [
+      sessionsData.refreshList,
+      sessionsData.reloadDetail,
+      sessionsData.refreshDetail,
+      sessionsData.patchSessionLocal,
+      sessionsData.applyServerPreferences,
+      refreshSystemPrompts,
+      promptRepairActions,
+      flushBlockDeltas,
+    ],
+  );
+
+  // 4001 means the server rotated its token: stop retrying and ask for the new
+  // one, instead of reconnecting forever with a token that will never work.
+  const socket = useSocket(handleServerMessage, () => sessionsData.setUnauthorized(true));
+  sendRef.current = socket.send;
+
+  // The phone app has no browser reload affordance. A toast offers the reload
+  // while it is visible; the Settings refresh row carries the same state after
+  // the toast is dismissed. The hook itself is inert outside native shells.
+  const webUpdateBuild = useWebUpdate(socket.connected);
+  const webUpdateNotifiedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!webUpdateBuild) {
+      webUpdateNotifiedRef.current = null;
+      return;
+    }
+    if (webUpdateNotifiedRef.current === webUpdateBuild) return;
+    webUpdateNotifiedRef.current = webUpdateBuild;
+    setToast({
+      message: t`Hermit 有新版本`,
+      actions: [{ label: t`刷新`, tone: 'primary', onClick: () => location.reload() }],
+      duration: 12_000,
+    });
+  }, [webUpdateBuild, setToast]);
+
+  // The desktop shell owns the app update. The rail and 关于 read one shared
+  // snapshot; a browser, a phone, or an older shell without the bridge sees
+  // nothing. A finished download opens the install prompt once in the main
+  // window; secondary windows keep the rail entry and open the same prompt on
+  // click instead of interrupting their own view.
+  const desktopUpdate = useDesktopUpdate();
+  const desktopUpdateState = desktopUpdate.state;
+  const desktopUpdatePhase = desktopUpdateState?.phase;
+  useEffect(() => {
+    if (desktopUpdatePhase !== 'ready' || !desktopUpdateState?.version) return;
+    if (desktopBridge?.isPrimaryWindow === false) return;
+    openUpdateReadyPrompt();
+  }, [desktopUpdatePhase, desktopUpdateState?.version]);
+
+  // Leaving ready (restarting, or an install error) closes the prompt: the
+  // downloaded package is no longer the state it describes.
+  useEffect(() => {
+    if (desktopUpdatePhase === 'ready') return;
+    closeUpdateReadyPrompt();
+  }, [desktopUpdatePhase]);
+
+  const desktopUpdateDialogs = (
+    <>
+      <UpdateReadyDialog />
+      <WhatsNewDialog />
+    </>
+  );
+
+  // Tell the server which conversation this page is actually reading. The
+  // unread mark is decided server-side, and "connected" is not "looking": a
+  // backgrounded app keeps its socket, so visibility and focus both count.
+  useEffect(() => {
+    if (!socket.connected) return;
+    const report = () => {
+      const visible = document.visibilityState === 'visible';
+      const focused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+      socket.send({
+        type: 'client_state',
+        visible,
+        sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
+      });
+    };
+    const onPageHide = () => {
+      socket.send({ type: 'client_state', visible: false, sessionId: null });
+    };
+    let blurTimer: number | undefined;
+    const onBlur = () => {
+      blurTimer = window.setTimeout(report, 0);
+    };
+    report();
+    document.addEventListener('visibilitychange', report);
+    window.addEventListener('focus', report);
+    window.addEventListener('blur', onBlur);
+    window.addEventListener('pagehide', onPageHide);
+    // A bfcache restore brings the page back without a focus or visibility
+    // event on some browsers; report again so the server counts this window.
+    window.addEventListener('pageshow', report);
+    return () => {
+      if (blurTimer !== undefined) window.clearTimeout(blurTimer);
+      document.removeEventListener('visibilitychange', report);
+      window.removeEventListener('focus', report);
+      window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pagehide', onPageHide);
+      window.removeEventListener('pageshow', report);
+    };
+  }, [socket.connected, socket.send, activeSessionId, transcriptVisible]);
+
+  useLayoutEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    // A jump or find match owns the offset until it settles; a streamed token
+    // must not pin the transcript back underneath it.
+    if (destinationRef.current) return;
+    if (pendingBottomRef.current) {
+      // Landing a session switch: the explicit "newest row" case, so the
+      // foreign-move guard does not apply.
+      pinToBottom(element, true);
+      // The transcript on screen belonging to this session is enough: a
+      // background refresh (`loadingDetail`) must not keep the switch pin
+      // alive, or it would override the reader's scroll for the whole run.
+      const settled = !activeSessionId || detail?.summary.id === activeSessionId;
+      if (settled) {
+        pendingBottomRef.current = false;
+        stickRef.current = true;
+      }
+      return;
+    }
+    if (stickRef.current) pinToBottom(element);
+  }, [
+    items,
+    running,
+    activeSessionId,
+    viewRun?.runId,
+    detail?.summary.id,
+    pinToBottom,
+    mobileChatOpen,
+    transcriptVisible,
+  ]);
+
+  // Put the reader back where they were once their conversation is on screen.
+  // Rows above the viewport carry estimated heights until they are measured,
+  // so the anchor is re-applied for a few frames instead of once.
+  useLayoutEffect(() => {
+    const saved = restoreRef.current;
+    const element = scrollRef.current;
+    if (!saved || !element) return;
+    if (activeSessionId && detail?.summary.id !== activeSessionId) return;
+    if (items.length === 0) return;
+    let frame = 0;
+    let pass = 0;
+    const apply = () => {
+      const node = findAnchor(element, saved.anchorId);
+      if (node) {
+        const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.anchorOffset;
+        if (Math.abs(delta) > 1) writeViewport(element, element.scrollTop + delta);
+      } else if (pass < 5) {
+        // Rows can mount a frame after the detail lands; give the anchor room
+        // to appear before deciding it is gone.
+        pass += 1;
+        frame = requestAnimationFrame(apply);
+        return;
+      } else {
+        // The remembered row is no longer in the loaded transcript. A pixel
+        // offset would park the reader somewhere arbitrary, so open at the
+        // newest row instead.
+        if (restoreRef.current === saved) {
+          restoreRef.current = null;
+          stickRef.current = true;
+          if (activeSessionId) clearSessionView(activeSessionId);
+          pinToBottom(element, true);
+        }
+        return;
+      }
+      lastScrollTopRef.current = element.scrollTop;
+      ackTopRef.current = element.scrollTop;
+      pass += 1;
+      if (pass < 6 && restoreRef.current === saved) {
+        frame = requestAnimationFrame(apply);
+      } else if (restoreRef.current === saved) {
+        restoreRef.current = null;
+        // The remembered row lives above the loaded page: fetch it rather
+        // than leaving the reader at the top of a window that ends there.
+        if (nearOlderEdge(viewportMetrics(element))) requestOlder();
+      }
+    };
+    frame = requestAnimationFrame(apply);
+    return () => cancelAnimationFrame(frame);
+  }, [
+    activeSessionId,
+    items,
+    detail?.summary.id,
+    requestOlder,
+    mobileChatOpen,
+    transcriptVisible,
+    pinToBottom,
+    writeViewport,
+  ]);
+
+  // First-frame compensation for a prepended page. Later layout changes —
+  // placeholders measuring, images decoding, highlighting — arrive through the
+  // resize observer below and re-arm the same anchor.
+  useLayoutEffect(() => {
+    compensateOlderAnchor();
+  }, [items, compensateOlderAnchor]);
+
+  // A window replaced wholesale (tail reload, full load, branch switch) has
+  // nothing in common with the anchor captured from the old one.
+  useEffect(() => {
+    releaseOlderAnchor();
+  }, [sessionsData.windowEpoch, releaseOlderAnchor]);
+
+  /**
+   * Apply a fetched page as soon as the scroller is free to take it.
+   * Prefetching means the page usually lands while the reader is still below
+   * the insertion point, so it can be prepended immediately; only a finger on
+   * the glass or a scrollbar drag has to lift first. The anchor captured in
+   * `commitOlder` keeps the visible rows still across the insert, so a
+   * prepend during wheel or inertia does not move what the reader is reading.
+   */
+  useEffect(() => {
+    const pending = sessionsData.pendingOlder;
+    if (!pending) return;
+    let timer: number | null = null;
+    const attempt = (): boolean => {
+      // A delta 404 clears the detail without resetting the page loader. The
+      // page belongs to a window that no longer exists, and the retry loop
+      // below would otherwise keep polling it until the session changes.
+      if (activeSessionRef.current && !sessionDetailRef.current) {
+        sessionsData.discardOlder();
+        releaseOlderAnchor();
+        return true;
+      }
+      // A session switch replaces the scroller; the page belongs to neither.
+      if (activeSessionRef.current !== detailIdRef.current) return false;
+      if (pendingBottomRef.current || restoreRef.current) return false;
+      if (touchActiveRef.current || scrollbarDragRef.current) return false;
+      // A destination is settling its own target; the page waits for it.
+      if (destinationRef.current) return false;
+      const scroller = scrollRef.current;
+      if (!scroller) {
+        sessionsData.discardOlder();
+        releaseOlderAnchor();
+        return true;
+      }
+      const metrics = viewportMetrics(scroller);
+      // Filling a window too short to read above is a tail action: applying
+      // the page is what makes it scrollable. A reader who has already left
+      // the tail inside that short window owns the offset, so the page is
+      // prepended under them like any other.
+      if (stickRef.current && (pending.source === 'auto' || metrics.floor <= 240)) {
+        commitOlder(true);
+        return true;
+      }
+      if (pending.source !== 'auto' && distanceFromBottom(metrics) <= 4) {
+        // The reader came back to the newest row; the page they asked for
+        // while higher up is no longer wanted. A short-page fill is still
+        // applied: it is what makes the window scrollable in the first place.
+        sessionsData.discardOlder();
+        releaseOlderAnchor();
+        return true;
+      }
+      commitOlder();
+      return true;
+    };
+    if (attempt()) return;
+    // A finger or scrollbar owns the scroller; retry once it is released.
+    // 50ms is the cost of noticing a touchend, not a settle window.
+    timer = window.setInterval(() => {
+      if (timer === null || !attempt()) return;
+      window.clearInterval(timer);
+      timer = null;
+    }, 50);
+    return () => {
+      if (timer !== null) window.clearInterval(timer);
+    };
+  }, [sessionsData.pendingOlder, sessionsData.discardOlder, commitOlder, releaseOlderAnchor]);
+
+  // A short page (or a tall window) leaves nothing to scroll, so the scroll
+  // handler above can never ask for the rows above it. Keep filling until the
+  // transcript is taller than the viewport, with no "load earlier" control.
+  useEffect(() => {
+    // A detail arrival can commit `items` one frame before the rows measure
+    // their real height. Reading the scroller in that gap looks like an empty
+    // page and asks for older rows, which then pulls the reader away from the
+    // bottom. Wait for layout to settle, then re-check every guard.
+    const timer = window.setTimeout(() => {
+      const element = scrollRef.current;
+      if (!element || !activeSessionId || items.length === 0) return;
+      if (detail?.summary.id !== activeSessionId || !detail.hasMoreBefore) return;
+      // The transcript is not on screen yet; an empty measurement here says
+      // nothing about whether the loaded page is short.
+      if (sessionsData.loading) return;
+      if (sessionsData.loadingDetail) return;
+      if (sessionsData.loadingOlder || restoreRef.current || pendingBottomRef.current) return;
+      if (element.scrollHeight > element.clientHeight + 240) return;
+      // Keyed so a failed request is not retried in a tight loop; a new page or
+      // a refreshed cursor starts a new attempt.
+      const key = `${activeSessionId}:${detail.before ?? ''}:${items.length}`;
+      if (autoOlderKeyRef.current === key) return;
+      autoOlderKeyRef.current = key;
+      requestOlder('auto');
+    }, 50);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeSessionId,
+    items.length,
+    detail?.summary.id,
+    detail?.hasMoreBefore,
+    detail?.before,
+    sessionsData.loading,
+    sessionsData.loadingDetail,
+    sessionsData.loadingOlder,
+    requestOlder,
+    mobileChatOpen,
+  ]);
+
+  /**
+   * Keep a screen and a half of loaded history above the viewport. A page is
+   * measured in transcript rows, not in rendered height: a folded turn can
+   * swallow hundreds of rows and add a single line, so one page per gesture
+   * leaves the reader waiting at the top over and over. Filling in the
+   * background makes the history arrive as one continuous load and stops as
+   * soon as the buffer is deep enough or the transcript reaches its start.
+   */
+  useEffect(() => {
+    if (!activeSessionId || !detail || detail.summary.id !== activeSessionId) return;
+    if (!detail.hasMoreBefore || items.length === 0) return;
+    if (sessionsData.loading || sessionsData.loadingDetail) return;
+    if (sessionsData.loadingOlder || sessionsData.pendingOlder) return;
+    if (restoreRef.current || pendingBottomRef.current) return;
+    if (touchActiveRef.current || scrollbarDragRef.current) return;
+    // A reader still following the tail has no history to fill ahead of them;
+    // the gesture that leaves the bottom asks for the first page.
+    if (stickRef.current) return;
+    const element = scrollRef.current;
+    if (!element) return;
+    const metrics = viewportMetrics(element);
+    // A window too short to scroll belongs to the short-page fill above; it
+    // follows the tail instead of keeping a reading position.
+    if (metrics.floor <= 240) return;
+    if (!nearOlderEdge(metrics)) return;
+    // Keyed so a failed request is not retried in a loop; a new page or cursor
+    // starts a new attempt, and a reader gesture asks directly.
+    const key = `${activeSessionId}:${detail.before ?? ''}:${items.length}`;
+    if (olderFillKeyRef.current === key) return;
+    olderFillKeyRef.current = key;
+    requestOlder();
+  }, [
+    activeSessionId,
+    items.length,
+    detail?.summary.id,
+    detail?.hasMoreBefore,
+    detail?.before,
+    sessionsData.loading,
+    sessionsData.loadingDetail,
+    sessionsData.loadingOlder,
+    sessionsData.pendingOlder,
+    requestOlder,
+  ]);
+
+  useEffect(() => {
+    if (!socket.connected) return;
+    void sessionsData.refreshList();
+  }, [socket.connected]);
+
+  // On a phone the keyboard shrinks the shell rather than overlaying it (see
+  // utils/viewport.ts). A transcript that was pinned to the bottom has to stay
+  // pinned as the visible height changes, or the newest row slides out below.
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    let frame = 0;
+    const pin = () => {
+      if (frame) return;
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        const element = scrollRef.current;
+        if (element && stickRef.current) pinToBottom(element);
+      });
+    };
+    window.addEventListener('resize', pin);
+    window.addEventListener('orientationchange', pin);
+    viewport?.addEventListener('resize', pin);
+    return () => {
+      if (frame) cancelAnimationFrame(frame);
+      window.removeEventListener('resize', pin);
+      window.removeEventListener('orientationchange', pin);
+      viewport?.removeEventListener('resize', pin);
+    };
+  }, [pinToBottom]);
+
+  useEffect(() => {
+    const element = scrollRef.current;
+    if (!element) return;
+    const list = element.querySelector('.message-list');
+    if (!list) return;
+    const syncFades = () => {
+      const metrics = viewportMetrics(element);
+      setScrolledFromTop(metrics.top > 2);
+      setMoreBelow(distanceFromBottom(metrics) > 2);
+    };
+    const observer = new ResizeObserver(() => {
+      // An older page keeps changing layout after the first frame: placeholder
+      // rows measure themselves, images decode, highlighting rewrites spans.
+      // Keep the reader's row at the same content offset until it settles.
+      if (olderAnchorRef.current) compensateOlderAnchor();
+      // Late layout (images, content-visibility measurement, code highlight)
+      // must not leave a freshly opened session short of the bottom.
+      if (stickRef.current) pinToBottom(element);
+      else if (
+        !destinationRef.current &&
+        !pendingBottomRef.current &&
+        !restoreRef.current &&
+        !isScrollable(viewportMetrics(element))
+      ) {
+        // Rows only shrink (folding, a shorter refreshed page): nothing is
+        // below the viewport anymore, so the reader is effectively at the
+        // bottom and the next streamed row should follow.
+        stickRef.current = true;
+        const id = activeSessionRef.current;
+        if (id && detailIdRef.current === id) clearSessionView(id);
+      }
+      // Content arriving and size changes (a phone keyboard) can settle the
+      // fade state without a scroll event.
+      syncFades();
+    });
+    observer.observe(list);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [
+    activeSessionId,
+    viewRun?.runId,
+    items.length === 0,
+    // The first render can show the loading hint while cached items are
+    // already non-empty, so `items.length === 0` alone does not change when
+    // `.message-list` finally mounts. Re-run once loading settles.
+    sessionsData.loading,
+    pinToBottom,
+    compensateOlderAnchor,
+    mobileChatOpen,
+    transcriptVisible,
+  ]);
+
+  // The composer/cards dock floats over a full-height transcript. Measure its
+  // real height into a custom property so the transcript reserves exactly the
+  // space the dock covers — input growth, approvals, questions and queue cards
+  // all change it without the scroll container shrinking. The pane height is
+  // measured too: the phone draft page keeps its brand row above a
+  // keyboard-sized composer with both numbers.
+  useLayoutEffect(() => {
+    const dock = chatDockRef.current;
+    const inner = chatPaneInnerRef.current;
+    if (!dock || !inner) return;
+    const measure = () => {
+      inner.style.setProperty('--chat-dock-height', `${dock.offsetHeight}px`);
+      inner.style.setProperty('--chat-pane-height', `${inner.clientHeight}px`);
+      const element = scrollRef.current;
+      if (element && stickRef.current) pinToBottom(element);
+    };
+    measure();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(dock);
+    observer.observe(inner);
+    return () => observer.disconnect();
+  }, [pinToBottom, view, mobileChatOpen, isMobile]);
+
+  /**
+   * Leaving a draft whose first turn was already sent abandons that turn: the
+   * composer text is gone, so its explicit prompt pick must not reappear in
+   * the next new conversation.
+   */
+  const clearAbandonedDraftPrompt = () => {
+    if (!draftRef.current) return;
+    setDraftSystemPromptPick(undefined);
+    saveDraftSystemPromptId(undefined);
+  };
+
+  const applySession = (session: SessionSummary) => {
+    const previousId = activeSessionRef.current;
+    if (previousId) {
+      if (composerDirtyRef.current) {
+        persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+        syncDraftPresence(previousId);
+      }
+    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+      saveDraft({ text: inputRef.current, images: imagesRef.current });
+    }
+    const draft = getComposerDraft(session.id);
+    // Choosing another conversation abandons a first turn that has not been
+    // promoted yet; its session_started must not pull the user back.
+    clearAbandonedDraftPrompt();
+    draftRef.current = null;
+    setDraftRunId(null);
+    activeSessionRef.current = session.id;
+    activeProjectRef.current = session.projectPath;
+    setActiveSessionId(session.id);
+    setActiveProjectPath(session.projectPath);
+    setDraftRunId(null);
+    setInput(draft.text);
+    setImages(draft.images);
+    composerDirtyRef.current = false;
+    setView('chat');
+    stickRef.current = true;
+    pendingBottomRef.current = true;
+  };
+
+  const selectSession = (session: SessionSummary) => {
+    setView('chat');
+    if (isMobile) setMobileChatOpen(true);
+    pushSessionPath(session.id);
+    applySession(session);
+    // The 会话 tab's trail is desktop-only: a phone's own back gesture walks
+    // the pages it pushed, and its rail replaces entries instead of stacking.
+    if (!isMobile) commitNavigation('chat', { sessionId: session.id });
+  };
+
+  /**
+   * Show a session id the list has not loaded yet (a deep link, a notification
+   * for a conversation created after this client connected, or a restored
+   * history entry). The detail loader resolves the transcript. The caller owns
+   * the address bar: a user navigation pushes a step, history restore does not.
+   */
+  const applyUnknownSession = (id: string) => {
+    // Same draft hand-off as a known session: keep what this window typed for
+    // the conversation it leaves, and show what the target already holds.
+    const previousId = activeSessionRef.current;
+    if (previousId && composerDirtyRef.current) {
+      persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+      syncDraftPresence(previousId);
+    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+      saveDraft({ text: inputRef.current, images: imagesRef.current });
+    }
+    const draft = getComposerDraft(id);
+    clearAbandonedDraftPrompt();
+    draftRef.current = null;
+    setView('chat');
+    if (isMobile) setMobileChatOpen(true);
+    activeSessionRef.current = id;
+    setActiveSessionId(id);
+    setDraftRunId(null);
+    setInput(draft.text);
+    setImages(draft.images);
+    composerDirtyRef.current = false;
+  };
+
+  /**
+   * A notification click can name a conversation the list has not loaded yet
+   * (a deep link, or a session created after this client connected). Known
+   * sessions take the normal path; an unknown id becomes the active id and the
+   * detail loader resolves it.
+   */
+  const openSessionById = (id: string) => {
+    // A notification or deep link for the conversation already on screen must
+    // not re-apply it: that jumps to the bottom and reloads the draft.
+    if (id === activeSessionRef.current && viewRef.current === 'chat' && (!isMobile || mobileChatOpen)) {
+      return;
+    }
+    const known = sessionsRef.current.find((session) => session.id === id);
+    if (known) {
+      selectSession(known);
+      return;
+    }
+    applyUnknownSession(id);
+    pushSessionPath(id);
+    if (!isMobile) commitNavigation('chat', { sessionId: id });
+  };
+
+  /**
+   * Open a conversation in another window. The desktop shell owns the native
+   * window; a browser gets a tab. `window.open` cannot report whether a popup
+   * blocker ate it, so the result is intentionally not a boolean.
+   */
+  const openWindow = useCallback(
+    (sessionId: string | null) => {
+      if (desktopBridge) {
+        void desktopBridge.openWindow(sessionId).catch(() => {
+          setToast(t`无法打开新窗口`);
+        });
+        return;
+      }
+      const target = sessionId ? `/session/${encodeURIComponent(sessionId)}?focus=1` : '/?new=1&focus=1';
+      window.open(target, '_blank', 'noopener');
+    },
+    [setToast],
+  );
+
+  // The main process prefers the URL's /session/<id>, but a draft that was
+  // just promoted has no path yet; this keeps its session map current. The view
+  // matters too: a window on Settings is not reading the conversation.
+  useEffect(() => {
+    desktopBridge?.reportSession(activeSessionId, view);
+  }, [activeSessionId, view]);
+
+  /** Briefly mark the row a search result opened. */
+  const flashItem = useCallback((itemId: string) => {
+    const node =
+      document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(itemId)}"]`) ??
+      document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(itemId)}"]`);
+    if (!node) return;
+    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    node.classList.remove('search-flash');
+    // Restart the animation when the same row is opened twice.
+    void node.offsetWidth;
+    node.classList.add('search-flash');
+    flashTimerRef.current = window.setTimeout(() => {
+      node.classList.remove('search-flash');
+      flashTimerRef.current = null;
+    }, 1_700);
+  }, []);
+
+  useEffect(
+    () => () => {
+      if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
+    },
+    [],
+  );
+
+  /**
+   * A palette row names a conversation and, for a content hit, the prompt that
+   * owns the matching turn. The prompt is always rendered (a folded answer is
+   * not), so it is the reliable landing point.
+   */
+  const openSearch = useCallback(() => {
+    setSearchOpen(true);
+    if (!isMobile || searchHistoryRef.current) return;
+    // ⌘K can fire while a menu is open. The palette's entry must be the
+    // top-most thing back can pop, so close any overlay first. The marker is
+    // stripped from the copied state for the same reason.
+    dismissPhoneOverlays();
+    const base = { ...(window.history.state ?? {}) } as Record<string, unknown>;
+    delete base.mobileOverlay;
+    // A guard entry with the current URL: back closes the palette and lands
+    // on exactly the page underneath it.
+    window.history.pushState({ ...base, mobileSearch: true }, '', window.location.href);
+    searchHistoryRef.current = 'open';
+  }, [isMobile]);
+
+  const closeSearch = useCallback(() => {
+    setSearchOpen(false);
+    if (searchHistoryRef.current !== 'open') return;
+    // Drop the guard so the next back press navigates normally. The popstate
+    // handler recognises `closing` and does not replay navigation.
+    searchHistoryRef.current = 'closing';
+    window.history.back();
+  }, []);
+
+  const openSearchHit = (sessionId: string, itemId: string | null) => {
+    const navigate = () => {
+      // The fast path only exists while the transcript is mounted. From
+      // settings/costs the chat pane (and scrollRef) is gone, so the normal
+      // open path must switch back to the chat view first.
+      const sameSession = transcriptVisible && sessionId === activeSessionRef.current;
+      if (itemId && sameSession && items.some((item) => item.id === itemId)) {
+        jumpToItem(itemId);
+        flashItem(itemId);
+        return;
+      }
+      pendingSearchJumpRef.current = itemId ? { sessionId, itemId } : null;
+      searchJumpFullRef.current = null;
+      openSessionById(sessionId);
+    };
+    if (isMobile && searchHistoryRef.current === 'open') {
+      // Remove the guard before pushing the conversation, or back from the
+      // conversation would return to the palette.
+      searchNavRef.current = navigate;
+      searchHistoryRef.current = 'navigating';
+      setSearchOpen(false);
+      window.history.back();
+      return;
+    }
+    setSearchOpen(false);
+    navigate();
+  };
+
+  // Apply the jump once the target conversation's detail is on screen. A
+  // pending value survives the list refresh and the detail fetch.
+  useEffect(() => {
+    const pending = pendingSearchJumpRef.current;
+    if (!pending) return;
+    if (!transcriptVisible) return;
+    if (activeSessionId !== pending.sessionId) return;
+    if (sessionsData.detail?.summary.id !== pending.sessionId) return;
+    if (!items.some((item) => item.id === pending.itemId)) {
+      // The hit lives above the loaded page. A jump is an explicit request for
+      // one exact row, so load the whole transcript rather than paging up one
+      // screen at a time; scrolling never takes this path.
+      if (sessionsData.detail.hasMoreBefore && searchJumpFullRef.current !== pending.itemId) {
+        searchJumpFullRef.current = pending.itemId;
+        void sessionsData.loadFull(pending.sessionId);
+      }
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => {
+      // A streaming delta can re-run this effect before the frame. The
+      // cleanup cancels that frame, so only the callback that actually runs
+      // may consume the pending jump.
+      if (pendingSearchJumpRef.current !== pending) return;
+      pendingSearchJumpRef.current = null;
+      jumpToItem(pending.itemId);
+      flashItem(pending.itemId);
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [activeSessionId, items, sessionsData.detail, jumpToItem, flashItem, transcriptVisible]);
+
+  // The find bar belongs to one conversation; carrying its query and
+  // highlights into another one would be wrong.
+  useEffect(() => {
+    setFindOpen(false);
+  }, [activeSessionId]);
+
+  useEffect(() => {
+    if (view !== 'chat') setFindOpen(false);
+  }, [view]);
+
+  // Toast clicks route through a ref: the handler is installed once, while the
+  // router changes on every list refresh.
+  const openSessionByIdRef = useRef(openSessionById);
+  openSessionByIdRef.current = openSessionById;
+  // Transcript rows are memoized; a stable handler lets a session chip stay a
+  // plain row detail instead of forcing every row to re-render.
+  const openSessionLink = useCallback((id: string) => openSessionByIdRef.current(id), []);
+  useEffect(() => {
+    setNotificationOpenHandler((id) => openSessionByIdRef.current(id));
+    return () => setNotificationOpenHandler(null);
+  }, []);
+
+  useEffect(() => {
+    if (!desktopBridge) return;
+    return desktopBridge.onOpenSession((id) => openSessionByIdRef.current(id));
+  }, []);
+
+  // Opening a conversation reads it: its completion badge goes away. Coming
+  // back from settings does the same, because the transcript is on screen
+  // again — but while settings is open the conversation was never seen.
+  //
+  // This also runs when the list refreshes, not just when the selection
+  // changes: a turn can end while the page is switching to it (before the
+  // server has seen this window's viewer), or while the socket was down. Both
+  // leave an unread mark on the conversation already on screen; without the
+  // acknowledgement here it would stay until the user switched away.
+  useEffect(() => {
+    if (lastActiveSessionRef.current !== activeSessionId) {
+      // A switch is reading the conversation, whatever it was marked as, and
+      // gives a failed acknowledgement another chance.
+      if (activeSessionId) {
+        manualUnreadRef.current.delete(activeSessionId);
+        readAttemptedRef.current.delete(activeSessionId);
+        // Re-opening a conversation is another chance to acknowledge a prompt
+        // that was not stored (failed request) or whose mark was cleared.
+        waitingAckAttemptedRef.current.delete(activeSessionId);
+      }
+      lastActiveSessionRef.current = activeSessionId;
+    }
+    if (!transcriptVisible || !activeSessionId) return;
+    // Unread is shared across windows now: a hidden window that reloads (or is
+    // routed to a conversation by the shell) must not mark it read for the
+    // window the user is actually looking at.
+    if (document.visibilityState === 'hidden') return;
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+    if (manualUnreadRef.current.has(activeSessionId)) return;
+    const summary = sessionsData.sessions.find((session) => session.id === activeSessionId);
+    if (!summary?.unreadAt) return;
+    if (readAttemptedRef.current.get(activeSessionId) === summary.unreadAt) return;
+    readAttemptedRef.current.set(activeSessionId, summary.unreadAt);
+    void markSessionRead(activeSessionId);
+  }, [activeSessionId, transcriptVisible, sessionsData.sessions, markSessionRead]);
+
+  // Coming back to the window is reading the conversation that was already
+  // open; without this the badge would survive until the user switched away.
+  useEffect(() => {
+    const clearActive = () => {
+      if (!transcriptVisibleRef.current) return;
+      if (document.visibilityState === 'hidden') return;
+      const id = activeSessionRef.current;
+      if (!id) return;
+      // A manual "mark unread" is the user's explicit choice; regaining focus
+      // must not undo it. Switching conversations still clears it.
+      if (manualUnreadRef.current.has(id)) return;
+      void markSessionRead(id);
+    };
+    window.addEventListener('focus', clearActive);
+    document.addEventListener('visibilitychange', clearActive);
+    return () => {
+      window.removeEventListener('focus', clearActive);
+      document.removeEventListener('visibilitychange', clearActive);
+    };
+  }, [markSessionRead]);
+
+  // An external CLI blocked on the reader is a reminder, not a modal: once the
+  // conversation is actually on screen in a focused window, that stay on the
+  // prompt has been seen. The acknowledgement is per episode, so the next
+  // prompt lights again, and the server remembers it for every window.
+  useEffect(() => {
+    if (!transcriptVisible || !activeSessionId) return;
+    if (document.visibilityState === 'hidden') return;
+    if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
+    const summary = sessionsData.sessions.find((session) => session.id === activeSessionId);
+    if (!summary?.waitingEpisode || summary.waitingAcked) return;
+    if (waitingAckAttemptedRef.current.get(activeSessionId) === summary.waitingEpisode) {
+      return;
+    }
+    void acknowledgeExternalWaiting(activeSessionId, summary.waitingEpisode);
+  }, [activeSessionId, transcriptVisible, sessionsData.sessions, acknowledgeExternalWaiting]);
+
+  // Coming back to the window reads the waiting prompt that was already open.
+  // This is separate from the unread listener: a manual "mark unread" is the
+  // user's choice, but an external prompt is not a mark the user can clear.
+  useEffect(() => {
+    const acknowledgeActiveWaiting = () => {
+      if (!transcriptVisibleRef.current || document.visibilityState === 'hidden') return;
+      const id = activeSessionRef.current;
+      if (!id) return;
+      const summary = sessionsSnapshotRef.current.find((session) => session.id === id);
+      if (!summary?.waitingEpisode || summary.waitingAcked) return;
+      if (waitingAckAttemptedRef.current.get(id) === summary.waitingEpisode) return;
+      void acknowledgeExternalWaiting(id, summary.waitingEpisode);
+    };
+    window.addEventListener('focus', acknowledgeActiveWaiting);
+    document.addEventListener('visibilitychange', acknowledgeActiveWaiting);
+    return () => {
+      window.removeEventListener('focus', acknowledgeActiveWaiting);
+      document.removeEventListener('visibilitychange', acknowledgeActiveWaiting);
+    };
+  }, [acknowledgeExternalWaiting]);
+
+  const applyNewChat = (
+    projectPath: string,
+    options: { restoreDraft?: boolean; updateUrl?: boolean; fallbackSource?: string } = {},
+  ) => {
+    if (!projectPath) {
+      setToast(t`先添加一个项目`);
+      return;
+    }
+    setNewChatFallbackSource(options.fallbackSource ?? null);
+    const previousId = activeSessionRef.current;
+    if (previousId && composerDirtyRef.current) {
+      persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+      syncDraftPresence(previousId);
+    }
+    const wasDraft = !activeSessionRef.current;
+    activeSessionRef.current = null;
+    activeProjectRef.current = projectPath;
+    draftRef.current = null;
+    setDraftRunId(null);
+    setActiveSessionId(null);
+    setActiveProjectPath(projectPath);
+    // A new conversation starts from the mode last picked in the UI, or `auto`
+    // when nothing was ever picked; the mode of the session we just left must
+    // not follow it here. Resolve it directly too: staying in a same-project
+    // draft changes no state dependency, so the mode effect below will not run
+    // again. The popstate handler calls this from an older render, which is why
+    // the pick comes from a ref rather than this render's preferences.
+    const lastPicked = resolveLastPicked(preferencesSnapshotRef.current);
+    modeSyncRef.current = `draft:${projectPath}|${lastPicked}`;
+    setChatMode('normal');
+    setPermissionMode(lastPicked);
+    // The explicit prompt pick is per draft and never follows the previous
+    // chat; without one the new draft follows the configured default live.
+    // Restoring the freeform draft also restores the pick saved with it.
+    const restoreDraft = !wasDraft && options.restoreDraft !== false;
+    setDraftSystemPromptPick(restoreDraft ? loadDraftSystemPromptId() : undefined);
+    if (!restoreDraft) saveDraftSystemPromptId(undefined);
+    if (restoreDraft) {
+      const draft = loadDraft();
+      setInput(draft.text);
+      setImages(draft.images);
+      composerDirtyRef.current = false;
+    }
+    setView('chat');
+    followBottomIntent();
+    if (options.updateUrl !== false) pushSessionPath(null);
+  };
+
+  const newChat = (projectPath: string, fallbackSource?: string) => {
+    setView('chat');
+    if (isMobile) setMobileChatOpen(true);
+    applyNewChat(projectPath, { fallbackSource });
+    // The draft is a page of its own in the conversation tab's trail, so 后退
+    // returns to the conversation it was started from.
+    if (!isMobile && projectPath) {
+      commitNavigation('chat', { sessionId: null, projectPath, fallbackSource });
+    }
+  };
+
+  /** New conversation in the active project, keeping a merged source's real cwd. */
+  const startNewChat = () => {
+    const target = newChatProjectPath();
+    newChat(target.path, target.fallbackSource);
+  };
+
+  /**
+   * Restore one entry of the 会话 tab's trail. The address bar is corrected by
+   * the sync effect below: history restore never pushes a new browser step.
+   */
+  const applyChatNavigation = (state: ChatNavigationState) => {
+    if (state.sessionId === null) {
+      // A draft is restored in the project it was started from, not in
+      // whichever project the trail left active.
+      const target = resolveNewChatTarget(
+        projectsSnapshotRef.current,
+        state.projectPath ?? activeProjectRef.current ?? sessionsRef.current[0]?.projectPath ?? '',
+      );
+      applyNewChat(target.path, {
+        restoreDraft: true,
+        updateUrl: false,
+        fallbackSource: state.fallbackSource ?? target.fallbackSource,
+      });
+      return;
+    }
+    const known = sessionsRef.current.find((session) => session.id === state.sessionId);
+    if (known) {
+      applySession(known);
+      return;
+    }
+    applyUnknownSession(state.sessionId);
+  };
+  const applyChatNavigationRef = useRef(applyChatNavigation);
+  applyChatNavigationRef.current = applyChatNavigation;
+
+  // The trail belongs to the window's desktop layout. A phone's own back
+  // gesture already walks the pages it pushed; its rail replaces entries.
+  useEffect(() => {
+    if (isMobile) return;
+    registerNavigationTab<ChatNavigationState>('chat', {
+      keyOf: chatNavigationKey,
+      activate: (state) => applyChatNavigationRef.current(state),
+    });
+    initNavigation('chat', {
+      sessionId: activeSessionRef.current,
+      projectPath: activeSessionRef.current === null ? (activeProjectRef.current ?? undefined) : undefined,
+      fallbackSource: activeSessionRef.current === null ? (newChatFallbackSourceRef.current ?? undefined) : undefined,
+    });
+  }, [isMobile]);
+
+  useHistoryMouseButtons('chat', !isMobile && view === 'chat', !layout.rightMaximized);
+
+  // Automatic transitions (initial load, draft promotion, a fork, a deletion)
+  // change the active conversation without a user navigation. The tab's
+  // current entry follows it; a trail move or a sidebar click has already put
+  // the cursor on the matching entry, so this is a no-op there.
+  useEffect(() => {
+    if (isMobile) return;
+    replaceNavigation('chat', {
+      sessionId: activeSessionId,
+      projectPath: activeSessionId === null ? (activeProjectRef.current ?? undefined) : undefined,
+      fallbackSource: activeSessionId === null ? (newChatFallbackSourceRef.current ?? undefined) : undefined,
+    });
+  }, [activeSessionId, isMobile, activeProjectPath]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      // A phone overlay pushes one shared guard entry. Back closes the
+      // top-most overlay (dialog, sheet, preview) and stops there; it must not
+      // also run the page navigation below.
+      if (consumeOverlayBack()) return;
+      // The palette owns exactly one history entry. A back press pops it;
+      // closing from the UI pops it too, but must not also replay navigation.
+      const searchMode = searchHistoryRef.current;
+      if (searchMode) {
+        searchHistoryRef.current = null;
+        setSearchOpen(false);
+        if (searchMode === 'navigating') {
+          const navigate = searchNavRef.current;
+          searchNavRef.current = null;
+          navigate?.();
+        }
+        return;
+      }
+      // Back from the workbench or terminal closes that surface and leaves the
+      // conversation underneath, instead of popping the session URL. The
+      // marker on the entry below the guard proves this pop is its own.
+      const returnToken = (window.history.state as { mobileSurfaceReturn?: string } | null)?.mobileSurfaceReturn;
+      if (mobileSurfaceBackRef.current) {
+        const claimed = returnToken === mobileSurfaceBackRef.current;
+        // A control already closed the surface; this pop is bookkeeping. Do
+        // not let a stale token swallow an unrelated back press either.
+        mobileSurfaceBackRef.current = null;
+        if (claimed) return;
+      }
+      const surfaceGuard = mobileSurfaceRef.current;
+      if (surfaceGuard && returnToken === surfaceGuard.token) {
+        mobileSurfaceRef.current = null;
+        closeSurfaceState(surfaceGuard.surface);
+        return;
+      }
+      // Bottom-bar destinations are siblings, not a stack. A back gesture that
+      // lands on another root keeps the tab currently on screen; only pushed
+      // pages (a conversation, a settings section, 远程连接) pop normally.
+      if (isMobile && mobileRootActiveRef.current) {
+        const path = window.location.pathname.replace(/\/+$/, '') || '/';
+        const rootDestination = path === '/' || viewFromPath() !== null;
+        if (rootDestination) {
+          const suffix = `${window.location.search}${window.location.hash}`;
+          // The pop moved back one entry; this push fills its slot and clears
+          // the forward list, so history depth stays constant however often
+          // back is pressed.
+          window.history.pushState({ mobileRoot: true }, '', `${mobileRootPath(viewRef.current)}${suffix}`);
+          return;
+        }
+      }
+      const shellView = viewFromPath();
+      if (shellView) {
+        setView(shellView);
+        if (isMobile) {
+          // Settings sections are a stack inside `/settings`; the pushed
+          // history entry carries which one is open.
+          const page =
+            shellView === 'settings'
+              ? ((window.history.state as { mobileSettingsPage?: SettingsTab } | null)?.mobileSettingsPage ?? null)
+              : null;
+          setMobileSettingsPage(page);
+          if (page) setSettingsTab(page);
+        }
+        return;
+      }
+      const id = sessionIdFromPath();
+      // Back from `/costs` or `/extensions` to the current conversation: the id
+      // did not change, but the shell view must.
+      setView('chat');
+      setMobileSettingsPage(null);
+      if (id === activeSessionRef.current) {
+        // A browser's own back/forward can land on another step that shows the
+        // same conversation; follow it without re-applying the transcript. A
+        // draft step still has to name its project, or it cannot match the
+        // entry the trail recorded and would truncate the forward path.
+        if (!isMobile) {
+          reconcileNavigation(
+            'chat',
+            id === null
+              ? {
+                  sessionId: null,
+                  projectPath: activeProjectRef.current ?? undefined,
+                  fallbackSource: newChatFallbackSourceRef.current ?? undefined,
+                }
+              : { sessionId: id },
+          );
+        }
+        // The address bar can leave the conversation while the transcript
+        // stays applied: on a phone that is exactly "back to the list".
+        if (isMobile) setMobileChatOpen(Boolean(id));
+        return;
+      }
+      if (!id) {
+        if (isMobile) {
+          // The list is the page under the conversation: keep the transcript
+          // applied so the exit slide keeps its content instead of repainting
+          // the draft hero inside the animation. The header's back button
+          // leaves the same state behind.
+          setMobileChatOpen(false);
+          return;
+        }
+        const target = resolveNewChatTarget(
+          projectsSnapshotRef.current,
+          activeProjectRef.current ?? sessionsRef.current[0]?.projectPath ?? '',
+        );
+        applyNewChat(target.path, {
+          restoreDraft: true,
+          updateUrl: false,
+          fallbackSource: target.fallbackSource,
+        });
+        reconcileNavigation('chat', {
+          sessionId: null,
+          projectPath: target.path,
+          fallbackSource: target.fallbackSource,
+        });
+        return;
+      }
+      if (isMobile) setMobileChatOpen(true);
+      const session = sessionsRef.current.find((item) => item.id === id);
+      if (session) {
+        applySession(session);
+        if (!isMobile) reconcileNavigation('chat', { sessionId: id });
+        return;
+      }
+      // Deep links can arrive before the list does; let the normal detail
+      // loader resolve it, and surface 404 through missingSessionId.
+      const previousId = activeSessionRef.current;
+      if (previousId && composerDirtyRef.current) {
+        persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+        syncDraftPresence(previousId);
+      }
+      const draft = getComposerDraft(id);
+      clearAbandonedDraftPrompt();
+      draftRef.current = null;
+      setDraftRunId(null);
+      activeSessionRef.current = id;
+      setActiveSessionId(id);
+      setInput(draft.text);
+      setImages(draft.images);
+      composerDirtyRef.current = false;
+      stickRef.current = true;
+      pendingBottomRef.current = true;
+      if (!isMobile) reconcileNavigation('chat', { sessionId: id });
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, [isMobile, closeSurfaceState]);
+
+  useEffect(() => {
+    // The address bar belongs to the conversation only while it is on screen;
+    // `/costs` and `/extensions` own it otherwise.
+    if (view !== 'chat') return;
+    // A phone's conversation tab can show the list with a conversation still
+    // applied underneath it. The list is `/`, not that conversation's URL:
+    // otherwise a reload would push the user back into the transcript.
+    if (isMobile && !mobileChatOpen) {
+      if (sessionIdFromPath()) pushSessionPath(null, true);
+      return;
+    }
+    const pathId = sessionIdFromPath();
+    if (pathId === activeSessionId) return;
+    // Sidebar/back-forward actions write their own history entry; this only
+    // corrects automatic transitions (initial load, draft promotion, delete).
+    pushSessionPath(activeSessionId, true);
+  }, [activeSessionId, view, isMobile, mobileChatOpen]);
+
+  /**
+   * The draft page ("new conversation") is a pushed page whose URL is the
+   * list's, so it needs a history step of its own: without one the system back
+   * gesture falls through to whatever page preceded the list — often 用量 or
+   * 扩展. Keep one marked entry for as long as the draft is on screen.
+   *
+   * This runs after the address-bar effect above: a deleted conversation or a
+   * 404 first normalizes the current entry to `/`, so the draft step is never
+   * stacked above a dead `/session/<id>` the next back would land on.
+   */
+  const mobileDraftRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!isMobile) {
+      mobileDraftRef.current = null;
+      return;
+    }
+    const state = { ...((window.history.state ?? {}) as Record<string, unknown>) };
+    const drafting = view === 'chat' && mobileChatOpen && !activeSessionId;
+    if (!drafting) {
+      const token = mobileDraftRef.current;
+      mobileDraftRef.current = null;
+      if (!token || state.mobileDraft !== token) return;
+      // The step did not become a conversation, or the list came back: drop
+      // the marker while that entry is still the current one.
+      delete state.mobileDraft;
+      window.history.replaceState(Object.keys(state).length > 0 ? state : null, '', window.location.href);
+      return;
+    }
+    if (mobileDraftRef.current && state.mobileDraft === mobileDraftRef.current) return;
+    // A menu still registered for back hands its entry over before the draft
+    // takes it; otherwise the pending release would pop the draft.
+    dismissPhoneOverlays();
+    delete state.mobileOverlay;
+    const token = uid();
+    mobileDraftRef.current = token;
+    window.history.pushState({ ...state, mobileDraft: token }, '', window.location.href);
+  }, [isMobile, view, mobileChatOpen, activeSessionId]);
+
+  const addProject = async (projectPath: string) => {
+    try {
+      const project = await api.addProject(projectPath);
+      setPickerOpen(false);
+      await sessionsData.refreshList();
+      newChat(project.path);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  // The desktop shell asks the OS for a folder, so the path is absolute and the
+  // in-app picker never opens. A browser cannot read `File.path`, so it keeps
+  // using FsPicker.
+  const addProjectFromSystem = async () => {
+    if (!desktopBridge?.pickDirectory) {
+      setPickerOpen(true);
+      return;
+    }
+    try {
+      const projectPath = await desktopBridge.pickDirectory();
+      if (projectPath) await addProject(projectPath);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  // Hermit-only alias; the folder on disk keeps its name. Removal drops the
+  // alias with the entry, so a re-added folder shows its basename again.
+  const renameProject = async (project: ProjectInfo, name: string) => {
+    try {
+      await api.renameProject(project.id, name);
+      await sessionsData.refreshList();
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const openProjectInFileManager = async (project: ProjectInfo) => {
+    try {
+      await api.openProjectInFileManager(project.id);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const togglePin = async (session: SessionSummary) => {
+    sidebarEditSeqRef.current += 1;
+    clearSidebarUndo();
+    try {
+      const result = await api.pinSession(session.id, !session.pinnedAt);
+      sessionsData.updateSessionLocal(result.session);
+      // The server owns the rank cleanup in both directions; applying its
+      // snapshot keeps this window and every other one on the same table.
+      sessionsData.applyServerPreferences(result.preferences, 'command');
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const setSessionUnreadState = async (session: SessionSummary, unread: boolean) => {
+    // Remember that this window asked for the mark, so the acknowledgement
+    // effect does not immediately clear it while the conversation stays open.
+    if (unread) manualUnreadRef.current.add(session.id);
+    else manualUnreadRef.current.delete(session.id);
+    try {
+      const result = await api.setSessionUnread(session.id, unread);
+      sessionsData.updateSessionLocal(result.session);
+    } catch (error) {
+      if (unread) manualUnreadRef.current.delete(session.id);
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const toggleUnread = (session: SessionSummary) => setSessionUnreadState(session, !session.unreadAt);
+
+  /**
+   * A phone settings section is a pushed page inside `/settings`. Give it a
+   * history entry so the system back gesture returns to the index instead of
+   * leaving settings outright; its own back button pops that entry.
+   */
+  const changeMobileSettingsPage = useCallback(
+    (page: SettingsTab | null) => {
+      if (page) {
+        setMobileSettingsPage(page);
+        setSettingsTab(page);
+        if (isMobile) {
+          // A section is a pushed page like any other: it must not land above
+          // a menu or preview that still owns the back gesture.
+          dismissPhoneOverlays();
+          window.history.pushState({ mobileSettingsPage: page }, '', window.location.href);
+        }
+        return;
+      }
+      if (isMobile && window.history.state?.mobileSettingsPage) {
+        window.history.back();
+        return;
+      }
+      setMobileSettingsPage(null);
+    },
+    [isMobile],
+  );
+
+  const openArchivedSettings = useCallback(() => {
+    setView('settings');
+    pushViewPath('settings');
+    // The toast can open the section directly; the index entry is the history
+    // step in between, so system back lands there rather than leaving settings.
+    changeMobileSettingsPage('archived');
+  }, [changeMobileSettingsPage]);
+
+  // The model menu links to the prompt library; like the archive toast it
+  // opens that section directly and keeps the settings index as the back step.
+  const openPromptsSettings = useCallback(() => {
+    setView('settings');
+    pushViewPath('settings');
+    changeMobileSettingsPage('prompts');
+  }, [changeMobileSettingsPage]);
+
+  // Opening settings always lands on 通用; only entry points that name a
+  // section (the archive toast) open that one.
+  const openSettings = useCallback(() => {
+    setSettingsTab('general');
+    setMobileSettingsPage(null);
+    setView('settings');
+    pushViewPath('settings');
+  }, []);
+
+  // Leaving a shell view goes through the address bar too: the path is the
+  // serialized view, so a reload must not land back on the page we just left.
+  const closeSettings = useCallback(() => {
+    setView('chat');
+    // A phone leaves settings for the conversation list, not for whichever
+    // transcript happened to be loaded underneath.
+    if (isMobile) {
+      setMobileChatOpen(false);
+      setMobileSettingsPage(null);
+      pushSessionPath(null, true);
+      return;
+    }
+    pushSessionPath(activeSessionRef.current);
+  }, [isMobile]);
+
+  const openRemote = useCallback(() => {
+    setView('remote');
+    pushViewPath('remote');
+  }, []);
+
+  const openCosts = useCallback(() => {
+    setView('costs');
+    pushViewPath('costs');
+  }, []);
+
+  const openExtensions = useCallback(() => {
+    setView('extensions');
+    pushViewPath('extensions');
+  }, []);
+
+  // 远程连接 lives inside settings on a phone; the desktop rail opens it
+  // directly. Either way the address bar names the page.
+  const closeRemote = useCallback(() => {
+    setView('settings');
+    setMobileSettingsPage(null);
+    pushViewPath('settings', true);
+  }, []);
+
+  /**
+   * The bottom bar switches siblings, not pages: replacing the history entry
+   * (instead of pushing) means back never walks from one tab to another. The
+   * root-tab trap in the popstate handler keeps an outside back press on the
+   * tab that is on screen.
+   */
+  const switchMobileTab = useCallback((tab: MobileTab) => {
+    setMobileSettingsPage(null);
+    if (tab === 'chat') {
+      setView('chat');
+      setMobileChatOpen(false);
+      pushSessionPath(null, true);
+      return;
+    }
+    if (tab === 'settings') {
+      setSettingsTab('general');
+      setView('settings');
+      pushViewPath('settings', true);
+      return;
+    }
+    setView(tab);
+    pushViewPath(tab, true);
+  }, []);
+
+  const setSessionArchived = useCallback(
+    async (session: SessionSummary, archived: boolean): Promise<void> => {
+      try {
+        const result = await api.archiveSession(session.id, archived);
+        sessionsData.updateSessionLocal(result.session);
+        if (archived) {
+          setToast({
+            // The verbs stay in the sentence: this is a status line, not a dialog.
+            message: (
+              <Trans>
+                会话已归档，可{' '}
+                <button
+                  type="button"
+                  className="hm-toast-link"
+                  onClick={() => void setSessionArchived(result.session, false)}
+                >
+                  撤销
+                </button>{' '}
+                或{' '}
+                <button type="button" className="hm-toast-link" onClick={openArchivedSettings}>
+                  查看已归档会话
+                </button>
+              </Trans>
+            ),
+            icon: <CheckIcon size={15} className="hm-toast-success-icon" />,
+            // Leaves time to undo or jump to the archived list.
+            duration: 8000,
+          });
+        } else {
+          setToast({
+            message: t`会话已恢复`,
+            tone: 'success',
+            icon: <CheckIcon size={15} />,
+          });
+        }
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : String(error));
+      }
+    },
+    [openArchivedSettings, sessionsData.updateSessionLocal, setToast],
+  );
+
+  const toggleArchive = (session: SessionSummary) => void setSessionArchived(session, !session.archivedAt);
+
+  const renameSession = async (session: SessionSummary, title: string) => {
+    const previous = session.title;
+    sessionsData.updateSessionLocal({ ...session, title });
+    try {
+      const result = await api.renameSession(session.id, title);
+      sessionsData.updateSessionLocal({ ...session, title: result.title });
+    } catch (error) {
+      sessionsData.updateSessionLocal({ ...session, title: previous });
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const editResend = useCallback(
+    (item: Extract<Item, { kind: 'user' }>, text: string, images: ImageRef[]) => {
+      const sessionId = activeSessionRef.current;
+      const projectPath = activeProjectRef.current;
+      if (!sessionId || !projectPath) {
+        setToast(t`先打开一个会话`);
+        return;
+      }
+      if (!item.parentId) {
+        setToast(t`第一条消息没有可恢复的父链，不能修改`);
+        return;
+      }
+      const runId = uid();
+      const turnUuid = uid();
+      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      const model = selectedModel ?? undefined;
+      const sent = sendRef.current({
+        type: 'run',
+        runId,
+        sessionId,
+        cwd: projectPath,
+        text,
+        uuid: turnUuid,
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        resumeSessionAt: item.parentId,
+        editFrom: item.id,
+        ...(item.timestamp ? { editFromAt: item.timestamp } : {}),
+        ...(images.length > 0 ? { images: images.map((image) => image.id) } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+      });
+      if (!sent) {
+        setToast(t`连接已断开，正在重连，编辑内容已保留`);
+        return;
+      }
+      dispatch({
+        type: 'local-run',
+        runId,
+        uuid: turnUuid,
+        sessionId,
+        cwd: projectPath,
+        text,
+        images,
+        editFrom: item.id,
+        ...(item.timestamp ? { editFromAt: item.timestamp } : {}),
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+      });
+      followBottomIntent();
+      setToast(t`已从这条消息重新生成`);
+    },
+    [chatMode, permissionMode, selectedModel, selectedEffort, followBottomIntent],
+  );
+
+  const askSide = useCallback((text: string) => {
+    const sessionId = activeSessionRef.current;
+    const cwd = activeProjectRef.current;
+    const trimmed = text.trim();
+    if (!sessionId || !cwd || !trimmed) return false;
+    const requestId = uid();
+    const sent = sendRef.current({
+      type: 'side_question',
+      requestId,
+      sessionId,
+      cwd,
+      text: trimmed,
+    });
+    if (!sent) {
+      setToast(t`连接已断开，正在重连`);
+      return false;
+    }
+    setSideChats((prev) => {
+      const current = prev[sessionId] ?? { messages: [], pending: false, activeRequestId: null };
+      return {
+        ...prev,
+        [sessionId]: {
+          pending: true,
+          activeRequestId: requestId,
+          messages: [
+            ...current.messages,
+            { id: `${requestId}:user`, role: 'user', text: trimmed },
+            { id: requestId, role: 'assistant', text: '' },
+          ],
+        },
+      };
+    });
+    return true;
+  }, []);
+
+  const runFork = useCallback(
+    async (sessionId: string, options: { title?: string; upToMessageId?: string; toast?: string } = {}) => {
+      try {
+        const result = await api.forkSession(sessionId, {
+          ...(options.title ? { title: options.title } : {}),
+          ...(options.upToMessageId ? { upToMessageId: options.upToMessageId } : {}),
+        });
+        await sessionsData.refreshList();
+        activeSessionRef.current = result.sessionId;
+        activeProjectRef.current = result.projectPath;
+        setActiveSessionId(result.sessionId);
+        setActiveProjectPath(result.projectPath);
+        setDraftRunId(null);
+        setInput('');
+        setImages([]);
+        composerDirtyRef.current = false;
+        setView('chat');
+        stickRef.current = true;
+        pendingBottomRef.current = true;
+        setToast(
+          result.systemPromptWarning === 'binding_write_failed'
+            ? t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原对话的提示词`
+            : (options.toast ?? t`已创建分叉会话`),
+        );
+      } catch (error) {
+        const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : '';
+        const actions = promptRepairActions(code, sessionId);
+        setToast({
+          message: error instanceof Error ? error.message : t`分叉会话失败`,
+          ...(actions ? { actions } : {}),
+        });
+      }
+    },
+    [promptRepairActions, sessionsData.refreshList],
+  );
+
+  const forkSession = (session: SessionSummary, title?: string) => runFork(session.id, title ? { title } : {});
+
+  /**
+   * Fork right after one AI reply; the server moves the cut to the turn end.
+   * Stable on purpose: every turn group receives it, and a new identity would
+   * re-render all of them on unrelated state changes.
+   */
+  const forkFromMessage = useCallback(
+    async (chainUuid: string) => {
+      const id = activeSessionRef.current;
+      if (!id) return;
+      await runFork(id, {
+        upToMessageId: chainUuid,
+        toast: t`已从这条回复分叉`,
+      });
+    },
+    [runFork],
+  );
+
+  forkRef.current = (title) => {
+    const id = activeSessionRef.current;
+    if (!id) return;
+    const session = sessionsData.sessions.find((entry) => entry.id === id) ?? sessionsData.detail?.summary;
+    if (session) void forkSession(session, title);
+  };
+
+  const confirmDeleteSession = async () => {
+    if (!confirm || confirm.kind !== 'delete-session') return;
+    const target = confirm.session;
+    const force = busySessionIds.has(target.id) || (pendingCounts[target.id] ?? 0) > 0;
+    setConfirmBusy(true);
+    try {
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      const result = await api.deleteSession(target.id, force);
+      sessionsData.removeSessionLocal(target.id);
+      sessionsData.applyServerPreferences(result.preferences, 'command');
+      clearComposerDraft(target.id);
+      syncDraftPresence(target.id);
+      for (const terminalId of forgetSessionTabs(target.id)) {
+        sendTermMessage({ type: 'terminal_terminate', terminalId });
+      }
+      dispatch({ type: 'session-deleted', sessionId: target.id });
+      if (activeSessionRef.current === target.id) {
+        activeSessionRef.current = null;
+        setActiveSessionId(null);
+        setDraftSystemPromptPick(undefined);
+        saveDraftSystemPromptId(undefined);
+      }
+      setConfirm(null);
+      setToast({ message: t`会话已删除`, icon: <TrashIcon size={15} /> });
+      void sessionsData.refreshList();
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409) {
+        setToast(t`运行中的会话需要先停止，请再确认一次`);
+      } else {
+        setToast(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  const confirmRemoveProject = async () => {
+    if (!confirm || confirm.kind !== 'remove-project') return;
+    const target = confirm.project;
+    setConfirmBusy(true);
+    try {
+      await api.removeProject(target.id);
+      const activePath = activeProjectRef.current;
+      // Removing a merge target cascades the unmerge: its sources come back as
+      // standalone projects, so a session living under a source path stays
+      // valid. Only the target's own spellings disappear from the sidebar.
+      const mergedSpellings = new Set(target.mergedSources ?? []);
+      if (
+        activePath &&
+        (activePath === target.path || (target.paths ?? []).includes(activePath)) &&
+        !mergedSpellings.has(activePath)
+      ) {
+        activeSessionRef.current = null;
+        activeProjectRef.current = null;
+        setActiveProjectPath(null);
+        setActiveSessionId(null);
+        setDraftSystemPromptPick(undefined);
+        saveDraftSystemPromptId(undefined);
+      }
+      setConfirm(null);
+      await sessionsData.refreshList();
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      setConfirmBusy(false);
+    }
+  };
+
+  /**
+   * The ring is a shortcut for the CLI's own `/compact`, so it sends at once:
+   * there is no second harness and no modal, and the draft is untouched. A
+   * live turn cannot be compacted in place, but the CLI accepts the command at
+   * the next dispatch boundary, so queue it there instead of refusing. A run
+   * paused on background work has already finished its turn; there is nothing
+   * to queue behind, so steer it into the live process the way Enter does. A
+   * session held by another CLI has no Hermit run: a direct send would be
+   * rejected as busy, so use the same queue and let the server release it when
+   * that external turn goes idle.
+   */
+  const runCompact = () => {
+    if (!activeSessionId) {
+      setToast(t`先打开一个会话`);
+      return;
+    }
+    const current = activeRunForSession(runsState, activeSessionId);
+    if ((current && !current.ended) || externalBusy) {
+      const projectPath = activeProjectRef.current;
+      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      const model = selectedModel ?? undefined;
+      const sent = projectPath
+        ? sendRef.current({
+            type: 'interject',
+            clientId: uid(),
+            sessionId: activeSessionId,
+            cwd: projectPath,
+            text: '/compact',
+            permissionMode: effectiveMode,
+            ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+            ...(model ? { model } : {}),
+            effort: selectedEffort,
+            mode: current && !current.ended && current.paused ? 'now' : 'queue',
+          })
+        : false;
+      if (!sent) {
+        setToast(t`连接已断开，正在重连`);
+      }
+      // The queued row is the feedback; the composer is not involved.
+      return;
+    }
+    queueCommand('/compact');
+  };
+
+  const confirmClearGoal = () => {
+    setConfirm(null);
+    // The goal state comes back from the CLI (`/goal clear` writes the
+    // cleared sentinel); the mode view follows it instead of guessing.
+    queueCommand('/goal clear');
+  };
+
+  const jumpToPending = (): boolean => {
+    const ids = pendingSessions(runsState);
+    if (ids.length === 0) return false;
+    const targetId = ids.find((id) => id !== activeSessionRef.current) ?? ids[0];
+    const session = sessionsData.sessions.find((item) => item.id === targetId);
+    if (session) {
+      selectSession(session);
+      return true;
+    }
+    void sessionsData.refreshList().then(async () => {
+      const next = sessionsData.sessions.find((item) => item.id === targetId);
+      if (next) selectSession(next);
+      else setToast(t`待处理会话尚未出现在列表中，稍后再试`);
+    });
+    return true;
+  };
+
+  const modeTargetSession = () => activeSessionRef.current ?? viewRun?.sessionId ?? null;
+
+  const changeChatMode = (mode: ChatMode) => {
+    const live = viewRun && !viewRun.ended ? viewRun : null;
+    const sessionId = modeTargetSession();
+    if (mode === 'plan') {
+      // Entering plan keeps the current permission mode as the base that the
+      // approval will resume to. The server derives the same base when an
+      // existing session stores its own mode, so this is only the fallback for
+      // a draft.
+      rememberModes({ chatMode: 'plan', permissionMode });
+      if (sessionId) {
+        sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: 'plan' });
+      }
+      return;
+    }
+    // Shift+Tab leaves plan by letting the server pick the CLI's plan-exit
+    // target (bypass when this session used it, else auto, else acceptEdits).
+    // A draft has no such history and returns to the base already in state.
+    rememberModes({ chatMode: 'normal' });
+    if (sessionId) {
+      sendRef.current({ type: 'exit_plan', sessionId });
+    } else if (live) {
+      sendRef.current({ type: 'set_permission_mode', runId: live.runId, permissionMode });
+    }
+  };
+
+  // The "+" panel offers plan as a plain switch: entering
+  // plan sets the CLI's plan permission mode, leaving it follows the CLI.
+  const togglePlan = () => {
+    changeChatMode(chatMode === 'plan' ? 'normal' : 'plan');
+  };
+
+  const changePermissionMode = (mode: PermissionMode) => {
+    // The permission chip is hidden while planning; if another path picks a
+    // permission mode, that is a real mode switch and ends plan mode.
+    const nextChatMode: ChatMode = chatMode === 'plan' ? 'normal' : chatMode;
+    rememberModes({ chatMode: nextChatMode, permissionMode: mode });
+    const sessionId = modeTargetSession();
+    if (sessionId) {
+      sendRef.current({ type: 'set_session_mode', sessionId, permissionMode: mode });
+    } else if (viewRun && !viewRun.ended) {
+      sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode: mode });
+    }
+  };
+
+  const exitPlan = () => {
+    // Claude Code exits plan mode through the permission-mode switch; the
+    // server owns the target because it depends on the session's bypass fact
+    // and the project's settings. This works during a live run too.
+    rememberModes({ chatMode: 'normal' });
+    const sessionId = modeTargetSession();
+    if (sessionId) {
+      sendRef.current({ type: 'exit_plan', sessionId });
+    } else if (viewRun && !viewRun.ended) {
+      sendRef.current({ type: 'set_permission_mode', runId: viewRun.runId, permissionMode });
+    }
+  };
+
+  const changeSystemPrompt = (id: string) => {
+    // The prompt is fixed into the session at creation; switching after that
+    // would invalidate the cached prefix. A draft's first run already captured
+    // its binding even before `session_started` promotes the session, so the
+    // same lock applies while that run is in flight.
+    if (activeSessionRef.current || draftRunId) {
+      setToast(t`已创建对话不能切换系统提示词`);
+      return;
+    }
+    setDraftSystemPromptPick(id);
+    saveDraftSystemPromptId(id);
+  };
+
+  const changeModel = async (model: string | null) => {
+    const targetSession = activeSessionRef.current;
+    // `default` is the CLI's row, not a model id. Hermit's remembered default
+    // is "no explicit model", so store null there; the session keeps the CLI
+    // sentinel so its picker still shows the CLI's own wording.
+    void api
+      .savePreferences({ lastModel: model === 'default' ? null : model })
+      .then((saved) => sessionsData.applyServerPreferences(saved))
+      .catch(() => {
+        /* remembering is best effort */
+      });
+    if (targetSession) {
+      // The account-level `lastModel` now carries this pick; a stale draft
+      // sentinel would otherwise override it in the next new chat.
+      setDraftModel(undefined);
+      setSessionModelOverrides((current) => ({ ...current, [targetSession]: model }));
+      if (viewRun && !viewRun.ended) {
+        if (model) {
+          sendRef.current({ type: 'set_model', runId: viewRun.runId, model });
+        }
+      }
+      if (sessionSummary) {
+        sessionsData.updateSessionLocal({ ...sessionSummary, preferredModel: model });
+      }
+      try {
+        const result = await api.setSessionModel(targetSession, model);
+        sessionsData.updateSessionLocal(result.session);
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : String(error));
+      }
+    } else {
+      setDraftModel(model);
+    }
+  };
+
+  const changeEffort = async (effort: EffortLevel | null) => {
+    const targetSession = activeSessionRef.current;
+    void api
+      .savePreferences({ lastEffort: effort })
+      .then((saved) => sessionsData.applyServerPreferences(saved))
+      .catch(() => {
+        /* remembering is best effort */
+      });
+    if (!targetSession) {
+      setDraftEffort(effort);
+      return;
+    }
+    setDraftEffort(undefined);
+    const previousSummary = sessionSummary;
+    const requestSeq = (effortRequestSeq.current[targetSession] ?? 0) + 1;
+    effortRequestSeq.current[targetSession] = requestSeq;
+    setSessionEffortOverrides((current) => ({
+      ...current,
+      [targetSession]: { value: effort, pending: true },
+    }));
+    if (viewRun && !viewRun.ended) {
+      sendRef.current({ type: 'set_effort', runId: viewRun.runId, effort });
+    }
+    if (sessionSummary) {
+      sessionsData.updateSessionLocal({ ...sessionSummary, preferredEffort: effort });
+    }
+    try {
+      const result = await api.setSessionEffort(targetSession, effort);
+      if (effortRequestSeq.current[targetSession] !== requestSeq) return;
+      // The response is the server's truth: another window may have won the
+      // race, so drop the optimistic value instead of pinning ours.
+      sessionsData.updateSessionLocal(result.session);
+      setSessionEffortOverrides((current) => {
+        if (!current[targetSession]) return current;
+        const next = { ...current };
+        delete next[targetSession];
+        return next;
+      });
+    } catch (error) {
+      if (effortRequestSeq.current[targetSession] !== requestSeq) return;
+      // The optimistic summary edit is visible too; undo it with the override.
+      if (previousSummary) sessionsData.updateSessionLocal(previousSummary);
+      setSessionEffortOverrides((current) => {
+        if (!current[targetSession]) return current;
+        const next = { ...current };
+        delete next[targetSession];
+        return next;
+      });
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const refreshModels = () => {
+    if (!cwd) return;
+    setRefreshingModels(true);
+    if (viewRun && !viewRun.ended) {
+      sendRef.current({ type: 'refresh_capabilities', cwd, runId: viewRun.runId });
+      window.setTimeout(() => setRefreshingModels(false), 1200);
+      return;
+    }
+    void api
+      .capabilities(cwd, { warm: true })
+      .then((result) => {
+        setCapabilities(result);
+        if (result.models.length === 0) {
+          setToast(t`暂时无法获取模型列表，请检查 Claude Code 是否可用`);
+        }
+      })
+      .catch((error) => setToast(error instanceof Error ? error.message : String(error)))
+      .finally(() => setRefreshingModels(false));
+  };
+
+  const submitGoal = (condition: string) => {
+    setGoalDialog({ open: false });
+    // `/goal` is Claude Code's own command; the goal bar appears when the CLI
+    // reports the goal as active, not before.
+    queueCommand(`/goal ${condition}`);
+  };
+
+  const answerApproval = (approvalId: string, approved: boolean, message?: string, optionId?: string) => {
+    // The server applies the option's target mode and persists it; the run
+    // status it broadcasts moves this window out of plan with the CLI's target.
+    sendRef.current({ type: 'approval_answer', approvalId, approved, message, ...(optionId ? { optionId } : {}) });
+  };
+
+  const answerQuestion = (
+    requestId: string,
+    answers: Record<string, string> | null,
+    annotations?: Record<string, { preview?: string; notes?: string }>,
+  ) => {
+    sendRef.current({ type: 'question_answer', requestId, answers, annotations });
+  };
+
+  const rejectQuestion = (
+    requestId: string,
+    kind?: 'chat',
+    answers?: Record<string, string> | null,
+    annotations?: Record<string, { preview?: string; notes?: string }>,
+  ) => {
+    sendRef.current({ type: 'question_reject', requestId, kind, answers, annotations });
+  };
+
+  const answerPermission = (requestId: string, allow: boolean, remember: boolean) => {
+    sendRef.current({ type: 'permission_answer', requestId, allow, remember });
+  };
+
+  const stopRun = () => {
+    if (!viewRun) return;
+    sendRef.current({ type: 'abort', runId: viewRun.runId });
+  };
+
+  const stopTask = (taskId: string) => {
+    if (!viewRun) return;
+    sendRef.current({ type: 'stop_task', runId: viewRun.runId, taskId });
+  };
+
+  const interject = (mode: 'now' | 'queue', options: { forceQueue?: boolean } = {}) => {
+    const trimmed = input.trim();
+    // The CLI only reads `/compact` as a command when the message is plain
+    // text; one attachment makes it an ordinary prompt. Send the command alone
+    // and leave the draft's images in the composer.
+    const compactTurn = COMPACT_COMMAND.test(trimmed);
+    const attachments = compactTurn ? [] : images;
+    if (!trimmed && attachments.length === 0) return;
+    const projectPath = activeProjectRef.current;
+    if (!projectPath) {
+      setToast(t`先选择一个项目`);
+      return;
+    }
+    const sessionId = activeSessionRef.current;
+    const current = sessionId ? activeRunForSession(runsState, sessionId) : draftRun;
+    /** The server accepted the interjection: clear what it carried. */
+    const settleSent = (clientId: string) => {
+      // A rejected enqueue restores the draft, including images a compact
+      // turn deliberately kept out of the message.
+      pendingInterjects.current.set(clientId, { text: trimmed, images: compactTurn ? images : attachments });
+      setInput('');
+      const keptImages = compactTurn && images.length > 0;
+      if (keptImages) {
+        // An images-only draft remains; the sync effect persists it for an
+        // open session, and a new draft has no run-bound effect to do that.
+        if (!sessionId) saveDraft({ text: '', images });
+      } else {
+        setImages([]);
+        if (sessionId) {
+          clearComposerDraft(sessionId);
+          syncDraftPresence(sessionId);
+        } else {
+          clearDraft();
+        }
+      }
+      composerDirtyRef.current = keptImages;
+    };
+    if ((!current || current.ended) && !options.forceQueue) {
+      sendChat(input);
+      return;
+    }
+    if (!current || current.ended) {
+      // A terminal Claude Code process owns the current turn; queue this
+      // message and let the server release it when the registry goes idle.
+      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      const clientId = uid();
+      const model = selectedModel ?? undefined;
+      const sent = sendRef.current({
+        type: 'interject',
+        clientId,
+        sessionId,
+        cwd: projectPath,
+        text: trimmed,
+        ...(attachments.length > 0 ? { images: attachments.map((image) => image.id) } : {}),
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+        mode: 'queue',
+        ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+      });
+      if (!sent) {
+        setToast(t`连接已断开，正在重连，输入已保留`);
+        return;
+      }
+      settleSent(clientId);
+      return;
+    }
+    const model = selectedModel ?? undefined;
+    const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+    const clientId = uid();
+    const sent = sendRef.current({
+      type: 'interject',
+      clientId,
+      sessionId,
+      ...(sessionId ? {} : { runId: current.runId }),
+      cwd: projectPath,
+      text: trimmed,
+      ...(attachments.length > 0 ? { images: attachments.map((image) => image.id) } : {}),
+      permissionMode: effectiveMode,
+      ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+      ...(model ? { model } : {}),
+      effort: selectedEffort,
+      mode,
+      ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+    });
+    if (!sent) {
+      setToast(t`连接已断开，正在重连，输入已保留`);
+      return;
+    }
+    followBottomIntent();
+    settleSent(clientId);
+  };
+
+  const queueTarget = () => ({
+    sessionId: queueSessionId,
+    ...(queueSessionId || !viewRun ? {} : { runId: viewRun.runId }),
+  });
+
+  const editQueueItem = (itemId: string, text: string) => {
+    sendRef.current({ type: 'queue_edit', ...queueTarget(), itemId, text });
+  };
+
+  const removeQueueItem = (itemId: string) => {
+    sendRef.current({ type: 'queue_remove', ...queueTarget(), itemId });
+  };
+
+  const sendQueueNow = (itemId?: string) => {
+    sendRef.current({ type: 'queue_send_now', ...queueTarget(), ...(itemId ? { itemId } : {}) });
+  };
+
+  const resumeQueue = () => {
+    sendRef.current({ type: 'queue_resume', ...queueTarget() });
+  };
+
+  const copySessionId = (session: SessionSummary) => {
+    void copyTextToClipboard(session.id).then((ok) => {
+      setToast(ok ? t`已复制会话 ID` : t`复制失败`);
+    });
+  };
+
+  /** Desktop shell only; the menu entry is hidden everywhere else. */
+  const revealSessionInFileManager = async (session: SessionSummary) => {
+    try {
+      await api.revealSessionFile(session.id);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  /**
+   * The open conversation already has live items; a session in the background
+   * is read from its jsonl. Either way the exporter only needs summary + items.
+   */
+  const exportConversation = async (session: SessionSummary, format: ExportFormat) => {
+    if (exportInFlightRef.current) return;
+    exportInFlightRef.current = true;
+    setToast(format === 'markdown' ? t`正在导出 Markdown…` : t`正在导出 HTML…`);
+    try {
+      const { exportSession } = await import('./export/session-export');
+      const summary = sessionSummary;
+      // The live transcript is only trustworthy once its detail belongs to
+      // this session; a just-clicked session may still be showing the last
+      // one. A live run with rows is enough for a session not yet flushed.
+      // `items` is a page, not the transcript: only export what is on screen
+      // when it is the whole conversation. Otherwise read the full detail.
+      const useLive =
+        session.id === activeSessionId &&
+        summary !== null &&
+        !detail?.hasMoreBefore &&
+        (detail?.summary.id === session.id || (viewRun?.sessionId === session.id && items.length > 0));
+      const exported = useLive && summary ? { summary, items } : (await api.session(session.id)).data;
+      if (!exported) throw new Error(t`会话暂时无法加载`);
+      await exportSession(exported, format);
+      setToast(format === 'markdown' ? t`已导出 Markdown` : t`已导出 HTML`);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : t`导出失败`);
+    } finally {
+      exportInFlightRef.current = false;
+    }
+  };
+
+  const previewImages = useCallback((sources: string[], index: number, name?: string) => {
+    if (sources.length === 0) return;
+    setLightbox({ sources, index, ...(name ? { name } : {}) });
+  }, []);
+
+  const previewFile = useCallback((path: string) => {
+    const base = activeProjectRef.current;
+    if (!base) {
+      setToast(t`先选择一个项目`);
+      return;
+    }
+    setFilePreview({ cwd: base, path });
+  }, []);
+
+  /**
+   * Hand a file reference to the host's default application. Only useful when
+   * the reader sits at the machine running the server: for a phone or a remote
+   * browser the window would open somewhere the reader cannot see it.
+   */
+  const openFileExternally = useCallback((path: string) => {
+    const base = activeProjectRef.current;
+    if (!base) {
+      setToast(t`先选择一个项目`);
+      return;
+    }
+    void api
+      .openFile(base, path)
+      .then((result) => {
+        // A web document can run its own script in the default browser, so it
+        // asks first instead of opening on the same click.
+        if (result.needsConfirmation) {
+          setConfirm({ kind: 'open-web-document', path });
+          return;
+        }
+        // Executables and installers are only shown in the file manager; the
+        // reader should know why no application opened.
+        if (result.revealed) setToast(fileManagerRevealedToast(fileManagerPlatform()));
+      })
+      .catch((error) => {
+        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+      });
+  }, []);
+
+  /**
+   * A file reference in prose opens the workbench preview: transient, keeps the
+   * conversation in place, selects the linked line and works on phones. A
+   * modifier-click (or the context menu) hands it to the host's default app.
+   */
+  const openFileLink = useCallback(
+    (path: string, line?: number, preferExternal = false) => {
+      const base = activeProjectRef.current;
+      if (!base) {
+        setToast(t`先选择一个项目`);
+        return;
+      }
+      if (preferExternal && !isMobile) {
+        openFileExternally(path);
+        return;
+      }
+      setFilePreview({ cwd: base, path, line });
+    },
+    [openFileExternally, isMobile],
+  );
+
+  /**
+   * Right-click on a file reference. A plain click already opens it and the
+   * modifier-click covers the preview, so the menu only carries the actions a
+   * click cannot express. Phones do not get it: long-press must stay usable
+   * for selecting prose.
+   */
+  const openFileMenu = useCallback((path: string, line: number | undefined, point: { x: number; y: number }) => {
+    setFileLinkMenu({ path, line, x: point.x, y: point.y });
+  }, []);
+
+  const copyFileLinkPath = useCallback(
+    async (path: string) => {
+      const base = activeProjectRef.current;
+      let value = path;
+      if (base) {
+        try {
+          // The resolved absolute path is what the reference actually opens,
+          // including the worktree-to-main-checkout fallback.
+          value = (await api.resolveFilePath(base, path)).path;
+        } catch {
+          // A reference to a file that is already gone still copies as written.
+        }
+      }
+      const ok = await copyTextToClipboard(value);
+      setToast(ok ? t`路径已复制` : t`复制失败`);
+    },
+    [setToast],
+  );
+
+  const revealFileLink = useCallback(
+    async (path: string) => {
+      const base = activeProjectRef.current;
+      if (!base) {
+        setToast(t`先选择一个项目`);
+        return;
+      }
+      try {
+        await api.revealFile(base, path);
+        setToast(fileManagerRevealedToast(fileManagerPlatform()));
+      } catch (error) {
+        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+      }
+    },
+    [setToast],
+  );
+
+  const closeFileLinkMenu = useCallback(() => setFileLinkMenu(null), []);
+
+  const confirmOpenWebDocument = () => {
+    if (confirm?.kind !== 'open-web-document') return;
+    const path = confirm.path;
+    setConfirm(null);
+    const base = activeProjectRef.current;
+    if (!base) {
+      setToast(t`先选择一个项目`);
+      return;
+    }
+    void api
+      .openFile(base, path, true)
+      .then((result) => {
+        if (result.revealed) setToast(fileManagerRevealedToast(fileManagerPlatform()));
+      })
+      .catch((error) => {
+        setToast(error instanceof Error ? error.message : t`无法打开文件`);
+      });
+  };
+
+  // Ctrl is the app modifier on Windows/Linux, but inside a shell it is
+  // readline's modifier (Ctrl+B/P/N/A/E…). A focused terminal owns those keys;
+  // only the terminal's own toggle may intercept them.
+  const terminalOwnsKey = (event: KeyboardEvent): boolean => {
+    if (!event.ctrlKey || event.metaKey) return false;
+    const target = event.target;
+    return target instanceof HTMLElement && target.closest('.terminal-host') !== null;
+  };
+
+  // ⌘⇧↑/↓ are "select to start/end" inside a text field; leave those presses
+  // to the field instead of walking the conversation list.
+  const isEditableTarget = (event: KeyboardEvent): boolean => {
+    const target = event.target;
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    return ['INPUT', 'TEXTAREA', 'SELECT'].includes(target.tagName);
+  };
+
+  useAppShortcut('new-chat', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    setView('chat');
+    startNewChat();
+  });
+
+  useAppShortcut('new-window', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    openWindow(activeSessionRef.current);
+  });
+
+  useAppShortcut(
+    'search-conversations',
+    (event) => {
+      if (terminalOwnsKey(event)) return false;
+      if (searchOpen) {
+        closeSearch();
+        return;
+      }
+      // Another dialog owns the keyboard; don't stack a palette on top of it.
+      if (isDialogOpen()) return false;
+      openSearch();
+    },
+    { allowInDialog: true },
+  );
+
+  // Find is not a Dialog, so it restores focus itself: remember what had it
+  // before the bar opened and hand it back on Esc/close.
+  const findReturnFocusRef = useRef<HTMLElement | null>(null);
+
+  const openFind = useCallback(() => {
+    const active = document.activeElement;
+    let target = active instanceof HTMLElement && active !== document.body ? active : null;
+    // A menu row is unmounted by the same action that opens find (and a click
+    // may leave focus on body), so it cannot take focus back. The composer is
+    // the reader's next stop.
+    if (!target || target.closest('[role="menu"]')) {
+      target = document.querySelector<HTMLElement>('.composer textarea');
+    }
+    if (target && !target.closest('.find-bar')) {
+      findReturnFocusRef.current = target;
+    }
+    setFindOpen(true);
+    setFindFocusRequest((value) => value + 1);
+  }, []);
+
+  const closeFind = useCallback(() => {
+    setFindOpen(false);
+    let target = findReturnFocusRef.current;
+    findReturnFocusRef.current = null;
+    // The header's find button opened the bar; handing focus back to it would
+    // leave a focus ring on an icon that no longer does anything for the
+    // reader. The composer is the next stop instead.
+    if (target?.closest('[data-find-trigger]')) {
+      target = document.querySelector<HTMLElement>('.composer textarea');
+    }
+    if (!target?.isConnected) return;
+    // Wait for the bar to unmount before moving focus back.
+    window.requestAnimationFrame(() => {
+      if (target.isConnected) target.focus();
+    });
+  }, []);
+
+  /**
+   * Find owns the viewport while its correction loop runs: a match is an
+   * explicit destination, so the stream must not pin the transcript back and a
+   * page fetched for the old position is stale. Only a find destination is
+   * ended here — a rail jump or a search hit that replaced it keeps the offset.
+   */
+  const handleFindNavigate = useCallback(
+    (active: boolean) => {
+      if (!active) {
+        const current = destinationRef.current;
+        if (current?.kind === 'find') endDestination(current.seq);
+        return;
+      }
+      stopFollowing();
+      beginDestination('find');
+      releaseOlderAnchor();
+      sessionsData.discardOlder();
+      // A fill dropped with the page must be allowed to start over.
+      autoOlderKeyRef.current = null;
+      olderFillKeyRef.current = null;
+    },
+    [beginDestination, endDestination, releaseOlderAnchor, sessionsData.discardOlder, stopFollowing],
+  );
+
+  useAppShortcut('find-in-conversation', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat' || !activeSessionId) return false;
+    openFind();
+  });
+
+  useAppShortcut('focus-composer', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    setComposerFocusRequest((value) => value + 1);
+  });
+
+  useAppShortcut('archive-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat' || !activeSessionId) return false;
+    const session = sessionsData.sessions.find((item) => item.id === activeSessionId);
+    if (!session) return false;
+    void setSessionArchived(session, true);
+  });
+
+  /** The conversation the current view is showing, if there is one. */
+  const findActiveSession = (): SessionSummary | null => {
+    if (view !== 'chat' || !activeSessionId) return null;
+    return sessionsData.sessions.find((item) => item.id === activeSessionId) ?? null;
+  };
+
+  useAppShortcut('rename-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (!findActiveSession()) return false;
+    // The inline editor lives in the sidebar row; the phone shell has no
+    // sidebar, and its rename entry is the conversation menu.
+    if (isMobile) return false;
+    openSidebar();
+    setSidebarRenameRequest((value) => value + 1);
+  });
+
+  useAppShortcut('pin-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    const session = findActiveSession();
+    if (!session) return false;
+    void togglePin(session);
+  });
+
+  useAppShortcut('mark-session-unread', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    const session = findActiveSession();
+    if (!session) return false;
+    // This binding only puts a conversation back to unread; the menu's row
+    // toggles both directions. Pressing it on an unread row is a quiet no-op.
+    if (!session.unreadAt) void setSessionUnreadState(session, true);
+  });
+
+  useAppShortcut('delete-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    const session = findActiveSession();
+    if (!session) return false;
+    setConfirm({ kind: 'delete-session', session });
+  });
+
+  /** Walk the list the window is showing, wrapping at both ends. */
+  const moveSession = (delta: 1 | -1): boolean => {
+    if (activeViewSessionOrder.length === 0) return false;
+    const index = activeSessionId ? activeViewSessionOrder.findIndex((session) => session.id === activeSessionId) : -1;
+    const next =
+      index < 0
+        ? delta > 0
+          ? 0
+          : activeViewSessionOrder.length - 1
+        : (index + delta + activeViewSessionOrder.length) % activeViewSessionOrder.length;
+    const target = activeViewSessionOrder[next];
+    if (!target) return false;
+    selectSession(target);
+    return true;
+  };
+
+  useAppShortcut('previous-session', (event) => {
+    if (terminalOwnsKey(event) || isEditableTarget(event)) return false;
+    if (view !== 'chat') return false;
+    return moveSession(-1);
+  });
+
+  useAppShortcut('next-session', (event) => {
+    if (terminalOwnsKey(event) || isEditableTarget(event)) return false;
+    if (view !== 'chat') return false;
+    return moveSession(1);
+  });
+
+  // The browser's navigation keys move through the tab's own trail, not the
+  // window's linear history. On Windows/Linux Ctrl+[ is ESC in a terminal, so
+  // the terminal keeps it. A dialog or a maximized workbench owns the screen
+  // and the trail stays put, but the key is still consumed: declining it would
+  // run the browser's history behind them.
+  useAppShortcut(
+    'history-back',
+    (event) => {
+      if (terminalOwnsKey(event)) return false;
+      if (isMobile || view !== 'chat') return false;
+      if (isDialogOpen() || layout.rightMaximized) return true;
+      // At the trail's ends the key is still ours: declining it would hand ⌘[
+      // to the browser's window history and leave the conversation tab.
+      moveNavigation('chat', 'back');
+      return true;
+    },
+    { allowInDialog: true },
+  );
+
+  useAppShortcut(
+    'history-forward',
+    (event) => {
+      if (terminalOwnsKey(event)) return false;
+      if (isMobile || view !== 'chat') return false;
+      if (isDialogOpen() || layout.rightMaximized) return true;
+      moveNavigation('chat', 'forward');
+      return true;
+    },
+    { allowInDialog: true },
+  );
+
+  useAppShortcut('next-pending-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    return jumpToPending();
+  });
+
+  useAppShortcut('toggle-activity-view', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    toggleSidebarMode();
+    // The point of the key is to show the other list; a closed column or a
+    // hover peek would hide the change. The phone shell has no sidebar.
+    if (!isMobile) openSidebar();
+  });
+
+  useAppShortcut('toggle-sidebar', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    toggleSidebar();
+  });
+
+  useAppShortcut('toggle-right', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    toggleRight();
+  });
+
+  useAppShortcut('toggle-right-maximize', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    // A phone's workbench is already a full-screen sheet and carries no
+    // maximize state; leave the key to the phone's own back gesture.
+    if (isMobile) return false;
+    // Toggling while closed opens maximized: `rightMaximized: true` also
+    // opens the panel, so one key covers both "show it big" and "step back".
+    toggleRightMaximized();
+  });
+
+  useAppShortcut('open-terminal', () => {
+    if (view !== 'chat') return false;
+    openRightTerminal();
+  });
+
+  useAppShortcut('toggle-terminal', () => {
+    if (view !== 'chat') return false;
+    // A maximized workbench owns the whole window, so the bottom terminal may
+    // already be open underneath it. Toggling that state would be invisible;
+    // bring the terminal into view and step the workbench back instead.
+    if (layout.rightMaximized) {
+      openBottomTerminal();
+      return;
+    }
+    if (layout.terminalOpen) closeTerminal();
+    else openBottomTerminal();
+  });
+
+  useAppShortcut('open-files', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    openRight();
+    setRsbIntent({ kind: 'files', nonce: Date.now() });
+  });
+
+  useAppShortcut('open-changes', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    openRight();
+    setRsbIntent({ kind: 'changes', nonce: Date.now() });
+  });
+
+  useAppShortcut('open-tasks', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view !== 'chat') return false;
+    openRight();
+    setRsbIntent({ kind: 'tasks', nonce: Date.now() });
+  });
+
+  useAppShortcut('open-settings', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    if (view === 'settings') {
+      closeSettings();
+      return;
+    }
+    openSettings();
+  });
+
+  useAppShortcut('shortcut-help', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    setShortcutHelpOpen(true);
+  });
+
+  // The primary number row follows the user's choice in settings:
+  // conversations by default, or the workbench's tabs.
+  useAppShortcuts(SESSION_SLOT_IDS, (id, event) => {
+    if (terminalOwnsKey(event)) return false;
+    const index = SESSION_SLOT_IDS.indexOf(id);
+    if (primaryNumberTarget === 'tabs') {
+      openRight();
+      setRsbTabRequest((previous) => ({
+        index,
+        nonce: (previous?.nonce ?? 0) + 1,
+      }));
+      return;
+    }
+    const target = activeViewSessionOrder[index];
+    if (!target) return false;
+    selectSession(target);
+  });
+
+  // The secondary number row does the other job: ⌃1–9 on macOS, Alt+1–9
+  // elsewhere. It is deliberately not rebindable — the number shortcuts
+  // are a fixed pair, and the settings card presents them as one unit.
+  const numberTargetRef = useRef(primaryNumberTarget);
+  numberTargetRef.current = primaryNumberTarget;
+  const sessionOrderRef = useRef(activeViewSessionOrder);
+  sessionOrderRef.current = activeViewSessionOrder;
+  const selectSessionRef = useRef(selectSession);
+  selectSessionRef.current = selectSession;
+  useEffect(() => {
+    const listener = (event: KeyboardEvent) => {
+      if (event.repeat || event.isComposing || isShortcutRecording() || isDialogOpen() || terminalOwnsKey(event)) {
+        return;
+      }
+      const digit = /^Digit([1-9])$/.exec(event.code);
+      if (!digit) return;
+      const index = Number(digit[1]) - 1;
+      if (!matchesKeyboardEvent(event, secondaryNumberCombo(index + 1, shortcutState.platform))) {
+        return;
+      }
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      if (numberTargetRef.current === 'chats') {
+        openRight();
+        setRsbTabRequest((previous) => ({
+          index,
+          nonce: (previous?.nonce ?? 0) + 1,
+        }));
+        return;
+      }
+      const target = sessionOrderRef.current[index];
+      if (target) selectSessionRef.current(target);
+    };
+    window.addEventListener('keydown', listener, true);
+    return () => window.removeEventListener('keydown', listener, true);
+  }, [shortcutState.platform, layoutState.patch]);
+
+  // Native menu items and the tray's entry points arrive through the bridge.
+  const desktopCommandRef = useRef<(command: DesktopCommand) => void>(() => {});
+  desktopCommandRef.current = (command) => {
+    if (command === 'new-chat') {
+      setView('chat');
+      startNewChat();
+    } else if (command === 'open-settings') {
+      setSettingsTab('general');
+      setView('settings');
+      pushViewPath('settings');
+    } else if (command === 'shortcut-help') {
+      setShortcutHelpOpen(true);
+    }
+  };
+  useEffect(() => {
+    if (!desktopBridge) return;
+    const off = desktopBridge.onCommand((command) => desktopCommandRef.current(command));
+    // The open-session listener is registered by an earlier effect. Tell main
+    // it may flush queued menu commands and notification routes now.
+    desktopBridge.ready();
+    return off;
+  }, []);
+
+  const openPending = jumpToPending;
+
+  const toastNode = (
+    <Toast
+      message={toast?.message ?? null}
+      tone={toast?.tone}
+      icon={toast?.icon}
+      actions={toast?.actions}
+      duration={toast?.duration}
+      nonce={toast?.id}
+      onDismiss={() => setToast(null)}
+    />
+  );
+
+  const removeMergedCount = confirm?.kind === 'remove-project' ? (confirm.project.mergedSourceCount ?? 0) : 0;
+  const confirmDialog = (
+    <>
+      <ConfirmDialog
+        open={confirm !== null}
+        title={
+          confirm?.kind === 'delete-session'
+            ? t`删除会话？`
+            : confirm?.kind === 'remove-project'
+              ? t`从主侧栏移除项目？`
+              : confirm?.kind === 'open-web-document'
+                ? t`打开网页文件？`
+                : t`清除目标？`
+        }
+        message={
+          confirm?.kind === 'delete-session'
+            ? t`将删除会话“${confirm.session.title}”及其子代理记录。此操作无法恢复。`
+            : confirm?.kind === 'remove-project'
+              ? t`“${confirm.project.name}”会从主侧栏消失，项目文件和会话都不会删除。重新添加该路径后会话会再次显示。`
+              : confirm?.kind === 'open-web-document'
+                ? t`这个文件是 HTML 或 SVG，用默认应用打开时可能执行其中的脚本。`
+                : t`清除目标后，Claude 不再围绕当前条件持续工作。`
+        }
+        detail={
+          confirm?.kind === 'delete-session'
+            ? confirm.session.archivedAt
+              ? t`会话已归档。运行中的会话会先被停止。文件历史和会话环境不会删除。`
+              : busySessionIds.has(confirm.session.id) || (pendingCounts[confirm.session.id] ?? 0) > 0
+                ? t`这个会话正在运行或有待处理请求，删除前会先停止运行。`
+                : t`文件历史和会话环境不会删除，仍留在磁盘上。`
+            : confirm?.kind === 'remove-project'
+              ? removeMergedCount > 0
+                ? t`合并到它的 ${removeMergedCount} 个项目会恢复为独立项目；项目文件和会话都不会删除。`
+                : undefined
+              : confirm?.kind === 'open-web-document'
+                ? confirm.path
+                : undefined
+        }
+        confirmLabel={
+          confirm?.kind === 'delete-session'
+            ? t`删除`
+            : confirm?.kind === 'remove-project'
+              ? t`移除`
+              : confirm?.kind === 'open-web-document'
+                ? t`仍然打开`
+                : t`清除`
+        }
+        danger={
+          confirm?.kind === 'delete-session' || confirm?.kind === 'clear-goal' || confirm?.kind === 'open-web-document'
+        }
+        busy={confirmBusy}
+        onConfirm={() => {
+          if (confirm?.kind === 'delete-session') void confirmDeleteSession();
+          else if (confirm?.kind === 'remove-project') void confirmRemoveProject();
+          else if (confirm?.kind === 'clear-goal') confirmClearGoal();
+          else if (confirm?.kind === 'open-web-document') confirmOpenWebDocument();
+        }}
+        onClose={() => {
+          if (!confirmBusy) setConfirm(null);
+        }}
+      />
+      <MergeProjectDialog
+        source={mergeSource}
+        projects={sessionsData.projects}
+        onClose={() => setMergeSource(null)}
+        onMerged={(_sourcePath, targetName) => {
+          notify(t`已将项目合并到“${targetName}”`);
+          void sessionsData.refreshList();
+        }}
+      />
+    </>
+  );
+
+  // One instance for every branch below: the shortcut is live as soon as the
+  // app mounts, so the sheet has to exist in the empty state too — otherwise
+  // ⌘/ opens a dialog that is never rendered. The chunk is fetched on the
+  // first open, not at startup.
+  const shortcutHelpDialog = shortcutHelpOpen ? (
+    <ShortcutHelpDialog
+      open
+      overrides={shortcutState.overrides}
+      platform={shortcutState.platform}
+      onClose={() => setShortcutHelpOpen(false)}
+      onOpenSettings={() => {
+        setShortcutHelpOpen(false);
+        setView('settings');
+        pushViewPath('settings');
+        changeMobileSettingsPage('shortcuts');
+      }}
+    />
+  ) : null;
+
+  if (sessionsData.unauthorized) {
+    return (
+      <TokenGate
+        onSubmit={() => {
+          sessionsData.setUnauthorized(false);
+          void sessionsData.refreshList();
+          socket.reconnect();
+        }}
+      />
+    );
+  }
+
+  const searchPaletteNode = (
+    <SearchPalette
+      open={searchOpen}
+      sessions={sessionsData.sessions}
+      projects={sessionsData.projects}
+      onClose={closeSearch}
+      onOpen={openSearchHit}
+      phone={isMobile}
+    />
+  );
+
+  const settingsNode = (
+    <LazyBoundary fallback={<ViewLoading />}>
+      <SettingsView
+        appearance={appearance.appearance}
+        onThemeFamily={appearance.setFamily}
+        onThemeMode={appearance.setMode}
+        onUiFontSize={appearance.setUiFontSize}
+        onCodeFontSize={appearance.setCodeFontSize}
+        display={displayPreferences}
+        onDisplay={saveDisplay}
+        projectVisibility={projectVisibility}
+        onProjectVisibility={saveProjectVisibility}
+        notifications={notificationPreferences}
+        onNotifications={saveNotifications}
+        shortcuts={shortcutState.overrides}
+        onSetShortcut={(id, combo) => saveShortcut({ set: { [id]: combo } })}
+        onRemoveShortcut={(id) => saveShortcut({ remove: [id] })}
+        onClearShortcuts={() => saveShortcut({ clearAll: true })}
+        shortcutPlatform={shortcutState.platform}
+        primaryNumberTarget={primaryNumberTarget}
+        onPrimaryNumberTarget={saveNumberShortcutTarget}
+        cwd={activeProjectPath ?? sessionsData.detail?.summary.projectPath ?? null}
+        settingsRevision={settingsRevision}
+        webUpdateAvailable={webUpdateBuild !== null}
+        tab={settingsTab}
+        onTabChange={setSettingsTab}
+        systemPrompts={systemPrompts}
+        defaultSystemPromptId={sessionsData.preferences?.defaultSystemPromptIds?.['claude-code'] ?? 'claude_code'}
+        onDefaultSystemPromptChange={saveDefaultSystemPrompt}
+        onRefreshSystemPrompts={() => void refreshSystemPrompts()}
+        onToast={notify}
+        sessions={sessionsData.sessions}
+        projects={sessionsData.projects}
+        projectMerges={sessionsData.preferences?.projectMerges ?? []}
+        onUnmergeProject={unmergeProject}
+        sessionsLoading={sessionsData.loading}
+        onOpenSession={selectSession}
+        onRestoreSession={(session) => void setSessionArchived(session, false)}
+        onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
+        onBack={closeSettings}
+        mobile={isMobile}
+        mobilePage={mobileSettingsPage}
+        onMobilePageChange={changeMobileSettingsPage}
+        onOpenRemote={openRemote}
+      />
+    </LazyBoundary>
+  );
+
+  if (
+    view === 'chat' &&
+    !sessionsData.loading &&
+    sessionsData.projects.length === 0 &&
+    sessionsData.sessions.length === 0
+  ) {
+    return (
+      <>
+        <div className="app-empty hm-scroll-center">
+          <div className="desktop-drag-strip" aria-hidden />
+          <div className="welcome">
+            <LogoMark className="welcome-icon" />
+            <h1>{t`开始使用`}</h1>
+            <p>{t`添加一个项目目录，就能在桌面或手机上使用 Claude Code。`}</p>
+            <button className="btn-primary" onClick={() => void addProjectFromSystem()}>
+              {t`添加项目`}
+            </button>
+          </div>
+          <FsPicker
+            open={pickerOpen}
+            onClose={() => setPickerOpen(false)}
+            onPick={(projectPath) => void addProject(projectPath)}
+          />
+          {toastNode}
+        </div>
+        {searchPaletteNode}
+        {shortcutHelpDialog}
+        {desktopUpdateDialogs}
+      </>
+    );
+  }
+
+  // A fresh chat has nothing to name yet; the header shows only its controls
+  // instead of a placeholder title.
+  const headerTitle = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : '');
+  // The phone's navigation bar always names the page; a draft has no session
+  // title yet, so it reads 新建会话 instead of the generic fallback.
+  const mobileHeaderTitle = headerTitle || (activeSessionId ? t`会话` : t`新建会话`);
+  // The new-chat page replaces the conversation column, so the title bar has
+  // no pane boundary to draw there.
+  const newChatPage = !activeSessionId && items.length === 0;
+  const shellSidebarOpen = isMobile ? true : leftColumnOpen;
+  const sidebarNode = (
+    <Sidebar
+      projects={sessionsData.projects}
+      sessions={sessionsData.sessions}
+      projectOrder={projectOrder}
+      pinnedOrder={pinnedOrder}
+      sessionSortMode={sessionSortMode}
+      projectSessionOrder={projectSessionOrder}
+      sidebarSections={sidebarSections}
+      activeProjectPath={activeProjectGroupPath}
+      activeSessionId={activeSessionId}
+      runningSessionIds={runningSessionIds}
+      mode={sidebarMode}
+      onToggleMode={toggleSidebarMode}
+      activitySections={activitySections}
+      sessionShortcutHints={sessionShortcutHints}
+      sessionShortcutModifier={sessionNumberHintState.modifier}
+      sessionActivity={displayedActivity}
+      draftSessionIds={draftSessionIds}
+      // On a phone the list is its own page: the last conversation stays
+      // applied underneath but has no composer on screen, so its pencil must
+      // stay visible there.
+      draftHiddenSessionId={isMobile && !mobileChatOpen ? null : activeSessionId}
+      queuedCounts={queuedCounts}
+      pendingCounts={pendingCounts}
+      unreadSessionIds={unreadSessionIds}
+      renameRequest={sidebarRenameRequest}
+      page={isMobile}
+      open={!isMobile && leftFloating}
+      onClose={() => {
+        setSidebarPeek(false);
+        if (leftPinned) closeSidebar();
+      }}
+      onPointerEnter={onPeekPanelEnter}
+      onPointerLeave={onPeekPanelLeave}
+      onOpenSearch={openSearch}
+      onSelectSession={(session) => {
+        // A hover sheet is a preview; choosing a conversation dismisses it.
+        setSidebarPeek(false);
+        void selectSession(session);
+      }}
+      onNewChat={(projectPath) => {
+        setSidebarPeek(false);
+        newChat(projectPath);
+      }}
+      onNewChatActive={() => {
+        setSidebarPeek(false);
+        startNewChat();
+      }}
+      onAddProject={() => void addProjectFromSystem()}
+      newChatActive={newChatPage && !sessionsData.loading}
+      onRemoveProject={(project) => setConfirm({ kind: 'remove-project', project })}
+      onRenameProject={(project, name) => void renameProject(project, name)}
+      onOpenProject={(project) => void openProjectInFileManager(project)}
+      onMergeProject={(project) => mergeProject({ path: project.path, name: project.name })}
+      onReorderProjects={saveProjectOrder}
+      onReorderPinned={reorderPinnedOrder}
+      onReorderProjectSessions={reorderProjectSessions}
+      onReorderSectionSessions={reorderSectionSessions}
+      sidebarBlockOrder={sidebarBlockOrder}
+      onReorderBlocks={reorderSidebarBlocks}
+      onSaveSessionSortMode={saveSessionSortMode}
+      onCreateSection={createSidebarSection}
+      onRenameSection={renameSidebarSection}
+      onDeleteSection={deleteSidebarSection}
+      onMoveSessionToSection={moveSessionToSection}
+      onMoveSessionToProject={moveSessionToProject}
+      onMoveSessionToContainer={moveSessionToContainer}
+      onRename={(session, nextTitle) => void renameSession(session, nextTitle)}
+      onTogglePin={(session) => void togglePin(session)}
+      onToggleUnread={(session) => void toggleUnread(session)}
+      onToggleArchive={(session) => void toggleArchive(session)}
+      onDelete={(session) => setConfirm({ kind: 'delete-session', session })}
+      onCopyId={copySessionId}
+      onRevealFile={(session) => void revealSessionInFileManager(session)}
+      onOpenInNewWindow={(session) => openWindow(session.id)}
+      onFork={(session) => void forkSession(session)}
+      onExportMarkdown={(session) => void exportConversation(session, 'markdown')}
+      onExportHtml={(session) => void exportConversation(session, 'html')}
+    />
+  );
+  // Full-page destinations have no docked conversation column, so the sidebar
+  // only mounts there while a hover previews it. The chat view keeps it
+  // mounted at zero width so its docked open/close still has a target.
+  const shellSidebar = view === 'chat' || leftFloating ? sidebarNode : null;
+  // The rail's conversation destination only navigates back from another view.
+  // It does not toggle the sidebar when already there: a second click (or a
+  // double click) on a navigation icon is not a panel gesture and read as a
+  // glitch. The title bar button and ⌘B own that toggle. A maximized workbench
+  // hides the chat column, so it steps aside first — otherwise the click would
+  // "arrive" at a conversation nobody can see.
+  const openChat = () => {
+    if (layout.rightMaximized) layoutState.patch({ rightMaximized: false });
+    if (view !== 'chat') {
+      // The preview belongs to the destination we are leaving; arriving at the
+      // conversation must not leave the conversation sheet covering it.
+      clearPeekTimer();
+      setSidebarPeek(false);
+      setLeftOverride(null);
+      setView('chat');
+      pushSessionPath(activeSessionRef.current);
+    }
+  };
+
+  const railNode = (
+    <Rail
+      items={[
+        {
+          id: 'chat',
+          label: t`会话`,
+          icon: <MessageIcon size={18} />,
+          active: view === 'chat',
+          onClick: openChat,
+          // On the full-page destinations the conversation sidebar is not
+          // docked anywhere, so hovering this entry previews it. In the chat
+          // view the same button is the current destination, not a panel
+          // gesture; there the title bar's expand button owns the preview.
+          ...(view !== 'chat' ? { onPeekEnter: onRailPeekEnter, onPeekLeave: onRailPeekLeave } : {}),
+        },
+        {
+          id: 'extensions',
+          label: t`扩展`,
+          icon: <ExtensionsIcon size={18} />,
+          active: view === 'extensions',
+          onClick: openExtensions,
+        },
+        {
+          id: 'costs',
+          label: t`用量分析`,
+          icon: <CostIcon size={18} />,
+          active: view === 'costs',
+          onClick: openCosts,
+        },
+      ]}
+      footer={[
+        // Update sits above 远程连接: both are host-level controls. The entry
+        // only exists while there is something to do, so an up-to-date app
+        // keeps the rail unchanged.
+        ...(desktopUpdate.supported && desktopUpdateState && isUpdateVisible(desktopUpdateState.phase)
+          ? [
+              {
+                id: 'update',
+                label: updateRailLabel(desktopUpdateState),
+                icon: <DownloadIcon size={18} />,
+                badge:
+                  desktopUpdateState.phase === 'ready'
+                    ? ('success' as const)
+                    : desktopUpdateState.phase === 'error'
+                      ? ('danger' as const)
+                      : desktopUpdateState.phase === 'available'
+                        ? ('accent' as const)
+                        : undefined,
+                progress:
+                  desktopUpdateState.phase === 'downloading'
+                    ? (desktopUpdateState.percent ?? 0)
+                    : desktopUpdateState.phase === 'verifying'
+                      ? 100
+                      : undefined,
+                onClick: () => {
+                  if (desktopUpdateState.phase === 'available') {
+                    void runDesktopUpdateAction('download');
+                  } else if (desktopUpdateState.phase === 'ready') {
+                    openUpdateReadyPrompt();
+                  } else if (desktopUpdateState.phase === 'error') {
+                    if (desktopUpdateState.failedOperation === 'install') {
+                      void runDesktopUpdateAction('install');
+                    } else if (desktopUpdateState.failedOperation === 'download') {
+                      void runDesktopUpdateAction('download');
+                    } else {
+                      void runDesktopUpdateAction('check');
+                    }
+                  }
+                },
+              },
+            ]
+          : []),
+        {
+          id: 'remote',
+          label: t`远程连接`,
+          icon: <MonitorSmartphoneIcon size={18} />,
+          active: view === 'remote',
+          onClick: openRemote,
+        },
+        // Settings sits at the very bottom: the least-used destination.
+        {
+          id: 'settings',
+          label: t`设置`,
+          icon: <SettingsIcon size={18} />,
+          active: view === 'settings',
+          onClick: openSettings,
+        },
+      ]}
+      onDoubleClick={toggleSidebar}
+    />
+  );
+
+  const rsbKey = rightSidebarKey(activeSessionId, cwd);
+  const pendingQuestions = viewRun && viewRun.questions.length > 0 ? viewRun.questions : null;
+
+  const draftMode = !activeSessionId && items.length === 0 && !sessionsData.loading;
+  // The macro does not pass values for named ICU plural arguments here, so the
+  // count label picks its own singular message instead of a plural form.
+  const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
+  const bottomLabel = newContentCount > 0 ? t`回到底部，${newContentText}` : t`回到底部`;
+  const chatPane = (
+    <ProseLinkProvider
+      onFile={openFileLink}
+      onFileMenu={isMobile ? undefined : openFileMenu}
+      onSession={openSessionLink}
+    >
+      <div
+        className={`chat-pane-inner ${draftMode ? 'draft' : ''}${!draftMode && moreBelow ? ' more-below' : ''}`}
+        ref={chatPaneInnerRef}
+      >
+        {/* The top fade describes a transcript that scrolls under the header. The
+          bottom fade belongs to the dock (layout.css), so it cannot dim the
+          scrollbar. The draft page never scrolls, so both stay off. */}
+        <ScrollArea
+          /* The phone transcript uses the slim bar; the desktop keeps 12px. */
+          size={isMobile ? 'sm' : 'md'}
+          align="center"
+          className={`messages${draftMode ? '' : `${scrolledFromTop ? ' scrolled-top' : ''}`}`}
+          ref={scrollRef}
+          data-mobile-scroll=""
+          onClick={revealMessageMeta}
+          // A disclosure is a reading gesture: the reader is opening or
+          // closing this row, not asking for the newest one. Leave the tail
+          // before the row changes height, or the resize observer re-pins the
+          // bottom while the body grows and drags the row out of view. Follow
+          // resumes when the reader lands on the floor again.
+          onClickCapture={(event) => {
+            const target = event.target;
+            if (!(target instanceof Element)) return;
+            if (!target.closest('button[aria-expanded], [role="button"][aria-expanded]')) return;
+            stopFollowing();
+          }}
+          // The same intent from the keyboard. The tool rows are divs with a
+          // role, so their Enter/Space never becomes a click.
+          onKeyDownCapture={(event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            const target = event.target;
+            if (!(target instanceof Element)) return;
+            if (!target.closest('[aria-expanded]')) return;
+            stopFollowing();
+          }}
+          // Wheel, touch, keyboard and scrollbar drags are the reader's intent,
+          // delivered before or alongside the browser moving the scroller. A
+          // scroll event alone cannot tell them apart from a fold clamp, so
+          // follow state is only detached here.
+          onPointerDown={(event) => {
+            const element = event.currentTarget;
+            if (event.button !== 0) return;
+            // A press on the transcript is the reader taking the viewport back:
+            // a jump still settling must not keep correcting under their finger.
+            cancelDestination();
+            if (event.target !== element) return;
+            const rect = element.getBoundingClientRect();
+            // The vertical scrollbar belongs to the element, outside its content
+            // box. Presses on rows target the row instead.
+            if (event.clientX - rect.left < element.clientWidth) return;
+            scrollbarDragRef.current = { startTop: element.scrollTop };
+          }}
+          onWheel={(event) => {
+            const element = event.currentTarget;
+            if (event.deltaY >= 0) return;
+            // A nested code block or inner pane consumes its own wheel first.
+            if (scrollsNestedElement(event.target, element)) return;
+            if (shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element))) {
+              stopFollowing();
+            }
+            // A prepended page can leave the reader near the start; a wheel
+            // there produces no scroll event, so the scroll handler alone
+            // would never ask for the next page. The threshold is a screen and
+            // a half, not the edge: the request should land before the reader
+            // reaches the loaded window's first row. A reader still following
+            // the tail is not reading history; the short-page fill owns that.
+            if (
+              !stickRef.current &&
+              nearOlderEdge(viewportMetrics(element)) &&
+              !pendingBottomRef.current &&
+              !restoreRef.current
+            ) {
+              requestOlder();
+            }
+          }}
+          onKeyDown={(event) => {
+            if (event.metaKey || event.ctrlKey || event.altKey) return;
+            const target = event.target;
+            if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) {
+              return;
+            }
+            if (!(['PageUp', 'ArrowUp', 'Home'].includes(event.key) || (event.shiftKey && event.key === ' '))) {
+              return;
+            }
+            const element = event.currentTarget;
+            // Only keys pressed inside the transcript scroll this scrollport.
+            if (!(target instanceof Node) || !element.contains(target)) return;
+            if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+          }}
+          onTouchStart={(event) => {
+            touchActiveRef.current = true;
+            touchStartYRef.current = event.touches[0]?.clientY ?? null;
+          }}
+          onTouchMove={(event) => {
+            const start = touchStartYRef.current;
+            const current = event.touches[0]?.clientY;
+            // A finger moving down pulls earlier rows into view.
+            if (start === null || current === undefined || current - start <= 8) return;
+            const element = event.currentTarget;
+            if (scrollsNestedElement(event.target, element)) return;
+            if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+            if (
+              !stickRef.current &&
+              nearOlderEdge(viewportMetrics(element)) &&
+              !pendingBottomRef.current &&
+              !restoreRef.current
+            ) {
+              requestOlder();
+            }
+          }}
+          onTouchEnd={() => {
+            touchActiveRef.current = false;
+            touchStartYRef.current = null;
+          }}
+          onTouchCancel={() => {
+            touchActiveRef.current = false;
+            touchStartYRef.current = null;
+          }}
+          onScroll={(event) => {
+            const element = event.currentTarget;
+            const metrics = viewportMetrics(element);
+            const previousTop = lastScrollTopRef.current;
+            lastScrollTopRef.current = metrics.top;
+            setScrolledFromTop(metrics.top > 2);
+            setMoreBelow(distanceFromBottom(metrics) > 2);
+
+            // `movedByReader` compares against where our own writes left the
+            // scroller: a shrink clamps onto the new floor (equal), content
+            // growth leaves the offset alone, and the pin acknowledges first.
+            // Only a real reader position is worth remembering for the next open.
+            const id = activeSessionRef.current;
+            const readerMoved = movedByReader(metrics, ackTopRef.current);
+            // Fold the reader's own movement into a pending anchor before
+            // acknowledging it. The correction restores an absolute position,
+            // so the next settle pass has to measure growth from where the
+            // reader is now, not from where the page happened to land.
+            const olderAnchor = olderAnchorRef.current;
+            if (readerMoved && olderAnchor) {
+              rebaseOlderAnchor(olderAnchor, metrics.top, ackTopRef.current, metrics.floor);
+            }
+            ackTopRef.current = metrics.top;
+            if (readerMoved && id && detailIdRef.current === id && !pendingBottomRef.current && !restoreRef.current) {
+              if (captureFrameRef.current === null) {
+                captureFrameRef.current = requestAnimationFrame(() => {
+                  captureFrameRef.current = null;
+                  rememberReadingPosition(id);
+                });
+              }
+            }
+
+            // A scrollbar drag is the only upward gesture without a wheel/touch
+            // event of its own. Releasing the pointer resumes the pin above.
+            const drag = scrollbarDragRef.current;
+            if (
+              drag &&
+              shouldDetachOnScrollbarDrag({
+                dragging: true,
+                scrollDelta: metrics.top - drag.startTop,
+                metrics,
+              })
+            ) {
+              stopFollowing();
+            }
+
+            // Fetch the page above before the reader reaches the loaded
+            // window's first row. A reader still following the tail is not
+            // reading history: opening a short page must not prefetch behind
+            // them. The ref guards inside `loadOlder` already keep one request
+            // in flight, so the scroll a prepend causes can safely ask for the
+            // next page.
+            if (
+              !pendingBottomRef.current &&
+              !restoreRef.current &&
+              !stickRef.current &&
+              metrics.floor > 240 &&
+              nearOlderEdge(metrics)
+            ) {
+              requestOlder();
+            }
+
+            if (pendingBottomRef.current || restoreRef.current) return;
+
+            // A destination owns the viewport until it settles. Outside one, a
+            // foreign move away from the bottom detaches (find, Tab focus, a
+            // selection moving the page), and re-attaching needs real movement
+            // onto the floor — the echo of our own pin must not re-arm the
+            // follow and fight the next jump.
+            const next = resolveFollowOnScroll({
+              following: stickRef.current,
+              metrics,
+              delta: metrics.top - previousTop,
+              readerMoved,
+              owned: destinationRef.current !== null,
+            });
+            if (!next && stickRef.current) stopFollowing();
+            else if (next && !stickRef.current) followBottomIntent();
+          }}
+        >
+          {sessionsData.loading ? null : sessionsData.loadingDetail && items.length === 0 ? (
+            <div className="center-hint">
+              <LoaderCircleIcon size={14} className="focus-spinner" />
+              <span>{t`加载会话…`}</span>
+            </div>
+          ) : items.length === 0 && !activeSessionId ? (
+            <NewChatView
+              projects={sessionsData.projects}
+              projectPath={activeProjectPath ?? cwd}
+              fallbackSource={newChatFallbackSource}
+              onSelectProject={newChat}
+              onAddProject={() => void addProjectFromSystem()}
+            />
+          ) : items.length === 0 ? (
+            <div className="welcome chat-welcome">
+              <LogoMark className="welcome-icon" />
+              <h1>{cwd ? t`在 ${projectName || baseName(cwd)} 开始` : t`选择项目`}</h1>
+              <p>
+                {cwd
+                  ? t`在下面输入消息。会话会自动保存，在手机和电脑上都能继续。`
+                  : t`从左侧选择一个项目，或添加新项目。`}
+              </p>
+            </div>
+          ) : (
+            <div
+              className="message-list"
+              // Older pages arrive on their own as the reader scrolls up; these
+              // two flags are the only observable state of that background load.
+              data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
+              data-loading-older={sessionsData.loadingOlder ? 'true' : 'false'}
+            >
+              {/* The list starts here and cannot go further back: say so instead
+                of letting the first row look like the start of the session. */}
+              {!detail?.hasMoreBefore && detail?.historyTruncated && (
+                <div className="notice notice-info">
+                  <span>{t`更早的消息已被 Claude Code 在压缩时删除，无法显示`}</span>
+                </div>
+              )}
+              {activeSessionId && runsState.interrupted[activeSessionId] && (
+                <div className="notice notice-warning">
+                  <span>{t`上次生成因服务端重启中断`}</span>
+                </div>
+              )}
+              {renderRows.map((row) => {
+                if (row.kind === 'internal') {
+                  return (
+                    <div className="internal-group" key={row.key}>
+                      {row.items.map((item) => (
+                        <div className="message-anchor" key={item.id} data-item-id={item.id} data-message-id={item.id}>
+                          <MessageItem
+                            item={item}
+                            sessionId={activeSessionId}
+                            revealed={revealedMessage === item.id}
+                            onPreviewImage={previewImages}
+                            onPreviewFile={previewFile}
+                            onEditResend={editResend}
+                            onUsePrompt={usePrompt}
+                            onOpenSession={openSessionLink}
+                          />
+                        </div>
+                      ))}
+                    </div>
+                  );
+                }
+                const entry = row.entry;
+                const entryIndex = row.index;
+                // The turn in progress is always the last rendered group; live
+                // items merge into on-disk rows, so comparing item ids is not
+                // reliable while streaming.
+                const isCurrentTurn = entryIndex === renderEntries.length - 1;
+                // Only the turn the session is still working on bypasses the
+                // level's default. `turnLive` is stable for the whole turn — a
+                // paused run or a CLI waiting on a prompt keeps it true — so the
+                // fold cannot flip while a tool comes and goes.
+                const isLiveTurn = isCurrentTurn && turnLive;
+                if (entry.kind === 'turn') {
+                  const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
+                  return (
+                    <TurnView
+                      key={row.key}
+                      parts={entry.parts}
+                      startedAt={entry.startedAt}
+                      timeline={timeline}
+                      foldedReplies={displayPreferences.foldedReplies}
+                      active={isLiveTurn}
+                      streaming={isLiveTurn && !externalOwner}
+                      activeSource={externalHeld ? externalSourceName : undefined}
+                      externalWaiting={externalWaiting}
+                      externalBusy={externalBusy}
+                      pendingQuestionId={isLiveTurn ? pendingQuestionId : null}
+                      durationMs={turn?.durationMs}
+                      turnActiveMs={isLiveTurn ? viewRun?.turnActiveMs : undefined}
+                      turnActiveAt={isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined}
+                      aborted={turn?.aborted}
+                      shutdown={turn?.shutdown}
+                      messageId={entry.id}
+                      turnId={entry.turnId}
+                      changes={turn?.changes}
+                      onOpenTurnReview={openTurnReview}
+                      onPreviewTurnDiff={previewTurnDiff}
+                      revealed={revealedMessage === entry.id}
+                      activities={activities}
+                      onOpenActivity={openActivity}
+                      sessionId={activeSessionId}
+                      onFork={forkFromMessage}
+                      onManualToggle={detachFromBottom}
+                      onViewportWrite={acknowledgeViewport}
+                      onPreviewImage={previewImages}
+                      onPreviewFile={previewFile}
+                      onUsePrompt={usePrompt}
+                      onOpenSession={openSessionLink}
+                      followUpText={followUpByEntry.get(entryIndex) ?? null}
+                    />
+                  );
+                }
+                const cancelledHere = entry.item.kind === 'user' && cancelledPromptIds.has(entry.item.id);
+                return (
+                  <Fragment key={entry.item.id}>
+                    <div className="message-anchor" data-item-id={entry.item.id} data-message-id={entry.item.id}>
+                      <MessageItem
+                        item={entry.item}
+                        revealed={revealedMessage === entry.item.id}
+                        onPreviewImage={previewImages}
+                        onPreviewFile={previewFile}
+                        onEditResend={editResend}
+                        onUsePrompt={usePrompt}
+                        onOpenSession={openSessionLink}
+                        followUpText={followUpByEntry.get(entryIndex) ?? null}
+                        pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
+                      />
+                    </div>
+                    {cancelledHere && <div className="turn-cancelled">{t`已取消`}</div>}
+                  </Fragment>
+                );
+              })}
+              {showRunningIndicator && (
+                <TurnView
+                  parts={EMPTY_TURN_PARTS}
+                  startedAt={runningStartedAt}
+                  turnActiveMs={viewRun?.turnActiveMs}
+                  turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
+                  active
+                  streaming={working}
+                  activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
+                  externalBusy={externalBusy}
+                  externalWaiting={externalWaiting}
+                  pendingQuestionId={pendingQuestionId}
+                />
+              )}
+              {viewRun?.ended && (
+                <TurnMeta
+                  aborted={viewRun.aborted}
+                  error={viewRun.error}
+                  code={viewRun.errorCode}
+                  detail={viewRun.errorDetail}
+                />
+              )}
+            </div>
+          )}
+        </ScrollArea>
+
+        {/* On a slow link an older page takes seconds; without this chip the
+          top of the transcript looks stuck rather than busy. It sits outside
+          the scroll content, so showing it never changes the list's height. */}
+        {sessionsData.loadingOlder && detail?.hasMoreBefore && (
+          <div className="older-loading" role="status" aria-live="polite">
+            <LoaderCircleIcon size={14} className="focus-spinner" />
+            <span>{t`正在加载更早的消息…`}</span>
+          </div>
+        )}
+
+        {findOpen && activeSessionId && (
+          <FindBar
+            sessionId={activeSessionId}
+            items={items}
+            scrollRef={scrollRef}
+            focusRequest={findFocusRequest}
+            onClose={closeFind}
+            onNavigate={handleFindNavigate}
+          />
+        )}
+
+        {items.length > 0 && <MessageNav items={items} onJump={jumpToItem} />}
+
+        {/* Everything below the transcript: the jump-to-bottom pill is anchored
+          to this dock, so it rises with the composer instead of covering it. */}
+        <div className="chat-bottom" ref={chatDockRef}>
+          {/* The count is announced only when it changes; scrolling itself is
+            not a live region. */}
+          <span className="hm-sr-only" role="status" aria-live="polite">
+            {newContentCount > 0 ? newContentText : ''}
+          </span>
+          {/* Geometry, not a remembered flag: there is content below the
+            viewport to scroll to. Collapsing the transcript removes it. */}
+          {moreBelow && items.length > 0 && (
+            <button
+              className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
+              aria-label={bottomLabel}
+              title={t`回到底部`}
+              onClick={() => {
+                const element = scrollRef.current;
+                followBottomIntent();
+                if (element) pinToBottom(element, true);
+              }}
+            >
+              <ArrowDownIcon size={16} />
+              {newContentCount > 0 && <span className="scroll-bottom-count">{newContentText}</span>}
+            </button>
+          )}
+
+          {viewRun && viewRun.approvals.length > 0 && (
+            <ApprovalCards approvals={viewRun.approvals} onAnswer={answerApproval} />
+          )}
+          {viewRun && viewRun.permissions.length > 0 && (
+            <PermissionCards permissions={viewRun.permissions} onAnswer={answerPermission} />
+          )}
+
+          {/* The run can be paused on work the reader cannot see from the
+            composer. The trigger counts live tasks only and opens the task
+            panel; settled history stays there. */}
+          <BackgroundTasksDock
+            tasks={sessionTasks}
+            agents={subagents}
+            onOpen={() => {
+              const wasVisible = rightVisible;
+              openRight();
+              setRsbIntent({ kind: 'tasks', nonce: Date.now(), toggle: wasVisible });
+            }}
+          />
+
+          {pendingQuestions ? (
+            <QuestionWizard questions={pendingQuestions} onAnswer={answerQuestion} onReject={rejectQuestion} />
+          ) : (
+            <Composer
+              focusRequest={composerFocusRequest}
+              value={input}
+              onChange={changeInput}
+              images={images}
+              onImagesChange={changeImages}
+              onSend={() => {
+                if (externalBusy) interject('queue', { forceQueue: true });
+                else sendChat(input);
+              }}
+              onStop={stopRun}
+              onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}
+              running={working}
+              paused={paused}
+              disabled={!cwd || !socket.connected || !sessionsData.projects.length}
+              externalBusy={externalBusy}
+              externalBusyLabel={externalLabel}
+              chatMode={chatMode}
+              onTogglePlan={togglePlan}
+              permissionMode={permissionMode}
+              onPermissionModeChange={changePermissionMode}
+              context={context}
+              onCompact={runCompact}
+              models={models}
+              selectedModel={selectedModel}
+              effectiveModel={effectiveModel}
+              onModelChange={(model) => void changeModel(model)}
+              prompt={selectedSystemPrompt}
+              prompts={systemPrompts?.prompts ?? []}
+              promptLocked={Boolean(
+                (activeSessionId && sessionSummary?.systemPrompt) || (!activeSessionId && draftRunId),
+              )}
+              onPromptChange={changeSystemPrompt}
+              onManagePrompts={openPromptsSettings}
+              selectedEffort={selectedEffort}
+              effectiveEffort={effectiveEffort}
+              onEffortChange={(effort) => void changeEffort(effort)}
+              onRefreshModels={refreshModels}
+              refreshingModels={refreshingModels}
+              commands={commands}
+              goal={goal}
+              onExitPlan={exitPlan}
+              onContinueGoal={() => sendChat(t`继续`)}
+              onEditGoal={() => setGoalDialog({ open: true, initial: goal?.condition })}
+              onClearGoal={() => setConfirm({ kind: 'clear-goal' })}
+              onStopGoal={stopRun}
+              onOpenGoalDialog={() => setGoalDialog({ open: true, initial: goal?.condition })}
+              onToast={notify}
+              placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
+              cwd={cwd}
+              sessions={sessionsData.sessions}
+              currentSessionId={activeSessionId}
+              queue={queue}
+              onEditQueue={editQueueItem}
+              onRemoveQueue={removeQueueItem}
+              onSendQueueNow={sendQueueNow}
+              onResumeQueue={resumeQueue}
+              onPreviewImage={previewImages}
+              draft={draftMode}
+            />
+          )}
+        </div>
+
+        <BootSplash active={sessionsData.loading && sessionsData.cacheChecked} building={sessionsData.indexBuilding} />
+      </div>
+    </ProseLinkProvider>
+  );
+
+  // ---------------------------------------------------------------------------
+  // Phone shell.
+  //
+  // The four bottom destinations are roots; a conversation, a settings section
+  // and 远程连接 are pushed pages that give the tab bar back to the content.
+  // Everything inside them is the same data and the same panes as the desktop
+  // shell — only the navigation frame is different.
+  // ---------------------------------------------------------------------------
+  if (isMobile) {
+    const mobileTab: MobileTab = view === 'remote' ? 'settings' : view;
+    const mobileDetail =
+      view === 'chat'
+        ? mobileChatOpen || mobileChatMounted
+        : view === 'settings'
+          ? mobileSettingsPage !== null
+          : view === 'remote';
+    // A draft has no workbench to show; the panel returns with a conversation.
+    const mobileRightOpen = view === 'chat' && mobileChatOpen && rightVisible && Boolean(activeSessionId);
+
+    // The list stays mounted while a conversation is pushed so coming back
+    // lands at the same place in the same filter, instead of a fresh list.
+    const mobileSessionsPage = <div className="mobile-sessions-page">{sidebarNode}</div>;
+
+    const mobileChatPage = (
+      <div className={`mobile-chat-page${mobileChatClosing ? ' is-closing' : ''}`}>
+        <MobileChatHeader
+          title={mobileHeaderTitle}
+          pendingCount={totalPendingCount}
+          rightOpen={rightVisible}
+          session={sessionSummary}
+          onBack={() => {
+            // The workbench sheet sits on top of the conversation: the first
+            // back closes it, exactly like the system back gesture.
+            if (dismissMobileSurface()) return;
+            setMobileChatOpen(false);
+            // The back button leaves the pushed conversation; replace its
+            // history entry so the system back gesture does not reopen it.
+            pushSessionPath(null, true);
+          }}
+          onToggleRight={toggleRight}
+          onOpenPending={openPending}
+          onFind={
+            activeSessionId
+              ? () => {
+                  setFindOpen(true);
+                  setFindFocusRequest((value) => value + 1);
+                }
+              : undefined
+          }
+          onRename={(next) => {
+            if (sessionSummary) void renameSession(sessionSummary, next);
+          }}
+          onCopyId={() => {
+            if (sessionSummary) copySessionId(sessionSummary);
+          }}
+          onOpenInNewWindow={() => openWindow(sessionSummary?.id ?? null)}
+          onFork={() => {
+            if (sessionSummary) void forkSession(sessionSummary);
+          }}
+          onExportMarkdown={() => {
+            if (sessionSummary) void exportConversation(sessionSummary, 'markdown');
+          }}
+          onExportHtml={() => {
+            if (sessionSummary) void exportConversation(sessionSummary, 'html');
+          }}
+          onTogglePin={() => {
+            if (sessionSummary) void togglePin(sessionSummary);
+          }}
+          onToggleUnread={() => {
+            if (sessionSummary) void toggleUnread(sessionSummary);
+          }}
+          onToggleArchive={() => {
+            if (sessionSummary) void toggleArchive(sessionSummary);
+          }}
+          onDelete={() => {
+            if (sessionSummary) setConfirm({ kind: 'delete-session', session: sessionSummary });
+          }}
+        />
+        <div className="chat-pane">{chatPane}</div>
+      </div>
+    );
+
+    // One column per bottom-bar destination. The swipe track draws them side
+    // by side, so the neighbouring page is part of the slide from the start;
+    // each column keeps its own stack (a conversation on the chat column, a
+    // settings section and 远程连接 on the settings column).
+    const mobileTabPages: Record<MobileTab, ReactNode> = {
+      chat: (
+        <div className="mobile-page-stack">
+          <div
+            className="mobile-page-list"
+            inert={mobileChatOpen || undefined}
+            aria-hidden={mobileChatOpen || undefined}
+          >
+            {mobileSessionsPage}
+          </div>
+          {(mobileChatOpen || mobileChatMounted) && mobileChatPage}
+        </div>
+      ),
+      extensions: (
+        <div className="mobile-root-page">
+          <LazyBoundary fallback={<ViewLoading />}>
+            <ExtensionsView revision={settingsRevision} projects={sessionsData.projects} onToast={notify} phone />
+          </LazyBoundary>
+        </div>
+      ),
+      costs: (
+        <div className="mobile-root-page">
+          <LazyBoundary fallback={<ViewLoading />}>
+            <CostsView
+              projects={sessionsData.projects}
+              sessions={sessionsData.sessions}
+              revision={sessionsRevision}
+              onOpenSession={selectSession}
+              onToast={notify}
+              onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
+              phone
+              active={mobileTab === 'costs'}
+            />
+          </LazyBoundary>
+        </div>
+      ),
+      settings:
+        view === 'remote' ? (
+          <div className="mobile-remote-page">
+            <MobileDetailHeader title={t`远程连接`} onBack={closeRemote} />
+            <LazyBoundary fallback={<ViewLoading />}>
+              <RemoteView devicesRevision={devicesRevision} onToast={notify} phoneView />
+            </LazyBoundary>
+          </div>
+        ) : (
+          settingsNode
+        ),
+    };
+
+    return (
+      <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+        <>
+          <MobileShell
+            tab={mobileTab}
+            onTab={switchMobileTab}
+            detail={mobileDetail}
+            pageForTab={(next) => mobileTabPages[next]}
+            rightOpen={mobileRightOpen}
+            right={
+              <RightSidebar
+                tabSetKey={rsbKey}
+                tabRequest={rsbTabRequest}
+                cwd={cwd}
+                sessionId={activeSessionId}
+                turns={detail?.turns ?? EMPTY_TURNS}
+                turnsLoaded={!activeSessionId || detail?.summary.id === activeSessionId}
+                agentVersion={subagentVersion}
+                agents={subagents}
+                agentsLoading={subagentsLoading}
+                showInternalEvents={displayPreferences.showInternalEvents}
+                phone
+                onPreviewImage={previewImages}
+                onPreviewFile={previewFile}
+                tasks={sessionTasks}
+                taskRunId={viewRun && !viewRun.ended ? viewRun.runId : null}
+                onStopTask={stopTask}
+                sideChat={
+                  activeSessionId
+                    ? (sideChats[activeSessionId] ?? {
+                        messages: [],
+                        pending: false,
+                        activeRequestId: null,
+                      })
+                    : null
+                }
+                onAskSide={askSide}
+                intent={rsbIntent}
+                maximized={false}
+                open={mobileRightOpen}
+                resolvedTheme={appearance.resolved}
+                themeFamily={appearance.appearance.themeFamily}
+                codeFontSize={appearance.appearance.codeFontSize}
+                // The workbench is a full-screen sheet here: the terminal is a
+                // tab inside it, not a second bottom sheet.
+                onOpenTerminal={openRightTerminal}
+                onToggleMaximize={toggleRightMaximized}
+                onClose={closeRight}
+                onToast={notify}
+              />
+            }
+          />
+
+          <FsPicker
+            open={pickerOpen}
+            onClose={() => setPickerOpen(false)}
+            onPick={(projectPath) => void addProject(projectPath)}
+          />
+
+          <GoalDialog
+            open={goalDialog.open}
+            initial={goalDialog.initial}
+            onSubmit={submitGoal}
+            onClose={() => setGoalDialog({ open: false })}
+          />
+
+          {lightbox && (
+            <ImageLightbox
+              state={lightbox}
+              onClose={() => setLightbox(null)}
+              onIndexChange={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
+              onToast={notify}
+            />
+          )}
+
+          {filePreview && (
+            <FilePreviewOverlay
+              target={filePreview}
+              onClose={() => setFilePreview(null)}
+              onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+              onOpenInRightBar={() => {
+                openRight();
+                setRsbIntent({ kind: 'files', nonce: Date.now() });
+              }}
+              onToast={notify}
+            />
+          )}
+
+          {searchPaletteNode}
+          {shortcutHelpDialog}
+          {confirmDialog}
+          {toastNode}
+          {desktopUpdateDialogs}
+        </>
+      </TerminalEngineProvider>
+    );
+  }
+
+  if (view === 'costs' || view === 'extensions' || view === 'remote') {
+    return (
+      <>
+        <AppShell
+          // These pages have no right sidebar or terminal. Remounting instead
+          // of reusing the chat shell keeps the panels from animating shut on
+          // the way in; the switch is immediate. They also have no conversation
+          // header: the page heading lives inside the card, so the title bar
+          // above them is only window chrome and drag space.
+          key={view}
+          sidebarOpen={false}
+          sidebarFloating={leftFloating}
+          sidebarPinned={leftPinned}
+          rightOpen={false}
+          rightMaximized={false}
+          terminalOpen={false}
+          sidebarWidth={layout.sidebarWidth}
+          rightWidth={layout.rightWidth}
+          terminalHeight={layout.terminalHeight}
+          onSidebarWidth={(value) => layoutState.patch({ sidebarWidth: value })}
+          onRightWidth={(value) => layoutState.patch({ rightWidth: value })}
+          onRightMaximize={() => undefined}
+          onTerminalHeight={(value) => layoutState.patch({ terminalHeight: value })}
+          onResetSidebar={layoutState.resetSidebar}
+          onResetRight={layoutState.resetRight}
+          onResetTerminal={layoutState.resetTerminal}
+          onSidebarCollapse={closeSidebar}
+          rail={railNode}
+          sidebar={shellSidebar}
+          chat={
+            view === 'costs' ? (
+              <LazyBoundary fallback={<ViewLoading />}>
+                <CostsView
+                  projects={sessionsData.projects}
+                  sessions={sessionsData.sessions}
+                  revision={sessionsRevision}
+                  onOpenSession={selectSession}
+                  onToast={notify}
+                  onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
+                  active
+                />
+              </LazyBoundary>
+            ) : view === 'remote' ? (
+              <LazyBoundary fallback={<ViewLoading />}>
+                <RemoteView devicesRevision={devicesRevision} onToast={notify} />
+              </LazyBoundary>
+            ) : (
+              <LazyBoundary fallback={<ViewLoading />}>
+                <ExtensionsView revision={settingsRevision} projects={sessionsData.projects} onToast={notify} />
+              </LazyBoundary>
+            )
+          }
+          right={null}
+          terminal={null}
+        />
+        {searchPaletteNode}
+        {shortcutHelpDialog}
+        {confirmDialog}
+        {toastNode}
+        {desktopUpdateDialogs}
+      </>
+    );
+  }
+
+  return (
+    <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+      <>
+        <AppShell
+          sidebarOpen={view === 'settings' ? false : shellSidebar !== null && shellSidebarOpen}
+          sidebarFloating={leftFloating}
+          sidebarPinned={leftPinned}
+          sidebarSnap={sidebarSnap}
+          rightOpen={view === 'settings' ? false : rightVisible}
+          rightMaximized={view === 'settings' ? false : rightVisible && layout.rightMaximized}
+          terminalOpen={view === 'settings' ? false : layout.terminalOpen}
+          instant={instantLayout}
+          sidebarWidth={layout.sidebarWidth}
+          rightWidth={layout.rightWidth}
+          terminalHeight={layout.terminalHeight}
+          onSidebarWidth={(value) => layoutState.patch({ sidebarWidth: value })}
+          onRightWidth={(value) => layoutState.patch({ rightWidth: value })}
+          onRightMaximize={maximizeRight}
+          onTerminalHeight={(value) => layoutState.patch({ terminalHeight: value })}
+          onResetSidebar={layoutState.resetSidebar}
+          onResetRight={layoutState.resetRight}
+          onResetTerminal={layoutState.resetTerminal}
+          onSidebarCollapse={closeSidebar}
+          onRightCollapse={closeRight}
+          onTerminalCollapse={closeTerminal}
+          onSidebarExpand={expandSidebar}
+          onRightExpand={expandRight}
+          onTerminalExpand={expandTerminal}
+          onRightRestore={restoreRight}
+          rail={railNode}
+          sidebar={shellSidebar}
+          // The compact workbench overlays the chat, but its tab strip keeps the
+          // title-bar slot: opening it must not move its controls into the sheet.
+          panelInTitlebar={!isMobile && !layout.rightMaximized}
+          // Settings registers a header whose controls are all hidden; on a phone
+          // that leaves an empty bar, so let the shell collapse it.
+          titlebarEmpty={view === 'settings'}
+          showTitlebarEdge={!newChatPage}
+          titlebar={
+            // A maximized workbench hides the chat column, so the title bar drops
+            // the controls that act on it instead of firing into a hidden pane.
+            <WorkspaceHeader
+              title={view === 'settings' ? t`设置` : headerTitle}
+              hideTitle={view === 'settings' || !headerTitle}
+              hideSidebarToggle={view === 'settings'}
+              hidePanelControls={view === 'settings'}
+              hideRightToggle={newChatPage}
+              showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
+              pendingCount={view === 'settings' ? 0 : totalPendingCount}
+              rightOpen={rightVisible}
+              session={view === 'settings' ? null : sessionSummary}
+              sidebarCollapsed={!leftColumnOpen}
+              onToggleSidebar={toggleSidebar}
+              // In the narrow band the click can only pin a floating sheet, so
+              // hovering the same button previews it first. A wide-window click
+              // docks the column and gets no hover preview.
+              onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onRailPeekEnter : undefined}
+              onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onRailPeekLeave : undefined}
+              onToggleRight={toggleRight}
+              onNewChat={view === 'settings' || layout.rightMaximized ? undefined : startNewChat}
+              onFind={view === 'settings' || layout.rightMaximized ? undefined : openFind}
+              onOpenPending={openPending}
+              onRename={(next) => {
+                if (sessionSummary) void renameSession(sessionSummary, next);
+              }}
+              onCopyId={() => {
+                if (sessionSummary) copySessionId(sessionSummary);
+              }}
+              onRevealFile={() => {
+                if (sessionSummary) void revealSessionInFileManager(sessionSummary);
+              }}
+              onOpenInNewWindow={() => openWindow(sessionSummary?.id ?? null)}
+              onFork={() => {
+                if (sessionSummary) void forkSession(sessionSummary);
+              }}
+              onExportMarkdown={() => {
+                if (sessionSummary) void exportConversation(sessionSummary, 'markdown');
+              }}
+              onExportHtml={() => {
+                if (sessionSummary) void exportConversation(sessionSummary, 'html');
+              }}
+              onTogglePin={() => {
+                if (sessionSummary) void togglePin(sessionSummary);
+              }}
+              onToggleUnread={() => {
+                if (sessionSummary) void toggleUnread(sessionSummary);
+              }}
+              onToggleArchive={() => {
+                if (sessionSummary) void toggleArchive(sessionSummary);
+              }}
+              onDelete={() => {
+                if (sessionSummary) setConfirm({ kind: 'delete-session', session: sessionSummary });
+              }}
+            />
+          }
+          chat={view === 'settings' ? settingsNode : chatPane}
+          right={
+            view === 'settings' ? null : (
+              <RightSidebar
+                tabSetKey={rsbKey}
+                tabRequest={rsbTabRequest}
+                cwd={cwd}
+                sessionId={activeSessionId}
+                turns={detail?.turns ?? EMPTY_TURNS}
+                turnsLoaded={!activeSessionId || detail?.summary.id === activeSessionId}
+                agentVersion={subagentVersion}
+                agents={subagents}
+                agentsLoading={subagentsLoading}
+                showInternalEvents={displayPreferences.showInternalEvents}
+                onPreviewImage={previewImages}
+                onPreviewFile={previewFile}
+                tasks={sessionTasks}
+                taskRunId={viewRun && !viewRun.ended ? viewRun.runId : null}
+                onStopTask={stopTask}
+                sideChat={
+                  activeSessionId
+                    ? (sideChats[activeSessionId] ?? {
+                        messages: [],
+                        pending: false,
+                        activeRequestId: null,
+                      })
+                    : null
+                }
+                onAskSide={askSide}
+                intent={rsbIntent}
+                // Only a shown workbench may own the window: closing it with the
+                // panel shortcut leaves `rightMaximized` behind, and the fixed sheet
+                // would then fade out over the whole window instead of collapsing.
+                maximized={!isMobile && rightVisible && layout.rightMaximized}
+                open={rightVisible}
+                resolvedTheme={appearance.resolved}
+                themeFamily={appearance.appearance.themeFamily}
+                codeFontSize={appearance.appearance.codeFontSize}
+                // The card always opens a tab inside the workbench; only the row's
+                // menu and the bottom-terminal shortcut use the bottom panel.
+                onOpenTerminal={openRightTerminal}
+                onOpenBottomTerminal={openBottomTerminal}
+                onToggleMaximize={toggleRightMaximized}
+                onClose={closeRight}
+                onToast={notify}
+              />
+            )
+          }
+          terminal={
+            view === 'settings' ? null : (
+              <TerminalPanel
+                cwd={cwd}
+                sessionId={activeSessionId}
+                open={layout.terminalOpen}
+                resolvedTheme={appearance.resolved}
+                themeFamily={appearance.appearance.themeFamily}
+                codeFontSize={appearance.appearance.codeFontSize}
+                onClose={closeTerminal}
+              />
+            )
+          }
+        />
+
+        <FsPicker
+          open={pickerOpen}
+          onClose={() => setPickerOpen(false)}
+          onPick={(projectPath) => void addProject(projectPath)}
+        />
+
+        <GoalDialog
+          open={goalDialog.open}
+          initial={goalDialog.initial}
+          onSubmit={submitGoal}
+          onClose={() => setGoalDialog({ open: false })}
+        />
+
+        {lightbox && (
+          <ImageLightbox
+            state={lightbox}
+            onClose={() => setLightbox(null)}
+            onIndexChange={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
+            onToast={notify}
+          />
+        )}
+
+        {fileLinkMenu && (
+          <FileLinkMenu
+            x={fileLinkMenu.x}
+            y={fileLinkMenu.y}
+            revealLabel={canShowFileManagerActions() ? fileManagerActionLabel(fileManagerPlatform(), 'reveal') : null}
+            onCopyPath={() => void copyFileLinkPath(fileLinkMenu.path)}
+            onOpenExternal={() => openFileExternally(fileLinkMenu.path)}
+            onReveal={() => void revealFileLink(fileLinkMenu.path)}
+            onClose={closeFileLinkMenu}
+          />
+        )}
+
+        {filePreview && (
+          <FilePreviewOverlay
+            target={filePreview}
+            onClose={() => setFilePreview(null)}
+            onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+            onOpenInRightBar={(path) => {
+              openRight();
+              setRsbIntent({ kind: 'files', nonce: Date.now(), filePath: path, line: filePreview.line });
+            }}
+            onToast={notify}
+          />
+        )}
+
+        {searchPaletteNode}
+
+        {shortcutHelpDialog}
+
+        {confirmDialog}
+
+        {toastNode}
+
+        {desktopUpdateDialogs}
+      </>
+    </TerminalEngineProvider>
+  );
+}

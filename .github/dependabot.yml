@@ -1,0 +1,52 @@
+# 依赖更新只做巡检，合并前仍要过 CI 的 pnpm verify。
+# pnpm workspace 的依赖统一由根 pnpm-lock.yaml 锁定，npm 生态指向仓库根即可。
+version: 2
+
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types:
+          - minor
+          - patch
+    # @types/node 的 major 跟随 Node 运行时主版本；最低支持 Node 22.19，
+    # 升到 26 会允许使用 Node 22 不存在的 API。等提升最低版本再放开。
+    ignore:
+      - dependency-name: "@types/node"
+        update-types:
+          - version-update:semver-major
+
+  # Android 原生壳使用 Gradle；版本写在 app/android 的 build.gradle 里，
+  # 和根 pnpm workspace 无关。
+  - package-ecosystem: gradle
+    directory: /app/android
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    groups:
+      gradle-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    groups:
+      actions:
+        patterns:
+          - '*'

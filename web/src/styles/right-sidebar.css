@@ -1,0 +1,1084 @@
+/* Right workbench: files, git changes, reserved side chat. */
+
+.right-sidebar {
+  position: relative;
+  width: var(--rsb-width);
+  flex: 0 0 var(--rsb-width);
+  min-width: 280px;
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  /* Same surface as the chat column: the workbench is separated only by the
+     hairline, so the header row and the body read as one pane against it. */
+  background: var(--bg);
+  border-left: var(--line-width) solid var(--hairline);
+  z-index: 10;
+}
+
+/* The workbench's tab strip is its header: it matches the chat header height so
+   the two bottom hairlines meet across the divider. Pills get their look from
+   .hm-tab (tabs.css); this file only bounds their width. */
+.rsb-tabbar {
+  flex: 0 0 var(--header-height);
+  height: var(--header-height);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  /* Right inset matches the chat header's, so the maximize and collapse buttons
+     land on the same pixels as the header's toggle: switching the workbench on
+     and off moves the button not at all. */
+  padding: 0 14px 0 8px;
+  border-bottom: var(--line-width) solid var(--hairline);
+}
+
+/* Content width, shrinkable: the "+" stays right after the last pill,
+   instead of riding the far edge. */
+.rsb-tabs {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+/* No max-width: the pill takes the room its title needs, and the strip only
+   squeezes it when the tabs no longer fit. */
+.rsb-tab {
+  min-width: 64px;
+}
+
+/* Same 30px control as the header's; the 26px variants made the row read as a
+   second, smaller toolbar. */
+.rsb-new {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+}
+
+/* Trailing controls, pinned to the right edge as one group. The auto margin
+   belongs here so it survives the maximize button being hidden on phones. */
+.rsb-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.rsb-maximize {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+}
+
+.rsb-panel-toggle {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+}
+
+/* A maximized workbench is the window, not a column of it: it covers the rail,
+   the title bar and the chat column, and its own tab bar becomes the window
+   chrome. The shell around it is lifted out of the card's stacking context so
+   the sheet paints above the title bar. */
+@media (min-width: 861px), (pointer: fine) {
+  .app-shell.right-maximized .right-shell.open {
+    z-index: 75;
+  }
+
+  .right-sidebar.maximized {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    min-width: 0;
+    border-left: 0;
+  }
+
+  .right-sidebar.maximized .rsb-tabbar {
+    position: relative;
+    flex: 0 0 var(--titlebar-height);
+    height: var(--titlebar-height);
+    /* The bar is the window's top edge now, so it keeps the traffic lights'
+       band on macOS and the caption buttons' band on Windows. */
+    padding: 0 calc(var(--titlebar-controls-width, 0px) + 12px) 0
+      calc(var(--traffic-light-inset, 0px) + 12px);
+    background: var(--sidebar-bg);
+  }
+}
+
+.rsb-new-menu {
+  position: fixed;
+  width: 214px;
+  overflow-y: auto;
+  padding: 5px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--menu-radius);
+  background: var(--card);
+  box-shadow: var(--shadow);
+  animation: pop-in 0.12s ease-out;
+}
+
+.rsb-new-item {
+  width: 100%;
+  height: 33px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--menu-item-radius);
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12.4px;
+  text-align: left;
+}
+
+.rsb-new-item:hover {
+  background: var(--bg-subtle);
+  color: var(--text);
+}
+
+.rsb-new-item .rsb-tool-icon {
+  width: 18px;
+  height: 18px;
+}
+
+.rsb-new-meta {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.rsb-reuse {
+  font-size: 9.8px;
+  color: var(--muted);
+}
+
+.rsb-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.rsb-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* --------------------------------- empty --------------------------------- */
+
+/* The tools list is fixed while the panel is open, so it takes the space
+   instead of reserving a gutter beside its symmetric padding. */
+.rsb-empty {
+  flex: 1;
+  overflow-y: auto;
+  padding: 18px 14px;
+}
+
+.rsb-empty-title {
+  padding: 0 12px 10px;
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text);
+  letter-spacing: 0.01em;
+}
+
+.rsb-tool-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+/* One hover surface for the terminal card and its trailing menu: the buttons
+   paint no background of their own, so hovering either highlights the whole
+   row. */
+.rsb-tool-row {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  /* Matches the menu square's own inset below, so the row reads as a card with
+     a control tucked inside rather than a control stretched edge to edge. */
+  padding-right: 7px;
+  border-radius: var(--radius-control);
+  background: var(--card);
+  transition: background-color 0.14s;
+}
+
+.rsb-tool-row:hover {
+  background: var(--surface-hover);
+}
+
+.rsb-tool-row .rsb-tool-card {
+  flex: 1;
+  min-width: 0;
+  background: transparent;
+}
+
+.rsb-tool-row .rsb-tool-card:hover:not(:disabled) {
+  background: transparent;
+}
+
+/* The terminal row has two entries; this is the second. Its hover fill is a
+   30px square centred in the 44px row — the same relationship as a tab's
+   close button inside its pill — so it never reads as a tall block. */
+.rsb-tool-more {
+  align-self: center;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  min-height: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-soft);
+}
+
+/* The base `.btn-icon:hover:not(:disabled)` fill is more specific than a bare
+   `.rsb-tool-more:hover`, so the row qualifier is part of this selector. */
+.rsb-tool-row .rsb-tool-more:hover:not(:disabled) {
+  /* Stronger than the row fill, so the menu target separates from the row it
+     sits on — the same relationship as a tab's close button. */
+  background: var(--surface-hover-strong);
+  color: var(--text-primary);
+}
+
+.rsb-terminal-menu {
+  min-width: 200px;
+}
+
+.rsb-terminal-body {
+  background: var(--term-bg);
+}
+
+.rsb-tool-card {
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--card);
+  color: var(--text);
+  font-family: inherit;
+  font-size: var(--text-md);
+  text-align: left;
+  transition: background-color 0.14s;
+}
+
+.rsb-tool-card:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.rsb-tool-card:disabled {
+  opacity: 0.45;
+}
+
+.rsb-tool-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  color: var(--text-soft);
+}
+
+.rsb-tool-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.rsb-tool-kbd {
+  flex: 0 0 auto;
+  min-width: 0;
+  height: 20px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.rsb-placeholder {
+  flex: 1;
+  min-height: 180px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  padding: 24px 18px;
+  color: var(--muted);
+  text-align: center;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.rsb-placeholder.small {
+  flex: 0 0 auto;
+  min-height: 90px;
+}
+
+.rsb-placeholder-sub {
+  max-width: 280px;
+  font-size: 10.8px;
+  line-height: 1.5;
+  opacity: 0.85;
+}
+
+.rsb-error {
+  margin: 8px 10px;
+  padding: 7px 9px;
+  border: 1px solid color-mix(in srgb, var(--danger) 25%, var(--border));
+  border-radius: var(--radius-control);
+  background: var(--danger-soft);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+/* --------------------------------- files --------------------------------- */
+
+.files-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 8px 5px;
+}
+
+.files-toolbar .btn-icon {
+  width: 25px;
+  height: 25px;
+}
+
+.files-path {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.files-search {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 8px 6px;
+  height: 28px;
+  padding: 0 8px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg);
+  color: var(--muted);
+}
+
+.files-search input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  font-size: 11.5px;
+}
+
+.file-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 5px 8px;
+}
+
+.file-row {
+  width: 100%;
+  height: 30px;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 0 7px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-soft);
+  font-size: 12.1px;
+  text-align: left;
+}
+
+.file-row:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.file-row > svg {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.file-row.file-dir > svg:first-child {
+  color: var(--accent-text);
+}
+
+.file-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-size {
+  flex: 0 0 auto;
+  font-size: 9.8px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.file-preview-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  border-bottom: var(--line-width) solid var(--border);
+}
+
+.file-preview-head .btn-icon {
+  width: 25px;
+  height: 25px;
+}
+
+.file-preview-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--text-soft);
+}
+
+.file-preview-size {
+  font-size: 9.8px;
+  color: var(--muted);
+}
+
+.file-note {
+  flex: 0 0 auto;
+  padding: 5px 9px;
+  background: var(--warning-soft);
+  color: var(--warning);
+  border-bottom: var(--line-width) solid var(--border);
+  font-size: 10.3px;
+}
+
+/* The right-bar content pane. Its own class: the floating preview's
+   `.file-preview` is a 1000px dialog card, which a pane must not inherit. */
+.rsb-pane .file-view {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.rsb-pane .code-block-file {
+  padding: 10px 12px;
+}
+
+.file-code {
+  margin: 0;
+  padding: 11px 12px;
+  font-family: var(--mono);
+  font-size: 11.1px;
+  line-height: 1.55;
+  white-space: pre;
+  tab-size: 2;
+}
+
+.file-markdown {
+  padding: 12px 14px;
+  font-size: 12.5px;
+}
+
+.file-markdown .markdown {
+  font-size: 12.5px;
+  line-height: 1.62;
+}
+
+.file-image {
+  display: block;
+  max-width: 100%;
+  margin: 10px auto;
+  border-radius: var(--radius-control);
+}
+
+/* -------------------------------- changes -------------------------------- */
+
+.changes-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 8px 6px;
+  border-bottom: var(--line-width) solid var(--border);
+}
+
+.changes-branch {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--mono);
+  font-size: 10.8px;
+  color: var(--text-soft);
+}
+
+.changes-head .btn-icon {
+  width: 25px;
+  height: 25px;
+}
+
+/* ------------------------------ review (turn) ----------------------------- */
+
+.review-head {
+  justify-content: space-between;
+}
+
+.review-count {
+  font-family: var(--mono);
+  font-size: 9.5px;
+  line-height: 1;
+  padding: 2px 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--muted);
+}
+
+/* The turn record only covers structured edits. When the working tree holds
+   files it cannot explain, one quiet line points at the full list instead of
+   warning on every turn that happened to run a command. */
+.changes-gap {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-bottom: var(--line-width) solid var(--border);
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  line-height: 1.45;
+}
+
+.changes-gap > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.changes-gap .btn {
+  flex: 0 0 auto;
+}
+
+/* One file at a time: the dropdown names the file, the two icon buttons
+   switch single-column/side-by-side and wrapping. */
+.diff-toolbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 4px 8px;
+  border-bottom: var(--line-width) solid var(--border);
+}
+
+.diff-select {
+  flex: 1;
+  min-width: 0;
+  height: 26px;
+  padding: 0 6px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.change-stat {
+  flex: 0 0 auto;
+  font-family: var(--mono);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.tc-add {
+  color: var(--success);
+}
+
+.tc-del {
+  color: var(--danger);
+}
+
+.diff-tools {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 2px;
+}
+
+.diff-tool {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+.diff-tool:hover {
+  background: var(--hover);
+  color: var(--text-primary);
+}
+
+.diff-tool[aria-pressed='true'] {
+  background: var(--surface-chip);
+  color: var(--text-primary);
+}
+
+.diff-note {
+  flex: 0 0 auto;
+  padding: 4px 9px;
+  border-top: var(--line-width) solid var(--border);
+  color: var(--text-tertiary);
+  font-size: 10px;
+}
+
+.diff-wrap {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.diff-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 6px 0 12px;
+}
+
+.diff-body {
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  tab-size: 2;
+}
+
+.diff-line {
+  display: grid;
+  grid-template-columns: 38px 38px 14px minmax(0, 1fr);
+  min-height: 1.5em;
+}
+
+.diff-line.diff-add,
+.diff-cell.diff-add {
+  background: var(--diff-add-bg);
+  box-shadow: inset 3px 0 0 var(--diff-add-text);
+}
+
+.diff-line.diff-del,
+.diff-cell.diff-del {
+  background: var(--diff-del-bg);
+  box-shadow: inset 3px 0 0 var(--diff-del-text);
+}
+
+:is(.diff-line.diff-add, .diff-cell.diff-add) :is(.diff-no, .diff-mark, .diff-text) {
+  color: var(--diff-add-text);
+}
+
+:is(.diff-line.diff-del, .diff-cell.diff-del) :is(.diff-no, .diff-mark, .diff-text) {
+  color: var(--diff-del-text);
+}
+
+.diff-no {
+  padding: 0 6px;
+  color: var(--text-tertiary);
+  text-align: right;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.diff-mark {
+  color: var(--text-tertiary);
+  user-select: none;
+}
+
+.diff-text {
+  min-width: 0;
+  padding: 0 9px 0 2px;
+  color: var(--text-soft);
+  white-space: pre;
+}
+
+.diff-pair {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  min-height: 1.5em;
+}
+
+.diff-cell {
+  display: grid;
+  grid-template-columns: 38px 14px minmax(0, 1fr);
+  min-width: 0;
+}
+
+.diff-cell + .diff-cell {
+  border-left: var(--line-width) solid var(--border);
+}
+
+.diff-cell.diff-empty {
+  background: var(--surface-hover-soft);
+}
+
+.diff-cell .diff-no {
+  padding: 0 5px;
+}
+
+.diff-cell .diff-text {
+  padding-right: 6px;
+}
+
+.diff-gap {
+  height: 8px;
+  background: var(--surface-hover-soft);
+}
+
+/* Unwrapped unified rows scroll sideways as one intrinsic-width track;
+   unwrapped side-by-side cells cut long lines at their column edge. */
+.diff-wrap:not(.wrap) .diff-unified {
+  min-width: max-content;
+}
+
+.diff-wrap:not(.wrap) .diff-split .diff-text {
+  overflow: hidden;
+}
+
+.diff-wrap.wrap .diff-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diff-raw {
+  margin: 0;
+  padding: 0 9px;
+  font-family: var(--mono);
+  font-size: 10.5px;
+  line-height: 1.5;
+  white-space: pre;
+}
+
+.diff-wrap.wrap .diff-raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------ agent transcript ------------------------- */
+
+/* The main chat's grouping and turn UI, without its column width, virtual
+   scrolling and global spacing rules — this pane is much narrower. */
+.subagent-message-list {
+  display: flex;
+  flex-direction: column;
+  gap: 17px;
+  padding: 14px 14px 24px;
+}
+
+/* The agent's transcript stayed behind with its old session (a fork copies the
+   conversation but not the subagents directory), so only its launch record is
+   left to show. */
+.subagent-offline {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 7px;
+  padding: 30px 22px;
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: 12.2px;
+}
+
+.subagent-offline-sub {
+  color: var(--text-tertiary);
+  font-size: 10.8px;
+  line-height: 1.55;
+}
+
+/* -------------------------------- side chat ------------------------------- */
+
+.sidechat-pane {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.sidechat-note {
+  flex: 0 0 auto;
+  padding: 8px 13px;
+  border-bottom: var(--line-width) solid var(--border);
+  color: var(--muted);
+  font-size: 10.6px;
+  line-height: 1.5;
+}
+
+.sidechat-note code {
+  font-family: var(--mono);
+  font-size: 10.3px;
+  color: var(--text-soft);
+}
+
+.sidechat-messages {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 13px 18px;
+}
+
+.sidechat-empty {
+  flex: 1;
+  min-height: 160px;
+}
+
+.sidechat-message {
+  font-size: 12.8px;
+  line-height: 1.6;
+}
+
+.sidechat-message .markdown {
+  font-size: 12.8px;
+  line-height: 1.62;
+}
+
+.sidechat-question {
+  margin-left: 26px;
+  padding: 7px 10px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-chip);
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.sidechat-typing {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.sidechat-error {
+  margin-top: 5px;
+  color: var(--danger);
+  font-size: 11.2px;
+}
+
+.sidechat-composer {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  margin: 0 10px 10px;
+  padding: 6px 6px 6px 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.sidechat-composer:focus-within {
+  border-color: var(--border-strong);
+}
+
+.sidechat-composer textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 22px;
+  max-height: 130px;
+  resize: none;
+  padding: 2px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 12.6px;
+  line-height: 1.5;
+  outline: none;
+}
+
+.sidechat-composer .btn-icon {
+  flex: 0 0 26px;
+  width: 26px;
+  height: 26px;
+}
+
+.sidechat-composer .btn-icon:disabled {
+  opacity: 0.4;
+}
+
+/* ---------------------------------- tasks --------------------------------- */
+
+/* One pane for subagents, background shells, monitors and workflows. The rows
+   are the shared process primitive; this file only owns the pane around them. */
+.process-pane {
+  overflow: hidden;
+}
+
+.process-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 6px;
+}
+
+.process-section-label {
+  padding: 8px 9px 3px;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+/* A chat entry asked for this row. The tint marks it without drawing a border
+   around an expanded card. */
+.process-row.focused {
+  background: var(--surface-hover-soft);
+}
+
+.process-note {
+  margin: 8px 3px 2px;
+  padding: 8px 9px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-chip);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.process-view {
+  overflow: hidden;
+}
+
+.process-detail-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.process-detail-title {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 550;
+  line-height: 1.4;
+}
+
+.process-detail-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.process-detail-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What the object consumed is a record fact, so it belongs to the record's
+   header rather than to every transcript row. */
+.process-detail-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.process-status-chip {
+  flex: 0 0 auto;
+  padding: 1px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+}
+
+.process-status-chip.running {
+  background: var(--warning-soft);
+  color: var(--warning);
+}
+
+.process-status-chip.completed {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.process-status-chip.failed {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.process-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.process-transcript > .empty-hint {
+  padding: 24px 14px;
+}
+
+.process-output-note {
+  flex: 0 0 auto;
+  padding: 6px 13px;
+  border-bottom: var(--line-width) solid var(--border-default);
+  background: var(--surface-chip);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  text-align: center;
+}

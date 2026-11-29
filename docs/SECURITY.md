@@ -1,0 +1,81 @@
+# 安全模型
+
+Hermit 的资产是「以运行 server 的用户身份执行命令」的能力。它由三样东西合成：Claude Code 的工具执行、服务端终端 PTY、以及写 Claude 设置（一次 `hooks` 写入等价于持久化执行）。本文说明边界；设备钥匙的完整设计见 [DEVICE-TOKENS.md](DEVICE-TOKENS.md)。
+
+本文是安全模型，不是漏洞报告入口。发现漏洞请按根目录 [SECURITY.md](../SECURITY.md) 的私密渠道报告，不要开公开 issue。
+
+## 1. 执行点与权限等价
+
+- 服务端是唯一执行点。所有已授权客户端看到同一条运行流。
+- 配对的设备就是你的设备：拿到钥匙的客户端可以聊天、使用终端、切换 `bypassPermissions`、写 Claude 设置、添加项目、浏览文件系统，与桌面端同权。
+- 撤销是唯一的收回方式。丢了一台设备就撤销它。
+- 钥匙管理里只有「撤销自己」例外：配对设备可以撤销自己（App 的「退出这台设备」），不能撤销其他设备；生成配对码、列出设备、轮换本机令牌仍只接受「本机 + 本机令牌」——配对设备不能给自己铸造继任者。
+
+## 2. 监听与来源白名单
+
+- 默认只监听回环地址。远程访问是显式开关：`HERMIT_REMOTE=1` 或显式 `HOST`。
+- 来源白名单在鉴权之前生效：默认只接受 `127.0.0.0/8`、`::1`、`100.64.0.0/10` 与 `fd7a:115c:a1e0::/48`（Tailscale 的 IPv4/IPv6 段）。
+- 其他网段用 `HERMIT_ALLOWED_SOURCES` 显式加入；写错的条目会在启动日志里逐个告警，不会悄悄生效。
+- 被拒绝的来源连静态页面都拿不到。
+- `X-Forwarded-For` 只在连接确实来自本机时才采信，并从右往左取第一个不是本机的条目。代理必须追加真实客户端地址，不能原样透传客户端自带的值。
+- 公网隧道（Funnel / `HERMIT_PUBLIC_ORIGINS`）从回环代理进来，来源地址是公网客户端，不在白名单里。唯一放行条件是「连接来自回环 + `Host` 是已探测到的公网入口」；这不是网络层隔离，后续仍要过 secret 与令牌。本机其他地址上的 Vite/反代不享受这个豁免，远程浏览器仍按 `X-Forwarded-For` 判定。
+- 公网入口开启时，「本机」要求来源确实是本机地址，且 `Host` 是 `localhost`/`127.0.0.1`/`::1`。公用的 MagicDNS 名会被当成远程，避免公网请求被当成本机。
+
+## 3. 令牌与设备钥匙
+
+**一把锁，多把钥匙。** 完整设计见 [DEVICE-TOKENS.md](DEVICE-TOKENS.md)。
+
+- `token` 文件里的是「本机令牌」，只在运行 Hermit 的这台机器上有效；其他设备通过一次性配对码换取**自己的**令牌，存在 `<STATE_DIR>/devices.json`（0600，只存 sha256）。
+- 每把钥匙的权限一样（持有即主人），但可以单独撤销，审计和连接记录也能说出是哪台设备。撤销会立即关闭它的 WebSocket（4002）、中止它发起的运行、终止它打开的终端；撤销是 best-effort，其他设备接手同一个 run 时会一起停下。
+- 生成配对码、列出设备、轮换本机令牌要求「本机 + 本机令牌」，防止已泄漏的设备钥匙给自己铸造继任者；解除设备配对允许主人解除任意设备，已配对设备只能解除自己。
+- 公网入口开启时，配对码附带 128 位一次性 secret（二维码的 `k`）；缺 secret 返回 `pair_secret_required`，secret 错误不消耗 6 位码的尝试次数。这样公网上的人无法靠猜十次把主人的码作废。
+- 设备列表分「在线 / 后台 / 最近在线」，来源按可信度分三级：Tailscale 对端名与系统 > 来源地址 > User-Agent 声称的平台与浏览器。
+
+## 4. Origin / Host
+
+- 所有 `/api` 与 WebSocket（含本机）都要鉴权。HTTP 用 `Authorization: Bearer <token>`；浏览器无法给 WebSocket 设头，改为先用 Bearer 换一次性 ticket（`POST /api/ws-ticket`，60 秒、用后即焚），再带 `?ticket=` 升级。WebSocket 不再接受 `?token=`。ticket 只记录签发时的身份：花费时设备票会复核设备是否仍存在（撤销后立即失效），令牌轮换会清掉未用的 owner 票。
+- 图片等 `<img>` 无法带头，服务端按附件 id 生成 HMAC 签名 URL（密钥由令牌派生）。签名只对应那一个不可变附件，轮换令牌时一并失效；请求仍过来源/Origin/Host 检查。
+- Origin/Host 走允许列表；公网域名 Origin 一律拒绝，防 DNS rebinding。
+- Tailscale / serve 入口变化时允许列表自动刷新；被拒的浏览器 Origin 会触发一次即时刷新，已打开页面可以自愈。
+- 反向代理必须保留 `Origin` 和 `Host`，并允许 WebSocket upgrade；额外域名用 `HERMIT_ALLOWED_ORIGINS` 显式加入。
+- 公网入口以 `tailscale serve status --json` 的 `AllowFunnel` 为准，`HERMIT_PUBLIC_ORIGINS` 可直接声明。状态是 fail-closed：模块初始为「公网开启」，只有一次成功的探测，或明确证明本机 daemon 未运行且 tailnet 接口已消失，才能关闭；探测超时、输出不可解析、无法确认 daemon 状态都保持开启。
+- 公网入口不参与本机 HTTPS 自探针：本机探测无法证明公网可达，owner token 也不在公网 Host 上使用。
+
+## 5. 终端
+
+- 终端是**服务器端 shell**：命令以运行 server 进程的同一用户权限执行，等同于把机器控制权交给已授权客户端。
+- 终端可开在任意已存在的目录（默认当前项目，未选项目时为主目录），输入大小受限。
+- PTY 生命周期长于 WebSocket：关闭 tab 即终止该 tab 的 shell，关掉最后一个 tab 后面板收起。socket 断开（刷新/断线）有 30 秒重连宽限，宽限内可重新 attach 并重放 256KB 缓冲，超出则回收该 view 的全部终端；30 分钟无客户端访问后自动结束。
+- `HERMIT_TERMINAL_DISABLED=1` 可以完全关闭终端。
+
+## 6. 文件、Git 与 Claude 设置
+
+- 文件/Git 接口只读：目录列表与 Git 的 cwd 必须属于已注册项目，路径 realpath 后必须仍在项目内；单文件预览上限 1MB，diff 上限 1MB。
+- 文件预览与打开接受项目内相对路径、`~/`（Windows 也接受 `~\`）和绝对路径（正文里的产物常在项目外），但 realpath 后必须存在，且不得落在受保护根内：系统目录（`/etc`、`/System`、`/Library`、`/usr` 及 Windows 的 `%SystemRoot%`、`Program Files`、`ProgramData` 等）、凭据目录与文件（`~/.ssh`、`~/.aws`、`~/.config/gh`、`~/.npmrc`、`~/.claude/.credentials.json` 等）、浏览器配置与钥匙串、Hermit 状态目录。Windows 的管理共享（`\\localhost\C$\…`）和设备命名空间按盘符归一化后再比对，无法归一化的设备路径直接拒绝。命中时返回 `path_forbidden`，预览与打开共用同一套判断。会话在 linked worktree 里时，项目内相对路径先在 worktree 解析，找不到再按同一相对路径在主 checkout 解析（被 ignore 的 `artifacts/` 只写进主 checkout）。仍找不到且引用带文件扩展名时，按路径后缀在项目内搜索（worktree 连主 checkout 一起搜，跳过 `.git`、`node_modules`、`.claude` 等目录，被 gitignore 的产物也算候选）；唯一命中才打开，多个同名返回 `file_ambiguous`，不替用户猜。回退结果同样经过受保护根判断。
+- 正文里的文件引用可以交给系统默认应用打开（`POST /api/files/open`）：服务端只按主机平台调 `open` / `xdg-open` / `explorer.exe`，不经 shell、不读文件内容。可执行与安装类不会启动——应用 bundle、安装包、脚本宿主、带执行位的文件，以及该平台默认关联会执行脚本的扩展名（如 Windows 的 `.js`、macOS 的 `.py`）改为在文件管理器中定位。HTML / SVG 及其同类文档（`.mhtml`、`.svgz` 等）会由浏览器执行其中的脚本，因此第一次请求只返回 `needsConfirmation`，确认后带 `confirmed` 再调用才真正打开。打开动作发生在运行 server 的这台主机上，与其他文件接口一致。
+- 会话菜单的定位动作（`POST /api/sessions/:id/reveal`）只接受会话 id：服务端自己把 id 解析为当前会话的 jsonl 路径，再按平台调 `open -R` / `explorer.exe /select,` / `xdg-open <父目录>`，不接受客户端路径、不读文件内容。该菜单项只在桌面壳渲染，浏览器与手机壳不显示。
+- Claude 设置与扩展页会写 `~/.claude/settings.json`、`.claude/settings.json`、`.claude/settings.local.json`：写入前用 CLI 同一套 resolver 复校验，写坏时回滚；点路径写入拒绝 `__proto__` / `constructor` / `prototype`；符号链接写回真实路径。
+- 应用不写 `~/.claude/projects`，唯一例外是用户主动触发的 Claude Code 原生重命名/删除。
+
+## 7. 审计与日志
+
+- 安全事件追加写入 `<STATE_DIR>/audit.log`（0600）：令牌轮换、设备配对/改名/撤销、配对失败、被拒绝的来源、远程连接建立与断开。
+- 写满 2MB 后转存为 `audit.log.1`，只保留一代。
+- 未鉴权的配对失败按来源每分钟最多记一条，避免刷爆日志。
+- 日志不打印 token。
+
+## 8. 客户端
+
+- 页面响应带 CSP：`script-src 'self'` 加 shell 内联主题脚本的 sha256，`object-src 'none'`、`frame-ancestors 'none'`；样式允许内联（主题变量与组件尺寸是 style 属性）。
+- 桌面窗口的令牌由 preload 从主进程读取，不写 localStorage、不进窗口 URL；令牌轮换后主进程重读令牌文件，页面自动恢复。普通浏览器仍用 localStorage，配对链接 `/?token=` 是一次性交接，页面加载后立即从地址栏移除。
+- 发行包打 asar，并开启 Electron fuses：关闭 `--inspect`、`NODE_OPTIONS`、`file://` 额外权限，开启 cookie 加密、asar 完整性校验、只从 asar 加载。`RunAsNode` 必须保留：本地 server 由桌面壳以 `ELECTRON_RUN_AS_NODE=1` + `process.execPath` 启动。
+- 移动壳的桥校验 origin、token 与 trusted page；凭据存 iOS Keychain / Android Keystore。
+
+## 9. 明确不防
+
+- 有效钥匙的持有者执行命令。那是功能本身。
+- 本机磁盘被读。`token` 与 `devices.json` 都是 0600，读到即失守。
+- 浏览器 localStorage 被 XSS 读走；桌面壳不再把令牌放进去，但浏览器仍然是。
+- 本机其他进程可以读到 `token` 文件；桌面壳用 preload 只是让页面不落盘，不改变同用户进程的读取能力。
+- 公网客户端若能让代理改写成 `Host: 127.0.0.1` 且不追加 `X-Forwarded-For`，可能被当成「本机」；利用它仍需要本机令牌，配对还受 secret 保护。本机的任何进程本来就能读令牌，因此「回环 + 公网 Host」的信任不扩大边界。
+- 公网入口的可用性依赖 Tailscale Funnel；Hermit 不代配、不做 DDoS 防护，Funnel 侧的限制以 Tailscale 为准。

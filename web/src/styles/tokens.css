@@ -1,0 +1,300 @@
+/*
+ * Hermit structural tokens: shape, type, motion and layout.
+ *
+ * Colour tokens are NOT here. They are generated from the DTCG sources by
+ * `tokens/build.mjs`:
+ *
+ *   tokens/color.light.json → styles/tokens.light.css  (:root)
+ *   tokens/color.dark.json  → styles/tokens.dark.css   (:root[data-theme='dark'])
+ *
+ * Add or change a colour in the JSON, then run `pnpm -C web tokens`.
+ * Values in this file must not be colours; the one exception is elevation
+ * shadows, which differ by light/dark mode but are shared by every family.
+ * A family switches colour only — it does not redraw shape, type or layout.
+ */
+
+:root {
+  color-scheme: light;
+
+  /* System bar and display-cutout insets. A browser PWA reports these through
+     env(); a native shell reports the same numbers as --hermit-inset-*, because
+     Android WebView leaves env() at 0 even when the page is edge-to-edge and
+     must still clear a punch-hole. Components use --safe-* only. */
+  --safe-top: max(env(safe-area-inset-top, 0px), var(--hermit-inset-top, 0px));
+  --safe-right: max(env(safe-area-inset-right, 0px), var(--hermit-inset-right, 0px));
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--hermit-inset-bottom, 0px));
+  --safe-left: max(env(safe-area-inset-left, 0px), var(--hermit-inset-left, 0px));
+
+  /* The height the app should occupy. `--app-height` is the visual viewport
+     maintained by utils/viewport.ts (iOS shrinks it with the keyboard). The
+     Android shell keeps the WebView full-height and reports the animated IME
+     height instead, so the page shrinks with the keyboard without Chromium
+     reflowing on every frame. In a browser both native variables fall back to
+     their defaults. */
+  --app-view-height: min(
+    var(--app-height, 100dvh),
+    calc(100dvh - var(--hermit-ime, 0px))
+  );
+
+  /* Stacking order for layers that can meet across containers. Page-local
+     values (0–70) stay in their component file; only the shared ladder is
+     listed here. Every portalled overlay sits above the full-screen layers,
+     so a tooltip inside a preview, dialog or menu is never buried. Dialogs
+     (90) and settings (95) keep their own values between the two groups. */
+  --z-preview: 76;
+  --z-lightbox: 77;
+  --z-menu: 100;
+  --z-tooltip: 110;
+  --z-toast: 120;
+  --z-overlay: 130;
+
+  /* shape scale */
+  --radius-sm: 8px;
+  --radius-md: 10px;
+  --radius-lg: 12px;
+  --radius-xl: 16px;
+  --radius-full: 9999px;
+
+  /* Shape roles. These are the only radius values a component should name.
+     A family switches colour only; shape is shared by every family.
+       control: interactive rectangles — buttons, fields, rows, menu items
+       surface: panels and floating surfaces — dialogs, menus, toasts
+       pill:    text chips, switch tracks, badges
+       circle:  icon-only square controls, dots, avatars */
+  --radius-control: var(--radius-sm);
+  --radius-surface: var(--radius-lg);
+  --radius-pill: var(--radius-full);
+  --radius-circle: 50%;
+
+  /* One width for every solid neutral border and every separator drawn as a
+     filled box. 2x/3x screens draw it as a hairline; on 1x it stays a whole CSS
+     pixel instead of becoming a faint half-covered one. Dashed affordances and
+     state-coloured borders do not consume it. */
+  --line-width: 1px;
+
+  /* Elevation is mode-specific (light/dark), never family-specific. */
+  --shadow-card: 0 4px 16px 0 rgba(0, 0, 0, 0.05);
+  --shadow-composer:
+    0 2px 8px 0 rgba(0, 0, 0, 0.04), 0 4px 80px 8px rgba(0, 0, 0, 0.024);
+  --shadow-dialog: 0 8px 16px -4px rgba(0, 0, 0, 0.12);
+  --shadow-popover: 0 4px 8px -2px rgba(0, 0, 0, 0.1);
+  --shadow-toast: 0 2px 4px -1px rgba(0, 0, 0, 0.08);
+  /* The content card floats on the shell: one soft ring all the way around it
+     separates the card from the rail and the window gutter. */
+  --shadow-shell: 0 0 0 var(--line-width) rgba(0, 0, 0, 0.02), 0 1px 3px rgba(0, 0, 0, 0.05),
+    0 10px 28px rgba(0, 0, 0, 0.07);
+
+  /* Component tokens alias a role, so there is one number to change. */
+  --menu-radius: var(--radius-surface);
+  --menu-panel-padding: 6px;
+  --menu-gap: 2px;
+  --menu-item-radius: var(--radius-control);
+  /* The text column every row, header, field and separator shares. A row's
+     hover fill keeps the wider panel gutter, so the fill reads as a block while
+     its text stays on one vertical line with the rest of the popover. */
+  --menu-inline-inset: 12px;
+  --menu-item-padding: 6px var(--menu-inline-inset);
+  --menu-item-min-height: 34px;
+  --dialog-radius: var(--radius-surface);
+  --dialog-padding: 20px;
+  --toast-radius: var(--radius-surface);
+  --toast-padding: 12px 16px;
+  --tooltip-radius: var(--radius-control);
+  --composer-radius: 24px;
+  --field-radius: var(--radius-control);
+  --sidebar-row-radius: var(--radius-control);
+  /* Content surfaces that are neither controls nor floating panels.
+     The bubble radius must stay below half of the shortest bubble (one line
+     plus its padding), or CSS scales every corner down and the same bubble
+     looks rounder the less text it holds. 12px keeps a one-line bubble reading
+     as a rounded rectangle instead of a capsule, and stays under that floor at
+     every UI font size, so one line and ten lines share one corner. */
+  --bubble-radius: var(--radius-lg);
+  --bubble-padding: 8px 16px;
+  /* Request cards (permission / question) are panels with their own header,
+     not dialogs; one shape step above a floating surface keeps them distinct
+     from the composer they sit on. */
+  --request-card-radius: var(--radius-xl);
+  --md-pre-border-radius: 6px;
+  /* One hairline for every pane boundary: sidebar and settings-nav edges, the
+     chat header, the right workbench and its tab bar. It is the full border
+     ink because the stroke is now one device pixel; the phone list derives its
+     lighter separator from it instead of every pane fading the token. */
+  --hairline: var(--border-default);
+
+  /* type */
+  --app-font-ui-default:
+    -apple-system-body, ui-sans-serif, -apple-system, system-ui, 'Segoe UI',
+    'Helvetica', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --app-font-code-default:
+    ui-monospace, 'SFMono-Regular', 'SF Mono', Menlo, Consolas, 'Liberation Mono',
+    monospace;
+  --app-ui-font-size: 14px;
+  --app-code-font-size: 12px;
+  --ui-scale: calc(var(--app-ui-font-size) / 14);
+  --code-scale: calc(var(--app-code-font-size) / 14);
+  --font: var(--app-font-ui-default);
+  --mono: var(--app-font-code-default);
+  /* Micro labels: counts, chips, preview meta. Without an explicit size these
+     inherited the 14px body text and overflowed their fixed-height badges. */
+  --text-2xs: calc(10px * var(--ui-scale));
+  --text-xs: calc(11px * var(--ui-scale));
+  --text-sm: calc(12px * var(--ui-scale));
+  --text-base: calc(13px * var(--ui-scale));
+  --text-md: calc(14px * var(--ui-scale));
+  --text-lg: calc(15px * var(--ui-scale));
+  --text-xl: calc(18px * var(--ui-scale));
+  --text-2xl: calc(22px * var(--ui-scale));
+  --text-title: calc(24px * var(--ui-scale));
+  /* One reading column. The transcript, the dock cards above the composer and
+     the composer card all cap at this width and keep the same inline gutter, so
+     their left and right edges line up at every viewport width; the draft page
+     uses the same width, so sending the first message does not resize the
+     input. */
+  --chat-column-width: calc(768px * var(--ui-scale));
+  --chat-gutter: 20px;
+  /* Every dock surface (goal/background-task bars, request cards, the ask
+     wizard and the composer) caps here and pads with `--chat-gutter`, leaving
+     exactly `--chat-column-width` of content. Phones only change the gutter. */
+  --chat-dock-width: calc(var(--chat-column-width) + 2 * var(--chat-gutter));
+  --transcript-width: 768px;
+  --transcript-gap: 24px;
+  /* Content scroll areas reserve a gutter on both inline edges; the bottom
+     dock and its fade step inside it so the scrollbar stays visible all the
+     way down the pane. 10px = 2px edge + 6px thumb + 2px edge, so the thumb
+     sits 2px from the pane edge with symmetric caps. */
+  --scrollbar-gutter-width: 10px;
+  --bubble-bg: var(--surface-elevated-soft);
+  --leading-tight: 1.35;
+  --leading-normal: 1.571;
+  --leading-relaxed: 1.7;
+
+  /* Transcript typography. This is one type system for every theme: the
+     numbers are 14.5px prose at 1.68, h1 20 / h2 17 / h3 15.5 /
+     h4 14.5, so switching family changes colour and component shape only,
+     never the reading column. The scale follows the interface font-size
+     setting so prose and process rows grow together. A family that overrides
+     these is opting out of that contract and should say why. */
+  --md-font-size: calc(14.5px * var(--ui-scale));
+  --md-line-height: 1.68;
+  --md-paragraph-gap: 10px;
+  --md-heading-weight: 600;
+  --md-strong-weight: 700;
+  --md-heading-line-height: 1.35;
+  --md-heading-margin-top: 18px;
+  --md-heading-margin-bottom: 8px;
+  --md-h1-size: 20px;
+  --md-h2-size: 17px;
+  --md-h3-size: 15.5px;
+  --md-h4-size: 14.5px;
+  /* Per-level heading rhythm. Each level can set its own margins; the
+     defaults keep a uniform block. */
+  --md-h1-margin-top: var(--md-heading-margin-top);
+  --md-h1-margin-bottom: var(--md-heading-margin-bottom);
+  --md-h2-margin-top: var(--md-heading-margin-top);
+  --md-h2-margin-bottom: var(--md-heading-margin-bottom);
+  --md-h3-margin-top: var(--md-heading-margin-top);
+  --md-h3-margin-bottom: var(--md-heading-margin-bottom);
+  --md-h4-margin-top: var(--md-heading-margin-top);
+  --md-h4-margin-bottom: var(--md-heading-margin-bottom);
+  /* Line height also has a per-level hook; one value is used for h1–h4. */
+  --md-h1-line-height: var(--md-heading-line-height);
+  --md-h2-line-height: var(--md-heading-line-height);
+  --md-h3-line-height: var(--md-heading-line-height);
+  --md-h4-line-height: var(--md-heading-line-height);
+  --md-list-indent: 22px;
+  --md-list-item-gap: 3px;
+  --md-list-item-padding: 0;
+  --md-list-item-min-height: 0;
+  --md-list-nested-gap: 0;
+  --md-marker-color: var(--text-secondary);
+  --md-marker-weight: 400;
+  --md-quote-color: var(--text-soft);
+  /* The quote rule is a 3px bar at 15% ink; the left padding already shifts
+     the text past it. */
+  --md-quote-bar-width: 3px;
+  --md-quote-bar-color: var(--border-strong);
+  --md-quote-padding: 2px 12px 2px 15px;
+  --md-quote-paragraph-gap: var(--md-paragraph-gap);
+  --md-quote-tail-gap: var(--md-paragraph-gap);
+  --md-code-bg: var(--surface-elevated-soft);
+  --md-code-font-size: 12.6px;
+  --md-code-padding: 1.5px 5px;
+  --md-code-radius: 5px;
+  --md-code-weight: 400;
+  --md-pre-bg: var(--surface-elevated-soft);
+  --md-pre-padding: 12px 14px;
+  --md-pre-font-size: 12.4px;
+  --md-pre-line-height: 1.55;
+  --md-table-font-size: 13px;
+  --md-table-line-height: 1.5;
+  --md-table-head-line-height: var(--md-table-line-height);
+  --md-table-cell-padding: 6px 10px;
+  --md-table-head-padding: var(--md-table-cell-padding);
+  --md-hr-color: var(--border);
+  --md-hr-margin: 16px;
+  /* Sidebar rows keep a 30px rhythm at the default 14px UI size and grow with
+     the UI font setting once the line box needs more, so a 24px title is never
+     clipped by the row. */
+  --sidebar-text-line: max(20px, calc(var(--app-ui-font-size) * 1.4286));
+  --sidebar-row-height: max(30px, calc(var(--sidebar-text-line) + 10px));
+  --sidebar-head-height: max(26px, calc(var(--sidebar-text-line) + 6px));
+  /* 脚注行（显示全部 / 空项目）比会话行矮一档，随 UI 字号一起长高。 */
+  --sidebar-foot-height: max(28px, calc(var(--text-sm) * 1.6 + 8px));
+  /* 组间距：视图组、置顶、项目这些顶层分组之间用它；分组内部的条目用 1px。
+     侧栏顶部也是同一档：品牌、新建会话、置顶、项目四段之间等距。 */
+  --sidebar-group-gap: 14px;
+  /* 项目文件夹之间单独一档：它们是「项目」组内的条目，不跟顶层组间距一起放大。 */
+  --sidebar-project-gap: 1px;
+
+  /* motion */
+  --motion-fast: 150ms;
+  --motion-base: 200ms;
+  --motion-enter: 250ms;
+  --motion-ease-move: cubic-bezier(0.4, 0, 0.2, 1);
+  --motion-ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+
+  --header-height: 48px;
+
+  /* App shell frame: the window splits into a full-width title bar, a fixed
+     navigation rail and one content card. The card floats 4px off the window
+     edges on the right and bottom, the rail holds the left edge. */
+  --titlebar-height: 44px;
+  --rail-width: 52px;
+  --rail-button: 36px;
+  --rail-gap: 8px;
+  --card-gap: 4px;
+  /* The wordmark row: the card's top edge down to the first list group. It
+     carries the mark, the wordmark and the search button on one centre line
+     with a little extra room above them, and ends one group gap before the
+     list instead of after a button's leftover padding. */
+  --sidebar-header-height: 44px;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+
+  --shadow-card: 0 4px 16px 0 rgba(0, 0, 0, 0.2);
+  --shadow-composer:
+    inset 0 0 1px 0 rgba(255, 255, 255, 0.2), 0 2px 8px 0 rgba(0, 0, 0, 0.04),
+    0 4px 80px 8px rgba(0, 0, 0, 0.024);
+  --shadow-dialog: 0 8px 16px -4px rgba(0, 0, 0, 0.3);
+  --shadow-popover: 0 4px 8px -2px rgba(0, 0, 0, 0.36);
+  --shadow-toast: 0 2px 4px -1px rgba(0, 0, 0, 0.2);
+  --shadow-shell: 0 0 0 var(--line-width) rgba(255, 255, 255, 0.03), 0 1px 3px rgba(0, 0, 0, 0.3),
+    0 10px 28px rgba(0, 0, 0, 0.34);
+}
+
+@media (min-resolution: 2dppx) {
+  :root {
+    --line-width: 0.5px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-enter: 0ms;
+  }
+}

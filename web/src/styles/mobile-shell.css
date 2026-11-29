@@ -1,0 +1,1738 @@
+/* Phone app shell: bottom destinations, pushed pages, and the existing
+ * workbench reused as a sheet (terminals live inside it). The desktop shell
+ * (`layout.css`) is untouched; these rules match under `.mobile-shell` or, for
+ * surfaces that render outside it such as dialogs, under the same phone query
+ * App.tsx uses. */
+
+/* One scrollbar width for the whole phone UI. Dialogs and action sheets
+ * render outside `.mobile-shell`, so the override lives on the root under the
+ * same query App.tsx uses for its mobile shell; desktop windows keep the 10px
+ * content bar. The 8px track shares the global 2px transparent edge, so every
+ * phone pane paints the same 4px thumb, 2px from the pane edge. */
+@media (max-width: 860px) and (pointer: coarse) {
+  :root {
+    --scrollbar-gutter-width: 8px;
+    /* Phone panes are mostly `--bg`, and the desktop thumb reads too faint at
+       3x. Raise the same text-tertiary-on-surface blend from the token's ~16%
+       to ~30%, so every family and mode gets one step more contrast without a
+       hard-coded colour. */
+    --scrollbar-thumb: color-mix(in srgb, var(--text-tertiary) 30%, var(--surface));
+  }
+}
+
+.mobile-shell {
+  /* One separator for every phone list. A phone list has far more of them than
+     a desktop pane, so derive a lighter line from the hairline token and let
+     the family/mode decide the colour. The width follows --line-width. */
+  --mobile-separator: color-mix(in srgb, var(--hairline) 50%, transparent);
+  --mobile-separator-width: var(--line-width);
+  position: fixed;
+  top: var(--app-top, 0px);
+  left: 0;
+  right: 0;
+  height: var(--app-view-height);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding-left: var(--safe-left);
+  padding-right: var(--safe-right);
+  background: var(--bg);
+  color: var(--text-primary);
+}
+
+.mobile-page {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* All bottom-bar destinations are columns of one strip. The strip, not the
+   page, follows the finger, so the neighbour is attached to the current page
+   from the first slide frame — including a neighbour that is still loading.
+   The page is the viewport and clips the columns outside it. */
+.mobile-swipe-track {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  will-change: transform;
+}
+
+.mobile-swipe-cell {
+  flex: 0 0 100%;
+  width: 100%;
+  min-width: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+/* The tab swipe is a horizontal drag that starts inside the page's vertical
+   scroller. With the default `auto`, Chrome treats that drag as a two-axis
+   scroll and cancels the pointer stream, so only touches on rows that already
+   opt into `pan-y` could start a swipe. The scroller itself opts in below:
+   vertical scrolling stays native, horizontal motion belongs to the swipe.
+   Horizontal-only scrollers (`hm-scroll-x`, filters, wide tables) are their own
+   scroll container and keep sideways panning. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .mobile-page .sidebar-scroll,
+  .mobile-page .mobile-settings-scroll,
+  .mobile-page .hm-scroll:not(.hm-scroll-x):not(.hm-scroll-both) {
+    touch-action: pan-y pinch-zoom;
+  }
+}
+
+/* Chrome and Safari turn a horizontal overscroll at the screen edge into
+   back/forward navigation. Horizontal motion on the phone belongs to the tab
+   swipe, so the viewport keeps it. The real scroller is the root, not
+   `.mobile-page` (which only clips the swipe strip), hence the rule below.
+   Scoped to the phone query so desktop trackpad overscroll is untouched. */
+@media (max-width: 860px) and (pointer: coarse) {
+  html,
+  body {
+    overscroll-behavior-x: none;
+  }
+}
+
+/* Conversation push. The list stays in place underneath while the detail page
+   slides over it, so returning reveals the same scroll position. */
+.mobile-page-stack {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+.mobile-page-list {
+  /* Keep the list header's z-index from escaping and painting above the
+     pushed page; the list is one layer, the detail page is the next. */
+  position: relative;
+  z-index: 0;
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+}
+
+.mobile-page-stack > .mobile-chat-page {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  background: var(--bg);
+  animation: mobile-page-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+.mobile-page-stack > .mobile-chat-page.is-closing {
+  animation: mobile-page-out 220ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+@keyframes mobile-page-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+@keyframes mobile-page-out {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(100%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mobile-page-stack > .mobile-chat-page,
+  .mobile-page-stack > .mobile-chat-page.is-closing,
+  .mobile-plus-menu {
+    animation-duration: 1ms;
+  }
+}
+
+/* ------------------------------ bottom bar ------------------------------- */
+
+.mobile-tabbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: stretch;
+  height: calc(52px + var(--safe-bottom));
+  padding-bottom: var(--safe-bottom);
+  border-top: var(--line-width) solid var(--hairline);
+  background: color-mix(in oklab, var(--surface) 84%, transparent);
+  -webkit-backdrop-filter: blur(20px) saturate(1.3);
+  backdrop-filter: blur(20px) saturate(1.3);
+  z-index: 25;
+}
+
+.mobile-tab {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  letter-spacing: 0.01em;
+  transition: color var(--motion-fast) var(--motion-ease-move);
+}
+
+.mobile-tab:active {
+  color: var(--text-primary);
+}
+
+.mobile-tab.active {
+  color: var(--text-primary);
+}
+
+/* --------------------------- page headers -------------------------------- */
+
+/* The empty part of a header is a scroll-to-top target (a double tap), so the
+   browser must not claim the second tap for zoom or text selection. */
+.mobile-root-head,
+.mobile-nav-head {
+  touch-action: manipulation;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.mobile-root-head {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 4px;
+  min-height: calc(44px + var(--safe-top));
+  padding: var(--safe-top) max(6px, var(--safe-right)) 0
+    max(6px, var(--safe-left));
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+  background: color-mix(in oklab, var(--bg) 92%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(18px) saturate(1.2);
+  z-index: 20;
+}
+
+.mobile-root-head h1 {
+  grid-column: 2;
+  max-width: 100%;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: calc(17px * var(--ui-scale));
+  font-weight: 650;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-root-leading {
+  grid-column: 1;
+  justify-self: start;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.mobile-root-actions {
+  grid-column: 3;
+  justify-self: end;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.mobile-head-slot {
+  min-width: 0;
+}
+
+/* The root page's plus opens one anchored list instead of spending a second
+   header slot on 新建会话. Dark-on-both-themes, like the system share sheet it
+   mirrors, and wide enough for a future 扫一扫 row. */
+.mobile-plus-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+}
+
+.mobile-plus-menu {
+  position: absolute;
+  width: 208px;
+  padding: 4px 0;
+  border-radius: var(--radius-surface);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-fg);
+  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.32);
+  transform-origin: top right;
+  animation: mobile-plus-in 150ms cubic-bezier(0.22, 0.61, 0.36, 1);
+}
+
+.mobile-plus-arrow {
+  position: absolute;
+  top: -5px;
+  width: 10px;
+  height: 10px;
+  background: var(--tooltip-bg);
+  transform: rotate(45deg);
+}
+
+.mobile-plus-row {
+  position: relative;
+  width: 100%;
+  height: 52px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 15.5px;
+  font-weight: 500;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.mobile-plus-row svg {
+  flex: 0 0 auto;
+  opacity: 0.95;
+}
+
+.mobile-plus-row:not(:last-child)::after {
+  content: '';
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 0;
+  height: var(--line-width);
+  background: rgba(255, 255, 255, 0.14);
+}
+
+/* A group boundary between creation and sorting actions, drawn once rather
+   than by every row's own divider. */
+.mobile-plus-sep {
+  height: var(--line-width);
+  margin: 4px 12px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.mobile-plus-row:has(+ .mobile-plus-sep)::after {
+  display: none;
+}
+
+.mobile-plus-check {
+  margin-left: auto;
+  opacity: 0.8;
+}
+
+.mobile-plus-row:active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.mobile-plus-row:disabled {
+  opacity: 0.4;
+}
+
+@keyframes mobile-plus-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
+}
+
+.mobile-nav-head {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px;
+  min-height: calc(44px + var(--safe-top));
+  padding: var(--safe-top) max(6px, var(--safe-right)) 0
+    max(6px, var(--safe-left));
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+  background: color-mix(in oklab, var(--bg) 92%, transparent);
+  -webkit-backdrop-filter: blur(18px) saturate(1.2);
+  backdrop-filter: blur(18px) saturate(1.2);
+  z-index: 20;
+}
+
+/* Pushed pages and drafts: the side tracks are equal, so the middle title is
+   exactly on the viewport centre line even when only one side has a button. */
+.mobile-nav-head.is-centered {
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+}
+
+.mobile-nav-head.is-centered > .mobile-head-btn:first-child {
+  grid-column: 1;
+  justify-self: start;
+}
+
+.mobile-nav-head.is-centered > .mobile-nav-title {
+  grid-column: 2;
+  max-width: 100%;
+  text-align: center;
+}
+
+.mobile-nav-head.is-centered > .mobile-head-actions {
+  grid-column: 3;
+  justify-self: end;
+}
+
+/* The workbench puts its tabs and "+" inside the nav bar instead of a title:
+   one row, and the strip takes every pixel the collapse control does not. */
+.mobile-nav-head.is-workbench {
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0;
+}
+
+.mobile-workbench-tabs {
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  align-items: center;
+}
+
+.mobile-head-btn {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-primary);
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.mobile-head-btn:active {
+  background: var(--surface-hover);
+}
+
+.mobile-head-btn.active {
+  color: var(--accent);
+}
+
+.mobile-nav-title {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: calc(16px * var(--ui-scale));
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -0.01em;
+  text-align: center;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-nav-title-input {
+  height: 36px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: var(--surface-hover);
+  font: inherit;
+  font-size: calc(16px * var(--ui-scale));
+  font-weight: 600;
+  text-align: center;
+  outline: none;
+}
+
+.mobile-head-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.mobile-pending {
+  min-width: 22px;
+  height: 22px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* --------------------------- session root page --------------------------- */
+
+.mobile-sessions-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+}
+
+.mobile-sessions-page .sidebar {
+  --sidebar-scrollbar-gutter: 0px;
+  position: static;
+  inset: auto;
+  width: 100%;
+  flex: 1 1 auto;
+  height: 100%;
+  min-width: 0;
+  gap: 0;
+  padding: 0;
+  border-right: 0;
+  background: var(--bg);
+  box-shadow: none;
+  transform: none;
+  z-index: auto;
+}
+
+.mobile-sessions-page .sidebar-scroll {
+  margin-right: 0;
+  padding: 4px 0 12px;
+  /* The root session list has no dock or header that reserves the same gutter;
+     its rows run edge to edge, so it takes the space instead. */
+  scrollbar-gutter: auto;
+}
+
+/* The phone list runs edge to edge with no fixed row or footer above and
+   below it, so a fade would only dim the first and last visible rows. */
+.mobile-sessions-page .sidebar-scroll.scrolled,
+.mobile-sessions-page .sidebar-scroll.more-below,
+.mobile-sessions-page .sidebar-scroll.scrolled.more-below {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+.mobile-sessions-page .sidebar-views {
+  margin: 0 14px 6px;
+}
+
+.mobile-sessions-page .sidebar-section {
+  margin-bottom: 10px;
+}
+
+.mobile-sessions-page .section-head {
+  min-height: 40px;
+  padding: 0 18px;
+}
+
+.mobile-sessions-page .section-label {
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.mobile-sessions-page .section-chevron,
+.mobile-sessions-page .section-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mobile-sessions-page .section-action {
+  color: var(--text-tertiary);
+}
+
+.mobile-sessions-page .project-row,
+.mobile-sessions-page .project-toggle {
+  min-height: 46px;
+}
+
+.mobile-sessions-page .project-row {
+  position: relative;
+  padding: 0 18px;
+  border-radius: 0;
+  border-bottom: 0;
+  /* The row itself is a long-press target, like a session row. */
+  -webkit-touch-callout: none;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+/* A phone list is navigation, not selection, and a touch tap latches `:hover`
+   until the next press. Every desktop hover/active/menu-open surface therefore
+   has no meaning here: after returning from a conversation the row that was
+   tapped kept a permanent background. Clear all of those states in one place
+   instead of patching them one by one as the desktop rules change. */
+.mobile-sessions-page .project-row:hover,
+.mobile-sessions-page .project-row:active,
+.mobile-sessions-page .project-row.menu-open,
+.mobile-sessions-page .session-row:hover,
+.mobile-sessions-page .session-row:active,
+.mobile-sessions-page .session-row-wrap:hover .session-row,
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-row,
+.mobile-sessions-page .session-row-wrap.menu-open .session-row,
+.mobile-sessions-page .session-row-wrap.active .session-row,
+.mobile-sessions-page .session-row.active {
+  background: transparent;
+}
+
+/* The active row also switches to the desktop active foreground and repaints
+   its pending count for that dark surface. On the phone the row is not a
+   persistent selection, so keep the normal list colours. */
+.mobile-sessions-page .session-row-wrap.active .session-row,
+.mobile-sessions-page .session-row.active {
+  color: var(--text-primary);
+}
+
+.mobile-sessions-page .session-row.active .session-pending {
+  background: var(--surface-chip);
+  color: var(--text-primary);
+}
+
+/* The running spinner is the one status glyph that takes its colour from the
+   row (`currentColor` on desktop's active/hover surface). The background and
+   the pending count are reset above, but a tapped row keeps `.active` after
+   returning from the conversation, so the spinner stayed on the desktop
+   active foreground. Paint it with the list's own status colour instead. */
+.mobile-sessions-page .session-row.active .session-spinner,
+.mobile-sessions-page .session-row:hover .session-spinner {
+  color: var(--text-tertiary);
+}
+
+/* The phone keeps one trailing "…", not the desktop's hover strip, so the
+   title must not reserve 88px for buttons that are not there. */
+
+.mobile-sessions-page .project-count {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Touch has no hover: a custom section's "…" must stay visible and tappable,
+   unlike the desktop strip that fades in with the row. */
+.mobile-sessions-page .custom-section .section-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mobile-sessions-page .project-toggle {
+  /* The desktop row insets its folder by 8px and reserves 88px for the hover
+     action strip; the phone row has neither. */
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* 置顶 and the project headers are siblings; only the gap between the two
+   groups needs to read as a group boundary. */
+.mobile-sessions-page .sidebar-section + .project-group {
+  margin-top: 10px;
+}
+
+.mobile-sessions-page .project-name {
+  font-size: calc(15.5px * var(--ui-scale));
+  font-weight: 600;
+}
+
+.mobile-sessions-page .project-folder-icon {
+  color: var(--text-tertiary);
+}
+
+.mobile-sessions-page .project-sessions,
+.mobile-sessions-page .sidebar-session-list {
+  gap: 0;
+  padding: 0;
+}
+
+/* Flat rows: no pill, no card, one hairline between entries. Every hairline
+   starts where the text starts, project folders included. */
+.mobile-sessions-page .session-row-wrap,
+.mobile-sessions-page .session-empty {
+  position: relative;
+}
+
+.mobile-sessions-page .session-row-wrap {
+  border-radius: 0;
+  border-bottom: 0;
+}
+
+.mobile-sessions-page .project-row::after,
+.mobile-sessions-page .session-row-wrap::after,
+.mobile-sessions-page .session-empty::after {
+  content: '';
+  position: absolute;
+  left: 18px;
+  right: 0;
+  bottom: 0;
+  height: var(--mobile-separator-width);
+  background: var(--mobile-separator);
+}
+
+.mobile-sessions-page .session-row {
+  min-height: 74px;
+  /* Long-press is the only row action; no trailing button reserves space. */
+  padding: 8px 18px;
+  border-radius: 0;
+  font-size: calc(15.5px * var(--ui-scale));
+  line-height: 1.35;
+  /* The phone row is two lines: title/time, then preview/status. */
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  height: auto;
+  /* Long-press opens the action sheet; the system callout must not win. */
+  -webkit-touch-callout: none;
+  user-select: none;
+  touch-action: pan-y;
+}
+
+.mobile-sessions-page .session-main,
+.mobile-sessions-page .session-sub {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.mobile-sessions-page .session-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+}
+
+/* The date column keeps its full width; the title is what gives way. */
+.mobile-sessions-page .session-time {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-size: calc(12.5px * var(--ui-scale));
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-sessions-page .session-title-text {
+  display: block;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.mobile-sessions-page .session-preview {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  color: var(--text-tertiary);
+  font-size: calc(13px * var(--ui-scale));
+  line-height: 1.35;
+}
+
+.mobile-sessions-page .session-sub .session-slot {
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+/* Activity rows keep the default phone row: only the grouping changes. */
+
+/* Renaming on a phone keeps the same two-line row: title/time above,
+   preview/status below. Only the title becomes an input.
+   Keep the editing surface colour, square, like the single-line row. */
+.mobile-sessions-page .session-row-wrap.renaming {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 4px;
+  min-height: 74px;
+  padding: 8px 18px;
+  border-radius: 0;
+  background: var(--sidebar-item-hover);
+}
+
+.mobile-sessions-page .session-row-wrap.renaming .rename-input {
+  border-radius: 0;
+}
+
+.mobile-sessions-page .session-row-wrap.renaming .session-title .rename-input {
+  height: 1.35em;
+  font-size: calc(15.5px * var(--ui-scale));
+  font-weight: 500;
+  line-height: 1.35;
+}
+
+.mobile-sessions-page .project-sessions .session-row {
+  padding-left: 18px;
+}
+
+.mobile-sessions-page .project-sessions .session-title-text {
+  margin-left: 0;
+  padding-left: 0;
+}
+
+.mobile-sessions-page .session-row-wrap .session-actions {
+  display: none;
+}
+
+.mobile-sessions-page .session-show-all,
+.mobile-sessions-page .session-empty {
+  min-height: 44px;
+  padding-left: 18px;
+  border-bottom: 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+}
+
+.mobile-sessions-page .project-sessions .session-show-all,
+.mobile-sessions-page .project-sessions .session-empty {
+  padding-left: 18px;
+}
+
+/* -------------------------- conversation detail -------------------------- */
+
+.mobile-chat-page {
+  /* A phone has no fixed column: the transcript, dock and composer share the
+     touch gutter. The phone query owns the 8px scrollbar bar; the dock inset
+     reads the same variable, so its edges stay aligned with the transcript. */
+  --chat-gutter: 9px;
+  --chat-dock-width: 100%;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.mobile-chat-page > .chat-pane {
+  flex: 1;
+  min-height: 0;
+}
+
+/* The new-chat page places its hero against the viewport height, and `28vh`
+   (layout.css) is the layout viewport: on a phone the keyboard shrinks only
+   the visual viewport, so the block kept its full-height offset and pushed the
+   composer under the keyboard. Measure against the visible height instead.
+   The offset also yields to the composer: when a keyboard and a tall (image
+   attachment) composer eat the space, the brand row rises until it sits just
+   above the input instead of being clipped underneath it. */
+.mobile-chat-page .chat-pane-inner.draft > .messages {
+  flex: 0 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  padding-top: max(
+    12px,
+    min(
+      calc(var(--app-view-height) * 0.28),
+      calc(
+        var(--chat-pane-height, 100dvh) - var(--chat-dock-height, 0px) -
+          calc(50px * var(--ui-scale, 1) + 27px)
+      )
+    )
+  );
+}
+
+/* The title sits on the transcript; a hairline would cut the pane in two. */
+.mobile-chat-page .mobile-nav-head {
+  border-bottom: 0;
+}
+
+/* A compact marker is one line of history, not a stat card. Three parts
+   (trigger, token range, duration) do not fit the phone width and each clipped
+   to a fragment, so the phone keeps the title alone; the summary stays one tap
+   away behind the caret. */
+.mobile-chat-page .compact-meta {
+  display: none;
+}
+
+/* A phone transcript is a bare full-bleed page: neither the top mask nor the
+   dock's bottom gradient has floating chrome to fade under, so they only dim
+   the first and last visible rows while scrolling. */
+.mobile-chat-page .messages.scrolled-top {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+.mobile-chat-page .chat-pane-inner.more-below:not(.draft) > .chat-bottom::before {
+  content: none;
+}
+
+/* ------------------------------ settings -------------------------------- */
+
+.mobile-settings {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.mobile-settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 4px 18px calc(28px + var(--safe-bottom));
+}
+
+.mobile-settings-index {
+  display: flex;
+  flex-direction: column;
+}
+
+.mobile-settings-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-height: 52px;
+  padding: 0 2px;
+  border: 0;
+  /* The global button safety net gives every native button the control radius;
+     a flat list row must not inherit it, or each divider looks like a card. */
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(16px * var(--ui-scale));
+  text-align: left;
+}
+
+/* The rule starts under the label, aligned past the icon, and reaches the
+   trailing edge; the first and last rows have no outer edges. */
+.mobile-settings-row::after {
+  content: '';
+  position: absolute;
+  left: 35px;
+  right: 0;
+  bottom: 0;
+  height: var(--mobile-separator-width);
+  background: var(--mobile-separator);
+}
+
+.mobile-settings-row:last-child::after {
+  display: none;
+}
+
+.mobile-settings-row:active {
+  background: var(--surface-hover-soft);
+}
+
+.mobile-settings-row > svg:first-child {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.mobile-settings-row > span {
+  flex: 1;
+  min-width: 0;
+}
+
+.mobile-settings-chevron {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+}
+
+.mobile-settings-content .settings-section {
+  gap: 0;
+}
+
+.mobile-settings-content .settings-section-head {
+  display: none;
+}
+
+.mobile-settings-content .settings-subhead {
+  margin: 22px 0 4px;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.mobile-settings-content .settings-subhead:first-child {
+  margin-top: 4px;
+}
+
+/* The heading row carries the margins; the heading itself must not add its
+   own, or the first group would lose the phone's top spacing. */
+.mobile-settings-content .settings-subhead-row {
+  margin: 22px 0 4px;
+}
+
+.mobile-settings-content .settings-subhead-row .settings-subhead {
+  margin: 0;
+}
+
+.mobile-settings-content .settings-card {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  overflow: visible;
+}
+
+.mobile-settings-content .settings-row {
+  /* settings.css stacks rows below 860px for a narrow desktop window. A phone
+     keeps the desktop reading order: title and description on the left, the
+     control on the right edge. */
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  min-height: 56px;
+  padding: 12px 0;
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+.mobile-settings-content .settings-row:last-child {
+  border-bottom: 0;
+}
+
+.mobile-settings-content .settings-row-label {
+  /* The desktop row keeps the label and its control on one line. A phone does
+     the same; making the label 100% wide pushed every switch onto a second
+     line, left-aligned under the copy. */
+  flex: 1 1 auto;
+  width: auto;
+  min-width: 0;
+}
+
+.mobile-settings-content .settings-row-label div {
+  font-size: calc(15.5px * var(--ui-scale));
+}
+
+.mobile-settings-content .settings-row-label p {
+  margin-top: 4px;
+  line-height: 1.5;
+}
+
+.mobile-settings-content .settings-row .hm-segmented {
+  align-self: flex-start;
+  margin-left: 0;
+}
+
+/* Complex controls keep their own line: a theme picker, a text field or a
+   full-width slider does not share the row with its label once the screen is
+   390px wide. Switches and short segmented tabs stay on the right. */
+.mobile-settings-content .settings-row.theme-row,
+.mobile-settings-content .settings-row:has(.size-control),
+.mobile-settings-content .settings-row:has(.settings-field),
+.mobile-settings-content .settings-row:has(.select-trigger),
+.mobile-settings-content .settings-row:has(.cs-control input) {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.mobile-settings-content .cs-control {
+  width: 100%;
+}
+
+/* A field or dropdown owns the row once the label has its own line. */
+.mobile-settings-content .cs-control-inner:has(.settings-field),
+.mobile-settings-content .cs-control-inner:has(.select-trigger) {
+  width: 100%;
+}
+
+.mobile-settings-content .cs-control-inner .settings-field,
+.mobile-settings-content .cs-control-inner .select-trigger {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mobile-settings-content .settings-field {
+  width: 100%;
+  height: 44px;
+  font-size: 16px;
+}
+
+/* Desktop toolbar sizes are pointer-sized. The phone keeps the same
+   primitives but gives them a 44px touch rhythm; fields also stay at 16px so
+   iOS does not zoom the page when they take focus. */
+.mobile-settings-content .hm-input,
+.mobile-settings-content .select-trigger {
+  height: 44px;
+  font-size: max(16px, var(--text-sm));
+}
+
+.mobile-settings-content .btn:not(.btn-icon) {
+  min-height: 44px;
+  padding-left: 16px;
+  padding-right: 16px;
+}
+
+.mobile-settings-content .btn-icon {
+  width: 44px;
+  height: 44px;
+}
+
+.mobile-settings-content .hm-segmented-item {
+  height: 40px;
+  padding: 0 14px;
+}
+
+.mobile-settings-content .size-control {
+  width: 100%;
+}
+
+.mobile-settings-content .size-number {
+  width: 72px;
+  height: 44px;
+  font-size: max(16px, var(--text-sm));
+}
+
+.mobile-settings-content .shortcut-search .shortcut-search-input {
+  height: 44px;
+  padding-left: 40px;
+  padding-right: 84px;
+  font-size: max(16px, var(--text-sm));
+}
+
+.mobile-settings-content .shortcut-search-clear,
+.mobile-settings-content .shortcut-search-mode {
+  width: 36px;
+  height: 36px;
+}
+
+/* The key chip is a read-only display, not a bordered toolbar control. */
+.mobile-settings-content .shortcut-key {
+  min-width: 96px;
+  height: 36px;
+  border: 0;
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+}
+
+.mobile-settings-content .shortcut-key:hover {
+  border: 0;
+  background: var(--surface-elevated-soft);
+}
+
+.mobile-settings-content .shortcut-binding-icon {
+  width: 44px;
+  height: 44px;
+}
+
+.mobile-settings-content .shortcut-reset-all {
+  align-self: stretch;
+  width: 100%;
+}
+
+.mobile-settings-content .shortcut-capture-input {
+  width: 100%;
+  height: 44px;
+  font-size: 16px;
+}
+
+.mobile-settings-content .settings-hint,
+.mobile-settings-content .ext-note {
+  border-radius: var(--radius-control);
+  background: transparent;
+  padding-left: 0;
+  padding-right: 0;
+}
+
+/* The pushed page already says 快捷键; the desktop heading would repeat it. */
+.mobile-settings-content .shortcut-page-head h2 {
+  display: none;
+}
+
+/* Archived rows are short enough to keep title and actions on one line. */
+.mobile-settings-content .archived-row {
+  flex-direction: row;
+  align-items: center;
+}
+
+/* Claude Code groups are cards on the desktop; on a phone the group header is
+   just the next section of the same flat page. */
+.mobile-settings-content .cs-group {
+  border: 0;
+  border-top: var(--line-width) solid var(--hairline);
+  border-radius: 0;
+  background: transparent;
+}
+
+.mobile-settings-content .cs-group-head {
+  padding: 14px 0;
+}
+
+.mobile-settings-content .cs-group-head.open {
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+.mobile-settings-content .cs-group-icon {
+  flex-basis: 30px;
+  width: 30px;
+  height: 30px;
+  border-radius: 0;
+  background: transparent;
+}
+
+.mobile-settings-content .cs-group-body {
+  padding: 0;
+}
+
+/* ----------------------------- remote page ------------------------------- */
+
+.mobile-remote-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.mobile-remote-page > .remote-view {
+  flex: 1;
+  min-height: 0;
+}
+
+.mobile-remote-page .remote-head {
+  display: none;
+}
+
+.mobile-remote-page .remote-page {
+  width: 100%;
+  padding: 4px 18px calc(28px + var(--safe-bottom));
+}
+
+.mobile-remote-page .settings-card {
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+}
+
+.mobile-remote-page .remote-phone {
+  gap: 0;
+}
+
+.mobile-remote-page .remote-phone .settings-card {
+  padding: 16px 0;
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+.mobile-remote-page .remote-phone-card {
+  padding-bottom: 20px;
+  border-bottom: 0;
+}
+
+.mobile-remote-page .remote-status {
+  padding: 16px 0;
+  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+/* ---------------------------- costs / extensions ------------------------- */
+
+.mobile-root-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mobile-root-page .costs-inner {
+  /* The root navigation bar already owns the top safe area. */
+  padding: 14px 16px 40px;
+  gap: 18px;
+}
+
+.mobile-root-page .costs-title,
+.mobile-root-page .costs-meta-actions {
+  display: none;
+}
+
+.mobile-root-page .costs-head {
+  align-items: flex-start;
+}
+
+.mobile-root-page .costs-cards {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 16px;
+}
+
+.mobile-root-page .costs-stat {
+  padding: 12px 0;
+  border: 0;
+  border-radius: 0;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  background: transparent;
+  box-shadow: none;
+}
+
+.mobile-root-page .costs-grid,
+.mobile-root-page .costs-grid.wide {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+}
+
+.mobile-root-page .costs-card {
+  gap: 10px;
+  padding: 14px 0 0;
+  border: 0;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  border-radius: 0;
+  background: transparent;
+}
+
+.mobile-root-page .costs-quota-list {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.mobile-root-page .costs-card-head {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.mobile-root-page .costs-card-head .hm-segmented-item {
+  height: 44px;
+  padding: 0 10px;
+  font-size: 12.5px;
+}
+
+.mobile-root-page .costs-filters {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
+
+/*
+ * Six presets do not fit a phone without shrinking below a readable tap size.
+ * The strip keeps its sliding pill and scrolls horizontally instead, which is
+ * the same gesture the page already uses for its wide data.
+ */
+.mobile-root-page .costs-filters .hm-segmented {
+  width: 100%;
+  justify-content: safe center;
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.mobile-root-page .costs-filters .hm-segmented-item {
+  flex: 0 0 auto;
+  height: 44px;
+  padding: 0 10px;
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+/* A date is a native picker on a touch screen, and any field under 16px makes
+   iOS zoom the page when it takes focus. */
+.mobile-root-page .costs-dates {
+  width: 100%;
+  gap: 8px;
+}
+
+.mobile-root-page .costs-dates .hm-input {
+  flex: 1 1 0;
+  width: auto;
+  height: 44px;
+  font-size: max(16px, var(--text-sm));
+}
+
+.mobile-root-page .costs-project {
+  width: 100%;
+  max-width: none;
+  margin-left: 0;
+}
+
+.mobile-root-page .costs-project .ui-select {
+  width: 100%;
+}
+
+.mobile-root-page .costs-project .select-trigger {
+  width: 100%;
+  height: 44px;
+  font-size: max(16px, var(--text-sm));
+}
+
+.mobile-root-page .costs-loading {
+  min-height: 150px;
+  font-size: var(--text-sm);
+}
+
+/* Touch has no hover, so the chart selects the nearest day on touch-down. The
+   pan-y action keeps a vertical swipe scrolling the page instead of pinning a
+   point. */
+.mobile-root-page .costs-hover-area {
+  touch-action: pan-y pinch-zoom;
+}
+
+.mobile-root-page .costs-tip {
+  font-size: 13px;
+}
+
+/*
+ * Wide tables become phone rows: a title, one or two muted lines, and the
+ * number that matters on the right. The same data, without a sideways scroll
+ * that hides the amount.
+ */
+.mobile-root-page .costs-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.mobile-root-page .costs-list-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 56px;
+  padding: 12px 0;
+  border: 0;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+}
+
+.mobile-root-page .costs-list-row:first-child {
+  border-top: 0;
+}
+
+.mobile-root-page .costs-list-row.clickable:active {
+  background: var(--surface-hover-soft);
+}
+
+.mobile-root-page .costs-list-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mobile-root-page .costs-list-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: calc(15.5px * var(--ui-scale));
+  font-weight: 520;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-root-page .costs-list-meta {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-root-page .costs-list-side {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-root-page .costs-list-side b {
+  font-size: 15px;
+  font-weight: 560;
+}
+
+.mobile-root-page .costs-list-side small {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+/* The shared switch is 36×20; this is the 44px finger target around it. */
+.mobile-root-page .hm-switch::after {
+  content: '';
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 48px;
+  height: 44px;
+  transform: translate(-50%, -50%);
+}
+
+.mobile-root-page .costs-table-wrap {
+  overflow-x: auto;
+}
+
+/* ------------------------------- sheets ---------------------------------- */
+
+.mobile-right-sheet {
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  /* The keyboard overlays a full-height WebView on Android, so the sheet has
+     to end with the page rather than at the window edge. */
+  bottom: auto;
+  height: var(--app-view-height);
+  z-index: 45;
+  /* The workbench is pushed over the conversation, the same way a session
+     detail page covers the list. */
+  animation: mobile-page-in 260ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+}
+
+.mobile-right-sheet.is-closing {
+  animation: mobile-page-out 220ms cubic-bezier(0.4, 0, 1, 1) both;
+}
+
+/* Declared after the shorthand above: an earlier reduced-motion rule loses
+   to this later `animation`, not by specificity but by source order. */
+@media (prefers-reduced-motion: reduce) {
+  .mobile-right-sheet,
+  .mobile-right-sheet.is-closing {
+    animation-duration: 1ms;
+  }
+}
+
+.mobile-right-sheet .right-sidebar {
+  width: 100%;
+  min-width: 0;
+  flex-basis: auto;
+  border-left: 0;
+  /* The legacy phone rule pads this pane for a top-level sheet; here the
+     workbench header below already owns the top inset, and keeping both
+     pushes the tab row down by one status bar. Bottom and side insets stay
+     with the pane, which has no header of its own below the first row. */
+  padding-top: 0;
+}
+
+/* The phone sheet's header owns the hairline, so the strip is just its content
+   row: tabs and "+" share the nav bar with the collapse control. */
+.mobile-right-sheet .rsb-tabbar.is-phone {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 44px;
+  padding: 0 2px 0 8px;
+  border-bottom: 0;
+}
+
+/* A phone cannot press shortcuts, so keycaps are chrome rather than
+   information. Menus and tips portal to the body, where no `.mobile-shell`
+   ancestor exists: the switch has to be the layout query itself. The text
+   shortcut in a context menu is not a Kbd, and the number strip behind the
+   sidebar caps must go with them or it leaves an empty block. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .hm-kbd,
+  .ctx-menu-shortcut,
+  .session-shortcut {
+    display: none;
+  }
+}
+
+/* --------------------------- session action sheet ------------------------ */
+/*
+ * The phone session menu is a sheet, not a floating card: one background,
+ * hairlines between groups only, no inset panel and no nested flyout. The same
+ * action list also backs the desktop popover; only this container is different.
+ */
+
+.session-sheet-layer {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-menu);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.session-sheet-scrim {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.38);
+  animation: session-sheet-fade var(--motion-fast) linear;
+  transition: opacity var(--motion-fast) linear;
+}
+
+.session-sheet {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100% - var(--safe-top) - 12px);
+  padding-bottom: var(--safe-bottom);
+  border-radius: var(--radius-surface) var(--radius-surface) 0 0;
+  background: var(--bg);
+  box-shadow: 0 -12px 40px rgba(0, 0, 0, 0.16);
+  animation: session-sheet-up var(--motion-base) var(--motion-ease-out);
+  transition: transform var(--motion-base) var(--motion-ease-out);
+}
+
+.session-sheet-handle {
+  flex: 0 0 auto;
+  width: 36px;
+  height: 4px;
+  margin: 8px auto 2px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  /* The grabber and header are the drag surface; they never scroll. */
+  touch-action: none;
+  cursor: grab;
+}
+
+.session-sheet-title {
+  flex: 0 0 auto;
+  padding: 6px 18px 10px;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  touch-action: none;
+  cursor: grab;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+.session-sheet.is-dragging .session-sheet-handle,
+.session-sheet.is-dragging .session-sheet-title {
+  cursor: grabbing;
+}
+
+.session-sheet-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  border-top: var(--line-width) solid var(--hairline);
+}
+
+/* Every action fits: the list cannot scroll, so a drag anywhere pulls down. */
+.session-sheet-scroll.is-static {
+  touch-action: none;
+}
+
+.session-sheet .session-menu-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 50px;
+  padding: 0 18px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(15.5px * var(--ui-scale));
+  line-height: 1.35;
+  text-align: left;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.session-sheet .session-menu-row:active,
+.session-sheet .session-menu-row:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+.session-sheet .session-menu-row:disabled {
+  color: var(--text-tertiary);
+  opacity: 0.5;
+}
+
+.session-sheet .session-menu-row:disabled:active {
+  background: transparent;
+}
+
+.session-sheet .session-menu-row svg {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.session-sheet .session-menu-row.is-danger,
+.session-sheet .session-menu-row.is-danger svg {
+  color: var(--danger);
+}
+
+.session-sheet .ctx-menu-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The sheet flattens the 移至 flyout, so its title rides above the rows at the
+   same 18px inset rather than the compact menu's inline inset. */
+.session-sheet .ctx-menu-group-label {
+  padding: 10px 18px 2px;
+}
+
+/* Groups get a hairline and breathing room, not a filled band or a card. */
+.session-sheet .ctx-sep {
+  height: 8px;
+  margin: 0;
+  border-top: var(--line-width) solid var(--hairline);
+  background: transparent;
+}
+
+.session-sheet-cancel {
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 50px;
+  margin-top: 8px;
+  border: 0;
+  border-top: var(--line-width) solid var(--hairline);
+  border-radius: 0;
+  background: var(--bg);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: calc(15.5px * var(--ui-scale));
+  font-weight: 600;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.session-sheet-cancel:active,
+.session-sheet-cancel:focus-visible {
+  background: var(--surface-hover);
+  outline: none;
+}
+
+@keyframes session-sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+@keyframes session-sheet-fade {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-sheet,
+  .session-sheet-scrim {
+    animation: none;
+  }
+}
+
+/* ------------------------------ small phones ----------------------------- */
+
+@media (max-width: 380px) {
+  .mobile-root-page .costs-stat-rows {
+    font-size: 11px;
+  }
+
+  .mobile-settings-scroll {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+}

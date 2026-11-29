@@ -1,0 +1,1333 @@
+/*
+ * Process rows.
+ *
+ * One row shape answers "what is this, is it running, how long" for tools,
+ * reasoning, subagents and background tasks. Detail — output, transcript,
+ * counts — lives on the surface the row opens, never inside the row.
+ *
+ * A turn's process is three levels: the turn's own control (completed at the
+ * top, running at the tail), a run's header, and the calls inside it. The
+ * level picks how much of the run's body opens by default, not whether the
+ * header exists.
+ */
+
+.process-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  border-radius: var(--radius-control);
+}
+
+.process-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: var(--radius-control);
+  transition: background var(--motion-fast);
+}
+
+/* A live row paints its own gradient, and the text is filled with that
+   gradient: a hover wash would replace the image and erase the text. */
+.process-main[role='button']:not(.row-shimmer):hover {
+  background: var(--surface-hover-soft);
+}
+
+.process-main[role='button']:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* Identity first: the kind icon never gives way to the state. A settled row's
+   clean finish is said by its section, so only states that need attention add
+   a second mark. */
+.process-kind {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+}
+
+.process-status {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+}
+
+.process-status.running {
+  color: var(--warning);
+}
+
+.process-status.completed {
+  color: var(--success);
+}
+
+.process-status.failed {
+  color: var(--danger);
+}
+
+.process-status.stopped,
+.process-status.unknown {
+  color: var(--text-tertiary);
+}
+
+.process-body {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.process-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  line-height: 1.5;
+}
+
+.process-detail {
+  min-width: 0;
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+/* A list row is narrower than a transcript row, so the secondary line drops
+   under the label instead of competing with it. */
+.process-list .process-body {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 1px;
+}
+
+.process-list .process-label,
+.process-list .process-detail {
+  width: 100%;
+  max-width: 100%;
+}
+
+/* The list is a column flex scroller. Rows must keep their content height:
+   an expanded row hides overflow for its rounded card, and without this its
+   automatic minimum size is 0, so a long list squashes it to nothing. */
+.process-item {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  flex: 0 0 auto;
+}
+
+/* An open command is one card: the row and its body share the same background
+   and width. Only the clickable row gains its own tint on hover. The card keeps
+   the row's radius and adds no top margin, so the row stays where it was. */
+.process-item.expanded {
+  margin: 0 0 4px;
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+  overflow: hidden;
+}
+
+.process-item.expanded .process-main {
+  border-radius: var(--radius-control);
+  /* Colour only: a live row's gradient image must survive the reset. */
+  background-color: transparent;
+}
+
+.process-item.expanded .process-main[role='button']:not(.row-shimmer):hover {
+  background: var(--surface-hover-soft);
+}
+
+.process-expanded {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 0;
+  padding: 2px 12px 12px 34px;
+  background: transparent;
+}
+
+.process-command {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: var(--text-base);
+  line-height: 1.55;
+}
+
+.process-command code {
+  flex: 1;
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.process-command-prompt {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+}
+
+.process-command .btn-icon,
+.process-output-meta .btn-icon {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  opacity: 0.55;
+}
+
+.process-command .btn-icon:hover,
+.process-output-meta .btn-icon:hover {
+  opacity: 1;
+}
+
+.process-expand-hint {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.process-output-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.process-command + .process-output-meta {
+  margin-top: 1px;
+  padding-top: 7px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.process-expanded .process-output-note {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: var(--text-sm);
+  text-align: left;
+}
+
+.process-output-body.inline {
+  flex: 0 1 auto;
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* The transcript row already sits inside the turn's rhythm; a shorter cap
+   keeps its expanded body from swallowing the next rows. */
+.process-output-body.inline.compact {
+  max-height: 240px;
+}
+
+.process-time {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-base);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.process-caret {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+}
+
+.process-actions {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  padding-right: 2px;
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.process-row:hover .process-actions,
+.process-row:focus-within .process-actions,
+.process-row.revealed .process-actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .process-actions {
+    opacity: 1;
+  }
+}
+
+/*
+ * Reasoning disclosure.
+ *
+ * A thinking block is a process row with one difference: its body is the
+ * block's own Markdown instead of a tool output. It keeps the 16px leading
+ * slot and 18px caret of a tool row; its single-line preview is a little
+ * shorter (24px) and one step larger (13px) than a tool label.
+ */
+.thinking-block {
+  min-width: 0;
+}
+
+/* The collapsed line is a preview, not a control surface: hover deepens the
+   text, the sparkle starts on the prose edge. */
+.thinking-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  padding: 2px 8px 2px 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: var(--md-font-size);
+  line-height: 1.45;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+/* Hover paints the whole row in the body's ink: title, preview, sparkle and
+   toggle. A running row's glyphs are painted by its gradient and a transparent
+   fill, so the image steps aside and the fill takes the row colour; resetting
+   `background` here would erase the gradient and leave the text invisible. */
+.thinking-head:hover,
+.thinking-head:hover .thinking-icon,
+.thinking-head:hover .thinking-toggle {
+  color: var(--text-primary);
+}
+
+.thinking-head:hover,
+.thinking-head:hover .row-shimmer {
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
+}
+
+.thinking-icon-slot {
+  flex: 0 0 16px;
+  width: 16px;
+  display: grid;
+  place-items: center;
+  height: 1lh;
+  line-height: 1.55;
+}
+
+.thinking-icon {
+  flex: 0 0 auto;
+  color: inherit;
+}
+
+.thinking-title {
+  flex: 0 0 auto;
+  font-weight: 400;
+}
+
+/* The row's gap plus this margin puts 8px on both sides of the dot, matching
+   the space between the leading icon and the title. */
+.thinking-dot {
+  flex: 0 0 2px;
+  width: 2px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  opacity: 0.65;
+}
+
+/* The preview sits next to the title and clips like a tool detail. */
+.thinking-summary {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Compact Markdown: one step under the transcript and indented under the
+   title, so the expanded block reads as the row's content. */
+.thinking-body {
+  --md-font-size: var(--text-base);
+  --md-line-height: 1.64;
+  --md-paragraph-gap: 8px;
+  --md-h1-size: var(--text-xl);
+  --md-h2-size: var(--text-lg);
+  --md-h3-size: var(--text-md);
+  --md-h4-size: var(--text-base);
+  /* 16px leading slot + 6px gap lines the text up under the title. */
+  padding: 2px 8px 6px 22px;
+  min-width: 0;
+  color: var(--thinking-body-text);
+}
+
+.thinking-toggle {
+  flex: 0 0 18px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-control);
+  color: var(--text-tertiary);
+  opacity: 0;
+  transition:
+    color var(--motion-fast),
+    opacity var(--motion-fast);
+}
+
+.thinking-head:focus-visible .thinking-toggle,
+.thinking-head.open .thinking-toggle {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .thinking-head:hover .thinking-toggle {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .thinking-toggle {
+    opacity: 1;
+  }
+}
+
+/*
+ * Turn process: the turn's control sits above the timeline in both states —
+ * the running status and the completed digest are one row in one place.
+ *
+ * The completed control is a 33px rule with an 8px gap under its text: it is
+ * the turn's header, so the timeline that follows starts 16px below it.
+ */
+.turn-digest {
+  width: calc(100% + 12px);
+  height: 33px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 -6px;
+  /* The -6px margins widen the hover target. Left padding cancels the margin
+     so the status starts on the prose edge. */
+  padding: 0 6px 8px;
+  border: 0;
+  border-bottom: var(--line-width) solid var(--border-default);
+  border-radius: 0;
+  background: transparent;
+  text-align: left;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  transition: color var(--motion-fast);
+}
+
+/* The whole row takes the body ink on hover, caret included; the children
+   already inherit. */
+.turn-digest:hover {
+  color: var(--text-primary);
+}
+
+/* A turn with nothing to fold, a stop and an interleaved input keep the
+   completion line as a label rather than a control. */
+.turn-digest.static {
+  cursor: default;
+}
+
+.turn-digest-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.turn-digest-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Follows the completion text. The 18px slot matches the tool caret and
+   thinking toggle. */
+.turn-digest-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+}
+
+/* Both states live in the same wrapper so the button element survives the
+   running → completed swap and keeps keyboard focus. */
+.turn-running-block {
+  min-width: 0;
+}
+
+.turn-running {
+  width: calc(100% + 12px);
+  height: 33px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 -6px;
+  padding: 0 6px 8px;
+  border: 0;
+  border-bottom: var(--line-width) solid var(--border-default);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  font-variant-numeric: tabular-nums;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+.turn-running:not(.static) {
+  cursor: pointer;
+}
+
+.turn-running:hover {
+  color: var(--text-primary);
+}
+
+/* The waiting mark has its own colour at rest; hover pulls it into the row ink.
+   The clock and who started the turn always ride the status ink. */
+.turn-running:hover .turn-running-status,
+.turn-running:hover .focus-waiting {
+  color: inherit;
+}
+
+/* A turn with nothing to fold, a stop and an interleaved input keep the status
+   as a label rather than a control. */
+.turn-running.static {
+  cursor: default;
+}
+
+.turn-running-status {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+}
+
+.turn-running-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Follows the status text. The 18px slot matches the digest and tool carets. */
+.turn-running-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+}
+
+/* Who started the turn, when it is not Hermit. It rides the status row after
+   the clock, so the whole thing stays one line. */
+.turn-running-source {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: inherit;
+  font-size: var(--md-font-size);
+  line-height: inherit;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* What the external writer is blocked on. It is an annotation on the open
+   turn, not a control: the prompt itself stays in the terminal. */
+.turn-waiting-note {
+  padding-left: 22px;
+  margin-top: 1px;
+  color: var(--warning);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* One run of process rows. The header is a 24px disclosure row with a leading
+ * category glyph that becomes a chevron on focus or when open. The body is a
+ * column on the same 4px rhythm as the timeline, capped at a readable height.
+ */
+/* Rows inside one folded run keep the timeline's 4px rhythm. */
+.turn-fold-run {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.turn-segment {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.turn-segment-head {
+  width: calc(100% + 12px);
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 -6px;
+  /* Same widening trick as the turn control: the hover target reaches the
+     row's edges while the glyph starts on the prose edge. */
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+.turn-segment-head:hover {
+  color: var(--text-primary);
+}
+
+/* A live title's glyphs are painted by the shimmer gradient over a transparent
+   fill. Hover drops the image and hands every copy the row colour, so the icon,
+   label and caret darken together instead of only the parts that are not
+   gradient-filled. */
+.turn-segment-head:hover .row-shimmer {
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
+}
+
+.turn-segment-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* An open header adds a little air before its rows, like the reference's
+   group header. */
+.turn-segment-head[aria-expanded='true'] {
+  padding-bottom: 8px;
+}
+
+/* The caret is a separate, inline slot right after the title, so expanding
+   only adds the disclosure mark. */
+.turn-segment-label {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+/* A live title whose text changes between steps. A hidden sizer holds the
+   current line's width, while two absolutely positioned copies swap over it:
+   the outgoing copy leaves upward through a small blur and the new one rises
+   in from below. The copy that already left waits below, invisible. Each copy
+   carries its leading glyph, so the icon and text it belongs to swap as one.
+
+   The copies paint their own shimmer (`.row-shimmer`), because a gradient
+   clipped on an ancestor would keep painting the outgoing glyphs. */
+.swap-text {
+  position: relative;
+  display: inline-block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+/* The glyph and its 6px gap are part of the line's width; the copy starts at
+   the same 22px offset. */
+.swap-text.has-leading .swap-sizer {
+  padding-left: 22px;
+}
+
+.swap-sizer {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  visibility: hidden;
+}
+
+.swap-sizer::before {
+  content: attr(data-text);
+}
+
+/* The 8px overhang above and below gives the swap travel room inside the clip
+   box, so the line can still ellipsize without cutting the moving glyphs. The
+   resting copy declares no transform or filter, so a settled transcript does
+   not pay for a filter layer on every header. The copies are decoration: they
+   must not take pointers from the rows above and below, which the overhang
+   reaches into. */
+.swap-line {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: -8px;
+  bottom: -8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 0;
+  overflow: hidden;
+  pointer-events: none;
+  transition:
+    transform 150ms ease-in-out,
+    filter 150ms ease-in-out,
+    opacity 150ms ease-in-out;
+}
+
+.swap-leading {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+}
+
+.swap-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.swap-line.is-exit {
+  transform: translateY(-8px);
+  filter: blur(2px);
+  opacity: 0;
+}
+
+.swap-line.is-rest {
+  transform: translateY(8px);
+  filter: blur(2px);
+  opacity: 0;
+}
+
+/* Hover and keyboard focus preview the control; an open group always shows it
+   pointing down. Touch has no hover, so it is always visible there. */
+.turn-segment-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.turn-segment-head:focus-visible .turn-segment-caret,
+.turn-segment-head[aria-expanded='true'] .turn-segment-caret {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .turn-segment-head:hover .turn-segment-caret {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .turn-segment-caret {
+    opacity: 1;
+  }
+}
+
+.turn-segment-body {
+  min-width: 0;
+}
+
+/* 400px is the reading cap; on a short window it yields to the visible height
+   so an open run cannot become the whole conversation. `vh` is the layout
+   viewport, which the iOS keyboard leaves at full height, so measure against
+   `--app-view-height` (the visual viewport). The floor keeps the body readable
+   when the visible area itself shrinks to a couple of rows. */
+.turn-segment-body.capped {
+  max-height: clamp(160px, calc(var(--app-view-height) * 0.45), 400px);
+}
+
+/* The fade is the scroll affordance: a hard clip would make the last visible
+   row read as the end of the run. */
+.turn-segment-body.fade-top {
+  mask-image: linear-gradient(to bottom, transparent 0, #000 24px, #000 100%);
+}
+
+.turn-segment-body.fade-bottom {
+  mask-image: linear-gradient(to bottom, #000 0, #000 calc(100% - 24px), transparent 100%);
+}
+
+.turn-segment-body.fade-top.fade-bottom {
+  mask-image: linear-gradient(
+    to bottom,
+    transparent 0,
+    #000 24px,
+    #000 calc(100% - 24px),
+    transparent 100%
+  );
+}
+
+.turn-segment-content {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.turn-segment-content > * {
+  flex-shrink: 0;
+}
+
+.turn-thinking {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* -------------------------------- tool row -------------------------------- */
+
+/* [16 leading] gap6 [title] gap8 [2x2 dot] gap8 [target fill] [state] [caret] */
+.tool-card {
+  min-width: 0;
+}
+
+.tool-head {
+  width: 100%;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  /* No left padding: the category glyph starts on the prose edge. */
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+/* Hover paints the whole row in the body's ink: title, target, state, leading
+   glyph and disclosure. A running row's shimmer gradient steps aside the same
+   way the thinking row's does. */
+.tool-head:hover {
+  color: var(--text-primary);
+  background-image: none;
+  -webkit-text-fill-color: currentColor;
+}
+
+/* Failure ink and the muted state/caret yield to the row colour while the
+   reader is on the row, so the line reads as one. */
+.tool-head:hover .tool-label,
+.tool-head:hover .tool-state,
+.tool-head:hover .tool-caret,
+.tool-head:hover .tool-file-link {
+  color: inherit;
+}
+
+.tool-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.tool-icon-slot {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+}
+
+.tool-head:hover .tool-icon-slot {
+  color: inherit;
+}
+
+.tool-title {
+  flex: 0 0 auto;
+  color: inherit;
+}
+
+/* 6px row gap + 2px margin on each side = 8px around the dot. */
+.tool-dot {
+  flex: 0 0 2px;
+  width: 2px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  opacity: 0.65;
+}
+
+/* The target's slot takes only as much width as its text, so the state and
+   caret sit right after the target instead of being pushed to the row's edge.
+   A long target still shrinks and ellipsizes, and the empty stretch to its
+   right still toggles the row: the whole head is the control. */
+.tool-label-slot {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  overflow: hidden;
+}
+
+/* Claude Code's step language, not the raw command: `查看通知解析逻辑`. */
+.tool-label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
+/* The shared file link keeps its own affordance; inside a tool row it takes
+   the row's colour and only as much width as its text. */
+.tool-head .tool-file-link {
+  flex: 0 1 auto;
+  max-width: 100%;
+  color: inherit;
+}
+
+/* A file change's +/- totals, in the code font so they line up with the diff
+   they summarize. */
+.tool-diff-stat {
+  flex: 0 0 auto;
+  margin-left: 6px;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.tool-diff-add {
+  color: var(--diff-add-text);
+}
+
+.tool-diff-del {
+  color: var(--diff-del-text);
+}
+
+.tool-state {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+/* Follows the target; hidden until the row is hovered, focused or open. The
+   18px slot matches the thinking toggle and turn control caret. */
+.tool-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.tool-head:focus-visible .tool-caret,
+.tool-card.open .tool-caret {
+  opacity: 1;
+}
+
+/* Hover previews the disclosure like the thinking row; touch has no hover, so
+   the caret is always visible there. */
+@media (hover: hover) {
+  .tool-head:hover .tool-caret {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .tool-caret {
+    opacity: 1;
+  }
+}
+
+/* The body mounts only while the row is open, so a folded call keeps neither
+   its long output nor its images in the document. The card keeps the margin,
+   so an open row adds no gap. */
+.tool-body {
+  min-width: 0;
+}
+
+/* One soft panel for a call whose body is raw input and output. No border and
+   no rule between sections: the tint marks the block, the gutter labels and
+   spacing separate input from output. */
+.tool-body-card {
+  margin: 2px 0 4px 22px;
+  border-radius: var(--radius-surface);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.tool-io {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  column-gap: 12px;
+  align-items: baseline;
+  padding: 8px 12px;
+}
+
+/* The second section starts further from the first than its own padding, so
+   the gap reads as a boundary without a drawn line. */
+.tool-io + .tool-io {
+  padding-top: 14px;
+}
+
+/* Caption tone for the section's own label. */
+.tool-io-label {
+  align-self: start;
+  color: var(--muted);
+  font-size: 10.5px;
+  letter-spacing: 0.03em;
+}
+
+/* The payload carries its own type inside the card; no second border,
+   background or radius. */
+.tool-io-text {
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.6px;
+  line-height: 1.5;
+}
+
+/* Read, search and fetch results are content, not a boxed payload: the text
+   continues the row under its title, indented to the same edge as the card. */
+.tool-plain {
+  margin: 2px 0 4px 22px;
+  font-family: var(--mono);
+  font-size: 11.6px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* The text runs inside its container so a fold and its toggle share one flow;
+   the container only sets type and indent. */
+.tool-text-block {
+  margin: 0;
+  font: inherit;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* A folded middle announces itself in caption tone, not as a rule. */
+.tool-text-omitted {
+  display: block;
+  margin: 6px 0;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+/* The toggle sits where the hidden middle was, between the kept head and tail. */
+.tool-text-more {
+  display: block;
+  margin: 6px 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.tool-text-more:hover {
+  color: var(--text-secondary);
+}
+
+/* ------------------------------ activity row ------------------------------ */
+
+/* A subagent or background task in the timeline. It borrows the tool row's
+   construction — 16px leading slot, 24px line, tertiary ink — so it reads as
+   one step of the process instead of a card with its own voice. The row is a
+   single target: the full record is a link inside the body, not a second
+   icon parked on the far edge of a 24px line. */
+.activity-row {
+  min-width: 0;
+}
+
+.activity-head {
+  width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--md-font-size);
+  line-height: 24px;
+  text-align: left;
+  transition: color var(--motion-fast);
+}
+
+/* Hover paints the whole row in the body's ink; the failure phrase and the
+   muted clock/caret follow it instead of holding their own colours. */
+.activity-head:hover {
+  color: var(--text-primary);
+}
+
+.activity-head:hover .activity-status,
+.activity-head:hover .activity-time,
+.activity-head:hover .activity-caret {
+  color: inherit;
+}
+
+.activity-head:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.activity-head:disabled {
+  cursor: default;
+}
+
+.activity-icon-slot {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  display: grid;
+  place-items: center;
+  color: inherit;
+}
+
+/* Only as wide as its text, so the state phrase follows the label and the
+   caret follows the clock. */
+.activity-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: inherit;
+}
+
+/* 6px row gap + 2px margin on each side = 8px around the dot. */
+.activity-dot {
+  flex: 0 0 2px;
+  width: 2px;
+  height: 2px;
+  margin: 0 2px;
+  border-radius: var(--radius-circle);
+  background: currentColor;
+  opacity: 0.65;
+}
+
+.activity-status {
+  flex: 0 0 auto;
+  white-space: nowrap;
+  color: inherit;
+}
+
+/* The clock is one of the three facts this row exists for, so it is always in
+   the layout. Hiding it with opacity would leave its width behind and push the
+   caret away from the text; a running row simply ticks it. */
+.activity-time {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: var(--md-font-size);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Same 18px slot as the tool and thinking carets, revealed on hover, focus or
+   open; touch has no hover, so it is always visible there. */
+.activity-caret {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+  opacity: 0;
+  transition: opacity var(--motion-fast);
+}
+
+.activity-row.open .activity-caret,
+.activity-head:focus-visible .activity-caret {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .activity-row:hover .activity-caret {
+    opacity: 1;
+  }
+}
+
+@media (hover: none) {
+  .activity-caret {
+    opacity: 1;
+  }
+}
+
+/* The inline body answers the one question the row cannot: what was this asked
+   to do, and what did it print. It is content, not a dashboard. */
+.activity-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 2px 8px 8px 22px;
+  min-width: 0;
+}
+
+/* Reading text, not metadata: the launch prompt gets the transcript's own
+   size and is clamped to five lines. The full text is the conversation's first
+   message, one link away. */
+.activity-prompt {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  line-height: 1.6;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 5;
+  overflow: hidden;
+}
+
+.activity-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.activity-note.error {
+  color: var(--danger);
+}
+
+.activity-task {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+/* The jump to the full record sits at the reading's end, where the reader
+   decides they want it, instead of competing with the row's own disclosure. */
+.activity-link {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  transition: color var(--motion-fast);
+}
+
+.activity-link:hover {
+  color: var(--text-secondary);
+}
+
+.activity-link:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .turn-segment-head,
+  .turn-segment-caret,
+  .turn-digest,
+  .turn-running,
+  .tool-head,
+  .tool-caret,
+  .activity-head,
+  .activity-caret,
+  .activity-link,
+  .swap-line {
+    transition: none;
+  }
+}
+
+/* A live row sweeps one highlight across all of its text at once. The class
+   goes on the row container, not on a fragment: `background-clip: text` paints
+   the gradient through every descendant text node, so the label, separator,
+   target and clock share one moving band. SVG icons and the status dot keep
+   their own `currentColor`.
+
+   Declared at the end of this layer on purpose: the row rules above reset
+   `background` with shorthands, and this layer is imported after
+   workspace.css. */
+.row-shimmer {
+  background-image: linear-gradient(
+    90deg,
+    var(--text-tertiary) 0%,
+    var(--text-tertiary) 40%,
+    var(--text-primary) 50%,
+    var(--text-tertiary) 60%,
+    var(--text-tertiary) 100%
+  );
+  background-size: 400% 100%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  -webkit-text-fill-color: transparent;
+  animation: shimmer-sweep 2s linear infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .row-shimmer {
+    animation: none;
+    background-position: 50% 0;
+  }
+}

@@ -1,0 +1,53 @@
+/* Connect screen */
+"connect.cancel" = "取消";
+"connect.subtitle" = "扫描电脑上的二维码连接";
+"connect.button.scan" = "扫码配对";
+"connect.retry" = "重试";
+"connect.footnote" = "在电脑上打开 Hermit 的“远程连接”，点“配对设备”生成二维码。也可以从相册选择二维码图片。\nRelease 版只连接 HTTPS 地址。局域网 HTTP 仅 Debug 构建可用。";
+"connect.footnote_dev" = "在电脑上打开 Hermit 的“远程连接”，点“配对设备”生成二维码。也可以从相册选择二维码图片。\n开发版还可以连接局域网 HTTP 地址。";
+"connect.invalid_qr" = "二维码不是 Hermit 配对码";
+"connect.wrong_server" = "这个二维码指向另一台服务器；正式版只连接 443 端口";
+"connect.checking" = "正在连接…";
+"connect.failed" = "连接失败";
+"connect.pair_invalid" = "配对码已过期或无效，请在电脑上重新生成二维码";
+"connect.pair_secret_required" = "这个入口需要完整的配对二维码，请重新扫描";
+"connect.pair_device_limit" = "设备数量已达上限，请在电脑上移除一台设备";
+"connect.pair_save_failed" = "电脑无法保存这台设备，请重试";
+"connect.pair_bad_response" = "配对响应无法识别，请重新扫描";
+"connect.pair_bad_request" = "配对请求格式错误，请重新扫描";
+
+/* QR scanner */
+"scanner.hint" = "将电脑上的配对二维码放入取景框";
+"scanner.close" = "关闭";
+"scanner.library" = "从相册选择";
+"scanner.decoding" = "正在识别图片…";
+"scanner.no_qr_in_image" = "图片里没有找到二维码";
+"scanner.permission_denied" = "未获得相机权限，请在系统设置中允许 Hermit 使用相机";
+"scanner.permission_required" = "请在系统设置中允许 Hermit 使用相机";
+"scanner.no_camera" = "当前设备没有可用相机";
+"scanner.no_preview" = "无法获取相机画面";
+"scanner.failed_title" = "无法扫码";
+
+/* WebView */
+"web.retry" = "重试";
+"web.change_server" = "更换服务器";
+
+/* Connection errors */
+"errors.network_unavailable" = "网络不可用，检查手机网络";
+"errors.host_not_found" = "找不到服务器，检查电脑是否在线";
+"errors.timed_out" = "连接超时，检查电脑和网络";
+"errors.cannot_connect" = "无法连接，检查电脑是否在线";
+"errors.tls_failed" = "TLS 证书校验失败：%@";
+"errors.https_only" = "只允许连接 HTTPS 地址";
+"errors.invalid_address" = "服务器地址无效";
+"errors.no_http_response" = "服务器没有返回 HTTP 响应";
+"errors.redirect" = "服务器要求跳转到其他地址，请直接填写最终地址";
+"errors.rejected" = "服务器拒绝了这次连接（%ld），请重试或检查地址";
+"errors.not_hermit" = "这个地址不是 Hermit 服务（404）";
+"errors.unavailable" = "服务器暂时不可用（%ld）";
+"errors.status" = "服务器返回 %ld，请重试";
+
+/* JS dialogs */
+"dialog.ok" = "好";
+"dialog.cancel" = "取消";
+"dialog.confirm" = "确定";

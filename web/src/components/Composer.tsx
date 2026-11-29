@@ -1,0 +1,1192 @@
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode } from 'react';
+import type {
+  ContextUsage,
+  EffortLevel,
+  FileSearchItem,
+  GoalState,
+  ImageRef,
+  ModelInfo,
+  PermissionMode,
+  QueueState,
+  SessionPromptSummary,
+  SessionSummary,
+  SlashCommandInfo,
+  SystemPromptInfo,
+} from '@hermit/protocol';
+import {
+  MAX_SESSION_REFERENCES,
+  parseSessionReferences,
+  sessionReferencePlainText,
+} from '@hermit/protocol/session-reference';
+import { matchTextQuery, parsePathListing } from '@hermit/protocol/search';
+import { api, imageUrl } from '../api';
+import { ComposerEditor, type ComposerEditorHandle } from './ui/ComposerEditor';
+import { matchSessionsForMention, projectLabel } from '../utils/mention';
+import { visibleSlashCommands } from '../utils/slashCommands';
+import { ContextRing } from './ContextRing';
+import { GoalBar } from './InteractionBars';
+import { ModelSelector } from './ModelSelector';
+import { PaletteRow } from './ui/PaletteRow';
+import { SlashPalette } from './SlashPalette';
+import { Tip } from './ui/Tooltip';
+import { PopoverLayer } from './ui/PopoverLayer';
+import { isInsideFloatingLayer } from './ui/floatingLayers';
+import { usePointerMoved } from './ui/usePointerMoved';
+import { useOverlayBack } from '../utils/overlayBack';
+import {
+  ArrowUpIcon,
+  CheckIcon,
+  ChevronRight,
+  ClipboardListIcon,
+  CodeXmlIcon,
+  CornerDownLeftIcon,
+  FileSearchIcon,
+  FileIcon,
+  FolderIcon,
+  HandIcon,
+  ImageIcon,
+  LockIcon,
+  MessageIcon,
+  PaperclipIcon,
+  PencilIcon,
+  PlusIcon,
+  SparkIcon,
+  TargetIcon,
+  TerminalIcon,
+  WarningIcon,
+  XIcon,
+} from './Icons';
+import { t } from '@lingui/core/macro';
+import { i18n } from '../i18n/core';
+
+/**
+ * Plan is Claude Code's own permission mode; a goal is a session Stop hook set
+ * by `/goal`. They are orthogonal, so plan is the only thing this switch holds.
+ */
+export type ChatMode = 'normal' | 'plan';
+
+const MAX_IMAGES = 6;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_BATCH_BYTES = 20 * 1024 * 1024;
+/** One row of the `@` panel, in display order. */
+type MentionItem = { kind: 'session'; session: SessionSummary } | { kind: 'file'; file: FileSearchItem };
+
+function buildPermissionOptions(): {
+  value: PermissionMode;
+  label: string;
+  hint: string;
+  icon: ReactNode;
+  tone?: 'auto' | 'bypass';
+  dividerBefore?: boolean;
+}[] {
+  return [
+    {
+      value: 'auto',
+      label: t`自动`,
+      hint: t`由 Claude 判断是否放行`,
+      icon: <SparkIcon size={14} />,
+      tone: 'auto',
+    },
+    { value: 'default', label: t`手动`, hint: t`危险操作前询问`, icon: <HandIcon size={14} /> },
+    {
+      value: 'acceptEdits',
+      label: t`自动接受编辑`,
+      hint: t`自动接受文件编辑，其他操作仍可能询问`,
+      icon: <CodeXmlIcon size={14} />,
+    },
+    {
+      value: 'dontAsk',
+      label: t`不询问`,
+      hint: t`只执行已允许的操作，其余拒绝`,
+      icon: <LockIcon size={14} />,
+      dividerBefore: true,
+    },
+    {
+      value: 'bypassPermissions',
+      label: t`全部放行`,
+      hint: t`不再询问任何操作`,
+      icon: <WarningIcon size={14} />,
+      tone: 'bypass',
+    },
+  ];
+}
+
+let PERMISSION_OPTIONS = buildPermissionOptions();
+i18n.on('change', () => {
+  PERMISSION_OPTIONS = buildPermissionOptions();
+});
+
+interface Props {
+  value: string;
+  onChange: (value: string) => void;
+  images: ImageRef[];
+  onImagesChange: (images: ImageRef[]) => void;
+  onSend: () => void;
+  onStop: () => void;
+  onInterject: (mode: 'now' | 'queue') => void;
+  /** The model is working on a turn right now. */
+  running: boolean;
+  /**
+   * The turn is over but the run still owns the session on background tasks.
+   * Sending a message opens a new turn inside it, like the CLI's prompt.
+   */
+  paused?: boolean;
+  disabled?: boolean;
+  /** The session is held by a terminal CLI, a desktop app or another Hermit. */
+  externalBusy?: boolean;
+  /** Who holds it; shown in the placeholder. */
+  externalBusyLabel?: string;
+  chatMode: ChatMode;
+  onTogglePlan: () => void;
+  permissionMode: PermissionMode;
+  onPermissionModeChange: (mode: PermissionMode) => void;
+  /** Context-window usage, shown left of the model picker outside new chats. */
+  context: ContextUsage | null;
+  onCompact: () => void;
+  models: ModelInfo[];
+  selectedModel: string | null;
+  effectiveModel?: string | null;
+  onModelChange: (model: string | null) => void;
+  /** The system prompt fixed into this conversation, when it has one. */
+  prompt?: SessionPromptSummary;
+  /** User-defined prompts, without the builtin rows. */
+  prompts: SystemPromptInfo[];
+  /** A created conversation cannot switch prompts. */
+  promptLocked: boolean;
+  onPromptChange: (id: string) => void;
+  onManagePrompts: () => void;
+  selectedEffort: EffortLevel | null;
+  effectiveEffort?: EffortLevel | null;
+  onEffortChange: (effort: EffortLevel | null) => void;
+  onRefreshModels: () => void;
+  refreshingModels?: boolean;
+  commands: SlashCommandInfo[];
+  goal: GoalState | null;
+  onExitPlan: () => void;
+  onContinueGoal: () => void;
+  onEditGoal: () => void;
+  onClearGoal: () => void;
+  onStopGoal: () => void;
+  onOpenGoalDialog: () => void;
+  onToast: (message: string) => void;
+  placeholder: string;
+  cwd: string | null;
+  /** Conversations offered under `@`; the current and archived ones are skipped. */
+  sessions: SessionSummary[];
+  /** The conversation being written, which cannot reference itself. */
+  currentSessionId?: string | null;
+  queue: QueueState | null;
+  onEditQueue: (itemId: string, text: string) => void;
+  onRemoveQueue: (itemId: string) => void;
+  onSendQueueNow: (itemId?: string) => void;
+  onResumeQueue: () => void;
+  onPreviewImage: (sources: string[], index: number, name?: string) => void;
+  compact?: boolean;
+  /** New-chat layout: taller card in the draft column. */
+  draft?: boolean;
+  /** Bumped by the ⌘L shortcut to put the caret back in the textarea. */
+  focusRequest?: number;
+}
+
+export function Composer({
+  value,
+  onChange,
+  images,
+  onImagesChange,
+  onSend,
+  onStop,
+  onInterject,
+  running,
+  paused = false,
+  disabled,
+  externalBusy,
+  externalBusyLabel,
+  chatMode,
+  onTogglePlan,
+  permissionMode,
+  onPermissionModeChange,
+  context,
+  onCompact,
+  models,
+  selectedModel,
+  effectiveModel,
+  onModelChange,
+  prompt,
+  prompts,
+  promptLocked,
+  onPromptChange,
+  onManagePrompts,
+  selectedEffort,
+  effectiveEffort,
+  onEffortChange,
+  onRefreshModels,
+  refreshingModels,
+  commands,
+  goal,
+  onExitPlan,
+  onContinueGoal,
+  onEditGoal,
+  onClearGoal,
+  onStopGoal,
+  onOpenGoalDialog,
+  onToast,
+  placeholder,
+  cwd,
+  sessions,
+  currentSessionId = null,
+  queue,
+  onEditQueue,
+  onRemoveQueue,
+  onSendQueueNow,
+  onResumeQueue,
+  onPreviewImage,
+  compact,
+  draft = false,
+  focusRequest = 0,
+}: Props) {
+  const editorRef = useRef<ComposerEditorHandle | null>(null);
+  const fileRef = useRef<HTMLInputElement | null>(null);
+  const boxRef = useRef<HTMLDivElement | null>(null);
+  const plusRef = useRef<HTMLDivElement | null>(null);
+  const permissionRef = useRef<HTMLDivElement | null>(null);
+  const [plusOpen, setPlusOpen] = useState(false);
+  const [permissionOpen, setPermissionOpen] = useState(false);
+  // Both pill menus float above the page: back dismisses them first.
+  useOverlayBack(plusOpen, () => setPlusOpen(false));
+  useOverlayBack(permissionOpen, () => setPermissionOpen(false));
+  const [uploading, setUploading] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
+  const [expandedQueue, setExpandedQueue] = useState(false);
+  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
+  // The `@` panel is driven by the editor's caret, not by scanning the whole
+  // draft: only the text right before the caret can open it.
+  const [mentionQuery, setMentionQuery] = useState<string | null>(null);
+  const [mentionIndex, setMentionIndex] = useState(0);
+  const [mentionFiles, setMentionFiles] = useState<FileSearchItem[]>([]);
+  const [mentionLoading, setMentionLoading] = useState(false);
+  const mentionSeq = useRef(0);
+  const editRef = useRef<HTMLTextAreaElement | null>(null);
+
+  useEffect(() => {
+    setMentionIndex(0);
+  }, [mentionQuery]);
+
+  useEffect(() => {
+    if (!plusOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (plusRef.current?.contains(event.target as Node) || isInsideFloatingLayer(event.target)) return;
+      setPlusOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPlusOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [plusOpen]);
+
+  useEffect(() => {
+    if (!permissionOpen) return;
+    const onPointer = (event: PointerEvent) => {
+      if (permissionRef.current?.contains(event.target as Node) || isInsideFloatingLayer(event.target)) return;
+      setPermissionOpen(false);
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setPermissionOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [permissionOpen]);
+
+  useEffect(() => {
+    if (!editing) return;
+    const timer = window.setTimeout(() => {
+      editRef.current?.focus();
+      editRef.current?.select();
+    }, 20);
+    return () => window.clearTimeout(timer);
+  }, [editing?.id]);
+
+  const slashQuery = useMemo(() => {
+    const match = /^\/([^\s]*)$/.exec(value);
+    return match ? match[1].toLowerCase() : null;
+  }, [value]);
+
+  const slashMatches = useMemo(() => {
+    if (slashQuery === null) return [];
+    const nameHits: { command: SlashCommandInfo; score: number }[] = [];
+    const descriptionHits: { command: SlashCommandInfo; score: number }[] = [];
+    for (const command of visibleSlashCommands(commands)) {
+      const name = command.name.replace(/^\/+/, '');
+      // A name (or alias) hit outranks a description hit, so `/rev` offers
+      // `/review` before a command that merely mentions reviewing.
+      let nameScore = matchTextQuery(slashQuery, name);
+      for (const alias of command.aliases ?? []) {
+        const aliasScore = matchTextQuery(slashQuery, alias);
+        if (aliasScore !== null && (nameScore === null || aliasScore > nameScore)) nameScore = aliasScore;
+      }
+      if (nameScore !== null) {
+        nameHits.push({ command, score: nameScore + 4 });
+        continue;
+      }
+      // Descriptions match as a solid substring: a long skill blurb would
+      // otherwise match most letter combinations.
+      if (command.description?.toLowerCase().includes(slashQuery)) {
+        descriptionHits.push({ command, score: 0 });
+      }
+    }
+    // Descriptions only speak when no name does: a long skill blurb matches
+    // most letter combinations and would otherwise bury the real name hits.
+    // An empty query keeps the CLI's order: every score ties, and the whole
+    // list shows — the palette scrolls instead of truncating.
+    const scored = nameHits.length > 0 ? nameHits : descriptionHits;
+    scored.sort((a, b) => b.score - a.score);
+    return scored.map((entry) => entry.command);
+  }, [commands, slashQuery]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [slashQuery]);
+
+  // Both candidate groups belong to the same `@query`; a slash command owns
+  // the whole draft, so it suppresses the mention panel outright.
+  const mentionActive = slashQuery === null && mentionQuery !== null;
+  /** `@` alone is not a query: it offers recent sessions and how to search. */
+  const mentionEmpty = mentionActive && (mentionQuery ?? '').trim() === '';
+  /** A drilled `@folder/` browses that folder instead of searching. */
+  const mentionListing = mentionActive && mentionQuery !== null ? parsePathListing(mentionQuery) : null;
+  const mentionCrumbs = mentionListing === null ? [] : mentionListing.split('/').filter(Boolean);
+  const mentionSessions = useMemo(
+    () =>
+      mentionActive && mentionQuery !== null && mentionListing === null
+        ? matchSessionsForMention(sessions, mentionQuery, {
+            currentSessionId,
+            currentProjectPath: cwd,
+          })
+        : [],
+    [mentionActive, mentionQuery, mentionListing, sessions, currentSessionId, cwd],
+  );
+  // The previous list stays on screen while the next query loads, so typing or
+  // drilling never collapses the panel to a skeleton and back.
+  const mentionFileResults = mentionFiles;
+  const mentionItems: MentionItem[] = [
+    ...mentionSessions.map((session) => ({ kind: 'session' as const, session })),
+    ...mentionFileResults.map((file) => ({ kind: 'file' as const, file })),
+  ];
+  // An empty result is not a panel: it closes instead of saying "no matches".
+  // The bare `@` stays open so its hint can teach the search.
+  const mentionOpen = mentionActive && (mentionItems.length > 0 || mentionLoading || mentionEmpty);
+  const mentionActiveIndex = mentionItems.length > 0 ? Math.min(mentionIndex, mentionItems.length - 1) : 0;
+  // Either palette can appear under the pointer that typed the trigger. Until
+  // the pointer really moves, the highlighted row stays the keyboard's, not
+  // whichever row the new panel landed beneath.
+  const hoverArmed = usePointerMoved(mentionOpen || slashMatches.length > 0);
+
+  // File search runs only while a mention is open; a 120 ms pause keeps a fast
+  // typist from starting a search per keystroke. Rows from the previous query
+  // stay visible until the new answer lands.
+  const filesQuery = mentionActive && !mentionEmpty ? mentionQuery : null;
+  useEffect(() => {
+    if (filesQuery === null || !cwd) {
+      mentionSeq.current += 1;
+      setMentionFiles([]);
+      setMentionLoading(false);
+      return;
+    }
+    const seq = ++mentionSeq.current;
+    setMentionLoading(true);
+    const timer = window.setTimeout(() => {
+      void api
+        .searchFiles(cwd, filesQuery, 50)
+        .then((result) => {
+          if (seq !== mentionSeq.current) return;
+          setMentionFiles(result.files);
+          setMentionLoading(false);
+        })
+        .catch(() => {
+          if (seq !== mentionSeq.current) return;
+          setMentionFiles([]);
+          setMentionLoading(false);
+        });
+    }, 120);
+    return () => window.clearTimeout(timer);
+  }, [filesQuery, cwd]);
+
+  const pickSlash = (command: SlashCommandInfo) => {
+    const name = command.name.replace(/^\/+/, '');
+    onChange(`/${name} `);
+    editorRef.current?.focus();
+  };
+
+  const dismissMention = () => {
+    setMentionQuery(null);
+    editorRef.current?.dismissMention();
+  };
+
+  const pickMention = (item: MentionItem) => {
+    if (item.kind === 'file') {
+      editorRef.current?.insertFile({ path: item.file.path, kind: item.file.kind });
+      setMentionQuery(null);
+      return;
+    }
+    const referenced = parseSessionReferences(value);
+    if (
+      referenced.length >= MAX_SESSION_REFERENCES &&
+      !referenced.some((reference) => reference.sessionId === item.session.id)
+    ) {
+      onToast(t`一条消息最多引用 3 个会话`);
+      return;
+    }
+    editorRef.current?.insertSession({ sessionId: item.session.id, label: item.session.title });
+    setMentionQuery(null);
+  };
+
+  /** Browse into a folder: the query becomes `@that/path/`. */
+  const drillMention = (path: string) => {
+    editorRef.current?.drillMention(path);
+    setMentionIndex(0);
+  };
+
+  const permission = PERMISSION_OPTIONS.find((item) => item.value === permissionMode);
+  const hasContent = value.trim().length > 0 || images.length > 0;
+  const canSend = !disabled && uploading === 0 && hasContent;
+  const inputPlaceholder = externalBusy ? t`${externalBusyLabel ?? t`终端正在运行`}，发送将排队…` : placeholder;
+
+  const uploadFiles = async (files: File[]) => {
+    const candidates = files.filter((file) => file.type.startsWith('image/'));
+    if (candidates.length === 0) {
+      for (const file of files) {
+        const name = file.webkitRelativePath || file.name;
+        if (name) editorRef.current?.insertText(`@${name} `);
+      }
+      return;
+    }
+    const room = MAX_IMAGES - images.length;
+    if (room <= 0) {
+      onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
+      return;
+    }
+    const chosen = candidates.slice(0, room);
+    if (candidates.length > room) onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
+    const tooLarge = chosen.filter((file) => file.size > MAX_IMAGE_BYTES);
+    if (tooLarge.length > 0) onToast(t`单张图片不能超过 10 MB`);
+    const accepted = chosen.filter((file) => file.size <= MAX_IMAGE_BYTES);
+    const acceptedBytes = accepted.reduce((sum, file) => sum + file.size, 0);
+    const batch = acceptedBytes > MAX_BATCH_BYTES;
+    const usable = batch ? accepted.slice(0, 1) : accepted;
+    if (batch) onToast(t`一次最多上传 20 MB 图片`);
+    if (usable.length === 0) return;
+
+    setUploading((count) => count + usable.length);
+    const results = await Promise.allSettled(usable.map((file) => api.uploadAttachment(file, file.name)));
+    setUploading((count) => Math.max(0, count - usable.length));
+    const uploaded: ImageRef[] = [];
+    let failure: string | null = null;
+    for (const result of results) {
+      if (result.status === 'fulfilled') uploaded.push(result.value.image);
+      else failure = result.reason instanceof Error ? result.reason.message : String(result.reason);
+    }
+    if (uploaded.length > 0) onImagesChange([...images, ...uploaded].slice(0, MAX_IMAGES));
+    if (failure) onToast(failure);
+  };
+
+  const submit = (mode: 'now' | 'queue' = 'queue') => {
+    if (!canSend) return;
+    // A paused run's turn is already over, so there is nothing to queue
+    // behind: the message opens the next turn inside the live process, and
+    // the background tasks keep running (the CLI's own prompt behavior).
+    if (paused) onInterject('now');
+    else if (running && mode === 'now') onInterject('now');
+    else if (running) onInterject('queue');
+    else if (externalBusy) onInterject('queue');
+    else onSend();
+  };
+
+  const queueItems = queue?.items ?? [];
+  const shownQueue = expandedQueue ? queueItems : queueItems.slice(0, 3);
+  const hiddenQueue = queueItems.length - shownQueue.length;
+
+  /**
+   * Keys the editor must not see while a palette is open, and the desktop
+   * Enter that sends. Capture runs before Lexical's own key handler, so a
+   * handled key never reaches the caret.
+   */
+  const handleEditorKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
+    const composing = event.nativeEvent.isComposing;
+    if (mentionOpen) {
+      if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+        if (mentionItems.length === 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        event.preventDefault();
+        event.stopPropagation();
+        const step = event.key === 'ArrowDown' ? 1 : -1;
+        setMentionIndex((mentionActiveIndex + step + mentionItems.length) % mentionItems.length);
+        return;
+      }
+      if (event.key === 'Tab' && !event.shiftKey && !composing) {
+        // Tab on a folder browses into it; the literal `@folder/` stays in the
+        // draft so the path is visible and editable like any other query.
+        const active = mentionItems[mentionActiveIndex];
+        if (active?.kind === 'file' && active.file.kind === 'dir') {
+          event.preventDefault();
+          event.stopPropagation();
+          drillMention(active.file.path);
+          return;
+        }
+      }
+      if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !composing) {
+        // Never send the half-typed `@query` while its candidates are loading.
+        event.preventDefault();
+        event.stopPropagation();
+        const picked = mentionItems[mentionActiveIndex];
+        if (picked) pickMention(picked);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissMention();
+        return;
+      }
+    }
+    if (slashMatches.length > 0) {
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        event.stopPropagation();
+        setSlashIndex((index) => (index + 1) % slashMatches.length);
+        return;
+      }
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        event.stopPropagation();
+        setSlashIndex((index) => (index - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (event.key === 'Tab' && !event.shiftKey && !composing) {
+        // Tab accepts the highlighted command, the same key that drills into a
+        // folder in the `@` palette.
+        const command = slashMatches[slashIndex] ?? slashMatches[0];
+        if (command) {
+          event.preventDefault();
+          event.stopPropagation();
+          pickSlash(command);
+          return;
+        }
+      }
+      if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !composing) {
+        event.preventDefault();
+        event.stopPropagation();
+        const command = slashMatches[slashIndex] ?? slashMatches[0];
+        if (command) pickSlash(command);
+        return;
+      }
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onChange(value.replace(/^\//, ''));
+        return;
+      }
+    }
+    if (event.key !== 'Enter' || composing) return;
+    if (event.shiftKey) return;
+    if (typeof window !== 'undefined' && window.matchMedia('(pointer: coarse)').matches) return;
+    event.preventDefault();
+    event.stopPropagation();
+    // Ctrl/Cmd+Enter is Claude Code's "send now": the running request is cut
+    // and this message opens the next turn at once. Plain Enter holds the
+    // message in the queue until the running turn finishes.
+    submit(event.ctrlKey || event.metaKey ? 'now' : 'queue');
+  };
+
+  const acceptPastedImages = (files: File[]) => {
+    void uploadFiles(files);
+    return true;
+  };
+
+  return (
+    <div className={`composer ${compact ? 'composer-compact' : ''} ${draft ? 'composer-draft' : ''}`}>
+      {/* The native goal is cleared once it is met, failed or cleared, so the
+          bar only exists while the goal is still set. */}
+      {goal?.active && (
+        <GoalBar
+          goal={goal}
+          running={running}
+          externalBusy={externalBusy}
+          onStop={onStopGoal}
+          onContinue={onContinueGoal}
+          onClear={onClearGoal}
+          onEdit={onEditGoal}
+        />
+      )}
+
+      <div
+        ref={boxRef}
+        className={`composer-box ${dragOver ? 'drag-over' : ''}`}
+        onDragOver={(event) => {
+          if (!event.dataTransfer.types.includes('Files')) return;
+          event.preventDefault();
+          setDragOver(true);
+        }}
+        onDragLeave={() => setDragOver(false)}
+        onDrop={(event) => {
+          event.preventDefault();
+          setDragOver(false);
+          void uploadFiles(Array.from(event.dataTransfer.files));
+        }}
+      >
+        {queueItems.length > 0 && (
+          <div className="queue-panel">
+            <div className="queue-head">
+              <span className="queue-title">
+                <span className="queue-dot" />
+                {t`队列`} {queueItems.length}
+                {queue?.paused && <span className="queue-paused">{t`已暂停`}</span>}
+              </span>
+              <div className="queue-head-actions">
+                {queue?.paused ? (
+                  <button className="queue-text-btn" onClick={onResumeQueue}>
+                    {t`继续`}
+                  </button>
+                ) : running ? (
+                  <button className="queue-text-btn" onClick={onStop}>
+                    {t`暂停`}
+                  </button>
+                ) : null}
+              </div>
+            </div>
+            <div className="queue-list hm-scroll-reserve">
+              {shownQueue.map((item) => (
+                <div className="queue-item" key={item.id}>
+                  {editing?.id === item.id ? (
+                    <textarea
+                      ref={editRef}
+                      className="queue-edit"
+                      rows={2}
+                      value={editing.text}
+                      onChange={(event) => setEditing({ id: item.id, text: event.target.value })}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' && !event.shiftKey) {
+                          event.preventDefault();
+                          const text = editing.text.trim();
+                          if (text) onEditQueue(item.id, text);
+                          setEditing(null);
+                        } else if (event.key === 'Escape') {
+                          event.preventDefault();
+                          setEditing(null);
+                        }
+                      }}
+                    />
+                  ) : (
+                    <span className="queue-text">{item.text ? sessionReferencePlainText(item.text) : t`（图片）`}</span>
+                  )}
+                  <div className="queue-item-actions">
+                    {editing?.id === item.id ? (
+                      <>
+                        <button
+                          onClick={() => {
+                            const text = editing.text.trim();
+                            if (text) onEditQueue(item.id, text);
+                            setEditing(null);
+                          }}
+                        >
+                          {t`保存`}
+                        </button>
+                        <button onClick={() => setEditing(null)}>{t`取消`}</button>
+                      </>
+                    ) : (
+                      <>
+                        <Tip text={t`立即发送（打断当前轮次）`} side="top">
+                          <button onClick={() => onSendQueueNow(item.id)} aria-label={t`立即发送`}>
+                            <CornerDownLeftIcon size={13} />
+                          </button>
+                        </Tip>
+                        <Tip text={t`编辑`} side="top">
+                          <button
+                            onClick={() => setEditing({ id: item.id, text: item.text })}
+                            aria-label={t`编辑排队消息`}
+                          >
+                            <PencilIcon size={13} />
+                          </button>
+                        </Tip>
+                        <Tip text={t`删除`} side="top">
+                          <button onClick={() => onRemoveQueue(item.id)} aria-label={t`删除排队消息`}>
+                            <XIcon size={13} />
+                          </button>
+                        </Tip>
+                      </>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {hiddenQueue > 0 && (
+              <button className="queue-more" onClick={() => setExpandedQueue(true)}>
+                {t`显示更多（${hiddenQueue}）`}
+              </button>
+            )}
+            {expandedQueue && queueItems.length > 3 && (
+              <button className="queue-more" onClick={() => setExpandedQueue(false)}>
+                {t`收起`}
+              </button>
+            )}
+          </div>
+        )}
+
+        {(images.length > 0 || uploading > 0) && (
+          <div className="attachment-strip">
+            {images.map((image, index) => {
+              const sources = images.map((entry) => imageUrl(entry));
+              return (
+                <div className="image-chip" key={`${image.id}:${index}`}>
+                  <button
+                    className="image-preview-btn"
+                    onClick={() => onPreviewImage(sources, index, image.name)}
+                    aria-label={image.name || t`预览图片`}
+                  >
+                    <img src={imageUrl(image)} alt={image.name || t`图片 ${index + 1}`} />
+                  </button>
+                  <button
+                    className="image-remove"
+                    onClick={() => onImagesChange(images.filter((_, keep) => keep !== index))}
+                    aria-label={t`移除图片`}
+                  >
+                    <XIcon size={11} />
+                  </button>
+                </div>
+              );
+            })}
+            {uploading > 0 && (
+              <div className="image-chip uploading">
+                <span className="spinner dark" />
+              </div>
+            )}
+          </div>
+        )}
+
+        {slashMatches.length > 0 && (
+          <SlashPalette
+            commands={slashMatches}
+            activeIndex={slashIndex}
+            onPick={pickSlash}
+            onHover={hoverArmed ? setSlashIndex : undefined}
+            anchor={boxRef.current}
+          />
+        )}
+
+        {mentionOpen && (
+          <PopoverLayer
+            anchor={boxRef.current}
+            placement="top-start"
+            matchAnchorWidth
+            maxHeight={292}
+            className="mention-panel hm-scroll-auto"
+            role="listbox"
+            aria-label={t`引用`}
+          >
+            {mentionListing !== null && (
+              <nav className="mention-crumbs" aria-label={t`当前位置`}>
+                <button
+                  type="button"
+                  className="mention-crumb"
+                  onMouseDown={(event) => {
+                    event.preventDefault();
+                    editorRef.current?.resetMention();
+                    setMentionIndex(0);
+                  }}
+                >
+                  {projectLabel(cwd ?? '')}
+                </button>
+                {mentionCrumbs.map((segment, index) => {
+                  const segmentPath = mentionCrumbs.slice(0, index + 1).join('/');
+                  const current = index === mentionCrumbs.length - 1;
+                  return (
+                    <Fragment key={segmentPath}>
+                      <ChevronRight className="mention-crumb-sep" size={12} aria-hidden="true" />
+                      <button
+                        type="button"
+                        className={`mention-crumb ${current ? 'current' : ''}`}
+                        aria-current={current ? 'location' : undefined}
+                        disabled={current}
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          if (!current) drillMention(segmentPath);
+                        }}
+                      >
+                        {segment}
+                      </button>
+                    </Fragment>
+                  );
+                })}
+              </nav>
+            )}
+            {mentionEmpty && (
+              <div className="mention-empty">
+                <div className="mention-empty-title">{t`文件和会话`}</div>
+                <div className="mention-empty-hint">{t`输入内容以搜索文件或会话`}</div>
+              </div>
+            )}
+            {mentionListing === null && mentionSessions.length > 0 && (
+              <div className="menu-head">
+                <MessageIcon size={14} />
+                {mentionEmpty ? t`最近会话` : t`会话`}
+              </div>
+            )}
+            {mentionSessions.map((session, index) => (
+              <PaletteRow
+                key={session.id}
+                active={index === mentionActiveIndex}
+                name={session.title}
+                detail={projectLabel(session.projectPath)}
+                onHover={
+                  hoverArmed
+                    ? () => {
+                        if (index !== mentionActiveIndex) setMentionIndex(index);
+                      }
+                    : undefined
+                }
+                onPick={() => pickMention({ kind: 'session', session })}
+              />
+            ))}
+            {!mentionEmpty && (mentionFileResults.length > 0 || mentionLoading) && (
+              <div className="menu-head">
+                {t`文件与文件夹`}
+                {mentionLoading && <span className="spinner dark" />}
+              </div>
+            )}
+            {mentionFileResults.map((file, index) => {
+              const itemIndex = mentionSessions.length + index;
+              return (
+                <PaletteRow
+                  key={file.path}
+                  active={itemIndex === mentionActiveIndex}
+                  icon={
+                    file.kind === 'dir' ? (
+                      <FolderIcon size={14} aria-hidden="true" />
+                    ) : (
+                      <FileIcon size={14} aria-hidden="true" />
+                    )
+                  }
+                  name={`${file.name}${file.kind === 'dir' ? '/' : ''}`}
+                  mono
+                  detail={file.dir || undefined}
+                  hint={
+                    file.kind === 'dir' ? (
+                      <>
+                        {t`进入目录`}
+                        <kbd className="hm-kbd">Tab</kbd>
+                      </>
+                    ) : undefined
+                  }
+                  action={
+                    file.kind === 'dir' ? (
+                      <span
+                        role="button"
+                        tabIndex={-1}
+                        aria-label={t`进入目录`}
+                        className="menu-row-action"
+                        onMouseDown={(event) => {
+                          event.preventDefault();
+                          event.stopPropagation();
+                          drillMention(file.path);
+                        }}
+                      >
+                        <ChevronRight size={12} aria-hidden="true" />
+                      </span>
+                    ) : undefined
+                  }
+                  onHover={
+                    hoverArmed
+                      ? () => {
+                          if (itemIndex !== mentionActiveIndex) setMentionIndex(itemIndex);
+                        }
+                      : undefined
+                  }
+                  onPick={() => pickMention({ kind: 'file', file })}
+                />
+              );
+            })}
+          </PopoverLayer>
+        )}
+
+        <div
+          className="composer-input-wrap"
+          onKeyDownCapture={handleEditorKeyDown}
+          onMouseDown={(event) => {
+            /* The wrapped placeholder can be taller than the 38px editor, so a
+               click below the last line lands on the wrap; keep typing going. */
+            if (event.target === event.currentTarget) {
+              event.preventDefault();
+              editorRef.current?.focus();
+            }
+          }}
+          onBlur={(event) => {
+            if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+            if (!mentionOpen) return;
+            setMentionQuery(null);
+            editorRef.current?.closeMention();
+          }}
+        >
+          <ComposerEditor
+            ref={editorRef}
+            value={value}
+            onChange={onChange}
+            onMention={(next) => setMentionQuery(next?.query ?? null)}
+            onPasteImages={acceptPastedImages}
+            ariaLabel={t`消息输入框`}
+            placeholder={
+              <span className="composer-placeholder" aria-hidden="true">
+                {inputPlaceholder}
+              </span>
+            }
+            disabled={disabled}
+            focusRequest={focusRequest}
+          />
+        </div>
+
+        <div className="composer-bar">
+          <div className="composer-left">
+            <div className="composer-menu" ref={plusRef}>
+              <Tip text={t`添加`} side="top">
+                <button
+                  className={`composer-pill composer-plus ${plusOpen ? 'active' : ''}`}
+                  onClick={() => setPlusOpen((open) => !open)}
+                  aria-label={t`更多操作`}
+                  aria-haspopup="menu"
+                  aria-expanded={plusOpen}
+                  disabled={disabled}
+                >
+                  <PlusIcon size={15} />
+                </button>
+              </Tip>
+              {plusOpen && (
+                <PopoverLayer
+                  anchor={plusRef.current}
+                  placement="top-start"
+                  gap={8}
+                  maxWidth={288}
+                  className="composer-popover plus-menu"
+                  role="menu"
+                >
+                  <button
+                    role="menuitem"
+                    className="popover-row"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      fileRef.current?.click();
+                    }}
+                  >
+                    <ImageIcon size={14} />
+                    <span>{t`添加图片`}</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    className="popover-row"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      if (visibleSlashCommands(commands).length === 0) {
+                        onToast(t`当前没有可用命令`);
+                        editorRef.current?.focus();
+                        return;
+                      }
+                      /* Images do not block a command: typing `/` keeps them. */
+                      if (value.trim().length > 0 || !editorRef.current?.insertCommandTrigger()) {
+                        onToast(t`清空输入后使用命令`);
+                        editorRef.current?.focus();
+                      }
+                    }}
+                  >
+                    <TerminalIcon size={14} />
+                    <span>{t`命令与技能`}</span>
+                  </button>
+                  <button
+                    role="menuitem"
+                    className="popover-row"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      editorRef.current?.insertMentionTrigger();
+                    }}
+                  >
+                    <FileSearchIcon size={14} />
+                    <span>{t`引用文件或会话`}</span>
+                  </button>
+                  <div className="popover-sep" />
+                  {/* Flat actions: a goal is a native
+                      `/goal` Stop hook and plan is a permission mode, so they
+                      are two independent switches rather than one "mode" pick.
+                      The rows carry no description column. */}
+                  <button
+                    role="menuitem"
+                    className="popover-row"
+                    onClick={() => {
+                      setPlusOpen(false);
+                      onOpenGoalDialog();
+                    }}
+                  >
+                    <TargetIcon size={14} />
+                    <span>{goal?.active ? t`编辑目标` : t`新建目标`}</span>
+                  </button>
+                  <button
+                    role="menuitemcheckbox"
+                    aria-checked={chatMode === 'plan'}
+                    className={`popover-row ${chatMode === 'plan' ? 'selected' : ''}`}
+                    onClick={() => {
+                      setPlusOpen(false);
+                      onTogglePlan();
+                    }}
+                  >
+                    <ClipboardListIcon size={14} />
+                    <span>{t`计划模式`}</span>
+                    {chatMode === 'plan' && <CheckIcon size={13} className="menu-check" />}
+                  </button>
+                </PopoverLayer>
+              )}
+            </div>
+            <input
+              ref={fileRef}
+              type="file"
+              accept="image/png,image/jpeg,image/gif,image/webp"
+              multiple
+              hidden
+              onChange={(event) => {
+                const files = Array.from(event.target.files ?? []);
+                event.target.value = '';
+                void uploadFiles(files);
+              }}
+            />
+            {chatMode === 'plan' && (
+              <div className="composer-menu plan-menu">
+                <Tip text={t`退出计划模式`} side="top">
+                  <button className="composer-pill plan-chip" onClick={onExitPlan} aria-label={t`退出计划模式`}>
+                    <ClipboardListIcon size={14} className="plan-glyph" />
+                    <XIcon size={14} className="plan-exit-glyph" />
+                    <span className="permission-label">{t`计划`}</span>
+                  </button>
+                </Tip>
+              </div>
+            )}
+            {/* Plan mode owns the mode slot (as in the CLI footer), so the
+                permission chip would contradict it until it is left. */}
+            {chatMode !== 'plan' && (
+              <div className="composer-menu permission-menu" ref={permissionRef}>
+                <Tip text={t`更改权限`} side="top">
+                  <button
+                    className={`composer-pill permission-chip ${
+                      permissionOpen ? 'active' : ''
+                    } ${permission?.tone ? `permission-tone-${permission.tone}` : ''}`}
+                    onClick={() => setPermissionOpen((open) => !open)}
+                    /* The label is hidden in narrow bars; keep the button named. */
+                    aria-label={permission?.label ?? t`权限`}
+                    aria-haspopup="menu"
+                    aria-expanded={permissionOpen}
+                  >
+                    {permission?.icon}
+                    <span className="permission-label">{permission?.label ?? t`权限`}</span>
+                  </button>
+                </Tip>
+                {permissionOpen && (
+                  <PopoverLayer
+                    anchor={permissionRef.current}
+                    placement="top-start"
+                    maxWidth={278}
+                    className="composer-popover permission-popover"
+                    role="menu"
+                  >
+                    {PERMISSION_OPTIONS.map((option) => (
+                      <Fragment key={option.value}>
+                        {option.dividerBefore && <div className="popover-sep" role="separator" />}
+                        <button
+                          className={`popover-row ${permissionMode === option.value ? 'selected' : ''}`}
+                          role="menuitem"
+                          onClick={() => {
+                            setPermissionOpen(false);
+                            onPermissionModeChange(option.value);
+                          }}
+                        >
+                          <span className="popover-icon">{option.icon}</span>
+                          <span className="popover-body">
+                            <span className="popover-title">{option.label}</span>
+                            <span className="popover-desc">{option.hint}</span>
+                          </span>
+                          {permissionMode === option.value && <CheckIcon size={13} className="menu-check" />}
+                        </button>
+                      </Fragment>
+                    ))}
+                  </PopoverLayer>
+                )}
+              </div>
+            )}
+          </div>
+
+          <div className="composer-right">
+            {!draft && <ContextRing usage={context} onCompact={onCompact} />}
+            <ModelSelector
+              models={models}
+              value={selectedModel}
+              effective={effectiveModel}
+              effort={selectedEffort}
+              effectiveEffort={effectiveEffort}
+              running={running}
+              refreshing={refreshingModels}
+              prompt={prompt}
+              prompts={prompts}
+              promptLocked={promptLocked}
+              onPromptChange={onPromptChange}
+              onManagePrompts={onManagePrompts}
+              onToast={onToast}
+              onChange={onModelChange}
+              onEffortChange={onEffortChange}
+              onRefresh={onRefreshModels}
+            />
+            {running && (
+              <>
+                <Tip text={t`停止当前运行`} side="top">
+                  <button className="send-btn stop" onClick={onStop} aria-label={t`停止运行`}>
+                    <span className="stop-glyph" />
+                  </button>
+                </Tip>
+                {hasContent && (
+                  <Tip text={t`排队发送（Ctrl+Enter 立即发送）`} side="top">
+                    <button
+                      className="send-btn"
+                      onClick={() => submit('queue')}
+                      disabled={!canSend}
+                      aria-label={t`排队发送`}
+                    >
+                      {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
+                    </button>
+                  </Tip>
+                )}
+              </>
+            )}
+            {!running && (
+              <Tip text={t`发送`} side="top">
+                <button className="send-btn" onClick={() => submit()} disabled={!canSend} aria-label={t`发送`}>
+                  {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
+                </button>
+              </Tip>
+            )}
+          </div>
+        </div>
+
+        {dragOver && (
+          <div className="composer-drop">
+            <PaperclipIcon size={16} />
+            {t`松开以添加图片。其他文件会插入 @引用`}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

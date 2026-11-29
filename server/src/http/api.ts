@@ -1,0 +1,2004 @@
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+import express, { Router } from 'express';
+import type { Request, Response } from 'express';
+import type {
+  Capabilities,
+  Preferences,
+  ServerMsg,
+  SessionDetail,
+  SessionDetailDelta,
+  SessionSummary,
+  SidebarCommand,
+} from '@hermit/protocol';
+import { isEffortLevel } from '@hermit/protocol';
+import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
+import { SIDEBAR_LIMITS } from '@hermit/protocol';
+import { markPendingToolsRunning } from './pending-tools.js';
+import { sendError } from './errors.js';
+import { CodedError, errorMessage } from '../coded-error.js';
+import type { RunManager } from '../agent/run-manager.js';
+import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
+import type { ServerRuntime } from '../state/instance.js';
+import { capabilitiesAreStale, getCapabilities, warmCapabilities } from '../claude/capabilities.js';
+import { canonicalPath } from '../claude/fsutil.js';
+import { createProjectResolver, validateProjectMerge } from '../claude/project-merge.js';
+import { worktrees } from '../claude/worktree-root.js';
+import { canonicalModel } from '../claude/parser.js';
+import { externalSessions, externalSessionsFresh, isInteractiveExternalHolding } from '../claude/session-registry.js';
+import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
+import { deleteSessionAction, forkSessionAction, renameSessionAction } from '../claude/session-actions.js';
+import type { TranscriptSource } from '../agent/transcript.js';
+import { getSubagent, listSubagents, sessionResumeTimes } from '../claude/subagents.js';
+import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
+import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
+import {
+  DATA_DIR,
+  DATA_DIR_OVERRIDDEN,
+  DEV_SHARE_DATA_AT_BOOT,
+  HOME,
+  PORT,
+  PRODUCTION_DATA_DIR,
+  applySidebarCommand,
+  getPreferences,
+  isPermissionMode,
+  normalizeAppearance,
+  normalizeDisplay,
+  normalizeHiddenProjects,
+  normalizeNotifications,
+  normalizeProjectMerges,
+  normalizeShortcuts,
+  pruneSessionFromSidebar,
+  readDevSettings,
+  removePinnedOrderEntry,
+  savePreferences,
+  updateConfig,
+  writeDevSettings,
+  CLAUDE_PROJECTS_DIR,
+} from '../config.js';
+import type { PreferencesPatch, SidebarCommandError } from '../config.js';
+import {
+  allSessionStates,
+  clearUnreadForSessions,
+  clearUnreadIfMatches,
+  clearWaitingAckForSessions,
+  getSessionState,
+  setArchived,
+  setPinned,
+  setSessionEffort,
+  setSessionModel,
+  setUnread,
+  setWaitingAck,
+} from '../state/app-state.js';
+import { readAttachment, saveAttachmentBuffer } from '../state/attachments.js';
+import { deviceConnections, onlineDevices, visibleDevices } from '../state/connections.js';
+import {
+  LEGACY_DEVICE_ID,
+  addDevice,
+  describeIdentity,
+  deviceById,
+  deviceLimitReached,
+  devicesUnavailable,
+  labelFromUserAgent,
+  listDevices,
+  renameDevice,
+  sanitizeLabel,
+  type DeviceRecord,
+} from '../state/devices.js';
+import {
+  clearPairingCode,
+  consumePairingCode,
+  createPairingCode,
+  noteSecretFailure,
+  pairingRequiresSecret,
+  verifyPairingCode,
+} from '../state/pairing.js';
+import { markProbeFailed, publicMode } from '../state/public-access.js';
+import { costsRouter } from '../costs/router.js';
+import { usageRouter } from '../usage/router.js';
+import { searchSessions } from '../search/session-index.js';
+import { indexHeader, readModelStatus } from '../read-model/index.js';
+import { extensionsRouter } from '../claude/extensions-router.js';
+import {
+  authenticate,
+  clientAddress,
+  identityOf,
+  isLocalRequest,
+  isOwnerRequest,
+  isRetiredOwnerRequest,
+  mayRevokeDevice,
+  tokenFromRequest,
+} from './auth.js';
+import { issueWsTicket } from '../state/ws-tickets.js';
+import { filesRouter } from './files.js';
+import { gitRouter } from './git.js';
+import { claudeSettingsRouter } from './claude-settings-router.js';
+import { parseDefaultsBody, parseShortcutPatch } from './preferences-patch.js';
+import { remoteStatus } from './remote.js';
+import { probeTailscale, type TailscalePeer } from '../remote/probe.js';
+import { registeredProjectPath, resolveUserPath } from './paths.js';
+import { openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from './shell.js';
+import { sendJson } from './send.js';
+import { mutatedItems } from './delta-items.js';
+import { mergeRunStatus, mergeWaitingState } from './summary-status.js';
+import { resolvePageQuery, sessionPage } from './session-page.js';
+import { settleStaleTasks, writerStartedAt } from './stale-tasks.js';
+import { SERVER_TIME_ZONE, serverNow } from '../time.js';
+
+interface ApiDeps {
+  runManager: RunManager;
+  transcript: TranscriptSource;
+  /** Prompt library and per-session bindings; the composition root owns it. */
+  prompts: PromptStore;
+  broadcast: (message: ServerMsg) => void;
+  /** `reparse: false` for app-state/config changes that do not touch a jsonl. */
+  notifySessionsChanged: (ids: string[], options?: { reparse?: boolean }) => void;
+  runtime: ServerRuntime;
+  /** Test seam: reveal a resolved path instead of asking the host's file manager. */
+  revealPath?: (target: string) => Promise<void>;
+  /** Replace the access token and drop every session the old one authorized. */
+  /** `presented` is the token the request authenticated with, if any. */
+  rotateAccessToken: (presented: string | null) => Promise<{ token: string }>;
+  /** Remove one paired key and everything it authorized. Null when unknown. */
+  revokeDevice: (id: string) => { closed: number; runs: number; terminals: number } | null;
+  /**
+   * Force a fresh public-entry probe before minting a pairing code: whether a
+   * six-digit code is enough is decided at that moment, not from a stale cache.
+   */
+  refreshPublicMode: () => Promise<unknown>;
+}
+
+function peerOf(address: string | null, peers: TailscalePeer[]): TailscalePeer | null {
+  if (!address) return null;
+  return peers.find((peer) => peer.addresses.includes(address)) ?? null;
+}
+
+/** Tailscale prints OS names as identifiers ("macos", "android"). */
+const OS_LABELS: Record<string, string> = {
+  ios: 'iOS',
+  ipados: 'iPadOS',
+  android: 'Android',
+  macos: 'macOS',
+  windows: 'Windows',
+  linux: 'Linux',
+};
+
+function displayOs(os: string | null): string | null {
+  if (!os) return null;
+  return OS_LABELS[os.trim().toLowerCase()] ?? os;
+}
+
+/**
+ * The device record minus its `hash`: that is the credential verifier. The
+ * rest is what the settings list shows. Three sources of identity, weakest
+ * first: the user agent the device claims, the source address the server saw,
+ * and the tailnet peer that address belongs to (a name the owner chose).
+ */
+function deviceView(device: DeviceRecord, online: Set<string>, visible: Set<string>, peers: TailscalePeer[]) {
+  const live = deviceConnections(device.id);
+  // An online device may have moved since pairing; the freshest live socket is
+  // truer. `deviceConnections` is insertion-ordered, so the last one is newest.
+  const latest = live[live.length - 1];
+  const address = latest?.address ?? device.address;
+  const local = latest ? latest.local : device.local;
+  const peer = local ? null : peerOf(address, peers);
+  const identity = describeIdentity(device, peer?.os ?? null);
+  // The stored label is the pairing default until the owner renames it. The
+  // default is frozen at pairing (`autoLabel`): comparing against the current
+  // user agent would misread a device whose agent changed since then as
+  // owner-renamed. `renamed` covers the case where the owner typed the default
+  // text itself. Records from before both fields fall back to the old guess.
+  const storedDefault = device.autoLabel ?? labelFromUserAgent(device.userAgent);
+  const untouched = !device.renamed && device.label === storedDefault;
+  return {
+    id: device.id,
+    label: untouched ? identity.autoLabel : device.label,
+    createdAt: device.createdAt,
+    lastSeenAt: device.lastSeenAt,
+    online: online.has(device.id),
+    /** Connected *and* in the foreground; `online` alone can be a locked phone. */
+    visible: visible.has(device.id),
+    address,
+    local,
+    platform: identity.platform,
+    browser: identity.browser,
+    host: peer?.hostName ?? null,
+    os: displayOs(peer?.os ?? null),
+    connections: live.length,
+  };
+}
+
+/**
+ * Whether the session still owns a live process. `isRunning` is the Hermit run;
+ * an external CLI counts while its process exists, including one waiting on a
+ * prompt or sitting idle between turns — it still owns the background tasks it
+ * started, so their rows must not be settled as stale.
+ */
+function sessionIsLive(id: string, runManager: RunManager): boolean {
+  // isRunning, not isWorking: a run paused on background tasks still owns its
+  // process and its subagents are still alive.
+  return runManager.isRunning(id) || externalSessions().get(id)?.alive === true;
+}
+
+const INTERNAL_RAW_LIMIT = 16_000;
+
+/**
+ * The start of the writer that owns the session. A Hermit run is the precise
+ * boundary; for an external process the registry's start time plays the same
+ * role. Agents and tasks older than that writer died with the previous one and
+ * must not inherit the new writer's liveness.
+ */
+function sessionOwnerStartedAt(id: string, runManager: RunManager): string | null {
+  return writerStartedAt(runManager.runStartedAt(id), externalSessions().get(id) ?? null);
+}
+
+function mergeSummary(
+  summary: SessionSummary,
+  state: ReturnType<typeof getSessionState>,
+  working: boolean,
+  held: boolean,
+  prompts: PromptStore,
+): SessionSummary {
+  const stateContext = state.context
+    ? {
+        ...state.context,
+        source: state.context.source ?? ('sdk' as const),
+        // Only an explicit timestamp may order the two snapshots. Falling back
+        // to `state.updatedAt` stamped a live SDK window with an unrelated
+        // clock and let it beat a newer transcript estimate.
+        ...(state.context.contextAt ? { contextAt: state.context.contextAt } : {}),
+      }
+    : null;
+  const summaryContext = summary.context ?? null;
+  const stateAt = stateContext?.contextAt ? Date.parse(stateContext.contextAt) : 0;
+  const summaryAt = summaryContext?.contextAt ? Date.parse(summaryContext.contextAt) : 0;
+  let context = stateContext && (!summaryContext || stateAt >= summaryAt) ? stateContext : summaryContext;
+  // The SDK knows the real window; the transcript only has the token count of
+  // the newest response. Keep the fresher count but adopt the reported window
+  // (and auto-compact limits) when both describe the same model.
+  if (
+    context &&
+    stateContext &&
+    context !== stateContext &&
+    context.source === 'transcript' &&
+    canonicalModel(stateContext.model) !== '' &&
+    canonicalModel(stateContext.model) === canonicalModel(context.model)
+  ) {
+    context = {
+      ...context,
+      maxTokens: stateContext.maxTokens,
+      percentage: Math.min(100, Math.round((context.usedTokens / stateContext.maxTokens) * 1000) / 10),
+      ...(stateContext.autoCompactThreshold !== undefined
+        ? { autoCompactThreshold: stateContext.autoCompactThreshold }
+        : {}),
+      ...(stateContext.isAutoCompactEnabled !== undefined
+        ? { isAutoCompactEnabled: stateContext.isAutoCompactEnabled }
+        : {}),
+    };
+  }
+  // `running` and `held` differ on purpose: a CLI waiting on a permission or
+  // question prompt is not generating, but its turn is still open and the
+  // reader's view of it must not fold until the CLI is actually done.
+  // One registry read for both fields: the reminder has to describe the same
+  // row the status came from.
+  const external = externalSessions().get(summary.id);
+  const status = mergeRunStatus(working, held, external, summary.turnEnded === true);
+  const waiting = mergeWaitingState(status, external, state.waitingAck);
+  const systemPrompt = prompts.bindingForSummary(summary.id);
+  // Hermit's record wins over the transcript: a runtime switch or a plan
+  // approval's target only exists here. A session written by another CLI has
+  // no record, so the transcript's observation still shows through.
+  const storedMode = isPermissionMode(state.permissionMode) ? state.permissionMode : null;
+  return {
+    ...summary,
+    ...status,
+    ...waiting,
+    ...(storedMode
+      ? {
+          permissionMode: storedMode,
+          planBaseMode: state.planBaseMode ?? null,
+          ...(state.bypassAvailable !== undefined ? { bypassAvailable: state.bypassAvailable } : {}),
+        }
+      : {}),
+    ...(state.pinnedAt ? { pinnedAt: state.pinnedAt } : {}),
+    ...(state.archivedAt ? { archivedAt: state.archivedAt } : {}),
+    ...(state.unreadAt ? { unreadAt: state.unreadAt } : {}),
+    preferredModel: state.model ?? null,
+    ...(state.effort !== undefined ? { effort: state.effort } : {}),
+    ...(state.preferredEffort !== undefined ? { preferredEffort: state.preferredEffort } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
+    context,
+  };
+}
+
+/**
+ * Express 4 does not catch a rejected promise from a route handler. Every
+ * async mutation now takes the cross-process config/state lock, which can
+ * reject (timeout, disk error); without this the request would hang forever.
+ */
+function asyncRoute<P = Record<string, string>>(
+  handler: (req: Request<P>, res: Response) => Promise<unknown>,
+): (req: Request<P>, res: Response) => void {
+  return (req, res) => {
+    void handler(req, res).catch((error: unknown) => {
+      if (res.headersSent) return;
+      sendError(res, 500, 'internal_error', error instanceof Error ? error.message : '服务器内部错误');
+    });
+  };
+}
+
+export function apiRouter(deps: ApiDeps): Router {
+  const router = Router();
+  const { prompts } = deps;
+  const knownProjects = () => deps.transcript.knownProjectPaths();
+
+  // Raw uploads must be parsed before the JSON body middleware.
+  router.post('/attachments', express.raw({ type: () => true, limit: '20mb' }), (req, res) => {
+    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    if (!body.length) return sendError(res, 400, 'body_empty', '空的请求体');
+    if (body.length > 20 * 1024 * 1024) {
+      return sendError(res, 413, 'upload_too_large', '单次上传不能超过 20MB');
+    }
+    const name = typeof req.query.name === 'string' ? path.basename(req.query.name) : undefined;
+    const result = saveAttachmentBuffer(body, name);
+    if (!result.image) {
+      return sendError(res, 400, result.code ?? 'upload_failed', result.error ?? '上传失败');
+    }
+    res.json({ image: result.image });
+  });
+
+  router.use(express.json({ limit: '2mb' }));
+
+  router.get('/health', (_req, res) => {
+    res.json({
+      ok: true,
+      app: 'hermit',
+      version: deps.runtime.version,
+      buildId: deps.runtime.buildId,
+      pid: deps.runtime.pid,
+      pgid: deps.runtime.pgid,
+      port: deps.runtime.port,
+      host: deps.runtime.host,
+      startedAt: deps.runtime.startedAt,
+      owner: deps.runtime.owner,
+      logFile: deps.runtime.logFile,
+      tokenRequired: true,
+      // The desktop shell and install script read these before they stop the
+      // server: a run cut in half leaves a transcript without its answer, and
+      // a run waiting for its wake-up turn can be mid-compaction. The dev
+      // supervisor drains on `drainableRuns` instead: that run owns no
+      // background work, and its notification stays queued for the next
+      // `--resume`.
+      activeRuns: deps.runManager.openRunCount(),
+      drainableRuns: deps.runManager.drainableRunCount(),
+      activeTasks: deps.runManager.activeTaskCount(),
+      terminalDisabled: process.env.HERMIT_TERMINAL_DISABLED === '1',
+      serverTime: serverNow(),
+      timeZone: SERVER_TIME_ZONE,
+    });
+  });
+
+  /**
+   * The token gate runs before any key exists. It needs one bit — whether this
+   * browser is on the owner's machine — so opening the advertised LAN/tailnet
+   * address locally does not get steered into pairing. Source and Origin were
+   * already checked by the /api middleware; the answer is not a credential.
+   */
+  router.get('/local', (req, res) => {
+    // `port` is the listener the browser should use for the local token gate:
+    // a public entry hides the real port behind 443, so the client cannot
+    // derive `http://localhost:<port>` from `location`.
+    res.json({ local: isLocalRequest(req), publicMode: publicMode(), port: PORT });
+  });
+
+  router.get('/meta', (_req, res) => {
+    let agentSdkVersion: string | undefined;
+    try {
+      const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+        dependencies?: Record<string, string>;
+      };
+      agentSdkVersion = pkg.dependencies?.['@anthropic-ai/claude-agent-sdk'];
+    } catch {
+      /* version is informational only */
+    }
+    res.json({
+      tokenRequired: true,
+      home: HOME,
+      projectsDir: CLAUDE_PROJECTS_DIR,
+      version: deps.runtime.version,
+      buildId: deps.runtime.buildId,
+      port: deps.runtime.port,
+      ...(agentSdkVersion ? { agentSdkVersion } : {}),
+      serverTime: serverNow(),
+      timeZone: SERVER_TIME_ZONE,
+    });
+  });
+
+  /**
+   * The dev-only data-directory switch. It is read at boot (the directory is
+   * fixed before any cache or index is built), so a change reports
+   * `restartRequired` instead of taking effect live.
+   */
+  const devOnly = (res: Response): boolean => {
+    if (deps.runtime.owner === 'dev') return true;
+    sendError(res, 404, 'dev_only', '仅 dev 实例可用');
+    return false;
+  };
+  const devStatus = () => {
+    const settings = readDevSettings();
+    return {
+      shareData: settings.shareData,
+      // What this process booted with, not a guess from the path: a dev
+      // instance may have been started with STATE_DIR at the production dir.
+      applied: DEV_SHARE_DATA_AT_BOOT,
+      restartRequired: settings.shareData !== DEV_SHARE_DATA_AT_BOOT,
+      overriddenByEnv: DATA_DIR_OVERRIDDEN,
+      dataDir: DATA_DIR,
+      productionDataDir: PRODUCTION_DATA_DIR,
+    };
+  };
+
+  router.get('/dev', (_req, res) => {
+    if (!devOnly(res)) return;
+    res.json(devStatus());
+  });
+
+  router.patch('/dev', (req, res) => {
+    if (!devOnly(res)) return;
+    if (typeof req.body?.shareData !== 'boolean') {
+      return sendError(res, 400, 'request_malformed', 'shareData 必须是布尔值');
+    }
+    writeDevSettings({ shareData: req.body.shareData });
+    res.json(devStatus());
+  });
+
+  /** How another device can reach this server; the QR code is built client-side. */
+  router.get('/remote', async (req, res) => {
+    try {
+      // `refresh=1` is the owner's retry after changing Tailscale or serve
+      // configuration; the probe cache would otherwise answer for a minute.
+      res.json(await remoteStatus(deps.runtime.owner, deps.runtime.port, String(req.query.refresh) === '1'));
+    } catch (error) {
+      // Express 4 does not catch rejected handlers; the settings tab must get
+      // a readable failure instead of a dropped socket.
+      sendError(
+        res,
+        500,
+        'remote_probe_failed',
+        error instanceof Error ? error.message : '无法探测远程入口',
+        error instanceof Error ? { detail: error.message } : undefined,
+      );
+    }
+  });
+
+  /**
+   * Local only. A remote client that already holds the token must not be able
+   * to lock the owner out, and a rotation only means anything when the owner
+   * performs it — from the machine that can also read the new token file.
+   */
+  router.post('/token/rotate', async (req, res) => {
+    // A duplicate click from another local tab still holds the token the first
+    // rotation retired; it is not the owner key any more, but returning the
+    // current token is the whole point of the idempotent path.
+    if (!isOwnerRequest(req) && !isRetiredOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在运行 Hermit 的这台机器上轮换本机令牌');
+    }
+    try {
+      const rotated = await deps.rotateAccessToken(tokenFromRequest(req));
+      res.json({ ok: true, ...rotated });
+    } catch (error) {
+      sendError(
+        res,
+        400,
+        error instanceof CodedError ? error.code : 'internal_error',
+        error instanceof Error ? error.message : '轮换本机令牌失败',
+      );
+    }
+  });
+
+  /**
+   * Minting a key must never be something a remote key can do — otherwise one
+   * stolen key could mint itself a successor that survives revocation.
+   */
+  router.post(
+    '/devices/pair-code',
+    asyncRoute(async (req, res) => {
+      if (!isOwnerRequest(req)) {
+        return sendError(res, 403, 'local_only', '只能在运行 Hermit 的这台机器上配对设备');
+      }
+      // Ask the public-entry probe right now: turning Funnel on or off is
+      // exactly the change that decides whether this code needs a secret, and
+      // a minute-old cache would show the wrong panel. A failed probe keeps
+      // the gate closed (`markProbeFailed`), never opens it.
+      let timer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          deps.refreshPublicMode(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => reject(new Error('公网入口探测超时')), 3_000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch {
+        markProbeFailed();
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const code = createPairingCode();
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ...code, secretRequired: pairingRequiresSecret() });
+    }),
+  );
+
+  /**
+   * 收起配对面板就是取消这次配对：作废屏幕上那个码，而不是让它继续有效到
+   * 五分钟过期。只有主人能做，与生成配对码同一套权限。
+   */
+  router.delete('/devices/pair-code', (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在运行 Hermit 的这台机器上取消配对码');
+    }
+    clearPairingCode();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  });
+
+  // Express 4 does not catch a rejected async handler: an error here would
+  // become an unhandled rejection and take the server down, so each one owns
+  // its failure.
+  router.get('/devices', async (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在运行 Hermit 的这台机器上查看设备');
+    }
+    // Read first, then ask whether the read failed: the owner key never touches
+    // devices.json during authentication, so the flag is only current after
+    // this call. A transient failure is not an empty table — answering [] would
+    // tell the owner every paired key is gone.
+    const stored = listDevices();
+    if (devicesUnavailable()) {
+      return sendError(res, 503, 'devices_unavailable', '设备列表暂时无法加载，请稍后重试');
+    }
+    try {
+      const online = onlineDevices();
+      const visible = visibleDevices();
+      // Cached for a minute: this is how a source address becomes a real name.
+      const peers = (await probeTailscale()).peers;
+      res.json({
+        devices: stored.map((device) => deviceView(device, online, visible, peers)),
+      });
+    } catch (error) {
+      console.error('[api] 读取设备列表失败', error);
+      sendError(res, 500, 'devices_load_failed', '加载设备列表失败');
+    }
+  });
+
+  /**
+   * A paired device may read its own row, and only its own: the settings page
+   * on a phone says "这台设备" instead of showing an empty list it is not
+   * allowed to see.
+   */
+  router.get('/devices/self', async (req, res) => {
+    const identity = authenticate(req);
+    if (!identity) return sendError(res, 401, 'unauthorized', 'unauthorized');
+    if (identity.legacy) return res.json({ device: null });
+    // No 503 here: an unreadable device table makes `authenticate()` answer
+    // null, and the /api gate has already turned that into 503 before this
+    // route runs. A null identity here means a genuinely unknown key.
+    const device = deviceById(identity.deviceId);
+    if (!device) return res.json({ device: null });
+    try {
+      const peers = (await probeTailscale()).peers;
+      res.json({ device: deviceView(device, onlineDevices(), visibleDevices(), peers) });
+    } catch (error) {
+      console.error('[api] 读取设备信息失败', error);
+      sendError(res, 500, 'device_info_load_failed', '加载设备信息失败');
+    }
+  });
+
+  router.patch('/devices/:id', async (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在运行 Hermit 的这台机器上修改设备');
+    }
+    const label = (req.body ?? {}).label;
+    if (typeof label !== 'string' || !sanitizeLabel(label)) {
+      return sendError(res, 400, 'device_name_required', '设备名不能为空');
+    }
+    try {
+      const device = renameDevice(req.params.id, label);
+      if (!device) return sendError(res, 404, 'device_missing', '设备不存在');
+      try {
+        // Same shape as the list: the record's `hash` is the credential verifier
+        // and has no business leaving the server, even to the owner's browser.
+        const peers = (await probeTailscale()).peers;
+        res.json({ device: deviceView(device, onlineDevices(), visibleDevices(), peers) });
+      } catch (error) {
+        // The rename already landed; only the tailnet lookup failed, so say so
+        // rather than reporting the whole request as failed.
+        console.error('[api] 重命名后读取 tailnet 信息失败', error);
+        res.json({ device: deviceView(device, onlineDevices(), visibleDevices(), []) });
+      }
+    } catch (error) {
+      // Writing `devices.json` failed (read-only or full state dir). Without
+      // this, the rejection would be unhandled and kill the process.
+      console.error('[api] 重命名设备失败', error);
+      if (!res.headersSent) sendError(res, 500, 'device_rename_failed', '重命名设备失败');
+    }
+  });
+
+  router.delete('/devices/:id', (req, res) => {
+    // A paired device can remove its own row (the phone's "退出" action) but
+    // not another device's; that remains the owner's job.
+    if (!mayRevokeDevice(req, req.params.id)) {
+      return sendError(
+        res,
+        403,
+        'pairing_revoke_forbidden',
+        '只能解除自己的配对，或在运行 Hermit 的这台机器上管理设备',
+      );
+    }
+    if (req.params.id === LEGACY_DEVICE_ID) {
+      return sendError(res, 400, 'local_token_not_revocable', '本机令牌不能撤销，只能轮换');
+    }
+    try {
+      const result = deps.revokeDevice(req.params.id);
+      if (!result) return sendError(res, 404, 'device_missing', '设备不存在');
+      res.json({ ok: true, ...result });
+    } catch (error) {
+      // The write failed, so nothing was revoked: the record is still on disk
+      // and the device's sockets are still open. Reporting success here would
+      // make the key come back after a restart.
+      console.error('[api] 撤销设备失败', error);
+      sendError(res, 500, 'device_revoke_failed', '解除配对失败，请检查状态目录是否可写');
+    }
+  });
+
+  /**
+   * The only route that works before a key exists. The code is the whole
+   * credential: short-lived, single use, one live code at a time, rate limited
+   * per source and killed after ten wrong guesses. Failures are reported the
+   * same way whatever went wrong.
+   */
+  router.post('/pair', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const body = (req.body ?? {}) as { code?: unknown; secret?: unknown };
+    const requireSecret = pairingRequiresSecret();
+    // Public entry: a six-digit code alone would let anyone burn the owner's
+    // code with ten guesses. Say so explicitly instead of the generic invalid
+    // answer, so the phone can tell the user to scan the QR code again.
+    if (requireSecret && (typeof body.secret !== 'string' || !body.secret)) {
+      noteSecretFailure(clientAddress(req), 'missing');
+      return sendError(
+        res,
+        400,
+        'pair_secret_required',
+        '公网入口开启期间请用电脑上的二维码重新配对；6 位码不能单独使用',
+      );
+    }
+    // Check without spending the code: if saving the device fails, the phone
+    // can retry the same code instead of asking the owner for a new one. The
+    // check-to-consume gap is synchronous, so two requests cannot both pass.
+    const result = verifyPairingCode(body.code, clientAddress(req), {
+      consume: false,
+      secret: body.secret,
+      requireSecret,
+    });
+    if (!result.ok) {
+      // Same status and wording whatever went wrong: throttling, expiry, a
+      // used code and a wrong guess must not be distinguishable here.
+      return sendError(res, 400, 'pair_code_invalid', '配对码无效或已过期');
+    }
+    // Only after the code proves itself: an unauthenticated caller must not be
+    // able to read the device count off the status code. The code is not spent
+    // here, so the owner can free a slot and the same code still works.
+    if (deviceLimitReached()) {
+      return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
+    }
+    const userAgent = req.headers['user-agent'];
+    let created: ReturnType<typeof addDevice>;
+    try {
+      created = addDevice(labelFromUserAgent(userAgent), {
+        address: clientAddress(req),
+        userAgent: userAgent ?? null,
+        local: isLocalRequest(req),
+      });
+    } catch (error) {
+      // The code is still valid — it is only spent below, after the save. Say
+      // the save failed rather than "bad code", so the phone retries the same
+      // code instead of asking the owner for a new one.
+      console.error('[api] 保存配对设备失败', error);
+      return sendError(res, 503, 'device_save_failed', '保存设备失败，请稍后重试');
+    }
+    if (!created) {
+      return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
+    }
+    consumePairingCode();
+    res.json({
+      token: created.token,
+      device: { id: created.device.id, label: created.device.label },
+    });
+  });
+
+  router.get('/preferences', (_req, res) => {
+    res.json(getPreferences());
+  });
+
+  router.patch(
+    '/preferences',
+    asyncRoute(async (req, res) => {
+      const patch: PreferencesPatch = {};
+      if ('defaultModel' in (req.body ?? {})) {
+        const value = req.body.defaultModel;
+        if (value !== null && typeof value !== 'string') {
+          return sendError(res, 400, 'request_malformed', 'defaultModel 必须是字符串或 null');
+        }
+        patch.defaultModel = value;
+      }
+      if ('lastModel' in (req.body ?? {})) {
+        const value = req.body.lastModel;
+        if (value !== null && typeof value !== 'string') {
+          return sendError(res, 400, 'request_malformed', 'lastModel 必须是字符串或 null');
+        }
+        patch.lastModel = value;
+      }
+      // The mode a new session starts in.
+      if ('lastPermissionMode' in (req.body ?? {})) {
+        const value = req.body.lastPermissionMode;
+        if (value !== null && !isPermissionMode(value)) {
+          return sendError(res, 400, 'permission_mode_unknown', 'lastPermissionMode 不是有效的权限模式');
+        }
+        patch.lastPermissionMode = value;
+      }
+      if ('lastEffort' in (req.body ?? {})) {
+        const value = req.body.lastEffort;
+        if (value !== null && !isEffortLevel(value)) {
+          return sendError(res, 400, 'effort_level_unknown', 'lastEffort 不是有效的推理等级');
+        }
+        patch.lastEffort = value;
+      }
+      if ('appearance' in (req.body ?? {})) {
+        if (req.body.appearance !== null && typeof req.body.appearance !== 'object') {
+          return sendError(res, 400, 'request_malformed', 'appearance 必须是对象');
+        }
+        patch.appearance = normalizeAppearance(req.body.appearance);
+      }
+      if ('display' in (req.body ?? {})) {
+        if (req.body.display !== null && typeof req.body.display !== 'object') {
+          return sendError(res, 400, 'request_malformed', 'display 必须是对象');
+        }
+        patch.display = normalizeDisplay(req.body.display);
+      }
+      if ('notifications' in (req.body ?? {})) {
+        if (req.body.notifications !== null && typeof req.body.notifications !== 'object') {
+          return sendError(res, 400, 'request_malformed', 'notifications 必须是对象');
+        }
+        patch.notifications = normalizeNotifications(req.body.notifications);
+      }
+      if ('shortcuts' in (req.body ?? {})) {
+        if (req.body.shortcuts !== null && typeof req.body.shortcuts !== 'object') {
+          return sendError(res, 400, 'request_malformed', 'shortcuts 必须是对象');
+        }
+        patch.shortcuts = normalizeShortcuts(req.body.shortcuts);
+      }
+      if ('shortcutsPatch' in (req.body ?? {})) {
+        // One request, one meaning: a whole-table write next to an explicit
+        // patch would depend on server merge order for its result.
+        if ('shortcuts' in (req.body ?? {})) {
+          return sendError(res, 400, 'request_malformed', 'shortcuts 与 shortcutsPatch 不能在同一次请求中提交');
+        }
+        const parsed = parseShortcutPatch(req.body.shortcutsPatch);
+        if ('error' in parsed) {
+          return sendError(res, 400, 'request_malformed', parsed.error);
+        }
+        patch.shortcutsPatch = parsed.patch;
+      }
+      if ('primaryNumberShortcutTarget' in (req.body ?? {})) {
+        const value = req.body.primaryNumberShortcutTarget;
+        if (value !== 'chats' && value !== 'tabs') {
+          return sendError(res, 400, 'request_malformed', 'primaryNumberShortcutTarget 必须是 chats 或 tabs');
+        }
+        patch.primaryNumberShortcutTarget = value;
+      }
+      if ('projectOrder' in (req.body ?? {})) {
+        const value = req.body.projectOrder;
+        if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+          return sendError(res, 400, 'request_malformed', 'projectOrder 必须是字符串数组');
+        }
+        patch.projectOrder = value;
+      }
+      if ('pinnedOrder' in (req.body ?? {})) {
+        // One write path: the pin route cleanup and `reorder-pinned` command.
+        return sendError(res, 400, 'request_malformed', 'pinnedOrder 只能通过置顶或排序命令修改');
+      }
+      if (
+        'sessionSortMode' in (req.body ?? {}) ||
+        'projectSessionOrder' in (req.body ?? {}) ||
+        'sidebarSections' in (req.body ?? {}) ||
+        'sidebarBlockOrder' in (req.body ?? {})
+      ) {
+        return sendError(res, 400, 'request_malformed', '侧栏排序与分区只能通过 /api/preferences/sidebar 修改');
+      }
+      if ('projectVisibility' in (req.body ?? {})) {
+        const value = req.body.projectVisibility;
+        if (value !== 'manual' && value !== 'all') {
+          return sendError(res, 400, 'request_malformed', 'projectVisibility 必须是 manual 或 all');
+        }
+        patch.projectVisibility = value;
+      }
+      if ('hiddenProjects' in (req.body ?? {})) {
+        // Removing a project must unmerge the sources pointing at it in the
+        // same locked write (DELETE /api/projects/:id). A raw tombstone write
+        // could hide a merge target or source and leave the group split across
+        // the merge index and the visibility set.
+        return sendError(res, 400, 'request_malformed', 'hiddenProjects 只能通过移除或添加项目修改');
+      }
+      const parsedDefaults = parseDefaultsBody(req.body);
+      if (parsedDefaults && 'error' in parsedDefaults) {
+        return sendError(res, 400, 'request_malformed', parsedDefaults.error);
+      }
+      const defaultsPatch = parsedDefaults && 'patch' in parsedDefaults ? parsedDefaults.patch : undefined;
+      let saved: Preferences;
+      try {
+        saved = defaultsPatch ? await prompts.updateDefaults(defaultsPatch) : getPreferences();
+        if (Object.keys(patch).length > 0) saved = await savePreferences(patch);
+      } catch (error) {
+        if (error instanceof PromptStoreError) return sendError(res, 409, error.code, error.message);
+        throw error;
+      }
+      // The project list is derived from preferences; a client must refetch it
+      // when the visibility or the tombstones change, not wait for a transcript.
+      if (patch.projectVisibility !== undefined || patch.hiddenProjects !== undefined) {
+        deps.notifySessionsChanged([], { reparse: false });
+      }
+      deps.broadcast({ type: 'preferences_changed', preferences: saved });
+      res.json(saved);
+    }),
+  );
+
+  /* --------------------------- system prompts ----------------------------- */
+
+  const promptError = (res: Response, error: unknown): boolean => {
+    if (!(error instanceof PromptStoreError)) return false;
+    sendError(res, 409, error.code, error.message);
+    return true;
+  };
+  const broadcastPrompts = () => {
+    deps.broadcast({ type: 'system_prompts_update', prompts: prompts.list().prompts });
+  };
+
+  router.get('/system-prompts', (_req, res) => {
+    // Only one backend exists; the query parameter is reserved for the future
+    // multi-harness shape and does not need to be honored yet.
+    res.json(prompts.list('claude-code'));
+  });
+
+  router.get('/system-prompts/:id', (req, res) => {
+    try {
+      res.json(prompts.get(req.params.id));
+    } catch (error) {
+      if (!promptError(res, error)) throw error;
+    }
+  });
+
+  router.post(
+    '/system-prompts',
+    asyncRoute(async (req, res) => {
+      const body = req.body ?? {};
+      if (typeof body.name !== 'string' || typeof body.text !== 'string') {
+        return sendError(res, 400, 'request_malformed', 'name 与 text 必填');
+      }
+      try {
+        const created = await prompts.create({ name: body.name, text: body.text });
+        broadcastPrompts();
+        res.status(201).json(created);
+      } catch (error) {
+        if (!promptError(res, error)) throw error;
+      }
+    }),
+  );
+
+  router.patch(
+    '/system-prompts/:id',
+    asyncRoute(async (req, res) => {
+      const body = req.body ?? {};
+      if (body.name !== undefined && typeof body.name !== 'string') {
+        return sendError(res, 400, 'request_malformed', 'name 必须是字符串');
+      }
+      if (body.text !== undefined && typeof body.text !== 'string') {
+        return sendError(res, 400, 'request_malformed', 'text 必须是字符串');
+      }
+      try {
+        const updated = await prompts.update(req.params.id, {
+          ...(body.name !== undefined ? { name: body.name } : {}),
+          ...(body.text !== undefined ? { text: body.text } : {}),
+        });
+        broadcastPrompts();
+        res.json(updated);
+      } catch (error) {
+        if (!promptError(res, error)) throw error;
+      }
+    }),
+  );
+
+  router.delete(
+    '/system-prompts/:id',
+    asyncRoute(async (req, res) => {
+      try {
+        await prompts.delete(req.params.id);
+        broadcastPrompts();
+        res.json({ ok: true });
+      } catch (error) {
+        if (!promptError(res, error)) throw error;
+      }
+    }),
+  );
+
+  const sendSidebarError = (res: Response, code: SidebarCommandError) => {
+    const status =
+      code === 'section_missing' ? 404 : code === 'section_duplicate' || code === 'section_order_invalid' ? 409 : 400;
+    const message =
+      code === 'section_missing'
+        ? '分区不存在，可能已在其他设备删除'
+        : code === 'section_limit'
+          ? '分区数量已达上限'
+          : code === 'section_duplicate'
+            ? '已有同名分区'
+            : code === 'section_name_required'
+              ? '分区名称不能为空'
+              : code === 'section_order_invalid'
+                ? '分区顺序已变化，请刷新后重试'
+                : code === 'sidebar_limit'
+                  ? '侧栏排序数据已达上限'
+                  : '侧栏排序请求无效';
+    return sendError(res, status, code, message);
+  };
+
+  router.post(
+    '/preferences/sidebar',
+    asyncRoute(async (req, res) => {
+      const command = req.body?.command as SidebarCommand | undefined;
+      if (!command || typeof command !== 'object' || typeof command.type !== 'string') {
+        return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
+      }
+
+      const moves = command.type === 'move-session-to-section' || command.type === 'move-session-to-project';
+      if (moves) {
+        const sessionId = 'sessionId' in command && typeof command.sessionId === 'string' ? command.sessionId : '';
+        if (!sessionId) return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
+        const session = mergedSession(sessionId);
+        if (!session) return sendError(res, 404, 'session_missing', 'session not found');
+        if (getSessionState(sessionId).archivedAt) {
+          return sendError(res, 409, 'session_archived', '归档会话不能移入分区');
+        }
+        if (command.type === 'move-session-to-section') {
+          if (typeof command.sectionId !== 'string') {
+            return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
+          }
+          const target = getPreferences().sidebarSections?.find((item) => item.id === command.sectionId);
+          if (!target) return sendSidebarError(res, 'section_missing');
+        }
+        // State first, then config: the same order the pin route uses, so the
+        // two locks never nest in opposite directions.
+        await setPinned(sessionId, false);
+      }
+
+      // Pinned membership lives in session state; the rank array only holds
+      // the subset that has been manually ordered. Hand the config layer the
+      // ids that are actually pinned so it can insert newly pinned rows
+      // without trusting the client's membership claim.
+      const pinnedIds =
+        command.type === 'reorder-pinned'
+          ? (() => {
+              // One state snapshot: `getSessionState` re-reads state.json, and
+              // the submitted array is only capped inside the command layer.
+              const states = allSessionStates();
+              return (Array.isArray(command.order) ? command.order : [])
+                .slice(0, SIDEBAR_LIMITS.projectSessions)
+                .filter((id): id is string => typeof id === 'string' && Boolean(states[id]?.pinnedAt));
+            })()
+          : undefined;
+
+      const result = await applySidebarCommand(command, { pinnedIds });
+      if (!result.ok) {
+        // The move already cleared the pin; other windows would otherwise
+        // keep showing the session in 置顶 after this command failed.
+        if (command.type === 'move-session-to-section' || command.type === 'move-session-to-project')
+          deps.notifySessionsChanged([command.sessionId], { reparse: false });
+        return sendSidebarError(res, result.error);
+      }
+      deps.broadcast({ type: 'preferences_changed', preferences: result.preferences });
+      if (command.type === 'move-session-to-section' || command.type === 'move-session-to-project') {
+        deps.notifySessionsChanged([command.sessionId], { reparse: false });
+      }
+      res.json(result.preferences);
+    }),
+  );
+
+  router.get('/settings', (_req, res) => res.json(getPreferences()));
+  router.patch(
+    '/settings',
+    asyncRoute(async (req, res) => {
+      const patch: Preferences = {};
+      if (req.body?.defaultModel !== undefined) patch.defaultModel = req.body.defaultModel;
+      if (req.body?.lastModel !== undefined) patch.lastModel = req.body.lastModel;
+      if (req.body?.lastPermissionMode !== undefined) {
+        patch.lastPermissionMode = req.body.lastPermissionMode;
+      }
+      if (req.body?.lastEffort !== undefined) {
+        if (req.body.lastEffort !== null && !isEffortLevel(req.body.lastEffort)) {
+          return sendError(res, 400, 'effort_level_unknown', 'lastEffort 不是有效的推理等级');
+        }
+        patch.lastEffort = req.body.lastEffort;
+      }
+      if (req.body?.appearance !== undefined) {
+        patch.appearance = normalizeAppearance(req.body.appearance);
+      }
+      if (req.body?.display !== undefined) {
+        patch.display = normalizeDisplay(req.body.display);
+      }
+      if (req.body?.notifications !== undefined) {
+        patch.notifications = normalizeNotifications(req.body.notifications);
+      }
+      if (req.body?.shortcuts !== undefined) {
+        patch.shortcuts = normalizeShortcuts(req.body.shortcuts);
+      }
+      if (req.body?.primaryNumberShortcutTarget !== undefined) {
+        const value = req.body.primaryNumberShortcutTarget;
+        if (value === 'chats' || value === 'tabs') {
+          patch.primaryNumberShortcutTarget = value;
+        }
+      }
+      const parsedDefaults = parseDefaultsBody(req.body);
+      if (parsedDefaults && 'error' in parsedDefaults) {
+        return sendError(res, 400, 'request_malformed', parsedDefaults.error);
+      }
+      const defaultsPatch = parsedDefaults && 'patch' in parsedDefaults ? parsedDefaults.patch : undefined;
+      let saved: Preferences;
+      try {
+        saved = defaultsPatch ? await prompts.updateDefaults(defaultsPatch) : getPreferences();
+        if (Object.keys(patch).length > 0) saved = await savePreferences(patch as PreferencesPatch);
+      } catch (error) {
+        if (error instanceof PromptStoreError) return sendError(res, 409, error.code, error.message);
+        throw error;
+      }
+      deps.broadcast({ type: 'preferences_changed', preferences: saved });
+      res.json(saved);
+    }),
+  );
+
+  /* --------------------------- Claude settings --------------------------- */
+
+  router.use(claudeSettingsRouter({ broadcast: deps.broadcast, knownProjects }));
+
+  router.get('/capabilities', async (req, res) => {
+    const cwd = registeredProjectPath(req.query.cwd, knownProjects);
+    if (!cwd) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
+    let payload: Capabilities = getCapabilities(cwd);
+    // `refresh=1` is an explicit re-read after a settings write, so it warms
+    // even when the cached list is non-empty; a stale marker lets a client that
+    // connects later do the same on its first fetch.
+    const warmRequested = req.query.warm === '1';
+    const shouldWarm =
+      warmRequested && (payload.models.length === 0 || req.query.refresh === '1' || capabilitiesAreStale(cwd));
+    if (shouldWarm) {
+      const warmed = await warmCapabilities(cwd);
+      if (warmed) {
+        payload = getCapabilities(cwd);
+        deps.broadcast({ type: 'models_update', cwd, models: payload.models });
+        deps.broadcast({ type: 'commands_update', cwd, commands: payload.commands });
+      }
+    }
+    res.json(payload);
+  });
+
+  router.get('/attachments/:id', (req, res) => {
+    const read = readAttachment(req.params.id);
+    if (!read) return sendError(res, 404, 'attachment_missing', '附件不存在');
+    res.setHeader('Content-Type', read.mediaType);
+    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+    res.send(read.buffer);
+  });
+
+  /**
+   * A browser cannot set headers on a WebSocket handshake, and the long-lived
+   * key must not ride in the URL. The page trades its key for a ticket here,
+   * then spends it on the upgrade.
+   */
+  router.post('/ws-ticket', (req, res) => {
+    const identity = identityOf(req);
+    if (!identity) {
+      res.status(401).json({ error: 'unauthorized' });
+      return;
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ticket: issueWsTicket(identity) });
+  });
+
+  router.get('/projects', (_req, res) => {
+    // The header is what tells a client the list is still partial, without a
+    // race against a separate status request.
+    res.setHeader('X-Hermit-Index', indexHeader());
+    res.json(deps.transcript.listProjects());
+  });
+
+  router.post(
+    '/projects',
+    asyncRoute(async (req, res) => {
+      // Registering a directory is how the rest of the API gets a cwd to work
+      // in; every request here is authenticated, so the path is the user's own.
+      const raw = typeof req.body?.path === 'string' ? req.body.path : '';
+      if (!raw) return sendError(res, 400, 'request_malformed', 'path required');
+      const target = resolveUserPath(raw);
+      if (!existsSync(target) || !statSync(target).isDirectory()) {
+        return sendError(res, 400, 'dir_missing', '目录不存在');
+      }
+      const canonical = canonicalPath(target);
+      // Writes must not trust a cached relationship: the folder may have
+      // become a worktree since the last read. The main root is the group a
+      // claim on a worktree actually belongs to.
+      const root = worktrees.rootOfFresh(target);
+      await updateConfig((config) => {
+        let changed = false;
+        // One claim per folder, whichever spelling reached it (symlinks, trailing
+        // slash): the display list dedupes by canonical path too.
+        if (!config.projects.some((p) => canonicalPath(p.path) === canonical)) {
+          config.projects.push({
+            path: target,
+            name: path.basename(target) || target,
+            addedAt: new Date().toISOString(),
+          });
+          changed = true;
+        }
+        // Adding is also how a removed project comes back: clear its tombstone so
+        // discovery does not keep it hidden. Compare canonically, since the
+        // tombstone may have been written under another spelling of the folder.
+        // A worktree claim represents the main checkout, so its tombstone counts
+        // as the same project.
+        const hidden = normalizeHiddenProjects(config.hiddenProjects);
+        // Resolving to the group root also covers a tombstone stored under a
+        // worktree spelling: it is the same folder group as the claim.
+        const nextHidden = hidden.filter((item) => worktrees.rootOfFresh(item) !== root);
+        if (nextHidden.length !== hidden.length) {
+          config.hiddenProjects = nextHidden;
+          changed = true;
+        }
+        // Adding the source back is an explicit "make this a project again":
+        // drop its merge in the same locked write so it cannot be left hidden
+        // as a source of a group the user just detached it from. A worktree
+        // path stands for the main checkout here too.
+        const merges = normalizeProjectMerges(config.projectMerges);
+        const nextMerges = merges.filter((merge) => worktrees.rootOfFresh(merge.from) !== root);
+        if (nextMerges.length !== merges.length) {
+          config.projectMerges = nextMerges;
+          changed = true;
+        }
+        if (changed) config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+      });
+      deps.notifySessionsChanged([], { reparse: false });
+      res.json({
+        id: deps.transcript.projectIdFor(target),
+        path: target,
+        name: path.basename(target) || target,
+      });
+    }),
+  );
+
+  // Restoring a removed project is an explicit claim, so it works even when
+  // the folder is gone: the transcript (and its history) may still be worth
+  // reading. The picker's POST /projects keeps its existence check. Settings
+  // no longer lists tombstones; this stays as the API-level way back for a
+  // project whose folder is gone.
+  router.post(
+    '/projects/restore',
+    asyncRoute(async (req, res) => {
+      const raw = typeof req.body?.path === 'string' ? req.body.path : '';
+      if (!raw) return sendError(res, 400, 'request_malformed', 'path required');
+      const target = resolveUserPath(raw);
+      const canonical = canonicalPath(target);
+      // The folder may be gone; the default worktree layout still resolves a
+      // deleted worktree to its main checkout.
+      const root = worktrees.rootOfFresh(target);
+      await updateConfig((config) => {
+        let changed = false;
+        const hidden = normalizeHiddenProjects(config.hiddenProjects);
+        const nextHidden = hidden.filter((item) => worktrees.rootOfFresh(item) !== root);
+        if (nextHidden.length !== hidden.length) {
+          config.hiddenProjects = nextHidden;
+          changed = true;
+        }
+        const merges = normalizeProjectMerges(config.projectMerges);
+        const nextMerges = merges.filter((merge) => worktrees.rootOfFresh(merge.from) !== root);
+        if (nextMerges.length !== merges.length) {
+          config.projectMerges = nextMerges;
+          changed = true;
+        }
+        if (!config.projects.some((p) => canonicalPath(p.path) === canonical)) {
+          config.projects.push({
+            path: target,
+            name: path.basename(target) || target,
+            addedAt: new Date().toISOString(),
+          });
+          changed = true;
+        }
+        if (changed) config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+      });
+      deps.notifySessionsChanged([], { reparse: false });
+      res.json({ id: deps.transcript.projectIdFor(target), path: target, name: path.basename(target) || target });
+    }),
+  );
+
+  // Manual grouping. The source keeps running in its real cwd; only the
+  // project list, cost summary, search labels and archived grouping change.
+  router.post(
+    '/projects/merge',
+    asyncRoute(async (req, res) => {
+      const rawFrom = typeof req.body?.from === 'string' ? req.body.from.trim() : '';
+      const rawTo = typeof req.body?.to === 'string' ? req.body.to.trim() : '';
+      if (!rawFrom || !rawTo) return sendError(res, 400, 'request_malformed', 'from 和 to 必填');
+      // A linked worktree already belongs to its main checkout. Merging the
+      // worktree path would move the whole checkout under the target instead.
+      if (worktrees.isWorktree(rawFrom)) {
+        return sendError(res, 400, 'project_merge_invalid', 'worktree 已自动归入主项目');
+      }
+      // A write judges the current disk state, not a cached relationship: the
+      // folder may have become a worktree since the last read.
+      const from = worktrees.rootOfFresh(rawFrom);
+      const to = worktrees.rootOfFresh(rawTo);
+      if (from === to) {
+        return sendError(res, 400, 'project_merge_invalid', '不能把项目合并到自身');
+      }
+      // Keep the user's spelling for display; normalize only when the input is
+      // a worktree, where the stored path must be the main checkout.
+      const storedFrom = from === canonicalPath(rawFrom) ? rawFrom : from;
+      const storedTo = to === canonicalPath(rawTo) ? rawTo : to;
+      const transcriptPaths = deps.transcript.listSessions().map((session) => session.projectPath);
+      const result = await updateConfig((config) => {
+        // Validation runs against the locked config snapshot, not the copy the
+        // route read before waiting for the lock.
+        const hidden = new Set(normalizeHiddenProjects(config.hiddenProjects).map(canonicalPath));
+        // A removed project cannot be resurrected by merging it: its sessions
+        // would reappear under the target while the project itself stays
+        // tombstoned, and deleting a target later would take the group with it.
+        if (hidden.has(from)) {
+          return { ok: false as const, code: 'project_merge_source_unknown' as const, message: '源项目已被移除' };
+        }
+        if (hidden.has(to)) {
+          return { ok: false as const, code: 'project_merge_target_unknown' as const, message: '目标项目已被移除' };
+        }
+        const known = new Set<string>();
+        for (const value of [...config.projects.map((project) => project.path), ...transcriptPaths]) {
+          known.add(value);
+          const root = worktrees.rootOf(value);
+          if (root !== canonicalPath(value)) known.add(root);
+        }
+        const checked = validateProjectMerge(config.projectMerges, storedFrom, storedTo, known, worktrees);
+        if (!checked.ok) return checked;
+        const source = canonicalPath(checked.merge.from);
+        const merges = normalizeProjectMerges(config.projectMerges);
+        const previous = merges.find((merge) => canonicalPath(merge.from) === source);
+        const next = merges.filter((merge) => canonicalPath(merge.from) !== source);
+        next.push(checked.merge);
+        config.projectMerges = next;
+        // `projectMerges` is part of every preferences snapshot: a changed
+        // snapshot needs a new revision, or clients cannot order it against an
+        // in-flight one and may silently drop the merge. Compare the stored
+        // spelling too — a re-merge through another spelling is still a change.
+        if (!previous || previous.from !== checked.merge.from || previous.to !== checked.merge.to) {
+          config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        }
+        return { ok: true as const };
+      });
+      if (!result.ok) return sendError(res, 400, result.code, result.message);
+      const preferences = getPreferences();
+      deps.notifySessionsChanged([], { reparse: false });
+      deps.broadcast({ type: 'preferences_changed', preferences });
+      res.json(preferences);
+    }),
+  );
+
+  router.post(
+    '/projects/unmerge',
+    asyncRoute(async (req, res) => {
+      const from = typeof req.body?.from === 'string' ? req.body.from.trim() : '';
+      if (!from || !path.isAbsolute(from)) {
+        return sendError(res, 400, 'project_merge_invalid', 'from 必须是绝对路径');
+      }
+      const source = canonicalPath(from);
+      await updateConfig((config) => {
+        const merges = normalizeProjectMerges(config.projectMerges);
+        const next = merges.filter((merge) => canonicalPath(merge.from) !== source);
+        if (next.length === merges.length) return;
+        config.projectMerges = next;
+        // Same contract as merge: a changed preferences snapshot is a new
+        // revision, even though the sidebar layout did not move.
+        config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+      });
+      const preferences = getPreferences();
+      deps.notifySessionsChanged([], { reparse: false });
+      deps.broadcast({ type: 'preferences_changed', preferences });
+      res.json(preferences);
+    }),
+  );
+
+  router.delete(
+    '/projects/:id',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const projectPath = deps.transcript.projectPathFromId(req.params.id);
+      if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+      // A delete must not act on a stale relationship: a folder that is a
+      // worktree now must not tombstone the main checkout, and vice versa.
+      const root = worktrees.rootOfFresh(projectPath);
+      // A worktree row is a claim on the main checkout, not a project of its
+      // own. Removing it must not touch the main checkout's merges or unread.
+      const worktree = root !== canonicalPath(projectPath);
+      const removed = await updateConfig((config) => {
+        const groups = createProjectResolver(config.projectMerges, worktrees);
+        if (!worktree && groups.sourceCanonicals.has(root)) {
+          return { ok: false as const, code: 'project_merged' as const, unmerged: 0 };
+        }
+        // Removing a merge target must not remove its sources with it: drop the
+        // merges that point here in the same locked write, so the sources come
+        // back as standalone projects instead of disappearing from the sidebar
+        // and the execution authorization set. Entries the one-hop index already
+        // ignored (chains, cycles) must go too: leaving one behind would let it
+        // become effective again after this row is tombstoned, resurrecting a
+        // hidden project's sessions under another root.
+        const merges = normalizeProjectMerges(config.projectMerges);
+        const kept = merges.filter((merge) => {
+          const from = worktrees.rootOf(merge.from);
+          const to = worktrees.rootOf(merge.to);
+          // Worktree folding can turn a stored entry into a self-merge.
+          if (from === to) return false;
+          if (!worktree && to === root) return false;
+          return groups.groupOfCanonical(from) === to;
+        });
+        const unmerged = merges.length - kept.length;
+        if (unmerged > 0) config.projectMerges = kept;
+        config.projects = config.projects.filter((p) => p.path !== projectPath);
+        // A tombstone, not just a delete: with discovery on, dropping the entry
+        // alone would let the next scan bring the project straight back.
+        // Newest first, so hitting the cap drops the oldest tombstone rather than
+        // the removal the user just made. Removing a worktree claim needs no
+        // tombstone: the folder still folds into its main checkout.
+        if (!worktree) {
+          config.hiddenProjects = normalizeHiddenProjects([
+            projectPath,
+            ...normalizeHiddenProjects(config.hiddenProjects),
+          ]);
+        }
+        // `hiddenProjects` is part of every preferences snapshot; bumping the
+        // revision keeps an older in-flight read from resurrecting it.
+        config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        return { ok: true as const, unmerged };
+      });
+      if (!removed.ok) {
+        return sendError(res, 409, 'project_merged', '该项目已合并到其他项目，请先取消合并');
+      }
+      // The conversations leave the sidebar with the project; a mark that
+      // survives would come back if the project is added again. A worktree
+      // claim has no project row of its own, so its sessions stay with the
+      // main checkout.
+      if (!worktree) {
+        try {
+          const sessionIds = deps.transcript.sessionsForProject(projectPath).map((session) => session.id);
+          await clearUnreadForSessions(sessionIds);
+          await clearWaitingAckForSessions(sessionIds);
+        } catch (error) {
+          // A transcript scan must not turn "remove project" into a 500.
+          console.error('[unread] 清理项目状态失败', error);
+        }
+      }
+      deps.notifySessionsChanged([], { reparse: false });
+      // The merge cascade changes `projectMerges` as well as `hiddenProjects`,
+      // so other windows need the new preferences snapshot immediately.
+      deps.broadcast({ type: 'preferences_changed', preferences: getPreferences() });
+      res.json({ ok: true, unmerged: removed.unmerged });
+    }),
+  );
+
+  // The sidebar alias is Hermit-only state: it never renames the folder on disk.
+  router.patch(
+    '/projects/:id',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const projectPath = deps.transcript.projectPathFromId(req.params.id);
+      if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+      if (typeof req.body?.name !== 'string') {
+        return sendError(res, 400, 'request_malformed', 'name 必须是字符串');
+      }
+      // Renaming a discovered project claims it: the user did something to it,
+      // so it must survive a switch back to the claimed-only view.
+      const canonical = canonicalPath(projectPath);
+      // Renaming resolves the current disk state; a cached relationship could
+      // create a worktree claim that shadows the main checkout's name.
+      const root = worktrees.rootOfFresh(projectPath);
+      // A worktree row already belongs to its main checkout; renaming it must
+      // not create a worktree claim that shadows the root's name.
+      const targetPath = root === canonical ? projectPath : root;
+      // An empty alias falls back to the folder name, which is also what a
+      // re-added project shows (removal drops the alias with the entry).
+      const name = req.body.name.trim().slice(0, 120) || path.basename(targetPath) || targetPath;
+      const renamed = await updateConfig((config) => {
+        const groups = createProjectResolver(config.projectMerges, worktrees);
+        if (groups.sourceCanonicals.has(root)) {
+          return { ok: false as const, code: 'project_merged' as const };
+        }
+        let project = config.projects.find((p) => canonicalPath(p.path) === root);
+        if (!project) {
+          project = {
+            path: targetPath,
+            name: path.basename(targetPath) || targetPath,
+            addedAt: new Date().toISOString(),
+          };
+          config.projects.push(project);
+        }
+        project.name = name;
+        return { ok: true as const };
+      });
+      if (!renamed.ok) {
+        return sendError(res, 409, 'project_merged', '该项目已合并到其他项目，请先取消合并');
+      }
+      deps.notifySessionsChanged([], { reparse: false });
+      res.json({ id: deps.transcript.projectIdFor(targetPath), path: targetPath, name });
+    }),
+  );
+
+  // Opens on the machine running Hermit (the one that owns the terminal).
+  router.post('/projects/:id/open', (req, res) => {
+    const projectPath = deps.transcript.projectPathFromId(req.params.id);
+    if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+    // Any visible project can be opened, discovered ones included; the helper
+    // also requires the directory to still exist.
+    const target = registeredProjectPath(projectPath, knownProjects);
+    if (!target) {
+      return sendError(res, 404, 'project_missing', '项目不在主侧栏中或目录不存在');
+    }
+    // The same rule as a prose file link: an application bundle is revealed
+    // instead of launched. A project is normally a plain directory.
+    const reveal = shouldRevealInsteadOfOpen(target, statSync(target));
+    void (reveal ? revealPathInSystem : openPathInSystem)(target).catch((error) => {
+      console.warn('[project] 打开项目目录失败:', error);
+    });
+    res.json({ ok: true });
+  });
+
+  const mergedSession = (id: string): SessionSummary | null => {
+    const detail = deps.transcript.getSession(id);
+    if (!detail) return null;
+    return mergeSummary(
+      detail.summary,
+      getSessionState(id),
+      deps.runManager.isWorking(id),
+      deps.runManager.isRunning(id),
+      prompts,
+    );
+  };
+
+  /**
+   * Conversation search. The index is built and refreshed in the background;
+   * a request during the first build still answers from whatever is ready and
+   * reports `index.ready=false`, which the palette uses to poll.
+   */
+  router.get('/search/sessions', (req, res) => {
+    const raw = typeof req.query.q === 'string' ? req.query.q.slice(0, 200) : '';
+    const requested = Number(req.query.limit);
+    // The palette asks for 20 at a time. A retry after an index refresh asks
+    // for the rows already on screen (up to the full 200-row ceiling) so the
+    // list does not collapse back to one page.
+    const limit = Number.isFinite(requested) ? Math.max(1, Math.min(Math.trunc(requested), MAX_SEARCH_PAGE_SIZE)) : 20;
+    const requestedOffset = Number(req.query.offset);
+    const offset = Number.isFinite(requestedOffset) ? Math.max(0, Math.min(Math.trunc(requestedOffset), 10_000)) : 0;
+    // A client polling for the index build must not itself start a TTL
+    // refresh; only the initial request for a query does.
+    const refresh = req.query.refresh !== '0';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(searchSessions(raw, limit, offset, { refresh }));
+  });
+
+  router.get('/index/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(readModelStatus());
+  });
+
+  // Readiness probe for the e2e harness: 503 until both passes are done, so a
+  // spec never starts against a half-built list. `/api/health` stays live.
+  router.get('/index/ready', (_req, res) => {
+    const status = readModelStatus();
+    res.setHeader('Cache-Control', 'no-store');
+    if (status.ready && !status.building && !status.textBuilding) {
+      res.json(status);
+      return;
+    }
+    res.status(503).json(status);
+  });
+
+  router.get('/sessions', (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+    let sessions = deps.transcript.listSessions();
+    if (projectId) {
+      const projectPath = deps.transcript.projectPathFromId(projectId);
+      if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+      sessions = deps.transcript.sessionsForProject(projectPath);
+    }
+    const states = allSessionStates();
+    const merged = sessions.map((session) =>
+      mergeSummary(
+        session,
+        states[session.id] ?? {},
+        deps.runManager.isWorking(session.id),
+        deps.runManager.isRunning(session.id),
+        prompts,
+      ),
+    );
+    merged.sort((a, b) => {
+      const ap = a.pinnedAt ? 1 : 0;
+      const bp = b.pinnedAt ? 1 : 0;
+      if (ap !== bp) return bp - ap;
+      if (a.pinnedAt && b.pinnedAt) return b.pinnedAt.localeCompare(a.pinnedAt);
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+    res.setHeader('X-Hermit-Index', indexHeader());
+    void sendJson(req, res, merged);
+  });
+
+  router.get('/sessions/:id', (req, res) => {
+    const stored = deps.transcript.getSession(req.params.id);
+    const detail = stored ? withSubagentChanges(req.params.id, stored) : null;
+    if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
+    const state = getSessionState(req.params.id);
+    const summary = mergeSummary(
+      detail.summary,
+      state,
+      deps.runManager.isWorking(req.params.id),
+      deps.runManager.isRunning(req.params.id),
+      prompts,
+    );
+    const live = sessionIsLive(req.params.id, deps.runManager);
+    // Reading the parent transcript is only worth it when a running agent task
+    // could be owned by a resume rather than its original launch.
+    const needsResumes =
+      detail.tasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
+    const tasks = settleStaleTasks(detail.tasks, {
+      alive: live,
+      ownerStartedAt: sessionOwnerStartedAt(req.params.id, deps.runManager),
+      ...(needsResumes ? { resumedAt: sessionResumeTimes(req.params.id) } : {}),
+    });
+    // The cursor item keeps changing under the client: a tool result folds
+    // into the assistant item it belongs to, and an external turn's pending
+    // tool flips to running. Both leave the item id alone, so a delta that
+    // starts after the cursor would never carry the change. Re-send it and let
+    // the client replace by id.
+    const externalTurn = summary.running === true && summary.runningSource !== 'hermit';
+    const items = withoutInternalRaw(externalTurn ? markPendingToolsRunning(detail.items) : detail.items);
+    const after = typeof req.query.after === 'string' && req.query.after ? req.query.after : null;
+    if (after) {
+      const index = items.findIndex((item) => item.id === after);
+      // The transcript now keeps every compaction era, so a compaction only
+      // appends rows and the client's window stays valid. A cursor that is
+      // gone (rewind, branch switch) is the remaining reason to start over.
+      if (index < 0) {
+        const reset: SessionDetailDelta = {
+          summary,
+          after: null,
+          items: [],
+          branches: detail.branches ?? [],
+          reset: true,
+        };
+        void sendJson(req, res, reset);
+        return;
+      }
+      const delta: SessionDetailDelta = {
+        summary,
+        after,
+        items: items.slice(index),
+        ...(detail.turns ? { turns: detail.turns } : {}),
+        // Always sent: clients replace the whole task list each delta.
+        tasks: tasks ?? [],
+        // Always send the array: an empty one clears a branch badge that the
+        // server no longer reports (the client merges by replacement).
+        branches: detail.branches ?? [],
+      };
+      // Rows whose content changed in place; see `mutatedItems`.
+      const updated = mutatedItems(items, index);
+      if (updated.length > 0) delta.updatedItems = updated;
+      void sendJson(req, res, delta);
+      return;
+    }
+    const pageQuery = resolvePageQuery(req.query);
+    if (pageQuery.before || pageQuery.limit !== null || pageQuery.maxBytes !== null) {
+      // A cursor the transcript no longer has (a branch switch) makes the
+      // prefix the client holds unusable; `sessionPage` reports that as reset.
+      const page = sessionPage(items, pageQuery);
+      const payload: SessionDetail = {
+        summary,
+        items: page.items,
+        ...(detail.turns ? { turns: detail.turns } : {}),
+        ...(tasks ? { tasks } : {}),
+        branches: detail.branches ?? [],
+        ...(detail.historyTruncated ? { historyTruncated: true } : {}),
+        ...(page.reset ? { reset: true } : { hasMoreBefore: page.hasMoreBefore, before: page.before }),
+      };
+      void sendJson(req, res, payload);
+      return;
+    }
+    const payload: SessionDetail = {
+      summary,
+      items,
+      ...(detail.turns ? { turns: detail.turns } : {}),
+      ...(tasks ? { tasks } : {}),
+      branches: detail.branches ?? [],
+      ...(detail.historyTruncated ? { historyTruncated: true } : {}),
+    };
+    void sendJson(req, res, payload);
+  });
+
+  /**
+   * The raw row behind one internal event, read by the physical line number the
+   * parser stamped. The client asks for it when the reader opens the
+   * disclosure, so a transcript's bookkeeping rows never ride along with the
+   * detail payload. The session id is checked first; the caller can only name a
+   * row inside that session's own file.
+   */
+  router.get(
+    '/sessions/:id/internal/:line',
+    asyncRoute<{ id: string; line: string }>(async (req, res) => {
+      if (!sessionKnown(req.params.id)) {
+        return sendError(res, 404, 'session_missing', 'session not found');
+      }
+      const file = deps.transcript.transcriptFile?.(req.params.id) ?? null;
+      if (!file) return sendError(res, 404, 'session_missing', 'session not found');
+      const line = Number(req.params.line);
+      if (!Number.isInteger(line) || line < 0) {
+        return sendError(res, 400, 'request_malformed', 'line must be a non-negative integer');
+      }
+      const row = await readTranscriptRow(file, line);
+      if (!row) return sendError(res, 404, 'row_missing', 'row not found');
+      let raw: string;
+      try {
+        raw = JSON.stringify(row, null, 2);
+      } catch {
+        return sendError(res, 404, 'row_missing', 'row not found');
+      }
+      res.json({ raw: raw.length > INTERNAL_RAW_LIMIT ? `${raw.slice(0, INTERNAL_RAW_LIMIT)}\n…` : raw });
+    }),
+  );
+
+  router.post('/sessions/:id/fork', async (req, res) => {
+    const upToMessageId = typeof req.body?.upToMessageId === 'string' ? req.body.upToMessageId : undefined;
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
+    try {
+      const result = await forkSessionAction(req.params.id, { upToMessageId, title }, prompts);
+      deps.notifySessionsChanged([req.params.id, result.sessionId]);
+      res.json(result);
+    } catch (error) {
+      if (error instanceof PromptStoreError) {
+        return sendError(res, 409, error.code, error.message);
+      }
+      sendError(res, 500, 'session_fork_failed', error instanceof Error ? error.message : '分叉会话失败');
+    }
+  });
+
+  /**
+   * Show a session's transcript in the host's file manager. The transcript
+   * source resolves the path; the client never names a file, so this cannot
+   * reach an arbitrary path. A live session whose jsonl is not written yet is
+   * a miss, exactly as it is for every other transcript read.
+   */
+  router.post(
+    '/sessions/:id/reveal',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const file = deps.transcript.transcriptFile?.(req.params.id) ?? null;
+      if (!file) return sendError(res, 404, 'session_missing', 'session not found');
+      try {
+        await (deps.revealPath ?? revealPathInSystem)(file);
+      } catch (error) {
+        console.warn('[session] 无法定位会话文件:', error);
+        return sendError(res, 500, 'open_failed', '无法打开或定位文件');
+      }
+      res.json({ ok: true });
+    }),
+  );
+
+  // The CLI announces a session id at init but writes the jsonl only when the
+  // prompt is delivered, so a client that already adopted the id can ask for
+  // its subagents before the file exists. While a live run owns the id, the
+  // missing file is that write window, not a missing session: the client
+  // fetches this automatically and would otherwise toast "会话不存在" on every
+  // fresh conversation. `listSubagents` answers [] (or lists agents whose
+  // files already landed) when the parent transcript is absent.
+  const sessionKnown = (id: string): boolean => deps.transcript.hasSession(id) || deps.runManager.isRunning(id);
+
+  /**
+   * One file as a turn recorded it. The transcript's tool results are the
+   * source; the working tree may have moved on since. `path` is matched
+   * against the turn's own edits, so the route never reads an arbitrary file.
+   */
+  router.get('/sessions/:id/turn-diff', (req, res) => {
+    const detail = deps.transcript.getSession(req.params.id);
+    if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
+    const turnId = typeof req.query.turnId === 'string' ? req.query.turnId : '';
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : null;
+    if (!turnId || !filePath || filePath.length > 1024 || filePath.includes('\0')) {
+      return sendError(res, 400, 'request_malformed', 'turnId and path are required');
+    }
+    try {
+      const diff = turnDiffForReview(req.params.id, detail, turnId, filePath, agentId);
+      if (!diff) return sendError(res, 404, 'diff_missing', 'no diff for this turn and file');
+      res.json(diff);
+    } catch {
+      // The transcript can be replaced while reading; report it as absent
+      // rather than failing the whole request.
+      return sendError(res, 404, 'diff_missing', 'no diff for this turn and file');
+    }
+  });
+
+  router.get('/sessions/:id/subagents', (req, res) => {
+    if (!sessionKnown(req.params.id)) {
+      return sendError(res, 404, 'session_missing', 'session not found');
+    }
+    // The run that owns the session bounds which agents are still alive; the
+    // parent transcript's own results and notifications say how each call
+    // ended. Neither is a session-level liveness flag.
+    res.json(
+      listSubagents(
+        req.params.id,
+        sessionOwnerStartedAt(req.params.id, deps.runManager),
+        deps.runManager.liveAgentIds(req.params.id),
+      ),
+    );
+  });
+
+  router.get('/sessions/:id/subagents/:agentId', (req, res) => {
+    if (!sessionKnown(req.params.id)) {
+      return sendError(res, 404, 'session_missing', 'session not found');
+    }
+    const detail = getSubagent(
+      req.params.id,
+      req.params.agentId,
+      sessionOwnerStartedAt(req.params.id, deps.runManager),
+      deps.runManager.liveAgentIds(req.params.id),
+    );
+    if (!detail) return sendError(res, 404, 'subagent_missing', 'subagent not found');
+    res.json(detail);
+  });
+
+  /**
+   * The readable end of one shell or Monitor task's output, read on demand.
+   * Agents, external sessions and processes that kept no output answer 404;
+   * the panel says so instead of inventing a tail.
+   */
+  router.get(
+    '/sessions/:id/tasks/:taskId/output',
+    asyncRoute<{ id: string; taskId: string }>(async (req, res) => {
+      const output = await deps.runManager.taskOutput(req.params.id, req.params.taskId);
+      if (!output) {
+        return sendError(res, 404, 'output_missing', 'output unavailable');
+      }
+      res.json(output);
+    }),
+  );
+
+  router.patch('/sessions/:id', async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title : '';
+    if (!title.trim()) return sendError(res, 400, 'session_title_required', '标题不能为空');
+    try {
+      const result = await renameSessionAction(req.params.id, title);
+      deps.notifySessionsChanged([req.params.id]);
+      res.json({
+        ok: true,
+        sessionId: result.sessionId,
+        projectPath: result.projectPath,
+        title: title.trim(),
+      });
+    } catch (error) {
+      sendError(res, 400, 'session_rename_failed', errorMessage(error));
+    }
+  });
+
+  router.delete('/sessions/:id', async (req, res) => {
+    const sessionId = req.params.id;
+    const force = req.query.force === '1' || req.query.force === 'true';
+    if (!deps.transcript.getSession(sessionId)) {
+      return sendError(res, 404, 'session_missing', 'session not found');
+    }
+    if (deps.runManager.isRunning(sessionId)) {
+      if (!force) {
+        return sendError(res, 409, 'session_running', '会话正在运行，先停止再删除');
+      }
+      deps.runManager.abortSession(sessionId);
+      const idle = await deps.runManager.waitForIdle(sessionId, 30_000);
+      if (!idle) return sendError(res, 409, 'session_stop_timeout', '停止运行超时，请稍后再试');
+    }
+    // A terminal/desktop CLI owns the transcript until it exits. It has no
+    // force path: deleting under it would leave the process writing to a file
+    // nobody can reach. SDK residue does not block; Hermit is one of them.
+    if (isInteractiveExternalHolding(sessionId)) {
+      return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
+    }
+    try {
+      await deleteSessionAction(sessionId, prompts);
+      const pruned = await pruneSessionFromSidebar(sessionId);
+      const preferences = getPreferences();
+      deps.broadcast({ type: 'session_deleted', sessionId });
+      deps.notifySessionsChanged([sessionId]);
+      if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
+      res.json({ ok: true, sessionId, preferences });
+    } catch (error) {
+      sendError(res, 400, 'session_delete_failed', errorMessage(error));
+    }
+  });
+
+  /**
+   * Repair path for a corrupt or unreadable per-session binding. Removing it
+   * makes the next run behave like a legacy session with no fixed prompt
+   * instead of failing every send and fork forever. The transcript is left
+   * untouched.
+   */
+  router.delete(
+    '/sessions/:id/system-prompt-binding',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      try {
+        prompts.deleteBinding(req.params.id);
+        deps.notifySessionsChanged([req.params.id]);
+        res.json({ ok: true, sessionId: req.params.id });
+      } catch (error) {
+        if (promptError(res, error)) return;
+        sendError(
+          res,
+          400,
+          'system_prompt_binding_write_failed',
+          error instanceof Error ? error.message : '清除提示词绑定失败',
+        );
+      }
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/pin',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const pinned = req.body?.pinned !== false;
+      await setPinned(req.params.id, pinned);
+      // Both directions drop the old rank: a re-pin starts at the top, and a
+      // move that failed after unpinning cannot resurrect a stale slot.
+      const changed = await removePinnedOrderEntry(req.params.id);
+      const preferences = getPreferences();
+      deps.notifySessionsChanged([req.params.id], { reparse: false });
+      if (changed) deps.broadcast({ type: 'preferences_changed', preferences });
+      res.json({ ok: true, session: mergedSession(req.params.id), preferences });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/unread',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const id = req.params.id;
+      const session = mergedSession(id);
+      if (!session) return sendError(res, 404, 'session_missing', 'session not found');
+      const unread = req.body?.unread !== false;
+      // `at` is the mark the client is acknowledging. Only clear when it still
+      // matches: a newer turn can land while the request is in flight, and
+      // clearing unconditionally would swallow it. A manual "mark read" omits
+      // `at` and clears whatever is there.
+      const at = typeof req.body?.at === 'string' && req.body.at ? req.body.at : null;
+      if (!unread && at) {
+        if (await clearUnreadIfMatches(id, at)) {
+          deps.notifySessionsChanged([id], { reparse: false });
+        }
+        return res.json({ ok: true, session: mergedSession(id) });
+      }
+      // Already in the requested state: no write, no broadcast. Opening a
+      // conversation that was read must not wake every other window.
+      if (unread === !!getSessionState(id).unreadAt) {
+        return res.json({ ok: true, session });
+      }
+      await setUnread(id, unread);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergedSession(id) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/waiting-ack',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const id = req.params.id;
+      if (!mergedSession(id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const episode = typeof req.body?.episode === 'string' ? req.body.episode : '';
+      if (!episode || episode.length > 256) {
+        return sendError(res, 400, 'waiting_episode_invalid', 'episode 无效');
+      }
+      // Read the registry afresh: the acknowledgement is about the prompt that is
+      // pending now, not the one the client saw before another prompt landed.
+      // A stale episode is a no-op that returns the current state, so the client
+      // can retry with what the server just reported.
+      const external = externalSessionsFresh().get(id);
+      if (external && isInteractiveWaiting(external) && externalWaitingEpisode(external) === episode) {
+        await setWaitingAck(id, episode);
+        deps.notifySessionsChanged([id], { reparse: false });
+      }
+      res.json({ ok: true, session: mergedSession(id) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/archive',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const archived = req.body?.archived !== false;
+      await setArchived(req.params.id, archived);
+      deps.notifySessionsChanged([req.params.id], { reparse: false });
+      res.json({ ok: true, session: mergedSession(req.params.id) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/model',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const model = typeof req.body?.model === 'string' && req.body.model ? req.body.model : null;
+      await setSessionModel(req.params.id, model);
+      deps.notifySessionsChanged([req.params.id], { reparse: false });
+      res.json({ ok: true, session: mergedSession(req.params.id) });
+    }),
+  );
+
+  router.post(
+    '/sessions/:id/effort',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const raw = req.body?.effort;
+      if (raw !== null && !isEffortLevel(raw)) {
+        return sendError(res, 400, 'effort_level_unknown', 'effort 不是有效的推理等级');
+      }
+      await setSessionEffort(req.params.id, raw);
+      deps.notifySessionsChanged([req.params.id], { reparse: false });
+      res.json({ ok: true, session: mergedSession(req.params.id) });
+    }),
+  );
+
+  // Directory picker used when adding a project. Not restricted to registered
+  // projects: every request is authenticated.
+  router.get('/fs', (req, res) => {
+    const raw = typeof req.query.path === 'string' ? req.query.path : HOME;
+    const target = resolveUserPath(raw);
+    if (!existsSync(target)) return sendError(res, 404, 'dir_missing', '目录不存在');
+    let stat;
+    try {
+      stat = statSync(target);
+    } catch {
+      return sendError(res, 400, 'dir_read_failed', '无法读取目录');
+    }
+    if (!stat.isDirectory()) return sendError(res, 400, 'not_directory', '不是目录');
+
+    let entries;
+    try {
+      entries = readdirSync(target, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+        .map((entry) => {
+          const entryPath = path.join(target, entry.name);
+          return {
+            name: entry.name,
+            path: entryPath,
+            isGitRepo: existsSync(path.join(entryPath, '.git')),
+          };
+        })
+        .sort((a, b) => a.name.localeCompare(b.name));
+    } catch {
+      return sendError(res, 403, 'dir_unreadable', '没有权限读取该目录');
+    }
+
+    const parent = path.dirname(target);
+    res.json({
+      path: target,
+      parent: parent === target ? null : parent,
+      entries,
+    });
+  });
+
+  router.use(costsRouter());
+  router.use(usageRouter());
+  router.use(extensionsRouter({ broadcast: deps.broadcast, transcript: deps.transcript }));
+  router.use(filesRouter(deps.transcript));
+  router.use(gitRouter(deps.transcript));
+
+  return router;
+}

@@ -1,0 +1,216 @@
+import { app } from 'electron';
+
+/** The three interface languages the web renderer ships. */
+export type DesktopLocale = 'zh-CN' | 'en' | 'zh-TW';
+
+type MessageTable = Record<string, string>;
+
+/**
+ * Native shell copy. The renderer owns its own catalogs; these strings only
+ * reach the tray, the application menu, and native dialogs, which the page
+ * cannot render. Keep the keys semantic so a translation never depends on the
+ * current Chinese wording.
+ */
+const MESSAGES: Record<DesktopLocale, MessageTable> = {
+  'zh-CN': {
+    'tray.showWindow': '显示窗口',
+    'tray.newWindow': '新建窗口',
+    'tray.newChat': '新建会话',
+    'tray.shortcuts': '键盘快捷键',
+    'tray.openInBrowser': '在浏览器打开',
+    'tray.remote': '远程连接…',
+    'tray.openAtLogin': '开机自启',
+    'tray.restartServer': '重启服务',
+    'tray.quit': '退出 Hermit',
+    'tray.pending': 'Hermit · {{count}} 待处理',
+    'menu.file': '文件',
+    'menu.view': '显示',
+    'menu.settings': '设置…',
+    'dialog.serverStopped': 'Hermit 服务已停止',
+    'dialog.serverRestartFailed':
+      '连续 {{attempts}} 次自动重启失败：{{error}}\n\n可在托盘菜单选择“重启服务”再试，或查看日志：{{log}}',
+    'dialog.ok': '知道了',
+    'dialog.cancel': '取消',
+    'dialog.quit': '退出',
+    'dialog.busyTitle': '还有正在运行的会话',
+    'dialog.busyBody': '{{sessions}}、{{tasks}}在运行。退出会停止它们。只想离开窗口，点左上角的红点即可。',
+    'dialog.addProject': '添加项目',
+    'dialog.add': '添加',
+    'dialog.devManaged': '开发模式下服务由 pnpm dev 管理',
+    'dialog.devManagedDetail': '请在那个终端里重启，Electron 只是窗口。',
+    'dialog.restartFailed': '重启服务失败',
+    'dialog.olderService': '正在使用一个较早启动的服务',
+    'dialog.olderServiceDetail': '空闲时从托盘菜单选择“重启服务”即可用上当前版本。',
+    'dialog.updateMockTitle': '模拟更新',
+    'dialog.updateMockDetail': '开发模式不会替换应用；正式版会在这里安装 v{{version}} 并自动重启。',
+    'dialog.updateMoveToApplications': '请先把 Hermit 移到“应用程序”文件夹，再安装更新。',
+    'dialog.cannotStart': 'Hermit 无法启动',
+    'start.portInfoFailed': '无法读取端口 {{port}} 的占用信息',
+    'start.tokenMismatch':
+      '运行中的 Hermit（pid={{pid}}）不认 ~/.hermit-ai/token。请先停止它再启动 Hermit，或检查 token 文件是否被替换。',
+    'start.foreignOnRecordedPort': '端口 {{port}} 上的进程不是 Hermit：\n{{detail}}',
+    'start.portHermit': '端口 {{port}} 已被另一个 Hermit 实例占用。请先退出它，或检查 ~/.hermit-ai/server.json。',
+    'start.portForeign': '端口 {{port}} 已被其他程序占用：\n{{detail}}',
+    'start.exited': 'Hermit 服务启动后立即退出',
+    'start.wrongInstance': '端口上应答的 Hermit 不是刚启动的实例',
+    'start.serverMissing': '找不到打包的 Hermit 服务（{{stage}}）。请先运行 pnpm desktop:dist。',
+    'start.spawnFailed': '无法启动 Hermit 服务',
+    'start.gaveUp': 'Hermit 服务重启后仍未稳定运行',
+    'start.tokenMissing': 'Hermit 服务启动后仍未生成 ~/.hermit-ai/token',
+    'start.notReady': 'Hermit 服务在 {{seconds}}s 内没有就绪。查看日志：{{log}}',
+    'count.sessions.one': '{{count}} 个会话',
+    'count.sessions.other': '{{count}} 个会话',
+    'count.tasks.one': '{{count}} 个后台任务',
+    'count.tasks.other': '{{count}} 个后台任务',
+  },
+  en: {
+    'tray.showWindow': 'Show Window',
+    'tray.newWindow': 'New Window',
+    'tray.newChat': 'New Session',
+    'tray.shortcuts': 'Keyboard Shortcuts',
+    'tray.openInBrowser': 'Open in Browser',
+    'tray.remote': 'Remote Access…',
+    'tray.openAtLogin': 'Open at Login',
+    'tray.restartServer': 'Restart Server',
+    'tray.quit': 'Quit Hermit',
+    'tray.pending': 'Hermit · {{count}} pending',
+    'menu.file': 'File',
+    'menu.view': 'View',
+    'menu.settings': 'Settings…',
+    'dialog.serverStopped': 'Hermit service stopped',
+    'dialog.serverRestartFailed':
+      'Automatic restart failed {{attempts}} times: {{error}}\n\nChoose “Restart Server” from the tray menu to try again, or check the log: {{log}}',
+    'dialog.ok': 'OK',
+    'dialog.cancel': 'Cancel',
+    'dialog.quit': 'Quit',
+    'dialog.busyTitle': 'Sessions are still running',
+    'dialog.busyBody':
+      '{{sessions}} and {{tasks}} are running. Quitting will stop them. To just leave the window, click the red button in the top-left corner.',
+    'dialog.addProject': 'Add Project',
+    'dialog.add': 'Add',
+    'dialog.devManaged': 'In development, pnpm dev manages the service',
+    'dialog.devManagedDetail': 'Restart it in that terminal. Electron is only the window.',
+    'dialog.restartFailed': "Couldn't restart the service",
+    'dialog.olderService': 'Using a service started earlier',
+    'dialog.olderServiceDetail': 'When idle, choose “Restart Server” from the tray menu to use this version.',
+    'dialog.updateMockTitle': 'Simulated update',
+    'dialog.updateMockDetail':
+      'The dev shell never replaces itself. A release build would install v{{version}} here and relaunch.',
+    'dialog.updateMoveToApplications': 'Move Hermit to the Applications folder before installing an update.',
+    'dialog.cannotStart': "Hermit can't start",
+    'start.portInfoFailed': 'Could not read what is using port {{port}}',
+    'start.tokenMismatch':
+      'The running Hermit (pid={{pid}}) does not recognize ~/.hermit-ai/token. Stop it before starting Hermit, or check whether the token file was replaced.',
+    'start.foreignOnRecordedPort': 'The process on port {{port}} is not Hermit:\n{{detail}}',
+    'start.portHermit':
+      'Port {{port}} is already held by another Hermit instance. Quit it first, or check ~/.hermit-ai/server.json.',
+    'start.portForeign': 'Port {{port}} is in use by another program:\n{{detail}}',
+    'start.exited': 'The Hermit service exited immediately after starting',
+    'start.wrongInstance': 'The Hermit answering on the port is not the instance that just started',
+    'start.serverMissing': 'Could not find the bundled Hermit service ({{stage}}). Run pnpm desktop:dist first.',
+    'start.spawnFailed': 'Could not start the Hermit service',
+    'start.gaveUp': 'The Hermit service did not become stable after restarting',
+    'start.tokenMissing': 'The Hermit service did not create ~/.hermit-ai/token',
+    'start.notReady': 'The Hermit service was not ready after {{seconds}}s. Check the log: {{log}}',
+    'count.sessions.one': '1 session',
+    'count.sessions.other': '{{count}} sessions',
+    'count.tasks.one': '1 background task',
+    'count.tasks.other': '{{count}} background tasks',
+  },
+  'zh-TW': {
+    'tray.showWindow': '顯示視窗',
+    'tray.newWindow': '新增視窗',
+    'tray.newChat': '新增工作階段',
+    'tray.shortcuts': '快速鍵',
+    'tray.openInBrowser': '在瀏覽器開啟',
+    'tray.remote': '遠端連線…',
+    'tray.openAtLogin': '登入時開啟',
+    'tray.restartServer': '重新啟動服務',
+    'tray.quit': '結束 Hermit',
+    'tray.pending': 'Hermit · {{count}} 待處理',
+    'menu.file': '檔案',
+    'menu.view': '顯示',
+    'menu.settings': '設定…',
+    'dialog.serverStopped': 'Hermit 服務已停止',
+    'dialog.serverRestartFailed':
+      '連續 {{attempts}} 次自動重新啟動失敗：{{error}}\n\n可在托盤選單選擇「重新啟動服務」再試，或查看日誌：{{log}}',
+    'dialog.ok': '知道了',
+    'dialog.cancel': '取消',
+    'dialog.quit': '結束',
+    'dialog.busyTitle': '還有執行中的工作階段',
+    'dialog.busyBody': '{{sessions}}、{{tasks}}正在執行。結束會停止它們。只想離開視窗，點左上角的紅點即可。',
+    'dialog.addProject': '新增專案',
+    'dialog.add': '新增',
+    'dialog.devManaged': '開發模式下服務由 pnpm dev 管理',
+    'dialog.devManagedDetail': '請在那個終端機重新啟動，Electron 只是視窗。',
+    'dialog.restartFailed': '重新啟動服務失敗',
+    'dialog.olderService': '目前使用的是較早啟動的服務',
+    'dialog.olderServiceDetail': '閒置時從托盤選單選擇「重新啟動服務」，即可使用目前版本。',
+    'dialog.updateMockTitle': '模擬更新',
+    'dialog.updateMockDetail': '開發模式不會替換應用；正式版會在這裡安裝 v{{version}} 並自動重新啟動。',
+    'dialog.updateMoveToApplications': '請先把 Hermit 移到「應用程式」資料夾，再安裝更新。',
+    'dialog.cannotStart': 'Hermit 無法啟動',
+    'start.portInfoFailed': '無法讀取連接埠 {{port}} 的佔用資訊',
+    'start.tokenMismatch':
+      '執行中的 Hermit（pid={{pid}}）不認得 ~/.hermit-ai/token。請先結束它再啟動 Hermit，或檢查 token 檔案是否被替換。',
+    'start.foreignOnRecordedPort': '連接埠 {{port}} 上的程序不是 Hermit：\n{{detail}}',
+    'start.portHermit': '連接埠 {{port}} 已被另一個 Hermit 執行個體占用。請先結束它，或檢查 ~/.hermit-ai/server.json。',
+    'start.portForeign': '連接埠 {{port}} 已被其他程式占用：\n{{detail}}',
+    'start.exited': 'Hermit 服務啟動後立即結束',
+    'start.wrongInstance': '連接埠上回應的 Hermit 不是剛啟動的執行個體',
+    'start.serverMissing': '找不到打包的 Hermit 服務（{{stage}}）。請先執行 pnpm desktop:dist。',
+    'start.spawnFailed': '無法啟動 Hermit 服務',
+    'start.gaveUp': 'Hermit 服務重新啟動後仍未穩定執行',
+    'start.tokenMissing': 'Hermit 服務啟動後仍未產生 ~/.hermit-ai/token',
+    'start.notReady': 'Hermit 服務在 {{seconds}}s 內沒有就緒。請查看日誌：{{log}}',
+    'count.sessions.one': '{{count}} 個工作階段',
+    'count.sessions.other': '{{count}} 個工作階段',
+    'count.tasks.one': '{{count}} 個背景工作',
+    'count.tasks.other': '{{count}} 個背景工作',
+  },
+};
+
+function normalize(raw: string): DesktopLocale {
+  const tag = raw.replace(/_/g, '-').toLowerCase();
+  if (tag.startsWith('zh-tw') || tag.startsWith('zh-hk') || tag.startsWith('zh-hant')) {
+    return 'zh-TW';
+  }
+  if (tag.startsWith('zh')) return 'zh-CN';
+  return 'en';
+}
+
+let current: DesktopLocale | null = null;
+
+/** The renderer's choice once it has reported one, else the OS language. */
+export function getDesktopLocale(): DesktopLocale {
+  if (current) return current;
+  try {
+    return normalize(app.getLocale());
+  } catch {
+    return 'en';
+  }
+}
+
+/** Returns true when the locale changed and the native menus need rebuilding. */
+export function setDesktopLocale(raw: unknown): boolean {
+  if (raw !== 'zh-CN' && raw !== 'en' && raw !== 'zh-TW') return false;
+  if (current === raw) return false;
+  current = raw;
+  return true;
+}
+
+export function tr(key: string, values?: Record<string, string | number>): string {
+  const table = MESSAGES[getDesktopLocale()];
+  let text = table[key] ?? MESSAGES['zh-CN'][key] ?? key;
+  if (values) {
+    for (const [name, value] of Object.entries(values)) {
+      text = text.split(`{{${name}}}`).join(String(value));
+    }
+  }
+  return text;
+}
+
+/** English distinguishes one from many; Chinese and Taiwanese do not. */
+export function countText(key: 'sessions' | 'tasks', count: number): string {
+  return tr(`count.${key}.${count === 1 ? 'one' : 'other'}`, { count });
+}

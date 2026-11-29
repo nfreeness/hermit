@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark half of Theme.Hermit. WebView reads isLightTheme from the
+         Activity theme; this variant is what makes `prefers-color-scheme`
+         report dark when the phone is in dark mode. -->
+    <style name="Theme.Hermit" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/hermit_bg</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">@color/hermit_text</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

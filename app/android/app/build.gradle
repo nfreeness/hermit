@@ -1,0 +1,81 @@
+plugins {
+    id 'com.android.application'
+}
+
+// 发布签名只存在于本机（keystore.properties / *.jks 都在 .gitignore 里）。
+// 没有这些文件时仍然能构建，只是 release 产物保持未签名，便于外部贡献者编译。
+def keystoreProperties = new Properties()
+def keystoreFile = rootProject.file('keystore.properties')
+def hasKeystore = keystoreFile.exists()
+if (hasKeystore) {
+    keystoreFile.withInputStream { keystoreProperties.load(it) }
+}
+
+android {
+    namespace 'dev.hermitai.hermit'
+    compileSdk 37
+
+    defaultConfig {
+        applicationId 'dev.hermitai.hermit'
+        minSdk 26
+        targetSdk 34
+        versionCode 1
+        versionName '0.1.0'
+    }
+
+    signingConfigs {
+        if (hasKeystore) {
+            release {
+                storeFile rootProject.file(keystoreProperties['storeFile'])
+                storePassword keystoreProperties['storePassword']
+                keyAlias keystoreProperties['keyAlias']
+                keyPassword keystoreProperties['keyPassword']
+            }
+        }
+    }
+
+    // 正式版和 dev 版是两个 App，可以同时安装：包名、图标、名称和
+    // 服务器约定都不同。dev 版允许 HTTP，方便局域网调试。
+    flavorDimensions 'variant'
+    productFlavors {
+        prod {
+            dimension 'variant'
+            buildConfigField 'boolean', 'HERMIT_DEV', 'false'
+            buildConfigField 'int', 'HERMIT_SERVER_PORT', '443'
+        }
+        dev {
+            dimension 'variant'
+            applicationIdSuffix '.dev'
+            buildConfigField 'boolean', 'HERMIT_DEV', 'true'
+            buildConfigField 'int', 'HERMIT_SERVER_PORT', '8443'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (hasKeystore) signingConfig signingConfigs.release
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+}
+
+dependencies {
+    implementation 'androidx.core:core-ktx:1.19.1'
+    implementation 'androidx.activity:activity-ktx:1.9.3'
+    implementation 'androidx.webkit:webkit:1.12.1'
+    implementation 'androidx.camera:camera-core:1.7.0'
+    implementation 'androidx.camera:camera-camera2:1.7.0'
+    implementation 'androidx.camera:camera-lifecycle:1.7.0'
+    implementation 'androidx.camera:camera-view:1.7.0'
+    implementation 'com.google.zxing:core:3.5.4'
+}

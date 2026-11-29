@@ -1,0 +1,53 @@
+{
+  "fetchedAt": "2026-11-13T00:00:00.000Z",
+  "providers": {
+    "opencode-go": {
+      "models": {
+        "deepseek-v4-pro": {
+          "input": 0.66,
+          "output": 1.98,
+          "cacheRead": 0.022,
+          "cacheWrite": 0.66,
+          "peakBasis": "off-peak",
+          "source": "models.dev",
+          "family": "deepseek-thinking",
+          "name": "DeepSeek V4 Pro"
+        }
+      }
+    },
+    "opencode": {
+      "models": {
+        "deepseek-v4-pro": {
+          "input": 1.74,
+          "output": 3.48,
+          "cacheRead": 0.145,
+          "cacheWrite": 1.74,
+          "peakBasis": "flat",
+          "source": "models.dev",
+          "family": "deepseek-thinking",
+          "name": "DeepSeek V4 Pro"
+        }
+      }
+    },
+    "deepseek": {
+      "models": {
+        "deepseek-v4-pro": {
+          "input": 0.66,
+          "output": 1.98,
+          "cacheRead": 0.022,
+          "cacheWrite": 0.66,
+          "peakBasis": "off-peak",
+          "source": "models.dev",
+          "family": "deepseek-thinking",
+          "name": "DeepSeek V4 Pro"
+        }
+      }
+    }
+  },
+  "meta": {
+    "opencode-go": { "id": "opencode-go", "name": "OpenCode Go", "kind": "plan", "membership": false },
+    "opencode": { "id": "opencode", "name": "OpenCode Zen", "kind": "gateway", "membership": false },
+    "deepseek": { "id": "deepseek", "name": "DeepSeek", "kind": "vendor", "membership": false }
+  },
+  "routes": [{ "pattern": "deepseek-v4-pro*", "provider": "opencode-go" }]
+}

@@ -1,0 +1,989 @@
+/* Cost analytics. Layout only; colours and surfaces come from tokens. */
+
+.costs-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* Scrolling and its gutter come from ScrollArea; this class only sizes the
+   pane inside the view. */
+.costs-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.costs-inner {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  /* The card has no header row of its own, so the page heading starts the
+     content with a little air above it. */
+  padding: 18px var(--chat-gutter) 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.costs-title {
+  margin: 0;
+  font-size: var(--text-title);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+
+/* The heading block: the subtitle belongs to the title, not to the action row.
+   Keeping them in one stack lets the 4px gap set the spacing instead of the
+   30px action button centring the subtitle inside a taller row. */
+.costs-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.costs-head-text {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.costs-sub {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* A page without subtitle text still keeps the row, so its action row sits on
+   the same line as the cost page's instead of riding on the title baseline. */
+.costs-sub:empty {
+  min-height: 1lh;
+}
+
+/* The unpriced-models note lives in the range line, not in its own card. */
+.costs-sub-info {
+  display: inline-flex;
+  margin-left: 4px;
+  color: var(--text-tertiary);
+  cursor: help;
+  vertical-align: -2px;
+}
+
+.costs-sub-info:hover {
+  color: var(--text-secondary);
+}
+
+.costs-sub-info:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-radius: var(--radius-circle);
+}
+
+.costs-meta-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.costs-updated {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.costs-spin {
+  animation: spin 0.9s linear infinite;
+}
+
+.costs-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+
+.costs-dates {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.costs-dates .hm-input {
+  width: 132px;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-date-sep {
+  color: var(--text-tertiary);
+}
+
+.costs-project {
+  /* Hug the trigger so `margin-left: auto` puts its right edge on the row's
+     right edge, matching the right-aligned project dropdown. */
+  margin-left: auto;
+  max-width: 260px;
+}
+
+.costs-error {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  font-size: var(--text-sm);
+  color: var(--danger);
+  background: var(--danger-soft);
+}
+
+.costs-error span {
+  flex: 1;
+  min-width: 0;
+}
+
+.costs-session-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.costs-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 220px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.costs-spinner {
+  width: 18px;
+  height: 18px;
+  border: 2px solid var(--border-default);
+  border-top-color: var(--accent-cta-bg);
+  border-radius: var(--radius-circle);
+  animation: spin 0.8s linear infinite;
+}
+
+.costs-cards {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.costs-stat {
+  --stat-tone: var(--chart-1);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  padding: 16px 18px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+/* Card order: dollar, conversations, average, message rows. */
+.costs-stat.tone-1 {
+  --stat-tone: var(--chart-2);
+}
+
+.costs-stat.tone-2 {
+  --stat-tone: var(--chart-3);
+}
+
+.costs-stat.tone-3 {
+  --stat-tone: var(--chart-6);
+}
+
+.costs-stat.tone-4 {
+  --stat-tone: var(--chart-1);
+}
+
+.costs-stat-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.costs-stat-top > span {
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.costs-stat-icon {
+  flex: 0 0 auto;
+  color: var(--stat-tone);
+}
+
+.costs-stat-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 1px;
+}
+
+.costs-stat-rows > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.costs-stat-rows b {
+  color: var(--text-primary);
+  font-weight: 520;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-stat strong {
+  font-size: calc(var(--text-title) * 0.92);
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.costs-stat small {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.costs-stat-pct {
+  font-size: 11px;
+}
+
+.costs-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+/* The trend needs the width; the project ranking is a short list. */
+.costs-grid.wide {
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+}
+
+.costs-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  padding: 18px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.costs-card-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.costs-card-head h2 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 560;
+}
+
+.costs-card-head > span {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+/* Current plan quota. This is account-level data, separate from the period
+   filters and from the local transcript's cost windows. The card surface comes
+   from `.costs-card`; these rules only cover the quota-specific content. */
+.costs-plan-head {
+  align-items: flex-start;
+  gap: 16px;
+}
+
+.costs-plan-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.costs-plan-title span,
+.costs-plan-meta small {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.costs-plan-meta {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  flex: 0 0 auto;
+}
+
+.costs-quota-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px 22px;
+}
+
+.costs-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.costs-quota-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  color: var(--text-secondary);
+}
+
+.costs-quota-head strong {
+  color: var(--text-primary);
+  font-weight: 560;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-quota-row.is-active .costs-quota-head span {
+  color: var(--text-primary);
+  font-weight: 520;
+}
+
+.costs-quota-bar {
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-quota-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--accent-cta-bg);
+}
+
+.costs-quota-fill.severity-warning {
+  background: var(--warning);
+}
+
+.costs-quota-fill.severity-critical {
+  background: var(--danger);
+}
+
+.costs-quota-row small {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-quota-extra {
+  padding-top: 10px;
+  border-top: var(--line-width) solid var(--border-default);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.costs-plan-empty {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 42px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.costs-plan-stale {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.costs-chart {
+  position: relative;
+}
+
+.costs-chart svg {
+  display: block;
+  width: 100%;
+  height: auto;
+  overflow: visible;
+}
+
+/* One target for the whole plot area: the nearest day follows the pointer's x,
+   so there is no dot to aim at. */
+.costs-hover-area {
+  fill: transparent;
+  cursor: crosshair;
+}
+
+.costs-guide {
+  stroke: var(--chart-1);
+  stroke-width: 1;
+  stroke-opacity: 0.4;
+  stroke-dasharray: 3 3;
+}
+
+/* Hover card for a day point: the same information the chart tooltip shows,
+   without the browser's delayed native title. */
+.costs-tip {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--tooltip-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+  font-size: 12px;
+  white-space: nowrap;
+  pointer-events: none;
+  transform: translate(-50%, calc(-100% - 10px));
+}
+
+/* Keep the card inside the chart at the ends and at the top edge. */
+.costs-tip.start {
+  transform: translate(0, calc(-100% - 10px));
+}
+
+.costs-tip.end {
+  transform: translate(-100%, calc(-100% - 10px));
+}
+
+.costs-tip.below {
+  transform: translate(-50%, 10px);
+}
+
+.costs-tip.below.start {
+  transform: translate(0, 10px);
+}
+
+.costs-tip.below.end {
+  transform: translate(-100%, 10px);
+}
+
+.costs-tip strong {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.costs-tip span {
+  color: var(--chart-1);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-tip small {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.costs-grid-line {
+  stroke: var(--hairline);
+  stroke-dasharray: 4 4;
+}
+
+.costs-axis {
+  fill: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.costs-area {
+  fill: var(--chart-1);
+  fill-opacity: 0.12;
+}
+
+.costs-line {
+  fill: none;
+  stroke: var(--chart-1);
+  stroke-width: 2.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.costs-dot {
+  fill: var(--chart-1);
+  stroke: var(--surface-elevated);
+  stroke-width: 2;
+}
+
+.costs-bars {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.costs-bar-row {
+  display: grid;
+  /* Fixed columns keep every track the same width and start, however long the
+     project name or the amount is. The merge button owns its own track right
+     after the name, so revealing it never moves the bars. */
+  grid-template-columns: 140px 24px minmax(0, 1fr) 104px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.costs-bar-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.costs-bar-track {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-bar-fill {
+  height: 100%;
+  border-radius: inherit;
+  background: var(--chart-1);
+}
+
+.costs-bar-value {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-bar-value small {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.costs-bar-action {
+  display: flex;
+  justify-content: flex-start;
+  /* Hovering the row reveals the merge entry beside the project name; the
+     track keeps its space so the bars never shift. Keyboard focus reveals it
+     too, and the button is only clickable while visible. */
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.costs-bar-row:hover .costs-bar-action,
+.costs-bar-row:focus-within .costs-bar-action {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.costs-merge-anchor {
+  display: inline-flex;
+}
+
+.costs-bar-action .btn-icon {
+  width: 22px;
+  height: 22px;
+  color: var(--text-tertiary);
+}
+
+.costs-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+  font-size: 11px;
+  vertical-align: 1px;
+}
+
+.costs-tag.soft {
+  color: var(--text-tertiary);
+}
+
+.costs-windows {
+  display: flex;
+  align-items: stretch;
+  justify-content: safe center;
+  gap: 6px;
+  min-height: 170px;
+  overflow-x: auto;
+}
+
+.costs-window {
+  /* A handful of windows should read as columns, not fill the card edge to
+     edge; `safe center` keeps the first one reachable when they overflow. */
+  flex: 0 1 76px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  min-width: 54px;
+  padding: 4px 2px;
+  border-radius: var(--radius-control);
+  font-size: 11px;
+  color: var(--text-tertiary);
+  text-align: center;
+}
+
+.costs-window.active {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.costs-window-bar {
+  flex: 1;
+  width: 100%;
+  min-height: 90px;
+  display: flex;
+  align-items: flex-end;
+  /* Bars grow from a flat baseline: only the top reads as rounded. */
+  border-radius: 3px 3px 0 0;
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-window-fill {
+  width: 100%;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--chart-1) 55%, transparent);
+}
+
+.costs-window.active .costs-window-fill {
+  background: var(--chart-1);
+}
+
+.costs-window strong {
+  color: var(--text-primary);
+  font-size: 12px;
+  font-weight: 560;
+}
+
+.costs-window.active strong {
+  color: var(--accent-text);
+}
+
+/* Bars and their hour labels are separate rows: the axis must not steal
+   height from the columns it describes. */
+.costs-hours {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.costs-hours-bars {
+  height: 170px;
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: stretch;
+}
+
+.costs-hour {
+  display: flex;
+  height: 100%;
+}
+
+.costs-hour-bar {
+  flex: 1;
+  width: 100%;
+  display: flex;
+  align-items: flex-end;
+  /* Flat baseline, rounded top — a column, not a pill. */
+  border-radius: 3px 3px 0 0;
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-hour-fill {
+  width: 100%;
+  border-radius: inherit;
+  background: var(--chart-1);
+}
+
+.costs-hours-axis {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 3px;
+}
+
+.costs-hours-axis span {
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  text-align: center;
+  white-space: nowrap;
+}
+
+/* Weekday × hour heatmap. Each cell is one hour of one weekday across the
+   period, so a repeating weekly pattern is visible at a glance. */
+.costs-heatmap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.costs-heatmap-row {
+  display: grid;
+  grid-template-columns: 34px repeat(24, minmax(0, 1fr));
+  gap: 3px;
+  align-items: center;
+}
+
+.costs-heatmap-day {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.costs-heatmap-hour {
+  color: var(--text-tertiary);
+  font-size: 10px;
+  white-space: nowrap;
+}
+
+.costs-heat-cell {
+  height: 20px;
+  border-radius: 3px;
+  background: var(--surface-elevated-soft);
+}
+
+.costs-heat-cell.l1 {
+  background: color-mix(in srgb, var(--chart-1) 22%, var(--surface-elevated-soft));
+}
+
+.costs-heat-cell.l2 {
+  background: color-mix(in srgb, var(--chart-1) 40%, var(--surface-elevated-soft));
+}
+
+.costs-heat-cell.l3 {
+  background: color-mix(in srgb, var(--chart-1) 58%, var(--surface-elevated-soft));
+}
+
+.costs-heat-cell.l4 {
+  background: color-mix(in srgb, var(--chart-1) 78%, var(--surface-elevated-soft));
+}
+
+.costs-heat-cell.l5 {
+  background: var(--chart-1);
+}
+
+/* Tool usage: one coloured bar per tool, biggest first. */
+.costs-tools {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.costs-tool-row {
+  display: grid;
+  grid-template-columns: 8px minmax(72px, 120px) minmax(0, 1fr) 90px;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.costs-tool-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: var(--radius-circle);
+}
+
+.costs-tool-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.costs-tool-track {
+  height: 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-tool-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+}
+
+.costs-tool-value {
+  display: flex;
+  align-items: baseline;
+  justify-content: flex-end;
+  gap: 6px;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-tool-value small {
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+.costs-share {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.costs-share-track {
+  width: 52px;
+  height: 5px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+  overflow: hidden;
+}
+
+.costs-share-fill {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--chart-1);
+}
+
+.costs-table-wrap {
+  overflow: auto;
+  border-radius: var(--radius-surface);
+}
+
+.costs-table-wrap.tall {
+  max-height: 420px;
+}
+
+.costs-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+}
+
+.costs-table th,
+.costs-table td {
+  padding: 9px 12px;
+  border-bottom: var(--line-width) solid var(--hairline);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.costs-table th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-elevated);
+  color: var(--text-tertiary);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.costs-table tr:last-child td {
+  border-bottom: 0;
+}
+
+.costs-table .num {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.costs-table .muted {
+  color: var(--text-secondary);
+}
+
+.costs-table .title {
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Project names are short in practice; cap the column instead of letting one
+   long path push the table wider than the card. */
+.costs-table .project {
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.costs-table tr.clickable:hover td {
+  background: var(--surface-elevated-soft);
+}
+
+.costs-model {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 13px;
+}
+
+.costs-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 120px;
+  color: var(--text-tertiary);
+  font-size: 13px;
+}
+
+@media (max-width: 900px) {
+  .costs-cards {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .costs-grid,
+  .costs-grid.wide {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .costs-project {
+    margin-left: 0;
+    width: 100%;
+  }
+}
+
+@media (max-width: 560px) {
+  .costs-inner {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+
+  .costs-bar-row {
+    grid-template-columns: 96px 24px minmax(0, 1fr) 88px;
+  }
+
+  .costs-cards {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .costs-head {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  /* Stacked, the empty subtitle row is only a blank line between the title
+     and the actions; it exists to align the action row on desktop. */
+  .costs-sub:empty {
+    display: none;
+  }
+}

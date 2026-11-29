@@ -1,0 +1,57 @@
+import type { SlashCommandInfo } from '@hermit/protocol';
+
+/**
+ * Built-in CLI entries the composer should not offer.
+ *
+ * Hermit answers these with a direct control, or they only mean something
+ * inside a terminal, so listing them would add a second, worse entry. User and
+ * project skills never appear here — they are the reason the palette exists.
+ * The SDK only flags `builtin`; it does not say why an entry is built in, so
+ * this list is maintained by hand. Unknown built-ins stay visible on purpose:
+ * a new CLI command shows up instead of silently disappearing.
+ */
+const HIDDEN_BUILTINS = new Set([
+  // The GUI already has the control: new conversation, model/effort/fast
+  // switches, goal bar, context ring, usage page, rename, autocompact setting,
+  // settings, extensions, subagent and session lists.
+  'clear',
+  'model',
+  'effort',
+  'fast',
+  'goal',
+  'context',
+  'usage',
+  'rename',
+  'autocompact',
+  'config',
+  'mcp',
+  'reload-plugins',
+  'reload-skills',
+  'agents',
+  'list-agents',
+  // Terminal-only or internal: prompt styling, CLI debug/health output,
+  // design-integration handshakes, and workflow plumbing the client never
+  // sends by hand.
+  'color',
+  'focus',
+  'output-style',
+  'debug',
+  'doctor',
+  'heapdump',
+  'recap',
+  'team-onboarding',
+  'auto-mode-setup',
+  'design',
+  'design-consent',
+  'design-revoke',
+  'design-sync',
+  '__remote-workflow',
+  'workflow-launch-exec',
+]);
+
+/** The `/` palette's candidates: every skill, plus the built-ins the GUI keeps. */
+export function visibleSlashCommands(commands: readonly SlashCommandInfo[]): SlashCommandInfo[] {
+  return commands.filter(
+    (command) => command.source !== 'builtin' || !HIDDEN_BUILTINS.has(command.name.replace(/^\/+/, '')),
+  );
+}

@@ -1,0 +1,982 @@
+/* AskUserQuestion wizard: one question per page, a review page, and history. */
+
+.question-wizard {
+  flex: 0 0 auto;
+  width: 100%;
+  /* Same shell as the composer, so the ask card's edges line up with it. */
+  max-width: var(--chat-dock-width);
+  margin: 0 auto;
+  padding: 0 var(--chat-gutter) 6px;
+  /* Secondary chrome drops out based on the card's width, not the window's:
+     the chat column narrows when the right sidebar opens. */
+  container-type: inline-size;
+}
+
+/* Minimized prompt: a 44px restore bar instead of the full card. */
+.question-minimized-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 44px;
+  padding: 0 10px 0 16px;
+  border: var(--line-width) solid var(--ask-card-border);
+  border-radius: var(--radius-surface);
+  background: var(--ask-card-bg);
+  color: var(--text-primary);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.question-minimized-bar:hover {
+  /* Hovering a status-like bar uses the same fill and border shift as the
+     goal and background-task bars. */
+  background: var(--surface-hover-soft);
+  border-color: var(--border-strong);
+}
+
+.question-minimized-main {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.question-minimized-main:disabled {
+  cursor: default;
+}
+
+.question-minimized-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.question-minimized-meta {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-base);
+  font-variant-numeric: tabular-nums;
+}
+
+.question-minimized-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  border-radius: var(--radius-control);
+}
+
+.question-minimized-icon:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.question-minimized-icon:disabled {
+  cursor: default;
+  opacity: 0.4;
+}
+
+/* ----------------------------------------------------------------- card -- */
+
+.question-card {
+  /* One inset shared by every option row, the custom field under "other", and
+     the body's own padding (which gives the row surfaces room to reach out).
+     The row surface stops short of the card border: `pad-x + line width` (the
+     row's own border) keeps the marker on the text edge, and the card's 14px
+     padding minus that outset is the visible gap around the fill. */
+  --ask-option-pad-x: 8px;
+  --ask-option-gap: 10px;
+  --ask-marker-size: 24px;
+  --ask-row-outset: calc(var(--ask-option-pad-x) + var(--line-width));
+  display: flex;
+  flex-direction: column;
+  padding: 0 14px 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--request-card-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-card);
+  overflow: hidden;
+}
+
+.question-card.submitting {
+  opacity: 0.75;
+  pointer-events: none;
+}
+
+.question-head {
+  /* Left label, the step dots on the header's centre line, minimise on the
+     right. The dots are conditional, so every child is pinned to its column;
+     auto-placement would otherwise pull the actions into the empty middle. */
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  min-height: 40px;
+  margin: 0;
+}
+
+.question-head-main {
+  display: flex;
+  grid-column: 1;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question-head-right {
+  display: flex;
+  grid-column: 3;
+  align-items: center;
+  gap: 6px;
+  justify-self: end;
+}
+
+.question-icon {
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  font-weight: 600;
+}
+
+.question-kicker {
+  flex: 0 0 auto;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.question-head-right .btn-ghost,
+.question-minimized-bar .btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.question-head-right .btn-ghost:hover:not(:disabled),
+.question-minimized-bar .btn-ghost:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.question-minimize {
+  display: grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-tertiary);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.question-minimize:hover:not(:disabled) {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.question-minimize:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+/* ---------------------------------------------------------------- dots --- */
+
+.ask-dots {
+  /* Centred in the header's middle column, which is centred in the card. */
+  display: flex;
+  grid-column: 2;
+  justify-self: center;
+  gap: 6px;
+}
+
+.ask-dot {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.ask-dot::after {
+  content: '';
+  width: 9px;
+  height: 9px;
+  border-radius: var(--radius-pill);
+  background: var(--border-strong);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    transform var(--motion-fast) var(--motion-ease-move);
+}
+
+.ask-dot:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.ask-dot.answered::after {
+  background: var(--text-tertiary);
+}
+
+.ask-dot.current::after {
+  background: var(--text-primary);
+  transform: scale(1.15);
+}
+
+.ask-dot:disabled {
+  cursor: default;
+}
+
+/* ---------------------------------------------------------------- body --- */
+
+.question-body {
+  min-height: 0;
+  max-height: min(420px, 48vh);
+  /* The rows reach past the text column; padding here gives that surface room
+     and the matching negative margin keeps the text on the card's content
+     edge. Without it the overhang would become a horizontal scrollbar. */
+  margin: 0 calc(-1 * var(--ask-row-outset));
+  padding: 12px var(--ask-row-outset) 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.ask-question {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-lg);
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: -0.01em;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ask-multi {
+  flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: var(--radius-pill);
+  background: var(--ask-badge-bg);
+  color: var(--ask-badge-text);
+  font-size: var(--text-2xs);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.ask-options {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+}
+
+.ask-option {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ask-option-gap);
+  /* The number sits on the card's content edge, in line with the question.
+     The row's surface reaches outward instead of pushing the content in. */
+  margin: 0 calc(-1 * var(--ask-row-outset));
+  padding: 8px var(--ask-option-pad-x);
+  border: var(--line-width) solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--ask-option-label);
+  font: inherit;
+  text-align: left;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.ask-option:hover:not(:disabled) {
+  background: var(--ask-option-hover);
+}
+
+.ask-option.selected {
+  /* A flat bar, like the reference: the fill marks the row, the marker marks
+     the pick. No outline, so the surface reads as one continuous strip. */
+  background: var(--surface-hover);
+}
+
+/* Expanded "other" input: an affordance, not a picked answer. */
+.ask-option.open:not(.selected) {
+  background: var(--ask-option-hover);
+}
+
+.ask-option:disabled {
+  cursor: default;
+}
+
+.ask-marker {
+  flex: 0 0 var(--ask-marker-size);
+  display: grid;
+  place-items: center;
+  width: var(--ask-marker-size);
+  height: var(--ask-marker-size);
+  border-radius: var(--radius-control);
+  background: var(--ask-badge-bg);
+  color: var(--ask-badge-text);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.ask-marker.checked {
+  background: var(--ask-send-bg);
+  color: var(--ask-send-text);
+}
+
+.ask-option-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding-top: 1px;
+}
+
+.ask-option-label {
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.ask-option-desc {
+  color: var(--ask-option-desc);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.ask-option-other .ask-option-label {
+  color: var(--ask-option-custom);
+}
+
+/* --------------------------------------------- split preview layout ----- */
+
+/* Claude Code's single-select preview layout: options on the left, the
+   focused option's preview and the notes field on the right. */
+.ask-split {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(200px, 0.85fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.ask-split .ask-options {
+  min-width: 0;
+}
+
+.ask-preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+}
+
+.ask-preview-body {
+  min-height: 40px;
+  max-height: 260px;
+  overflow-y: auto;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.55;
+}
+
+.ask-preview-body .markdown {
+  font-size: inherit;
+}
+
+.ask-preview-empty {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.ask-preview .ask-notes {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+/* "Chat about this": a footer row, not an option. The divider sits outside
+   the row on the content edge, so it never reaches the card's sides. */
+.ask-chat-sep {
+  height: var(--line-width);
+  margin-top: 8px;
+  background: var(--border-default);
+}
+
+.ask-chat-row {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--ask-option-gap);
+  margin: 8px calc(-1 * var(--ask-row-outset)) 0;
+  padding: 8px var(--ask-option-pad-x);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  text-align: left;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.ask-chat-row:hover:not(:disabled) {
+  background: var(--ask-option-hover);
+}
+
+.ask-chat-row:disabled {
+  cursor: default;
+}
+
+.ask-marker-chat {
+  background: transparent;
+  border: var(--line-width) solid var(--border-default);
+  color: var(--text-tertiary);
+}
+
+/* --------------------------------------------------------------- fields -- */
+
+.ask-custom-field {
+  /* Sits exactly under the option text: marker + gap from the content edge. */
+  margin: 4px 0 6px calc(var(--ask-marker-size) + var(--ask-option-gap));
+}
+
+.ask-field {
+  display: block;
+  width: 100%;
+  min-height: 60px;
+  max-height: 148px;
+  resize: vertical;
+}
+
+.ask-field-standalone {
+  margin-top: 10px;
+}
+
+.ask-notes-field {
+  min-height: 56px;
+  margin-top: 6px;
+}
+
+.ask-notes {
+  margin-top: 10px;
+}
+
+.ask-notes-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--text-sm);
+}
+
+.ask-notes-toggle:hover:not(:disabled) {
+  color: var(--text-secondary);
+}
+
+.ask-notes-toggle:disabled {
+  cursor: default;
+}
+
+/* --------------------------------------------------------------- footer -- */
+
+.question-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.question-foot-hint {
+  display: flex;
+  gap: 12px;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.question-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Shortcuts are the first thing to go; the buttons never break a label. */
+.question-foot-actions .btn {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.ask-submitting {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+/* --------------------------------------------------------------- review -- */
+
+.question-review-hint {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.question-review-list {
+  display: flex;
+  flex-direction: column;
+  margin-top: 10px;
+}
+
+.question-review-item {
+  padding: 12px 0;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.question-review-item:last-child {
+  border-bottom: 0;
+}
+
+.question-review-q {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.question-review-q-text {
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.question-review-edit {
+  flex: 0 0 auto;
+  padding: 1px 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font: inherit;
+  font-size: var(--text-xs);
+}
+
+.question-review-edit:hover {
+  color: var(--text-primary);
+}
+
+.question-review-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.question-review-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.question-review-chip.selected {
+  border-color: var(--ask-option-border);
+  background: var(--surface-hover);
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.question-review-chip.unanswered {
+  border-style: dashed;
+  color: var(--text-tertiary);
+}
+
+.question-review-notes {
+  margin-top: 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-review-notes-label {
+  margin-right: 6px;
+  color: var(--text-tertiary);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+
+/* ------------------------------------------------------- work-step row -- */
+
+/* The answered question is a tool row: the same 24px line, 16px leading slot,
+   2px dot and 18px caret as the call beside it. The body is the tool body card
+   with paired Q/A instead of input/output. */
+.question-step {
+  min-width: 0;
+}
+
+/* An external CLI is blocked on this ask. The warning ink ties the row to the
+   sidebar's waiting dot; hover still lifts the row like any other step. */
+.question-step.waiting .tool-head {
+  color: var(--warning);
+}
+
+.question-step.waiting .tool-head:hover {
+  color: var(--text-primary);
+}
+
+.question-reply-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-width: 0;
+}
+
+.question-reply-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+/* The model's own short heading, only when it adds something to the question. */
+.question-reply-header {
+  display: block;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.45;
+}
+
+.question-reply-question {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-reply-answer {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-reply-answer-line {
+  display: block;
+}
+
+.question-reply-skipped {
+  color: var(--text-tertiary);
+  font-weight: 400;
+}
+
+.question-reply-notes {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-reply-notes-label {
+  margin-right: 6px;
+  color: var(--text-tertiary);
+  font-size: var(--text-2xs);
+  font-weight: 600;
+}
+
+/* The waiting row's body explains where the answer has to go; the question
+   text stays read-only because Hermit cannot answer for the other writer. */
+.question-reply-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+.question-reply-pairs {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin: 0;
+}
+
+/* ------------------------------------------------- export (legacy rows) -- */
+
+/* The HTML export renders a static transcript and keeps the compact Q/A rows. */
+.question-history {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 16px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.question-history-pair {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question-history-pair.divided {
+  padding-top: 8px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.question-history-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+}
+
+.question-history-mark {
+  flex: 0 0 14px;
+  width: 14px;
+  margin-top: 2px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+  user-select: none;
+}
+
+.question-history-mark.answer {
+  margin-top: 1px;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+.question-history-question {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-base);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-history-answers {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.question-history-answer {
+  color: var(--text-primary);
+  font-size: var(--text-base);
+  font-weight: 500;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.question-history-skipped {
+  color: var(--text-tertiary);
+  font-size: var(--text-base);
+  font-style: italic;
+  line-height: 1.45;
+}
+
+.question-history-notes {
+  flex: 1;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* ----------------------------------------------------------------- misc -- */
+
+@media (max-width: 860px) {
+  /* The inline gutter already comes from the shared chat variable; only the
+     tighter bottom gap is phone-specific. */
+  .question-wizard {
+    padding-bottom: 4px;
+  }
+
+  .question-foot-hint {
+    display: none;
+  }
+}
+
+/* Phones: the card is the viewport, and its controls grow to finger size. */
+@media (max-width: 560px) {
+  .question-card {
+    /* 12px card padding minus the 8px row outset keeps a 4px gap around the
+       selected fill on a phone. */
+    --ask-option-pad-x: 7px;
+    --ask-option-gap: 9px;
+    padding: 0 12px 12px;
+  }
+
+  .question-head {
+    gap: 10px;
+  }
+
+  .question-body {
+    /* Four short options and the notes toggle fit without a 9px scrollbar;
+       taller content still scrolls inside the card. */
+    max-height: min(380px, 42vh);
+  }
+
+  .question-foot {
+    margin-top: 8px;
+    padding-top: 8px;
+  }
+
+  .question-review-item {
+    padding: 10px 0;
+  }
+}
+
+@media (pointer: coarse) {
+  .ask-option {
+    min-height: 48px;
+  }
+
+  .ask-dot {
+    width: 28px;
+    height: 28px;
+  }
+
+  .ask-notes-toggle {
+    min-height: 32px;
+  }
+
+  .question-foot-actions .btn {
+    min-height: 40px;
+  }
+
+  .question-minimized-bar .btn {
+    min-height: 32px;
+  }
+}
+
+/* Landscape phones: keep the question and the footer in one viewport. */
+@media (max-height: 620px) {
+  .question-body {
+    max-height: min(320px, 46vh);
+  }
+}
+
+/* A narrow card drops its secondary chrome: keyboard hints first, then the
+   header chip. Primary actions keep their labels on one line. */
+@container (max-width: 560px) {
+  /* The dots take less room as the card narrows, so the title keeps its
+     width for longer. */
+  .ask-dots {
+    gap: 4px;
+  }
+
+  /* Side-by-side preview needs a wide card; stack it instead of shrinking
+     both columns to unreadable widths. */
+  .ask-split {
+    grid-template-columns: 1fr;
+    gap: 0;
+  }
+
+  .ask-preview {
+    margin-top: 10px;
+  }
+
+  .question-foot-hint {
+    display: none;
+  }
+
+  .question-foot-actions {
+    width: 100%;
+  }
+
+  .question-foot-actions .btn {
+    flex: 1;
+    min-height: 38px;
+  }
+}
+
+/* The card only owns keyboard shortcuts (tabIndex=-1); its blue focus ring
+   around the entire panel would read as a selected surface. */
+.question-wizard:focus,
+.question-wizard:focus-visible {
+  outline: none;
+}

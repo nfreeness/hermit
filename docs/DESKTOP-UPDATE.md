@@ -1,0 +1,201 @@
+# 桌面应用更新
+
+桌面壳的自动更新：应用启动后在后台检查 GitHub Releases，发现新版本时在主菜单 rail 的
+「远程连接」上方出现一个更新入口。下载由用户触发，不静默下载；下载完成后主窗口弹出安装
+确认，重启后展示自上次运行以来的更新内容。
+
+## 状态与交互
+
+`desktop/electron/updatePolicy.ts` 定义唯一的展示状态：
+
+| phase | rail | 关于页 | 按钮 |
+| --- | --- | --- | --- |
+| `idle` | 隐藏 | 检查是否有新版本 | 检查更新 |
+| `checking` | 隐藏 | 正在检查更新… | 检查中…（禁用） |
+| `available` | 强调色圆点 | 发现新版本 vX | 下载更新 |
+| `downloading` | 进度环 + N% | 正在下载更新… N% | 下载中…（禁用） |
+| `verifying` | 进度环满圈 | 正在校验更新文件… | 校验中…（禁用） |
+| `ready` | 成功色圆点 | vX 已下载，重启后生效 | 重启并更新（主按钮） |
+| `installing` | 保持入口，无徽标 | 正在重启以完成更新… | 正在重启…（禁用） |
+| `error` | 错误色圆点 | 按稳定错误码翻译 | 重试 / 重试下载 / 重试安装 |
+
+- rail 入口只在 `available` 之后出现；`idle` 和 `checking` 不占位。
+- 下载完成不等于可安装：`electron-updater` 先校验归档，之后才进入 `ready`。进度到 100%
+  仍显示「正在校验」。
+- 自动检查失败保持安静（回到 `idle`，按 30 分钟起、最长 2 小时的退避重试）；只有用户主动
+  检查失败才显示红色入口。
+- 发现新版本后，后台轮询不会替换已有的下载或下载完成的包；只有用户再次主动检查才会。
+- 版本比较是严格 semver，只向前更新；`allowDowngrade` 关闭，预发布版本不会覆盖正式版。
+
+## 下载完成后的安装提示
+
+下载与校验结束进入 `ready` 后，主窗口自动弹出确认窗，不需要用户再去找 rail 入口：
+
+- 确认窗只有「稍后」和「重启并更新」。文案声明重启会终止正在运行的会话和任务，重启按钮
+  就是强制重启；安装时不再额外弹「有任务在运行」的确认框。普通退出（Cmd+Q、菜单退出）仍
+  按未保存任务确认。
+- 「稍后」只关闭窗口；rail 与关于页的「重启并更新」重新打开同一窗。弹窗不会自动消失，
+  窗口被隐藏到托盘再回来仍在。
+- 只有主窗口弹；副窗口的 rail 仍可点击，点击后同样打开该窗口自己的确认窗，不打断它当前
+  内容。浏览器、手机与不带更新桥的旧壳没有这个入口。
+- `ready` 不跨进程：退出应用但不安装时，下次启动重新检查并重新下载。
+- 下载完成后后台轮询不会替换已就绪的包；用户此时重启安装的是已下载版本，重启后按该版本
+  展示更新内容。再次主动检查才会改指向更新的版本。
+
+## 安装与退出
+
+安装由主进程负责，renderer 只能请求，不能指定 URL 或版本：
+
+1. 设置 `quitting = true`，`server.stop()` 排空本地 server。
+2. `autoUpdater.quitAndInstall(true, true)` 交给 Squirrel.Mac；成功后应用重启。
+3. 如果 server 停止或安装抛错，恢复 `quitting` 并重新 `server.start()`，回到 `error`。
+   Squirrel 在 `quitAndInstall()` 返回后才报告的异步错误经 `updater.reportError()` 落到
+   `installing → error`。
+
+打包版要求应用位于 `/Applications`；从其他位置启动时先提示移动，不尝试原地替换。
+
+## 更新内容
+
+重启进入新版本后，主窗口自动展示 `(lastSeenVersion, currentVersion]` 区间内每个版本的
+变更；跨过多个版本时按版本从新到旧聚合，PATCH 版本也展示。
+
+- 内容来自随包发布的 `CHANGELOG.md`（`extraResources` → `Contents/Resources/CHANGELOG.md`），
+  离线可用，且与真正安装的二进制一致；不读 Release notes，也不额外维护 notes JSON。
+- 解析 Keep a Changelog 的 `## [x.y.z] - date` 段落；`[Unreleased]` 与空段落跳过。版本比较
+  与更新检查共用 `updatePolicy.ts` 的严格 semver。
+- 基线 `lastSeenVersion` 存在 `~/.hermit-ai/update-state.json`，由主进程读写，窗口本地不
+  持久化。用户关闭弹窗时写入当前版本；区间为空或 changelog 不可读时也推进基线，避免每次
+  启动重复读取。
+- 首次安装（无状态文件）只写入当前版本作为基线，不弹窗。
+- 只有主窗口请求；副窗口既不展示也不推进基线。
+- 发版时必须为当前版本写 `CHANGELOG.md` 段落，否则升级后没有内容可展示，且基线已经推进，
+  之后补写也不会再弹。
+
+## Feed
+
+公开仓库的 Releases 是唯一更新源：
+
+```text
+https://github.com/<owner>/<repo>/releases/latest/download/latest-mac.yml
+https://github.com/<owner>/<repo>/releases/download/v<version>/Hermit-<version>-<arch>-mac.zip
+https://github.com/<owner>/<repo>/releases/download/v<version>/Hermit-<version>-<arch>-mac.zip.blockmap
+```
+
+- `desktop/update-feed.mjs` 是仓库与 feed 基址的唯一事实源；`desktop/app-update.yml` 随应用
+  签名发布，`dist.mjs` 在打包前校验两者一致。
+- 清单本身从稳定的 `latest/download/latest-mac.yml` 读取；清单里的 `files[].url` 是带版本的
+  绝对地址。electron-updater 通过「把新版本替换成旧版本」定位旧 blockmap，只有路径带版本
+  时结果才会落在旧 Release 目录；相对文件名会回到 latest 前缀，差分下载退化为全量。
+- 清单由 `desktop/scripts/update-manifest.mjs` 合并两个架构的元数据生成。
+- 归档文件名必须含架构：`MacUpdater` 用文件名里的 `arm64` 区分 Apple Silicon 与 Intel。
+- 第一个安装的版本没有本地缓存，第一次更新是全量下载；之后 electron-updater 优先用缓存
+  的 blockmap，缓存缺失时按带版本的路径向旧 Release 取 blockmap，走差分下载。
+
+## 发版
+
+版本号仍由根 `package.json` 决定：
+
+```bash
+pnpm version:set 0.2.0
+pnpm check && pnpm typecheck && pnpm test:unit
+pnpm desktop:release          # 两个架构并行：签名、公证、dmg、更新 zip、blockmap、latest-mac.yml
+```
+
+发版前在 `CHANGELOG.md` 为当前版本补 `## [x.y.z] - YYYY-MM-DD` 段落，版本号与 `package.json`
+一致；它随应用打包，是重启后「更新内容」的唯一来源。缺少段落时升级后不展示内容，且基线
+会推进到新版本。
+
+`desktop:release` 等价于 `desktop:dist:all`，产物在 `desktop/dist/`：
+
+- `Hermit-arm64.dmg` / `Hermit-x64.dmg`：给人下载安装。
+- `Hermit-<version>-arm64-mac.zip` / `Hermit-<version>-x64-mac.zip`：Squirrel.Mac 的更新包。
+- 对应 `.blockmap`：差分下载用。
+- `latest-mac.yml`：两个架构合并后的更新清单。
+
+zip 在 app 完成签名与公证（staple）之后生成，所以解压后的应用带着公证票据；不要改成让
+electron-builder 预先打 zip，否则会发布未 staple 的副本。
+
+发布时把上述文件全部上传到同一个 GitHub Release，tag 为 `v<version>`，并勾选为 latest。
+`latest/download/` 才会指向它。两个架构的 zip 都必须上传；缺一个时另一个架构的客户端会拿不到
+可用文件（清单生成会打印警告）。旧的 Release 不要删除：差分下载要从旧 tag 取 blockmap。
+
+## 本机验收
+
+只验证界面与状态流转时，未打包的 dev 壳支持固定 fixture：
+
+```bash
+HERMIT_UPDATE_MOCK=available pnpm desktop:dev   # 发现新版本
+HERMIT_UPDATE_MOCK=ready     pnpm desktop:dev   # 直接可重启
+HERMIT_UPDATE_MOCK=error     pnpm desktop:dev   # 检查失败
+```
+
+mock 只在 `app.isPackaged === false` 时生效；打包版即使误带环境变量也不会进入这个分支。
+未打包的壳不参与真实更新，`HERMIT_UPDATE_URL` 对它无效，会直接停在 `idle`。
+
+重启后的「更新内容」在未打包壳里直接读仓库根的 `CHANGELOG.md`。用隔离的状态目录验收，
+不会碰到真实的 `~/.hermit-ai`：
+
+```bash
+HERMIT_DESKTOP_HOME=/tmp/hermit-whatsnew pnpm desktop:dev          # 首装：只写基线，不弹窗
+# 退出后把基线改成更旧的版本，再启动：
+printf '{"lastSeenVersion":"0.0.1"}\n' > /tmp/hermit-whatsnew/update-state.json
+HERMIT_DESKTOP_HOME=/tmp/hermit-whatsnew pnpm desktop:dev          # 应弹出 0.1.0 的更新内容
+```
+
+关闭弹窗后 `update-state.json` 的 `lastSeenVersion` 应变为当前版本；再次启动不再展示。
+
+需要走真实的检查、下载与安装时，用打包版加本地静态 feed。先安装版本 N，再把版本 N+1
+构建到本地 feed（不安装 N+1）：
+
+```bash
+pnpm desktop:dist:arm64 && pnpm desktop:install   # 先装 N
+pnpm version:set 0.2.1 && pnpm desktop:dist:arm64 # 构建 N+1
+rm -rf /tmp/hermit-feed && mkdir -p /tmp/hermit-feed
+cp desktop/dist/update-mac-*.json desktop/dist/Hermit-*-mac.zip* /tmp/hermit-feed/
+node desktop/scripts/update-manifest.mjs --dist=/tmp/hermit-feed --asset-base=http://127.0.0.1:8799/
+python3 -m http.server 8799 --directory /tmp/hermit-feed
+HERMIT_UPDATE_URL=http://127.0.0.1:8799/ /Applications/Hermit.app/Contents/MacOS/Hermit
+```
+
+`--asset-base` 把清单里的 `files[].url` 改写成同一个本地地址；默认仍是 GitHub Release。
+`HERMIT_UPDATE_URL` 只接受 HTTPS，或回环地址上的 HTTP；其他明文地址会被忽略并写入
+`~/.hermit-ai/logs/updater.log`。安装要求 App 位于「应用程序」，且 N 与 N+1 由同一个
+Developer ID 证书签名；没有证书时只能验证到下载与校验完成，安装会在 Squirrel 校验签名时失败。
+验收完记得把版本号改回去。
+
+## 安全边界
+
+- 更新检查、下载、安装全部在主进程；renderer 的 IPC 只接受 `get / check / download /
+  install` 四个更新动作，并经过 `trustedSender`。更新内容只接受 `whats-new-get` /
+  `whats-new-dismiss`，还要求调用方是主窗口。
+- 归档由 electron-updater 校验 `sha512`；应用本身由 Developer ID 签名并公证。
+- 不信任清单里的任意 URL：feed 基址来自签名内的 `app-update.yml`，临时覆盖只允许 HTTPS 或
+  回环 HTTP。
+- 检查失败与安装失败使用稳定错误码（`UpdateErrorCode`），文案在 `web/src/i18n/desktop-update.ts`
+  翻译；服务端错误码同一模式。
+
+## 文件
+
+| 文件 | 职责 |
+| --- | --- |
+| `desktop/electron/updatePolicy.ts` | 状态、错误分类、semver、进度与重试的纯策略 |
+| `desktop/electron/updateCoordinator.ts` | 状态机、单飞、generation 防陈旧、广播 |
+| `desktop/electron/updater.ts` | electron-updater 适配器、feed 解析、日志 |
+| `desktop/electron/updateMock.ts` | 未打包 dev 壳的固定状态 |
+| `desktop/electron/whatsNew.ts` | changelog 解析、区间选择、基线读写 |
+| `desktop/electron/main.ts` | 安装/退出交接、IPC、主窗口判定、更新内容缓存 |
+| `web/src/state/desktopUpdate.ts` | renderer 快照与动作 |
+| `web/src/state/updatePrompt.ts` | 安装确认窗的窗口本地开关 |
+| `web/src/components/UpdateReadyDialog.tsx` | 下载完成后的安装确认 |
+| `web/src/components/WhatsNewDialog.tsx` | 重启后的更新内容 |
+| `web/src/i18n/desktop-update.ts` | rail 提示、关于页描述与按钮文案 |
+| `desktop/scripts/dist.mjs` | notarize 后生成 zip 与 blockmap |
+| `desktop/scripts/update-manifest.mjs` | 合并 `latest-mac.yml` |
+
+## 限制
+
+- 目前只有 macOS 桌面壳有更新；Windows / Linux 未验证。
+- 应用必须位于 `/Applications` 才能安装。
+- 首个版本之后的第一次更新是全量下载；差分下载从第二次更新开始生效。
+- ad-hoc 签名的本地构建仍会显示更新入口；安装会在 Squirrel 校验签名时失败。公开版本必须用
+  同一个 Developer ID 证书签名。

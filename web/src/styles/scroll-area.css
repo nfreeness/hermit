@@ -1,0 +1,94 @@
+/*
+ * Scroll areas. One place decides how a scrolling box reserves its scrollbar:
+ * content panes keep a 10px gutter, slim surfaces (menus, fields, and every
+ * nested scroller inside the main chat pane) keep 8px.
+ *
+ * Every scroll container picks one of four strategies:
+ * - `hm-scroll-reserve`: stable gutter for content that changes while open
+ *   and keeps scrolling (streaming, async loads, queues).
+ * - `hm-scroll-center`: the same, on both inline edges, for centered content
+ *   whose optical centre must not move when the bar appears.
+ * - `hm-scroll-auto`: no reserved gutter for content fixed when it opens
+ *   (fixed menus, dialogs, summaries, empty states) and for filtering popover
+ *   lists, which collapse below the fold and would otherwise keep an empty
+ *   column.
+ * - `hm-scroll-hidden`: scrollable, but the bar stays invisible (tab strips).
+ *
+ * `hm-scroll` itself only owns overflow; the gutter classes below are the only
+ * declarations of `scrollbar-gutter` outside the auto-only menu rules and the
+ * phone shell exception.
+ * Horizontal-only scrollers are always `auto`: a vertical gutter on a
+ * horizontal strip would shave the content for a bar that never appears.
+ */
+.hm-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+/* Containment is the default because overlays (menus, popovers, the sidebar)
+   sit above content that must not move when the overlay reaches its end. A
+   scroller that lives inside a longer flow — the transcript's capped run body,
+   an approval plan — instead hands the wheel back to the flow at an edge, so
+   reaching the end of the short box never traps the scroll. */
+.hm-scroll-chain {
+  overscroll-behavior: auto;
+}
+
+.hm-scroll-both {
+  overflow: auto;
+}
+
+.hm-scroll-reserve {
+  scrollbar-gutter: stable;
+}
+
+.hm-scroll-center {
+  scrollbar-gutter: stable both-edges;
+}
+
+.hm-scroll-auto {
+  scrollbar-gutter: auto;
+}
+
+/* Last, so it wins if a caller combines it with a gutter class. */
+.hm-scroll-x {
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-gutter: auto;
+}
+
+.hm-scroll-hidden {
+  scrollbar-width: none;
+}
+
+.hm-scroll-hidden::-webkit-scrollbar {
+  display: none;
+}
+
+/* Fields grow while the user types, so every textarea reserves its bar. The
+   width stays in ui.css with the other slim bars. */
+textarea {
+  scrollbar-gutter: stable;
+}
+
+/* Slim surfaces use the same 8px bar as menus and text fields. The gutter
+   stays on the strategy class above, so this variant only changes the bar. */
+.hm-scroll-sm::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+.hm-scroll-sm::-webkit-scrollbar-thumb {
+  border-width: 2px;
+}
+
+/* The main chat pane is the one place with a second tier: only the transcript
+   itself (the `.messages` ScrollArea in App.tsx) is a content pane and keeps the
+   10px bar. Every box it scrolls — a capped run body, tool output, the message
+   queue, a file preview — is a nested surface and takes the slim bar. Written as
+   one pane rule, not a class on each call site, so a nested scroller added later
+   is slim without remembering to ask. */
+.chat-pane-inner :not(.messages)::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}

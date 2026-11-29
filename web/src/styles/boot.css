@@ -1,0 +1,73 @@
+/*
+ * Startup splash.
+ *
+ * The shell is already on screen; this covers the conversation column until
+ * the first sidebar rows exist. It is transparent and does not take pointer
+ * events, so the empty pane and the disabled composer stay visible and the
+ * layout does not jump when the splash leaves.
+ */
+.boot-splash {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  opacity: 1;
+  transition: opacity var(--motion-base) var(--motion-ease-move);
+}
+
+.boot-splash.leaving {
+  opacity: 0;
+}
+
+.boot-splash-inner {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.boot-splash-mark {
+  animation: boot-breathe 2s ease-in-out infinite;
+  transform-origin: center;
+  will-change: transform, opacity;
+}
+
+.boot-splash-logo {
+  display: block;
+  width: 56px;
+  height: 56px;
+  object-fit: contain;
+}
+
+.boot-splash-text {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+}
+
+@keyframes boot-breathe {
+  0%,
+  100% {
+    transform: scale(0.96);
+    opacity: 0.6;
+  }
+  50% {
+    transform: scale(1.04);
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .boot-splash {
+    transition: none;
+  }
+
+  .boot-splash-mark {
+    animation: none;
+    opacity: 1;
+  }
+}

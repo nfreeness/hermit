@@ -1,0 +1,846 @@
+/* Remote connection page. Layout and page-specific pieces only: the card
+   surface comes from `.settings-card`, buttons/fields from `controls.css`, and
+   the dialog base from `.hm-dialog`. */
+
+.remote-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+.remote-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.remote-page {
+  width: min(1040px, 100%);
+  margin: 0 auto;
+  padding: 18px var(--chat-gutter) 48px;
+}
+
+.remote-head {
+  margin-bottom: 16px;
+}
+
+.remote-subtitle {
+  margin: 5px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.remote-title {
+  margin: 0;
+  font-size: var(--text-title);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+
+/* ------------------------------- layout --------------------------------- */
+
+/* Desktop first: the state and devices keep one reading column, the evidence
+   sits beside them and stays in view while the list scrolls. */
+.remote-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 320px;
+  gap: 24px;
+  align-items: start;
+}
+
+.remote-main {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  min-width: 0;
+}
+
+.remote-aside {
+  position: sticky;
+  top: 18px;
+  min-width: 0;
+}
+
+@media (max-width: 959px) {
+  .remote-layout {
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 16px;
+  }
+
+  .remote-aside {
+    position: static;
+    width: 100%;
+  }
+}
+
+.remote-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ------------------------------ status ---------------------------------- */
+
+.remote-status {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px;
+  overflow: visible;
+}
+
+.remote-status-main {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.remote-status-line {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.remote-status-title {
+  font-size: var(--text-md);
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.remote-status-detail,
+.remote-status-note {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.remote-status-note {
+  color: var(--text-tertiary);
+}
+
+.remote-status-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+}
+
+.remote-dot {
+  width: 8px;
+  height: 8px;
+  flex: 0 0 auto;
+  border-radius: var(--radius-circle);
+  background: var(--text-tertiary);
+}
+
+.remote-dot[data-tone='success'] {
+  background: var(--success);
+}
+
+.remote-dot[data-tone='warning'] {
+  background: var(--warning);
+}
+
+.remote-dot[data-tone='danger'] {
+  background: var(--danger);
+}
+
+/* A backgrounded phone still holds its socket: hollow means online but not in
+   front, solid means the page is visible. */
+.remote-dot[data-tone='background'] {
+  background: transparent;
+  box-shadow: inset 0 0 0 1.5px var(--success);
+}
+
+.remote-address {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.remote-address code {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: calc(12px * var(--code-scale));
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: all;
+}
+
+.remote-address .message-action {
+  flex: 0 0 auto;
+}
+
+.remote-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-hover);
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 550;
+  letter-spacing: 0.04em;
+}
+
+.remote-chip.secure {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+/* The one fix in a blocked state: command first, note last. */
+.remote-command-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-top: 2px;
+}
+
+.remote-command {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+  padding: 7px 10px;
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: calc(11.5px * var(--code-scale));
+  line-height: 1.5;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.remote-command-note {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+/* ------------------------------ devices --------------------------------- */
+
+.remote-devices-section {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.remote-section-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 32px;
+  margin-bottom: 8px;
+}
+
+.remote-section-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.remote-count {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.remote-section-head > .btn:last-child {
+  margin-left: auto;
+}
+
+.remote-section-head .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.remote-devices {
+  padding: 0;
+  overflow: hidden;
+}
+
+.remote-device {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 54px;
+  padding: 9px 14px;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.remote-device:last-child {
+  border-bottom: 0;
+}
+
+.remote-device:hover {
+  background: var(--surface-hover);
+}
+
+.remote-device[data-flash='true'] {
+  animation: remote-device-flash 1.8s var(--motion-ease-out);
+}
+
+@keyframes remote-device-flash {
+  0%,
+  35% {
+    background: var(--success-soft);
+  }
+  100% {
+    background: transparent;
+  }
+}
+
+.remote-device-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.remote-device-name {
+  overflow: hidden;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 550;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-device-meta {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.remote-device-state {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.remote-device-actions {
+  display: flex;
+  gap: 2px;
+  flex: 0 0 auto;
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--motion-ease-move);
+}
+
+.remote-device:hover .remote-device-actions,
+.remote-device:focus-within .remote-device-actions {
+  opacity: 1;
+}
+
+.remote-device-actions .btn-icon {
+  color: var(--text-tertiary);
+}
+
+.remote-device-actions .remote-revoke:hover {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.remote-device-form {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.remote-device-form .hm-input {
+  max-width: 220px;
+  height: 28px;
+}
+
+.remote-empty {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 16px 14px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.remote-empty .btn {
+  margin-left: auto;
+}
+
+.remote-empty-note {
+  margin-left: auto;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+}
+
+.remote-device-error {
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+.remote-device-error .remote-device-text {
+  color: var(--text-secondary);
+}
+
+.remote-device-error .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+}
+
+/* ------------------------------ network --------------------------------- */
+
+.remote-network-section {
+  min-width: 0;
+}
+
+.remote-network-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.remote-network {
+  padding: 0 14px 10px;
+  overflow: hidden;
+}
+
+.remote-network-empty {
+  display: block;
+  padding: 12px 0;
+}
+
+.remote-network-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 7px 0;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.remote-network-row:last-child {
+  border-bottom: 0;
+}
+
+.remote-network-label {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.remote-network-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-primary);
+  font-size: var(--text-xs);
+}
+
+.remote-network-value {
+  min-width: 0;
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  text-align: right;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.remote-network-value.is-muted {
+  color: var(--text-tertiary);
+  font-family: inherit;
+}
+
+.remote-network-note {
+  margin: 8px 0 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  line-height: 1.5;
+}
+
+/* ------------------------------- phone ---------------------------------- */
+
+.remote-phone {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.remote-phone-card {
+  padding: 16px;
+}
+
+.remote-phone-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.remote-phone-meta {
+  margin: 4px 0 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.remote-phone-note {
+  margin: 14px 0 0;
+  padding-top: 12px;
+  border-top: var(--line-width) solid var(--border-default);
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.remote-phone-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 14px;
+}
+
+.remote-phone-error {
+  margin: 12px 0 0;
+  color: var(--danger);
+  font-size: var(--text-sm);
+}
+
+/* ------------------------------ pairing --------------------------------- */
+
+.remote-pair-scrim {
+  z-index: 90;
+}
+
+.remote-pair-scrim.is-closing {
+  animation: remote-scrim-out var(--motion-fast) linear forwards;
+}
+
+.remote-pair-dialog {
+  width: min(560px, 100%);
+  max-height: min(92dvh, 720px);
+  padding: 16px 18px 18px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--dialog-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-dialog);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: remote-dialog-in var(--motion-base) var(--motion-ease-out);
+}
+
+.remote-pair-dialog.is-closing {
+  animation: remote-dialog-out var(--motion-fast) var(--motion-ease-move) forwards;
+}
+
+@keyframes remote-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.985);
+  }
+}
+
+@keyframes remote-dialog-out {
+  to {
+    opacity: 0;
+    transform: translateY(4px) scale(0.985);
+  }
+}
+
+@keyframes remote-scrim-out {
+  to {
+    opacity: 0;
+  }
+}
+
+.remote-pair-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 14px;
+}
+
+.remote-pair-head h2 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  font-weight: 600;
+}
+
+.remote-pair-body {
+  display: flex;
+  align-items: center;
+  gap: 20px;
+  min-height: 232px;
+}
+
+.remote-pair-qr {
+  flex: 0 0 auto;
+}
+
+.remote-pair-qr canvas {
+  display: block;
+  width: 216px;
+  height: 216px;
+  border-radius: var(--radius-control);
+}
+
+.remote-pair-info {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.remote-pair-code {
+  color: var(--text-primary);
+  font-family: var(--mono);
+  font-size: calc(30px * var(--ui-scale));
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.2em;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.remote-pair-code.is-expired {
+  color: var(--text-tertiary);
+}
+
+.remote-pair-progress {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-hover);
+  overflow: hidden;
+}
+
+.remote-pair-progress span {
+  display: block;
+  height: 100%;
+  background: var(--accent);
+  transition: width 1s linear;
+}
+
+.remote-pair-note {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.remote-pair-warn {
+  margin: 0;
+  color: var(--warning);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.remote-pair-error {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 0 6px;
+}
+
+.remote-pair-error-title {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 550;
+}
+
+.remote-pair-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.remote-pair-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.remote-pair-success {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  min-height: 232px;
+  color: var(--success);
+}
+
+.remote-pair-success p {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+}
+
+.remote-pair-success svg {
+  animation: remote-success-pop var(--motion-base) var(--motion-ease-out);
+}
+
+@keyframes remote-success-pop {
+  from {
+    opacity: 0;
+    transform: scale(0.6);
+  }
+}
+
+/* ------------------------------ skeleton -------------------------------- */
+
+.remote-skeleton-line {
+  display: block;
+  height: 11px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-hover);
+  animation: remote-skeleton-pulse 1.4s ease-in-out infinite;
+}
+
+.remote-skeleton-line.w-20 {
+  width: 20%;
+}
+
+.remote-skeleton-line.w-25 {
+  width: 25%;
+}
+
+.remote-skeleton-line.w-30 {
+  width: 30%;
+}
+
+.remote-skeleton-line.w-35 {
+  width: 35%;
+}
+
+.remote-skeleton-line.w-40 {
+  width: 40%;
+}
+
+.remote-skeleton-line.w-45 {
+  width: 45%;
+}
+
+.remote-skeleton-line.w-60 {
+  width: 60%;
+}
+
+@keyframes remote-skeleton-pulse {
+  50% {
+    opacity: 0.5;
+  }
+}
+
+.remote-spin {
+  animation: spin 0.9s linear infinite;
+}
+
+@media (max-width: 760px) {
+  .remote-page {
+    padding: 14px var(--chat-gutter) 40px;
+  }
+
+  .remote-status {
+    flex-direction: column;
+  }
+
+  .remote-status-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .remote-command-row {
+    flex-wrap: wrap;
+  }
+
+  .remote-command {
+    flex-basis: 100%;
+  }
+
+  .remote-command-note {
+    margin-left: 2px;
+  }
+
+  .remote-device-actions {
+    opacity: 1;
+  }
+
+  .remote-pair-body {
+    flex-direction: column;
+    align-items: flex-start;
+    min-height: 0;
+  }
+
+  .remote-pair-qr canvas {
+    width: 180px;
+    height: 180px;
+  }
+
+  .remote-pair-code {
+    font-size: calc(26px * var(--ui-scale));
+  }
+
+  .remote-pair-success {
+    min-height: 180px;
+  }
+}
+
+@media (pointer: coarse) {
+  .remote-device {
+    min-height: 58px;
+  }
+
+  .remote-device-actions {
+    opacity: 1;
+  }
+}
+
+/* The hook already removes the wait for reduced motion; these are the explicit
+   keyframes and the spinner, which `--motion-*` does not reach. The flash keeps
+   its background for the two seconds the hook holds `data-flash`. */
+@media (prefers-reduced-motion: reduce) {
+  .remote-device[data-flash='true'] {
+    background: var(--success-soft);
+    animation: none;
+  }
+
+  .remote-skeleton-line,
+  .remote-spin,
+  .remote-pair-success svg,
+  .remote-pair-dialog,
+  .remote-pair-dialog.is-closing,
+  .remote-pair-scrim.is-closing {
+    animation: none;
+  }
+
+  .remote-pair-progress span,
+  .remote-device-actions {
+    transition: none;
+  }
+}

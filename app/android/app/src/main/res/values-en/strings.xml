@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit</string>
+
+    <!-- Connect -->
+    <string name="connect_title">Connect to Hermit</string>
+    <string name="connect_active_server">Current server · %1$s</string>
+    <string name="connect_scan_hint">Scan the pairing QR code on your computer.</string>
+    <string name="connect_scan_action">Scan to connect</string>
+    <string name="connect_change_server_action">Scan to change server</string>
+    <string name="connect_footnote">Open Remote access in Hermit on your computer, choose Pair device, then scan the QR code with your phone. You can also choose a QR image from your album.\nRelease builds connect over HTTPS only. LAN HTTP is available in debug builds.</string>
+    <string name="connect_invalid_qr">This QR code is not a Hermit pairing code</string>
+    <string name="connect_wrong_server">This QR code is for a different server (release builds use HTTPS on port 443)</string>
+    <string name="connect_checking_current">Checking the current server…</string>
+    <string name="connect_current_ok">Current server is reachable</string>
+    <string name="connect_current_failed">Current server is unavailable: %1$s</string>
+    <string name="connect_pairing">Connecting…</string>
+    <string name="connect_retry">Retry</string>
+    <string name="connect_failed">Connection failed</string>
+    <string name="connect_pair_invalid">This pairing code is invalid or expired. Scan the QR code on your computer again</string>
+    <string name="connect_pair_secret_required">Scan the QR code on your computer again</string>
+    <string name="connect_pair_device_limit">The device limit is reached. Remove an unused device on the computer first</string>
+    <string name="connect_pair_save_failed">Could not save this device. Try again shortly</string>
+    <string name="connect_pair_bad_response">The server returned an unrecognized pairing result</string>
+    <string name="connect_pair_bad_request">The server rejected the pairing request. Scan again</string>
+
+    <!-- Scanner -->
+    <string name="scanner_title">Scan pairing QR code</string>
+    <string name="scanner_hint">Point the camera at the QR code on your computer</string>
+    <string name="scanner_library">Choose from library</string>
+    <string name="scanner_decoding">Reading the image…</string>
+    <string name="scanner_no_qr_in_image">No QR code found in that image</string>
+    <string name="scanner_cancel">Cancel</string>
+    <string name="scanner_camera_failed">Could not start the camera: %1$s</string>
+    <string name="scanner_camera_unknown">unknown reason</string>
+    <string name="scanner_permission_required">Camera access is required to scan</string>
+
+    <!-- WebView -->
+    <string name="web_load_failed">Page failed to load</string>
+    <string name="web_renderer_crashed">The page renderer crashed repeatedly. Try again</string>
+    <string name="web_retry">Retry</string>
+    <string name="web_change_server">Change server</string>
+    <string name="web_back_to_exit">Press back again to exit</string>
+
+    <!-- Server probe -->
+    <string name="server_host_not_found">Cannot find the server. Check that the computer is online</string>
+    <string name="server_timeout">Connection timed out. Check the computer and network</string>
+    <string name="server_unreachable">Cannot connect. Check that the computer is online</string>
+    <string name="server_tls_failed">TLS certificate check failed: %1$s</string>
+    <string name="server_tls_unavailable">could not establish a secure connection</string>
+    <string name="server_connection_failed">Connection failed</string>
+    <string name="server_rejected">The server rejected this connection (%1$d). Try again or check the address</string>
+    <string name="server_not_hermit">This address is not a Hermit server (404)</string>
+    <string name="server_unavailable">The server is temporarily unavailable (%1$d)</string>
+    <string name="server_status">The server returned %1$d. Try again</string>
+</resources>

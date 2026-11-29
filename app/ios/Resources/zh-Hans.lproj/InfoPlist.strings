@@ -1,0 +1,2 @@
+"NSCameraUsageDescription" = "扫描 Hermit 配对二维码需要相机权限。";
+"NSLocalNetworkUsageDescription" = "调试时连接局域网内的 Hermit 电脑。";

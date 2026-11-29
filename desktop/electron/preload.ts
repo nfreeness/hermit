@@ -1,0 +1,89 @@
+import { contextBridge, ipcRenderer } from 'electron';
+
+/**
+ * The key the page authenticates with. Main reads it from the server's state
+ * file; the page gets it here instead of from the window URL or localStorage,
+ * so a window URL/history never carries a long-lived credential.
+ *
+ * `sendSync` is the only synchronous bridge available, and the page's API
+ * client reads the key synchronously. The first read happens once at preload
+ * time; `refreshToken` re-reads after a rotation.
+ */
+function readToken(refresh = false): string {
+  try {
+    const value = ipcRenderer.sendSync(refresh ? 'hermit:refresh-token' : 'hermit:get-token');
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+let token = readToken();
+
+/**
+ * The renderer's only native surface.
+ *
+ * The page is ordinary web code and must keep working in a browser, so this
+ * bridge is additive: native notifications (which focus the window and route
+ * the click), the Dock badge, menu commands, and the key handoff. No
+ * filesystem, no shell, no node — those stay in the local server, which is the
+ * single execution point.
+ */
+contextBridge.exposeInMainWorld('hermitDesktop', {
+  platform: process.platform,
+  /** False for secondary windows: automatic dialogs stay in the main window. */
+  isPrimaryWindow: process.argv.includes('--hermit-primary'),
+  /** The current key, from main's view of the server's state file. */
+  getToken: (): string => token,
+  /** Read the state file again; a token rotation replaced the value there. */
+  refreshToken: (): string => {
+    token = readToken(true);
+    return token;
+  },
+  notify: (payload: unknown) => ipcRenderer.invoke('hermit:notify', payload),
+  /** Open the OS notification settings panel (macOS / Windows). */
+  openNotificationSettings: (): Promise<boolean> => ipcRenderer.invoke('hermit:open-notification-settings'),
+  /** Open another window on a conversation, or a fresh chat when null. */
+  openWindow: (sessionId: unknown) => ipcRenderer.invoke('hermit:open-window', sessionId),
+  /** Which conversation and view this window shows; main uses the URL first. */
+  reportSession: (sessionId: unknown, view: unknown) => ipcRenderer.send('hermit:window-session', { sessionId, view }),
+  /** The renderer's IPC listeners are installed; flush queued commands. */
+  ready: () => ipcRenderer.send('hermit:renderer-ready'),
+  /** Keep native menus and dialogs in the language the renderer is showing. */
+  setLocale: (locale: unknown) => ipcRenderer.send('hermit:set-locale', locale),
+  setBadge: (count: unknown) => ipcRenderer.invoke('hermit:set-badge', count),
+  setTitleBarOverlay: (options: unknown) => ipcRenderer.invoke('hermit:set-titlebar-overlay', options),
+  /** Native folder chooser; resolves the absolute path, or null if cancelled. */
+  pickDirectory: (): Promise<string | null> => ipcRenderer.invoke('hermit:pick-directory'),
+  /**
+   * Application updates. The renderer sees a presentation only; the main
+   * process owns the feed, the downloaded package and the install handshake.
+   */
+  update: {
+    getState: (): Promise<unknown> => ipcRenderer.invoke('hermit:update-get'),
+    check: (): Promise<unknown> => ipcRenderer.invoke('hermit:update-check'),
+    download: (): Promise<unknown> => ipcRenderer.invoke('hermit:update-download'),
+    install: (): Promise<unknown> => ipcRenderer.invoke('hermit:update-install'),
+    onState: (listener: (state: unknown) => void): (() => void) => {
+      const handler = (_event: Electron.IpcRendererEvent, state: unknown) => listener(state);
+      ipcRenderer.on('hermit:update-state', handler);
+      return () => ipcRenderer.removeListener('hermit:update-state', handler);
+    },
+  },
+  /** Release notes for the version that replaced the last one the user ran. */
+  whatsNew: {
+    get: (): Promise<unknown> => ipcRenderer.invoke('hermit:whats-new-get'),
+    dismiss: (): Promise<void> => ipcRenderer.invoke('hermit:whats-new-dismiss'),
+  },
+  onOpenSession: (listener: (sessionId: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, sessionId: string) => listener(sessionId);
+    ipcRenderer.on('hermit:open-session', handler);
+    return () => ipcRenderer.removeListener('hermit:open-session', handler);
+  },
+  /** The main process sends only the command name; see `sendCommand`. */
+  onCommand: (listener: (command: string) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, command: string) => listener(command);
+    ipcRenderer.on('hermit:command', handler);
+    return () => ipcRenderer.removeListener('hermit:command', handler);
+  },
+});

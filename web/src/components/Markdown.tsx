@@ -1,0 +1,353 @@
+import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState } from 'react';
+import type { ComponentProps, ReactNode } from 'react';
+import ReactMarkdown, { type Components, type Options, defaultUrlTransform } from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import { SESSION_REFERENCE_SCHEME } from '@hermit/protocol/session-reference';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { parseFileLink, remarkLocalFileLinks } from '../utils/file-links';
+import { sessionHrefTarget, remarkSessionReferenceMentions } from '../utils/session-links';
+import { CheckIcon, CopyIcon } from './Icons';
+import { SessionReferenceChip, type SessionOpenHandler } from './ui/SessionReference';
+import { Tip } from './ui/Tooltip';
+import { t } from '@lingui/core/macro';
+import { useOptionalLocale } from '../i18n/LocaleProvider';
+
+/**
+ * Open a path Claude Code linked from prose (`config.ts:311`). The default is
+ * the workbench preview, which keeps the conversation in place and can select
+ * the linked line; `preferExternal` (a modifier-click) hands the file to the
+ * host's default application instead.
+ */
+export type FileLinkHandler = (path: string, line?: number, preferExternal?: boolean) => void;
+
+/**
+ * The context-menu counterpart of `FileLinkHandler`: a right-click opens a
+ * small menu beside the pointer. Point is in viewport coordinates so the menu
+ * can be portalled next to the cursor.
+ */
+export type FileMenuHandler = (path: string, line: number | undefined, point: { x: number; y: number }) => void;
+
+const FileLinkContext = createContext<FileLinkHandler | null>(null);
+
+const FileMenuContext = createContext<FileMenuHandler | null>(null);
+
+const SessionLinkContext = createContext<SessionOpenHandler | null>(null);
+
+/**
+ * Handlers for the links this app renders itself: a file path opens in the
+ * editor or the host's default app, a conversation opens in the workbench.
+ * One provider owns both so the transcript keeps a single wrapper; without it
+ * (the static HTML export) those links render as plain text.
+ */
+export function ProseLinkProvider({
+  onFile,
+  onFileMenu,
+  onSession,
+  children,
+}: {
+  onFile: FileLinkHandler;
+  onFileMenu?: FileMenuHandler;
+  onSession?: SessionOpenHandler;
+  children: ReactNode;
+}) {
+  return (
+    <FileLinkContext.Provider value={onFile}>
+      <FileMenuContext.Provider value={onFileMenu ?? null}>
+        <SessionLinkContext.Provider value={onSession ?? null}>{children}</SessionLinkContext.Provider>
+      </FileMenuContext.Provider>
+    </FileLinkContext.Provider>
+  );
+}
+
+/**
+ * GFM table → TSV. Tab-separated rows are what spreadsheet apps expect from a
+ * paste, and they keep the cell structure that plain text would lose. Cell
+ * newlines collapse to spaces so one cell cannot break the row.
+ */
+export function tableToTsv(table: HTMLTableElement): string {
+  const rows = Array.from(table.querySelectorAll('tr'));
+  if (rows.length === 0) return '';
+  return rows
+    .map((row) =>
+      Array.from(row.querySelectorAll('th, td'))
+        .map((cell) => {
+          const node = cell as HTMLElement;
+          return (node.innerText || node.textContent || '').replace(/\s*\n\s*/g, ' ').trim();
+        })
+        .join('\t'),
+    )
+    .join('\n');
+}
+
+/**
+ * The copy affordance shared by code blocks and tables. It sits in the block's
+ * top-right corner and only materialises on hover or keyboard focus, so the
+ * reading surface stays clean. Touch screens have no hover, so it stays
+ * visible there; the tooltip carries the action name.
+ */
+function BlockCopyButton({ getText, label }: { getText: () => string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<number | null>(null);
+
+  useEffect(
+    () => () => {
+      if (timer.current !== null) window.clearTimeout(timer.current);
+    },
+    [],
+  );
+
+  const copy = () => {
+    const text = getText();
+    if (!text) return;
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
+      setCopied(true);
+      if (timer.current !== null) window.clearTimeout(timer.current);
+      timer.current = window.setTimeout(() => {
+        setCopied(false);
+        timer.current = null;
+      }, 1500);
+    });
+  };
+
+  return (
+    <Tip text={copied ? t`已复制` : label} side="top">
+      <button
+        type="button"
+        className="btn-icon is-compact md-block-copy"
+        aria-label={copied ? t`已复制` : label}
+        onClick={copy}
+      >
+        {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+      </button>
+    </Tip>
+  );
+}
+
+/**
+ * A fenced code block keeps its own wrapper so the copy button can sit outside
+ * the `<pre>` scroll container: inside it, the button would scroll with long
+ * lines and get clipped by the overflow.
+ */
+function CopyablePre({ node: _node, children, ...props }: ComponentProps<'pre'> & { node?: unknown }) {
+  const ref = useRef<HTMLPreElement>(null);
+  return (
+    <div className="md-block md-code-block">
+      <pre ref={ref} {...props}>
+        {children}
+      </pre>
+      <BlockCopyButton
+        label={t`复制代码`}
+        getText={() => {
+          const node = ref.current;
+          return node ? node.innerText || node.textContent || '' : '';
+        }}
+      />
+    </div>
+  );
+}
+
+/**
+ * Tables get the same wrapper for the same reason: the toolbar must not scroll
+ * with a wide table. The table stays full-width; long cells wrap because the
+ * reading column already sets `overflow-wrap: anywhere`.
+ */
+function CopyableTable({ node: _node, children, ...props }: ComponentProps<'table'> & { node?: unknown }) {
+  const ref = useRef<HTMLTableElement>(null);
+  return (
+    <div className="md-block md-table-block">
+      <div className="md-table-scroll">
+        <table ref={ref} {...props}>
+          {children}
+        </table>
+      </div>
+      <BlockCopyButton label={t`复制表格`} getText={() => (ref.current ? tableToTsv(ref.current) : '')} />
+    </div>
+  );
+}
+
+type RehypePlugins = NonNullable<Options['rehypePlugins']>;
+
+/**
+ * Syntax highlighting is ~54 KB gzipped and every message row would otherwise
+ * wait for it before painting. Load it once on the first markdown render and
+ * swap it in: code is readable immediately, highlighted a moment later. A
+ * failed load leaves plain code, which is the same thing a missing language
+ * does.
+ */
+let highlightPlugins: RehypePlugins | null = null;
+let highlightLoading: Promise<void> | null = null;
+
+function loadHighlightPlugins(): Promise<void> {
+  if (!highlightLoading) {
+    highlightLoading = import('rehype-highlight')
+      .then((module) => {
+        highlightPlugins = [[module.default, { detect: false, ignoreMissing: true }]];
+      })
+      .catch(() => {
+        highlightPlugins = [];
+      });
+  }
+  return highlightLoading;
+}
+
+/**
+ * The HTML export renders markdown with `renderToStaticMarkup`, which runs no
+ * effects. Awaiting the shared load there keeps an export taken before any
+ * transcript rendered from silently dropping highlighting.
+ */
+export function ensureHighlightPlugins(): Promise<RehypePlugins> {
+  if (highlightPlugins) return Promise.resolve(highlightPlugins);
+  return loadHighlightPlugins().then(() => highlightPlugins ?? []);
+}
+
+function useHighlightPlugins(): RehypePlugins | undefined {
+  const [plugins, setPlugins] = useState<RehypePlugins | undefined>(highlightPlugins ?? undefined);
+  useEffect(() => {
+    if (plugins) return;
+    let cancelled = false;
+    void loadHighlightPlugins().then(() => {
+      if (!cancelled) setPlugins(highlightPlugins ?? undefined);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [plugins]);
+  return plugins;
+}
+
+/**
+ * Keep a local file destination intact. The default transform blanks any
+ * destination whose scheme is not web-safe, which would erase `file://` and
+ * Windows drive paths before the click handler could parse them. Markdown
+ * percent-encodes backslashes (`C:%5CUsers%5Cme`), so a decoded second look
+ * is what recognizes a Windows path; the decoded spelling is returned so the
+ * click handler receives the path the server can resolve.
+ */
+function urlTransform(url: string, key: string): string {
+  if (key !== 'href') return defaultUrlTransform(url);
+  // Our own mention URI is a destination the transcript renders itself, not a
+  // protocol the browser should ever see.
+  if (url.startsWith(SESSION_REFERENCE_SCHEME)) return url;
+  if (parseFileLink(url)) return url;
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(url);
+  } catch {
+    return defaultUrlTransform(url);
+  }
+  return parseFileLink(decoded) ? decoded : defaultUrlTransform(url);
+}
+
+/** Link text, which names the conversation a mention points at. */
+function nodeText(children: ReactNode): string {
+  if (typeof children === 'string') return children;
+  if (typeof children === 'number') return String(children);
+  if (Array.isArray(children)) return children.map((child) => nodeText(child)).join('');
+  if (isValidElement<{ children?: ReactNode }>(children)) return nodeText(children.props.children);
+  return '';
+}
+
+/**
+ * Parsing markdown is the expensive part of a transcript row, and the text is
+ * the whole input: memo keeps an unchanged paragraph from being reparsed when
+ * its turn re-renders (a sibling tool run finishing, a footer action).
+ *
+ * `copyBlocks` is opt-in: the transcript shows the hover copy buttons, while
+ * static surfaces (the HTML export) and read-only previews keep the plain
+ * rendering.
+ */
+export const Markdown = memo(function Markdown({ text, copyBlocks = false }: { text: string; copyBlocks?: boolean }) {
+  // The transcript re-renders on a language switch; the static HTML export
+  // renders outside the provider and has no switch to follow.
+  useOptionalLocale();
+  const rehypePlugins = useHighlightPlugins();
+  const onFileLink = useContext(FileLinkContext);
+  const onFileMenu = useContext(FileMenuContext);
+  const onSessionLink = useContext(SessionLinkContext);
+  const components: Components = {
+    a: ({ node: _node, href, onClick, children, ...props }) => {
+      // A `/session/<id>` path also looks like an absolute file path, so the
+      // conversation destinations are classified before file links.
+      const session = sessionHrefTarget(href);
+      if (session?.kind === 'anchor') return <>{children}</>;
+      if (session?.kind === 'mention') {
+        const label = nodeText(children).trim().replace(/^@/u, '') || session.sessionId;
+        return <SessionReferenceChip label={label} sessionId={session.sessionId} onOpen={onSessionLink ?? undefined} />;
+      }
+      if (session?.kind === 'route') {
+        if (!onSessionLink) return <>{children}</>;
+        const open = onSessionLink;
+        return (
+          <a
+            {...props}
+            href={href}
+            onClick={(event) => {
+              onClick?.(event);
+              if (event.defaultPrevented) return;
+              event.preventDefault();
+              open(session.sessionId);
+            }}
+          >
+            {children}
+          </a>
+        );
+      }
+      const target = onFileLink ? parseFileLink(href) : null;
+      if (target && onFileLink) {
+        const open = onFileLink;
+        const menu = onFileMenu;
+        return (
+          <a
+            {...props}
+            href={href}
+            onClick={(event) => {
+              onClick?.(event);
+              if (event.defaultPrevented) return;
+              event.preventDefault();
+              open(target.path, target.line, event.metaKey || event.altKey || event.ctrlKey);
+            }}
+            // The menu carries actions a click cannot express (show in the file
+            // manager, copy the resolved path); without a handler the link keeps
+            // the browser's own menu, so text selection stays available.
+            onContextMenu={
+              menu
+                ? (event) => {
+                    event.preventDefault();
+                    menu(target.path, target.line, { x: event.clientX, y: event.clientY });
+                  }
+                : undefined
+            }
+          >
+            {children}
+          </a>
+        );
+      }
+      return (
+        <a {...props} href={href} target="_blank" rel="noreferrer noopener">
+          {children}
+        </a>
+      );
+    },
+  };
+  if (copyBlocks) {
+    components.pre = CopyablePre;
+    components.table = CopyableTable;
+  }
+  return (
+    <div className="markdown">
+      <ReactMarkdown
+        remarkPlugins={
+          onFileLink
+            ? [remarkGfm, remarkLocalFileLinks, remarkSessionReferenceMentions]
+            : [remarkGfm, remarkSessionReferenceMentions]
+        }
+        rehypePlugins={rehypePlugins}
+        urlTransform={urlTransform}
+        components={components}
+      >
+        {text}
+      </ReactMarkdown>
+    </div>
+  );
+});

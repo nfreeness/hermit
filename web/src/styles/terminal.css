@@ -1,0 +1,169 @@
+/* Bottom terminal: real PTY over /ws/term. */
+
+.terminal-panel {
+  flex: 0 0 var(--term-height);
+  height: var(--term-height);
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--term-bg);
+  border-top: var(--line-width) solid var(--border);
+  overflow: hidden;
+}
+
+/* Tighter than the right workbench's strip: the band is the 30px tab plus 2px
+   above and below it (plus the hairline). The surface follows .rsb-tabbar,
+   but the right inset is tighter so the collapse button sits closer to the
+   edge; the bottom panel has no header button to line up with. */
+.terminal-bar {
+  flex: 0 0 35px;
+  height: 35px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 8px;
+  border-bottom: var(--line-width) solid var(--hairline);
+  background: var(--bg);
+}
+
+.terminal-tabs {
+  /* Content width, shrinkable, so the "+" stays next to the last pill. */
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+}
+
+/* Look and behaviour come from .hm-tab (tabs.css, shared with the right
+   workbench); the strip only sets the width floor. No max-width: the pill takes
+   the room its title needs and shrinks only when the tabs no longer fit. */
+.terminal-tab {
+  min-width: 64px;
+}
+
+.term-dot {
+  flex: 0 0 6px;
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-circle);
+  background: var(--border-strong);
+}
+
+.term-dot.on {
+  background: var(--success);
+}
+
+/* Header-sized controls (30px), same as the tab pills they sit beside. */
+.terminal-add {
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+}
+
+.terminal-actions {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.terminal-actions .btn-icon {
+  width: 30px;
+  height: 30px;
+}
+
+.terminal-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: var(--term-bg);
+}
+
+.terminal-host {
+  position: absolute;
+  inset: 0;
+  display: none;
+  padding: 4px 5px 2px 7px;
+  background: var(--term-bg);
+}
+
+.terminal-host.active {
+  display: block;
+}
+
+.terminal-host .xterm {
+  height: 100%;
+}
+
+.terminal-host .xterm-viewport {
+  background: transparent !important;
+}
+
+.terminal-host .xterm-screen {
+  height: 100%;
+}
+
+.terminal-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 22px;
+  color: var(--muted);
+  font-size: 12px;
+  text-align: center;
+}
+
+/* The shell ended but its tab stays: the scrollback is still worth reading, and
+   restarting is the obvious next move. Bottom-centre keeps the last prompt
+   visible, unlike a banner pinned to the top of the view. */
+.terminal-exited {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  padding: 4px 6px 4px 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--text-secondary);
+  font-size: 10.5px;
+  white-space: nowrap;
+  box-shadow: var(--shadow-popover);
+}
+
+.terminal-exited .btn-ghost {
+  height: 22px;
+  padding: 0 8px;
+  font-size: 10.5px;
+}
+
+.terminal-reconnect {
+  position: absolute;
+  top: 7px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 30%, var(--border));
+  border-radius: var(--radius-pill);
+  background: var(--warning-soft);
+  color: var(--warning);
+  font-size: 10.5px;
+  white-space: nowrap;
+  box-shadow: 0 3px 12px rgba(20, 20, 18, 0.08);
+}

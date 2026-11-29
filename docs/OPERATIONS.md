@@ -1,0 +1,253 @@
+# 配置与运维
+
+## 1. 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `PORT` | `8787` | 监听端口 |
+| `HOST` | `127.0.0.1`（`HERMIT_REMOTE=1` 时为 `::`） | 监听地址 |
+| `HERMIT_REMOTE` | 未设置（`pnpm dev` 固定为 `1`） | 设为 `1` 时双栈监听 `[::]`，开启远程访问 |
+| `HERMIT_ALLOWED_SOURCES` | 空 | 额外允许的来源网段（逗号分隔，如 `192.168.1.0/24`） |
+| `HERMIT_TOKEN` | 自动生成 | 访问令牌；所有接口都必需 |
+| `HERMIT_ALLOWED_ORIGINS` | 空 | 额外允许的 Origin（逗号分隔，反向代理时需要） |
+| `HERMIT_HTTPS_ORIGIN` | 自动探测 | 手动指定 HTTPS 入口（serve 名称与 MagicDNS 不一致时） |
+| `HERMIT_PUBLIC_ORIGINS` | 空 | 额外声明公网 HTTPS 入口（逗号分隔，只接受 https origin）；声明后配对强制扫码 |
+| `HERMIT_TAILSCALE_BIN` | 自动查找 | 指定 `tailscale` 可执行文件路径（桌面壳/launchd 找不到 PATH 时） |
+| `HERMIT_STATE_DIR` | `~/.hermit-ai` | 实例状态目录（token、进程、运行状态、日志） |
+| `HERMIT_DATA_DIR` | `$STATE_DIR` | 用户数据目录（项目、偏好、会话状态、附件）；dev 共用正式数据时使用 |
+| `HERMIT_CONFIG_FILE` | `$DATA_DIR/config.json` | 项目与偏好文件；可单独指向共享配置 |
+| `HERMIT_OWNER` | 未设置 | 实例归属：`desktop` / `dev` / 未设置（cli） |
+| `HERMIT_BUILD_ID` | 空 | 构建标识，桌面壳用来判断实例版本 |
+| `HERMIT_LOG_FILE` | 空 | server 日志路径（桌面壳写入 `~/.hermit-ai/logs/server.log`） |
+| `HERMIT_KEEP_AWAKE` | 未设置 | 设为 `1` 时在 macOS 上阻止空闲睡眠 |
+| `HERMIT_TERMINAL_DISABLED` | 未设置 | 设为 `1` 关闭终端 |
+| `HERMIT_TERMINAL_OWNER_GRACE_MS` | `30000` | 窗口断线后保留其终端的宽限毫秒数 |
+| `HERMIT_API_PORT` | `8787` | Vite 开发代理指向的 server 端口（仅 Web 开发/测试） |
+| `HERMIT_WEB_PORT` | `5173` | Vite 监听端口（dev 脚本使用） |
+| `HERMIT_TIME_ZONE` | 系统时区 | 费用分组、日期边界的 IANA 时区 |
+| `HERMIT_COST_WORKERS` | CPU 并行度（上限 8） | 解析 worker 数；未设置时费用索引器按可用并行度的一半（上限 4）另建池，显式设置则两个池都遵守 |
+| `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code 配置目录 |
+| `CLAUDE_BIN` | SDK 自带 | 指定 `claude` 可执行文件路径 |
+
+桌面壳相关变量（`HERMIT_DESKTOP_*`、`HERMIT_NO_DESKTOP`）见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)；e2e 专用变量（`HERMIT_E2E_*`、`HERMIT_URL`、`HERMIT_E2E_TOKEN`）见 [DEVELOPMENT.md](DEVELOPMENT.md#3-测试)。
+
+## 2. 数据位置
+
+- 会话记录：`~/.claude/projects/<项目编码>/<session-id>.jsonl`，与 Claude Code CLI 共用。
+- 应用状态：`~/.hermit-ai/`
+
+| 路径 | 内容 |
+| --- | --- |
+| `config.json` | 手动添加的项目、默认/最近模型、偏好 |
+| `system-prompts.json` | 自定义系统提示词库（0600） |
+| `prompt-bindings/` | 每个会话创建时固定的提示词元数据（0600） |
+| `prompt-blobs/` | 提示词正文，按 SHA-256 内容寻址（0600） |
+| `state.json` | 置顶、归档、会话模型、上下文快照、已确认的外部等待 episode |
+| `dev.json` | dev 实例的「共用正式环境数据」开关；正式实例忽略 |
+| `attachments/` | 按 sha256 去重的图片 |
+| `models.json` | 按 cwd 缓存的能力 |
+| `queue.json` / `runs.json` | 排队消息与活跃 run 的恢复记录 |
+| `server.json` | 当前实例的 pid、端口、归属与构建标识 |
+| `processes.json` | server 启动的 run 与终端进程面包屑 |
+| `update-state.json` | 上次展示过更新内容的版本基线 |
+| `telemetry.json` | 费用/耗时/用量汇总 |
+| `pricing.json` | 用户覆盖的模型价格 |
+| `costs/ledger.sqlite` | 费用事实与 rollup（可丢弃重建；WAL 模式，`-wal` / `-shm` 同目录） |
+| `read-model.json` | 会话列表与搜索投影（可丢弃重建；旧的 `search-index.json` 不再读写） |
+| `settings-backups/` | Claude 设置写入前备份 |
+| `logs/server.log` | 桌面壳启动的 server 日志 |
+| `token` | 本机令牌（0600） |
+| `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
+| `audit.log` / `audit.log.1` | 安全事件流水（0600） |
+
+删除会话调用 SDK 原生 `deleteSession`，只删除 `<id>.jsonl` 和 `<id>/`（含 subagents）。Claude Code 的 `file-history/`、`session-env/` 等旁路数据**不会**清理。附件按 hash 共享，也不随会话删除。
+
+### dev 与正式实例
+
+开发实例与正式实例默认互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档也各用各的。需要让 dev 直接使用正式环境的数据时，在「设置 → 通用 → 共用正式环境数据」打开开关，然后重启 dev 服务——项目、偏好、置顶/归档和附件会读写 `~/.hermit-ai`，token、进程和运行状态仍留在 `~/.hermit-ai-dev`。显式设置 `HERMIT_DATA_DIR` 时，这个开关不生效。
+
+## 3. 构建与安装
+
+```bash
+pnpm install
+pnpm start              # 构建前端并启动
+pnpm build              # 只构建 web
+```
+
+桌面打包（Electron 壳会拉起本地 server，窗口只是浏览器；开发壳只开窗口，连 `pnpm dev`）：
+
+```bash
+pnpm desktop:dev        # 只开开发壳窗口，连已在跑的 Vite
+pnpm desktop:stage      # 把 server 与 web/dist 打进可移植 stage
+pnpm desktop:dist       # 按本机架构打包、签名并公证：Hermit.app + Hermit-<arch>.dmg
+pnpm desktop:dist:arm64 # Apple Silicon 包（可在任意 Mac 上构建）
+pnpm desktop:dist:x64   # Intel 包（可在 Apple Silicon 上构建）
+pnpm desktop:dist:all   # 两个架构并行构建，web 与 Electron main 只构建一次
+pnpm desktop:dist:fast  # 本地验证用：不公证、不打 dmg，只出 Hermit.app
+pnpm desktop:dist:arm64:fast  # 同上，指定架构
+pnpm desktop:dist:x64:fast    # 同上，指定架构
+pnpm desktop:dist:all:fast    # 两个架构并行，各自的 Hermit.app 放进 dist/mac-<arch>
+pnpm desktop:release    # 发版：两个架构 + dmg + 更新 zip/blockmap + latest-mac.yml
+pnpm desktop:install    # 把打好的 App 安全替换到 /Applications
+```
+
+安装用 `desktop:install`，不要手工 `rm -rf /Applications/Hermit.app` 再复制：脚本会先用 `ps` 和 `/api/health` 确认旧实例，让 App 自己退出并停掉 server，校验签名后用同卷 rename 原子替换，最后启动并轮询健康检查。有会话在跑时默认拒绝，`--force` 才会中断；`--dry-run` 只报告会做什么。
+
+有 Developer ID 证书时用 hardened runtime 签名并公证 app 与 dmg；没有证书则退回 ad-hoc。公证凭据读 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`；缺凭据时跳过公证（`--no-notarize` 可强制跳过）。
+
+日常验证用 `*:fast` 系列（底层是 `--no-notarize --no-dmg --no-zip`）：省掉两次 Apple 提交、dmg 和更新归档的生成，产物仍是 Developer ID 签名的 `Hermit.app`，`desktop:install` 直接装它。`desktop:dist:fast` 按本机架构构建，`desktop:dist:arm64:fast` / `desktop:dist:x64:fast` 指定架构，`desktop:dist:all:fast` 两个架构并行。fast 模式不产生 dmg、更新 zip、blockmap 或 `latest-mac.yml`，也不会更新已有的这些文件；发布前必须跑 `desktop:release`，不能拿残留的更新产物发版。
+
+移动端原生壳（加载 server 的 `web/dist`，不内置 Web UI）：
+
+```bash
+pnpm app:android:install  # Android，装到已连接的 adb 设备
+pnpm app:ios              # iOS 真机 Debug 构建
+pnpm app:ios:sim          # iOS 模拟器构建
+```
+
+前置条件、签名与桥契约见 [MOBILE-APP.md](MOBILE-APP.md)。
+
+### 用自己的 Apple 账号打包
+
+官方 dmg 由维护者用自己的 Developer ID 签名并公证。其他贡献者从源码构建时使用自己的
+账号，或者不使用账号。
+
+有 Apple Developer Program 账号：
+
+1. 在 Apple Developer 后台或 Xcode 创建 “Developer ID Application” 证书，安装到登录钥匙串。
+2. 提供公证凭据，二选一：
+   - `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。`APPLE_PASSWORD` 是
+     [app-specific password](https://appleid.apple.com)，不是 Apple ID 登录密码。
+   - `APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_PATH`（App Store Connect API Key）。
+3. 运行 `pnpm desktop:dist`。
+
+脚本会自动从钥匙串里找 Developer ID 证书；有多张时用 `APPLE_SIGNING_IDENTITY` 指定。
+有证书和公证凭据才会提交 Apple 公证；缺少任一项会在日志里明确说明，并退回 ad-hoc 签名
+或跳过公证。
+
+没有账号：
+
+```bash
+pnpm desktop:dist:fast           # 只出 ad-hoc 签名的 .app，本机可直接运行
+pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
+```
+
+本地构建的 App 不受 Gatekeeper quarantine 影响，可以直接打开；把 dmg 发给别人时，对方
+需要右键打开，或执行 `xattr -dr com.apple.quarantine /Applications/Hermit.app`。分发给
+其他人才需要 Developer ID 和公证，自己使用不需要。
+
+注意：
+
+- 不要使用维护者的凭据，也不要把证书 `.p12`、app-specific password 提交到仓库。
+- 公开 dmg 的签名会显示证书持有者的名称和 Team ID，这是 Apple 签名的固有行为，不是本项目
+  额外引入的。
+- 贡献者不需要为了提 PR 公证自己的构建；PR 验证见 [CONTRIBUTING.md](../CONTRIBUTING.md#验证)。
+
+
+## 4. 排错
+
+### 终端起不来
+
+`pnpm install` 会执行 `server/scripts/fix-node-pty.mjs`，修复部分环境下 `node-pty` 预编译 `spawn-helper` 缺少执行位导致的 `posix_spawnp failed`。如果终端仍无法启动：
+
+```bash
+pnpm rebuild node-pty
+chmod +x node_modules/.pnpm/node-pty@*/node_modules/node-pty/prebuilds/*/spawn-helper
+```
+
+也可以用 `HERMIT_TERMINAL_DISABLED=1` 完全关闭终端。
+
+### 页面停在令牌输入页
+
+- 桌面应用：确认 `~/.hermit-ai/token` 存在，必要时重启应用。
+- 本机浏览器：粘贴 `~/.hermit-ai/token` 的内容；本机不提供配对入口（在本机配对会把主人钥匙换成设备钥匙）。
+- 其他设备：用手机 App 扫描电脑上的配对二维码；没有相机时在浏览器打开 `/pair` 手动输入电脑上显示的 6 位码（公网入口开启时只能扫码）。
+
+### Tailscale / HTTPS
+
+- 远程连接页会显示 Tailscale 状态、MagicDNS、HTTPS 探测结果和旧名称提示。
+- serve 规则以创建时的 MagicDNS 名为键；设备改名后需要重新执行 `tailscale serve`。
+- 只展示命令，不代改配置。
+
+### 公网入口（Funnel）
+
+- 远程连接页的网络详情有「公网入口」一行：已开启 / 无法检测 / 未开启。
+- 「无法检测」表示 `tailscale serve status --json` 读不到（CLI 不在 PATH、daemon 未运行或超时）。此时通常按公网入口仍开启处理，配对必须扫码；若 CLI 明确连不上本机 daemon 且本机已没有 tailnet 接口，则按未开启处理。探测失败但记得上次地址时，页面会保留地址并标注「当前无法确认」。修好 CLI 后重新检测即可恢复扫码配对。
+- 桌面壳和 launchd 不继承 shell PATH；需要的机器用 `HERMIT_TAILSCALE_BIN` 指定路径。
+- Funnel 443 的主机名与 MagicDNS 相同，所以在 Mac 上用该地址打开会被当成远程；本机请用 `http://localhost:8787` 或桌面 App。
+
+### 实例冲突
+
+一个状态目录只允许一个 server。启动时检查 `server.json` 并清扫上次遗留的子进程；第二个实例会拒绝启动，而不是抢端口。需要并行运行时，用不同的 `HERMIT_STATE_DIR` 和 `PORT`。
+
+### 提示词库损坏
+
+设置页会提示「提示词库已损坏」并暂停用户提示词编辑，内置的 Claude Code 默认 / 最小提示仍可选。原 `system-prompts.json` 保留不动；任何一次被拒的写入都会在同目录生成 `.corrupt-<时间戳>` 副本。修复 JSON（例如把内容改成 `{"version":1,"prompts":{}}` 从空库开始）后重启服务即可恢复编辑。已创建会话的 `prompt-bindings/` 与 `prompt-blobs/` 不受影响，继续按创建时的文本运行。如果默认仍指向已被清空的提示词，设置页会标出「当前默认（提示词已不存在）」并提示新会话实际使用 Claude Code 默认；重新选择一次即可清除。
+
+### 会话提示词绑定损坏
+
+单个 `prompt-bindings/<sessionId>.json` 损坏、或其 blob 缺失/已损坏时，该会话的发送、分叉和侧边提问都会报错，但其他会话不受影响。发送失败的错误提示带有「清除损坏的绑定」操作；也可以直接调用 `DELETE /api/sessions/<sessionId>/system-prompt-binding`。清除只删除 Hermit 的 binding（以及无其他 binding 引用时的 blob），不删除 transcript；SDK 默认会把会话首轮的提示词记录进 transcript 并在 `resume` 时原样复用，所以已经记录过提示词的老会话可能仍按记录运行——清除用于让发送恢复，不是改写会话提示词的手段。binding 目录整体不可读时报 `system_prompt_binding_corrupt`；adoption 写 binding 失败时报 `system_prompt_binding_write_failed`，服务不会把会话静默当成无绑定；写入恢复后下一次读取会重试。
+
+### 服务端重启后
+
+活跃 run 记录在 `runs.json`；重启后前端收到 `hello.interrupted`，顶部提示「上次生成因服务端重启中断」。已中断 run 中尚未写入 jsonl 的片段不做持久化，刷新后以磁盘记录为准。
+
+已知限制见 [README](../README.md#已知限制)。
+
+## 5. 版本与发版
+
+版本号的唯一事实源是根 `package.json` 的 `version`。发版时先更新它，再同步各端：
+
+```bash
+pnpm version:set 0.2.0   # 更新根版本并同步 server、desktop、Android、iOS 的展示版本
+pnpm version:set         # 按当前根版本重新同步（幂等）
+```
+
+`scripts/set-version.mjs` 会写 `server/package.json`、`desktop/package.json`、
+`app/android/app/build.gradle` 的 `versionName` 和 `app/ios/project.yml` 的
+`MARKETING_VERSION`。Android 的 `versionCode` 与 iOS 的 `CURRENT_PROJECT_VERSION` 是单调递增的
+内部构建号，不跟随 semver，发版时单独加一。
+
+`CHANGELOG.md` 记录对外变化；版本提交、打 `v*` tag 和 GitHub Release 都以它为准。桌面壳
+还会把它随包发布，升级后据此展示「更新内容」，所以当前版本的段落不能漏。0.x 阶段的
+破坏性变更走 MINOR，并在日志条目标注。
+
+### 桌面应用更新
+
+`pnpm desktop:release` 在签名、公证、staple 之后生成 Squirrel.Mac 用的
+`Hermit-<version>-<arch>-mac.zip`、对应的 `.blockmap`，并把两个架构合并成
+`desktop/dist/latest-mac.yml`。发版时把 dmg、两个 zip、blockmap 与 `latest-mac.yml` 全部上传
+到同一个 GitHub Release（tag `v<version>`，勾选 latest）；应用从
+`releases/latest/download/` 读取清单，不需要改客户端。旧 Release 不要删，差分下载要从旧 tag
+取 blockmap。检查/下载/重启的状态机、本机验收（本地 feed 与 `HERMIT_UPDATE_MOCK`）和边界见
+[DESKTOP-UPDATE.md](DESKTOP-UPDATE.md)。
+
+## 6. 开源仓库设置
+
+仓库可以在没有任何提交时先建好并完成大部分设置；`main` 的 ruleset 也可以先按分支模式建，
+required status checks 等第一次 CI 跑出结果后再补。建议的顺序：
+
+1. 新建空仓库，不勾 README、`.gitignore` 和 LICENSE。首次推送的分支会成为默认分支，
+   在 Settings → General 确认它是 `main`。
+2. 合并策略：只允许 squash，开启合并后自动删除分支。PR 标题会成为最终提交信息，
+   由 CI 的 `pr-title` job 校验。
+3. ruleset（Settings → Rules → New ruleset → New branch ruleset），目标 `main`：
+   - 禁止直接 push（Restrict pushes）；维护者需要时使用 bypass。
+   - Require a pull request before merging。单人维护时 approval 数量可以是 0；
+     开启 CODEOWNERS 审核后，外部 PR 需要维护者批准。
+   - Require status checks to pass：`verify (ubuntu-latest)`、`verify (macos-latest)`、
+     `e2e`、`pr-title`，并勾选 Require branches to be up to date。
+   - ruleset 对公开仓库免费；私有仓库需要 GitHub Pro/Team。
+4. 另建一个 tag ruleset，目标 `v*`：禁止删除和强推（non-fast-forward）。发布 tag 只增不改；
+   确实需要重打时先临时停用该 ruleset。
+5. 安全（公开仓库免费）：Settings → Code security 打开 Dependabot alerts、Secret scanning
+   和 Push protection；Security → Advisories 打开 Private vulnerability reporting。
+   `SECURITY.md` 与 Issue 模板已经指向私密报告入口。
+6. Actions：Fork pull request workflows 保持默认的「Require approval for first-time
+   contributors」。workflow 已声明 `permissions: contents: read`，不要给 fork PR 发 secret。
+7. 首次推送后，确认两个 `verify` 矩阵 job、`e2e` 和 `pr-title` 都至少跑过一次，再回到 ruleset
+   勾选 required checks。
+
+检查名必须与 `.github/workflows/ci.yml` 里的 job `name` 一致。改 job 名等于改门禁名，
+需要同步更新 ruleset 和本节。
+

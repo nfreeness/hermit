@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit Dev</string>
+
+    <string name="connect_title">Connect to Hermit Dev</string>
+    <string name="connect_footnote">Open Remote access in Hermit on your computer, choose Pair device, then scan the QR code with your phone. You can also choose a QR image from your album.\nDev builds accept both HTTPS and LAN HTTP.</string>
+</resources>

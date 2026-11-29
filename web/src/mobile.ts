@@ -1,0 +1,111 @@
+/**
+ * The narrow bridge a native shell injects before the page starts.
+ *
+ * The web app stays a normal browser app: every helper here is a no-op when
+ * `window.hermitMobile` is absent. Native owns server profiles and device
+ * tokens; the page mirrors the current origin's token into localStorage so the
+ * existing API and socket code keep working unchanged.
+ */
+export interface MobileServer {
+  origin: string;
+  label?: string;
+  paired: boolean;
+}
+
+export interface HermitMobileBridge {
+  bridgeVersion: number;
+  platform: 'ios' | 'android';
+  appVersion: string;
+  loadToken(origin: string): Promise<string | null>;
+  saveToken(origin: string, token: string): Promise<void>;
+  clearToken(origin: string): Promise<void>;
+  listServers(): Promise<MobileServer[]>;
+  setActiveServer(origin: string): Promise<void>;
+  removeServer(origin: string): Promise<void>;
+  openConnect(): Promise<void>;
+  openExternal(url: string): Promise<void>;
+  scanPairingCode(): Promise<{ text: string } | null>;
+  setTheme?(dark: boolean, background?: string): Promise<void>;
+  pageReady?(): Promise<void>;
+  onResume?(listener: () => void): () => void;
+  ping?(): Promise<{ ok: boolean }>;
+}
+
+declare global {
+  interface Window {
+    hermitMobile?: HermitMobileBridge;
+  }
+}
+
+export function getMobileBridge(): HermitMobileBridge | null {
+  if (typeof window === 'undefined') return null;
+  return window.hermitMobile ?? null;
+}
+
+export function isMobileApp(): boolean {
+  return getMobileBridge() !== null;
+}
+
+/** Mirror a token the page just accepted; native failure never blocks pairing. */
+export function saveTokenToNative(origin: string, token: string): void {
+  const bridge = getMobileBridge();
+  if (!bridge) return;
+  void bridge.saveToken(origin, token).catch(() => undefined);
+}
+
+/**
+ * Remove the shell's copy of a token. Callers that are about to leave the page
+ * should await it: cold start restores this copy, so navigating first could
+ * resurrect a token the server just revoked.
+ */
+export function clearTokenFromNative(origin: string): Promise<void> {
+  const bridge = getMobileBridge();
+  if (!bridge) return Promise.resolve();
+  return bridge.clearToken(origin).catch(() => undefined);
+}
+
+export function openMobileConnect(): void {
+  const bridge = getMobileBridge();
+  if (!bridge) return;
+  void bridge.openConnect().catch(() => undefined);
+}
+
+/**
+ * Restore the device token from Keychain/Keystore when this WebView has no
+ * token of its own (first launch, or site data was cleared). A native call
+ * that hangs must not keep the app on a blank screen, so it races a timeout.
+ */
+export async function loadNativeToken(origin: string): Promise<string | null> {
+  const bridge = getMobileBridge();
+  if (!bridge) return null;
+  const timeout = new Promise<null>((resolve) => {
+    window.setTimeout(() => resolve(null), 2000);
+  });
+  return Promise.race([bridge.loadToken(origin).catch(() => null), timeout]);
+}
+
+/**
+ * Keep Android's status-bar icons readable over the web titlebar, which can be
+ * light or dark. iOS handles this through the status-bar style itself.
+ *
+ * `background` is the resolved page colour: the Android shell paints it behind
+ * the WebView, so the first frames after a navigation (when the document has
+ * not painted yet) show the page's own paper instead of the dark window
+ * background.
+ */
+export function installMobileThemeSync(): void {
+  const bridge = getMobileBridge();
+  if (!bridge?.setTheme) return;
+  const sync = () => {
+    const root = document.documentElement;
+    const dark = root.dataset.theme === 'dark';
+    const styles = getComputedStyle(root);
+    const bg = styles.getPropertyValue('--bg').trim();
+    // Custom properties normally resolve var() here; fall back to the source
+    // token if this WebView hands back the raw `var(--surface)`.
+    const background = bg.startsWith('var(') ? styles.getPropertyValue('--surface').trim() : bg;
+    void bridge.setTheme?.(dark, background || undefined).catch(() => undefined);
+  };
+  window.addEventListener('hermit:appearance', sync);
+  window.requestAnimationFrame(sync);
+}

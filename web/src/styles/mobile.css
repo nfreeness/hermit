@@ -1,0 +1,375 @@
+/* Touch screens: drawer sidebar, full-screen workbench. Terminals live inside
+ * the workbench; there is no bottom terminal on a phone. A narrow desktop
+ * window keeps the desktop shell instead: it auto-collapses the panels (see
+ * App.tsx and layout.css) rather than becoming a phone. */
+
+@media (max-width: 860px) and (pointer: coarse) {
+  /* The narrow layout has no fixed column: every surface is the pane minus one
+     gutter, so the transcript, dock cards and composer share one edge. */
+  :root {
+    --chat-gutter: 9px;
+    --chat-dock-width: 100%;
+  }
+
+  .sidebar-resizer,
+  .right-resizer,
+  .terminal-resizer {
+    display: none;
+  }
+
+  .app-card > .sidebar {
+    position: fixed;
+    /* The drawer starts under the app bar, so its 收起主侧栏 toggle (the only
+       close control besides the scrim) stays clickable while it is open. */
+    inset: calc(var(--titlebar-height) + var(--safe-top)) auto 0 0;
+    z-index: 65;
+    width: min(310px, 86vw);
+    min-width: 0;
+    /* `height: 100%` would measure the viewport, not the space under the app
+       bar, and push the drawer's last rows past the bottom edge. */
+    height: auto;
+    flex-basis: auto;
+    transform: translateX(-102%);
+    transition: transform 0.22s cubic-bezier(0.32, 0.72, 0, 1);
+    box-shadow: none;
+  }
+
+  .app-card > .sidebar.open {
+    transform: translateX(0);
+    box-shadow: var(--shadow);
+  }
+
+  /* A phone has no fixed sidebar column to line the title up with, and the
+     card fills the window, so the bar keeps its controls and title together. */
+  .app-shell:not(.sidebar-collapsed) .workspace-header {
+    padding-left: 12px;
+  }
+
+  .app-shell:not(.sidebar-collapsed) .workspace-header.has-lead > .titlebar-lead {
+    width: auto;
+    /* A phone has no fixed column to line the trail up with, so the lead keeps
+       its flow width and the title follows it directly. */
+    margin-right: 0;
+  }
+
+  .titlebar-edge {
+    display: none;
+  }
+
+  .drawer-scrim {
+    z-index: 60;
+    /* Same top edge as the drawer: the app bar stays live above the scrim. */
+    top: calc(var(--titlebar-height) + var(--safe-top));
+  }
+
+  /* The shell is pinned to the top of the visual viewport: once a keyboard is
+     open `--app-view-height` is shorter than the layout viewport, and
+     `--app-top` carries the offset the browser applied to keep the focused
+     field visible.
+     Anchoring here keeps the header on screen instead of letting it ride above
+     the visible area with no way to scroll back. */
+  .app-shell {
+    position: fixed;
+    top: var(--app-top, 0px);
+    left: 0;
+    right: 0;
+    height: var(--app-view-height);
+    /* Landscape on a notched phone: keep the columns out from under the
+       sensor housing and the home indicator's side insets. */
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+  }
+
+  /* The drawer and the full-screen panes are fixed to the viewport, so they
+     do not inherit the shell's padding and need their own. */
+  .app-card > .sidebar {
+    padding-left: max(6px, var(--safe-left));
+    padding-right: var(--safe-right);
+    padding-bottom: calc(6px + var(--safe-bottom));
+  }
+
+  /* Settings now renders inside the card, so it is pinned to the visual
+     viewport by the shell already; only the side insets are its own. */
+  .settings-view {
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+  }
+
+  /* The rail keeps every destination reachable on phones too; the card takes
+     the rest of the window with no gutter or rounding. The phone-specific
+     bottom bar is a separate redesign. */
+  .app-card {
+    margin: 0;
+    border-radius: 0;
+    /* The card fills the window on a phone, so there is no shell under it to
+       cast a shadow onto. */
+    box-shadow: none;
+  }
+
+  .app-titlebar {
+    height: calc(var(--titlebar-height) + var(--safe-top));
+    flex-basis: calc(var(--titlebar-height) + var(--safe-top));
+    min-height: calc(var(--titlebar-height) + var(--safe-top));
+    padding-top: var(--safe-top);
+  }
+
+  /* A bar with nothing in it is window chrome and drag space. A phone has
+     neither, so a page that brings its own heading keeps only the notch inset
+     instead of paying 44px of a small screen for an empty row. The desktop
+     shell keeps the bar even when its window is zoomed narrow: that strip is
+     the only place the window can be dragged. */
+  html:not(.desktop-shell) .app-titlebar.is-empty {
+    height: var(--safe-top);
+    flex-basis: var(--safe-top);
+    min-height: var(--safe-top);
+    padding-top: 0;
+  }
+
+  .workspace {
+    height: 100%;
+  }
+
+  .workspace-header {
+    height: 100%;
+    flex-basis: auto;
+    padding-left: 8px;
+    padding-right: 8px;
+    gap: 5px;
+  }
+
+  .workspace-header .btn-icon {
+    width: 38px;
+    height: 38px;
+  }
+
+  .workspace-header .sidebar-toggle {
+    width: 40px;
+    height: 40px;
+  }
+
+  .head-title {
+    font-size: 13.5px;
+  }
+
+  .head-right {
+    gap: 2px;
+  }
+  .pending-pill {
+    height: 23px;
+    padding: 0 7px;
+    font-size: 10.4px;
+  }
+
+  /* The dock still floats over a full-height transcript here, so the bottom
+     padding must keep reserving its measured height; a flat value would let
+     the newest rows end up underneath the composer. */
+  .messages {
+    padding: 16px var(--chat-gutter) calc(var(--chat-dock-height, 0px) + 8px);
+  }
+
+  .message-nav {
+    display: none;
+  }
+
+  .message-list {
+    gap: 15px;
+    max-width: none;
+  }
+
+  .user-stack {
+    max-width: 94%;
+  }
+
+  .user-bubble {
+    max-width: 100%;
+  }
+
+  .user-image img {
+    max-width: min(180px, 48vw);
+  }
+
+  .composer-bar {
+    align-items: flex-end;
+  }
+
+  .composer-left {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .composer-right {
+    flex: 0 0 auto;
+    gap: 4px;
+  }
+
+  .model-selector {
+    max-width: 150px;
+  }
+
+  /* Fixed overlays anchor to the layout viewport, which the Android shell
+     keeps full-height under the keyboard. The IME height keeps these above
+     the keyboard; on iOS it is 0 and --app-height already did the work. */
+  .model-popover {
+    position: fixed;
+    left: 9px;
+    right: 9px;
+    bottom: calc(var(--hermit-ime, 0px) + 96px + var(--safe-bottom));
+    width: auto;
+    max-width: none;
+    max-height: 55vh;
+  }
+
+  .composer-popover {
+    position: fixed;
+    left: 9px;
+    right: 9px;
+    bottom: calc(var(--hermit-ime, 0px) + 96px + var(--safe-bottom));
+    width: auto;
+    max-width: none;
+  }
+
+  .slash-palette {
+    position: fixed;
+    left: 9px;
+    right: 9px;
+    bottom: calc(var(--hermit-ime, 0px) + 96px + var(--safe-bottom));
+    width: auto;
+    max-width: none;
+    max-height: 46vh;
+  }
+
+  .mention-panel {
+    position: fixed;
+    left: 9px;
+    right: 9px;
+    bottom: calc(var(--hermit-ime, 0px) + 96px + var(--safe-bottom));
+    width: auto;
+    max-width: none;
+    max-height: 46vh;
+  }
+
+  /* The desktop shell stacking is only there to beat the chat header; on a
+     phone the workbench is a fixed overlay and must keep ordering itself
+     against the drawer (65).
+     The panel is taken out of the flow, so the shell that used to reserve its
+     column must collapse too — otherwise opening the workbench leaves a
+     blank strip of its old width beside the chat. */
+  .right-shell.open {
+    flex-basis: 0;
+    width: 0;
+    z-index: auto;
+  }
+
+  .right-sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    /* Full-screen sheets follow the keyboard: the WebView stays full-height,
+       so `inset: 0` would put the terminal prompt under the keyboard. */
+    bottom: auto;
+    height: var(--app-view-height);
+    z-index: 45;
+    width: 100%;
+    min-width: 0;
+    flex-basis: auto;
+    border-left: 0;
+    padding-top: var(--safe-top);
+    padding-bottom: var(--safe-bottom);
+    padding-left: var(--safe-left);
+    padding-right: var(--safe-right);
+    box-shadow: var(--shadow);
+  }
+
+  .rsb-tabbar {
+    flex-basis: 42px;
+    height: 42px;
+  }
+
+  .rsb-tab {
+    min-width: 78px;
+    font-size: 12px;
+  }
+
+  /* The workbench is already a full-screen sheet on a phone. The tooltip
+     wrapper goes with the button, or its flex gap would still take space. */
+  .rsb-maximize,
+  .rsb-actions .ui-tip-item:has(.rsb-maximize) {
+    display: none;
+  }
+
+  .confirm-dialog {
+    width: 100%;
+    max-height: 88dvh;
+    overflow-y: auto;
+  }
+
+  .modal-scrim {
+    top: 0;
+    bottom: auto;
+    height: var(--app-view-height);
+    align-items: flex-end;
+    padding: 10px;
+  }
+
+  .modal-scrim.confirm-scrim {
+    place-items: center;
+    align-items: center;
+  }
+
+  .hm-toast.is-floating {
+    max-width: calc(100vw - 24px);
+  }
+
+  .welcome.chat-welcome {
+    margin-top: 8vh;
+  }
+
+  .welcome-icon {
+    width: 40px;
+    height: 40px;
+  }
+
+  .welcome h1 {
+    font-size: 19px;
+  }
+}
+
+@media (max-width: 560px) {
+  .head-right .pending-pill {
+    padding: 0 6px;
+  }
+
+  /* The chip stays one line on phones: only the condition shrinks
+     and is truncated rather than wrapped. */
+  .interaction-bar {
+    gap: 8px;
+    padding: 0 6px 0 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  .terminal-host .xterm {
+    font-size: 12px;
+  }
+
+  /* Chrome icons stay visually compact (38px header, 36px rail, 30px tab
+     strip), but the touch target is the 44px Apple/Android minimum. */
+  .workspace-header .btn-icon,
+  .rail-item,
+  .rsb-new {
+    position: relative;
+  }
+
+  .workspace-header .btn-icon::after,
+  .rail-item::after,
+  .rsb-new::after {
+    content: '';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 44px;
+    height: 44px;
+    transform: translate(-50%, -50%);
+  }
+}

@@ -1,0 +1,6 @@
+# Read by electron-updater from Contents/Resources at runtime. The page never
+# sees this file. Keep the URL in sync with update-feed.mjs (dist.mjs checks).
+provider: generic
+url: https://github.com/nfreeness/hermit/releases/latest/download/
+channel: latest
+updaterCacheDirName: hermit-desktop-updater

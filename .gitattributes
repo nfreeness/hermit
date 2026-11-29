@@ -1,0 +1,26 @@
+# 全仓以 LF 入库，检出也用 LF：跨平台贡献者的 diff、脚本 shebang 与
+# 字节级检查看到的是同一份文本。
+* text=auto eol=lf
+
+# Windows 批处理必须 CRLF；目前仓库没有 .cmd，保留约定。
+*.cmd text eol=crlf
+
+# 无扩展名的 shell 脚本（Gradle wrapper 等）显式固定 LF。
+gradlew text eol=lf
+*.sh text eol=lf
+
+# 图片、安装包与签名材料不参与文本换行转换或合并。
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.icns binary
+*.dmg binary
+*.apk binary
+*.aab binary
+*.zip binary
+*.pdf binary
+*.jks binary
+*.keystore binary

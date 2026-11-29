@@ -1,0 +1,429 @@
+/*
+ * Shared dropdown surface.
+ *
+ * Every floating option list uses the same panel, row rhythm and 8px
+ * scrollbar. The 2px gap between rows keeps hover and selected states from
+ * visually merging when the pointer moves between adjacent options. Fixed menus
+ * do not reserve a scrollbar gutter: their rows do not change while open, so a
+ * reserved column only makes the panel asymmetric.
+ */
+
+:is(
+  .ctx-menu,
+  .composer-popover,
+  .model-popover,
+  .project-popover,
+  .select-popover,
+  .slash-palette,
+  .mention-panel,
+  .rsb-new-menu
+) {
+  display: flex;
+  flex-direction: column;
+  gap: var(--menu-gap);
+  padding: var(--menu-panel-padding);
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--menu-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+}
+
+/* Both composer palettes drop in from the composer edge like the other
+   anchored menus, and scroll inside their own box: a long candidate list must
+   never paint over the composer below it. */
+.slash-palette,
+.mention-panel {
+  overflow-x: hidden;
+  overflow-y: auto;
+  animation: pop-in 0.13s var(--motion-ease-out);
+}
+
+/*
+ * One size contract for every floating surface.
+ *
+ * Placement is measured by `PopoverLayer` with floating-ui, which publishes
+ * the room left beside the anchor as `--pop-available-width/height`. A design
+ * cap therefore never wins over the visible edge: on a short window the panel
+ * shrinks and its own scroll area takes over. The fallbacks keep the same
+ * guarantee for surfaces the phone stylesheet anchors on its own.
+ */
+:is(
+  .ctx-menu,
+  .composer-popover,
+  .context-popover,
+  .model-popover,
+  .project-popover,
+  .select-popover,
+  .slash-palette,
+  .mention-panel,
+  .rsb-new-menu
+) {
+  max-width: min(var(--pop-max-width, 360px), var(--pop-available-width, calc(100vw - 16px)));
+  max-height: min(
+    var(--pop-max-height, 430px),
+    var(--pop-available-height, calc(var(--app-view-height, 100dvh) - 16px))
+  );
+  z-index: var(--pop-z, var(--z-menu));
+}
+
+.context-popover {
+  border-color: var(--border-default);
+  border-radius: var(--menu-radius);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+  color: var(--text-primary);
+}
+
+/* Keep list rows at their intrinsic height inside the scrolling flex panel. */
+:is(
+  .ctx-menu,
+  .composer-popover,
+  .model-popover,
+  .project-popover,
+  .select-popover,
+  .slash-palette,
+  .mention-panel,
+  .rsb-new-menu
+) > * {
+  flex: 0 0 auto;
+}
+
+/* Row rhythm ------------------------------------------------------------- */
+
+:is(
+  .popover-row,
+  .model-option,
+  .project-popover-item,
+  .project-popover-add,
+  .select-option,
+  .rsb-new-item,
+  .menu-row
+) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: var(--menu-item-min-height);
+  padding: var(--menu-item-padding);
+  border: 0;
+  border-radius: var(--menu-item-radius);
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  line-height: 1.4;
+  text-align: left;
+}
+
+.ctx-menu button {
+  border-radius: var(--menu-item-radius);
+  color: inherit;
+  font-size: var(--text-md);
+  line-height: 1.4;
+}
+
+/* A project whose folder is gone can be read but not started in. */
+.project-popover-item:disabled {
+  cursor: default;
+  opacity: 0.45;
+}
+
+.project-popover-item:disabled:hover {
+  background: transparent;
+}
+
+.ctx-menu button:hover,
+.ctx-menu button:focus-visible,
+.popover-row:hover,
+.model-option:hover,
+.project-popover-item:hover,
+.project-popover-add:hover,
+.select-option:hover,
+.select-option:focus-visible,
+.rsb-new-item:hover,
+.menu-row.active {
+  /* One hover tint for every popover row. The soft tier keeps a highlighted
+     row legible against the elevated panel without reading as a filled block. */
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+  outline: none;
+}
+
+/* A created conversation keeps the prompt it started with: the row shows the
+   value but does not open the list. */
+.model-option.is-locked,
+.model-option.is-locked:hover {
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: default;
+}
+
+/* The chosen row is weight + check, not a filled block. */
+.popover-row.selected,
+.model-option.selected,
+.project-popover-item.selected,
+.select-option.selected {
+  background: transparent;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.popover-row.selected:hover,
+.model-option.selected:hover,
+.project-popover-item.selected:hover,
+.select-option.selected:hover {
+  background: var(--surface-hover-soft);
+}
+
+/* Palette rows ------------------------------------------------------------
+ *
+ * `@` candidates and `/` commands share one row renderer: glyph, name,
+ * optional alias, then a right-hand seat holding the hint, the detail column
+ * and a trailing control. The whole seat is laid out on every row — only the
+ * hint's visibility changes — so highlighting never moves the name or the
+ * detail, and every detail ends at the same right edge.
+ *
+ * The highlight is `.active` alone, never `:hover`: a palette opens under the
+ * pointer that typed its trigger, and hit-testing would otherwise hand a row
+ * the highlight that belongs to the keyboard. Pointer motion moves the same
+ * `.active` row once it really moves (`usePointerMoved`). */
+
+.menu-row-icon {
+  flex: none;
+  display: grid;
+  place-items: center;
+  color: var(--text-tertiary);
+}
+
+/* The name keeps its width; the detail is what gives way when a row runs out
+   of room. A pathological name still truncates rather than pushing the detail
+   off the row. */
+.menu-row-name {
+  flex: 0 0 auto;
+  max-width: 60%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.menu-row-name.is-mono {
+  font-family: var(--mono);
+}
+
+/* An argument hint next to a command name: secondary text like the detail
+   column, and it gives way first when the row runs out of room. */
+.menu-row-alias {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+.menu-row-seat {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+  color: var(--text-tertiary);
+}
+
+.menu-row-detail {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-sm);
+}
+
+/* A caption, not a control: it keeps its seat on every row so the detail
+   column stays put, and only the highlighted row reveals it. */
+.menu-row-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  visibility: hidden;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.menu-row.active .menu-row-hint {
+  visibility: visible;
+}
+
+/* The keycap stays shorter than the row's line box, so revealing the hint
+   never changes the row's height. */
+.menu-row-hint .hm-kbd {
+  min-width: 0;
+  height: 16px;
+  padding: 0 4px;
+}
+
+/* A trailing control owns its hit area: clicking it does something the row
+   itself does not (the folder chevron drills instead of referencing). */
+.menu-row-action {
+  display: inline-grid;
+  place-items: center;
+  width: 18px;
+  height: 18px;
+  border-radius: var(--radius-control);
+  color: var(--text-tertiary);
+  cursor: pointer;
+}
+
+@media (hover: hover) {
+  .menu-row-action:hover {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+}
+
+/* Group caption above a block of rows; the poll spinner pins to the right.
+   A caption ranks with the panel's other section titles — same size, same
+   ink — rather than reading as a footnote. */
+.menu-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px 6px;
+  color: var(--text-secondary);
+  font-size: var(--text-md);
+}
+
+.menu-head .spinner {
+  margin-left: auto;
+}
+
+/* Text tiers ------------------------------------------------------------- */
+
+.popover-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.popover-title {
+  min-width: 0;
+  font-size: var(--text-md);
+  font-weight: inherit;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.popover-desc {
+  min-width: 0;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+.popover-row .popover-icon {
+  flex: 0 0 18px;
+  display: grid;
+  place-items: center;
+  width: 18px;
+  color: var(--text-secondary);
+}
+
+.model-option-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.model-option-name {
+  font-size: var(--text-md);
+  font-weight: inherit;
+  line-height: 1.35;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-option-desc {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 400;
+  line-height: 1.35;
+}
+
+.project-popover-name {
+  font-size: var(--text-md);
+  font-weight: inherit;
+  line-height: 1.35;
+}
+
+.project-popover-path {
+  font-size: var(--text-sm);
+  line-height: 1.35;
+}
+
+.menu-check {
+  flex: 0 0 auto;
+  margin-left: auto;
+  color: var(--text-primary);
+}
+
+.popover-sep {
+  height: var(--line-width);
+  margin: 4px var(--menu-inline-inset);
+  background: var(--border-default);
+}
+
+/* Titles a flattened destination list inside a menu (the phone sheet's 移至).
+   Not an action: no hover, no row height. */
+.ctx-menu-group-label {
+  padding: 6px var(--menu-inline-inset) 3px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+  line-height: 1.4;
+}
+
+/* Menus use an 8px scrollbar, thinner than the 10px content scrollbar but the
+   same `--scrollbar-thumb` colour (ui.css owns that token). Sizing is
+   WebKit-only; Chrome ignores ::-webkit-scrollbar once the standard properties
+   are set, so those are scoped to Firefox below. */
+@supports (-moz-appearance: none) {
+  .ctx-menu,
+  .composer-popover,
+  .model-popover,
+  .project-popover,
+  .select-popover,
+  .slash-palette,
+  .mention-panel,
+  .rsb-new-menu {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
+}
+
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--radius-pill);
+  background-color: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}

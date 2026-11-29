@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit Dev</string>
+
+    <string name="connect_title">連線 Hermit Dev</string>
+    <string name="connect_footnote">在電腦上開啟 Hermit 的「遠端連線」，點選「配對裝置」，然後用手機掃描 QR Code；也可以從相簿選擇 QR Code 圖片。\n開發版支援 HTTPS 與區域網路 HTTP。</string>
+</resources>

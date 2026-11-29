@@ -1,0 +1,12 @@
+{
+  "name": "@hermit/protocol",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./search": "./src/search.ts",
+    "./session-reference": "./src/session-reference.ts",
+    "./weigh": "./src/weigh.ts"
+  }
+}

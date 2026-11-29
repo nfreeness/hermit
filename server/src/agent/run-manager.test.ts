@@ -1,0 +1,817 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+/**
+ * A queued message is released into a fresh CLI process, so the mode it starts
+ * under is decided once, at dispatch. The bug this covers: a queue item typed
+ * under `default` (or restored from disk without a mode) used to drag the whole
+ * conversation back to `default` even though the user had switched to
+ * `bypassPermissions` while it waited.
+ *
+ * `run-manager.ts` pulls in `config.ts`, which resolves state paths at import
+ * time, so the state dir has to be set before the module graph loads.
+ */
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-release-mode-test-'));
+process.env.HERMIT_STATE_DIR = stateDir;
+
+const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
+const { startTurnClock } = await import('./turn-clock.js');
+const { PromptStore } = await import('./system-prompts.js');
+const promptStore = new PromptStore();
+
+/** These tests drive the manager directly; no harness ever starts a run. */
+const noHarness = (() => {
+  throw new Error('this test does not start runs');
+}) as never;
+
+test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+test('the mode the conversation is on now wins over the queued snapshot', () => {
+  assert.equal(resolveReleaseMode('bypassPermissions', 'default', null), 'bypassPermissions');
+});
+
+test('the queued value is used when nothing newer is known', () => {
+  assert.equal(resolveReleaseMode(undefined, 'acceptEdits', null), 'acceptEdits');
+});
+
+test('a queue restored without a mode falls back to the transcript', () => {
+  assert.equal(resolveReleaseMode(undefined, undefined, 'bypassPermissions'), 'bypassPermissions');
+});
+
+test('an unknown recorded value never leaks through as a mode', () => {
+  assert.equal(resolveReleaseMode(undefined, undefined, 'not-a-mode'), 'default');
+});
+
+test('with nothing to go on the CLI default applies', () => {
+  assert.equal(resolveReleaseMode(undefined, undefined, null), 'default');
+});
+
+test('a queued effort runs with the value captured when it was queued', () => {
+  assert.equal(resolveReleaseEffort('low', 'high', 'medium'), 'high');
+  // An explicit "no override" is a captured value, not a missing one.
+  assert.equal(resolveReleaseEffort('high', null, 'high'), null);
+});
+
+test('a restored queue without effort falls back to the session values', () => {
+  assert.equal(resolveReleaseEffort('low', undefined, 'medium'), 'low');
+  assert.equal(resolveReleaseEffort(undefined, undefined, 'medium'), 'medium');
+  assert.equal(resolveReleaseEffort(undefined, undefined, null), null);
+});
+
+/**
+ * The run manager is the seam between "the user pressed Stop" and the CLI's
+ * process controls. A soft stop must interrupt the turn, because a hard abort
+ * closes the process and takes its background tasks down with it; only the
+ * callers that really mean "end this run" (queue replacement, session delete,
+ * shutdown) may use the hard path.
+ */
+function seededRun() {
+  const calls: string[] = [];
+  const broadcasts: Array<Record<string, unknown>> = [];
+  const handle = {
+    runId: 'run-1',
+    sessionId: 'session-1',
+    abort: () => calls.push('abort'),
+    interrupt: () => calls.push('interrupt'),
+    steer: () => 'new-turn',
+    stopTask: async (taskId: string) => {
+      calls.push(`stop:${taskId}`);
+      return taskId === 'live';
+    },
+    taskOutput: async () => null,
+    backgroundTaskCount: () => 0,
+  };
+  const manager = new RunManager(
+    {
+      broadcast: (message: Record<string, unknown>) => broadcasts.push(message),
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  const entry = {
+    handle,
+    runId: 'run-1',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    turnUuid: 'turn-1',
+    clock: startTurnClock(Date.now()),
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Set(),
+  };
+  // The maps are private, but the test's job is the routing contract, and a
+  // real run would spawn a CLI process.
+  (manager as unknown as { runs: Map<string, unknown> }).runs.set('run-1', entry);
+  (manager as unknown as { runBySession: Map<string, string> }).runBySession.set('session-1', 'run-1');
+  return { manager, calls, broadcasts, entry };
+}
+
+test('Stop interrupts the turn instead of killing the run', () => {
+  const { manager, calls } = seededRun();
+  assert.equal(manager.abort('run-1'), true);
+  assert.deepEqual(calls, ['interrupt']);
+});
+
+test('a hard stop is what closes the process', () => {
+  const { manager, calls } = seededRun();
+  assert.equal(manager.abort('run-1', { hard: true }), true);
+  assert.deepEqual(calls, ['abort']);
+});
+
+test('deleting a session hard-stops its run', () => {
+  const { manager, calls } = seededRun();
+  assert.equal(manager.abortSession('session-1'), true);
+  assert.deepEqual(calls, ['abort']);
+});
+
+test('stop_task reaches the live task and refuses a settled one', async () => {
+  const { manager, calls } = seededRun();
+  assert.equal(await manager.stopTask('run-1', 'live'), true);
+  assert.equal(await manager.stopTask('run-1', 'gone'), false);
+  assert.deepEqual(calls, ['stop:live', 'stop:gone']);
+});
+
+test('a run paused on background work owns its session but is not working', () => {
+  const { manager } = seededRun();
+  const entry = (manager as unknown as { runs: Map<string, { paused: boolean }> }).runs.get('run-1')!;
+  entry.paused = true;
+  // The run must still block a second run and be force-stopped on delete…
+  assert.equal(manager.isRunning('session-1'), true);
+  // …but the session list must not show it as working, like the CLI prompt.
+  assert.equal(manager.isWorking('session-1'), false);
+});
+
+test('a run waiting for its wake-up turn keeps the process but not a drain', () => {
+  const { manager } = seededRun();
+  const entry = (
+    manager as unknown as { runs: Map<string, { paused: boolean; handle: { backgroundTaskCount: () => number } }> }
+  ).runs.get('run-1')!;
+  entry.paused = true;
+  // The wake-up turn may be mid-compaction: quitting now loses it, so the
+  // desktop shell must still see an open run…
+  assert.equal(manager.openRunCount(), 1);
+  // …while the dev supervisor may drain: the notification stays queued.
+  assert.equal(manager.drainableRunCount(), 0);
+  assert.equal(manager.activeTaskCount(), 0);
+
+  // A pause that still owns live work is drainable: exiting would kill it.
+  entry.handle.backgroundTaskCount = () => 1;
+  assert.equal(manager.drainableRunCount(), 1);
+  assert.equal(manager.activeTaskCount(), 1);
+});
+
+test('an ended run counts nowhere', () => {
+  const { manager } = seededRun();
+  const entry = (manager as unknown as { runs: Map<string, { endedAt?: string }> }).runs.get('run-1')!;
+  entry.endedAt = new Date().toISOString();
+  assert.equal(manager.openRunCount(), 0);
+  assert.equal(manager.drainableRunCount(), 0);
+  assert.equal(manager.activeTaskCount(), 0);
+});
+
+test('a live run reports its directory while the transcript is not readable', () => {
+  const { manager } = seededRun();
+  // The hub accepts a message for an id the read layer cannot resolve yet, as
+  // long as a live run owns it; that run's launch directory is authoritative.
+  assert.equal(manager.sessionCwd('session-1'), stateDir);
+  assert.equal(manager.sessionCwd('never-started'), null);
+  const entry = (manager as unknown as { runs: Map<string, { endedAt?: string }> }).runs.get('run-1')!;
+  entry.endedAt = new Date().toISOString();
+  assert.equal(manager.sessionCwd('session-1'), null);
+});
+
+/**
+ * Revocation is per key, not per socket: a run can outlive the connection that
+ * started it (a queued message is released later), so the run itself has to
+ * remember which key owns it.
+ */
+function seedRuns(manager: InstanceType<typeof RunManager>) {
+  const calls: string[] = [];
+  const runs = (manager as unknown as { runs: Map<string, unknown> }).runs;
+  const add = (runId: string, deviceId: string | null) => {
+    runs.set(runId, {
+      handle: {
+        abort: () => calls.push(`abort:${runId}`),
+        interrupt: () => calls.push(`interrupt:${runId}`),
+      },
+      runId,
+      sessionId: null,
+      cwd: stateDir,
+      startedAt: new Date().toISOString(),
+      deviceId,
+      turnUuid: runId,
+      status: 'running',
+      paused: false,
+      events: [],
+      seq: 0,
+      approvals: new Map(),
+      questions: new Map(),
+      permissions: new Set(),
+    });
+  };
+  add('a', 'dev_a');
+  add('b', 'dev_b');
+  add('c', 'dev_a');
+  return calls;
+}
+
+test('revoking a key aborts only the runs that key started', () => {
+  const manager = new RunManager({ broadcast: () => {}, onSessionChanged: () => {} } as never, noHarness, promptStore);
+  const calls = seedRuns(manager);
+  assert.equal(manager.abortDevice('dev_a'), 2);
+  assert.deepEqual(calls, ['abort:a', 'abort:c']);
+});
+
+test('revoking a key drops what it queued, and the broadcast hides attribution', () => {
+  const broadcasts: { state: { items: Record<string, unknown>[] } }[] = [];
+  const manager = new RunManager(
+    {
+      broadcast: (message: { state: { items: Record<string, unknown>[] } }) => broadcasts.push(message),
+      onSessionChanged: () => {},
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  const queues = (
+    manager as unknown as {
+      queues: Map<string, { sessionId: string | null; items: unknown[]; paused: boolean }>;
+    }
+  ).queues;
+  const item = (id: string, deviceId: string | null) => ({
+    id,
+    sessionId: 's1',
+    cwd: stateDir,
+    text: id,
+    imageIds: [],
+    permissionMode: 'default',
+    createdAt: new Date().toISOString(),
+    deviceId,
+  });
+  queues.set('s:s1', {
+    sessionId: 's1',
+    items: [item('m1', 'dev_a'), item('m2', 'dev_b')],
+    paused: false,
+  });
+
+  assert.equal(manager.dropQueuedByDevice('dev_a'), 1);
+  assert.deepEqual(
+    (queues.get('s:s1')!.items as { id: string }[]).map((entry) => entry.id),
+    ['m2'],
+  );
+  assert.equal('deviceId' in broadcasts[0]!.state.items[0]!, false);
+});
+
+test('revoking a key stops its run without pausing the shared queue', () => {
+  const manager = new RunManager({ broadcast: () => {}, onSessionChanged: () => {} } as never, noHarness, promptStore);
+  const runs = (manager as unknown as { runs: Map<string, unknown> }).runs;
+  runs.set('r1', {
+    handle: { abort: () => {}, interrupt: () => {} },
+    runId: 'r1',
+    sessionId: 's1',
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    deviceId: 'dev_a',
+    turnUuid: 't1',
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Set(),
+  });
+  const queues = (
+    manager as unknown as {
+      queues: Map<string, { sessionId: string | null; items: unknown[]; paused: boolean }>;
+    }
+  ).queues;
+  // Another device's message is waiting behind the run.
+  queues.set('s:s1', {
+    sessionId: 's1',
+    items: [{ id: 'm-other', sessionId: 's1', deviceId: 'dev_b' }],
+    paused: false,
+  });
+
+  assert.equal(manager.abortDevice('dev_a'), 1);
+  // A plain Stop pauses the queue; revoking one device must not stall the
+  // messages another device queued.
+  assert.equal(queues.get('s:s1')!.paused, false);
+});
+
+test('a turn is started through the injected harness', () => {
+  const seen: { runId: string; text: string; turnUuid: string }[] = [];
+  const manager = new RunManager(
+    { broadcast: () => {}, onSessionChanged: () => {} } as never,
+    ((options: { runId: string; text: string; turnUuid: string }) => {
+      seen.push({ runId: options.runId, text: options.text, turnUuid: options.turnUuid });
+      return {
+        runId: options.runId,
+        sessionId: null,
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  const result = manager.start({
+    runId: 'run-injected',
+    sessionId: null,
+    cwd: stateDir,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0]!.runId, 'run-injected');
+  assert.equal(seen[0]!.text, 'hello');
+  assert.ok(seen[0]!.turnUuid);
+  const runs = (manager as unknown as { runs: Map<string, unknown> }).runs;
+  assert.ok(runs.has('run-injected'));
+});
+
+test('turn_end reports the session and whether it was aborted', () => {
+  const ends: { sessionId: string; aborted: boolean }[] = [];
+  const order: string[] = [];
+  let emit: ((message: unknown) => void) | null = null;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => order.push('changed'),
+      onTurnEnd: (sessionId: string, info: { aborted: boolean }) => {
+        order.push('end');
+        ends.push({ sessionId, aborted: info.aborted });
+      },
+    } as never,
+    ((options: { runId: string; emit: (message: unknown) => void }) => {
+      emit = options.emit;
+      return {
+        runId: options.runId,
+        sessionId: 'session-turn-end',
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  manager.start({
+    runId: 'run-turn-end',
+    sessionId: 'session-turn-end',
+    cwd: stateDir,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+
+  emit!({
+    type: 'turn_end',
+    runId: 'run-turn-end',
+    sessionId: 'session-turn-end',
+    aborted: true,
+  });
+  assert.deepEqual(ends, [{ sessionId: 'session-turn-end', aborted: true }]);
+  // The unread mark must be written before the session list is refreshed, or
+  // the client fetches the list without it and never sees the dot.
+  assert.deepEqual(order, ['end', 'changed']);
+});
+
+test('liveAgentIds reports only the running agents of the current task snapshot', () => {
+  let emit: ((message: unknown) => void) | null = null;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+    } as never,
+    ((options: { runId: string; emit: (message: unknown) => void }) => {
+      emit = options.emit;
+      return {
+        runId: options.runId,
+        sessionId: 'session-tasks',
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  manager.start({
+    runId: 'run-tasks',
+    sessionId: 'session-tasks',
+    cwd: stateDir,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+
+  emit!({
+    type: 'background_tasks',
+    runId: 'run-tasks',
+    sessionId: 'session-tasks',
+    tasks: [
+      { taskId: 'agent', taskType: 'local_agent', description: '审查', status: 'running' },
+      { taskId: 'ambient', taskType: 'local_agent', description: '监视', status: 'running', ambient: true },
+      { taskId: 'shell', taskType: 'local_bash', description: 'bg', status: 'running' },
+      { taskId: 'done', taskType: 'local_agent', description: '完成', status: 'completed' },
+    ],
+  });
+  // A subagent list read must not call a watcher or a shell a running agent.
+  assert.deepEqual([...manager.liveAgentIds('session-tasks')], ['agent']);
+
+  emit!({
+    type: 'turn_end',
+    runId: 'run-tasks',
+    sessionId: 'session-tasks',
+  });
+  // The process is gone, so nothing it owned can still be live.
+  assert.deepEqual([...manager.liveAgentIds('session-tasks')], []);
+});
+
+/**
+ * Edit-and-resend holds the session after `turn_end` until the CLI exits and
+ * the new branch is readable. Everything below drives that gate through a fake
+ * harness: the process never really starts, but its exit is reported the way
+ * the runner reports it.
+ */
+function editGateFixture(options: { verify?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean> }) {
+  const broadcasts: { type: string; [key: string]: unknown }[] = [];
+  const changes: string[][] = [];
+  const ends: { sessionId: string; aborted?: boolean }[] = [];
+  let emit: ((message: unknown) => void) | null = null;
+  let processExit: (() => void) | null = null;
+  const verifyCalls: { sessionId: string; turnUuid: string }[] = [];
+  const forceCloses: string[] = [];
+
+  const handle = {
+    runId: 'run-edit',
+    sessionId: 'session-edit',
+    // After turn_end the real handle's abort is a no-op; only forceClose
+    // reaps the process.
+    abort: () => {},
+    forceClose: () => {
+      forceCloses.push('run-edit');
+      processExit?.();
+    },
+    interrupt: () => {},
+    stopTask: async () => false,
+    taskOutput: async () => null,
+    steer: () => null,
+    setPermissionMode: async () => {},
+    setModel: async () => {},
+    getContextUsage: async () => null,
+    reinitialize: async () => null,
+    answerPermission: () => false,
+    answerQuestion: () => false,
+    rejectQuestion: () => false,
+    answerApproval: () => false,
+    backgroundTaskCount: () => 0,
+  };
+
+  const manager = new RunManager(
+    {
+      broadcast: (message: { type: string }) => broadcasts.push(message),
+      onSessionChanged: (ids: string[]) => changes.push(ids),
+      onTurnEnd: (sessionId: string, info: { aborted?: boolean }) => {
+        ends.push({ sessionId, ...info });
+      },
+      verifyEditCheckpoint: (sessionId: string, turnUuid: string) => {
+        verifyCalls.push({ sessionId, turnUuid });
+        return options.verify ? options.verify(sessionId, turnUuid) : true;
+      },
+    } as never,
+    ((opts: { emit: (message: unknown) => void; onProcessExit?: () => void }) => {
+      emit = opts.emit;
+      processExit = opts.onProcessExit ?? null;
+      return handle;
+    }) as never,
+    promptStore,
+  );
+
+  manager.start({
+    runId: 'run-edit',
+    sessionId: 'session-edit',
+    cwd: stateDir,
+    text: 'edited',
+    permissionMode: 'default',
+    images: [],
+    resumeSessionAt: 'parent-row',
+    editFrom: 'old-row',
+  });
+
+  return {
+    manager,
+    broadcasts,
+    changes,
+    ends,
+    verifyCalls,
+    forceCloses,
+    turnEnd: (aborted = false) => emit!({ type: 'turn_end', runId: 'run-edit', sessionId: 'session-edit', aborted }),
+    exit: () => processExit?.(),
+    gateCount: () => (manager as unknown as { editGates: Map<string, unknown> }).editGates.size,
+    hasRun: (runId: string) => (manager as unknown as { runs: Map<string, unknown> }).runs.has(runId),
+    sessionRunId: (sessionId: string) =>
+      (manager as unknown as { runBySession: Map<string, string> }).runBySession.get(sessionId),
+  };
+}
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test('an edit run holds the session until the process exit confirms the branch', async () => {
+  const fixture = editGateFixture({ verify: () => true });
+  fixture.turnEnd();
+  // turn_end alone no longer releases the session.
+  assert.equal(fixture.ends.length, 0);
+  assert.equal(fixture.sessionRunId('session-edit'), 'run-edit');
+  assert.equal(fixture.manager.isRunning('session-edit'), true);
+  const blocked = fixture.manager.start({
+    runId: 'run-next',
+    sessionId: 'session-edit',
+    cwd: stateDir,
+    text: 'next',
+    permissionMode: 'default',
+    images: [],
+  });
+  assert.deepEqual(blocked, {
+    ok: false,
+    error: '正在确认编辑结果，请稍候',
+    code: 'edit_confirming',
+  });
+  assert.equal(fixture.verifyCalls.length, 0);
+
+  fixture.exit();
+  await flush();
+  assert.equal(fixture.verifyCalls.length, 1);
+  assert.equal(fixture.verifyCalls[0]!.sessionId, 'session-edit');
+  assert.ok(fixture.verifyCalls[0]!.turnUuid);
+  assert.equal(fixture.gateCount(), 0);
+  assert.equal(fixture.sessionRunId('session-edit'), undefined);
+  assert.equal(fixture.manager.isRunning('session-edit'), false);
+  assert.deepEqual(fixture.ends, [{ sessionId: 'session-edit', aborted: false }]);
+  // The run lingers for snapshots; the anchor travels with it.
+  const snapshot = fixture.manager
+    .snapshots()
+    .find((entry) => entry.runId === 'run-edit' && entry.editFrom === 'old-row');
+  assert.ok(snapshot);
+  assert.equal(snapshot.editFrom, 'old-row');
+});
+
+test('a process that exits before turn_end still releases the gate', async () => {
+  const fixture = editGateFixture({ verify: () => true });
+  fixture.exit();
+  fixture.turnEnd();
+  await flush();
+  assert.equal(fixture.gateCount(), 0);
+  assert.equal(fixture.sessionRunId('session-edit'), undefined);
+  assert.deepEqual(fixture.ends, [{ sessionId: 'session-edit', aborted: false }]);
+});
+
+test('an unconfirmed branch retries, then rolls back and restores the old branch', async () => {
+  const fixture = editGateFixture({ verify: () => false });
+  fixture.turnEnd();
+  fixture.exit();
+  // Three bounded retries after the first read (200 + 500 + 1000 ms), then
+  // the hard fail path re-reads once more before giving up.
+  await new Promise<void>((resolve) => setTimeout(resolve, 1900));
+  await flush();
+  assert.equal(fixture.verifyCalls.length, 5);
+  assert.ok(
+    fixture.broadcasts.some(
+      (message) =>
+        message.type === 'error' &&
+        message.code === 'edit_confirm_failed' &&
+        message.rejected === true &&
+        message.runId === 'run-edit',
+    ),
+  );
+  assert.ok(fixture.broadcasts.some((message) => message.type === 'run_removed' && message.runId === 'run-edit'));
+  // The failed run must not come back through a reconnect snapshot.
+  assert.equal(fixture.hasRun('run-edit'), false);
+  assert.equal(
+    fixture.manager.snapshots().some((snapshot) => snapshot.runId === 'run-edit'),
+    false,
+  );
+  assert.equal(fixture.gateCount(), 0);
+  assert.equal(fixture.sessionRunId('session-edit'), undefined);
+  // A rejection is not an unread turn.
+  assert.deepEqual(fixture.ends, []);
+});
+
+test('an aborted edit rolls back immediately without an unread dot', async () => {
+  const aborted = editGateFixture({ verify: () => false });
+  aborted.turnEnd(true);
+  await flush();
+  assert.equal(
+    aborted.broadcasts.some((message) => message.type === 'error' && message.code === 'edit_confirm_failed'),
+    true,
+  );
+  assert.equal(aborted.hasRun('run-edit'), false);
+  assert.equal(aborted.gateCount(), 0);
+  assert.deepEqual(aborted.ends, []);
+  // The gate reaped the process itself; abort is a no-op after turn_end.
+  assert.deepEqual(aborted.forceCloses, ['run-edit']);
+});
+
+test('an aborted edit whose branch landed keeps the new prompt without an unread dot', async () => {
+  const fixture = editGateFixture({ verify: () => true });
+  fixture.turnEnd(true);
+  await flush();
+  assert.equal(fixture.gateCount(), 0);
+  assert.equal(fixture.sessionRunId('session-edit'), undefined);
+  assert.deepEqual(fixture.ends, []);
+  assert.equal(
+    fixture.broadcasts.some((message) => message.type === 'error'),
+    false,
+  );
+});
+
+test('the edit run broadcasts its anchor and its prompt in the snapshot', () => {
+  const fixture = editGateFixture({ verify: () => true });
+  const statuses = fixture.broadcasts.filter(
+    (message): message is { type: 'run_status'; editFrom?: string } => message.type === 'run_status',
+  );
+  assert.ok(statuses.length > 0);
+  assert.ok(statuses.every((status) => status.editFrom === 'old-row'));
+  const snapshot = fixture.manager.snapshots().find((entry) => entry.runId === 'run-edit');
+  const seeded = fixture.broadcasts.find(
+    (message): message is { type: 'user_item'; item: { id: string } } => message.type === 'user_item',
+  );
+  assert.ok(seeded);
+  assert.deepEqual(
+    snapshot?.seedItems?.map((item) => item.id),
+    [seeded.item.id],
+  );
+});
+
+test('a queued send-now stays queued while the edit gate owns the session', () => {
+  const fixture = editGateFixture({ verify: () => true });
+  fixture.turnEnd();
+  const queues = (
+    fixture.manager as unknown as {
+      queues: Map<string, { sessionId: string; items: unknown[]; paused: boolean }>;
+    }
+  ).queues;
+  queues.set('s:session-edit', {
+    sessionId: 'session-edit',
+    items: [{ id: 'q1', sessionId: 'session-edit', text: 'queued' }],
+    paused: true,
+  });
+  assert.deepEqual(fixture.manager.queueSendNow('session-edit', null), {
+    ok: false,
+    error: '正在确认编辑结果，请稍候',
+    code: 'edit_confirming',
+  });
+  assert.equal(queues.get('s:session-edit')?.items.length, 1);
+});
+
+test('a now-interject during the gate is refused instead of resuming the old branch', () => {
+  const fixture = editGateFixture({ verify: () => true });
+  fixture.turnEnd();
+  const result = fixture.manager.interject({
+    sessionId: 'session-edit',
+    cwd: stateDir,
+    text: 'interject',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '正在确认编辑结果，请稍候',
+    code: 'edit_confirming',
+  });
+});
+
+test('a message after a paused turn opens a new turn with its own clock', () => {
+  const { manager, broadcasts, entry } = seededRun();
+  entry.clock = startTurnClock(Date.now() - 5_000);
+  const previous = entry.clock.turnStartedAt;
+  entry.paused = true;
+
+  const result = manager.interject({
+    clientId: 'msg-1',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'next',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(entry.turnUuid, 'new-turn');
+  assert.notEqual(entry.clock.turnStartedAt, previous, 'the new turn starts now');
+  const userItem = broadcasts.find((message) => message.type === 'user_item');
+  assert.ok(userItem);
+  assert.equal((userItem.item as { turnId?: string }).turnId, 'new-turn');
+  assert.equal(userItem?.turnStartedAt, entry.clock.turnStartedAt);
+  assert.equal(userItem?.turnActiveMs, 0);
+});
+
+test('a message while the turn is working keeps its turn and clock', () => {
+  const { manager, broadcasts, entry } = seededRun();
+  entry.clock = startTurnClock(Date.now() - 5_000);
+  const previous = entry.clock.turnStartedAt;
+
+  const result = manager.interject({
+    clientId: 'msg-2',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'also check the tests',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(entry.turnUuid, 'turn-1', 'the CLI keeps the running turn');
+  assert.equal(entry.clock.turnStartedAt, previous);
+  const userItem = broadcasts.find((message) => message.type === 'user_item');
+  assert.ok(userItem);
+  assert.equal((userItem.item as { turnId?: string }).turnId, 'turn-1');
+  // The segment is still open, so the value sent with the message must include
+  // it; the bank alone would make the client restart its clock at zero.
+  assert.ok(
+    (userItem?.turnActiveMs as number) >= 5_000,
+    'a steer into a working turn carries the open segment, not the empty bank',
+  );
+});
+
+test('a pause banks the turn clock and turn_end reports the banked activity', () => {
+  const { manager, entry } = seededRun();
+  const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+  entry.clock = startTurnClock(Date.now() - 5_000);
+
+  const pause = { type: 'turn_pause', runId: 'run-1', sessionId: 'session-1', backgroundTasks: 1 };
+  track(entry, pause);
+  assert.ok((pause as { turnActiveMs?: number }).turnActiveMs! >= 5_000, 'the pause banks the segment');
+  assert.equal(entry.clock.activeSince, null);
+  assert.equal(entry.paused, true);
+
+  // The wake-up turn continues the same UI turn: its id does not move, and the
+  // event carries the bank so the client's frozen clock starts again.
+  const wake = { type: 'assistant_started', runId: 'run-1', itemId: 'item-1', timestamp: null };
+  track(entry, wake);
+  assert.equal((wake as { turnId?: string }).turnId, 'turn-1');
+  assert.equal(
+    (wake as { turnActiveMs?: number }).turnActiveMs,
+    (pause as { turnActiveMs?: number }).turnActiveMs,
+    'the wake-up tells the client how much activity is already banked',
+  );
+  assert.notEqual(entry.clock.activeSince, null);
+
+  // A second activity segment, then the turn ends without a native duration
+  // (the CLI sends none after a background wait).
+  entry.clock.activeSince = Date.now() - 2_000;
+  const end = { type: 'turn_end', runId: 'run-1' };
+  track(entry, end);
+  assert.ok((end as { durationMs?: number }).durationMs! >= 7_000, 'waiting time is not activity');
+  assert.equal((entry as { durationMs?: number }).durationMs, (end as { durationMs?: number }).durationMs);
+});

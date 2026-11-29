@@ -1,0 +1,110 @@
+import type { ProjectInfo, SessionSummary } from '@hermit/protocol';
+import { ArchiveIcon, TrashIcon } from '../Icons';
+import { Tip } from '../ui/Tooltip';
+import { formatDayLabel } from '../../utils/time';
+import { projectMembership } from '../../utils/projectPaths';
+import { useServerClock } from '../../state/serverClock';
+import { t } from '@lingui/core/macro';
+
+interface Props {
+  sessions: SessionSummary[];
+  projects: ProjectInfo[];
+  /** No list has loaded yet; an empty state here would be a lie. */
+  loading?: boolean;
+  onOpen: (session: SessionSummary) => void;
+  onRestore: (session: SessionSummary) => void;
+  onDelete: (session: SessionSummary) => void;
+}
+
+function formatArchivedAt(value: string | undefined): string {
+  return formatDayLabel(value);
+}
+
+/**
+ * Settings tab for archived conversations. The sidebar no longer lists them;
+ * this is the one place to find, restore or delete them.
+ */
+export function ArchivedSection({ sessions, projects, loading = false, onOpen, onRestore, onDelete }: Props) {
+  useServerClock();
+  const projectNames = projectMembership(projects);
+  const archived = sessions
+    .filter((session) => session.archivedAt)
+    .sort((a, b) => (b.archivedAt ?? '').localeCompare(a.archivedAt ?? ''));
+
+  return (
+    <div className="settings-section">
+      <header className="settings-section-head">
+        <h2>{t`归档`}</h2>
+        <p>{t`归档只从主侧栏收起，记录和文件历史保留。`}</p>
+      </header>
+
+      {archived.length === 0 ? (
+        loading ? (
+          <div className="settings-empty">
+            <span className="settings-empty-icon">
+              <ArchiveIcon size={18} />
+            </span>
+            <div>
+              <strong>{t`正在加载会话…`}</strong>
+              <p>{t`索引完成后会列出归档会话。`}</p>
+            </div>
+          </div>
+        ) : (
+          <div className="settings-empty">
+            <span className="settings-empty-icon">
+              <ArchiveIcon size={18} />
+            </span>
+            <div>
+              <strong>{t`暂无归档会话`}</strong>
+              <p>{t`在会话的更多操作中归档。`}</p>
+            </div>
+          </div>
+        )
+      ) : (
+        <div className="settings-card">
+          {archived.map((session) => {
+            const projectName =
+              projectNames.get(session.projectPath)?.name ??
+              session.projectPath.split('/').filter(Boolean).pop() ??
+              session.projectPath;
+            const archivedAt = formatArchivedAt(session.archivedAt);
+            return (
+              <div className="settings-row archived-row" key={session.id}>
+                <button
+                  type="button"
+                  className="archived-open"
+                  onClick={() => onOpen(session)}
+                  aria-label={t`打开：${session.title}`}
+                >
+                  <ArchiveIcon size={15} className="archived-icon" />
+                  <span className="archived-text">
+                    <span className="archived-title">{session.title}</span>
+                    <span className="archived-meta">
+                      {projectName}
+                      {archivedAt ? t` · 归档于 ${archivedAt}` : ''}
+                    </span>
+                  </span>
+                </button>
+                <div className="archived-actions">
+                  <button type="button" className="btn-ghost small" onClick={() => onRestore(session)}>
+                    {t`取消归档`}
+                  </button>
+                  <Tip text={t`删除`} side="top">
+                    <button
+                      type="button"
+                      className="btn-icon archived-delete"
+                      onClick={() => onDelete(session)}
+                      aria-label={t`删除：${session.title}`}
+                    >
+                      <TrashIcon size={15} />
+                    </button>
+                  </Tip>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

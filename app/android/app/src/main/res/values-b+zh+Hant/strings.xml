@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hermit</string>
+
+    <!-- Connect -->
+    <string name="connect_title">連線 Hermit</string>
+    <string name="connect_active_server">目前伺服器 · %1$s</string>
+    <string name="connect_scan_hint">掃描電腦上的配對 QR Code。</string>
+    <string name="connect_scan_action">掃碼連線</string>
+    <string name="connect_change_server_action">掃碼更換伺服器</string>
+    <string name="connect_footnote">在電腦上開啟 Hermit 的「遠端連線」，點選「配對裝置」，然後用手機掃描 QR Code；也可以從相簿選擇 QR Code 圖片。\nRelease 版只連線 HTTPS 位址。區域網路 HTTP 僅 Debug 組建可用。</string>
+    <string name="connect_invalid_qr">這個 QR Code 不是 Hermit 配對碼</string>
+    <string name="connect_wrong_server">這個 QR Code 不是正式版伺服器（只接受 443 埠的 HTTPS 位址）</string>
+    <string name="connect_checking_current">正在檢查目前伺服器…</string>
+    <string name="connect_current_ok">目前伺服器可連線</string>
+    <string name="connect_current_failed">目前伺服器無法連線：%1$s</string>
+    <string name="connect_pairing">正在連線…</string>
+    <string name="connect_retry">重試</string>
+    <string name="connect_failed">連線失敗</string>
+    <string name="connect_pair_invalid">配對碼無效或已過期，請重新掃描電腦上的 QR Code</string>
+    <string name="connect_pair_secret_required">請重新掃描電腦上的 QR Code</string>
+    <string name="connect_pair_device_limit">裝置數量已達上限，請先在電腦上解除不用的裝置</string>
+    <string name="connect_pair_save_failed">儲存裝置失敗，請稍後再試</string>
+    <string name="connect_pair_bad_response">伺服器傳回無法辨識的配對結果</string>
+    <string name="connect_pair_bad_request">配對請求格式錯誤，請重新掃描</string>
+
+    <!-- Scanner -->
+    <string name="scanner_title">掃描配對 QR Code</string>
+    <string name="scanner_hint">將電腦上的 QR Code 對準鏡頭</string>
+    <string name="scanner_library">從相簿選擇</string>
+    <string name="scanner_decoding">正在辨識圖片…</string>
+    <string name="scanner_no_qr_in_image">圖片中沒有找到 QR Code</string>
+    <string name="scanner_cancel">取消</string>
+    <string name="scanner_camera_failed">無法啟動相機：%1$s</string>
+    <string name="scanner_camera_unknown">未知原因</string>
+    <string name="scanner_permission_required">需要相機權限才能掃碼</string>
+
+    <!-- WebView -->
+    <string name="web_load_failed">頁面載入失敗</string>
+    <string name="web_renderer_crashed">頁面渲染程序多次崩潰，請重試</string>
+    <string name="web_retry">重試</string>
+    <string name="web_change_server">更換伺服器</string>
+    <string name="web_back_to_exit">再按一次返回鍵即可離開</string>
+
+    <!-- Server probe -->
+    <string name="server_host_not_found">找不到伺服器，請檢查電腦是否在線</string>
+    <string name="server_timeout">連線逾時，請檢查電腦和網路</string>
+    <string name="server_unreachable">無法連線，請檢查電腦是否在線</string>
+    <string name="server_tls_failed">TLS 憑證驗證失敗：%1$s</string>
+    <string name="server_tls_unavailable">無法建立安全連線</string>
+    <string name="server_connection_failed">連線失敗</string>
+    <string name="server_rejected">伺服器拒絕了這次連線（%1$d），請重試或檢查位址</string>
+    <string name="server_not_hermit">這個位址不是 Hermit 服務（404）</string>
+    <string name="server_unavailable">伺服器暫時無法使用（%1$d）</string>
+    <string name="server_status">伺服器傳回 %1$d，請重試</string>
+</resources>

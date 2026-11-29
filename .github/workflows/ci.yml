@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # 主平台是 macOS；Ubuntu 覆盖 Linux 与 node-pty 的编译路径。
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # 与本地 `pnpm verify` 保持同一组命令，避免 CI 和贡献者各跑一套。
+      - run: pnpm check
+      - run: pnpm typecheck
+      - run: pnpm test:unit
+      - run: pnpm test:server
+
+      # 新增文案忘了 extract 时构建仍会通过（缺翻译回退到中文源），
+      # 这里要求 catalog 与源码一致。见 docs/COPY.md §12。
+      - name: i18n catalogs
+        run: |
+          pnpm -C web exec lingui extract --clean
+          if [ -n "$(git status --porcelain -- web/src/locales)" ]; then
+            git status --short -- web/src/locales
+            git diff -- web/src/locales || true
+            echo "::error::locale catalogs 未同步；运行 pnpm -C web exec lingui extract --clean 后提交"
+            exit 1
+          fi
+
+      - run: pnpm -C web run build
+
+  # The suite generates its own corpus (`tests/e2e/corpus.ts`) and points
+  # CLAUDE_CONFIG_DIR at the sandbox, so it runs the same assertions anywhere
+  # instead of reading the developer's real transcripts.
+  e2e:
+    name: e2e
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+
+      # The suite asserts rendered geometry (the 400px fold, tick scaling), so
+      # the CJK text needs a font with stable metrics.
+      - run: sudo apt-get update && sudo apt-get install -y fonts-noto-cjk
+
+      # The config pins `channel: 'chrome'`; install Google Chrome and its
+      # system libraries instead of relying on the runner image.
+      - run: pnpm exec playwright install --with-deps chrome
+
+      - run: pnpm test:e2e
+
+  pr-title:
+    name: pr-title
+    # squash 合并时 PR 标题会成为最终提交信息；推到 main 的 push 没有标题可查。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # 跑 base 分支的脚本，避免 PR 分支改写检查逻辑。
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+      - name: 校验标题
+        run: node scripts/check-pr-title.mjs
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}

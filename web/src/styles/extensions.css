@@ -1,0 +1,1248 @@
+/* Extension pages. The shell owns the module switcher; each module below it
+   is a page with its own heading, toolbar and content layout. */
+
+.extensions-view {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+}
+
+/* -------------------------------- shell --------------------------------- */
+
+.ext-topbar {
+  width: 100%;
+}
+
+.ext-topbar-inner {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  padding: 14px var(--chat-gutter) 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.ext-topbar-search {
+  flex: 0 1 320px;
+  min-width: 160px;
+}
+
+.ext-topbar-search .ext-search {
+  width: 100%;
+}
+
+/* The shared tag carries list spacing; inside these flex layouts the gap
+   already separates it from the title. */
+.extensions-view .costs-tag {
+  margin-left: 0;
+}
+
+.ext-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ext-error-wrap {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  padding: 0 var(--chat-gutter) 10px;
+}
+
+/* -------------------------------- page ---------------------------------- */
+
+.ext-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.ext-page-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.ext-page-inner {
+  width: min(1180px, 100%);
+  margin: 0 auto;
+  padding: 20px var(--chat-gutter) 48px;
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+}
+
+.ext-page-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 2px 0 4px;
+}
+
+.ext-page-head-text {
+  min-width: 0;
+}
+
+.ext-page-head h1 {
+  margin: 0;
+  color: var(--text-primary);
+  font-size: var(--text-title);
+  font-weight: 620;
+  letter-spacing: -0.02em;
+}
+
+.ext-page-head p {
+  margin: 6px 0 0;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+/* ------------------------------ toolbars -------------------------------- */
+
+.ext-search {
+  position: relative;
+  width: 210px;
+}
+
+.ext-search .hm-input {
+  width: 100%;
+  padding-left: 32px;
+  padding-right: 32px;
+}
+
+.ext-search-icon {
+  position: absolute;
+  top: 50%;
+  left: 10px;
+  color: var(--text-tertiary);
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.ext-search-clear {
+  position: absolute;
+  top: 50%;
+  right: 2px;
+  width: 28px;
+  height: 28px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-tertiary);
+  transform: translateY(-50%);
+}
+
+.ext-search-clear:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+/* ------------------------------- sections ------------------------------- */
+
+.ext-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ext-section-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ext-section-head h3 {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ext-section-head span {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-empty {
+  padding: 26px 18px;
+  border: 1px dashed var(--border-default);
+  border-radius: var(--radius-surface);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.ext-empty strong {
+  display: block;
+  margin-bottom: 6px;
+  color: var(--text-primary);
+  font-size: 15px;
+  font-weight: 550;
+}
+
+.ext-empty p {
+  margin: 0;
+  max-width: 720px;
+}
+
+.ext-note {
+  padding: 10px 12px;
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.ext-version {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 400;
+}
+
+.ext-path {
+  color: var(--text-tertiary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-components {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-components span {
+  padding: 1px 6px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated-soft);
+}
+
+/* ------------------------------- plugins -------------------------------- */
+
+.ext-plugin-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.ext-plugin-card {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+  padding: 14px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  cursor: pointer;
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+/* A real button covers the card so the whole surface opens the dialog while
+   the switch stays a separate, nested control. */
+.ext-plugin-open {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ext-plugin-open:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.ext-plugin-card:hover {
+  background: var(--surface-hover-soft);
+}
+
+.ext-plugin-card.is-off .ext-plugin-card-head,
+.ext-plugin-card.is-off .ext-plugin-desc,
+.ext-plugin-card.is-off .ext-plugin-foot {
+  opacity: 0.62;
+}
+
+.ext-plugin-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.ext-plugin-glyph {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+  font-size: 14px;
+  font-weight: 600;
+}
+
+.ext-plugin-ident {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ext-plugin-ident h4 {
+  margin: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 560;
+}
+
+.ext-plugin-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-plugin-ident > span {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ext-plugin-ident > span .ext-version {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ext-plugin-control {
+  position: relative;
+  z-index: 2;
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+}
+
+.ext-plugin-desc {
+  margin: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  overflow: hidden;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ext-plugin-foot {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+}
+
+/* Install scope, copy count and the layer that owns the switch. */
+.ext-plugin-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+/* The plugin detail has less to say than a skill preview; a narrower card
+   keeps the path and component counts from floating in empty space. */
+.ext-plugin-dialog {
+  width: min(600px, calc(100vw - 32px));
+  max-height: min(82vh, 860px);
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 20px;
+}
+
+.ext-plugin-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  min-height: 0;
+}
+
+.ext-plugin-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ext-plugin-meta-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ext-plugin-meta-label {
+  flex: 0 0 68px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-plugin-meta-row .ext-path {
+  flex: 1;
+  min-width: 0;
+}
+
+.ext-plugin-meta-row .btn {
+  flex: 0 0 auto;
+}
+
+/* One plugin can be installed at user, project and local scope at once. The
+   dialog lists every copy so an uninstall cannot silently reveal another. */
+.ext-plugin-copies {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 4px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.ext-plugin-copy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.ext-plugin-copy-place {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* -------------------------------- skills -------------------------------- */
+
+.ext-skill-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  gap: 12px;
+}
+
+/* A group with one skill gets the full row: a lone half-width card reads as a
+   missing neighbour rather than a list item. */
+.ext-section.is-single .ext-skill-card-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ext-skill-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  min-width: 0;
+  min-height: 84px;
+  padding: 16px 18px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+  transition:
+    background var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move);
+}
+
+.ext-skill-card:hover {
+  background: var(--surface-hover-soft);
+}
+
+.ext-skill-card.is-off {
+  opacity: 0.62;
+}
+
+.ext-skill-card-open {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  padding: 0;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.ext-skill-card-open:focus-visible {
+  outline: 1px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.ext-skill-glyph {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+}
+
+.ext-skill-card-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ext-skill-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ext-skill-card-title h4 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 14.5px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-skill-card-title .costs-tag {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.ext-skill-card-main p {
+  margin: 0;
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ext-skill-card-side {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-skill-card-state {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ext-skill-chevron {
+  color: var(--text-tertiary);
+}
+
+/* The same detail is used inline on a wide page and as a dialog everywhere
+   else; the dialog is the only container now. */
+.ext-skill-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(820px, 100%);
+  height: min(760px, 86vh);
+  min-height: 0;
+  overflow: hidden;
+  padding: 18px 20px 20px;
+}
+
+.ext-skill-dialog .ext-skill-back {
+  display: inline-flex;
+  width: 34px;
+  height: 34px;
+}
+
+.ext-skill-detail {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.ext-skill-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ext-skill-back {
+  flex: 0 0 auto;
+  display: none;
+}
+
+.ext-skill-heading {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-skill-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin: 0;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+}
+
+.ext-skill-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ext-skill-desc {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 13.5px;
+  line-height: 1.5;
+}
+
+.ext-skill-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.ext-skill-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ext-skill-meta .costs-tag {
+  margin-left: 0;
+}
+
+.ext-skill-meta .ext-path {
+  flex: 1;
+}
+
+.ext-skill-meta .btn {
+  flex: 0 0 auto;
+}
+
+.ext-skill-modes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ext-skill-modes-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ext-skill-modes-head > span:first-child {
+  color: var(--text-tertiary);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.ext-skill-modes .hm-segmented {
+  width: 100%;
+  max-width: 460px;
+}
+
+.ext-skill-modes .hm-segmented-item {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.ext-mode-hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+/* Scrolling and its gutter come from ScrollArea; this class only sizes the
+   preview. */
+.ext-skill-preview {
+  flex: 1;
+  min-height: 120px;
+  padding: 2px 8px 2px 2px;
+}
+
+.ext-skill-preview .markdown {
+  font-size: 13.5px;
+}
+
+.ext-skill-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.ext-skill-foot-note {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-skill-copy {
+  display: flex;
+  gap: 8px;
+  margin-left: auto;
+}
+
+/* Skill detail is a pushed page on a phone, not a card floating over one. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .modal-scrim:has(.ext-skill-dialog) {
+    padding: 0;
+    /* One explicit track: the default auto track sizes to the widest markdown
+       table, which would push the dialog past the viewport. */
+    grid-template-columns: minmax(0, 1fr);
+    place-items: stretch;
+  }
+
+  .ext-skill-dialog {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    width: 100%;
+    min-width: 0;
+    max-width: none;
+    height: var(--app-view-height);
+    max-height: none;
+    min-height: 0;
+    overflow: hidden;
+    padding: calc(14px + var(--safe-top)) calc(16px + var(--safe-right)) calc(14px + var(--safe-bottom))
+      calc(16px + var(--safe-left));
+    border: 0;
+    border-radius: 0;
+    background: var(--bg);
+    animation: mobile-page-in 240ms cubic-bezier(0.22, 0.61, 0.36, 1) both;
+  }
+
+  .ext-skill-detail {
+    min-height: 0;
+  }
+
+  .ext-skill-back {
+    display: inline-flex;
+    width: 44px;
+    height: 44px;
+  }
+
+  .ext-skill-dialog .ext-skill-preview {
+    max-height: none;
+    min-height: 120px;
+  }
+
+  /* The list already showed the description once; the detail page keeps a
+     readable summary so the markdown and call modes still fit one screen. */
+  .ext-skill-desc {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    overflow: hidden;
+  }
+
+  /* The path is reference detail on a detail page; let it wrap instead of
+     truncating. The copy button stays on the same row, to its right. */
+  .ext-skill-dialog .ext-skill-meta {
+    align-items: center;
+    flex-wrap: nowrap;
+  }
+
+  .ext-skill-dialog .ext-skill-meta .ext-path {
+    flex-basis: auto;
+    overflow-wrap: anywhere;
+    white-space: normal;
+  }
+
+  .ext-skill-modes .hm-segmented {
+    width: 100%;
+    max-width: none;
+  }
+
+  .ext-skill-modes .hm-segmented-item {
+    flex: 1 1 0;
+    height: 40px;
+    padding: 0 8px;
+    font-size: 12.5px;
+    justify-content: center;
+  }
+
+  .ext-skill-dialog .btn:not(.btn-icon) {
+    min-height: 44px;
+  }
+
+  .ext-skill-dialog .btn-icon {
+    width: 44px;
+    height: 44px;
+  }
+}
+
+@media (max-width: 860px) and (pointer: coarse) and (prefers-reduced-motion: reduce) {
+  .ext-skill-dialog {
+    animation-duration: 1ms;
+  }
+}
+
+/* --------------------------------- hooks -------------------------------- */
+
+.ext-hooks-page {
+  container-type: inline-size;
+}
+
+.ext-master-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.ext-master-card.is-off {
+  background: var(--surface-elevated-soft);
+}
+
+.ext-master-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+}
+
+.ext-master-card.is-off .ext-master-icon {
+  color: var(--text-tertiary);
+}
+
+.ext-master-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.ext-master-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-master-title h3 {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.ext-master-main p {
+  margin: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+.ext-master-scope {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-master-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-hook-table {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ext-hook-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 0.8fr) minmax(120px, 0.6fr) minmax(0, 1.6fr);
+  gap: 16px;
+  align-items: start;
+  padding: 10px 14px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated);
+}
+
+.ext-hook-head {
+  align-items: center;
+  padding: 0 14px;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ext-hook-row.is-off {
+  opacity: 0.55;
+}
+
+.ext-hook-table.is-paused .ext-hook-row:not(.ext-hook-head) {
+  opacity: 0.55;
+}
+
+.ext-hook-cell {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.ext-hook-event-name {
+  color: var(--text-primary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 12.5px;
+}
+
+.ext-hook-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.ext-hook-code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 12px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.ext-hook-command {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-hook-muted {
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+}
+
+.ext-hook-label {
+  display: none;
+  min-width: 52px;
+  color: var(--text-tertiary);
+  font-size: 11px;
+}
+
+@container (max-width: 760px) {
+  .ext-hook-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .ext-hook-head {
+    display: none;
+  }
+
+  .ext-hook-label {
+    display: inline;
+  }
+
+  .ext-hook-command {
+    white-space: normal;
+  }
+}
+
+@container (max-width: 620px) {
+  .ext-master-card {
+    flex-wrap: wrap;
+  }
+
+  .ext-master-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+}
+
+/* ---------------------------------- mcp --------------------------------- */
+
+.ext-mcp-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 12px;
+}
+
+.ext-mcp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  min-width: 0;
+  padding: 14px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.ext-mcp-card.is-off {
+  opacity: 0.7;
+}
+
+.ext-mcp-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.ext-mcp-icon {
+  flex: 0 0 auto;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+}
+
+.ext-mcp-ident {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ext-mcp-ident h4 {
+  margin: 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 560;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-mcp-ident span {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 11.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-mcp-endpoint {
+  display: block;
+  overflow: hidden;
+  padding: 7px 9px;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-size: 11.5px;
+  line-height: 1.45;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-mcp-note {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+.ext-mcp-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+}
+
+.ext-mcp-state {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.ext-mcp-state.is-attention {
+  color: var(--warning);
+}
+
+/* -------------------------------- phone --------------------------------- */
+
+/* A narrow desktop window keeps the desktop shell; the tabs and the search
+   field stop sharing one line, and the scope picker drops below the heading. */
+@media (max-width: 720px) {
+  .ext-topbar-inner {
+    flex-wrap: wrap;
+  }
+
+  .ext-topbar-search {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .ext-page-head {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 860px) and (pointer: coarse) {
+  .ext-topbar-inner {
+    flex-wrap: wrap;
+    padding: 4px 16px 10px;
+    gap: 8px;
+  }
+
+  .ext-topbar-inner > .hm-segmented {
+    width: 100%;
+    margin: 0;
+  }
+
+  .ext-topbar-inner .hm-segmented-item {
+    flex: 1 1 0;
+    height: 44px;
+    justify-content: center;
+  }
+
+  .ext-topbar-search {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
+  .ext-search {
+    position: relative;
+    width: 100%;
+  }
+
+  .ext-search .hm-input {
+    height: 44px;
+    padding-left: 36px;
+    padding-right: 44px;
+    font-size: max(16px, var(--text-sm));
+  }
+
+  .ext-search-clear {
+    right: 0;
+    width: 44px;
+    height: 44px;
+  }
+
+  .ext-error-wrap {
+    padding: 0 16px 10px;
+  }
+
+  .ext-page-inner {
+    padding: 14px 16px 40px;
+    gap: 18px;
+  }
+
+  /* The phone navigation bar already names the page. */
+  .ext-page-head {
+    display: none;
+  }
+
+  .ext-plugin-grid,
+  .ext-mcp-grid,
+  .ext-skill-card-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .ext-plugin-card {
+    padding: 14px;
+  }
+
+  .ext-skill-card {
+    padding: 14px;
+  }
+
+  /* A long build hash wraps the card title onto three lines on a phone; the
+     detail dialog still shows the exact version. */
+  .ext-plugin-ident .ext-version {
+    display: none;
+  }
+
+  .ext-master-card {
+    padding: 14px;
+  }
+
+  .ext-master-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .ext-hook-row {
+    padding: 12px;
+  }
+
+
+  .ext-hook-head {
+    display: none;
+  }
+
+  .ext-hook-label {
+    display: inline;
+  }
+
+  .ext-mcp-card {
+    padding: 14px;
+  }
+}

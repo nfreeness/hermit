@@ -1,0 +1,129 @@
+/*
+ * Code surfaces inside a tool row: read results and file diffs. Colors come from
+ * the shared `--syntax-*` theme (the same one Markdown code blocks use) and the
+ * diff tints, so every place that shows code reads as one surface.
+ */
+
+.tool-code {
+  min-width: 0;
+}
+
+.code-block {
+  margin: 2px 0 4px 22px;
+  min-width: 0;
+  font-family: var(--mono);
+  font-size: 11.6px;
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+/* One grid for every row keeps the numbers and the diff signs in one column,
+   so a folded slice never shifts the text sideways. */
+.code-line {
+  display: grid;
+  grid-template-columns: var(--code-gutter) 1fr;
+  column-gap: 10px;
+  padding-left: 2px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.code-gutter {
+  color: var(--text-tertiary);
+  text-align: right;
+  user-select: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.code-text {
+  min-width: 0;
+}
+
+/* The line a reference pointed at. The tint sits on the row, so it follows the
+   text and the gutter without a second overlay to keep in sync. */
+.code-line-highlight {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+}
+
+/* A whole file opened in a preview pane fills the pane instead of sitting in a
+   tool row, and keeps long lines on one line so code shape stays readable. */
+.code-block-file {
+  margin: 0;
+  padding: 12px 0;
+  font-size: var(--app-code-font-size);
+  line-height: 1.6;
+  min-width: max-content;
+}
+
+.code-block-file .code-line {
+  grid-template-columns: var(--code-gutter) max-content;
+  white-space: pre;
+  overflow-wrap: normal;
+}
+
+/* A diff is its own card: the row tint spans the whole body and a left bar
+   marks the changed side, so the shape survives folding and long lines. */
+.code-block-diff {
+  padding: 5px 0;
+  border-radius: var(--radius-surface);
+  background: var(--md-pre-bg);
+  overflow: hidden;
+}
+
+.code-block-diff .code-line {
+  padding: 0 10px;
+}
+
+.code-block-diff .code-fold {
+  width: 100%;
+  margin: 4px 0;
+  padding: 0 10px;
+  text-align: left;
+}
+
+/* The tint marks the side of a change; the sign lives in the gutter. */
+.code-line-add {
+  background: var(--diff-add-bg);
+  color: var(--diff-add-text);
+}
+
+.code-line-del {
+  background: var(--diff-del-bg);
+  color: var(--diff-del-text);
+}
+
+/* The bar reads at the row's left edge, outside the text padding. */
+.code-block-diff .code-line-add {
+  box-shadow: inset 3px 0 0 var(--diff-add-text);
+}
+
+.code-block-diff .code-line-del {
+  box-shadow: inset 3px 0 0 var(--diff-del-text);
+}
+
+.code-line-add .code-gutter,
+.code-line-del .code-gutter {
+  color: inherit;
+}
+
+/* A gap between hunks is chrome, not content. */
+.code-line-gap {
+  color: var(--muted);
+}
+
+/* The fold sits where the hidden lines were, between the kept head and tail. */
+.code-fold {
+  display: block;
+  margin: 6px 0;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.code-fold:hover {
+  color: var(--text-secondary);
+}
