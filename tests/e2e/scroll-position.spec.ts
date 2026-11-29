@@ -9,6 +9,14 @@ const LONG_SESSION = SESSION_IDS.scroll;
 /** Two messages: the transcript never exceeds the viewport. */
 const SHORT_SESSION = SESSION_IDS.short;
 
+// TEMPORARY DIAGNOSTIC — removed before merge.
+test.beforeEach(async ({ page }) => {
+  page.on('console', (message) => {
+    const text = message.text();
+    if (text.startsWith('[anchor]')) console.log(text);
+  });
+});
+
 interface ScrollState {
   top: number;
   floor: number;

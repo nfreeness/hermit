@@ -595,6 +595,14 @@ const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
 
 const ACTIVITY_DWELL_MS = 650;
 
+// TEMPORARY DIAGNOSTIC — removed before merge.
+function diagAnchor(event: string, data: Record<string, unknown> = {}): void {
+  const entry = { t: Math.round(performance.now()), ...data };
+  (window as unknown as { __anchorLog?: unknown[] }).__anchorLog ??= [];
+  (window as unknown as { __anchorLog: unknown[] }).__anchorLog.push({ event, ...entry });
+  console.info(`[anchor] ${event} ${JSON.stringify(entry)}`);
+}
+
 /**
  * Slow the list's live step down enough to read. The first text for a session
  * shows immediately; a replacement waits until the current text has been
@@ -1657,6 +1665,7 @@ export default function App() {
   );
 
   const releaseOlderAnchor = useCallback(() => {
+    if (olderAnchorRef.current) diagAnchor('release', { viewId: olderAnchorRef.current.viewId });
     olderAnchorRef.current = null;
     if (olderReleaseTimerRef.current !== null) {
       window.clearTimeout(olderReleaseTimerRef.current);
@@ -1679,6 +1688,16 @@ export default function App() {
 
   const armOlderAnchor = useCallback(
     (anchor: OlderAnchor) => {
+      diagAnchor('arm', {
+        viewId: anchor.viewId,
+        edgeId: anchor.edgeId,
+        inner: anchor.inner.map((row) => row.id),
+        viewContentTop: anchor.viewContentTop,
+        edgeContentTop: anchor.edgeContentTop,
+        innerTops: anchor.inner.map((row) => row.contentTop),
+        scrollTop: anchor.scrollTop,
+        scrollHeight: anchor.heightBaseline,
+      });
       olderAnchorRef.current = anchor;
       if (olderHardReleaseRef.current !== null) window.clearTimeout(olderHardReleaseRef.current);
       olderHardReleaseRef.current = window.setTimeout(() => {
@@ -1801,6 +1820,17 @@ export default function App() {
       inner: anchor.inner.map((candidate) => topOf(candidate.id, findTimelineRow)),
     };
     const result = resolveOlderAnchorDelta(anchor, tops, geometry, streamingRef.current);
+    diagAnchor('compensate', {
+      delta: result.delta,
+      usedRow: result.usedRow,
+      scrollTop: geometry.scrollTop,
+      scrollHeight: geometry.scrollHeight,
+      tops,
+      viewId: anchor.viewId,
+      inner: anchor.inner,
+      scrollTopAnchor: anchor.scrollTop,
+      moved: geometry.scrollTop - anchor.scrollTop,
+    });
     if (Math.abs(result.delta) > 1) writeViewport(element, element.scrollTop + result.delta);
     // Every pass rebases the height fallback; otherwise a row disappearing
     // later would replay a prepend this pass already corrected.
@@ -4503,6 +4533,16 @@ export default function App() {
       const savedOffset = inner ? (saved.innerOffset ?? saved.anchorOffset) : saved.anchorOffset;
       if (node) {
         const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - savedOffset;
+        diagAnchor('restore-pass', {
+          pass,
+          usedInner: Boolean(inner),
+          delta,
+          scrollTop: element.scrollTop,
+          scrollHeight: element.scrollHeight,
+          anchorId: saved.anchorId,
+          innerId: saved.innerId,
+          savedOffset,
+        });
         if (Math.abs(delta) > 1) writeViewport(element, element.scrollTop + delta);
       } else if (pass < 5) {
         // Rows can mount a frame after the detail lands; give the anchor room
@@ -4529,6 +4569,7 @@ export default function App() {
         frame = requestAnimationFrame(apply);
       } else if (restoreRef.current === saved) {
         restoreRef.current = null;
+        diagAnchor('restore-done', { scrollTop: element.scrollTop, scrollHeight: element.scrollHeight });
         // The remembered row lives above the loaded page: fetch it rather
         // than leaving the reader at the top of a window that ends there.
         if (nearOlderEdge(viewportMetrics(element))) {
