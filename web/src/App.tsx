@@ -152,6 +152,7 @@ import {
 import { sendTermMessage } from './components/terminal/useTerminalSocket';
 import {
   captureAnchor,
+  captureView,
   clearSessionView,
   findAnchor,
   findTimelineRow,
@@ -1900,9 +1901,9 @@ export default function App() {
       return;
     }
     if (pendingBottomRef.current || restoreRef.current) return;
-    const anchor = captureAnchor(element);
-    if (!anchor) return;
-    writeSessionView(id, { anchorId: anchor.id, anchorOffset: anchor.offset });
+    const view = captureView(element);
+    if (!view) return;
+    writeSessionView(id, view);
   }, []);
 
   /**
@@ -4495,9 +4496,13 @@ export default function App() {
     let frame = 0;
     let pass = 0;
     const apply = () => {
-      const node = findAnchor(element, saved.anchorId);
+      // Prefer the body row under the top edge: a turn container reports its
+      // digest, which stays put while the body the reader sees moves.
+      const inner = saved.innerId ? findTimelineRow(element, saved.innerId) : null;
+      const node = inner ?? findAnchor(element, saved.anchorId);
+      const savedOffset = inner ? (saved.innerOffset ?? saved.anchorOffset) : saved.anchorOffset;
       if (node) {
-        const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - saved.anchorOffset;
+        const delta = node.getBoundingClientRect().top - element.getBoundingClientRect().top - savedOffset;
         if (Math.abs(delta) > 1) writeViewport(element, element.scrollTop + delta);
       } else if (pass < 5) {
         // Rows can mount a frame after the detail lands; give the anchor room
@@ -4526,7 +4531,16 @@ export default function App() {
         restoreRef.current = null;
         // The remembered row lives above the loaded page: fetch it rather
         // than leaving the reader at the top of a window that ends there.
-        if (nearOlderEdge(viewportMetrics(element))) requestOlder();
+        if (nearOlderEdge(viewportMetrics(element))) {
+          requestOlder();
+        } else {
+          // Rows above the reader can finish measuring after the anchor was
+          // reapplied for the last frame. Keep correcting their growth the
+          // same way a prepend is corrected, until the list settles or the
+          // reader scrolls away.
+          const anchor = captureOlderAnchor(element);
+          if (anchor) armOlderAnchor(anchor);
+        }
       }
     };
     frame = requestAnimationFrame(apply);
@@ -4540,6 +4554,9 @@ export default function App() {
     transcriptVisible,
     pinToBottom,
     writeViewport,
+    captureOlderAnchor,
+    armOlderAnchor,
+    nearOlderEdge,
   ]);
 
   // First-frame compensation for a prepended page. Later layout changes —

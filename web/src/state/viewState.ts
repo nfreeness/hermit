@@ -15,6 +15,13 @@ export interface SessionView {
   /** First row under the viewport top, and its offset from the scroller top. */
   anchorId: string;
   anchorOffset: number;
+  /**
+   * Body row under the viewport top, when that row is inside a turn. A turn
+   * container starts at its digest, so restoring the container reports the
+   * header's place while the reader is looking somewhere in its body.
+   */
+  innerId?: string;
+  innerOffset?: number;
 }
 
 const views = new Map<string, SessionView>();
@@ -63,6 +70,23 @@ export function captureAnchor(scroller: HTMLElement): { id: string; offset: numb
     return { id, offset: rect.top - top };
   }
   return null;
+}
+
+/**
+ * The reading position to remember: the row under the viewport top, plus the
+ * body row inside it when that row is a turn. A turn's container reports its
+ * digest, which does not move when the body the reader is looking at does.
+ */
+export function captureView(scroller: HTMLElement): SessionView | null {
+  const anchor = captureAnchor(scroller);
+  if (!anchor) return null;
+  const view: SessionView = { anchorId: anchor.id, anchorOffset: anchor.offset };
+  const inner = timelineRowsAtTop(scroller)[0];
+  const key = inner?.row.dataset.timelineKey;
+  if (!inner || !key) return view;
+  view.innerId = key;
+  view.innerOffset = inner.row.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  return view;
 }
 
 export function findAnchor(scroller: HTMLElement, key: string): HTMLElement | null {
