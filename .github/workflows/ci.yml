@@ -4,6 +4,14 @@ on:
   push:
     branches: [main]
   pull_request:
+  # 调试单条 e2e 时用：spec 非空则跳过 verify，只跑指定文件（约 2–3 分钟）。
+  # 手动跑在无 PR 的临时分支上，避免整条 PR 触发一次全量 e2e。
+  workflow_dispatch:
+    inputs:
+      spec:
+        description: 只跑指定的 e2e 文件或目录，例如 tests/e2e/scroll-position.spec.ts；留空跑全量
+        required: false
+        type: string
 
 permissions:
   contents: read
@@ -15,6 +23,8 @@ concurrency:
 jobs:
   verify:
     name: verify (${{ matrix.os }})
+    # 单 spec 调试不需要重复跑 verify。
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -62,7 +72,8 @@ jobs:
   # app-menu ownership) and asserts rendered geometry, so it runs on the
   # primary desktop platform rather than Linux.
   e2e:
-    name: e2e
+    # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
+    name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -83,7 +94,7 @@ jobs:
       # relying on the runner image.
       - run: pnpm exec playwright install chrome
 
-      - run: pnpm test:e2e
+      - run: pnpm test:e2e ${{ github.event_name == 'workflow_dispatch' && inputs.spec || '' }}
 
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; keep them from the failed run.
