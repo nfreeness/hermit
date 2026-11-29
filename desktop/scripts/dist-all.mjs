@@ -23,6 +23,7 @@ import { fileURLToPath } from 'node:url';
  */
 const desktop = fileURLToPath(new URL('..', import.meta.url));
 const repoRoot = path.dirname(desktop);
+const appVersion = JSON.parse(readFileSync(path.join(desktop, 'package.json'), 'utf8')).version;
 
 const ARCHES = ['arm64', 'x64'];
 const fast = process.argv.includes('--fast');
@@ -157,7 +158,7 @@ for (const result of results) {
     continue;
   }
 
-  const dmg = path.join(result.outputDir, `Hermit-${result.arch}.dmg`);
+  const dmg = path.join(result.outputDir, `Hermit-${appVersion}-${result.arch}.dmg`);
   if (!existsSync(dmg)) {
     failed = true;
     console.error(`\n[dist-all] ${result.arch} 已退出但缺少 ${dmg}`);
@@ -177,7 +178,7 @@ for (const result of results) {
     console.error(`\n[dist-all] ${result.arch} 缺少更新归档或 blockmap：${archive}`);
     continue;
   }
-  const target = path.join(desktop, 'dist', `Hermit-${result.arch}.dmg`);
+  const target = path.join(desktop, 'dist', `Hermit-${appVersion}-${result.arch}.dmg`);
   renameSync(dmg, target);
   renameSync(archive, path.join(desktop, 'dist', meta.file));
   renameSync(blockmap, path.join(desktop, 'dist', `${meta.file}.blockmap`));
@@ -213,7 +214,7 @@ for (const arch of arches) {
     if (existsSync(app)) console.log(`  ${arch}  ${path.relative(repoRoot, app)}`);
     continue;
   }
-  const file = path.join(desktop, 'dist', `Hermit-${arch}.dmg`);
+  const file = path.join(desktop, 'dist', `Hermit-${appVersion}-${arch}.dmg`);
   if (existsSync(file)) {
     console.log(`  ${arch}  ${path.relative(repoRoot, file)} (${Math.round(statSync(file).size / 1024 / 1024)}MB)`);
   }
