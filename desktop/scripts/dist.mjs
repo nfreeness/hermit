@@ -53,6 +53,8 @@ const electronBuilderRequire = createRequire(createRequire(import.meta.url).reso
 const { buildBlockMap } = electronBuilderRequire('app-builder-lib/out/targets/blockmap/blockmap');
 
 const targetArch = resolveTargetArch(process.argv, 'dist');
+// 版本号唯一事实源是根 package.json，desktop 的版本由 set-version 同步。
+const appVersion = JSON.parse(readFileSync(path.join(desktop, 'package.json'), 'utf8')).version;
 const targetPlatform = platformFor(targetArch);
 const expectedMachO = machOFor(targetArch);
 const skipNotarize = process.argv.includes('--no-notarize');
@@ -333,7 +335,7 @@ if (notarizing) {
   rmSync(zipPath, { force: true });
 }
 
-const dmgPath = path.join(outputRoot, `Hermit-${targetArch}.dmg`);
+const dmgPath = path.join(outputRoot, `Hermit-${appVersion}-${targetArch}.dmg`);
 if (skipDmg) {
   // 本地验证装的是 .app（install.mjs 直接 ditto bundle），镜像没有用处。
   // 不删已有文件：上一轮公证过的 dmg 可能还要用，只是这里不再重新生成。

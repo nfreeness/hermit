@@ -79,7 +79,7 @@ pnpm build              # 只构建 web
 ```bash
 pnpm desktop:dev        # 只开开发壳窗口，连已在跑的 Vite
 pnpm desktop:stage      # 把 server 与 web/dist 打进可移植 stage
-pnpm desktop:dist       # 按本机架构打包、签名并公证：Hermit.app + Hermit-<arch>.dmg
+pnpm desktop:dist       # 按本机架构打包、签名并公证：Hermit.app + Hermit-<version>-<arch>.dmg
 pnpm desktop:dist:arm64 # Apple Silicon 包（可在任意 Mac 上构建）
 pnpm desktop:dist:x64   # Intel 包（可在 Apple Silicon 上构建）
 pnpm desktop:dist:all   # 两个架构并行构建，web 与 Electron main 只构建一次
