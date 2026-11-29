@@ -7561,6 +7561,15 @@ export default function App() {
             // Only a real reader position is worth remembering for the next open.
             const id = activeSessionRef.current;
             const readerMoved = movedByReader(metrics, ackTopRef.current);
+            if (Math.abs(metrics.top - previousTop) > 0.5) {
+              diagAnchor('scroll', {
+                top: metrics.top,
+                previousTop,
+                readerMoved,
+                stick: stickRef.current,
+                restoring: Boolean(restoreRef.current),
+              });
+            }
             // Fold the reader's own movement into a pending anchor before
             // acknowledging it. The correction restores an absolute position,
             // so the next settle pass has to measure growth from where the

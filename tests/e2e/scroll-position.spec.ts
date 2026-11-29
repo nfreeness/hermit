@@ -292,6 +292,38 @@ test('returning from another tab restores the reading position', async ({ page }
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
 
+  // TEMPORARY DIAGNOSTIC — removed before merge.
+  await page.evaluate((keys: string[]) => {
+    const log: unknown[] = [];
+    let last = '';
+    let frames = 0;
+    const sample = () => {
+      frames += 1;
+      const scroller = document.querySelector('.messages') as HTMLElement | null;
+      if (!scroller) {
+        if (last !== 'none') {
+          last = 'none';
+          log.push({ t: Math.round(performance.now()), none: true });
+        }
+        if (frames < 2000) requestAnimationFrame(sample);
+        return;
+      }
+      const top = scroller.getBoundingClientRect().top;
+      const rows = keys.map((key) => {
+        const row = scroller.querySelector<HTMLElement>(`[data-timeline-key="${CSS.escape(key)}"]`);
+        return row ? Math.round((row.getBoundingClientRect().top - top) * 100) / 100 : null;
+      });
+      const state = JSON.stringify({ st: scroller.scrollTop, sh: scroller.scrollHeight, ch: scroller.clientHeight, rows });
+      if (state !== last) {
+        last = state;
+        log.push({ t: Math.round(performance.now()), st: scroller.scrollTop, sh: scroller.scrollHeight, ch: scroller.clientHeight, rows });
+      }
+      if (frames < 2000) requestAnimationFrame(sample);
+    };
+    requestAnimationFrame(sample);
+    (window as unknown as { __frameLog: unknown[] }).__frameLog = log;
+  }, anchor.map((row) => row.key));
+
   await page.getByRole('button', { name: '设置', exact: true }).click();
   await expect(page).toHaveURL(/\/settings/);
   await expect(page.locator('.messages')).toHaveCount(0);
@@ -302,7 +334,12 @@ test('returning from another tab restores the reading position', async ({ page }
 
   // The reading position is the row under the viewport top, not the pixel
   // offset: rows above it can finish measuring while the pane is unmounted.
-  await expectReadingPositionHeld(page, anchor, 15_000);
+  try {
+    await expectReadingPositionHeld(page, anchor, 15_000);
+  } finally {
+    const frames = await page.evaluate(() => (window as unknown as { __frameLog: unknown[] }).__frameLog ?? []);
+    console.log(`ANCHOR-FRAMES ${JSON.stringify({ anchor, frames })}`);
+  }
   // Content still exists below the viewport, so the return button stays.
   await expect(page.locator('.scroll-bottom')).toBeVisible();
 });
