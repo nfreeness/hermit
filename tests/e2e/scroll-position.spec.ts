@@ -120,6 +120,27 @@ async function expectReadingPositionHeld(page: Page, anchor: VisibleRow[], timeo
     .toBeLessThanOrEqual(2);
 }
 
+/**
+ * Let rows at a new scroll position measure before recording a baseline.
+ * Placeholder heights become real in the frames after a jump; a baseline taken
+ * before that would blame the prepend for a shift that happened beforehand.
+ */
+async function settleVisibleRows(page: Page): Promise<void> {
+  let previous = '';
+  await expect
+    .poll(
+      async () => {
+        const rows = await visibleRows(page);
+        const sample = JSON.stringify(rows.map((row) => [row.key, Math.round(row.top * 100)]));
+        const settled = sample === previous;
+        previous = sample;
+        return settled;
+      },
+      { timeout: 5_000, intervals: [80, 120, 160, 200] },
+    )
+    .toBe(true);
+}
+
 /** The same anchor-row check sampled while placeholders measure and images decode. */
 async function expectReadingPositionStable(page: Page, anchor: VisibleRow[]): Promise<void> {
   expect(anchor.length).toBeGreaterThan(0);
@@ -259,6 +280,7 @@ test('returning from another tab restores the reading position', async ({ page }
   await expect(page.locator('.scroll-bottom')).toBeVisible();
   const before = await scrollState(page);
   expect(before.top).toBeLessThan(before.floor - 100);
+  await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
 
@@ -547,6 +569,7 @@ test('an older page keeps the reading position', async ({ page }) => {
   const firstBefore = await firstItemId(page);
   await requestOlderPage(page);
   await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
 
@@ -593,6 +616,7 @@ test('an older page inside the same turn keeps the reading position', async ({ p
     scroller.scrollTop = 800;
     scroller.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true }));
   });
+  await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
 
@@ -627,6 +651,7 @@ test('a second older page also keeps the reading position', async ({ page }) => 
   const rowsBefore = await timelineRowCount(page);
   await requestOlderPage(page);
   await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
   held.release();
@@ -665,6 +690,7 @@ test('late layout after a wheel still keeps the reading position', async ({ page
   await requestOlderPage(page);
   await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
+  await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   held.release();
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', {
@@ -825,6 +851,7 @@ test.describe('phone transcript', () => {
     await requestOlderPage(page);
     const chip = page.locator('.chat-pane-inner > .older-loading');
     await expect(chip).toBeVisible();
+    await settleVisibleRows(page);
     const anchor = await visibleRows(page);
     expect(anchor.length).toBeGreaterThan(0);
     held.release();
