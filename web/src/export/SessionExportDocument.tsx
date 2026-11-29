@@ -224,7 +224,7 @@ function ExportCompact({ item }: { item: Extract<Item, { kind: 'compact' }> }) {
 
 function ExportRecap({ item }: { item: Extract<Item, { kind: 'recap' }> }) {
   return (
-    <div className="recap-item">
+    <div className="note-card recap-item">
       <div className="recap-head">
         <span aria-hidden>✦</span>
         <span>{t`对话回顾`}</span>
@@ -260,7 +260,7 @@ function ExportPlan({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
 
 function ExportWrapUp({ item }: { item: Extract<Item, { kind: 'wrap_up' }> }) {
   return (
-    <div className="wrapup-card">
+    <div className="note-card wrapup-card">
       <div className="wrapup-head">
         <span aria-hidden>✦</span>
         <span>{t`小结`}</span>

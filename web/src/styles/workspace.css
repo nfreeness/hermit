@@ -945,7 +945,9 @@
   font-size: var(--text-md);
 }
 
-.recap-item {
+/* A written note inside the transcript (a recap, a wrap-up): one card shell,
+   whatever created it. The header and actions stay with each kind. */
+.note-card {
   align-self: stretch;
   max-width: 100%;
   padding: 10px 13px;
@@ -1062,15 +1064,8 @@
   text-decoration-color: var(--border-strong);
 }
 
-/* Desktop's end-of-turn summary; `ask` is the open question underneath. */
-.wrapup-card {
-  align-self: stretch;
-  max-width: 100%;
-  padding: 10px 13px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--menu-item-radius);
-  background: color-mix(in srgb, var(--surface-chip) 42%, transparent);
-}
+/* Desktop's end-of-turn summary; `ask` is the open question underneath. The
+   card shell is shared with a recap (`.note-card`). */
 
 /* The closing card sits at the bottom of the turn, after its footer. */
 .turn-wrapups {

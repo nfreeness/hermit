@@ -454,7 +454,7 @@ export function CompactItem({ item }: { item: Extract<Item, { kind: 'compact' }>
 
 export function RecapItem({ item }: { item: Extract<Item, { kind: 'recap' }> }) {
   return (
-    <div className="recap-item">
+    <div className="note-card recap-item">
       <div className="recap-head">
         <SparkIcon size={13} />
         <span>{t`对话回顾`}</span>
@@ -552,7 +552,7 @@ export function WrapUpCard({
   const selected =
     chosen ?? (answer ? ((item.actions ?? []).map(labelOf).find((label) => label === answer) ?? null) : null);
   return (
-    <div className="wrapup-card">
+    <div className="note-card wrapup-card">
       <div className="wrapup-head">
         <SparkIcon size={13} />
         <span>{t`小结`}</span>
