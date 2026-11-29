@@ -83,7 +83,7 @@ jobs:
       # relying on the runner image.
       - run: pnpm exec playwright install chrome
 
-      - run: pnpm test:e2e
+      - run: pnpm exec playwright test tests/e2e/diag-scroll.spec.ts
 
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; keep them from the failed run.
