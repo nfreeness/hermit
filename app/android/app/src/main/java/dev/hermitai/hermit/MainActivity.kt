@@ -290,6 +290,9 @@ class MainActivity : ComponentActivity() {
         // page without a reload.
         setTheme(R.style.Theme_Hermit)
         super.onConfigurationChanged(newConfig)
+        // A configuration change is the one moment the WebView can recompute
+        // its page scale behind our back; note it if it still does.
+        if (::webView.isInitialized) logPageScale(webView)
     }
 
     override fun onDestroy() {
@@ -412,6 +415,14 @@ class MainActivity : ComponentActivity() {
         settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         settings.mediaPlaybackRequiresUserGesture = true
         settings.setSupportMultipleWindows(false)
+        // The page is the whole phone UI and its shell is pinned to the
+        // viewport. A scaled page pushes the header and the bottom dock off
+        // screen with no way back, so the WebView must not zoom at all.
+        // `setSupportZoom` is the switch that owns the pinch gesture;
+        // the built-in controls only add on-screen buttons on top of it.
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
         settings.userAgentString = settings.userAgentString + " HermitApp/$appVersion"
 
         WebView.setWebContentsDebuggingEnabled(BuildConfig.DEBUG)
@@ -453,6 +464,7 @@ class MainActivity : ComponentActivity() {
                 // this is the fallback for pages that never call the bridge.
                 handler.postDelayed({ dismissSplash() }, 600)
                 Log.i(TAG, "loaded ${redactUrl(url)}")
+                logPageScale(view)
             }
 
             override fun onReceivedError(
@@ -753,6 +765,22 @@ class MainActivity : ComponentActivity() {
     private fun load(url: String) {
         lastUrl = url
         webView.loadUrl(url)
+    }
+
+    /**
+     * Zoom is turned off in `createWebView`, but the page is a fixed shell: if
+     * it is ever scaled anyway, the header and the bottom dock leave the
+     * screen and the user has no gesture to bring them back. Record the value
+     * and the moment so a report of it comes with evidence instead of a
+     * screenshot to guess from.
+     */
+    private fun logPageScale(view: WebView) {
+        view.evaluateJavascript("window.visualViewport ? window.visualViewport.scale : 1") { raw ->
+            val scale = raw?.trim()?.toFloatOrNull() ?: return@evaluateJavascript
+            if (scale < 0.99f || scale > 1.01f) {
+                Log.w(TAG, "page scale $scale at ${redactUrl(lastUrl)}")
+            }
+        }
     }
 
     /**

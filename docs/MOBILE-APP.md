@@ -181,6 +181,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 - 渲染进程崩溃（Android）：WebView renderer 是独立进程，内存耗尽等情况下会自行退出；没有客户端接管时 Chromium 会终止整个 App。壳在 `WebViewClient.onRenderProcessGone` 返回 `true`，丢弃旧 WebView（死掉的 renderer 不能复用），重建实例并重载当前页面 URL（含 `history.pushState` 切换的会话页）。60 秒内两次自动重启后仍崩溃就不再重载，错误层显示「页面渲染进程多次崩溃」，由「重试」驱动下一次加载。
 - UA：两端末尾追加 `HermitApp/0.1.0`；server 在截断前解析，列表显示「Android · Hermit App」「iPad · Hermit App」。
 - 文本选择工具栏（Android）：选中的文字被页面更新移除、滑出视口或随手机壳切到另一页后，系统浮动工具栏不会自行消失。壳在 `HermitWebView.startActionMode` 里记下 ActionMode，用 400ms 的选区探针检查可见性（横向与纵向视口都算，输入框自己的选区除外），连续两轮失效后 `finish()`。只覆盖主框架；iOS 的 WKWebView 没有这套系统工具栏。
+- 页面缩放：两端 WebView 都关闭缩放。手机壳固定在视口上，页面一旦被放大，header 和底部 dock 会被推出屏幕，而且没有恢复手势。Android 设 `setSupportZoom(false)` 并关掉内置缩放控件；iOS 关 `scrollView.pinchGestureRecognizer` 并把 `minimumZoomScale`/`maximumZoomScale` 锁在 1（`viewport` 的 `user-scalable=no` 在 iOS 10+ 不生效）。页面加载完成和 Android `onConfigurationChanged` 时读一次 `visualViewport.scale`，偏离 1 记日志（Android `HermitWeb`，iOS `[Hermit]`），用来确认是否还有别的缩放来源。
 
 已知缺口：
 
@@ -196,6 +197,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 
 - Android 14 模拟器与 Android 12 真机（HUAWEI ALN-AL00，WebView 114）：正式版/dev 版并存、扫码与相册兜底、网络失败重试、冷启动恢复令牌、键盘 inset 动画、图标与启动画面、挖孔屏安全区、会话/对话/返回/外链/文件选择、UA 识别、文本选择工具栏。
 - Android 14 模拟器：用 DevTools `Page.crash` 连续触发 renderer 崩溃，确认 App 进程不退出、WebView 重建并重载；同分钟内第三次崩溃显示错误层，「重试」可恢复。
+- Android 12 真机（HUAWEI ALN-AL00）：WebView 禁用缩放后，用 DevTools `Emulation.setPageScaleFactor` 强制 `visualViewport.scale=1.2`，旋转屏幕触发 `onConfigurationChanged`，`HermitWeb` 记到 `page scale 1.2`；恢复后页面显示正常。
 - iOS 18.7.2（iPad Pro 11-inch）：Debug/Release 模拟器与真机签名构建、dev 版模拟器启动、XCUITest 扫码页冒烟、Keychain 冷启动恢复、桥方法往返、安全区与 UA。
 - iPad 模拟器（iOS 26.3）：图标与启动图、退出配对、手机弹窗挂载。
 

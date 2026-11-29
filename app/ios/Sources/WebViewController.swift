@@ -120,6 +120,13 @@ final class WebViewController: UIViewController {
         webView.uiDelegate = self
         webView.allowsBackForwardNavigationGestures = true
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        // The page is the whole phone UI and its shell is pinned to the
+        // viewport. A scaled page pushes the header and the bottom dock off
+        // screen with no way back, so the WebView must not zoom at all.
+        // The viewport meta alone does not hold on iOS 10+.
+        webView.scrollView.pinchGestureRecognizer?.isEnabled = false
+        webView.scrollView.minimumZoomScale = 1
+        webView.scrollView.maximumZoomScale = 1
         webView.backgroundColor = Ui.paper
         webView.scrollView.backgroundColor = Ui.paper
         webView.isOpaque = true
@@ -632,6 +639,19 @@ extension WebViewController: WKNavigationDelegate {
         // is the fallback for pages that never call the bridge.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
             self?.dismissSplash()
+        }
+        logPageScale(webView)
+    }
+
+    /// Zoom is turned off in `configureWebView`, but the page is a fixed shell:
+    /// if it is ever scaled anyway, the header and the bottom dock leave the
+    /// screen. Record the value so a report comes with evidence.
+    private func logPageScale(_ webView: WKWebView) {
+        webView.evaluateJavaScript("window.visualViewport ? window.visualViewport.scale : 1") { value, _ in
+            guard let scale = (value as? NSNumber)?.doubleValue, abs(scale - 1) > 0.01 else {
+                return
+            }
+            NSLog("[Hermit] page scale %.3f at %@", scale, webView.url?.path ?? "")
         }
     }
 
