@@ -522,3 +522,65 @@ test('any append keeps the incremental read identical to a full read', () => {
     { numRuns: 20 },
   );
 });
+
+function attachmentRow(
+  session: string,
+  uuid: string,
+  timestamp: string,
+  parent: string | null,
+  attachment: Record<string, unknown>,
+): string {
+  return row(session, {
+    type: 'attachment',
+    uuid,
+    ...(parent ? { parentUuid: parent } : {}),
+    timestamp,
+    attachment,
+  });
+}
+
+test('a hook system message becomes a notice where the hook fired', () => {
+  const session = 'hook-message';
+  const file = write(session, [
+    user(session, 'u1', 'question', '2026-01-01T10:00:00.000Z', null),
+    assistant(session, 'a1', 'm1', 'answer', '2026-01-01T10:00:05.000Z', 'u1'),
+    attachmentRow(session, 'hook-1', '2026-01-01T10:00:06.000Z', 'a1', {
+      type: 'hook_system_message',
+      content: '[verify] 改到测试文件了',
+      hookName: 'Stop',
+      hookEvent: 'Stop',
+    }),
+    user(session, 'u2', 'next question', '2026-01-01T10:00:07.000Z', 'hook-1'),
+    lastPrompt(session, 'u2'),
+  ]);
+
+  const parsed = parseSessionFile(file, session, true);
+  const hook = parsed.items.find((item) => item.kind === 'notice' && item.id === 'hook-1');
+  assert.ok(hook && hook.kind === 'notice');
+  assert.equal(hook.text, 'Stop says: [verify] 改到测试文件了');
+  assert.equal(hook.level, 'info');
+
+  const hookIndex = parsed.items.findIndex((item) => item.kind === 'notice' && item.id === 'hook-1');
+  const replyIndex = parsed.items.findIndex((item) => item.kind === 'assistant');
+  const nextIndex = parsed.items.findIndex((item) => item.kind === 'user' && item.text === 'next question');
+  assert.ok(replyIndex < hookIndex, 'the notice follows the reply it belongs to');
+  assert.ok(hookIndex < nextIndex, 'the notice stays above the next prompt');
+});
+
+test('a multi-line hook message prefixes every line', () => {
+  const session = 'hook-multiline';
+  const file = write(session, [
+    user(session, 'u1', 'question', '2026-01-01T10:00:00.000Z', null),
+    attachmentRow(session, 'hook-1', '2026-01-01T10:00:01.000Z', 'u1', {
+      type: 'hook_system_message',
+      content: 'first\nsecond',
+      hookName: 'PreToolUse',
+    }),
+    lastPrompt(session, 'hook-1'),
+  ]);
+
+  const parsed = parseSessionFile(file, session, true);
+  const hook = parsed.items.find((item) => item.kind === 'notice' && item.id === 'hook-1');
+  assert.ok(hook && hook.kind === 'notice');
+  assert.equal(hook.text, 'PreToolUse says: first\nPreToolUse says: second');
+});

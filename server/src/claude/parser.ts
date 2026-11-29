@@ -424,6 +424,27 @@ function materializeImage(block: Record<string, unknown>): ImageRef | null {
 type GoalStatusRow = { cleared: true } | { cleared: false; goal: GoalState };
 
 /**
+ * A hook's `systemMessage`, as the CLI persisted it. The CLI also streams the
+ * same event as `system/informational` with this row's uuid, so building the
+ * notice here makes the live and transcript copies one item instead of leaving
+ * it to the run snapshot, which is discarded.
+ */
+function hookSystemMessageText(attachment: Record<string, unknown>): string | null {
+  if (attachment.type !== 'hook_system_message') return null;
+  const content = typeof attachment.content === 'string' ? attachment.content : '';
+  if (!content.trim()) return null;
+  const name = typeof attachment.hookName === 'string' ? attachment.hookName.trim() : '';
+  const prefix = `${name || 'Hook'} says: `;
+  // The CLI prefixes every line, so a multi-line message reads as one block.
+  return content
+    .replace(/\r\n?|[\v\f\u0085\u2028\u2029]/g, '\n')
+    .split('\n')
+    .map((line) => prefix + line)
+    .join('\n')
+    .trim();
+}
+
+/**
  * The CLI records goal state as `goal_status` attachments. A `sentinel` row is
  * written when /goal sets or clears the goal: `{met:false}` marks a set goal,
  * `{met:true}` means the user cleared it — it must not read as "achieved".
@@ -1361,6 +1382,17 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
   if (type === 'attachment') {
     const attachment = row.attachment as Record<string, unknown> | undefined;
     if (!attachment) return;
+    // A hook's `systemMessage`. The live run already shows it as a notice; the
+    // attachment is the copy that outlives the run, so it becomes the same
+    // item (same uuid) and stays where the hook fired.
+    if (attachment.type === 'hook_system_message' && active) {
+      const text = hookSystemMessageText(attachment);
+      const id = typeof row.uuid === 'string' ? row.uuid : '';
+      if (text && id) {
+        pushNoticeItem(state, { kind: 'notice', id, timestamp, text, level: 'info' });
+        return;
+      }
+    }
     // A message the user sent mid-turn. The CLI folds it into the running
     // turn instead of starting a new one, so it belongs to whichever turn is
     // open; its `source_uuid` is the uuid the client minted for the send,

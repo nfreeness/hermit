@@ -301,3 +301,23 @@ test('run_status carries the anchor and never clears it early', () => {
   });
   assert.equal(state.runs.r1.editFrom, 'old-row');
 });
+
+test('a hook notice written to the transcript replaces its live copy in place', () => {
+  // The live run and the transcript describe the same hook event, so the
+  // notice must not appear twice or get pushed below a later prompt.
+  const notice: Item = {
+    kind: 'notice',
+    id: 'hook-1',
+    timestamp: '2026-01-01T00:00:01.000Z',
+    text: 'Stop says: warning',
+    level: 'info',
+  };
+  const detail = [user('u1'), notice, user('u2')];
+  const live = [notice, user('u2')];
+
+  const merged = mergeItems(detail, live, { userDedupe: 'id' });
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    ['u1', 'hook-1', 'u2'],
+  );
+});
