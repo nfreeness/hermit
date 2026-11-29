@@ -10,13 +10,13 @@
   --ask-option-border: rgba(13, 13, 13, 0.10);
   --ask-option-custom: #8f8f8f;
   --ask-option-desc: #8f8f8f;
-  --ask-option-hover: rgba(13, 13, 13, 0.08);
+  --ask-option-hover: rgba(38, 49, 72, 0.06);
   --ask-option-label: #0d0d0d;
   --ask-send-bg: #181818;
   --ask-send-text: #ffffff;
   --border-default: rgba(13, 13, 13, 0.10);
   --border-strong: rgba(13, 13, 13, 0.15);
-  --button-secondary-hover: rgba(13, 13, 13, 0.08);
+  --button-secondary-hover: rgba(38, 49, 72, 0.06);
   --button-secondary-pressed: rgba(13, 13, 13, 0.12);
   --chart-1: #6c5ce7;
   --chart-2: #2f80ed;
@@ -73,9 +73,9 @@
   --surface-chip: rgba(13, 13, 13, 0.05);
   --surface-elevated: #ffffff;
   --surface-elevated-soft: #f9f9f9;
-  --surface-hover: rgba(13, 13, 13, 0.08);
-  --surface-hover-soft: rgba(13, 13, 13, 0.04);
-  --surface-hover-strong: rgba(13, 13, 13, 0.12);
+  --surface-hover: rgba(38, 49, 72, 0.06);
+  --surface-hover-soft: rgba(38, 49, 72, 0.04);
+  --surface-hover-strong: rgba(38, 49, 72, 0.10);
   --syntax-comment: #949494;
   --syntax-function: #c0660d;
   --syntax-keyword: #0169cc;
@@ -115,6 +115,6 @@
   --warning-soft: #ffe7d9;
   --bubble-bg: #f3f3f3;
   --hairline: rgba(13, 13, 13, 0.10);
-  --md-code-bg: rgba(13, 13, 13, 0.09);
+  --md-code-bg: rgba(13, 13, 13, 0.06);
   --md-pre-bg: #fcfcfc;
 }

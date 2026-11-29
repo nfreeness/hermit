@@ -2474,10 +2474,6 @@ msgid "关闭标签页"
 msgstr "Close tab"
 
 #: src/components/terminal/TerminalPanel.tsx
-msgid "关闭标签页（终止终端）"
-msgstr "Close tab (ends terminal)"
-
-#: src/components/terminal/TerminalPanel.tsx
 msgid "关闭终端标签（终止终端）"
 msgstr "Close terminal tab (ends terminal)"
 

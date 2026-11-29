@@ -90,18 +90,16 @@ export function TerminalPanel({ cwd, sessionId, open, resolvedTheme, themeFamily
             >
               <span className={`term-dot ${engine.running[tab.id] ? 'on' : ''}`} />
               <TabLabel>{tab.title}</TabLabel>
-              <Tip text={t`关闭标签页（终止终端）`} side="bottom">
-                <button
-                  className="hm-tab-close"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    closeTab(tab.id);
-                  }}
-                  aria-label={t`关闭终端标签（终止终端）`}
-                >
-                  <XIcon size={11} />
-                </button>
-              </Tip>
+              <button
+                className="hm-tab-close"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  closeTab(tab.id);
+                }}
+                aria-label={t`关闭终端标签（终止终端）`}
+              >
+                <XIcon size={11} />
+              </button>
             </div>
           ))}
         </div>

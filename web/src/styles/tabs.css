@@ -1,5 +1,5 @@
 /* Tab pills shared by every tab strip: the right workbench and the terminal
-   panel. The chip variant — a 30px floating pill with full rounding; the
+   panel. The chip variant — a 26px floating pill with full rounding; the
    active pill carries the same solid fill as hover (no outline), the others
    are text only. The close button stays visible so the title stays optically
    centred, and the pill keeps its own padding so the strips only add width
@@ -10,7 +10,9 @@
      panel shows every name in full, a crowded one squeezes the pills. */
   flex: 0 1 auto;
   min-width: 0;
-  height: 30px;
+  /* A chip inside its strip, not a bar filling it: the height leaves air above
+     and below even in the terminal's tighter band. */
+  height: 26px;
   display: flex;
   align-items: center;
   gap: 4px;

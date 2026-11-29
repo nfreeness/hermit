@@ -45,7 +45,7 @@
   },
   "ask-option-hover": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.12)"
+    "$value": "rgba(255, 255, 255, 0.08)"
   },
   "ask-option-label": {
     "$type": "color",
@@ -73,7 +73,7 @@
   },
   "button-secondary-hover": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.12)"
+    "$value": "rgba(255, 255, 255, 0.10)"
   },
   "button-secondary-pressed": {
     "$type": "color",
@@ -253,15 +253,15 @@
   },
   "surface-hover": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.12)"
+    "$value": "rgba(255, 255, 255, 0.08)"
   },
   "surface-hover-soft": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.06)"
+    "$value": "rgba(255, 255, 255, 0.05)"
   },
   "surface-hover-strong": {
     "$type": "color",
-    "$value": "rgba(255, 255, 255, 0.16)"
+    "$value": "rgba(255, 255, 255, 0.12)"
   },
   "syntax-comment": {
     "$type": "color",

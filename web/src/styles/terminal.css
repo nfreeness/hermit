@@ -11,10 +11,10 @@
   overflow: hidden;
 }
 
-/* Tighter than the right workbench's strip: the band is the 30px tab plus 2px
-   above and below it (plus the hairline). The surface follows .rsb-tabbar,
-   but the right inset is tighter so the collapse button sits closer to the
-   edge; the bottom panel has no header button to line up with. */
+/* Tighter than the right workbench's strip: the band is the 26px tab plus
+   about 4px of air above and below it (plus the hairline). The surface follows
+   .rsb-tabbar, but the right inset is tighter so the collapse button sits
+   closer to the edge; the bottom panel has no header button to line up with. */
 .terminal-bar {
   flex: 0 0 35px;
   height: 35px;

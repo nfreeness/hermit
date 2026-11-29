@@ -2474,10 +2474,6 @@ msgid "关闭标签页"
 msgstr "關閉分頁"
 
 #: src/components/terminal/TerminalPanel.tsx
-msgid "关闭标签页（终止终端）"
-msgstr "關閉分頁（終止終端機）"
-
-#: src/components/terminal/TerminalPanel.tsx
 msgid "关闭终端标签（终止终端）"
 msgstr "關閉終端機分頁（終止終端機）"
 

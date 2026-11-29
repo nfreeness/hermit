@@ -117,18 +117,16 @@ function TabBar({
           >
             <span className="hm-tab-icon">{TOOL_ICONS[tab.kind] ?? <FileIcon size={13} />}</span>
             <TabLabel>{tab.title}</TabLabel>
-            <Tip text={t`关闭标签页`} side="bottom">
-              <button
-                className="hm-tab-close"
-                onClick={(event) => {
-                  event.stopPropagation();
-                  onClose(tab.id);
-                }}
-                aria-label={t`关闭标签页`}
-              >
-                <XIcon size={10} />
-              </button>
-            </Tip>
+            <button
+              className="hm-tab-close"
+              onClick={(event) => {
+                event.stopPropagation();
+                onClose(tab.id);
+              }}
+              aria-label={t`关闭标签页`}
+            >
+              <XIcon size={10} />
+            </button>
           </div>
         ))}
       </div>
