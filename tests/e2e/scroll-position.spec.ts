@@ -381,13 +381,14 @@ test('a programmatic scroll away from the bottom is not pulled back', async ({ p
   await expect(page.locator('.scroll-bottom')).toBeVisible();
   const before = await scrollState(page);
   expect(before.top).toBeLessThan(before.floor - 100);
+  await settleVisibleRows(page);
+  const anchor = await visibleRows(page);
 
-  // A resize pins only while the transcript is still following the tail.
+  // A resize pins only while the transcript is still following the tail. The
+  // scroll offset can still change when a placeholder above the reader
+  // measures; what must not move is the row the reader is looking at.
   await page.setViewportSize({ width: size.width, height: size.height + 100 });
-  await page.waitForTimeout(500);
-
-  const after = await scrollState(page);
-  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(4);
+  await expectReadingPositionHeld(page, anchor);
 });
 
 /**
