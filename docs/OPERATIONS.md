@@ -228,8 +228,9 @@ pnpm version:set         # 按当前根版本重新同步（幂等）
    内部构建号，不跟随 semver。
 2. 发布前检查 `CHANGELOG.md` 是否有当前版本段落。脚本**不写** CHANGELOG：缺少时只按上次
    tag 以来的提交生成一份草稿到 `tmp/release-<version>-changelog.md`，最终内容必须由人审阅后
-   写进 `CHANGELOG.md`。它是对外发布说明，也是桌面壳升级后展示的「更新内容」和 Release
-   说明的来源，当前版本不能漏。
+   写进 `CHANGELOG.md`。草稿只收 `feat`、`fix`、`perf`，测试、重构、依赖、文档等内部提交不列，
+   无法识别的提交放「其他」供人工判断；它是对外发布说明，也是桌面壳升级后展示的「更新内容」
+   和 Release 说明的来源，当前版本不能漏。
 
 版本号和 CHANGELOG 在 `chore/release-<version>` 分支上由 `pnpm release --continue` 提交到
 **同一个 commit**，再 ff 合并到 `main`；`main` 的 ruleset 对维护者保留 bypass，脚本用当前

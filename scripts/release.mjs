@@ -522,7 +522,10 @@ function generateSection(target) {
   const range = lastTag ? `${lastTag}..HEAD` : 'HEAD';
   const subjects = git(['log', '--no-merges', '--format=%s', range]).trim().split('\n').filter(Boolean);
 
-  const groups = { feat: [], fix: [], other: [] };
+  // 测试、重构、依赖、文档这类提交用户感知不到，不进草稿；无法识别的提交放「其他」，
+  // 让审阅的人自己判断，而不是悄悄丢掉。
+  const internalTypes = new Set(['test', 'ci', 'style', 'build', 'chore', 'refactor', 'docs']);
+  const groups = { feat: [], perf: [], fix: [], other: [] };
   for (const subject of subjects) {
     if (/^chore\(release\)/.test(subject)) continue;
     const match = /^(feat|fix|perf|refactor|docs|test|ci|chore|style|build)(?:\(([^)]+)\))?:\s*(.+)$/.exec(subject);
@@ -531,14 +534,16 @@ function generateSection(target) {
       continue;
     }
     const [, type, scope, description] = match;
+    if (internalTypes.has(type)) continue;
     const line = scope ? `- **${scope}**：${description}` : `- ${description}`;
     if (type === 'feat') groups.feat.push(line);
     else if (type === 'fix') groups.fix.push(line);
-    else groups.other.push(line);
+    else groups.perf.push(line);
   }
 
   const blocks = [`## [${target}] - ${localDate()}`];
   if (groups.feat.length) blocks.push(`### 新增\n\n${groups.feat.join('\n')}`);
+  if (groups.perf.length) blocks.push(`### 改进\n\n${groups.perf.join('\n')}`);
   if (groups.fix.length) blocks.push(`### 修复\n\n${groups.fix.join('\n')}`);
   if (groups.other.length) blocks.push(`### 其他\n\n${groups.other.join('\n')}`);
   if (blocks.length === 1) blocks.push('本次发布没有面向用户的变更。');
