@@ -97,9 +97,10 @@ https://github.com/<owner>/<repo>/releases/download/v<version>/Hermit-<version>-
 版本号仍由根 `package.json` 决定；发布流程（校验、构建、打 tag、上传）见
 [OPERATIONS.md §5](OPERATIONS.md#5-版本与发版)。下面只说明更新链路依赖的产物。
 
-`pnpm release` 会为当前版本补 `## [x.y.z] - YYYY-MM-DD` 段落（缺省时按提交生成草稿），版本号
-与 `package.json` 一致；它随应用打包，是重启后「更新内容」的唯一来源，也是 Release 说明的
-来源。缺少段落时升级后不展示内容，且基线会推进到新版本。
+`pnpm release` 不再自动补 CHANGELOG 段落：准备阶段缺少时只按提交生成草稿到 `tmp/`，最终段落
+由人审阅后写进 `CHANGELOG.md`，`--continue` 才发现缺段落或空段落并拒绝提交。段落随应用打包，
+是重启后「更新内容」的唯一来源，也是 Release 说明的来源；缺少段落时升级后不展示内容，且
+基线会推进到新版本。
 
 构建产物在 `desktop/dist/`：
 
@@ -107,6 +108,8 @@ https://github.com/<owner>/<repo>/releases/download/v<version>/Hermit-<version>-
 - `Hermit-<version>-arm64-mac.zip` / `Hermit-<version>-x64-mac.zip`：Squirrel.Mac 的更新包。
 - 对应 `.blockmap`：差分下载用。
 - `latest-mac.yml`：两个架构合并后的更新清单。
+- `SHA256SUMS.txt`：两份 dmg、两份 zip 与 `latest-mac.yml` 的 sha256，发版时自动生成并上传；
+  供手动下载和包管理器核对，自动更新不读它。
 
 zip 在 app 完成签名与公证（staple）之后生成，所以解压后的应用带着公证票据；不要改成让
 electron-builder 预先打 zip，否则会发布未 staple 的副本。

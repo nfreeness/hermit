@@ -42,6 +42,7 @@ const VERSION_FILES = [
   'app/ios/project.yml',
   'CHANGELOG.md',
 ];
+const CHECKSUM_FILE = 'SHA256SUMS.txt';
 
 const argv = process.argv.slice(2);
 
@@ -132,6 +133,7 @@ if (!skipBuild) {
 
 await checkArtifacts();
 checkNotarization();
+await writeChecksums();
 pushTag(tag, releaseHead);
 createRelease(tag, notes);
 await verifyFeed(version);
@@ -380,6 +382,34 @@ function checkNotarization() {
   }
 }
 
+/**
+ * 手动下载与包管理器用的校验和。自动更新不读它：更新器只校验
+ * `latest-mac.yml` 里的 sha512，签名与公证负责来源可信。
+ */
+function checksumTargets(target) {
+  const names = [];
+  for (const arch of ['arm64', 'x64']) names.push(`Hermit-${target}-${arch}.dmg`);
+  for (const arch of ['arm64', 'x64']) names.push(`Hermit-${target}-${arch}-mac.zip`);
+  names.push('latest-mac.yml');
+  return names;
+}
+
+async function writeChecksums() {
+  step('生成校验和');
+  const lines = [];
+  for (const name of checksumTargets(version)) {
+    lines.push(`${await sha256Hex(path.join(dist, name))}  ${name}`);
+  }
+  writeFileSync(path.join(dist, CHECKSUM_FILE), `${lines.join('\n')}\n`);
+  console.log(`  ${CHECKSUM_FILE}：${lines.length} 个文件`);
+}
+
+async function sha256Hex(file) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(file)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
 function pushTag(target, expectedHead) {
   step(`打 tag ${target}`);
 
@@ -413,7 +443,7 @@ function createRelease(target, notesText) {
     const channel = isPrerelease ? '--prerelease' : '--latest';
     gh(['release', 'create', target, channel, '--title', target, '--notes', notesText]);
   }
-  const assets = collectAssets(version).map((name) => path.join(dist, name));
+  const assets = [...collectAssets(version), CHECKSUM_FILE].map((name) => path.join(dist, name));
   gh(['release', 'upload', target, ...assets, '--clobber']);
 }
 
@@ -454,7 +484,7 @@ async function printPlan() {
   console.log(`  Release    ${isPrerelease ? '预发布，不标 latest' : '正式版，勾选 latest'}`);
   console.log(`  说明       ${notesFile ? notesFile : 'CHANGELOG.md 该版本段落（人工审核）'}`);
   console.log('  上传：');
-  for (const name of collectAssets(version)) console.log(`    ${name}`);
+  for (const name of [...collectAssets(version), CHECKSUM_FILE]) console.log(`    ${name}`);
   const feed = await loadFeed();
   const feedUrl = feed
     ? `${isPrerelease ? feed.releaseAssetBase(version) : feed.FEED_BASE}latest-mac.yml`

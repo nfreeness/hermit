@@ -269,9 +269,10 @@ pnpm release 0.1.15 --print-changelog   # 只打印按提交生成的 CHANGELOG 
    commit 里。
 3. 跑 `pnpm verify`（`--skip-checks` 跳过），通过后 ff 合并回 `main` 并用维护者 bypass 推送。
 4. 构建、签名、公证；校验两个架构的 dmg 都有公证票据，`latest-mac.yml` 的版本正确，两个 zip
-   的大小与 sha512 与清单同源。
+   的大小与 sha512 与清单同源；再为两个 dmg、两个 zip 和 `latest-mac.yml` 生成
+   `SHA256SUMS.txt`。
 5. 打 tag 并推送，用 `gh release create` 建 Release（正式版标 latest，预发布标 prerelease）
-   并上传产物。
+   并上传产物（含 `SHA256SUMS.txt`）。
 6. 轮询 feed：正式版验证 `latest/download/latest-mac.yml`，预发布验证该 tag 自己的清单。
 
 tag 推送成功但上传中断时，重跑 `pnpm release <version> --continue`（已合并就在 `main` 上）
