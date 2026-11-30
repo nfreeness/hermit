@@ -80,18 +80,6 @@ export function isDayKey(value: string): boolean {
   return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
 }
 
-/**
- * Format a date field while it is being typed: digits only, with the dashes
- * inserted at `YYYY-MM-DD` positions, so the field never depends on the
- * browser locale's date order.
- */
-export function formatDayTyping(value: string): string {
-  const digits = value.replace(/\D/g, '').slice(0, 8);
-  if (digits.length <= 4) return digits;
-  if (digits.length <= 6) return `${digits.slice(0, 4)}-${digits.slice(4)}`;
-  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6)}`;
-}
-
 /** Today in the server's zone, as `YYYY-MM-DD`. */
 export function todayKey(): string {
   const parts = zonedParts(serverNowMs());

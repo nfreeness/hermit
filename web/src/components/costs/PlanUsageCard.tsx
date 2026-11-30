@@ -66,6 +66,19 @@ function resetText(row: PlanUsageRow): string {
   return past ? t`已于 ${when} 重置` : t`${when} 重置`;
 }
 
+/**
+ * The one countdown a meter keeps on screen without hovering. Only the
+ * 5-hour window is short and actionable enough to spend a line on; the other
+ * resets live in the meter's tooltip.
+ */
+function countdownText(row: PlanUsageRow): string {
+  if (row.id !== 'five_hour' || !row.resetsAt) return '';
+  const resetAt = Date.parse(row.resetsAt);
+  if (!Number.isFinite(resetAt)) return '';
+  const remaining = resetAt - serverNowMs();
+  return remaining <= 0 ? t`已重置` : t`${formatDurationMinutes(remaining / 60_000)}后重置`;
+}
+
 function minorDigits(currency: string): number {
   try {
     return (
@@ -110,27 +123,45 @@ function errorText(code: PlanUsageErrorCode | undefined): string {
 }
 
 function extraText(extra: PlanUsageExtra): string {
-  if (!extra.isEnabled) return t`超额用量未启用`;
   const used = moneyMinor(extra.usedCredits, extra.currency);
   const limit = extra.monthlyLimit == null ? null : moneyMinor(extra.monthlyLimit, extra.currency);
   return limit ? t`超额用量 ${used} / ${limit}` : t`超额用量 ${used}`;
 }
 
+/** Rows that fit one glance; the rest fold behind a single toggle. */
+const QUOTA_ROWS = 4;
+
 function QuotaRow({ row }: { row: PlanUsageRow }) {
   const percent = row.percent == null ? null : Math.min(100, Math.max(0, row.percent));
   const resetAt = row.resetsAt ? Date.parse(row.resetsAt) : Number.NaN;
   const active = row.isActive && (!Number.isFinite(resetAt) || resetAt > serverNowMs());
-  return (
+  const countdown = countdownText(row);
+  const reset = row.resetsAt ? resetText(row) : '';
+  const meter = (
     <div className={`costs-quota-row${active ? ' is-active' : ''}`}>
       <div className="costs-quota-head">
-        <span>{rowLabel(row)}</span>
+        <span>
+          {rowLabel(row)}
+          {countdown && <span className="costs-quota-countdown"> · {countdown}</span>}
+        </span>
         <strong>{percent == null ? '—' : `${Math.round(percent)}%`}</strong>
       </div>
       <div className="costs-quota-bar" aria-hidden="true">
         <span className={`costs-quota-fill severity-${row.severity}`} style={{ width: `${percent ?? 0}%` }} />
       </div>
-      {row.resetsAt && <small>{resetText(row)}</small>}
+      {countdown && <small className="costs-quota-countdown-line">{countdown}</small>}
+      {/* The reset time moves to a tooltip; keep it readable without hover. */}
+      {reset && <span className="hm-sr-only">{reset}</span>}
     </div>
+  );
+  // A meter is not a control, so the tooltip carries the whole block: desktop
+  // hovers it, a phone taps it.
+  return reset ? (
+    <Tip side="top" touch text={reset}>
+      {meter}
+    </Tip>
+  ) : (
+    meter
   );
 }
 
@@ -138,6 +169,7 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
   // The reset countdown and the "active" highlight are time-dependent. The
   // quota itself refreshes every five minutes, but the clock should not wait.
   const [, setTick] = useState(0);
+  const [expanded, setExpanded] = useState(false);
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (document.visibilityState === 'visible') setTick((value) => value + 1);
@@ -153,7 +185,11 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
   if (plan?.mode !== 'subscription') return null;
 
   const freshness = plan.fromCache ? t`缓存时间` : plan.errorCode ? t`上次尝试` : t`采集时间`;
-  const hasData = plan.rows.length > 0 || plan.extraUsage !== null;
+  // Extra usage that is switched off is not information; it takes no space.
+  const extra = plan.extraUsage?.isEnabled ? extraText(plan.extraUsage) : null;
+  const hasData = plan.rows.length > 0 || extra !== null;
+  const overflow = Math.max(0, plan.rows.length - QUOTA_ROWS);
+  const rows = expanded ? plan.rows : plan.rows.slice(0, QUOTA_ROWS);
   return (
     <section className="costs-card costs-plan">
       <div className="costs-card-head costs-plan-head">
@@ -169,6 +205,9 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
               {freshness} {formatSessionListTime(plan.dataAt)}
             </small>
           </Tip>
+          {/* Desktop keeps extra usage in the header; the phone moves it below
+              the meters, where the two-column grid has no room for it. */}
+          {extra && <span className="costs-plan-extra-inline">{extra}</span>}
           {refreshing && <small>{t`正在刷新…`}</small>}
         </div>
       </div>
@@ -176,11 +215,16 @@ export function PlanUsageCard({ plan, refreshing, onRetry }: Props) {
       {hasData ? (
         <>
           <div className="costs-quota-list">
-            {plan.rows.map((row) => (
+            {rows.map((row) => (
               <QuotaRow key={`${row.id}:${row.scopeModel ?? row.scopeSurface ?? ''}`} row={row} />
             ))}
           </div>
-          {plan.extraUsage && <div className="costs-quota-extra">{extraText(plan.extraUsage)}</div>}
+          {overflow > 0 && (
+            <button type="button" className="costs-plan-more" onClick={() => setExpanded((value) => !value)}>
+              {expanded ? t`收起` : t`更多 ${overflow} 项`}
+            </button>
+          )}
+          {extra && <div className="costs-quota-extra">{extra}</div>}
         </>
       ) : (
         <div className="costs-plan-empty">

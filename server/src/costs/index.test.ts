@@ -172,6 +172,27 @@ test('sessions with the same lastAt keep a stable page order', async () => {
   );
 });
 
+test('session sort ranks the whole period before paging', async () => {
+  const dir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'projects', '-tmp-cost-sort');
+  writeTranscript('sort-a', '2026-03-02T12:00:00.000Z', 100_000, dir);
+  writeTranscript('sort-b', '2026-03-03T12:00:00.000Z', 300_000, dir);
+  writeTranscript('sort-c', '2026-03-04T12:00:00.000Z', 200_000, dir);
+  await getCostSummary({ kind: 'all', force: true });
+
+  const mine = (summary: Awaited<ReturnType<typeof getCostSummary>>) =>
+    summary.sessions.filter((session) => session.sessionId.startsWith('sort-')).map((session) => session.sessionId);
+
+  const desc = await getCostSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'desc' });
+  const asc = await getCostSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'asc' });
+  assert.deepEqual(mine(desc), ['sort-b', 'sort-c', 'sort-a']);
+  assert.deepEqual(mine(asc), ['sort-a', 'sort-c', 'sort-b']);
+
+  // The first page must be the top of the ranking, not a sorted slice of the
+  // default (last-active) page.
+  const firstPage = await getCostSummary({ kind: 'all', limit: 1, sessionSort: 'costUsd', sessionOrder: 'desc' });
+  assert.equal(firstPage.sessions[0]?.sessionId, desc.sessions[0]?.sessionId);
+});
+
 test('a deleted transcript is removed from the ledger', async () => {
   const file = writeTranscript('doomed', new Date().toISOString(), 1_000_000);
   const withFile = await getCostSummary({ kind: 'today', force: true });

@@ -11,7 +11,9 @@ import {
   Bot,
   Brain,
   Blocks,
+  CalendarDays,
   ChartColumn,
+  ChartLine,
   Check,
   CircleDollarSign,
   CircleHelp,
@@ -179,6 +181,9 @@ export const ClipboardListIcon = wrap(ClipboardList);
 export const PauseIcon = wrap(Pause);
 export const PlayIcon = wrap(Play);
 export const CostIcon = wrap(ChartColumn);
+export const ChartColumnIcon = wrap(ChartColumn);
+export const ChartLineIcon = wrap(ChartLine);
+export const CalendarIcon = wrap(CalendarDays);
 export const ClockIcon = wrap(Clock);
 export const CompassIcon = wrap(Compass);
 export const ExtensionsIcon = wrap(Blocks);

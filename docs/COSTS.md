@@ -32,6 +32,7 @@
 - 文件变长且 `ino`、parser 版本不变时只解析 `parsed_offset` 之后的字节，行号从 `event_count` 继续，事实按追加写入而不删旧行。`prefix_hash` 对不上（前缀被改写）、文件短于 checkpoint 或 inode 变化时退回全文件重解析；没有换行结尾的半行只在已是完整 JSON 时消费，否则留给下一次读取；checkpoint 哈希按实际消费到的字节算，不把未消费的半行算进去。
 - `file_events` / `file_cost_states` 是该文件当前快照，全量重解析时先删后插；`event_winners` / `cost_state_winners` 保存全局去重后的胜者，胜者迁移时旧会话与新会话都会标脏。
 - `session_day` / `session_day_model` / `session_day_tool` / `session_hour` / `session_events` 是物化 rollup，按 `(source, conversationId)` 重建；`dirty_sessions` 用「原因集合 + 版本」记录待重算，避免同一会话并发写入时丢通知。`session_events` 的 `at_ms` 索引同时包含会话与金额，5 小时窗口查询只扫索引，不按事件回表。
+- `session_hour` 除金额外还存每小时的 input / output / cache read / cache write：只有单日周期在 `CostDayPoint.hourlyTokens` 里返回它，多日周期不带这 24 组桶，免得长周期响应被它撑大。它与日级 token 同一规则，cost-state 桶不计 token，只计金额。
 - 写连接使用 256MB 页缓存与 2GB mmap（只读连接也 mmap）。事件与胜者行按随机 B-tree 叶插入；账本工作集超过页缓存后，每次插入都要等叶页读取，mmap 让这些读走 OS 页缓存而不在 SQLite 里再拷一份。冷建库的墙钟主要由这部分随机写决定，解析由并行 worker 承担并与之重叠。
 - 追加批次在满足条件时走快速 rollup：全部是未覆盖的新事件、没有新 cost-state、没有覆盖范围或会话元数据变化，且该会话没有待重算、价格与 rollup 版本都是当前值。此时只把新增事件并入涉及的日/模型/工具/小时行。任一条件不满足就退回整会话重建，包括：价格重算、pending dirty、重复 id、cost-state 到达；子代理事件落在父会话 cost-state 覆盖范围内；以及新事件所属模型在 cost-state 里是零成本或价表无法定价（全量会按成本状态清零或 blended 计价，快速路径不能只按价表算）。
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
@@ -49,7 +50,7 @@
 - `pricingStale`：价格已变、重算未完成，数字仍是旧价。
 - `rollupSeq`：rollup 的单调序号，可用来判断两次响应之间是否有新结果。
 
-`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 的「加载更多」每次从第一页重取一个更大的窗口并整体替换，最多 500 行：删除会话或 preset 周期跨天后，offset 翻页会漏行或把已删除的会话留在页面上；超过 500 个会话的部分只能靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
+`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取最近 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
 
 ## 2. 事件与事实
 

@@ -130,17 +130,9 @@ msgstr "。仍显示上次数据"
 msgid "· 时区"
 msgstr "· 时区"
 
-#: src/components/costs/tables.tsx
-msgid "· 缓存读"
-msgstr "· 缓存读"
-
 #: src/components/costs/PlanUsageCard.tsx
 msgid "· 账号级，所有设备"
 msgstr "· 账号级，所有设备"
-
-#: src/components/costs/tables.tsx
-msgid "· 输出"
-msgstr "· 输出"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "”。先在当前范围填好它，才能修改这一项"
@@ -218,15 +210,11 @@ msgstr "{0} {title}"
 #. placeholder {0}: list.length
 #. placeholder {0}: summary.totalSessions
 #: src/components/costs/charts.tsx
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/Sidebar.tsx
 msgid "{0} 个会话"
 msgstr "{0} 个会话"
-
-#. placeholder {0}: day.sessionCount
-#. placeholder {1}: exact(day.messageCount)
-#: src/components/costs/tables.tsx
-msgid "{0} 个会话 · {1} 条消息"
-msgstr "{0} 个会话 · {1} 条消息"
 
 #. placeholder {0}: running.length
 #: src/components/BackgroundTasksDock.tsx
@@ -266,6 +254,7 @@ msgstr "{0} 个服务器"
 
 #. placeholder {0}: summary.models.length
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "{0} 个模型"
 msgstr "{0} 个模型"
 
@@ -277,14 +266,10 @@ msgstr "{0} 个键"
 #. placeholder {0}: projectMerges.length
 #. placeholder {0}: summary.projects.length
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/settings/GeneralSection.tsx
 msgid "{0} 个项目"
 msgstr "{0} 个项目"
-
-#. placeholder {0}: summary.days.length
-#: src/components/costs/CostsView.tsx
-msgid "{0} 天"
-msgstr "{0} 天"
 
 #. placeholder {0}: Math.floor(hours / 24)
 #: src/components/remote/device-format.ts
@@ -314,6 +299,12 @@ msgstr "{0} 条消息"
 msgid "{0} 条消息 · {1} Token"
 msgstr "{0} 条消息 · {1} Token"
 
+#. placeholder {0}: exact(day.messageCount)
+#. placeholder {1}: exact(day.sessionCount)
+#: src/components/costs/charts.tsx
+msgid "{0} 条消息 · {1} 个会话"
+msgstr "{0} 条消息 · {1} 个会话"
+
 #. placeholder {0}: item.agent.toolUses
 #. placeholder {0}: item.task.toolUses
 #: src/components/RightSidebar/TasksTab.tsx
@@ -323,12 +314,14 @@ msgstr "{0} 次工具调用"
 #. placeholder {0}: summary.toolCalls
 #. placeholder {1}: summary.tools.length
 #: src/components/costs/CostsView.tsx
-msgid "{0} 次调用 · {1} 种工具"
-msgstr "{0} 次调用 · {1} 种工具"
+#: src/components/mobile/MobileCostsView.tsx
+msgid "{0} 次调用 · {1} 种"
+msgstr "{0} 次调用 · {1} 种"
 
 #. placeholder {0}: summary.toolCalls
 #. placeholder {1}: summary.tools.length
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "{0} 次调用 · 前 8 种（共 {1} 种）"
 msgstr "{0} 次调用 · 前 8 种（共 {1} 种）"
 
@@ -388,6 +381,13 @@ msgstr "{0}/{1} 已回答"
 msgid "{0}% 已用（剩余 {1}%）"
 msgstr "{0}% 已用（剩余 {1}%）"
 
+#. placeholder {0}: formatDurationMinutes(remaining / 60_000)
+#. placeholder {0}: formatDurationMinutes(window.remainingMinutes)
+#: src/components/costs/charts.tsx
+#: src/components/costs/PlanUsageCard.tsx
+msgid "{0}后重置"
+msgstr "{0}后重置"
+
 #. placeholder {0}: identity ? `${identity} · ` : ''
 #. placeholder {1}: dateOf(device.createdAt)
 #: src/components/remote/DevicePanel.tsx
@@ -399,10 +399,6 @@ msgstr "{0}添加于 {1}"
 #: src/export/SessionExportDocument.tsx
 msgid "{0}秒"
 msgstr "{0}秒"
-
-#: src/components/costs/charts.tsx
-msgid "{billedWindows} 个有费用的窗口"
-msgstr "{billedWindows} 个有费用的窗口"
 
 #: src/components/extensions/PluginsPage.tsx
 msgid "{copyCount} 份安装"
@@ -882,10 +878,6 @@ msgstr "Claude 会持续朝这个目标工作，直到达成或你停止。条�
 msgid "Claude 可在任务过程中推送通知"
 msgstr "Claude 可在任务过程中推送通知"
 
-#: src/components/costs/charts.tsx
-msgid "Claude 回复"
-msgstr "Claude 回复"
-
 #. placeholder {0}: permission.toolName
 #: src/components/PermissionCards.tsx
 msgid "Claude 想执行 {0}"
@@ -1256,6 +1248,11 @@ msgstr "teammate 执行方式"
 msgid "TodoWrite 对应的任务跟踪面板"
 msgstr "TodoWrite 对应的任务跟踪面板"
 
+#: src/components/costs/charts.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "Token 总量"
+msgstr "Token 总量"
+
 #: src/components/ContextRing.tsx
 msgid "Token，共"
 msgstr "Token，共"
@@ -1388,6 +1385,10 @@ msgstr "上下文窗口"
 msgid "上下文窗口："
 msgstr "上下文窗口："
 
+#: src/components/ui/DateRangePicker.tsx
+msgid "上个月"
+msgstr "上个月"
+
 #: src/i18n/server-errors.ts
 msgid "上传失败"
 msgstr "上传失败"
@@ -1436,6 +1437,10 @@ msgstr "下一张"
 #: src/components/QuestionWizard.tsx
 msgid "下一题"
 msgstr "下一题"
+
+#: src/components/ui/DateRangePicker.tsx
+msgid "下个月"
+msgstr "下个月"
 
 #: src/components/SessionMenu.tsx
 msgid "下移"
@@ -1716,15 +1721,11 @@ msgstr "仅托管"
 msgid "仅本机"
 msgstr "仅本机"
 
-#: src/components/costs/tables.tsx
-msgid "仅计费记录"
-msgstr "仅计费记录"
-
 #: src/components/extensions/shared.tsx
 msgid "仅这台电脑"
 msgstr "仅这台电脑"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 #: src/components/Sidebar.tsx
 msgid "今天"
 msgstr "今天"
@@ -1922,6 +1923,7 @@ msgid "会话操作"
 msgstr "会话操作"
 
 #: src/components/costs/charts.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "会话数"
 msgstr "会话数"
 
@@ -1965,9 +1967,12 @@ msgstr "低于该版本时提示升级，例如 2.1.0"
 msgid "低于该版本直接拒绝启动。"
 msgstr "低于该版本直接拒绝启动。"
 
+#. placeholder {0}: exact(summary.userMessages)
+#. placeholder {1}: exact(summary.assistantMessages)
 #: src/components/costs/charts.tsx
-msgid "你的消息"
-msgstr "你的消息"
+#: src/components/mobile/MobileCostsView.tsx
+msgid "你 {0} · Claude {1}"
+msgstr "你 {0} · Claude {1}"
 
 #. placeholder {0}: effectiveLabel ? t`（当前 ${effectiveLabel}）` : ''
 #: src/components/ModelSelector.tsx
@@ -2286,7 +2291,7 @@ msgstr "全局搜索会话"
 msgid "全屏"
 msgstr "全屏"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 #: src/components/extensions/HooksPage.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "全部"
@@ -2549,10 +2554,15 @@ msgstr "内部市场的插件均已审核。"
 msgid "再显示 {hidden} 个文件"
 msgstr "再显示 {hidden} 个文件"
 
+#: src/components/ui/DateRangePicker.tsx
+msgid "再选一天作为结束"
+msgstr "再选一天作为结束"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "最低版本"
 msgstr "最低版本"
 
+#: src/components/costs/options.ts
 #: src/components/costs/tables.tsx
 msgid "最后活动"
 msgstr "最后活动"
@@ -2582,15 +2592,39 @@ msgstr "最早执行的托管插件"
 msgid "最晚执行的托管插件"
 msgstr "最晚执行的托管插件"
 
+#. placeholder {0}: summary.sessions.length
+#. placeholder {1}: summary.totalSessions
+#: src/components/mobile/MobileCostsView.tsx
+msgid "最近 {0} 个会话 · 共 {1} 个"
+msgstr "最近 {0} 个会话 · 共 {1} 个"
+
+#. placeholder {0}: summary.sessions.length
+#. placeholder {1}: summary.totalSessions
+#. placeholder {2}: summary.indexedFiles
+#: src/components/costs/CostsView.tsx
+msgid "最近 {0} 个会话 · 共 {1} 个 · {2} 个文件"
+msgstr "最近 {0} 个会话 · 共 {1} 个 · {2} 个文件"
+
 #: src/components/Sidebar.tsx
 msgid "最近 7 天"
 msgstr "最近 7 天"
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "最近一年"
+msgstr "最近一年"
+
+#: src/components/costs/charts.tsx
+msgid "最近一年的每日用量"
+msgstr "最近一年的每日用量"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "最近一次改动前"
 msgstr "最近一次改动前"
 
 #: src/components/Composer.tsx
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/SearchPalette.tsx
 msgid "最近会话"
 msgstr "最近会话"
@@ -2607,14 +2641,6 @@ msgstr "最近没有会话"
 #: src/shortcuts/registry.ts
 msgid "最近活动视图"
 msgstr "最近活动视图"
-
-#: src/components/costs/charts.tsx
-msgid "最高时段"
-msgstr "最高时段"
-
-#: src/components/costs/charts.tsx
-msgid "最高费用项目"
-msgstr "最高费用项目"
 
 #: src/utils/tools.ts
 msgid "写入"
@@ -2798,6 +2824,7 @@ msgid "刷新失败："
 msgstr "刷新失败："
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "刷新用量"
 msgstr "刷新用量"
 
@@ -2810,11 +2837,6 @@ msgstr "刷新间隔"
 #: src/components/ui/LazyBoundary.tsx
 msgid "刷新页面"
 msgstr "刷新页面"
-
-#. placeholder {0}: summary.projects.length
-#: src/components/costs/CostsView.tsx
-msgid "前 7 个 · 共 {0} 个项目"
-msgstr "前 7 个 · 共 {0} 个项目"
 
 #: src/components/FsPicker.tsx
 msgid "前往"
@@ -2853,9 +2875,11 @@ msgid "加载动词"
 msgstr "加载动词"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/costs/useCostsData.ts
 #: src/components/extensions/ExtensionsView.tsx
 #: src/components/extensions/SkillDetail.tsx
 #: src/components/extensions/useExtensionsData.ts
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/ui/LazyBoundary.tsx
 msgid "加载失败"
@@ -2876,10 +2900,6 @@ msgstr "加载子代理详情失败"
 #: src/components/settings/claude-code/schema.ts
 msgid "加载提示"
 msgstr "加载提示"
-
-#: src/components/costs/CostsView.tsx
-msgid "加载更多会话"
-msgstr "加载更多会话"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "加载磁盘版本"
@@ -2940,15 +2960,6 @@ msgstr "单条提示词不能超过 64 KiB"
 #: src/i18n/server-errors.ts
 msgid "单次上传不能超过 20MB"
 msgstr "单次上传不能超过 20MB"
-
-#. placeholder {0}: summary.totalCostUsd > 0 ? `${((topProject.costUsd / summary.totalCostUsd) * 100).toFixed(1)}%` : '0%'
-#: src/components/costs/charts.tsx
-msgid "占总额 {0}"
-msgstr "占总额 {0}"
-
-#: src/components/costs/tables.tsx
-msgid "占比"
-msgstr "占比"
 
 #: src/components/Composer.tsx
 msgid "危险操作前询问"
@@ -3240,7 +3251,7 @@ msgstr "合并中…"
 msgid "合并到它的 {removeMergedCount} 个项目会恢复为独立项目；项目文件和会话都不会删除。"
 msgstr "合并到它的 {removeMergedCount} 个项目会恢复为独立项目；项目文件和会话都不会删除。"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/rank.tsx
 #: src/components/ProjectMenu.tsx
 msgid "合并到项目…"
 msgstr "合并到项目…"
@@ -3486,6 +3497,10 @@ msgstr "图片附件不存在，请重新上传"
 msgid "图片预览"
 msgstr "图片预览"
 
+#: src/components/costs/charts.tsx
+msgid "图表形态"
+msgstr "图表形态"
+
 #. placeholder {0}: projectName || baseName(cwd)
 #: src/App.tsx
 msgid "在 {0} 开始"
@@ -3719,6 +3734,10 @@ msgstr "外部终端"
 msgid "外部终端正在使用该会话，请先在终端结束"
 msgstr "外部终端正在使用该会话，请先在终端结束"
 
+#: src/components/costs/charts.tsx
+msgid "多"
+msgstr "多"
+
 #: src/components/QuestionWizard.tsx
 msgid "多选"
 msgstr "多选"
@@ -3849,10 +3868,6 @@ msgstr "完成通知"
 msgid "完整工具输出"
 msgstr "完整工具输出"
 
-#: src/components/costs/tables.tsx
-msgid "官方计费"
-msgstr "官方计费"
-
 #: src/components/ContextRing.tsx
 msgid "实时用量"
 msgstr "实时用量"
@@ -3893,7 +3908,7 @@ msgid "将“{0}”合并到："
 msgstr "将“{0}”合并到："
 
 #. placeholder {0}: project.projectName
-#: src/components/costs/charts.tsx
+#: src/components/costs/rank.tsx
 msgid "将{0}合并到项目"
 msgstr "将{0}合并到项目"
 
@@ -3907,6 +3922,10 @@ msgstr "将删除会话“{0}”及其子代理记录。此操作无法恢复。
 #: src/utils/tools.ts
 msgid "小结"
 msgstr "小结"
+
+#: src/components/costs/charts.tsx
+msgid "少"
+msgstr "少"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "尚未创建"
@@ -3969,15 +3988,15 @@ msgstr "工具"
 msgid "工具与扩展"
 msgstr "工具与扩展"
 
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "工具使用"
+msgstr "工具使用"
+
 #: src/components/message/blocks.tsx
 #: src/export/SessionExportDocument.tsx
 msgid "工具图片"
 msgstr "工具图片"
-
-#: src/components/costs/charts.tsx
-#: src/components/costs/CostsView.tsx
-msgid "工具调用"
-msgstr "工具调用"
 
 #: src/export/session-export.ts
 msgid "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
@@ -4217,13 +4236,6 @@ msgstr "已播放提示音。系统通知已关闭，不会弹出。"
 msgid "已是最新版本。"
 msgstr "已是最新版本。"
 
-#. placeholder {0}: summary.sessions.length
-#. placeholder {1}: summary.totalSessions
-#. placeholder {2}: summary.indexedFiles
-#: src/components/costs/CostsView.tsx
-msgid "已显示 {0} / {1} 个会话 · {2} 个文件"
-msgstr "已显示 {0} / {1} 个会话 · {2} 个文件"
-
 #: src/components/Composer.tsx
 #: src/components/InteractionBars.tsx
 msgid "已暂停"
@@ -4254,6 +4266,10 @@ msgstr "已监视"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "已绑定给“{0}”。"
 msgstr "已绑定给“{0}”。"
+
+#: src/components/costs/charts.tsx
+msgid "已结束"
+msgstr "已结束"
 
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "已结束 ·"
@@ -4327,6 +4343,10 @@ msgstr "已配对“{0}”"
 msgid "已配对设备"
 msgstr "已配对设备"
 
+#: src/components/costs/PlanUsageCard.tsx
+msgid "已重置"
+msgstr "已重置"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "市场白名单"
 msgstr "市场白名单"
@@ -4343,9 +4363,11 @@ msgstr "市场黑名单"
 msgid "常用"
 msgstr "常用"
 
+#. placeholder {0}: money(summary.averageCostPerSession)
 #: src/components/costs/charts.tsx
-msgid "平均每个会话"
-msgstr "平均每个会话"
+#: src/components/mobile/MobileCostsView.tsx
+msgid "平均 {0} / 会话"
+msgstr "平均 {0} / 会话"
 
 #: src/components/settings/AboutSection.tsx
 msgid "应用更新"
@@ -4394,10 +4416,6 @@ msgstr "开始"
 #: src/App.tsx
 msgid "开始使用"
 msgstr "开始使用"
-
-#: src/components/costs/CostsView.tsx
-msgid "开始日期"
-msgstr "开始日期"
 
 #: src/components/Composer.tsx
 msgid "引用"
@@ -4628,6 +4646,7 @@ msgid "总是允许"
 msgstr "总是允许"
 
 #: src/components/costs/charts.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "总费用"
 msgstr "总费用"
 
@@ -4680,6 +4699,7 @@ msgstr "所有绑定都能在设置里改。改动同步到每一台设备。"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/extensions/PluginDialog.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "所有项目"
 msgstr "所有项目"
 
@@ -4884,6 +4904,10 @@ msgstr "把当前会话标记为未读"
 msgid "把辅助侧栏铺满窗口，再按一次回到分栏"
 msgstr "把辅助侧栏铺满窗口，再按一次回到分栏"
 
+#: src/components/costs/charts.tsx
+msgid "折线图"
+msgstr "折线图"
+
 #: src/components/ApprovalCards.tsx
 #: src/components/PermissionCards.tsx
 msgid "拒绝"
@@ -4917,13 +4941,9 @@ msgstr "按 macos / linux / windows / wsl 分别配置托管设置"
 msgid "按 serverName、serverCommand 或 serverUrl 匹配"
 msgstr "按 serverName、serverCommand 或 serverUrl 匹配"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 msgid "按 UTC 0 点切日，便于和按 UTC 导出的用量对账"
 msgstr "按 UTC 0 点切日，便于和按 UTC 导出的用量对账"
-
-#: src/components/costs/CostsView.tsx
-msgid "按 UTC 时间"
-msgstr "按 UTC 时间"
 
 #. placeholder {0}: definition.label
 #: src/components/settings/ShortcutsSection.tsx
@@ -4937,10 +4957,6 @@ msgstr "按下快捷键"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "按下快捷键搜索"
 msgstr "按下快捷键搜索"
-
-#: src/components/costs/CostsView.tsx
-msgid "按会话"
-msgstr "按会话"
 
 #: src/shortcuts/registry.ts
 msgid "按侧栏顺序跳到上一个会话"
@@ -4958,10 +4974,6 @@ msgstr "按侧栏顺序跳转，置顶会话排在最前"
 msgid "按合约价覆盖模型的 Token 单价（美元 / 百万 Token）。"
 msgstr "按合约价覆盖模型的 Token 单价（美元 / 百万 Token）。"
 
-#: src/components/costs/CostsView.tsx
-msgid "按天"
-msgstr "按天"
-
 #: src/components/settings/ShortcutsSection.tsx
 msgid "按按键搜索"
 msgstr "按按键搜索"
@@ -4974,10 +4986,6 @@ msgstr "按按键搜索快捷键"
 msgid "按文字搜索"
 msgstr "按文字搜索"
 
-#: src/components/costs/CostsView.tsx
-msgid "按服务器本地时间"
-msgstr "按服务器本地时间"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "按模型的强度设置"
 msgstr "按模型的强度设置"
@@ -4986,7 +4994,7 @@ msgstr "按模型的强度设置"
 msgid "按正则从输出里提取链接徽章"
 msgstr "按正则从输出里提取链接徽章"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 msgid "按运行 Hermit 的电脑的时区切日"
 msgstr "按运行 Hermit 的电脑的时区切日"
 
@@ -5006,6 +5014,10 @@ msgstr "换一个关键词，或直接编辑原始 JSON。"
 #: src/components/SidebarMenu.tsx
 msgid "排序与分区"
 msgstr "排序与分区"
+
+#: src/components/mobile/MobileCostsView.tsx
+msgid "排序字段"
+msgstr "排序字段"
 
 #: src/components/Composer.tsx
 msgid "排队发送"
@@ -5263,6 +5275,7 @@ msgid "支持 fast mode 的模型以更快速度输出"
 msgstr "支持 fast mode 的模型以更快速度输出"
 
 #: src/components/Composer.tsx
+#: src/components/costs/PlanUsageCard.tsx
 #: src/components/message/blocks.tsx
 #: src/components/remote/ReachabilityStrip.tsx
 #: src/components/ui/CodeBlock.tsx
@@ -5301,6 +5314,14 @@ msgstr "收起终端"
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "收起辅助侧栏"
 msgstr "收起辅助侧栏"
+
+#: src/components/mobile/MobileCostsView.tsx
+msgid "改为升序"
+msgstr "改为升序"
+
+#: src/components/mobile/MobileCostsView.tsx
+msgid "改为降序"
+msgstr "改为降序"
 
 #: src/components/ShortcutHelpDialog.tsx
 msgid "改快捷键"
@@ -5574,22 +5595,20 @@ msgstr "无预览"
 msgid "日常项；搜索可找到全部。"
 msgstr "日常项；搜索可找到全部。"
 
-#: src/components/costs/tables.tsx
-msgid "日期"
-msgstr "日期"
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "日期范围"
+msgstr "日期范围"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "旧版反向开关，true 才生效。建议改用上一项"
 msgstr "旧版反向开关，true 才生效。建议改用上一项"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "时区"
 msgstr "时区"
-
-#: src/components/costs/CostsView.tsx
-msgid "时段分布"
-msgstr "时段分布"
 
 #: src/export/SessionExportDocument.tsx
 msgid "时间："
@@ -5607,15 +5626,7 @@ msgstr "时间范围"
 msgid "明暗"
 msgstr "明暗"
 
-#: src/components/costs/CostsView.tsx
-msgid "明细方式"
-msgstr "明细方式"
-
-#: src/components/costs/CostsView.tsx
-msgid "星期 × 小时"
-msgstr "星期 × 小时"
-
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 #: src/components/Sidebar.tsx
 msgid "昨天"
 msgstr "昨天"
@@ -5696,8 +5707,8 @@ msgid "暂无会话"
 msgstr "暂无会话"
 
 #: src/components/costs/tables.tsx
-msgid "暂无会话费用"
-msgstr "暂无会话费用"
+msgid "暂无会话数据"
+msgstr "暂无会话数据"
 
 #: src/components/extensions/HooksPage.tsx
 msgid "暂无匹配的 Hooks"
@@ -5757,10 +5768,6 @@ msgid "暂无子目录"
 msgstr "暂无子目录"
 
 #: src/components/costs/charts.tsx
-msgid "暂无小时数据"
-msgstr "暂无小时数据"
-
-#: src/components/costs/charts.tsx
 msgid "暂无工具调用"
 msgstr "暂无工具调用"
 
@@ -5784,17 +5791,14 @@ msgstr "暂无插件"
 msgid "暂无模型列表。发送一条消息后自动获取。"
 msgstr "暂无模型列表。发送一条消息后自动获取。"
 
-#: src/components/costs/tables.tsx
-msgid "暂无模型费用"
-msgstr "暂无模型费用"
-
-#: src/components/costs/tables.tsx
-msgid "暂无每日记录"
-msgstr "暂无每日记录"
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "暂无模型数据"
+msgstr "暂无模型数据"
 
 #: src/components/costs/charts.tsx
-msgid "暂无每日费用"
-msgstr "暂无每日费用"
+msgid "暂无每日数据"
+msgstr "暂无每日数据"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "暂无环境变量"
@@ -5813,6 +5817,10 @@ msgid "暂无终端，将在主目录打开"
 msgstr "暂无终端，将在主目录打开"
 
 #: src/components/costs/charts.tsx
+msgid "暂无缓存数据"
+msgstr "暂无缓存数据"
+
+#: src/components/costs/charts.tsx
 msgid "暂无进行中的窗口"
 msgstr "暂无进行中的窗口"
 
@@ -5824,13 +5832,10 @@ msgstr "暂无项目，点上方文件夹图标添加"
 msgid "暂无项目，点右上角 + 添加"
 msgstr "暂无项目，点右上角 + 添加"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "暂无项目数据"
 msgstr "暂无项目数据"
-
-#: src/components/costs/charts.tsx
-msgid "暂无项目费用"
-msgstr "暂无项目费用"
 
 #: src/App.tsx
 msgid "暂时无法获取模型列表，请检查 Claude Code 是否可用"
@@ -5839,6 +5844,10 @@ msgstr "暂时无法获取模型列表，请检查 Claude Code 是否可用"
 #: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
 msgstr "暂时读不到推理等级状态，请稍后重试"
+
+#: src/components/costs/PlanUsageCard.tsx
+msgid "更多 {overflow} 项"
+msgstr "更多 {overflow} 项"
 
 #: src/components/Composer.tsx
 msgid "更多操作"
@@ -5857,7 +5866,7 @@ msgstr "更改“{0}”的快捷键"
 msgid "更改权限"
 msgstr "更改权限"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/i18n/desktop-update.ts
 msgid "更新"
 msgstr "更新"
@@ -5924,7 +5933,7 @@ msgstr "有未发送草稿"
 msgid "服务只监听本机"
 msgstr "服务只监听本机"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 msgid "服务器"
 msgstr "服务器"
 
@@ -5972,15 +5981,18 @@ msgstr "未安装"
 msgid "未安装 Tailscale"
 msgstr "未安装 Tailscale"
 
+#: src/components/costs/rank.tsx
 #: src/components/costs/tables.tsx
 msgid "未定价"
 msgstr "未定价"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "未定价：Token 已统计，费用未计入总额。可在"
 msgstr "未定价：Token 已统计，费用未计入总额。可在"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "未定价模型说明"
 msgstr "未定价模型说明"
 
@@ -5992,11 +6004,11 @@ msgstr "未开启"
 msgid "未授权，请重新配对"
 msgstr "未授权，请重新配对"
 
-#: src/components/costs/tables.tsx
+#: src/components/costs/rank.tsx
 msgid "未标注模型"
 msgstr "未标注模型"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/rank.tsx
 msgid "未添加项目"
 msgstr "未添加项目"
 
@@ -6101,11 +6113,8 @@ msgstr "本地插件"
 msgid "本机"
 msgstr "本机"
 
-#: src/components/costs/charts.tsx
-msgid "本机 5 小时窗口"
-msgstr "本机 5 小时窗口"
-
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "本机 5 小时费用"
 msgstr "本机 5 小时费用"
 
@@ -6172,11 +6181,6 @@ msgstr "权限请求、计划确认和提问。"
 #: src/components/settings/claude-code/schema.ts
 msgid "权限请求或提问挂起时推送到手机"
 msgstr "权限请求或提问挂起时推送到手机"
-
-#: src/components/costs/charts.tsx
-#: src/components/costs/tables.tsx
-msgid "条消息"
-msgstr "条消息"
 
 #: src/components/remote/connection-state.ts
 msgid "来源不在白名单"
@@ -6277,6 +6281,10 @@ msgstr "查看工作区"
 msgid "查看待处理的会话"
 msgstr "查看待处理的会话"
 
+#: src/components/costs/charts.tsx
+msgid "柱状图"
+msgstr "柱状图"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "标准"
 msgstr "标准"
@@ -6330,8 +6338,9 @@ msgstr "检测中…"
 msgid "概率"
 msgstr "概率"
 
+#: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
-#: src/components/costs/tables.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/ModelSelector.tsx
 msgid "模型"
 msgstr "模型"
@@ -6367,10 +6376,6 @@ msgstr "模型回复中"
 #: src/components/settings/claude-code/schema.ts
 msgid "模型提议目标"
 msgstr "模型提议目标"
-
-#: src/components/costs/CostsView.tsx
-msgid "模型费用"
-msgstr "模型费用"
 
 #. placeholder {0}: state.percent ?? 0
 #: src/i18n/desktop-update.ts
@@ -6492,6 +6497,7 @@ msgid "正在索引 {0} 个文件…"
 msgstr "正在索引 {0} 个文件…"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "正在统计…"
 msgstr "正在统计…"
 
@@ -6556,6 +6562,7 @@ msgid "正文索引补齐中 {0}/{1}"
 msgstr "正文索引补齐中 {0}/{1}"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "每个 5 小时窗口从这台电脑的第一条消息起算。这里只算这台电脑的记录，不等于账号订阅窗口的用量"
 msgstr "每个 5 小时窗口从这台电脑的第一条消息起算。这里只算这台电脑的记录，不等于账号订阅窗口的用量"
 
@@ -6571,9 +6578,17 @@ msgstr "每个会话自动建立 Remote Control 桥接"
 msgid "每个新会话都从关闭快速模式开始"
 msgstr "每个新会话都从关闭快速模式开始"
 
-#: src/components/costs/CostsView.tsx
-msgid "每日费用"
-msgstr "每日费用"
+#: src/components/costs/charts.tsx
+msgid "每小时 Token 趋势"
+msgstr "每小时 Token 趋势"
+
+#: src/components/costs/charts.tsx
+msgid "每小时费用趋势"
+msgstr "每小时费用趋势"
+
+#: src/components/costs/charts.tsx
+msgid "每日 Token 趋势"
+msgstr "每日 Token 趋势"
 
 #: src/components/costs/charts.tsx
 msgid "每日费用趋势"
@@ -6831,6 +6846,7 @@ msgstr "浏览器没能自动保存它。请把这把令牌记下来，下次进
 msgid "浏览器通知需要保持页面打开；桌面应用可在后台提醒。"
 msgstr "浏览器通知需要保持页面打开；桌面应用可在后台提醒。"
 
+#: src/components/costs/options.ts
 #: src/components/costs/tables.tsx
 msgid "消息"
 msgstr "消息"
@@ -6839,13 +6855,14 @@ msgstr "消息"
 msgid "消息不能为空"
 msgstr "消息不能为空"
 
-#: src/components/costs/charts.tsx
-msgid "消息与调用"
-msgstr "消息与调用"
-
 #: src/components/MessageNav.tsx
 msgid "消息导航"
 msgstr "消息导航"
+
+#: src/components/costs/charts.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "消息数"
+msgstr "消息数"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "消息被安全策略标记时换模型继续，关闭则暂停会话"
@@ -6875,6 +6892,7 @@ msgid "添加于 {0}"
 msgstr "添加于 {0}"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "添加价格。"
 msgstr "添加价格。"
 
@@ -6964,6 +6982,11 @@ msgstr "点击系统通知可直接跳到对应会话。"
 msgid "点选答案后提交"
 msgstr "点选答案后提交"
 
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "热力图指标"
+msgstr "热力图指标"
+
 #: src/utils/status.ts
 msgid "状态未知"
 msgstr "状态未知"
@@ -7026,7 +7049,7 @@ msgstr "用手机 App 扫描二维码连接。"
 msgid "用配对码连接"
 msgstr "用配对码连接"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "用量"
 msgstr "用量"
@@ -7039,6 +7062,16 @@ msgstr "用量上限后自动继续"
 #: src/components/costs/CostsView.tsx
 msgid "用量分析"
 msgstr "用量分析"
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "用量热力图"
+msgstr "用量热力图"
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "用量趋势"
+msgstr "用量趋势"
 
 #: src/components/FileLinkMenu.tsx
 msgid "用默认应用打开"
@@ -7580,10 +7613,6 @@ msgstr "终端通知通道"
 msgid "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 msgstr "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 
-#: src/components/costs/CostsView.tsx
-msgid "结束日期"
-msgstr "结束日期"
-
 #: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
@@ -7597,13 +7626,15 @@ msgstr "继续处理中"
 msgid "继续目标"
 msgstr "继续目标"
 
+#. placeholder {0}: hitRate.toFixed(1)
+#: src/components/costs/charts.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "缓存命中 {0}%"
+msgstr "缓存命中 {0}%"
+
 #: src/components/costs/PlanUsageCard.tsx
 msgid "缓存时间"
 msgstr "缓存时间"
-
-#: src/components/costs/tables.tsx
-msgid "缓存读"
-msgstr "缓存读"
 
 #: src/components/Composer.tsx
 #: src/components/Message.tsx
@@ -8055,17 +8086,10 @@ msgstr "调整辅助侧栏宽度"
 msgid "调用方式"
 msgstr "调用方式"
 
+#: src/components/costs/options.ts
 #: src/components/costs/tables.tsx
 msgid "费用"
 msgstr "费用"
-
-#: src/components/costs/CostsView.tsx
-msgid "费用明细"
-msgstr "费用明细"
-
-#: src/components/costs/CostsView.tsx
-msgid "费用热力图"
-msgstr "费用热力图"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "超出部分写入文件，改返回预览与路径（4000–128000）"
@@ -8083,9 +8107,9 @@ msgstr "超额用量 {used}"
 msgid "超额用量 {used} / {limit}"
 msgstr "超额用量 {used} / {limit}"
 
-#: src/components/costs/PlanUsageCard.tsx
-msgid "超额用量未启用"
-msgstr "超额用量未启用"
+#: src/components/costs/charts.tsx
+msgid "趋势指标"
+msgstr "趋势指标"
 
 #: src/components/settings/AppearanceSection.tsx
 msgid "跟随系统"
@@ -8159,7 +8183,6 @@ msgid "辅助侧栏终端"
 msgstr "辅助侧栏终端"
 
 #: src/App.tsx
-#: src/components/costs/tables.tsx
 #: src/components/message/blocks.tsx
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/ShortcutHelpDialog.tsx
@@ -8195,7 +8218,6 @@ msgstr "输入框键位"
 msgid "输入自定义回答"
 msgstr "输入自定义回答"
 
-#: src/components/costs/tables.tsx
 #: src/components/message/blocks.tsx
 #: src/components/process/TaskOutput.tsx
 #: src/export/SessionExportDocument.tsx
@@ -8265,11 +8287,11 @@ msgstr "运行该脚本获取额外 OTel 上报头"
 msgid "运行该脚本输出认证值。仅在用脚本托管密钥时设置"
 msgstr "运行该脚本输出认证值。仅在用脚本托管密钥时设置"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 msgid "近 30 天"
 msgstr "近 30 天"
 
-#: src/components/costs/CostsView.tsx
+#: src/components/costs/options.ts
 msgid "近 7 天"
 msgstr "近 7 天"
 
@@ -8311,6 +8333,10 @@ msgstr "返回项目视图"
 msgid "还有"
 msgstr "还有"
 
+#: src/components/costs/charts.tsx
+msgid "还有 {more} 个"
+msgstr "还有 {more} 个"
+
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "还没有自定义提示词。"
 msgstr "还没有自定义提示词。"
@@ -8324,6 +8350,7 @@ msgid "这个任务没有命令输出"
 msgstr "这个任务没有命令输出"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "这个会话不在当前列表中，可能已归档或已删除"
 msgstr "这个会话不在当前列表中，可能已归档或已删除"
 
@@ -8387,7 +8414,7 @@ msgstr "这个问题已经回答"
 msgid "这个项目"
 msgstr "这个项目"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/rank.tsx
 msgid "这个项目不能作为合并源"
 msgstr "这个项目不能作为合并源"
 
@@ -8564,9 +8591,9 @@ msgstr "选择即下一题"
 msgid "选择工作步骤默认展开的程度"
 msgstr "选择工作步骤默认展开的程度"
 
-#: src/components/costs/CostsView.tsx
-msgid "选择开始和结束日期后统计"
-msgstr "选择开始和结束日期后统计"
+#: src/components/ui/DateRangePicker.tsx
+msgid "选择开始和结束日期"
+msgstr "选择开始和结束日期"
 
 #: src/components/RightSidebar/ChangesTab.tsx
 msgid "选择文件"
@@ -8611,9 +8638,13 @@ msgstr "部分会话索引失败，结果可能不完整"
 msgid "部分文件尚未索引"
 msgstr "部分文件尚未索引"
 
-#: src/components/costs/tables.tsx
+#: src/components/costs/rank.tsx
 msgid "部分未定价"
 msgstr "部分未定价"
+
+#: src/components/mobile/MobileCostsView.tsx
+msgid "部分模型未定价"
+msgstr "部分模型未定价"
 
 #: src/components/SearchPalette.tsx
 msgid "部分索引不可用，暂未找到匹配的会话"
@@ -8734,6 +8765,7 @@ msgstr "重置缩放"
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/ExtensionsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/i18n/desktop-update.ts
 #: src/PairPage.tsx
@@ -8904,8 +8936,10 @@ msgstr "页面"
 msgid "项"
 msgstr "项"
 
+#: src/components/costs/CostsView.tsx
 #: src/components/costs/tables.tsx
 #: src/components/extensions/shared.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/settings/claude-code/schema.ts
 #: src/components/settings/GeneralSection.tsx
 #: src/components/Sidebar.tsx
@@ -8931,10 +8965,6 @@ msgstr "项目不在主侧栏中或目录不存在"
 #: src/components/extensions/shared.tsx
 msgid "项目停用"
 msgstr "项目停用"
-
-#: src/components/costs/CostsView.tsx
-msgid "项目分布"
-msgstr "项目分布"
 
 #: src/i18n/server-errors.ts
 msgid "项目合并只支持一层，不能形成链"
@@ -8971,6 +9001,7 @@ msgid "项目目录（只读）"
 msgstr "项目目录（只读）"
 
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
 msgid "项目筛选"
 msgstr "项目筛选"
 

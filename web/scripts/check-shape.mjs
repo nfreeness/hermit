@@ -58,7 +58,7 @@ const DECORATIVE = [
   { file: 'controls.css', selector: /\.hm-kbd$/, reason: 'key cap' },
   { file: 'sidebar.css', selector: /\.session-shortcut \.hm-kbd$/, reason: 'key cap' },
   { file: 'composer.css', selector: /\.stop-glyph$/, reason: 'stop glyph' },
-  { file: 'costs.css', selector: /\.costs-(window-bar|hour-bar|heat-cell)$/, reason: 'chart bar' },
+  { file: 'costs.css', selector: /\.costs-(window-bar|sky-cell)$/, reason: 'chart bar' },
   { file: 'workspace.css', selector: /\.message-tick::before$/, reason: 'tick mark' },
   { file: 'settings.css', selector: /\.mw-bubble$/, reason: 'appearance mockup' },
   { file: 'composer.css', selector: /\.new-chat-mark$/, reason: 'brand mark' },

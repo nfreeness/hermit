@@ -67,11 +67,7 @@ export const TARIFF_RULES: TariffRule[] = [
 ];
 
 /** providers whose listed price is the off-peak half, per TARIFF_RULES. */
-const OFF_PEAK_PROVIDERS = new Set(
-  TARIFF_RULES.filter((rule) => rule.peak)
-    .map((rule) => rule.providers)
-    .flat(),
-);
+const OFF_PEAK_PROVIDERS = new Set(TARIFF_RULES.filter((rule) => rule.peak).flatMap((rule) => rule.providers));
 
 export function peakBasisFor(provider: string): PeakBasis {
   return OFF_PEAK_PROVIDERS.has(provider) ? 'off-peak' : 'flat';

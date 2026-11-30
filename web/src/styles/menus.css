@@ -14,6 +14,7 @@
   .model-popover,
   .project-popover,
   .select-popover,
+  .date-range-popover,
   .slash-palette,
   .mention-panel,
   .rsb-new-menu
@@ -55,6 +56,7 @@
   .model-popover,
   .project-popover,
   .select-popover,
+  .date-range-popover,
   .slash-palette,
   .mention-panel,
   .rsb-new-menu
@@ -82,6 +84,7 @@
   .model-popover,
   .project-popover,
   .select-popover,
+  .date-range-popover,
   .slash-palette,
   .mention-panel,
   .rsb-new-menu
@@ -404,6 +407,7 @@
   .model-popover,
   .project-popover,
   .select-popover,
+  .date-range-popover,
   .slash-palette,
   .mention-panel,
   .rsb-new-menu {
@@ -412,16 +416,16 @@
   }
 }
 
-:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar {
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .date-range-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 
-:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-track {
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .date-range-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-track {
   background: transparent;
 }
 
-:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-thumb {
+:is(.ctx-menu, .composer-popover, .model-popover, .project-popover, .select-popover, .date-range-popover, .slash-palette, .mention-panel, .rsb-new-menu)::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: var(--radius-pill);
   background-color: var(--scrollbar-thumb);

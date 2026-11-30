@@ -4,6 +4,8 @@ import { Tip } from './Tooltip';
 interface SegmentedTab<T extends string> {
   id: T;
   label: ReactNode;
+  /** Accessible name for a tab whose label is only an icon. */
+  ariaLabel?: string;
   /** Tooltip on hover; disabled items still show it through `Tip`'s wrapper. */
   tip?: ReactNode;
   /** Native titles are gone: a disabled tab explains itself through `tip`. */
@@ -41,7 +43,12 @@ export function SegmentedTabs<T extends string>({ items, value, onChange, label,
   const measure = useCallback(() => {
     const wrap = wrapRef.current;
     const active = buttons.current.get(value);
-    if (!wrap || !active) return;
+    // A strip can be driven by a value none of its tabs owns (a custom date
+    // range next to the presets). Then nothing is active and the pill is gone.
+    if (!wrap || !active) {
+      setIndicator(null);
+      return;
+    }
     const wrapBox = wrap.getBoundingClientRect();
     const box = active.getBoundingClientRect();
     // The pill is absolutely positioned against the wrapper's padding box, so
@@ -117,6 +124,7 @@ export function SegmentedTabs<T extends string>({ items, value, onChange, label,
             }}
             role="tab"
             aria-selected={value === item.id}
+            aria-label={item.ariaLabel}
             className={`hm-segmented-item ${value === item.id ? 'active' : ''}`}
             disabled={item.disabled}
             onClick={() => {

@@ -9,6 +9,13 @@
 
 export type CostPeriodKind = 'today' | 'yesterday' | 'week' | 'month' | 'all' | 'custom';
 
+/**
+ * A session-column sort. The server owns it because sessions are paged there:
+ * sorting the loaded page in the client would rank a slice, not the period.
+ */
+export type CostSessionSort = 'lastAt' | 'messageCount' | 'tokens' | 'costUsd';
+export type CostSortOrder = 'asc' | 'desc';
+
 export interface CostPeriod {
   kind: CostPeriodKind;
   /** Inclusive day keys (`YYYY-MM-DD`) in the server zone. `all` still names the span. */
@@ -26,6 +33,14 @@ export interface CostTokens {
   cacheWriteTokens: number;
 }
 
+/** Tokens per hour of the day: four parallel 24-slot arrays, same hour as `hourlyCostUsd`. */
+export interface CostHourlyTokens {
+  input: number[];
+  output: number[];
+  cacheRead: number[];
+  cacheWrite: number[];
+}
+
 export interface CostDayPoint extends CostTokens {
   /** `YYYY-MM-DD` in `CostSummary.timeZone` (the server zone by default). */
   day: string;
@@ -34,6 +49,12 @@ export interface CostDayPoint extends CostTokens {
   sessionCount: number;
   /** 24 buckets, hour of the same zone. */
   hourlyCostUsd: number[];
+  /**
+   * Only a single-day period carries this: the trend draws hours there, and 24
+   * buckets per day would dominate a long range's payload. Cost-state buckets
+   * are excluded, matching the day-level token totals.
+   */
+  hourlyTokens?: CostHourlyTokens;
 }
 
 export interface CostProjectSummary extends CostTokens {

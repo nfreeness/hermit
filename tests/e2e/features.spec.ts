@@ -1620,8 +1620,10 @@ test.describe('mobile layout', () => {
     await expect(page).toHaveURL(/\/costs$/);
     const costRows = page.locator('.costs-list-row.clickable');
     if ((await costRows.count()) === 0) {
+      // The phone keeps its presets inside the date panel.
+      await page.locator('.mobile-costs-range .select-trigger').click();
       await page
-        .getByRole('tab', { name: '近 30 天', exact: true })
+        .locator('.drp-preset', { hasText: '近 30 天' })
         .click()
         .catch(() => {});
       // The range switch rescans transcripts on the server; a fixed wait would
@@ -1864,7 +1866,7 @@ test.describe('phone chrome', () => {
     expect(tabHeight).toBeGreaterThanOrEqual(44);
 
     await page.locator('.mobile-tab', { hasText: '用量' }).click();
-    await expect(page.locator('.costs-view')).toBeVisible();
+    await expect(page.locator('.mobile-costs-page')).toBeVisible();
     await expect(page.locator('.mobile-tabbar')).toBeVisible();
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
     await page.screenshot({ path: path.join(artifacts, 'mobile-costs-light.png') });

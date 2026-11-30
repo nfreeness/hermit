@@ -7,6 +7,8 @@ import type {
   ClaudeExtensionsOverview,
   ClaudeSettingsSnapshot,
   CostPeriodKind,
+  CostSessionSort,
+  CostSortOrder,
   CostStatus,
   CostSummary,
   EffortLevel,
@@ -700,6 +702,8 @@ export const api = {
     timeZone?: 'local' | 'utc',
     limit?: number,
     offset?: number,
+    sessionSort?: CostSessionSort,
+    sessionOrder?: CostSortOrder,
   ) => {
     const query = new URLSearchParams({ period });
     if (start) query.set('start', start);
@@ -711,6 +715,8 @@ export const api = {
     if (force) query.set('force', '1');
     if (limit) query.set('limit', String(limit));
     if (offset) query.set('offset', String(offset));
+    if (sessionSort) query.set('sort', sessionSort);
+    if (sessionOrder) query.set('order', sessionOrder);
     return request<CostSummary>(`/api/costs/summary?${query.toString()}`);
   },
   costStatus: () => request<CostStatus>('/api/costs/status'),

@@ -245,6 +245,11 @@ const CostsView = lazy(() =>
     default: module.CostsView,
   })),
 );
+const MobileCostsView = lazy(() =>
+  import('./components/mobile/MobileCostsView').then((module) => ({
+    default: module.MobileCostsView,
+  })),
+);
 const ExtensionsView = lazy(() =>
   import('./components/extensions/ExtensionsView').then((module) => ({
     default: module.ExtensionsView,
@@ -8049,14 +8054,12 @@ export default function App() {
       costs: (
         <div className="mobile-root-page">
           <LazyBoundary fallback={<ViewLoading />}>
-            <CostsView
+            <MobileCostsView
               projects={sessionsData.projects}
               sessions={sessionsData.sessions}
               revision={sessionsRevision}
               onOpenSession={selectSession}
               onToast={notify}
-              onMergeProject={(source) => mergeProject({ path: source.projectPath, name: source.projectName })}
-              phone
               active={mobileTab === 'costs'}
             />
           </LazyBoundary>

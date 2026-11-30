@@ -1,5 +1,11 @@
 import { Router } from 'express';
-import type { CostPeriodKind, CostPricingOverride, CostProviderRoute } from '@hermit/protocol';
+import type {
+  CostPeriodKind,
+  CostPricingOverride,
+  CostProviderRoute,
+  CostSessionSort,
+  CostSortOrder,
+} from '@hermit/protocol';
 import { getCostStatus, getCostSummary, notifyPricingChanged, warmPricing } from './index.js';
 import { pricingInfo, pricingOverrides, pricingRoutes, savePricingOverrides, savePricingRoutes } from './pricing.js';
 import { sendJson } from '../http/send.js';
@@ -7,6 +13,7 @@ import { sendError } from '../http/errors.js';
 import { SERVER_TIME_ZONE } from '../time.js';
 
 const PERIODS: CostPeriodKind[] = ['today', 'yesterday', 'week', 'month', 'all', 'custom'];
+const SESSION_SORTS: CostSessionSort[] = ['lastAt', 'messageCount', 'tokens', 'costUsd'];
 
 /**
  * Where a day ends. The page uses the server's own zone; `utc` exists because
@@ -20,6 +27,16 @@ function readTimeZone(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const alias = value.trim().toLowerCase();
   return Object.hasOwn(TIME_ZONES, alias) ? TIME_ZONES[alias] : undefined;
+}
+
+function readSessionSort(value: unknown): CostSessionSort | undefined {
+  if (typeof value !== 'string') return undefined;
+  return (SESSION_SORTS as string[]).includes(value) ? (value as CostSessionSort) : undefined;
+}
+
+function readSortOrder(value: unknown): CostSortOrder | undefined {
+  if (value === 'asc' || value === 'desc') return value;
+  return undefined;
 }
 
 function readOverrides(value: unknown): CostPricingOverride[] {
@@ -86,6 +103,8 @@ export function costsRouter(): Router {
         force: req.query.force === '1',
         ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
         ...(Number.isFinite(offset) && offset > 0 ? { offset } : {}),
+        sessionSort: readSessionSort(req.query.sort),
+        sessionOrder: readSortOrder(req.query.order),
       });
       await sendJson(req, res, summary);
     } catch (error) {

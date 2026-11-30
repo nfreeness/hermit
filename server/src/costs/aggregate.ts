@@ -22,11 +22,14 @@ import path from 'node:path';
 import type {
   CostCoverage,
   CostDayPoint,
+  CostHourlyTokens,
   CostModelBreakdown,
   CostPeriod,
   CostPeriodKind,
   CostProjectSummary,
   CostSessionSummary,
+  CostSessionSort,
+  CostSortOrder,
   CostSummary,
   CostToolUsage,
   CostWindow,
@@ -791,6 +794,8 @@ export interface SessionDayAggregate {
   /** Non-user items, matching `CostDayPoint.messageCount`. */
   messageCount: number;
   hours: number[];
+  /** Tokens by hour, same rule as the day point: item events only. */
+  hourTokens: CostHourlyTokens;
 }
 
 export interface SessionModelAggregate {
@@ -839,6 +844,15 @@ export interface SessionAggregate {
   tools: Map<string, number>;
 }
 
+function emptyHourTokens(): CostHourlyTokens {
+  return {
+    input: Array.from({ length: 24 }, () => 0),
+    output: Array.from({ length: 24 }, () => 0),
+    cacheRead: Array.from({ length: 24 }, () => 0),
+    cacheWrite: Array.from({ length: 24 }, () => 0),
+  };
+}
+
 /**
  * Fold one conversation's costed rows into the period-filtered aggregate.
  *
@@ -867,6 +881,7 @@ export function aggregateCostedSession(
         cacheWrite: 0,
         messageCount: 0,
         hours: Array.from({ length: 24 }, () => 0),
+        hourTokens: emptyHourTokens(),
       };
       days.set(day, point);
     }
@@ -919,6 +934,10 @@ export function aggregateCostedSession(
       const point = dayOf(day);
       point.costUsd += item.costUsd;
       point.hours[item.hour] += item.costUsd;
+      point.hourTokens.input[item.hour] += item.tokens.input;
+      point.hourTokens.output[item.hour] += item.tokens.output;
+      point.hourTokens.cacheRead[item.hour] += item.tokens.cacheRead;
+      point.hourTokens.cacheWrite[item.hour] += item.tokens.cacheWrite + item.tokens.cacheWrite1h;
       if (!item.event.user) point.messageCount += 1;
       point.input += item.tokens.input;
       point.output += item.tokens.output;
@@ -1033,10 +1052,15 @@ export function summarizeAggregates(
     windowEvents: { at: number; cost: number }[];
     indexedFiles?: number;
     coverage?: CostCoverage;
+    sessionSort?: CostSessionSort;
+    sessionOrder?: CostSortOrder;
   },
 ): CostSummary {
   const { period, timeZone, now } = options;
   const dayKeys = dayRange(period.startDay, period.endDay);
+  // Hourly tokens are only drawn when the trend has a single day; a long range
+  // would carry 24 buckets per day for a view that never reads them.
+  const withHourlyTokens = dayKeys.length === 1;
   const days = new Map<string, CostDayPoint>();
   for (const day of dayKeys) {
     days.set(day, {
@@ -1049,6 +1073,7 @@ export function summarizeAggregates(
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       hourlyCostUsd: Array.from({ length: 24 }, () => 0),
+      ...(withHourlyTokens ? { hourlyTokens: emptyHourTokens() } : {}),
     });
   }
 
@@ -1090,7 +1115,15 @@ export function summarizeAggregates(
       target.outputTokens += point.output;
       target.cacheReadTokens += point.cacheRead;
       target.cacheWriteTokens += point.cacheWrite;
-      for (let hour = 0; hour < 24; hour += 1) target.hourlyCostUsd[hour] += point.hours[hour];
+      for (let hour = 0; hour < 24; hour += 1) {
+        target.hourlyCostUsd[hour] += point.hours[hour];
+        if (target.hourlyTokens) {
+          target.hourlyTokens.input[hour] += point.hourTokens.input[hour];
+          target.hourlyTokens.output[hour] += point.hourTokens.output[hour];
+          target.hourlyTokens.cacheRead[hour] += point.hourTokens.cacheRead[hour];
+          target.hourlyTokens.cacheWrite[hour] += point.hourTokens.cacheWrite[hour];
+        }
+      }
       target.sessionCount += 1;
     }
 
@@ -1191,9 +1224,36 @@ export function summarizeAggregates(
     }))
     .sort((a, b) => b.costUsd - a.costUsd);
 
-  // Pagination slices this list, so identical `lastAt` values need a stable
-  // order across requests and between the SQLite and reference paths.
-  sessionList.sort((a, b) => (b.lastAt ?? '').localeCompare(a.lastAt ?? '') || a.sessionId.localeCompare(b.sessionId));
+  // Pagination slices this list, so the order must be total and stable across
+  // requests: the tiebreak stays ascending whatever the requested direction.
+  // The client never sorts a page itself — a slice's ranking is not the
+  // period's ranking.
+  const sessionSort = options.sessionSort ?? 'lastAt';
+  const descending = (options.sessionOrder ?? 'desc') === 'desc' ? -1 : 1;
+  const compareText = (a: CostSessionSummary, b: CostSessionSummary) => {
+    const cmp = (a.lastAt ?? '').localeCompare(b.lastAt ?? '');
+    return cmp !== 0 ? cmp * descending : a.sessionId.localeCompare(b.sessionId);
+  };
+  const compareNumber = (
+    a: CostSessionSummary,
+    b: CostSessionSummary,
+    value: (session: CostSessionSummary) => number,
+  ) => {
+    const left = value(a);
+    const right = value(b);
+    return left !== right ? (left - right) * descending : a.sessionId.localeCompare(b.sessionId);
+  };
+  const tokens = (session: CostSessionSummary) =>
+    session.inputTokens + session.outputTokens + session.cacheReadTokens + session.cacheWriteTokens;
+  if (sessionSort === 'costUsd') {
+    sessionList.sort((a, b) => compareNumber(a, b, (session) => session.costUsd));
+  } else if (sessionSort === 'messageCount') {
+    sessionList.sort((a, b) => compareNumber(a, b, (session) => session.messageCount));
+  } else if (sessionSort === 'tokens') {
+    sessionList.sort((a, b) => compareNumber(a, b, tokens));
+  } else {
+    sessionList.sort(compareText);
+  }
 
   const tools: CostToolUsage[] = [...toolMap.entries()]
     .map(([name, calls]) => ({

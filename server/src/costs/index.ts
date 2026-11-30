@@ -10,7 +10,14 @@ import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
-import type { CostCoverage, CostPeriodKind, CostStatus, CostSummary } from '@hermit/protocol';
+import type {
+  CostCoverage,
+  CostPeriodKind,
+  CostSessionSort,
+  CostSortOrder,
+  CostStatus,
+  CostSummary,
+} from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
 import { SERVER_TIME_ZONE } from '../time.js';
 import { makePeriod, periodBounds } from './aggregate.js';
@@ -38,6 +45,8 @@ export interface CostQuery {
   force?: boolean;
   limit?: number;
   offset?: number;
+  sessionSort?: CostSessionSort;
+  sessionOrder?: CostSortOrder;
 }
 
 const START_TIMEOUT_MS = 10_000;
@@ -300,7 +309,7 @@ const inFlight = new Map<string, Promise<CostSummary>>();
 function queryKey(query: CostQuery): string {
   return `${query.kind}|${query.customStart ?? ''}|${query.customEnd ?? ''}|${query.projectPath ?? ''}|${
     query.timeZone ?? ''
-  }|${query.limit ?? ''}|${query.offset ?? ''}`;
+  }|${query.limit ?? ''}|${query.offset ?? ''}|${query.sessionSort ?? ''}|${query.sessionOrder ?? ''}`;
 }
 
 export function getCostSummary(query: CostQuery): Promise<CostSummary> {
@@ -327,6 +336,8 @@ export function getCostSummary(query: CostQuery): Promise<CostSummary> {
         projectPath: query.projectPath,
         limit: query.limit,
         offset: query.offset,
+        sessionSort: query.sessionSort,
+        sessionOrder: query.sessionOrder,
         coverage: coverage(query),
       }),
     );

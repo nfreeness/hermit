@@ -6,7 +6,7 @@
  * same `summarizeAggregates` the in-memory reference implementation uses.
  */
 import path from 'node:path';
-import type { CostPeriodKind, CostSummary } from '@hermit/protocol';
+import type { CostPeriodKind, CostSessionSort, CostSortOrder, CostSummary } from '@hermit/protocol';
 import { listProjects } from '../../read-model/model.js';
 import { canonicalPath } from '../../claude/fsutil.js';
 import { worktrees } from '../../claude/worktree-root.js';
@@ -24,7 +24,7 @@ import {
 import type { AppConfig } from '../../config.js';
 import type { ProjectGroupIndex } from '../../claude/project-merge.js';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CostCoverage } from '@hermit/protocol';
+import type { CostCoverage, CostHourlyTokens } from '@hermit/protocol';
 import { getMeta } from './schema.js';
 import { countIndexedFiles } from './write.js';
 
@@ -39,6 +39,8 @@ export interface StoreQuery {
   projectPath?: string;
   limit?: number;
   offset?: number;
+  sessionSort?: CostSessionSort;
+  sessionOrder?: CostSortOrder;
   coverage: CostCoverage;
 }
 
@@ -110,6 +112,10 @@ interface HourDbRow {
   source: string;
   conversation_id: string;
   cost_usd: number;
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
 }
 
 interface WindowDbRow {
@@ -159,12 +165,33 @@ function naming(
   };
 }
 
-function hoursFor(rows: HourDbRow[]): Map<string, number[]> {
-  const byDay = new Map<string, number[]>();
+interface DayHours {
+  cost: number[];
+  tokens: CostHourlyTokens;
+}
+
+function emptyHourTokens(): CostHourlyTokens {
+  return {
+    input: Array.from({ length: 24 }, () => 0),
+    output: Array.from({ length: 24 }, () => 0),
+    cacheRead: Array.from({ length: 24 }, () => 0),
+    cacheWrite: Array.from({ length: 24 }, () => 0),
+  };
+}
+
+function hoursFor(rows: HourDbRow[]): Map<string, DayHours> {
+  const byDay = new Map<string, DayHours>();
   for (const row of rows) {
-    const hours = byDay.get(row.day) ?? Array.from({ length: 24 }, () => 0);
-    hours[row.hour] += row.cost_usd;
-    byDay.set(row.day, hours);
+    let hours = byDay.get(row.day);
+    if (!hours) {
+      hours = { cost: Array.from({ length: 24 }, () => 0), tokens: emptyHourTokens() };
+      byDay.set(row.day, hours);
+    }
+    hours.cost[row.hour] += row.cost_usd;
+    hours.tokens.input[row.hour] += row.input;
+    hours.tokens.output[row.hour] += row.output;
+    hours.tokens.cacheRead[row.hour] += row.cache_read;
+    hours.tokens.cacheWrite[row.hour] += row.cache_write;
   }
   return byDay;
 }
@@ -296,6 +323,7 @@ function aggregatesFromRows(
     };
     const hours = hoursFor(hoursBySession.get(key) ?? []);
     for (const row of days) {
+      const dayHours = hours.get(row.day);
       aggregate.costUsd += row.cost_usd;
       aggregate.input += row.input;
       aggregate.output += row.output;
@@ -315,7 +343,8 @@ function aggregatesFromRows(
         cacheRead: row.item_cache_read,
         cacheWrite: row.item_cache_write + row.item_cache_write_1h,
         messageCount: row.non_user_messages,
-        hours: hours.get(row.day) ?? Array.from({ length: 24 }, () => 0),
+        hours: dayHours?.cost ?? Array.from({ length: 24 }, () => 0),
+        hourTokens: dayHours?.tokens ?? emptyHourTokens(),
       });
     }
     const models = foldModelRows(modelsBySession.get(key) ?? []);
@@ -442,6 +471,8 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
     canMergeGroup,
     windowEvents,
     indexedFiles: countIndexedFiles(db, floor),
+    sessionSort: query.sessionSort,
+    sessionOrder: query.sessionOrder,
   });
 
   const limit = Math.min(500, Math.max(1, Math.trunc(query.limit ?? 200)));

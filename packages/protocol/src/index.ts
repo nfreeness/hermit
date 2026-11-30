@@ -2504,6 +2504,7 @@ export type TermServerMsg =
 export type {
   CostCoverage,
   CostDayPoint,
+  CostHourlyTokens,
   CostModelBreakdown,
   CostPeriod,
   CostPeriodKind,
@@ -2512,6 +2513,8 @@ export type {
   CostProjectSummary,
   CostProviderRoute,
   CostSessionSummary,
+  CostSessionSort,
+  CostSortOrder,
   CostStatus,
   CostSummary,
   CostTokens,

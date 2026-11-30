@@ -969,17 +969,29 @@ function foldSource(current: string, next: string, bucket: boolean): string {
   return bucket && current === 'cost-state' ? 'cost-state' : 'mixed';
 }
 
+interface HourRow {
+  costUsd: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
 interface ZoneRollup {
   days: Map<string, DayRow>;
   tools: Map<string, Map<string, number>>;
-  hours: Map<string, number[]>;
+  hours: Map<string, HourRow[]>;
   events: { eventId: string; at: number; costUsd: number }[];
+}
+
+function hourRow(): HourRow {
+  return { costUsd: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 }
 
 function zoneRollup(costed: { items: CostedEvent[]; buckets: SessionBucket[] }): ZoneRollup {
   const days = new Map<string, DayRow>();
   const tools = new Map<string, Map<string, number>>();
-  const hours = new Map<string, number[]>();
+  const hours = new Map<string, HourRow[]>();
   const events: ZoneRollup['events'] = [];
   const dayOf = (day: string): DayRow => {
     let row = days.get(day);
@@ -1018,8 +1030,12 @@ function zoneRollup(costed: { items: CostedEvent[]; buckets: SessionBucket[] }):
     const ms = Math.trunc(item.at);
     if (row.firstMs === null || ms < row.firstMs) row.firstMs = ms;
     if (row.lastMs === null || ms > row.lastMs) row.lastMs = ms;
-    const hour = hours.get(item.day) ?? Array.from({ length: 24 }, () => 0);
-    hour[item.hour] += item.costUsd;
+    const hour = hours.get(item.day) ?? Array.from({ length: 24 }, hourRow);
+    hour[item.hour].costUsd += item.costUsd;
+    hour[item.hour].input += item.tokens.input;
+    hour[item.hour].output += item.tokens.output;
+    hour[item.hour].cacheRead += item.tokens.cacheRead;
+    hour[item.hour].cacheWrite += item.tokens.cacheWrite + item.tokens.cacheWrite1h;
     hours.set(item.day, hour);
     for (const tool of item.event.tools) {
       const byTool = tools.get(item.day) ?? new Map<string, number>();
@@ -1037,8 +1053,10 @@ function zoneRollup(costed: { items: CostedEvent[]; buckets: SessionBucket[] }):
     row.cacheRead += bucket.tokens.cacheRead;
     row.cacheWrite += bucket.tokens.cacheWrite + bucket.tokens.cacheWrite1h;
     if (!bucket.priced) row.hasUnknown = true;
-    const hour = hours.get(bucket.day) ?? Array.from({ length: 24 }, () => 0);
-    hour[bucket.hour] += bucket.costUsd;
+    // Cost-state buckets carry no message time, so they add cost to the hour
+    // but no tokens; the day's token totals exclude them for the same reason.
+    const hour = hours.get(bucket.day) ?? Array.from({ length: 24 }, hourRow);
+    hour[bucket.hour].costUsd += bucket.costUsd;
     hours.set(bucket.day, hour);
   }
 
@@ -1175,8 +1193,10 @@ export function rollupSession(
     );
     const insertHour = prepared(
       db,
-      `INSERT INTO session_hour (zone, day, hour, source, conversation_id, cost_usd)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO session_hour (
+         zone, day, hour, source, conversation_id, cost_usd,
+         input, output, cache_read, cache_write
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
 
     let itemFirst: number | null = null;
@@ -1226,7 +1246,21 @@ export function rollupSession(
       }
       for (const [day, hours] of rollup.hours) {
         for (let hour = 0; hour < 24; hour += 1) {
-          if (hours[hour] !== 0) insertHour.run(zone.key, day, hour, source, conversationId, hours[hour]);
+          const row = hours[hour];
+          if (row.costUsd === 0 && row.input === 0 && row.output === 0 && row.cacheRead === 0 && row.cacheWrite === 0)
+            continue;
+          insertHour.run(
+            zone.key,
+            day,
+            hour,
+            source,
+            conversationId,
+            row.costUsd,
+            row.input,
+            row.output,
+            row.cacheRead,
+            row.cacheWrite,
+          );
         }
       }
 
@@ -1555,10 +1589,16 @@ function appendRollup(
   );
   const mergeHour = prepared(
     db,
-    `INSERT INTO session_hour (zone, day, hour, source, conversation_id, cost_usd)
-     VALUES (?, ?, ?, ?, ?, ?)
+    `INSERT INTO session_hour (
+       zone, day, hour, source, conversation_id, cost_usd,
+       input, output, cache_read, cache_write
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(zone, day, hour, source, conversation_id) DO UPDATE SET
-       cost_usd = session_hour.cost_usd + excluded.cost_usd`,
+       cost_usd = session_hour.cost_usd + excluded.cost_usd,
+       input = session_hour.input + excluded.input,
+       output = session_hour.output + excluded.output,
+       cache_read = session_hour.cache_read + excluded.cache_read,
+       cache_write = session_hour.cache_write + excluded.cache_write`,
   );
 
   let itemFirst: number | null = null;
@@ -1617,7 +1657,21 @@ function appendRollup(
     }
     for (const [day, hours] of rollup.hours) {
       for (let hour = 0; hour < 24; hour += 1) {
-        if (hours[hour] !== 0) mergeHour.run(zone.key, day, hour, source, conversationId, hours[hour]);
+        const row = hours[hour];
+        if (row.costUsd === 0 && row.input === 0 && row.output === 0 && row.cacheRead === 0 && row.cacheWrite === 0)
+          continue;
+        mergeHour.run(
+          zone.key,
+          day,
+          hour,
+          source,
+          conversationId,
+          row.costUsd,
+          row.input,
+          row.output,
+          row.cacheRead,
+          row.cacheWrite,
+        );
       }
     }
     for (const [day, byModel] of modelRollup(costed)) {

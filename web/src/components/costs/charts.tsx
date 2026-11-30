@@ -1,24 +1,18 @@
 /**
- * Costs page charts: summary cards, the daily trend, project/window/tool bars
- * and the weekday heatmap.
+ * Costs page charts: the period summary, the usage trend, the two rankings,
+ * tool usage and the year heatmap.
  */
 
-import { useEffect, useRef, useState } from 'react';
-import type {
-  BillingMode,
-  CostDayPoint,
-  CostProjectSummary,
-  CostSummary,
-  CostToolUsage,
-  CostWindow,
-} from '@hermit/protocol';
-import { Button } from '../ui/Button';
-import { ClockIcon, CostIcon, DollarIcon, FolderIcon, LayersIcon, MessageIcon, SideChatIcon } from '../Icons';
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import type { CostDayPoint, CostSummary, CostToolUsage } from '@hermit/protocol';
+import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { ChartColumnIcon, ChartLineIcon, DollarIcon, LayersIcon, MessageIcon, SideChatIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
 import { formatDayShort, formatDurationMinutes, formatHourMinute } from '../../utils/time';
-import { i18n } from '../../i18n/core';
+import { getLocale, i18n } from '../../i18n/core';
 import { t } from '@lingui/core/macro';
 import { compact, dayMonth, exact, money, spansYears, totalTokens } from './format';
+import { buildMetrics } from './options';
 
 /**
  * The slot in the header that normally shows "updated at". While the ledger is
@@ -36,35 +30,18 @@ export function coverageStatus(coverage: CostSummary['coverage']): { text: strin
   return coverage.filesComplete ? null : { text: t`部分文件尚未索引`, busy: false };
 }
 
-function peakHour(summary: CostSummary): { hour: number; cost: number } | null {
-  const day = summary.days.find((item) => item.day === summary.period.startDay) ?? summary.days[0];
-  if (!day) return null;
-  let best = 0;
-  let bestHour = -1;
-  day.hourlyCostUsd.forEach((cost, hour) => {
-    if (cost > best) {
-      best = cost;
-      bestHour = hour;
-    }
-  });
-  return bestHour >= 0 ? { hour: bestHour, cost: best } : null;
-}
-
-export function SummaryCards({ summary, mode }: { summary: CostSummary; mode: BillingMode }) {
-  const kind = summary.period.kind;
-  const singleDay = kind === 'today' || kind === 'yesterday';
-  const localWindows = mode === 'subscription';
-  // Follow the running window when there is one (today only); otherwise show
-  // the most expensive window, including yesterday and idle days.
-  const activeWindow = kind === 'today' ? (summary.windows.find((window) => window.isActive) ?? null) : null;
-  const peakWindow = summary.windows.reduce<CostWindow | null>(
-    (best, window) => (!best || window.costUsd > best.costUsd ? window : best),
-    null,
-  );
-  const focusWindow = activeWindow ?? peakWindow;
-  const peak = singleDay && !localWindows ? peakHour(summary) : null;
-  const billedWindows = summary.windows.filter((window) => window.costUsd > 0).length;
-  const topProject = summary.projects[0] ?? null;
+/**
+ * The four numbers that describe the period, in the same order on every
+ * range: money, tokens, sessions, messages. A single day and a month answer
+ * the same first questions, so the cards never move around when the period
+ * changes; the dimensions below explain them.
+ */
+export function SummaryCards({ summary }: { summary: CostSummary }) {
+  const total = totalTokens(summary);
+  // Cache reads are paid at a fraction of input; the ratio is the efficiency
+  // number a user can act on, so it sits next to the total.
+  const prompt = summary.inputTokens + summary.cacheReadTokens + summary.cacheWriteTokens;
+  const hitRate = prompt > 0 ? (summary.cacheReadTokens / prompt) * 100 : null;
   return (
     <div className="costs-cards">
       <div className="costs-stat tone-1">
@@ -73,100 +50,243 @@ export function SummaryCards({ summary, mode }: { summary: CostSummary; mode: Bi
           <DollarIcon size={26} className="costs-stat-icon" />
         </div>
         <strong>{money(summary.totalCostUsd)}</strong>
-        <small>
-          {singleDay && localWindows ? t`${billedWindows} 个有费用的窗口` : t`${summary.totalSessions} 个会话`}
-        </small>
+        <small>{t`${summary.totalSessions} 个会话`}</small>
       </div>
-      {singleDay ? (
-        <>
-          <div className="costs-stat tone-2">
-            <div className="costs-stat-top">
-              <span>{localWindows ? t`本机 5 小时窗口` : t`最高时段`}</span>
-              <ClockIcon size={26} className="costs-stat-icon" />
-            </div>
-            <strong>
-              {localWindows ? (focusWindow ? money(focusWindow.costUsd) : '—') : peak ? money(peak.cost) : '—'}
-            </strong>
-            <small>
-              {localWindows
-                ? focusWindow
-                  ? `${formatHourMinute(focusWindow.start)}–${formatHourMinute(focusWindow.end)}`
-                  : t`暂无进行中的窗口`
-                : peak
-                  ? `${String(peak.hour).padStart(2, '0')}:00–${String((peak.hour + 1) % 24).padStart(2, '0')}:00`
-                  : t`暂无小时数据`}
-            </small>
-          </div>
-          <div className="costs-stat tone-3">
-            <div className="costs-stat-top">
-              <span>{t`最高费用项目`}</span>
-              <FolderIcon size={26} className="costs-stat-icon" />
-            </div>
-            <strong>{topProject ? money(topProject.costUsd) : '—'}</strong>
-            <Tip text={topProject?.projectPath} wide>
-              <small>{topProject ? topProject.projectName : t`暂无项目数据`}</small>
-            </Tip>
-            {topProject && (
-              <small className="costs-stat-pct">
-                {t`占总额 ${
-                  summary.totalCostUsd > 0 ? `${((topProject.costUsd / summary.totalCostUsd) * 100).toFixed(1)}%` : '0%'
-                }`}
-              </small>
-            )}
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="costs-stat tone-2">
-            <div className="costs-stat-top">
-              <span>{t`会话数`}</span>
-              <SideChatIcon size={26} className="costs-stat-icon" />
-            </div>
-            <strong>{exact(summary.totalSessions)}</strong>
-            <small>{compact(totalTokens(summary))} Token</small>
-          </div>
-          <div className="costs-stat tone-3">
-            <div className="costs-stat-top">
-              <span>{t`平均每个会话`}</span>
-              <CostIcon size={26} className="costs-stat-icon" />
-            </div>
-            <strong>{money(summary.averageCostPerSession)}</strong>
-          </div>
-        </>
-      )}
+      <div className="costs-stat tone-2">
+        <div className="costs-stat-top">
+          <span>{t`Token 总量`}</span>
+          <LayersIcon size={26} className="costs-stat-icon" />
+        </div>
+        <strong>{compact(total)}</strong>
+        <small>{hitRate === null ? t`暂无缓存数据` : t`缓存命中 ${hitRate.toFixed(1)}%`}</small>
+      </div>
+      <div className="costs-stat tone-3">
+        <div className="costs-stat-top">
+          <span>{t`会话数`}</span>
+          <SideChatIcon size={26} className="costs-stat-icon" />
+        </div>
+        <strong>{exact(summary.totalSessions)}</strong>
+        <small>{t`平均 ${money(summary.averageCostPerSession)} / 会话`}</small>
+      </div>
       <div className="costs-stat tone-4">
         <div className="costs-stat-top">
-          <span>{t`消息与调用`}</span>
+          <span>{t`消息数`}</span>
           <MessageIcon size={26} className="costs-stat-icon" />
         </div>
-        <div className="costs-stat-rows">
-          <div>
-            <span>{t`你的消息`}</span>
-            <b>{exact(summary.userMessages)}</b>
-          </div>
-          <div>
-            <span>{t`Claude 回复`}</span>
-            <b>{exact(summary.assistantMessages)}</b>
-          </div>
-          <div>
-            <span>{t`工具调用`}</span>
-            <b>{exact(summary.toolCalls)}</b>
-          </div>
-        </div>
+        <strong>{exact(summary.userMessages + summary.assistantMessages)}</strong>
+        <small>{t`你 ${exact(summary.userMessages)} · Claude ${exact(summary.assistantMessages)}`}</small>
       </div>
     </div>
   );
 }
 
-const CHART_W = 640;
-const CHART_H = 220;
+/** Which measure a chart draws. Every chart that uses it carries its own switch. */
+export type CostMetric = 'cost' | 'tokens';
+/** How the trend is drawn: columns compare, a line shows movement. */
+export type TrendShape = 'bar' | 'line';
+
+function metricText(metric: CostMetric, value: number): string {
+  return metric === 'cost' ? money(value) : `${compact(value)} Token`;
+}
+
+/** Axis ticks name the measure once in the card title; the unit is redundant. */
+function axisText(metric: CostMetric, value: number): string {
+  return metric === 'cost' ? money(value) : compact(value);
+}
+
+function hourTokenTotal(day: CostDayPoint | undefined, hour: number): number {
+  const tokens = day?.hourlyTokens;
+  if (!tokens) return 0;
+  return (
+    (tokens.input[hour] ?? 0) +
+    (tokens.output[hour] ?? 0) +
+    (tokens.cacheRead[hour] ?? 0) +
+    (tokens.cacheWrite[hour] ?? 0)
+  );
+}
+
+let METRICS = buildMetrics();
+let SHAPES = buildShapes();
+
+function buildShapes(): { id: TrendShape; label: ReactNode; ariaLabel: string; tip: string }[] {
+  return [
+    { id: 'bar', label: <ChartColumnIcon size={14} />, ariaLabel: t`柱状图`, tip: t`柱状图` },
+    { id: 'line', label: <ChartLineIcon size={14} />, ariaLabel: t`折线图`, tip: t`折线图` },
+  ];
+}
+
+i18n.on('change', () => {
+  METRICS = buildMetrics();
+  SHAPES = buildShapes();
+});
+
+/**
+ * The trend's view state, shared by both pages. Columns answer "which hour"
+ * and a line answers "which day", so the untouched default follows the
+ * period; the first explicit pick is remembered on this machine and keeps
+ * winning across restarts and tab switches.
+ */
+const TREND_KEY = 'hermit.costs.trend.v1';
+const HEATMAP_KEY = 'hermit.costs.heatmap.v1';
+
+function storedValue(key: string): unknown {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeValue(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    /* blocked storage: the choice still holds for this visit */
+  }
+}
+
+function isMetric(value: unknown): value is CostMetric {
+  return value === 'cost' || value === 'tokens';
+}
+
+function isShape(value: unknown): value is TrendShape {
+  return value === 'bar' || value === 'line';
+}
+
+interface TrendPrefs {
+  metric?: CostMetric;
+  shape?: TrendShape;
+}
+
+function readTrendPrefs(): TrendPrefs | null {
+  const raw = storedValue(TREND_KEY);
+  if (!raw || typeof raw !== 'object') return null;
+  const input = raw as { metric?: unknown; shape?: unknown };
+  const metric = isMetric(input.metric) ? input.metric : undefined;
+  const shape = isShape(input.shape) ? input.shape : undefined;
+  return metric || shape ? { metric, shape } : null;
+}
+
+export function useTrendView(singleDay: boolean) {
+  const [initial] = useState(readTrendPrefs);
+  const [metric, setMetricState] = useState<CostMetric>(initial?.metric ?? 'cost');
+  const [shape, setShapeState] = useState<TrendShape>(initial?.shape ?? (singleDay ? 'bar' : 'line'));
+  const picked = useRef(initial !== null);
+  useEffect(() => {
+    if (!picked.current) setShapeState(singleDay ? 'bar' : 'line');
+  }, [singleDay]);
+  const setMetric = (next: CostMetric) => {
+    picked.current = true;
+    setMetricState(next);
+    storeValue(TREND_KEY, { metric: next, shape });
+  };
+  const pickShape = (next: TrendShape) => {
+    picked.current = true;
+    setShapeState(next);
+    storeValue(TREND_KEY, { metric, shape: next });
+  };
+  return { metric, setMetric, shape, pickShape };
+}
+
+/** The heatmap's measure is a view choice too, so it outlives the page. */
+export function useHeatmapMetric() {
+  const [metric, setState] = useState<CostMetric>(() => {
+    const stored = storedValue(HEATMAP_KEY);
+    return isMetric(stored) ? stored : 'tokens';
+  });
+  const setMetric = (next: CostMetric) => {
+    setState(next);
+    storeValue(HEATMAP_KEY, next);
+  };
+  return { metric, setMetric };
+}
+
+/**
+ * The trend's two switches. They sit in the card header so the chart and the
+ * numbers above it never disagree about what is being measured.
+ */
+export function TrendControls({
+  metric,
+  shape,
+  onMetric,
+  onShape,
+}: {
+  metric: CostMetric;
+  shape: TrendShape;
+  onMetric: (next: CostMetric) => void;
+  onShape: (next: TrendShape) => void;
+}) {
+  return (
+    <div className="costs-head-controls">
+      <SegmentedTabs small items={METRICS} value={metric} onChange={onMetric} label={t`趋势指标`} />
+      <SegmentedTabs small items={SHAPES} value={shape} onChange={onShape} label={t`图表形态`} />
+    </div>
+  );
+}
+
 const PAD = { left: 48, right: 16, top: 16, bottom: 28 };
 
-export function DailyTrend({ days, phone = false }: { days: CostDayPoint[]; phone?: boolean }) {
-  const [hover, setHover] = useState<{ x: number; y: number; day: CostDayPoint } | null>(null);
+/**
+ * Shared three-row body for the hover tips on the cost charts. Every chart
+ * answers the same questions — when, how much, and how that compares — so the
+ * rows read the same wherever the pointer lands.
+ */
+function ChartTip({ title, value, meta }: { title: ReactNode; value: ReactNode; meta?: ReactNode }) {
+  return (
+    <span className="costs-chart-tip">
+      <span className="costs-chart-tip-title">{title}</span>
+      <span className="costs-chart-tip-value">{value}</span>
+      {meta !== undefined && <span className="costs-chart-tip-meta">{meta}</span>}
+    </span>
+  );
+}
+
+interface TrendSlot {
+  key: string;
+  label: string;
+  value: number;
+  costUsd: number;
+  tokens: number;
+  title: string;
+  meta: ReactNode;
+}
+
+/**
+ * One full-width trend. A single day is drawn by hour, a range by day; both
+ * answer "when did this happen", so they share the same axis, tooltip and
+ * scale. The shape is a view choice, not a different chart.
+ */
+export function TrendChart({
+  days,
+  metric,
+  shape,
+  singleDay,
+  phone = false,
+}: {
+  days: CostDayPoint[];
+  metric: CostMetric;
+  shape: TrendShape;
+  singleDay: boolean;
+  phone?: boolean;
+}) {
+  const [hover, setHover] = useState<{ x: number; y: number; slot: TrendSlot } | null>(null);
   const chartRef = useRef<HTMLDivElement | null>(null);
-  // A new range means the old hovered day is no longer on the chart.
-  useEffect(() => setHover(null), [days]);
+  // The plot is drawn in CSS pixels, not scaled from a fixed viewBox: a trend
+  // card is full width on a desktop and a third of that on a phone, and only a
+  // measured width keeps the axis text the same size on both.
+  const [measured, setMeasured] = useState(0);
+  useLayoutEffect(() => {
+    const node = chartRef.current;
+    if (!node) return;
+    const update = () => setMeasured(node.getBoundingClientRect().width);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
+  // A new range means the old hovered slot is no longer on the chart.
+  useEffect(() => setHover(null), [days, metric, shape]);
   // A tap pins the tooltip (touch has no hover), so tapping anywhere else
   // dismisses it instead of leaving the last point selected.
   const hasHover = hover !== null;
@@ -178,30 +298,77 @@ export function DailyTrend({ days, phone = false }: { days: CostDayPoint[]; phon
     document.addEventListener('pointerdown', onPointerDown);
     return () => document.removeEventListener('pointerdown', onPointerDown);
   }, [phone, hasHover]);
-  if (days.length === 0) return <div className="costs-empty">{t`暂无每日费用`}</div>;
+
+  if (days.length === 0) return <div className="costs-empty">{t`暂无每日数据`}</div>;
+
   const withYear = spansYears(days);
-  const max = Math.max(...days.map((day) => day.costUsd), 0.01);
-  const innerW = CHART_W - PAD.left - PAD.right;
-  const innerH = CHART_H - PAD.top - PAD.bottom;
-  const step = days.length > 1 ? innerW / (days.length - 1) : 0;
-  const points = days.map((day, index) => ({
-    x: PAD.left + (days.length > 1 ? index * step : innerW / 2),
-    y: PAD.top + innerH - (day.costUsd / max) * innerH,
-    day,
+  const slots: TrendSlot[] = singleDay
+    ? Array.from({ length: 24 }, (_, hour) => {
+        const day = days[0];
+        const costUsd = day?.hourlyCostUsd[hour] ?? 0;
+        const tokens = hourTokenTotal(day, hour);
+        return {
+          key: String(hour),
+          label: `${String(hour).padStart(2, '0')}:00`,
+          costUsd,
+          tokens,
+          value: metric === 'cost' ? costUsd : tokens,
+          title: `${String(hour).padStart(2, '0')}:00–${String(hour + 1).padStart(2, '0')}:00`,
+          meta: metric === 'cost' ? `${compact(tokens)} Token` : money(costUsd),
+        };
+      })
+    : days.map((day) => {
+        const tokens = totalTokens(day);
+        return {
+          key: day.day,
+          label: formatDayShort(day.day),
+          costUsd: day.costUsd,
+          tokens,
+          value: metric === 'cost' ? day.costUsd : tokens,
+          title: phone ? dayMonth(day.day, withYear) : day.day,
+          meta: t`${exact(day.messageCount)} 条消息 · ${exact(day.sessionCount)} 个会话`,
+        };
+      });
+
+  const max = Math.max(...slots.map((slot) => slot.value), 0.01);
+  const chartW = Math.max(280, Math.round(measured) || 640);
+  const chartH = phone ? 200 : 240;
+  const innerW = chartW - PAD.left - PAD.right;
+  const innerH = chartH - PAD.top - PAD.bottom;
+  const barMode = shape === 'bar';
+  const barStep = innerW / Math.max(1, slots.length);
+  const barWidth = Math.min(singleDay ? 40 : 72, barStep * (singleDay ? 0.55 : 0.5));
+  const lineStep = slots.length > 1 ? innerW / (slots.length - 1) : 0;
+  const points = slots.map((slot, index) => ({
+    x: barMode ? PAD.left + barStep * (index + 0.5) : PAD.left + (slots.length > 1 ? index * lineStep : innerW / 2),
+    y: PAD.top + innerH - (slot.value / max) * innerH,
+    slot,
   }));
   const line = points.map((point, index) => `${index === 0 ? 'M' : 'L'}${point.x},${point.y}`).join(' ');
   const area = `${line} L${points[points.length - 1].x},${PAD.top + innerH} L${points[0].x},${PAD.top + innerH} Z`;
-  const tick = Math.max(1, Math.ceil(days.length / 7));
-  /** Nearest day to the pointer's x: the plot is the target, not the dot. */
+  // Hours need a denser axis than days: 24 slots read as a day, 7 as a week.
+  const tick = singleDay ? (phone ? 6 : 4) : Math.max(1, Math.ceil(slots.length / 7));
+  /** Nearest slot to the pointer's x: the plot is the target, not the dot. */
   const selectAt = (clientX: number, rect: DOMRect) => {
     if (rect.width === 0) return;
     const ratio = (clientX - rect.left) / rect.width;
-    const index = days.length > 1 ? Math.round(ratio * (days.length - 1)) : 0;
+    const index = barMode
+      ? Math.floor(ratio * slots.length)
+      : slots.length > 1
+        ? Math.round(ratio * (slots.length - 1))
+        : 0;
     const point = points[Math.max(0, Math.min(points.length - 1, index))];
-    if (hover?.day.day !== point.day.day) {
-      setHover({ x: point.x, y: point.y, day: point.day });
+    if (hover?.slot.key !== point.slot.key) {
+      setHover({ x: point.x, y: point.y, slot: point.slot });
     }
   };
+  const aria = singleDay
+    ? metric === 'cost'
+      ? t`每小时费用趋势`
+      : t`每小时 Token 趋势`
+    : metric === 'cost'
+      ? t`每日费用趋势`
+      : t`每日 Token 趋势`;
   return (
     <div
       ref={chartRef}
@@ -217,32 +384,59 @@ export function DailyTrend({ days, phone = false }: { days: CostDayPoint[]; phon
           : undefined
       }
     >
-      <svg viewBox={`0 0 ${CHART_W} ${CHART_H}`} role="img" aria-label={t`每日费用趋势`}>
+      <svg viewBox={`0 0 ${chartW} ${chartH}`} role="img" aria-label={aria}>
         {[0, 0.25, 0.5, 0.75, 1].map((ratio) => {
           const y = PAD.top + innerH - ratio * innerH;
           return (
             <g key={ratio}>
-              <line className="costs-grid-line" x1={PAD.left} x2={CHART_W - PAD.right} y1={y} y2={y} />
+              <line className="costs-grid-line" x1={PAD.left} x2={chartW - PAD.right} y1={y} y2={y} />
               <text className="costs-axis" x={PAD.left - 8} y={y + 4} textAnchor="end">
-                {money(max * ratio)}
+                {axisText(metric, max * ratio)}
               </text>
             </g>
           );
         })}
-        <path className="costs-area" d={area} />
-        <path className="costs-line" d={line} />
-        {hover && <line className="costs-guide" x1={hover.x} x2={hover.x} y1={PAD.top} y2={PAD.top + innerH} />}
-        {points.map((point) => (
-          <g key={point.day.day}>
-            <circle className="costs-dot" cx={point.x} cy={point.y} r={hover?.day.day === point.day.day ? 4.5 : 3} />
-            {days.indexOf(point.day) % tick === 0 && (
-              <text className="costs-axis" x={point.x} y={CHART_H - 8} textAnchor="middle">
-                {formatDayShort(point.day.day)}
+        {barMode ? (
+          points.map((point) => (
+            <rect
+              key={point.slot.key}
+              className={`costs-trend-bar ${hover?.slot.key === point.slot.key ? 'active' : ''}`}
+              x={point.x - barWidth / 2}
+              y={point.y}
+              width={barWidth}
+              height={Math.max(point.slot.value > 0 ? 2 : 0, PAD.top + innerH - point.y)}
+              rx={2}
+            />
+          ))
+        ) : (
+          <>
+            <path className="costs-area" d={area} />
+            <path className="costs-line" d={line} />
+          </>
+        )}
+        {hover && !barMode && (
+          <line className="costs-guide" x1={hover.x} x2={hover.x} y1={PAD.top} y2={PAD.top + innerH} />
+        )}
+        {points.map((point, index) => (
+          <g key={point.slot.key}>
+            {/* A dot per point reads as a marker on a week and as noise on a
+                month; a long line keeps only the hovered dot. */}
+            {!barMode && (slots.length <= 31 || hover?.slot.key === point.slot.key) && (
+              <circle
+                className="costs-dot"
+                cx={point.x}
+                cy={point.y}
+                r={hover?.slot.key === point.slot.key ? 4.5 : 3}
+              />
+            )}
+            {index % tick === 0 && (
+              <text className="costs-axis" x={point.x} y={chartH - 8} textAnchor="middle">
+                {point.slot.label}
               </text>
             )}
           </g>
         ))}
-        {/* The whole plot is the hit target: the nearest day follows the
+        {/* The whole plot is the hit target: the nearest slot follows the
             pointer's x, so the tooltip does not depend on landing on a dot.
             A phone selects on touch-down, which also gives the chart its only
             hover equivalent; a touch scroll cancels instead of selecting. */}
@@ -272,78 +466,73 @@ export function DailyTrend({ days, phone = false }: { days: CostDayPoint[]; phon
       </svg>
       {hover && (
         <div
-          className={`costs-tip ${hover.x < 90 ? 'start' : hover.x > CHART_W - 90 ? 'end' : ''} ${
+          className={`costs-tip ${hover.x < 90 ? 'start' : hover.x > chartW - 90 ? 'end' : ''} ${
             hover.y < 56 ? 'below' : ''
           }`}
           style={{
-            left: `${(hover.x / CHART_W) * 100}%`,
-            top: `${(hover.y / CHART_H) * 100}%`,
+            left: `${(hover.x / chartW) * 100}%`,
+            top: `${(hover.y / chartH) * 100}%`,
           }}
         >
-          <strong>{phone ? dayMonth(hover.day.day, withYear) : hover.day.day}</strong>
-          <span>{money(hover.day.costUsd)}</span>
-          <small>
-            {hover.day.messageCount} {t`条消息`}
-          </small>
+          <strong>{hover.slot.title}</strong>
+          <span>{metricText(metric, hover.slot.value)}</span>
+          <small>{hover.slot.meta}</small>
         </div>
       )}
     </div>
   );
 }
 
-export function ProjectBars({
-  projects,
-  total,
-  onMerge,
+export interface RankRow {
+  key: string;
+  name: string;
+  /** Full identity for the tooltip; the row may be truncated. */
+  tip?: string;
+  tags?: ReactNode;
+  tokens: number;
+  costUsd: number;
+  action?: ReactNode;
+}
+
+/**
+ * One ranking list. Both the project and the model cards answer the same
+ * question — who used how much, and what it cost — so they share this list:
+ * the bar is tokens, the two numbers are tokens and money. No metric switch:
+ * both measures are always on screen.
+ */
+export function RankBars({
+  rows,
+  more,
+  empty,
 }: {
-  projects: CostProjectSummary[];
-  total: number;
-  onMerge?: (source: CostProjectSummary) => void;
+  rows: RankRow[];
+  /** How many rows the card left out, for the "还有 N 个" footer. */
+  more?: number;
+  empty: string;
 }) {
-  if (projects.length === 0) return <div className="costs-empty">{t`暂无项目费用`}</div>;
-  const max = Math.max(...projects.map((project) => project.costUsd), 0.01);
+  if (rows.length === 0) return <div className="costs-empty">{empty}</div>;
+  const max = Math.max(...rows.map((row) => row.tokens), 1);
   return (
     <div className="costs-bars">
-      {projects.map((project) => {
-        // The server owns the source rule: a project that already receives
-        // merges (one hop only) or was removed from the sidebar cannot be a
-        // merge source.
-        const canMerge = Boolean(onMerge) && project.canMerge;
-        return (
-          <div className="costs-bar-row" key={project.projectPath}>
-            <Tip text={project.projectPath} side="top" wide>
-              <div className="costs-bar-label">
-                {project.projectName}
-                {!project.configured && <span className="costs-tag">{t`未添加项目`}</span>}
-              </div>
-            </Tip>
-            <div className="costs-bar-action">
-              {onMerge && (
-                <Tip side="top" text={canMerge ? t`合并到项目…` : t`这个项目不能作为合并源`}>
-                  <span className="costs-merge-anchor">
-                    <Button
-                      variant="icon"
-                      size="sm"
-                      disabled={!canMerge}
-                      aria-label={t`将${project.projectName}合并到项目`}
-                      onClick={() => onMerge(project)}
-                    >
-                      <LayersIcon size={13} />
-                    </Button>
-                  </span>
-                </Tip>
-              )}
+      {rows.map((row) => (
+        <div className="costs-bar-row" key={row.key}>
+          <Tip text={row.tip ?? row.name} side="top" wide>
+            <div className="costs-bar-label">
+              <span className="costs-bar-name">{row.name}</span>
+              {row.tags}
             </div>
-            <div className="costs-bar-track">
-              <div className="costs-bar-fill" style={{ width: `${Math.max(1, (project.costUsd / max) * 100)}%` }} />
-            </div>
-            <div className="costs-bar-value">
-              {money(project.costUsd)}
-              <small>{total > 0 ? `${((project.costUsd / total) * 100).toFixed(1)}%` : '0%'}</small>
-            </div>
+          </Tip>
+          <div className="costs-bar-action">{row.action}</div>
+          <div className="costs-bar-track">
+            <div className="costs-bar-fill" style={{ width: `${Math.max(1, (row.tokens / max) * 100)}%` }} />
           </div>
-        );
-      })}
+          <div className="costs-bar-value">
+            <span>{compact(row.tokens)}</span>
+            <small>{money(row.costUsd)}</small>
+          </div>
+        </div>
+      ))}
+      {more ? <div className="costs-bar-more">{t`还有 ${more} 个`}</div> : null}
     </div>
   );
 }
@@ -363,46 +552,28 @@ export function WindowBars({ summary }: { summary: CostSummary }) {
   return (
     <div className="costs-windows">
       {summary.windows.map((window) => (
-        <div className={`costs-window ${window.isActive ? 'active' : ''}`} key={window.start}>
-          <strong>{money(window.costUsd)}</strong>
-          <div className="costs-window-bar">
-            <div className="costs-window-fill" style={{ height: `${Math.max(2, (window.costUsd / max) * 100)}%` }} />
-          </div>
-          <span>
-            {formatHourMinute(window.start)}–{formatHourMinute(window.end)}
-          </span>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-export function HourlyBars({ days }: { days: CostDayPoint[] }) {
-  const hours = Array.from({ length: 24 }, (_, hour) =>
-    days.reduce((sum, day) => sum + (day.hourlyCostUsd[hour] ?? 0), 0),
-  );
-  const max = Math.max(...hours, 0.01);
-  return (
-    <div className="costs-hours">
-      <div className="costs-hours-bars">
-        {hours.map((cost, hour) => (
-          <Tip key={hour} text={`${hour}:00 · ${money(cost)}`}>
-            <div className="costs-hour">
-              <div className="costs-hour-bar">
-                <div
-                  className="costs-hour-fill"
-                  style={{ height: `${Math.max(cost > 0 ? 2 : 0, (cost / max) * 100)}%` }}
-                />
-              </div>
+        <Tip
+          key={window.start}
+          rich
+          text={
+            <ChartTip
+              title={`${formatHourMinute(window.start)}–${formatHourMinute(window.end)}`}
+              value={money(window.costUsd)}
+              meta={window.isActive ? t`${formatDurationMinutes(window.remainingMinutes)}后重置` : t`已结束`}
+            />
+          }
+        >
+          <div className={`costs-window ${window.isActive ? 'active' : ''}`}>
+            <strong>{money(window.costUsd)}</strong>
+            <div className="costs-window-bar">
+              <div className="costs-window-fill" style={{ height: `${Math.max(2, (window.costUsd / max) * 100)}%` }} />
             </div>
-          </Tip>
-        ))}
-      </div>
-      <div className="costs-hours-axis" aria-hidden="true">
-        {hours.map((_, hour) => (
-          <span key={hour}>{hour % 6 === 0 ? `${hour}:00` : ''}</span>
-        ))}
-      </div>
+            <span>
+              {formatHourMinute(window.start)}–{formatHourMinute(window.end)}
+            </span>
+          </div>
+        </Tip>
+      ))}
     </div>
   );
 }
@@ -416,41 +587,92 @@ i18n.on('change', () => {
   WEEKDAYS = buildWeekdays();
 });
 
-/** Cost by weekday and hour: where the money actually goes during a week. */
-export function WeekHeatmap({ days }: { days: CostDayPoint[] }) {
-  const grid = WEEKDAYS.map(() => Array.from({ length: 24 }, () => 0));
-  for (const day of days) {
-    const date = new Date(`${day.day}T00:00:00Z`);
-    if (Number.isNaN(date.getTime())) continue;
-    const row = grid[(date.getUTCDay() + 6) % 7];
-    for (let hour = 0; hour < 24; hour += 1) {
-      row[hour] += day.hourlyCostUsd[hour] ?? 0;
-    }
-  }
-  const max = Math.max(...grid.flat(), 0.0001);
+/** A column gets a month label only when the month changes on it. */
+const CALENDAR_ROWS = [0, 2, 4, 6];
+
+function monthShort(day: string): string {
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
+  if (!match) return day;
+  const date = new Date(Date.UTC(Number(match[1]), Number(match[2]) - 1, Number(match[3])));
+  // The page's language, not the OS language: an English page must not label
+  // its columns "12月".
+  return new Intl.DateTimeFormat(getLocale(), { timeZone: 'UTC', month: 'short' }).format(date);
+}
+
+/**
+ * A calendar of the last year: one cell per day, columns are weeks, rows
+ * are weekdays. It answers "did I use this every day, and when did it spike",
+ * which a per-period chart cannot because it only shows the selected range.
+ */
+export function CalendarHeatmap({ days, metric }: { days: CostDayPoint[]; metric: CostMetric }) {
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  // A calendar wider than its card starts at the newest week, which is the
+  // one a reader opens the card to see.
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (node && node.scrollWidth > node.clientWidth) node.scrollLeft = node.scrollWidth;
+  }, [days]);
+  if (days.length === 0) return <div className="costs-empty">{t`暂无每日数据`}</div>;
+  const weeks = Math.ceil(days.length / 7);
+  const withYear = spansYears(days);
+  const metricOf = (day: CostDayPoint) => (metric === 'cost' ? day.costUsd : totalTokens(day));
+  const max = Math.max(...days.map(metricOf), 0.0001);
+  // A month is labelled on the week that holds its first day, like a wall
+  // calendar. Months are at least four columns apart, so the labels never
+  // collide even in a half-width card.
+  const monthLabels = Array.from({ length: weeks }, () => '');
+  days.forEach((day, index) => {
+    if (day.day.slice(8) === '01') monthLabels[Math.floor(index / 7)] = monthShort(day.day);
+  });
   return (
-    <div className="costs-heatmap">
-      <div className="costs-heatmap-row">
-        <span />
-        {Array.from({ length: 24 }, (_, hour) => (
-          <span className="costs-heatmap-hour" key={hour}>
-            {hour % 6 === 0 ? `${hour}:00` : ''}
-          </span>
-        ))}
-      </div>
-      {grid.map((row, index) => (
-        <div className="costs-heatmap-row" key={WEEKDAYS[index]}>
-          <span className="costs-heatmap-day">{WEEKDAYS[index]}</span>
-          {row.map((cost, hour) => {
-            const level = cost <= 0 ? 0 : Math.min(5, Math.ceil((cost / max) * 5));
-            return (
-              <Tip key={hour} text={`${WEEKDAYS[index]} ${hour}:00 · ${money(cost)}`}>
-                <span className={`costs-heat-cell l${level}`} />
-              </Tip>
-            );
-          })}
+    <div className="costs-sky">
+      <div className="costs-sky-scroll hm-scroll-hidden" ref={scrollRef}>
+        <div className="costs-sky-inner" style={{ '--weeks': weeks } as CSSProperties}>
+          <div className="costs-sky-months" aria-hidden="true">
+            {monthLabels.map((label, week) => (
+              <span key={week}>{label}</span>
+            ))}
+          </div>
+          <div className="costs-sky-main">
+            <div className="costs-sky-days" aria-hidden="true">
+              {WEEKDAYS.map((weekday, row) => (
+                <span key={weekday}>{CALENDAR_ROWS.includes(row) ? weekday : ''}</span>
+              ))}
+            </div>
+            <div className="costs-sky-grid" role="img" aria-label={t`最近一年的每日用量`}>
+              {days.map((day) => {
+                const value = metricOf(day);
+                const level = value <= 0 ? 0 : Math.min(5, Math.ceil((value / max) * 5));
+                return value > 0 ? (
+                  <Tip
+                    key={day.day}
+                    rich
+                    touch
+                    text={
+                      <ChartTip
+                        title={dayMonth(day.day, withYear)}
+                        value={metricText(metric, value)}
+                        meta={t`${exact(day.messageCount)} 条消息 · ${exact(day.sessionCount)} 个会话`}
+                      />
+                    }
+                  >
+                    <span className={`costs-sky-cell l${level}`} />
+                  </Tip>
+                ) : (
+                  <span key={day.day} className="costs-sky-cell" />
+                );
+              })}
+            </div>
+          </div>
         </div>
-      ))}
+      </div>
+      <div className="costs-sky-legend" aria-hidden="true">
+        <span>{t`少`}</span>
+        {[1, 2, 3, 4, 5].map((level) => (
+          <span key={level} className={`costs-sky-cell l${level}`} />
+        ))}
+        <span>{t`多`}</span>
+      </div>
     </div>
   );
 }

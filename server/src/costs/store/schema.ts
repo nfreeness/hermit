@@ -15,9 +15,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { STATE_DIR } from '../../config.js';
 import { prepared } from './statements.js';
 
-// v3 made the window index covering; the ledger is a cache, so an older
-// ledger is backed up and rebuilt rather than migrated in place.
-export const SCHEMA_VERSION = 3;
+// v4 gives `session_hour` its token columns, so a single day can draw a token
+// trend by hour; v3 made the window index covering. The ledger is a cache, so
+// an older ledger is backed up and rebuilt rather than migrated in place.
+export const SCHEMA_VERSION = 4;
 
 export const COSTS_DIR = path.join(STATE_DIR, 'costs');
 export const DB_PATH = path.join(COSTS_DIR, 'ledger.sqlite');
@@ -195,6 +196,10 @@ CREATE TABLE session_hour (
   source TEXT NOT NULL,
   conversation_id TEXT NOT NULL,
   cost_usd REAL NOT NULL,
+  input INTEGER NOT NULL,
+  output INTEGER NOT NULL,
+  cache_read INTEGER NOT NULL,
+  cache_write INTEGER NOT NULL,
   PRIMARY KEY (zone, day, hour, source, conversation_id)
 ) STRICT, WITHOUT ROWID;
 

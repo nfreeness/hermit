@@ -1227,227 +1227,13 @@
   border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
 }
 
-/* ---------------------------- costs / extensions ------------------------- */
+/* ------------------------------ root pages ------------------------------- */
 
 .mobile-root-page {
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-}
-
-.mobile-root-page .costs-inner {
-  /* The root navigation bar already owns the top safe area. */
-  padding: 14px 16px 40px;
-  gap: 18px;
-}
-
-.mobile-root-page .costs-title,
-.mobile-root-page .costs-meta-actions {
-  display: none;
-}
-
-.mobile-root-page .costs-head {
-  align-items: flex-start;
-}
-
-.mobile-root-page .costs-cards {
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0 16px;
-}
-
-.mobile-root-page .costs-stat {
-  padding: 12px 0;
-  border: 0;
-  border-radius: 0;
-  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
-  background: transparent;
-  box-shadow: none;
-}
-
-.mobile-root-page .costs-grid,
-.mobile-root-page .costs-grid.wide {
-  grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
-}
-
-.mobile-root-page .costs-card {
-  gap: 10px;
-  padding: 14px 0 0;
-  border: 0;
-  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
-  border-radius: 0;
-  background: transparent;
-}
-
-.mobile-root-page .costs-quota-list {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.mobile-root-page .costs-card-head {
-  flex-wrap: wrap;
-  row-gap: 8px;
-}
-
-.mobile-root-page .costs-card-head .hm-segmented-item {
-  height: 44px;
-  padding: 0 10px;
-  font-size: 12.5px;
-}
-
-.mobile-root-page .costs-filters {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 10px;
-}
-
-/*
- * Six presets do not fit a phone without shrinking below a readable tap size.
- * The strip keeps its sliding pill and scrolls horizontally instead, which is
- * the same gesture the page already uses for its wide data.
- */
-.mobile-root-page .costs-filters .hm-segmented {
-  width: 100%;
-  justify-content: safe center;
-  overflow-x: auto;
-  overflow-y: hidden;
-  overscroll-behavior-x: contain;
-  -webkit-overflow-scrolling: touch;
-}
-
-.mobile-root-page .costs-filters .hm-segmented-item {
-  flex: 0 0 auto;
-  height: 44px;
-  padding: 0 10px;
-  font-size: 12.5px;
-  white-space: nowrap;
-}
-
-/* A date is a native picker on a touch screen, and any field under 16px makes
-   iOS zoom the page when it takes focus. */
-.mobile-root-page .costs-dates {
-  width: 100%;
-  gap: 8px;
-}
-
-.mobile-root-page .costs-dates .hm-input {
-  flex: 1 1 0;
-  width: auto;
-  height: 44px;
-  font-size: max(16px, var(--text-sm));
-}
-
-.mobile-root-page .costs-project {
-  width: 100%;
-  max-width: none;
-  margin-left: 0;
-}
-
-.mobile-root-page .costs-project .ui-select {
-  width: 100%;
-}
-
-.mobile-root-page .costs-project .select-trigger {
-  width: 100%;
-  height: 44px;
-  font-size: max(16px, var(--text-sm));
-}
-
-.mobile-root-page .costs-loading {
-  min-height: 150px;
-  font-size: var(--text-sm);
-}
-
-/* Touch has no hover, so the chart selects the nearest day on touch-down. The
-   pan-y action keeps a vertical swipe scrolling the page instead of pinning a
-   point. */
-.mobile-root-page .costs-hover-area {
-  touch-action: pan-y pinch-zoom;
-}
-
-.mobile-root-page .costs-tip {
-  font-size: 13px;
-}
-
-/*
- * Wide tables become phone rows: a title, one or two muted lines, and the
- * number that matters on the right. The same data, without a sideways scroll
- * that hides the amount.
- */
-.mobile-root-page .costs-list {
-  display: flex;
-  flex-direction: column;
-}
-
-.mobile-root-page .costs-list-row {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  width: 100%;
-  min-height: 56px;
-  padding: 12px 0;
-  border: 0;
-  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-primary);
-  font: inherit;
-  text-align: left;
-}
-
-.mobile-root-page .costs-list-row:first-child {
-  border-top: 0;
-}
-
-.mobile-root-page .costs-list-row.clickable:active {
-  background: var(--surface-hover-soft);
-}
-
-.mobile-root-page .costs-list-main {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.mobile-root-page .costs-list-title {
-  min-width: 0;
-  overflow: hidden;
-  font-size: calc(15.5px * var(--ui-scale));
-  font-weight: 520;
-  line-height: 1.35;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mobile-root-page .costs-list-meta {
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-tertiary);
-  font-size: 12.5px;
-  line-height: 1.4;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.mobile-root-page .costs-list-side {
-  flex: 0 0 auto;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-end;
-  gap: 2px;
-  font-variant-numeric: tabular-nums;
-}
-
-.mobile-root-page .costs-list-side b {
-  font-size: 15px;
-  font-weight: 560;
-}
-
-.mobile-root-page .costs-list-side small {
-  color: var(--text-tertiary);
-  font-size: 11.5px;
 }
 
 /* The shared switch is 36×20; this is the 44px finger target around it. */
@@ -1461,8 +1247,474 @@
   transform: translate(-50%, -50%);
 }
 
-.mobile-root-page .costs-table-wrap {
-  overflow-x: auto;
+/* -------------------------------- costs ---------------------------------- */
+
+/*
+ * The phone's usage page is its own layout: filters pinned to the top, one
+ * large number, then full-width sections separated by hairlines. It shares the
+ * chart, quota and list primitives with the desktop page, so those keep their
+ * own `costs-*` rules; only the containers are phone-specific.
+ */
+.mobile-costs-page {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.mobile-costs-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 0 18px calc(28px + var(--safe-bottom));
+}
+
+.mobile-costs-body {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding-top: 12px;
+}
+
+/* One filter row: the date button owns the periods and the day boundary, the
+   project picker is the scope. Nothing here scrolls sideways. */
+.mobile-costs-filters {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.mobile-costs-range {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.mobile-costs-range .date-range {
+  max-width: 100%;
+  min-width: 0;
+}
+
+.mobile-costs-range .select-trigger {
+  height: 44px;
+  justify-content: flex-start;
+  font-size: 14px;
+}
+
+.mobile-costs-project {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.mobile-costs-project .ui-select {
+  width: 100%;
+}
+
+.mobile-costs-project .select-trigger {
+  width: 100%;
+  height: 44px;
+  justify-content: space-between;
+  font-size: max(15px, var(--text-sm));
+}
+
+/* The one number the page exists for. */
+.mobile-costs-hero {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.mobile-costs-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mobile-costs-hero-label {
+  color: var(--text-tertiary);
+  font-size: 13px;
+  font-weight: 560;
+}
+
+.mobile-costs-hero-value {
+  font-size: calc(32px * var(--ui-scale));
+  font-weight: 650;
+  line-height: 1.1;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-costs-hero-value small {
+  margin-left: 6px;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mobile-costs-hero-note {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+}
+
+.mobile-costs-info {
+  display: inline-flex;
+  color: var(--text-tertiary);
+}
+
+.mobile-costs-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  padding-top: 14px;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+.mobile-costs-stat {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.mobile-costs-stat span {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.mobile-costs-stat b {
+  overflow: hidden;
+  font-size: calc(16px * var(--ui-scale));
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* The note under a stat explains the number instead of adding another cell;
+   it may wrap rather than lose the second half on a narrow screen. */
+.mobile-costs-stat small {
+  color: var(--text-tertiary);
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* The quota card keeps its component markup but loses the desktop surface. */
+.mobile-costs-page .costs-card {
+  gap: 12px;
+  padding: 16px 0 0;
+  border: 0;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Four windows fit a 2×2 grid; one column spent three extra rows of scroll. */
+.mobile-costs-page .costs-quota-list {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px 18px;
+}
+
+/* No header room for extra usage or an inline countdown: both drop to their
+   own line under the meters. */
+.mobile-costs-page .costs-plan-extra-inline,
+.mobile-costs-page .costs-quota-countdown {
+  display: none;
+}
+
+.mobile-costs-page .costs-quota-extra {
+  display: block;
+}
+
+.mobile-costs-page .costs-quota-countdown-line {
+  display: block;
+}
+
+.mobile-costs-page .costs-card-head {
+  flex-wrap: wrap;
+  row-gap: 8px;
+}
+
+.mobile-costs-page .costs-card-head h2 {
+  color: var(--text-tertiary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mobile-costs-page .costs-card-head > span {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.mobile-costs-section {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+}
+
+.mobile-costs-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.mobile-costs-section-head h2 {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.mobile-costs-section-head > span {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.mobile-costs-section-title {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.mobile-costs-section-title small {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.mobile-costs-section-head .hm-segmented-item {
+  height: 34px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+/* Touch selects a day on press; a vertical drag still scrolls the page. */
+.mobile-costs-page .costs-hover-area {
+  touch-action: pan-y pinch-zoom;
+}
+
+.mobile-costs-page .costs-tip {
+  font-size: 13px;
+}
+
+.mobile-costs-page .costs-empty {
+  min-height: 80px;
+}
+
+/* The desktop row's fixed name / merge / track / value columns overflow a
+   390px screen and clip the amount. On a phone the amounts sit beside the
+   name and the bar takes its own line, which also reads better at a glance. */
+.mobile-costs-page .costs-bar-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-areas:
+    'label value'
+    'track track';
+  row-gap: 7px;
+  column-gap: 10px;
+  font-size: 14px;
+}
+
+.mobile-costs-page .costs-bar-label {
+  grid-area: label;
+}
+
+.mobile-costs-page .costs-bar-track {
+  grid-area: track;
+  height: 10px;
+}
+
+.mobile-costs-page .costs-bar-value {
+  grid-area: value;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 1px;
+}
+
+/* The desktop row reserves a column for the hover merge entry; a touch page
+   has no hover, and an empty track would only push the bar right. */
+.mobile-costs-page .costs-bar-action {
+  display: none;
+}
+
+/*
+ * Wide tables become phone rows: a title, one or two muted lines, and the
+ * number that matters on the right. The list runs edge to edge; its text keeps
+ * the page's 18px indent.
+ */
+.mobile-costs-page .costs-list {
+  display: flex;
+  flex-direction: column;
+  margin: 0 -18px;
+}
+
+.mobile-costs-page .costs-list-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  min-height: 62px;
+  padding: 12px 18px;
+  border: 0;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  text-align: left;
+}
+
+.mobile-costs-page .costs-list-row:first-child {
+  border-top: 0;
+}
+
+.mobile-costs-page .costs-list-row.clickable:active {
+  background: var(--surface-hover-soft);
+}
+
+.mobile-costs-page .costs-list-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.mobile-costs-page .costs-list-title {
+  min-width: 0;
+  overflow: hidden;
+  font-size: calc(15.5px * var(--ui-scale));
+  font-weight: 520;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A model name can run long and still carries status tags; wrapping the row
+   keeps the tags readable instead of clipping them into an ellipsis. */
+.mobile-costs-page .costs-list-title-tags {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+.mobile-costs-page .costs-list-meta {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 12.5px;
+  line-height: 1.4;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mobile-costs-page .costs-list-side {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.mobile-costs-page .costs-list-side b {
+  font-size: 15px;
+  font-weight: 560;
+}
+
+.mobile-costs-page .costs-list-side small {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.mobile-costs-sort {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.mobile-costs-sort .ui-select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.mobile-costs-sort .select-trigger {
+  width: 100%;
+  height: 40px;
+  justify-content: space-between;
+}
+
+.mobile-costs-order {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.mobile-costs-order:active {
+  background: var(--surface-hover-soft);
+}
+
+.mobile-costs-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.mobile-costs-updated {
+  margin: 0;
+  padding-top: 16px;
+  border-top: var(--mobile-separator-width) solid var(--mobile-separator);
+  color: var(--text-tertiary);
+  font-size: 12px;
+  text-align: center;
+}
+
+.mobile-costs-error {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 0;
+  color: var(--danger);
+  font-size: 13px;
+}
+
+.mobile-costs-retry {
+  align-self: flex-start;
+  height: 36px;
+  padding: 0 14px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
+.mobile-costs-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 140px;
+  color: var(--text-tertiary);
+  font-size: 13px;
 }
 
 /* ------------------------------- sheets ---------------------------------- */
@@ -1727,10 +1979,6 @@
 /* ------------------------------ small phones ----------------------------- */
 
 @media (max-width: 380px) {
-  .mobile-root-page .costs-stat-rows {
-    font-size: 11px;
-  }
-
   .mobile-settings-scroll {
     padding-left: 14px;
     padding-right: 14px;
