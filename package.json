@@ -21,6 +21,7 @@
     "check": "biome check .",
     "format": "biome format --write .",
     "version:set": "node scripts/set-version.mjs",
+    "release": "node scripts/release.mjs",
     "typecheck": "pnpm -C server typecheck && pnpm -C web exec tsc --noEmit && pnpm -C desktop typecheck && pnpm typecheck:tests",
     "verify": "pnpm check && pnpm typecheck && pnpm test:unit && pnpm test:server && pnpm -C web run build",
     "test:unit": "node --import ./tests/unit/lingui-setup.mjs --test tests/unit/*.test.ts",

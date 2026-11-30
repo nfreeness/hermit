@@ -1,8 +1,9 @@
 # 变更日志
 
 记录每个版本的对外变化。格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
-版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。0.x 阶段允许不兼容变更，破坏性变更走
-MINOR 并在对应条目中标注。
+版本号遵循[语义化版本](https://semver.org/lang/zh-CN/)。各版本位的含义见
+[docs/OPERATIONS.md §5](docs/OPERATIONS.md#5-版本与发版)。每个版本段落由人工撰写并在发布前
+审阅；脚本只按提交生成草稿供参考，不会自动写入或提交。
 
 ## [0.1.0] - 2026-11-29
 

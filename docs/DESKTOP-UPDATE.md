@@ -69,7 +69,8 @@
 - 首次安装（无状态文件）只写入当前版本作为基线，不弹窗。
 - 只有主窗口请求；副窗口既不展示也不推进基线。
 - 发版时必须为当前版本写 `CHANGELOG.md` 段落，否则升级后没有内容可展示，且基线已经推进，
-  之后补写也不会再弹。
+  之后补写也不会再弹。段落由人审阅后写入，`pnpm release` 只生成草稿；`--continue` 遇到缺
+  段落或空段落会拒绝提交。
 
 ## Feed
 
@@ -93,21 +94,16 @@ https://github.com/<owner>/<repo>/releases/download/v<version>/Hermit-<version>-
 
 ## 发版
 
-版本号仍由根 `package.json` 决定：
+版本号仍由根 `package.json` 决定；发布流程（校验、构建、打 tag、上传）见
+[OPERATIONS.md §5](OPERATIONS.md#5-版本与发版)。下面只说明更新链路依赖的产物。
 
-```bash
-pnpm version:set 0.2.0
-pnpm check && pnpm typecheck && pnpm test:unit
-pnpm desktop:release          # 两个架构并行：签名、公证、dmg、更新 zip、blockmap、latest-mac.yml
-```
+`pnpm release` 会为当前版本补 `## [x.y.z] - YYYY-MM-DD` 段落（缺省时按提交生成草稿），版本号
+与 `package.json` 一致；它随应用打包，是重启后「更新内容」的唯一来源，也是 Release 说明的
+来源。缺少段落时升级后不展示内容，且基线会推进到新版本。
 
-发版前在 `CHANGELOG.md` 为当前版本补 `## [x.y.z] - YYYY-MM-DD` 段落，版本号与 `package.json`
-一致；它随应用打包，是重启后「更新内容」的唯一来源。缺少段落时升级后不展示内容，且基线
-会推进到新版本。
+构建产物在 `desktop/dist/`：
 
-`desktop:release` 等价于 `desktop:dist:all`，产物在 `desktop/dist/`：
-
-- `Hermit-arm64.dmg` / `Hermit-x64.dmg`：给人下载安装。
+- `Hermit-<version>-arm64.dmg` / `Hermit-<version>-x64.dmg`：给人下载安装。
 - `Hermit-<version>-arm64-mac.zip` / `Hermit-<version>-x64-mac.zip`：Squirrel.Mac 的更新包。
 - 对应 `.blockmap`：差分下载用。
 - `latest-mac.yml`：两个架构合并后的更新清单。
@@ -115,9 +111,9 @@ pnpm desktop:release          # 两个架构并行：签名、公证、dmg、更
 zip 在 app 完成签名与公证（staple）之后生成，所以解压后的应用带着公证票据；不要改成让
 electron-builder 预先打 zip，否则会发布未 staple 的副本。
 
-发布时把上述文件全部上传到同一个 GitHub Release，tag 为 `v<version>`，并勾选为 latest。
-`latest/download/` 才会指向它。两个架构的 zip 都必须上传；缺一个时另一个架构的客户端会拿不到
-可用文件（清单生成会打印警告）。旧的 Release 不要删除：差分下载要从旧 tag 取 blockmap。
+两个架构的 zip 都必须上传；缺一个时另一个架构的客户端会拿不到可用文件（清单生成会打印
+警告）。`latest/download/` 只在 Release 勾选 latest 后指向它。旧的 Release 不要删除：差分
+下载要从旧 tag 取 blockmap。
 
 ## 本机验收
 

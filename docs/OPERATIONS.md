@@ -87,7 +87,8 @@ pnpm desktop:dist:fast  # 本地验证用：不公证、不打 dmg，只出 Herm
 pnpm desktop:dist:arm64:fast  # 同上，指定架构
 pnpm desktop:dist:x64:fast    # 同上，指定架构
 pnpm desktop:dist:all:fast    # 两个架构并行，各自的 Hermit.app 放进 dist/mac-<arch>
-pnpm desktop:release    # 发版：两个架构 + dmg + 更新 zip/blockmap + latest-mac.yml
+pnpm desktop:release    # 只构建：两个架构 + dmg + 更新 zip/blockmap + latest-mac.yml
+pnpm release 0.2.0      # 发版全流程（准备版本、构建、发布、验证 feed），见 §5
 pnpm desktop:install    # 把打好的 App 安全替换到 /Applications
 ```
 
@@ -95,7 +96,7 @@ pnpm desktop:install    # 把打好的 App 安全替换到 /Applications
 
 有 Developer ID 证书时用 hardened runtime 签名并公证 app 与 dmg；没有证书则退回 ad-hoc。公证凭据读 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`；缺凭据时跳过公证（`--no-notarize` 可强制跳过）。
 
-日常验证用 `*:fast` 系列（底层是 `--no-notarize --no-dmg --no-zip`）：省掉两次 Apple 提交、dmg 和更新归档的生成，产物仍是 Developer ID 签名的 `Hermit.app`，`desktop:install` 直接装它。`desktop:dist:fast` 按本机架构构建，`desktop:dist:arm64:fast` / `desktop:dist:x64:fast` 指定架构，`desktop:dist:all:fast` 两个架构并行。fast 模式不产生 dmg、更新 zip、blockmap 或 `latest-mac.yml`，也不会更新已有的这些文件；发布前必须跑 `desktop:release`，不能拿残留的更新产物发版。
+日常验证用 `*:fast` 系列（底层是 `--no-notarize --no-dmg --no-zip`）：省掉两次 Apple 提交、dmg 和更新归档的生成，产物仍是 Developer ID 签名的 `Hermit.app`，`desktop:install` 直接装它。`desktop:dist:fast` 按本机架构构建，`desktop:dist:arm64:fast` / `desktop:dist:x64:fast` 指定架构，`desktop:dist:all:fast` 两个架构并行。fast 模式不产生 dmg、更新 zip、blockmap 或 `latest-mac.yml`，也不会更新已有的这些文件；发版用 `pnpm release`（§5），它会先完整构建，不能拿残留的更新产物发版。
 
 移动端原生壳（加载 server 的 `web/dist`，不内置 Web UI）：
 
@@ -196,6 +197,22 @@ chmod +x node_modules/.pnpm/node-pty@*/node_modules/node-pty/prebuilds/*/spawn-h
 
 ## 5. 版本与发版
 
+### 版本号规则
+
+版本号只表达「升级预期」，不表达改动量。0.x 阶段按三档走：
+
+| 版本位 | 什么时候动 | 例子 |
+| --- | --- | --- |
+| PATCH | 日常迭代：修 bug、小功能、行为微调；不破坏现有数据与协议 | 0.1.0 → 0.1.1 |
+| MINOR | 破坏性变更，或作为产品里程碑单独发布 | 0.1.5 → 0.2.0 |
+| MAJOR | 1.0 起承诺兼容；之后新功能走 MINOR、修复走 PATCH、破坏走 MAJOR | 0.x → 1.0.0 |
+
+MINOR 不设上限，`0.10.0` 比 `0.9.0` 大；1.0 不是攒够次数兑换的，只在愿意承诺存储格式、
+协议和行为不再随意破坏时，由人主动宣布。预发布用 `<version>-beta.N`，只给需要灰度或有风险
+的改动；桌面更新不降级，正式版用户不会被自动带到 beta。
+
+### 准备版本
+
 版本号的唯一事实源是根 `package.json` 的 `version`。发版时先更新它，再同步各端：
 
 ```bash
@@ -205,22 +222,87 @@ pnpm version:set         # 按当前根版本重新同步（幂等）
 
 `scripts/set-version.mjs` 会写 `server/package.json`、`desktop/package.json`、
 `app/android/app/build.gradle` 的 `versionName` 和 `app/ios/project.yml` 的
-`MARKETING_VERSION`。Android 的 `versionCode` 与 iOS 的 `CURRENT_PROJECT_VERSION` 是单调递增的
-内部构建号，不跟随 semver，发版时单独加一。
+`MARKETING_VERSION`。`pnpm version:set` 不管下面两件事，`pnpm release` 会自动处理：
 
-`CHANGELOG.md` 记录对外变化；版本提交、打 `v*` tag 和 GitHub Release 都以它为准。桌面壳
-还会把它随包发布，升级后据此展示「更新内容」，所以当前版本的段落不能漏。0.x 阶段的
-破坏性变更走 MINOR，并在日志条目标注。
+1. Android 的 `versionCode` 与 iOS 的 `CURRENT_PROJECT_VERSION` 各加一；它们是单调递增的
+   内部构建号，不跟随 semver。
+2. 发布前检查 `CHANGELOG.md` 是否有当前版本段落。脚本**不写** CHANGELOG：缺少时只按上次
+   tag 以来的提交生成一份草稿到 `tmp/release-<version>-changelog.md`，最终内容必须由人审阅后
+   写进 `CHANGELOG.md`。它是对外发布说明，也是桌面壳升级后展示的「更新内容」和 Release
+   说明的来源，当前版本不能漏。
+
+版本号和 CHANGELOG 在 `chore/release-<version>` 分支上由 `pnpm release --continue` 提交到
+**同一个 commit**，再 ff 合并到 `main`；`main` 的 ruleset 对维护者保留 bypass，脚本用当前
+git 凭据推送。
+
+### 发布桌面版
+
+发布分成两步，中间必须停一次让人审阅 CHANGELOG：
+
+```bash
+pnpm release 0.1.15                     # 准备版本并停住；不提交、不构建
+# 审阅并修改 CHANGELOG.md 的 ## [0.1.15] 段
+pnpm release 0.1.15 --continue          # 提交 → 检查 → 构建 → 发布 → 验证 feed
+pnpm release 0.1.15 --dry-run           # 只校验并打印计划
+pnpm release 0.1.15 --skip-build        # 复用 desktop/dist 里已有的产物
+pnpm release 0.1.15 --skip-checks       # 跳过 pnpm verify
+pnpm release 0.1.15 --skip-prepare      # 版本与 CHANGELOG 已提交，只发布
+pnpm release 0.1.15 --notes=tmp/n.md    # 用指定文件作为 Release 说明（不改 CHANGELOG）
+pnpm release 0.1.15 --print-changelog   # 只打印按提交生成的 CHANGELOG 草稿，供参考
+```
+
+第一步 `pnpm release <version>` 从 `main` 开 `chore/release-<version>` 分支，做：
+
+1. `pnpm version:set <version>`，Android `versionCode` 与 iOS `CURRENT_PROJECT_VERSION` 各加一。
+2. 如果 `CHANGELOG.md` 已有该版本段落，打印出来供审阅；没有则生成草稿到 `tmp/`，
+   **不写入 CHANGELOG.md**。
+3. 停在这里，退出码 0，分支保留、文件未提交。
+
+审阅阶段由人决定发布说明的最终措辞。可以直接采用草稿，也可以改写；写好后放进
+`CHANGELOG.md`，标题格式 `## [<version>] - YYYY-MM-DD`。不同意的版本可以放弃：
+`git restore .` 后 `git switch main`，再删掉 `chore/release-<version>` 分支。
+
+第二步 `pnpm release <version> --continue` 才做后续动作：
+
+1. 校验 `CHANGELOG.md` 已有当前版本段落且正文非空；缺段落或空段落直接失败。
+2. 只提交版本文件和 `CHANGELOG.md`，提交信息 `chore(release): 发布 <version>`；两者在同一个
+   commit 里。
+3. 跑 `pnpm verify`（`--skip-checks` 跳过），通过后 ff 合并回 `main` 并用维护者 bypass 推送。
+4. 构建、签名、公证；校验两个架构的 dmg 都有公证票据，`latest-mac.yml` 的版本正确，两个 zip
+   的大小与 sha512 与清单同源。
+5. 打 tag 并推送，用 `gh release create` 建 Release（正式版标 latest，预发布标 prerelease）
+   并上传产物。
+6. 轮询 feed：正式版验证 `latest/download/latest-mac.yml`，预发布验证该 tag 自己的清单。
+
+tag 推送成功但上传中断时，重跑 `pnpm release <version> --continue`（已合并就在 `main` 上）
+会复用已有 tag，用 `--clobber` 补传；构建期间 HEAD 被别的会话改动时脚本会中止，不会把 tag
+打到未构建的提交。
+
+`--skip-build` 只用于同一次构建的断点续传：它会按两个架构的构建记录重算清单，并核对每个 zip
+的大小与 sha512；不能拿跨次构建的残留产物发版。
+
+发布完成后重启 Hermit，约 10 秒后会自动检查更新并显示下载入口；已经开着的窗口在聚焦时也会
+检查，但同一台机器最多每 30 分钟一次。
+
+预发布版本（`<version>-beta.N`）建 Release 时不标 latest，`latest/download/` 继续指向正式版，
+试用需要手动下载对应 tag 的产物。
+
+`v*` tag 推送后不能删、也不能改指向（tag ruleset）；确实需要重打时，先在 Settings → Rules
+临时停用该 ruleset。
 
 ### 桌面应用更新
 
 `pnpm desktop:release` 在签名、公证、staple 之后生成 Squirrel.Mac 用的
 `Hermit-<version>-<arch>-mac.zip`、对应的 `.blockmap`，并把两个架构合并成
-`desktop/dist/latest-mac.yml`。发版时把 dmg、两个 zip、blockmap 与 `latest-mac.yml` 全部上传
-到同一个 GitHub Release（tag `v<version>`，勾选 latest）；应用从
-`releases/latest/download/` 读取清单，不需要改客户端。旧 Release 不要删，差分下载要从旧 tag
-取 blockmap。检查/下载/重启的状态机、本机验收（本地 feed 与 `HERMIT_UPDATE_MOCK`）和边界见
-[DESKTOP-UPDATE.md](DESKTOP-UPDATE.md)。
+`desktop/dist/latest-mac.yml`。应用从 `releases/latest/download/` 读取清单，不需要改客户端。
+旧 Release 不要删，差分下载要从旧 tag 取 blockmap。检查/下载/重启的状态机、本机验收
+（本地 feed 与 `HERMIT_UPDATE_MOCK`）和边界见 [DESKTOP-UPDATE.md](DESKTOP-UPDATE.md)。
+
+### 平台范围
+
+桌面版目前只发 macOS。Linux 和 Windows 尚未支持；补的时候先处理打包与更新清单，Windows
+还要先解决进程树回收与终端 shell（见 `server/src/process/tree.ts`、
+`server/src/terminal/manager.ts`）。
 
 ## 6. 开源仓库设置
 
