@@ -141,6 +141,30 @@ async function settleVisibleRows(page: Page): Promise<void> {
     .toBe(true);
 }
 
+/**
+ * Wait for the transcript offset to hold still across three samples.
+ *
+ * A nav jump re-aligns its target after the smooth scroll stops: rows that
+ * measured late move it, and the settle pass writes the correction. A fixed
+ * wait for "the animation" races that write, and a late correction then looks
+ * like a second party moving the viewport.
+ */
+async function settleScroll(page: Page, timeout = 6_000): Promise<void> {
+  let previous = Number.NaN;
+  let still = 0;
+  await expect
+    .poll(
+      async () => {
+        const { top } = await scrollState(page);
+        still = top === previous ? still + 1 : 0;
+        previous = top;
+        return still;
+      },
+      { timeout, intervals: [100] },
+    )
+    .toBeGreaterThanOrEqual(3);
+}
+
 /** The same anchor-row check sampled while placeholders measure and images decode. */
 async function expectReadingPositionStable(page: Page, anchor: VisibleRow[]): Promise<void> {
   expect(anchor.length).toBeGreaterThan(0);
@@ -406,24 +430,41 @@ test('a jump from the bottom is not pulled back by the pin echo', async ({ page 
   // in the middle of the loaded window keeps the destination away from both
   // ends: the newest row would pin below it, and the oldest tick sits at the
   // older-page edge, where prefetching and prepending are a separate contract.
-  const result = await page.locator('.messages').evaluate(async (node) => {
+  await page.locator('.messages').evaluate((node) => {
     const element = node as HTMLElement;
     const ticks = document.querySelectorAll<HTMLElement>('.message-tick');
     ticks[Math.floor(ticks.length / 2)]?.click();
     element.scrollTop = Math.max(0, element.scrollHeight - element.clientHeight - 1);
-    // Let the smooth scroll and its corrections settle.
-    await new Promise((resolve) => setTimeout(resolve, 1600));
-    const landed = Math.round(element.scrollTop);
-    const floor = Math.round(element.scrollHeight - element.clientHeight);
-    // A resize pins only while the transcript is still following the tail.
-    window.dispatchEvent(new Event('resize'));
-    await new Promise((resolve) => setTimeout(resolve, 500));
-    return { landed, floor, afterResize: Math.round(element.scrollTop) };
   });
+  // The jump has to leave the tail before "still" means anything: waiting for
+  // stillness alone would accept the echo's own landing if the first frame of
+  // the jump ran late.
+  await expect
+    .poll(
+      async () => {
+        const { top, floor } = await scrollState(page);
+        return floor - top;
+      },
+      { timeout: 15_000 },
+    )
+    .toBeGreaterThan(100);
+  // The jump keeps re-aligning its target after the smooth scroll stops, so
+  // wait for the offset itself to hold still instead of for a fixed animation
+  // window: on a loaded machine the last correction lands after any window
+  // short enough to keep the test fast, and it is the destination's write, not
+  // an echo pulling the viewport back.
+  await settleScroll(page);
+  const landed = await scrollState(page);
+  // A resize pins only while the transcript is still following the tail.
+  await page.locator('.messages').evaluate(() => {
+    window.dispatchEvent(new Event('resize'));
+  });
+  await page.waitForTimeout(500);
+  const afterResize = await scrollState(page);
 
   // The first question sits above the loaded tail.
-  expect(result.floor - result.landed).toBeGreaterThan(100);
-  expect(Math.abs(result.afterResize - result.landed)).toBeLessThanOrEqual(4);
+  expect(landed.floor - landed.top).toBeGreaterThan(100);
+  expect(Math.abs(afterResize.top - landed.top)).toBeLessThanOrEqual(4);
 });
 
 /**
