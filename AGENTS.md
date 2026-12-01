@@ -9,7 +9,7 @@
 - 全量：`pnpm verify`（格式 + 类型 + 单测 + server 测试 + web 构建）
 - 常用：`pnpm check`、`pnpm test:unit`、`pnpm test:server`；单包检查用 `pnpm -C <pkg> typecheck`。
 - 单文件单测与 e2e 见 `docs/DEVELOPMENT.md` §3；i18n 命令见「文案与多语言」。
-- 合并进 main：`pnpm merge:main`（对分支跑全量 CI，绿了才 ff 合并；走 PR 时以必需检查为准）。
+- 合并进 main：`pnpm merge:main`（按改动范围对分支跑 CI，绿了才 ff 合并；走 PR 时以必需检查为准）。
 - 改了 CSS 必须 `pnpm build`。
 
 ## 优先级

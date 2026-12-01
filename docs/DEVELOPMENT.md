@@ -67,17 +67,26 @@ e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，
 gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts
 ```
 
-`spec` 非空时 verify 跳过，只跑指定文件，job 名为 `e2e (single spec)`，不会被当成 PR 必需的 `e2e` 检查；一轮约 2–3 分钟。确认后再跑全量门禁（见下）或推 PR 跑全量。
+`spec` 非空时 verify 跳过，只跑指定文件，job 名为 `e2e (single spec)`，不会被当成 PR 必需的 `e2e` 检查；一轮约 2–3 分钟。确认后再跑合并门禁（见下）或推 PR。
 
 e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`。
 
-分支合并进 main 前跑一次全量门禁，不需要 PR：
+分支合并进 main 前跑一次合并门禁，不需要 PR：
 
 ```bash
-pnpm merge:main          # 推分支 → 对分支 dispatch 全量 CI → 绿了 ff 合并并推 main
+pnpm merge:main
 ```
 
-`--dry-run` 只打印写操作，`--skip-ci` 用于已在本地跑过全量的情况。main 上那次 CI 只作确认；分支绿、main 红说明两者之间存在环境差异，要查，不要靠重跑。
+门禁把分支推上去，CI 按 `git diff origin/main...HEAD` 选择验证范围：
+
+- 只有 `docs/**`、`*.md`：只跑 `pnpm check`
+- 只改 `server/**`：check、typecheck、单测、server 测试，不跑 e2e
+- 改 `web/**`、`packages/protocol/**`：加 web 构建、i18n catalog 检查和全量 e2e
+- 根配置、锁文件、CI、scripts、认不出的路径：全量
+
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给手动 dispatch 调试用。耗时大致是：文档约 3 分钟，只改 server 约 4 分钟，改 web 约 14 分钟（其中全量 e2e 约 13 分钟）。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。`--dry-run` 只打印写操作，`--skip-ci` 用于已在本地跑过全量的情况。
+
+直接推 main 会被 Claude Code 的 PreToolUse 拦下（其他 agent 走 `--host generic` 的 `before_command` 同样生效）；`HERMIT_ALLOW_MAIN_PUSH=1` 只留给明确要求的手动操作。
 
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 

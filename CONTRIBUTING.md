@@ -42,7 +42,7 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 pnpm verify
 ```
 
-它依次执行：Biome 检查 → 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验。
+它依次执行：Biome 检查 → 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验。CI 会按改动范围选择检查：只改文档时只跑格式检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
 
 只改了某一块时，可以用更快的单包命令：
 
