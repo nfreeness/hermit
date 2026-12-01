@@ -88,6 +88,17 @@ test('observe mode reports a package.json edit without blocking', () => {
   assert.equal(parsed.decision, undefined);
 });
 
+test('the merge gate script is verification infrastructure', () => {
+  // scripts/merge-to-main.mjs can skip CI and merge, so editing it must be
+  // visible to the same gate that watches the other verification scripts.
+  const output = runStop(
+    [user('relax the merge gate'), toolCall('Edit', { file_path: path.join(repo, 'scripts/merge-to-main.mjs') }, 't1')],
+    'observe',
+  );
+  const parsed = JSON.parse(output);
+  assert.match(parsed.systemMessage, /merge-to-main\.mjs/);
+});
+
 test('off mode stays silent for verification-infrastructure edits', () => {
   const output = runStop(
     [user('update scripts'), toolCall('Edit', { file_path: path.join(repo, 'package.json') }, 't1')],

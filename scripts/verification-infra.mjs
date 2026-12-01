@@ -19,8 +19,8 @@ export const INFRA_PATTERNS = [
   { label: '.github/workflows/**', test: /(^|\/)\.github\/workflows\// },
   { label: '.claude/**', test: /(^|\/)\.claude\// },
   {
-    label: 'scripts/e2e-*, check-*, view-corpus, verify-gate, verification-infra',
-    test: /(^|\/)scripts\/(e2e-|check-|view-corpus|verify-gate|verification-infra)/,
+    label: 'scripts/e2e-*, check-*, merge-*, view-corpus, verify-gate, verification-infra',
+    test: /(^|\/)scripts\/(e2e-|check-|merge-|view-corpus|verify-gate|verification-infra)/,
   },
   { label: 'tests/**', test: /(^|\/)tests\// },
   { label: '*.test.*', test: /\.test\.(ts|tsx|js|jsx|mjs|cjs)$/ },

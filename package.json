@@ -24,6 +24,7 @@
     "release": "node scripts/release.mjs",
     "typecheck": "pnpm -C server typecheck && pnpm -C web exec tsc --noEmit && pnpm -C desktop typecheck && pnpm typecheck:tests",
     "verify": "pnpm check && pnpm typecheck && pnpm test:unit && pnpm test:server && pnpm -C web run build",
+    "merge:main": "node scripts/merge-to-main.mjs",
     "test:unit": "node --import ./tests/unit/lingui-setup.mjs --test tests/unit/*.test.ts",
     "test:server": "pnpm -C server test",
     "check:i18n": "pnpm -C web check:i18n",
