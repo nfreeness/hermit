@@ -97,6 +97,28 @@ test('a turn-level notice is a divider; a session-level notice is not', () => {
   assert.equal(entries[2].kind === 'single' && entries[2].item.id, 'n2');
 });
 
+test('an unowned notice joins a turn whose opening row a compaction removed', () => {
+  const entries = groupTurns([assistant('a1'), notice('n1'), assistant('a2')]);
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ['turn'],
+  );
+  const turn = entries[0];
+  assert.equal(turn.kind === 'turn' && turn.turnId, null);
+  assert.equal(turn.kind === 'turn' && turn.parts[1].kind, 'divider');
+  assert.equal(turn.kind === 'turn' && turn.parts[1].kind === 'divider' ? turn.parts[1].item.id : '', 'n1');
+});
+
+test('a notice naming a turn does not join an unowned group', () => {
+  const entries = groupTurns([assistant('a1'), notice('n1', 't1')]);
+
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ['turn', 'single'],
+  );
+});
+
 test('an internal event inside a turn is a divider, not a turn split', () => {
   const entries = groupTurns([user('u1', 't1'), assistant('a1', 't1'), internal('i1'), assistant('a2', 't1')]);
 

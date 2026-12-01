@@ -84,6 +84,12 @@ export function groupTurns(items: Item[], turnsById?: TurnLookup): RenderEntry[]
     // between process segments rather than cutting the turn in two. Rows
     // without a matching turn id (a session-level notice) stay standalone.
     //
+    // A turn that lost its opening row — an auto-compaction can replace the
+    // prompt with a summary while the reply and its stop-hook notice remain —
+    // has no id for either side. An unowned notice then joins the open group
+    // instead of falling out of it; a notice that names a turn still does not
+    // join a group with a different (or no) id.
+    //
     // Internal events are always dividers once a turn is open: they keep their
     // transcript position without claiming a turn, and the transcript shows
     // them even when the turn is folded. A row written after the turn's last
@@ -99,7 +105,11 @@ export function groupTurns(items: Item[], turnsById?: TurnLookup): RenderEntry[]
       item.kind === 'plan' ||
       item.kind === 'wrap_up' ||
       item.kind === 'user';
-    if (insideTurn && (item.kind === 'internal' || (isTurnDivider && turnId !== null && item.turnId === turnId))) {
+    const unownedNotice = item.kind === 'notice' && item.turnId == null && turnId === null;
+    if (
+      insideTurn &&
+      (item.kind === 'internal' || (isTurnDivider && ((turnId !== null && item.turnId === turnId) || unownedNotice)))
+    ) {
       parts.push({ kind: 'divider', item });
       continue;
     }
