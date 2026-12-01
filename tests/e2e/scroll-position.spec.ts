@@ -94,33 +94,6 @@ function rowTops(page: Page, keys: string[]): Promise<Array<number | null>> {
 }
 
 /**
- * The reader's place is the row under the viewport top. That row has to keep
- * its offset; rows below it may move when their own content settles late (a
- * placeholder measuring, an image decoding), which is not a lost position.
- * The app re-applies the anchor for a couple of seconds while the list settles,
- * so poll instead of reading one frame.
- */
-async function expectReadingPositionHeld(page: Page, anchor: VisibleRow[], timeout = 3_000): Promise<void> {
-  expect(anchor.length).toBeGreaterThan(0);
-  await expect
-    .poll(
-      async () => {
-        const tops = await rowTops(
-          page,
-          anchor.map((row) => row.key),
-        );
-        const index = tops.findIndex((top) => top !== null);
-        const current = index < 0 ? null : tops[index];
-        const expected = index < 0 ? undefined : anchor[index];
-        if (current === null || current === undefined || !expected) return Number.POSITIVE_INFINITY;
-        return Math.abs(current - expected.top);
-      },
-      { timeout, message: 'the row under the viewport top moved' },
-    )
-    .toBeLessThanOrEqual(2);
-}
-
-/**
  * Let rows at a new scroll position measure before recording a baseline.
  * Placeholder heights become real in the frames after a jump; a baseline taken
  * before that would blame the prepend for a shift that happened beforehand.
@@ -142,22 +115,26 @@ async function settleVisibleRows(page: Page): Promise<void> {
 }
 
 /**
- * Wait for the transcript offset to hold still across three samples.
+ * Wait for the transcript offset and content height to hold still across three
+ * samples.
  *
  * A nav jump re-aligns its target after the smooth scroll stops: rows that
  * measured late move it, and the settle pass writes the correction. A fixed
  * wait for "the animation" races that write, and a late correction then looks
- * like a second party moving the viewport.
+ * like a second party moving the viewport. Waiting for the height as well as
+ * the offset also covers an older page / first page whose placeholders measure
+ * after they mount.
  */
-async function settleScroll(page: Page, timeout = 6_000): Promise<void> {
-  let previous = Number.NaN;
+async function settleScroll(page: Page, timeout = 8_000): Promise<void> {
+  let previous = '';
   let still = 0;
   await expect
     .poll(
       async () => {
-        const { top } = await scrollState(page);
-        still = top === previous ? still + 1 : 0;
-        previous = top;
+        const { top, floor } = await scrollState(page);
+        const sample = `${top}:${floor}`;
+        still = sample === previous ? still + 1 : 0;
+        previous = sample;
         return still;
       },
       { timeout, intervals: [100] },
@@ -165,26 +142,43 @@ async function settleScroll(page: Page, timeout = 6_000): Promise<void> {
     .toBeGreaterThanOrEqual(3);
 }
 
-/** The same anchor-row check sampled while placeholders measure and images decode. */
-async function expectReadingPositionStable(page: Page, anchor: VisibleRow[]): Promise<void> {
+/**
+ * Wait until the reader's row has held its offset for three samples.
+ *
+ * The app re-applies the anchor while placeholders above the viewport measure,
+ * so the offset can leave and come back inside that window; what must hold is
+ * the position it settles on. Sampling a fixed window instead fails on the
+ * machine whose correction lands late, and one good frame is not enough: the
+ * next correction would move the row after the assertion already passed.
+ */
+async function expectReadingPositionSettles(page: Page, anchor: VisibleRow[], timeout = 10_000): Promise<void> {
   expect(anchor.length).toBeGreaterThan(0);
-  const samples: number[] = [];
-  for (let index = 0; index < 12; index += 1) {
-    const tops = await rowTops(
-      page,
-      anchor.map((row) => row.key),
-    );
-    const at = tops.findIndex((top) => top !== null);
-    const current = at < 0 ? null : tops[at];
-    const expected = at < 0 ? undefined : anchor[at];
-    if (current !== null && current !== undefined && expected) samples.push(current - expected.top);
-    await page.waitForTimeout(120);
-  }
-  expect(samples.length).toBeGreaterThan(0);
-  const settled = samples.at(-1);
-  if (settled === undefined) throw new Error('no anchor samples');
-  expect(Math.abs(settled)).toBeLessThanOrEqual(2);
-  expect(Math.max(...samples.map((value) => Math.abs(value - settled)))).toBeLessThanOrEqual(2);
+  let still = 0;
+  await expect
+    .poll(
+      async () => {
+        const tops = await rowTops(
+          page,
+          anchor.map((row) => row.key),
+        );
+        const index = tops.findIndex((top) => top !== null);
+        const current = index < 0 ? null : tops[index];
+        const expected = index < 0 ? undefined : anchor[index];
+        if (current === null || current === undefined || expected === undefined) {
+          still = 0;
+          return still;
+        }
+        const delta = Math.round(current - expected.top);
+        still = Math.abs(delta) <= 2 ? still + 1 : 0;
+        return still;
+      },
+      {
+        timeout,
+        intervals: [100],
+        message: 'the row under the viewport top did not settle back to where it started',
+      },
+    )
+    .toBeGreaterThanOrEqual(3);
 }
 
 /** The first row of the loaded window; a prepended page would replace it. */
@@ -275,7 +269,7 @@ async function openLongSession(page: Page): Promise<void> {
   // The first page keeps measuring rows after it mounts (placeholder heights
   // become real ones). Let that finish before a test moves the window, or the
   // anchor captured for an older page races the first page's own layout.
-  await page.waitForTimeout(500);
+  await settleScroll(page);
   await expect.poll(() => distanceToBottom(page), { timeout: 5_000 }).toBeLessThanOrEqual(2);
 }
 
@@ -318,7 +312,7 @@ test('returning from another tab restores the reading position', async ({ page }
 
   // The reading position is the row under the viewport top, not the pixel
   // offset: rows above it can finish measuring while the pane is unmounted.
-  await expectReadingPositionHeld(page, anchor, 15_000);
+  await expectReadingPositionSettles(page, anchor, 15_000);
   // Content still exists below the viewport, so the return button stays.
   await expect(page.locator('.scroll-bottom')).toBeVisible();
 });
@@ -412,7 +406,7 @@ test('a programmatic scroll away from the bottom is not pulled back', async ({ p
   // scroll offset can still change when a placeholder above the reader
   // measures; what must not move is the row the reader is looking at.
   await page.setViewportSize({ width: size.width, height: size.height + 100 });
-  await expectReadingPositionHeld(page, anchor);
+  await expectReadingPositionSettles(page, anchor);
 });
 
 /**
@@ -430,6 +424,7 @@ test('a jump from the bottom is not pulled back by the pin echo', async ({ page 
   // in the middle of the loaded window keeps the destination away from both
   // ends: the newest row would pin below it, and the oldest tick sits at the
   // older-page edge, where prefetching and prepending are a separate contract.
+  const jumpStartedAt = Date.now();
   await page.locator('.messages').evaluate((node) => {
     const element = node as HTMLElement;
     const ticks = document.querySelectorAll<HTMLElement>('.message-tick');
@@ -448,23 +443,28 @@ test('a jump from the bottom is not pulled back by the pin echo', async ({ page 
       { timeout: 15_000 },
     )
     .toBeGreaterThan(100);
-  // The jump keeps re-aligning its target after the smooth scroll stops, so
-  // wait for the offset itself to hold still instead of for a fixed animation
-  // window: on a loaded machine the last correction lands after any window
-  // short enough to keep the test fast, and it is the destination's write, not
-  // an echo pulling the viewport back.
+  // The jump can keep correcting until its 3s destination lease expires
+  // (App.tsx `DESTINATION_LEASE_MS`), including an 80ms correction cadence at
+  // the end. Waiting for stillness alone can land between two corrections and
+  // then blame the resize for the last one, so wait out the lease before
+  // recording where the jump landed.
+  await expect
+    .poll(() => Date.now() - jumpStartedAt, { timeout: 10_000, intervals: [100] })
+    .toBeGreaterThanOrEqual(3_200);
   await settleScroll(page);
   const landed = await scrollState(page);
+  const landedAnchor = await visibleRows(page);
+  expect(landedAnchor.length).toBeGreaterThan(0);
   // A resize pins only while the transcript is still following the tail.
   await page.locator('.messages').evaluate(() => {
     window.dispatchEvent(new Event('resize'));
   });
-  await page.waitForTimeout(500);
-  const afterResize = await scrollState(page);
+  // What must hold is the row the reader is looking at. `scrollTop` can shift
+  // when a placeholder above the viewport measures, which is not the pin.
+  await expectReadingPositionSettles(page, landedAnchor, 5_000);
 
   // The first question sits above the loaded tail.
   expect(landed.floor - landed.top).toBeGreaterThan(100);
-  expect(Math.abs(afterResize.top - landed.top)).toBeLessThanOrEqual(4);
 });
 
 /**
@@ -486,12 +486,11 @@ test('a transcript selection is not pulled to the bottom by a pin', async ({ pag
     return selection !== null && !selection.isCollapsed;
   });
   expect(selected).toBe(true);
-  const before = await scrollState(page);
+  const anchor = await visibleRows(page);
+  expect(anchor.length).toBeGreaterThan(0);
 
   await page.setViewportSize({ width: 1440, height: 820 });
-  await page.waitForTimeout(300);
-  const after = await scrollState(page);
-  expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
+  await expectReadingPositionSettles(page, anchor, 5_000);
   await expect(page.locator('.scroll-bottom')).toHaveCount(1);
 
   // The explicit return is still allowed, and following resumes after it.
@@ -628,12 +627,10 @@ test('an older page keeps the reading position', async ({ page }) => {
   // the same timeline nodes.
   expect(await firstItemId(page)).not.toBe(firstBefore);
 
-  // Sample while placeholders measure and images decode; the rows must not
-  // drift, and they must end where they started. Let the first layout pass
-  // finish: this fixture's older page has many internal rows whose placeholder
-  // heights settle a frame or two after the insert.
-  await page.waitForTimeout(300);
-  await expectReadingPositionStable(page, anchor);
+  // Sample while placeholders measure and images decode; the rows must end
+  // where they started. The helper waits for the layout to stop re-aligning
+  // instead of guessing how long this fixture's many internal rows take.
+  await expectReadingPositionSettles(page, anchor);
 });
 
 /**
@@ -666,13 +663,12 @@ test('an older page inside the same turn keeps the reading position', async ({ p
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', {
     timeout: 20_000,
   });
-  await page.waitForTimeout(1000);
   const pageNewMessages = held
     .lastPageRows()
     .filter((row) => (row.kind === 'user' || row.kind === 'assistant') && !idsBefore.includes(row.id));
   test.skip(pageNewMessages.length === 0, '本机长会话的更早页只有已加载过的行');
   expect(await firstItemId(page)).not.toBe(firstBefore);
-  await expectReadingPositionHeld(page, anchor);
+  await expectReadingPositionSettles(page, anchor);
 });
 
 test('a second older page also keeps the reading position', async ({ page }) => {
@@ -701,9 +697,8 @@ test('a second older page also keeps the reading position', async ({ page }) => 
     timeout: 20_000,
   });
 
-  await page.waitForTimeout(800);
-  expect(await timelineRowCount(page)).toBeGreaterThan(rowsBefore);
-  await expectReadingPositionHeld(page, anchor);
+  await expect.poll(() => timelineRowCount(page), { timeout: 5_000 }).toBeGreaterThan(rowsBefore);
+  await expectReadingPositionSettles(page, anchor);
 });
 
 /**
@@ -738,8 +733,7 @@ test('late layout after a wheel still keeps the reading position', async ({ page
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', {
     timeout: 20_000,
   });
-  await page.waitForTimeout(500);
-  await expectReadingPositionHeld(page, anchor);
+  await expectReadingPositionSettles(page, anchor);
 });
 
 /**
@@ -787,9 +781,8 @@ test('a reader above the tail in a short window is not pinned', async ({ page })
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', {
     timeout: 20_000,
   });
-  await page.waitForTimeout(800);
   // The page was prepended under the reader; it did not jump to the newest row.
-  await expectReadingPositionHeld(page, anchor);
+  await expectReadingPositionSettles(page, anchor);
   expect(await distanceToBottom(page)).toBeGreaterThan(4);
 });
 
@@ -899,9 +892,8 @@ test.describe('phone transcript', () => {
     held.release();
     await expect(chip).toHaveCount(0, { timeout: 20_000 });
 
-    await page.waitForTimeout(800);
-    expect(await timelineRowCount(page)).toBeGreaterThan(rowsBefore);
-    await expectReadingPositionHeld(page, anchor);
+    await expect.poll(() => timelineRowCount(page), { timeout: 5_000 }).toBeGreaterThan(rowsBefore);
+    await expectReadingPositionSettles(page, anchor);
     // The page was applied, not dropped: the anchor correction moved the
     // scrollport down past the prepended rows.
     expect((await scrollState(page)).top).toBeGreaterThan(0);

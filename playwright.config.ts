@@ -32,18 +32,36 @@ export default defineConfig({
   expect: { timeout: 10_000 },
   fullyParallel: false,
   workers: 1,
+  // CI retries a failed test once so a single timing race does not turn the
+  // run red. A test that passes on retry is reported by the flaky reporter
+  // (and counted as "flaky" by the list reporter), not silently accepted as a
+  // pass. Local runs keep retries off: a red test there is real feedback.
+  retries: process.env.CI ? 1 : 0,
   // `/api/index/status` sits behind auth, so Playwright's webServer URL check
   // cannot tell 401 from ready. The server only has to accept connections
   // here; the read model is awaited in globalSetup with the sandbox token.
   globalSetup: externalUrl ? undefined : './tests/e2e/global-setup.ts',
-  reporter: [['list']],
+  reporter: [['list'], ['./tests/e2e/flaky-reporter.ts']],
   use: {
     baseURL: externalUrl || E2E_WEB_URL,
-    channel: 'chrome',
+    // Bundled Chromium, not the machine's Google Chrome: the browser build is
+    // pinned by the lockfile, so a local run and CI run the same engine. The
+    // suite only relies on macOS interaction semantics (modifier labels,
+    // app-menu ownership), which come from the OS, not the browser build.
+    //
+    // Zeroing the motion tokens removes the animation windows that make layout
+    // assertions race with a transition. The one test that proves the smooth
+    // branch asks for `no-preference` itself.
+    reducedMotion: 'reduce',
     // The suite asserts the source copy. Without this the browser's en-US
     // navigator language makes the app start in English.
     locale: 'zh-CN',
+    // CI runners are UTC; pin it locally too so date labels match.
+    timezoneId: 'UTC',
     viewport: { width: 1440, height: 900 },
+    // Headless Chromium defaults to 1; pin it so a retina local run does not
+    // measure different line heights than CI.
+    deviceScaleFactor: 1,
     trace: 'retain-on-failure',
     permissions: ['clipboard-read', 'clipboard-write'],
     screenshot: 'only-on-failure',

@@ -55,10 +55,11 @@ pnpm -C web exec tsc --noEmit    # 只检查 web
 pnpm build                       # 只构建 web
 ```
 
-两个额外约定：
+三个额外约定：
 
 - **UI 改动要实际运行**。dev 开着且热更新生效时直接点一遍受影响的交互；没开，或改的是不热更新的部分，再启动/重启 dev。确认布局与浅深色都正常；只跑 typecheck 不算验证。
 - **e2e 自带语料**。`pnpm test:e2e` 在沙箱里生成确定的会话（`tests/e2e/corpus.ts`），不读本机 `~/.claude`，干净检出与 CI 跑同一批断言。报告里不应出现新的 `test.skip`；需要新形状就在语料里造。
+- **e2e 失败先找根因**。本地 `pnpm test:e2e` 不重试，比 CI 更严；不要用加长等待、重试或 skip 把用例变绿。CI 的一次重试只吸收偶发，重试后才通过的用例会被记为 flake，仍需按根因修。见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
 
 ### 使用其他 agent
 

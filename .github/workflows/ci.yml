@@ -4,27 +4,34 @@ on:
   push:
     branches: [main]
   pull_request:
-  # 调试单条 e2e 时用：spec 非空则跳过 verify，只跑指定文件（约 2–3 分钟）。
-  # 手动跑在无 PR 的临时分支上，避免整条 PR 触发一次全量 e2e。
+  # 手动全量/单 spec 调试，也可在无 PR 的分支上用作合并前的门禁。
   workflow_dispatch:
     inputs:
       spec:
         description: 只跑指定的 e2e 文件或目录，例如 tests/e2e/scroll-position.spec.ts；留空跑全量
         required: false
         type: string
+      flake:
+        description: 同时跑 flake-watch（已知易 flaky 文件 + 隔离区，各 3 次）
+        type: boolean
+        default: false
+  # 每天跑一遍已知易 flaky 的文件和隔离区，让偶发在进入 main 之前暴露。
+  schedule:
+    - cron: '0 18 * * *'
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # 定时任务不取消 main 的 push 构建，反之亦然。
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
   verify:
     name: verify (${{ matrix.os }})
-    # 单 spec 调试不需要重复跑 verify。
-    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
+    # 单 spec 调试不需要重复跑 verify；定时任务只跑 flake-watch。
+    if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -74,6 +81,7 @@ jobs:
   e2e:
     # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
     name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
+    if: ${{ github.event_name != 'schedule' }}
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
@@ -90,20 +98,72 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # The config pins `channel: 'chrome'`; install Google Chrome instead of
-      # relying on the runner image.
-      - run: pnpm exec playwright install chrome
+      # The config uses Playwright's bundled Chromium, pinned by the lockfile,
+      # so local and CI run the same browser build.
+      - run: pnpm exec playwright install chromium
 
-      - run: pnpm test:e2e ${{ github.event_name == 'workflow_dispatch' && inputs.spec || '' }}
+      # Quarantined tests are excluded from the blocking run (`@quarantine`
+      # tag, see docs/DEVELOPMENT.md); the scheduled flake-watch job still
+      # runs them. A single-spec dispatch is a debugging run, so it is left
+      # alone.
+      - if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
+        run: pnpm test:e2e --grep-invert @quarantine
+      - if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
+        run: pnpm test:e2e ${{ inputs.spec }}
 
       # Traces and screenshots are the only evidence for a layout failure on a
-      # runner we cannot open; keep them from the failed run.
-      - if: failure()
+      # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
           name: e2e-test-results
           path: test-results
+          if-no-files-found: ignore
           retention-days: 7
+
+  # Non-blocking detector: run the files that have flaked before several times
+  # with retries off, so one failure is visible instead of being absorbed.
+  flake-watch:
+    name: flake-watch
+    if: ${{ github.event_name == 'schedule' || inputs.flake }}
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install chromium
+
+      - name: Known flaky files, three runs each
+        run: >-
+          pnpm test:e2e
+          tests/e2e/scroll-position.spec.ts
+          tests/e2e/third-version.spec.ts
+          tests/e2e/features.spec.ts
+          --repeat-each=3 --retries=0 --output test-results/known
+
+      - name: Quarantined tests
+        if: always()
+        run: >-
+          pnpm test:e2e --grep @quarantine --repeat-each=3 --retries=0
+          --pass-with-no-tests --output test-results/quarantine
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flake-watch-results
+          path: test-results
+          if-no-files-found: ignore
+          retention-days: 14
 
   pr-title:
     name: pr-title

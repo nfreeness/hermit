@@ -69,6 +69,8 @@ gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts
 
 `spec` 非空时 verify 跳过，只跑指定文件，job 名为 `e2e (single spec)`，不会被当成 PR 必需的 `e2e` 检查；一轮约 2–3 分钟。确认后再推 PR 跑全量。
 
+e2e 的环境是钉死的：Playwright 自带 Chromium（版本跟 lockfile，本地和 CI 用同一构建）、`timezoneId: 'UTC'`、`deviceScaleFactor: 1`、`reducedMotion: 'reduce'`。reduced motion 会把 `--motion-fast/base/enter` 归零、把跳转改成瞬时写入，动画窗口不再参与断言；专门验证平滑滚动分支的用例自己切到 `no-preference`。本地预检直接 `pnpm test:e2e`（不重试，比 CI 更严格）；要连重试行为一起复现 CI 才用 `CI=1 pnpm test:e2e`。
+
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 
 终端起不来时的 `node-pty` 修复见 [OPERATIONS.md](OPERATIONS.md#终端起不来)。
@@ -93,6 +95,7 @@ gh workflow run CI --ref <branch> -f spec=tests/e2e/scroll-position.spec.ts
 - 解析器改动跑 `pnpm -C server view:corpus`：把本机真实会话截成前缀 + 追加，比较增量解析与全量重读的 items、turns、branches 与 summary。改行为前先 `--dump tmp/view-baseline.json`，改完 `--compare tmp/view-baseline.json`；只比较字节内容未变的会话。它读 `~/.claude/projects`，只写临时目录；dump 含会话原文，只放 `tmp/`，不进 CI。
 - 工作流门禁在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 调用，其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
 - e2e 的固定等待只用于动画/防抖窗口；新用例优先条件断言。用例不稳定先找根因，不要靠 sleep、重试或 skip 变绿；确实修不了就删除并写明原因。
+- flake 处理：CI 的 e2e 重试一次，首次失败、重试后通过的用例由 `tests/e2e/flaky-reporter.ts` 记入 `test-results/flaky.txt`，并在日志和 GitHub 注解里点名；它仍是 flake，按根因排期修，不算已修复。同一条用例一周内 flake 两次，就加 `@quarantine` 标签（`test('…', { tag: '@quarantine' }, …)`）：阻塞的 e2e 用 `--grep-invert @quarantine` 排除它，每天一次的 `flake-watch` 仍会重复跑。隔离要带原因和负责人，修好或删除后再摘标签。
 
 ## 4. 代码约定
 

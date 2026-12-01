@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test, expect, type Page, type APIRequestContext, type Locator } from '@playwright/test';
-import type { Item, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type { Item, ProjectInfo, SessionDetail, SessionSummary } from '@hermit/protocol';
 import { readToken } from './token';
 import { loadWholeTranscript } from './transcript';
 import { SESSION_IDS } from './corpus';
@@ -51,6 +51,83 @@ async function openSession(page: Page, detail: SessionDetail) {
   await page.reload();
   await page.locator('.messages').waitFor();
   await expect(page.locator('.head-title')).toHaveText(detail.summary.title);
+}
+
+/**
+ * Wait for a project's disclosure to finish opening.
+ *
+ * While `grid-template-rows` animates from 0fr to 1fr, `collapse-inner` is
+ * shorter than its content and therefore scrollable. Playwright scrolls a
+ * target into view before clicking; the animation then moves it and the click
+ * lands elsewhere. The row count reaches its expanded value before the
+ * animation ends, so the count is not the signal — wait until the row has
+ * grown to the content height.
+ */
+async function waitForProjectOpen(group: Locator, timeout = 5_000): Promise<void> {
+  await expect
+    .poll(
+      () =>
+        group.evaluate((node) => {
+          const toggle = node.querySelector<HTMLElement>('.project-toggle');
+          const collapse = node.querySelector<HTMLElement>('.collapse');
+          const inner = collapse?.querySelector<HTMLElement>('.collapse-inner');
+          if (!toggle || !collapse || !inner) return false;
+          if (toggle.getAttribute('aria-expanded') !== 'true') return false;
+          const content = inner.scrollHeight;
+          if (content === 0) return false;
+          const rowSize = Number.parseFloat(getComputedStyle(collapse).gridTemplateRows);
+          return Math.abs(rowSize - content) <= 1;
+        }),
+      { timeout, message: 'the project disclosure never finished opening' },
+    )
+    .toBe(true);
+}
+
+/**
+ * Open a project and wait for the disclosure to settle. The active project's
+ * auto-expand can land between reading `aria-expanded` and the click, which
+ * would collapse the group instead; ask again when that happens.
+ */
+async function ensureProjectOpen(group: Locator): Promise<void> {
+  const toggle = group.locator('.project-toggle');
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+    try {
+      await waitForProjectOpen(group, 1_500);
+      return;
+    } catch {
+      // The auto-expand landed under the click; read the state again.
+    }
+  }
+  await waitForProjectOpen(group);
+}
+
+/**
+ * The project group this checkout belongs to, and the rows it should show.
+ *
+ * The sidebar groups sessions by the project's `paths`, not by the literal
+ * checkout path: a linked worktree (and a checkout nested inside another repo)
+ * is a spelling of the same project, so sessions from nested projects can
+ * appear in the same group. Resolve membership the same way the UI does, or a
+ * worktree run counts a different list than the one on screen.
+ */
+async function projectUnderTest(
+  request: APIRequestContext,
+  sessions: SessionSummary[],
+): Promise<{ project: ProjectInfo; rows: string[] } | null> {
+  const projects = (await (await request.get('/api/projects', { headers })).json()) as ProjectInfo[];
+  const cwd = process.cwd();
+  const project = projects.find((candidate) => {
+    const paths = candidate.paths?.length ? candidate.paths : [candidate.path];
+    return paths.includes(cwd);
+  });
+  if (!project) return null;
+  const paths = new Set(project.paths?.length ? project.paths : [project.path]);
+  const rows = sessions
+    .filter((session) => paths.has(session.projectPath) && !session.pinnedAt && !session.archivedAt)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .map((session) => session.title);
+  return { project, rows };
 }
 
 test('compact summary stays collapsed and is not a user bubble', async ({ page, request }) => {
@@ -124,22 +201,20 @@ test('message rail previews and jumps to an earlier question', async ({ page, re
 
 test('a project collapses to five sessions and resets after reopening', async ({ page, request }) => {
   const sessions = (await (await request.get('/api/sessions', { headers })).json()) as SessionSummary[];
-  const projectPath = process.cwd();
-  const expected = sessions
-    .filter((session) => session.projectPath === projectPath && !session.pinnedAt && !session.archivedAt)
-    // The project group sorts by last activity; the API order is not it.
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .map((session) => session.title);
+  const under = await projectUnderTest(request, sessions);
+  if (!under) {
+    test.skip(true, 'Hermit project is not listed');
+    return;
+  }
+  const { project, rows: expected } = under;
+  // The project group sorts by last activity; the API order is not it.
   test.skip(expected.length <= 5, 'Hermit project has no collapsed preview');
 
   await page.goto(`/?token=${encodeURIComponent(token)}`);
-  const group = page
-    .locator('.project-group')
-    .filter({ has: page.locator('.project-row', { hasText: 'Hermit' }) })
-    .first();
+  const group = page.locator(`.project-group[data-project-path="${project.path}"]`).first();
   await expect(group).toBeVisible();
   const toggle = group.locator('.project-toggle');
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  await ensureProjectOpen(group);
 
   const rows = group.locator('.session-row');
   await expect(rows).toHaveCount(5);
@@ -183,22 +258,21 @@ test('an empty project expands to a “暂无会话” hint', async ({ page, req
 
 test('“显示全部” has no chevron icon', async ({ page, request }) => {
   const sessions = (await (await request.get('/api/sessions', { headers })).json()) as SessionSummary[];
-  const projectPath = process.cwd();
-  const count = sessions.filter(
-    (session) => session.projectPath === projectPath && !session.pinnedAt && !session.archivedAt,
-  ).length;
+  const under = await projectUnderTest(request, sessions);
+  if (!under) {
+    test.skip(true, 'Hermit project is not listed');
+    return;
+  }
+  const { project, rows } = under;
+  const count = rows.length;
   test.skip(count <= 5, 'Hermit project has no collapsed preview');
 
   await page.goto(`/?token=${encodeURIComponent(token)}`);
-  const group = page
-    .locator('.project-group')
-    .filter({ has: page.locator('.project-row', { hasText: 'Hermit' }) })
-    .first();
+  const group = page.locator(`.project-group[data-project-path="${project.path}"]`).first();
   const toggle = group.locator('.project-toggle');
-  // The active project auto-expands on load; wait for that to land so the
-  // toggle below cannot race it and collapse the group by accident.
-  await page.waitForTimeout(600);
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  // The active project may still be opening; wait for that animation instead
+  // of guessing how long it takes, or the toggle below can collapse it.
+  await ensureProjectOpen(group);
   await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   const showAll = group.locator('.session-show-all');
   await expect(showAll).toBeVisible();
