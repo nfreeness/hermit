@@ -1,21 +1,24 @@
 name: CI
 
 on:
-  push:
-    branches: [main]
   pull_request:
   # 手动全量/单 spec 调试，也可在无 PR 的分支上用作合并前的门禁。
   workflow_dispatch:
     inputs:
       spec:
-        description: 只跑指定的 e2e 文件或目录，例如 tests/e2e/scroll-position.spec.ts；留空跑全量
+        description: 只跑指定的 e2e 文件或目录，例如 tests/e2e/scroll-position.spec.ts；留空按改动范围决定
         required: false
         type: string
       flake:
         description: 同时跑 flake-watch（已知易 flaky 文件 + 隔离区，各 3 次）
         type: boolean
         default: false
-  # 每天跑一遍已知易 flaky 的文件和隔离区，让偶发在进入 main 之前暴露。
+      scope:
+        description: 调试用，强制按某一类改动跑；正常门禁留 auto
+        type: choice
+        options: [auto, docs, server, web, desktop, full]
+        default: auto
+  # 每天对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。
   schedule:
     - cron: '0 18 * * *'
 
@@ -23,14 +26,51 @@ permissions:
   contents: read
 
 concurrency:
-  # 定时任务不取消 main 的 push 构建，反之亦然。
+  # 定时任务不取消 PR/门禁构建，反之亦然。
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 jobs:
+  # 先按改动范围决定后面跑什么。默认全量，只有能明确归类的改动才缩小范围；
+  # 分类规则与测试见 scripts/ci-scope.mjs、tests/unit/ciScope.test.ts。
+  scope:
+    name: scope
+    if: ${{ github.event_name != 'schedule' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      run_check: ${{ steps.scope.outputs.run_check }}
+      run_typecheck: ${{ steps.scope.outputs.run_typecheck }}
+      run_unit: ${{ steps.scope.outputs.run_unit }}
+      run_server_tests: ${{ steps.scope.outputs.run_server_tests }}
+      run_web_build: ${{ steps.scope.outputs.run_web_build }}
+      run_e2e: ${{ steps.scope.outputs.run_e2e }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+
+      - name: 计算改动范围
+        id: scope
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          forced="${{ inputs.scope }}"
+          if [ -n "$forced" ] && [ "$forced" != "auto" ]; then
+            node scripts/ci-scope.mjs --force "$forced" >> "$GITHUB_OUTPUT"
+          else
+            git fetch --no-tags origin "$BASE_REF"
+            git diff --name-only "origin/$BASE_REF"...HEAD | node scripts/ci-scope.mjs >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
     name: verify (${{ matrix.os }})
-    # 单 spec 调试不需要重复跑 verify；定时任务只跑 flake-watch。
+    needs: scope
+    # 单 spec 调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
     if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
@@ -53,15 +93,21 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
-      # 与本地 `pnpm verify` 保持同一组命令，避免 CI 和贡献者各跑一套。
       - run: pnpm check
-      - run: pnpm typecheck
-      - run: pnpm test:unit
-      - run: pnpm test:server
+
+      - if: needs.scope.outputs.run_typecheck == 'true'
+        run: pnpm typecheck
+
+      - if: needs.scope.outputs.run_unit == 'true'
+        run: pnpm test:unit
+
+      - if: needs.scope.outputs.run_server_tests == 'true'
+        run: pnpm test:server
 
       # 新增文案忘了 extract 时构建仍会通过（缺翻译回退到中文源），
       # 这里要求 catalog 与源码一致。见 docs/COPY.md §12。
       - name: i18n catalogs
+        if: needs.scope.outputs.run_web_build == 'true'
         run: |
           pnpm -C web exec lingui extract --clean
           if [ -n "$(git status --porcelain -- web/src/locales)" ]; then
@@ -71,7 +117,8 @@ jobs:
             exit 1
           fi
 
-      - run: pnpm -C web run build
+      - if: needs.scope.outputs.run_web_build == 'true'
+        run: pnpm -C web run build
 
   # The suite generates its own corpus (`tests/e2e/corpus.ts`) and points
   # CLAUDE_CONFIG_DIR at the sandbox, so it does not read the developer's real
@@ -81,6 +128,7 @@ jobs:
   e2e:
     # 单 spec 运行时换一个 job 名，避免用它冒充 PR 必需的 `e2e` 检查。
     name: e2e${{ github.event_name == 'workflow_dispatch' && inputs.spec && ' (single spec)' || '' }}
+    needs: scope
     if: ${{ github.event_name != 'schedule' }}
     runs-on: macos-latest
     timeout-minutes: 30
@@ -96,20 +144,28 @@ jobs:
           node-version-file: .node-version
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
-
-      # The config uses Playwright's bundled Chromium, pinned by the lockfile,
-      # so local and CI run the same browser build.
-      - run: pnpm exec playwright install chromium
+      - name: 安装依赖与浏览器
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
 
       # Quarantined tests are excluded from the blocking run (`@quarantine`
       # tag, see docs/DEVELOPMENT.md); the scheduled flake-watch job still
       # runs them. A single-spec dispatch is a debugging run, so it is left
       # alone.
-      - if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
+      - name: 全量 e2e
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e == 'true' }}
         run: pnpm test:e2e --grep-invert @quarantine
-      - if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
+
+      - name: 指定 spec
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.spec }}
         run: pnpm test:e2e ${{ inputs.spec }}
+
+      # 必需检查的 context 必须始终有结果；跳过时也要让 job 成功。
+      - name: 无需 e2e
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e != 'true' }}
+        run: echo "本次改动不涉及运行时，跳过 e2e。"
 
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
@@ -120,6 +176,41 @@ jobs:
           path: test-results
           if-no-files-found: ignore
           retention-days: 7
+
+  # 每天对 main 跑一次全量。正常合并走门禁，分支已按改动范围验证过；这里
+  # 兜住分层漏检、绕过门禁的直接推送和长期 flake。
+  main-full:
+    name: main-full
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm verify
+
+      - name: i18n catalogs
+        run: |
+          pnpm -C web exec lingui extract --clean
+          if [ -n "$(git status --porcelain -- web/src/locales)" ]; then
+            git status --short -- web/src/locales
+            git diff -- web/src/locales || true
+            echo "::error::locale catalogs 未同步；运行 pnpm -C web exec lingui extract --clean 后提交"
+            exit 1
+          fi
+
+      - run: pnpm exec playwright install chromium
+      - run: pnpm test:e2e --grep-invert @quarantine
 
   # Non-blocking detector: run the files that have flaked before several times
   # with retries off, so one failure is visible instead of being absorbed.

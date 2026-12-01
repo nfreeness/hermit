@@ -16,6 +16,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import { classifyChanges } from './ci-scope.mjs';
 
 const CI_TIMEOUT_MS = 45 * 60 * 1000;
 const POLL_MS = 20 * 1000;
@@ -38,6 +39,8 @@ function main() {
   if (!isAncestor(mainWorktree, 'main', branch)) {
     fail(`${branch} 落后 main；先在分支上 rebase main，再跑合并门禁。`);
   }
+
+  printScope(branch);
 
   if (!skipCi) {
     step(`推送分支 ${branch}`);
@@ -77,6 +80,20 @@ function main() {
   step('完成。收尾建议：');
   console.log(`  git -C ${mainWorktree} worktree remove ${git(['rev-parse', '--show-toplevel'])}`);
   console.log(`  git -C ${mainWorktree} branch -d ${branch}`);
+}
+
+/** 只作提示；CI 会按 origin/main 的实际 diff 重新计算。 */
+function printScope(branch) {
+  try {
+    const files = git(['diff', '--name-only', `main...${branch}`])
+      .split('\n')
+      .filter(Boolean);
+    const scope = classifyChanges(files);
+    step(`改动范围：${scope.scope}`);
+    console.log(`  e2e=${scope.run_e2e}  server 测试=${scope.run_server_tests}  web 构建=${scope.run_web_build}`);
+  } catch {
+    // 分类只用于提示，失败不阻塞合并。
+  }
 }
 
 function findMainWorktree() {
