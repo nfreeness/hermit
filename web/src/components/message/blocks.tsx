@@ -166,71 +166,67 @@ function ToolBlock({
   const rowLabel = totals === null ? name : t`${name}，新增 ${totals.added} 行，删除 ${totals.removed} 行`;
   return (
     <div className={`tool-card tool-${status} ${open ? 'open' : ''}`}>
-      <Tip text={block.name}>
-        <div
-          className={`tool-head${shimmer ? ' row-shimmer' : ''}`}
-          role="button"
-          tabIndex={0}
-          aria-expanded={open}
-          aria-controls={bodyId}
-          aria-label={rowLabel}
-          onClick={() => setOpen(!open)}
-          onKeyDown={(event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              setOpen(!open);
-            }
-          }}
-        >
-          <span className="tool-icon-slot" aria-hidden>
-            <ProcessIcon kind={toolCategory(block.name)} />
-          </span>
-          <span className="tool-title">{title}</span>
-          {target && <span className="tool-dot" aria-hidden />}
-          <span className="tool-label-slot">
-            {filePath && onPreviewFile ? (
-              <Tip text={filePath} side="top" wide>
-                <button
-                  className="tool-label tool-file-link"
-                  aria-label={filePath}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onPreviewFile(filePath);
-                  }}
-                >
-                  <span>{target}</span>
-                </button>
-              </Tip>
-            ) : target ? (
-              <Tip text={target} side="top" wide>
-                <span className="tool-label">{target}</span>
-              </Tip>
-            ) : null}
-          </span>
-          {totals && (
-            <span className="tool-diff-stat" aria-hidden>
-              <span className="tool-diff-add">+{totals.added}</span>{' '}
-              <span className="tool-diff-del">-{totals.removed}</span>
-            </span>
-          )}
-          {waiting ? (
-            <span className="tool-state waiting" aria-label={t`等待确认`}>
-              <QuestionIcon size={13} className="focus-waiting" />
-            </span>
-          ) : block.running && !live ? (
-            // An external writer's snapshot only says the call has no result
-            // yet; a spinner is the honest mark for that, not a token animation.
-            <span className="tool-state running" aria-label={t`运行中`}>
-              <LoaderCircleIcon size={13} className="focus-spinner" />
-            </span>
-          ) : block.isError ? (
-            <StatusTag tone="danger" label={exitCode === null ? t`失败` : t`失败，退出码 ${exitCode}`}>
-              {exitCode === null ? t`失败` : t`退出码 ${exitCode}`}
-            </StatusTag>
+      <div
+        className={`tool-head${shimmer ? ' row-shimmer' : ''}`}
+        role="button"
+        tabIndex={0}
+        aria-expanded={open}
+        aria-controls={bodyId}
+        aria-label={rowLabel}
+        onClick={() => setOpen(!open)}
+        onKeyDown={(event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            setOpen(!open);
+          }
+        }}
+      >
+        <span className="tool-icon-slot" aria-hidden>
+          <ProcessIcon kind={toolCategory(block.name)} />
+        </span>
+        <span className="tool-title">{title}</span>
+        {target && <span className="tool-dot" aria-hidden />}
+        <span className="tool-label-slot">
+          {filePath && onPreviewFile ? (
+            <Tip text={filePath} side="top" wide path>
+              <button
+                className="tool-label tool-file-link"
+                aria-label={filePath}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onPreviewFile(filePath);
+                }}
+              >
+                <span>{target}</span>
+              </button>
+            </Tip>
+          ) : target ? (
+            <span className="tool-label">{target}</span>
           ) : null}
-          <span className="tool-caret">{open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
-        </div>
-      </Tip>
+        </span>
+        {totals && (
+          <span className="tool-diff-stat" aria-hidden>
+            <span className="tool-diff-add">+{totals.added}</span>{' '}
+            <span className="tool-diff-del">-{totals.removed}</span>
+          </span>
+        )}
+        {waiting ? (
+          <span className="tool-state waiting" aria-label={t`等待确认`}>
+            <QuestionIcon size={13} className="focus-waiting" />
+          </span>
+        ) : block.running && !live ? (
+          // An external writer's snapshot only says the call has no result
+          // yet; a spinner is the honest mark for that, not a token animation.
+          <span className="tool-state running" aria-label={t`运行中`}>
+            <LoaderCircleIcon size={13} className="focus-spinner" />
+          </span>
+        ) : block.isError ? (
+          <StatusTag tone="danger" label={exitCode === null ? t`失败` : t`失败，退出码 ${exitCode}`}>
+            {exitCode === null ? t`失败` : t`退出码 ${exitCode}`}
+          </StatusTag>
+        ) : null}
+        <span className="tool-caret">{open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
+      </div>
       {open && (
         <div className="tool-body" id={bodyId}>
           {imageSources.length > 0 && (

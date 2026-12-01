@@ -521,10 +521,6 @@ msgstr "{title} · 執行失敗"
 msgid "{title} 插件"
 msgstr "{title} 插件"
 
-#: src/components/layout/WorkspaceHeader.tsx
-msgid "{title}（双击重命名）"
-msgstr "{title}（按兩下重新命名）"
-
 #. placeholder {0}: seconds ? t` · 用时 ${seconds} 秒` : ''
 #: src/App.tsx
 msgid "{title}{0} 已完成"

@@ -912,6 +912,13 @@
   min-width: 0;
   display: flex;
   overflow: hidden;
+  /* The clip starts one pixel before the first glyph instead of on it: the
+     label's left edge is the only one without a neighbour to hide its
+     antialiasing, and on a fractional layout position that edge pixel would
+     otherwise be shaved off (the M and C look cut). The pair keeps the text
+     and everything after it in place. */
+  padding-left: 1px;
+  margin-left: -1px;
 }
 
 /* Claude Code's step language, not the raw command: `查看通知解析逻辑`. */
@@ -922,23 +929,31 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   color: inherit;
+  /* Same one pixel of room on the label's own clip, see `.tool-label-slot`. */
+  padding-left: 1px;
+  margin-left: -1px;
 }
 
 /* The shared file link keeps its own affordance; inside a tool row it takes
-   the row's colour and only as much width as its text. */
+   the row's colour, type size and only as much width as its text. The link
+   resets its padding, so the label's 1px clip room (see `.tool-label`) has to
+   be restated here. */
 .tool-head .tool-file-link {
   flex: 0 1 auto;
   max-width: 100%;
   color: inherit;
+  font-size: inherit;
+  padding-left: 1px;
+  margin-left: -1px;
 }
 
 /* A file change's +/- totals, in the code font so they line up with the diff
-   they summarize. */
+   they summarize. The size is the row's, so a change reads at the same weight
+   as the rest of the line. */
 .tool-diff-stat {
   flex: 0 0 auto;
   margin-left: 6px;
   font-family: var(--mono);
-  font-size: var(--text-xs);
   white-space: nowrap;
 }
 

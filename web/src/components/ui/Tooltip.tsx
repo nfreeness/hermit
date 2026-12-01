@@ -21,6 +21,12 @@ interface Props {
   disabled?: boolean;
   /** Long paths wrap instead of stretching the whole viewport. */
   wide?: boolean;
+  /**
+   * A filesystem path: the bubble fits the widest separator-delimited segment
+   * instead of the max width, so a wrapped path does not leave the first line
+   * half empty.
+   */
+  path?: boolean;
   /** Multi-line content (title / value / meta) gets roomier padding. */
   rich?: boolean;
   /** Tap to open, for info icons that have no hover equivalent on touch. */
@@ -86,7 +92,7 @@ function place(anchor: DOMRect, side: Side, node: HTMLElement): Position {
  * Lightweight tooltip primitive. A single portal node is mounted on demand;
  * it never captures pointer events so it cannot block menus underneath.
  */
-export function Tip({ text, children, side = 'top', disabled, wide, rich, touch }: Props) {
+export function Tip({ text, children, side = 'top', disabled, wide, path, rich, touch }: Props) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const [position, setPosition] = useState<Position | null>(null);
@@ -223,7 +229,7 @@ export function Tip({ text, children, side = 'top', disabled, wide, rich, touch 
             id={id}
             ref={tipRef}
             role="tooltip"
-            className={`ui-tip ${position?.side ?? side} ${wide ? 'wide' : ''} ${rich ? 'rich' : ''}`}
+            className={`ui-tip ${position?.side ?? side} ${wide ? 'wide' : ''}${path ? ' path' : ''} ${rich ? 'rich' : ''}`}
             style={{
               top: position?.top ?? -9999,
               left: position?.left ?? -9999,

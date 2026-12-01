@@ -92,6 +92,9 @@ export function WorkspaceHeader({
   const [shownTitle, setShownTitle] = useState(title);
   const shownTitleRef = useRef(shownTitle);
   shownTitleRef.current = shownTitle;
+  // Only a title that the bar actually cuts needs a way back to the full text;
+  // a title that fits says everything already.
+  const [titleClipped, setTitleClipped] = useState(false);
 
   useEffect(() => {
     setValue(title);
@@ -107,9 +110,11 @@ export function WorkspaceHeader({
       node.textContent = title;
       const limit = node.clientWidth;
       if (node.scrollWidth <= limit) {
+        setTitleClipped(false);
         if (shownTitleRef.current !== title) setShownTitle(title);
         return;
       }
+      setTitleClipped(true);
       let low = 0;
       let high = chars.length;
       while (low < high) {
@@ -246,7 +251,7 @@ export function WorkspaceHeader({
               }}
             />
           ) : (
-            <Tip text={session ? t`${title}（双击重命名）` : title} side="top" wide>
+            <Tip text={title} disabled={!titleClipped} side="top" wide>
               <div
                 className="head-title"
                 ref={titleRef}

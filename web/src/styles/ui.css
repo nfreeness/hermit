@@ -206,6 +206,15 @@
   white-space: normal;
 }
 
+/* A path only breaks at its separators, so filling to the max width would
+   leave the first line far short of the bubble's edge. Fitting the bubble to
+   the widest segment keeps the text and the surface the same size; a segment
+   longer than the cap still breaks inside itself. */
+.ui-tip.path {
+  width: min-content;
+  overflow-wrap: break-word;
+}
+
 /* Multi-line tooltips (title / value / meta) get the container radius and
    roomier padding so the three rows read as one block. */
 .ui-tip.rich {
