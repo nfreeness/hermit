@@ -19,6 +19,25 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-gate-test-'));
 const gitRoot = path.join(root, 'git');
 fs.mkdirSync(gitRoot, { recursive: true });
 spawnSync('git', ['init', '-q'], { cwd: gitRoot });
+// A real main branch so the no-refspec push check can resolve HEAD.
+spawnSync('git', ['-C', gitRoot, 'symbolic-ref', 'HEAD', 'refs/heads/main']);
+spawnSync(
+  'git',
+  [
+    '-C',
+    gitRoot,
+    '-c',
+    'user.email=gate@example.com',
+    '-c',
+    'user.name=gate-test',
+    'commit',
+    '-q',
+    '--allow-empty',
+    '-m',
+    'init',
+  ],
+  { encoding: 'utf8' },
+);
 let transcriptCount = 0;
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -304,6 +323,31 @@ test('the project .claude directory is still ignored', () => {
     'off',
   );
   assert.equal(output, '');
+});
+
+test('pushing main directly is denied', () => {
+  for (const command of ['git push origin main', 'git push origin HEAD:main', 'git push origin +main']) {
+    const parsed = JSON.parse(runPreTool(command));
+    assert.equal(parsed.hookSpecificOutput.permissionDecision, 'deny', command);
+  }
+});
+
+test('a bare git push from main is denied', () => {
+  const parsed = JSON.parse(runPreTool('git push', gitRoot));
+  assert.equal(parsed.hookSpecificOutput.permissionDecision, 'deny');
+});
+
+test('pushing a feature branch is allowed', () => {
+  assert.equal(runPreTool('git push -u origin ci/scoped-ci'), '');
+});
+
+test('a commit message mentioning push main is not a push', () => {
+  assert.equal(runPreTool('git commit -m "docs: explain push main"', gitRoot), '');
+});
+
+test('the generic host blocks a direct push to main', () => {
+  const output = runGeneric({ event: 'before_command', cwd: gitRoot, command: 'git push origin main' }, 'observe');
+  assert.equal(JSON.parse(output).action, 'block');
 });
 
 test('commit messages keep the type(scope): description format', () => {

@@ -64,7 +64,8 @@ function runClaude(input) {
   const cwd = input.cwd || process.env.CLAUDE_PROJECT_DIR || process.cwd();
 
   if (event === 'PreToolUse' && input.tool_name === 'Bash') {
-    const denial = checkCommit(String(input.tool_input?.command || ''), cwd);
+    const command = String(input.tool_input?.command || '');
+    const denial = checkMainPush(command, cwd) || checkCommit(command, cwd);
     if (denial) deny(denial);
     return;
   }
@@ -87,7 +88,8 @@ function runGeneric(input) {
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
 
   if (event === 'before_command') {
-    const denial = checkCommit(String(input.command || ''), cwd);
+    const command = String(input.command || '');
+    const denial = checkMainPush(command, cwd) || checkCommit(command, cwd);
     writeJson(denial ? { action: 'block', message: denial } : { action: 'none' });
     return;
   }
@@ -434,6 +436,69 @@ function cmdForPkg(pkg) {
   if (pkg === 'tests') return '`pnpm typecheck:tests`（或 `pnpm test:unit`）';
   if (pkg === 'web-css') return '`pnpm build`（或 `pnpm test:e2e`）';
   return '`pnpm build`';
+}
+
+// ---------- PreToolUse: 直接推 main ----------
+
+const GIT_VALUE_OPTIONS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace']);
+
+/**
+ * 合并门禁先对分支跑 CI 再 ff 合并；直接 push main 会绕过它。这里只拦
+ * 明确推 main 的 git push，推功能分支或在别的目录操作都不受影响。门禁
+ * 脚本内部的 push 是子进程，不经过这个 hook。
+ */
+function checkMainPush(command, workdir) {
+  if (process.env.HERMIT_ALLOW_MAIN_PUSH === '1') return null;
+
+  for (const part of command.split(/\s*(?:&&|\|\||;|\|)\s*/)) {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    const gitIndex = tokens.findIndex((token) => token === 'git' || token.endsWith('/git'));
+    if (gitIndex < 0) continue;
+
+    let index = gitIndex + 1;
+    let subcommand = '';
+    while (index < tokens.length) {
+      const token = tokens[index];
+      if (!token.startsWith('-')) {
+        subcommand = token;
+        break;
+      }
+      index += GIT_VALUE_OPTIONS.has(token) ? 2 : 1;
+    }
+    if (subcommand !== 'push') continue;
+
+    const after = tokens.slice(index + 1);
+    const positional = after.filter((token) => !token.startsWith('-'));
+    const refspecs = positional.slice(1).map((ref) => ref.replace(/^\+/, ''));
+    const branch = currentBranch(workdir);
+    const targetsMain = refspecs.some((ref) => {
+      const destination = (ref.includes(':') ? ref.split(':').pop() : ref).replace(/^refs\/heads\//, '');
+      return destination === 'main' || (destination === 'HEAD' && branch === 'main');
+    });
+    if (targetsMain) return mainPushDenial();
+
+    // 没有显式 refspec 时推当前分支；--tags 只推标签，不算推 main。
+    if (refspecs.length === 0 && !after.includes('--tags') && branch === 'main') {
+      return mainPushDenial();
+    }
+  }
+  return null;
+}
+
+function currentBranch(workdir) {
+  try {
+    return execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+      cwd: workdir,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+  } catch {
+    return '';
+  }
+}
+
+function mainPushDenial() {
+  return '直接推 main 会绕过合并门禁。用 `pnpm merge:main`：它先推分支并对分支跑 CI，绿了才 ff 合并进 main。';
 }
 
 // ---------- PreToolUse: 提交门禁 ----------
