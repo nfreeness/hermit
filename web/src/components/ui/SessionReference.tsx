@@ -5,8 +5,6 @@
  * bubble shows the captured label and can open the conversation it names.
  */
 
-import { Fragment } from 'react';
-import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { MessageIcon } from '../Icons';
 import { Tip } from './Tooltip';
 
@@ -70,26 +68,5 @@ export function SessionReferenceChip({
         <SessionReferenceBody label={label} />
       </button>
     </Tip>
-  );
-}
-
-/**
- * Render prompt text with each session mention as a session reference.
- * Text without mentions passes through unchanged, keeping the bubble's
- * `white-space: pre-wrap` layout.
- */
-export function SessionReferenceText({ text, onOpen }: { text: string; onOpen?: SessionOpenHandler }) {
-  const segments = sessionReferenceSegments(text);
-  if (!segments.some((segment) => segment.kind === 'reference')) return <>{text}</>;
-  return (
-    <>
-      {segments.map((segment, index) =>
-        segment.kind === 'text' ? (
-          <Fragment key={index}>{segment.text}</Fragment>
-        ) : (
-          <SessionReferenceChip key={index} label={segment.label} sessionId={segment.sessionId} onOpen={onOpen} />
-        ),
-      )}
-    </>
   );
 }

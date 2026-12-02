@@ -113,7 +113,7 @@ import { TokenGate } from './components/TokenGate';
 import { Toast, type ToastContent } from './components/ui/Toast';
 import { ScrollArea } from './components/ui/ScrollArea';
 import { Tip } from './components/ui/Tooltip';
-import { MOBILE_QUERY } from './utils/media';
+import { MOBILE_QUERY, TOUCH_QUERY } from './utils/media';
 import { consumeOverlayBack, dismissPhoneOverlays } from './utils/overlayBack';
 import {
   activeRunForSession,
@@ -689,6 +689,9 @@ export default function App() {
   // sheets. A narrow desktop window stays on the desktop shell and collapses
   // panels by width instead; `pointer: coarse` separates the two, not width.
   const isMobile = useMediaQuery(MOBILE_QUERY);
+  // Entering a chat page focuses the composer on pointer-driven devices; a
+  // touch-first one would get the software keyboard over the page instead.
+  const touchFirst = useMediaQuery(TOUCH_QUERY);
 
   const initialActive = useRef(loadActive());
   /** The shared "last session" default, updated only when the user switches. */
@@ -2657,12 +2660,12 @@ export default function App() {
   // composer: those pages have one place to type, so picking a session should
   // be enough to start writing. A field the reader chose — a rename box, the
   // palette, the terminal — keeps its focus, and the caret inside the
-  // composer is moved to the end of the new draft. Phones have no hardware
-  // keyboard: focusing on entry would pop the software keyboard over the page
-  // the reader just opened, so the phone shell leaves entry alone.
+  // composer is moved to the end of the new draft. A touch-first device has a
+  // software keyboard instead: focusing on entry would cover the page the
+  // reader just opened, phones and iPads alike.
   const enteredChatPageRef = useRef<string | null>(null);
   useEffect(() => {
-    if (view !== 'chat' || isMobile) {
+    if (view !== 'chat' || touchFirst) {
       enteredChatPageRef.current = null;
       return;
     }
@@ -2679,7 +2682,7 @@ export default function App() {
       return;
     }
     setComposerFocusRequest((value) => value + 1);
-  }, [view, activeSessionId, isMobile]);
+  }, [view, activeSessionId, touchFirst]);
   const [sidebarRenameRequest, setSidebarRenameRequest] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   // On a phone the palette fills the screen, so it is a pushed page: system

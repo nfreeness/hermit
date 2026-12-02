@@ -1,7 +1,7 @@
 import { Fragment } from 'react';
 import type { Block, Item, SessionDetail } from '@hermit/protocol';
 import { Markdown } from '../components/Markdown';
-import { SessionReferenceText } from '../components/ui/SessionReference';
+import { PromptReferenceText } from '../components/ui/PromptReferences';
 import { ProcessIcon } from '../components/process/ProcessIcon';
 import { StatusTag } from '../components/ui/StatusTag';
 import { CodeBlock } from '../components/ui/CodeBlock';
@@ -344,7 +344,7 @@ function ExportUser({ item, images }: { item: Extract<Item, { kind: 'user' }>; i
         {item.text && (
           <div className="bubble user-bubble">
             <div className="user-bubble-content collapsed">
-              <SessionReferenceText text={item.text} />
+              <PromptReferenceText text={item.text} />
             </div>
           </div>
         )}

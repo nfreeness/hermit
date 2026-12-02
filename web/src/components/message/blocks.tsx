@@ -18,7 +18,8 @@ import {
   XIcon,
 } from '../Icons';
 import { Markdown } from '../Markdown';
-import { SessionReferenceText, type SessionOpenHandler } from '../ui/SessionReference';
+import type { SessionOpenHandler } from '../ui/SessionReference';
+import { PromptReferenceText } from '../ui/PromptReferences';
 import { Tip } from '../ui/Tooltip';
 import { ProcessIcon } from '../process/ProcessIcon';
 import { useElapsed } from '../process/ProcessRow';
@@ -702,7 +703,7 @@ export function UserBubble({ text, onOpenSession }: { text: string; onOpenSessio
           overflowing && !expanded ? ' is-clipped' : ''
         }`}
       >
-        <SessionReferenceText text={text} onOpen={onOpenSession} />
+        <PromptReferenceText text={text} onOpen={onOpenSession} />
       </div>
       {overflowing && (
         <button

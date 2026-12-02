@@ -4,22 +4,11 @@ import type { ReactNode } from 'react';
 import { DecoratorNode, type LexicalNode, type NodeKey, type SerializedLexicalNode, type Spread } from 'lexical';
 import { FileIcon, FolderIcon } from '../Icons';
 import { Tip } from './Tooltip';
+import { fileMentionLabel, fileMentionToken, type FileMentionKind } from '../../utils/fileMention';
 
-export type FileChipKind = 'file' | 'dir';
+export type FileChipKind = FileMentionKind;
 
 export type SerializedFileChipNode = Spread<{ path: string; kind: FileChipKind }, SerializedLexicalNode>;
-
-/** The wire text the CLI reads: a directory keeps its trailing slash. */
-export function fileMentionToken(path: string, kind: FileChipKind): string {
-  const target = kind === 'dir' ? `${path}/` : path;
-  return /\s/u.test(target) ? `@"${target}"` : `@${target}`;
-}
-
-/** The inline label: the name only, a directory with its trailing slash. */
-function fileChipLabel(path: string, kind: FileChipKind): string {
-  const name = path.split('/').filter(Boolean).pop() ?? path;
-  return kind === 'dir' ? `${name}/` : name;
-}
 
 /**
  * A completed `@` file or folder mention, shown as one atomic reference.
@@ -74,7 +63,7 @@ export class FileChipNode extends DecoratorNode<ReactNode> {
       <>
         <Icon className="ref-icon" aria-hidden="true" />
         <Tip text={this.__path} side="top" wide>
-          <span className="ref-label">{fileChipLabel(this.__path, this.__kind)}</span>
+          <span className="ref-label">{fileMentionLabel(this.__path, this.__kind)}</span>
         </Tip>
       </>
     );

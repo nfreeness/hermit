@@ -34,6 +34,8 @@ import {
   KEY_BACKSPACE_COMMAND,
   KEY_ENTER_COMMAND,
   PASTE_COMMAND,
+  SKIP_DOM_SELECTION_TAG,
+  $getEditor,
   type LexicalNode,
 } from 'lexical';
 import {
@@ -42,13 +44,8 @@ import {
   type SessionReference,
 } from '@hermit/protocol/session-reference';
 import { activeMentionQuery } from '../../utils/mention';
-import {
-  $createFileChipNode,
-  $isFileChipNode,
-  FileChipNode,
-  fileMentionToken,
-  type FileChipKind,
-} from './fileChipNode';
+import { fileMentionToken } from '../../utils/fileMention';
+import { $createFileChipNode, $isFileChipNode, FileChipNode, type FileChipKind } from './fileChipNode';
 import { $createSessionChipNode, $isSessionChipNode, SessionChipNode } from './sessionChipNode';
 
 /** Imperative actions the composer bar needs from the surface. */
@@ -134,6 +131,15 @@ function $replaceAll(value: string): void {
   }
   root.append(paragraph);
   root.selectEnd();
+  // A value handed in from outside (first mount, session switch, a prompt the
+  // page filled) must not take the caret. Lexical focuses the root when it
+  // applies a selection for an unfocused editor, and on a touch device that
+  // raises the software keyboard over the page the reader just opened. The
+  // internal selection is still set, so a later focus lands at the end.
+  const rootElement = $getEditor().getRootElement();
+  if (!rootElement?.contains(document.activeElement)) {
+    $addUpdateTag(SKIP_DOM_SELECTION_TAG);
+  }
 }
 
 /** The active mention at the caret, read from Lexical's current selection. */
@@ -207,7 +213,10 @@ function EditorBridge({
   const mentionPoint = useRef<MentionPoint | null>(null);
   const dismissedQuery = useRef<string | null>(null);
   const composing = useRef(false);
-  const lastFocusRequest = useRef(focusRequest ?? 0);
+  // Start at zero, not at the incoming value: a request the page made before
+  // the editor mounted (entering a conversation focuses it) still lands. A
+  // plain mount sends no request, so it does not steal the caret.
+  const lastFocusRequest = useRef(0);
 
   const reportMention = (): void => {
     const point = $readMention();
@@ -228,13 +237,6 @@ function EditorBridge({
     onMentionRef.current(dismissedQuery.current === point.query ? null : { query: point.query });
   };
 
-  const fit = (): void => {
-    const element = editor.getRootElement();
-    if (!element) return;
-    element.style.height = 'auto';
-    element.style.height = `${element.scrollHeight}px`;
-  };
-
   useEffect(() => {
     editor.setEditable(!disabled);
   }, [disabled, editor]);
@@ -249,7 +251,6 @@ function EditorBridge({
         }
         if (!composing.current) reportMention();
       });
-      requestAnimationFrame(fit);
     });
     return removeUpdate;
   }, [editor]);
@@ -348,16 +349,12 @@ function EditorBridge({
     });
   }, [editor, value]);
 
-  // A restored draft is already tall before the first keystroke.
   useEffect(() => {
-    const frame = requestAnimationFrame(fit);
-    return () => cancelAnimationFrame(frame);
-  }, [editor, value]);
-
-  useEffect(() => {
-    // The request counter starts at 0 and only a shortcut bump should focus;
-    // mounting must not steal the caret.
-    if (focusRequest === undefined || focusRequest === lastFocusRequest.current) return;
+    // The request counter starts at 0; a mount with 0 must not steal the caret.
+    if (focusRequest === undefined || focusRequest === 0 || focusRequest === lastFocusRequest.current) return;
+    // A disabled composer cannot take focus (entry usually asks before the
+    // socket and project list are ready). Wait, without consuming the request.
+    if (disabled) return;
     lastFocusRequest.current = focusRequest;
     editor.focus();
     // `editor.focus`'s own callback runs outside an active editor state in this
@@ -366,7 +363,7 @@ function EditorBridge({
       $addUpdateTag('history-merge');
       $getRoot().selectEnd();
     });
-  }, [editor, focusRequest]);
+  }, [editor, focusRequest, disabled]);
 
   useImperativeHandle(
     handleRef,

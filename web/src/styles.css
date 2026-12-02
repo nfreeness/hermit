@@ -213,6 +213,11 @@ img.brand-mark {
   text-align: inherit;
 }
 
+/* A file mention has no destination; it only keeps the composer's spacing. */
+.message-file-ref {
+  margin: 0 1px;
+}
+
 button.message-session-ref {
   cursor: pointer;
 }

@@ -9,3 +9,11 @@ export const MOBILE_QUERY = '(max-width: 860px) and (pointer: coarse)';
 export function isPhoneLayout(): boolean {
   return typeof window !== 'undefined' && window.matchMedia(MOBILE_QUERY).matches;
 }
+
+/**
+ * A touch-first pointer means a field that takes focus opens a software
+ * keyboard over the page. It is deliberately wider than `MOBILE_QUERY`: an
+ * iPad in landscape keeps the desktop layout at 1024px but still has only a
+ * touch screen, so the two questions are not the same one.
+ */
+export const TOUCH_QUERY = '(pointer: coarse)';
