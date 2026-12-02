@@ -10,12 +10,23 @@ import {
   session,
   shell,
 } from 'electron';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { CrashLoopGuard, loggedUrl, shouldReloadAfterCrash } from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, type ServerHealth } from './localServer.js';
 import { decideNotification } from './notificationPolicy.js';
-import { DEV_HOME, DEV_PORT, LOG_FILE, PORT, TOKEN_FILE, UPDATE_STATE_FILE, loginShellPath } from './paths.js';
+import {
+  DESKTOP_LOG_FILE,
+  DEV_HOME,
+  DEV_PORT,
+  LOG_DIR,
+  LOG_FILE,
+  PORT,
+  TOKEN_FILE,
+  UPDATE_STATE_FILE,
+  loginShellPath,
+} from './paths.js';
 import { createTray, refreshTray } from './tray.js';
 import { countText, setDesktopLocale, tr } from './locale.js';
 import {
@@ -103,6 +114,12 @@ const pendingMessages = new Map<number, PendingMessage[]>();
 const pageLoadFailed = new Set<BrowserWindow>();
 /** The URL each window should return to after a reload or a server restart. */
 const windowTargets = new Map<number, string>();
+/** Each window's automatic-reload budget after renderer crashes. */
+const crashGuards = new Map<number, CrashLoopGuard>();
+/** A crash dialog is up; more crashes wait for its answer instead of stacking. */
+const crashDialogs = new Set<number>();
+/** An unresponsive dialog is up for this window. */
+const unresponsiveDialogs = new Set<number>();
 
 let quitting = false;
 let tray: Electron.Tray | null = null;
@@ -391,6 +408,9 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
     pendingMessages.delete(win.id);
     pageLoadFailed.delete(win);
     windowTargets.delete(win.id);
+    crashGuards.delete(win.id);
+    crashDialogs.delete(win.id);
+    unresponsiveDialogs.delete(win.id);
   });
 
   // A load that fails while the server is down leaves a blank window. The
@@ -414,8 +434,22 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   win.webContents.on('did-start-loading', () => {
     readyWindows.delete(win.id);
   });
-  win.webContents.on('render-process-gone', () => {
+  // A dead renderer leaves a blank window. The page keeps no state the shell
+  // owns, so the recovery is another load with a fresh token; the guard keeps
+  // a page that dies on every load from turning into a reload loop.
+  win.webContents.on('render-process-gone', (_event, details) => {
     readyWindows.delete(win.id);
+    void recoverCrashedRenderer(win, details.reason, details.exitCode);
+  });
+
+  // A hung page still holds the window. Waiting sometimes recovers; otherwise
+  // the hung renderer is replaced and the crash path above loads a fresh page.
+  win.webContents.on('unresponsive', () => {
+    logShell('renderer-unresponsive', win);
+    void askAboutUnresponsive(win);
+  });
+  win.webContents.on('responsive', () => {
+    logShell('renderer-responsive', win);
   });
 }
 
@@ -454,6 +488,111 @@ async function freshUrl(raw: string): Promise<string> {
   params.delete('token');
   for (const [key, value] of params) url.searchParams.set(key, value);
   return url.toString();
+}
+
+/** A recovery load wants a fresh token; the last URL still beats nothing. */
+async function recoveryUrl(raw: string): Promise<string> {
+  try {
+    return await freshUrl(raw);
+  } catch (error) {
+    // The server may be down. `loadWindow` marks the window for the restart
+    // recovery, which loads it again once a fresh token exists.
+    console.warn('[hermit] 刷新页面地址失败', error);
+    return raw;
+  }
+}
+
+function crashGuardFor(id: number): CrashLoopGuard {
+  let guard = crashGuards.get(id);
+  if (!guard) {
+    guard = new CrashLoopGuard();
+    crashGuards.set(id, guard);
+  }
+  return guard;
+}
+
+/**
+ * Load the page again after its renderer died. Two reloads a minute come
+ * without asking; past that the window waits for the user, because a page
+ * that dies on every load is a bug, not a transient crash.
+ */
+async function recoverCrashedRenderer(win: BrowserWindow, reason: string, exitCode: number): Promise<void> {
+  if (!alive(win)) return;
+  const target = windowTargets.get(win.id) ?? win.webContents.getURL();
+  if (quitting || !shouldReloadAfterCrash(reason)) return;
+  logShell('renderer-gone', win, { reason, exitCode, url: loggedUrl(target) });
+
+  const guard = crashGuardFor(win.id);
+  if (guard.record(Date.now())) {
+    await loadWindow(win, await recoveryUrl(target));
+    return;
+  }
+  if (crashDialogs.has(win.id)) return;
+  crashDialogs.add(win.id);
+  const primary = win === primaryWindow;
+  try {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'error',
+      message: tr('dialog.rendererCrashed'),
+      detail: tr('dialog.rendererCrashedDetail', { reason, exitCode, log: DESKTOP_LOG_FILE }),
+      // Closing the primary only hides it to the tray, so the dialog cannot
+      // offer a close that would bring the same blank frame back later.
+      buttons: primary ? [tr('dialog.reload')] : [tr('dialog.reload'), tr('dialog.closeWindow')],
+      defaultId: 0,
+      cancelId: primary ? 0 : 1,
+    });
+    if (!alive(win)) return;
+    if (response !== 0) {
+      win.close();
+      return;
+    }
+    guard.reset();
+    await loadWindow(win, await recoveryUrl(target));
+  } catch (error) {
+    console.warn('[hermit] 崩溃恢复对话框失败', error);
+  } finally {
+    crashDialogs.delete(win.id);
+  }
+}
+
+/** A hung renderer cannot run a reload, so replacing it is the reload. */
+async function askAboutUnresponsive(win: BrowserWindow): Promise<void> {
+  if (unresponsiveDialogs.has(win.id)) return;
+  unresponsiveDialogs.add(win.id);
+  try {
+    const { response } = await dialog.showMessageBox(win, {
+      type: 'warning',
+      message: tr('dialog.unresponsive'),
+      detail: tr('dialog.unresponsiveDetail'),
+      buttons: [tr('dialog.wait'), tr('dialog.reload')],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (!alive(win) || response !== 1) return;
+    // The crash path above then installs a fresh page with a fresh token.
+    crashGuardFor(win.id).reset();
+    win.webContents.forcefullyCrashRenderer();
+  } catch (error) {
+    console.warn('[hermit] 无响应对话框失败', error);
+  } finally {
+    unresponsiveDialogs.delete(win.id);
+  }
+}
+
+/**
+ * One line per native-shell event in `logs/desktop.log`. macOS writes its own
+ * crash report, but nothing there says which window and URL were lost.
+ */
+function logShell(event: string, win: BrowserWindow, fields: Record<string, string | number> = {}): void {
+  const details = Object.entries(fields).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
+  const line = `${new Date().toISOString()} ${event} window=${win.id} ${details.join(' ')}`.trimEnd();
+  console.warn(`[hermit] ${line}`);
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    appendFileSync(DESKTOP_LOG_FILE, `${line}\n`);
+  } catch {
+    /* A log that cannot be written must not break the window. */
+  }
 }
 
 async function windowUrl(sessionId: string | null, fresh: boolean, focused = false): Promise<string> {

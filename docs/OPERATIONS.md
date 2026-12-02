@@ -56,6 +56,7 @@
 | `read-model.json` | 会话列表与搜索投影（可丢弃重建；旧的 `search-index.json` 不再读写） |
 | `settings-backups/` | Claude 设置写入前备份 |
 | `logs/server.log` | 桌面壳启动的 server 日志 |
+| `logs/desktop.log` | 桌面壳的渲染进程崩溃与无响应事件（URL 去掉 token） |
 | `token` | 本机令牌（0600） |
 | `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
 | `audit.log` / `audit.log.1` | 安全事件流水（0600） |

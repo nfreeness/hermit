@@ -44,6 +44,14 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.updateMockTitle': '模拟更新',
     'dialog.updateMockDetail': '开发模式不会替换应用；正式版会在这里安装 v{{version}} 并自动重启。',
     'dialog.updateMoveToApplications': '请先把 Hermit 移到“应用程序”文件夹，再安装更新。',
+    'dialog.rendererCrashed': '窗口渲染进程多次崩溃',
+    'dialog.rendererCrashedDetail':
+      '自动重新加载已暂停，避免陷入重启循环。你可以手动重新加载这个窗口。\n\n原因：{{reason}}（退出码 {{exitCode}}）\n日志：{{log}}',
+    'dialog.reload': '重新加载',
+    'dialog.closeWindow': '关闭窗口',
+    'dialog.unresponsive': '窗口没有响应',
+    'dialog.unresponsiveDetail': '页面已经停止响应。可以继续等待，或重新加载这个窗口。',
+    'dialog.wait': '继续等待',
     'dialog.cannotStart': 'Hermit 无法启动',
     'start.portInfoFailed': '无法读取端口 {{port}} 的占用信息',
     'start.tokenMismatch':
@@ -97,6 +105,14 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.updateMockDetail':
       'The dev shell never replaces itself. A release build would install v{{version}} here and relaunch.',
     'dialog.updateMoveToApplications': 'Move Hermit to the Applications folder before installing an update.',
+    'dialog.rendererCrashed': 'The window’s renderer crashed repeatedly',
+    'dialog.rendererCrashedDetail':
+      'Automatic reloading is paused to avoid a crash loop. Reload this window to try again.\n\nReason: {{reason}} (exit code {{exitCode}})\nLog: {{log}}',
+    'dialog.reload': 'Reload',
+    'dialog.closeWindow': 'Close Window',
+    'dialog.unresponsive': 'The window is not responding',
+    'dialog.unresponsiveDetail': 'The page has stopped responding. You can keep waiting, or reload this window.',
+    'dialog.wait': 'Keep Waiting',
     'dialog.cannotStart': "Hermit can't start",
     'start.portInfoFailed': 'Could not read what is using port {{port}}',
     'start.tokenMismatch':
@@ -149,6 +165,14 @@ const MESSAGES: Record<DesktopLocale, MessageTable> = {
     'dialog.updateMockTitle': '模擬更新',
     'dialog.updateMockDetail': '開發模式不會替換應用；正式版會在這裡安裝 v{{version}} 並自動重新啟動。',
     'dialog.updateMoveToApplications': '請先把 Hermit 移到「應用程式」資料夾，再安裝更新。',
+    'dialog.rendererCrashed': '視窗轉譯程序多次當機',
+    'dialog.rendererCrashedDetail':
+      '自動重新載入已暫停，避免陷入重新啟動循環。你可以手動重新載入這個視窗。\n\n原因：{{reason}}（結束代碼 {{exitCode}}）\n日誌：{{log}}',
+    'dialog.reload': '重新載入',
+    'dialog.closeWindow': '關閉視窗',
+    'dialog.unresponsive': '視窗沒有回應',
+    'dialog.unresponsiveDetail': '頁面已停止回應。可以繼續等待，或重新載入這個視窗。',
+    'dialog.wait': '繼續等待',
     'dialog.cannotStart': 'Hermit 無法啟動',
     'start.portInfoFailed': '無法讀取連接埠 {{port}} 的佔用資訊',
     'start.tokenMismatch':
