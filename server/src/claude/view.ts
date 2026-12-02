@@ -65,6 +65,14 @@ export interface ViewBoundary {
   /** The boundary row's uuid; `null` only for a malformed row. */
   uuid: string | null;
   preserved?: ViewPreserved;
+  /**
+   * How much the compaction says it discarded. A file can start at a seam
+   * whose earlier rows were never copied (a session forked from a compacted
+   * one); with the parent pointer cut to `null`, this accounting is the only
+   * evidence left that the file is a fragment.
+   */
+  droppedTokens?: number;
+  messagesSummarized?: number;
 }
 
 export interface ViewGraph {
@@ -604,6 +612,29 @@ function boundaryOrder(boundary: ViewBoundary, parents: Map<string, string | nul
 }
 
 /**
+ * Whether the file itself begins after a compaction that discarded content.
+ *
+ * A session continued from an already-compacted one is written as a new file
+ * whose oldest boundary has `parentUuid: null` and whose earlier eras were
+ * never copied. The seam walk hits that `null` and would call it a natural
+ * start, so the display silently shows a fragment. When nothing conversational
+ * precedes the oldest boundary, the boundary's own accounting is what proves
+ * rows are missing.
+ */
+function beginsInDroppedEra(graph: ViewGraph): boolean {
+  let oldest: ViewBoundary | undefined;
+  for (const boundary of graph.boundaries) {
+    if (!oldest || boundary.line < oldest.line) oldest = boundary;
+  }
+  if (!oldest) return false;
+  if (!((oldest.droppedTokens ?? 0) > 0 || (oldest.messagesSummarized ?? 0) > 0)) return false;
+  for (const row of graph.rows.values()) {
+    if (row.line < oldest.line && isUserOrAssistant(row)) return false;
+  }
+  return true;
+}
+
+/**
  * The chain is one era: `n_o` deletes everything the compaction did not keep.
  * That is the model's context, not the conversation. The transcript keeps the
  * whole conversation, so walk back through each seam: take the boundary's
@@ -864,7 +895,7 @@ export function resolveView(graph: ViewGraph, options: ViewOptions = {}): Resolv
     deletedBefore,
     zeroUsage,
     history,
-    historyTruncated: stitched.truncated,
+    historyTruncated: stitched.truncated || beginsInDroppedEra(graph),
     lastBoundaryLine,
     allParents: baseParents,
   };

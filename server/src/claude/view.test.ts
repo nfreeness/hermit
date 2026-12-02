@@ -358,6 +358,98 @@ test('a seam with no preserved segment stops the history instead of guessing', (
   assert.equal(view.historyTruncated, true);
 });
 
+test('a file that starts at a compaction seam reports its missing history', () => {
+  // A session continued from an already-compacted one copies only the current
+  // era: the boundary is the first row, its parent is `null`, and the eras
+  // before it live in the upstream file. Walking parents alone would call this
+  // a natural start, so the boundary's own accounting has to say otherwise.
+  const g = graph(
+    [
+      row('b1', null, 'system', { subtype: 'compact_boundary' }),
+      row('u1', null, 'user'),
+      row('a1', 'u1', 'assistant'),
+      row('u2', 'b1', 'user'),
+      row('a2', 'u2', 'assistant'),
+    ],
+    [{ leafUuid: 'a2', explicit: false, line: 5 }],
+    [
+      {
+        line: 1,
+        uuid: 'b1',
+        droppedTokens: 678363,
+        preserved: { headUuid: 'u1', anchorUuid: 'u1', tailUuid: 'a1', uuids: ['u1', 'a1'] },
+      },
+    ],
+  );
+  const view = resolveView(g);
+  assert.equal(view.historyTruncated, true);
+});
+
+test('a boundary that only summarized messages also reports the missing history', () => {
+  const g = graph(
+    [
+      row('b1', null, 'system', { subtype: 'compact_boundary' }),
+      row('u1', null, 'user'),
+      row('a1', 'u1', 'assistant'),
+      row('u2', 'b1', 'user'),
+      row('a2', 'u2', 'assistant'),
+    ],
+    [{ leafUuid: 'a2', explicit: false, line: 5 }],
+    [
+      {
+        line: 1,
+        uuid: 'b1',
+        messagesSummarized: 18,
+        preserved: { headUuid: 'u1', anchorUuid: 'u1', tailUuid: 'a1', uuids: ['u1', 'a1'] },
+      },
+    ],
+  );
+  assert.equal(resolveView(g).historyTruncated, true);
+});
+
+test('a compacted file with real history before the seam is not truncated', () => {
+  const g = graph(
+    [
+      row('u0', null, 'user'),
+      row('a0', 'u0', 'assistant'),
+      row('b1', null, 'system', { subtype: 'compact_boundary' }),
+      row('u2', 'b1', 'user'),
+      row('a2', 'u2', 'assistant'),
+    ],
+    [{ leafUuid: 'a2', explicit: false, line: 5 }],
+    [
+      {
+        line: 3,
+        uuid: 'b1',
+        droppedTokens: 40000,
+        preserved: { headUuid: 'u0', anchorUuid: 'u0', tailUuid: 'a0', uuids: ['u0', 'a0'] },
+      },
+    ],
+  );
+  assert.equal(resolveView(g).historyTruncated, false);
+});
+
+test('a leading seam with no discarded content is a real start', () => {
+  const g = graph(
+    [
+      row('b1', null, 'system', { subtype: 'compact_boundary' }),
+      row('u1', null, 'user'),
+      row('a1', 'u1', 'assistant'),
+      row('u2', 'b1', 'user'),
+      row('a2', 'u2', 'assistant'),
+    ],
+    [{ leafUuid: 'a2', explicit: false, line: 5 }],
+    [
+      {
+        line: 1,
+        uuid: 'b1',
+        preserved: { headUuid: 'u1', anchorUuid: 'u1', tailUuid: 'a1', uuids: ['u1', 'a1'] },
+      },
+    ],
+  );
+  assert.equal(resolveView(g).historyTruncated, false);
+});
+
 test('a preserved row the CLI already pruned does not block the walk', () => {
   const g = graph(
     [

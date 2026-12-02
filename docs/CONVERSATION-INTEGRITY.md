@@ -66,6 +66,7 @@ Claude Code 的会话文件是**追加式 DAG**：每行有 `uuid`/`parentUuid`�
 - **接缝选择**：优先取 `chain` 上最老的 boundary；CLI 不总把新纪元第一行挂到 boundary 上，此时取「写在 chain 自己那些行之前」的最新 boundary，判断时排除 preserved 行。
 - **preserved 与 rewind**：preserved 列表只要有一部分落在 `chain` 上，就以 `chain` 为准；一行都不在 `chain` 上时整段保留。
 - 缺失的 uuid 跳过；整段缺失或撞到已删除祖先 → 停止拼接并置 `historyTruncated`，列表到顶显示「更早的消息已被删除」。
+- **从压缩纪元开头的文件**：最老的 boundary 之前没有任何 user/assistant 行，而它自报丢过内容（`cumulativeDroppedTokens` 或 `messagesSummarized`）→ 同样置 `historyTruncated`。分叉复制出来的会话只复制当前纪元，boundary 的 `parentUuid` 被写成 `null`，只看父链会把它当成自然起点。
 - **重复 uuid**：首次出现优先；`buildViewGraph` 丢弃后续副本，`consumeEntry` 用 `seenUuids` 保证一行一个 item。
 - **并行工具结果**：多个 `tool_use` 的结果行挂在各自调用下，是链上的兄弟；按「父行在 `history` 里」判为活跃，否则调用永远没有结果。
 - 记账行（无 uuid 的 `last-prompt`/`mode`/`queue-operation`）不参与显示链判定，仍按文件顺序下发；分页只数对话行。

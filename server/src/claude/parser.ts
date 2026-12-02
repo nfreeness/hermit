@@ -742,10 +742,15 @@ function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
   if (graph.rows.has(uuid)) return;
 
   if (isCompactBoundary(row)) {
+    const metadata = (row.compactMetadata ?? {}) as Record<string, unknown>;
     graph.boundaries.push({
       line: entry.line,
       uuid,
       preserved: readPreserved(row),
+      ...(typeof metadata.cumulativeDroppedTokens === 'number'
+        ? { droppedTokens: metadata.cumulativeDroppedTokens }
+        : {}),
+      ...(typeof metadata.messagesSummarized === 'number' ? { messagesSummarized: metadata.messagesSummarized } : {}),
     });
   }
 
