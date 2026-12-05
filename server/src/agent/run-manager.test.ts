@@ -16,13 +16,54 @@ import test from 'node:test';
  */
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-release-mode-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
+// Keep the test off a developer's or a previous suite's real config; otherwise
+// an ambient HERMIT_CONFIG_FILE can point the prompt store at a user prompt.
+process.env.HERMIT_DATA_DIR = stateDir;
+process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 
 const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { getSessionState, setSessionModeState } = await import('../state/app-state.js');
 const { STATE_FILE, withFileLock } = await import('../config.js');
+const { registerHarness } = await import('./registry.js');
 const promptStore = new PromptStore();
+
+/* --------------------- 运行边界按后端能力拒绝 --------------------- */
+
+/*
+ * 真实的 harness 由 `index.ts` 注册；这个文件只测运行管理器，所以用假的
+ * 能力声明把两个后端放进注册表。注册必须发生在声明任何 test() 之前：
+ * 上面的顶层 await 会让出事件循环，测试运行器可能在模块求值结束前就开始
+ * 跑已注册的用例，提示词默认值那时还查不到内置项。
+ */
+const ALL_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'] as const;
+
+function declareHarness(
+  backend: 'claude-code' | 'codex',
+  features: string[],
+  permissionModes: readonly string[],
+): void {
+  registerHarness({
+    backend,
+    features,
+    builtinPrompts: [{ id: backend === 'codex' ? 'runtime_default' : 'claude_code', kind: 'none' }],
+    availability: () => ({ available: true }),
+    startRun: () => {
+      throw new Error('this test does not run a harness');
+    },
+    transcript: {} as never,
+    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+    rootReadable: () => true,
+    hasSession: () => false,
+    transcriptFile: () => null,
+    permissionModes,
+  } as never);
+}
+
+declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES);
+// Codex 的压缩已接 `thread/compact/start`；目标与编辑重发仍未接。
+declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
 
 /** These tests drive the manager directly; no harness ever starts a run. */
 const noHarness = (() => {
@@ -427,7 +468,7 @@ test('a turn is started through the injected harness', () => {
     images: [],
   });
 
-  assert.equal(result.ok, true);
+  assert.equal(result.ok, true, JSON.stringify(result));
   assert.equal(seen.length, 1);
   assert.equal(seen[0]!.runId, 'run-injected');
   assert.equal(seen[0]!.text, 'hello');
@@ -897,42 +938,6 @@ test('a pause banks the turn clock and turn_end reports the banked activity', ()
   assert.ok((end as { durationMs?: number }).durationMs! >= 7_000, 'waiting time is not activity');
   assert.equal((entry as { durationMs?: number }).durationMs, (end as { durationMs?: number }).durationMs);
 });
-
-/* --------------------- 运行边界按后端能力拒绝 --------------------- */
-
-const ALL_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'] as const;
-
-const { registerHarness } = await import('./registry.js');
-
-/**
- * 真实的 harness 由 `index.ts` 注册；这个文件只测运行管理器，所以用假的
- * 能力声明把两个后端放进注册表。起跑函数一旦被调用，就说明边界没拦住。
- */
-function declareHarness(
-  backend: 'claude-code' | 'codex',
-  features: string[],
-  permissionModes: readonly string[],
-): void {
-  registerHarness({
-    backend,
-    features,
-    builtinPrompts: [{ id: backend === 'codex' ? 'runtime_default' : 'claude_code', kind: 'none' }],
-    availability: () => ({ available: true }),
-    startRun: () => {
-      throw new Error('this test does not run a harness');
-    },
-    transcript: {} as never,
-    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
-    rootReadable: () => true,
-    hasSession: () => false,
-    transcriptFile: () => null,
-    permissionModes,
-  } as never);
-}
-
-declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES);
-// Codex 的压缩已接 `thread/compact/start`；目标与编辑重发仍未接。
-declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
 
 type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
 
