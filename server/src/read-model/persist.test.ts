@@ -45,6 +45,7 @@ function snapshot() {
         's1',
         {
           id: 's1',
+          backend: 'claude-code' as const,
           file: '/tmp/s1.jsonl',
           key: '1:1',
           summary: summary('s1', '/tmp/a'),
@@ -64,6 +65,7 @@ function snapshot() {
         's2',
         {
           id: 's2',
+          backend: 'claude-code' as const,
           file: '/tmp/s2.jsonl',
           key: '2:2',
           summary: summary('s2', '/tmp/b'),
@@ -114,6 +116,7 @@ test('malformed units and sessions are dropped individually', () => {
         good: {
           key: '1:1',
           file: '/tmp/good.jsonl',
+          backend: 'claude-code',
           substantive: true,
           summary: summary('good', '/tmp/a'),
         },

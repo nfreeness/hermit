@@ -21,6 +21,8 @@ interface Props<T extends string> {
   label: string;
   /** Denser padding for tabs that sit inside a card header. */
   small?: boolean;
+  /** One step up, for a page toolbar that opens a page without a heading. */
+  large?: boolean;
 }
 
 /**
@@ -28,7 +30,14 @@ interface Props<T extends string> {
  * to the active tab, so switching reads as movement instead of a background
  * blinking between cells. Every tab strip in the app renders through it.
  */
-export function SegmentedTabs<T extends string>({ items, value, onChange, label, small = false }: Props<T>) {
+export function SegmentedTabs<T extends string>({
+  items,
+  value,
+  onChange,
+  label,
+  small = false,
+  large = false,
+}: Props<T>) {
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const buttons = useRef(new Map<T, HTMLButtonElement>());
   // Only a real tab change should move the strip; data refreshes recreate
@@ -103,7 +112,7 @@ export function SegmentedTabs<T extends string>({ items, value, onChange, label,
   return (
     <div
       ref={wrapRef}
-      className={`hm-segmented hm-scroll-hidden ${small ? 'small' : ''} ${interactive ? 'interactive' : ''}`}
+      className={`hm-segmented hm-scroll-hidden ${small ? 'small' : ''} ${large ? 'large' : ''} ${interactive ? 'interactive' : ''}`}
       role="tablist"
       aria-label={label}
     >

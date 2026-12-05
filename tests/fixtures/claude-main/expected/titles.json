@@ -1,0 +1,48 @@
+[
+  {
+    "invocation": {
+      "name": "humanizer",
+      "args": "检查文案"
+    },
+    "seed": "humanizer 检查文案"
+  },
+  {
+    "invocation": {
+      "name": "humanizer",
+      "args": ""
+    },
+    "seed": "humanizer skill"
+  },
+  {
+    "invocation": {
+      "name": "model",
+      "args": "high"
+    },
+    "seed": null
+  },
+  {
+    "invocation": {
+      "name": "abc",
+      "args": "x"
+    },
+    "seed": null
+  },
+  {
+    "invocation": {
+      "name": "humanizer",
+      "args": "检查文案"
+    },
+    "seed": "humanizer 检查文案"
+  },
+  {
+    "invocation": null,
+    "seed": null
+  },
+  {
+    "invocation": {
+      "name": "humanizer",
+      "args": "多行 参数"
+    },
+    "seed": "humanizer 多行 参数"
+  }
+]

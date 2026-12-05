@@ -110,7 +110,7 @@
 
 .head-title {
   font-size: 14px;
-  font-weight: 620;
+  font-weight: 500;
   letter-spacing: -0.012em;
   max-width: min(40vw, 520px);
   overflow: hidden;
@@ -131,7 +131,7 @@
   color: var(--text-primary);
   font-family: inherit;
   font-size: 14px;
-  font-weight: 620;
+  font-weight: 500;
   letter-spacing: -0.012em;
 }
 
@@ -141,6 +141,8 @@
 }
 
 .head-right {
+  display: flex;
+  align-items: center;
   /* Keeps the controls at the right edge when there is no title to push them. */
   margin-left: auto;
   gap: 5px;
@@ -195,6 +197,8 @@
 /* ------------------------------- transcript ------------------------------ */
 
 .messages {
+  flex: 1;
+  overflow-y: auto;
   position: relative;
   /* The dock floats over the transcript, so the scroll content reserves the
      measured dock height. Inline gutters match the composer's padding, and the
@@ -216,6 +220,8 @@
 }
 
 .message-list {
+  display: flex;
+  flex-direction: column;
   max-width: var(--chat-column-width);
   margin: 0 auto;
   gap: 17px;
@@ -690,7 +696,7 @@
   overflow: hidden;
   color: var(--text-primary);
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
   line-height: 1.45;
 }
 
@@ -741,9 +747,17 @@
 
 .user-bubble {
   max-width: 100%;
+  padding: var(--bubble-padding, 9px 13px);
+  border-radius: var(--bubble-radius);
+  background: var(--bubble-bg, var(--bubble));
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.55;
 }
 
 .assistant-body {
+  display: flex;
+  flex-direction: column;
   gap: 9px;
 }
 
@@ -778,6 +792,14 @@
   gap: 6px;
   line-height: 1.4;
   padding: 6px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+  background: var(--bg-subtle);
+  border: var(--line-width) solid var(--border);
+  /* Not a pill: a notice can wrap onto several lines on a phone, and a 9999px
+     radius turns the ends into semicircles — the bar visibly "deforms" with
+     the text. A fixed surface radius keeps every notice the same shape. */
+  border-radius: var(--radius-surface);
 }
 
 .notice-success {
@@ -1867,6 +1889,9 @@
   /* Long provider/model names ellipsize instead of squeezing the send pair. */
   max-width: 100%;
   min-width: 0;
+  /* The mark, model name, effort suffix and chevron are one line: they share
+     the chip's vertical centre whatever their own box heights are. */
+  align-items: center;
 }
 
 .model-label {
@@ -1879,6 +1904,16 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The runtime mark is an identity note, not part of the model name: the chip
+   uses the brand mark, so Claude and Codex keep their own fill; a runtime with
+   no mark falls back to the muted tier so the choice stays the strongest text
+   in the chip. The chip only centres the mark's box on the line box (the
+   shared flex rule above). No pixel nudge here: the anchor must not move with
+   a label's descenders. */
+.model-chip .engine-mark {
+  color: var(--muted);
 }
 
 /* The effort suffix is a fixed-width tag next to the truncating model name:
@@ -1903,81 +1938,405 @@
   animation: pop-in 0.13s ease-out;
 }
 
-/* Only the options scroll. The search field and the effort entry keep their
-   place, so a long model list never hides the controls that narrow it. The
-   shared panel rule makes direct children `flex: 0 0 auto` so rows keep their
-   height; this row wrapper must be allowed to shrink below its content or the
-   footer gets pushed out of the capped panel. */
-.model-popover > .model-popover-scroll {
+/*
+ * The model picker: identity tabs and the prompt entry share one header, the
+ * model rows are the only scrolling area, and the effort control stays pinned
+ * to the bottom. Height changes only inside the list, so choosing a model does
+ * not move the footer under the pointer.
+ */
+.model-popover.model-picker {
+  width: 344px;
+  padding: 0;
+  gap: 0;
+}
+
+.model-picker-head {
   display: flex;
-  flex-direction: column;
-  flex: 0 1 auto;
-  gap: var(--menu-gap);
-  min-height: 0;
-  overflow-y: auto;
+  align-items: center;
+  gap: 6px;
+  min-height: 40px;
+  padding: 6px 8px;
+  border-bottom: var(--line-width) solid var(--border-default);
 }
 
-.model-search {
-  padding: 0 var(--menu-inline-inset) 4px;
-}
-
-.model-search input {
-  width: 100%;
-  height: 28px;
-  padding: 0 8px;
-  border: var(--line-width) solid var(--border);
-  border-radius: var(--radius-control);
-  outline: 0;
-  background: var(--bg-subtle);
-  font-size: 12px;
-}
-
-.model-search input:focus {
-  border-color: var(--accent);
-}
-
-.model-option > svg {
+/* The runtime strip is the shared segmented control; the header only gives it
+   a slot so the prompt entry keeps the rest of the row. */
+.model-picker-head .hm-segmented {
   flex: 0 0 auto;
 }
 
-.model-effort-entry {
-  margin-top: 2px;
+.model-picker-more {
+  display: grid;
+  place-items: center;
+  flex: 0 0 auto;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
 }
 
-.model-effort-label {
-  /* The label never shrinks: a long value ellipsizes instead of squeezing the
-     field name out of the row. */
-  flex: 1 0 auto;
+.model-picker-more:hover {
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+}
+
+/* The prompt entry takes the rest of the header and shows the field name plus
+   its current value; the arrow says it opens a list. */
+.model-picker-prompt {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: right;
+}
+
+/* Field names are one tier across the picker: the prompt entry, the search
+   hint, and the effort label share the same muted small text, so the value
+   next to each of them reads as the content. */
+.model-picker-prompt-label,
+.model-picker .model-search input::placeholder,
+.model-picker-effort-label {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
+/* The field name never shrinks: a long prompt name ellipsizes instead. */
+.model-picker-prompt-label {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+button.model-picker-prompt:hover {
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+}
+
+.model-picker-prompt.is-readonly {
+  cursor: default;
+}
+
+/* Values are the other tier: current model name, prompt name, effort level all
+   use the row text size and colour. */
+.model-picker-prompt-value {
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-picker-prompt-icon {
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.model-picker .model-search {
+  padding: 6px 8px 0;
+}
+
+.model-picker .model-search input {
+  width: 100%;
+  height: 30px;
+  /* The search line reads as the first row of the list: no field chrome, and
+     its text starts at the same inset as the model names below. */
+  padding: 0 4px;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+}
+
+/* The list is the only part that gives up height: on a short viewport it
+   shrinks so the effort control below it stays visible. */
+.model-popover .model-picker-list {
+  flex: 0 1 224px;
+  min-height: 0;
+  padding: 4px 6px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.model-picker-list .model-option {
+  padding-right: 6px;
+  padding-left: 6px;
+}
+
+/* Capability loading keeps the list's footprint: three row-shaped
+   placeholders until the runtime answers. */
+.model-skeleton-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 6px;
+}
+
+.model-skeleton-row span {
+  height: 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+}
+
+.model-skeleton-row span:last-child {
+  width: 62%;
+  height: 9px;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .model-skeleton-row span {
+    animation: model-skeleton-pulse 1.2s ease-in-out infinite;
+  }
+}
+
+@keyframes model-skeleton-pulse {
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.model-popover .model-picker-effort {
+  /* One height for every control kind: switching harness or model must not
+     resize the panel under the pointer. The footer never shrinks; the list
+     above it gives up height first. */
+  flex: 0 0 auto;
+  min-height: 80px;
+  padding: 8px 12px 10px;
+  border-top: var(--line-width) solid var(--border-default);
+  /* The list clips at a fixed height; an opaque footer keeps the half row
+     above it from reading as part of the effort control. */
+  background: var(--surface-elevated);
+}
+
+.model-picker-effort-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 20px;
+  margin-bottom: 6px;
+}
+
+.model-picker-effort-label {
+  flex: 0 0 auto;
+}
+
+.model-picker-effort-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  color: var(--text-primary);
+  font-size: var(--text-md);
+}
+
+.model-picker-effort-value-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.model-picker-effort-info {
+  display: inline-flex;
+  flex: 0 0 auto;
+  color: var(--muted);
+}
+
+.model-picker-effort .hm-segmented {
+  display: flex;
+}
+
+.model-picker-effort .hm-segmented-item {
+  flex: 1;
+  justify-content: center;
+  padding: 0 6px;
+}
+
+.model-picker-slider {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding-top: 2px;
+}
+
+/* A taller rail and thumb than the shared range control: this is the picker's
+   last control, so it can carry a wider touch target and visible step dots.
+   The covered part of the rail fills with the accent; the thumb's step dot is
+   hidden, while dots on the filled side stay faintly visible. */
+.model-picker-slider .hm-range {
+  height: 24px;
+}
+
+.model-picker-slider .hm-range::-webkit-slider-runnable-track {
+  height: 10px;
+  background: linear-gradient(
+    to right,
+    var(--accent) var(--range-fill),
+    var(--surface-chip) var(--range-fill)
+  );
+}
+
+.model-picker-slider .hm-range::-moz-range-track {
+  height: 10px;
+  background: var(--surface-chip);
+}
+
+.model-picker-slider .hm-range::-moz-range-progress {
+  height: 10px;
+  background: var(--accent);
+}
+
+.model-picker-slider .hm-range::-webkit-slider-thumb {
+  width: 20px;
+  height: 20px;
+  margin-top: -5px;
+}
+
+.model-picker-slider .hm-range::-moz-range-thumb {
+  width: 20px;
+  height: 20px;
+}
+
+/* Step dots sit under the thumb's centre line, inset by the thumb radius so
+   each dot lines up with the level the thumb stops at. */
+.model-picker-slider-dots {
+  position: absolute;
+  top: 14px;
+  right: 10px;
+  left: 10px;
+  display: flex;
+  justify-content: space-between;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.model-picker-slider-dots span {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--text-tertiary);
+  opacity: 0.55;
+}
+
+/* The thumb covers the current step; rendering its dot too would show through
+   the thumb's translucent surface. */
+.model-picker-slider-dots span.current {
+  visibility: hidden;
+}
+
+.model-picker-slider-dots span.on {
+  background: var(--accent-cta-fg);
+  opacity: 0.6;
+}
+
+.model-picker-sub {
+  display: flex;
+  flex-direction: column;
+  gap: var(--menu-gap);
+  max-height: 350px;
+  padding: 6px;
+  overflow-y: auto;
+}
+
+.model-picker-back {
+  display: flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 3px;
+  height: 26px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+}
+
+.model-picker-back:hover {
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+}
+
+.model-picker-group {
+  padding: 6px 6px 2px;
+  color: var(--text-tertiary);
+  font-size: var(--text-xs);
+  font-weight: 500;
+}
+
+.model-picker-sub .model-option {
+  padding-right: 6px;
+  padding-left: 6px;
+}
+
+.model-picker-sub .model-option > .engine-mark {
+  flex: 0 0 auto;
+}
+
+.model-picker-sub .model-option > svg {
+  flex: 0 0 auto;
 }
 
 .model-popover-divider {
   height: var(--line-width);
-  /* Inset to the shared text column, not the hover fill, so the rule lines up
-     with the labels above and below it. */
   margin: 4px var(--menu-inline-inset);
   background: var(--border-default);
 }
 
-.model-effort-value {
-  flex: 0 1 auto;
+.model-picker-harness-row {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.model-picker-harness-row .model-option {
+  flex: 1;
   min-width: 0;
-  color: var(--text-secondary);
-  font-size: var(--text-md);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
-.model-effort-chevron {
+.model-picker-pin {
+  display: grid;
+  place-items: center;
   flex: 0 0 auto;
-  color: var(--text-secondary);
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--muted);
 }
 
-.model-effort-note {
-  padding: 6px var(--menu-inline-inset) 4px;
-  font-size: 10.8px;
-  line-height: 1.45;
-  color: var(--muted);
+.model-picker-pin:hover {
+  background: var(--surface-hover-soft);
+  color: var(--text-primary);
+}
+
+.model-picker-pin.on {
+  color: var(--accent);
+}
+
+/* A model or prompt that left its list keeps its last printed name and is
+   marked as unavailable; the raw id is never the label. */
+.model-invalid {
+  flex: 0 0 auto;
+  color: var(--danger);
+  font-size: 10px;
+  white-space: nowrap;
 }
 
 .model-popover .empty-hint {
@@ -1994,14 +2353,16 @@
 
 .composer-drop {
   position: absolute;
-  inset: 3px;
+  /* Cover the card edge to edge. The radius is the card's own, so a change to
+     the composer size or `--composer-radius` moves this frame with it. */
+  inset: 0;
   z-index: 45;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
   border: 1.5px dashed var(--accent);
-  border-radius: var(--radius-surface);
+  border-radius: inherit;
   background: color-mix(in srgb, var(--card) 88%, transparent);
   color: var(--accent-text);
   font-size: 12.5px;
@@ -2149,6 +2510,22 @@
   margin-top: 10px;
   padding-top: 10px;
   border-top: var(--line-width) solid var(--border-default);
+}
+
+/* A client-side plan approval is one sentence, not the plan itself: the
+   transcript already holds the plan card, so this body stays a summary. */
+.approval-handoff-body {
+  margin-top: 8px;
+  font-size: var(--text-base);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.approval-handoff-error {
+  margin-top: 8px;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--danger);
 }
 
 .approval-condition {
@@ -2733,4 +3110,203 @@
 
 .user-edit-btn:disabled {
   opacity: 0.6;
+}
+
+/* --------------------------- message pieces ----------------------------- */
+.message-user {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* A reference reads as a link in both the composer and a sent bubble: one
+   icon plus the name, no chip chrome. The icon names the kind (session, file,
+   folder); only the sent session reference is a button. */
+.ref {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.25em;
+  max-width: 100%;
+  color: var(--link);
+  font: inherit;
+  line-height: inherit;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
+.ref-icon {
+  flex: none;
+  align-self: center;
+  width: 1em;
+  height: 1em;
+}
+
+.ref-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.message-session-ref {
+  margin: 0 1px;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: inherit;
+}
+
+/* A file mention has no destination; it only keeps the composer's spacing. */
+.message-file-ref {
+  margin: 0 1px;
+}
+
+button.message-session-ref {
+  cursor: default;
+}
+
+/* Hover is a spaced underline on the title only, not the browser's solid one. */
+button.message-session-ref:hover .ref-label {
+  text-decoration: underline dotted currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.3em;
+}
+
+.user-bubble-content.collapsed {
+  max-height: 400px;
+  overflow: hidden;
+}
+
+/* Only a bubble that actually got cut fades out; short messages stay solid.
+   Masking by alpha reveals whatever background sits behind, so both themes
+   stay correct and no interpolation band shows up over the bubble color. */
+.user-bubble-content.is-clipped {
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+  mask-image: linear-gradient(
+    to bottom,
+    #000 calc(100% - 28px),
+    transparent 100%
+  );
+}
+
+.bubble-more {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 6px;
+  padding: 1px 4px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  font-weight: 500;
+  line-height: 20px;
+  transition: color var(--motion-fast) var(--motion-ease-out);
+}
+
+.bubble-more:hover {
+  color: var(--text-primary);
+}
+
+/* The tool-row error ink is shared by tool bodies, notices and files. */
+.error-text {
+  color: var(--danger);
+}
+
+.notice-error {
+  color: var(--danger);
+  background: var(--danger-soft);
+  border-color: color-mix(in srgb, var(--danger) 25%, transparent);
+}
+
+/* ------------------------------- welcome -------------------------------- */
+
+.welcome {
+  max-width: 520px;
+  margin: 10vh auto 0;
+  text-align: center;
+  padding: 0 20px;
+}
+
+.welcome-icon {
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-surface);
+  background: var(--accent-soft);
+  color: var(--accent);
+  display: grid;
+  place-items: center;
+  margin: 0 auto 16px;
+}
+
+img.welcome-icon {
+  background: none;
+  object-fit: contain;
+}
+
+.welcome h1 {
+  font-size: 21px;
+  margin: 0 0 8px;
+  letter-spacing: -0.02em;
+}
+
+.welcome p {
+  font-size: 13.5px;
+  color: var(--muted);
+  line-height: 1.65;
+  margin: 0 0 20px;
+}
+
+/* -------------------------- transcript hints ---------------------------- */
+
+.center-hint {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 13px;
+  margin-top: 12vh;
+}
+
+/* A chunk that never arrived: the retry sits under the message. */
+.center-hint.is-error {
+  flex-direction: column;
+}
+
+/* The transcript's own page loader: a chip over the top of the pane while an
+   older page is in flight. It sits outside the scroll content, so appearing and
+   disappearing never changes the list's height or scroll position. */
+.older-loading {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  pointer-events: none;
+  /* Prefetched pages normally land within a few tens of milliseconds; fading
+     in only after 200ms keeps those loads from flashing a chip. */
+  animation: older-loading-in 120ms ease-out 200ms both;
+}
+
+@keyframes older-loading-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
 }

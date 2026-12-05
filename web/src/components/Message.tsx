@@ -1,6 +1,17 @@
 import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Block, FoldedReplies, ImageRef, Item, TimelineDetail, TurnChanges, TurnFileDiff } from '@hermit/protocol';
+import type {
+  AgentBackend,
+  AgentBackendInfo,
+  Block,
+  FoldedReplies,
+  ImageRef,
+  Item,
+  TimelineDetail,
+  TurnChanges,
+  TurnFileDiff,
+} from '@hermit/protocol';
 import { imageUrl } from '../api';
+import { supportsFeature } from '../utils/backend';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
 import { CheckIcon, ChevronDown, ChevronRight, CopyIcon, PencilIcon, QuestionIcon, SplitIcon, XIcon } from './Icons';
@@ -84,6 +95,8 @@ export const MessageItem = memo(function MessageItem({
   onPreviewFile,
   onEditResend,
   onUsePrompt,
+  backends = null,
+  backend = null,
   hideMeta = false,
   revealed = false,
   followUpText,
@@ -95,6 +108,10 @@ export const MessageItem = memo(function MessageItem({
   onEditResend?: (item: Extract<Item, { kind: 'user' }>, text: string, images: ImageRef[]) => void;
   /** Fill the composer without sending; used by wrap-up `{label}` actions. */
   onUsePrompt?: (text: string) => void;
+  /** The runtimes this server declared; edit-resend follows its capability. */
+  backends?: readonly AgentBackendInfo[] | null;
+  /** The runtime that owns the session this row is in. */
+  backend?: AgentBackend | null;
   /** Open a conversation named by a session mention in this message. */
   onOpenSession?: SessionOpenHandler;
   /** The next user message; a wrap-up uses it to lock its options. */
@@ -120,6 +137,10 @@ export const MessageItem = memo(function MessageItem({
   const [draftImages, setDraftImages] = useState<ImageRef[]>([]);
   const editRef = useRef<HTMLTextAreaElement>(null);
   const time = formatMessageTime(item.timestamp);
+  // Editing a message re-runs it as a new branch. A runtime that does not
+  // declare `editResend` rejects the request, so the entry must not appear;
+  // an unknown list keeps the Claude Code baseline.
+  const canEditResend = Boolean(onEditResend) && supportsFeature(backends, backend, 'editResend');
 
   // Autofocus with the caret at the end, and grow the textarea to fit its
   // content; the CSS max-height caps it and hands overflow to scrolling.
@@ -143,7 +164,7 @@ export const MessageItem = memo(function MessageItem({
 
   if (item.kind === 'user') {
     if (editing) {
-      const canSend = Boolean(item.parentId) && draft.trim().length > 0;
+      const canSend = Boolean(item.parentId ?? item.editTurnId) && draft.trim().length > 0;
       const send = () => {
         if (!canSend) return;
         onEditResend?.(item, draft.trim(), draftImages);
@@ -231,7 +252,7 @@ export const MessageItem = memo(function MessageItem({
             </div>
           )}
           {item.text && <UserBubble text={item.text} onOpenSession={onOpenSession} />}
-          {!hideMeta && (time || item.text || onEditResend) && (
+          {!hideMeta && (time || item.text || canEditResend) && (
             <div className="message-footer">
               {time && (
                 <time className="message-time" dateTime={item.timestamp ?? undefined}>
@@ -258,12 +279,12 @@ export const MessageItem = memo(function MessageItem({
                     </button>
                   </TipItem>
                 )}
-                {onEditResend && (
+                {canEditResend && (
                   <TipItem text={t`编辑`} side="top">
                     <button
                       className="message-action"
                       aria-label={t`编辑`}
-                      disabled={!item.parentId}
+                      disabled={!item.parentId && !item.editTurnId}
                       onClick={() => {
                         setDraft(item.text);
                         setDraftImages(item.images ?? []);
@@ -1028,7 +1049,10 @@ function Elapsed({
     : activeMs !== undefined
       ? activeMs + (activeAt !== undefined ? Math.max(0, now - activeAt) : 0)
       : Math.max(0, now - (startMs ?? now));
-  const label = formatWorked(ms);
+  // A clock with a known origin reads `1s` from its first frame; only a turn
+  // whose start the server never named stays blank rather than inventing one.
+  const known = activeMs !== undefined || startMs !== null;
+  const label = formatWorked(active && known ? Math.max(1, ms) : ms);
   if (!label) return null;
   return <span className="message-worked">{label}</span>;
 }

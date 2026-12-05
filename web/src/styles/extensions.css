@@ -21,17 +21,90 @@
   padding: 14px var(--chat-gutter) 10px;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 16px;
 }
 
+/* The search and the module's refresh are one tool group: both act on the
+   module page below, so the button sits against the field instead of at the
+   far edge of the toolbar. */
+.ext-topbar-tools {
+  margin-left: auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .ext-topbar-search {
-  flex: 0 1 320px;
+  flex: 0 0 240px;
   min-width: 160px;
 }
 
 .ext-topbar-search .ext-search {
   width: 100%;
+}
+
+/* Manual refresh is per module; it sits beside the search so a module page
+   never grows its own toolbar for it. It matches the 34px toolbar controls. */
+.ext-topbar-refresh {
+  flex: none;
+  width: 34px;
+  height: 34px;
+}
+
+/* A manual scan keeps the icon turning until its answer lands; the button is
+   disabled meanwhile, so the motion is the progress cue. */
+.ext-spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* The refresh button keeps its slot before the module resolves, so the tool
+   group does not shift when the first snapshot lands. */
+.ext-refresh-empty,
+.ext-head-btn-empty {
+  visibility: hidden;
+}
+
+/* The module tabs before the snapshot names them, sized like the strip they
+   become. */
+.ext-tabs-skeleton {
+  pointer-events: none;
+}
+
+/* A phone's tab strip stretches its tabs evenly. */
+@media (max-width: 860px) and (pointer: coarse) {
+  .ext-tabs-skeleton {
+    width: 100%;
+  }
+
+  .ext-tabs-skeleton > .hm-skeleton {
+    flex: 1 1 0;
+  }
+}
+
+/* The body before the first snapshot: the module's own shape, not a spinner. */
+.ext-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 30px;
+}
+
+.ext-skeleton .ext-row-card {
+  pointer-events: none;
+}
+
+.ext-skeleton .ext-row-card:hover {
+  background: transparent;
+}
+
+/* Row-level read failures under the module-wide error hint; the paths are
+   often long, so let them wrap instead of widening the page. */
+.ext-issues {
+  margin: 6px 0 0;
+  padding-left: 18px;
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 /* The shared tag carries list spacing; inside these flex layouts the gap
@@ -51,6 +124,44 @@
   width: min(1180px, 100%);
   margin: 0 auto;
   padding: 0 var(--chat-gutter) 10px;
+}
+
+/* The tool count is the only thing the row carries; the catalog itself opens
+   in a dialog so one server with a hundred tools does not stretch the list. */
+.ext-mcp-tools {
+  align-self: flex-start;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.ext-mcp-tools:hover {
+  color: var(--text-primary);
+  text-decoration: underline;
+}
+
+.ext-mcp-tool-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.ext-mcp-tool-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 2px 0;
+}
+
+.ext-mcp-tool-list code {
+  padding: 2px 6px;
+  border-radius: var(--radius-control);
+  background: var(--surface-hover);
+  color: var(--text-tertiary);
+  font-family: var(--mono);
+  font-size: 11.5px;
 }
 
 /* -------------------------------- page ---------------------------------- */
@@ -74,33 +185,6 @@
   display: flex;
   flex-direction: column;
   gap: 30px;
-}
-
-.ext-page-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  padding: 2px 0 4px;
-}
-
-.ext-page-head-text {
-  min-width: 0;
-}
-
-.ext-page-head h1 {
-  margin: 0;
-  color: var(--text-primary);
-  font-size: var(--text-title);
-  font-weight: 620;
-  letter-spacing: -0.02em;
-}
-
-.ext-page-head p {
-  margin: 6px 0 0;
-  color: var(--text-secondary);
-  font-size: var(--text-sm);
-  line-height: 1.5;
 }
 
 /* ------------------------------ toolbars -------------------------------- */
@@ -187,7 +271,7 @@
   margin-bottom: 6px;
   color: var(--text-primary);
   font-size: 15px;
-  font-weight: 550;
+  font-weight: 600;
 }
 
 .ext-empty p {
@@ -212,7 +296,7 @@
 
 .ext-path {
   color: var(--text-tertiary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-family: var(--mono);
   font-size: 12px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -233,33 +317,42 @@
   background: var(--surface-elevated-soft);
 }
 
-/* ------------------------------- plugins -------------------------------- */
-
-.ext-plugin-grid {
+/* ---------------------------- module rows ------------------------------- */
+/* Plugins and skills are the same row: glyph, name with badges, a one-line
+   description, one control. The row's content sits on the section grid; the
+   hover surface bleeds outward instead of pushing the content in. */
+.ext-row-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+  /* The rows' content sits 10px inside their hover surface, so the column
+     gap carries both that inset and the visible space between cards. */
+  row-gap: 12px;
+  column-gap: 40px;
 }
 
-.ext-plugin-card {
+/* A group with one row gets the full width: a lone half-width card reads as
+   a missing neighbour rather than a list item. */
+.ext-section.is-single .ext-row-grid {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.ext-row-card {
   position: relative;
   display: flex;
-  flex-direction: column;
+  align-items: center;
   gap: 10px;
   min-width: 0;
-  padding: 14px;
-  border: var(--line-width) solid var(--border-default);
+  margin: 0 -10px;
+  padding: 14px 10px;
   border-radius: var(--radius-surface);
-  background: var(--surface-elevated);
-  cursor: pointer;
-  transition:
-    background var(--motion-fast) var(--motion-ease-move),
-    border-color var(--motion-fast) var(--motion-ease-move);
+  background: transparent;
+  cursor: default;
+  transition: background var(--motion-fast) var(--motion-ease-move);
 }
 
-/* A real button covers the card so the whole surface opens the dialog while
+/* A real button covers the row so the whole surface opens the detail while
    the switch stays a separate, nested control. */
-.ext-plugin-open {
+.ext-row-card-open {
   position: absolute;
   inset: 0;
   z-index: 1;
@@ -267,116 +360,163 @@
   border: 0;
   border-radius: inherit;
   background: transparent;
-  cursor: pointer;
+  cursor: default;
 }
 
-.ext-plugin-open:focus-visible {
+.ext-row-card-open:focus-visible {
   outline: 1px solid var(--focus-ring);
   outline-offset: -2px;
 }
 
-.ext-plugin-card:hover {
+.ext-row-card:hover {
   background: var(--surface-hover-soft);
 }
 
-.ext-plugin-card.is-off .ext-plugin-card-head,
-.ext-plugin-card.is-off .ext-plugin-desc,
-.ext-plugin-card.is-off .ext-plugin-foot {
-  opacity: 0.62;
-}
-
-.ext-plugin-card-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  min-width: 0;
-}
-
-.ext-plugin-glyph {
+.ext-row-glyph {
   flex: 0 0 auto;
   width: 32px;
   height: 32px;
   display: grid;
   place-items: center;
+  border: var(--line-width) solid var(--border-default);
   border-radius: var(--radius-control);
-  background: var(--surface-elevated-soft);
+  background: var(--bg);
   color: var(--text-secondary);
-  font-size: 14px;
-  font-weight: 600;
 }
 
-.ext-plugin-ident {
+/* The row wrapper draws the frame; the plugin's logo layer fills it. */
+.ext-plugin-glyph {
+  width: 100%;
+  height: 100%;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+}
+
+/* Plugin logos fill the glyph; their theme swap is below. */
+.ext-plugin-glyph.has-icon {
+  overflow: hidden;
+}
+
+.ext-plugin-glyph img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.ext-plugin-icon-dark {
+  display: none;
+}
+
+/* Only a plugin that ships a dark logo swaps; a light-only logo stays. */
+:root[data-theme='dark'] .ext-plugin-glyph.has-dark .ext-plugin-icon-light {
+  display: none;
+}
+
+:root[data-theme='dark'] .ext-plugin-glyph.has-dark .ext-plugin-icon-dark {
+  display: block;
+}
+
+/* A light image that failed falls back to the dark one, and the reverse. */
+.ext-plugin-glyph.light-failed .ext-plugin-icon-dark {
+  display: block;
+}
+
+:root[data-theme='dark'] .ext-plugin-glyph.has-dark.dark-failed .ext-plugin-icon-light {
+  display: block;
+}
+
+:root[data-theme='dark'] .ext-plugin-glyph.has-dark.dark-failed .ext-plugin-icon-dark {
+  display: none;
+}
+
+.ext-row-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* Keep the truncated text off the control it would otherwise touch. */
+  padding-right: 10px;
 }
 
-.ext-plugin-ident h4 {
-  margin: 0;
+.ext-row-title {
   display: flex;
   align-items: baseline;
   gap: 6px;
   min-width: 0;
-  font-size: 14.5px;
-  font-weight: 560;
 }
 
-.ext-plugin-name {
+.ext-row-title h4 {
+  margin: 0;
+  display: flex;
+  min-width: 0;
+  font-size: 14.5px;
+  font-weight: 600;
+}
+
+/* Version and kind tags keep their width when the name ellipsizes. */
+.ext-row-title > :not(h4) {
+  flex: 0 0 auto;
+}
+
+.ext-row-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.ext-plugin-ident > span {
-  display: flex;
-  align-items: baseline;
-  gap: 6px;
+/* The description is one line: a block so the text node itself can ellipsize
+   (text-overflow does not reach through a flex container's anonymous item). */
+.ext-row-desc {
+  display: block;
+  margin: 0;
   overflow: hidden;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ext-row-side {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Only the interactive control rises above the whole-row open button; a plain
+   state word stays under it so clicking the word opens the detail too. */
+.ext-row-side .hm-switch,
+.ext-row-state-button {
+  position: relative;
+  z-index: 2;
+}
+
+/* The tooltip needs a native wrapper; it hugs the switch and keeps the flex
+   row's alignment. */
+.ext-toggle-tip {
+  display: inline-flex;
+}
+
+/* Read-only rows have no switch, so the state has to be a word. */
+.ext-row-state {
   color: var(--text-tertiary);
   font-size: 12px;
   white-space: nowrap;
 }
 
-.ext-plugin-ident > span .ext-version {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.ext-plugin-control {
-  position: relative;
-  z-index: 2;
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-}
-
-.ext-plugin-desc {
-  margin: 0;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 3;
-  overflow: hidden;
-  color: var(--text-secondary);
-  font-size: 12.5px;
-  line-height: 1.5;
-}
-
-.ext-plugin-foot {
-  display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: auto;
-}
-
-/* Install scope, copy count and the layer that owns the switch. */
-.ext-plugin-tags {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 4px;
+/* Claude skills carry an override tier instead of a switch; the state word
+   is the way into the detail. */
+.ext-row-state-button {
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
 }
 
 /* The plugin detail has less to say than a skill preview; a narrower card
@@ -452,127 +592,49 @@
   white-space: nowrap;
 }
 
-/* -------------------------------- skills -------------------------------- */
-
-.ext-skill-card-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
-  gap: 12px;
-}
-
-/* A group with one skill gets the full row: a lone half-width card reads as a
-   missing neighbour rather than a list item. */
-.ext-section.is-single .ext-skill-card-grid {
-  grid-template-columns: minmax(0, 1fr);
-}
-
-.ext-skill-card {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  min-width: 0;
-  min-height: 84px;
-  padding: 16px 18px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-surface);
-  background: var(--surface-elevated);
-  transition:
-    background var(--motion-fast) var(--motion-ease-move),
-    border-color var(--motion-fast) var(--motion-ease-move);
-}
-
-.ext-skill-card:hover {
-  background: var(--surface-hover-soft);
-}
-
-.ext-skill-card.is-off {
-  opacity: 0.62;
-}
-
-.ext-skill-card-open {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  padding: 0;
-  border: 0;
-  border-radius: inherit;
-  background: transparent;
-  cursor: pointer;
-}
-
-.ext-skill-card-open:focus-visible {
-  outline: 1px solid var(--focus-ring);
-  outline-offset: -2px;
-}
-
-.ext-skill-glyph {
-  flex: 0 0 auto;
-  width: 42px;
-  height: 42px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-control);
-  background: var(--surface-elevated-soft);
-  color: var(--text-secondary);
-}
-
-.ext-skill-card-main {
+/* A runtime plugin detail can be longer than its card. The scroll area takes
+   the remaining height so the head and its switch stay put. */
+.ext-plugin-detail-scroll {
   flex: 1;
-  min-width: 0;
+  min-height: 0;
+}
+
+.ext-plugin-detail-group {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-}
-
-.ext-skill-card-title {
-  display: flex;
-  align-items: center;
   gap: 6px;
+  padding-top: 8px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.ext-plugin-detail-title {
+  color: var(--text-tertiary);
+  font-size: 12px;
+}
+
+.ext-plugin-detail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ext-plugin-detail-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
   min-width: 0;
-}
-
-.ext-skill-card-title h4 {
-  margin: 0;
-  overflow: hidden;
-  font-size: 14.5px;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.ext-skill-card-title .costs-tag {
-  flex: 0 0 auto;
-  white-space: nowrap;
-}
-
-.ext-skill-card-main p {
-  margin: 0;
-  display: -webkit-box;
-  overflow: hidden;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
   color: var(--text-secondary);
   font-size: 12.5px;
   line-height: 1.5;
 }
 
-.ext-skill-card-side {
-  flex: 0 0 auto;
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.ext-plugin-detail-row strong {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
 }
 
-.ext-skill-card-state {
-  color: var(--text-tertiary);
-  font-size: 12px;
-  white-space: nowrap;
-}
-
-.ext-skill-chevron {
-  color: var(--text-tertiary);
-}
+/* -------------------------------- skills -------------------------------- */
 
 /* The same detail is used inline on a wide page and as a dialog everywhere
    else; the dialog is the only container now. */
@@ -587,12 +649,6 @@
   padding: 18px 20px 20px;
 }
 
-.ext-skill-dialog .ext-skill-back {
-  display: inline-flex;
-  width: 34px;
-  height: 34px;
-}
-
 .ext-skill-detail {
   flex: 1;
   min-height: 0;
@@ -605,11 +661,6 @@
   display: flex;
   align-items: flex-start;
   gap: 10px;
-}
-
-.ext-skill-back {
-  flex: 0 0 auto;
-  display: none;
 }
 
 .ext-skill-heading {
@@ -635,6 +686,13 @@
   display: flex;
   flex-wrap: wrap;
   gap: 4px;
+}
+
+/* The shared tag carries list spacing; these flex rows already have a gap and
+   the first tag must start on the heading's left edge. */
+.ext-skill-tags .costs-tag,
+.ext-skill-title .costs-tag {
+  margin-left: 0;
 }
 
 .ext-skill-desc {
@@ -772,12 +830,6 @@
     min-height: 0;
   }
 
-  .ext-skill-back {
-    display: inline-flex;
-    width: 44px;
-    height: 44px;
-  }
-
   .ext-skill-dialog .ext-skill-preview {
     max-height: none;
     min-height: 120px;
@@ -908,10 +960,11 @@
   gap: 8px;
 }
 
+/* Hooks share the MCP rows' table rhythm: a header line, then one ruled row
+   per hook, with no per-row card chrome. */
 .ext-hook-table {
   display: flex;
   flex-direction: column;
-  gap: 6px;
 }
 
 .ext-hook-row {
@@ -919,17 +972,15 @@
   grid-template-columns: minmax(150px, 0.8fr) minmax(120px, 0.6fr) minmax(0, 1.6fr);
   gap: 16px;
   align-items: start;
-  padding: 10px 14px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-control);
-  background: var(--surface-elevated);
+  padding: 10px 2px;
+  border-bottom: var(--line-width) solid var(--border-default);
+  background: transparent;
 }
 
 .ext-hook-head {
   align-items: center;
-  padding: 0 14px;
+  padding: 0 2px 8px;
   border: 0;
-  background: transparent;
   color: var(--text-tertiary);
   font-size: 11.5px;
   font-weight: 600;
@@ -953,7 +1004,7 @@
 
 .ext-hook-event-name {
   color: var(--text-primary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-family: var(--mono);
   font-size: 12.5px;
 }
 
@@ -964,7 +1015,7 @@
 }
 
 .ext-hook-code {
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
+  font-family: var(--mono);
   font-size: 12px;
   line-height: 1.45;
   overflow-wrap: anywhere;
@@ -976,6 +1027,26 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* The clipped preview is the way into the full script; a long command never
+   relies on a hover overlay to become readable. */
+.ext-hook-command-trigger {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.ext-hook-command-trigger:hover .ext-hook-command {
+  color: var(--text-primary);
+  text-decoration: underline;
+  text-underline-offset: 2px;
 }
 
 .ext-hook-muted {
@@ -1003,10 +1074,6 @@
   .ext-hook-label {
     display: inline;
   }
-
-  .ext-hook-command {
-    white-space: normal;
-  }
 }
 
 @container (max-width: 620px) {
@@ -1022,82 +1089,72 @@
 
 /* ---------------------------------- mcp --------------------------------- */
 
-.ext-mcp-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
-  gap: 12px;
-}
-
-.ext-mcp-card {
+/* One server is one row. The name and its identity take the row; state and
+   controls sit on the trailing edge. Scope groups come from the section head,
+   so rows carry no card chrome of their own. */
+.ext-mcp-table {
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  min-width: 0;
-  padding: 14px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-surface);
-  background: var(--surface-elevated);
 }
 
-.ext-mcp-card.is-off {
+.ext-mcp-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 2px;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.ext-mcp-row.is-off {
   opacity: 0.7;
 }
 
-.ext-mcp-head {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-}
-
-.ext-mcp-icon {
-  flex: 0 0 auto;
-  width: 30px;
-  height: 30px;
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-control);
-  background: var(--surface-elevated-soft);
-  color: var(--text-secondary);
-}
-
-.ext-mcp-ident {
+.ext-mcp-main {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 4px;
 }
 
-.ext-mcp-ident h4 {
+.ext-mcp-name {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ext-mcp-name h4 {
   margin: 0;
   overflow: hidden;
   font-size: 14px;
-  font-weight: 560;
+  font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.ext-mcp-ident span {
-  overflow: hidden;
+.ext-mcp-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
   color: var(--text-tertiary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
   font-size: 11.5px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
+.ext-mcp-meta > span {
+  flex: none;
+}
+
+/* The row shows the whole command or URL; long values wrap instead of hiding
+   behind a tooltip, since Claude's rows have no other way to read them. */
 .ext-mcp-endpoint {
-  display: block;
-  overflow: hidden;
-  padding: 7px 9px;
-  border-radius: var(--radius-control);
-  background: var(--surface-elevated-soft);
-  color: var(--text-secondary);
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, monospace);
-  font-size: 11.5px;
-  line-height: 1.45;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--mono);
+  overflow-wrap: anywhere;
 }
 
 .ext-mcp-note {
@@ -1107,41 +1164,146 @@
   line-height: 1.4;
 }
 
-.ext-mcp-foot {
+.ext-mcp-side {
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  margin-top: auto;
+  padding-top: 1px;
 }
 
 .ext-mcp-state {
   color: var(--text-tertiary);
   font-size: 11.5px;
+  white-space: nowrap;
 }
 
 .ext-mcp-state.is-attention {
   color: var(--warning);
 }
 
+/* A hook command is a whole script; the dialog gives it a fixed viewport that
+   scrolls, so neither the table nor the page grows with it. */
+.ext-hook-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(680px, calc(100vw - 32px));
+  max-height: min(84vh, 900px);
+  padding: 20px;
+}
+
+.ext-hook-command-scroll {
+  flex: 1;
+  min-height: 0;
+}
+
+.ext-hook-command-full {
+  margin: 0;
+  padding: 14px;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ext-hook-dialog-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+/* A server editor reads one definition on demand; the form scrolls while the
+   header and actions stay reachable. */
+.ext-mcp-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  width: min(600px, calc(100vw - 32px));
+  max-height: min(84vh, 900px);
+  padding: 20px;
+}
+
+.ext-mcp-form-scroll {
+  min-height: 0;
+}
+
+.ext-mcp-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding-right: 4px;
+}
+
+.ext-mcp-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+}
+
+.ext-mcp-entries {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ext-mcp-entry {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.6fr) auto;
+  align-items: center;
+  gap: 8px;
+}
+
+.ext-mcp-hint {
+  margin: 0;
+  color: var(--text-tertiary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ext-mcp-dialog-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: auto;
+}
+
+.ext-mcp-dialog-primary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 /* -------------------------------- phone --------------------------------- */
 
-/* A narrow desktop window keeps the desktop shell; the tabs and the search
-   field stop sharing one line, and the scope picker drops below the heading. */
-@media (max-width: 720px) {
+/* A narrow desktop window keeps the desktop shell; the runtime, the tabs and
+   the tool group stop sharing one line once the toolbar cannot hold them. */
+@media (max-width: 860px) {
   .ext-topbar-inner {
     flex-wrap: wrap;
+  }
+
+  .ext-topbar-tools {
+    flex: 1 1 100%;
+  }
+
+  /* Keep the refresh against the field it acts on; the field takes the row's
+     remaining width instead of pushing the button to the far edge. */
+  .ext-topbar-tools .ext-topbar-search {
+    flex: 1 1 0;
+    min-width: 0;
   }
 
   .ext-topbar-search {
     flex: 1 1 100%;
     min-width: 0;
-  }
-
-  .ext-page-head {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 12px;
   }
 }
 
@@ -1195,28 +1357,13 @@
     gap: 18px;
   }
 
-  /* The phone navigation bar already names the page. */
-  .ext-page-head {
-    display: none;
-  }
-
-  .ext-plugin-grid,
-  .ext-mcp-grid,
-  .ext-skill-card-grid {
+  .ext-row-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .ext-plugin-card {
-    padding: 14px;
-  }
-
-  .ext-skill-card {
-    padding: 14px;
   }
 
   /* A long build hash wraps the card title onto three lines on a phone; the
      detail dialog still shows the exact version. */
-  .ext-plugin-ident .ext-version {
+  .ext-row-title .ext-version {
     display: none;
   }
 
@@ -1230,7 +1377,7 @@
   }
 
   .ext-hook-row {
-    padding: 12px;
+    padding: 12px 0;
   }
 
 
@@ -1242,7 +1389,7 @@
     display: inline;
   }
 
-  .ext-mcp-card {
-    padding: 14px;
+  .ext-mcp-row {
+    padding: 12px 0;
   }
 }

@@ -3,20 +3,18 @@
  * (`.hm-switch`); callers own layout only. Settings rows compose this with
  * their label via `SettingSwitch`.
  *
- * `indeterminate` is for a value Claude Code decides from the account, plan or
- * a server-side flag: the track shows a dash instead of claiming on/off, and
- * clicking it picks "on" explicitly.
+ * A switch is strictly on/off: ARIA treats `aria-checked="mixed"` on
+ * `role="switch"` as `false`, so a value the CLI picks per account is shown as
+ * off and described in words beside the control instead.
  */
 export function Switch({
   checked,
-  indeterminate = false,
   label,
   onChange,
   className,
   disabled = false,
 }: {
   checked: boolean;
-  indeterminate?: boolean;
   label: string;
   onChange: (next: boolean) => void;
   className?: string;
@@ -26,13 +24,11 @@ export function Switch({
     <button
       type="button"
       role="switch"
-      aria-checked={indeterminate ? 'mixed' : checked}
+      aria-checked={checked}
       aria-label={label}
-      className={`hm-switch ${indeterminate ? 'indeterminate' : checked ? 'on' : ''}${
-        className ? ` ${className}` : ''
-      }`}
+      className={`hm-switch ${checked ? 'on' : ''}${className ? ` ${className}` : ''}`}
       disabled={disabled}
-      onClick={() => onChange(indeterminate ? true : !checked)}
+      onClick={() => onChange(!checked)}
     >
       <span className="hm-switch-thumb" />
     </button>

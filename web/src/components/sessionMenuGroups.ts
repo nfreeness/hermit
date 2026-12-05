@@ -20,9 +20,9 @@ export type SessionMenuAction =
   | 'archive'
   | 'delete';
 
-export type SessionMenuGroupKey = 'session' | 'open' | 'derive' | 'lifecycle';
+type SessionMenuGroupKey = 'session' | 'open' | 'derive' | 'lifecycle';
 
-export interface SessionMenuGroup {
+interface SessionMenuGroup {
   key: SessionMenuGroupKey;
   actions: SessionMenuAction[];
 }
@@ -42,6 +42,14 @@ export interface SessionMenuCapabilities {
   moveTargets: boolean;
   /** The phone sheet offers explicit steps inside a manually ordered container. */
   moveSteps: boolean;
+  /** The backend can rename a conversation. */
+  rename: boolean;
+  /** The backend can fork a conversation from a point in its transcript. */
+  fork: boolean;
+  /** The backend can archive a conversation. */
+  archive: boolean;
+  /** The backend can delete a conversation and its transcript. */
+  delete: boolean;
 }
 
 /**
@@ -63,10 +71,15 @@ export function buildSessionMenuGroups({
   reveal,
   moveTargets,
   moveSteps,
+  rename,
+  fork,
+  archive,
+  delete: canDelete,
 }: SessionMenuCapabilities): SessionMenuGroup[] {
-  const session: SessionMenuAction[] = ['rename'];
+  const session: SessionMenuAction[] = [];
+  if (!archived) session.push('pin');
+  if (rename) session.push('rename');
   if (!archived) {
-    session.push('pin');
     if (sheet && moveSteps) session.push('move-up', 'move-down');
     if (moveTargets) session.push('move-targets');
     if (unread) session.push('unread');
@@ -74,18 +87,23 @@ export function buildSessionMenuGroups({
 
   const open: SessionMenuAction[] = [];
   if (find) open.push('find');
-  if (!sheet) open.push('new-window');
-  if (reveal) open.push('reveal');
   open.push('copy-id');
+  if (reveal) open.push('reveal');
+  if (!sheet) open.push('new-window');
 
-  const derive: SessionMenuAction[] = ['fork'];
+  const derive: SessionMenuAction[] = [];
+  if (fork) derive.push('fork');
   if (!sheet) derive.push('export');
+
+  const lifecycle: SessionMenuAction[] = [];
+  if (archive) lifecycle.push('archive');
+  if (canDelete) lifecycle.push('delete');
 
   const groups: SessionMenuGroup[] = [
     { key: 'session', actions: session },
     { key: 'open', actions: open },
     { key: 'derive', actions: derive },
-    { key: 'lifecycle', actions: ['archive', 'delete'] },
+    { key: 'lifecycle', actions: lifecycle },
   ];
   // A capability may empty a group on a future surface; the renderer derives
   // separators from this list, so an empty group must not leave a stray line.

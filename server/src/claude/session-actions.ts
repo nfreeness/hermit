@@ -1,7 +1,20 @@
 import { deleteSession, forkSession, renameSession } from '@anthropic-ai/claude-agent-sdk';
+import type { AgentBackend, BackendFeature, SessionSummary } from '@hermit/protocol';
 import type { PromptStore } from '../agent/system-prompts.js';
-import { deleteSessionState } from '../state/app-state.js';
-import { getSession, invalidateSession, resolveForkPoint } from './store.js';
+import { backendOfSession, supportsFeature, transcripts } from '../agent/registry.js';
+import { CodedError } from '../coded-error.js';
+import {
+  runCodexOneShot,
+  runCodexSequence,
+  renameCodexThread,
+  deleteCodexThread,
+  forkCodexThread,
+  prepareCodexApprovedPlan,
+  type CodexOneShotRunner,
+  type CodexSequenceRunner,
+} from '../codex/driver/thread-ops.js';
+import { deleteSessionState, setSessionBackend } from '../state/app-state.js';
+import { invalidateSession, resolveForkPoint } from './store.js';
 import { suppressAutoUnread } from './unread-guard.js';
 
 interface SessionMutationResult {
@@ -11,20 +24,62 @@ interface SessionMutationResult {
   systemPromptWarning?: 'binding_write_failed';
 }
 
-function resolveSession(sessionId: string) {
-  const detail = getSession(sessionId);
+/** 会话操作的注入点；生产路径省略，测试传入假的 app-server 请求。 */
+interface SessionActionDeps {
+  codexRequest?: CodexOneShotRunner;
+  /** 需要在同一个 app-server 进程里连续发多条请求的操作（计划批准）。 */
+  codexSequence?: CodexSequenceRunner;
+}
+
+/**
+ * Rename, fork and delete are the runtime's own native operations — the SDK
+ * edits that runtime's transcript. A session whose runtime does not declare the
+ * capability has a different file format and a different (or no) native
+ * command, so the honest answer is "not supported here" rather than a write
+ * that corrupts the transcript. Each action checks its own bit: a runtime may
+ * support one without the others.
+ */
+function requireNativeSession(
+  sessionId: string,
+  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork'>,
+): AgentBackend {
+  const backend = backendOfSession(sessionId);
+  if (!backend || !supportsFeature(backend, feature)) {
+    throw new CodedError('session_backend_unsupported', '这个会话的运行时不支持该操作');
+  }
+  return backend;
+}
+
+function resolveSession(
+  sessionId: string,
+  feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork'>,
+): { summary: SessionSummary; backend: AgentBackend } {
+  const backend = requireNativeSession(sessionId, feature);
+  const detail = transcripts.getSession(sessionId);
   if (!detail) throw new Error('会话不存在');
-  return detail.summary;
+  return { summary: detail.summary, backend };
 }
 
 /** Claude Code native rename: appends a `custom-title` row to the jsonl. */
-export async function renameSessionAction(sessionId: string, title: string): Promise<SessionMutationResult> {
-  const summary = resolveSession(sessionId);
+export async function renameSessionAction(
+  sessionId: string,
+  title: string,
+  deps: SessionActionDeps = {},
+): Promise<SessionMutationResult> {
+  const { summary, backend } = resolveSession(sessionId, 'rename');
   const trimmed = title.trim().slice(0, 200);
   if (!trimmed) throw new Error('标题不能为空');
   // The watcher sees this write too; it is a title row, not a new message.
   suppressAutoUnread(sessionId);
-  await renameSession(sessionId, trimmed, { dir: summary.projectPath });
+  if (backend === 'codex') {
+    // `thread/name/set` writes the runtime's own index, not the rollout: the
+    // read side overlays that name onto the summary.
+    await renameCodexThread(sessionId, trimmed, summary.projectPath, deps.codexRequest ?? runCodexOneShot);
+    // 外部会话没有 Hermit 写下的 backend；操作成功后补上，后续分派不再靠探测。
+    await setSessionBackend(sessionId, backend);
+  } else {
+    await renameSession(sessionId, trimmed, { dir: summary.projectPath });
+  }
   invalidateSession(sessionId);
   return { ok: true, sessionId, projectPath: summary.projectPath };
 }
@@ -45,35 +100,58 @@ function defaultForkTitle(title: string | undefined): string | undefined {
 /**
  * Claude Code native fork: copies the active transcript into a new session
  * file with fresh UUIDs. `upToMessageId` branches from an existing message.
+ *
+ * Codex forks through `thread/fork` on the execution connection that holds the
+ * thread (a second process would lose the writer lock). The runtime accepts
+ * `beforeTurnId` / `lastTurnId`; a message id from the read
+ * side is resolved to its turn first. The runtime's own rollout keeps the
+ * copied history behind `history_base`, and the read side follows it, so the
+ * fork opens with the source conversation instead of an empty transcript.
  */
 export async function forkSessionAction(
   sessionId: string,
   options: { upToMessageId?: string; title?: string } = {},
   prompts: PromptStore,
+  deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
-  const summary = resolveSession(sessionId);
+  const { summary, backend } = resolveSession(sessionId, 'fork');
   // Read the source metadata strictly before creating anything: a corrupt
   // binding must fail the request, while a missing one just means no copy.
   const sourceBinding = prompts.bindingForCopy(sessionId);
   // The UI forks at a reply, but the turn may end on a tool result row. Move
   // the cut to the turn's last chain entry so the fork never ends mid-tool.
-  const forkPoint = options.upToMessageId ? resolveForkPoint(sessionId, options.upToMessageId) : undefined;
-  if (options.upToMessageId && !forkPoint) {
+  const forkPoint =
+    options.upToMessageId && backend !== 'codex' ? resolveForkPoint(sessionId, options.upToMessageId) : undefined;
+  if (options.upToMessageId && backend !== 'codex' && !forkPoint) {
     throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
   }
   // The SDK's default is an " (fork)" suffix; the sidebar reads better with
   // the marker up front, and fork-of-a-fork keeps exactly one marker.
   const title = options.title?.trim() || defaultForkTitle(summary.title);
-  const result = await forkSession(sessionId, {
-    dir: summary.projectPath,
-    ...(forkPoint ? { upToMessageId: forkPoint } : {}),
-    ...(title ? { title } : {}),
-  });
-  invalidateSession(result.sessionId);
+  let newSessionId: string;
+  if (backend === 'codex') {
+    const turnId = options.upToMessageId ? resolveCodexTurnForMessage(sessionId, options.upToMessageId) : undefined;
+    newSessionId = await forkCodexThread(
+      sessionId,
+      { ...(turnId ? { lastTurnId: turnId } : {}), ...(title ? { name: title } : {}) },
+      summary.projectPath,
+      deps.codexRequest ?? runCodexOneShot,
+    );
+    // 外部会话没有 Hermit 写下的 backend；分叉成功后补上，后续分派不再靠探测。
+    await setSessionBackend(newSessionId, backend);
+  } else {
+    const result = await forkSession(sessionId, {
+      dir: summary.projectPath,
+      ...(forkPoint ? { upToMessageId: forkPoint } : {}),
+      ...(title ? { title } : {}),
+    });
+    newSessionId = result.sessionId;
+  }
+  invalidateSession(newSessionId);
   let warning: 'binding_write_failed' | undefined;
   if (sourceBinding) {
     try {
-      prompts.copyBinding(sessionId, result.sessionId, sourceBinding);
+      prompts.copyBinding(sessionId, newSessionId, sourceBinding);
     } catch {
       // The fork exists; do not turn a copy failure into a retry that creates
       // a second fork. The new session runs without a fixed prompt.
@@ -82,20 +160,75 @@ export async function forkSessionAction(
   }
   return {
     ok: true,
-    sessionId: result.sessionId,
+    sessionId: newSessionId,
     projectPath: summary.projectPath,
     ...(warning ? { systemPromptWarning: warning } : {}),
   };
 }
 
 /**
+ * The turn a read-side item belongs to. Codex has no Claude-style chain uuid,
+ * so a message-level fork names the runtime turn directly; the runtime's
+ * `lastTurnId` includes that turn.
+ */
+function resolveCodexTurnForMessage(sessionId: string, messageId: string): string {
+  const detail = transcripts.getSession(sessionId);
+  const item = detail?.items.find((entry) => entry.id === messageId);
+  if (!item?.turnId) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+  // `turnId` is the UI id the live stream uses; `thread/fork` addresses the
+  // runtime's own turn, which the read side keeps when the two differ.
+  const turn = detail?.turns?.find((candidate) => candidate.id === item.turnId);
+  return turn?.nativeId ?? item.turnId;
+}
+
+/**
+ * Turn an approved Codex plan into the prompt for the next turn.
+ *
+ * This is the runtime's own approval flow: the client shows the plan, the user
+ * approves it, and the returned prompt opens the next turn. It is not Claude's
+ * ExitPlanMode card, so the `planApproval` capability stays undeclared; the
+ * client owns the approval interaction.
+ */
+export async function preparePlanApprovalAction(
+  sessionId: string,
+  markdown: string,
+  deps: SessionActionDeps = {},
+): Promise<{ ok: true; prompt: string }> {
+  const backend = backendOfSession(sessionId);
+  if (backend !== 'codex') {
+    throw new CodedError('session_backend_unsupported', '这个会话的运行时不支持该操作');
+  }
+  const detail = transcripts.getSession(sessionId);
+  if (!detail) throw new Error('会话不存在');
+  const prompt = await prepareCodexApprovedPlan(
+    sessionId,
+    markdown,
+    detail.summary.projectPath,
+    deps.codexSequence ?? runCodexSequence,
+  );
+  return { ok: true, prompt };
+}
+
+/**
  * Claude Code native delete: removes `<id>.jsonl` and the `<id>/` session
  * directory (subagents). `file-history` / `session-env` side stores are left
  * alone by the CLI; we do not clean them up manually.
+ *
+ * Codex deletes through `thread/delete`, which removes the rollout and the
+ * runtime's own index entry. The backend record goes in both cases because the
+ * session no longer exists to be probed.
  */
-export async function deleteSessionAction(sessionId: string, prompts: PromptStore): Promise<SessionMutationResult> {
-  const summary = resolveSession(sessionId);
-  await deleteSession(sessionId, { dir: summary.projectPath });
+export async function deleteSessionAction(
+  sessionId: string,
+  prompts: PromptStore,
+  deps: SessionActionDeps = {},
+): Promise<SessionMutationResult> {
+  const { summary, backend } = resolveSession(sessionId, 'delete');
+  if (backend === 'codex') {
+    await deleteCodexThread(sessionId, summary.projectPath, deps.codexRequest ?? runCodexOneShot);
+  } else {
+    await deleteSession(sessionId, { dir: summary.projectPath });
+  }
   invalidateSession(sessionId);
   await deleteSessionState(sessionId);
   try {

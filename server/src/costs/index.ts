@@ -15,16 +15,19 @@ import type {
   CostPeriodKind,
   CostSessionSort,
   CostSortOrder,
+  CostSourceInfo,
   CostStatus,
   CostSummary,
 } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
+import { logger } from '../logging/index.js';
 import { SERVER_TIME_ZONE } from '../time.js';
 import { makePeriod, periodBounds } from './aggregate.js';
 import { ensureCostsDir, openReader, SCHEMA_VERSION } from './store/schema.js';
 import { readCostSummary } from './store/read.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
 import { getPricingFingerprint, refreshPricing, reloadPricingIfChanged } from './pricing.js';
+import { SOURCES } from './sources/index.js';
 
 // The old per-file JSON cache is gone; remove it once so an upgrade does not
 // leave ~30 MB of unread files behind.
@@ -35,11 +38,13 @@ try {
   /* a read-only state dir is not a reason to fail */
 }
 
-export interface CostQuery {
+interface CostQuery {
   kind: CostPeriodKind;
   customStart?: string;
   customEnd?: string;
   projectPath?: string;
+  /** Runtime id; only that source's sessions are summarized. */
+  source?: string;
   /** Day boundary; only the server zone and UTC have materialized rollups. */
   timeZone?: string;
   force?: boolean;
@@ -79,7 +84,30 @@ let status: CostStatus = {
   lastError: null,
   pricing: { stale: false, version: '' },
   db: { schemaVersion: SCHEMA_VERSION, rollupSeq: 0, sizeBytes: 0 },
+  sources: [],
 };
+
+/**
+ * The source list the page sees. Registered sources are named even before the
+ * first discovery pass, so the filter and labels do not appear one frame late.
+ */
+function sourceInfo(): CostSourceInfo[] {
+  const known = new Map(status.sources.map((source) => [source.id, source]));
+  return SOURCES.map(
+    (source) =>
+      known.get(source.id) ?? {
+        id: source.id,
+        label: source.label,
+        billing: source.capabilities.billing,
+        files: 0,
+        indexedFiles: 0,
+        pendingFiles: 0,
+        unreadableFiles: 0,
+        retainedFiles: 0,
+        lastError: null,
+      },
+  );
+}
 
 function onMessage(message: IndexerToMain): void {
   if (!message || typeof message !== 'object') return;
@@ -139,15 +167,18 @@ async function start(): Promise<void> {
   const run = (async () => {
     ensureCostsDir();
     const instance = new Worker(new URL('./indexer-worker.mjs', import.meta.url));
+    logger.info('costs_indexer_start', { threadId: instance.threadId });
     instance.on('message', onMessage);
     instance.on('error', (error) => {
+      logger.error('costs_indexer_error', { code: 'costs_indexer_failed', error: error.message });
       status = {
         ...status,
         state: 'error',
         lastError: { code: 'costs_indexer_failed', message: error.message },
       };
     });
-    instance.on('exit', () => {
+    instance.on('exit', (code) => {
+      logger.info('costs_indexer_exit', { code });
       if (worker === instance) {
         worker = null;
         startPromise = null;
@@ -162,6 +193,9 @@ async function start(): Promise<void> {
     } catch (error) {
       // A worker that never became ready must not survive: the next start
       // would open a second writer on the same ledger.
+      logger.error('costs_indexer_start_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
       if (worker === instance) worker = null;
       await instance.terminate().catch(() => undefined);
       throw error;
@@ -308,8 +342,10 @@ const inFlight = new Map<string, Promise<CostSummary>>();
 
 function queryKey(query: CostQuery): string {
   return `${query.kind}|${query.customStart ?? ''}|${query.customEnd ?? ''}|${query.projectPath ?? ''}|${
-    query.timeZone ?? ''
-  }|${query.limit ?? ''}|${query.offset ?? ''}|${query.sessionSort ?? ''}|${query.sessionOrder ?? ''}`;
+    query.source ?? ''
+  }|${query.timeZone ?? ''}|${query.limit ?? ''}|${query.offset ?? ''}|${query.sessionSort ?? ''}|${
+    query.sessionOrder ?? ''
+  }`;
 }
 
 export function getCostSummary(query: CostQuery): Promise<CostSummary> {
@@ -334,11 +370,13 @@ export function getCostSummary(query: CostQuery): Promise<CostSummary> {
         customEnd: query.customEnd,
         timeZone: query.timeZone,
         projectPath: query.projectPath,
+        source: query.source,
         limit: query.limit,
         offset: query.offset,
         sessionSort: query.sessionSort,
         sessionOrder: query.sessionOrder,
         coverage: coverage(query),
+        sourceInfo: sourceInfo(),
       }),
     );
   })();
@@ -417,6 +455,7 @@ export async function shutdownCosts(): Promise<void> {
   const instance = worker;
   worker = null;
   if (instance) {
+    logger.info('costs_indexer_stopping');
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => resolve(), 2_000);
       instance.once('message', (message: IndexerToMain) => {

@@ -17,7 +17,7 @@ function buildStatusLabels(): Record<SubagentStatus, string> {
   };
 }
 
-export let STATUS_LABEL = buildStatusLabels();
+let STATUS_LABEL = buildStatusLabels();
 i18n.on('change', () => {
   STATUS_LABEL = buildStatusLabels();
 });

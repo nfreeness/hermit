@@ -42,3 +42,44 @@ export function loggedUrl(raw: string): string {
     return raw;
   }
 }
+
+/**
+ * Renderer memory watch.
+ *
+ * A heap that grows for hours is invisible until it dies, so the shell samples
+ * each renderer once a minute. A line is only worth writing when the window is
+ * far above what a transcript needs; the cooldown keeps a window that stays
+ * large from filling the log. Sampling never kills or reloads anything.
+ */
+export const MEMORY_SAMPLE_INTERVAL_MS = 60_000;
+/** 1.5 GiB working set: the observed trouble zone, not a healthy window. */
+export const MEMORY_LOG_THRESHOLD_KB = 1_572_864;
+export const MEMORY_LOG_COOLDOWN_MS = 10 * 60_000;
+/**
+ * A renderer that cannot answer a heap read within this deadline is hung, and
+ * the verdict is the sample we wanted anyway. Without it one stuck page keeps
+ * the read pending for as long as the page is hung.
+ */
+export const MEMORY_EXEC_TIMEOUT_MS = 5_000;
+
+export function memoryLogDue(privateKb: number, now: number, lastLoggedAt: number | null): boolean {
+  if (privateKb < MEMORY_LOG_THRESHOLD_KB) return false;
+  return lastLoggedAt === null || now - lastLoggedAt >= MEMORY_LOG_COOLDOWN_MS;
+}
+
+/** The promise's value, or `undefined` once `ms` elapses without a settle. */
+export function settleWithin<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        clearTimeout(timer);
+        resolve(undefined);
+      },
+    );
+  });
+}

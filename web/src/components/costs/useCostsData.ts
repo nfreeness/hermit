@@ -6,6 +6,7 @@ import type {
   CostSortOrder,
   CostSummary,
   PlanUsageSnapshot,
+  ProjectInfo,
 } from '@hermit/protocol';
 import { api, ApiError, UnauthorizedError } from '../../api';
 import { t } from '@lingui/core/macro';
@@ -57,10 +58,20 @@ function readZone(): CostZone {
 const PERIOD_KEY = 'wqerhj.tyons.p9';
 const PERIODS: readonly CostPeriodKind[] = ['today', 'yesterday', 'week', 'month', 'all', 'custom'];
 
+const FILTER_KEY = 'pqmzxn.vrtkl.hwjdqy.f4';
+const SESSION_SORTS: readonly CostSessionSort[] = ['lastAt', 'costUsd', 'tokens', 'messageCount'];
+
 interface PeriodPrefs {
   period: CostPeriodKind;
   start: string;
   end: string;
+}
+
+interface FilterPrefs {
+  projectPath: string;
+  source: string;
+  sessionSort: CostSessionSort;
+  sessionOrder: CostSortOrder;
 }
 
 /** The filter row is a saved view: reopening the page shows what was left open. */
@@ -78,30 +89,183 @@ function readPeriodPrefs(): PeriodPrefs | null {
   }
 }
 
-export function useCostsData({ active, revision }: { active: boolean; revision: number }) {
+/**
+ * The scope of the numbers, not just the range: a remembered project or source
+ * keeps a reopened page on the same view. Both are re-validated against the
+ * live ledger after it loads, so a deleted project or runtime falls back to
+ * "all" instead of leaving the page filtered to nothing.
+ */
+function readFilterPrefs(): FilterPrefs | null {
+  try {
+    const raw = localStorage.getItem(FILTER_KEY);
+    if (!raw) return null;
+    const input = JSON.parse(raw) as Record<string, unknown>;
+    return {
+      projectPath: typeof input.projectPath === 'string' ? input.projectPath : '',
+      source: typeof input.source === 'string' ? input.source : '',
+      sessionSort: SESSION_SORTS.includes(input.sessionSort as CostSessionSort)
+        ? (input.sessionSort as CostSessionSort)
+        : 'lastAt',
+      sessionOrder: input.sessionOrder === 'asc' ? 'asc' : 'desc',
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Reopening 费用 used to start from an empty screen and re-request the same
+ * totals, so the skeleton painted even when the filters had not changed. The
+ * last answer stays in memory per query: the page paints it at once and the
+ * request in flight revalidates it.
+ *
+ * Entries carry the day they were written. Preset periods resolve their range
+ * when asked, so a cached "today" must not survive midnight and pose as the
+ * new day's totals.
+ */
+interface CachedSummary {
+  day: string;
+  summary: CostSummary;
+}
+
+const SUMMARY_CACHE_LIMIT = 8;
+const summaryCache = new Map<string, CachedSummary>();
+
+function summaryCacheKey(query: {
+  period: CostPeriodKind;
+  queryStart: string;
+  queryEnd: string;
+  projectPath: string;
+  zone: CostZone;
+  sessionSort: CostSessionSort;
+  sessionOrder: CostSortOrder;
+  source: string;
+}): string {
+  return [
+    query.period,
+    query.queryStart,
+    query.queryEnd,
+    query.projectPath,
+    query.zone,
+    query.sessionSort,
+    query.sessionOrder,
+    query.source,
+  ].join('\u0000');
+}
+
+function readSummaryCache(key: string): CostSummary | null {
+  const hit = summaryCache.get(key);
+  if (!hit) return null;
+  if (hit.day !== todayKey()) {
+    summaryCache.delete(key);
+    return null;
+  }
+  return hit.summary;
+}
+
+function writeSummaryCache(key: string, summary: CostSummary): void {
+  // Re-insert so the map's order is least- to most-recently used.
+  summaryCache.delete(key);
+  summaryCache.set(key, { day: todayKey(), summary });
+  while (summaryCache.size > SUMMARY_CACHE_LIMIT) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest === undefined) break;
+    summaryCache.delete(oldest);
+  }
+}
+
+/** The heatmap's fixed year is cached the same way, keyed by its own filters. */
+interface CachedHeatmap {
+  day: string;
+  days: CostDayPoint[];
+}
+
+const heatmapCache = new Map<string, CachedHeatmap>();
+
+function heatmapCacheKey(projectPath: string, zone: CostZone, source: string): string {
+  return [projectPath, zone, source].join('\u0000');
+}
+
+function readHeatmapCache(key: string): CostDayPoint[] {
+  const hit = heatmapCache.get(key);
+  if (!hit) return [];
+  if (hit.day !== todayKey()) {
+    heatmapCache.delete(key);
+    return [];
+  }
+  return hit.days;
+}
+
+function writeHeatmapCache(key: string, days: CostDayPoint[]): void {
+  heatmapCache.delete(key);
+  heatmapCache.set(key, { day: todayKey(), days });
+  while (heatmapCache.size > SUMMARY_CACHE_LIMIT) {
+    const oldest = heatmapCache.keys().next().value;
+    if (oldest === undefined) break;
+    heatmapCache.delete(oldest);
+  }
+}
+
+export function useCostsData({
+  active,
+  revision,
+  projects,
+}: {
+  active: boolean;
+  revision: number;
+  projects: ProjectInfo[];
+}) {
   // The last period wins on reopen; a first visit starts with today, the
   // cheapest answer the server can give.
   const [prefs] = useState(readPeriodPrefs);
+  const [filters] = useState(readFilterPrefs);
   const [period, setPeriod] = useState<CostPeriodKind>(prefs?.period ?? 'today');
   const [zone, setZone] = useState<CostZone>(readZone);
   // The date range is always on screen: presets fill it, and editing either
   // side switches the period to custom.
   const [customStart, setCustomStart] = useState(() => prefs?.start ?? todayKey());
   const [customEnd, setCustomEnd] = useState(() => prefs?.end ?? todayKey());
-  const [projectPath, setProjectPath] = useState('');
-  const [summary, setSummary] = useState<CostSummary | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [projectPath, setProjectPath] = useState(filters?.projectPath ?? '');
+  // Runtime filter (`claude-code`, `codex`, …); empty means every source.
+  const [source, setSource] = useState(filters?.source ?? '');
+  // Sessions are paged on the server, so their order is part of the query.
+  const [sessionSort, setSessionSort] = useState<CostSessionSort>(filters?.sessionSort ?? 'lastAt');
+  const [sessionOrder, setSessionOrder] = useState<CostSortOrder>(filters?.sessionOrder ?? 'desc');
+
+  // The fields hold what the user typed; only a complete calendar day is sent.
+  const queryStart = period === 'custom' && isDayKey(customStart) ? customStart : '';
+  const queryEnd = period === 'custom' && isDayKey(customEnd) ? customEnd : '';
+
+  // The query, not the page, owns the cached answer: reopening the same view
+  // paints what it painted last time instead of a skeleton, and the request
+  // below revalidates it in place.
+  const cacheKey = summaryCacheKey({
+    period,
+    queryStart,
+    queryEnd,
+    projectPath,
+    zone,
+    sessionSort,
+    sessionOrder,
+    source,
+  });
+  const [cachedSummary] = useState(() => readSummaryCache(cacheKey));
+  const [summary, setSummary] = useState<CostSummary | null>(cachedSummary);
+  // `load` must not depend on `summary` (its effect would re-run on every
+  // answer), so the "is there something on screen already" question goes
+  // through a ref.
+  const summaryRef = useRef<CostSummary | null>(cachedSummary);
+  const [loading, setLoading] = useState(cachedSummary === null);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  // Sessions are paged on the server, so their order is part of the query.
-  const [sessionSort, setSessionSort] = useState<CostSessionSort>('lastAt');
-  const [sessionOrder, setSessionOrder] = useState<CostSortOrder>('desc');
   const requestSeq = useRef(0);
   // The heatmap covers its own fixed range, so it owns a second request. It
   // refreshes when the filters change or the user refreshes, not on every
   // transcript revision: a year-long ledger pass per write is not worth the
   // one-cell freshness.
-  const [heatmapDays, setHeatmapDays] = useState<CostDayPoint[]>([]);
+  const [heatmapDays, setHeatmapDays] = useState<CostDayPoint[]>(() =>
+    readHeatmapCache(heatmapCacheKey(projectPath, zone, source)),
+  );
   const [heatmapNonce, setHeatmapNonce] = useState(0);
   const heatmapSeq = useRef(0);
   const [plan, setPlan] = useState<PlanUsageSnapshot | null>(null);
@@ -110,14 +274,12 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
   const planRef = useRef<PlanUsageSnapshot | null>(null);
   const planSeq = useRef(0);
 
-  // The fields hold what the user typed; only a complete calendar day is sent.
-  const queryStart = period === 'custom' && isDayKey(customStart) ? customStart : '';
-  const queryEnd = period === 'custom' && isDayKey(customEnd) ? customEnd : '';
-
   const load = useCallback(
     async (options: { force?: boolean; quiet?: boolean } = {}) => {
       const seq = ++requestSeq.current;
-      if (!options.quiet) setLoading(true);
+      // With a cached answer on screen this is a background revalidation: the
+      // page keeps its numbers and the refresh control stays usable.
+      if (!options.quiet && !summaryRef.current) setLoading(true);
       setRefreshing(true);
       try {
         // Always fetch the one page from the start and replace the result. An
@@ -134,12 +296,22 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
           0,
           sessionSort,
           sessionOrder,
+          source || undefined,
         );
         if (seq !== requestSeq.current) return;
+        writeSummaryCache(cacheKey, next);
+        summaryRef.current = next;
         setSummary(next);
         setError(null);
       } catch (cause) {
         if (seq !== requestSeq.current) return;
+        // A remembered source can outlive the ledger that knew it. The server
+        // rejects the unknown id before there is a summary to validate
+        // against, so drop the filter and let the dependency reload the page.
+        if (cause instanceof ApiError && cause.body?.code === 'costs_source_invalid') {
+          setSource('');
+          return;
+        }
         const message =
           cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : t`加载失败`;
         setError(message);
@@ -150,7 +322,7 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
         }
       }
     },
-    [period, queryStart, queryEnd, projectPath, zone, sessionSort, sessionOrder],
+    [cacheKey, period, queryStart, queryEnd, projectPath, zone, sessionSort, sessionOrder, source],
   );
 
   // The heatmap's request is independent of the period: it always covers the
@@ -161,12 +333,26 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
     const seq = ++heatmapSeq.current;
     const { start, end } = heatmapRange();
     void api
-      .costSummary('custom', start, end, projectPath || undefined, false, zone, 1, 0)
+      .costSummary(
+        'custom',
+        start,
+        end,
+        projectPath || undefined,
+        false,
+        zone,
+        1,
+        0,
+        undefined,
+        undefined,
+        source || undefined,
+      )
       .then((next) => {
-        if (seq === heatmapSeq.current) setHeatmapDays(next.days);
+        if (seq !== heatmapSeq.current) return;
+        writeHeatmapCache(heatmapCacheKey(projectPath, zone, source), next.days);
+        setHeatmapDays(next.days);
       })
       .catch(() => undefined);
-  }, [active, projectPath, zone, heatmapNonce]);
+  }, [active, projectPath, zone, source, heatmapNonce]);
 
   // The heatmap answers from the same snapshot as the summary, but it is its
   // own request. While the indexer is still filling the ledger the summary
@@ -249,9 +435,18 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
     };
   }, [active, loadPlan]);
 
+  // A query with a cached answer paints it before the request goes out, so
+  // switching back to a period returns to its numbers instead of leaving the
+  // previous period's on screen.
   useEffect(() => {
+    const cached = readSummaryCache(cacheKey);
+    if (cached) {
+      summaryRef.current = cached;
+      setSummary(cached);
+      setLoading(false);
+    }
     void load();
-  }, [load, revision, period, queryStart, queryEnd]);
+  }, [load, revision, cacheKey]);
 
   // While the indexer is still writing, the page polls the read-only snapshot.
   // The server never parses a transcript for this request, so a short poll is
@@ -282,6 +477,23 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
     setCustomEnd((current) => (current === endDay ? current : endDay));
   }, [summary, period]);
 
+  // A remembered filter can outlive its target: a deleted project or a runtime
+  // whose transcripts are gone must fall back to "all", not leave the page
+  // filtered to nothing with no control to undo it.
+  useEffect(() => {
+    if (!summary || !source) return;
+    // With a single source the control is hidden, so a remembered filter would
+    // be invisible; it also changes nothing, so drop it.
+    if (summary.availableSources.length <= 1 || !summary.availableSources.includes(source)) setSource('');
+  }, [summary, source]);
+
+  useEffect(() => {
+    // `projects` starts empty while the app loads; only validate once the list
+    // is real, otherwise a remembered path would be cleared too early.
+    if (!projectPath || projects.length === 0) return;
+    if (!projects.some((project) => project.path === projectPath)) setProjectPath('');
+  }, [projects, projectPath]);
+
   const pickRange = (start: string, end: string) => {
     if (!isDayKey(start) || !isDayKey(end)) return;
     setCustomStart(start);
@@ -305,6 +517,14 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
       /* blocked storage: the filter still works for this visit */
     }
   }, [period, customStart, customEnd]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(FILTER_KEY, JSON.stringify({ projectPath, source, sessionSort, sessionOrder }));
+    } catch {
+      /* blocked storage: the filter still works for this visit */
+    }
+  }, [projectPath, source, sessionSort, sessionOrder]);
 
   const toggleSessionSort = (field: CostSessionSort) => {
     if (field === sessionSort) {
@@ -341,6 +561,8 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
     pickRange,
     projectPath,
     setProjectPath,
+    source,
+    setSource,
     summary,
     loading,
     refreshing,
@@ -360,4 +582,4 @@ export function useCostsData({ active, revision }: { active: boolean; revision: 
   };
 }
 
-export type CostsData = ReturnType<typeof useCostsData>;
+type CostsData = ReturnType<typeof useCostsData>;

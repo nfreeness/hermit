@@ -296,32 +296,229 @@ enum Origins {
         #endif
     }
 
-    /** The port the browser would put in `location.origin` for this address. */
-    static func effectivePort(_ origin: String) -> Int {
-        guard let components = URLComponents(string: origin) else { return 443 }
-        if let port = components.port { return port }
-        return components.scheme?.lowercased() == "http" ? 80 : 443
+    private struct ParsedOrigin {
+        let scheme: String
+        let host: String
+        let port: Int?
     }
 
-    /** Turns user input into `scheme://host[:port]`, or nil when it is not a server address. */
+    /** The port the browser would put in `location.origin` for this address. */
+    static func effectivePort(_ origin: String) -> Int {
+        guard let parsed = parse(origin) else { return 443 }
+        return parsed.port ?? defaultPort(parsed.scheme)
+    }
+
+    /**
+     Turns user input into `scheme://host[:port]`, or nil when it is not a
+     server address. The host is re-serialized and must equal its canonical
+     form, so the stored origin always matches `location.origin`; otherwise the
+     WebView would refuse to report the token for the page it is showing.
+     */
     static func normalizeOrigin(_ input: String, allowHttp: Bool = Origins.allowHttp) -> String? {
-        var raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        if !raw.contains("://") { raw = "https://\(raw)" }
-        guard let components = URLComponents(string: raw),
-              let scheme = components.scheme?.lowercased(),
-              scheme == "https" || (allowHttp && scheme == "http"),
-              components.user == nil,
-              components.password == nil,
-              let host = components.host,
-              !host.isEmpty else { return nil }
-        var origin = "\(scheme)://\(host.lowercased())"
-        // WebKit serializes a default port away (`location.origin` has no
-        // `:443`), so a stored default port would never match the page.
-        if let port = components.port, port != (scheme == "http" ? 80 : 443) {
-            origin += ":\(port)"
+        guard let parsed = parse(input, allowHttp: allowHttp) else { return nil }
+        let host = parsed.host.contains(":") ? "[\(parsed.host)]" : parsed.host
+        let port = parsed.port.map { ":\($0)" } ?? ""
+        return "\(parsed.scheme)://\(host)\(port)"
+    }
+
+    /**
+     Parses the authority ourselves instead of asking Foundation: `URL.host`
+     leaves IPv6 literals in whatever form the input used, and a host that only
+     looks equivalent would never match the page origin. Userinfo and
+     percent-encoded hosts are rejected on the raw authority.
+     */
+    private static func parse(_ input: String, allowHttp: Bool = Origins.allowHttp) -> ParsedOrigin? {
+        let raw = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let schemeRange = raw.range(of: "://") else { return nil }
+        let scheme = raw[..<schemeRange.lowerBound].lowercased()
+        guard scheme == "https" || (allowHttp && scheme == "http") else { return nil }
+        let rest = raw[schemeRange.upperBound...]
+        let end = rest.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? rest.endIndex
+        let authority = Array(rest[..<end])
+        guard !authority.isEmpty else { return nil }
+        let text = String(authority)
+        guard !text.contains("@") && !text.contains("%") else { return nil }
+
+        let host: String
+        let port: Int?
+        if authority[0] == "[" {
+            guard let close = authority.firstIndex(of: "]"), close > 1 else { return nil }
+            let suffix = String(authority[(close + 1)...])
+            if !suffix.isEmpty && !suffix.hasPrefix(":") { return nil }
+            let inner = String(authority[1..<close])
+            guard inner.contains(":") else { return nil }
+            guard let canonical = canonicalHost(inner) else { return nil }
+            host = canonical
+            port = suffix.isEmpty ? nil : parsePort(String(suffix.dropFirst()))
+            if !suffix.isEmpty && port == nil { return nil }
+        } else {
+            guard let colon = authority.lastIndex(of: ":") else {
+                guard let canonical = canonicalHost(text) else { return nil }
+                return ParsedOrigin(scheme: scheme, host: canonical, port: nil)
+            }
+            // Two or more colons without brackets is a bare IPv6 literal.
+            guard authority.firstIndex(of: ":") == colon else { return nil }
+            guard let canonical = canonicalHost(String(authority[..<colon])) else { return nil }
+            host = canonical
+            port = parsePort(String(authority[(colon + 1)...]))
+            if port == nil { return nil }
         }
-        return origin
+        let defaultPort = defaultPort(scheme)
+        return ParsedOrigin(
+            scheme: scheme,
+            host: host,
+            port: port == defaultPort ? nil : port
+        )
+    }
+
+    private static func parsePort(_ raw: String) -> Int? {
+        guard !raw.isEmpty, raw.count <= 5, raw.allSatisfy({ $0 >= "0" && $0 <= "9" }),
+              let value = Int(raw), value >= 1, value <= 65535 else {
+            return nil
+        }
+        return value
+    }
+
+    /**
+     WHATWG host serialization, strict form: the result must equal the input,
+     so only canonical IPv6 literals and plain ASCII hostnames are accepted.
+     */
+    static func canonicalHost(_ raw: String) -> String? {
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+        guard value.unicodeScalars.allSatisfy({ $0.value < 0x80 }), !value.contains("%") else {
+            return nil
+        }
+        let host = value.lowercased()
+        if host.contains(":") {
+            var inner = host
+            if inner.hasPrefix("["), inner.hasSuffix("]") {
+                inner = String(inner.dropFirst().dropLast())
+            }
+            if inner.hasPrefix("[") || inner.hasSuffix("]") { return nil }
+            guard let groups = parseIPv6(inner) else { return nil }
+            guard serializeIPv6(groups) == inner else { return nil }
+            return inner
+        }
+        if host.hasPrefix("[") || host.hasSuffix("]") { return nil }
+        if parseIPv4Strict(host) != nil { return host }
+        // WHATWG's "ends in a number": a host whose last label is numeric (or
+        // hexadecimal) is parsed as IPv4, so accepting it as a name would
+        // disagree with `location.origin`.
+        var numeric = host
+        if numeric.hasSuffix(".") { numeric.removeLast() }
+        let last = numeric.split(separator: ".", omittingEmptySubsequences: false).last.map(String.init) ?? ""
+        if !last.isEmpty && (last.allSatisfy({ $0 >= "0" && $0 <= "9" }) || last.hasPrefix("0x")) {
+            return nil
+        }
+        guard isHostname(host) else { return nil }
+        return host
+    }
+
+    private static func isHostname(_ host: String) -> Bool {
+        var value = host
+        if value.hasSuffix(".") { value.removeLast() }
+        guard !value.isEmpty else { return false }
+        for label in value.split(separator: ".", omittingEmptySubsequences: false) {
+            guard !label.isEmpty, label.count <= 63,
+                  let first = label.first, let last = label.last,
+                  isAlphaNumeric(first), isAlphaNumeric(last),
+                  label.allSatisfy({ isAlphaNumeric($0) || $0 == "-" }) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func isAlphaNumeric(_ character: Character) -> Bool {
+        (character >= "a" && character <= "z") ||
+            (character >= "0" && character <= "9")
+    }
+
+    private static func parseIPv4Strict(_ host: String) -> UInt32? {
+        guard !host.hasSuffix(".") else { return nil }
+        let parts = host.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 4 else { return nil }
+        var value: UInt32 = 0
+        for part in parts {
+            guard !part.isEmpty, part.count <= 3 else { return nil }
+            if part.count > 1 && part.first == "0" { return nil }
+            guard part.allSatisfy({ $0 >= "0" && $0 <= "9" }), let octet = UInt32(part),
+                  octet <= 255 else {
+                return nil
+            }
+            value = (value << 8) | octet
+        }
+        return value
+    }
+
+    private static func parseIPv6(_ input: String) -> [UInt16]? {
+        let halves = input.components(separatedBy: "::")
+        guard halves.count <= 2 else { return nil }
+        let compressed = halves.count == 2
+        let head = halves[0].isEmpty ? [] : halves[0].components(separatedBy: ":")
+        let tail = compressed && !halves[1].isEmpty
+            ? halves[1].components(separatedBy: ":")
+            : []
+        guard let headGroups = ipv6Groups(head, allowIPv4: !compressed),
+              let tailGroups = ipv6Groups(tail, allowIPv4: true) else {
+            return nil
+        }
+        if !compressed {
+            guard headGroups.count == 8 else { return nil }
+            return headGroups
+        }
+        let zeros = 8 - headGroups.count - tailGroups.count
+        guard zeros >= 1 else { return nil }
+        return headGroups + Array(repeating: 0, count: zeros) + tailGroups
+    }
+
+    private static func ipv6Groups(_ parts: [String], allowIPv4: Bool) -> [UInt16]? {
+        if parts.isEmpty { return [] }
+        var groups: [UInt16] = []
+        for (index, part) in parts.enumerated() {
+            if allowIPv4, index == parts.count - 1, part.contains(".") {
+                guard let value = parseIPv4Strict(part) else { return nil }
+                groups.append(UInt16((value >> 16) & 0xffff))
+                groups.append(UInt16(value & 0xffff))
+            } else {
+                guard !part.isEmpty, part.count <= 4,
+                      part.allSatisfy({ ($0 >= "0" && $0 <= "9") || ($0 >= "a" && $0 <= "f") }),
+                      let value = UInt16(part, radix: 16) else {
+                    return nil
+                }
+                groups.append(value)
+            }
+        }
+        return groups
+    }
+
+    private static func serializeIPv6(_ groups: [UInt16]) -> String {
+        var bestStart = -1
+        var bestLength = 0
+        var index = 0
+        while index < groups.count {
+            guard groups[index] == 0 else {
+                index += 1
+                continue
+            }
+            let start = index
+            while index < groups.count && groups[index] == 0 { index += 1 }
+            let length = index - start
+            if length >= 2 && length > bestLength {
+                bestStart = start
+                bestLength = length
+            }
+        }
+        let hex: (UInt16) -> String = { String($0, radix: 16) }
+        if bestStart < 0 { return groups.map(hex).joined(separator: ":") }
+        let before = groups[..<bestStart].map(hex).joined(separator: ":")
+        let after = groups[(bestStart + bestLength)...].map(hex).joined(separator: ":")
+        return "\(before)::\(after)"
+    }
+
+    private static func defaultPort(_ scheme: String) -> Int {
+        scheme == "http" ? 80 : 443
     }
 
     /** Reads the existing `/pair?code=NNNNNN` QR/link; no second format. */

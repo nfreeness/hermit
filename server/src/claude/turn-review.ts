@@ -88,10 +88,7 @@ export function withSubagentChanges(sessionId: string, detail: SessionDetail): S
   };
 }
 
-export function turnWindow(
-  detail: SessionDetail,
-  turnId: string,
-): { since: string | null; until: string | null } | null {
+function turnWindow(detail: SessionDetail, turnId: string): { since: string | null; until: string | null } | null {
   const turn = detail.turns?.find((candidate) => candidate.id === turnId);
   if (!turn) return null;
   return { since: turn.startedAt, until: turn.endedAt };

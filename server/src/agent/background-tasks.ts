@@ -512,6 +512,11 @@ export class BackgroundTaskTracker {
     return this.live.has(taskId);
   }
 
+  /** The type recorded at start or rebuilt from the settlement summary. */
+  taskTypeOf(taskId: string): string | undefined {
+    return this.known.get(taskId)?.taskType;
+  }
+
   /** Whether the record belongs in the background-task panel. */
   isBackground(taskId: string): boolean {
     return this.known.get(taskId)?.background === true;

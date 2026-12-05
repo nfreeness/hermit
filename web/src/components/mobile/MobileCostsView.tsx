@@ -21,14 +21,23 @@ import {
   windowHeadText,
 } from '../costs/charts';
 import { SessionTable } from '../costs/tables';
+import { HarnessLogo } from '../HarnessLogo';
 import { compact, exact, money, totalTokens } from '../costs/format';
 import { buildModelRows, buildProjectRows, rankByTokens } from '../costs/rank';
-import { buildMetrics, buildPeriods, buildSessionSorts, buildZones } from '../costs/options';
+import {
+  buildMetrics,
+  buildPeriods,
+  buildSessionSorts,
+  buildZones,
+  sourceCoverageNotes,
+  sourceLabel,
+} from '../costs/options';
 import { useCostsData } from '../costs/useCostsData';
 import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
+import { Skeleton } from '../ui/Skeleton';
 import { Tip } from '../ui/Tooltip';
 import { ArrowDownIcon, ArrowUpIcon, InfoIcon, RefreshIcon } from '../Icons';
 import { useServerClock } from '../../state/serverClock';
@@ -52,6 +61,75 @@ i18n.on('change', () => {
 /** Rows the phone rankings show before "还有 N 个". */
 const RANK_ROWS = 5;
 
+function MobileSkeletonList({ rows }: { rows: number }) {
+  return (
+    <div className="mobile-costs-skeleton-list">
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index}>
+          <Skeleton width={`${40 + ((index * 11) % 34)}%`} height={12} />
+          <Skeleton width={`${22 + ((index * 17) % 52)}%`} height={9} />
+          <Skeleton width={48} height={12} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/** The headline and the three facts under it, before the first scan lands. */
+function MobileCostsSkeleton() {
+  return (
+    <div className="mobile-costs-skeleton" role="status" aria-busy="true" aria-label={t`正在统计…`}>
+      <section className="mobile-costs-hero">
+        <div className="mobile-costs-hero-top">
+          <Skeleton width={52} height={13} />
+        </div>
+        <Skeleton width={172} height={34} radius={8} />
+      </section>
+      <div className="mobile-costs-stats">
+        {[0, 1, 2].map((key) => (
+          <div className="mobile-costs-stat" key={key}>
+            <Skeleton width="58%" height={11} />
+            <Skeleton width="76%" height={16} />
+            <Skeleton width="88%" height={10} />
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The sections below the quota card, shaped as the trend, the heatmap and
+    the lists they will become. */
+function MobileCostsSectionsSkeleton() {
+  return (
+    <div className="mobile-costs-skeleton-sections" role="status" aria-busy="true" aria-label={t`正在统计…`}>
+      <section className="mobile-costs-section">
+        <div className="mobile-costs-section-head">
+          <Skeleton width={64} height={15} />
+          <Skeleton width={128} height={26} radius={8} />
+        </div>
+        <Skeleton width="100%" height={200} radius={8} />
+      </section>
+      <section className="mobile-costs-section">
+        <div className="mobile-costs-section-head">
+          <Skeleton width={80} height={15} />
+          <Skeleton width={112} height={24} radius={8} />
+        </div>
+        <Skeleton width="100%" height={100} radius={6} />
+      </section>
+      {[0, 1, 2, 3].map((key) => (
+        <section className="mobile-costs-section" key={key}>
+          <div className="mobile-costs-section-head">
+            <Skeleton width={key < 2 ? 56 : 44} height={15} />
+            <Skeleton width={72} height={12} />
+          </div>
+          <MobileSkeletonList rows={5} />
+        </section>
+      ))}
+    </div>
+  );
+}
+
 interface Props {
   projects: ProjectInfo[];
   sessions: SessionSummary[];
@@ -66,7 +144,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
   // Rebuilding the labels when the language changes is not enough: a memo that
   // only watches `projects` keeps the first locale's "all projects" forever.
   const { locale } = useLocale();
-  const data = useCostsData({ active, revision });
+  const data = useCostsData({ active, revision, projects });
   const { metric: heatmapMetric, setMetric: setHeatmapMetric } = useHeatmapMetric();
 
   const projectOptions = useMemo(
@@ -86,6 +164,21 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
   };
 
   const { summary } = data;
+  // Same rule as the desktop page: offer the runtime filter only when the
+  // ledger holds more than one source.
+  const sourceOptions = useMemo(
+    () => [
+      { value: '', label: t`所有来源` },
+      // Same rule as the desktop page: only indexed runtimes are selectable.
+      ...(summary?.availableSources ?? []).map((id) => ({
+        value: id,
+        label: sourceLabel(id, summary?.sourceInfo),
+        icon: <HarnessLogo source={id} variant="brand" />,
+      })),
+    ],
+    [summary?.availableSources, summary?.sourceInfo, locale],
+  );
+  const sourceNotes = summary ? sourceCoverageNotes(summary.sourceInfo) : [];
   const busy = data.loading || data.refreshing || data.planLoading || data.planRefreshing;
   const singleDay = data.period === 'today' || data.period === 'yesterday';
   // The date button carries the period name; a custom range has none, so the
@@ -123,7 +216,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
           key: 'messages',
           label: t`消息数`,
           value: exact(summary.userMessages + summary.assistantMessages),
-          note: t`你 ${exact(summary.userMessages)} · Claude ${exact(summary.assistantMessages)}`,
+          note: t`你 ${exact(summary.userMessages)} · 助手 ${exact(summary.assistantMessages)}`,
         },
       ]
     : [];
@@ -182,7 +275,18 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
                 onChange={data.setProjectPath}
               />
             </div>
+            {summary && summary.availableSources.length > 1 && (
+              <div className="mobile-costs-source">
+                <Select label={t`来源筛选`} value={data.source} options={sourceOptions} onChange={data.setSource} />
+              </div>
+            )}
           </div>
+
+          {sourceNotes.length > 0 && (
+            <p className="mobile-costs-source-note" role="status">
+              {sourceNotes.map((note) => t`${note.label} 有 ${note.files} 个文件未计入`).join(' · ')}
+            </p>
+          )}
 
           {data.error && (
             <div className="mobile-costs-error" role="alert">
@@ -195,10 +299,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
           )}
 
           {data.loading && !summary ? (
-            <div className="mobile-costs-loading">
-              <span className="costs-spinner" />
-              {t`正在统计…`}
-            </div>
+            <MobileCostsSkeleton />
           ) : summary ? (
             <>
               <section className="mobile-costs-hero">
@@ -250,7 +351,9 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
             onRetry={() => void data.loadPlan({ force: true })}
           />
 
-          {summary && (
+          {data.loading && !summary ? (
+            <MobileCostsSectionsSkeleton />
+          ) : summary ? (
             <>
               <section className="mobile-costs-section">
                 <div className="mobile-costs-section-head">
@@ -342,7 +445,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
 
               <section className="mobile-costs-section">
                 <div className="mobile-costs-section-head">
-                  <h2>{t`最近会话`}</h2>
+                  <h2>{t`会话`}</h2>
                   <span>{t`${summary.totalSessions} 个会话`}</span>
                 </div>
 
@@ -372,7 +475,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
                   onSort={data.toggleSessionSort}
                 />
                 <div className="mobile-costs-footer">
-                  <span>{t`最近 ${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个`}</span>
+                  <span>{t`${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个`}</span>
                 </div>
               </section>
 
@@ -380,7 +483,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
                 {formatSessionListTime(summary.generatedAt)} {t`更新`} · {t`时区`} {summary.timeZone}
               </p>
             </>
-          )}
+          ) : null}
         </div>
       </ScrollArea>
     </div>

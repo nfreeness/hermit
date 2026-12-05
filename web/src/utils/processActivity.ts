@@ -21,7 +21,7 @@ export type ProcessActivity = 'thinking' | 'monitor' | 'workflow' | ToolCategory
  * The header's glyph kind: the live step's category, or `group` for a settled
  * group, whose header is a group rather than one more row.
  */
-export type ProcessSummaryIcon = ProcessActivity | 'group';
+type ProcessSummaryIcon = ProcessActivity | 'group';
 
 export interface ProcessSummary {
   /** The category the live title comes from. */

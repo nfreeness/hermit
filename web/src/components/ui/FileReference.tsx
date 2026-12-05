@@ -8,7 +8,7 @@
  */
 
 import { FileIcon, FolderIcon } from '../Icons';
-import { fileMentionLabel, type FileMentionKind } from '../../utils/fileMention';
+import { fileMentionLabel, type FileMentionKind } from '@hermit/protocol/file-mention';
 import { Tip } from './Tooltip';
 
 export function FileReferenceChip({ path, kind }: { path: string; kind: FileMentionKind }) {

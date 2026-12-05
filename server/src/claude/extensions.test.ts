@@ -137,6 +137,33 @@ test('a broken ~/.claude.json is never overwritten', async () => {
   assert.equal(fs.readFileSync(CLAUDE_JSON, 'utf8'), broken);
 });
 
+test('a plugin icon inside the installed package becomes an icon URL', () => {
+  resetConfig();
+  const install = path.join(root, 'plugin-icon');
+  writeJson(path.join(install, '.claude-plugin', 'plugin.json'), { name: 'demo' });
+  fs.writeFileSync(path.join(install, '.claude-plugin', 'icon.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeJson(path.join(CONFIG, 'plugins', 'installed_plugins.json'), {
+    plugins: { 'demo@market': [{ installPath: install, version: '1.0.0' }] },
+  });
+
+  const plugin = scanExtensions(null).plugins.find((item) => item.id === 'demo@market');
+  assert.match(plugin?.iconUrl ?? '', /^\/api\/extensions\/icon\?p=/);
+});
+
+test('a manifest icon outside the installed package is refused', () => {
+  resetConfig();
+  const install = path.join(root, 'plugin-icon-outside');
+  const outside = path.join(root, 'outside-icon.png');
+  fs.writeFileSync(outside, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  writeJson(path.join(install, '.claude-plugin', 'plugin.json'), { name: 'demo', icon: outside });
+  writeJson(path.join(CONFIG, 'plugins', 'installed_plugins.json'), {
+    plugins: { 'demo@market': [{ installPath: install, version: '1.0.0' }] },
+  });
+
+  const plugin = scanExtensions(null).plugins.find((item) => item.id === 'demo@market');
+  assert.equal(plugin?.iconUrl ?? null, null);
+});
+
 test('an array-valued enabledPlugins entry counts as enabled', () => {
   resetConfig();
   const install = path.join(root, 'plugin-install');

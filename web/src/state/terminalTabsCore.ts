@@ -29,7 +29,7 @@ export interface SessionTabs {
 
 export type TabsBySession = Record<string, SessionTabs>;
 
-export function emptyActiveIds(): Record<TerminalPanel, string | null> {
+function emptyActiveIds(): Record<TerminalPanel, string | null> {
   return { bottom: null, right: null };
 }
 
@@ -45,7 +45,7 @@ export const MAX_TABS_PER_SESSION = 12;
 export const MAX_SESSIONS = 200;
 
 /** This window's live lists (sessionStorage, one whole map). */
-export const LIVE_KEY = 'hermit.term.tabs';
+const LIVE_KEY = 'hermit.term.tabs';
 /** The single global list before tabs became per-session. */
 export const LEGACY_KEY = 'hermit.term.tabs.v1';
 

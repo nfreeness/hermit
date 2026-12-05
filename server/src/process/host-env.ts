@@ -117,7 +117,7 @@ const OS_ENV_RE = /^LC_[A-Z]+$/;
 
 /** Hermit's own configuration, plus the knobs its scripts export. */
 const HERMIT_ENV_RE = /^HERMIT_/;
-const HERMIT_ENV = new Set(['PORT', 'HOST', 'CLAUDE_BIN', 'CLAUDE_CONFIG_DIR', 'NODE_ENV']);
+const HERMIT_ENV = new Set(['PORT', 'HOST', 'CLAUDE_BIN', 'CLAUDE_CONFIG_DIR', 'CODEX_BIN', 'CODEX_HOME', 'NODE_ENV']);
 
 export function isBaselineEnv(key: string): boolean {
   return OS_ENV.has(key) || OS_ENV_RE.test(key) || HERMIT_ENV_RE.test(key) || HERMIT_ENV.has(key);

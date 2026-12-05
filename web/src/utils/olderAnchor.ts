@@ -19,7 +19,7 @@
  * which row to trust and how far to move the scrollport.
  */
 
-export interface InnerAnchorCandidate {
+interface InnerAnchorCandidate {
   id: string;
   contentTop: number;
 }
@@ -94,7 +94,7 @@ export interface AnchorGeometry {
   clientHeight: number;
 }
 
-export interface OlderAnchorDelta {
+interface OlderAnchorDelta {
   /** How far to move the scrollport; already clamped in the fallback branch. */
   delta: number;
   /** Height the next compensation compares against. */

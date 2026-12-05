@@ -1,4 +1,4 @@
-import type { ServerMsg } from '@hermit/protocol';
+import type { ReadModelProfile, ServerMsg } from '@hermit/protocol';
 import type { SessionPulse } from './parser.js';
 import { externalSource, type ExternalSession } from './session-registry.js';
 import { classifyWaiting, externalWaitingEpisode, type WaitKind } from './waiting.js';
@@ -56,12 +56,19 @@ interface TrackedSession {
   lastSeenAt: number;
 }
 
-export interface ExternalTurnTrackerDeps {
+interface ExternalTurnTrackerDeps {
   externalSessions(): Map<string, ExternalSession>;
   /** Force a registry read; used by the 3s waiting confirmation. */
   externalSessionsFresh(): Map<string, ExternalSession>;
   isLocalRunning(sessionId: string): boolean;
   readPulse(sessionId: string): Promise<SessionPulse | null>;
+  /**
+   * The runtime's read declaration. `externalSessions` says whether a process
+   * registry is the evidence for an outside writer; `resume` says whether the
+   * session can be continued at all (a runtime with no resume has no external
+   * turn to track).
+   */
+  readModelProfile?(sessionId: string): ReadModelProfile | null;
   hasVisibleViewer(sessionId: string): boolean;
   getSessionState(sessionId: string): {
     unreadAt?: string;
@@ -213,6 +220,11 @@ export class ExternalTurnTracker {
       return;
     }
 
+    // A runtime that cannot resume a session has no external writer to track:
+    // there is no continuation to report, only the transcript Hermit indexed.
+    const profile = this.deps.readModelProfile?.(id) ?? null;
+    if (profile?.resume === 'none') return;
+
     // A dead pid leaves its registry row behind (with `busy`/`held` false).
     // That is a vanished writer, not an idle one: treating it as present would
     // report a crash as a completed turn.
@@ -233,13 +245,20 @@ export class ExternalTurnTracker {
     let state = this.states.get(id);
     if (!state) {
       if (!present) {
-        // A one-shot `claude -p` can finish before the registry row is ever
-        // seen. The transcript is the only evidence; require an interactive
-        // entrypoint and a turn that began under this tracker.
+        // A one-shot process (e.g. `claude -p`) can finish before the registry
+        // row is ever seen. The transcript is the only evidence; a turn that
+        // began under this tracker still refreshes the projection. A registry
+        // runtime with no interactive entrypoint has no attention to raise, so
+        // it refreshes without entering the tracking state machine.
         const end = pulse.lastTurnEnd;
-        if (!end || !interactiveEntrypoint(end.entrypoint)) return;
+        if (!end) return;
         if (!end.at || Date.parse(end.at) < this.startedAt) return;
         if (!this.hasContent(end)) return;
+        const registryTracked = profile ? profile.externalSessions : true;
+        if (registryTracked && !interactiveEntrypoint(end.entrypoint)) {
+          this.deps.notifyReadModel([id]);
+          return;
+        }
       }
       state = this.initialState(pulse, present ? writer.busy || writer.held : false);
       this.states.set(id, state);
@@ -292,6 +311,11 @@ export class ExternalTurnTracker {
             this.log(`mark done ${id} failed`, error);
             return;
           }
+        } else if (this.hasContent(candidate) && (present || !candidate.open)) {
+          // The turn ended in a runtime that cannot raise attention (a
+          // non-interactive entrypoint) or while the user was already looking.
+          // The projection still has to catch up now, not on the 60s reconcile.
+          this.deps.notifyReadModel([id]);
         }
         state.lastHandledTurnKey = candidate.key;
         state.pendingTurn = null;
@@ -323,28 +347,30 @@ export class ExternalTurnTracker {
           this.scheduleRecheck(id, ACTIVITY_SETTLE_MS - age + 50);
           return;
         }
-        if (
-          fallbackKey !== state.lastHandledTurnKey &&
-          !this.deps.hasVisibleViewer(id) &&
-          !this.deps.getSessionState(id).archivedAt
-        ) {
+        if (fallbackKey !== state.lastHandledTurnKey && !this.deps.getSessionState(id).archivedAt) {
           // The snapshot that triggered this evaluation can be older than the
           // turn; only a fresh registry read may declare the prompt free.
           const live = this.deps.externalSessionsFresh().get(id);
           if (!live?.alive || live.busy || live.held) return;
-          try {
-            await this.markDone(id, {
-              key: fallbackKey,
-              at: new Date(now).toISOString(),
-              pendingAgents: 0,
-              pendingWorkflows: 0,
-              open: false,
-              aborted: false,
-              hadContent: true,
-            });
-          } catch (error) {
-            this.log(`mark done ${id} failed`, error);
-            return;
+          if (this.deps.hasVisibleViewer(id)) {
+            // The user is looking at the turn already; refresh the projection
+            // without raising the attention toast.
+            this.deps.notifyReadModel([id]);
+          } else {
+            try {
+              await this.markDone(id, {
+                key: fallbackKey,
+                at: new Date(now).toISOString(),
+                pendingAgents: 0,
+                pendingWorkflows: 0,
+                open: false,
+                aborted: false,
+                hadContent: true,
+              });
+            } catch (error) {
+              this.log(`mark done ${id} failed`, error);
+              return;
+            }
           }
           state.lastHandledTurnKey = fallbackKey;
           state.fallbackCovered = true;
@@ -379,13 +405,14 @@ export class ExternalTurnTracker {
   }
 
   private async markDone(id: string, candidate: ExternalTurnEnd): Promise<void> {
+    // A turn end is a projection signal even when unread was already set: the
+    // list must catch up now, not on the 60s reconcile. Attention is a
+    // separate concern, so this runs before the unread write can fail.
+    this.deps.notifyReadModel([id]);
     const state = this.deps.getSessionState(id);
-    let changed = false;
     if (!state.unreadAt) {
-      changed = true;
       await this.deps.setUnread(id, true);
     }
-    if (changed) this.deps.notifyReadModel([id]);
     this.deps.broadcast({
       type: 'session_attention',
       sessionId: id,

@@ -66,8 +66,8 @@ test('shell, sidebar and composer match the target layout', async ({ page }) => 
 test('new chat shows a project picker and an available composer', async ({ page }) => {
   await page.locator('.new-chat-btn').click();
   await expect(page.locator('.new-chat-view')).toBeVisible();
-  await expect(page.locator('.project-pill')).toBeVisible();
-  await page.locator('.project-pill').click();
+  await expect(page.locator('.new-chat-controls .project-pill')).toBeVisible();
+  await page.locator('.new-chat-controls .project-pill').click();
   await expect(page.locator('.project-popover')).toBeVisible();
   await expect(page.locator('.project-popover-item').first()).toBeVisible();
   await page.keyboard.press('Escape');

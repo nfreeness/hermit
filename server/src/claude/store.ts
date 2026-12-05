@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs';
 import type { GoalState, PermissionMode, SessionDetail } from '@hermit/protocol';
 import type { TranscriptSource } from '../agent/transcript.js';
-import { isPermissionMode } from '../config.js';
+import { isPermissionMode, loadConfig } from '../config.js';
 import { indexInPool, poolDisabled } from '../costs/worker-pool.js';
+import { readTranscriptPulse } from '../agent/transcript-pulse.js';
 import { resolveView } from './view.js';
 import {
   buildViewGraph,
@@ -12,7 +13,10 @@ import {
   type SessionPulse,
 } from './parser.js';
 import { hasSession, listProjects, listSessions, sessionFilePath, sessionsForProject } from '../read-model/model.js';
+import { getSnapshot } from '../read-model/model.js';
+import { backendOfSession } from '../agent/registry.js';
 import { projectIdFor, projectPathFromId } from './project-id.js';
+import { CLAUDE_READ_MODEL } from './read-model-profile.js';
 
 /**
  * The public transcript surface. Parsing lives in `parser.ts`, the projection
@@ -143,7 +147,7 @@ function readSessionPermissionMode(id: string): string | null {
   }
 }
 
-export interface SessionModeInfo {
+interface SessionModeInfo {
   mode: PermissionMode | null;
   planBaseMode: PermissionMode | null;
   bypassAvailable: boolean;
@@ -156,6 +160,12 @@ export interface SessionModeInfo {
  * that only mention `plan`.
  */
 export function readSessionModeInfo(id: string): SessionModeInfo | null {
+  // This parser only understands Claude Code's jsonl. An id that belongs to
+  // another runtime (a Codex rollout) is not a missing session: parsing it as
+  // Claude Code would read the whole file for nothing and could invent a mode
+  // from an unrelated row shape. The harness's own read side answers instead.
+  const backend = getSnapshot().sessions.get(id)?.backend ?? backendOfSession(id);
+  if (backend !== 'claude-code') return null;
   const file = sessionFilePath(id);
   if (!file) return null;
   try {
@@ -198,24 +208,14 @@ export async function readSessionMessageCount(id: string): Promise<number | null
 
 /**
  * The same worker parse the list uses, but reporting the turn boundary the
- * external-turn tracker needs. A worker failure returns null so the caller can
- * retry; silently dropping it would lose a completion.
+ * external-turn tracker needs. The registry dispatches by harness, so this is
+ * Claude Code's implementation; the shared helper keeps the pool fallback in
+ * one place.
  */
-export async function readSessionPulse(id: string): Promise<SessionPulse | null> {
+async function readSessionPulse(id: string): Promise<SessionPulse | null> {
   const file = sessionFilePath(id);
   if (!file) return null;
-  try {
-    const result = await indexInPool({ file, sessionId: id, collectText: false });
-    return result?.pulse ?? null;
-  } catch {
-    if (!poolDisabled()) return null;
-    try {
-      const parsed = parseSessionFile(file, id, false);
-      return { ...parsed.pulse, messageCount: parsed.summary.messageCount };
-    } catch {
-      return null;
-    }
-  }
+  return readTranscriptPulse(file, id, CLAUDE_READ_MODEL);
 }
 
 /** Drop the parser's parsed copies. The projection is updated separately. */
@@ -223,19 +223,25 @@ export function invalidateSession(id: string): void {
   invalidateParserSession(id);
 }
 
-/** Claude Code's implementation of the transcript contract. */
+/**
+ * Claude Code's implementation of the transcript contract.
+ *
+ * The projection indexes every backend, so the list queries are scoped to this
+ * one: a harness speaks for its own conversations, and the registry adds the
+ * backends up.
+ */
 export const claudeTranscript: TranscriptSource = {
-  listSessions,
+  listSessions: () => listSessions('claude-code'),
   getSession,
   hasSession,
   transcriptFile: sessionFilePath,
-  listProjects,
-  sessionsForProject,
+  listProjects: () => listProjects(loadConfig(), 'claude-code'),
+  sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'claude-code'),
   projectIdFor,
   projectPathFromId,
   knownProjectPaths: () => {
     const out = new Set<string>();
-    for (const project of listProjects()) {
+    for (const project of listProjects(loadConfig(), 'claude-code')) {
       for (const projectPath of project.paths ?? [project.path]) out.add(projectPath);
     }
     return out;
@@ -245,4 +251,5 @@ export const claudeTranscript: TranscriptSource = {
     const recorded = readSessionPermissionMode(id);
     return recorded && isPermissionMode(recorded) ? recorded : null;
   },
+  readPulse: readSessionPulse,
 };

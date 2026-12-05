@@ -11,9 +11,9 @@
  * from (`localStorage`). Those must be described separately.
  */
 
-export type PreferenceScope = 'account' | 'device' | 'window';
-export type PreferencePart = 'live' | 'default';
-export type SettingsSection =
+type PreferenceScope = 'account' | 'device' | 'window';
+type PreferencePart = 'live' | 'default';
+type SettingsSection =
   | 'general'
   | 'appearance'
   | 'notifications'
@@ -23,7 +23,7 @@ export type SettingsSection =
   | 'claude'
   | 'about';
 
-export interface ScopeEntry {
+interface ScopeEntry {
   /** Dotted field name, e.g. `appearance` or `layout.live`. */
   key: string;
   part: PreferencePart;
@@ -38,6 +38,9 @@ export const PREFERENCE_SCOPES: readonly ScopeEntry[] = [
   // Account: the same on every device.
   { key: 'defaultModel', part: 'default', scope: 'account', section: 'general', migrated: false },
   { key: 'lastModel', part: 'default', scope: 'account', section: 'general', migrated: false },
+  { key: 'lastBackend', part: 'default', scope: 'account', section: 'general', migrated: false },
+  { key: 'lastSelection', part: 'default', scope: 'account', section: 'general', migrated: false },
+  { key: 'pinnedBackends', part: 'default', scope: 'account', section: 'general', migrated: false },
   {
     key: 'lastPermissionMode',
     part: 'default',

@@ -51,7 +51,7 @@ async function runTailscale(
 }
 
 /** True when this machine has a tailnet interface, even if the CLI is missing. */
-export function hasTailnetAddress(): boolean {
+function hasTailnetAddress(): boolean {
   for (const list of Object.values(networkInterfaces())) {
     for (const net of list ?? []) {
       if (net.internal) continue;
@@ -207,7 +207,7 @@ function proxiesToPort(value: unknown, port: number): boolean {
  * longer has. Comparing these hosts with the current name tells "serve was
  * never configured" apart from "serve points at the old name".
  */
-export interface ServeInfo {
+interface ServeInfo {
   /** Every Web host whose handler proxies to this instance. */
   hosts: string[];
   /** Funnel origins that are enabled and proxy to this instance. */
@@ -262,7 +262,9 @@ export function parseServeInfo(raw: unknown, port: number = PORT): ServeInfo {
       const host = hostOfKey(hostPort);
       const portNumber = portOfKey(hostPort);
       if (!host || portNumber === null || !FUNNEL_PORTS.has(portNumber)) continue;
-      const origin = portNumber === 443 ? `https://${host}` : `https://${host}:${portNumber}`;
+      // `hostOfKey` returns a bare hostname; an IPv6 origin needs its brackets.
+      const originHost = host.includes(':') ? `[${host}]` : host;
+      const origin = portNumber === 443 ? `https://${originHost}` : `https://${originHost}:${portNumber}`;
       if (!funnel.includes(origin)) funnel.push(origin);
     }
   }

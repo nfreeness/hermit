@@ -46,7 +46,7 @@ tailscale serve status
 tailscale serve --https=443 off
 ```
 
-需要先在 Tailscale 管理台开启 MagicDNS 与 HTTPS Certificates。远程连接页会显示探测结果；Hermit 只展示命令，不会自己修改 serve 配置。serve 名称与 MagicDNS 不一致时，可用 `HERMIT_HTTPS_ORIGIN=https://<name>` 指定。
+需要先在 Tailscale 管理台开启 MagicDNS 与 HTTPS Certificates。远程连接页会显示探测结果；Hermit 只展示命令，不会自己修改 serve 配置。serve 名称与 MagicDNS 不一致时，可用 `HERMIT_HTTPS_ORIGIN=https://<name>` 指定。这个值会原样进二维码，请写 ASCII/punycode 主机名（非 ASCII 域名不被手机壳接受）；IPv6 地址写成规范小写并带方括号，例如 `https://[fd7a:115c:a1e0::1]`，大写、前导零或省略压缩段的形式会被拒绝。
 
 在管理台给设备改名后，已有的 serve 规则仍指向旧主机名（规则以创建时的 MagicDNS 名称为键，不会跟随改名），需要重新执行一次上面的命令；旧规则可以忽略，或执行 `tailscale serve reset` 清掉。远程连接页会识别这种情况并提示旧名称。
 
@@ -99,6 +99,6 @@ HERMIT_HTTPS_ORIGIN=https://<MagicDNS 名>:8443 pnpm dev
 
 `HERMIT_HTTPS_ORIGIN` 会进 Origin 白名单并按它的端口放行，所以远程连接页会把 dev 的地址显示为 `https://<MagicDNS 名>:8443`。
 
-8443 代理的是 server 的 8788，而不是 Vite 的 5173：手机拿到的是 `web/dist` 构建产物，`pnpm dev` 的 Vite 热更新只服务桌面窗口。设置 `HERMIT_HTTPS_ORIGIN` 时（`hmdev` alias 会设置），dev supervisor 会额外启动 `web/build:watch`，改完 `web/src` 后自动重建 `dist`，手机刷新即可看到；没有设置时不会多跑一个构建进程。token 源文件（`web/tokens/*.json`）只在 watcher 启动时生成一次，改 token 后仍需重新启动 dev。`/assets` 下的文件名带哈希，SPA 壳明确 `no-cache`，所以不需要清浏览器缓存。
+8443 代理的是 server 的 8788，而不是 Vite 的 5173：手机拿到的是 `web/dist` 构建产物，`pnpm dev` 的 Vite 热更新只服务桌面窗口。设置 `HERMIT_HTTPS_ORIGIN` 时（`hmdev` alias 会设置）或从 linked worktree 启动时，dev supervisor 会额外启动 `web/build:watch`，改完 `web/src` 后自动重建 `dist`，直接访问 server 端口的页面刷新即可看到；主仓库的 localhost 流程只用 Vite 热更新，不会多跑一个构建进程。watcher 只做 token 生成和 `vite build --watch`，不含类型检查与构建前检查。token 源文件（`web/tokens/*.json`）只在 watcher 启动时生成一次，改 token 后仍需重新启动 dev。`/assets` 下的文件名带哈希，SPA 壳明确 `no-cache`，所以不需要清浏览器缓存。
 
 dev 状态目录是 `~/.hermit-ai-dev`，令牌在 `~/.hermit-ai-dev/token`；需要共用正式数据时见 [OPERATIONS.md](OPERATIONS.md) 的 `HERMIT_DATA_DIR` 与 dev 共用开关。

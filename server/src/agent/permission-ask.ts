@@ -30,7 +30,7 @@
 
 import type { PermissionPersistScope } from '@hermit/protocol';
 
-export interface PermissionAskSignals {
+interface PermissionAskSignals {
   suggestions?: unknown;
   suppressAlwaysAllowRule?: boolean;
   decisionReason?: string;
@@ -43,7 +43,7 @@ export interface PermissionAskSignals {
   decisionReasonCode?: string;
 }
 
-export interface PermissionAskMeta {
+interface PermissionAskMeta {
   canPersistAllow: boolean;
   decisionReason?: string;
   /** Where the suggested rule would live; the card names the choice by it. */

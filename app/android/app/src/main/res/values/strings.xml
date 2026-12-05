@@ -37,6 +37,7 @@
 
     <!-- WebView -->
     <string name="web_load_failed">页面加载失败</string>
+    <string name="web_load_blocked">已拦截非当前服务器的页面</string>
     <string name="web_renderer_crashed">页面渲染进程多次崩溃，请重试</string>
     <string name="web_retry">重试</string>
     <string name="web_change_server">更换服务器</string>

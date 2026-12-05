@@ -6,17 +6,17 @@ import { Tip } from './ui/Tooltip';
 import { PopoverLayer } from './ui/PopoverLayer';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { useOverlayBack } from '../utils/overlayBack';
-import { projectForPath, projectPaths } from '../utils/projectPaths';
+import { projectForPath, projectPaths, type NewChatFallback } from '../utils/projectPaths';
 import { t } from '@lingui/core/macro';
 
 interface Props {
   projects: ProjectInfo[];
   projectPath: string | null;
   /**
-   * Set when the active session belonged to a merged source whose directory is
-   * gone: the chat starts in the target, and the hint says so explicitly.
+   * Set when the remembered directory cannot host this draft: the chat starts
+   * at the resolved target, and the hint says which directory was left and why.
    */
-  fallbackSource?: string | null;
+  fallback?: NewChatFallback | null;
   onSelectProject: (path: string) => void;
   onAddProject: () => void;
 }
@@ -28,9 +28,10 @@ function baseName(value: string | null): string {
 
 /**
  * Empty state for a new conversation. The composer below owns the input,
- * model picker and modes; this only picks the working directory.
+ * model picker, runtime and modes; this picks the working directory the
+ * conversation will start in.
  */
-export function NewChatView({ projects, projectPath, fallbackSource, onSelectProject, onAddProject }: Props) {
+export function NewChatView({ projects, projectPath, fallback, onSelectProject, onAddProject }: Props) {
   const [open, setOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
@@ -74,21 +75,27 @@ export function NewChatView({ projects, projectPath, fallbackSource, onSelectPro
         <span className="new-chat-wordmark">Hermit</span>
       </div>
       <div className="new-chat-project">
-        <Tip text={t`切换项目`} side="bottom" disabled={open}>
-          <button
-            ref={triggerRef}
-            className={`project-pill ${open ? 'active' : ''}`}
-            onClick={() => setOpen((value) => !value)}
-            aria-haspopup="listbox"
-            aria-expanded={open}
-          >
-            <FolderIcon size={12} />
-            <span className="project-pill-name">{name}</span>
-            <ChevronDown size={12} />
-          </button>
-        </Tip>
-        {fallbackSource && (
-          <p className="new-chat-note">{t`原目录 ${fallbackSource} 不存在，已在“${name}”中新建会话。`}</p>
+        <div className="new-chat-controls">
+          <Tip text={t`切换项目`} side="bottom" disabled={open}>
+            <button
+              ref={triggerRef}
+              className={`project-pill ${open ? 'active' : ''}`}
+              onClick={() => setOpen((value) => !value)}
+              aria-haspopup="listbox"
+              aria-expanded={open}
+            >
+              <FolderIcon size={12} />
+              <span className="project-pill-name">{name}</span>
+              <ChevronDown size={12} />
+            </button>
+          </Tip>
+        </div>
+        {fallback && (
+          <p className="new-chat-note">
+            {fallback.reason === 'unlisted'
+              ? t`原目录 ${fallback.source} 已不在项目列表中，已在“${name}”中新建会话。`
+              : t`原目录 ${fallback.source} 不存在，已在“${name}”中新建会话。`}
+          </p>
         )}
         {open && (
           <PopoverLayer

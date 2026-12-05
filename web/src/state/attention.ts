@@ -48,7 +48,7 @@ export function notificationGate(input: NotificationGateInput): NotificationGate
 
 /* ------------------------------ status model ----------------------------- */
 
-export type SessionStatus = 'waiting' | 'running' | 'queued' | 'unread' | 'idle';
+type SessionStatus = 'waiting' | 'running' | 'queued' | 'unread' | 'idle';
 
 interface SessionStatusInput {
   running: boolean;

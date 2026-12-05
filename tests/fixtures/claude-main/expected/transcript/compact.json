@@ -1,0 +1,315 @@
+{
+  "detail": {
+    "summary": {
+      "id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+      "projectId": "L2hvbWUvZml4dHVyZS9wcm9qZWN0LWFscGhh",
+      "projectPath": "/home/fixture/project-alpha",
+      "title": "压缩与目标样本",
+      "createdAt": "2026-01-06T09:00:01.000Z",
+      "updatedAt": "2026-01-06T09:00:13.000Z",
+      "messageCount": 7,
+      "model": "claude-sonnet-4-5",
+      "permissionMode": "default",
+      "planBaseMode": null,
+      "bypassAvailable": false,
+      "costUsd": null,
+      "size": 5560,
+      "goal": {
+        "condition": "所有测试通过",
+        "active": false,
+        "met": true,
+        "iterations": 3,
+        "tokens": 1800,
+        "durationMs": 60000
+      },
+      "context": {
+        "usedTokens": 1860,
+        "maxTokens": 200000,
+        "percentage": 0.9,
+        "categories": [
+          {
+            "name": "Messages",
+            "tokens": 1860,
+            "kind": "messages"
+          }
+        ],
+        "source": "transcript",
+        "estimated": true,
+        "model": "claude-sonnet-4-5",
+        "contextAt": "2026-01-06T09:00:12.000Z"
+      },
+      "preview": "[Request interrupted by user]",
+      "turnEnded": true,
+      "lastTurnId": "u3"
+    },
+    "items": [
+      {
+        "kind": "user",
+        "id": "u1",
+        "timestamp": "2026-01-06T09:00:01.000Z",
+        "text": "先看一下上下文。",
+        "turnId": "u1"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_c1",
+        "timestamp": "2026-01-06T09:00:02.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "当前上下文里还有上一轮的构建日志。"
+          }
+        ],
+        "messageId": "msg_c1",
+        "chainUuid": "a1",
+        "turnId": "u1"
+      },
+      {
+        "kind": "compact",
+        "id": "compact-cb",
+        "timestamp": "2026-01-06T09:00:04.000Z",
+        "trigger": "auto",
+        "preTokens": 169000,
+        "postTokens": 17500,
+        "summary": "前三轮的目标是排查构建失败；已经定位到 catalog 未同步。",
+        "turnId": "u1"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_c2",
+        "timestamp": "2026-01-06T09:00:05.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "压缩完成后继续回答。"
+          }
+        ],
+        "messageId": "msg_c2",
+        "chainUuid": "a2",
+        "turnId": "u1"
+      },
+      {
+        "kind": "user",
+        "id": "u2",
+        "timestamp": "2026-01-06T09:00:07.000Z",
+        "text": "第二个问题：为什么缺少翻译也能构建？",
+        "parentId": "d1",
+        "turnId": "u2"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_c3",
+        "timestamp": "2026-01-06T09:00:08.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "缺翻译会回退到源语言，所以构建不报错。"
+          }
+        ],
+        "messageId": "msg_c3",
+        "chainUuid": "a3",
+        "turnId": "u2"
+      },
+      {
+        "kind": "notice",
+        "id": "notice-g1-6",
+        "timestamp": "2026-01-06T09:00:09.000Z",
+        "text": "目标已达成：所有测试通过",
+        "level": "success",
+        "code": "goal_met",
+        "detail": "所有测试通过",
+        "turnId": "u2"
+      },
+      {
+        "kind": "user",
+        "id": "u3",
+        "timestamp": "2026-01-06T09:00:11.000Z",
+        "text": "第三个问题：请停下。",
+        "parentId": "d2",
+        "turnId": "u3"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_c4",
+        "timestamp": "2026-01-06T09:00:12.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "好的。"
+          }
+        ],
+        "messageId": "msg_c4",
+        "chainUuid": "a4",
+        "turnId": "u3"
+      }
+    ],
+    "turns": [
+      {
+        "id": "u1",
+        "startedAt": "2026-01-06T09:00:01.000Z",
+        "endedAt": "2026-01-06T09:00:06.000Z",
+        "source": "span"
+      },
+      {
+        "id": "u2",
+        "startedAt": "2026-01-06T09:00:07.000Z",
+        "endedAt": "2026-01-06T09:00:10.000Z",
+        "source": "span"
+      },
+      {
+        "id": "u3",
+        "startedAt": "2026-01-06T09:00:11.000Z",
+        "endedAt": "2026-01-06T09:00:12.000Z",
+        "source": "span",
+        "aborted": true
+      }
+    ],
+    "branches": [],
+    "pulse": {
+      "interrupted": true,
+      "turnHadContent": true,
+      "lastActivityAt": "2026-01-06T09:00:12.000Z",
+      "lastTurnEnd": {
+        "key": "d2",
+        "at": "2026-01-06T09:00:10.000Z",
+        "durationMs": 15000,
+        "pendingAgents": 0,
+        "pendingWorkflows": 0,
+        "open": false,
+        "aborted": false,
+        "hadContent": true
+      },
+      "turnEnded": true
+    },
+    "historyTruncated": false,
+    "substantive": true,
+    "goal": {
+      "condition": "所有测试通过",
+      "active": false,
+      "met": true,
+      "iterations": 3,
+      "tokens": 1800,
+      "durationMs": 60000
+    }
+  },
+  "index": {
+    "summary": {
+      "id": "66666666-7777-4888-8999-aaaaaaaaaaaa",
+      "projectId": "L2hvbWUvZml4dHVyZS9wcm9qZWN0LWFscGhh",
+      "projectPath": "/home/fixture/project-alpha",
+      "title": "压缩与目标样本",
+      "createdAt": "2026-01-06T09:00:01.000Z",
+      "updatedAt": "2026-01-06T09:00:13.000Z",
+      "messageCount": 7,
+      "model": "claude-sonnet-4-5",
+      "permissionMode": "default",
+      "planBaseMode": null,
+      "bypassAvailable": false,
+      "costUsd": null,
+      "size": 5560,
+      "goal": {
+        "condition": "所有测试通过",
+        "active": false,
+        "met": true,
+        "iterations": 3,
+        "tokens": 1800,
+        "durationMs": 60000
+      },
+      "context": {
+        "usedTokens": 1860,
+        "maxTokens": 200000,
+        "percentage": 0.9,
+        "categories": [
+          {
+            "name": "Messages",
+            "tokens": 1860,
+            "kind": "messages"
+          }
+        ],
+        "source": "transcript",
+        "estimated": true,
+        "model": "claude-sonnet-4-5",
+        "contextAt": "2026-01-06T09:00:12.000Z"
+      },
+      "preview": "[Request interrupted by user]",
+      "turnEnded": true,
+      "lastTurnId": "u3"
+    },
+    "substantive": true,
+    "units": [
+      {
+        "id": "user:u1",
+        "itemId": "u1",
+        "turnId": "u1",
+        "role": "user",
+        "timestamp": "2026-01-06T09:00:01.000Z",
+        "text": "先看一下上下文。"
+      },
+      {
+        "id": "msg_c1:0",
+        "itemId": "msg_c1",
+        "turnId": "u1",
+        "role": "assistant",
+        "timestamp": "2026-01-06T09:00:02.000Z",
+        "text": "当前上下文里还有上一轮的构建日志。"
+      },
+      {
+        "id": "msg_c2:0",
+        "itemId": "msg_c2",
+        "turnId": "u1",
+        "role": "assistant",
+        "timestamp": "2026-01-06T09:00:05.000Z",
+        "text": "压缩完成后继续回答。"
+      },
+      {
+        "id": "user:u2",
+        "itemId": "u2",
+        "turnId": "u2",
+        "role": "user",
+        "timestamp": "2026-01-06T09:00:07.000Z",
+        "text": "第二个问题：为什么缺少翻译也能构建？"
+      },
+      {
+        "id": "msg_c3:0",
+        "itemId": "msg_c3",
+        "turnId": "u2",
+        "role": "assistant",
+        "timestamp": "2026-01-06T09:00:08.000Z",
+        "text": "缺翻译会回退到源语言，所以构建不报错。"
+      },
+      {
+        "id": "user:u3",
+        "itemId": "u3",
+        "turnId": "u3",
+        "role": "user",
+        "timestamp": "2026-01-06T09:00:11.000Z",
+        "text": "第三个问题：请停下。"
+      },
+      {
+        "id": "msg_c4:0",
+        "itemId": "msg_c4",
+        "turnId": "u3",
+        "role": "assistant",
+        "timestamp": "2026-01-06T09:00:12.000Z",
+        "text": "好的。"
+      }
+    ],
+    "pulse": {
+      "interrupted": true,
+      "turnHadContent": true,
+      "lastActivityAt": "2026-01-06T09:00:12.000Z",
+      "lastTurnEnd": {
+        "key": "d2",
+        "at": "2026-01-06T09:00:10.000Z",
+        "durationMs": 15000,
+        "pendingAgents": 0,
+        "pendingWorkflows": 0,
+        "open": false,
+        "aborted": false,
+        "hadContent": true
+      },
+      "turnEnded": true,
+      "messageCount": 7
+    }
+  }
+}

@@ -22,7 +22,7 @@ const STDERR_LIMIT = 8 * 1024;
 const KILL_GRACE_MS = 1500;
 
 /** Diagnostics: how the CLI process this run spawned ended. */
-export interface SpawnExitInfo {
+interface SpawnExitInfo {
   pid: number;
   code: number | null;
   signal: NodeJS.Signals | null;
@@ -30,10 +30,25 @@ export interface SpawnExitInfo {
   stderrTail: string;
 }
 
-export interface SpawnObserver {
+interface SpawnObserver {
   /** The process is up; `stderrTail` reads what it has written so far. */
   onSpawn?: (info: { pid: number; stderrTail: () => string }) => void;
   onExit?: (info: SpawnExitInfo) => void;
+}
+
+/**
+ * How much of the process tree belongs to the run.
+ *
+ * A Claude Code run owns everything it starts, so an abort or an exit takes
+ * the whole group down. The Codex app-server is only a transport: shell
+ * commands it launched are meant to outlive the turn, so that run signals the
+ * app-server alone and leaves its group alone.
+ */
+interface SpawnPolicy {
+  /** Route `child.kill()` through the process group. Default true. */
+  killGroup?: boolean;
+  /** SIGTERM/SIGKILL the group when the run aborts or the child exits. Default true. */
+  reapOnExit?: boolean;
 }
 
 /** The identity the SDK adds for the CLI it is about to start. */
@@ -88,7 +103,9 @@ function wrapGroupKill(child: ChildProcess, pid: number): void {
   }) as ChildProcess['kill'];
 }
 
-export function createClaudeSpawner(meta: SpawnMeta, observer: SpawnObserver = {}) {
+export function createClaudeSpawner(meta: SpawnMeta, observer: SpawnObserver = {}, policy: SpawnPolicy = {}) {
+  const killGroup = policy.killGroup !== false;
+  const reapOnExit = policy.reapOnExit !== false;
   return (options: SpawnOptions): SpawnedProcess => {
     const child = spawn(options.command, options.args, {
       cwd: options.cwd,
@@ -122,7 +139,7 @@ export function createClaudeSpawner(meta: SpawnMeta, observer: SpawnObserver = {
     });
 
     const stderrTail = consumeStderr(child);
-    wrapGroupKill(child, pid);
+    if (killGroup) wrapGroupKill(child, pid);
     if (observer.onSpawn) {
       try {
         observer.onSpawn({ pid, stderrTail });
@@ -149,22 +166,37 @@ export function createClaudeSpawner(meta: SpawnMeta, observer: SpawnObserver = {
     };
 
     // The SDK aborts this signal only after stdin EOF and its graceful-exit
-    // window, so the CLI has had its chance to shut down on its own.
+    // window, so the CLI has had its chance to shut down on its own. A run
+    // that does not own its group only signals the process it started.
+    const terminateSelf = (): void => {
+      if (child.exitCode !== null) return;
+      try {
+        child.kill('SIGTERM');
+      } catch {
+        /* already gone */
+      }
+    };
+    const onAbort = (): void => {
+      if (child.exitCode !== null) return;
+      if (reapOnExit) void reap();
+      else terminateSelf();
+    };
     if (options.signal.aborted) {
-      if (child.exitCode === null) void reap();
+      onAbort();
     } else {
-      options.signal.addEventListener(
-        'abort',
-        () => {
-          if (child.exitCode === null) void reap();
-        },
-        { once: true },
-      );
+      options.signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    // Even a clean exit can leave MCP/tool children behind. The leader is gone
-    // so it cannot be used to find them, but its group id still can.
-    child.once('exit', () => void reap());
+    if (reapOnExit) {
+      // Even a clean exit can leave MCP/tool children behind. The leader is
+      // gone so it cannot be used to find them, but its group id still can.
+      child.once('exit', () => void reap());
+    } else {
+      // The child's own background children are not ours to kill, so there is
+      // no group to wait for: remove the breadcrumb as soon as the process we
+      // spawned is gone, and leave the group members running.
+      child.once('exit', () => removeById(recordId));
+    }
     // `exit` is the reliable end signal here: a tool child that inherited
     // stdout can hold `close` back for as long as it lives. The tail is what
     // the CLI itself wrote before it went away. The observer must never throw

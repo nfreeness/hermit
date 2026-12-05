@@ -1,4 +1,11 @@
 import type { createLowlight } from 'lowlight';
+import {
+  HIGHLIGHT_CHARS,
+  HIGHLIGHT_ENTRIES,
+  HIGHLIGHT_MAX_CHARS,
+  evictWeighted,
+  totalWeight,
+} from '../state/memoryBudget';
 
 /** The lowlight instance type, taken from its factory so no separate type import is needed. */
 type Highlighter = ReturnType<typeof createLowlight>;
@@ -143,9 +150,15 @@ function compute(instance: Highlighter, text: string, lang: string): CodeToken[]
   }
 }
 
-/** Recent results, so a re-render or an export does not re-tokenize the file. */
+/**
+ * Recent results, so a re-render or an export does not re-tokenize the file.
+ * A token tree weighs more than its source, so the cache is bounded by the
+ * characters it holds, not only by how many files fit; one huge diff is not
+ * worth pinning a whole generation of smaller results out of the cache.
+ */
 const cache = new Map<string, CodeToken[][] | null>();
-const CACHE_LIMIT = 40;
+/** Source characters per key, the weight the budget evicts by. */
+const cacheChars = new Map<string, number>();
 
 function cached(text: string, lang: string): { hit: true; tokens: CodeToken[][] | null } | { hit: false } {
   const key = `${lang}\u0000${text}`;
@@ -154,11 +167,19 @@ function cached(text: string, lang: string): { hit: true; tokens: CodeToken[][] 
 }
 
 function remember(text: string, lang: string, tokens: CodeToken[][] | null): CodeToken[][] | null {
-  if (cache.size >= CACHE_LIMIT) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
+  if (text.length > HIGHLIGHT_MAX_CHARS) return tokens;
+  const key = `${lang}\u0000${text}`;
+  cache.delete(key);
+  cache.set(key, tokens);
+  cacheChars.set(key, text.length);
+  const victims = evictWeighted(cache.keys(), cacheChars, totalWeight(cacheChars), {
+    entries: HIGHLIGHT_ENTRIES,
+    weight: HIGHLIGHT_CHARS,
+  });
+  for (const victim of victims) {
+    cache.delete(victim);
+    cacheChars.delete(victim);
   }
-  cache.set(`${lang}\u0000${text}`, tokens);
   return tokens;
 }
 

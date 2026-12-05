@@ -9,18 +9,18 @@ import {
 } from '@hermit/protocol';
 import { projectMembership } from '../../utils/projectPaths';
 
-export interface ProjectSection {
+interface ProjectSection {
   project: ProjectInfo;
   sessions: SessionSummary[];
 }
 
-export interface CustomSection {
+interface CustomSection {
   id: string;
   name: string;
   sessions: SessionSummary[];
 }
 
-export interface SidebarSections {
+interface SidebarSections {
   pinned: SessionSummary[];
   customSections: CustomSection[];
   projects: ProjectSection[];

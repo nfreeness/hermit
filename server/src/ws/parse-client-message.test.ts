@@ -32,6 +32,31 @@ test('accepts optional and nullable fields', () => {
   assert.deepEqual(parseClientMessage(JSON.stringify(permissionAnswer)), permissionAnswer);
 });
 
+test('a model-declared effort name is accepted on every effort field', () => {
+  const customRun: ClientMsg = { ...run, effort: 'minimal' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(customRun)), customRun);
+  const setEffort: ClientMsg = { type: 'set_effort', runId: 'run-1', effort: 'custom-high' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(setEffort)), setEffort);
+  const interject: ClientMsg = {
+    type: 'interject',
+    clientId: 'c1',
+    sessionId: null,
+    cwd: '/tmp/project',
+    text: 'hi',
+    permissionMode: 'default',
+    effort: 'auto',
+    mode: 'queue',
+  };
+  assert.deepEqual(parseClientMessage(JSON.stringify(interject)), interject);
+});
+
+test('rejects empty, over-long and non-string efforts', () => {
+  for (const effort of ['', 'x'.repeat(65), 42, true]) {
+    assert.equal(parseClientMessage(JSON.stringify({ ...run, effort })), null);
+    assert.equal(parseClientMessage(JSON.stringify({ type: 'set_effort', runId: 'run-1', effort })), null);
+  }
+});
+
 test('rejects unknown message types', () => {
   assert.equal(parseClientMessage(JSON.stringify({ type: 'exec_shell', command: 'rm -rf /' })), null);
 });

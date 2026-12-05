@@ -18,15 +18,12 @@ import { fileURLToPath } from 'node:url';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'web', 'src');
 const STRICT = process.argv.includes('--strict');
 
-const FILES = [
-  'styles.css',
-  ...fs
-    .readdirSync(path.join(ROOT, 'styles'))
-    .filter((file) => file.endsWith('.css'))
-    // Generated token sheets own the palette; only component CSS is checked.
-    .filter((file) => file !== 'index.css' && !file.startsWith('tokens.'))
-    .map((file) => path.join('styles', file)),
-];
+const FILES = fs
+  .readdirSync(path.join(ROOT, 'styles'))
+  .filter((file) => file.endsWith('.css'))
+  // Generated token sheets own the palette; only component CSS is checked.
+  .filter((file) => file !== 'index.css' && !file.startsWith('tokens.'))
+  .map((file) => path.join('styles', file));
 
 const COLOUR = /#[0-9a-fA-F]{3,8}\b|\brgba?\(|\bhsla?\(/;
 const IGNORE = /\/\*\s*hardcoded-ok/;

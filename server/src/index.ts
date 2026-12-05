@@ -7,12 +7,27 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import compression from 'compression';
 import express from 'express';
-import type { ServerMsg } from '@hermit/protocol';
-import { startClaudeRun } from './agent/claude-runner.js';
+import type { AgentBackend, ServerMsg } from '@hermit/protocol';
+import {
+  backendOfSession,
+  harnessForBackend,
+  readModelProfileFor,
+  readPulseForSession,
+  setRecordedBackendSource,
+  startRunFor,
+  transcripts,
+} from './agent/registry.js';
+// Registers Claude Code with the harness registry. Imported for its side
+// effect: every backend module registers itself, so the server never keeps a
+// list that could drift from the implementations.
+import './claude/backend.js';
+import './codex/backend.js';
 import { RunManager } from './agent/run-manager.js';
+import { SideQuestionManager } from './agent/side-question.js';
 import { buildSessionReferenceContext } from './agent/session-reference.js';
 import { PromptStore } from './agent/system-prompts.js';
-import { markCapabilitiesStale, warmCapabilities } from './claude/capabilities.js';
+import { markCapabilitiesStale, warmAllCapabilities } from './agent/capabilities.js';
+import { warmInventories } from './agent/inventory.js';
 import {
   CLAUDE_CONFIG_DIR,
   CLAUDE_PROJECTS_DIR,
@@ -26,22 +41,29 @@ import {
   ensureStateDir,
   getToken,
   loadConfig,
+  savePreferences,
 } from './config.js';
-import { claudeTranscript, invalidateSession, readSessionModeInfo, readSessionPulse } from './claude/store.js';
+import { invalidateSession, readSessionModeInfo } from './claude/store.js';
 import { readPermissionModeAvailability } from './claude/settings.js';
 import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
 import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
+import { closeCodexConnections } from './codex/connection.js';
+import { watchCodexSessions } from './codex/watch.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
-import { getSessionState, setSessionAppliedEffort, setSessionEffort, setUnread } from './state/app-state.js';
+import {
+  getSessionState,
+  setSessionAppliedEffort,
+  setSessionBackend,
+  setSessionEffort,
+  setUnread,
+} from './state/app-state.js';
 import { hasVisibleViewer } from './state/connections.js';
 import { notifyCostsChanged, scheduleCostsWarmStart, shutdownCosts, warmPricing } from './costs/index.js';
-import {
-  hasListedSession,
-  notifySessionsChanged as notifyReadModel,
-  shutdownReadModel,
-  startReadModel,
-} from './read-model/index.js';
+import { invalidateExtensionCache } from './extensions/cache.js';
+import { notifySessionsChanged as notifyReadModel, shutdownReadModel, startReadModel } from './read-model/index.js';
+import { classifyAppend } from './read-model/freshness.js';
+import { getSnapshot } from './read-model/model.js';
 import { shutdownScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
@@ -54,6 +76,7 @@ import {
   setOriginRejectedHandler,
 } from './http/auth.js';
 import { staticSourceGuard } from './http/static-guard.js';
+import { requestLogMiddleware } from './http/request-log.js';
 import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
@@ -154,9 +177,20 @@ setOriginRejectedHandler(() => {
 });
 
 let hub: Hub;
+// The registry resolves a session's backend from the record Hermit wrote when
+// it started it, then from the indexed transcript. Both answer for sessions
+// Hermit never ran (`~/.claude` and `~/.codex` are read, not owned).
+setRecordedBackendSource((sessionId) => {
+  const recorded = getSessionState(sessionId).backend;
+  if (recorded) return recorded;
+  return getSnapshot().sessions.get(sessionId)?.backend ?? null;
+});
 // One store for the process: the run manager, the hub (side questions), the
 // fork route and the HTTP API all read and write the same bindings.
 const promptStore = new PromptStore();
+// A side question is a second writer for the same session. Both managers get
+// the same instance so RunManager's start/dispatch guard sees it.
+const sideQuestions = new SideQuestionManager();
 const runManager = new RunManager(
   {
     broadcast: (message: ServerMsg) => hub?.broadcast(message),
@@ -181,24 +215,55 @@ const runManager = new RunManager(
         console.error('[unread] 标记失败', error);
       }
     },
-    readGoal: (sessionId: string) => claudeTranscript.readGoal(sessionId),
+    readGoal: (sessionId: string) => transcripts.readGoal(sessionId),
     readSessionModeInfo: (sessionId: string) => readSessionModeInfo(sessionId),
-    readModeAvailability: (cwd: string) => readPermissionModeAvailability(cwd),
-    readSessionCwd: (sessionId: string) => claudeTranscript.getSession(sessionId)?.summary.projectPath ?? null,
+    readModeAvailability: (cwd: string, backend?: AgentBackend) =>
+      // Claude settings only speak for Claude Code; another runtime has no
+      // project-level switch that could disable a mode.
+      backend && backend !== 'claude-code'
+        ? { autoDisabled: false, bypassDisabled: false }
+        : readPermissionModeAvailability(cwd),
+    readSessionCwd: (sessionId: string) => transcripts.getSession(sessionId)?.summary.projectPath ?? null,
     // A prompt that names other conversations gets a bounded snapshot of each
     // one through the SDK's UserPromptSubmit hook; the user's text stays as typed.
     referenceContext: async (text, sessionId) =>
-      buildSessionReferenceContext(text, sessionId, (id) => claudeTranscript.getSession(id)),
+      buildSessionReferenceContext(text, sessionId, (id) => transcripts.getSession(id)),
     // Edit-and-resend: the CLI exit stamp must be on disk before the session
     // is released. Drop the parser copy so this read sees the new branch.
     verifyEditCheckpoint: (sessionId, turnUuid) => {
       invalidateSession(sessionId);
-      const detail = claudeTranscript.getSession(sessionId);
+      const detail = transcripts.getSession(sessionId);
       return detail?.items.some((item) => item.kind === 'user' && item.id === turnUuid) ?? false;
     },
     readSessionEffort: (sessionId: string) => {
       const state = getSessionState(sessionId);
       return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
+    },
+    // A session's backend is fixed when it is created. An existing session
+    // keeps the one Hermit recorded or its transcript proves; a draft takes
+    // what the client picked and falls back to Claude Code.
+    resolveBackend: (sessionId, requested) =>
+      (sessionId ? (getSessionState(sessionId).backend ?? backendOfSession(sessionId)) : null) ??
+      requested ??
+      'claude-code',
+    onSessionBackend: (sessionId, backend) => {
+      if (getSessionState(sessionId).backend === backend) return;
+      void setSessionBackend(sessionId, backend).catch((error) => {
+        console.warn('[state] 保存会话后端失败', error);
+      });
+    },
+    // The next new draft starts from the selection this conversation was
+    // created with. Writing the account memory here, once per session, keeps
+    // switching model mid-conversation from rewriting it.
+    onSessionCreated: (_sessionId, selection) => {
+      void savePreferences({
+        lastBackend: selection.backend,
+        lastSelection: { [selection.backend]: { model: selection.model, effort: selection.effort } },
+      })
+        .then((preferences) => hub.broadcast({ type: 'preferences_changed', preferences }))
+        .catch((error) => {
+          console.warn('[preferences] 保存最近选择失败', error);
+        });
     },
     onEffortChanged: (sessionId, value) => {
       const current = getSessionState(sessionId);
@@ -217,11 +282,12 @@ const runManager = new RunManager(
       }
       notifyReadModel([sessionId], { reparse: false });
     },
+    isSessionBusy: (sessionId) => sideQuestions.isRunning(sessionId),
   },
-  startClaudeRun,
+  startRunFor,
   promptStore,
 );
-hub = new Hub(runManager, claudeTranscript, promptStore);
+hub = new Hub(runManager, transcripts, promptStore, sideQuestions);
 /**
  * External turns are tracked from the transcript and the CLI registry, not
  * from Hermit's event stream. It only starts after the hub exists, because a
@@ -231,7 +297,15 @@ const externalTracker = new ExternalTurnTracker({
   externalSessions,
   externalSessionsFresh,
   isLocalRunning: (sessionId) => runManager.isRunning(sessionId),
-  readPulse: readSessionPulse,
+  readPulse: readPulseForSession,
+  // Whether an outside writer can exist and how an existing session is
+  // continued are the runtime's declaration, not a backend-name check.
+  readModelProfile: (sessionId) =>
+    readModelProfileFor(
+      getSessionState(sessionId).backend ??
+        getSnapshot().sessions.get(sessionId)?.backend ??
+        backendOfSession(sessionId),
+    ),
   hasVisibleViewer,
   getSessionState,
   setUnread: (sessionId, unread) => setUnread(sessionId, unread),
@@ -320,6 +394,11 @@ app.use((_req, res, next) => {
   next();
 });
 
+// One line per failed request with a stable code, plus every 5xx. Attached
+// before the gates so a refusal still carries its request id and timing; the
+// middleware leaves successful responses untouched.
+app.use('/api', requestLogMiddleware);
+
 app.use('/api', (req, res, next) => {
   const draining = shuttingDown;
   // Health stays readable so a peer can tell "draining Hermit" from "a stranger
@@ -370,7 +449,7 @@ app.use(
   '/api',
   apiRouter({
     runManager,
-    transcript: claudeTranscript,
+    transcript: transcripts,
     prompts: promptStore,
     broadcast: (message) => hub.broadcast(message),
     notifySessionsChanged: (ids, options) => notifyReadModel(ids, options),
@@ -524,7 +603,35 @@ async function runWatchFlush(ids: string[]): Promise<void> {
   // The final jsonl write of an external turn can arrive after the registry
   // went idle; flushing here covers watchers that miss the status change.
   runManager.flushIdleExternalQueues();
-  notifyReadModel(ids, { reparse: true });
+  // The watcher observed every write, but only a declared title line (or a
+  // position the projection cannot trust) needs a full reparse now. Ordinary
+  // turn content is refreshed by the run that wrote it or by the external
+  // tracker once the turn ends, so a streaming turn is not reparsed per write.
+  const reparse = ids.filter(needsReadModelRefresh);
+  if (reparse.length > 0) notifyReadModel(reparse, { reparse: true });
+}
+
+/**
+ * Whether an observed write can change something the projection reads without
+ * a turn boundary: an appended title row, a position the read model does not
+ * know yet, or a runtime whose turn-end signal cannot be relied on for this
+ * write.
+ */
+function needsReadModelRefresh(id: string): boolean {
+  const session = getSnapshot().sessions.get(id);
+  // An unlisted id may be a conversation the projection has never seen; its
+  // first substantive rows must reach the sidebar without waiting for 60s.
+  if (!session) return true;
+  const profile = readModelProfileFor(session.backend);
+  const hasTitle = session.summary.title.length > 0;
+  if (classifyAppend(id, session.file, profile, hasTitle) !== 'content') return true;
+  // A runtime without an outside-process registry cannot rely on the tracker
+  // alone: it does read Codex's pulse, but it drops a turn end whose transcript
+  // timestamp precedes the process start (copied corpora, clock skew). The
+  // appended rows are then the only evidence the conversation moved, so they
+  // refresh the projection directly. A run Hermit owns reports its own writes
+  // through `onSessionChanged`, so it is skipped here.
+  return !profile.externalSessions && !runManager.isRunning(id);
 }
 
 function scheduleWatchFlush(): void {
@@ -584,17 +691,20 @@ function onProjectWatchEvent(filename: string | null): void {
   if (String(filename).endsWith('.jsonl')) notifyCostsChanged();
   const id = sessionIdFromProjectFile(String(filename));
   if (!id) return;
+  // A subagent transcript changes only its parent's agent list, and the
+  // backend's provider names that parent from the file it wrote. Asking the
+  // provider keeps the owner out of this watcher's file-layout knowledge.
+  const owner = harnessForBackend('claude-code')?.subagents?.ownerOf?.(id, String(filename)) ?? null;
   const target = watchTarget({
     running: runManager.isRunning(id),
-    subagentFile: isSubagentProjectFile(String(filename)),
-    listed: hasListedSession(id),
+    subagentFile: Boolean(owner),
   });
   if (target === 'skip') return;
   if (target === 'subagent') {
     // A subagent's own files do not change the parent transcript. Broadcasting
     // `sessions_changed` would reparse it for nothing; the agent list is the
     // only reader that changed.
-    pendingSubagentIds.add(id);
+    pendingSubagentIds.add(owner ?? id);
     scheduleSubagentNotify();
     return;
   }
@@ -749,12 +859,15 @@ const USER_SETTINGS_FILE = path.join(CLAUDE_CONFIG_DIR, 'settings.json');
  * A CLI-facing editor writes the user settings without going through Hermit.
  * The model list is only read during a CLI init, so mark the cache stale and
  * let connected clients force one warm instead of waiting for the next turn.
+ * The extension snapshot reads hooks, plugins and MCP servers from the same
+ * file, so its cached copy has to go too.
  */
 function scheduleSettingsNotify(): void {
   if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
   settingsNotifyTimer = setTimeout(() => {
     settingsNotifyTimer = null;
     markCapabilitiesStale();
+    invalidateExtensionCache('claude-code');
     hub.broadcast({
       type: 'claude_settings_changed',
       scope: 'user',
@@ -799,9 +912,47 @@ function startWatching(): void {
   ensureConfigWatcher();
   ensureProjectWatcher();
   ensureRegistryWatcher();
+  startCodexWatcher();
   // Existing registry rows are classified before the first list snapshot
   // reaches a client; later registry writes re-probe through the notify above.
   probeInteractiveTtyAndRefresh();
+}
+
+/* ---------------------------- codex fs watcher ---------------------------- */
+
+let stopCodexWatch: (() => void) | null = null;
+
+/**
+ * A Codex transcript is outside Hermit's own writes, so its watcher feeds the
+ * same flush path as a Claude transcript: the external-turn tracker decides
+ * whether the write is news, and the read model reparses the file. An unlisted
+ * id is queued too — a session Hermit just started has no projection row until
+ * this first parse creates one.
+ */
+function startCodexWatcher(): void {
+  if (stopCodexWatch || shuttingDown) return;
+  stopCodexWatch = watchCodexSessions((id, file) => {
+    // The usage ledger indexes Codex rollouts too; a transcript write must
+    // reach it before the session-id filter, exactly like the Claude watcher.
+    notifyCostsChanged();
+    // A subagent thread is a child rollout. Its writes change only the
+    // parent's agent list: flushing the child as a session would add a
+    // conversation nobody asked for. The provider owns the layout, so the
+    // routing asks it instead of matching file names here.
+    const owner = harnessForBackend('codex')?.subagents?.ownerOf?.(id, file) ?? null;
+    if (owner) {
+      pendingSubagentIds.add(owner);
+      scheduleSubagentNotify();
+      return;
+    }
+    const target = watchTarget({
+      running: runManager.isRunning(id),
+      subagentFile: false,
+    });
+    if (target === 'skip') return;
+    pendingWatchIds.add(id);
+    scheduleWatchFlush();
+  });
 }
 
 /* --------------------------------- start --------------------------------- */
@@ -944,6 +1095,12 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
       /* ignore */
     }
   }
+  try {
+    stopCodexWatch?.();
+  } catch {
+    /* ignore */
+  }
+  stopCodexWatch = null;
   stopKeepAwake();
 
   // Stop taking new terminal/WS work immediately. Terminal reaping starts now
@@ -960,6 +1117,10 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   }
 
   await Promise.allSettled([abort, terminalClose, readModelClose, costsClose]);
+  // Every run has settled (aborted) by now; close the resident Codex
+  // connections before the process sweep, so a crash-looking exit is not
+  // mistaken for an unexpected one.
+  await closeCodexConnections('shutdown').catch(() => {});
   // Workers are only terminated after the projection stopped queueing jobs.
   await shutdownScanPool();
 
@@ -1093,13 +1254,19 @@ server.listen(PORT, HOST, () => {
   // the underlying handle is lost.
   startWatching();
 
-  // Warm the model/command list for configured projects, one at a time, so
-  // the new-conversation model picker is ready before the first run.
+  // Warm every registered runtime's model/command list for configured
+  // projects, one at a time, so the new-conversation picker is ready before
+  // the first run. The loop lives in the capability store and goes through the
+  // harness registry: a third backend needs no change here.
   setTimeout(() => {
-    void (async () => {
-      for (const project of loadConfig().projects) {
-        await warmCapabilities(project.path).catch(() => null);
-      }
-    })();
+    void warmAllCapabilities(loadConfig().projects.map((project) => project.path)).catch(() => {
+      // Startup warm-up is best effort; the picker retries on its own request.
+    });
+    // The skill/command projections are read by both the extension page and
+    // the composer; warming them here means a page visit paints the last list
+    // instead of spawning a runtime.
+    void warmInventories(loadConfig().projects.map((project) => project.path)).catch(() => {
+      // A warm-up failure leaves the previous projection; the first read retries.
+    });
   }, 600).unref?.();
 });

@@ -3,33 +3,53 @@ import path from 'node:path';
 import express, { Router } from 'express';
 import type { Request, Response } from 'express';
 import type {
+  AgentBackend,
+  AgentBackendInfo,
+  BackendSelection,
+  BackgroundTaskInfo,
   Capabilities,
   Preferences,
+  ServerLogsResponse,
   ServerMsg,
   SessionDetail,
   SessionDetailDelta,
   SessionSummary,
   SidebarCommand,
+  TaskInventory,
 } from '@hermit/protocol';
-import { isEffortLevel } from '@hermit/protocol';
+import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel } from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
 import { sendError } from './errors.js';
+import { SERVER_LOG_FILE, isServerLogLevel, normalizeLogLimit, readLogs } from '../logging/index.js';
 import { CodedError, errorMessage } from '../coded-error.js';
 import type { RunManager } from '../agent/run-manager.js';
+import {
+  backendOfSession,
+  effortAllowedForBackend,
+  harnessForBackend,
+  listBackends,
+  subagentProviderForSession,
+} from '../agent/registry.js';
 import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { ServerRuntime } from '../state/instance.js';
-import { capabilitiesAreStale, getCapabilities, warmCapabilities } from '../claude/capabilities.js';
+import { capabilitiesAreStale, getCapabilities } from '../agent/capabilities.js';
+import { hasInventorySource, readInventory } from '../agent/inventory.js';
 import { canonicalPath } from '../claude/fsutil.js';
 import { createProjectResolver, validateProjectMerge } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { canonicalModel } from '../claude/parser.js';
 import { externalSessions, externalSessionsFresh, isInteractiveExternalHolding } from '../claude/session-registry.js';
 import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
-import { deleteSessionAction, forkSessionAction, renameSessionAction } from '../claude/session-actions.js';
+import {
+  deleteSessionAction,
+  forkSessionAction,
+  preparePlanApprovalAction,
+  renameSessionAction,
+} from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
-import { getSubagent, listSubagents, sessionResumeTimes } from '../claude/subagents.js';
+import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
 import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
 import {
@@ -45,7 +65,9 @@ import {
   normalizeAppearance,
   normalizeDisplay,
   normalizeHiddenProjects,
+  normalizeLastSelection,
   normalizeNotifications,
+  normalizePinnedBackends,
   normalizeProjectMerges,
   normalizeShortcuts,
   pruneSessionFromSidebar,
@@ -71,6 +93,8 @@ import {
   setWaitingAck,
 } from '../state/app-state.js';
 import { readAttachment, saveAttachmentBuffer } from '../state/attachments.js';
+import { extensionIconRef, readExtensionIcon } from '../extensions/icons.js';
+import { clearTaskInventory, markStaleTasks, mergeTaskLists, readTaskInventory } from '../state/task-inventory.js';
 import { deviceConnections, onlineDevices, visibleDevices } from '../state/connections.js';
 import {
   LEGACY_DEVICE_ID,
@@ -232,6 +256,27 @@ function sessionOwnerStartedAt(id: string, runManager: RunManager): string | nul
   return writerStartedAt(runManager.runStartedAt(id), externalSessions().get(id) ?? null);
 }
 
+/**
+ * The task list a session detail shows. The live run is the strongest
+ * evidence, the persisted inventory covers a restarted server, and the
+ * transcript adds the long history (it is all a Claude session written by
+ * another app has). A persisted `running` record with no live run cannot be
+ * proven to still exist, so it is marked unknown rather than reviving work
+ * whose process is gone.
+ */
+function sessionTaskView(
+  id: string,
+  transcriptTasks: BackgroundTaskInfo[] | undefined,
+  runManager: RunManager,
+): { tasks?: BackgroundTaskInfo[]; tasksStale: boolean } {
+  const live = runManager.taskSnapshot(id);
+  const stored = readTaskInventory(id);
+  const observed = mergeTaskLists(live ?? undefined, stored?.tasks);
+  const merged = mergeTaskLists(observed, transcriptTasks);
+  const stale = !runManager.isRunning(id) && (stored?.tasks.some((task) => task.status === 'running') ?? false);
+  return { ...(merged ? { tasks: stale ? markStaleTasks(merged) : merged } : {}), tasksStale: stale };
+}
+
 function mergeSummary(
   summary: SessionSummary,
   state: ReturnType<typeof getSessionState>,
@@ -284,7 +329,7 @@ function mergeSummary(
   const external = externalSessions().get(summary.id);
   const status = mergeRunStatus(working, held, external, summary.turnEnded === true);
   const waiting = mergeWaitingState(status, external, state.waitingAck);
-  const systemPrompt = prompts.bindingForSummary(summary.id);
+  const systemPrompt = prompts.bindingForSummary(summary.id, summary.backend);
   // Hermit's record wins over the transcript: a runtime switch or a plan
   // approval's target only exists here. A session written by another CLI has
   // no record, so the transcript's observation still shows through.
@@ -376,6 +421,23 @@ export function apiRouter(deps: ApiDeps): Router {
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
     });
+  });
+
+  /**
+   * Recent structured log lines, for "what happened in this run". The file is
+   * the same one `logging/` writes; the token gate already authorized this
+   * request. `level` is a minimum severity, `limit` is clamped server-side.
+   */
+  router.get('/diagnostics/logs', (req, res) => {
+    const rawLevel = typeof req.query.level === 'string' && req.query.level ? req.query.level : undefined;
+    if (rawLevel !== undefined && !isServerLogLevel(rawLevel)) {
+      return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
+    }
+    const runId = typeof req.query.runId === 'string' && req.query.runId ? req.query.runId.slice(0, 200) : undefined;
+    const limit = normalizeLogLimit(req.query.limit);
+    const entries = readLogs({ file: SERVER_LOG_FILE, limit, runId, level: rawLevel });
+    const payload: ServerLogsResponse = { entries, limit };
+    res.json(payload);
   });
 
   /**
@@ -740,6 +802,47 @@ export function apiRouter(deps: ApiDeps): Router {
         }
         patch.lastModel = value;
       }
+      if ('lastBackend' in (req.body ?? {})) {
+        const value = req.body.lastBackend;
+        if (typeof value !== 'string' || !(AGENT_BACKENDS as readonly string[]).includes(value)) {
+          return sendError(res, 400, 'request_malformed', 'lastBackend 不是有效的运行时');
+        }
+        patch.lastBackend = value as AgentBackend;
+      }
+      if ('lastSelection' in (req.body ?? {})) {
+        const value = req.body.lastSelection;
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          return sendError(res, 400, 'request_malformed', 'lastSelection 必须是对象');
+        }
+        const record = value as Record<string, unknown>;
+        const selection: Partial<Record<AgentBackend, BackendSelection>> = {};
+        for (const backend of AGENT_BACKENDS) {
+          if (!Object.hasOwn(record, backend)) continue;
+          const entry = record[backend];
+          if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+            return sendError(res, 400, 'request_malformed', `lastSelection.${backend} 必须是对象`);
+          }
+          const item = entry as Record<string, unknown>;
+          if ('model' in item && item.model !== null && typeof item.model !== 'string') {
+            return sendError(res, 400, 'request_malformed', `lastSelection.${backend}.model 必须是字符串或 null`);
+          }
+          if ('effort' in item && item.effort !== null && !isEffortLevel(item.effort)) {
+            return sendError(res, 400, 'effort_level_unknown', `lastSelection.${backend}.effort 不是有效的推理等级`);
+          }
+          const parsed: BackendSelection = {};
+          if ('model' in item) parsed.model = item.model as string | null;
+          if ('effort' in item) parsed.effort = item.effort as string | null;
+          selection[backend] = parsed;
+        }
+        patch.lastSelection = normalizeLastSelection(selection);
+      }
+      if ('pinnedBackends' in (req.body ?? {})) {
+        const value = req.body.pinnedBackends;
+        if (!Array.isArray(value) || value.some((item) => typeof item !== 'string')) {
+          return sendError(res, 400, 'request_malformed', 'pinnedBackends 必须是运行时数组');
+        }
+        patch.pinnedBackends = normalizePinnedBackends(value);
+      }
       // The mode a new session starts in.
       if ('lastPermissionMode' in (req.body ?? {})) {
         const value = req.body.lastPermissionMode;
@@ -750,7 +853,7 @@ export function apiRouter(deps: ApiDeps): Router {
       }
       if ('lastEffort' in (req.body ?? {})) {
         const value = req.body.lastEffort;
-        if (value !== null && !isEffortLevel(value)) {
+        if (value !== null && !isKnownEffortLevel(value)) {
           return sendError(res, 400, 'effort_level_unknown', 'lastEffort 不是有效的推理等级');
         }
         patch.lastEffort = value;
@@ -865,10 +968,12 @@ export function apiRouter(deps: ApiDeps): Router {
     deps.broadcast({ type: 'system_prompts_update', prompts: prompts.list().prompts });
   };
 
-  router.get('/system-prompts', (_req, res) => {
-    // Only one backend exists; the query parameter is reserved for the future
-    // multi-harness shape and does not need to be honored yet.
-    res.json(prompts.list('claude-code'));
+  router.get('/system-prompts', (req, res) => {
+    // 库条目是共享的，内置项按后端给：Claude 有 `claude_code` / `none`，
+    // Codex 只有「运行时默认」。未知值由 store 退回 Claude Code。
+    const wanted = req.query.backend;
+    const backend = (typeof wanted === 'string' && wanted ? wanted : 'claude-code') as AgentBackend;
+    res.json(prompts.list(backend));
   });
 
   router.get('/system-prompts/:id', (req, res) => {
@@ -1013,78 +1118,50 @@ export function apiRouter(deps: ApiDeps): Router {
     }),
   );
 
-  router.get('/settings', (_req, res) => res.json(getPreferences()));
-  router.patch(
-    '/settings',
-    asyncRoute(async (req, res) => {
-      const patch: Preferences = {};
-      if (req.body?.defaultModel !== undefined) patch.defaultModel = req.body.defaultModel;
-      if (req.body?.lastModel !== undefined) patch.lastModel = req.body.lastModel;
-      if (req.body?.lastPermissionMode !== undefined) {
-        patch.lastPermissionMode = req.body.lastPermissionMode;
-      }
-      if (req.body?.lastEffort !== undefined) {
-        if (req.body.lastEffort !== null && !isEffortLevel(req.body.lastEffort)) {
-          return sendError(res, 400, 'effort_level_unknown', 'lastEffort 不是有效的推理等级');
-        }
-        patch.lastEffort = req.body.lastEffort;
-      }
-      if (req.body?.appearance !== undefined) {
-        patch.appearance = normalizeAppearance(req.body.appearance);
-      }
-      if (req.body?.display !== undefined) {
-        patch.display = normalizeDisplay(req.body.display);
-      }
-      if (req.body?.notifications !== undefined) {
-        patch.notifications = normalizeNotifications(req.body.notifications);
-      }
-      if (req.body?.shortcuts !== undefined) {
-        patch.shortcuts = normalizeShortcuts(req.body.shortcuts);
-      }
-      if (req.body?.primaryNumberShortcutTarget !== undefined) {
-        const value = req.body.primaryNumberShortcutTarget;
-        if (value === 'chats' || value === 'tabs') {
-          patch.primaryNumberShortcutTarget = value;
-        }
-      }
-      const parsedDefaults = parseDefaultsBody(req.body);
-      if (parsedDefaults && 'error' in parsedDefaults) {
-        return sendError(res, 400, 'request_malformed', parsedDefaults.error);
-      }
-      const defaultsPatch = parsedDefaults && 'patch' in parsedDefaults ? parsedDefaults.patch : undefined;
-      let saved: Preferences;
-      try {
-        saved = defaultsPatch ? await prompts.updateDefaults(defaultsPatch) : getPreferences();
-        if (Object.keys(patch).length > 0) saved = await savePreferences(patch as PreferencesPatch);
-      } catch (error) {
-        if (error instanceof PromptStoreError) return sendError(res, 409, error.code, error.message);
-        throw error;
-      }
-      deps.broadcast({ type: 'preferences_changed', preferences: saved });
-      res.json(saved);
-    }),
-  );
-
   /* --------------------------- Claude settings --------------------------- */
 
   router.use(claudeSettingsRouter({ broadcast: deps.broadcast, knownProjects }));
 
+  router.get('/backends', (_req, res) => {
+    // Which runtimes this build can drive, and whether this machine has the CLI
+    // for each. A new conversation picks one; an existing one keeps its own.
+    res.json({ backends: listBackends() satisfies AgentBackendInfo[] });
+  });
+
   router.get('/capabilities', async (req, res) => {
     const cwd = registeredProjectPath(req.query.cwd, knownProjects);
     if (!cwd) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
-    let payload: Capabilities = getCapabilities(cwd);
+    // A model list belongs to the runtime that produced it; the picker asks for
+    // the one its session runs on, and absent means Claude Code.
+    const wanted = req.query.backend;
+    const backend: AgentBackend = typeof wanted === 'string' && wanted ? (wanted as AgentBackend) : 'claude-code';
+    if (!listBackends().some((info) => info.backend === backend)) {
+      return sendError(res, 400, 'session_backend_unsupported', '未知的运行时');
+    }
+    let payload: Capabilities = { ...getCapabilities(cwd, backend), backend };
+    const refreshRequested = req.query.refresh === '1';
+    // A runtime whose inventory is a shared projection (Codex) answers skills
+    // from that store, not from the model cache. The first fetch waits for it;
+    // a later fetch paints the last snapshot while a stale one refreshes.
+    if (hasInventorySource(backend) && (req.query.warm === '1' || payload.skills === undefined)) {
+      await readInventory(backend, cwd, { force: refreshRequested });
+      payload = { ...getCapabilities(cwd, backend), backend };
+    }
     // `refresh=1` is an explicit re-read after a settings write, so it warms
     // even when the cached list is non-empty; a stale marker lets a client that
-    // connects later do the same on its first fetch.
+    // connects later do the same on its first fetch. Each harness says whether
+    // it can list its models without a turn; one that cannot only reports them
+    // later as `models_update`.
     const warmRequested = req.query.warm === '1';
     const shouldWarm =
-      warmRequested && (payload.models.length === 0 || req.query.refresh === '1' || capabilitiesAreStale(cwd));
+      warmRequested && (payload.models.length === 0 || req.query.refresh === '1' || capabilitiesAreStale(cwd, backend));
     if (shouldWarm) {
-      const warmed = await warmCapabilities(cwd);
+      const warm = harnessForBackend(backend)?.warmCapabilities;
+      const warmed = warm ? await warm(cwd) : null;
       if (warmed) {
-        payload = getCapabilities(cwd);
-        deps.broadcast({ type: 'models_update', cwd, models: payload.models });
-        deps.broadcast({ type: 'commands_update', cwd, commands: payload.commands });
+        payload = { ...getCapabilities(cwd, backend), backend };
+        deps.broadcast({ type: 'models_update', backend, cwd, models: payload.models });
+        deps.broadcast({ type: 'commands_update', backend, cwd, commands: payload.commands });
       }
     }
     res.json(payload);
@@ -1096,6 +1173,18 @@ export function apiRouter(deps: ApiDeps): Router {
     res.setHeader('Content-Type', read.mediaType);
     res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
     res.send(read.buffer);
+  });
+
+  router.get('/extensions/icon', (req, res) => {
+    const ref = extensionIconRef(req.query as Record<string, unknown>);
+    if (!ref) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
+    const buffer = readExtensionIcon(ref);
+    if (!buffer) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
+    res.setHeader('Content-Type', ref.mediaType);
+    // The signature is bound to the file's size and mtime, so the bytes
+    // behind it cannot change without a new URL.
+    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+    res.send(buffer);
   });
 
   /**
@@ -1561,6 +1650,9 @@ export function apiRouter(deps: ApiDeps): Router {
       ownerStartedAt: sessionOwnerStartedAt(req.params.id, deps.runManager),
       ...(needsResumes ? { resumedAt: sessionResumeTimes(req.params.id) } : {}),
     });
+    const taskView = sessionTaskView(req.params.id, tasks, deps.runManager);
+    const sessionTasks = taskView.tasks;
+    const tasksStale = taskView.tasksStale;
     // The cursor item keeps changing under the client: a tool result folds
     // into the assistant item it belongs to, and an external turn's pending
     // tool flips to running. Both leave the item id alone, so a delta that
@@ -1591,7 +1683,8 @@ export function apiRouter(deps: ApiDeps): Router {
         items: items.slice(index),
         ...(detail.turns ? { turns: detail.turns } : {}),
         // Always sent: clients replace the whole task list each delta.
-        tasks: tasks ?? [],
+        tasks: sessionTasks ?? [],
+        tasksStale,
         // Always send the array: an empty one clears a branch badge that the
         // server no longer reports (the client merges by replacement).
         branches: detail.branches ?? [],
@@ -1611,7 +1704,8 @@ export function apiRouter(deps: ApiDeps): Router {
         summary,
         items: page.items,
         ...(detail.turns ? { turns: detail.turns } : {}),
-        ...(tasks ? { tasks } : {}),
+        ...(sessionTasks ? { tasks: sessionTasks } : {}),
+        ...(tasksStale ? { tasksStale: true } : {}),
         branches: detail.branches ?? [],
         ...(detail.historyTruncated ? { historyTruncated: true } : {}),
         ...(page.reset ? { reset: true } : { hasMoreBefore: page.hasMoreBefore, before: page.before }),
@@ -1623,7 +1717,8 @@ export function apiRouter(deps: ApiDeps): Router {
       summary,
       items,
       ...(detail.turns ? { turns: detail.turns } : {}),
-      ...(tasks ? { tasks } : {}),
+      ...(sessionTasks ? { tasks: sessionTasks } : {}),
+      ...(tasksStale ? { tasksStale: true } : {}),
       branches: detail.branches ?? [],
       ...(detail.historyTruncated ? { historyTruncated: true } : {}),
     };
@@ -1672,7 +1767,34 @@ export function apiRouter(deps: ApiDeps): Router {
       if (error instanceof PromptStoreError) {
         return sendError(res, 409, error.code, error.message);
       }
-      sendError(res, 500, 'session_fork_failed', error instanceof Error ? error.message : '分叉会话失败');
+      sendError(
+        res,
+        error instanceof CodedError ? 400 : 500,
+        error instanceof CodedError ? error.code : 'session_fork_failed',
+        error instanceof Error ? error.message : '分叉会话失败',
+      );
+    }
+  });
+
+  /**
+   * Prepare the next turn for an approved Codex plan. The runtime returns the
+   * prompt the next turn should open with; the client sends that prompt as an
+   * ordinary run. Claude's plan approval is a card raised by the CLI and does
+   * not go through here.
+   */
+  router.post('/sessions/:id/plan-approval', async (req, res) => {
+    const markdown = typeof req.body?.markdown === 'string' ? req.body.markdown.trim() : '';
+    if (!markdown) return sendError(res, 400, 'request_malformed', '计划内容不能为空');
+    try {
+      const result = await preparePlanApprovalAction(req.params.id, markdown);
+      res.json(result);
+    } catch (error) {
+      sendError(
+        res,
+        error instanceof CodedError ? 400 : 500,
+        error instanceof CodedError ? error.code : 'internal_error',
+        error instanceof Error ? error.message : '准备计划批准失败',
+      );
     }
   });
 
@@ -1731,35 +1853,56 @@ export function apiRouter(deps: ApiDeps): Router {
     }
   });
 
+  // The run that owns the session bounds which agents are still alive; the
+  // parent transcript's own results and notifications say how each call
+  // ended. Neither is a session-level liveness flag. The backend's provider
+  // turns that into its own evidence; a runtime without subagents answers [].
+  const subagentContext = (id: string) => ({
+    ownerStartedAt: sessionOwnerStartedAt(id, deps.runManager),
+    liveAgentIds: deps.runManager.liveAgentIds(id),
+  });
+
   router.get('/sessions/:id/subagents', (req, res) => {
     if (!sessionKnown(req.params.id)) {
       return sendError(res, 404, 'session_missing', 'session not found');
     }
-    // The run that owns the session bounds which agents are still alive; the
-    // parent transcript's own results and notifications say how each call
-    // ended. Neither is a session-level liveness flag.
-    res.json(
-      listSubagents(
-        req.params.id,
-        sessionOwnerStartedAt(req.params.id, deps.runManager),
-        deps.runManager.liveAgentIds(req.params.id),
-      ),
-    );
+    const provider = subagentProviderForSession(req.params.id);
+    res.json(provider ? provider.list(req.params.id, subagentContext(req.params.id)) : []);
   });
 
   router.get('/sessions/:id/subagents/:agentId', (req, res) => {
     if (!sessionKnown(req.params.id)) {
       return sendError(res, 404, 'session_missing', 'session not found');
     }
-    const detail = getSubagent(
-      req.params.id,
-      req.params.agentId,
-      sessionOwnerStartedAt(req.params.id, deps.runManager),
-      deps.runManager.liveAgentIds(req.params.id),
-    );
+    const provider = subagentProviderForSession(req.params.id);
+    const detail = provider ? provider.detail(req.params.id, req.params.agentId, subagentContext(req.params.id)) : null;
     if (!detail) return sendError(res, 404, 'subagent_missing', 'subagent not found');
     res.json(detail);
   });
+
+  /**
+   * One session's task inventory, the read a reconnecting client uses. A live
+   * run answers from the runtime; with no run, the last persisted snapshot is
+   * returned and marked stale, because the process that owned it is gone.
+   */
+  router.get(
+    '/sessions/:id/tasks',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const id = req.params.id;
+      if (!sessionKnown(id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const live = await deps.runManager.refreshTasks(id);
+      const stored = readTaskInventory(id);
+      const current = live ?? deps.runManager.taskSnapshot(id);
+      const stale = !current && (stored?.tasks.some((task) => task.status === 'running') ?? false);
+      const tasks = stale && stored ? markStaleTasks(stored.tasks) : (current ?? stored?.tasks ?? []);
+      const inventory: TaskInventory = {
+        tasks,
+        stale,
+        updatedAt: stored?.updatedAt ?? null,
+      };
+      res.json(inventory);
+    }),
+  );
 
   /**
    * The readable end of one shell or Monitor task's output, read on demand.
@@ -1790,7 +1933,7 @@ export function apiRouter(deps: ApiDeps): Router {
         title: title.trim(),
       });
     } catch (error) {
-      sendError(res, 400, 'session_rename_failed', errorMessage(error));
+      sendError(res, 400, error instanceof CodedError ? error.code : 'session_rename_failed', errorMessage(error));
     }
   });
 
@@ -1816,6 +1959,7 @@ export function apiRouter(deps: ApiDeps): Router {
     }
     try {
       await deleteSessionAction(sessionId, prompts);
+      clearTaskInventory(sessionId);
       const pruned = await pruneSessionFromSidebar(sessionId);
       const preferences = getPreferences();
       deps.broadcast({ type: 'session_deleted', sessionId });
@@ -1823,7 +1967,7 @@ export function apiRouter(deps: ApiDeps): Router {
       if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
       res.json({ ok: true, sessionId, preferences });
     } catch (error) {
-      sendError(res, 400, 'session_delete_failed', errorMessage(error));
+      sendError(res, 400, error instanceof CodedError ? error.code : 'session_delete_failed', errorMessage(error));
     }
   });
 
@@ -1944,9 +2088,14 @@ export function apiRouter(deps: ApiDeps): Router {
   router.post(
     '/sessions/:id/effort',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      const session = mergedSession(req.params.id);
+      if (!session) return sendError(res, 404, 'session_missing', 'session not found');
       const raw = req.body?.effort;
-      if (raw !== null && !isEffortLevel(raw)) {
+      // Each runtime has its own vocabulary: Claude Code's five, Codex's
+      // catalog (which also reports `ultra` / `none`). `null` clears the
+      // override; a missing key is malformed, not a silent clear.
+      const backend = session.backend ?? backendOfSession(req.params.id) ?? 'claude-code';
+      if (raw !== null && (raw === undefined || !effortAllowedForBackend(backend, raw))) {
         return sendError(res, 400, 'effort_level_unknown', 'effort 不是有效的推理等级');
       }
       await setSessionEffort(req.params.id, raw);

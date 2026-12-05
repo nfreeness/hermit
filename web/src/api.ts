@@ -1,17 +1,22 @@
 import type {
   AgentBackend,
+  AgentBackendInfo,
   AttachmentUpload,
   Capabilities,
   ClaudeSettingsScope,
-  ClaudeExtensions,
-  ClaudeExtensionsOverview,
   ClaudeSettingsSnapshot,
   CostPeriodKind,
   CostSessionSort,
   CostSortOrder,
   CostStatus,
   CostSummary,
-  EffortLevel,
+  ExtensionConfigSnapshot,
+  ExtensionConfigWriteRequest,
+  ExtensionConfigWriteResult,
+  ExtensionModuleView,
+  ExtensionMutationResult,
+  ExtensionReloadRequest,
+  ExtensionsSnapshot,
   ExtensionToggleRequest,
   ExtensionUninstallRequest,
   FileContent,
@@ -21,8 +26,12 @@ import type {
   GitDiff,
   GitStatus,
   ImageRef,
+  McpServerConfig,
+  McpServerRemoveRequest,
+  McpServerWriteRequest,
   PlanUsageSnapshot,
   Preferences,
+  PluginDetailView,
   ProjectInfo,
   SessionDetail,
   SessionDetailDelta,
@@ -215,7 +224,7 @@ interface CachedResult<T> {
  * is partial, and the client merges it with what it already has instead of
  * replacing (or caching) it.
  */
-export interface IndexHeader {
+interface IndexHeader {
   epoch: number;
   building: boolean;
   phase: 'summary' | 'text' | 'idle';
@@ -497,6 +506,16 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(options),
     }),
+  /**
+   * Turn an approved plan into the prompt for the next turn. Runtimes that
+   * hand plan approval to the client (declared `planHandoff`) answer with the
+   * prompt; the client then leaves plan mode and sends it as an ordinary run.
+   */
+  preparePlanApproval: (id: string, markdown: string) =>
+    request<{ ok: true; prompt: string }>(`/api/sessions/${encodeURIComponent(id)}/plan-approval`, {
+      method: 'POST',
+      body: JSON.stringify({ markdown }),
+    }),
   /** Desktop shell only: select the session's transcript file in the file manager. */
   revealSessionFile: (id: string) =>
     request<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/reveal`, { method: 'POST' }),
@@ -566,7 +585,7 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ model }),
     }),
-  setSessionEffort: (id: string, effort: EffortLevel | null) =>
+  setSessionEffort: (id: string, effort: string | null) =>
     request<{ ok: true; session: SessionSummary }>(`/api/sessions/${encodeURIComponent(id)}/effort`, {
       method: 'POST',
       body: JSON.stringify({ effort }),
@@ -604,6 +623,8 @@ export const api = {
       body: JSON.stringify({ shareData }),
     }),
   preferences: () => request<Preferences>('/api/preferences'),
+  /** The runtimes this server can drive and whether this machine has each CLI. */
+  backends: () => request<{ backends: AgentBackendInfo[] }>('/api/backends'),
   savePreferences: (
     patch: Preferences & {
       shortcutsPatch?: ShortcutPatch;
@@ -614,7 +635,10 @@ export const api = {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  systemPrompts: () => request<SystemPromptsResponse>('/api/system-prompts'),
+  systemPrompts: (backend?: AgentBackend) =>
+    request<SystemPromptsResponse>(
+      `/api/system-prompts${backend && backend !== 'claude-code' ? `?backend=${encodeURIComponent(backend)}` : ''}`,
+    ),
   systemPrompt: (id: string) => request<SystemPromptDetail>(`/api/system-prompts/${encodeURIComponent(id)}`),
   createSystemPrompt: (input: { name: string; text: string }) =>
     request<SystemPromptInfo>('/api/system-prompts', {
@@ -633,11 +657,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ command }),
     }),
-  capabilities: (cwd: string, options?: { warm?: boolean; refresh?: boolean }) =>
+  /**
+   * A model and command list belongs to the runtime that produced it. Absent
+   * means Claude Code, which is what older callers get.
+   */
+  capabilities: (cwd: string, backend?: AgentBackend | null, options?: { warm?: boolean; refresh?: boolean }) =>
     request<Capabilities>(
-      `/api/capabilities?cwd=${encodeURIComponent(cwd)}${options?.warm ? '&warm=1' : ''}${
-        options?.refresh ? '&refresh=1' : ''
-      }`,
+      `/api/capabilities?cwd=${encodeURIComponent(cwd)}${backend ? `&backend=${encodeURIComponent(backend)}` : ''}${
+        options?.warm ? '&warm=1' : ''
+      }${options?.refresh ? '&refresh=1' : ''}`,
     ),
   claudeSettings: (cwd: string | null) =>
     request<ClaudeSettingsSnapshot>(`/api/claude-settings${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
@@ -704,6 +732,7 @@ export const api = {
     offset?: number,
     sessionSort?: CostSessionSort,
     sessionOrder?: CostSortOrder,
+    source?: string,
   ) => {
     const query = new URLSearchParams({ period });
     if (start) query.set('start', start);
@@ -717,26 +746,77 @@ export const api = {
     if (offset) query.set('offset', String(offset));
     if (sessionSort) query.set('sort', sessionSort);
     if (sessionOrder) query.set('order', sessionOrder);
+    // Runtime id; omitted means every source in the ledger.
+    if (source) query.set('source', source);
     return request<CostSummary>(`/api/costs/summary?${query.toString()}`);
   },
   costStatus: () => request<CostStatus>('/api/costs/status'),
   planUsage: (force?: boolean) => request<PlanUsageSnapshot>(`/api/usage/plan${force ? '?force=1' : ''}`),
-  extensions: (cwd: string | null) =>
-    request<ClaudeExtensions>(`/api/claude-extensions${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
-  extensionsOverview: () => request<ClaudeExtensionsOverview>('/api/claude-extensions/overview'),
+  extensions: (backend: AgentBackend, cwd: string | null) =>
+    request<ExtensionsSnapshot>(
+      `/api/extensions?backend=${encodeURIComponent(backend)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}`,
+    ),
+  extensionsOverview: (backend: AgentBackend, cwd: string | null, options?: { refresh?: boolean; module?: string }) =>
+    request<ExtensionsSnapshot>(
+      `/api/extensions/overview?backend=${encodeURIComponent(backend)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}${
+        options?.refresh ? '&refresh=1' : ''
+      }${options?.module ? `&module=${encodeURIComponent(options.module)}` : ''}`,
+    ),
+  extensionConfig: (backend: AgentBackend, cwd: string | null) =>
+    request<ExtensionConfigSnapshot>(
+      `/api/extensions/config?backend=${encodeURIComponent(backend)}${cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''}`,
+    ),
+  extensionModule: (backend: AgentBackend, module: string, cwd: string | null, options?: { refresh?: boolean }) =>
+    request<ExtensionModuleView>(
+      `/api/extensions/module?backend=${encodeURIComponent(backend)}&module=${encodeURIComponent(module)}${
+        cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''
+      }${options?.refresh ? '&refresh=1' : ''}`,
+    ),
+  pluginDetail: (backend: AgentBackend, id: string, cwd: string | null) =>
+    request<PluginDetailView>(
+      `/api/extensions/plugin?backend=${encodeURIComponent(backend)}&id=${encodeURIComponent(id)}${
+        cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''
+      }`,
+    ),
+  writeExtensionConfig: (requestBody: ExtensionConfigWriteRequest) =>
+    request<ExtensionConfigWriteResult>('/api/extensions/config/write', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
   toggleExtension: (requestBody: ExtensionToggleRequest) =>
-    request<{ ok: true; extensions: ClaudeExtensions }>('/api/claude-extensions/toggle', {
+    request<ExtensionMutationResult>('/api/extensions/toggle', {
       method: 'POST',
       body: JSON.stringify(requestBody),
     }),
   uninstallExtension: (requestBody: ExtensionUninstallRequest) =>
-    request<{ ok: true; extensions: ClaudeExtensions }>('/api/claude-extensions/uninstall', {
+    request<ExtensionMutationResult>('/api/extensions/uninstall', {
       method: 'POST',
       body: JSON.stringify(requestBody),
     }),
-  skillContent: (filePath: string, cwd: string | null) =>
+  reloadExtensions: (requestBody: ExtensionReloadRequest) =>
+    request<ExtensionMutationResult>('/api/extensions/reload', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
+  mcpServerConfig: (backend: AgentBackend, name: string, cwd: string | null) =>
+    request<McpServerConfig>(
+      `/api/extensions/mcp?backend=${encodeURIComponent(backend)}&name=${encodeURIComponent(name)}${
+        cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''
+      }`,
+    ),
+  writeMcpServer: (requestBody: McpServerWriteRequest) =>
+    request<ExtensionMutationResult>('/api/extensions/mcp/write', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
+  removeMcpServer: (requestBody: McpServerRemoveRequest) =>
+    request<ExtensionMutationResult>('/api/extensions/mcp/remove', {
+      method: 'POST',
+      body: JSON.stringify(requestBody),
+    }),
+  skillContent: (backend: AgentBackend, filePath: string, cwd: string | null) =>
     request<SkillContent>(
-      `/api/claude-extensions/skill?path=${encodeURIComponent(filePath)}${
+      `/api/extensions/skill?backend=${encodeURIComponent(backend)}&path=${encodeURIComponent(filePath)}${
         cwd ? `&cwd=${encodeURIComponent(cwd)}` : ''
       }`,
     ),

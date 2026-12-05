@@ -13,11 +13,11 @@ const MIN_CHECK_MS = 3_000;
 /** A hung request must not disable every later foreground check. */
 const REQUEST_TIMEOUT_MS = 5_000;
 
-export function assetsFromHtml(html: string): string[] {
+function assetsFromHtml(html: string): string[] {
   return assetsFromDom(new DOMParser().parseFromString(html, 'text/html'));
 }
 
-export function assetsFromDom(root: ParentNode = document): string[] {
+function assetsFromDom(root: ParentNode = document): string[] {
   const assets = new Set<string>();
   for (const element of root.querySelectorAll(ASSET_SELECTOR)) {
     const value = element.getAttribute('src') ?? element.getAttribute('href');

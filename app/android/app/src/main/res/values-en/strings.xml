@@ -37,6 +37,7 @@
 
     <!-- WebView -->
     <string name="web_load_failed">Page failed to load</string>
+    <string name="web_load_blocked">Blocked a page from another server</string>
     <string name="web_renderer_crashed">The page renderer crashed repeatedly. Try again</string>
     <string name="web_retry">Retry</string>
     <string name="web_change_server">Change server</string>

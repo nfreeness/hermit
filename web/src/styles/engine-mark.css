@@ -1,0 +1,11 @@
+/* Runtime identity mark. The component owns its size and fill: mono marks
+   follow the surrounding text colour (Claude's hollow face, Codex's outline),
+   brand marks keep their fixed product colours, and the unknown fallback
+   always follows the text colour. Each mark keeps its own artboard proportion
+   (the wide Claude mark stays wide, the Codex flower stays square); surfaces
+   only centre the box on the text line and never nudge it per label. */
+.engine-mark,
+.harness-logo {
+  display: block;
+  flex: 0 0 auto;
+}

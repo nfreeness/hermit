@@ -1,0 +1,98 @@
+[
+  {
+    "type": "system",
+    "subtype": "init",
+    "session_id": "11111111-2222-4333-8444-555555555555",
+    "cwd": "/home/fixture/project-alpha",
+    "model": "claude-sonnet-4-5",
+    "permissionMode": "default",
+    "commands": [
+      {
+        "name": "clear",
+        "description": "Clear conversation",
+        "argumentHint": ""
+      }
+    ],
+    "agents": [
+      {
+        "name": "Explore",
+        "description": "Search the codebase",
+        "model": "inherit"
+      }
+    ],
+    "skills": ["humanizer", "", 42, "review"]
+  },
+  {
+    "session_id": "11111111-2222-4333-8444-555555555555",
+    "cwd": "",
+    "model": "claude-sonnet-4-5"
+  },
+  {
+    "type": "system",
+    "subtype": "informational",
+    "uuid": "info-1",
+    "level": "warning",
+    "content": "  Hook feedback: tests failed  "
+  },
+  {
+    "type": "system",
+    "subtype": "informational",
+    "uuid": "info-2",
+    "level": "info",
+    "content": "ignored level"
+  },
+  {
+    "type": "system",
+    "subtype": "informational",
+    "uuid": "",
+    "level": "notice",
+    "content": "id is required"
+  },
+  {
+    "type": "system",
+    "subtype": "goal_status",
+    "value": {
+      "condition": "所有测试通过",
+      "iterations": 3,
+      "last_reason": "unit tests green",
+      "set_at": 1767600000,
+      "tokens_at_start": 12000
+    }
+  },
+  {
+    "type": "system",
+    "subtype": "goal_status",
+    "value": {
+      "condition": "",
+      "iterations": 1
+    }
+  },
+  {
+    "type": "assistant",
+    "uuid": "sub-a",
+    "parent_tool_use_id": "toolu_01",
+    "message": {
+      "role": "assistant"
+    }
+  },
+  {
+    "type": "user",
+    "uuid": "sub-u",
+    "parent_tool_use_id": "toolu_01",
+    "message": {
+      "role": "user"
+    }
+  },
+  {
+    "type": "assistant",
+    "uuid": "main-a",
+    "message": {
+      "role": "assistant"
+    }
+  },
+  {
+    "type": "system",
+    "uuid": "sys-1",
+    "parent_tool_use_id": "toolu_01"
+  }
+]

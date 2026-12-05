@@ -10,6 +10,8 @@ import type { CostSessionSort, CostSessionSummary, CostSortOrder } from '@hermit
 import { formatDateTime, formatSessionListTime } from '../../utils/time';
 import { t } from '@lingui/core/macro';
 import { compact, exact, money, totalTokens } from './format';
+import { sourceLabel } from './options';
+import { HarnessLogo } from '../HarnessLogo';
 import { ArrowDownIcon, ArrowUpDownIcon, ArrowUpIcon } from '../Icons';
 
 /**
@@ -75,11 +77,14 @@ export function SessionTable({
           <button
             type="button"
             className="costs-list-row clickable"
-            key={session.sessionId}
+            key={`${session.source}\u0000${session.sessionId}`}
             onClick={() => onOpen(session.sessionId)}
           >
             <span className="costs-list-main">
-              <span className="costs-list-title">{session.title || t`未命名会话`}</span>
+              <span className="costs-list-title-row">
+                <HarnessLogo source={session.source} label={sourceLabel(session.source)} />
+                <span className="costs-list-title">{session.title || t`未命名会话`}</span>
+              </span>
               <span className="costs-list-meta">
                 {formatSessionListTime(session.lastAt) || '—'} · {session.projectName}
               </span>
@@ -112,8 +117,17 @@ export function SessionTable({
         </thead>
         <tbody>
           {sessions.map((session) => (
-            <tr key={session.sessionId} className="clickable" onClick={() => onOpen(session.sessionId)}>
-              <td className="title">{session.title || t`未命名会话`}</td>
+            <tr
+              key={`${session.source}\u0000${session.sessionId}`}
+              className="clickable"
+              onClick={() => onOpen(session.sessionId)}
+            >
+              <td className="title">
+                <div className="costs-cell-title">
+                  <HarnessLogo source={session.source} label={sourceLabel(session.source)} />
+                  <span>{session.title || t`未命名会话`}</span>
+                </div>
+              </td>
               <td className="muted project">{session.projectName}</td>
               <td className="num">
                 {money(session.costUsd)}

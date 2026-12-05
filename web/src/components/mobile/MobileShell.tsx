@@ -8,7 +8,7 @@ import {
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
-import type { SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
 import {
   ChevronLeftIcon,
@@ -520,6 +520,8 @@ interface ChatHeadProps {
   pendingCount: number;
   rightOpen: boolean;
   session: SessionSummary | null;
+  /** Registered runtimes; the session menu reads their declared features. */
+  backends: AgentBackendInfo[] | null;
   onBack: () => void;
   onToggleRight: () => void;
   onOpenPending: () => void;
@@ -543,6 +545,7 @@ export function MobileChatHeader({
   pendingCount,
   rightOpen,
   session,
+  backends,
   onBack,
   onToggleRight,
   onOpenPending,
@@ -614,7 +617,7 @@ export function MobileChatHeader({
           onBlur={submitRename}
         />
       ) : (
-        <div className="mobile-nav-title">{title || t`对话`}</div>
+        <div className="mobile-nav-title">{title || t`会话`}</div>
       )}
       <div className="mobile-head-actions">
         {pendingCount > 0 && (
@@ -656,6 +659,7 @@ export function MobileChatHeader({
       {session && menu && (
         <SessionMenu
           session={session}
+          backends={backends}
           x={menu.x}
           y={menu.y}
           alignRight

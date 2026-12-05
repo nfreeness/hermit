@@ -7,7 +7,6 @@ import android.os.Build
 import android.view.View
 import android.view.Window
 import android.view.WindowManager
-import android.widget.TextView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -81,11 +80,4 @@ object Ui {
         }
         androidx.core.view.ViewCompat.requestApplyInsets(view)
     }
-
-    fun text(context: Context, sizeSp: Float, color: Int, bold: Boolean = false): TextView =
-        TextView(context).apply {
-            textSize = sizeSp
-            setTextColor(color)
-            if (bold) setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
 }

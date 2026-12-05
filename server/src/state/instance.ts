@@ -93,7 +93,7 @@ export async function probeInstance(port: number, timeoutMs = 1000): Promise<Pro
  * a crash: the supervisor maps this code to one message instead of restarting
  * five times. Keep in sync with `EXIT_INSTANCE_BUSY` in `scripts/dev-server.mjs`.
  */
-export const EXIT_INSTANCE_BUSY = 75;
+const EXIT_INSTANCE_BUSY = 75;
 
 /**
  * Refuse to start when this `STATE_DIR` or port already has a Hermit server.

@@ -278,7 +278,7 @@
   height: 18px;
   border-radius: var(--radius-control);
   color: var(--text-tertiary);
-  cursor: pointer;
+  cursor: default;
 }
 
 @media (hover: hover) {
@@ -398,7 +398,7 @@
 }
 
 /* Menus use an 8px scrollbar, thinner than the 10px content scrollbar but the
-   same `--scrollbar-thumb` colour (ui.css owns that token). Sizing is
+   same `--scrollbar-thumb` colour (owned by tokens.css). Sizing is
    WebKit-only; Chrome ignores ::-webkit-scrollbar once the standard properties
    are set, so those are scoped to Firefox below. */
 @supports (-moz-appearance: none) {
@@ -430,4 +430,201 @@
   border-radius: var(--radius-pill);
   background-color: var(--scrollbar-thumb);
   background-clip: padding-box;
+}
+
+/* ------------------------------ menu keyframes and the range picker ------------------------------ */
+@keyframes ui-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/*
+ * Calendar range picker. The trigger is the shared select trigger; the panel
+ * joins the shared menu surface (menus.css), so only the month grid lives here.
+ * Range ends are filled like a primary action, the days between them get the
+ * same soft tint as a hovered row.
+ */
+.date-range {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.date-range-trigger {
+  gap: 7px;
+}
+
+.date-range-trigger > svg {
+  color: var(--text-tertiary);
+}
+
+/* Picked a range instead of a preset: the trigger, not a tab, is the active
+   filter, so it carries the selected state. */
+.date-range-trigger[data-active='true'] {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated-soft);
+}
+
+.date-range-popover {
+  position: fixed;
+  z-index: var(--z-menu);
+  width: 272px;
+  /* The panel can outgrow a short viewport (phone landscape) now that it also
+     carries the time-zone switch; scroll inside it instead of clipping the
+     footer. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: ui-menu-in var(--motion-fast) var(--motion-ease-out);
+}
+
+/* Quick ranges inside the panel. Pages wide enough for their own preset strip
+   leave them out; a phone puts them here so nothing has to scroll sideways. */
+.drp-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding-bottom: 8px;
+  margin-bottom: 6px;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.drp-preset {
+  height: 28px;
+  padding: 0 10px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12px;
+}
+
+.drp-preset:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.drp-preset[aria-pressed='true'] {
+  border-color: var(--accent-cta-bg);
+  background: var(--accent-cta-bg);
+  color: var(--accent-cta-fg);
+}
+
+/* Settings that belong to the range but are not a day, such as the boundary. */
+.drp-extra {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.drp-zone {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.drp-zone-label {
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+}
+
+.drp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 4px;
+}
+
+.drp-title {
+  font-size: var(--text-sm);
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.drp-nav {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.drp-nav:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+.drp-weekdays,
+.drp-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+}
+
+.drp-weekdays span {
+  padding: 4px 0;
+  color: var(--text-tertiary);
+  font-size: 11px;
+  text-align: center;
+}
+
+.drp-grid {
+  gap: 2px;
+}
+
+.drp-day {
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font: inherit;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.drp-day:hover {
+  background: var(--surface-hover-strong);
+}
+
+.drp-day.outside {
+  color: var(--text-disabled);
+}
+
+.drp-day.in-range {
+  background: var(--surface-hover-strong);
+}
+
+.drp-day.edge {
+  background: var(--accent-cta-bg);
+  color: var(--accent-cta-fg);
+}
+
+/* The second click's target reads as a preview, not as a chosen end yet. */
+.drp-day.preview {
+  background: var(--surface-hover);
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.drp-day.today {
+  box-shadow: inset 0 0 0 1px var(--border-strong);
+}
+
+.drp-foot {
+  padding-top: 4px;
+  color: var(--text-tertiary);
+  font-size: 11.5px;
+  text-align: center;
 }

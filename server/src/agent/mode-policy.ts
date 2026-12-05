@@ -1,5 +1,4 @@
-import type { EffortLevel, GoalState, PermissionMode, PlanApprovalOption } from '@hermit/protocol';
-import { isEffortLevel } from '@hermit/protocol';
+import type { GoalState, PermissionMode, PlanApprovalOption } from '@hermit/protocol';
 import { isPermissionMode } from '../config.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 
@@ -15,7 +14,7 @@ import type { PermissionModeAvailability } from '../claude/settings.js';
  * which is wider than the CLI's default.
  */
 
-export interface StoredSessionMode {
+interface StoredSessionMode {
   permissionMode?: PermissionMode | null;
   planBaseMode?: PermissionMode | null;
   bypassAvailable?: boolean;
@@ -27,7 +26,7 @@ export interface ObservedSessionMode {
   bypassAvailable?: boolean;
 }
 
-export interface ResolvedSessionMode {
+interface ResolvedSessionMode {
   mode: PermissionMode;
   base: PermissionMode | null;
   bypassAvailable: boolean;
@@ -59,10 +58,13 @@ export function startBypassAvailable(mode: PermissionMode, base: PermissionMode 
 }
 
 /**
- * Choose the mode for an existing session. A stored Hermit choice wins over
- * the transcript; the client's value is only a fallback. A client that is
- * entering plan may send it before the `set_session_mode` write lands, so a
- * plan request is honored and uses the stored mode as its base.
+ * Choose the mode for an existing session. Hermit's own choice wins over the
+ * transcript; the client's value is only a fallback. `known` is the choice
+ * this process is already running under, and it outranks the stored value:
+ * the file write is asynchronous, so a start that follows a mode change can
+ * still read the old mode from disk. A client that is entering plan may send
+ * it before the `set_session_mode` write lands, so a plan request is honored
+ * and uses the live mode as its base.
  */
 export function resolveSessionMode(input: {
   stored?: StoredSessionMode | null;
@@ -71,15 +73,32 @@ export function resolveSessionMode(input: {
   requested: PermissionMode;
   requestedBase?: PermissionMode | null;
   availability: PermissionModeAvailability;
+  /**
+   * The modes the session's own runtime can run. A stored/observed value
+   * outside this list is treated as absent — an upgraded session may still
+   * carry a mode its backend dropped (Codex lost `auto`), and replaying it
+   * would make every send fail. The client's explicit request is validated at
+   * the run boundary, not here.
+   */
+  supportedModes?: PermissionMode[];
 }): ResolvedSessionMode {
-  const storedMode = isPermissionMode(input.stored?.permissionMode) ? input.stored.permissionMode : null;
-  const knownMode = isPermissionMode(input.known) ? input.known : null;
-  const observedMode = isPermissionMode(input.observed?.mode) ? input.observed.mode : null;
-  const storedBase = validBase(input.stored?.planBaseMode);
-  const observedBase = validBase(input.observed?.planBaseMode);
-  const requestedBase = validBase(input.requestedBase);
+  const usable = (mode: PermissionMode | null): PermissionMode | null =>
+    mode && (!input.supportedModes || input.supportedModes.includes(mode)) ? mode : null;
+  const storedMode = usable(isPermissionMode(input.stored?.permissionMode) ? input.stored.permissionMode : null);
+  const knownMode = usable(isPermissionMode(input.known) ? input.known : null);
+  const observedMode = usable(isPermissionMode(input.observed?.mode) ? input.observed.mode : null);
+  const storedBase = usable(validBase(input.stored?.planBaseMode));
+  const observedBase = usable(validBase(input.observed?.planBaseMode));
+  const requestedBase = usable(validBase(input.requestedBase));
+  // If the client's mode is not runnable here, resolution falls back to the
+  // runtime's default; the caller still rejects the explicit request.
+  const requestedMode = usable(input.requested) ?? usable('default') ?? input.requested;
 
-  const requestedPlan = input.requested === 'plan' && storedMode !== 'plan';
+  // The in-process choice is newer than the file whenever both exist: every
+  // stored write follows a `sessionModes` update, and the write may still be
+  // in flight when the next start resolves.
+  const currentMode = knownMode ?? storedMode;
+  const requestedPlan = input.requested === 'plan' && currentMode !== 'plan';
   let mode: PermissionMode;
   let base: PermissionMode | null;
   if (requestedPlan) {
@@ -89,14 +108,14 @@ export function resolveSessionMode(input: {
     // through to the default. The client's requested base is only a last
     // resort: the server's stored/observed history wins.
     base =
-      validBase(storedMode) ??
       validBase(knownMode) ??
+      validBase(storedMode) ??
       validBase(observedMode) ??
       observedBase ??
       requestedBase ??
       'default';
   } else {
-    mode = storedMode ?? knownMode ?? observedMode ?? input.requested;
+    mode = currentMode ?? observedMode ?? requestedMode;
     base = mode === 'plan' ? (storedBase ?? observedBase ?? requestedBase ?? 'default') : null;
   }
 
@@ -180,12 +199,14 @@ export function resolveReleaseMode(
  * back to the session choice, then to "let the CLI decide".
  */
 export function resolveReleaseEffort(
-  known: EffortLevel | null | undefined,
-  queued: EffortLevel | null | undefined,
-  recorded: EffortLevel | null | undefined,
-): EffortLevel | null {
-  if (queued === null || isEffortLevel(queued)) return queued;
-  if (known === null || isEffortLevel(known)) return known;
-  if (recorded === null || isEffortLevel(recorded)) return recorded;
+  known: string | null | undefined,
+  queued: string | null | undefined,
+  recorded: string | null | undefined,
+): string | null {
+  // Every non-undefined value is a valid effort now, including the explicit
+  // `null` ("no override"), so the first captured value wins.
+  if (queued !== undefined) return queued;
+  if (known !== undefined) return known;
+  if (recorded !== undefined) return recorded;
   return null;
 }

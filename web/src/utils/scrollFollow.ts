@@ -27,9 +27,9 @@
  */
 
 /** Sub-pixel rounding (DPR ≠ 1) can leave 1px of fake scroll range. */
-export const NO_SCROLL_TOLERANCE_PX = 1;
+const NO_SCROLL_TOLERANCE_PX = 1;
 /** Within this distance the viewport counts as sitting on the floor. */
-export const REATTACH_DISTANCE_PX = 4;
+const REATTACH_DISTANCE_PX = 4;
 /** Scroll deltas at or below this are noise, not a direction. */
 export const DIRECTION_DEAD_ZONE_PX = 1;
 
@@ -42,7 +42,7 @@ export interface ViewportMetrics {
 }
 
 /** Anything the DOM scrollport exposes; tests can pass plain values. */
-export interface ScrollViewport {
+interface ScrollViewport {
   scrollTop: number;
   scrollHeight: number;
   clientHeight: number;
@@ -175,7 +175,7 @@ export interface TailAnchor {
   messageId?: string;
 }
 
-export interface ContentRow {
+interface ContentRow {
   id: string;
   kind: string;
   turnId?: string;
@@ -235,7 +235,7 @@ export function countNewContent(items: ReadonlyArray<ContentRow>, anchor: TailAn
 }
 
 /** The subset of `Selection` the transcript needs, so tests can pass a fake. */
-export interface SelectionLike {
+interface SelectionLike {
   isCollapsed: boolean;
   rangeCount: number;
   getRangeAt(index: number): { intersectsNode(node: Node): boolean };

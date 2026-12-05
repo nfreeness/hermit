@@ -22,21 +22,42 @@
 协议 CostSummary (packages/protocol/src/costs.ts)
 ```
 
-核心只认 `costs/types.ts` 里的事件与事实，不知道任何 harness 的文件路径或行格式。Claude Code 的目录布局、`user`/`assistant`/`cost-state`/`custom-title`/`ai-title` 行、子代理文件，全部收在 `costs/sources/claude-code/`。换一个 harness 就是加一个适配器。
+核心只认 `costs/types.ts` 里的事件与事实，不知道任何 harness 的文件路径或行格式。Claude Code 的目录布局、`user`/`assistant`/`cost-state`/`custom-title`/`ai-title` 行、子代理文件，全部收在 `costs/sources/claude-code/`；Codex 的 `~/.codex/sessions` 与 `~/.codex/archived_sessions` 布局、`token_usage_record` / `token_count` 与 `turn_context` 行收在 `costs/sources/codex/`。换一个 harness 就是加一个适配器。
+
+每个来源在适配器入口声明自己的读取契约，索引器据此决定如何增量：
+
+- `schemaVersion`：适配器或投影变化时 +1，只让这个来源的既有文件重解析，不再用一个全局版本让所有历史失效。
+- `reading`：`line` 表示文件只追加、可按字节续读；`whole` 表示文件会被重写，变化即整读。
+- `capabilities`：`billing`（`reported` / `estimated` / `mixed`）、缓存类型、是否产出消息与子代理事实。核心据此报告来源能力，差异留在适配器里。
+- `SourceFileRef.format`：`plain` / `zstd` / `gzip`，由发现阶段按扩展名填写，共享读取层再按魔数复核。
+
+文件怎么读统一交给 `server/src/transcript`，与 harness 无关：扩展名和魔数识别格式，压缩流透明解压，按行交付，并负责完整行语义与断点。读取层放在 `costs` 之外，读模型的同步读取也走同一个解压入口。
+
+### 来源维度
+
+来源不单独算一套账：`(source, conversationId)` 从事件、事实到物化 rollup 都是会话主键，同一份账本里 Claude Code 与 Codex 只是行上的 `source` 不同。读侧把来源带到协议：
+
+- `CostSessionSummary.source`：产生这个会话的运行时（`claude-code` / `codex` / 以后新增的适配器）。
+- `CostSummary.sources`：当前查询结果按来源拆开的金额、token 与会话数；各行之和等于页面总计。
+- `CostSummary.availableSources`：已索引数据里出现过的来源，不受 `source` 筛选影响；Web 只在它多于一个时显示「来源」筛选，筛选选项与会话行用来源自身的 logo 标识运行时，不再重复写来源名。
+
+`GET /api/costs/summary` 的 `source` 参数只统计该来源：总计、天、项目、模型、工具、窗口与 `indexedFiles` 都跟着筛选，`availableSources` 不变。未知来源或重复参数返回 400 `costs_source_invalid`，不会当成「这个来源没有用量」；不传（或传空）表示全部。筛选后的项目、模型、会话行与总计仍互相自洽。
 
 账本在 `$STATE_DIR/costs/ledger.sqlite`（默认 `~/.hermit-ai/costs/ledger.sqlite`）。它由应用状态目录派生，可随时重建；transcript 仍是唯一事实源，`~/.claude/projects` 只读。
 
 ### 持久账本与增量
 
-- `files` 记录每个 transcript 的 `ino`、`ctime`、`size`、`mtime`、解析器版本与会话元数据；任一不同才重新解析该文件。同一文件里还保存字节检查点：`parsed_offset`（已消费到的字节）、`prefix_hash`（checkpoint 之前的稳定前缀哈希）、`event_count`（已写入的事件行数）与 `covered_events`（已确认落在 cost-state 内的事件数）。
-- 文件变长且 `ino`、parser 版本不变时只解析 `parsed_offset` 之后的字节，行号从 `event_count` 继续，事实按追加写入而不删旧行。`prefix_hash` 对不上（前缀被改写）、文件短于 checkpoint 或 inode 变化时退回全文件重解析；没有换行结尾的半行只在已是完整 JSON 时消费，否则留给下一次读取；checkpoint 哈希按实际消费到的字节算，不把未消费的半行算进去。
+- `files` 记录每个 transcript 的 `ino`、`ctime`、`size`、`mtime`、来源的 `schemaVersion`（写入 `parser_version`）与会话元数据；任一不同才重新解析该文件。同一文件里还保存字节检查点：`parsed_offset`（已消费到的字节）、`prefix_hash`（checkpoint 之前的稳定前缀摘要）、`event_count`（已写入的事件行数）与 `covered_events`（已确认落在 cost-state 内的事件数）。
+- 文件变长、`ino` 与来源版本不变且是未压缩的 `line` 来源时，只解析 `parsed_offset` 之后的字节，行号从 `event_count` 继续，事实按追加写入而不删旧行。`prefix_hash` 对不上（前缀被改写）、文件短于 checkpoint 或 inode 变化时退回全文件重解析；没有换行结尾的半行只在已是完整 JSON 时消费，否则留给下一次读取；checkpoint 哈希按实际消费到的字节算，不把未消费的半行算进去。
+- `prefix_hash` 是带版本标记的摘要：已消费前缀的头部 4 KiB 加紧邻 checkpoint 的尾部 4 KiB，不哈希整个前缀，但能同时发现文件被替换和断点附近被改写。续读前还要复核摘要，而不是只看长度。
+- 压缩 transcript（`.jsonl.zst` / `.gz`）解压后无法按字节定位，变化即整读，`consumedBytes` 记为 0，下一次仍从头读；它不参与字节续读。续读一个未压缩文件时，适配器可以只读头部 64 KiB 与 checkpoint 前 1 MiB 的尾部来恢复会话元数据、当前模型、累计总量与断点前尚未配对的用量行，避免为了一次追加重扫整个前缀；中间窗口都不含模型时才退回整段前缀。
 - `file_events` / `file_cost_states` 是该文件当前快照，全量重解析时先删后插；`event_winners` / `cost_state_winners` 保存全局去重后的胜者，胜者迁移时旧会话与新会话都会标脏。
 - `session_day` / `session_day_model` / `session_day_tool` / `session_hour` / `session_events` 是物化 rollup，按 `(source, conversationId)` 重建；`dirty_sessions` 用「原因集合 + 版本」记录待重算，避免同一会话并发写入时丢通知。`session_events` 的 `at_ms` 索引同时包含会话与金额，5 小时窗口查询只扫索引，不按事件回表。
 - `session_hour` 除金额外还存每小时的 input / output / cache read / cache write：只有单日周期在 `CostDayPoint.hourlyTokens` 里返回它，多日周期不带这 24 组桶，免得长周期响应被它撑大。它与日级 token 同一规则，cost-state 桶不计 token，只计金额。
 - 写连接使用 256MB 页缓存与 2GB mmap（只读连接也 mmap）。事件与胜者行按随机 B-tree 叶插入；账本工作集超过页缓存后，每次插入都要等叶页读取，mmap 让这些读走 OS 页缓存而不在 SQLite 里再拷一份。冷建库的墙钟主要由这部分随机写决定，解析由并行 worker 承担并与之重叠。
 - 追加批次在满足条件时走快速 rollup：全部是未覆盖的新事件、没有新 cost-state、没有覆盖范围或会话元数据变化，且该会话没有待重算、价格与 rollup 版本都是当前值。此时只把新增事件并入涉及的日/模型/工具/小时行。任一条件不满足就退回整会话重建，包括：价格重算、pending dirty、重复 id、cost-state 到达；子代理事件落在父会话 cost-state 覆盖范围内；以及新事件所属模型在 cost-state 里是零成本或价表无法定价（全量会按成本状态清零或 blended 计价，快速路径不能只按价表算）。
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
-- 发现不完整时（目录读失败）不删除任何事实；只有完整发现才把缺失文件当作删除处理。
+- 发现不完整时（目录读失败）不删除任何事实；完整发现时，除发现结果里标记为保留的会话外，把缺失文件当作删除处理。
 - 文件监听可能丢事件（网络盘、编辑器保存、`fs.watch` 自身）。索引器每 30 秒做一次静默发现：只比较元数据，不改变对外状态；发现变化才进入正常同步。`HERMIT_COST_WATCHDOG_MS` 可缩短间隔，测试用。
 - 索引器在 server 启动后由 `scheduleCostsWarmStart()` 延迟拉起（默认 5 秒，`HERMIT_COST_WARM_START_MS` 可调），不等费用页请求；transcript 变化也会在索引器未运行时把它拉起。启动后先跑一次发现，再按 mtime 从新到旧解析，最近的会话先出现在页面上。这样 App 启动前积压的变更在后台消化，打开费用页只是读快照。
 - 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。普通请求（包括冷启动后的第一个请求）只读当前快照，不等索引完成；只有 `force: true` 会等待一次同步。
@@ -50,19 +71,21 @@
 - `pricingStale`：价格已变、重算未完成，数字仍是旧价。
 - `rollupSeq`：rollup 的单调序号，可用来判断两次响应之间是否有新结果。
 
-`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取最近 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
+`CostSummary.sourceInfo` 与 `CostStatus.sources` 按来源报告 `files` / `indexedFiles` / `pendingFiles` / `unreadableFiles` / `retainedFiles` / `lastError`。`availableSources` 仍是来源筛选的权威集合：只有已索引数据里出现过的来源才可选，`sourceInfo` 用来补标签和覆盖提示，不能反过来扩大筛选。有不可读或保留文件时，费用页在筛选区下方提示「来源 X 有 N 个文件未计入」，待解析数量仍只看 `coverage`。
+
+`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
 
 ## 2. 事件与事实
 
 `UsageEvent`：一次调用或一条会话行。关键字段：
 
 - `id`：来源内唯一，且**必须带类别前缀**（Claude Code 用 `id:` → `req:` → `uuid:` → `row:<file>:<index>`）。前缀是身份的一部分：`message.id` 与 `requestRef` 恰好同值时也是两次调用。
-- `source`：谁产生调用（目前只有 `claude-code`）。去重、会话归属都以 `(source, id)` 为界，不跨来源。
+- `source`：谁产生调用（目前有 `claude-code` 与 `codex`）。去重、会话归属都以 `(source, id)` 为界，不跨来源。
 - `conversationId`：会话标识，来源内唯一即可。
 - `occurredAt`：原样保留的字符串，不做 ISO 规范化；缺失的行不进入时段汇总，但仍参与去重与会话分组。
 - `assistant`：只有可计费的 assistant 行才为真。无 usage 的行和 `<synthetic>` 行仍产生事件，但 `assistant: false`、模型与 token 为空；`tool_result`、`isMeta`、`isCompactSummary` 行不产生事件。
 - `covered`：来源标记的行，以及聚合器补充标记的子代理行（落在父会话覆盖范围内）。Claude Code 的行号语义（最后一条 cost-state 之前的行）**不能**换算成时间比较，否则边界会移动。
-- `subagent`：来自子代理 transcript；聚合器用主会话的 `coveredUntil` 覆盖它。
+- `subagent`：来自子代理 transcript；聚合器用主会话的 `coveredUntil` 覆盖它。Codex 的 collab 子线程也有自己的 rollout，扫描时以 `session_meta` 的父 thread id 作为 `conversationId` 并标记 `subagent`，所以它并进父会话而不是单开一行。父 rollout 的 `token_usage_record` 只记父线程自己的响应，不含子线程用量，Codex 又没有 cost-state，因此子线程的 token 直接累加到父会话：既不会因为归并丢掉，也不会重复计。
 
 `SessionCostFact`：供应商自报的会话/模型级金额（Claude Code 的 `cost-state`）。一个进程启动是一个桶，会话总额是桶之和而不是最后一条记录（resume 会开新桶）。只有主 transcript 产生事实；子代理文件里的 cost-state 行只让 `hasCostState` 为真。
 
@@ -87,8 +110,14 @@
 - 最后一条 cost-state 之后的「在途」行按价表逐 token 计价；表里查不到的模型只累计 token、不产生美元，并进入 `unpricedModels` / `hasUnknownCost`。
 - cost-state 为零表示供应商没收费（免费模型），在途行也不会把它变成付费；若零来自未定价的非 Anthropic 模型，则保留行以便继续报告未定价。
 - 零 token 的 covered 行不是覆盖证据，不会用它替换供应商预算。
+- Codex 的 rollout 没有 `cost-state` 这类原生金额：token 全部走价表估算，查不到价的模型只计 token、进 `unpricedModels`，不会当成 $0，所以会话详情里的 `costUsd` 保持为空。它的 `cached_input_tokens` 含在 `input_tokens` 里，适配器把缓存部分拆进 cache read，`input` 只留新增部分。订阅额度是窗口配额，不折成美元。collab 子线程有自己的 rollout，用量只记该线程自己的调用，父 rollout 不重复记录；两份相加才是父会话的真实用量。
+- Codex 的用量有两种行，真实语料里会同时出现：`token_usage_record` 是每个响应一条的详细记录；`event_msg/token_count` 是累计快照，`last_token_usage` 是本次增量，没有它时用 `total_token_usage` 减上一次总量，总量回退视为重置。两者不是「新格式优先」而是对账：每条 record 消耗其后 60 秒内用量元组相同的一条 count；一条 count 还可能汇总同一回合的连续多条 record，匹配这些 record 之和时也不再单独计。剩下未被消耗的 count 才是旧格式调用。断点落在 record 与其重复 count 之间时，续读会从 checkpoint 前的窗口恢复未配对的 record，避免同一次调用被计两遍。
+- Codex 事件 id：record 用 `resp:<response_id>`，count 用 `tok:<lineage>:<ordinal>`。`lineage` 取 `session_meta.history_base.thread_id`，没有时用本线程 id；ordinal 在同一条 lineage 内稳定，独立线程即使都从 1 开始也不会互相碰撞。没有 id 时用行偏移兜底，同样带 lineage。
+- 归档或清理后留下的 `.jsonl.zst` 是真实来源，共享读取层直接解压整读，不再当作「保留但不可读」的墓碑。同一 thread 同时存在未压缩文件与压缩副本时优先未压缩（否则取最新），只读一个；普通文件被换成压缩副本后，旧事实保留到新副本解析成功才清理。
 
-协议及聚合器里的 `CostModelBreakdown.source`（`cost-state` / `pricing` / `mixed` / `unknown`）说的是**金额来源**，与事件上的 `source`（谁产生调用）不是一回事。两者都叫 source 是历史命名，读代码时按类型区分。
+协议及聚合器里的 `CostModelBreakdown.source`（`cost-state` / `pricing` / `mixed` / `unknown`）说的是**金额来源**，与事件上的 `source`（谁产生调用）不是一回事。两者都叫 source 是历史命名，读代码时按类型区分；`CostSessionSummary.source`、`CostSummary.sources` 与 `availableSources` 沿用事件上的含义（运行时）。
+
+来源筛选不改变未定价口径：金额来自运行时自报的 cost-state 还是价表估算，与筛选无关；某个来源的模型查不到价时，只在该来源的 token 上累计并标 `unpricedModels` / `hasUnknownCost`，不借用另一来源的原生金额，也不拿同供应商的其它模型代价。筛选后的总计按可见集合重新合并未定价模型，所以单来源视图里的 `hasUnknownCost` 仍表示「这份金额里有一部分未知」，不会被当成 $0。
 
 token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含 5 分钟与 1 小时两种 cache write）、协议 `CostTokens`（对外，`cacheWriteTokens` 是两者之和）、tariffs 内部的计价输入。新增来源只需产出 `UsageTokens`。
 
@@ -102,11 +131,11 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 
 按顺序做：
 
-1. 实现 `UsageSource`：`discover()` 返回 `{ files, complete }`，每个文件带 `mtimeMs` / `size`，Claude Code 适配器还提供 `ino` / `ctimeMs` / `conversationId`；`parseFile()` 产出 `SourceBatch`。发现不完整时 `complete: false`，索引器会保留旧事实。解析失败返回 `null`，上次事实保留，文件继续计入 pending；请求周期内的未完成解析会让 `filesComplete=false`，watchdog 会重试，直到文件可读。子代理/附加文件的身份由 `SourceBatch` 里的 `subagent` 与 `conversationId` 表达，不靠 `discover` 预分类。
+1. 实现 `UsageSource`：声明 `id`、`label`、`schemaVersion`、`reading`（`line` / `whole`）与 `capabilities`；`discover()` 返回 `{ files, complete }`，每个文件带 `mtimeMs` / `size`，可带 `ino` / `ctimeMs` / `conversationId` / `format`（`plain` / `zstd` / `gzip`）；`parseFile()` 产出 `SourceBatch`。压缩文件只需在发现阶段填 `format`，读取、解压、按行交付与断点都在共享 transcript 层，不要在适配器里自己解压。发现不完整时 `complete: false`，索引器会保留旧事实；存在但读不了的文件放进 `unreadable`（权限、格式或损坏），会在来源状态与页面上报。`retainedFileNames` 只用于「文件还在、本构建确实无法解析、但旧事实必须保留」的格式；压缩归档能被读取后不应再走它。解析失败返回 `null`，上次事实保留，文件继续计入 pending；请求周期内的未完成解析会让 `filesComplete=false`，watchdog 会重试，直到文件可读。子代理/附加文件的身份由 `SourceBatch` 里的 `subagent` 与 `conversationId` 表达，不靠 `discover` 预分类。
 2. 行内身份必须加自己的前缀，确保 `(source, id)` 全局唯一；来源内自己先做去重，**不要跨来源猜同一笔调用**。
 3. 在 `costs/sources/index.ts` 的 `SOURCES` 里注册。增量、worker、rollup、时区与聚合都会自动生效。
-4. 若来源能给出官方金额，产出 `SessionCostFact`；否则只产出事件，由价表估算。
-5. 加适配器测试（行类型、丢弃规则、covered 语义、标题/项目、子代理归属）+ 一条冻结语料的端到端断言，再对真实数据跑 before/after 的 golden diff。
+4. 若来源能给出官方金额，产出 `SessionCostFact`；否则只产出事件，由价表估算。`capabilities.billing` 只用于对外说明来源能力，不改变计价路径。
+5. 加适配器测试（行类型、丢弃规则、covered 语义、标题/项目、子代理归属）+ 一条冻结语料的端到端断言，再对真实数据跑 before/after 的 golden diff。每个来源至少覆盖：同一文件两次解析事实相同、续读结果与整读相同、压缩与未压缩同内容事实相同。
 
 只加适配器**不够**、必须改核心与协议的场景：
 
@@ -117,19 +146,23 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 
 ## 6. 已知缺口：运行型用量
 
-当前只统计扫描型来源。聊天等运行型调用不在 transcript 里：要统计它，需要在发起请求时把 `UsageEvent` 写进 `~/.hermit-ai` 下的 ledger，让聚合器把 ledger 与扫描结果并入同一份事件流，并给协议加 `sources` / `source` 参数与 UI 来源筛选。这些尚未实现，原因与取舍见 [decisions/2026-11-18-usage-ledger.md](decisions/2026-11-18-usage-ledger.md)。
+当前只统计扫描型来源。聊天等运行型调用不在 transcript 里：要统计它，需要在发起请求时把 `UsageEvent` 写进 `~/.hermit-ai` 下的 ledger，让聚合器把 ledger 与扫描结果并入同一份事件流。协议与读侧的来源维度已经就位（`source` 参数、`CostSummary.sources`、UI 来源筛选），运行型来源接入后直接复用；原因与取舍见 [decisions/2026-11-18-usage-ledger.md](decisions/2026-11-18-usage-ledger.md)。
 
 全局口径：费用按一份全局账本统计，用 `source` 与 `provider` 两个维度区分，不按来源各算一套。用户在费用页看到的是总和，需要拆分时再用维度过滤。
 
-协议 `CostSessionSummary.sessionId` 目前仍只有 `conversationId`。聚合器内部已按 `(source, conversationId)` 分开，但两个来源恰好复用同一个会话 id 时，协议行会重名；接第二个来源时要和 `sources` 参数一起改。
+协议 `CostSessionSummary.sessionId` 仍只有 `conversationId`；行上另带 `source` 区分运行时，列表排序与前端 key 也把来源作为次级键。两个来源恰好复用同一个会话 id 时，打开会话仍需按来源判断。
 
 ## 7. 代码地图
 
 | 文件 | 职责 |
 | --- | --- |
+| `transcript/format.ts` | 扩展名与魔数识别 `plain` / `zstd` / `gzip` |
+| `transcript/read.ts` | 流式按行读取、透明解压、完整行语义、续读决策与 `consumedBytes` |
+| `transcript/checkpoint.ts` | head + boundary 前缀摘要、按行对齐的窗口读取 |
 | `costs/types.ts` | 事件/事实契约与 `UsageSource` 接口，核心唯一的上游依赖 |
 | `costs/sources/index.ts` | 来源注册表 |
 | `costs/sources/claude-code/scan.ts` | Claude Code 布局与 jsonl 解析、标题、covered 行号、cost-state 折叠 |
+| `costs/sources/codex/scan.ts` | Codex rollout 布局与解析：`token_usage_record` 与 `token_count` 对账、`turn_context` 模型、缓存 token 拆分、压缩归档与子线程归属 |
 | `costs/index.ts` | 主线程服务：启动后预热索引器、变化时按需启动、只读连接、in-flight 合并、状态与覆盖组装 |
 | `costs/indexer.ts`、`indexer-worker.mjs` | 唯一写连接；文件发现、增量解析、胜者重算、rollup、价格重算 |
 | `costs/store/schema.ts` | SQLite schema、连接（writer/readOnly）、meta 与 schema 版本 |

@@ -45,7 +45,17 @@ function isNewerRun(live: BackgroundTaskInfo, transcript: BackgroundTaskInfo): b
 function preferLive(live: BackgroundTaskInfo, transcript: BackgroundTaskInfo): boolean {
   const liveRunning = live.status === 'running';
   const transcriptRunning = transcript.status === 'running';
-  if (liveRunning && !transcriptRunning) return isNewerRun(live, transcript);
+  if (liveRunning && !transcriptRunning) {
+    // A stop receipt is stronger evidence than a level frame that missed it.
+    // For a shell task there is no run id, so compare clocks: a terminal
+    // record that ends after the live record began cannot be the live
+    // record's earlier run. A live record with a run id is a resume and
+    // keeps its own precedence.
+    const ended = timestamp(transcript.endedAt);
+    const started = timestamp(live.startedAt);
+    if (!live.runId && Number.isFinite(ended) && (!Number.isFinite(started) || ended >= started)) return false;
+    return isNewerRun(live, transcript);
+  }
   if (!liveRunning && transcriptRunning) return true;
   if (liveRunning && transcriptRunning) return true;
   // Two terminal records: the later end is the one that happened last.

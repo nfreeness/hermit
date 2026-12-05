@@ -79,7 +79,7 @@ interface ParentTaskState {
  * branch switch can hide the row that carried the result, and losing a result
  * would turn a settled agent back into a running or unknown one.
  */
-export interface ParentEvidence {
+interface ParentEvidence {
   results: Map<string, ParentResult>;
   byTool: Map<string, ParentTaskState>;
   byTask: Map<string, ParentTaskState>;

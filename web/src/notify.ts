@@ -132,7 +132,7 @@ function playNotificationSound(kind: NotificationKind = 'done'): boolean {
  * wiring `notifyEvent`/`sendTestNotification` to it is what makes this return
  * 'native', not the bridge alone.
  */
-export type NotificationCapability = 'native' | 'web' | 'unsupported';
+type NotificationCapability = 'native' | 'web' | 'unsupported';
 
 export function notificationCapability(): NotificationCapability {
   if (desktopBridge?.notify) return 'native';
@@ -144,7 +144,7 @@ export function notificationCapability(): NotificationCapability {
 }
 
 /** A platform without a system channel keeps the preference but never delivers. */
-export function effectiveNotifications(preferences: NotificationPreferences | undefined): NotificationPreferences {
+function effectiveNotifications(preferences: NotificationPreferences | undefined): NotificationPreferences {
   const base = preferences ?? DEFAULT_NOTIFICATIONS;
   return notificationCapability() === 'unsupported' ? { ...base, system: false } : base;
 }

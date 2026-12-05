@@ -10,6 +10,7 @@ import { CodedError } from '../coded-error.js';
 import { LEGACY_DEVICE_ID, deviceById, devicesUnavailable, resolveDeviceToken } from '../state/devices.js';
 import { consumeWsTicket } from '../state/ws-tickets.js';
 import { verifyAttachmentSignature } from './attachment-signature.js';
+import { extensionIconRef } from '../extensions/icons.js';
 import { isLoopbackHost, isPublicHost, publicMode } from '../state/public-access.js';
 
 /**
@@ -427,7 +428,15 @@ export function mayRevokeDevice(req: IncomingMessage | Request, id: string): boo
 const REJECT_LOG_MS = 60_000;
 const noteSourceRejected = createSourceThrottle('source.rejected', REJECT_LOG_MS);
 
-const ALLOWED_PORTS = new Set([String(PORT), '5173', '4173']);
+/**
+ * The served API port, Vite's dev/build preview defaults, and the web port a
+ * dev supervisor was told to use (`HERMIT_WEB_PORT`). A custom Vite port is
+ * still the page's Origin, so leaving it out rejects every API call from a
+ * dev instance started on anything but 5173.
+ */
+const ALLOWED_PORTS = new Set(
+  [String(PORT), process.env.HERMIT_WEB_PORT, '5173', '4173'].filter((port): port is string => Boolean(port)),
+);
 
 function configuredOrigins(): Set<string> {
   const raw = process.env.HERMIT_ALLOWED_ORIGINS;
@@ -595,6 +604,13 @@ export function checkHttpAccess(req: Request): AccessDecision {
   if (req.method === 'GET' && req.path.startsWith('/attachments/')) {
     const id = req.path.slice('/attachments/'.length);
     if (!id.includes('/') && verifyAttachmentSignature(id, req.query?.sig)) {
+      return { ok: true, status: 200 };
+    }
+  }
+  // A plugin logo is the same shape: an `<img>` URL. The signature covers the
+  // path, size and mtime, so this reads one unmodified icon and nothing else.
+  if (req.method === 'GET' && req.path === '/extensions/icon') {
+    if (extensionIconRef(req.query as Record<string, unknown>)) {
       return { ok: true, status: 200 };
     }
   }

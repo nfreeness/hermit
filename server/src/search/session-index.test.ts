@@ -33,6 +33,8 @@ fs.writeFileSync(
 );
 
 const { searchSessions } = await import('./session-index.js');
+// The model resolves session files through the registry; register Claude Code.
+await import('../claude/backend.js');
 const { searchDocs } = await import('./session-search.js');
 const { replaceSnapshot, resetSnapshot, getSnapshot } = await import('../read-model/model.js');
 const { setArchived, setPinned } = await import('../state/app-state.js');
@@ -67,6 +69,7 @@ function install(): void {
   const add = (id: string, projectPath: string, text: string | null): void => {
     sessions.set(id, {
       id,
+      backend: 'claude-code',
       file: path.join(root, 'claude', 'projects', '-tmp', `${id}.jsonl`),
       key: '1:10',
       summary: summary(id, projectPath),

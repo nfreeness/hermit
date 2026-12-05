@@ -10,6 +10,18 @@ test('known server codes replace the fallback with the localized message', () =>
     errorText('pair_secret_required', 'fallback'),
     '公网入口开启期间请用电脑上的二维码重新配对；6 位码不能单独使用',
   );
+  // The server uses this code for "this runtime does not run that mode"; the
+  // translated sentence must say the same thing, not "unknown mode".
+  assert.equal(errorText('permission_mode_unknown', 'fallback'), '这个运行时不支持该权限模式');
+});
+
+test('a capability the runtime does not declare reads as a sentence, not the server payload', () => {
+  // A request that bypasses a hidden entry still reaches the server; the
+  // rejection must explain itself in the reader's language.
+  assert.equal(errorText('compact_unsupported', 'compact unsupported'), '这个运行时不支持压缩上下文');
+  assert.equal(errorText('goal_unsupported', 'goal unsupported'), '这个运行时不支持目标');
+  assert.equal(errorText('edit_resend_unsupported', 'edit resend unsupported'), '这个运行时不支持编辑重发');
+  assert.equal(errorText('session_backend_unsupported', 'backend unsupported'), '当前会话的运行时不支持此操作');
 });
 
 test('unknown, missing and non-string codes keep the server text', () => {

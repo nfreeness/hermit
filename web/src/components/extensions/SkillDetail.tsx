@@ -1,15 +1,10 @@
-import { useEffect, useState } from 'react';
-import type { ExtensionToggleRequest, SkillContent, SkillInfo, SkillOverride } from '@hermit/protocol';
-import { api } from '../../api';
+import type { AgentBackend, ExtensionToggleRequest, SkillInfo, SkillOverride } from '@hermit/protocol';
 import { Button } from '../ui/Button';
-import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
-import { Tip } from '../ui/Tooltip';
-import { ChevronLeftIcon } from '../Icons';
-import { Markdown } from '../Markdown';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { t } from '@lingui/core/macro';
 import {
+  ExtDetailHead,
   Tag,
   originLabel,
   requestKey,
@@ -17,10 +12,11 @@ import {
   skillModeOption,
   skillModes,
   skillStatusLabel,
-  stripFrontmatter,
 } from './shared';
+import { SkillContentPreview, useSkillContent } from './SkillContent';
 
 interface Props {
+  backend: AgentBackend;
   skill: SkillInfo;
   cwd: string | null;
   projectName: string | null;
@@ -29,7 +25,7 @@ interface Props {
   pending: ReadonlySet<string>;
   onToggle: (request: ExtensionToggleRequest) => void;
   onToast: (message: string) => void;
-  onBack: () => void;
+  onClose: () => void;
 }
 
 /**
@@ -38,6 +34,7 @@ interface Props {
  * mode logic; the container decides how it is framed.
  */
 export function SkillDetail({
+  backend,
   skill,
   cwd,
   projectName,
@@ -46,11 +43,9 @@ export function SkillDetail({
   pending,
   onToggle,
   onToast,
-  onBack,
+  onClose,
 }: Props) {
-  const [content, setContent] = useState<SkillContent | null>(null);
-  const [contentError, setContentError] = useState<string | null>(null);
-  const [contentLoading, setContentLoading] = useState(false);
+  const { content, error, loading } = useSkillContent(backend, skill.path, cwd);
   const mode = skillMode(skill);
   const modeOption = skillModeOption(mode);
   const writeKey = requestKey('skill', skill.key, writeScope, cwd);
@@ -70,27 +65,6 @@ export function SkillDetail({
     skill.override !== null ||
     (skill.overrideScope !== null && skill.overrideScope !== 'user' && projectScope);
 
-  useEffect(() => {
-    let cancelled = false;
-    setContentLoading(true);
-    setContent(null);
-    setContentError(null);
-    api
-      .skillContent(skill.path, cwd)
-      .then((next) => {
-        if (!cancelled) setContent(next);
-      })
-      .catch((cause) => {
-        if (!cancelled) setContentError(cause instanceof Error ? cause.message : t`加载失败`);
-      })
-      .finally(() => {
-        if (!cancelled) setContentLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [skill.path, cwd]);
-
   const setMode = (next: SkillOverride | 'on') => {
     if (next === mode) return;
     onToggle({
@@ -109,25 +83,24 @@ export function SkillDetail({
 
   return (
     <div className="ext-skill-detail">
-      <div className="ext-skill-head">
-        <Tip text={t`返回`}>
-          <Button variant="icon" className="ext-skill-back" aria-label={t`返回技能列表`} onClick={onBack}>
-            <ChevronLeftIcon size={18} />
-          </Button>
-        </Tip>
-        <div className="ext-skill-heading">
-          <h3 className="ext-skill-title">
+      <ExtDetailHead
+        level={3}
+        title={
+          <>
             {skill.name}
             {skill.kind === 'command' && <Tag>{t`命令`}</Tag>}
-          </h3>
-          <div className="ext-skill-tags">
+          </>
+        }
+        tags={
+          <>
             <Tag soft>{originLabel(skill.scope, projectName)}</Tag>
             {showStatus && <Tag soft>{status}</Tag>}
-          </div>
-          {skill.description && <p className="ext-skill-desc">{skill.description}</p>}
-        </div>
-        <div className="ext-skill-actions">
-          {projectScope && skill.overrideScope === 'local' && (
+          </>
+        }
+        description={skill.description}
+        actions={
+          projectScope &&
+          skill.overrideScope === 'local' && (
             <Button
               size="sm"
               disabled={busy}
@@ -143,9 +116,10 @@ export function SkillDetail({
             >
               {t`恢复全局`}
             </Button>
-          )}
-        </div>
-      </div>
+          )
+        }
+        onClose={onClose}
+      />
 
       <div className="ext-skill-meta">
         <span className="ext-path">{skill.path}</span>
@@ -179,24 +153,11 @@ export function SkillDetail({
         <div className="ext-note">{readOnlyReason}</div>
       )}
 
-      <ScrollArea axis="both" className="ext-skill-preview">
-        {contentLoading ? (
-          <div className="costs-loading">
-            <span className="costs-spinner" />
-            {t`正在加载 SKILL.md…`}
-          </div>
-        ) : contentError ? (
-          <div className="costs-error" role="alert">
-            <span>{contentError}</span>
-          </div>
-        ) : content ? (
-          <Markdown text={stripFrontmatter(content.content)} />
-        ) : null}
-      </ScrollArea>
+      <SkillContentPreview content={content} error={error} loading={loading} />
 
       <div className="ext-skill-foot">
         <span className="ext-skill-foot-note">
-          {content?.truncated && !contentLoading ? t`文件较长，只显示前 512 KB。` : ''}
+          {content?.truncated && !loading ? t`文件较长，只显示前 512 KB。` : ''}
         </span>
         <div className="ext-skill-copy">
           <Button

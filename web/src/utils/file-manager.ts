@@ -8,7 +8,7 @@ import { t } from '@lingui/core/macro';
  * `open` is for a folder that the file manager opens itself; `reveal` is for
  * a file that is selected inside its parent folder.
  */
-export type FileManagerAction = 'open' | 'reveal';
+type FileManagerAction = 'open' | 'reveal';
 
 export function fileManagerActionLabel(platform: string | null, action: FileManagerAction): string {
   if (action === 'open') {

@@ -125,7 +125,7 @@ async function projectUnderTest(
   const paths = new Set(project.paths?.length ? project.paths : [project.path]);
   const rows = sessions
     .filter((session) => paths.has(session.projectPath) && !session.pinnedAt && !session.archivedAt)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .map((session) => session.title);
   return { project, rows };
 }
@@ -207,7 +207,6 @@ test('a project collapses to five sessions and resets after reopening', async ({
     return;
   }
   const { project, rows: expected } = under;
-  // The project group sorts by last activity; the API order is not it.
   test.skip(expected.length <= 5, 'Hermit project has no collapsed preview');
 
   await page.goto(`/?token=${encodeURIComponent(token)}`);

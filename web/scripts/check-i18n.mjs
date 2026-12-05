@@ -56,7 +56,6 @@ const sourceIds = new Set(source.map(identity));
 for (const locale of LOCALES) {
   const active = catalogs[locale].filter((entry) => !entry.obsolete);
   const byId = new Map(active.map((entry) => [identity(entry), entry]));
-  const known = new Set(byId.keys());
 
   for (const entry of source) {
     const id = identity(entry);

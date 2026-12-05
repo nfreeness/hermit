@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { SessionSummary } from '@hermit/protocol';
+import type { AgentBackend, SessionSummary } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
 import type { ReadModelSession, ReadModelSnapshot } from './model.js';
@@ -23,25 +23,29 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 // 6: `updatedAt` means the latest human prompt, not the newest row or file
 // mtime. A v5 projection would keep ranking resumed sessions by bookkeeping
 // writes until each transcript is re-parsed.
-export const READ_MODEL_VERSION = 6;
+// 7: a session records its backend. A v6 projection cannot say which parser
+// owns a file, and guessing would mis-read one backend's transcript with
+// another's rules.
+export const READ_MODEL_VERSION = 7;
 export const READ_MODEL_FILE = path.join(STATE_DIR, 'read-model.json');
 
 interface PersistedSession {
   key: string;
   file: string;
+  backend: AgentBackend;
   summary: SessionSummary;
   substantive: boolean;
 }
 
-export interface PersistedReadModel {
-  version: 6;
+interface PersistedReadModel {
+  version: 7;
   builtAt: string;
   discoveredPaths: string[];
   sessions: Record<string, PersistedSession>;
   units: Record<string, SearchUnit[]>;
 }
 
-export interface LoadedReadModel {
+interface LoadedReadModel {
   sessions: Map<string, ReadModelSession>;
   discoveredPaths: Set<string>;
   builtAt: string | null;
@@ -82,6 +86,7 @@ function isPersistedSession(value: unknown): value is PersistedSession {
   return (
     typeof session.key === 'string' &&
     typeof session.file === 'string' &&
+    (session.backend === 'claude-code' || session.backend === 'codex') &&
     typeof session.substantive === 'boolean' &&
     isSummary(session.summary)
   );
@@ -105,6 +110,7 @@ export function loadPersisted(): LoadedReadModel | null {
       if (!isPersistedSession(value)) continue;
       sessions.set(id, {
         id,
+        backend: value.backend,
         file: value.file,
         key: value.key,
         summary: value.summary,
@@ -151,7 +157,7 @@ function yieldToLoop(): Promise<void> {
  * (341 sessions, ~2 GB) serialization is tens of milliseconds; a 20k-session
  * corpus would need this moved to a worker (recorded as a known limit).
  */
-export async function serializePersisted(payload: PersistedReadModel): Promise<string> {
+async function serializePersisted(payload: PersistedReadModel): Promise<string> {
   const parts: string[] = [];
   parts.push(`{"version":${READ_MODEL_VERSION},"builtAt":`);
   parts.push(JSON.stringify(payload.builtAt));
@@ -198,6 +204,7 @@ export function buildPersisted(snapshot: ReadModelSnapshot): PersistedReadModel 
     sessions[id] = {
       key: session.key,
       file: session.file,
+      backend: session.backend,
       summary,
       substantive: session.substantive,
     };
@@ -205,7 +212,7 @@ export function buildPersisted(snapshot: ReadModelSnapshot): PersistedReadModel 
     if (session.units) units[id] = session.units;
   }
   return {
-    version: 6,
+    version: 7,
     builtAt: new Date().toISOString(),
     discoveredPaths: [...discovered],
     sessions,

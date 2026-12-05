@@ -4,6 +4,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { PROJECT_NAMES, SESSION_IDS, projectPaths, writeCorpus } from '../tests/e2e/corpus.ts';
+import { codexHomeFor, writeCodexCorpus } from '../tests/e2e/codex-corpus.ts';
 
 /**
  * Backend for the Playwright suite.
@@ -40,6 +41,10 @@ mkdirSync(path.join(sandbox, 'attachments'), { recursive: true, mode: 0o700 });
 
 const claudeDir = path.join(sandbox, 'claude');
 writeCorpus({ claudeConfigDir: claudeDir, repoRoot });
+// The Codex side gets its own generated rollout tree; `CODEX_HOME` below keeps
+// the reader inside the sandbox instead of the developer's `~/.codex`.
+const codexHome = codexHomeFor(sandbox);
+writeCodexCorpus({ codexHome, repoRoot });
 
 const paths = projectPaths(repoRoot);
 const addedAt = '2026-10-01T00:00:00.000Z';
@@ -82,6 +87,8 @@ writeFileSync(path.join(sandbox, 'token'), token + '\n', { mode: 0o600 });
 const env = { ...process.env };
 for (const key of [
   'CLAUDE_CONFIG_DIR',
+  'CODEX_BIN',
+  'CODEX_HOME',
   'HERMIT_STATE_DIR',
   'HERMIT_DATA_DIR',
   'HERMIT_CONFIG_FILE',
@@ -107,6 +114,7 @@ Object.assign(env, {
   PORT: port,
   HOST: '127.0.0.1',
   CLAUDE_CONFIG_DIR: claudeDir,
+  CODEX_HOME: codexHome,
   HERMIT_OWNER: 'e2e',
   HERMIT_STATE_DIR: sandbox,
   HERMIT_DATA_DIR: sandbox,

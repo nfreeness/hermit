@@ -4,7 +4,7 @@ import { TOOL_RESULT_OMISSION_MARKER } from '@hermit/protocol';
 export const TOOL_BODY_FOLD_LINES = 12;
 
 /** Line slicing for long tool output: the head and tail stay, the middle folds. */
-export interface HeadTailSlice {
+interface HeadTailSlice {
   /** Lines kept from the start; the whole text when nothing is hidden. */
   head: string;
   /** Lines kept from the end; empty when nothing is hidden. */

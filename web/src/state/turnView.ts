@@ -18,9 +18,9 @@ import { createContext, useCallback, useContext, useState } from 'react';
  * the timeline but does not unmount the turn, so the reader's choices survive
  * a fold and reopen; switching sessions starts fresh.
  */
-export type GroupChoice = 'open' | 'folded';
+type GroupChoice = 'open' | 'folded';
 
-export interface TurnViewStore {
+interface TurnViewStore {
   groupChoice(key: string): GroupChoice | null;
   setGroupChoice(key: string, choice: GroupChoice): void;
   /** `undefined` until the reader has toggled this row. */

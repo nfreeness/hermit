@@ -2,7 +2,7 @@ import type { SessionSummary } from '@hermit/protocol';
 import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
 
 /** What the session registry knows about a session's external writer. */
-export interface ExternalOwnerState {
+interface ExternalOwnerState {
   /** The writer is generating right now. */
   busy?: boolean;
   /** A turn is open: generating, or blocked on a permission/question prompt. */

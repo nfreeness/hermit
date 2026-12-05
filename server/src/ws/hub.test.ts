@@ -24,6 +24,26 @@ const { Hub } = await import('./hub.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const promptStore = new PromptStore();
 const { openConnection } = await import('../state/connections.js');
+const { registerHarness } = await import('../agent/registry.js');
+
+/**
+ * 生产环境由 `index.ts` 注册真实 harness；这里只测 hub 的分发，用一份最小
+ * 的 Claude Code 声明让「侧问能力」有事实可查。
+ */
+registerHarness({
+  backend: 'claude-code',
+  features: ['sideQuestion'],
+  builtinPrompts: [{ id: 'claude_code', kind: 'preset' }],
+  availability: () => ({ available: true }),
+  startRun: () => {
+    throw new Error('this test does not run a harness');
+  },
+  transcript: {} as never,
+  scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+  rootReadable: () => true,
+  hasSession: () => false,
+  transcriptFile: () => null,
+} as never);
 
 test.after(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -40,12 +60,13 @@ function fakeSocket() {
   return { ws, sent };
 }
 
-function harness(options: { session?: unknown; queueSendNow?: () => unknown } = {}) {
+function harness(options: { session?: unknown; queueSendNow?: () => unknown; sessionBackend?: string | null } = {}) {
   const started: Record<string, unknown>[] = [];
   const interjects: Record<string, unknown>[] = [];
   const runManager = {
     // `live` is a session id a running process owns but no transcript names.
     sessionCwd: (id: string) => (id === 'live' ? projectDir : null),
+    sessionBackend: () => options.sessionBackend ?? null,
     isRunning: (id: string) => id === 'live',
     start: (input: Record<string, unknown>) => {
       started.push(input);
@@ -96,6 +117,46 @@ test('a run for a live session without a readable transcript is accepted', async
     sent.some((message) => message.type === 'error'),
     false,
   );
+});
+
+test('a mode the session backend does not offer is refused', async () => {
+  // A plan turn has no meaning on a runtime without plan mode; the composer
+  // cannot offer it, and a stale client that sends it anyway must be told.
+  const { registerHarness } = await import('../agent/registry.js');
+  registerHarness({
+    backend: 'codex',
+    readModel: {
+      transcript: 'rollout',
+      history: 'native',
+      title: { source: 'first-user-message' },
+      externalSessions: false,
+      resume: 'adapter',
+    },
+    startRun: () => {
+      throw new Error('must not start');
+    },
+    transcript: {} as never,
+    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+    rootReadable: () => true,
+    hasSession: () => false,
+    transcriptFile: () => null,
+    permissionModes: ['default', 'acceptEdits'],
+    features: [],
+    builtinPrompts: [{ id: 'runtime_default', kind: 'none' }],
+    availability: () => ({ available: true }),
+  });
+  const { sent, started, deliver } = harness({ sessionBackend: 'codex' });
+  await deliver({
+    type: 'run',
+    runId: 'run-plan',
+    sessionId: 'live',
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'plan',
+  });
+  assert.equal(started.length, 0);
+  const error = sent.find((message) => message.type === 'error');
+  assert.equal(error?.code, 'permission_mode_unknown');
 });
 
 test('a run for an id nothing owns still reports the session missing', async () => {
@@ -166,6 +227,50 @@ test('a side question whose prompt binding is unreadable ends with side_done', a
   } finally {
     fs.rmSync(file, { force: true });
   }
+});
+
+test('a side question on a runtime without the capability ends with a stable code', async () => {
+  // 侧问通过 Claude SDK 的临时 resume 实现；别的运行时不声明就不能走到驱动。
+  const { registerHarness } = await import('../agent/registry.js');
+  registerHarness({
+    backend: 'codex',
+    readModel: {
+      transcript: 'rollout',
+      history: 'native',
+      title: { source: 'first-user-message' },
+      externalSessions: false,
+      resume: 'adapter',
+    },
+    features: [],
+    builtinPrompts: [{ id: 'runtime_default', kind: 'none' }],
+    availability: () => ({ available: true }),
+    startRun: () => {
+      throw new Error('must not start');
+    },
+    transcript: {} as never,
+    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+    rootReadable: () => true,
+    hasSession: () => false,
+    transcriptFile: () => null,
+  });
+  const { sent, deliver } = harness({
+    session: { summary: { projectPath: projectDir } },
+    sessionBackend: 'codex',
+  });
+  await deliver({
+    type: 'side_question',
+    requestId: 'side-codex',
+    sessionId: 'session-codex',
+    cwd: projectDir,
+    text: 'why?',
+  });
+  const done = sent.find((message) => message.type === 'side_done');
+  assert.equal(done?.requestId, 'side-codex');
+  assert.equal(done?.code, 'side_question_unsupported');
+  assert.equal(
+    sent.some((message) => message.type === 'side_started'),
+    false,
+  );
 });
 
 test('queue_send_now forwards the failure detail', async () => {

@@ -25,7 +25,7 @@ export function hasPreviewPanel(question: UserQuestion): boolean {
 }
 
 /** Options the card actually draws; model-provided "Other" rows are dropped. */
-export function optionCount(question: UserQuestion): number {
+function optionCount(question: UserQuestion): number {
   return visibleAskOptions(question.options).length;
 }
 

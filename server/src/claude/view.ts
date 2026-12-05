@@ -17,7 +17,7 @@
 
 import type { Branch } from '@hermit/protocol';
 
-export type ViewReason = 'checkpoint' | 'last_row' | 'inferred' | 'checkpoint_pruned' | 'last_row_pruned' | 'none';
+type ViewReason = 'checkpoint' | 'last_row' | 'inferred' | 'checkpoint_pruned' | 'last_row_pruned' | 'none';
 
 export interface ViewRow {
   uuid: string;
@@ -51,7 +51,7 @@ export interface ViewCheckpoint {
   line: number;
 }
 
-export interface ViewPreserved {
+interface ViewPreserved {
   headUuid: string;
   anchorUuid: string;
   tailUuid: string;
@@ -125,7 +125,7 @@ function isUserOrAssistant(row: ViewRow | undefined): boolean {
  * transcript (the parser knows it from its sidechain-inclusive read), not a
  * guess from the row flags a particular CLI version happens to write.
  */
-export interface ViewOptions {
+interface ViewOptions {
   agent?: boolean;
 }
 

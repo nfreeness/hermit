@@ -15,7 +15,7 @@ const FIND_ACTIVE_HIGHLIGHT = 'hermit-find-active';
 const MAX_FIND_MATCHES = 500;
 
 /** One contiguous piece of a match; a phrase can span inline elements. */
-export interface FindSegment {
+interface FindSegment {
   node: Text;
   start: number;
   end: number;

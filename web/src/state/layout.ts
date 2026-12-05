@@ -54,7 +54,7 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
-export function sanitizeLayout(value: unknown): LayoutState {
+function sanitizeLayout(value: unknown): LayoutState {
   const raw = (value && typeof value === 'object' ? value : {}) as Partial<LayoutState>;
   const rightOpen = raw.rightOpen === true;
   return {
@@ -140,7 +140,7 @@ export function sanitizeSessionLayouts(value: unknown): SessionLayouts {
   return result;
 }
 
-export function trimSessionLayouts(value: SessionLayouts): SessionLayouts {
+function trimSessionLayouts(value: SessionLayouts): SessionLayouts {
   const keys = Object.keys(value);
   if (keys.length <= MAX_SESSION_LAYOUTS) return value;
   const trimmed: SessionLayouts = {};
@@ -178,7 +178,7 @@ function withoutPanelFlags(layouts: SessionLayouts): SessionLayouts {
   return stripped;
 }
 
-export interface LayoutOptions {
+interface LayoutOptions {
   /**
    * A window opened through 「在新窗口打开」 / 「新建窗口」 shows the
    * conversation alone: panels start collapsed and this initial state is not

@@ -8,7 +8,7 @@ import { randomBytes } from 'node:crypto';
  * screenshots. A ticket is minted over authenticated HTTP, names the identity
  * the handshake will carry, and dies on first use.
  */
-export interface WsTicketIdentity {
+interface WsTicketIdentity {
   deviceId: string;
   legacy: boolean;
 }

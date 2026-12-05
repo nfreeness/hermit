@@ -1,0 +1,78 @@
+import { existsSync } from 'node:fs';
+import type { SessionDetail, SessionSummary } from '@hermit/protocol';
+import { loadConfig } from '../../config.js';
+import { projectIdFor, projectPathFromId } from '../../claude/project-id.js';
+import { getSnapshot, listProjects, listSessions, sessionsForProject } from '../../read-model/model.js';
+import type { TranscriptSource } from '../../agent/transcript.js';
+import { readTranscriptPulse } from '../../agent/transcript-pulse.js';
+import type { CodexReadSide } from '../read.js';
+import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
+import { CODEX_READ_MODEL } from '../read-model-profile.js';
+import { codexThreadName } from './names.js';
+import { readCodexRollout } from './view.js';
+
+/**
+ * The runtime's native name wins over the first prompt. A name lives outside
+ * the rollout, so the stored summary keeps the prompt-derived fallback and the
+ * overlay is applied wherever a summary leaves this module.
+ */
+function withNativeName(summary: SessionSummary): SessionSummary {
+  const name = codexThreadName(summary.id);
+  return name && name !== summary.title ? { ...summary, title: name } : summary;
+}
+
+/**
+ * Codex's implementation of the read contract.
+ *
+ * The list comes from the read model's snapshot — the same projection every
+ * list is built from — scoped to this backend, while a detail read parses the
+ * one file on demand. Project semantics are the directory's, not the backend's,
+ * so the grouping comes from the shared read model and the rows from here.
+ */
+const transcript: TranscriptSource = {
+  listSessions: () => listSessions('codex').map(withNativeName),
+
+  getSession(id: string): SessionDetail | null {
+    const snapshotFile = getSnapshot().sessions.get(id)?.file;
+    const file = snapshotFile && existsSync(snapshotFile) ? snapshotFile : codexTranscriptFile(id);
+    if (!file) return null;
+    const parsed = readCodexRollout(file, id);
+    if (!parsed) return null;
+    return {
+      summary: withNativeName(parsed.summary),
+      items: parsed.items,
+      turns: parsed.turns,
+      ...(parsed.truncated ? { historyTruncated: true } : {}),
+    };
+  },
+
+  hasSession: (id) => codexTranscriptFile(id) !== null,
+  transcriptFile: codexTranscriptFile,
+  listProjects: () => listProjects(loadConfig(), 'codex'),
+  sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'codex').map(withNativeName),
+  projectIdFor,
+  projectPathFromId,
+  knownProjectPaths: () => {
+    const out = new Set<string>();
+    for (const project of listProjects(loadConfig(), 'codex')) {
+      for (const projectPath of project.paths ?? [project.path]) out.add(projectPath);
+    }
+    return out;
+  },
+  readGoal: () => null,
+  readSessionPermissionMode: () => null,
+  readPulse: async (id: string) => {
+    const snapshotFile = getSnapshot().sessions.get(id)?.file;
+    const file = snapshotFile && existsSync(snapshotFile) ? snapshotFile : codexTranscriptFile(id);
+    if (!file) return null;
+    return readTranscriptPulse(file, id, CODEX_READ_MODEL);
+  },
+};
+
+export const codexRead: CodexReadSide = {
+  transcript,
+  scan: scanCodex,
+  rootReadable,
+  hasSession: (id) => codexTranscriptFile(id) !== null,
+  transcriptFile: codexTranscriptFile,
+};

@@ -1,4 +1,4 @@
-import type { ShortcutPatch } from '@hermit/protocol';
+import { AGENT_BACKENDS, type AgentBackend, type ShortcutPatch } from '@hermit/protocol';
 import { normalizeShortcuts } from '../config.js';
 
 /**
@@ -7,24 +7,24 @@ import { normalizeShortcuts } from '../config.js';
  * the router only decides what to do with the parsed result.
  */
 
-export function parseDefaultPromptsPatch(
+function parseDefaultPromptsPatch(
   value: unknown,
   field = 'defaultSystemPromptIdsPatch',
-): { patch: Partial<Record<'claude-code', string | null>> } | { error: string } {
+): { patch: Partial<Record<AgentBackend, string | null>> } | { error: string } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
     return { error: `${field} 必须是对象` };
   }
-  const patch: Partial<Record<'claude-code', string | null>> = {};
+  const patch: Partial<Record<AgentBackend, string | null>> = {};
   for (const [backend, id] of Object.entries(value as Record<string, unknown>)) {
-    if (backend !== 'claude-code') return { error: `未知的 backend ${backend}` };
+    if (!(AGENT_BACKENDS as readonly string[]).includes(backend)) return { error: `未知的 backend ${backend}` };
     if (id === null) {
-      patch[backend] = null;
+      patch[backend as AgentBackend] = null;
       continue;
     }
     if (typeof id !== 'string' || !id.trim() || id.length > 200) {
       return { error: '系统提示词 id 必须是字符串或 null' };
     }
-    patch[backend] = id.trim();
+    patch[backend as AgentBackend] = id.trim();
   }
   return { patch };
 }
@@ -38,7 +38,7 @@ export function parseDefaultPromptsPatch(
  */
 export function parseDefaultsBody(
   body: unknown,
-): { patch: Partial<Record<'claude-code', string | null>> } | { error: string } | null {
+): { patch: Partial<Record<AgentBackend, string | null>> } | { error: string } | null {
   if (!body || typeof body !== 'object' || Array.isArray(body)) return null;
   const record = body as Record<string, unknown>;
   const hasFull = Object.hasOwn(record, 'defaultSystemPromptIds');
@@ -49,7 +49,10 @@ export function parseDefaultsBody(
   if (hasFull) {
     const parsed = parseDefaultPromptsPatch(record.defaultSystemPromptIds, 'defaultSystemPromptIds');
     if ('error' in parsed) return parsed;
-    return { patch: { 'claude-code': parsed.patch['claude-code'] ?? null } };
+    // 整体替换：没写的后端回到内置默认，而不是保留旧值。
+    const patch: Partial<Record<AgentBackend, string | null>> = {};
+    for (const backend of AGENT_BACKENDS) patch[backend] = parsed.patch[backend] ?? null;
+    return { patch };
   }
   if (hasPatch) {
     const parsed = parseDefaultPromptsPatch(record.defaultSystemPromptIdsPatch, 'defaultSystemPromptIdsPatch');

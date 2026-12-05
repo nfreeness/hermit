@@ -50,7 +50,6 @@ interface ProcessRecord {
 
 export interface ServerHealth {
   pid?: number;
-  buildId?: string;
   activeRuns: number;
   activeTasks: number;
 }
@@ -674,7 +673,6 @@ export class LocalServer {
       if (body.app !== 'hermit') return null;
       return {
         pid: typeof body.pid === 'number' ? body.pid : undefined,
-        buildId: typeof body.buildId === 'string' ? body.buildId : undefined,
         activeRuns: typeof body.activeRuns === 'number' ? body.activeRuns : 0,
         activeTasks: typeof body.activeTasks === 'number' ? body.activeTasks : 0,
       };

@@ -1,4 +1,4 @@
-import type { ClientMsg, EffortLevel, PermissionMode, TermClientMsg } from '@hermit/protocol';
+import type { ClientMsg, PermissionMode, TermClientMsg } from '@hermit/protocol';
 import { isEffortLevel } from '@hermit/protocol';
 
 /**
@@ -88,7 +88,7 @@ function isPermissionMode(value: unknown): value is PermissionMode {
   return typeof value === 'string' && (PERMISSION_MODES as readonly string[]).includes(value);
 }
 
-function isEffort(value: unknown): value is EffortLevel | null {
+function isEffort(value: unknown): value is string | null {
   return value === null || isEffortLevel(value);
 }
 

@@ -11,6 +11,7 @@ import type { Request } from 'express';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-auth-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_TOKEN = 'auth-test-token';
+process.env.HERMIT_WEB_PORT = '5299';
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -180,6 +181,9 @@ test('a tailnet IP origin on the server port is accepted with the token', () => 
 test('the dev server port is allowed for the dev origin', () => {
   assert.equal(originAllowed('http://localhost:5173', 'localhost:5173'), true);
   assert.equal(originAllowed('http://localhost:4173', 'localhost:4173'), true);
+  // A dev supervisor can move Vite (`HERMIT_WEB_PORT`); its page origin is
+  // still this server, so the custom port must pass the same check.
+  assert.equal(originAllowed('http://localhost:5299', 'localhost:5299'), true);
 });
 
 test('a Host header outside the allow-list is rejected', () => {
@@ -486,4 +490,32 @@ test('current local addresses are allowed without a restart', () => {
   // The allowed port set follows the running config (a dev instance is 8788),
   // so the test must ask for the port the server actually serves.
   assert.equal(originAllowed(`http://${address}:${PORT}`, `${address}:${PORT}`), true);
+});
+
+test('a signed plugin icon is readable without a header', async () => {
+  const { extensionIconUrl } = await import('../extensions/icons.js');
+  const home = fs.mkdtempSync(path.join(stateDir, 'icon-'));
+  const file = path.join(home, 'logo.png');
+  fs.writeFileSync(file, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const url = extensionIconUrl(file, home);
+  assert.ok(url);
+  const query = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
+  const access = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/extensions/icon',
+    query,
+  } as unknown as Request);
+  assert.equal(access.ok, true);
+});
+
+test('a forged plugin icon query is refused', () => {
+  const access = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/extensions/icon',
+    query: { p: 'L2V0Yy9wYXNzd2Q', s: '3', m: '0', sig: 'A'.repeat(43) },
+  } as unknown as Request);
+  assert.equal(access.ok, false);
+  assert.equal(access.status, 401);
 });

@@ -6,8 +6,9 @@
  */
 import type { UsageSource } from '../types.js';
 import { claudeCodeSource } from './claude-code/index.js';
+import { codexSource } from './codex/index.js';
 
-export const SOURCES: readonly UsageSource[] = [claudeCodeSource];
+export const SOURCES: readonly UsageSource[] = [claudeCodeSource, codexSource];
 
 export function sourceById(id: string): UsageSource | undefined {
   return SOURCES.find((source) => source.id === id);

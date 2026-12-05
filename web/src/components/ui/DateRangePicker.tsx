@@ -70,7 +70,7 @@ function rangeText(start: string, end: string): string {
   return start === end ? dayText(start, true) : `${dayText(start, withYear)} – ${dayText(end, withYear)}`;
 }
 
-export interface DateRangePreset {
+interface DateRangePreset {
   id: string;
   label: string;
 }

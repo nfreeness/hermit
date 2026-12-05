@@ -53,5 +53,8 @@ coverage/
 # agent worktrees
 /.claude/worktrees/
 
+# TLA+ / TLC scratch output
+/specs/states/
+
 # expired / scratch documentation (not tracked)
 /tmp/

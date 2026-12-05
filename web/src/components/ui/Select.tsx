@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { CheckIcon, ChevronDown } from '../Icons';
 import { useOverlayBack } from '../../utils/overlayBack';
 import { PopoverLayer } from './PopoverLayer';
@@ -8,6 +8,8 @@ import { isInsideFloatingLayer } from './floatingLayers';
 interface SelectOption {
   value: string;
   label: string;
+  /** A leading mark, such as a harness logo; the label stays the name. */
+  icon?: ReactNode;
 }
 
 interface Props {
@@ -19,6 +21,13 @@ interface Props {
   /** Shown in place of the label while nothing is selected. */
   placeholder?: string;
   disabled?: boolean;
+  /**
+   * A header trigger that has no room for text: only the option's icon stays
+   * on the trigger, while the list and the accessible name keep the labels.
+   */
+  iconOnly?: boolean;
+  /** One step up, for a page toolbar that opens a page without a heading. */
+  large?: boolean;
 }
 
 const MENU_GAP = 7;
@@ -32,7 +41,16 @@ const MENU_MAX_HEIGHT = 300;
  * reuses the shared menu surface from menus.css. The list renders in a portal
  * with fixed coordinates because settings cards clip their overflow.
  */
-export function Select({ value, options, onChange, label, placeholder, disabled }: Props) {
+export function Select({
+  value,
+  options,
+  onChange,
+  label,
+  placeholder,
+  disabled,
+  iconOnly = false,
+  large = false,
+}: Props) {
   const [open, setOpen] = useState(false);
   const listId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -138,7 +156,7 @@ export function Select({ value, options, onChange, label, placeholder, disabled 
       <button
         ref={triggerRef}
         type="button"
-        className="select-trigger"
+        className={`select-trigger${iconOnly ? ' is-icon-only' : ''}${large ? ' large' : ''}`}
         role="combobox"
         aria-haspopup="listbox"
         aria-expanded={open}
@@ -151,10 +169,11 @@ export function Select({ value, options, onChange, label, placeholder, disabled 
         }}
         onKeyDown={onTriggerKeyDown}
       >
-        <span className={`select-value${selected ? '' : ' is-placeholder'}`}>
-          {selected?.label ?? (value || placeholder || '')}
+        <span className={`select-value${selected?.icon ? ' has-icon' : ''}${selected ? '' : ' is-placeholder'}`}>
+          {selected?.icon}
+          {!iconOnly && <span className="select-value-text">{selected?.label ?? (value || placeholder || '')}</span>}
         </span>
-        <ChevronDown size={12} aria-hidden="true" />
+        {!iconOnly && <ChevronDown size={12} aria-hidden="true" />}
       </button>
       {open && (
         <PopoverLayer
@@ -186,6 +205,7 @@ export function Select({ value, options, onChange, label, placeholder, disabled 
                 className={`select-option${active ? ' selected' : ''}`}
                 onClick={() => choose(option.value)}
               >
+                {option.icon}
                 <span>{option.label}</span>
                 {active && <CheckIcon size={13} className="menu-check" />}
               </button>

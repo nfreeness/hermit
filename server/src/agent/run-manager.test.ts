@@ -20,6 +20,8 @@ process.env.HERMIT_STATE_DIR = stateDir;
 const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
+const { getSessionState, setSessionModeState } = await import('../state/app-state.js');
+const { STATE_FILE, withFileLock } = await import('../config.js');
 const promptStore = new PromptStore();
 
 /** These tests drive the manager directly; no harness ever starts a run. */
@@ -77,12 +79,17 @@ function seededRun() {
     abort: () => calls.push('abort'),
     interrupt: () => calls.push('interrupt'),
     steer: () => 'new-turn',
-    stopTask: async (taskId: string) => {
-      calls.push(`stop:${taskId}`);
-      return taskId === 'live';
+    tasks: {
+      snapshot: () => [],
+      refresh: async () => [],
+      output: async () => null,
+      runningCount: () => 0,
+      liveCount: () => 0,
+      stop: async (taskId: string) => {
+        calls.push(`stop:${taskId}`);
+        return taskId === 'live' ? ('stopped' as const) : ('gone' as const);
+      },
     },
-    taskOutput: async () => null,
-    backgroundTaskCount: () => 0,
   };
   const manager = new RunManager(
     {
@@ -128,17 +135,92 @@ test('a hard stop is what closes the process', () => {
   assert.deepEqual(calls, ['abort']);
 });
 
+test('start refuses a session a side question is resuming', () => {
+  const broadcasts: Array<Record<string, unknown>> = [];
+  const manager = new RunManager(
+    {
+      broadcast: (message: Record<string, unknown>) => broadcasts.push(message),
+      onSessionChanged: () => {},
+      isSessionBusy: () => true,
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  const result = manager.start({
+    runId: 'run-side-busy',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '当前会话有侧边提问正在进行，请稍候',
+    code: 'session_side_question_busy',
+  });
+});
+
+test('dispatch leaves a queued message for the side-question writer', () => {
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      isSessionBusy: () => true,
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  const queue = {
+    sessionId: 'session-1',
+    items: [{ id: 'q1', text: 'hello', imageIds: [], cwd: stateDir, permissionMode: 'default' }],
+    paused: false,
+  };
+  (manager as unknown as { queues: Map<string, unknown> }).queues.set('s:session-1', queue);
+  (manager as unknown as { dispatchNext: (sessionId: string) => void }).dispatchNext('session-1');
+  // Not shifted, and not paused: the side writer finishing flushes it.
+  assert.equal(queue.items.length, 1);
+  assert.equal(queue.paused, false);
+});
+
+test('a finished run contributes no pending cards to a reconnect', () => {
+  const { manager, entry } = seededRun();
+  entry.approvals.set('approval-1', { id: 'approval-1' });
+  entry.questions.set('question-1', { requestId: 'question-1' });
+  (entry as { endedAt?: string }).endedAt = new Date().toISOString();
+  assert.deepEqual(manager.pendingApprovals(), []);
+  assert.deepEqual(manager.pendingQuestions(), []);
+});
+
 test('deleting a session hard-stops its run', () => {
   const { manager, calls } = seededRun();
   assert.equal(manager.abortSession('session-1'), true);
   assert.deepEqual(calls, ['abort']);
 });
 
+test('a harness without a task source reports the stop as unsupported', async () => {
+  const { manager, entry } = seededRun();
+  delete (entry.handle as { tasks?: unknown }).tasks;
+  assert.equal(await manager.stopTask('run-1', 'live'), 'unsupported');
+});
+
 test('stop_task reaches the live task and refuses a settled one', async () => {
   const { manager, calls } = seededRun();
-  assert.equal(await manager.stopTask('run-1', 'live'), true);
-  assert.equal(await manager.stopTask('run-1', 'gone'), false);
+  assert.equal(await manager.stopTask('run-1', 'live'), 'stopped');
+  assert.equal(await manager.stopTask('run-1', 'gone'), 'gone');
   assert.deepEqual(calls, ['stop:live', 'stop:gone']);
+});
+
+test('a snapshot carries a goal the manager knows and omits one it never learned', () => {
+  const { manager } = seededRun();
+  assert.equal(Object.hasOwn(manager.snapshots()[0]!, 'goal'), false);
+  const goals = (manager as unknown as { sessionGoals: Map<string, unknown> }).sessionGoals;
+  goals.set('session-1', { condition: '全量测试通过', active: true, setAt: 1 });
+  assert.deepEqual(manager.snapshots()[0]!.goal, { condition: '全量测试通过', active: true, setAt: 1 });
+  // A known clear is explicit: the client must not fall back to the transcript.
+  goals.set('session-1', null);
+  assert.equal(Object.hasOwn(manager.snapshots()[0]!, 'goal'), true);
+  assert.equal(manager.snapshots()[0]!.goal, null);
 });
 
 test('a run paused on background work owns its session but is not working', () => {
@@ -154,7 +236,7 @@ test('a run paused on background work owns its session but is not working', () =
 test('a run waiting for its wake-up turn keeps the process but not a drain', () => {
   const { manager } = seededRun();
   const entry = (
-    manager as unknown as { runs: Map<string, { paused: boolean; handle: { backgroundTaskCount: () => number } }> }
+    manager as unknown as { runs: Map<string, { paused: boolean; handle: { tasks: { liveCount: () => number } } }> }
   ).runs.get('run-1')!;
   entry.paused = true;
   // The wake-up turn may be mid-compaction: quitting now loses it, so the
@@ -165,7 +247,7 @@ test('a run waiting for its wake-up turn keeps the process but not a drain', () 
   assert.equal(manager.activeTaskCount(), 0);
 
   // A pause that still owns live work is drainable: exiting would kill it.
-  entry.handle.backgroundTaskCount = () => 1;
+  entry.handle.tasks.liveCount = () => 1;
   assert.equal(manager.drainableRunCount(), 1);
   assert.equal(manager.activeTaskCount(), 1);
 });
@@ -690,7 +772,7 @@ test('the edit run broadcasts its anchor and its prompt in the snapshot', () => 
   );
 });
 
-test('a queued send-now stays queued while the edit gate owns the session', () => {
+test('a queued send-now stays queued while the edit gate owns the session', async () => {
   const fixture = editGateFixture({ verify: () => true });
   fixture.turnEnd();
   const queues = (
@@ -703,7 +785,7 @@ test('a queued send-now stays queued while the edit gate owns the session', () =
     items: [{ id: 'q1', sessionId: 'session-edit', text: 'queued' }],
     paused: true,
   });
-  assert.deepEqual(fixture.manager.queueSendNow('session-edit', null), {
+  assert.deepEqual(await fixture.manager.queueSendNow('session-edit', null), {
     ok: false,
     error: '正在确认编辑结果，请稍候',
     code: 'edit_confirming',
@@ -711,10 +793,10 @@ test('a queued send-now stays queued while the edit gate owns the session', () =
   assert.equal(queues.get('s:session-edit')?.items.length, 1);
 });
 
-test('a now-interject during the gate is refused instead of resuming the old branch', () => {
+test('a now-interject during the gate is refused instead of resuming the old branch', async () => {
   const fixture = editGateFixture({ verify: () => true });
   fixture.turnEnd();
-  const result = fixture.manager.interject({
+  const result = await fixture.manager.interject({
     sessionId: 'session-edit',
     cwd: stateDir,
     text: 'interject',
@@ -729,13 +811,13 @@ test('a now-interject during the gate is refused instead of resuming the old bra
   });
 });
 
-test('a message after a paused turn opens a new turn with its own clock', () => {
+test('a message after a paused turn opens a new turn with its own clock', async () => {
   const { manager, broadcasts, entry } = seededRun();
   entry.clock = startTurnClock(Date.now() - 5_000);
   const previous = entry.clock.turnStartedAt;
   entry.paused = true;
 
-  const result = manager.interject({
+  const result = await manager.interject({
     clientId: 'msg-1',
     sessionId: 'session-1',
     cwd: stateDir,
@@ -755,12 +837,12 @@ test('a message after a paused turn opens a new turn with its own clock', () => 
   assert.equal(userItem?.turnActiveMs, 0);
 });
 
-test('a message while the turn is working keeps its turn and clock', () => {
+test('a message while the turn is working keeps its turn and clock', async () => {
   const { manager, broadcasts, entry } = seededRun();
   entry.clock = startTurnClock(Date.now() - 5_000);
   const previous = entry.clock.turnStartedAt;
 
-  const result = manager.interject({
+  const result = await manager.interject({
     clientId: 'msg-2',
     sessionId: 'session-1',
     cwd: stateDir,
@@ -814,4 +896,604 @@ test('a pause banks the turn clock and turn_end reports the banked activity', ()
   track(entry, end);
   assert.ok((end as { durationMs?: number }).durationMs! >= 7_000, 'waiting time is not activity');
   assert.equal((entry as { durationMs?: number }).durationMs, (end as { durationMs?: number }).durationMs);
+});
+
+/* --------------------- 运行边界按后端能力拒绝 --------------------- */
+
+const ALL_MODES = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk', 'auto'] as const;
+
+const { registerHarness } = await import('./registry.js');
+
+/**
+ * 真实的 harness 由 `index.ts` 注册；这个文件只测运行管理器，所以用假的
+ * 能力声明把两个后端放进注册表。起跑函数一旦被调用，就说明边界没拦住。
+ */
+function declareHarness(
+  backend: 'claude-code' | 'codex',
+  features: string[],
+  permissionModes: readonly string[],
+): void {
+  registerHarness({
+    backend,
+    features,
+    builtinPrompts: [{ id: backend === 'codex' ? 'runtime_default' : 'claude_code', kind: 'none' }],
+    availability: () => ({ available: true }),
+    startRun: () => {
+      throw new Error('this test does not run a harness');
+    },
+    transcript: {} as never,
+    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+    rootReadable: () => true,
+    hasSession: () => false,
+    transcriptFile: () => null,
+    permissionModes,
+  } as never);
+}
+
+declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES);
+// Codex 的压缩已接 `thread/compact/start`；目标与编辑重发仍未接。
+declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
+
+type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
+
+function boundaryManager(backend: 'claude-code' | 'codex') {
+  const starts: Record<string, unknown>[] = [];
+  const startRun = ((options: Record<string, unknown>) => {
+    starts.push(options);
+    return {
+      runId: options.runId,
+      sessionId: options.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? backend,
+    } as never,
+    startRun,
+    promptStore,
+  );
+  return { manager, starts };
+}
+
+function runInput(overrides: Partial<StartInput> = {}): StartInput {
+  return {
+    runId: `run-${Math.random().toString(16).slice(2)}`,
+    sessionId: null,
+    cwd: stateDir,
+    text: 'hi',
+    permissionMode: 'default',
+    images: [],
+    ...overrides,
+  };
+}
+
+function assertRejected(result: ReturnType<InstanceType<typeof RunManager>['start']>, code: string): void {
+  assert.equal(result.ok, false);
+  if (result.ok) return;
+  assert.equal(result.code, code);
+}
+
+test('Codex 拒绝编辑重发，并在启动前就返回稳定错误码', () => {
+  const { manager, starts } = boundaryManager('codex');
+  const result = manager.start(
+    runInput({ sessionId: 'codex-edit', resumeSessionAt: 'row-parent', editFrom: 'row-user' }),
+  );
+  assertRejected(result, 'edit_resend_unsupported');
+  assert.equal(starts.length, 0);
+});
+
+test('Codex 的压缩命令进入运行，不再按能力拒绝', () => {
+  for (const text of ['/compact', '/compact 保留公开接口']) {
+    const { manager, starts } = boundaryManager('codex');
+    assert.equal(manager.start(runInput({ text })).ok, true);
+    assert.equal(starts.length, 1);
+  }
+});
+
+test('没有声明 compact 的后端在启动前拒绝 /compact', () => {
+  // 两个已发布的运行时都声明了 compact；这条用例用一个只声明 fork 的注册
+  // 证明运行边界读的是声明，而不是运行时名字。结束后恢复共享注册。
+  declareHarness('codex', ['fork'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
+  try {
+    const { manager, starts } = boundaryManager('codex');
+    for (const text of ['/compact', '/compact 保留公开接口']) {
+      assertRejected(manager.start(runInput({ text })), 'compact_unsupported');
+    }
+    assert.equal(starts.length, 0);
+    // 提到命令的普通消息不是命令本身，仍应进入运行。
+    assert.equal(manager.start(runInput({ text: '解释一下 /compact 是什么' })).ok, true);
+    assert.equal(starts.length, 1);
+  } finally {
+    declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
+  }
+});
+
+test('Codex 拒绝目标命令', () => {
+  const { manager, starts } = boundaryManager('codex');
+  for (const text of ['/goal', '/goal clear', '/goal 测试全绿']) {
+    assertRejected(manager.start(runInput({ text })), 'goal_unsupported');
+  }
+  assert.equal(starts.length, 0);
+});
+
+test('Codex 拒绝没有声明的权限模式', () => {
+  const { manager, starts } = boundaryManager('codex');
+  assertRejected(manager.start(runInput({ permissionMode: 'auto' })), 'permission_mode_unknown');
+  assert.equal(starts.length, 0);
+});
+
+test('Codex 的普通回合仍然放行', () => {
+  const { manager, starts } = boundaryManager('codex');
+  assert.equal(manager.start(runInput({ text: '解释一下 /compact 是什么' })).ok, true);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.backend, 'codex');
+});
+
+test('Claude 的编辑重发、压缩与目标仍然放行', () => {
+  const { manager, starts } = boundaryManager('claude-code');
+  assert.equal(
+    manager.start(runInput({ sessionId: 'claude-edit', resumeSessionAt: 'row-parent', editFrom: 'row-user' })).ok,
+    true,
+  );
+  assert.equal(manager.start(runInput({ text: '/compact' })).ok, true);
+  assert.equal(manager.start(runInput({ text: '/goal 测试全绿' })).ok, true);
+  assert.equal(starts.length, 3);
+});
+
+test('a draft remembers its creation selection when the session id arrives', () => {
+  const created: { sessionId: string; selection: unknown }[] = [];
+  let options: Record<string, unknown> = {};
+  const startRun = ((input: Record<string, unknown>) => {
+    options = input;
+    return {
+      runId: input.runId,
+      sessionId: input.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'claude-code',
+      onSessionCreated: (sessionId: string, selection: unknown) => created.push({ sessionId, selection }),
+    } as never,
+    startRun,
+    promptStore,
+  );
+
+  assert.equal(manager.start(runInput({ backend: 'codex', model: 'gpt-5', effort: 'custom-high' })).ok, true);
+  const onSession = options.onSession as (sessionId: string) => void;
+  onSession('session-new');
+  assert.deepEqual(created, [
+    { sessionId: 'session-new', selection: { backend: 'codex', model: 'gpt-5', effort: 'custom-high' } },
+  ]);
+  // The same id again, or `/clear` moving to another id, is not a creation.
+  onSession('session-new');
+  onSession('session-cleared');
+  assert.equal(created.length, 1);
+});
+
+/* --------------------- 旧状态与新入口的边界 --------------------- */
+
+/**
+ * An upgraded session can still carry a mode its runtime dropped. That stored
+ * value must not win over the client's current choice, or every send fails
+ * before the turn starts. An explicit request for the dropped mode is still an
+ * error: the client asked for semantics this runtime cannot run.
+ */
+test('a stale stored auto on Codex is corrected instead of bricking the session', async () => {
+  await setSessionModeState('session-codex-stale', {
+    permissionMode: 'auto',
+    planBaseMode: null,
+    bypassAvailable: false,
+  });
+  const { manager, starts } = boundaryManager('codex');
+  const result = manager.start(
+    runInput({ sessionId: 'session-codex-stale', backend: 'codex', permissionMode: 'default' }),
+  );
+  assert.equal(result.ok, true);
+  assert.equal((starts[0] as { permissionMode?: string }).permissionMode, 'default');
+
+  const deadline = Date.now() + 3_000;
+  while (getSessionState('session-codex-stale').permissionMode !== 'default' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(getSessionState('session-codex-stale').permissionMode, 'default');
+});
+
+test('an explicit unsupported mode is still refused on Codex', () => {
+  const { manager, starts } = boundaryManager('codex');
+  const result = manager.start(
+    runInput({ sessionId: 'session-codex-stale', backend: 'codex', permissionMode: 'auto' }),
+  );
+  assertRejected(result, 'permission_mode_unknown');
+  assert.equal(starts.length, 0);
+});
+
+/**
+ * The mode file is written under a cross-process lock. A send that arrives
+ * while that write is still waiting must launch under the choice the process
+ * already accepted, not the old mode the file still holds.
+ */
+test('a send during an in-flight mode write launches under the accepted mode', async () => {
+  const { manager, starts } = boundaryManager('claude-code');
+  const sessionId = 'session-mode-in-flight';
+  await setSessionModeState(sessionId, {
+    permissionMode: 'plan',
+    planBaseMode: 'default',
+    bypassAvailable: false,
+  });
+
+  let release: () => void = () => {};
+  const held = withFileLock(
+    STATE_FILE,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  const changing = manager.setSessionMode(sessionId, 'acceptEdits');
+  try {
+    // `setSessionMode` accepted the choice before awaiting the write.
+    const result = manager.start(runInput({ sessionId, permissionMode: 'default' }));
+    assert.equal(result.ok, true);
+    assert.equal((starts[0] as { permissionMode?: string }).permissionMode, 'acceptEdits');
+  } finally {
+    release();
+    await held;
+    await changing;
+  }
+  // The run's own fire-and-forget write carries the same mode; wait for it.
+  const deadline = Date.now() + 3_000;
+  while (getSessionState(sessionId).permissionMode !== 'acceptEdits' && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  assert.equal(getSessionState(sessionId).permissionMode, 'acceptEdits');
+});
+
+test('the older of two queued mode writes cannot revert the newer choice', async () => {
+  const { manager } = boundaryManager('claude-code');
+  const sessionId = 'session-mode-write-order';
+  await setSessionModeState(sessionId, {
+    permissionMode: 'plan',
+    planBaseMode: null,
+    bypassAvailable: false,
+  });
+
+  let release: () => void = () => {};
+  const held = withFileLock(
+    STATE_FILE,
+    () =>
+      new Promise<void>((resolve) => {
+        release = resolve;
+      }),
+  );
+  const older = manager.setSessionMode(sessionId, 'acceptEdits');
+  const newer = manager.setSessionMode(sessionId, 'bypassPermissions');
+  release();
+  await held;
+  await older;
+  await newer;
+  assert.equal(getSessionState(sessionId).permissionMode, 'bypassPermissions');
+});
+
+/** Interject and send-now steer text straight into a live turn. */
+function codexActive() {
+  const fixture = seededRun();
+  const entry = (
+    fixture.manager as unknown as {
+      runs: Map<
+        string,
+        {
+          backend?: string;
+          paused: boolean;
+          handle: { steer: (input: unknown) => string | null | Promise<string | null> };
+        }
+      >;
+    }
+  ).runs.get('run-1')!;
+  entry.backend = 'codex';
+  return { ...fixture, entry };
+}
+
+test('a Codex interject queues /compact instead of steering it as text', async () => {
+  const { manager, entry } = codexActive();
+  entry.paused = true;
+  // The Codex handle refuses to steer a compact into the open turn; the
+  // manager then keeps it in its own queue for the next turn.
+  entry.handle.steer = () => null;
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/compact',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(result.ok, true);
+  const queues = (manager as unknown as { queues: Map<string, { items: { text: string }[] }> }).queues;
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.text),
+    ['/compact'],
+  );
+});
+
+test('a Codex queued /goal is refused without entering the queue', async () => {
+  const { manager } = codexActive();
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal 测试全绿',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.deepEqual(result, { ok: false, error: '这个运行时不支持目标', code: 'goal_unsupported' });
+  const queues = (manager as unknown as { queues: Map<string, { items: unknown[] }> }).queues;
+  assert.equal(queues.get('s:session-1')?.items.length ?? 0, 0);
+});
+
+test('send-now keeps a queued Codex /compact when the live turn cannot take it', async () => {
+  const { manager, entry } = codexActive();
+  entry.handle.steer = () => null;
+  const queues = (
+    manager as unknown as {
+      queues: Map<
+        string,
+        {
+          sessionId: string;
+          items: { id: string; text: string; sessionId: string; imageIds: string[] }[];
+          paused: boolean;
+        }
+      >;
+    }
+  ).queues;
+  queues.set('s:session-1', {
+    sessionId: 'session-1',
+    items: [{ id: 'q-compact', sessionId: 'session-1', text: '/compact', imageIds: [] }],
+    paused: false,
+  });
+  const result = await manager.queueSendNow('session-1', 'run-1', 'q-compact');
+  // The message stays queued so the user can send it once the turn ends.
+  assert.deepEqual(result, { ok: false, error: '当前运行已结束，请重新发送', code: 'run_not_active' });
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.id),
+    ['q-compact'],
+  );
+});
+
+test('a refused steer never shows a bubble; the text stays queued or in place', async () => {
+  const { manager, entry, broadcasts } = codexActive();
+  // The runtime answers `turn/steer` with an error (the turn ended between
+  // the client's decision and the request). The message was never delivered,
+  // so it must not be shown as a sent bubble.
+  entry.handle.steer = () => Promise.reject(new Error('turn not found'));
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'steer me',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(result.ok, true);
+  assert.equal(
+    broadcasts.some((message) => message.type === 'user_item'),
+    false,
+  );
+  const queues = (manager as unknown as { queues: Map<string, { items: { text: string; [key: string]: unknown }[] }> })
+    .queues;
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.text),
+    ['steer me'],
+  );
+
+  // Send-now removes the queue item only after delivery; a refusal must leave
+  // it exactly where the user put it.
+  queues.get('s:session-1')!.items = [
+    {
+      id: 'q1',
+      sessionId: 'session-1',
+      cwd: stateDir,
+      text: 'keep me',
+      imageIds: [],
+      backend: 'codex',
+      createdAt: new Date().toISOString(),
+    },
+  ];
+  const sent = await manager.queueSendNow('session-1', 'run-1', 'q1');
+  assert.deepEqual(sent, { ok: false, error: '当前运行已结束，请重新发送', code: 'run_not_active' });
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.text),
+    ['keep me'],
+  );
+});
+
+test('Claude interject still accepts /compact', async () => {
+  const { manager, entry } = seededRun();
+  (entry as unknown as { backend?: string }).backend = 'claude-code';
+  entry.paused = true;
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/compact',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(result.ok, true);
+});
+
+/* --------------------- 队列释放保留运行时 --------------------- */
+
+/**
+ * A draft's first turn can fail before it adopts a session id (for example
+ * `thread/start` on an unauthenticated Codex). The messages queued behind it
+ * must still run on the runtime that turn used: releasing them with no session
+ * id used to fall back to the default runtime and start a Claude Code
+ * conversation with different provider and billing.
+ */
+function queueReleaseFixture() {
+  const starts: Record<string, unknown>[] = [];
+  const sessionBackends = new Map<string, 'claude-code' | 'codex'>();
+  const startRun = ((options: Record<string, unknown>) => {
+    starts.push(options);
+    return {
+      runId: options.runId,
+      sessionId: options.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      // Mirrors `index.ts`: a session id wins, otherwise the requested runtime
+      // is used and the default is only a last resort.
+      resolveBackend: (sessionId: string | null, requested?: string) =>
+        (sessionId ? sessionBackends.get(sessionId) : undefined) ?? requested ?? 'claude-code',
+    } as never,
+    startRun,
+    promptStore,
+  );
+  return { manager, starts, sessionBackends };
+}
+
+function seedDraftRun(manager: InstanceType<typeof RunManager>, backend: 'claude-code' | 'codex') {
+  const entry = {
+    handle: { steer: () => null, abort: () => {} },
+    runId: 'draft-run',
+    sessionId: null,
+    backend,
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    turnUuid: 'turn-1',
+    clock: startTurnClock(Date.now()),
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Set(),
+  };
+  (manager as unknown as { runs: Map<string, unknown> }).runs.set('draft-run', entry);
+  return entry;
+}
+
+test('a draft queue released without a session id keeps the runtime it was queued on', async () => {
+  const { manager, starts } = queueReleaseFixture();
+  const entry = seedDraftRun(manager, 'codex');
+
+  const queued = await manager.interject({
+    clientId: 'queued-on-codex',
+    sessionId: null,
+    runId: 'draft-run',
+    cwd: stateDir,
+    text: 'follow up',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(queued.ok, true);
+  assert.equal(starts.length, 0, 'the message waits behind the live turn');
+
+  // The first turn fails before `thread/start` yields a session id.
+  (entry as { endedAt?: string }).endedAt = new Date().toISOString();
+  assert.equal(manager.queueResume(null, 'draft-run'), true);
+
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.sessionId, null);
+  assert.equal(starts[0]!.backend, 'codex');
+});
+
+test('a released queue item never overrides the session it belongs to', () => {
+  const { manager, starts, sessionBackends } = queueReleaseFixture();
+  sessionBackends.set('session-codex', 'codex');
+  const queues = (
+    manager as unknown as {
+      queues: Map<string, { sessionId: string; items: Record<string, unknown>[]; paused: boolean }>;
+    }
+  ).queues;
+  queues.set('s:session-codex', {
+    sessionId: 'session-codex',
+    items: [
+      {
+        id: 'q-session',
+        sessionId: 'session-codex',
+        cwd: stateDir,
+        text: 'queued',
+        imageIds: [],
+        permissionMode: 'default',
+        backend: 'claude-code',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    paused: false,
+  });
+
+  assert.equal(manager.queueResume('session-codex', null), true);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.backend, 'codex', 'the session backend wins over the queued hint');
+});
+
+test('a queued draft keeps its runtime across a queue reload', async () => {
+  const { manager } = queueReleaseFixture();
+  seedDraftRun(manager, 'codex');
+  await manager.interject({
+    clientId: 'persisted-draft',
+    sessionId: null,
+    runId: 'draft-run',
+    cwd: stateDir,
+    text: 'persist me',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  await new Promise((resolve) => setTimeout(resolve, 400));
+
+  const { QUEUE_FILE } = await import('../config.js');
+  const stored = JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')) as {
+    queues: { items: { id: string; backend?: string }[] }[];
+  };
+  const item = stored.queues.flatMap((queue) => queue.items).find((entry) => entry.id === 'persisted-draft');
+  assert.equal(item?.backend, 'codex');
+
+  const reloaded = new RunManager({ broadcast: () => {}, onSessionChanged: () => {} } as never, noHarness, promptStore);
+  const restored = (
+    reloaded as unknown as {
+      queues: Map<string, { items: { id: string; backend?: string }[] }>;
+    }
+  ).queues.get('d:draft-run');
+  assert.equal(restored?.items.find((entry) => entry.id === 'persisted-draft')?.backend, 'codex');
 });

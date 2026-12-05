@@ -5,7 +5,7 @@ import type { DesktopUpdateErrorCode, DesktopUpdateState } from '../desktop';
  * Renderer copy for the shell's update presentation. Main sends stable codes;
  * the page owns the language, like server errors.
  */
-export function updateErrorText(code: DesktopUpdateErrorCode | undefined): string {
+function updateErrorText(code: DesktopUpdateErrorCode | undefined): string {
   switch (code) {
     case 'offline':
       return t`无法连接更新服务器，请检查网络。`;

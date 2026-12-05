@@ -3,10 +3,11 @@ import { Sheet } from './ui/Sheet';
 import { PopoverLayer, pointAnchor } from './ui/PopoverLayer';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { MenuRow, Submenu, type SubmenuEntry } from './ui/Menu';
-import type { SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
 import { useShortcutLabel } from '../shortcuts/useShortcut';
 import { canShowFileManagerActions, fileManagerPlatform } from '../desktop';
 import { fileManagerActionLabel } from '../utils/file-manager';
+import { supportsFeature } from '../utils/backend';
 import { buildSessionMenuGroups, type SessionMenuAction } from './sessionMenuGroups';
 import {
   ArchiveIcon,
@@ -39,6 +40,8 @@ export interface MoveTarget {
 
 interface Props {
   session: SessionSummary;
+  /** Registered runtimes; the menu offers only features their owner declares. */
+  backends: AgentBackendInfo[] | null;
   x: number;
   y: number;
   /** `x` is the anchor's right edge; the menu grows leftwards. */
@@ -75,6 +78,7 @@ interface Props {
 
 interface ActionsProps {
   session: SessionSummary;
+  backends: AgentBackendInfo[] | null;
   sheet: boolean;
   onFind?: () => void;
   onRename: () => void;
@@ -104,6 +108,7 @@ interface ActionsProps {
  */
 function SessionActions({
   session,
+  backends,
   sheet,
   onFind,
   onRename,
@@ -259,6 +264,12 @@ function SessionActions({
     reveal: Boolean(showFileManager && onRevealFile),
     moveTargets: Boolean(moveTargets && moveTargets.length > 0),
     moveSteps: Boolean(sheet && onMoveUp && onMoveDown),
+    // The menu offers exactly what the session's runtime declares; a backend
+    // without the capability hides the row instead of offering a failure.
+    rename: supportsFeature(backends, session.backend, 'rename'),
+    fork: supportsFeature(backends, session.backend, 'fork'),
+    archive: supportsFeature(backends, session.backend, 'archive'),
+    delete: supportsFeature(backends, session.backend, 'delete'),
   });
 
   return (
@@ -277,6 +288,7 @@ function SessionActions({
 
 export function SessionMenu({
   session,
+  backends,
   x,
   y,
   alignRight,
@@ -336,6 +348,7 @@ export function SessionMenu({
   const actions = (
     <SessionActions
       session={session}
+      backends={backends}
       sheet={sheet}
       onFind={onFind}
       onRename={onRename}

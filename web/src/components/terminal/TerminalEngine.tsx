@@ -531,7 +531,7 @@ export function requestTerminalTab(panel: TerminalPanel): void {
  * the one-engine-per-window model and keeps `App`'s layout callbacks
  * independent of the provider's subtree.
  */
-export function registerTerminalOpen(open: OpenTerminal | null): void {
+function registerTerminalOpen(open: OpenTerminal | null): void {
   openTerminal = open;
   if (!open || queuedPanels.size === 0) return;
   const panels = [...queuedPanels];

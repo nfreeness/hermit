@@ -23,6 +23,7 @@ import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -60,6 +61,16 @@ class MainActivity : ComponentActivity() {
 
     private var activeOrigin: String = ""
     private var lastUrl: String = ""
+    /** Bumped by every accepted `load`; recovery is limited to one per load. */
+    private var loadGeneration = 0
+    private var recoveryGeneration = -1
+    private var recoveries = 0
+    /**
+     * Set when a reload switched the active origin. The old origin's entries
+     * stay in the back-forward list until a page of the new origin commits,
+     * because `clearHistory` can only prune everything but the current entry.
+     */
+    private var clearHistoryAfterOriginSwitch = false
     /**
      * Times of recent renderer restarts. A renderer that keeps dying in the
      * same minute is not fixed by reloading; the shell stops looping and lets
@@ -227,23 +238,28 @@ class MainActivity : ComponentActivity() {
             openConnectAndFinish()
             return
         }
-        // No token yet (first run, cleared, or revoked): native pairing is the
-        // only way back in. The web `/pair` page is for browsers now.
-        val overrideUrl = intent.getStringExtra(EXTRA_URL)
-        if (SecureStore.loadToken(profile.origin) == null && overrideUrl == null) {
+        // Normalize before looking up the token: migration and the WebView both
+        // use this origin, and a profile that cannot be normalized has no key
+        // the bridge could ever match.
+        val normalized = Origins.normalizeOrigin(profile.origin)
+        if (normalized == null) {
             openConnectAndFinish()
             return
         }
-        activeOrigin = profile.origin
+        // No token yet (first run, cleared, or revoked): native pairing is the
+        // only way back in. The web `/pair` page is for browsers now.
+        if (SecureStore.loadToken(normalized) == null) {
+            openConnectAndFinish()
+            return
+        }
+        activeOrigin = normalized
         // Start light: the splash and the WebView backdrop are paper. The page
         // flips the icons once it knows whether the active theme is dark.
         Ui.edgeToEdge(window, lightSystemBars = true)
         buildContent()
         setupBack()
         installBridgeFor(activeOrigin)
-        // The only override left is the one-time `?token=` handoff used when
-        // the Keystore refused to store a freshly issued key.
-        load(overrideUrl ?: "$activeOrigin/")
+        if (!load("$activeOrigin/")) showBlocked()
         // A page that never finishes must not leave the splash up forever.
         handler.postDelayed({ dismissSplash() }, 6000)
     }
@@ -252,12 +268,34 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         if (!::webView.isInitialized) return
-        val url = intent.getStringExtra(EXTRA_URL) ?: return
-        SecureStore.activeProfile()?.let {
-            activeOrigin = it.origin
-            installBridgeFor(activeOrigin)
+        // The only accepted intent input is a reload request from our own
+        // connect screen. No URL is taken from the Intent: an exported
+        // launcher activity must not let another app choose what this WebView
+        // loads, and `javascript:` URLs would run in the trusted page.
+        if (!intent.getBooleanExtra(EXTRA_RELOAD, false)) return
+        val profile = SecureStore.activeProfile()
+        val normalized = profile?.let { Origins.normalizeOrigin(it.origin) }
+        if (normalized == null || SecureStore.loadToken(normalized) == null) {
+            openConnectAndFinish()
+            return
         }
-        load(url)
+        val previousOrigin = activeOrigin
+        activeOrigin = normalized
+        installBridgeFor(activeOrigin)
+        // Do not leave the retry button pointing at the previous origin's page.
+        lastUrl = ""
+        if (normalized != previousOrigin) {
+            // The WebView survives a server switch, so its back-forward list
+            // still holds pages of the previous origin. Going back would load
+            // one of them, and the recovery path would turn every back press
+            // into a reload of the new origin until the error layer appears.
+            // `clearHistory` keeps the current entry, so it only helps once a
+            // page of the new origin has committed; see `onPageFinished`.
+            clearHistoryAfterOriginSwitch = true
+            // A fresh origin starts with a fresh recovery budget.
+            recoveries = 0
+        }
+        if (!load("$activeOrigin/")) showBlocked()
     }
 
     override fun onResume() {
@@ -443,6 +481,18 @@ class MainActivity : ComponentActivity() {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                if (url == null || url == "about:blank") return
+                // The error layer owns the screen until the user chooses retry
+                // or another server; an automatic reload would fight it.
+                if (errorLayer.visibility == View.VISIBLE) {
+                    view.stopLoading()
+                    return
+                }
+                if (!isTrusted(Uri.parse(url))) {
+                    view.stopLoading()
+                    recoverFromUntrusted()
+                    return
+                }
                 rememberPage(url)
                 endSelectionMode()
                 errorLayer.visibility = View.GONE
@@ -457,13 +507,25 @@ class MainActivity : ComponentActivity() {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
+                val committed = view.url ?: url
+                if (committed == null || committed == "about:blank") {
+                    applyInsetsToWeb()
+                    applyImeToWeb()
+                    return
+                }
+                if (!isTrusted(Uri.parse(committed))) return
+                rememberPage(committed)
+                if (clearHistoryAfterOriginSwitch) {
+                    clearHistoryAfterOriginSwitch = false
+                    view.clearHistory()
+                }
                 view.evaluateJavascript(bridgeScript(), null)
                 applyInsetsToWeb()
                 applyImeToWeb()
                 // `pageReady` from the app's first paint dismisses this earlier;
                 // this is the fallback for pages that never call the bridge.
                 handler.postDelayed({ dismissSplash() }, 600)
-                Log.i(TAG, "loaded ${redactUrl(url)}")
+                Log.i(TAG, "loaded ${redactUrl(committed)}")
                 logPageScale(view)
             }
 
@@ -477,6 +539,21 @@ class MainActivity : ComponentActivity() {
                 if (error.errorCode == WebViewClient.ERROR_UNKNOWN) return
                 dismissSplash()
                 showError(error.description?.toString() ?: getString(R.string.web_load_failed))
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView,
+                request: WebResourceRequest,
+                errorResponse: WebResourceResponse,
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (!request.isForMainFrame) return
+                // A 5xx means the server itself failed. Its body is usually a
+                // stack trace rather than the app shell, so the web UI cannot
+                // show a retry; keep one reachable from the native layer.
+                if (errorResponse.statusCode < 500) return
+                dismissSplash()
+                showError(getString(R.string.web_load_failed))
             }
 
             /**
@@ -537,6 +614,13 @@ class MainActivity : ComponentActivity() {
                 callback: ValueCallback<Array<Uri>>,
                 params: WebChromeClient.FileChooserParams,
             ): Boolean {
+                // A document that is not the active origin must not reach the
+                // device's files through this window.
+                if (!isTrustedCurrentPage()) {
+                    callback.onReceiveValue(null)
+                    fileCallback = null
+                    return false
+                }
                 fileCallback?.onReceiveValue(null)
                 fileCallback = callback
                 val intent = params.createIntent()
@@ -562,8 +646,17 @@ class MainActivity : ComponentActivity() {
         }
 
         // A download is never an in-app navigation, even when it lives on the
-        // trusted origin; hand it to the system.
-        webView.setDownloadListener { url, _, _, _, _ -> openExternal(Uri.parse(url)) }
+        // trusted origin; hand it to the system. A document outside the active
+        // origin gets nothing.
+        webView.setDownloadListener { url, _, _, _, _ ->
+            if (!isTrustedCurrentPage()) {
+                Log.w(TAG, "blocked download from untrusted page")
+                return@setDownloadListener
+            }
+            val uri = Uri.parse(url)
+            val scheme = uri.scheme?.lowercase()
+            if (scheme == "http" || scheme == "https") openExternal(uri)
+        }
     }
 
     /**
@@ -648,7 +741,7 @@ class MainActivity : ComponentActivity() {
             stateListAnimator = null
             setOnClickListener {
                 errorLayer.visibility = View.GONE
-                if (lastUrl.isNotEmpty()) load(lastUrl)
+                if (lastUrl.isNotEmpty() && !load(lastUrl)) showBlocked()
             }
         }
         errorLayer.addView(
@@ -762,9 +855,48 @@ class MainActivity : ComponentActivity() {
         runCatching { mode.finish() }
     }
 
-    private fun load(url: String) {
+    /**
+     * Loads only an origin this shell trusts. `lastUrl` is both the retry and
+     * the renderer-recovery target, so it must never hold an address that a
+     * redirect or an external Intent smuggled in.
+     */
+    private fun load(url: String): Boolean {
+        if (!isTrusted(Uri.parse(url))) {
+            Log.w(TAG, "blocked load: ${redactUrl(url)}")
+            return false
+        }
         lastUrl = url
+        loadGeneration++
         webView.loadUrl(url)
+        return true
+    }
+
+    /**
+     * A navigation reached a page outside the active origin (a stale history
+     * entry, a redirect, or an injected `javascript:` URL). Stop it and put the
+     * last trusted page back once per load; after [MAX_RECOVERIES] failures the
+     * error layer takes over instead of looping.
+     */
+    private fun recoverFromUntrusted() {
+        if (isFinishing || isDestroyed) return
+        if (recoveryGeneration == loadGeneration) return
+        recoveryGeneration = loadGeneration
+        recoveries++
+        if (recoveries > MAX_RECOVERIES) {
+            showBlocked()
+            return
+        }
+        val target = lastUrl.ifEmpty { "$activeOrigin/" }
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            if (!load(target)) showBlocked()
+        }
+    }
+
+    /** A page this shell refuses to load: say so instead of showing a blank view. */
+    private fun showBlocked() {
+        dismissSplash()
+        showError(getString(R.string.web_load_blocked))
     }
 
     /**
@@ -808,20 +940,8 @@ class MainActivity : ComponentActivity() {
 
     private fun isTrusted(uri: Uri): Boolean {
         if (activeOrigin.isEmpty()) return false
-        val scheme = uri.scheme?.lowercase() ?: return false
-        val originScheme = Uri.parse(activeOrigin).scheme?.lowercase()
-        if (scheme != originScheme) return false
-        val host = uri.host ?: return false
-        val activeHost = Uri.parse(activeOrigin).host ?: return false
-        if (!host.equals(activeHost, ignoreCase = true)) return false
-        val port = if (uri.port == -1) defaultPort(scheme) else uri.port
-        val activePort = Uri.parse(activeOrigin).port.let {
-            if (it == -1) defaultPort(originScheme ?: "https") else it
-        }
-        return port == activePort
+        return Origins.matches(activeOrigin, uri)
     }
-
-    private fun defaultPort(scheme: String) = if (scheme == "http") 80 else 443
 
     private fun openExternal(uri: Uri) {
         try {
@@ -869,7 +989,7 @@ class MainActivity : ComponentActivity() {
         createWebView()
         installBridgeFor(activeOrigin)
         if (reload && lastUrl.isNotEmpty()) {
-            load(lastUrl)
+            if (!load(lastUrl)) showBlocked()
         } else {
             // The splash sits above the error layer; a crash during the first
             // load must not leave the message hidden behind it.
@@ -1049,6 +1169,7 @@ class MainActivity : ComponentActivity() {
 
     private fun applyImeToWeb(force: Boolean = false) {
         if (!::webView.isInitialized) return
+        if (!isTrustedCurrentPage()) return
         val css = imeBottom / resources.displayMetrics.density
         if (!force && css == webIme) return
         webIme = css
@@ -1062,6 +1183,7 @@ class MainActivity : ComponentActivity() {
 
     private fun applyInsetsToWeb() {
         if (!::webView.isInitialized) return
+        if (!isTrustedCurrentPage()) return
         val density = resources.displayMetrics.density
         val top = (lastInsets.top / density).toFloat()
         val right = (lastInsets.right / density).toFloat()
@@ -1213,9 +1335,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun isTrustedCurrentPage(): Boolean {
-        val current = webView.url ?: return false
-        val uri = Uri.parse(current)
-        return isTrusted(uri)
+        val current = webView.url?.takeIf { it != "about:blank" } ?: return false
+        return isTrusted(Uri.parse(current))
     }
 
     private fun resolve(id: String, ok: Boolean, payload: String) {
@@ -1242,7 +1363,11 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         private const val TAG = "HermitWeb"
-        const val EXTRA_URL = "url"
+        /** A request from our connect screen to re-read the active profile. */
+        const val EXTRA_RELOAD = "reload"
+
+        /** Once this many untrusted navigations recover, the error layer wins. */
+        private const val MAX_RECOVERIES = 3
 
         /** Keeps `token`, pairing code and secret out of logcat. */
         private fun redactUrl(url: String?): String? =

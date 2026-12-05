@@ -80,7 +80,7 @@ function patchCounts(hunks: TurnDiffHunk[]): { additions: number; deletions: num
 }
 
 /** The path the panel shows: repo-relative when it lives under the session cwd. */
-export function displayPathFor(absolutePath: string, cwd: string | null): string {
+function displayPathFor(absolutePath: string, cwd: string | null): string {
   if (!cwd) return absolutePath;
   const relative = path.relative(cwd, absolutePath);
   if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) {
@@ -182,7 +182,7 @@ export function foldTurnChanges(
 }
 
 /** One edit as read back from a transcript row. */
-export interface FileEditEvent {
+interface FileEditEvent {
   promptId: string | null;
   timestamp: string | null;
   absolutePath: string;
@@ -239,7 +239,7 @@ function hunksFromRow(result: Record<string, unknown>): TurnDiffHunk[] {
  * different file on every click, and re-reading a 10 MB transcript each time
  * would make browsing a turn feel broken.
  */
-export function transcriptEdits(file: string, includeSidechain = false): TranscriptEdits {
+function transcriptEdits(file: string, includeSidechain = false): TranscriptEdits {
   const stat = statSync(file);
   const key = `${stat.mtimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
   const cached = editCache.get(file);

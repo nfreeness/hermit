@@ -26,7 +26,7 @@ export function switchDefault(field: SwitchDefaultField): SwitchDefault {
   return field.defaultOn ? 'on' : 'off';
 }
 
-/** Whether an absent switch should render as on (dynamic stays indeterminate). */
+/** Whether an absent switch should render as on (dynamic shows off). */
 export function switchShowsOn(field: SwitchDefaultField): boolean {
   return switchDefault(field) === 'on';
 }
@@ -34,12 +34,13 @@ export function switchShowsOn(field: SwitchDefaultField): boolean {
 /** Badge shown beside an unset switch. */
 export function switchDefaultLabel(state: SwitchDefault): string {
   if (state === 'on') return t`默认开启`;
-  if (state === 'dynamic') return t`默认跟随账号`;
+  if (state === 'dynamic') return t`未设置`;
   return t`默认关闭`;
 }
 
 /** Tooltip explaining why the switch looks the way it does while unset. */
-export function switchDefaultTip(_state: SwitchDefault): string {
+export function switchDefaultTip(state: SwitchDefault): string {
+  if (state === 'dynamic') return t`未设置时由账号决定；点击会显式开启，写入当前范围。`;
   return t`未设置时使用 Claude Code 原生默认；打开或关闭会写入当前范围。`;
 }
 

@@ -1,0 +1,180 @@
+# 隐式状态机清册
+
+这里记录那些横跨模块、由字段组合表达、单看类型看不出来的状态机。每条给出状态、关键转移、守卫和不变量。TLA+ 模型与运行方式见 [`specs/`](../specs/README.md)；模型由旧语义（`*.buggy.cfg`）跑出反例，当前语义（`*.verified.cfg`）穷举通过。
+
+范围是当前行为，不是设计史。改这些路径时同时检查对应不变量和模型。
+
+## 1. 会话运行
+
+`RunManager` 的 `RunEntry` 是运行状态的唯一权威，客户端 view 只是投影。
+
+| 状态 | 字段 |
+| --- | --- |
+| 启动中 | `status = 'running'`，`endedAt = null` |
+| 等用户 | `status = 'requires_action'`（有 permission/question/approval 任一） |
+| 暂停 | `paused = true`（回复结束，只剩后台任务/等待唤醒） |
+| 已结束 | `status = 'idle'`，`endedAt != null`，快照保留到清理 |
+
+转移：
+
+- `start()`：无同 runId、无编辑门、无同会话运行、外部写入者未持有、无侧边提问 → 建 entry、启动 harness。
+- harness 事件：`approval_request` / `question_request` / `permission_request` → `requires_action`；对应 resolved / 回答 → 回到 `running`。
+- `turn_end`：置 `idle + endedAt`，清空该 run 的 approvals/questions/permissions；编辑运行转入编辑门；否则释放 `runBySession`、触发队列。
+- `abort(hard)` / `abort()`：硬停调 harness `abort()`，软停调 `interrupt()`；运行真正结束仍以 harness 的 `turn_end` 为准。
+- 清理：`SNAPSHOT_TTL_MS` 后移除 entry；有活后台任务时延后，最多 `CLEANUP_DEFERRAL_LIMIT` 次。
+
+不变量：
+
+- 同一会话最多一个未结束 run（`runBySession` + `runs`）。
+- 已结束 run 不再出现在 `pendingApprovals()` / `pendingQuestions()`，也不承载可回答的卡片。
+- 硬停只结束当前 run；常驻连接由 harness 自己决定是否保留。
+
+模型：`RunLifecycle.tla`、`PendingSnapshot.tla`。
+
+## 2. 队列
+
+每个会话（或草稿 runId）一条 `QueueEntry`：`items[]` + `paused`。
+
+- 入队：`interject(mode='queue')`、运行中发送排队、队列编辑/删除。
+- 派出：`dispatchNext()` 只在无活动 run、无编辑门、外部写入者未持有、无侧边提问、队列未暂停时取队首启动。
+- `queueSendNow`：有活动 run 时走 `steer`（消息并入当前回合）；无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
+- `turn_end` 后由定时器派出；侧边提问结束时 Hub 调 `flushIdleExternalQueues()` 补派。
+
+不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位。
+
+## 3. 权限、提问、计划确认
+
+三张表：`permissions`（permission 请求 id）、`questions`、`approvals`。每张表同时存在于 harness（resolver map）和 `RunManager`（下发给窗口的状态）。
+
+- 请求：harness 发 request → `RunManager` 记录并广播 → run `requires_action`。
+- 回答：按 id 查找；harness 接受后删除表项并广播 resolved；重复回答返回 `*_expired`。
+- 中止：harness 的 abort signal 会 resolve 为 deny/cancelled 并删除自己的表项；不保证逐条发 resolved 事件，所以 `RunManager` 在 `turn_end` 统一清空，避免快照重放。
+- `hello` 只带未结束 run 的待处理卡片。
+
+不变量：卡片只属于活动 run；已结束 run 的卡片不可回答、不重放。
+
+### 权限模式的三份副本
+
+- 权威顺序：本进程 `RunManager.sessionModes` > `state.json` 的 `permissionMode` > transcript 观察值 > 客户端随消息带来的请求。显式 `plan` 请求例外：立即生效，并以当前模式作为 base。
+- `setSessionMode` / `exitPlan` / `answerApproval` / `applyEntryMode` 先把选择写入 `sessionModes`，再异步 `persistMode`；`start()` 解析已有会话必须读 `sessionModes`，否则写入未落盘时会用旧模式启动。
+- `persistMode` 为每个会话分配递增序号，写入在文件锁内检查自己是否仍是最新；被超越的写入跳过，避免旧值晚到覆盖新选择，也避免它的 `session_mode` 广播把界面回退。
+- 写入失败时内存选择保留（下一次运行仍按新选择），错误以 `permission_mode_persist_failed` 上报；重启后回落到磁盘值。
+
+不变量：一次 `start` 的启动模式等于当时的会话选择；所有接受的选择写入静默后，磁盘等于最后一次选择。
+
+模型：`PendingSnapshot.tla`、`SessionMode.tla`。
+
+## 4. 编辑重发门
+
+编辑运行结束后，新分支要等 CLI 退出并写 `last-prompt` 叶子才算落盘。`EditGate` 状态：
+
+`awaiting-exit` → `verifying` → `done`；中止时 `aborted-wait`。
+
+- `beginEditGate` 在编辑运行的 `turn_end` 设置，持有会话；`hasPendingEditGate` 让所有启动/派发路径让路。
+- CLI 进程退出（`onProcessExit`）或 gate 设置时已退出 → 校验 transcript 是否包含新 turn；成功、失败或超时后删除 gate。
+- gate 未到 `done` 前，队列、直接发送、interject、queueSendNow 都不启动。
+
+不变量：门存在期间不得有同会话运行；新分支未确认前不得恢复旧分支。
+
+模型：`RunLifecycle.tla` 的 `gate`。
+
+## 5. Claude 进程、后台任务与唤醒
+
+单次 run 的 `ClaudeRun` 内部还有一组状态：
+
+- 首条 prompt：`held`（等 CLI init）→ `delivered`；初始化前中止则直接结束。
+- 流：SDK `query` 的 `for await` 驱动；`turn_end` 只发一次。
+- 软停 `interrupt()`：发中断并等 CLI 结果；`INTERRUPT_TIMEOUT_MS` 后 `hardAbort`。
+- 硬停 `abort()`：关闭输入和进程；后台任务随进程消失。
+- 暂停：回复结束但还有后台任务 → `turn_pause`；任务清空后进入唤醒义务。
+- `WakeObligation`：`owed` / 等待锚点 / `progress`；`WAKE_HARD_LIMIT_MS` 内没有唤醒回合就按失败收尾。
+- 后台任务簿：run 结束后若有活任务，`taskOwners` 保留 entry 作为 inventory keeper，直到任务结束或清理上限。
+
+不变量：`turn_end` 每个 run 最多一次；进程退出必须结算订阅者和任务。
+
+模型：`RunLifecycle.tla` 只覆盖 run 层；进程内部没有单独 TLA 模型。
+
+## 6. Codex 常驻连接
+
+`CodexConnection` 每个会话一个，状态：
+
+`idle → starting → ready → closing → closed`，`closed` 可在下一轮 `ensure()` 重建。
+
+- `ensure()`：并发调用共享一个 `starting`；transport 关闭但进程未退出时，必须等真实 `exit` 后才重建，避免同一 thread 两个 app-server 抢 writer lock。
+- transport 丢失：立即 `settle` 订阅者、排 kill 链；registry 的移除等真实 exit（`onDisposed`）。
+- `close()`：主动关闭，`CLOSE_GRACE_MS → SIGTERM → KILL_GRACE_MS → SIGKILL`。
+- 初始化失败：settle、杀进程，等真实 exit 再让 registry 移除；同 key 的下一轮会等待并重建。
+- 二进制指纹变化：空闲连接先 close，等旧进程退出再起新进程；忙连接继续服务当前回合。
+
+不变量：同一连接同一时刻最多一个子进程；`onDisposed` 只在真实退出后发生。
+
+模型：`CodexConnection.tla`。
+
+## 7. Codex 回合槽位
+
+`connection.activeTurns` 是 thread 的唯一回合槽位。运行时不会拒绝第二个 `turn/start`，而是把输入并入当前回合，所以槽位必须由 Hermit 守住。
+
+- `claimThread` / `startTurn` 原子占用；`endTurn` 释放。
+- 正常 `turn/completed`：先 `endTurn` 再发 `turn_end`，让下一轮立即接管。
+- 硬停：运行时有回合在飞时，先发 `turn/interrupt`，槽位保持占用；等 completion 到达；超时则在同一个同步收尾块里 `endTurn` → `turn_end` → 关闭连接（销毁回合），外部观察不到中间态。
+- `turn/start` 已发出但结果未知（超时/非 RPC 拒绝）：不本地释放槽位，关闭连接后收尾。
+- 运行时明确拒绝 `turn/start`（`CodexRpcError`）：没有回合，安全释放。
+
+不变量：运行时回合活着 ⇒ 槽位被占用；`turn_end` 不得早于槽位可安全释放。
+
+模型：`CodexTurnSlot.tla`。
+
+## 8. 外部写入者
+
+`claude/session-registry` 从 CLI 注册表/tty 探测得出会话是否正被外部进程持有：`idle | busy/held`。
+
+- 所有本地启动路径统一在 `RunManager.start()` 检查 `isExternallyHolding`，`dispatchNext()` 再检查一次；Hub 的直接发送仍保留更具体的来源提示。
+- 外部进程可以在本地运行中途自行开始；Hermit 只能保证自己不在已知外部持有时启动，不能锁住外部 CLI。
+- 外部回合的完成由 `ExternalTurnTracker` 从 transcript 推断：busy→idle、turn_duration、fallback、3 秒确认；不是 Hermit 的运行状态。
+
+不变量：已知外部持有时，Hermit 不启动同会话运行。
+
+模型：`ExternalWriter.tla`。
+
+## 9. 侧边提问
+
+`SideQuestionManager` 是独立于 `RunManager` 的 Claude 进程：`persistSession: false`、无工具、一轮结束。
+
+- `idle | asking`（按 session 计）。
+- 开始前检查同会话没有主运行；`RunManager.start()` 反向检查没有侧边提问（返回 `session_side_question_busy`，与主运行占用的 `session_busy` 分开），队列派发同样检查。
+- 单轮无工具的提问最多等 5 分钟；超时 abort SDK 查询并返回 `side_question_timeout`，`finally` 释放会话，避免卡住的提问永久占用会话。
+- 侧边提问结束后 Hub 触发队列补派。
+- 侧边提问不支持的后端在入口返回 `side_question_unsupported`。
+
+不变量：同一会话不能同时有主运行和侧边提问，也不能有两个侧边提问。
+
+模型：`RunLifecycle.tla` 的 `side`。
+
+## 10. 终端归属
+
+终端归创建它的 `{deviceId, viewId}`，状态由 `TerminalEntry` 表达：
+
+- `running = true` + 有 attach 的 view。
+- view 最后一个 socket 断开 → 宽限计时；超时 `terminateByView`。
+- 无 attach 30 分钟 → idle kill。
+- 关闭 tab → `terminal_terminate`（owner 校验后删除并回收进程组）。
+- 设备 key 撤销 → 关闭该设备 socket、清 view 计时、`terminateByDevice`；其他设备不受影响。
+
+不变量：活终端的 owner 设备必须有效；活终端要么有连接，要么处于宽限计时；owner 不会在存活期间改写。
+
+模型：`TerminalOwnership.tla`（穷举通过，无已知缺口）。
+
+## 11. WebSocket、视图与设备
+
+- 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。
+- 可见且正在看某会话的窗口决定 turn_end 是否产生未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
+- 设备撤销：先关闭该设备所有 socket，再中止其发起的运行、删除其排队消息；其他设备保留。
+- 配对码：`none | live | consumed/expired/locked`；一次性、5 分钟、10 次错误上限、按来源限流；公开入口还需要 QR 里的 secret。流程是 `verify(consume=false) → addDevice → consume`。
+
+不变量：一个配对码最多产生一个设备；撤销后该设备不能再打开终端或发送。
+
+## 12. 持久状态
+
+- `app-state`：整文件 read-modify-write 走文件锁；`clearUnreadIfMatches` 只清窗口看到的那一个标记，避免清掉重连期间的新未读。
+- 外部回合未读：`unreadAt` 与 `waitingAck` / `waitingEpisode` 按 episode 去重；ack 过的等待不再通知。
+- 实例声明：`server.json` 是状态目录/端口的唯一声明；启动先探测已有实例，再 sweep 孤儿进程。极小窗口内两个进程同时 claim 的竞态没有加锁，属于已知边界。

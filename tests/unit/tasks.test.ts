@@ -64,6 +64,25 @@ test('a live running record outranks a transcript row with no run id', () => {
   assert.equal(merged[0]?.summary, undefined);
 });
 
+test('an explicit stop receipt outranks a live shell record that missed it', () => {
+  // A local_bash task has no run id. Once the transcript records its stop
+  // (the model used TaskStop, and the level frame never followed), the row
+  // must not keep saying "running" in the panel.
+  const merged = mergeTasks(
+    [task({ taskId: 'a', startedAt: '2026-01-01T10:00:00.000Z' })],
+    [
+      task({
+        taskId: 'a',
+        status: 'stopped',
+        startedAt: '2026-01-01T10:00:00.000Z',
+        endedAt: '2026-01-01T10:05:00.000Z',
+      }),
+    ],
+  );
+  assert.equal(merged[0]?.status, 'stopped');
+  assert.equal(merged[0]?.endedAt, '2026-01-01T10:05:00.000Z');
+});
+
 test('a stale terminal transcript row does not end a resumed run', () => {
   const merged = mergeTasks(
     [

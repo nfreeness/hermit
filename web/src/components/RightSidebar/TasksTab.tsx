@@ -27,6 +27,8 @@ export function TasksTab({
   sessionId,
   runId,
   tasks,
+  /** The list is the last known inventory; the runtime could not be asked. */
+  stale,
   agents,
   loading,
   version,
@@ -43,6 +45,8 @@ export function TasksTab({
   sessionId: string | null;
   runId: string | null;
   tasks: BackgroundTaskInfo[];
+  /** Those tasks are a memory of the last run, not a live read. */
+  stale?: boolean;
   /** The session's agents, fetched once by the app so the chat can share them. */
   agents: SubagentInfo[];
   loading: boolean;
@@ -171,6 +175,9 @@ export function TasksTab({
 
   return (
     <div className="rsb-pane process-pane">
+      {stale && visible.length > 0 && (
+        <p className="process-note">{t`这些任务来自上次运行，可能已结束；是否仍在运行以运行时为准。`}</p>
+      )}
       {loading && visible.length === 0 ? (
         <div className="empty-hint">{t`加载任务…`}</div>
       ) : visible.length === 0 ? (

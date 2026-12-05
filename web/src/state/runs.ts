@@ -3,11 +3,11 @@ import type {
   BackgroundTaskInfo,
   Block,
   ContextUsage,
-  EffortLevel,
   GoalState,
   ImageRef,
   Item,
   ModelInfo,
+  NoticeLevel,
   PendingPermission,
   PendingQuestion,
   PermissionMode,
@@ -20,7 +20,9 @@ import type {
 } from '@hermit/protocol';
 import { settleRunningTasks, runningTaskCount } from '../utils/tasks.ts';
 import { awaitsModelResponse, latestStep } from '../utils/tools.ts';
+import { backendOf, capabilityKey } from '../utils/backend.ts';
 import { serverNowIso } from './serverClock.ts';
+import { isLocalRow } from './transcriptPage';
 import { t } from '@lingui/core/macro';
 
 export function queueKey(sessionId: string | null, runId?: string | null): string | null {
@@ -29,7 +31,7 @@ export function queueKey(sessionId: string | null, runId?: string | null): strin
   return null;
 }
 
-interface RunView {
+export interface RunView {
   runId: string;
   sessionId: string | null;
   cwd: string;
@@ -53,7 +55,7 @@ interface RunView {
   /** While in plan, the mode the plan is layered on. */
   planBaseMode?: PermissionMode | null;
   model?: string;
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /**
    * This run replaced a prompt in the transcript. While it is live (and for a
    * short time after), the client trims the old branch at this row.
@@ -126,7 +128,7 @@ function baseRun(input: {
   permissionMode?: PermissionMode;
   planBaseMode?: PermissionMode | null;
   model?: string;
-  effort?: EffortLevel | null;
+  effort?: string | null;
   editFrom?: string;
   editFromAt?: string;
   local?: boolean;
@@ -221,19 +223,55 @@ function addNotice(run: RunView, text: string, level: 'info' | 'success' | 'warn
   };
 }
 
+interface LocalNotice {
+  text: string;
+  level: NoticeLevel;
+  code?: ServerErrorCode;
+  detail?: string;
+}
+
+/**
+ * Append a notice the transcript will never carry. The window folds it in
+ * (`keepRunNotices`) before the run is dropped, so it outlives the turn; the
+ * same failure arriving twice (a mid-turn `error`, then `turn_end`) is kept
+ * once.
+ */
+export function appendLocalNotice(run: RunView, notice: LocalNotice): RunView {
+  const seen = run.items.some(
+    (item) => isLocalRow(item) && item.level === notice.level && item.text === notice.text && item.code === notice.code,
+  );
+  if (seen) return run;
+  return {
+    ...run,
+    items: [
+      ...run.items,
+      {
+        kind: 'notice',
+        id: `notice-${run.runId}-${run.items.length}-${Date.now()}`,
+        timestamp: serverNowIso(),
+        local: true,
+        ...notice,
+      },
+    ],
+  };
+}
+
 function applyRunEvent(run: RunView, message: ServerMsg): RunView {
   switch (message.type) {
     case 'user_item': {
-      if (run.items.some((item) => item.id === message.item.id)) return run;
       // A message into the run is either a new turn or a steer into the one
-      // already running; the server names the turn and its clock.
-      return {
+      // already running; the server names the turn and its clock. The prompt
+      // this window sent is already on screen, but this echo is the first
+      // event that carries the turn's origin — keep its clock fields instead
+      // of dropping the whole event with the duplicate row.
+      const known = run.items.some((item) => item.id === message.item.id);
+      const next: RunView = {
         ...run,
         paused: false,
         ...(message.turnStartedAt ? { turnStartedAt: Date.parse(message.turnStartedAt) } : {}),
         ...(message.turnActiveMs !== undefined ? { turnActiveMs: message.turnActiveMs, turnActiveAt: Date.now() } : {}),
-        items: [...run.items, message.item],
       };
+      return known ? next : { ...next, items: [...run.items, message.item] };
     }
     case 'assistant_started': {
       if (run.items.some((item) => item.id === message.itemId)) return run;
@@ -321,6 +359,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
           {
             requestId: message.requestId,
             runId: message.runId,
+            backend: backendOf(message.backend),
             toolName: message.toolName,
             toolUseId: message.toolUseId,
             input: message.input,
@@ -469,7 +508,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
     case 'turn_end': {
       // The process is gone; keep the task list so the panel can still say what
       // ran and how it ended. A task the server never settled is stopped here.
-      return {
+      const settled: RunView = {
         ...settleBlocks(run),
         status: 'idle',
         ended: true,
@@ -491,9 +530,10 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
           : {}),
         ...(message.sessionId ? { sessionId: message.sessionId } : {}),
       };
+      return settled;
     }
     case 'error': {
-      return {
+      const failed: RunView = {
         ...run,
         ...(run.ended
           ? {
@@ -502,21 +542,15 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
               ...(message.detail ? { errorDetail: message.detail } : {}),
             }
           : {}),
-        items: [
-          ...run.items,
-          {
-            kind: 'notice',
-            id: `error-${Date.now()}-${run.items.length}`,
-            timestamp: serverNowIso(),
-            // Keep the server text and its code: the notice translates at
-            // render time, so it follows a language switch.
-            text: message.message,
-            ...(message.code ? { code: message.code } : {}),
-            ...(message.detail ? { detail: message.detail } : {}),
-            level: 'error',
-          },
-        ],
       };
+      // Keep the server text and its code: the notice translates at render
+      // time, so it follows a language switch.
+      return appendLocalNotice(failed, {
+        text: message.message,
+        level: 'error',
+        ...(message.code ? { code: message.code } : {}),
+        ...(message.detail ? { detail: message.detail } : {}),
+      });
     }
     default:
       return run;
@@ -596,7 +630,7 @@ type RunsAction =
       permissionMode: PermissionMode;
       planBaseMode?: PermissionMode | null;
       model?: string;
-      effort?: EffortLevel | null;
+      effort?: string | null;
       editFrom?: string;
       editFromAt?: string;
     }
@@ -613,6 +647,41 @@ function ensureRun(state: RunsState, runId: string, message?: ServerMsg): RunVie
   return baseRun({ runId, sessionId, cwd, status: 'running' });
 }
 
+/**
+ * Keep at most one ended run per session: the one that just settled. It is the
+ * newest live tail and may still carry an edit anchor, while earlier ended runs
+ * only duplicate rows the transcript already has.
+ */
+export function pruneSettledRuns(
+  runs: Record<string, RunView>,
+  order: string[],
+  sessionId: string,
+  keepRunId: string,
+): { runs: Record<string, RunView>; order: string[] } {
+  const dropped = new Set<string>();
+  for (const id of order) {
+    if (id === keepRunId) continue;
+    const run = runs[id];
+    if (run?.sessionId === sessionId && run.ended) dropped.add(id);
+  }
+  if (dropped.size === 0) return { runs, order };
+  const kept = { ...runs };
+  for (const id of dropped) delete kept[id];
+  return { runs: kept, order: order.filter((id) => !dropped.has(id)) };
+}
+
+/**
+ * Whether a run must outlive the server's snapshot. A failed turn's reason
+ * lives only on the run (`TurnMeta`), and a client-only notice has no
+ * transcript row yet when its session was in the background at `turn_end`.
+ * A run that never got a session has nothing to show: its prompt was restored
+ * to the composer when it failed, so the snapshot expiry deletes it.
+ */
+export function keepRunAfterSnapshot(run: RunView): boolean {
+  if (!run.sessionId) return false;
+  if (run.error) return true;
+  return run.items.some((item) => isLocalRow(item));
+}
 export function runsReducer(state: RunsState, action: RunsAction): RunsState {
   switch (action.type) {
     case 'hello': {
@@ -644,10 +713,12 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       }
       const goals = { ...state.goals };
       const contexts = { ...state.contexts };
-      for (const run of Object.values(runs)) {
-        if (run.sessionId && state.goals[run.sessionId] === undefined) {
-          goals[run.sessionId] = null;
-        }
+      for (const snapshot of action.message.runs) {
+        // Absent goal = the server has no record; keep whatever a live
+        // `goal_update` already taught this window. An explicit null is a
+        // known clear and must stop the transcript fallback.
+        if (!snapshot.sessionId || !Object.hasOwn(snapshot, 'goal')) continue;
+        goals[snapshot.sessionId] = snapshot.goal ?? null;
       }
       const queues: Record<string, QueueState> = {};
       for (const queue of action.message.queues ?? []) {
@@ -725,13 +796,13 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       if (message.type === 'models_update') {
         return {
           ...state,
-          models: { ...state.models, [message.cwd]: message.models },
+          models: { ...state.models, [capabilityKey(message.backend, message.cwd)]: message.models },
         };
       }
       if (message.type === 'commands_update') {
         return {
           ...state,
-          commands: { ...state.commands, [message.cwd]: message.commands },
+          commands: { ...state.commands, [capabilityKey(message.backend, message.cwd)]: message.commands },
         };
       }
       if (message.type === 'queue_state') {
@@ -781,7 +852,8 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         return { ...state, runs, order, goals, contexts };
       }
       if (message.type === 'run_removed') {
-        if (!state.runs[message.runId]) return state;
+        const kept = state.runs[message.runId];
+        if (!kept || keepRunAfterSnapshot(kept)) return state;
         const runs = { ...state.runs };
         delete runs[message.runId];
         return {
@@ -823,11 +895,21 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
           interrupted = { ...state.interrupted };
           delete interrupted[next.sessionId];
         }
+        const runs = { ...state.runs, [runId]: next };
+        const order = existed ? state.order : [...state.order, runId];
+        // The newest ended run still supplies the live tail and an edit anchor
+        // until the transcript catches up. Runs before it only duplicate rows
+        // the server already has, and a window left open for days would keep
+        // every turn's items in memory.
+        const settled =
+          message.type === 'turn_end' && next.ended && next.sessionId
+            ? pruneSettledRuns(runs, order, next.sessionId, runId)
+            : { runs, order };
         return {
           ...state,
           interrupted,
-          runs: { ...state.runs, [runId]: next },
-          order: existed ? state.order : [...state.order, runId],
+          runs: settled.runs,
+          order: settled.order,
         };
       }
       return state;
@@ -1263,7 +1345,7 @@ export function mergeItems(detail: Item[], live: Item[], options: { userDedupe?:
   return merged;
 }
 
-export interface EditAnchor {
+interface EditAnchor {
   runId: string;
   editFrom: string;
   editFromAt?: string;

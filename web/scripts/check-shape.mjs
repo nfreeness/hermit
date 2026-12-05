@@ -20,12 +20,9 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const stylesDir = path.join(here, '..', 'src', 'styles');
-const files = [
-  path.join(here, '..', 'src', 'styles.css'),
-  ...readdirSync(stylesDir)
-    .filter((name) => name.endsWith('.css') && !name.startsWith('tokens.'))
-    .map((name) => path.join(stylesDir, name)),
-];
+const files = readdirSync(stylesDir)
+  .filter((name) => name.endsWith('.css') && !name.startsWith('tokens.'))
+  .map((name) => path.join(stylesDir, name));
 
 const ROLE_VALUES = [
   'var(--radius-control)',

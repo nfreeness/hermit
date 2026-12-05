@@ -12,7 +12,7 @@ export interface SearchRange {
 }
 
 /** A pathological query must not turn into one scan per character. */
-export const MAX_SEARCH_TERMS = 8;
+const MAX_SEARCH_TERMS = 8;
 
 /** Largest page the API will return in one response. */
 export const MAX_SEARCH_PAGE_SIZE = 200;

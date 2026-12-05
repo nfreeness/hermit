@@ -118,7 +118,7 @@ function spawnDetached(command: string, args: string[], windowsVerbatimArguments
 }
 
 /** One host command: the executable and the arguments it receives. */
-export interface SystemCommand {
+interface SystemCommand {
   command: string;
   args: string[];
   /**

@@ -1,0 +1,88 @@
+[
+  {
+    "mode": "subscription",
+    "subscriptionType": "max",
+    "available": true,
+    "rows": [
+      {
+        "id": "five_hour",
+        "group": "session",
+        "percent": 76,
+        "resetsAt": "2026-02-01T03:00:00.000Z",
+        "severity": "warning",
+        "isActive": true
+      },
+      {
+        "id": "seven_day",
+        "group": "weekly",
+        "percent": 12.5,
+        "resetsAt": "2026-02-07T00:00:00.000Z",
+        "severity": "normal",
+        "isActive": false
+      },
+      {
+        "id": "seven_day_opus",
+        "group": "weekly",
+        "percent": 100,
+        "resetsAt": "2026-02-07T00:00:00.000Z",
+        "severity": "critical",
+        "isActive": false
+      },
+      {
+        "id": "model_scoped",
+        "group": "weekly",
+        "percent": 96,
+        "resetsAt": null,
+        "severity": "critical",
+        "isActive": false,
+        "scopeModel": "Opus"
+      },
+      {
+        "id": "model_scoped",
+        "group": "weekly",
+        "percent": 40,
+        "resetsAt": "2026-02-03T00:00:00.000Z",
+        "severity": "normal",
+        "isActive": false,
+        "scopeModel": "Sonnet"
+      }
+    ],
+    "extraUsage": {
+      "isEnabled": true,
+      "monthlyLimit": 2000,
+      "usedCredits": 120.5,
+      "utilization": 6.025,
+      "currency": "USD"
+    }
+  },
+  {
+    "mode": "api",
+    "subscriptionType": null,
+    "available": false,
+    "rows": [],
+    "extraUsage": null
+  },
+  {
+    "mode": "unknown",
+    "subscriptionType": null,
+    "available": false,
+    "rows": [],
+    "extraUsage": null
+  },
+  {
+    "mode": "api",
+    "subscriptionType": null,
+    "available": true,
+    "rows": [
+      {
+        "id": "five_hour",
+        "group": "session",
+        "percent": 0,
+        "resetsAt": "2026-01-31T20:00:00.000Z",
+        "severity": "normal",
+        "isActive": false
+      }
+    ],
+    "extraUsage": null
+  }
+]

@@ -227,27 +227,219 @@ object ServerCheck {
 }
 
 object Origins {
-    /** The port the browser would put in `location.origin` for this address. */
+    /** Dev builds may reach a LAN server over HTTP; prod release stays HTTPS-only. */
+    val allowHttp: Boolean
+        get() = BuildConfig.DEBUG || BuildConfig.HERMIT_DEV
+
+    private data class ParsedOrigin(val scheme: String, val host: String, val port: Int?)
+
+    /**
+     * The port the browser would put in `location.origin` for this address.
+     * Shares [parse] with [normalizeOrigin] so an IPv6 target cannot be read
+     * with a different port than the one pairing and the WebView use.
+     */
     fun effectivePort(origin: String): Int {
-        val uri = Uri.parse(origin)
-        if (uri.port != -1) return uri.port
-        return if (uri.scheme?.lowercase() == "http") 80 else 443
+        val parsed = parse(origin) ?: return 443
+        return parsed.port ?: defaultPort(parsed.scheme)
     }
 
-    /** Turns user input into `scheme://host[:port]`, or null when it is not a server address. */
-    fun normalizeOrigin(input: String, allowHttp: Boolean): String? {
-        var raw = input.trim()
-        if (raw.isEmpty()) return null
-        if (!raw.contains("://")) raw = "https://$raw"
-        val uri = Uri.parse(raw)
-        val scheme = uri.scheme?.lowercase() ?: return null
-        if (scheme != "https" && !(allowHttp && scheme == "http")) return null
-        if (uri.userInfo != null) return null
-        val host = uri.host ?: return null
-        if (host.isBlank()) return null
-        val port = if (uri.port == -1) "" else ":${uri.port}"
-        return "$scheme://$host$port"
+    /**
+     * Turns user input into `scheme://host[:port]`, or null when it is not a
+     * server address. The host is re-serialized and must equal its canonical
+     * form: a page origin that only "looks" equivalent would never match
+     * `location.origin`, and a token must not be sent to a different host.
+     */
+    fun normalizeOrigin(input: String, allowHttp: Boolean = Origins.allowHttp): String? {
+        val parsed = parse(input, allowHttp) ?: return null
+        val host = if (parsed.host.contains(':')) "[${parsed.host}]" else parsed.host
+        val port = parsed.port?.let { ":$it" } ?: ""
+        return "${parsed.scheme}://$host$port"
     }
+
+    /** Whether [uri] is the same origin as the normalized [origin] string. */
+    fun matches(origin: String, uri: Uri): Boolean {
+        val parsed = parse(origin) ?: return false
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != parsed.scheme) return false
+        val canonical = canonicalHost(uri.host ?: return false) ?: return false
+        if (canonical != parsed.host) return false
+        val port = uri.port.takeIf { it != -1 } ?: defaultPort(scheme)
+        return port == (parsed.port ?: defaultPort(parsed.scheme))
+    }
+
+    /**
+     * Parses the authority ourselves instead of asking `Uri`: the platform
+     * parser is lenient and can turn a bare IPv6 literal such as `fd7a::1`
+     * into host `fd7a`, which would silently send the pair request to another
+     * host. A bare IPv6 literal or a malformed authority is rejected.
+     */
+    private fun parse(input: String, allowHttp: Boolean = Origins.allowHttp): ParsedOrigin? {
+        val raw = input.trim()
+        val separator = raw.indexOf("://")
+        if (separator <= 0) return null
+        val scheme = raw.substring(0, separator).lowercase()
+        if (scheme != "https" && !(allowHttp && scheme == "http")) return null
+        val rest = raw.substring(separator + 3)
+        val authorityEnd = rest.indexOfFirst { it == '/' || it == '?' || it == '#' }
+        val authority = if (authorityEnd < 0) rest else rest.substring(0, authorityEnd)
+        if (authority.isEmpty()) return null
+        // Userinfo and percent-encoded hosts are not server addresses. The
+        // check runs on the raw authority, before any decoding.
+        if (authority.contains('@') || authority.contains('%')) return null
+
+        val host: String
+        val port: Int?
+        if (authority.startsWith("[")) {
+            val close = authority.indexOf(']')
+            if (close <= 1) return null
+            val suffix = authority.substring(close + 1)
+            if (suffix.isNotEmpty() && !suffix.startsWith(":")) return null
+            val inner = authority.substring(1, close)
+            if (!inner.contains(':')) return null
+            host = canonicalHost(inner) ?: return null
+            port = if (suffix.isEmpty()) null else parsePort(suffix.substring(1)) ?: return null
+        } else {
+            val colon = authority.lastIndexOf(':')
+            if (colon >= 0) {
+                // Two or more colons without brackets is a bare IPv6 literal.
+                if (authority.indexOf(':') != colon) return null
+                host = canonicalHost(authority.substring(0, colon)) ?: return null
+                port = parsePort(authority.substring(colon + 1)) ?: return null
+            } else {
+                host = canonicalHost(authority) ?: return null
+                port = null
+            }
+        }
+        return ParsedOrigin(scheme, host, port?.takeIf { it != defaultPort(scheme) })
+    }
+
+    private fun parsePort(raw: String): Int? {
+        if (raw.isEmpty() || raw.length > 5 || raw.any { it !in '0'..'9' }) return null
+        return raw.toIntOrNull()?.takeIf { it in 1..65535 }
+    }
+
+    /**
+     * WHATWG host serialization, strict form: the result must equal the input,
+     * so only canonical IPv6 literals and plain ASCII hostnames are accepted.
+     */
+    fun canonicalHost(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        if (value.any { it.code > 0x7f } || value.contains('%')) return null
+        val host = value.lowercase()
+        if (host.contains(':')) {
+            val inner = if (host.startsWith("[") && host.endsWith("]")) {
+                host.substring(1, host.length - 1)
+            } else {
+                host
+            }
+            if (inner.startsWith("[") || inner.endsWith("]")) return null
+            val groups = parseIpv6(inner) ?: return null
+            return serializeIpv6(groups).takeIf { it == inner }
+        }
+        if (host.startsWith("[") || host.endsWith("]")) return null
+        if (parseIpv4Strict(host) != null) return host
+        // WHATWG's "ends in a number": a host whose last label is numeric (or
+        // hexadecimal) is parsed as IPv4, so accepting it as a name would
+        // disagree with `location.origin`.
+        val numeric = if (host.endsWith(".")) host.dropLast(1) else host
+        val last = numeric.substringAfterLast('.')
+        if (last.isNotEmpty() &&
+            (last.all { it in '0'..'9' } || last.startsWith("0x"))
+        ) {
+            return null
+        }
+        if (!HOSTNAME.matches(host)) return null
+        return host
+    }
+
+    private val HOSTNAME = Regex(
+        "^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*\\.?$",
+    )
+
+    private fun parseIpv4Strict(host: String): Int? {
+        if (host.endsWith(".")) return null
+        val parts = host.split('.')
+        if (parts.size != 4) return null
+        var value = 0
+        for (part in parts) {
+            if (part.isEmpty() || part.length > 3) return null
+            if (part.length > 1 && part.startsWith("0")) return null
+            if (part.any { it !in '0'..'9' }) return null
+            val octet = part.toInt()
+            if (octet !in 0..255) return null
+            value = (value shl 8) or octet
+        }
+        return value
+    }
+
+    private fun parseIpv6(input: String): IntArray? {
+        val doubleColon = input.indexOf("::")
+        if (doubleColon >= 0 && input.indexOf("::", doubleColon + 1) >= 0) return null
+        val head: List<String>
+        val tail: List<String>
+        if (doubleColon >= 0) {
+            head = splitIpv6(input.substring(0, doubleColon))
+            tail = splitIpv6(input.substring(doubleColon + 2))
+        } else {
+            head = splitIpv6(input)
+            tail = emptyList()
+        }
+        val headGroups = ipv6Groups(head, allowIpv4 = doubleColon < 0) ?: return null
+        val tailGroups = ipv6Groups(tail, allowIpv4 = true) ?: return null
+        if (doubleColon < 0) {
+            return headGroups.takeIf { it.size == 8 }?.toIntArray()
+        }
+        val zeros = 8 - headGroups.size - tailGroups.size
+        if (zeros < 1) return null
+        return (headGroups + List(zeros) { 0 } + tailGroups).toIntArray()
+    }
+
+    private fun splitIpv6(part: String): List<String> =
+        if (part.isEmpty()) emptyList() else part.split(':')
+
+    private fun ipv6Groups(parts: List<String>, allowIpv4: Boolean): List<Int>? {
+        if (parts.isEmpty()) return emptyList()
+        val groups = mutableListOf<Int>()
+        for ((index, part) in parts.withIndex()) {
+            if (allowIpv4 && index == parts.lastIndex && part.contains('.')) {
+                val value = parseIpv4Strict(part) ?: return null
+                groups.add((value ushr 16) and 0xffff)
+                groups.add(value and 0xffff)
+            } else {
+                if (part.isEmpty() || part.length > 4) return null
+                if (part.any { it !in "0123456789abcdef" }) return null
+                groups.add(part.toInt(16))
+            }
+        }
+        return groups
+    }
+
+    private fun serializeIpv6(groups: IntArray): String {
+        var bestStart = -1
+        var bestLength = 0
+        var index = 0
+        while (index < groups.size) {
+            if (groups[index] != 0) {
+                index++
+                continue
+            }
+            val start = index
+            while (index < groups.size && groups[index] == 0) index++
+            val length = index - start
+            if (length >= 2 && length > bestLength) {
+                bestStart = start
+                bestLength = length
+            }
+        }
+        val hex = { value: Int -> Integer.toHexString(value) }
+        if (bestStart < 0) return groups.joinToString(":") { hex(it) }
+        val before = (0 until bestStart).joinToString(":") { hex(groups[it]) }
+        val after = (bestStart + bestLength until groups.size).joinToString(":") { hex(groups[it]) }
+        return "$before::$after"
+    }
+
+    private fun defaultPort(scheme: String) = if (scheme == "http") 80 else 443
 
     /** Reads the existing `/pair?code=NNNNNN` QR/link; no second format. */
     fun parsePairTarget(input: String, allowHttp: Boolean): PairTarget? {

@@ -8,11 +8,13 @@
  */
 import { statSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { parentPort } from 'node:worker_threads';
 import type { CostStatus } from '@hermit/protocol';
 import { SERVER_TIME_ZONE } from '../time.js';
 import { getPricingFingerprint, reloadPricingIfChanged } from './pricing.js';
-import { SOURCES } from './sources/index.js';
+import { SOURCES, sourceById } from './sources/index.js';
+import type { UsageSource } from './types.js';
 import { DB_PATH, SCHEMA_VERSION, allFiles, fileRow, getMeta, openWriter, setMeta } from './store/schema.js';
 import {
   applyFileFacts,
@@ -28,7 +30,8 @@ import type { ParseOptions, SourceFileRef } from './types.js';
 import { scanInPool, shutdownScanPool } from './worker-pool.js';
 import { errorMessage } from '../coded-error.js';
 
-const PARSE_VERSION = 1;
+// A source's `schemaVersion` replaces the old global parse version: one
+// adapter's projection change must not invalidate every other harness.
 const ROLLUP_VERSION = 1;
 /** Roll the sessions parsed so far while the rest of the history is still parsing. */
 const ROLLUP_EVERY = 20;
@@ -59,6 +62,7 @@ const status: CostStatus = {
   lastError: null,
   pricing: { stale: false, version: '' },
   db: { schemaVersion: SCHEMA_VERSION, rollupSeq: 0, sizeBytes: 0 },
+  sources: [],
 };
 
 let running = false;
@@ -70,6 +74,34 @@ let pricingActive = false;
 let pricingResumeChecked = false;
 let lastStatusAt = 0;
 let watchdog: NodeJS.Timeout | null = null;
+/** Per-source discovery counts, refreshed on every pass. */
+const sourceFiles = new Map<string, { files: number; unreadable: number; retained: number }>();
+/** Files still queued (including in-flight ones) per source. */
+const sourcePending = new Map<string, number>();
+const sourceErrors = new Map<string, { code: string; message: string }>();
+
+function addPending(source: string, delta: number): void {
+  const next = Math.max(0, (sourcePending.get(source) ?? 0) + delta);
+  sourcePending.set(source, next);
+}
+
+function refreshSourceStatus(): void {
+  status.sources = SOURCES.map((source) => {
+    const counts = sourceFiles.get(source.id) ?? { files: 0, unreadable: 0, retained: 0 };
+    const pending = sourcePending.get(source.id) ?? 0;
+    return {
+      id: source.id,
+      label: source.label,
+      billing: source.capabilities.billing,
+      files: counts.files,
+      indexedFiles: Math.max(0, counts.files - pending),
+      pendingFiles: pending,
+      unreadableFiles: counts.unreadable,
+      retainedFiles: counts.retained,
+      lastError: sourceErrors.get(source.id) ?? null,
+    };
+  });
+}
 
 function post(message: IndexerToMain): void {
   parentPort?.postMessage(message);
@@ -95,6 +127,7 @@ function postStatus(force = false): void {
   if (!force && now - lastStatusAt < 100) return;
   lastStatusAt = now;
   refreshDbStatus();
+  refreshSourceStatus();
   status.updatedAt = new Date().toISOString();
   post({ type: 'status', status: { ...status } });
 }
@@ -107,7 +140,7 @@ function failure(error: unknown): void {
   postStatus(true);
 }
 
-function statRef(filePath: string, conversationId?: string): SourceFileRef | null {
+function statRef(filePath: string, conversationId?: string, format?: SourceFileRef['format']): SourceFileRef | null {
   try {
     const stat = statSync(filePath, { bigint: true });
     return {
@@ -117,33 +150,54 @@ function statRef(filePath: string, conversationId?: string): SourceFileRef | nul
       ino: stat.ino.toString(),
       size: Number(stat.size),
       ...(conversationId ? { conversationId } : {}),
+      ...(format ? { format } : {}),
     };
   } catch {
     return null;
   }
 }
 
-function changed(row: ReturnType<typeof allFiles>[number] | undefined, file: SourceFileRef): boolean {
+/**
+ * The thread a file belongs to, independent of packing and of the directory it
+ * was moved to. Archiving replaces a rollout with a `.jsonl.zst` copy under
+ * `archived_sessions/`; the file name keeps the thread, even though a child's
+ * ledger row is keyed by its parent conversation.
+ */
+function threadKey(file: string): string {
+  const lower = file.toLowerCase();
+  for (const suffix of ['.zst', '.zstd', '.gz']) {
+    if (lower.endsWith(suffix)) return path.basename(file.slice(0, -suffix.length));
+  }
+  return path.basename(file);
+}
+
+function changed(
+  row: ReturnType<typeof allFiles>[number] | undefined,
+  file: SourceFileRef,
+  source: UsageSource,
+): boolean {
   if (!row) return true;
   return (
     row.mtime_ms !== Math.round(file.mtimeMs) ||
     row.ctime_ms !== Math.round(file.ctimeMs ?? 0) ||
     row.size !== file.size ||
     (file.ino !== undefined && row.ino !== file.ino) ||
-    row.parser_version !== PARSE_VERSION
+    row.parser_version !== source.schemaVersion
   );
 }
 
 /**
  * Resume only when the stored bytes are still the file's prefix. A different
- * inode, a shorter file, a parser bump or a changed prefix means the old rows
- * cannot be trusted as the first half of the new file.
+ * inode, a shorter file, a parser bump, a packed file or a changed prefix
+ * means the old rows cannot be trusted as the first half of the new file.
  */
 function resumeOptions(
   row: ReturnType<typeof allFiles>[number] | undefined,
   file: SourceFileRef,
+  source: UsageSource,
 ): ParseOptions | undefined {
-  if (!row || row.parser_version !== PARSE_VERSION) return undefined;
+  if (!row || row.parser_version !== source.schemaVersion) return undefined;
+  if (source.reading !== 'line' || (file.format ?? 'plain') !== 'plain') return undefined;
   if (!row.ino || !file.ino || row.ino !== file.ino) return undefined;
   if (row.parsed_offset <= 0 || !row.prefix_hash) return undefined;
   if (file.size < row.parsed_offset) return undefined;
@@ -156,8 +210,11 @@ function resumeOptions(
 
 async function inPool(sourceId: string, file: SourceFileRef, options?: ParseOptions) {
   try {
-    return await scanInPool(sourceId, file, options);
-  } catch {
+    const batch = await scanInPool(sourceId, file, options);
+    sourceErrors.delete(sourceId);
+    return batch;
+  } catch (error) {
+    sourceErrors.set(sourceId, { code: 'costs_source_parse_failed', message: errorMessage(error) });
     return null;
   }
 }
@@ -280,22 +337,41 @@ function discoverChanges(): DiscoveryPass {
   const pending: Pending[] = [];
   const removed: DiscoveryPass['removed'] = [];
   let total = 0;
+  sourceFiles.clear();
   for (const source of SOURCES) {
     const discovery = source.discover();
     status.lastDiscoveryAt = new Date().toISOString();
     if (discovery.complete) status.lastCompleteDiscoveryAt = status.lastDiscoveryAt;
     const seen = new Set<string>();
+    const retained = new Set(discovery.retainedFileNames ?? []);
+    const unreadable = new Set((discovery.unreadable ?? []).map((file) => threadKey(file.path)));
+    sourceFiles.set(source.id, {
+      files: discovery.files.length,
+      unreadable: discovery.unreadable?.length ?? 0,
+      retained: retained.size,
+    });
     const known = allFiles(db).filter((row) => row.source === source.id);
     const knownByPath = new Map(known.map((row) => [row.path, row]));
     for (const file of discovery.files) {
       seen.add(file.path);
       total += 1;
       const row = knownByPath.get(file.path);
-      if (changed(row, file)) pending.push({ source: source.id, file, options: resumeOptions(row, file) });
+      if (changed(row, file, source)) {
+        pending.push({ source: source.id, file, options: resumeOptions(row, file, source) });
+      }
     }
     if (discovery.complete) {
       for (const row of known) {
-        if (!seen.has(row.path)) removed.push({ source: source.id, path: row.path });
+        // A retained name is a thread the source still keeps in a form this
+        // reader cannot open (a damaged archive): its file is gone from the
+        // listing but the conversation was not deleted. An unreadable path is
+        // the same situation for one file: keep its facts instead of treating
+        // a permission error as a deletion. The name, not the conversation id,
+        // is what the archive keeps: a child's facts are keyed by its parent,
+        // so the two ids legitimately differ.
+        if (!seen.has(row.path) && !retained.has(path.basename(row.path)) && !unreadable.has(threadKey(row.path))) {
+          removed.push({ source: source.id, path: row.path });
+        }
       }
     }
   }
@@ -320,11 +396,15 @@ async function sync(): Promise<void> {
 
     const pass = discoverChanges();
     const { pending, total } = pass;
-    for (const item of pass.removed) removeFileFacts(db, item.source, item.path);
+    // A removed path is handled after the parse pass: a plain rollout replaced
+    // by a compressed copy must not lose its facts before the replacement has
+    // been read successfully.
 
     status.files.total = total;
     status.files.pending = pending.length;
     status.files.indexed = Math.max(0, total - pending.length);
+    sourcePending.clear();
+    for (const item of pending) addPending(item.source, 1);
     setPendingRange(pending);
     postStatus(true);
 
@@ -333,11 +413,26 @@ async function sync(): Promise<void> {
     const interimTarget = pricingSnapshot().target;
     const limit = Math.max(1, Math.min(4, Math.floor((os.availableParallelism?.() ?? 4) / 2)));
     const remaining = new Set<Pending>(pending);
+    const failed = new Set<string>();
     let processed = 0;
     await mapLimit(pending, limit, async (item) => {
+      const source = sourceById(item.source);
+      if (!source) {
+        remaining.delete(item);
+        addPending(item.source, -1);
+        return;
+      }
       const batch = await inPool(item.source, item.file, item.options);
-      if (batch) {
-        const after = statRef(item.file.path, item.file.conversationId);
+      if (batch && batch.conversations.length > 1) {
+        // The ledger keys one file to one conversation. Refuse the batch
+        // instead of writing the first fact and silently dropping the rest.
+        sourceErrors.set(item.source, {
+          code: 'costs_source_multiple_conversations',
+          message: 'a source file produced more than one conversation',
+        });
+        failed.add(`${item.source}|${threadKey(item.file.path)}`);
+      } else if (batch) {
+        const after = statRef(item.file.path, item.file.conversationId, item.file.format);
         const previous = fileRow(db, item.source, item.file.path);
         if (batch.resumed === true && item.options && previous) {
           appendFileFacts(
@@ -345,24 +440,28 @@ async function sync(): Promise<void> {
             item.source,
             item.file,
             batch,
-            PARSE_VERSION,
+            source.schemaVersion,
             item.options.eventBase ?? 0,
             interimTarget,
             ROLLUP_VERSION,
           );
         } else {
-          applyFileFacts(db, item.source, item.file, batch, PARSE_VERSION);
+          applyFileFacts(db, item.source, item.file, batch, source.schemaVersion);
         }
         // The file grew while it was being parsed: commit this snapshot and
         // queue the newer bytes instead of losing them. `mapLimit` reads the
         // array length on each iteration, so the retry joins this same pass.
-        if (after && changed(fileRow(db, item.source, item.file.path), after)) {
+        if (after && changed(fileRow(db, item.source, item.file.path), after, source)) {
           const stored = fileRow(db, item.source, item.file.path);
-          const retry = { source: item.source, file: after, options: resumeOptions(stored, after) };
+          const retry = { source: item.source, file: after, options: resumeOptions(stored, after, source) };
           pending.push(retry);
           remaining.add(retry);
+          addPending(item.source, 1);
         }
         remaining.delete(item);
+        addPending(item.source, -1);
+      } else {
+        failed.add(`${item.source}|${threadKey(item.file.path)}`);
       }
       // A file that failed to parse keeps its previous facts and stays in
       // `remaining`: the next watchdog pass retries it, and coverage must not
@@ -376,6 +475,14 @@ async function sync(): Promise<void> {
       if (processed % ROLLUP_EVERY === 0) await rollupDirty(interimTarget);
       postStatus();
     });
+
+    // Only drop an old path once its replacement has not failed. A plain
+    // rollout archived to `.jsonl.zst` keeps its facts until the compressed
+    // copy has actually been read.
+    for (const item of pass.removed) {
+      if (failed.has(`${item.source}|${threadKey(item.path)}`)) continue;
+      removeFileFacts(db, item.source, item.path);
+    }
 
     const snapshot = pricingSnapshot();
     await rollupDirty(snapshot.target);

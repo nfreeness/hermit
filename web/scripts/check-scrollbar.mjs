@@ -31,7 +31,6 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const srcDir = path.join(here, '..', 'src');
 const stylesDir = path.join(srcDir, 'styles');
-const rootStyles = path.join(srcDir, 'styles.css');
 /* Walk every stylesheet under src, so a new CSS file cannot bypass the policy. */
 function cssFiles(dir) {
   return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
@@ -44,7 +43,6 @@ const files = cssFiles(srcDir);
 /* Keep policy files keyed by their path relative to styles/, so a nested or
    component CSS file cannot impersonate `menus.css` by basename. */
 function fileKey(file) {
-  if (file === rootStyles) return 'styles.css';
   const rel = path.relative(stylesDir, file);
   return rel.startsWith('..') ? path.relative(srcDir, file) : rel;
 }
@@ -186,20 +184,20 @@ if (!gutter) {
 }
 
 for (const prop of ['width', 'height']) {
-  const bar = at('ui.css', '*::-webkit-scrollbar', prop);
+  const bar = at('scroll-area.css', '*::-webkit-scrollbar', prop);
   const fallback = `var(--scrollbar-gutter-width, ${CONTENT_GUTTER})`;
   if (!bar) {
-    fail(`ui.css: *::-webkit-scrollbar { ${prop} } is missing`);
+    fail(`scroll-area.css: *::-webkit-scrollbar { ${prop} } is missing`);
   } else if (bar.value !== fallback) {
-    fail(`ui.css:${bar.line}: *::-webkit-scrollbar ${prop} must be ${fallback}, got ${bar.value}`);
+    fail(`scroll-area.css:${bar.line}: *::-webkit-scrollbar ${prop} must be ${fallback}, got ${bar.value}`);
   }
 }
 
 if (
-  !at('ui.css', '*::-webkit-scrollbar-thumb', 'border') &&
-  !at('ui.css', '*::-webkit-scrollbar-thumb', 'border-width')
+  !at('scroll-area.css', '*::-webkit-scrollbar-thumb', 'border') &&
+  !at('scroll-area.css', '*::-webkit-scrollbar-thumb', 'border-width')
 ) {
-  fail('ui.css: *::-webkit-scrollbar-thumb has no border; the 2px transparent edge defines the thumb width');
+  fail('scroll-area.css: *::-webkit-scrollbar-thumb has no border; the 2px transparent edge defines the thumb width');
 }
 
 /* 3. The sidebar shares the global gutter and never grows a thumb override. */
@@ -229,7 +227,7 @@ if (sidebarThumb.length > 0) {
 
 /* 4. The slim 8px tier stays at 8px gutter with the same 2px edge. */
 const slimBars = [
-  ['ui.css', 'textarea::-webkit-scrollbar'],
+  ['scroll-area.css', 'textarea::-webkit-scrollbar'],
   ['scroll-area.css', '.hm-scroll-sm::-webkit-scrollbar'],
 ];
 for (const [file, selector] of slimBars) {
@@ -347,7 +345,7 @@ if (errors.length > 0) {
   for (const error of errors) console.error(`  ${error}`);
   console.error(
     '\nScrollbars share one edge contract: 2px transparent edge on both sides, 6px thumb in the content gutter (4px in the slim one). ' +
-      'See web/src/styles/ui.css and docs/CSS-ARCHITECTURE.md.',
+      'See web/src/styles/scroll-area.css and docs/CSS-ARCHITECTURE.md.',
   );
   process.exit(1);
 }

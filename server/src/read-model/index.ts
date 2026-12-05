@@ -2,10 +2,18 @@ import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import type { IndexStatus } from '@hermit/protocol';
 import { CONFIG_FILE } from '../config.js';
-import { findSessionFile, sessionScan, sessionsRootReadable } from '../claude/parser.js';
+import {
+  anyRootReadable,
+  backendOfSession,
+  findTranscriptFile,
+  readModelProfileFor,
+  scanTranscripts,
+  type ScannedTranscript,
+} from '../agent/registry.js';
 import { clearWorktreeCache } from '../claude/worktree-root.js';
 import { indexInPool, poolSize, poolDisabled } from '../costs/worker-pool.js';
 import { buildPersisted, loadPersisted, savePersisted } from './persist.js';
+import { forgetAppendCursor, noteParsedSize } from './freshness.js';
 import { getSnapshot, knownProjectPaths, replaceSnapshot, resetSnapshot, type ReadModelSession } from './model.js';
 
 /**
@@ -81,12 +89,13 @@ function inUnreadableDir(file: string | undefined, dirs: Set<string>): boolean {
 
 type UnreadableDirsSource = () => Set<string> | null;
 
-/** One scan per failure batch; `null` means the root itself is unreadable. */
+/** One scan per failure batch; `null` means every backend root is unreadable. */
 function makeUnreadableDirsSource(): UnreadableDirsSource {
   let value: Set<string> | null | undefined;
   return () => {
     if (value === undefined) {
-      value = sessionsRootReadable() ? sessionScan().unreadableDirs : null;
+      const scan = scanTranscripts();
+      value = scan.readable ? scan.unreadableDirs : null;
     }
     return value;
   };
@@ -98,7 +107,7 @@ function makeUnreadableDirsSource(): UnreadableDirsSource {
  * remove a session.
  */
 function canRemoveMissing(file: string, source?: UnreadableDirsSource): boolean {
-  const dirs = source ? source() : sessionsRootReadable() ? sessionScan().unreadableDirs : null;
+  const dirs = source ? source() : scanTranscripts().unreadableDirs;
   return dirs !== null && !inUnreadableDir(file, dirs);
 }
 
@@ -128,15 +137,6 @@ function summarySignature(session: ReadModelSession | undefined): string {
 }
 
 /* -------------------------------- status --------------------------------- */
-
-/**
- * Whether the projection currently lists a session. A live run's transcript
- * writes are otherwise ignored by the watcher; this is the one query that can
- * tell "the sidebar has nothing to show yet" from "nothing changed".
- */
-export function hasListedSession(id: string): boolean {
-  return getSnapshot().sessions.has(id);
-}
 
 export function readModelStatus(): IndexStatus {
   return {
@@ -222,6 +222,7 @@ async function persistNow(): Promise<void> {
 function removeSession(id: string): boolean {
   pendingText.delete(id);
   abandoned.delete(id);
+  forgetAppendCursor(id);
   // A retry can exist without a snapshot row (the first parse never
   // succeeded); remove it before the row check or it stays in `pending`.
   const retry = retries.get(id);
@@ -299,7 +300,7 @@ function scanVisiblePaths(): Set<string> {
  */
 function refreshVisibility(): boolean {
   const visible = knownProjectPaths();
-  const rootReadable = sessionsRootReadable();
+  const rootReadable = anyRootReadable();
   let changed = false;
   for (const [id, session] of getSnapshot().sessions) {
     if (session.units && !visible.has(session.summary.projectPath)) {
@@ -338,11 +339,14 @@ function refreshVisibility(): boolean {
 /* ------------------------------- indexing -------------------------------- */
 
 async function indexFile(
-  entry: { file: string; id: string; mtimeMs: number; size: number },
+  entry: ScannedTranscript,
   collectText: boolean,
   unreadable?: UnreadableDirsSource,
 ): Promise<boolean> {
   const key = fileKey(entry.mtimeMs, entry.size);
+  // The watcher starts judging appends from the bytes this scan saw, whether
+  // or not this attempt parses them; a failed parse is retried in full anyway.
+  noteParsedSize(entry.id, entry.file, entry.size);
   // The same bytes already failed six times; a reconcile must not retry them.
   if (abandoned.get(entry.id) === key) return false;
   const existing = getSnapshot().sessions.get(entry.id);
@@ -365,6 +369,7 @@ async function indexFile(
       file: entry.file,
       sessionId: entry.id,
       collectText,
+      profile: readModelProfileFor(entry.backend),
     });
   } catch {
     if (!existsSync(entry.file) && canRemoveMissing(entry.file, unreadable)) {
@@ -382,6 +387,14 @@ async function indexFile(
   clearRetry(entry.id);
   degraded = false;
 
+  if (result.subagent) {
+    // A child thread is not a conversation of its own; its parent's subagent
+    // provider serves it. Remember the bytes so reconcile does not re-parse
+    // it until the file changes.
+    ignored.set(entry.id, key);
+    return removeSession(entry.id);
+  }
+
   if (result.summary.messageCount === 0 || !result.substantive) {
     // Command-only transcripts are not conversations; remember the key so a
     // reconcile does not re-parse them until the file changes.
@@ -394,6 +407,7 @@ async function indexFile(
   const units = result.units ?? (previous?.key === key ? previous.units : undefined);
   const next: ReadModelSession = {
     id: entry.id,
+    backend: entry.backend,
     file: entry.file,
     key,
     summary: result.summary,
@@ -438,7 +452,7 @@ async function flushDirty(): Promise<void> {
       next += 1;
       if (index >= entries.length) return;
       const [id, hinted] = entries[index]!;
-      const file = hinted ?? getSnapshot().sessions.get(id)?.file ?? findSessionFile(id) ?? null;
+      const file = hinted ?? getSnapshot().sessions.get(id)?.file ?? findTranscriptFile(id) ?? null;
       if (!file) {
         removeSession(id);
         continue;
@@ -455,7 +469,12 @@ async function flushDirty(): Promise<void> {
       // not collect text for a project the config may hide; refreshVisibility
       // queues it for Pass 2 if it turns out visible.
       const collectText = existing ? visible.has(existing.summary.projectPath) || existing.units !== undefined : false;
-      await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size }, collectText, unreadable);
+      const backend = existing?.backend ?? backendOfSession(id);
+      if (!backend) {
+        removeSession(id);
+        continue;
+      }
+      await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend }, collectText, unreadable);
     }
   };
   await Promise.all(Array.from({ length: workers }, work));
@@ -511,7 +530,13 @@ function startTextPass(): Promise<void> {
           textIndexed += 1;
           continue;
         }
-        await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size }, true, unreadable);
+        const backend = getSnapshot().sessions.get(id)?.backend ?? backendOfSession(id);
+        if (!backend) {
+          pendingText.delete(id);
+          textIndexed += 1;
+          continue;
+        }
+        await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend }, true, unreadable);
         textIndexed += 1;
       }
     };
@@ -547,9 +572,11 @@ async function runPass1(): Promise<void> {
   clearWorktreeCache();
   try {
     // A missing or unreadable root is not an empty corpus: serving an empty
-    // list because the disk is unavailable would look like data loss.
-    const readable = sessionsRootReadable();
-    const scan = readable ? sessionScan() : { files: [], unreadableDirs: new Set<string>() };
+    // list because the disk is unavailable would look like data loss. Each
+    // backend is judged on its own root, so one missing CLI does not delete
+    // the other's conversations.
+    const scan = scanTranscripts();
+    const readable = scan.readable;
     const files = scan.files;
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
     if (readable) {
@@ -595,6 +622,9 @@ async function runPass1(): Promise<void> {
       for (const id of preexisting) {
         if (seen.has(id)) continue;
         const session = getSnapshot().sessions.get(id);
+        // A backend whose root was unreadable during this pass gives no
+        // evidence about its sessions.
+        if (session && !scan.readableBackends.has(session.backend)) continue;
         if (inUnreadableDir(session?.file, scan.unreadableDirs)) continue;
         removeSession(id);
       }
@@ -627,8 +657,8 @@ async function reconcile(): Promise<void> {
   // checkout until the next full rebuild.
   clearWorktreeCache();
   if (building) return;
-  if (!sessionsRootReadable()) return;
-  const scan = sessionScan();
+  const scan = scanTranscripts();
+  if (!scan.readable) return;
   const files = scan.files;
   const byId = new Map(files.map((entry) => [entry.id, entry]));
   const preexisting = [...getSnapshot().sessions.keys()];
@@ -639,7 +669,9 @@ async function reconcile(): Promise<void> {
     if (!session) continue;
     const entry = byId.get(id);
     if (!entry) {
-      // An unreadable project directory is not an empty one.
+      // An unreadable project directory — or a backend root that could not be
+      // listed — is not an empty one.
+      if (!scan.readableBackends.has(session.backend)) continue;
       if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
       if (removeSession(id)) changed = true;
       continue;
@@ -735,13 +767,14 @@ function installPersisted(): void {
   // must not be treated as "every file is gone". One scan also keeps this
   // linear instead of running a full corpus walk per stale row.
   let repaired = false;
-  if (sessionsRootReadable()) {
-    const scan = sessionScan();
+  {
+    const scan = scanTranscripts();
     const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
     for (const [id, session] of snapshot.sessions) {
       if (existsSync(session.file)) continue;
       // `existsSync` is false under an unreadable project directory too; that
       // is an outage, not evidence the session was deleted.
+      if (!scan.readableBackends.has(session.backend)) continue;
       if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
       const entry = byId.get(id);
       if (entry) {
@@ -890,9 +923,4 @@ export function __abandonedForTests(id: string): string | undefined {
 /** Test hook: lower the backoff so real timers run quickly. */
 export function __setRetryBaseForTests(ms: number): void {
   retryBaseMs = ms;
-}
-
-/** Test hook: attempts recorded for an id (also while its timer is pending). */
-export function __retryAttemptsForTests(id: string): number {
-  return retries.get(id)?.attempts ?? 0;
 }

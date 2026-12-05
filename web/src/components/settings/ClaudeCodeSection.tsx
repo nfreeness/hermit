@@ -638,12 +638,12 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                           ? t`命令行`
                           : SCOPES.find((item) => item.id === source)?.label;
                     // An unset switch still has a native default. Show it instead of
-                    // rendering every absent key as off; a default the CLI decides
-                    // per account/plan/install stays indeterminate.
+                    // rendering every absent key as off. A default the CLI decides
+                    // per account/plan/install cannot be shown as on or off, so it
+                    // stays off and the badge says the key is unset.
                     const unset = own === undefined && inherited === undefined;
                     const defaultState = field.type === 'switch' ? switchDefault(field) : 'off';
                     const showDefault = field.type === 'switch' && unset && !blocked;
-                    const indeterminate = showDefault && defaultState === 'dynamic';
                     const checked = value === true || (unset && defaultState === 'on');
                     const badge = managed
                       ? t`仅托管`
@@ -709,7 +709,6 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                             {field.type === 'switch' && (
                               <Switch
                                 checked={checked}
-                                indeterminate={indeterminate}
                                 label={field.label}
                                 onChange={(next) => commitField(field, next)}
                               />
@@ -1020,7 +1019,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
       <div className="settings-hint">
         <InfoIcon size={14} />
         <span>
-          {t`修改只写入当前范围；清空即恢复其他范围的值。保存前会校验格式，写坏会立即恢复；运行中的会话从下一轮生效。`}
+          {t`修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。`}
         </span>
       </div>
 

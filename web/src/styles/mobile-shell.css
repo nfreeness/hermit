@@ -233,7 +233,7 @@
   overflow: hidden;
   color: var(--text-primary);
   font-size: calc(17px * var(--ui-scale));
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.2;
   letter-spacing: -0.01em;
   text-align: center;
@@ -428,6 +428,28 @@
 
 .mobile-head-btn.active {
   color: var(--accent);
+}
+
+/* A dropdown standing in for a header button (the extensions runtime): the
+   trigger keeps the 44px tap target and drops the form-field border, so the
+   header reads as one row of controls. */
+.mobile-root-head .select-trigger.is-icon-only {
+  width: 44px;
+  height: 44px;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-circle);
+  background: transparent;
+  color: var(--text-primary);
+}
+
+.mobile-root-head .select-trigger.is-icon-only:hover {
+  background: transparent;
+}
+
+.mobile-root-head .select-trigger.is-icon-only[aria-expanded='true'] {
+  background: var(--surface-hover);
 }
 
 .mobile-nav-title {
@@ -704,6 +726,58 @@
   min-width: 0;
 }
 
+/* One icon column for both lines: the runtime mark sits on the title line and
+   the draft mark, when present, on the preview line. Both text lines then start
+   at the same left edge, under the project name. The desktop rule that pulls the
+   runtime mark into the project icon column must not run here: the phone row's
+   18px inset already is that column, so a negative margin clips the mark. */
+.mobile-sessions-page .project-sessions .session-row:has(.engine-mark) .session-engine-slot {
+  margin-left: 0;
+  margin-right: 0;
+}
+
+.mobile-sessions-page .session-row:has(.session-mark),
+.mobile-sessions-page .session-row-wrap.renaming:has(.session-mark) {
+  display: grid;
+  /* 15px matches the runtime mark and the project row's folder box; the
+     narrower gap gives back the 3px the wider column took, so the title keeps
+     its left edge. */
+  grid-template-columns: 15px minmax(0, 1fr);
+  grid-template-rows: auto auto;
+  column-gap: 9px;
+  row-gap: 4px;
+  align-content: center;
+  align-items: stretch;
+}
+
+.mobile-sessions-page .session-mark {
+  display: flex;
+  align-items: center;
+  align-self: center;
+}
+
+.mobile-sessions-page .session-mark-engine {
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.mobile-sessions-page .session-mark-draft {
+  grid-column: 1;
+  grid-row: 2;
+}
+
+.mobile-sessions-page .session-row > .session-main,
+.mobile-sessions-page .session-row-wrap.renaming > .session-main {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.mobile-sessions-page .session-row > .session-sub,
+.mobile-sessions-page .session-row-wrap.renaming > .session-sub {
+  grid-column: 2;
+  grid-row: 2;
+}
+
 .mobile-sessions-page .session-title {
   flex: 1;
   min-width: 0;
@@ -887,6 +961,23 @@
 .mobile-settings-index {
   display: flex;
   flex-direction: column;
+}
+
+.mobile-settings-group {
+  display: flex;
+  flex-direction: column;
+}
+
+/* Space between groups where the desktop nav has its own group gap. */
+.mobile-settings-group + .mobile-settings-group {
+  margin-top: 22px;
+}
+
+.mobile-settings-group-label {
+  padding: 0 2px 6px;
+  color: var(--text-tertiary);
+  font-size: calc(13px * var(--ui-scale));
+  font-weight: 500;
 }
 
 .mobile-settings-row {
@@ -1276,11 +1367,19 @@
 }
 
 /* One filter row: the date button owns the periods and the day boundary, the
-   project picker is the scope. Nothing here scrolls sideways. */
+   project picker is the scope, and the runtime filter sits beside them. The
+   date keeps its content width; the two pickers share what is left. */
 .mobile-costs-filters {
   display: flex;
+  flex-wrap: nowrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+}
+
+.mobile-costs-source-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .mobile-costs-range {
@@ -1312,7 +1411,25 @@
   width: 100%;
   height: 44px;
   justify-content: space-between;
-  font-size: max(15px, var(--text-sm));
+  font-size: max(14px, var(--text-sm));
+}
+
+/* The runtime filter shares the first row with the date and the project:
+   three controls fit once the two pickers take equal halves of the rest. */
+.mobile-costs-source {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.mobile-costs-source .ui-select {
+  width: 100%;
+}
+
+.mobile-costs-source .select-trigger {
+  width: 100%;
+  height: 44px;
+  justify-content: space-between;
+  font-size: max(14px, var(--text-sm));
 }
 
 /* The one number the page exists for. */
@@ -1332,12 +1449,12 @@
 .mobile-costs-hero-label {
   color: var(--text-tertiary);
   font-size: 13px;
-  font-weight: 560;
+  font-weight: 500;
 }
 
 .mobile-costs-hero-value {
   font-size: calc(32px * var(--ui-scale));
-  font-weight: 650;
+  font-weight: 600;
   line-height: 1.1;
   letter-spacing: -0.02em;
   font-variant-numeric: tabular-nums;
@@ -1585,26 +1702,24 @@
   gap: 3px;
 }
 
+/* The harness mark leads the title, so the title still starts the line the
+   eye scans while the runtime stays visible without a second text tag. */
+.mobile-costs-page .costs-list-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
 .mobile-costs-page .costs-list-title {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   font-size: calc(15.5px * var(--ui-scale));
-  font-weight: 520;
+  font-weight: 600;
   line-height: 1.35;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* A model name can run long and still carries status tags; wrapping the row
-   keeps the tags readable instead of clipping them into an ellipsis. */
-.mobile-costs-page .costs-list-title-tags {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: 4px 6px;
-  overflow: visible;
-  text-overflow: clip;
-  white-space: normal;
 }
 
 .mobile-costs-page .costs-list-meta {
@@ -1628,7 +1743,7 @@
 
 .mobile-costs-page .costs-list-side b {
   font-size: 15px;
-  font-weight: 560;
+  font-weight: 600;
 }
 
 .mobile-costs-page .costs-list-side small {
@@ -1707,14 +1822,41 @@
   font-size: 13px;
 }
 
-.mobile-costs-loading {
+/* The first scan's placeholder, in the phone's own order: one big number,
+   three facts, then the sections the answer will paint. */
+.mobile-costs-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.mobile-costs-skeleton-sections {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.mobile-costs-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.mobile-costs-skeleton-list > div {
   display: flex;
   align-items: center;
-  justify-content: center;
-  gap: 8px;
-  min-height: 140px;
-  color: var(--text-tertiary);
-  font-size: 13px;
+  gap: 10px;
+}
+
+/* The middle bar takes the width the name and the value leave, as the
+   desktop list does. */
+.mobile-costs-skeleton-list > div > .hm-skeleton:nth-child(2) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.mobile-costs-skeleton-list > div > .hm-skeleton:last-child {
+  margin-left: auto;
 }
 
 /* ------------------------------- sheets ---------------------------------- */

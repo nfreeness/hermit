@@ -12,6 +12,7 @@ Status: accepted (2026-11-18)
 - 会话创建时把解析结果固化为 binding：`prompt-bindings/<sessionId>.json`；custom/append 正文按 SHA-256 存 `prompt-blobs/<hash>.txt`。
 - 已有会话只走「调用方 binding → 会话 binding → absent」，不回落新会话默认；只有 draft 使用 `config.json` 的 `defaultSystemPromptIds`。
 - 默认仍是 `claude_code` preset，由 CLI 按模型渲染，Hermit 不维护副本；`none` 表示不传 `systemPrompt`。
+- 内置项与默认按会话后端区分：Claude 是 `claude_code` / `none`，Codex 是 `runtime_default`（不覆盖运行时自带指令），不把 Claude 的 preset 安到 Codex 上。binding 记录解析时的真实后端；早期写成 `backend: 'claude-code'` 的绑定仍可安全读取。
 - fork 前先校验源 binding 的 blob 可解析；损坏的 binding 可通过 `DELETE /api/sessions/:id/system-prompt-binding` 清除。
 
 ## 考虑过的方案

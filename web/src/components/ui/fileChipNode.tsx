@@ -2,13 +2,13 @@
 
 import type { ReactNode } from 'react';
 import { DecoratorNode, type LexicalNode, type NodeKey, type SerializedLexicalNode, type Spread } from 'lexical';
+import { fileMentionLabel, formatFileMention, type FileMentionKind } from '@hermit/protocol/file-mention';
 import { FileIcon, FolderIcon } from '../Icons';
 import { Tip } from './Tooltip';
-import { fileMentionLabel, fileMentionToken, type FileMentionKind } from '../../utils/fileMention';
 
 export type FileChipKind = FileMentionKind;
 
-export type SerializedFileChipNode = Spread<{ path: string; kind: FileChipKind }, SerializedLexicalNode>;
+type SerializedFileChipNode = Spread<{ path: string; kind: FileChipKind }, SerializedLexicalNode>;
 
 /**
  * A completed `@` file or folder mention, shown as one atomic reference.
@@ -73,17 +73,23 @@ export class FileChipNode extends DecoratorNode<ReactNode> {
     return true;
   }
 
+  /**
+   * A chip is a text atom, not a selectable node: Lexical turns a
+   * keyboard-selected decorator into a node selection, and the next arrow key
+   * then jumps to the start of the preceding text instead of its end. Keeping
+   * the caret in text keeps left/right navigation ordinary.
+   */
   isKeyboardSelectable(): boolean {
-    return true;
+    return false;
   }
 
   /** The wire form is what text operations and copy serialize. */
   getTextContent(): string {
-    return fileMentionToken(this.__path, this.__kind);
+    return formatFileMention(this.__path, this.__kind);
   }
 
   getToken(): string {
-    return fileMentionToken(this.__path, this.__kind);
+    return formatFileMention(this.__path, this.__kind);
   }
 }
 

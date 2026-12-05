@@ -307,6 +307,14 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.09)"
   },
+  "switch-on-bg": {
+    "$type": "color",
+    "$value": "#0169cc"
+  },
+  "switch-on-fg": {
+    "$type": "color",
+    "$value": "#ffffff"
+  },
   "syntax-comment": {
     "$type": "color",
     "$value": "#8b8b83"

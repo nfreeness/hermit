@@ -5,14 +5,35 @@ import type { SearchRange } from './search.js';
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' | 'dontAsk' | 'auto';
 
 /**
- * Reasoning effort Claude Code accepts. `max` is session-only: the CLI never
- * writes it to a settings file, so Hermit keeps it in its own state.
+ * Reasoning effort is the runtime's own vocabulary, not a shared enum: each
+ * model catalog lists the levels it accepts (Codex reports `ultra` / `none`
+ * for some models, Claude Code has its own five). The wire type is therefore
+ * an open token; `EFFORT_LEVELS` remains Claude Code's known set, used for the
+ * account-level preference and as a display fallback.
+ *
+ * `max` is session-only for Claude Code: the CLI never writes it to a settings
+ * file, so Hermit keeps it in its own state.
  */
 export const EFFORT_LEVELS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 
-export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+/**
+ * Display order for levels Hermit knows. A runtime's own list order wins where
+ * it reports one; this only orders a union assembled from several models and
+ * resolves "nearest level" previews. Unknown levels follow in encounter order.
+ */
+export const EFFORT_LEVEL_ORDER = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 
+export type EffortLevel = string;
+
+const EFFORT_TOKEN_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+
+/** Any runtime effort token; narrowing to one runtime's set is separate. */
 export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === 'string' && EFFORT_TOKEN_RE.test(value);
+}
+
+/** A level Claude Code's SDK and settings accept. */
+export function isKnownEffortLevel(value: unknown): value is (typeof EFFORT_LEVELS)[number] {
   return typeof value === 'string' && (EFFORT_LEVELS as readonly string[]).includes(value);
 }
 
@@ -50,18 +71,46 @@ export interface ContextUsage {
   contextAt?: string;
 }
 
+/**
+ * One reasoning level a model declares. `id` is sent to the harness as-is;
+ * Hermit does not interpret it. `label` is the harness's own display text and
+ * is not translated. The list is ordered: the picker shows it in this order.
+ */
+export interface EffortOption {
+  id: string;
+  label?: string;
+  description?: string;
+}
+
 export interface ModelInfo {
   value: string;
   displayName: string;
   description?: string;
   resolvedModel?: string;
+  /**
+   * Ordered levels this model declares. An empty array means the model has no
+   * effort levels; absent means the runtime did not report them.
+   */
+  efforts?: EffortOption[];
+  /** The model's own default level; absent means the first entry of `efforts`. */
+  defaultEffort?: string;
+  /** @deprecated Use `efforts`; kept for clients that predate it. */
   supportsEffort?: boolean;
-  /** Levels the CLI reports for this model; unknown models commonly report all five. */
+  /**
+   * @deprecated Use `efforts`; kept for clients that predate it. Levels the CLI
+   * reports for this model, filtered to Hermit's known set.
+   */
   supportedEffortLevels?: EffortLevel[];
   supportsAdaptiveThinking?: boolean;
   supportsFastMode?: boolean;
   supportsAutoMode?: boolean;
 }
+
+/** Who executes a command: a server action, the runtime, or the client. */
+export type CommandExecution = 'server' | 'runtime' | 'client';
+
+/** Where a runtime allows a command to appear. */
+export type CommandAvailability = 'palette' | 'terminal-only' | 'hidden';
 
 export interface SlashCommandInfo {
   name: string;
@@ -70,6 +119,15 @@ export interface SlashCommandInfo {
   description?: string;
   argumentHint?: string;
   source?: string;
+  /** Who executes it; absent means the runtime did not declare it. */
+  execution?: CommandExecution;
+  /**
+   * Where the runtime allows it. `terminal-only` entries never enter the
+   * palette; Hermit keeps no hand-written hidden list.
+   */
+  availability?: CommandAvailability;
+  /** The product feature this command depends on; refused without it. */
+  requires?: BackendFeature;
 }
 
 export interface AgentInfo {
@@ -170,7 +228,102 @@ export type SessionActivity =
   | { kind: 'thinking'; text: string }
   | { kind: 'reply'; text: string };
 
-export type AgentBackend = 'claude-code';
+/**
+ * 已知的运行时。这是编译期清单，注册表决定当前进程真正驱动哪些运行时；
+ * 默认值、提示词绑定和偏好校验都从这里取值，避免同一份后端列表在多处维护。
+ */
+export const AGENT_BACKENDS = ['claude-code', 'codex'] as const;
+
+/**
+ * The agent runtime a conversation runs on. A session is bound to one backend
+ * for its whole life: its transcript format, resume semantics and permission
+ * model belong to that backend, so switching means starting a new session.
+ */
+export type AgentBackend = (typeof AGENT_BACKENDS)[number];
+
+/**
+ * The runtimes this build ships an adapter for. The protocol boundary uses the
+ * open `RuntimeId`; this closed union is only for internal assembly, defaults
+ * and legacy records, and it never drives a web branch.
+ */
+export const BUILTIN_RUNTIMES = AGENT_BACKENDS;
+
+export type BuiltinRuntime = AgentBackend;
+
+/**
+ * 后端真正用来开关产品入口的能力位。
+ *
+ * 只有同时满足两件事的能力才在这里出现：UI 或服务端按它决定是否显示、
+ * 是否拒绝一个入口；声明它的后端有对应的实现入口。每个能力位的消费点与
+ * 实现位置登记在 `server/src/agent/feature-contract.ts`，契约测试会核对
+ * 声明与实现，避免清单再次变成没人读的愿望列表。
+ *
+ * 读侧形状（token、上下文用量、recap、标题）、由运行时能力列表驱动的选择器
+ * （模型、推理档、slash 命令、图片）以及事件驱动的界面（提问卡、计划卡、
+ * 后台任务）没有入口开关，不声明能力位；它们的契约在协议类型与对应实现里。
+ */
+export const BACKEND_FEATURES = [
+  /**
+   * 计划批准由客户端交接：服务端把已批准的计划转成下一回合的提示词，
+   * 客户端负责切出计划模式并把提示词作为普通一轮发送。
+   */
+  'planHandoff',
+  'goal', // 目标
+  'compact', // 上下文压缩
+  'fork', // 分叉
+  'editResend', // 编辑重发
+  'rename', // 改名
+  'delete', // 删除
+  'archive', // 归档
+  /**
+   * 提问卡的「和助手讨论」：拒绝提问时把已选答案一并交回运行时。
+   * 不声明的运行时仍能显示提问卡，但拒绝只表示放弃，已选内容不会送达，
+   * 所以该行不能出现。
+   */
+  'questionChat',
+  'sideQuestion', // 侧问
+  'extensions', // 扩展
+] as const;
+
+export type BackendFeature = (typeof BACKEND_FEATURES)[number];
+
+export function isBackendFeature(value: unknown): value is BackendFeature {
+  return typeof value === 'string' && (BACKEND_FEATURES as readonly string[]).includes(value);
+}
+
+/**
+ * A runtime the server can drive, for the backend picker.
+ *
+ * `available` is about this machine, not the build: a registered backend whose
+ * CLI is missing still lists (so an existing conversation of that backend opens
+ * and explains itself) but cannot start a new turn.
+ *
+ * @deprecated The contract target is `RuntimeInfo` in `harness.ts`. This row
+ * stays as the `/api/backends` wire name during the compatibility window and
+ * gains fields in place; it is not a second backends model.
+ */
+export interface AgentBackendInfo {
+  backend: AgentBackend;
+  available: boolean;
+  /**
+   * The permission modes this runtime can actually run. The composer offers
+   * only these; a session keeps its own backend's list for life.
+   */
+  permissionModes: PermissionMode[];
+  /** 这个后端实际具备的产品能力。 */
+  features: BackendFeature[];
+  /**
+   * 这个后端声明的内置系统提示词，按展示顺序；第一个是新会话的默认。
+   * 每个 id 的含义由该后端的 prompt 映射决定，客户端只按 id 显示与筛选。
+   */
+  builtinPromptIds: string[];
+  /**
+   * What this runtime accepts as input. The client reads the declaration
+   * instead of branching on the runtime name; absent means the legacy Claude
+   * Code baseline (an older server).
+   */
+  input?: import('./harness.js').InputProfile;
+}
 
 export type PromptKind = 'preset' | 'none' | 'custom' | 'append';
 
@@ -208,6 +361,12 @@ export interface SessionSummary {
   id: string;
   projectId: string;
   projectPath: string;
+  /**
+   * The agent runtime that owns this transcript. Absent means Claude Code: a
+   * projection persisted before Hermit could read more than one backend keeps
+   * its meaning, and every new record sets it explicitly.
+   */
+  backend?: AgentBackend;
   title: string;
   createdAt: string | null;
   /**
@@ -224,13 +383,13 @@ export interface SessionSummary {
    * observation (external session, old state); `null` means the model sends no
    * effort parameter.
    */
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /**
    * Hermit's session choice. Absent means this is not a Hermit-managed session
    * or no choice was recorded; `null` means the user chose not to override the
    * CLI.
    */
-  preferredEffort?: EffortLevel | null;
+  preferredEffort?: string | null;
   /**
    * The system prompt fixed when the session was created. Absent for sessions
    * Hermit did not bind (old or external sessions); an explicit "minimal"
@@ -452,7 +611,19 @@ export interface TurnFileDiff {
  * transcript items share it.
  */
 export interface TurnInfo {
+  /**
+   * The UI turn id: the id Hermit minted for the prompt (`turnUuid`). Live
+   * events and the transcript both name a turn by this id, so the client can
+   * merge them without knowing the runtime. A harness whose runtime mints its
+   * own turn id aliases it here and keeps the native one in `nativeId`.
+   */
   id: string;
+  /**
+   * The runtime's own turn id when it differs from `id`. Runtime operations
+   * that cut or fork at a turn (edit-and-resend, message-level fork) take this
+   * id; it is never used for grouping or display.
+   */
+  nativeId?: string;
   startedAt: string | null;
   endedAt: string | null;
   /** Native `turn_duration.durationMs` when the turn is finished. */
@@ -487,6 +658,12 @@ export interface PlanItem {
 export interface Plan {
   scope: string;
   items: PlanItem[];
+  /**
+   * The runtime's own plan text when the plan arrived as markdown. The client
+   * hands this to plan approval untouched: re-numbering already-numbered steps
+   * would send `1. 1. …` to the next turn.
+   */
+  markdown?: string;
 }
 
 /**
@@ -504,7 +681,16 @@ export type Item =
       images?: ImageRef[];
       /** parentUuid of this row; used to resume just before editing this prompt. */
       parentId?: string;
-      /** The turn this item belongs to (see TurnInfo). */
+      /**
+       * The turn this prompt opened, for a runtime that can only cut at a turn
+       * boundary. Only the first user item of a turn carries it: a prompt
+       * steered into the same turn cannot be cut without also dropping that
+       * turn's earlier input. This is the runtime's native turn id, not the UI
+       * `turnId`; a runtime with a message chain leaves it unset and uses
+       * `parentId`.
+       */
+      editTurnId?: string;
+      /** The UI turn id this item belongs to (see `TurnInfo.id`). */
       turnId?: string;
     }
   | {
@@ -535,6 +721,11 @@ export type Item =
       code?: ServerErrorCode | NoticeCode;
       detail?: string;
       turnId?: string;
+      /**
+       * Client-only row: the server never writes this id, so the timeline has
+       * to keep it when the live run that carries it is dropped.
+       */
+      local?: true;
     }
   | {
       kind: 'compact';
@@ -633,6 +824,12 @@ export interface SessionDetail {
    */
   tasks?: BackgroundTaskInfo[];
   /**
+   * The listed tasks come from the session's last known inventory and the
+   * runtime could not be asked. Running records are marked `unknown`: they may
+   * have ended with the process that owned them.
+   */
+  tasksStale?: boolean;
+  /**
    * `items` starts mid-transcript: older rows exist before it. A paginated
    * read sets this; a full detail leaves it undefined, which reads as false.
    */
@@ -688,6 +885,8 @@ export interface SessionDetailDelta {
    * tasks stay in the list; an empty list means the session has none.
    */
   tasks?: BackgroundTaskInfo[];
+  /** Whether those tasks are a stale memory; see `SessionDetail.tasksStale`. */
+  tasksStale?: boolean;
   /** Branches of the selected view; the badge follows this without a reload. */
   branches?: Branch[];
   reset?: boolean;
@@ -897,6 +1096,22 @@ export interface TaskOutput {
   source: 'live' | 'file';
 }
 
+/**
+ * One session's task list, read on demand (`GET /api/sessions/:id/tasks`).
+ * This is the reconnect read: the live run answers when it still can, and the
+ * last known inventory answers otherwise.
+ */
+export interface TaskInventory {
+  tasks: BackgroundTaskInfo[];
+  /**
+   * The runtime could not be asked. Running records are read as `unknown`;
+   * the panel says they may have ended and the runtime is the final word.
+   */
+  stale: boolean;
+  /** When the persisted inventory was last written; null when never. */
+  updatedAt?: string | null;
+}
+
 export interface DirEntry {
   name: string;
   path: string;
@@ -1012,6 +1227,8 @@ export type PermissionPersistScope = 'session' | 'project' | 'user';
 export interface PendingPermission {
   requestId: string;
   runId: string;
+  /** 发起这张卡的运行时；卡片标题与「总是允许」的语义都按它区分。 */
+  backend: AgentBackend;
   toolName: string;
   toolUseId: string | null;
   input: unknown;
@@ -1055,6 +1272,13 @@ export interface RunSnapshot {
    */
   paused?: boolean;
   /**
+   * The goal this session is on, as the server last reconciled it. Absent
+   * means the server has no record yet and a reconnecting client should fall
+   * back to the transcript; `null` is a known cleared goal and must suppress
+   * that fallback.
+   */
+  goal?: GoalState | null;
+  /**
    * The mode and model the run is on now. A change made while the run was live
    * is only broadcast, never recorded as an event, so a reconnecting client
    * would otherwise rebuild the run from the launch values alone.
@@ -1064,7 +1288,7 @@ export interface RunSnapshot {
   planBaseMode?: PermissionMode | null;
   model?: string;
   /** The effort this run last applied, for reconnect hydration. */
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /**
    * The user message this run replaced (edit-and-resend). The client trims
    * the transcript at this row until the new branch is confirmed on disk.
@@ -1358,9 +1582,29 @@ export interface SidebarSection {
 export const SIDEBAR_BLOCK_PINNED = '@pinned';
 export const SIDEBAR_BLOCK_PROJECTS = '@projects';
 
+/** One runtime's last created selection, remembered per harness. */
+export interface BackendSelection {
+  model?: string | null;
+  effort?: string | null;
+}
+
 export interface Preferences {
   defaultModel?: string | null;
   lastModel?: string | null;
+  /**
+   * The runtime the last created conversation used. Missing reads as
+   * `claude-code`, matching the single-runtime behavior before per-harness
+   * memory existed.
+   */
+  lastBackend?: AgentBackend;
+  /**
+   * The model/effort the last created conversation on each runtime used. It
+   * records the user's intent at creation time, not the value the runtime
+   * reported applying.
+   */
+  lastSelection?: Partial<Record<AgentBackend, BackendSelection>>;
+  /** Pinned runtimes for the picker; at most two, deduplicated. */
+  pinnedBackends?: AgentBackend[];
   /**
    * Permission mode the user last picked in the UI. A fresh conversation starts
    * from it, or from `auto` when null (the CLI's built-in starting mode; the
@@ -1747,14 +1991,6 @@ export interface ClaudeSettingsSnapshot {
   updatedAt: string;
 }
 
-export interface Capabilities {
-  cwd: string;
-  models: ModelInfo[];
-  commands: SlashCommandInfo[];
-  agents: AgentInfo[];
-  updatedAt: string | null;
-}
-
 export interface AttachmentUpload {
   image: ImageRef;
 }
@@ -1774,7 +2010,7 @@ export interface QueuedMessage {
   /** Draft plan: the pre-plan base captured with the queued message. */
   planBaseMode?: PermissionMode | null;
   model?: string;
-  effort?: EffortLevel | null;
+  effort?: string | null;
   createdAt: string;
   /**
    * The key that queued this message, kept server-side so revoking a device
@@ -1803,6 +2039,12 @@ export type ClientMsg =
       runId: string;
       sessionId: string | null;
       cwd: string;
+      /**
+       * Draft only: the runtime this conversation should start on. An
+       * existing session ignores it and keeps the backend it was created
+       * with. Absent means Claude Code.
+       */
+      backend?: AgentBackend;
       text: string;
       /**
        * Client-minted uuid for this prompt. It becomes the jsonl user row's
@@ -1817,10 +2059,14 @@ export type ClientMsg =
       planBaseMode?: PermissionMode | null;
       images?: string[];
       model?: string;
-      effort?: EffortLevel | null;
+      effort?: string | null;
       /** Draft only: the system prompt chosen for this first run. */
       systemPromptId?: string;
-      /** Resume only the transcript ending at this message uuid. */
+      /**
+       * The cut point for an edit-and-resend: the message uuid a runtime with
+       * a message chain resumes before, or the turn id a runtime without one
+       * truncates before.
+       */
       resumeSessionAt?: string;
       /**
        * The user message this prompt replaces. Only meaningful with
@@ -1830,6 +2076,11 @@ export type ClientMsg =
       editFrom?: string;
       /** The replaced row's timestamp, for windows without that row loaded. */
       editFromAt?: string;
+      /**
+       * Parsed at submit by a client that knows the tokens; absent means the
+       * server parses the canonical text. Never a second copy of the message.
+       */
+      parts?: import('./harness.js').InputPart[];
     }
   | {
       type: 'side_question';
@@ -1885,8 +2136,14 @@ export type ClientMsg =
    */
   | { type: 'exit_plan'; sessionId?: string; runId?: string }
   | { type: 'set_model'; runId: string; model: string }
-  | { type: 'set_effort'; runId: string; effort: EffortLevel | null }
-  | { type: 'refresh_capabilities'; runId?: string; cwd: string }
+  | { type: 'set_effort'; runId: string; effort: string | null }
+  | {
+      type: 'refresh_capabilities';
+      runId?: string;
+      cwd: string;
+      /** Whose list to re-read; absent means Claude Code. */
+      backend?: AgentBackend;
+    }
   | {
       type: 'abort';
       runId: string;
@@ -1915,7 +2172,7 @@ export type ClientMsg =
       /** Draft only: the pre-plan base carried by a first-turn plan send. */
       planBaseMode?: PermissionMode | null;
       model?: string;
-      effort?: EffortLevel | null;
+      effort?: string | null;
       /** Draft only, and only when the server can no longer find the run. */
       systemPromptId?: string;
       /**
@@ -1925,6 +2182,8 @@ export type ClientMsg =
        * finish and then runs on its own, the way a queued prompt does.
        */
       mode: 'now' | 'queue';
+      /** Parsed tokens, like a run's `parts`; absent means parse the text. */
+      parts?: import('./harness.js').InputPart[];
     }
   | { type: 'queue_edit'; sessionId: string | null; runId?: string; itemId: string; text: string }
   | { type: 'queue_remove'; sessionId: string | null; runId?: string; itemId: string }
@@ -1962,6 +2221,11 @@ export type ServerMsg =
       approvals: ApprovalRequest[];
       questions: PendingQuestion[];
       telemetry: Telemetry;
+      /**
+       * 缓存过的模型列表，键是 `` `${backend}|${cwd}` ``（与网页端
+       * `capabilityKey` 同形）。模型列表属于运行时 + 目录，不能按目录压平：
+       * 同一项目里 Claude Code 与 Codex 的模型不是同一份。
+       */
       models: Record<string, ModelInfo[]>;
       preferences?: Preferences;
       queues?: QueueState[];
@@ -2042,6 +2306,11 @@ export type ServerMsg =
       type: 'permission_request';
       runId: string;
       requestId: string;
+      /**
+       * 由 run-manager 按会话后端补齐；harness 自己发事件时可以省略。
+       * 客户端收到的永远是已填充的值。
+       */
+      backend?: AgentBackend;
       toolName: string;
       toolUseId: string | null;
       input: unknown;
@@ -2123,9 +2392,9 @@ export type ServerMsg =
        * What the CLI will send on its next request. `undefined` means Hermit
        * could not read it; `null` means the model sends no effort parameter.
        */
-      effort?: EffortLevel | null;
+      effort?: string | null;
       /** Filled in by the run manager; the runner only reports `effort`. */
-      preferredEffort?: EffortLevel | null;
+      preferredEffort?: string | null;
     }
   | { type: 'queue_state'; state: QueueState }
   | {
@@ -2181,8 +2450,20 @@ export type ServerMsg =
       sessionId: string | null;
       tasks: BackgroundTaskInfo[];
     }
-  | { type: 'commands_update'; cwd: string; commands: SlashCommandInfo[] }
-  | { type: 'models_update'; cwd: string; models: ModelInfo[] }
+  | {
+      type: 'commands_update';
+      /** 产出这份命令表的运行时。 */
+      backend: AgentBackend;
+      cwd: string;
+      commands: SlashCommandInfo[];
+    }
+  | {
+      type: 'models_update';
+      /** 产出这份模型表的运行时。 */
+      backend: AgentBackend;
+      cwd: string;
+      models: ModelInfo[];
+    }
   | { type: 'local_output'; runId: string; sessionId: string | null; command?: string; output: string }
   | {
       type: 'turn_end';
@@ -2266,6 +2547,19 @@ export type ServerMsg =
       /** Client that performed the write, when the server can identify it. */
       origin?: string | null;
     }
+  /**
+   * A runtime wrote extension or settings state through Hermit (a skill
+   * switch, a structured config write). Clients refresh the settings page and
+   * the extension container; Claude's own settings-file notification stays
+   * `claude_settings_changed`.
+   */
+  | {
+      type: 'extensions_changed';
+      backend: AgentBackend;
+      cwd: string | null;
+      /** Client that performed the write, when the server can identify it. */
+      origin?: string | null;
+    }
   | { type: 'session_deleted'; sessionId: string }
   | { type: 'ping'; t?: number }
   | { type: 'pong'; t?: number };
@@ -2324,6 +2618,8 @@ export type ServerErrorCode =
   | 'session_title_required'
   | 'session_running'
   | 'session_busy'
+  /** A side question owns the session; the caller must wait for it. */
+  | 'session_side_question_busy'
   | 'edit_confirming'
   | 'edit_confirm_failed'
   | 'session_project_missing'
@@ -2333,6 +2629,8 @@ export type ServerErrorCode =
   | 'session_fork_failed'
   | 'session_rename_failed'
   | 'session_delete_failed'
+  /** The session belongs to a runtime that has no native rename/fork/delete yet. */
+  | 'session_backend_unsupported'
   | 'session_archived'
   | 'section_missing'
   | 'section_limit'
@@ -2366,14 +2664,19 @@ export type ServerErrorCode =
   | 'task_id_invalid'
   | 'task_ended'
   | 'task_stop_failed'
+  /** The session's runtime has no way to stop this task. */
+  | 'task_stop_unsupported'
   | 'attachments_limit'
   | 'attachment_ref_invalid'
   | 'attachment_missing'
+  | 'extension_icon_missing'
   // Runs that ended without a result the client can display as-is.
   | 'execution_failed'
   | 'turn_no_reply'
   | 'compact_failed'
   | 'process_ended'
+  /** A settled background task owed a wake-up turn that never came. */
+  | 'wake_timeout'
   | 'run_crashed'
   // HTTP-level failures.
   | 'body_empty'
@@ -2428,16 +2731,40 @@ export type ServerErrorCode =
   | 'settings_rejected'
   | 'extension_type_unknown'
   | 'extension_id_required'
+  | 'extension_backend_unknown'
+  /** The runtime's extension provider does not implement this action. */
+  | 'extension_action_unsupported'
+  | 'extension_unavailable'
+  | 'extension_reload_failed'
   | 'plugin_id_required'
   | 'skill_read_failed'
+  | 'plugin_read_failed'
   | 'extension_update_failed'
   | 'plugin_uninstall_failed'
+  /** The config file changed after the settings page read it; nothing was written. */
+  | 'config_version_conflict'
+  /** One edit was not a writable scalar key or a supported value type. */
+  | 'config_value_invalid'
+  | 'config_write_failed'
   | 'costs_range_required'
+  | 'costs_source_invalid'
   | 'costs_unavailable'
   | 'costs_patch_required'
   | 'usage_unavailable'
   | 'side_question_busy'
   | 'side_question_failed'
+  /** A side question did not settle in time; its session lock was released. */
+  | 'side_question_timeout'
+  /** 会话运行时不声明侧问能力。 */
+  | 'side_question_unsupported'
+  /** 运行时不声明编辑重发 / 按消息续写能力。 */
+  | 'edit_resend_unsupported'
+  /** 运行时的截断请求被拒绝：切点已不存在或历史格式不允许。 */
+  | 'edit_resend_failed'
+  /** 运行时不声明上下文压缩能力。 */
+  | 'compact_unsupported'
+  /** 运行时不声明目标能力。 */
+  | 'goal_unsupported'
   | 'subagent_missing'
   | 'output_missing'
   | 'row_missing'
@@ -2469,6 +2796,36 @@ export interface ApiErrorBody {
   code?: ServerErrorCode;
   detail?: string;
   [key: string]: unknown;
+}
+
+/* ------------------------------- logging --------------------------------- */
+
+/**
+ * The server's structured log. A line is `ts` + `level` + `msg`, the identity
+ * fields it inherited (`runId`, `sessionId`, `backend`, `turnId`, `requestId`)
+ * and optional per-event `data`. Credentials never reach this shape: the
+ * server redacts before serializing.
+ */
+export const SERVER_LOG_LEVELS = ['debug', 'info', 'warn', 'error'] as const;
+
+export type ServerLogLevel = (typeof SERVER_LOG_LEVELS)[number];
+
+export type ServerLogValue = string | number | boolean | null | ServerLogValue[] | { [key: string]: ServerLogValue };
+
+export interface ServerLogEntry {
+  /** ISO timestamp written when the line was produced. */
+  ts: string;
+  level: ServerLogLevel;
+  msg: string;
+  bindings: Record<string, ServerLogValue>;
+  data?: Record<string, ServerLogValue>;
+}
+
+/** `GET /api/diagnostics/logs`: newest first, already filtered by the server. */
+export interface ServerLogsResponse {
+  entries: ServerLogEntry[];
+  /** The effective limit, after the server's cap. */
+  limit: number;
 }
 
 /** Programmatic reason for a terminal error; the message is for display. */
@@ -2515,6 +2872,8 @@ export type {
   CostSessionSummary,
   CostSessionSort,
   CostSortOrder,
+  CostSourceInfo,
+  CostSourceSummary,
   CostStatus,
   CostSummary,
   CostTokens,
@@ -2532,22 +2891,100 @@ export type {
   PlanUsageSnapshot,
 } from './plan-usage.js';
 
+/* ------------------------------ harness contract ------------------------- */
+
+/*
+ * The harness contract lives in `harness.ts`; re-exported here so every
+ * consumer keeps importing from `@hermit/protocol`. Type-only: this file gains
+ * no runtime dependency on the contract module.
+ */
+export type {
+  Capabilities,
+  CommandInfo,
+  ComposerDraft,
+  EffortSwitch,
+  ExtensionAction,
+  ExtensionActionTarget,
+  ExtensionControlDepth,
+  ExtensionItem,
+  ExtensionItemBase,
+  ExtensionModuleGroup,
+  ExtensionModuleIssue,
+  ExtensionModuleSource,
+  ExtensionModuleView,
+  FileInputProfile,
+  GenericExtensionItem,
+  HarnessAdapter,
+  HarnessDepth,
+  HookExtensionItem,
+  InputDepth,
+  InputPart,
+  InputProfile,
+  InventoryDepth,
+  LiveStatusDepth,
+  LoweredContext,
+  LoweredInput,
+  LowerInput,
+  LowerInputRequest,
+  McpExtensionItem,
+  ModelSwitch,
+  PluginExtensionItem,
+  ReadModelProfile,
+  RuntimeId,
+  RuntimeInfo,
+  SessionInputProfile,
+  SkillExtensionItem,
+  SkillInputProfile,
+  SkillRef,
+} from './harness.js';
+
 /* ----------------------------- extensions -------------------------------- */
 
+export { EXTENSION_MODULE_ORDER } from './extensions.js';
+export { MCP_REDACTED_VALUE } from './extensions.js';
 export type {
   ClaudeExtensions,
   ClaudeExtensionsOverview,
+  ClaudeExtensionsSnapshot,
+  CodexConfigEntry,
+  CodexConfigField,
+  CodexConfigFieldType,
+  CodexConfigLayer,
+  CodexConfigView,
+  CodexExtensionsSnapshot,
+  CodexExtensionsView,
+  CodexMcpRuntimeStatus,
+  CodexMcpServerInfo,
+  CodexSkillInfo,
+  CodexSkillScope,
+  ExtensionActions,
+  ExtensionConfigEdit,
+  ExtensionConfigSnapshot,
+  ExtensionConfigWriteRequest,
+  ExtensionConfigWriteResult,
+  ExtensionModule,
+  ExtensionMutationResult,
   ExtensionProjectOverview,
+  ExtensionProviderNote,
+  ExtensionReloadRequest,
   ExtensionScope,
   ExtensionSettingsFiles,
+  ExtensionsSnapshot,
   ExtensionToggleRequest,
   ExtensionToggleResult,
   ExtensionUninstallRequest,
   ExtensionUninstallResult,
   HookInfo,
+  McpConfigEntry,
+  McpServerConfig,
   McpServerInfo,
+  McpServerRemoveRequest,
+  McpServerWriteRequest,
   McpTransport,
   PluginComponents,
+  PluginDetailHook,
+  PluginDetailSkill,
+  PluginDetailView,
   PluginInfo,
   PluginInstall,
   PluginSource,

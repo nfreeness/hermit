@@ -57,7 +57,7 @@ test('the first request probes; the next one inside the TTL is a cache hit', asy
 });
 
 test('concurrent entry and force requests share one probe', async () => {
-  let now = 1_000_000;
+  const now = 1_000_000;
   let calls = 0;
   let resolveProbe: ((value: PlanUsageData) => void) | null = null;
   const service = createPlanUsageService({

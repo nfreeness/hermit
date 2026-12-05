@@ -10,6 +10,7 @@
 | 输入框 / 文本域 | `components/ui/Input.tsx`、`Textarea.tsx` + 共享描边契约 |
 | 单选组 / 分段标签 | `components/ui/SegmentedTabs.tsx` |
 | 开关 | `components/ui/Switch.tsx` |
+| 加载占位 | `components/ui/Skeleton.tsx` + `styles/controls.css` 的 `.hm-skeleton` |
 | 下拉选择 | `components/ui/Select.tsx` + `styles/menus.css` |
 | 弹窗 | `components/ui/Dialog.tsx`；确认框用 `ConfirmDialog` |
 | 底部动作面板 | `components/ui/Sheet.tsx` |
@@ -34,7 +35,6 @@
 |---|---|---|
 | `vendor` | `@xterm/xterm/css/xterm.css` | 第三方样式最低 |
 | `tokens` | `styles/tokens.css`、生成的 `tokens.*.css` | 设计 token，永远压过组件规则 |
-| `legacy` | `styles.css`、`styles/ui.css` | 改版前的旧文件；必须低于 `components` |
 | `components` | `styles/*.css` | 现行组件样式 |
 | `overrides` | 预留 | 主题/用户皮肤 |
 
@@ -45,7 +45,7 @@
 规则：
 
 - **所有 CSS 必须通过 `index.css` 分层导入。** 未分层的样式优先级高于任何 `@layer`，会静默击穿所有层序。
-- 旧 `styles.css` 的规则只有在 `components` 层没有同名选择器时才生效。新增样式一律写进 `styles/` 下的组件文件，不再往 `styles.css` 里加。
+- 新增样式一律写进 `styles/` 下的组件文件，按表面拆分；基础 reset 在 `styles/reset.css`，只放全局元素默认值。
 - 不在组件文件里使用 `!important`。
 
 ### 叠放层级（z-index）
@@ -133,7 +133,7 @@ pnpm -C web tokens
 角色，改角色即可全局生效。胶囊和圆形是**显式选项**，不是默认值；输入区里的 chip、
 项目选择、发送按钮是唯一允许长期使用 pill/circle 的控件组。
 
-`web/src/styles/ui.css` 给原生 `button/input/select/textarea` 加了一条零特异性的兜底
+`web/src/styles/controls.css` 的共享原语给原生 `button/input/select/textarea` 加了一条零特异性的兜底
 （`:where(...)`），新控件即使忘了引用原语也会落到 `--radius-control`。真正防回归的是
 `web/scripts/check-shape.mjs`：
 
@@ -156,7 +156,7 @@ pnpm -C web tokens
 `--hairline` 是 pane 边界专用颜色，等于 `--border-default`；手机列表再从它派生
 `--mobile-separator`。换主题只换颜色，线宽由 `--line-width` 统一决定。
 
-只有 token 表达不了的结构差异才在 `styles.css` 里写 `[data-theme-family=…]` 分支；
+只有 token 表达不了的结构差异才在组件文件里写 `[data-theme-family=…]` 分支；
 当前已无此类分支。
 
 不要手改 `tokens.light.css` / `tokens.dark.css`。dark 文件只写覆盖项，未覆盖的 token 自动回落到 light。
@@ -199,7 +199,7 @@ CSS 约定：
 主题下换一副样子。字号、字重、行高、标题层级间距、代码与表格排版、组件形状和阴影都在
 `tokens.css` 里对所有家族生效。
 
-`web/src/styles.css` 不使用 `[data-theme-family='…']` 分支：家族差异一律走 token。
+`web/src/styles` 下的组件文件不使用 `[data-theme-family='…']` 分支：家族差异一律走 token。
 
 终端配色和语法高亮都属于主题的一部分，但两者的分层不同：
 
@@ -242,11 +242,13 @@ CSS 约定：
 
 三层，下层可以组合上层，上层不得重写下层：
 
-1. **基础控件**（`components/ui/`）：Button、Input、Textarea、Select、SegmentedTabs、Switch、Dialog、Sheet、Toast、Tooltip、ScrollArea、Kbd 等。
+1. **基础控件**（`components/ui/`）：Button、Input、Textarea、Select、SegmentedTabs、Switch、Dialog、Sheet、Toast、Tooltip、ScrollArea、Skeleton、Kbd 等。
 2. **业务组件**：Composer、SessionRow、PermissionCard 等，只组合基础控件。
 3. **页面**：只做布局，不定义控件外观。
 
 允许 `variant`（primary / ghost / danger）和 `size`，**不允许每个页面新写一套按钮**。
+
+行内图标与文字同排时，图标盒按行盒居中：样式只写 `align-items: center`，不按当前字符串的墨迹做位移补偿，也不为单个表面写 px 微调。不同 logo 的墨迹比例（如 Claude 的宽扁标记、Codex 的方形花形）是素材本身，不做面积或高度归一化。行盒中心≈大写字高中心（13px/16.25 行高下相差 0.2px），因此标签里有没有 `g`、`p` 或括号都不影响图标位置；下伸字母落到图标下沿之外是正常排版，不要靠移动图标来“盖住”。模型 chip、侧栏和用量列表的运行时标记都按这条处理，见 `styles/workspace.css` 的 `.model-chip .engine-mark`。
 
 悬停提示只用 `components/ui/Tooltip.tsx` 的 `Tip`，不写原生 `title`：原生提示的样式、延迟和触屏行为都不跟主题与控件走。禁用控件同样用 `Tip`，它把事件挂到 `display: contents` 包裹层；一排相邻按钮共用一个气泡时用 `TipGroup` / `TipItem`。
 
@@ -286,6 +288,15 @@ CSS 约定：
   外框带描边，选中药丸是唯一的滑动元素，切换靠 transform 动画而不是每个格子自己换底色。
 - React 封装 `components/ui/SegmentedTabs.tsx`，支持 `small`、逐项 `disabled` 与 `tip`；
   扩展、费用、Claude Code 设置范围和工作步骤展示都走这一套，页面不再自建标签栏。
+
+加载占位现状：
+
+- `components/ui/Skeleton.tsx` 输出一条 `.hm-skeleton`，宽高和圆角由调用方按目标内容给。
+  页面用它拼出即将渲染的卡片、行和表，而不是在空页中央放 spinner。
+- 骨架的数量、分栏和高度跟真实内容对齐（统计卡按页面列数、列表按可见行数），数据到了
+  只换内容，布局不移动；有旧数据可显示时不盖骨架。
+- 容器标 `role="status"` + `aria-busy="true"`，文案放在 `aria-label`；微光动画在
+  `prefers-reduced-motion` 下关闭。
 
 弹窗现状：
 

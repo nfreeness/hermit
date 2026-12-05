@@ -39,7 +39,7 @@ class ConnectActivity : ComponentActivity() {
         val text = result.data?.getStringExtra(ScannerActivity.EXTRA_TEXT) ?: return@registerForActivityResult
         // Dev can reach the LAN server over HTTP; prod release stays HTTPS-only
         // and, like the desktop app, is tied to the 443 entry point.
-        val allowHttp = BuildConfig.DEBUG || BuildConfig.HERMIT_DEV
+        val allowHttp = Origins.allowHttp
         val target = Origins.parsePairTarget(text, allowHttp)
         if (target == null) {
             showStatus(getString(R.string.connect_invalid_qr), error = true)
@@ -210,10 +210,10 @@ class ConnectActivity : ComponentActivity() {
                 // The server has already created this device and spent the
                 // code, so the key must be kept even when the screen is going
                 // away. Only the navigation is skipped.
-                val saved = saveDevice(target.origin, token, result.label)
+                saveDevice(target.origin, token, result.label)
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 setBusy(false)
-                openServer(target.origin, token, saved)
+                openServer(target.origin)
             }
         }
     }
@@ -221,6 +221,12 @@ class ConnectActivity : ComponentActivity() {
     /** Persist the newly issued key and make this server the active profile. */
     private fun saveDevice(origin: String, token: String, label: String?): Boolean {
         val saved = SecureStore.saveToken(origin, token)
+        if (!saved) {
+            // The Keystore refused this key. Keep it in process memory so the
+            // WebView can still store it once it is running; a token in the
+            // URL would survive in WebView history and logs.
+            SecureStore.stashToken(origin, token)
+        }
         SecureStore.upsert(
             origin = origin,
             label = label ?: Uri.parse(origin).host,
@@ -230,15 +236,13 @@ class ConnectActivity : ComponentActivity() {
         return saved
     }
 
-    private fun openServer(origin: String, token: String, saved: Boolean) {
+    private fun openServer(origin: String) {
         val intent = Intent(this, MainActivity::class.java)
-        // Always carry the destination. MainActivity is singleTask, so a
-        // re-pair or a server switch re-enters it through onNewIntent; without
-        // this URL that path used to keep the old page and old token loaded.
-        // The Keystore-failure branch uses the existing one-time `?token=`
-        // handoff instead of throwing the new key away.
-        val url = if (saved) "$origin/" else "$origin/?token=${Uri.encode(token)}"
-        intent.putExtra(MainActivity.EXTRA_URL, url)
+        // MainActivity is singleTask, so a re-pair or a server switch re-enters
+        // it through onNewIntent. The boolean is the only intent input: it
+        // tells the running shell to re-read the active profile and reload the
+        // new origin, without accepting a URL from another app.
+        intent.putExtra(MainActivity.EXTRA_RELOAD, true)
         startActivity(intent)
         finish()
     }

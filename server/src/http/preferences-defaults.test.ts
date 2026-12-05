@@ -12,6 +12,9 @@ process.env.HERMIT_STATE_DIR = stateDir;
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { getPreferences } = await import('../config.js');
+// 提示词库的内置项按注册表给；路由测试也要有真实的后端声明。
+await import('../claude/backend.js');
+await import('../codex/backend.js');
 
 const prompts = new PromptStore(stateDir);
 const deps = {
@@ -70,14 +73,41 @@ test('the full map and the patch shape cannot be mixed', async () => {
   assert.equal(((await response.json()) as { code?: string }).code, 'request_malformed');
 });
 
-test('the settings route follows the same full-map semantics', async () => {
-  const set = await patch('/settings', { defaultSystemPromptIds: { 'claude-code': 'none' } });
-  assert.equal(set.status, 200);
-  assert.equal(getPreferences().defaultSystemPromptIds?.['claude-code'], 'none');
+test('the prompt library lists builtins for the requested backend', async () => {
+  const codex = (await (await fetch(`${base}/system-prompts?backend=codex`)).json()) as {
+    backend: string;
+    prompts: { id: string; builtin: boolean }[];
+  };
+  assert.equal(codex.backend, 'codex');
+  assert.deepEqual(
+    codex.prompts.map((prompt) => prompt.id),
+    ['runtime_default'],
+  );
 
-  const cleared = await patch('/settings', { defaultSystemPromptIds: {} });
+  const claude = (await (await fetch(`${base}/system-prompts?backend=claude-code`)).json()) as {
+    backend: string;
+    prompts: { id: string; builtin: boolean }[];
+  };
+  assert.equal(claude.backend, 'claude-code');
+  assert.deepEqual(
+    claude.prompts.map((prompt) => prompt.id),
+    ['claude_code', 'none'],
+  );
+});
+
+test('a Codex default accepts its runtime default and refuses the Claude preset', async () => {
+  const accepted = await patch('/preferences', { defaultSystemPromptIdsPatch: { codex: 'runtime_default' } });
+  assert.equal(accepted.status, 200);
+  assert.equal(getPreferences().defaultSystemPromptIds?.codex, 'runtime_default');
+
+  const refused = await patch('/preferences', { defaultSystemPromptIdsPatch: { codex: 'claude_code' } });
+  assert.equal(refused.status, 409);
+  assert.equal(((await refused.json()) as { code?: string }).code, 'system_prompt_unknown');
+
+  // 清除后回到 Codex 的内置默认，而不是留下 Claude 的值。
+  const cleared = await patch('/preferences', { defaultSystemPromptIdsPatch: { codex: null } });
   assert.equal(cleared.status, 200);
-  assert.equal(getPreferences().defaultSystemPromptIds?.['claude-code'], undefined);
+  assert.equal(getPreferences().defaultSystemPromptIds?.codex, undefined);
 });
 
 test('the repair route removes a corrupt binding', async () => {

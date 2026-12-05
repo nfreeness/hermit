@@ -5,9 +5,6 @@
  *
  *   vendor   third-party CSS (xterm) — lowest
  *   tokens   design tokens; always wins over component rules
- *   legacy   `styles.css` + `ui.css`; kept below the split files so the
- *            component files always override their old copies
- *            regardless of import order
  *   components  the split component styles
  *   overrides   reserved for themes/user skins
  *
@@ -27,16 +24,22 @@
 @import './tokens.graphite.dark.css' layer(tokens);
 @import './tokens.clay.css' layer(tokens);
 @import './tokens.clay.dark.css' layer(tokens);
-@import './ui.css' layer(legacy);
-@import '../styles.css' layer(legacy);
+/* Base resets first, so component rules always win at equal specificity. */
+@import './reset.css' layer(components);
+/* Markdown was the lowest-priority component surface before the split files;
+   keeping it first in the layer preserves that for equal-specificity rules
+   such as `.md-block > pre`. */
+@import './markdown.css' layer(components);
 @import './controls.css' layer(components);
 @import './logo.css' layer(components);
+@import './engine-mark.css' layer(components);
 @import './boot.css' layer(components);
 @import './scroll-area.css' layer(components);
 @import './layout.css' layer(components);
 @import './tabs.css' layer(components);
 @import './sidebar.css' layer(components);
 @import './workspace.css' layer(components);
+@import './modal.css' layer(components);
 @import './process.css' layer(components);
 @import './code.css' layer(components);
 @import './composer.css' layer(components);
@@ -61,4 +64,48 @@
    purpose so no component rule can re-enable it. */
 html {
   -webkit-tap-highlight-color: transparent;
+}
+
+/* UI chrome is not a document: labels, menus, tabs and buttons must not be
+   drag-selected, and a double click on them must not leave a text selection
+   behind. Content that people copy is opted back in below. Unlayered on
+   purpose so components never have to remember the default. */
+body {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Controls stay unselectable even inside a selectable content region. */
+button,
+[role='button'] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+/* Text people actually read or copy: messages, tool output, diffs, previews,
+   errors, and every editable field. */
+input,
+textarea,
+[contenteditable],
+.user-bubble,
+.markdown,
+.file-preview-body,
+.turn-segment-content,
+.tool-io-text,
+.process-output-body,
+.thinking-body,
+.diff-text,
+.remote-network-value,
+.turn-error,
+.confirm-message,
+.confirm-detail,
+.form-error,
+.cs-error,
+.cs-raw-error,
+.cs-field-error,
+.pair-error,
+.section-name-error,
+.search-row-snippet {
+  -webkit-user-select: text;
+  user-select: text;
 }

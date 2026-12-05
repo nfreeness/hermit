@@ -30,11 +30,13 @@ import type {
   SkillOverride,
 } from '@hermit/protocol';
 import { CLAUDE_CONFIG_DIR, HOME, readJson, writeJsonAtomic } from '../config.js';
+import { extensionIconUrl } from '../extensions/icons.js';
 import { sanitizeEnv } from '../process/claude-spawn.js';
 import { readSettingsObject, writeTarget, settingsPath, writeSettingsObject } from './settings.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { listProjects } from './store.js';
 import { errorMessage } from '../coded-error.js';
+import { asArray, asObject, stringValue } from '../json-guards.js';
 
 const USER_SKILLS = path.join(CLAUDE_CONFIG_DIR, 'skills');
 const USER_COMMANDS = path.join(CLAUDE_CONFIG_DIR, 'commands');
@@ -71,18 +73,6 @@ interface ExtensionContext {
   path: string | null;
   name: string | null;
   scopes: ScopeValue[];
-}
-
-function asObject(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-}
-
-function asArray(value: unknown): unknown[] {
-  return Array.isArray(value) ? value : [];
-}
-
-function stringValue(value: unknown): string | null {
-  return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
 /**
@@ -179,6 +169,31 @@ function effectiveMap(scopes: ScopeValue[], key: string): Map<string, { value: u
 function readPluginManifest(installPath: string | null): Record<string, unknown> | null {
   if (!installPath) return null;
   return readJsonFile(path.join(installPath, '.claude-plugin', 'plugin.json'));
+}
+
+/**
+ * The icon Claude Code shows for a plugin: `icon` in its manifest, else the
+ * conventional file beside it. Both are resolved inside the installed package;
+ * SVG is skipped because the icon route only serves raster images.
+ */
+const PLUGIN_ICON_FILES = [
+  path.join('.claude-plugin', 'icon.png'),
+  path.join('.claude-plugin', 'icon.jpg'),
+  path.join('.claude-plugin', 'icon.jpeg'),
+  path.join('assets', 'icon.png'),
+  path.join('assets', 'icon.jpg'),
+  path.join('assets', 'icon.jpeg'),
+];
+
+function pluginIconUrl(installPath: string | null): string | null {
+  if (!installPath) return null;
+  const declared = stringValue(readPluginManifest(installPath)?.icon);
+  for (const candidate of declared ? [declared, ...PLUGIN_ICON_FILES] : PLUGIN_ICON_FILES) {
+    const file = path.isAbsolute(candidate) ? candidate : path.join(installPath, candidate);
+    const url = extensionIconUrl(file, installPath);
+    if (url) return url;
+  }
+  return null;
 }
 
 function readInstalledPlugins(): InstalledPlugin[] {
@@ -494,6 +509,7 @@ function scanPluginsContext(
         source: plugin.source,
         description: plugin.description,
         canUninstall: plugin.source === 'marketplace' && installs.some((install) => install.installPath !== null),
+        iconUrl: pluginIconUrl(installs[0]?.installPath ?? null),
         installs,
       },
     ];

@@ -13,6 +13,18 @@ export const SESSION_REFERENCE_SCHEME = 'hermit-session:';
 /** How many distinct conversations one message may reference. */
 export const MAX_SESSION_REFERENCES = 3;
 
+/**
+ * First line of the bounded context Hermit attaches beside a prompt. Runtimes
+ * with a hook inject it out of band; one without a hook sends it as a user
+ * text block, and the read side uses this marker to keep it out of the bubble.
+ */
+export const SESSION_REFERENCE_CONTEXT_HEADER = '## Referenced sessions';
+
+/** Whether a text block is Hermit's session-reference context, not the user's words. */
+export function isSessionReferenceContext(text: string): boolean {
+  return text.trimStart().startsWith(SESSION_REFERENCE_CONTEXT_HEADER);
+}
+
 /** One source session named by a mention. */
 export interface SessionReference {
   sessionId: string;
@@ -21,7 +33,7 @@ export interface SessionReference {
 }
 
 /** A message split into literal text and canonical session mentions. */
-export type SessionReferenceSegment =
+type SessionReferenceSegment =
   | { kind: 'text'; text: string }
   | { kind: 'reference'; raw: string; sessionId: string; label: string };
 

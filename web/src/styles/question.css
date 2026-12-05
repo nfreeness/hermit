@@ -690,6 +690,9 @@
   flex-direction: column;
   gap: 12px;
   min-width: 0;
+  /* The tool body panel supplies the tint and radius, not the inset; match
+     .tool-io so Q/A never sits on the panel edge. */
+  padding: 8px 12px;
 }
 
 .question-reply-pair {

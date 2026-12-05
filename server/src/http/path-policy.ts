@@ -172,7 +172,7 @@ function browserRoots(platform: NodeJS.Platform, home: string, env: NodeJS.Proce
   ];
 }
 
-export interface PathPolicyOptions {
+interface PathPolicyOptions {
   platform?: NodeJS.Platform;
   home?: string;
   stateDir?: string;
@@ -180,7 +180,7 @@ export interface PathPolicyOptions {
 }
 
 /** Every root the open and preview routes refuse, for one host. */
-export function blockedRoots(options: PathPolicyOptions = {}): string[] {
+function blockedRoots(options: PathPolicyOptions = {}): string[] {
   const platform = options.platform ?? process.platform;
   const home = options.home ?? HOME;
   const stateDir = options.stateDir ?? STATE_DIR;

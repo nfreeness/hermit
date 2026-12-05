@@ -1,4 +1,26 @@
 /*
+ * Legacy alias names still consumed by old component rules. New component CSS
+ * should use the semantic names from tokens.css; these aliases disappear with
+ * the last legacy rule that needs them.
+ */
+:root {
+  --bg: var(--surface);
+  --bg-subtle: var(--surface-elevated-soft);
+  --card: var(--surface-elevated);
+  --border: var(--border-default);
+  --text: var(--text-primary);
+  --text-soft: var(--text-secondary);
+  --muted: var(--text-tertiary);
+  --accent: var(--accent-cta-bg);
+  --accent-soft: var(--surface-chip);
+  --accent-text: var(--accent-cta-bg);
+  --code-bg: var(--surface-elevated-soft);
+  --bubble: var(--surface-elevated-soft);
+  --shadow: var(--shadow-popover);
+  --hover: var(--surface-hover);
+}
+
+/*
  * Startup splash.
  *
  * The shell is already on screen; this covers the conversation column until

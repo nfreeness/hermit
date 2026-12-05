@@ -124,7 +124,7 @@ async function newChatInProject(page: Page, name: string) {
   await openApp(page);
   await page.locator('.new-chat-btn').click();
   await expect(page.locator('.new-chat-view')).toBeVisible();
-  await page.locator('.project-pill').click();
+  await page.locator('.new-chat-controls .project-pill').click();
   const item = page.locator('.project-popover-item', { hasText: name });
   if ((await item.count()) > 0) await item.first().click();
   else await page.keyboard.press('Escape');
@@ -757,7 +757,7 @@ test.describe('mobile layout', () => {
     await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
     const plusMenu = page.locator('.mobile-plus-menu');
     await expect(plusMenu).toBeVisible();
-    await expect(plusMenu.getByRole('menuitem')).toHaveText(['新建会话', '添加项目', '新建分区']);
+    await expect(plusMenu.getByRole('menuitem')).toHaveText(['新会话', '添加项目', '新建分区']);
     await expect.poll(() => plusMenu.evaluate((element) => getComputedStyle(element).opacity)).toBe('1');
     await page.screenshot({ path: path.join(artifacts, 'mobile-plus-menu.png') });
     // An outside tap dismisses it without choosing anything.
@@ -766,9 +766,9 @@ test.describe('mobile layout', () => {
 
     // A conversation is a pushed page: the tab bar gives its height back.
     await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
-    await page.getByRole('menuitem', { name: '新建会话' }).click();
+    await page.getByRole('menuitem', { name: '新会话' }).click();
     await expect(page.locator('.mobile-chat-page')).toBeVisible();
-    await expect(page.locator('.mobile-nav-title')).toHaveText('新建会话');
+    await expect(page.locator('.mobile-nav-title')).toHaveText('新会话');
     await expect
       .poll(() =>
         page.locator('.mobile-nav-title').evaluate((element) => {
@@ -1471,11 +1471,37 @@ test.describe('mobile layout', () => {
     await expect(page.locator('.mobile-chat-page')).toBeVisible();
   });
 
+  test('back closes the phone command and mention panels before the draft', async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await openApp(page);
+    await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
+    await page.getByRole('menuitem', { name: '新会话' }).click();
+    await expect(page.locator('.mobile-chat-page')).toBeVisible();
+
+    const editor = page.locator('.composer-input');
+    await editor.click();
+    await page.keyboard.type('/');
+    await expect(page.locator('.slash-palette')).toBeVisible();
+    expect(await page.evaluate(() => Boolean(history.state?.mobileOverlay))).toBe(true);
+    await page.goBack();
+    await expect(page.locator('.slash-palette')).toHaveCount(0);
+    await expect(page.locator('.mobile-chat-page')).toBeVisible();
+
+    await editor.click();
+    await page.keyboard.type('@');
+    await expect(page.locator('.mention-panel')).toBeVisible();
+    expect(await page.evaluate(() => Boolean(history.state?.mobileOverlay))).toBe(true);
+    await page.goBack();
+    await expect(page.locator('.mention-panel')).toHaveCount(0);
+    await expect(page.locator('.mobile-chat-page')).toBeVisible();
+    await expect(page.locator('.mobile-nav-title')).toHaveText('新会话');
+  });
+
   test('back closes the phone image preview and keeps the draft', async ({ page }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await openApp(page);
     await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
-    await page.getByRole('menuitem', { name: '新建会话' }).click();
+    await page.getByRole('menuitem', { name: '新会话' }).click();
     await expect(page.locator('.mobile-chat-page')).toBeVisible();
     const input = page.locator('.composer input[type="file"]');
     await input.setInputFiles([{ name: 'phone.png', mimeType: 'image/png', buffer: PNG }]);
@@ -1641,7 +1667,7 @@ test.describe('mobile layout', () => {
     await expect(page).toHaveURL(/\/$/);
 
     await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
-    await page.getByRole('menuitem', { name: '新建会话' }).click();
+    await page.getByRole('menuitem', { name: '新会话' }).click();
     await expect(page.locator('.mobile-chat-page .new-chat-view')).toBeVisible();
     // The draft page owns a step of its own, so the system back gesture has
     // somewhere to land instead of falling through to the page under the list.
@@ -1663,7 +1689,7 @@ test.describe('mobile layout', () => {
     await page.setViewportSize({ width: 390, height: 520 });
     await openApp(page);
     await page.locator('.mobile-head-btn[aria-label="新建会话或添加项目"]').click();
-    await page.getByRole('menuitem', { name: '新建会话' }).click();
+    await page.getByRole('menuitem', { name: '新会话' }).click();
     const hero = page.locator('.new-chat-view');
     await expect(hero).toBeVisible();
 
@@ -1741,12 +1767,12 @@ test('narrow desktop auto-collapses panels', async ({ page }) => {
   // Clicking expand can only pin a sheet here, so hovering that button
   // previews it. The preview is an overlay: neither the chat nor the title
   // bar's own controls move.
-  await expect(page.locator('.workspace-header button[aria-label="新建会话"]')).toBeVisible();
+  await expect(page.locator('.workspace-header button[aria-label="新会话"]')).toBeVisible();
   await expect(page.locator('.workspace-header button[aria-label="展开主侧栏"]')).toBeVisible();
   await page.locator('.workspace-header button[aria-label="展开主侧栏"]').hover();
   await expect(page.locator('.app-shell')).toHaveClass(/sidebar-floating/);
   await expect(page.locator('.app-card > .sidebar')).toHaveCSS('position', 'absolute');
-  await expect(page.locator('.workspace-header button[aria-label="新建会话"]')).toBeVisible();
+  await expect(page.locator('.workspace-header button[aria-label="新会话"]')).toBeVisible();
   await expect(page.locator('.workspace-header button[aria-label="展开主侧栏"]')).toBeVisible();
   expect((await page.locator('.chat-pane').boundingBox())?.width).toBe(chat?.width);
 
@@ -1755,7 +1781,7 @@ test('narrow desktop auto-collapses panels', async ({ page }) => {
   // docked header, and the chat keeps its width.
   await page.locator('.workspace-header button[aria-label="展开主侧栏"]').click();
   await expect(page.locator('.app-shell')).toHaveClass(/sidebar-floating/);
-  await expect(page.locator('.workspace-header button[aria-label="新建会话"]')).toBeVisible();
+  await expect(page.locator('.workspace-header button[aria-label="新会话"]')).toBeVisible();
   await expect(page.locator('.workspace-header button[aria-label="展开主侧栏"]')).toBeVisible();
   const pinnedChat = await page.locator('.chat-pane').boundingBox();
   await page.locator('.sidebar-scrim').click({ position: { x: 500, y: 300 } });

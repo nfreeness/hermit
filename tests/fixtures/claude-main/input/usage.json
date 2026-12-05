@@ -1,0 +1,85 @@
+[
+  {
+    "name": "subscription with scoped rows and extra usage",
+    "now": 1769904000000,
+    "account": {
+      "subscriptionType": "max"
+    },
+    "usage": {
+      "subscription_type": "max",
+      "rate_limits_available": true,
+      "rate_limits": {
+        "five_hour": {
+          "utilization": 76,
+          "resets_at": "2026-02-01T03:00:00.000Z"
+        },
+        "seven_day": {
+          "utilization": 12.5,
+          "resets_at": "2026-02-07T00:00:00.000Z"
+        },
+        "seven_day_opus": {
+          "utilization": 120,
+          "resets_at": "2026-02-07T00:00:00.000Z"
+        },
+        "model_scoped": [
+          {
+            "display_name": "Sonnet",
+            "utilization": 40,
+            "resets_at": "2026-02-03T00:00:00.000Z"
+          },
+          {
+            "display_name": "",
+            "utilization": 90,
+            "resets_at": "2026-02-03T00:00:00.000Z"
+          },
+          {
+            "display_name": "Opus",
+            "utilization": 96,
+            "resets_at": null
+          }
+        ],
+        "extra_usage": {
+          "is_enabled": true,
+          "monthly_limit": 2000,
+          "used_credits": 120.5,
+          "utilization": 6.025,
+          "currency": "USD"
+        }
+      }
+    }
+  },
+  {
+    "name": "api account with no rate limits",
+    "now": 1769904000000,
+    "account": {
+      "apiProvider": "bedrock",
+      "subscriptionType": null
+    },
+    "usage": {
+      "rate_limits_available": false
+    }
+  },
+  {
+    "name": "unknown account",
+    "now": 1769904000000,
+    "account": null,
+    "usage": {
+      "rate_limits_available": false
+    }
+  },
+  {
+    "name": "expired five hour window is not active",
+    "now": 1769904000000,
+    "account": {
+      "tokenSource": "ANTHROPIC_AUTH_TOKEN"
+    },
+    "usage": {
+      "rate_limits": {
+        "five_hour": {
+          "utilization": 0,
+          "resets_at": "2026-01-31T20:00:00.000Z"
+        }
+      }
+    }
+  }
+]

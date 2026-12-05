@@ -1,0 +1,37 @@
+[
+  {
+    "text": "/humanizer 检查文案",
+    "skills": ["humanizer"],
+    "description": "润色标题"
+  },
+  {
+    "text": "/humanizer",
+    "skills": ["humanizer"],
+    "description": ""
+  },
+  {
+    "text": "/model high",
+    "skills": ["humanizer"],
+    "description": ""
+  },
+  {
+    "text": "/abc x",
+    "skills": ["abc"],
+    "description": ""
+  },
+  {
+    "text": "<command-message>humanizer</command-message>\n<command-name>/humanizer</command-name>\n<command-args>检查文案</command-args>",
+    "skills": ["humanizer"],
+    "description": ""
+  },
+  {
+    "text": "<command-name>/humanizer</command-name>",
+    "skills": ["humanizer"],
+    "description": ""
+  },
+  {
+    "text": "/humanizer 多行\n参数",
+    "skills": ["humanizer"],
+    "description": ""
+  }
+]

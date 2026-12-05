@@ -1,19 +1,18 @@
 /**
  * Which reader a transcript write wakes.
  *
- * A live run refreshes its own session at adoption and at `turn_end`, and the
- * watcher staying out of its way is what keeps a streaming turn from being
- * reparsed on every write. The exception is a run the projection does not list
- * yet: until its first substantive rows are parsed the sidebar has nothing to
- * show, and no later notification is guaranteed before the turn ends.
+ * Every write is observed: a live run's transcript can gain a title row the
+ * run itself does not report, so staying out of its way entirely would leave
+ * that title stale. The read model then decides from the appended bytes
+ * whether the write needs a parse (`read-model/freshness.ts`); ordinary turn
+ * content still refreshes at adoption and `turn_end`, not on every row.
  *
  * A subagent file never changes the parent transcript, so it only wakes the
  * agent list — and never while the parent run owns its own refreshes.
  */
-export type WatchTarget = 'skip' | 'subagent' | 'session';
+type WatchTarget = 'skip' | 'subagent' | 'session';
 
-export function watchTarget(input: { running: boolean; subagentFile: boolean; listed: boolean }): WatchTarget {
+export function watchTarget(input: { running: boolean; subagentFile: boolean }): WatchTarget {
   if (input.subagentFile) return input.running ? 'skip' : 'subagent';
-  if (input.running && input.listed) return 'skip';
   return 'session';
 }

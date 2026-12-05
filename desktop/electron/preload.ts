@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 
 /**
  * The key the page authenticates with. Main reads it from the server's state
@@ -25,9 +25,11 @@ let token = readToken();
  *
  * The page is ordinary web code and must keep working in a browser, so this
  * bridge is additive: native notifications (which focus the window and route
- * the click), the Dock badge, menu commands, and the key handoff. No
- * filesystem, no shell, no node — those stay in the local server, which is the
- * single execution point.
+ * the click), the Dock badge, menu commands, and the key handoff. Dropped-file
+ * path lookup is the one file-related exception: Chromium already resolved the
+ * path, and the page reads it to write an `@` reference; the shell still never
+ * opens, reads or lists a file. No filesystem, no shell, no node — those stay
+ * in the local server, which is the single execution point.
  */
 contextBridge.exposeInMainWorld('hermitDesktop', {
   platform: process.platform,
@@ -55,6 +57,18 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
   setTitleBarOverlay: (options: unknown) => ipcRenderer.invoke('hermit:set-titlebar-overlay', options),
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */
   pickDirectory: (): Promise<string | null> => ipcRenderer.invoke('hermit:pick-directory'),
+  /**
+   * The absolute path of a file dropped from the OS. Only files Chromium
+   * handed to the page resolve; an unreadable one answers with an empty
+   * string so the page falls back to the name-only behavior.
+   */
+  pathForFile: (file: File): string => {
+    try {
+      return webUtils.getPathForFile(file);
+    } catch {
+      return '';
+    }
+  },
   /**
    * Application updates. The renderer sees a presentation only; the main
    * process owns the feed, the downloaded package and the install handshake.

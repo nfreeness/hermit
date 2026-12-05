@@ -1,7 +1,7 @@
 import type { TurnDiffHunk } from '@hermit/protocol';
 
 /** One numbered line of a unified diff. */
-export interface DiffLine {
+interface DiffLine {
   kind: 'ctx' | 'add' | 'del';
   oldNo: number | null;
   newNo: number | null;
@@ -9,11 +9,11 @@ export interface DiffLine {
 }
 
 /** A run of unchanged lines the transcript did not record. */
-export interface DiffGap {
+interface DiffGap {
   kind: 'gap';
 }
 
-export type DiffRow = DiffLine | DiffGap;
+type DiffRow = DiffLine | DiffGap;
 
 /** One side of a side-by-side row. */
 export interface SplitCell {
@@ -22,7 +22,7 @@ export interface SplitCell {
   text: string;
 }
 
-export type SplitRow = { kind: 'row'; left: SplitCell | null; right: SplitCell | null } | DiffGap;
+type SplitRow = { kind: 'row'; left: SplitCell | null; right: SplitCell | null } | DiffGap;
 
 function drawn(text: string): string {
   return text.endsWith('\r') ? text.slice(0, -1) : text;

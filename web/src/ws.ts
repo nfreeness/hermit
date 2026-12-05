@@ -13,7 +13,7 @@ const RESUME_STALE_MS = 5_000;
 /** How long a resumed page waits for a pong before replacing the socket. */
 const RESUME_PROBE_MS = 2_500;
 
-export type SocketStatus = 'connecting' | 'open' | 'reconnecting' | 'unauthorized';
+type SocketStatus = 'connecting' | 'open' | 'reconnecting' | 'unauthorized';
 
 /** Application close code: the server rotated its token and revoked us. */
 export const CLOSE_TOKEN_ROTATED = 4001;

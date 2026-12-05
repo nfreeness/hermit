@@ -9,7 +9,7 @@
 
 import { Fragment } from 'react';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
-import { fileMentionSegments } from '../../utils/fileMention';
+import { fileMentionSegments } from '@hermit/protocol/file-mention';
 import { FileReferenceChip } from './FileReference';
 import { SessionReferenceChip, type SessionOpenHandler } from './SessionReference';
 

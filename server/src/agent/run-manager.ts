@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import type {
+  AgentBackend,
   ApprovalRequest,
   BackgroundTaskInfo,
   ContextUsage,
-  EffortLevel,
   GoalState,
   ImageRef,
+  InputPart,
   Item,
+  LoweredInput,
+  LowerInputRequest,
   PendingQuestion,
   PermissionMode,
   QueuedMessage,
@@ -16,13 +19,15 @@ import type {
   ServerMsg,
   TaskOutput,
 } from '@hermit/protocol';
-import { getCapabilities, setCapabilities } from '../claude/capabilities.js';
+import { getCapabilities, setCapabilities } from './capabilities.js';
 import { isExternallyHolding } from '../claude/session-registry.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
+import { createLogger } from '../logging/index.js';
 import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
+import { recordTaskInventory, settleTaskInventory } from '../state/task-inventory.js';
 import { recordTurn } from '../state/telemetry.js';
 import type { CapabilitiesPayload, ResolvedPrompt, RunHandle, SessionPromptBinding, StartRun } from './harness.js';
 import {
@@ -37,6 +42,9 @@ import {
   type ObservedSessionMode,
 } from './mode-policy.js';
 import { findTaskOutputFile, readTaskOutputFile, rememberedTaskOutputFile } from './task-outputs.js';
+import type { TaskStopOutcome } from './task-source.js';
+import { effortAllowedForBackend, permissionModesFor, runtimeInfoFor, supportsFeature } from './registry.js';
+import { lowerComposerInput } from './input.js';
 
 // Kept on this module because the release policy has always been part of the
 // run manager's public surface; the pure rules live in `mode-policy.ts`.
@@ -54,13 +62,29 @@ import {
 /** A queue item carries the prompt fixed when it was queued (server-only). */
 interface QueuedPromptMessage extends QueuedMessage {
   prompt?: SessionPromptBinding;
+  /** Tokens parsed when the message was submitted; lowering still owns them. */
+  parts?: InputPart[];
+  /**
+   * The runtime the turn it waited behind was running on. A draft's first turn
+   * can fail before it adopts a session id; without this the released item
+   * would fall back to the default runtime and start a different conversation.
+   * A session id, when there is one, still wins.
+   */
+  backend?: AgentBackend;
 }
 
 interface StartRunInput {
   runId: string;
   sessionId: string | null;
+  /**
+   * Draft only: the runtime this conversation should start on. An existing
+   * session keeps the backend it was created with.
+   */
+  backend?: AgentBackend;
   cwd: string;
   text: string;
+  /** Parsed when the client had the tokens; absent means parse the text. */
+  parts?: InputPart[];
   /**
    * Client-minted uuid for this prompt; becomes the turn id. Falls back to a
    * server uuid for runs the client did not mint one for (queued retries).
@@ -71,7 +95,7 @@ interface StartRunInput {
   planBaseMode?: PermissionMode | null;
   images: ImageRef[];
   model?: string;
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /** Draft only: the prompt picked for this first turn. */
   systemPromptId?: string;
   /** Already-resolved binding from a queue item, interject, or fork/clear. */
@@ -82,7 +106,7 @@ interface StartRunInput {
    * captured when it was queued; the session's latest preference still wins
    * for the next turn and for app-state.
    */
-  sessionPreferredEffort?: EffortLevel | null;
+  sessionPreferredEffort?: string | null;
   resumeSessionAt?: string;
   /**
    * The user message this run replaces. Only passed together with
@@ -119,11 +143,11 @@ interface RunManagerCallbacks {
    */
   readSessionModeInfo?: (sessionId: string) => ObservedSessionMode | null;
   /** Which modes the project's Claude settings disable; drives plan targets. */
-  readModeAvailability?: (cwd: string) => PermissionModeAvailability;
+  readModeAvailability?: (cwd: string, backend?: AgentBackend) => PermissionModeAvailability;
   /** The session's project directory, for an idle mode change with no run. */
   readSessionCwd?: (sessionId: string) => string | null;
   /** The effort the session last ran with, for a restart fallback. */
-  readSessionEffort?: (sessionId: string) => EffortLevel | null | undefined;
+  readSessionEffort?: (sessionId: string) => string | null | undefined;
   /**
    * Whether the session's current view now contains the turn a pending edit
    * started. Reads the transcript after the CLI exits; false means the new
@@ -131,15 +155,38 @@ interface RunManagerCallbacks {
    */
   verifyEditCheckpoint?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean>;
   /** Persist the effort the CLI actually applied and tell the read model. */
-  onEffortChanged?: (
-    sessionId: string,
-    value: { preferredEffort?: EffortLevel | null; effort?: EffortLevel | null },
-  ) => void;
+  onEffortChanged?: (sessionId: string, value: { preferredEffort?: string | null; effort?: string | null }) => void;
   /**
    * Build the additional context for a prompt that names other conversations.
    * The harness calls it per submitted prompt; the run manager only forwards it.
    */
   referenceContext?: (text: string, sessionId: string | null) => Promise<string | null>;
+  /**
+   * The runtime a run should use. An existing session's recorded backend wins
+   * over what the client asked for; a draft uses the requested one.
+   */
+  resolveBackend?: (sessionId: string | null, requested?: AgentBackend) => AgentBackend;
+  /**
+   * A run learned its session id: record the backend before the first
+   * transcript row can arrive, so the read model never has to guess.
+   */
+  onSessionBackend?: (sessionId: string, backend: AgentBackend) => void;
+  /**
+   * A draft became a real session: remember the selection the user created it
+   * with, per runtime, for the next new draft. This is intent, not what the
+   * runtime actually applied, and in-session changes do not touch it.
+   */
+  onSessionCreated?: (
+    sessionId: string,
+    selection: { backend: AgentBackend; model: string | null; effort: string | null },
+  ) => void;
+  /**
+   * Whether another in-process writer owns this session right now (a `/btw`
+   * side question resumes the same transcript with its own Claude process).
+   * Every start path goes through `start()`, so the check belongs there; the
+   * side-question manager itself lives outside the run lifecycle.
+   */
+  isSessionBusy?: (sessionId: string) => boolean;
 }
 
 interface InterjectInput {
@@ -149,11 +196,13 @@ interface InterjectInput {
   runId?: string;
   cwd: string;
   text: string;
+  /** Parsed tokens, when the client had them. */
+  parts?: InputPart[];
   images: ImageRef[];
   permissionMode: PermissionMode;
   planBaseMode?: PermissionMode | null;
   model?: string;
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /** Draft only, when no RunEntry survives to inherit the binding from. */
   systemPromptId?: string;
   mode: 'now' | 'queue';
@@ -183,6 +232,8 @@ interface RunEntry {
   handle: RunHandle;
   runId: string;
   sessionId: string | null;
+  /** The runtime this conversation runs on; fixed for the session's life. */
+  backend: AgentBackend;
   cwd: string;
   startedAt: string;
   /** The key that started it, including queued messages it later released. */
@@ -213,8 +264,8 @@ interface RunEntry {
   /** This session has run bypass, so plan approval may offer it. */
   bypassAvailable?: boolean;
   model?: string;
-  preferredEffort?: EffortLevel | null;
-  effort?: EffortLevel | null;
+  preferredEffort?: string | null;
+  effort?: string | null;
   /** The prompt fixed for this run; persisted when the session id is adopted. */
   promptBinding?: SessionPromptBinding;
   /** What the harness was told to send for this run. */
@@ -229,6 +280,8 @@ interface RunEntry {
   error?: string;
   endedAt?: string;
   cleanupTimer?: NodeJS.Timeout;
+  /** How many snapshot windows a live background task has postponed cleanup. */
+  cleanupDeferrals?: number;
   /**
    * Bounded list re-notifications after the session id is known. The CLI
    * writes the transcript lazily after init, so the first notification can
@@ -265,6 +318,14 @@ interface EditGate {
 
 const EVENT_LIMIT = 4000;
 const SNAPSHOT_TTL_MS = 30_000;
+/**
+ * How many snapshot windows a live background task may postpone run cleanup.
+ * A resident harness keeps its terminals after `turn_end`; the handle must stay
+ * reachable so the panel can still stop them. 120 × 30s is a wide ceiling — the
+ * connection settles the tasks when its process ends, so this only guards a
+ * handle that never reports them settled.
+ */
+const CLEANUP_DEFERRAL_LIMIT = 120;
 /** No live run reports tasks for this session: history or an external writer. */
 const NO_LIVE_AGENTS: ReadonlySet<string> = new Set();
 /** Bounded verify retries after the CLI process exits. */
@@ -277,6 +338,12 @@ const EDIT_GATE_EXIT_MS = 2_000;
 export class RunManager {
   private runs = new Map<string, RunEntry>();
   private runBySession = new Map<string, string>();
+  /**
+   * Ended runs whose background work is still live. The turn is over, so the
+   * session no longer has an active run, but the panel still needs the run's
+   * task source to list and stop those terminals.
+   */
+  private taskOwners = new Map<string, string>();
   private editGates = new Map<string, EditGate>();
   private callbacks: RunManagerCallbacks;
   private queues = new Map<string, QueueEntry>();
@@ -290,8 +357,14 @@ export class RunManager {
    * have changed the mode while it waited.
    */
   private sessionModes = new Map<string, PermissionMode>();
+  /**
+   * The order in which this process issued mode writes. Writes wait for a
+   * file lock, so an older one can acquire it after a newer one; the sequence
+   * lets the older write skip itself instead of reverting the newer choice.
+   */
+  private sessionModeWrites = new Map<string, number>();
   /** The effort each conversation last ran under, for queued release. */
-  private sessionEfforts = new Map<string, EffortLevel | null>();
+  private sessionEfforts = new Map<string, string | null>();
 
   constructor(
     callbacks: RunManagerCallbacks,
@@ -299,9 +372,28 @@ export class RunManager {
     private startRun: StartRun,
     /** System-prompt content and per-session bindings. */
     private prompts: PromptStore,
+    /**
+     * The one seam a draft crosses before it reaches a harness. The manager
+     * never parses sigils or compares runtime names; the implementation reads
+     * the runtime's `InputProfile`.
+     */
+    private lower: (request: LowerInputRequest) => LoweredInput = lowerComposerInput,
   ) {
     this.callbacks = callbacks;
     this.restoreQueues();
+  }
+
+  /**
+   * A log line about this run carries its identity, so the diagnostics query
+   * (`?runId=`) can reconstruct the story without joining anything.
+   */
+  private runLog(entry: RunEntry) {
+    return createLogger({
+      runId: entry.runId,
+      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+      backend: entry.backend,
+      turnId: entry.turnUuid,
+    });
   }
 
   private queueKey(sessionId: string | null, runId?: string | null): string | null {
@@ -378,7 +470,9 @@ export class RunManager {
     return {
       sessionId,
       ...(sessionId ? {} : runId ? { runId } : {}),
-      items: entry.items.map(({ deviceId: _deviceId, prompt: _prompt, ...item }) => item),
+      items: entry.items.map(
+        ({ deviceId: _deviceId, prompt: _prompt, parts: _parts, backend: _backend, ...item }) => item,
+      ),
       paused: entry.paused,
     };
   }
@@ -470,6 +564,20 @@ export class RunManager {
     }
     entry.sessionId = sessionId;
     entry.handle.sessionId = sessionId;
+    if (previous !== sessionId) {
+      // A draft just got its real id: fix the backend before any transcript
+      // row can land, so the read model never has to guess from the id.
+      this.callbacks.onSessionBackend?.(sessionId, entry.backend);
+      // Only creation, not `/clear` or `conversation_reset` moving an existing
+      // session: a draft had no id before this point.
+      if (!previous) {
+        this.callbacks.onSessionCreated?.(sessionId, {
+          backend: entry.backend,
+          model: entry.model ?? null,
+          effort: entry.preferredEffort ?? null,
+        });
+      }
+    }
     // A draft learns its id here, and `/clear` moves it: persist the prompt
     // binding before the turn can end, so a resume never falls back to none.
     if (previous !== sessionId && entry.promptBinding) {
@@ -551,16 +659,38 @@ export class RunManager {
     }
   }
 
+  /** Keep an ended run reachable by session while its background work lives. */
+  private retainTaskOwner(entry: RunEntry): void {
+    if (!entry.sessionId || this.liveTaskCount(entry) === 0) return;
+    this.taskOwners.set(entry.sessionId, entry.runId);
+  }
+
+  private forgetTaskOwner(runId: string): void {
+    for (const [sessionId, mapped] of this.taskOwners) {
+      if (mapped === runId) this.taskOwners.delete(sessionId);
+    }
+  }
+
+  /** The run whose task source owns a session's background work. */
+  private taskEntry(sessionId: string): RunEntry | undefined {
+    const runId = this.runBySession.get(sessionId) ?? this.taskOwners.get(sessionId);
+    return runId ? this.runs.get(runId) : undefined;
+  }
+
   private startQueued(input: {
     sessionId: string | null;
+    /** Draft only: the runtime the queued turn was headed for. */
+    backend?: AgentBackend;
     cwd: string;
     text: string;
+    /** Parsed tokens from the queued submission. */
+    parts?: InputPart[];
     imageIds: string[];
     permissionMode: PermissionMode;
     planBaseMode?: PermissionMode | null;
     model?: string;
-    effort?: EffortLevel | null;
-    sessionPreferredEffort?: EffortLevel | null;
+    effort?: string | null;
+    sessionPreferredEffort?: string | null;
     /** Reuse the queue item's id as the turn uuid so the transcript agrees. */
     turnUuid?: string;
     deviceId?: string | null;
@@ -576,8 +706,10 @@ export class RunManager {
     const result = this.start({
       runId,
       sessionId: input.sessionId,
+      ...(input.backend ? { backend: input.backend } : {}),
       cwd: input.cwd,
       text: input.text,
+      ...(input.parts && input.parts.length > 0 ? { parts: input.parts } : {}),
       permissionMode: input.permissionMode,
       ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
       images,
@@ -603,16 +735,29 @@ export class RunManager {
    * input stream carries the same message with `priority: 'now'`, which is the
    * mechanism the CLI itself uses, so the turn ends where the CLI ends it.
    */
-  interject(
+  async interject(
     input: InterjectInput,
-  ): { ok: true; itemId?: string; runId?: string } | { ok: false; error: string; code?: ServerErrorCode } {
+  ): Promise<{ ok: true; itemId?: string; runId?: string } | { ok: false; error: string; code?: ServerErrorCode }> {
     const active = this.activeEntry(input.sessionId, input.runId);
     // A draft run learns its session id while running; queue items follow it.
     const sessionId = input.sessionId ?? active?.sessionId ?? null;
     const itemId = typeof input.clientId === 'string' && input.clientId ? input.clientId : randomUUID();
-    // A run that just ended may still be in `runs` (cleanup is deferred); its
-    // binding is the one the turn actually used. After cleanup, a draft client
-    // can still name the prompt it is showing.
+    // The back end the text is headed for decides whether a local command is
+    // real; catching it here keeps `/compact` or `/goal` out of an interject
+    // or the queue instead of sending them to a model that cannot run them.
+    // A draft's first turn can end before it adopts a session id, so a message
+    // queued behind it must remember the runtime that turn actually used.
+    const backend =
+      active?.backend ??
+      (input.runId ? this.runs.get(input.runId)?.backend : undefined) ??
+      (sessionId ? this.backendFor(sessionId) : 'claude-code');
+    const lowered = this.lowerFor(input.text, input.parts, backend, input.cwd, sessionId);
+    if (lowered.unsupported) {
+      return { ok: false, error: lowered.unsupported.message, code: lowered.unsupported.code as ServerErrorCode };
+    }
+    if (!effortAllowedForBackend(backend, input.effort)) {
+      return { ok: false, error: '未知的推理等级', code: 'effort_level_unknown' };
+    }
     let inheritedPrompt = active?.promptBinding;
     if (!inheritedPrompt && input.runId) {
       inheritedPrompt = this.runs.get(input.runId)?.promptBinding;
@@ -623,6 +768,7 @@ export class RunManager {
         inheritedPrompt = this.prompts.bindingForRun({
           sessionId,
           draftSystemPromptId: input.systemPromptId,
+          backend,
         }).binding;
       } catch (error) {
         promptError = {
@@ -644,13 +790,23 @@ export class RunManager {
           });
         }
         const wasPaused = active.paused;
-        const turnId = active.handle.steer({
-          text: input.text,
-          images: input.images,
-          uuid: itemId,
-        });
+        // Await delivery before showing the bubble: a refused steer falls
+        // through to the queue instead of leaving a message the runtime never
+        // received.
+        let turnId: string | null = null;
+        try {
+          turnId = await active.handle.steer({
+            text: lowered.text,
+            images: input.images,
+            uuid: itemId,
+            ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
+          });
+        } catch (error) {
+          this.runLog(active).warn('steer_failed', { error });
+        }
         if (turnId) {
           const now = Date.now();
+          this.runLog(active).info('turn_start', { source: 'steer' });
           // A message sent while the model is working joins the running turn:
           // the CLI keeps its promptId, and so does the live view. Only a run
           // paused on background work starts a turn of its own.
@@ -689,8 +845,10 @@ export class RunManager {
         }
         const started = this.startQueued({
           sessionId,
+          backend,
           cwd: input.cwd,
           text: input.text,
+          ...(input.parts && input.parts.length > 0 ? { parts: input.parts } : {}),
           imageIds: input.images.map((image) => image.id),
           permissionMode: input.permissionMode,
           ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
@@ -712,6 +870,8 @@ export class RunManager {
       ...(sessionId ? {} : input.runId ? { runId: input.runId } : {}),
       cwd: input.cwd,
       text: input.text,
+      ...(input.parts && input.parts.length > 0 ? { parts: input.parts } : {}),
+      backend,
       imageIds: input.images.map((image) => image.id),
       permissionMode: input.permissionMode,
       ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
@@ -742,9 +902,9 @@ export class RunManager {
     }
   }
 
-  private availability(cwd: string): PermissionModeAvailability {
+  private availability(cwd: string, backend?: AgentBackend): PermissionModeAvailability {
     try {
-      return this.callbacks.readModeAvailability?.(cwd) ?? { autoDisabled: false, bypassDisabled: false };
+      return this.callbacks.readModeAvailability?.(cwd, backend) ?? { autoDisabled: false, bypassDisabled: false };
     } catch {
       return { autoDisabled: false, bypassDisabled: false };
     }
@@ -752,6 +912,69 @@ export class RunManager {
 
   private cwdFor(sessionId: string): string {
     return this.sessionCwd(sessionId) ?? this.callbacks.readSessionCwd?.(sessionId) ?? '';
+  }
+
+  /** The backend a session runs on, for callbacks whose answer depends on it. */
+  private backendFor(sessionId: string): AgentBackend {
+    return this.sessionBackend(sessionId) ?? this.callbacks.resolveBackend?.(sessionId) ?? 'claude-code';
+  }
+
+  /**
+   * The turn-level entries that depend on a runtime capability. A client can
+   * hide these buttons, but the server must not deliver work the bound runtime
+   * cannot do: an edit would lose the cut point, `/compact` and `/goal` would
+   * reach the model as plain text. Rejecting here covers direct sends, queue
+   * releases and an interject that opens a new turn.
+   */
+  private unsupportedRunInput(
+    input: StartRunInput,
+    backend: AgentBackend,
+    launchMode: PermissionMode,
+    editFrom: string | undefined,
+  ): { error: string; code: ServerErrorCode } | null {
+    if (!permissionModesFor(backend).includes(launchMode)) {
+      return { error: '这个运行时不支持该权限模式', code: 'permission_mode_unknown' };
+    }
+    // The wire accepts any well-formed token; the runtime may still have a
+    // fixed vocabulary (Claude Code's five). Codex takes the model catalog's.
+    if (!effortAllowedForBackend(backend, input.effort)) {
+      return { error: '未知的推理等级', code: 'effort_level_unknown' };
+    }
+    if ((editFrom || input.resumeSessionAt) && !supportsFeature(backend, 'editResend')) {
+      return { error: '这个运行时不支持编辑重发', code: 'edit_resend_unsupported' };
+    }
+    return null;
+  }
+
+  /**
+   * Lower one draft for the runtime that will receive it. Commands and skills
+   * come from the same capability projection the panel reads; a draft whose
+   * inventory has not been read yet simply has no structured skills and keeps
+   * its text, exactly like an old client.
+   */
+  private lowerFor(
+    text: string,
+    parts: InputPart[] | undefined,
+    backend: AgentBackend,
+    cwd: string,
+    sessionId?: string | null,
+  ): LoweredInput {
+    const capabilities = getCapabilities(cwd, backend);
+    return this.lower({
+      draft: { text, ...(parts && parts.length > 0 ? { parts } : {}) },
+      runtime: runtimeInfoFor(backend),
+      cwd,
+      ...(sessionId !== undefined ? { sessionId } : {}),
+      commands: capabilities.commands,
+      skills: capabilities.skills ?? [],
+    });
+  }
+
+  /** A mode the runtime can actually run; leaving plan falls back to default. */
+  private supportedMode(backend: AgentBackend, mode: PermissionMode): PermissionMode {
+    const modes = permissionModesFor(backend);
+    if (modes.includes(mode)) return mode;
+    return modes.includes('default') ? 'default' : (modes[0] ?? 'default');
   }
 
   private observedMode(sessionId: string): ObservedSessionMode | null {
@@ -762,13 +985,25 @@ export class RunManager {
     }
   }
 
-  private persistMode(
+  /**
+   * Persist a mode write and report whether it was still the newest one when
+   * it landed. A caller that announces the mode only announces a write that
+   * won; a skipped write's newer sibling owns the broadcast.
+   */
+  private async persistMode(
     sessionId: string,
     permissionMode: PermissionMode,
     planBaseMode: PermissionMode | null,
     bypassAvailable: boolean,
-  ): Promise<void> {
-    return setSessionModeState(sessionId, { permissionMode, planBaseMode, bypassAvailable }).then(() => undefined);
+  ): Promise<boolean> {
+    const write = (this.sessionModeWrites.get(sessionId) ?? 0) + 1;
+    this.sessionModeWrites.set(sessionId, write);
+    await setSessionModeState(
+      sessionId,
+      { permissionMode, planBaseMode, bypassAvailable },
+      () => this.sessionModeWrites.get(sessionId) === write,
+    );
+    return this.sessionModeWrites.get(sessionId) === write;
   }
 
   /** Tell every window the run's mode moved; the run feed carries the base. */
@@ -835,7 +1070,7 @@ export class RunManager {
    * shows.
    */
   private approvalTarget(entry: RunEntry): PermissionMode {
-    return planResumeMode(entry.bypassAvailable === true, this.availability(entry.cwd));
+    return planResumeMode(entry.bypassAvailable === true, this.availability(entry.cwd, entry.backend));
   }
 
   private releaseMode(sessionId: string | null, fallback: PermissionMode | undefined): PermissionMode {
@@ -848,7 +1083,7 @@ export class RunManager {
     );
   }
 
-  private releaseEffort(sessionId: string | null, queued: EffortLevel | null | undefined): EffortLevel | null {
+  private releaseEffort(sessionId: string | null, queued: string | null | undefined): string | null {
     return resolveReleaseEffort(
       sessionId ? this.sessionEfforts.get(sessionId) : undefined,
       queued,
@@ -857,7 +1092,7 @@ export class RunManager {
   }
 
   /** The session's latest stored choice, for a release that runs another one. */
-  private storedEffort(sessionId: string | null): EffortLevel | null | undefined {
+  private storedEffort(sessionId: string | null): string | null | undefined {
     return sessionId ? this.callbacks.readSessionEffort?.(sessionId) : undefined;
   }
 
@@ -866,6 +1101,11 @@ export class RunManager {
     if (!key) return;
     if (sessionId && this.hasPendingEditGate(sessionId)) return;
     if (sessionId && isExternallyHolding(sessionId)) return;
+    // A side question can start after `turn_end` released the session but
+    // before this timer runs; starting now would put two Claude processes on
+    // the same transcript. The queue stays put and the side-question owner
+    // flushes it when that writer is done.
+    if (sessionId && this.callbacks.isSessionBusy?.(sessionId)) return;
     const queue = this.queues.get(key);
     if (!queue || queue.paused || queue.items.length === 0) return;
     if (this.activeEntry(sessionId, runId)) return;
@@ -875,8 +1115,10 @@ export class RunManager {
     const storedEffort = this.storedEffort(target);
     const result = this.startQueued({
       sessionId: target,
+      ...(item.backend ? { backend: item.backend } : {}),
       cwd: item.cwd,
       text: item.text,
+      ...(item.parts && item.parts.length > 0 ? { parts: item.parts } : {}),
       imageIds: item.imageIds,
       permissionMode: this.releaseMode(target, item.permissionMode),
       ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
@@ -907,6 +1149,9 @@ export class RunManager {
     const item = queue?.items.find((entry) => entry.id === itemId);
     if (!queue || !item) return false;
     item.text = text;
+    // The edit may replace a skill or command token; a stale parse would send
+    // a part that is no longer in the text.
+    item.parts = undefined;
     this.broadcastQueue(queue);
     return true;
   }
@@ -921,11 +1166,11 @@ export class RunManager {
     return true;
   }
 
-  queueSendNow(
+  async queueSendNow(
     sessionId: string | null,
     runId: string | null,
     itemId?: string,
-  ): { ok: true } | { ok: false; error: string; code: ServerErrorCode } {
+  ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
     const sid = this.resolveSession(sessionId, runId);
     // Keep the item in the queue: the transcript is still being confirmed.
     if (sid && this.hasPendingEditGate(sid)) {
@@ -938,8 +1183,19 @@ export class RunManager {
     if (itemId) {
       const index = queue.items.findIndex((entry) => entry.id === itemId);
       if (index < 0) return { ok: false, error: '这条排队消息已失效', code: 'queued_message_expired' };
-      const [item] = queue.items.splice(index, 1);
+      const item = queue.items[index]!;
       if (active) {
+        // Steer delivers into the live turn, which the send path's own
+        // boundary check never sees. Refuse before removing the item so the
+        // user keeps the queued text.
+        const lowered = this.lowerFor(item.text, item.parts, active.backend, item.cwd ?? active.cwd, sid);
+        if (lowered.unsupported) {
+          return {
+            ok: false,
+            error: lowered.unsupported.message,
+            code: lowered.unsupported.code as ServerErrorCode,
+          };
+        }
         // "Send now" is Ctrl+Enter: the running request is cut and this queued
         // message becomes the next turn, in the process that is already alive.
         // The item's captured effort governs this turn; the session keeps its
@@ -950,49 +1206,64 @@ export class RunManager {
           });
         }
         const wasPaused = active.paused;
-        const turnId = active.handle.steer({
-          text: item.text,
-          images: item.imageIds.map((id) => attachmentById(id)).filter((image): image is ImageRef => Boolean(image)),
-          uuid: item.id,
-        });
-        if (turnId) {
-          const now = Date.now();
-          // A paused run has finished its reply, so this message opens the
-          // next turn; a working run keeps the turn it is on.
-          if (wasPaused) {
-            active.turnUuid = turnId;
-            beginTurnClock(active.clock, now);
-          } else {
-            resumeTurnClock(active.clock, now);
-          }
-          this.emit(active, {
-            type: 'user_item',
-            runId: active.runId,
-            turnStartedAt: active.clock.turnStartedAt,
-            // Read at this instant: a steer into a working turn keeps its
-            // activity segment open, so the bank alone would lose the segment.
-            turnActiveMs: activeMsAt(active.clock, now),
-            item: {
-              kind: 'user',
-              id: item.id,
-              turnId: active.turnUuid,
-              text: item.text,
-              timestamp: new Date().toISOString(),
-            },
+        // Take the item out first so a second window cannot steer the same
+        // text while this request is in flight (the queue is shared). The
+        // await below decides whether it stays out; a refusal puts the same
+        // item back where it was.
+        queue.items.splice(index, 1);
+        let turnId: string | null = null;
+        try {
+          turnId = await active.handle.steer({
+            text: lowered.text,
+            images: item.imageIds.map((id) => attachmentById(id)).filter((image): image is ImageRef => Boolean(image)),
+            uuid: item.id,
+            ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
           });
-          this.broadcastQueue(queue);
-          return { ok: true };
+        } catch (error) {
+          this.runLog(active).warn('steer_failed', { error });
         }
-        queue.items.unshift(item);
+        if (!turnId) {
+          queue.items.splice(index, 0, item);
+          this.broadcastQueue(queue);
+          return { ok: false, error: '当前运行已结束，请重新发送', code: 'run_not_active' };
+        }
+        const now = Date.now();
+        this.runLog(active).info('turn_start', { source: 'queued-now' });
+        // A paused run has finished its reply, so this message opens the
+        // next turn; a working run keeps the turn it is on.
+        if (wasPaused) {
+          active.turnUuid = turnId;
+          beginTurnClock(active.clock, now);
+        } else {
+          resumeTurnClock(active.clock, now);
+        }
+        this.emit(active, {
+          type: 'user_item',
+          runId: active.runId,
+          turnStartedAt: active.clock.turnStartedAt,
+          // Read at this instant: a steer into a working turn keeps its
+          // activity segment open, so the bank alone would lose the segment.
+          turnActiveMs: activeMsAt(active.clock, now),
+          item: {
+            kind: 'user',
+            id: item.id,
+            turnId: active.turnUuid,
+            text: item.text,
+            timestamp: new Date().toISOString(),
+          },
+        });
         this.broadcastQueue(queue);
-        return { ok: false, error: '当前运行已结束，请重新发送', code: 'run_not_active' };
+        return { ok: true };
       }
+      queue.items.splice(index, 1);
       const target = item.sessionId ?? sid;
       const storedEffort = this.storedEffort(target);
       const started = this.startQueued({
         sessionId: target,
+        ...(item.backend ? { backend: item.backend } : {}),
         cwd: item.cwd,
         text: item.text,
+        ...(item.parts && item.parts.length > 0 ? { parts: item.parts } : {}),
         imageIds: item.imageIds,
         permissionMode: this.releaseMode(target, item.permissionMode),
         ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
@@ -1085,6 +1356,20 @@ export class RunManager {
   }
 
   /**
+   * The backend a live run holds. A run owns its session before any projection
+   * row exists, so this is the first answer the hub can trust.
+   */
+  sessionBackend(sessionId: string): AgentBackend | null {
+    const entry = this.runs.get(this.runBySession.get(sessionId) ?? '');
+    return entry && !entry.endedAt ? entry.backend : null;
+  }
+
+  /** The runtime a run is (or was last) executing on, for input checks. */
+  runBackend(runId: string): AgentBackend | null {
+    return this.runs.get(runId)?.backend ?? null;
+  }
+
+  /**
    * When the run that currently owns this session started. A subagent's
    * lifecycle is bounded by the run that spawned it: an agent left over from
    * an earlier run is history, not activity. External sessions have no Hermit
@@ -1160,7 +1445,7 @@ export class RunManager {
 
   private liveTaskCount(entry: RunEntry): number {
     try {
-      return entry.handle.backgroundTaskCount();
+      return entry.handle.tasks?.liveCount() ?? 0;
     } catch {
       /* a dying handle is not worth failing health over */
       return 0;
@@ -1174,7 +1459,7 @@ export class RunManager {
    */
   async abortAllAndWait(graceMs = 5000): Promise<void> {
     const active = this.openRunCount();
-    if (active > 0) console.error(`[runs] abort_all reason=shutdown active=${active}`);
+    if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown', active });
     for (const entry of this.runs.values()) {
       try {
         entry.handle.abort();
@@ -1210,6 +1495,21 @@ export class RunManager {
         code: 'edit_confirming',
       };
     }
+    // Every start path funnels through here (direct send, interject, a queued
+    // message released now or by dispatch), so the two foreign-writer checks
+    // live here instead of at each entry point. An outside CLI may own the
+    // transcript; a side question is Hermit's own second writer. Either way a
+    // new run resuming the same session would race it.
+    if (input.sessionId && isExternallyHolding(input.sessionId)) {
+      return { ok: false, error: '这个会话正被外部进程写入，先在那里结束或退出', code: 'session_busy' };
+    }
+    if (input.sessionId && this.callbacks.isSessionBusy?.(input.sessionId)) {
+      return {
+        ok: false,
+        error: '当前会话有侧边提问正在进行，请稍候',
+        code: 'session_side_question_busy',
+      };
+    }
     if (input.sessionId) {
       const existing = this.runBySession.get(input.sessionId);
       if (existing && this.runs.has(existing)) {
@@ -1224,7 +1524,14 @@ export class RunManager {
     // The server owns an existing session's mode: a client value is only the
     // request for this turn, and a draft has nothing stored yet. Resolving here
     // also restores plan's base across a refresh or a server restart.
-    const availability = this.availability(input.cwd);
+    const backend = this.callbacks.resolveBackend?.(input.sessionId, input.backend) ?? input.backend ?? 'claude-code';
+    // An explicit request the runtime cannot run is refused. A mode that only
+    // survives in stored/observed state is not a request: upgraded sessions
+    // may still carry one their backend has dropped, and it is corrected below.
+    if (!permissionModesFor(backend).includes(input.permissionMode)) {
+      return { ok: false, error: '这个运行时不支持该权限模式', code: 'permission_mode_unknown' };
+    }
+    const availability = this.availability(input.cwd, backend);
     let launchMode: PermissionMode;
     let launchBase: PermissionMode | null;
     let bypassAvailable: boolean;
@@ -1234,10 +1541,15 @@ export class RunManager {
       const observed = this.observedMode(input.sessionId);
       const resolved = resolveSessionMode({
         stored,
+        // A mode change this process already accepted but may not have
+        // written yet must beat the file; otherwise the next send races the
+        // persistence and relaunches under the old mode.
+        known: this.sessionModes.get(input.sessionId) ?? null,
         observed,
         requested: input.permissionMode,
         requestedBase: input.planBaseMode ?? null,
         availability,
+        supportedModes: permissionModesFor(backend),
       });
       launchMode = resolved.mode;
       launchBase = resolved.base;
@@ -1250,12 +1562,29 @@ export class RunManager {
       bypassAvailable = startBypassAvailable(launchMode, launchBase);
     }
 
+    // 运行边界按后端声明的能力拒绝，而不是让驱动内部以别的错误失败。
+    const unsupported = this.unsupportedRunInput(input, backend, launchMode, editFrom);
+    if (unsupported) return { ok: false, ...unsupported };
+
+    // One seam between the draft and the harness. Unknown tokens stay text;
+    // a command the runtime cannot run is refused here, before it can reach a
+    // model through a queue release or a steer.
+    const lowered = this.lowerFor(input.text, input.parts, backend, input.cwd, input.sessionId);
+    if (lowered.unsupported) {
+      return {
+        ok: false,
+        error: lowered.unsupported.message,
+        code: lowered.unsupported.code as ServerErrorCode,
+      };
+    }
+
     let prompt: { resolved: ResolvedPrompt; binding?: SessionPromptBinding };
     try {
       prompt = this.prompts.bindingForRun({
         sessionId: input.sessionId,
         explicit: input.promptBinding,
         draftSystemPromptId: input.systemPromptId,
+        backend,
       });
     } catch (error) {
       const code = error instanceof PromptStoreError ? error.code : 'system_prompt_unknown';
@@ -1269,6 +1598,7 @@ export class RunManager {
       handle: null as unknown as RunHandle,
       runId: input.runId,
       sessionId: input.sessionId,
+      backend,
       cwd: input.cwd,
       startedAt: new Date(now).toISOString(),
       deviceId: input.deviceId ?? null,
@@ -1300,15 +1630,38 @@ export class RunManager {
       processExitSeen: false,
     };
     this.runs.set(input.runId, entry);
+    // No previous writer can still own this session: a task the last snapshot
+    // left running belongs to the process this run replaces.
+    settleTaskInventory(input.sessionId);
+
+    // A goal may have been set by an earlier writer. Seed it now so a client
+    // that reconnects before this run's first turn settles (or produces a
+    // goal event) still gets the goal in `hello`, instead of falling into the
+    // transcript fallback with no live value.
+    if (input.sessionId && !this.sessionGoals.has(input.sessionId)) {
+      const recorded = this.callbacks.readGoal?.(input.sessionId);
+      if (recorded !== undefined) this.sessionGoals.set(input.sessionId, recorded);
+    }
 
     // The turn id the harness will stamp on this prompt's user message.
     const turnUuid = entry.turnUuid;
 
+    this.runLog(entry).info('run_created', {
+      cwd: input.cwd,
+      permissionMode: launchMode,
+      planBaseMode: launchBase,
+      model: input.model,
+      resume: Boolean(input.sessionId),
+      deviceId: input.deviceId ?? null,
+    });
+
     const handle = this.startRun({
       runId: input.runId,
       sessionId: input.sessionId,
+      backend,
       cwd: input.cwd,
-      text: input.text,
+      text: lowered.text,
+      ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
       prompt: prompt.resolved,
       turnUuid,
       permissionMode: launchMode,
@@ -1335,12 +1688,14 @@ export class RunManager {
       onCapabilities: (cwd, data) => {
         // `commands_changed` only carries commands; keep the models/agents we
         // already learned from the init handshake instead of wiping them.
-        const previous = getCapabilities(cwd);
+        const previous = getCapabilities(cwd, backend);
         setCapabilities(
           cwd,
           data.models ?? previous.models,
           data.commands ?? previous.commands,
           data.agents ?? previous.agents,
+          backend,
+          data.skills,
         );
       },
       onContext: (sessionId, usage) => {
@@ -1355,6 +1710,7 @@ export class RunManager {
       },
     });
     entry.handle = handle;
+    this.runLog(entry).info('run_spawned', { backend: entry.backend });
 
     if (input.sessionId) {
       const sessionId = input.sessionId;
@@ -1396,6 +1752,7 @@ export class RunManager {
       turnActiveMs: entry.clock.activeMs,
       item: seedItem,
     });
+    this.runLog(entry).info('turn_start', { source: 'start' });
     this.callbacks.broadcast({
       type: 'run_status',
       runId: input.runId,
@@ -1414,6 +1771,18 @@ export class RunManager {
 
   private emit(entry: RunEntry, message: ServerMsg): void {
     if (!this.runs.has(entry.runId)) return;
+    // The permission card is the only event whose producer cannot know the
+    // session's backend (the harness does, but the card is built at the
+    // manager's boundary). Fill it once here so every client and every replay
+    // sees the runtime that asked.
+    if (message.type === 'permission_request') message.backend = entry.backend;
+    if (message.type === 'error') {
+      this.runLog(entry).warn('run_error', {
+        code: message.code,
+        message: message.message,
+        detail: message.detail,
+      });
+    }
     if (message.type !== 'hello') {
       entry.events.push(message);
       entry.seq += 1;
@@ -1478,6 +1847,8 @@ export class RunManager {
       case 'background_tasks':
         // Level state: the newest snapshot owns what the run is running now.
         entry.tasks = message.tasks;
+        // The persisted copy is what a restarted server can answer with.
+        if (entry.sessionId) recordTaskInventory(entry.sessionId, message.tasks);
         break;
       case 'effort_update':
         if (message.effort !== undefined) entry.effort = message.effort;
@@ -1496,6 +1867,10 @@ export class RunManager {
         break;
       case 'approval_request':
         for (const approval of message.approvals) entry.approvals.set(approval.id, approval);
+        this.runLog(entry).info('approval_requested', {
+          approvalIds: message.approvals.map((approval) => approval.id),
+          kinds: message.approvals.map((approval) => approval.kind),
+        });
         break;
       case 'approval_resolved':
         entry.approvals.delete(message.approvalId);
@@ -1507,12 +1882,20 @@ export class RunManager {
           toolUseId: message.toolUseId,
           questions: message.questions,
         });
+        this.runLog(entry).info('question_requested', {
+          requestId: message.requestId,
+          questions: message.questions.length,
+        });
         break;
       case 'question_resolved':
         entry.questions.delete(message.requestId);
         break;
       case 'permission_request':
         entry.permissions.add(message.requestId);
+        this.runLog(entry).info('permission_requested', {
+          requestId: message.requestId,
+          toolName: message.toolName,
+        });
         break;
       case 'permission_resolved':
         entry.permissions.delete(message.requestId);
@@ -1559,6 +1942,26 @@ export class RunManager {
         entry.costUsd = message.costUsd;
         entry.durationMs = message.durationMs;
         entry.error = message.error;
+        // The turn is over, so no card in this run can still be answered. The
+        // harness resolves its own resolver maps on abort without emitting a
+        // `*_resolved` event, which used to leave the RunManager copies alive
+        // for the 30s snapshot window; `hello` then replayed them to new
+        // windows. Clear them here regardless of how the turn ended.
+        entry.approvals.clear();
+        entry.questions.clear();
+        entry.permissions.clear();
+        // The runner sends its final task snapshot before this frame; keep the
+        // settled version as the session's last known inventory.
+        if (entry.sessionId && entry.tasks) recordTaskInventory(entry.sessionId, entry.tasks);
+        this.runLog(entry).info('turn_end', {
+          status: message.aborted === true ? 'aborted' : message.error ? 'failed' : 'completed',
+          durationMs: message.durationMs,
+          costUsd: message.costUsd,
+          error: message.error,
+          errorCode: message.errorCode,
+          aborted: message.aborted === true,
+          runElapsedMs: Date.now() - Date.parse(entry.startedAt),
+        });
         recordTurn(entry.sessionId, message.costUsd, message.durationMs);
         // An edit run is not released here: its new branch is only on disk
         // once the CLI exits and stamps the leaf. Hold the session until then
@@ -1568,6 +1971,7 @@ export class RunManager {
           this.beginEditGate(entry, message.aborted === true || Boolean(message.error));
           break;
         }
+        this.retainTaskOwner(entry);
         this.forgetRunSessions(entry.runId);
         this.clearSessionRefresh(entry);
         if (entry.sessionId) {
@@ -1654,16 +2058,32 @@ export class RunManager {
     if (gate.phase === 'awaiting-exit') void this.verifyEditGate(entry, gate);
   }
 
+  /**
+   * Whether the harness reports its branch cut as already applied. A runtime
+   * whose revert method truncated the rollout before the new turn needs no
+   * transcript checkpoint: the old rows cannot come back, and the next run
+   * cannot resume them.
+   */
+  private editApplied(entry: RunEntry): boolean {
+    try {
+      return entry.handle.editApplied?.() === true;
+    } catch {
+      return false;
+    }
+  }
+
   /** Read back the transcript after the CLI exits; true means the branch is active. */
   private async verifyEditGate(entry: RunEntry, gate: EditGate): Promise<void> {
     const sessionId = entry.sessionId;
     if (!sessionId || gate.phase !== 'awaiting-exit') return;
     gate.phase = 'verifying';
-    let ok = false;
-    try {
-      ok = Boolean(await this.callbacks.verifyEditCheckpoint?.(sessionId, gate.turnUuid));
-    } catch (error) {
-      console.warn('[runs] edit_gate_verify_failed', error);
+    let ok = this.editApplied(entry);
+    if (!ok) {
+      try {
+        ok = Boolean(await this.callbacks.verifyEditCheckpoint?.(sessionId, gate.turnUuid));
+      } catch (error) {
+        this.runLog(entry).warn('edit_gate_verify_failed', { error });
+      }
     }
     const current: EditGate['phase'] = gate.phase;
     if (this.editGates.get(sessionId) !== gate || current !== 'verifying') return;
@@ -1690,6 +2110,7 @@ export class RunManager {
     const sessionId = entry.sessionId;
     if (!sessionId) return;
     this.clearEditGate(sessionId, gate);
+    this.retainTaskOwner(entry);
     this.forgetRunSessions(entry.runId);
     this.clearSessionRefresh(entry);
     this.callbacks.onSessionChanged([sessionId]);
@@ -1727,11 +2148,13 @@ export class RunManager {
       }
     }
     if (this.editGates.get(sessionId) !== gate) return;
-    let ok = false;
-    try {
-      ok = Boolean(await this.callbacks.verifyEditCheckpoint?.(sessionId, gate.turnUuid));
-    } catch {
-      ok = false;
+    let ok = this.editApplied(entry);
+    if (!ok) {
+      try {
+        ok = Boolean(await this.callbacks.verifyEditCheckpoint?.(sessionId, gate.turnUuid));
+      } catch {
+        ok = false;
+      }
     }
     if (ok) {
       // The edit did land; an unread mark would describe a turn that failed.
@@ -1745,7 +2168,7 @@ export class RunManager {
     const sessionId = entry.sessionId;
     if (!sessionId) return;
     this.clearEditGate(sessionId, gate);
-    console.warn(`[runs] edit_gate_failed reason=${reason} run=${entry.runId} session=${sessionId}`);
+    this.runLog(entry).warn('edit_gate_failed', { reason });
     this.callbacks.broadcast({
       type: 'error',
       message: '编辑未能确认新的会话分支，已恢复到编辑前',
@@ -1806,7 +2229,18 @@ export class RunManager {
     if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
     entry.cleanupTimer = setTimeout(() => {
       if (this.runs.get(entry.runId) !== entry) return;
+      // A resident harness can keep background work after the turn ended.
+      // Its inventory stays reachable (and stoppable) through this handle
+      // while anything is still running; the connection settles it when the
+      // process ends. The deferral cap keeps a misbehaving handle from
+      // retaining the snapshot forever.
+      if (this.liveTaskCount(entry) > 0 && (entry.cleanupDeferrals ?? 0) < CLEANUP_DEFERRAL_LIMIT) {
+        entry.cleanupDeferrals = (entry.cleanupDeferrals ?? 0) + 1;
+        this.scheduleCleanup(entry);
+        return;
+      }
       this.forgetRunSessions(entry.runId);
+      this.forgetTaskOwner(entry.runId);
       this.clearSessionRefresh(entry);
       this.runs.delete(entry.runId);
       this.callbacks.broadcast({
@@ -1818,11 +2252,24 @@ export class RunManager {
     entry.cleanupTimer.unref?.();
   }
 
-  answerPermission(requestId: string, allow: boolean, remember: boolean, message?: string): boolean {
+  answerPermission(
+    requestId: string,
+    allow: boolean,
+    remember: boolean,
+    message?: string,
+    deviceId: string | null = null,
+  ): boolean {
     for (const entry of this.runs.values()) {
       if (!entry.permissions.has(requestId)) continue;
       const ok = entry.handle.answerPermission(requestId, allow, remember, message);
       if (ok) entry.permissions.delete(requestId);
+      this.runLog(entry).info('permission_answered', {
+        requestId,
+        allow,
+        remember,
+        result: ok ? 'ok' : 'expired',
+        deviceId,
+      });
       return ok;
     }
     return false;
@@ -1832,11 +2279,18 @@ export class RunManager {
     requestId: string,
     answers: Record<string, string> | null,
     annotations?: Record<string, { preview?: string; notes?: string }>,
+    deviceId: string | null = null,
   ): boolean {
     for (const entry of this.runs.values()) {
       if (!entry.questions.has(requestId)) continue;
       const ok = entry.handle.answerQuestion(requestId, answers, annotations);
       if (ok) entry.questions.delete(requestId);
+      this.runLog(entry).info('question_answered', {
+        requestId,
+        answered: answers ? Object.keys(answers).length : 0,
+        result: ok ? 'ok' : 'expired',
+        deviceId,
+      });
       return ok;
     }
     return false;
@@ -1847,11 +2301,18 @@ export class RunManager {
     kind?: 'chat',
     answers?: Record<string, string> | null,
     annotations?: Record<string, { preview?: string; notes?: string }>,
+    deviceId: string | null = null,
   ): boolean {
     for (const entry of this.runs.values()) {
       if (!entry.questions.has(requestId)) continue;
       const ok = entry.handle.rejectQuestion(requestId, kind, answers, annotations);
       if (ok) entry.questions.delete(requestId);
+      this.runLog(entry).info('question_rejected', {
+        requestId,
+        kind: kind ?? 'plain',
+        result: ok ? 'ok' : 'expired',
+        deviceId,
+      });
       return ok;
     }
     return false;
@@ -1862,6 +2323,7 @@ export class RunManager {
     approved: boolean,
     message?: string,
     optionId?: string,
+    deviceId: string | null = null,
   ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
     for (const entry of this.runs.values()) {
       const approval = entry.approvals.get(approvalId);
@@ -1873,6 +2335,13 @@ export class RunManager {
             ? approval.options.find((item) => item.id === optionId)
             : approval.options.find((item) => item.id === 'primary');
           if (!option) {
+            this.runLog(entry).warn('approval_answered', {
+              approvalId,
+              approved,
+              optionId,
+              result: 'option_invalid',
+              deviceId,
+            });
             return { ok: false, error: '这个计划选项已失效', code: 'approval_option_invalid' };
           }
           targetMode = option.targetMode;
@@ -1883,8 +2352,25 @@ export class RunManager {
         }
       }
       const ok = entry.handle.answerApproval(approvalId, approved, message, targetMode);
-      if (!ok) return { ok: false, error: '这个确认请求已失效', code: 'approval_expired' };
+      if (!ok) {
+        this.runLog(entry).warn('approval_answered', {
+          approvalId,
+          approved,
+          optionId,
+          result: 'expired',
+          deviceId,
+        });
+        return { ok: false, error: '这个确认请求已失效', code: 'approval_expired' };
+      }
       entry.approvals.delete(approvalId);
+      this.runLog(entry).info('approval_answered', {
+        approvalId,
+        approved,
+        optionId,
+        targetMode,
+        result: 'ok',
+        deviceId,
+      });
       if (approved && targetMode) {
         entry.permissionMode = targetMode;
         entry.planBaseMode = null;
@@ -1921,9 +2407,12 @@ export class RunManager {
     if (!entry) return false;
     // Diagnostics only: which path stopped a run, and whether it had already
     // settled. A silent turn end (no error, no answer) needs this line.
-    console.error(
-      `[runs] abort run=${runId} session=${entry.sessionId ?? '-'} hard=${options.hard === true} reason=${options.reason ?? 'unspecified'} status=${entry.status} ended=${Boolean(entry.endedAt)}`,
-    );
+    this.runLog(entry).warn('run_abort', {
+      hard: options.hard === true,
+      reason: options.reason ?? 'unspecified',
+      status: entry.status,
+      ended: Boolean(entry.endedAt),
+    });
     // Revocation passes `pauseQueue: false`: stopping one key's run must not
     // stall messages another device already queued for the same session.
     if (options.pauseQueue !== false) {
@@ -1956,7 +2445,7 @@ export class RunManager {
       try {
         if (this.abort(entry.runId, { hard: true, pauseQueue: false, reason: 'device-revoke' })) aborted += 1;
       } catch (error) {
-        console.error('[runs] 中止设备运行时失败', error);
+        createLogger({ runId: entry.runId }).error('device_abort_failed', { error });
       }
     }
     return aborted;
@@ -1975,10 +2464,42 @@ export class RunManager {
     return dropped;
   }
 
-  stopTask(runId: string, taskId: string): Promise<boolean> {
+  async stopTask(runId: string, taskId: string): Promise<TaskStopOutcome> {
     const entry = this.runs.get(runId);
-    if (!entry || entry.endedAt) return Promise.resolve(false);
-    return entry.handle.stopTask(taskId);
+    // An ended run may still own live background work (a resident connection
+    // keeps its terminals); the handle is the only path that can stop them.
+    if (!entry) return 'gone';
+    if (!entry.handle.tasks) return 'unsupported';
+    return entry.handle.tasks.stop(taskId);
+  }
+
+  /**
+   * The live inventory this run already reported. Reading it does not touch
+   * the runtime, so callers that only need the level state (a session detail
+   * read) can use it on every request.
+   */
+  taskSnapshot(sessionId: string): BackgroundTaskInfo[] | null {
+    const entry = this.taskEntry(sessionId);
+    if (!entry || !entry.handle.tasks) return null;
+    if (entry.endedAt && entry.handle.tasks.liveCount() === 0) return null;
+    return entry.handle.tasks.snapshot();
+  }
+
+  /**
+   * Ask the live run's runtime for its task list again. This is the reconnect
+   * level read: a runtime that cannot answer returns null, and the caller
+   * falls back to the persisted inventory.
+   */
+  async refreshTasks(sessionId: string): Promise<BackgroundTaskInfo[] | null> {
+    const entry = this.taskEntry(sessionId);
+    if (!entry || !entry.handle.tasks) return null;
+    if (entry.endedAt && entry.handle.tasks.liveCount() === 0) return null;
+    const tasks = await entry.handle.tasks.refresh();
+    if (tasks) {
+      entry.tasks = tasks;
+      recordTaskInventory(sessionId, tasks);
+    }
+    return tasks;
   }
 
   /**
@@ -1994,7 +2515,7 @@ export class RunManager {
     const entry =
       (runId ? this.runs.get(runId) : undefined) ??
       [...this.runs.values()].filter((candidate) => candidate.sessionId === sessionId).at(-1);
-    const live = entry ? await entry.handle.taskOutput(taskId) : null;
+    const live = entry?.handle.tasks ? await entry.handle.tasks.output(taskId) : null;
     if (live) return live;
     // The registry covers this process's tasks; the transcript carries the
     // output file name across restarts, so history stays readable.
@@ -2008,10 +2529,20 @@ export class RunManager {
     return this.abort(runId, { hard: true, reason: 'session-delete' });
   }
 
-  async setPermissionMode(runId: string, mode: PermissionMode): Promise<boolean> {
+  async setPermissionMode(
+    runId: string,
+    mode: PermissionMode,
+  ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
     const entry = this.runs.get(runId);
-    if (!entry || entry.endedAt) return false;
-    return this.applyEntryMode(entry, mode);
+    if (!entry || entry.endedAt) {
+      return { ok: false, error: '运行已结束，无法切换权限模式', code: 'run_not_active' };
+    }
+    if (!permissionModesFor(entry.backend).includes(mode)) {
+      return { ok: false, error: '这个运行时不支持该权限模式', code: 'permission_mode_unknown' };
+    }
+    return (await this.applyEntryMode(entry, mode))
+      ? { ok: true }
+      : { ok: false, error: '权限模式没有生效', code: 'permission_mode_not_applied' };
   }
 
   /**
@@ -2024,7 +2555,10 @@ export class RunManager {
     sessionId: string,
     mode: PermissionMode,
   ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
-    const availability = this.availability(this.cwdFor(sessionId));
+    if (!permissionModesFor(this.backendFor(sessionId)).includes(mode)) {
+      return { ok: false, error: '这个运行时不支持该权限模式', code: 'permission_mode_unknown' };
+    }
+    const availability = this.availability(this.cwdFor(sessionId), this.backendFor(sessionId));
     if (mode === 'bypassPermissions' && availability.bypassDisabled) {
       return { ok: false, error: '这个项目的设置禁用了 bypass 权限模式', code: 'permission_mode_disabled' };
     }
@@ -2043,14 +2577,26 @@ export class RunManager {
     const nextMode = normalizeStartMode(mode, availability);
     let base: PermissionMode | null = null;
     if (nextMode === 'plan') {
-      const candidates = [stored.permissionMode, observed?.mode, stored.planBaseMode, observed?.planBaseMode];
+      const candidates = [
+        this.sessionModes.get(sessionId),
+        stored.permissionMode,
+        observed?.mode,
+        stored.planBaseMode,
+        observed?.planBaseMode,
+      ];
       const known = candidates.find((value): value is PermissionMode => isPermissionMode(value) && value !== 'plan');
       base = normalizeStartMode(known ?? 'default', availability);
     }
     const bypassAvailable =
       stored.bypassAvailable === true || observed?.bypassAvailable === true || startBypassAvailable(nextMode, base);
+    // Publish the choice before awaiting the file: a send that arrives while
+    // the write is in flight must launch under this mode, not the one still on
+    // disk. A failed write leaves the in-process choice in place; the error
+    // already tells the user it will not survive a restart.
+    this.sessionModes.set(sessionId, nextMode);
+    let written: boolean;
     try {
-      await this.persistMode(sessionId, nextMode, base, bypassAvailable);
+      written = await this.persistMode(sessionId, nextMode, base, bypassAvailable);
     } catch (error) {
       return {
         ok: false,
@@ -2058,13 +2604,14 @@ export class RunManager {
         code: 'permission_mode_persist_failed',
       };
     }
-    this.sessionModes.set(sessionId, nextMode);
-    this.callbacks.broadcast({
-      type: 'session_mode',
-      sessionId,
-      permissionMode: nextMode,
-      planBaseMode: base,
-    });
+    if (written) {
+      this.callbacks.broadcast({
+        type: 'session_mode',
+        sessionId,
+        permissionMode: nextMode,
+        planBaseMode: base,
+      });
+    }
     return { ok: true };
   }
 
@@ -2082,7 +2629,10 @@ export class RunManager {
       if (entry.permissionMode !== 'plan') {
         return { ok: false, error: '当前不在计划模式', code: 'exit_plan_not_in_plan' };
       }
-      const target = planResumeMode(entry.bypassAvailable === true, this.availability(entry.cwd));
+      const target = this.supportedMode(
+        entry.backend,
+        planResumeMode(entry.bypassAvailable === true, this.availability(entry.cwd, entry.backend)),
+      );
       return (await this.applyEntryMode(entry, target))
         ? { ok: true }
         : { ok: false, error: '权限模式没有生效', code: 'permission_mode_not_applied' };
@@ -2090,15 +2640,21 @@ export class RunManager {
     if (!sessionId) return { ok: false, error: '会话不存在', code: 'session_missing' };
     const stored = getSessionState(sessionId);
     const observed = this.observedMode(sessionId);
-    const current = isPermissionMode(stored.permissionMode) ? stored.permissionMode : observed?.mode;
+    const current =
+      this.sessionModes.get(sessionId) ??
+      (isPermissionMode(stored.permissionMode) ? stored.permissionMode : observed?.mode);
     if (current !== 'plan') {
       return { ok: false, error: '当前不在计划模式', code: 'exit_plan_not_in_plan' };
     }
-    const availability = this.availability(this.cwdFor(sessionId));
+    const availability = this.availability(this.cwdFor(sessionId), this.backendFor(sessionId));
     const bypassAvailable = stored.bypassAvailable === true || observed?.bypassAvailable === true;
-    const target = planResumeMode(bypassAvailable, availability);
+    const target = this.supportedMode(this.backendFor(sessionId), planResumeMode(bypassAvailable, availability));
+    // Same ordering rule as setSessionMode: a send racing this write starts
+    // under the target, and a failed write leaves the in-process choice.
+    this.sessionModes.set(sessionId, target);
+    let written: boolean;
     try {
-      await this.persistMode(sessionId, target, null, bypassAvailable);
+      written = await this.persistMode(sessionId, target, null, bypassAvailable);
     } catch (error) {
       return {
         ok: false,
@@ -2106,8 +2662,8 @@ export class RunManager {
         code: 'permission_mode_persist_failed',
       };
     }
-    this.sessionModes.set(sessionId, target);
-    this.callbacks.broadcast({ type: 'session_mode', sessionId, permissionMode: target, planBaseMode: null });
+    if (written)
+      this.callbacks.broadcast({ type: 'session_mode', sessionId, permissionMode: target, planBaseMode: null });
     return { ok: true };
   }
 
@@ -2129,7 +2685,7 @@ export class RunManager {
     return true;
   }
 
-  async setEffort(runId: string, effort: EffortLevel | null): Promise<boolean> {
+  async setEffort(runId: string, effort: string | null): Promise<boolean> {
     const entry = this.runs.get(runId);
     if (!entry || !entry.handle.setEffort) return false;
     const previousEffort = entry.effort;
@@ -2180,14 +2736,18 @@ export class RunManager {
     if (!entry) return null;
     const mapped = await entry.handle.reinitialize();
     if (!mapped) return null;
-    setCapabilities(entry.cwd, mapped.models, mapped.commands, mapped.agents);
+    // The list belongs to the run's own runtime; writing it to the default
+    // backend's slot would hand a Codex session Claude Code's models.
+    setCapabilities(entry.cwd, mapped.models, mapped.commands, mapped.agents, entry.backend);
     this.callbacks.broadcast({
       type: 'models_update',
+      backend: entry.backend,
       cwd: entry.cwd,
       models: mapped.models,
     });
     this.callbacks.broadcast({
       type: 'commands_update',
+      backend: entry.backend,
       cwd: entry.cwd,
       commands: mapped.commands,
     });
@@ -2213,6 +2773,12 @@ export class RunManager {
       turnActiveMs: activeMsAt(entry.clock, Date.now()),
       status: entry.status,
       ...(entry.paused ? { paused: true } : {}),
+      // Absent when this process has never learned the goal; `null` is a
+      // known cleared goal, which must stop the client falling back to a
+      // transcript row that predates the clear.
+      ...(entry.sessionId && this.sessionGoals.has(entry.sessionId)
+        ? { goal: this.sessionGoals.get(entry.sessionId) ?? null }
+        : {}),
       ...(entry.permissionMode ? { permissionMode: entry.permissionMode } : {}),
       ...(entry.planBaseMode !== undefined ? { planBaseMode: entry.planBaseMode } : {}),
       ...(entry.model ? { model: entry.model } : {}),
@@ -2226,29 +2792,19 @@ export class RunManager {
   }
 
   pendingApprovals(): ApprovalRequest[] {
-    return [...this.runs.values()].flatMap((entry) => [...entry.approvals.values()]);
+    // A finished run may stay in `runs` for the snapshot cleanup window; its
+    // cards are settled and must not be replayed to a reconnecting window.
+    return [...this.runs.values()].flatMap((entry) => (entry.endedAt ? [] : [...entry.approvals.values()]));
   }
 
   pendingQuestions(): PendingQuestion[] {
-    return [...this.runs.values()].flatMap((entry) => [...entry.questions.values()]);
-  }
-
-  goalFor(sessionId: string): GoalState | null {
-    const runId = this.runBySession.get(sessionId);
-    if (!runId) return null;
-    for (let i = this.runs.get(runId)?.events.length ?? 0; i > 0; i--) {
-      const event = this.runs.get(runId)!.events[i - 1];
-      if (event.type === 'goal_update' && event.sessionId === sessionId) {
-        return event.goal;
-      }
-    }
-    return null;
+    return [...this.runs.values()].flatMap((entry) => (entry.endedAt ? [] : [...entry.questions.values()]));
   }
 
   shutdown(): void {
     if (this.queueSaveTimer) clearTimeout(this.queueSaveTimer);
     const active = this.openRunCount();
-    if (active > 0) console.error(`[runs] abort_all reason=shutdown_sync active=${active}`);
+    if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown_sync', active });
     for (const entry of this.runs.values()) {
       if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
       this.clearSessionRefresh(entry);

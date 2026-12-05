@@ -2,7 +2,13 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import fc from 'fast-check';
 import type { Item, SessionDetail } from '@hermit/protocol';
-import { applyUpdatedItems, mergeOlderPage } from '../../web/src/state/transcriptPage.ts';
+import {
+  applyUpdatedItems,
+  foldLocalNotices,
+  lastServerRow,
+  mergeOlderPage,
+  trimTailWindow,
+} from '../../web/src/state/transcriptPage.ts';
 
 /**
  * A delta carries rows from the cursor on. A plan card rewritten by
@@ -216,4 +222,123 @@ test('property: updated rows replace in place without changing order or count', 
     }),
     { numRuns: 80 },
   );
+});
+
+test('a window under the cap is untouched', () => {
+  const detail = session('s1', [user('u1', 'a'), user('u2', 'b')], { hasMoreBefore: true, before: 'u1' });
+  assert.equal(trimTailWindow(detail, 2), detail);
+});
+
+test('a long window keeps the newest rows and moves the cursor to the first kept row', () => {
+  const detail = session('s1', [user('u1', 'a'), user('u2', 'b'), user('u3', 'c')], {
+    hasMoreBefore: false,
+    before: null,
+  });
+  const next = trimTailWindow(detail, 2);
+  assert.deepEqual(
+    next.items.map((item) => item.id),
+    ['u2', 'u3'],
+  );
+  assert.equal(next.before, 'u2');
+  assert.equal(next.hasMoreBefore, true);
+});
+
+test('rows the open run still owns are never trimmed', () => {
+  const detail = session('s1', [user('u1', 'a'), user('u2', 'b'), user('u3', 'c')], {
+    hasMoreBefore: false,
+    before: null,
+  });
+  // Keeping only u3 would cut u2, which the live run still renders; dropping
+  // it would make the renderer append it after u3 instead of at its position.
+  const next = trimTailWindow(detail, 1, new Set(['u2']));
+  assert.deepEqual(
+    next.items.map((item) => item.id),
+    ['u2', 'u3'],
+  );
+  assert.equal(next.before, 'u2');
+  assert.equal(next.hasMoreBefore, true);
+});
+
+test('a pinned row at the cut leaves the whole window in place', () => {
+  const detail = session('s1', [user('u1', 'a'), user('u2', 'b'), user('u3', 'c')], {
+    hasMoreBefore: true,
+    before: 'u1',
+  });
+  // The oldest row is pinned, so the cap yields: a live run's row has no
+  // position to be re-inserted at, and the window may exceed the cap until the
+  // run is dropped.
+  assert.equal(trimTailWindow(detail, 1, new Set(['u1'])), detail);
+});
+
+function notice(id: string, text: string, local = true): Item {
+  return { id, kind: 'notice', timestamp: null, text, level: 'error', ...(local ? { local: true as const } : {}) };
+}
+
+test('a client-only notice keeps its place among the rows the transcript has', () => {
+  const items = [user('u1', 'a'), user('u2', 'b'), user('u3', 'c')];
+  const runItems = [user('u1', 'a'), notice('notice-1', '失败'), user('u2', 'b'), user('u3', 'c')];
+  // Without folding, dropping the run erases the notice; appending it at the
+  // end would move it after rows that came later in the turn.
+  assert.deepEqual(
+    foldLocalNotices(items, runItems).map((item) => item.id),
+    ['u1', 'notice-1', 'u2', 'u3'],
+  );
+});
+
+test('a notice before the page starts goes before the next loaded row, not above older turns', () => {
+  // The page starts mid-turn: r1 and r2 were written before the page cursor.
+  const items = [user('old1', 'o'), user('old2', 'o'), user('r3', 'b'), user('r4', 'c')];
+  const runItems = [user('r1', 'a'), notice('notice-1', '失败'), user('r2', 'b'), user('r3', 'b'), user('r4', 'c')];
+  assert.deepEqual(
+    foldLocalNotices(items, runItems).map((item) => item.id),
+    ['old1', 'old2', 'notice-1', 'r3', 'r4'],
+  );
+});
+
+test('a notice whose run has no loaded rows goes at the end', () => {
+  const items = [user('old1', 'o')];
+  const runItems = [user('r1', 'a'), notice('notice-1', '失败')];
+  assert.deepEqual(
+    foldLocalNotices(items, runItems).map((item) => item.id),
+    ['old1', 'notice-1'],
+  );
+});
+
+test('a notice the parser also writes is left to the transcript', () => {
+  // local command output is folded from jsonl with its own id; folding the
+  // client copy would show the same line twice.
+  const items = [user('u1', 'a')];
+  const runItems = [user('u1', 'a'), notice('notice-1', '输出', false)];
+  assert.equal(foldLocalNotices(items, runItems), items);
+});
+
+test('notices already in the transcript are not duplicated', () => {
+  const items = [user('u1', 'a'), notice('notice-1', '失败')];
+  const runItems = [user('u1', 'a'), notice('notice-1', '失败')];
+  assert.equal(foldLocalNotices(items, runItems), items);
+});
+
+test('the delta cursor skips a trailing client-only notice', () => {
+  // The server never writes a local notice's id; naming it would reset the
+  // whole window on the next delta.
+  const items = [user('u1', 'a'), notice('notice-1', '失败')];
+  assert.equal(lastServerRow(items)?.id, 'u1');
+});
+
+test('a window of only client-only notices has no server cursor', () => {
+  assert.equal(lastServerRow([notice('notice-1', '失败'), notice('notice-2', '失败')]), undefined);
+  assert.equal(lastServerRow([]), undefined);
+});
+
+test('trimming onto a client-only row moves the cursor to the first server row', () => {
+  const detail = session('s1', [user('u1', 'a'), notice('notice-1', '失败'), user('u2', 'b')], {
+    hasMoreBefore: false,
+    before: null,
+  });
+  const next = trimTailWindow(detail, 2);
+  assert.deepEqual(
+    next.items.map((item) => item.id),
+    ['notice-1', 'u2'],
+  );
+  assert.equal(next.before, 'u2');
 });

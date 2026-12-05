@@ -31,6 +31,7 @@
 /* WebView */
 "web.retry" = "重試";
 "web.change_server" = "更換伺服器";
+"web.blocked" = "已攔截非目前伺服器的頁面";
 
 /* Connection errors */
 "errors.network_unavailable" = "網路無法使用，請檢查手機網路";

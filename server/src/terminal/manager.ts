@@ -5,6 +5,7 @@ import type { TermErrorCode, TerminalInfo } from '@hermit/protocol';
 import { isHostSessionEnv, launchWasInsideHostSession } from '../process/host-env.js';
 import { add, removeById } from '../process/registry.js';
 import { reapGroup, reapProcess } from '../process/tree.js';
+import { createLogger } from '../logging/index.js';
 
 const BUFFER_LIMIT = 256 * 1024;
 const IDLE_KILL_MS = 30 * 60 * 1000;
@@ -29,7 +30,7 @@ export interface TerminalOwner {
  * start failing creates.
  */
 export const MAX_TERMINALS_PER_VIEW = 24;
-export const MAX_TERMINALS_TOTAL = 64;
+const MAX_TERMINALS_TOTAL = 64;
 
 const SECRET_ENV = new Set(['HERMIT_TOKEN', 'HERMIT_ALLOWED_ORIGINS', 'HERMIT_STATE_DIR']);
 
@@ -57,9 +58,7 @@ interface TerminalManagerEvents {
   onRemove: (terminalId: string, owner: TerminalOwner) => void;
 }
 
-export type TerminalCreateResult =
-  | { ok: true; terminal: TerminalInfo }
-  | { ok: false; error: string; code?: TermErrorCode };
+type TerminalCreateResult = { ok: true; terminal: TerminalInfo } | { ok: false; error: string; code?: TermErrorCode };
 
 function sameOwner(left: TerminalOwner, right: TerminalOwner): boolean {
   return (left.deviceId ?? null) === (right.deviceId ?? null) && left.viewId === right.viewId;
@@ -158,6 +157,7 @@ export class TerminalManager {
     const cols = clampSize(input.cols, 80);
     const rows = clampSize(input.rows, 24);
     const shell = process.env.SHELL || '/bin/bash';
+    const log = createLogger({ terminalId: input.terminalId });
     let term: IPty;
     try {
       term = pty.spawn(shell, ['-l'], {
@@ -168,6 +168,11 @@ export class TerminalManager {
         env: buildEnv(),
       });
     } catch (error) {
+      log.warn('terminal_start_failed', {
+        cwd: input.cwd,
+        shell,
+        error: error instanceof Error ? error.message : String(error),
+      });
       return {
         ok: false,
         error: error instanceof Error ? error.message : '终端启动失败',
@@ -206,6 +211,7 @@ export class TerminalManager {
       command: shell,
       startedAt: new Date(startedAt).toISOString(),
     });
+    log.info('terminal_started', { pid: term.pid, cwd: input.cwd, shell, deviceId: owner.deviceId });
 
     term.onData((data) => {
       const current = this.terminals.get(input.terminalId);
@@ -224,6 +230,7 @@ export class TerminalManager {
         return;
       }
       current.info.running = false;
+      log.info('terminal_exited', { pid: term.pid, exitCode, signal: signal ?? null });
       this.events.onExit(input.terminalId, exitCode, signal ?? null, current.owner);
       this.scheduleIdle(input.terminalId);
       // A clean shell exit can leave same-group background jobs behind; the

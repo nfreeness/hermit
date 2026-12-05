@@ -54,18 +54,6 @@ export function isBusyPhase(phase: UpdatePhase): boolean {
   return phase === 'checking' || phase === 'downloading' || phase === 'verifying' || phase === 'installing';
 }
 
-/** Phases that deserve a rail entry. Everything else stays out of the way. */
-export function isVisiblePhase(phase: UpdatePhase): boolean {
-  return (
-    phase === 'available' ||
-    phase === 'downloading' ||
-    phase === 'verifying' ||
-    phase === 'installing' ||
-    phase === 'ready' ||
-    phase === 'error'
-  );
-}
-
 const VERSION_PATTERN = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/;
 
 interface ParsedVersion {

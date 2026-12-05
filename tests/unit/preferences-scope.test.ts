@@ -21,6 +21,9 @@ import { PREFERENCE_SCOPES } from '../../web/src/prefs/scope.ts';
 const ACCOUNT_KEYS: Record<keyof AccountPreferences, true> = {
   defaultModel: true,
   lastModel: true,
+  lastBackend: true,
+  lastSelection: true,
+  pinnedBackends: true,
   lastEffort: true,
   lastPermissionMode: true,
   defaultSystemPromptIds: true,
@@ -62,6 +65,9 @@ test('splitPreferences separates account fields from device defaults', () => {
   const next: Preferences = {
     defaultModel: 'sonnet',
     lastModel: 'opus',
+    lastBackend: 'codex',
+    lastSelection: { codex: { model: 'gpt-5', effort: 'high' } },
+    pinnedBackends: ['claude-code', 'codex'],
     lastEffort: 'high',
     lastPermissionMode: 'plan',
     defaultSystemPromptIds: { 'claude-code': 'none' },

@@ -37,7 +37,7 @@ const metas = readdirSync(distDir)
   .map((name) => {
     const file = path.join(distDir, name);
     try {
-      return { ...JSON.parse(readFileSync(file, 'utf8')), source: file };
+      return JSON.parse(readFileSync(file, 'utf8'));
     } catch (error) {
       fail(`无法读取 ${file}：${error instanceof Error ? error.message : String(error)}`);
       return null;

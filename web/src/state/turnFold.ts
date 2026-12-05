@@ -24,7 +24,7 @@ import type { FoldedReplies, TimelineDetail } from '@hermit/protocol';
  * A manual toggle is not part of this: the caller keeps it for the life of the
  * turn and only asks here when the reader has not placed the turn.
  */
-export interface TurnPresentation {
+interface TurnPresentation {
   /** The running turn starts open; concise starts it folded to its status line. */
   liveOpen: boolean;
   /** A finished turn starts open; only detailed asks for this. */

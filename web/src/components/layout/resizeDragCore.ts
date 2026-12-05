@@ -3,9 +3,9 @@
  * between `min` and `max`; the other two park the panel while the pointer
  * keeps travelling, so the same gesture can reverse out of them.
  */
-export type ResizeZone = 'open' | 'under' | 'over';
+type ResizeZone = 'open' | 'under' | 'over';
 
-export type ResizeTransition = 'none' | 'collapse' | 'expand' | 'maximize' | 'restore';
+type ResizeTransition = 'none' | 'collapse' | 'expand' | 'maximize' | 'restore';
 
 /** The traveling pointer and the panel size it is anchored to. */
 export interface ResizeDragState {
@@ -33,7 +33,7 @@ export interface ResizeDragBounds {
   canMaximize: boolean;
 }
 
-export interface ResizeDragStep {
+interface ResizeDragStep {
   state: ResizeDragState;
   /** Size to write to the panel, or null while parked at a boundary. */
   size: number | null;

@@ -187,6 +187,14 @@
     "$type": "color",
     "$value": "rgba(250, 249, 245, 0.12)"
   },
+  "switch-on-bg": {
+    "$type": "color",
+    "$value": "var(--accent-cta-bg)"
+  },
+  "switch-on-fg": {
+    "$type": "color",
+    "$value": "var(--accent-cta-fg)"
+  },
   "syntax-comment": {
     "$type": "color",
     "$value": "#9c9a92"

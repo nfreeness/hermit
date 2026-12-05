@@ -72,6 +72,36 @@ test('parseForIndex returns summary and text without touching either cache', () 
   assert.notEqual(__transcriptWeightForTests(file), null);
 });
 
+test('the declared title source decides whether an appended title row wins', () => {
+  const id = 'index-title-source';
+  const file = path.join(projectDir, `${id}.jsonl`);
+  const rows = [
+    {
+      type: 'user',
+      sessionId: id,
+      cwd: '/tmp/index',
+      uuid: 'u1',
+      timestamp: '2026-10-31T10:00:00.000Z',
+      message: { role: 'user', content: 'explain the read model' },
+    },
+    {
+      type: 'ai-title',
+      sessionId: id,
+      aiTitle: 'Generated title',
+      uuid: 't1',
+      timestamp: '2026-10-31T10:00:06.000Z',
+    },
+  ];
+  fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+
+  // Claude Code: an explicit title row wins over the first prompt.
+  assert.equal(parseForIndex(file, id, false, false, 'appended-line').summary.title, 'Generated title');
+  // A first-message runtime reads the same bytes but ignores that row.
+  assert.equal(parseForIndex(file, id, false, false, 'first-user-message').summary.title, 'explain the read model');
+  // A runtime with no title source supplies none.
+  assert.equal(parseForIndex(file, id, false, false, 'none').summary.title, '');
+});
+
 test('a mention previews as the label the bubble shows', async () => {
   const { formatSessionReferenceMention } = await import('@hermit/protocol/session-reference');
   const mention = formatSessionReferenceMention({ sessionId: 's-1', label: '路径问题处理' });

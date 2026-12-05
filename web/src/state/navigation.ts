@@ -13,12 +13,12 @@
  */
 
 /** Rail tabs that keep their own history. Only 会话 has one today. */
-export const NAVIGATION_TABS = ['chat'] as const;
+const NAVIGATION_TABS = ['chat'] as const;
 export type NavigationTabId = (typeof NAVIGATION_TABS)[number];
 
-export type NavigationDirection = 'back' | 'forward';
+type NavigationDirection = 'back' | 'forward';
 
-export interface NavigationAdapter<T> {
+interface NavigationAdapter<T> {
   /** Identity of a state within this tab; equal keys are the same place. */
   keyOf(state: T): string;
   /** Show the state; called after the cursor has already moved. */

@@ -67,6 +67,34 @@ test('a reconnect takes the clock from the snapshot, not the replayed pause', ()
   assert.equal(run.paused, false);
 });
 
+test('the server echo starts the clock for a prompt this window already shows', () => {
+  let state = runsReducer(emptyRuns, {
+    type: 'local-run',
+    runId: 'run-1',
+    uuid: 't1',
+    sessionId: 's1',
+    cwd: '/tmp',
+    text: 'hi',
+    images: [],
+    permissionMode: 'default',
+  });
+  assert.equal(state.runs['run-1']?.turnStartedAt, undefined, 'the local row has no clock yet');
+  assert.equal(state.runs['run-1']?.items.length, 1);
+
+  state = send(state, {
+    type: 'user_item',
+    runId: 'run-1',
+    turnStartedAt: new Date(T0).toISOString(),
+    turnActiveMs: 0,
+    item: { kind: 'user', id: 't1', turnId: 't1', text: 'hi', timestamp: new Date(T0).toISOString() },
+  });
+  const run = state.runs['run-1'];
+  assert.equal(run?.items.length, 1, 'the echo does not duplicate the local row');
+  assert.equal(run?.turnStartedAt, T0);
+  assert.equal(run?.turnActiveMs, 0);
+  assert.equal(typeof run?.turnActiveAt, 'number', 'the running clock starts at the echo');
+});
+
 test('a wake-up restarts the live clock with the banked activity', () => {
   let state = runsReducer(emptyRuns, {
     type: 'event',

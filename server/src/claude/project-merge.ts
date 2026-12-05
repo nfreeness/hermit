@@ -92,14 +92,14 @@ export function createProjectGroupIndex(value: unknown): ProjectGroupIndex {
   };
 }
 
-export type ProjectMergeErrorCode =
+type ProjectMergeErrorCode =
   | 'project_merge_invalid'
   | 'project_merge_chain'
   | 'project_merge_limit'
   | 'project_merge_source_unknown'
   | 'project_merge_target_unknown';
 
-export type ProjectMergeValidation =
+type ProjectMergeValidation =
   | { ok: true; merge: ProjectMerge }
   | { ok: false; code: ProjectMergeErrorCode; message: string };
 

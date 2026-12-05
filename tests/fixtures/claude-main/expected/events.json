@@ -1,0 +1,118 @@
+[
+  {
+    "sessionInit": {
+      "info": {
+        "sessionId": "11111111-2222-4333-8444-555555555555",
+        "cwd": "/home/fixture/project-alpha",
+        "model": "claude-sonnet-4-5",
+        "permissionMode": "default",
+        "commands": [
+          {
+            "name": "clear",
+            "description": "Clear conversation",
+            "argumentHint": ""
+          }
+        ],
+        "agents": [
+          {
+            "name": "Explore",
+            "description": "Search the codebase",
+            "model": "inherit"
+          }
+        ],
+        "skills": ["humanizer", "review"]
+      },
+      "event": {
+        "type": "session_init",
+        "runId": "run-baseline",
+        "sessionId": "11111111-2222-4333-8444-555555555555",
+        "cwd": "/home/fixture/project-alpha",
+        "model": "claude-sonnet-4-5",
+        "permissionMode": "default"
+      }
+    },
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": {
+      "event": {
+        "type": "notice",
+        "runId": "run-baseline",
+        "item": {
+          "kind": "notice",
+          "id": "info-1",
+          "timestamp": "<notice-time>",
+          "text": "Hook feedback: tests failed",
+          "level": "warning"
+        }
+      }
+    },
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": {
+      "condition": "所有测试通过",
+      "active": true,
+      "met": false,
+      "iterations": 3,
+      "reason": "unit tests green",
+      "setAt": 1767600000,
+      "tokensAtStart": 12000
+    },
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": true
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": true
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  },
+  {
+    "sessionInit": null,
+    "informational": null,
+    "goal": null,
+    "subagent": false
+  }
+]

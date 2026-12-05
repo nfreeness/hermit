@@ -13,8 +13,16 @@ import {
 import { useOverlayBack } from '../../utils/overlayBack';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
 import type { ShortcutId } from '../../shortcuts/registry';
-import type { BackgroundTaskInfo, SubagentInfo, ThemeFamily, TurnInfo } from '@hermit/protocol';
+import type {
+  AgentBackend,
+  AgentBackendInfo,
+  BackgroundTaskInfo,
+  SubagentInfo,
+  ThemeFamily,
+  TurnInfo,
+} from '@hermit/protocol';
 import type { ResolvedTheme } from '../../theme/appearance';
+import { supportsFeature } from '../../utils/backend';
 import {
   EllipsisIcon,
   FileDiffIcon,
@@ -454,6 +462,10 @@ interface RightSidebarProps {
   tabSetKey: string;
   cwd: string | null;
   sessionId: string | null;
+  /** The runtimes this server declared; the side-question tab follows it. */
+  backends: readonly AgentBackendInfo[] | null;
+  /** The runtime that owns the session on screen. */
+  backend: AgentBackend | null;
   /** The transcript's turns, for the changes tab's per-turn review. */
   turns: TurnInfo[];
   /** The turns above belong to the current session and have finished loading. */
@@ -468,6 +480,8 @@ interface RightSidebarProps {
   onAskSide: (text: string) => boolean;
   /** Tasks of the session on screen, live and settled alike. */
   tasks: BackgroundTaskInfo[];
+  /** Those tasks are the last known inventory; the runtime could not be asked. */
+  tasksStale?: boolean;
   /** The run those tasks belong to, or null when nothing is running. */
   taskRunId: string | null;
   onStopTask: (taskId: string) => void;
@@ -509,6 +523,8 @@ export function RightSidebar({
   tabSetKey,
   cwd,
   sessionId,
+  backends,
+  backend,
   turns,
   turnsLoaded,
   agentVersion,
@@ -518,6 +534,7 @@ export function RightSidebar({
   sideChat,
   onAskSide,
   tasks,
+  tasksStale,
   taskRunId,
   onStopTask,
   onPreviewImage,
@@ -542,10 +559,17 @@ export function RightSidebar({
   const terminalSession = useSessionTabs(terminalKey);
   const rightTabs = tabsOfPanel(terminalSession, 'right');
   const terminalActive = selectedTabOfPanel(terminalSession, 'right');
-  const displayedTabs = useMemo(
-    () => [...rsb.tabs, ...rightTabs.map((tab) => ({ id: tab.id, kind: 'terminal', title: tab.title }))],
-    [rsb.tabs, rightTabs],
-  );
+  // Side questions carry the session's context into a separate run, which only
+  // a runtime that implements them can do. An unknown backend list reads as
+  // the Claude Code baseline, like every other capability check.
+  const sideQuestionSupported = supportsFeature(backends, backend, 'sideQuestion');
+  const displayedTabs = useMemo(() => {
+    const tabs = [...rsb.tabs, ...rightTabs.map((tab) => ({ id: tab.id, kind: 'terminal', title: tab.title }))];
+    // A runtime without side questions rejects every ask, so a tab restored
+    // from an older build would be an entry that only produces an error. It is
+    // not in the "+" list, so hiding it removes the only way back to it.
+    return sideQuestionSupported ? tabs : tabs.filter((tab) => tab.kind !== 'sidechat');
+  }, [rsb.tabs, rightTabs, sideQuestionSupported]);
   const activeDisplayId = terminalActive?.id ?? rsb.activeId;
   /** The detail the tasks tab currently shows, reported by the tab itself. */
   const taskOpenId = useRef<string | null>(null);
@@ -695,12 +719,15 @@ export function RightSidebar({
       onToast(t`先选择一个项目`);
       return;
     }
+    if (kind === 'sidechat' && !sideQuestionSupported) return;
     clearTerminal();
     rsb.openTool(kind);
     setNewOpen(false);
   };
 
-  const active = rsb.activeTab;
+  // A hidden side-chat tab must not keep rendering its composer: fall through
+  // to the empty state, which offers the tools this runtime does support.
+  const active = rsb.activeTab?.kind === 'sidechat' && !sideQuestionSupported ? null : rsb.activeTab;
   const panelSlot = useContext(TitlebarPanelSlot);
 
   const tabBar = (
@@ -824,6 +851,7 @@ export function RightSidebar({
             sessionId={sessionId}
             runId={taskRunId}
             tasks={tasks}
+            stale={tasksStale}
             agents={agents}
             loading={agentsLoading}
             version={agentVersion}

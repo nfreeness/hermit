@@ -98,12 +98,15 @@ test('switchShowsOn only claims on for a plain default-on switch', () => {
 test('labels and tooltips describe an absent key, not a saved value', () => {
   assert.equal(switchDefaultLabel('on'), '默认开启');
   assert.equal(switchDefaultLabel('off'), '默认关闭');
-  assert.equal(switchDefaultLabel('dynamic'), '默认跟随账号');
+  assert.equal(switchDefaultLabel('dynamic'), '未设置');
   const tip = switchDefaultTip('on');
   assert.match(tip, /Claude Code 原生默认/);
   assert.match(tip, /写入当前范围/);
   assert.equal(switchDefaultTip('off'), tip);
-  assert.equal(switchDefaultTip('dynamic'), tip);
+  const dynamicTip = switchDefaultTip('dynamic');
+  assert.match(dynamicTip, /由账号决定/);
+  assert.match(dynamicTip, /显式开启/);
+  assert.notEqual(dynamicTip, tip);
   assert.equal(switchUnsetLabel({ type: 'switch', defaultOn: true }), '未设置（默认开启）');
   assert.equal(switchUnsetLabel({ type: 'switch' }), '未设置（默认关闭）');
   assert.equal(switchUnsetLabel({ type: 'switch', defaultDynamic: true }), '未设置（默认跟随账号）');

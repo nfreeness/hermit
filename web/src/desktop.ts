@@ -49,7 +49,7 @@ interface DesktopNotification {
   force?: boolean;
 }
 
-export interface DesktopNotifyResult {
+interface DesktopNotifyResult {
   /** Play the chime in this window. */
   sound: boolean;
   /** Main showed a native toast; no Web Notification fallback is needed. */
@@ -77,7 +77,7 @@ export type DesktopCommand = 'new-chat' | 'open-settings' | 'shortcut-help';
  * the types and the page must keep working without a bridge, so the contract
  * is spelled out here instead of imported across the process boundary.
  */
-export type DesktopUpdatePhase =
+type DesktopUpdatePhase =
   | 'idle'
   | 'checking'
   | 'available'
@@ -109,7 +109,7 @@ export interface DesktopUpdateState {
   supported: boolean;
 }
 
-export interface DesktopUpdateBridge {
+interface DesktopUpdateBridge {
   getState(): Promise<DesktopUpdateState | null>;
   check(): Promise<DesktopUpdateState | null>;
   download(): Promise<DesktopUpdateState | null>;
@@ -118,7 +118,7 @@ export interface DesktopUpdateBridge {
 }
 
 /** Mirrors `desktop/electron/whatsNew.ts`; the renderer only renders it. */
-export interface DesktopWhatsNewEntry {
+interface DesktopWhatsNewEntry {
   version: string;
   date?: string;
   body: string;
@@ -129,7 +129,7 @@ export interface DesktopWhatsNew {
   entries: DesktopWhatsNewEntry[];
 }
 
-export interface DesktopWhatsNewBridge {
+interface DesktopWhatsNewBridge {
   get(): Promise<DesktopWhatsNew | null>;
   dismiss(): Promise<void>;
 }
@@ -156,6 +156,8 @@ interface HermitDesktopBridge {
   setTitleBarOverlay(options: { color: string; symbolColor: string }): Promise<boolean>;
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */
   pickDirectory(): Promise<string | null>;
+  /** Optional: the absolute path of a file dropped from the OS. */
+  pathForFile?(file: File): string;
   /** Optional: older packaged shells do not know this channel. */
   update?: DesktopUpdateBridge;
   /** Optional: older packaged shells do not know this channel. */
@@ -169,3 +171,20 @@ interface HermitDesktopBridge {
 const bridge = (window as unknown as { hermitDesktop?: HermitDesktopBridge }).hermitDesktop;
 
 export const desktopBridge: HermitDesktopBridge | null = bridge ?? null;
+
+/**
+ * The absolute path of a file dragged from the OS.
+ *
+ * The browser withholds it; the packaged shell asks Chromium, which already
+ * knows the dropped file's location. An older shell has no lookup, and the
+ * empty answer keeps callers on their browser behavior.
+ * @param file - a file from a drop or paste.
+ * @returns the absolute path, or an empty string.
+ */
+export function desktopPathForFile(file: File): string {
+  try {
+    return desktopBridge?.pathForFile?.(file) ?? '';
+  } catch {
+    return '';
+  }
+}

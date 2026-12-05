@@ -12,7 +12,14 @@ import App from './App';
 import { PairPage } from './PairPage';
 import { setToken } from './api';
 import { desktopBridge, isDesktopShell, isMacDesktopShell, isWindowsDesktopShell } from './desktop';
-import { getMobileBridge, installMobileThemeSync, loadNativeToken } from './mobile';
+import {
+  chooseToken,
+  getMobileBridge,
+  isNativeShell,
+  installMobileThemeSync,
+  loadNativeToken,
+  waitForMobileBridge,
+} from './mobile';
 import { installVisualViewportMetrics } from './utils/viewport';
 import './focus-modality';
 import './styles/index.css';
@@ -29,11 +36,12 @@ if (isDesktopShell) {
   if (isWindowsDesktopShell) document.documentElement.classList.add('desktop-win');
 }
 
-// One-time token handoff for phones: /?token=xxx
+// One-time token handoff for phones: /?token=xxx. Strip it before any await so
+// it cannot survive in the address bar or history; the value is applied in
+// `start`, where a native copy (old shell / Keystore failure) can lose to it.
 const params = new URLSearchParams(location.search);
 const urlToken = params.get('token');
 if (urlToken) {
-  setToken(urlToken);
   params.delete('token');
   const next = `${location.pathname}${params.toString() ? `?${params}` : ''}`;
   history.replaceState(null, '', next);
@@ -47,16 +55,21 @@ const pairing = location.pathname.replace(/\/+$/, '') === '/pair';
  * A native shell keeps the device token in Keychain/Keystore, and that copy is
  * authoritative: re-pairing the same origin mints a new key while the WebView's
  * localStorage still holds the old one, so restore the native copy on every
- * load instead of only when localStorage is empty. A one-time `?token=` in this
- * load already carries the freshest key; leave it alone.
- * Browsers resolve immediately: there is no bridge.
+ * load instead of only when localStorage is empty. An old shell may still hand
+ * over `?token=` after a Keystore failure, and that key is the newest one, so
+ * it wins. Browsers resolve immediately: there is no bridge.
  */
 async function start() {
-  installMobileThemeSync();
-  if (getMobileBridge() && !urlToken) {
-    const token = await loadNativeToken(location.origin);
-    if (token) setToken(token);
+  let nativeToken: string | null = null;
+  if (!urlToken && isNativeShell()) {
+    // The bridge may be injected a moment after the document starts; wait for
+    // it once, then reuse it for the token call instead of waiting twice.
+    const bridge = await waitForMobileBridge();
+    nativeToken = bridge ? await loadNativeToken(location.origin, bridge) : null;
   }
+  const token = chooseToken(urlToken, nativeToken);
+  if (token) setToken(token);
+  installMobileThemeSync();
   const root = createRoot(document.getElementById('root')!);
   // Commit the first React tree synchronously: the double rAF below must land
   // after real content exists, or the native splash hides over a blank page.

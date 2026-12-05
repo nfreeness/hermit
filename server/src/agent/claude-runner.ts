@@ -2,18 +2,17 @@ import { randomUUID } from 'node:crypto';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   ContextUsage,
-  EffortLevel,
   ImageRef,
   ServerErrorCode,
   ServerMsg,
   SubagentStatus,
   UserQuestion,
 } from '@hermit/protocol';
-import { isEffortLevel } from '@hermit/protocol';
+import { isKnownEffortLevel } from '@hermit/protocol';
 import type { UserDialogResult } from '@anthropic-ai/claude-agent-sdk';
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from './harness.js';
-import { mapSdkCapabilities } from '../claude/capabilities.js';
+import { mapSdkCapabilities, mapSkillNames } from '../claude/capabilities.js';
 import { exitPlanInput, resolvePlanPayload } from '../claude/plan-file.js';
 import type { PlanPayload } from '../claude/plan-file.js';
 import { parseForkedSkillLaunches, stripLaunchRecords } from '../claude/subagents.js';
@@ -22,12 +21,14 @@ import { parseSkillInvocation, skillTitleSeed } from '../claude/title-seed.js';
 import { createClaudeSpawner } from '../process/claude-spawn.js';
 import { saveAttachmentBase64 } from '../state/attachments.js';
 import { BackgroundTaskTracker } from './background-tasks.js';
+import type { BackgroundTaskSource } from './task-source.js';
 import { readTaskOutputFile, rememberTaskOutputFile } from './task-outputs.js';
 import { normalizeContextUsage, fallbackContextFromResult } from './context.js';
 import { isSubagentFrame, parseActiveGoal, parseInformational, parseSessionInit } from './events.js';
 import { isPersistentAllow, permissionAskMeta, persistedAllowUpdates } from './permission-ask.js';
 import { WAKE_HARD_LIMIT_MS, WakeObligation } from './wake-obligation.js';
 import { errorMessage } from '../coded-error.js';
+import { createLogger } from '../logging/index.js';
 import { toSdkSystemPrompt } from './prompt.js';
 import { InputQueue, buildUserMessage } from './user-messages.js';
 
@@ -79,7 +80,7 @@ interface SettingsCapable {
 }
 
 interface AppliedEffort {
-  effort?: EffortLevel | null;
+  effort?: string | null;
   ultracode?: boolean;
   ultracodeRequested?: boolean;
   ultracodeAvailable?: boolean;
@@ -93,7 +94,9 @@ async function readEffortState(stream: ReturnType<typeof query> | null): Promise
     const result = await getSettings.call(stream);
     const applied = result?.applied;
     if (!applied || typeof applied !== 'object') return null;
-    const effort = applied.effort === null ? null : isEffortLevel(applied.effort) ? applied.effort : undefined;
+    // The CLI's own report is authoritative for what it applied; a gateway may
+    // name a level Hermit has never heard of.
+    const effort = applied.effort === null ? null : typeof applied.effort === 'string' ? applied.effort : undefined;
     return {
       ...(effort !== undefined ? { effort } : {}),
       ...(typeof applied.ultracode === 'boolean' ? { ultracode: applied.ultracode } : {}),
@@ -277,7 +280,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /** Hermit's requested effort; undefined means the CLI should resolve it. */
   let preferredEffort = options.effort;
   /** Last applied effort already broadcast, for change detection. */
-  let lastEffort: EffortLevel | null | undefined;
+  let lastEffort: string | null | undefined;
   /** Diagnostics: last CLI stderr bytes and how its process ended. */
   let readStderr: () => string = () => '';
   let exitInfo: { code: number | null; signal: NodeJS.Signals | null } | null = null;
@@ -292,22 +295,29 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         '$1[redacted]',
       );
   const tail = (): string => clip(redact(readStderr()));
-  const render = (value: unknown): string => {
-    if (typeof value === 'string') return JSON.stringify(value);
-    if (value === null) return 'null';
-    if (typeof value === 'object') return JSON.stringify(value);
-    return String(value);
-  };
+  /**
+   * The turn the SDK events belong to. A message sent with `now` cuts the
+   * running request, so it opens a turn of its own — the same way a new prompt
+   * does — and the handler moves this before the next assistant event.
+   */
+  let turnId = options.turnUuid;
+  /**
+   * Every line carries the run, the session it adopted and the turn it was on.
+   * The session id arrives with `init` and a steer moves the turn, so the
+   * child logger is rebuilt when either changes.
+   */
+  const logBase = createLogger({ runId, backend: 'claude-code' });
+  let boundKey = '';
+  let boundLog = logBase;
   const log = (event: string, detail?: Record<string, unknown>) => {
     // Diagnostics must never change how a run behaves.
     try {
-      const fields = detail
-        ? Object.entries(detail)
-            .filter(([, value]) => value !== undefined)
-            .map(([key, value]) => `${key}=${render(value)}`)
-            .join(' ')
-        : '';
-      console.error(`[run] ${event} run=${runId} session=${sessionId ?? '-'}${fields ? ` ${fields}` : ''}`);
+      const key = `${sessionId ?? ''}\u0000${turnId}`;
+      if (key !== boundKey) {
+        boundKey = key;
+        boundLog = logBase.child({ ...(sessionId ? { sessionId } : {}), turnId });
+      }
+      boundLog.info(event, detail);
     } catch {
       /* ignore */
     }
@@ -367,11 +377,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * without the key would turn it off, and a getSettings failure must not be
    * mistaken for "off".
    */
-  const applyEffort = async (effort: EffortLevel | null): Promise<EffortLevel | null | undefined> => {
+  const applyEffort = async (effort: string | null): Promise<string | null | undefined> => {
     if (!stream) throw new Error('运行尚未开始');
+    // The wire type is open (Codex has its own levels); the SDK's is not.
+    if (effort !== null && !isKnownEffortLevel(effort)) throw new Error('未知的推理等级');
     const before = await readEffortState(stream);
     if (!before) throw new Error('无法读取当前推理等级');
     await stream.applyFlagSettings({
+      // Claude Code's SDK only knows its five levels; the guard above keeps a
+      // Codex-only name from reaching it.
       effortLevel: effort,
       // Preserve a request that has not taken effect yet as well as one that
       // has: omitting the key would turn it off.
@@ -440,12 +454,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     turn: options.turnUuid,
   });
   /**
-   * The turn the SDK events belong to. A message sent with `now` cuts the
-   * running request, so it opens a turn of its own — the same way a new prompt
-   * does — and the handler moves this before the next assistant event.
-   */
-  let turnId = options.turnUuid;
-  /**
    * Turns a `now` message opened that have not reported their result yet. The
    * CLI reports the cut turn first, so a result only ends the run once nothing
    * is still waiting behind it.
@@ -506,6 +514,22 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /** Task ids this session asked the CLI to stop; their notification wakes nothing. */
   const stoppedTasks = new Set<string>();
   /**
+   * Task ids the model asked the CLI to stop with its own `TaskStop` tool. The
+   * settlement frame can arrive before that call's receipt, so the request is
+   * read from the call itself; a settlement for one of these is a requested
+   * stop, not the CLI settling a task it terminated on its own.
+   */
+  const modelStopRequests = new Set<string>();
+  /**
+   * Task ids the CLI marked `killed` in a `task_updated` patch, scoped to the
+   * run that settled them. The settlement notification that follows reports
+   * `stopped` (the SDK has no `killed` status there), so the patch is the only
+   * frame that says the CLI ended the task itself rather than the reader or
+   * the model asking for it. A resumed task keeps its id but gets a new run,
+   * so a mark only counts when its run matches the notification's.
+   */
+  const cliKilledTasks = new Map<string, string>();
+  /**
    * The run was closed by force (stdin closed, process aborted), as opposed to
    * an interrupt that only ends the turn.
    */
@@ -544,6 +568,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // Any model output starts a new turn. A stop belongs to the stretch it
     // cut, so it must not leak into a steered or wake-up turn that follows.
     aborted = false;
+    // A TaskStop recorded in the previous turn never ran if its call was cut
+    // with that turn; keeping it would suppress that task's later expiry. A
+    // late successful receipt still lands in `stoppedTasks`.
+    modelStopRequests.clear();
   };
 
   /**
@@ -560,24 +588,33 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     wake.clear();
     clearWakeTimer();
     finishTasks();
-    // No wake-up turn is coming, so the failure that paused the run is the
-    // only error left to report. A failed compact outlives the wake-up turn
-    // that superseded a paused model failure. An interrupt suppresses both.
-    const lost = aborted ? null : (pausedFailure ?? pendingCompactFailure);
+    // The guard expiring is itself the failure: the CLI was owed a wake-up
+    // turn and never produced one. Say so instead of ending the run as if the
+    // work had finished. A held failure still wins — it names the real cause.
+    // A prior interrupt does not suppress it: the stop only owns the stretch
+    // it cut, while the expiry is a separate turn the CLI failed to start.
+    const interrupted = aborted;
+    const timedOut = reason === 'wake_released';
+    const reported =
+      (interrupted ? null : (pausedFailure ?? pendingCompactFailure)) ??
+      (timedOut ? { error: '后台任务已结束，Claude Code 没有继续响应', errorCode: 'wake_timeout' as const } : null);
     pendingCompactFailure = null;
-    logTurnEnd({ reason, aborted, error: lost?.error });
+    // An interrupted run keeps its stop marker unless the guard timed out:
+    // the UI hides errors on aborted turns, which would swallow the timeout.
+    const stopped = interrupted && !timedOut;
+    logTurnEnd({ reason, aborted: interrupted, error: reported?.error });
     emit({
       type: 'turn_end',
       runId,
       sessionId,
-      ...(lost
+      ...(reported
         ? {
-            error: lost.error,
-            ...(lost.errorCode ? { errorCode: lost.errorCode } : {}),
-            ...(lost.detail ? { detail: lost.detail } : {}),
+            error: reported.error,
+            ...(reported.errorCode ? { errorCode: reported.errorCode } : {}),
+            ...('detail' in reported && reported.detail ? { detail: reported.detail } : {}),
           }
         : {}),
-      ...(aborted ? { aborted: true } : {}),
+      ...(stopped ? { aborted: true } : {}),
     });
     input.close();
     try {
@@ -727,6 +764,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       return;
     }
     aborted = true;
+    // The cut turn takes any TaskStop call it had not answered with it; the
+    // call frame alone must not keep suppressing that task's later expiry.
+    modelStopRequests.clear();
     log('interrupt', { turnActive, sawResult });
     // The CLI reports the cut turn with a result right away; the watchdog only
     // covers a control request that never lands (or an older CLI ignoring it).
@@ -735,21 +775,20 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     stopTimer.unref?.();
   };
 
-  const handle: RunHandle = {
-    runId,
-    sessionId,
-    abort: hardAbort,
-    forceClose,
-    interrupt,
-    stopTask: async (taskId) => {
-      if (hardAborted || ended || !stream) return false;
+  const taskSource: BackgroundTaskSource = {
+    snapshot: () => tasks.snapshot(),
+    // The SDK pushes `background_tasks_changed`; the tracker's own level state
+    // is already the freshest read there is, so no control request is needed.
+    refresh: async () => tasks.snapshot(),
+    stop: async (taskId) => {
+      if (hardAborted || ended || !stream) return 'gone';
       // The panel can still list a task the live set already dropped: the CLI
       // settled it without a frame, or the level signal replaced the set. The
       // reader's intent is already true, so settle the row instead of
       // answering "这个任务已经结束" for work that is gone.
       if (!tasks.has(taskId)) {
         if (tasks.markStopped(taskId)) emitTasks();
-        return true;
+        return 'stopped';
       }
       // Record the stop before the request goes out: the CLI's notification
       // for this task can race the reply, and it must not be mistaken for a
@@ -765,19 +804,19 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // the session, and leave the run live for the settlement it is
           // still owed.
           if (tasks.markStopped(taskId)) emitTasks();
-          return true;
+          return 'stopped';
         }
         // The task was not stopped; leave the wake bookkeeping as it was.
         stoppedTasks.delete(taskId);
-        return false;
+        return 'gone';
       }
       // The CLI will confirm with a `stopped` notification, but the row should
       // not keep saying "running" in the meantime. The task stays live until
       // the CLI removes it, so the run still waits for the settlement.
       if (tasks.markStopped(taskId)) emitTasks();
-      return true;
+      return 'stopped';
     },
-    taskOutput: async (taskId) => {
+    output: async (taskId) => {
       // Agents have a transcript, not a command stream; the CLI refuses them
       // too, so do not probe the control channel for a known non-shell task.
       if (!tasks.supportsOutput(taskId)) return null;
@@ -803,6 +842,17 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         return null;
       }
     },
+    runningCount: () => tasks.runningCount(),
+    liveCount: () => tasks.liveCount(),
+  };
+
+  const handle: RunHandle = {
+    runId,
+    sessionId,
+    abort: hardAbort,
+    forceClose,
+    interrupt,
+    tasks: taskSource,
     steer: ({ text, images, uuid }) => {
       if (hardAborted || ended) return null;
       if (!input.push(buildUserMessage(text, images, sessionId, uuid, 'now'))) {
@@ -974,7 +1024,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       emit({ type: 'approval_resolved', approvalId, runId, approved });
       return true;
     },
-    backgroundTaskCount: () => tasks.liveCount(),
   };
 
   const upsertApproval = (
@@ -1169,7 +1218,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           ...(options.sessionId ? { resume: options.sessionId } : {}),
           ...(options.resumeSessionAt ? { resumeSessionAt: options.resumeSessionAt } : {}),
           ...(options.model ? { model: options.model } : {}),
-          ...(options.effort ? { effort: options.effort } : {}),
+          ...(options.effort && isKnownEffortLevel(options.effort) ? { effort: options.effort } : {}),
           permissionMode,
           // `none` omits the field entirely, exactly like the CLI default.
           ...(options.prompt.kind === 'none' ? {} : { systemPrompt: toSdkSystemPrompt(options.prompt) }),
@@ -1374,6 +1423,24 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       const toolJsonByBlock = new Map<string, string>();
       /** Streamed tool calls, so a parsed input can be tied back to its task. */
       const toolMetaByBlock = new Map<string, { id: string; name: string }>();
+      /** Tool names by call id, for receipts that only carry the result. */
+      const toolNames = new Map<string, string>();
+      /**
+       * Record what a `TaskStop` call is about to stop. The call's own
+       * settlement notification can arrive before its receipt, so this must
+       * run when the call is emitted, not when it is answered. Streaming mode
+       * skips the consolidated assistant frame that carries the parsed input,
+       * so both paths feed the same set.
+       */
+      const stopTargetsByCall = new Map<string, string>();
+      const rememberStopTarget = (callId: string, name: unknown, input: unknown) => {
+        if (name !== 'TaskStop' || !input || typeof input !== 'object') return;
+        const target = (input as Record<string, unknown>).task_id;
+        if (typeof target === 'string' && target) {
+          stopTargetsByCall.set(callId, target);
+          modelStopRequests.add(target);
+        }
+      };
       /** A Bash/Monitor call's command, joined to its task by launch result. */
       const toolCommands = new Map<string, string>();
       const subagentTaskIds = new Set<string>();
@@ -1423,10 +1490,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                   models: mapped.models,
                   commands: mapped.commands,
                   agents: mapped.agents,
+                  // The init message is the only report of the names this
+                  // runtime actually loaded; the file view stays in the
+                  // extension scan, and both share `SkillRef`.
+                  skills: mapSkillNames(parsed.info.skills),
                 });
-                emit({ type: 'models_update', cwd: options.cwd, models: mapped.models });
+                emit({ type: 'models_update', backend: options.backend, cwd: options.cwd, models: mapped.models });
                 emit({
                   type: 'commands_update',
+                  backend: options.backend,
                   cwd: options.cwd,
                   commands: mapped.commands,
                 });
@@ -1443,7 +1515,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         if (msg.type === 'system' && msg.subtype === 'commands_changed') {
           const mapped = mapSdkCapabilities({ commands: msg.commands });
           options.onCapabilities(options.cwd, { commands: mapped.commands });
-          emit({ type: 'commands_update', cwd: options.cwd, commands: mapped.commands });
+          emit({ type: 'commands_update', backend: options.backend, cwd: options.cwd, commands: mapped.commands });
           continue;
         }
 
@@ -1524,8 +1596,26 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // the level signal made the live set authoritative. The level frame
           // does not carry tool_use_id or settlement status.
           if (msg.subtype === 'task_started') {
+            // A resumed task starts a new run with the same id; a kill mark
+            // from the run it replaced must not leak into the new run's
+            // settlements.
+            const startedRun = typeof msg.run_id === 'string' ? msg.run_id : '';
+            const markedRun = taskId ? cliKilledTasks.get(taskId) : undefined;
+            if (taskId && markedRun !== undefined && startedRun && markedRun !== startedRun) {
+              cliKilledTasks.delete(taskId);
+            }
             if (tasks.observeStart(msg)) emitTasks();
           } else if (msg.subtype === 'task_updated') {
+            // Scoped by run, so a CLI that predates `run_id` keeps the old
+            // behaviour: no mark, no killed wake.
+            if (
+              taskId &&
+              (msg.patch as Record<string, unknown> | undefined)?.status === 'killed' &&
+              typeof msg.run_id === 'string' &&
+              msg.run_id
+            ) {
+              cliKilledTasks.set(taskId, msg.run_id);
+            }
             if (tasks.observeUpdate(msg)) emitTasks();
           } else if (msg.subtype === 'task_progress') {
             if (tasks.observeProgress(msg)) emitTasks(false);
@@ -1548,14 +1638,62 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             }
             const background = tasks.isBackground(taskId) || msg.ambient === true;
             if (settled) emitTasks();
-            // Only a natural finish owes a wake-up turn. A stop is settled by
-            // the CLI itself and produces no turn, so waiting for one strands
+            // A natural finish owes a wake-up turn. Most stops are settled by
+            // the CLI itself and produce no turn, so waiting for one strands
             // the run until the leak guard fires. This is also the path an
             // interrupt takes when it cuts a foreground agent the CLI had
             // registered as background work.
-            const wakesModel = msg.status === 'completed' || msg.status === 'failed' || msg.status === 'error';
+            //
+            // A monitor that expires is the exception: the CLI settles it as
+            // `stopped`, yet it still opens the wake-up turn that tells the
+            // model the watch ended (and may spend tens of seconds compacting
+            // first). The turn names its call id, so the tool that was settled
+            // says whether this stop was the expiry. A stop the panel asked
+            // for is in `stoppedTasks`; one the model asked for names its
+            // target in the `TaskStop` call, whose receipt can come after the
+            // settlement. Neither is the CLI's own doing, so neither wakes.
+            // An earlier interrupt does not exclude the expiry either: it cuts
+            // a turn, not the monitor the CLI still owns and later settles.
+            //
+            // A background command past its time limit is killed by the CLI
+            // itself, and its settlement notification still says `stopped`.
+            // The `task_updated` patch before it is what says `killed`, so
+            // only that mark makes this settlement owe the wake-up turn. The
+            // stops above stay excluded, and a plain `stopped` (the reader or
+            // an interrupt settling the task) still wakes nothing.
             const requestedStop = taskId ? stoppedTasks.delete(taskId) : false;
-            if (background && taskId && wakesModel && !requestedStop) {
+            // Only a mark from the same run counts: a resumed task keeps its
+            // id but the previous run's kill must not wake this one. Without a
+            // run id on the notification there is no safe match, so it owes
+            // nothing.
+            const settledRun = typeof msg.run_id === 'string' ? msg.run_id : '';
+            const markedRun = taskId ? cliKilledTasks.get(taskId) : undefined;
+            if (taskId) cliKilledTasks.delete(taskId);
+            const cliKilled = Boolean(settledRun) && markedRun === settledRun;
+            const settledTool = toolNames.get(String(msg.tool_use_id ?? ''));
+            // A settlement can lack `tool_use_id` when the task was rebuilt
+            // from its notification or resumed by a new process; the tracker
+            // kept the type from the start or the summary.
+            const settledType = settledTool ? undefined : tasks.taskTypeOf(taskId);
+            const expiredMonitor =
+              msg.status === 'stopped' &&
+              msg.reason !== 'worker_restart' &&
+              !requestedStop &&
+              !modelStopRequests.has(taskId) &&
+              (settledTool === 'Monitor' || settledType === 'monitor');
+            const killedByCli =
+              msg.status === 'stopped' &&
+              cliKilled &&
+              msg.reason !== 'worker_restart' &&
+              !requestedStop &&
+              !modelStopRequests.has(taskId);
+            const wakesModel =
+              msg.status === 'completed' ||
+              msg.status === 'failed' ||
+              msg.status === 'error' ||
+              expiredMonitor ||
+              killedByCli;
+            if (background && taskId && wakesModel) {
               wake.enter(Date.now());
             }
           }
@@ -1671,6 +1809,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             } else if (cb?.type === 'tool_use') {
               const toolUseId = String(cb.id ?? '');
               toolBlockIds.set(toolUseId, blockId);
+              toolNames.set(toolUseId, String(cb.name ?? 'tool'));
               toolJsonByBlock.set(blockId, '');
               toolMetaByBlock.set(blockId, {
                 id: toolUseId,
@@ -1740,6 +1879,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               // A Bash/Monitor call may become a task before or after this
               // input arrives; the tracker joins them by tool_use id.
               const meta = toolMetaByBlock.get(blockId);
+              if (meta) rememberStopTarget(meta.id, meta.name, toolInput);
               const command =
                 meta && typeof toolInput === 'object' && toolInput !== null
                   ? (toolInput as Record<string, unknown>).command
@@ -1805,6 +1945,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               } else if (block.type === 'tool_use') {
                 const toolUseId = String(block.id ?? '');
                 toolBlockIds.set(toolUseId, blockId);
+                toolNames.set(toolUseId, String(block.name ?? 'tool'));
+                rememberStopTarget(toolUseId, block.name, block.input);
                 emit({
                   type: 'block_started',
                   runId,
@@ -1864,6 +2006,23 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               isError: block.is_error === true,
               ...(images.length > 0 ? { images } : {}),
             });
+            // The level inventory does not always follow a `TaskStop`, so
+            // settle it here from the receipt; otherwise the panel keeps the
+            // row running for the rest of the turn.
+            const stopTarget = stopTargetsByCall.get(toolUseId);
+            if (stopTarget) {
+              stopTargetsByCall.delete(toolUseId);
+              if (block.is_error === true) {
+                // The stop did not take. The task is still the CLI's to
+                // settle, so a later expiry or kill must be able to wake the
+                // run.
+                modelStopRequests.delete(stopTarget);
+              } else {
+                stoppedTasks.add(stopTarget);
+                modelStopRequests.delete(stopTarget);
+                if (tasks.markStopped(stopTarget)) emitTasks();
+              }
+            }
           }
           continue;
         }
@@ -1916,6 +2075,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             Number(msg.duration_api_ms ?? 0) === 0 &&
             notification
           ) {
+            // The CLI settled the notification without a model turn, so the
+            // wake it queued is already answered; holding the guard would keep
+            // a process waiting for a turn that will never come.
+            wake.clear();
             continue;
           }
           let usage: ContextUsage | null = null;

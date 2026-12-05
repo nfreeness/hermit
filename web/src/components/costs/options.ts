@@ -3,7 +3,7 @@
  * page so both offer the same periods, metrics, zones and sort fields.
  */
 
-import type { CostPeriodKind, CostSessionSort } from '@hermit/protocol';
+import type { CostPeriodKind, CostSessionSort, CostSourceInfo } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import type { CostMetric } from './charts';
 
@@ -51,4 +51,30 @@ export function buildSessionSorts(): { value: CostSessionSort; label: string }[]
     { value: 'tokens', label: 'Token' },
     { value: 'messageCount', label: t`消息` },
   ];
+}
+
+/**
+ * The runtime a session came from. The ledger's own label wins; a runtime this
+ * build does not know (or a page that has not answered yet) is shown by id.
+ * Product names stay untranslated, like model and vendor names.
+ */
+export function sourceLabel(source: string, info?: readonly CostSourceInfo[]): string {
+  const known = info?.find((item) => item.id === source);
+  if (known) return known.label;
+  if (source === 'claude-code') return 'Claude Code';
+  if (source === 'codex') return 'Codex';
+  return source;
+}
+
+/** Sources with files that exist but are not part of the totals. */
+export function sourceCoverageNotes(
+  info: readonly CostSourceInfo[] | undefined,
+): { id: string; label: string; files: number }[] {
+  return (info ?? [])
+    .filter((item) => item.unreadableFiles + item.retainedFiles > 0)
+    .map((item) => ({
+      id: item.id,
+      label: item.label,
+      files: item.unreadableFiles + item.retainedFiles,
+    }));
 }

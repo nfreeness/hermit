@@ -189,6 +189,24 @@ test('funnel origins are the enabled entries proxying to this port', () => {
   ]);
 });
 
+test('an IPv6 Funnel entry keeps its brackets in the origin', () => {
+  const config = {
+    Web: {
+      '[fd7a:115c:a1e0::1]:443': {
+        Handlers: { '/': { Proxy: 'http://127.0.0.1:8787' } },
+      },
+    },
+    AllowFunnel: {
+      '[fd7a:115c:a1e0::1]:443': true,
+    },
+  };
+  const info = parseServeInfo(config, 8787);
+  // `hosts` is what compares against the CLI's DNS names, so it stays bare.
+  assert.deepEqual(info.hosts, ['fd7a:115c:a1e0::1']);
+  // The public origin is a URL and must be loadable by a browser.
+  assert.deepEqual(info.funnelOrigins, ['https://[fd7a:115c:a1e0::1]']);
+});
+
 test('a Funnel entry without a matching Web handler is not public', () => {
   const info = parseServeInfo(
     {

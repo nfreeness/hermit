@@ -15,7 +15,7 @@ export type SessionOpenHandler = (sessionId: string) => void;
  * A captured label may already carry the `@` another client wrote; the icon
  * replaces that marker, so the title itself stays plain.
  */
-export function sessionReferenceLabel(label: string): string {
+function sessionReferenceLabel(label: string): string {
   return label.replace(/^@\s*/u, '').trim() || label;
 }
 

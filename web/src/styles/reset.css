@@ -1,0 +1,50 @@
+/*
+ * Base resets. Imported first inside the components layer so every component
+ * rule can still override a reset; keeping them here rather than in a lower
+ * layer means nothing else can silently outrank them either.
+ */
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font);
+  font-size: var(--text-md);
+  -webkit-font-smoothing: antialiased;
+  overscroll-behavior: none;
+  /* Clickability is shown by hover colour, never by a hand cursor. Inheriting
+     default from here also keeps text inside clickable rows on the arrow
+     instead of the I-beam that `cursor: auto` would pick. */
+  cursor: default;
+}
+
+button {
+  font-family: inherit;
+  color: inherit;
+}
+
+/* UA gives anchors a hand cursor; the app never uses one. */
+a {
+  cursor: default;
+}
+
+input,
+textarea,
+select {
+  font-family: inherit;
+  color: inherit;
+}
+
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
