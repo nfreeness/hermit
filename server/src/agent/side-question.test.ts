@@ -31,15 +31,27 @@ mock.module('@anthropic-ai/claude-agent-sdk', {
 
 const { SideQuestionManager } = await import('./side-question.js');
 
+/** The watchdog timer is unref'd in production; keep the test loop alive. */
+async function keepAlive<T>(promise: Promise<T>): Promise<T> {
+  const timer = setInterval(() => {}, 1_000);
+  try {
+    return await promise;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 test('a side question that never settles times out and releases the session', async () => {
   mode = 'hang';
   const manager = new SideQuestionManager(30);
   const messages: Array<Record<string, unknown>> = [];
   const started = Date.now();
-  await manager.ask(
-    { requestId: 'side-timeout', sessionId: 'session-side-timeout', cwd: process.cwd(), text: 'why?' },
-    (message) => messages.push(message as unknown as Record<string, unknown>),
-    () => false,
+  await keepAlive(
+    manager.ask(
+      { requestId: 'side-timeout', sessionId: 'session-side-timeout', cwd: process.cwd(), text: 'why?' },
+      (message) => messages.push(message as unknown as Record<string, unknown>),
+      () => false,
+    ),
   );
   assert.ok(Date.now() - started >= 25, 'the watchdog waited for its ceiling');
   const done = messages.filter((message) => message.type === 'side_done');

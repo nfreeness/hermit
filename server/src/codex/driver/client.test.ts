@@ -54,6 +54,16 @@ async function waitFor(check: () => boolean, label: string): Promise<void> {
   throw new Error(`timed out waiting for ${label}`);
 }
 
+/** Request timeout timers are unref'd in production; keep the test loop alive. */
+async function keepAlive<T>(promise: Promise<T>): Promise<T> {
+  const timer = setInterval(() => {}, 1_000);
+  try {
+    return await promise;
+  } finally {
+    clearInterval(timer);
+  }
+}
+
 test('a request carries an id and resolves with the matching response', async () => {
   const p = peer();
   const answer = p.client.request('thread/start', { cwd: '/tmp/project' });
@@ -126,7 +136,7 @@ test('an unknown server request is refused instead of left hanging', async () =>
 
 test('a request without a response times out', async () => {
   const p = peer();
-  await assert.rejects(p.client.request('never/answers', {}, 10), /timed out/);
+  await keepAlive(assert.rejects(p.client.request('never/answers', {}, 10), /timed out/));
   p.client.dispose();
 });
 
@@ -136,7 +146,7 @@ test('closing the transport rejects pending work and reports the exit once', asy
   const pending = p.client.request('thread/start', {});
   await waitFor(() => p.lines.length === 1, 'request');
   p.end();
-  await assert.rejects(pending, /closed/);
+  await keepAlive(assert.rejects(pending, /closed/));
   await waitFor(() => exits.length === 1, 'exit');
   p.client.dispose();
   p.client.dispose();
