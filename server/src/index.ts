@@ -197,6 +197,10 @@ const runManager = new RunManager(
     // A run wrote jsonl rows: reparse those sessions before broadcasting.
     onSessionChanged: (ids: string[]) => notifyReadModel(ids, { reparse: true }),
     onTurnEnd: (sessionId, info) => {
+      // A Codex rollout can be written again long after this turn's
+      // `task_complete`; remember the turn id so the external tracker does not
+      // read that later flush as an external completion.
+      externalTracker.markHandled(sessionId, info.turnId);
       // The final jsonl write of this turn can arrive after the watcher's
       // debounce. Suppress it before the aborted/viewer checks: it is Hermit's
       // own write, not an external turn.

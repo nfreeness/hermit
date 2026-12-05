@@ -341,6 +341,92 @@ test('a Hermit-driven Codex run is not marked as an external turn', async () => 
   harness.tracker.shutdown();
 });
 
+test('a Hermit Codex turn is not replayed after the watcher suppression ends', async () => {
+  const harness = makeTracker({ backend: 'codex' });
+  // The manager reports the turn end before the 2s suppression expires. Long
+  // after it, Codex appends a metadata row; the fold still names that same
+  // `task_complete`, so only the remembered turn id can stop the replay.
+  harness.tracker.markHandled('s1', 'turn-hermit');
+  harness.setPulse(
+    pulse(3, end({ key: 'turn-hermit', at: new Date(NOW + 1_000).toISOString(), entrypoint: undefined })),
+  );
+  harness.setNow(NOW + 2 * 60 * 60_000);
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.deepEqual(harness.writes, []);
+  assert.deepEqual(harness.broadcasts, []);
+  harness.tracker.shutdown();
+});
+
+test('an external Codex turn after a Hermit turn still reports', async () => {
+  const harness = makeTracker({ backend: 'codex' });
+  harness.tracker.markHandled('s1', 'turn-hermit');
+  harness.setPulse(
+    pulse(3, end({ key: 'turn-hermit', at: new Date(NOW + 1_000).toISOString(), entrypoint: undefined })),
+  );
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+
+  harness.setPulse(
+    pulse(5, end({ key: 'turn-external', at: new Date(NOW + 2_000).toISOString(), entrypoint: undefined })),
+  );
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.deepEqual(harness.writes, [true]);
+  assert.equal(harness.broadcasts.length, 1);
+  assert.equal((harness.broadcasts[0] as { key: string }).key, 'done:turn-external');
+  harness.tracker.shutdown();
+});
+
+test('a Hermit turn does not erase the handled key of an earlier external turn', async () => {
+  const harness = makeTracker();
+  harness.setPulse(pulse(2, end({ key: 'external-end' })));
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.equal(harness.broadcasts.length, 1);
+
+  // A Claude prompt uuid and its `turn_duration` uuid are different keys.
+  // Marking the Hermit turn must not overwrite the state's own dedupe key,
+  // or the older external end would surface again on a later flush.
+  harness.tracker.markHandled('s1', 'hermit-prompt');
+  harness.setPulse(pulse(4, end({ key: 'external-end' })));
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.deepEqual(harness.writes, [true]);
+  assert.equal(harness.broadcasts.length, 1);
+  harness.tracker.shutdown();
+});
+
+test('a run without its own end row does not displace an earlier handled turn', async () => {
+  const harness = makeTracker({ backend: 'codex' });
+  harness.tracker.markHandled('s1', 'turn-hermit-1');
+  // The second run fails before writing `task_complete`; the first run's end
+  // is still the newest row in the rollout and must stay suppressed.
+  harness.tracker.markHandled('s1', 'turn-hermit-2');
+  harness.setPulse(
+    pulse(3, end({ key: 'turn-hermit-1', at: new Date(NOW + 1_000).toISOString(), entrypoint: undefined })),
+  );
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.deepEqual(harness.writes, []);
+  assert.deepEqual(harness.broadcasts, []);
+  harness.tracker.shutdown();
+});
+
+test('a handled end is skipped when the tracker already has state', async () => {
+  const harness = makeTracker({ backend: 'codex' });
+  harness.setPulse(
+    pulse(3, end({ key: 'external-end', at: new Date(NOW + 1_000).toISOString(), entrypoint: undefined })),
+  );
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.equal(harness.broadcasts.length, 1);
+
+  // The state already exists, so the candidate path — not `initialState` —
+  // must consult the handled set.
+  harness.tracker.markHandled('s1', 'turn-hermit');
+  harness.setPulse(
+    pulse(5, end({ key: 'turn-hermit', at: new Date(NOW + 2_000).toISOString(), entrypoint: undefined })),
+  );
+  await harness.tracker.onProjectFlush(['s1'], harness.externals);
+  assert.deepEqual(harness.writes, [true]);
+  assert.equal(harness.broadcasts.length, 1);
+  harness.tracker.shutdown();
+});
+
 test('a one-shot non-interactive turn refreshes without attention', async () => {
   const harness = makeTracker();
   harness.setPulse(pulse(2, end({ entrypoint: 'sdk-cli' })));

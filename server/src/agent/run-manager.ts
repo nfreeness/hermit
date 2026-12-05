@@ -129,7 +129,7 @@ interface RunManagerCallbacks {
    * fetches in response. `aborted` lets the listener skip a turn the user
    * stopped or the server interrupted on shutdown.
    */
-  onTurnEnd?: (sessionId: string, info: { aborted: boolean; error?: string }) => void;
+  onTurnEnd?: (sessionId: string, info: { aborted: boolean; error?: string; turnId?: string }) => void;
   /**
    * Goal recorded in the session transcript. `/goal clear` and other local
    * commands change it without an `active_goal` event, so the manager reads it
@@ -1978,6 +1978,7 @@ export class RunManager {
           this.callbacks.onTurnEnd?.(entry.sessionId, {
             aborted: message.aborted === true,
             ...(message.error ? { error: message.error } : {}),
+            turnId: entry.turnUuid,
           });
           this.callbacks.onSessionChanged([entry.sessionId]);
         }
@@ -2120,6 +2121,7 @@ export class RunManager {
       this.callbacks.onTurnEnd?.(sessionId, {
         aborted: gate.aborted,
         ...(entry.error ? { error: entry.error } : {}),
+        turnId: entry.turnUuid,
       });
     }
   }

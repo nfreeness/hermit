@@ -28,6 +28,8 @@ const WAIT_NOTIFY_MS = 3_000;
 const ACTIVITY_SETTLE_MS = 1_500;
 const PRUNE_AFTER_MS = 60 * 60_000;
 const RETRY_MAX = 2;
+/** Bounded per session; only recent turns can still be the transcript's end. */
+const HANDLED_TURNS_MAX = 16;
 
 type ExternalTurnEnd = NonNullable<SessionPulse['lastTurnEnd']>;
 
@@ -89,6 +91,16 @@ function interactiveEntrypoint(entrypoint: string | undefined): boolean {
 
 export class ExternalTurnTracker {
   private readonly states = new Map<string, TrackedSession>();
+  /**
+   * Turns Hermit itself ran, per session. Unlike the 2s watcher suppression
+   * this is not a time window: a Codex rollout can append a metadata row hours
+   * after `task_complete`, and the transcript still names that same end.
+   * A set, not one key: a failed run may end without writing its own end row,
+   * and replacing the previous key would let that older, already-handled end
+   * surface again. The keys only suppress candidates; the state machine's own
+   * `lastHandledTurnKey` stays authoritative for what it has reported.
+   */
+  private readonly handledTurns = new Map<string, Set<string>>();
   private readonly inflight = new Map<string, Promise<void>>();
   private readonly retries = new Map<string, number>();
   private readonly retryTimers = new Map<string, NodeJS.Timeout>();
@@ -132,6 +144,36 @@ export class ExternalTurnTracker {
     this.prune(externals);
   }
 
+  /**
+   * A turn Hermit ran itself reached its end. Its transcript row is not an
+   * external completion, no matter when a later watcher flush observes it.
+   * `turnId` is the live turn id: the rollout's client id on Codex, the
+   * prompt uuid on Claude. Claude's end row uses its own uuid, so that key
+   * never matches — which is fine, because the set is only consulted for
+   * transcript end keys and never replaces the state's own dedupe key.
+   */
+  markHandled(sessionId: string, turnId: string | undefined): void {
+    if (!turnId) return;
+    const keys = this.handledTurns.get(sessionId) ?? new Set<string>();
+    // Re-insert so the oldest key is the one evicted at the cap.
+    keys.delete(turnId);
+    keys.add(turnId);
+    if (keys.size > HANDLED_TURNS_MAX) {
+      const oldest = keys.values().next().value;
+      if (oldest !== undefined) keys.delete(oldest);
+    }
+    this.handledTurns.set(sessionId, keys);
+    // Never overwrite `lastHandledTurnKey`: Claude's prompt uuid and its
+    // `turn_duration` uuid are different namespaces, and clobbering the
+    // reported key would replay an earlier external turn.
+    const state = this.states.get(sessionId);
+    if (state?.pendingTurn?.key === turnId) state.pendingTurn = null;
+  }
+
+  private isHandled(id: string, key: string): boolean {
+    return this.handledTurns.get(id)?.has(key) === true;
+  }
+
   shutdown(): void {
     for (const state of this.states.values()) this.cancelWait(state);
     for (const timer of this.retryTimers.values()) clearTimeout(timer);
@@ -140,6 +182,7 @@ export class ExternalTurnTracker {
     this.recheckTimers.clear();
     this.retries.clear();
     this.states.clear();
+    this.handledTurns.clear();
   }
 
   private now(): number {
@@ -162,7 +205,7 @@ export class ExternalTurnTracker {
     return next;
   }
 
-  private initialState(pulse: SessionPulse, busy: boolean): TrackedSession {
+  private initialState(id: string, pulse: SessionPulse, busy: boolean): TrackedSession {
     const state: TrackedSession = {
       seen: true,
       lastHandledTurnKey: null,
@@ -179,6 +222,12 @@ export class ExternalTurnTracker {
       lastSeenAt: this.now(),
     };
     const end = pulse.lastTurnEnd;
+    // A turn Hermit ran itself is not external, even when the first watcher
+    // flush to observe it lands after the time-based suppression.
+    if (end && this.isHandled(id, end.key)) {
+      state.lastHandledTurnKey = end.key;
+      return state;
+    }
     // A turn that ended before this tracker existed belongs to the previous
     // server life; keep the key so the first evaluation does not replay it.
     if (end && (!end.at || Date.parse(end.at) < this.startedAt)) {
@@ -260,7 +309,7 @@ export class ExternalTurnTracker {
           return;
         }
       }
-      state = this.initialState(pulse, present ? writer.busy || writer.held : false);
+      state = this.initialState(id, pulse, present ? writer.busy || writer.held : false);
       this.states.set(id, state);
     }
     state.lastPulse = pulse;
@@ -275,7 +324,12 @@ export class ExternalTurnTracker {
         state.fallbackCoveredCount = null;
       }
       const end = pulse.lastTurnEnd;
-      if (end && end.key !== state.lastHandledTurnKey && end.key !== state.pendingTurn?.key) {
+      if (
+        end &&
+        end.key !== state.lastHandledTurnKey &&
+        end.key !== state.pendingTurn?.key &&
+        !this.isHandled(id, end.key)
+      ) {
         // A turn_duration can be written while background work still runs.
         // Hold it until the registry leaves busy, so `open` is meaningful.
         state.pendingTurn = end;
@@ -286,9 +340,10 @@ export class ExternalTurnTracker {
 
     this.cancelWait(state);
     const fallbackKey = `registry:${id}:${pulse.messageCount}`;
+    const lastEnd = pulse.lastTurnEnd;
     const candidate =
       state.pendingTurn ??
-      (pulse.lastTurnEnd && pulse.lastTurnEnd.key !== state.lastHandledTurnKey ? pulse.lastTurnEnd : null);
+      (lastEnd && lastEnd.key !== state.lastHandledTurnKey && !this.isHandled(id, lastEnd.key) ? lastEnd : null);
 
     if (candidate) {
       // A registry fallback covers exactly the turn it reported. If the

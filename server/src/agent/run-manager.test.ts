@@ -607,7 +607,7 @@ test('liveAgentIds reports only the running agents of the current task snapshot'
 function editGateFixture(options: { verify?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean> }) {
   const broadcasts: { type: string; [key: string]: unknown }[] = [];
   const changes: string[][] = [];
-  const ends: { sessionId: string; aborted?: boolean }[] = [];
+  const ends: { sessionId: string; aborted?: boolean; turnId?: string }[] = [];
   let emit: ((message: unknown) => void) | null = null;
   let processExit: (() => void) | null = null;
   const verifyCalls: { sessionId: string; turnUuid: string }[] = [];
@@ -717,7 +717,10 @@ test('an edit run holds the session until the process exit confirms the branch',
   assert.equal(fixture.gateCount(), 0);
   assert.equal(fixture.sessionRunId('session-edit'), undefined);
   assert.equal(fixture.manager.isRunning('session-edit'), false);
-  assert.deepEqual(fixture.ends, [{ sessionId: 'session-edit', aborted: false }]);
+  assert.equal(fixture.ends.length, 1);
+  assert.equal(fixture.ends[0]!.sessionId, 'session-edit');
+  assert.equal(fixture.ends[0]!.aborted, false);
+  assert.ok(fixture.ends[0]!.turnId);
   // The run lingers for snapshots; the anchor travels with it.
   const snapshot = fixture.manager
     .snapshots()
@@ -733,7 +736,10 @@ test('a process that exits before turn_end still releases the gate', async () =>
   await flush();
   assert.equal(fixture.gateCount(), 0);
   assert.equal(fixture.sessionRunId('session-edit'), undefined);
-  assert.deepEqual(fixture.ends, [{ sessionId: 'session-edit', aborted: false }]);
+  assert.equal(fixture.ends.length, 1);
+  assert.equal(fixture.ends[0]!.sessionId, 'session-edit');
+  assert.equal(fixture.ends[0]!.aborted, false);
+  assert.ok(fixture.ends[0]!.turnId);
 });
 
 test('an unconfirmed branch retries, then rolls back and restores the old branch', async () => {
