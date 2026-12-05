@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
+import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
 /**
@@ -49,6 +49,8 @@ export const SESSION_IDS = {
   pinnedOne: '2b3c4d5e-6f70-4182-93a4-b5c6d7e8f901',
   pinnedTwo: '3c4d5e6f-7081-4293-a4b5-c6d7e8f90123',
   serverSample: '4d5e6f70-8192-4a34-b5c6-d7e8f9012345',
+  /** Runs in a symlinked spelling of the checkout, still owned by its project. */
+  member: '5e6f7081-9304-4b45-a6d7-e8f901234567',
 } as const;
 
 /** Display names seeded into the project list. */
@@ -65,6 +67,17 @@ export function projectPaths(repoRoot: string): Record<keyof typeof PROJECT_NAME
     packages: path.join(repoRoot, 'packages'),
     server: path.join(repoRoot, 'server'),
   };
+}
+
+/**
+ * A second spelling of the checkout, next to the transcript corpus. Sessions
+ * written under it canonicalize back to the project root but keep their own
+ * `projectPath`, which is what makes them a member of the Hermit project
+ * without running in its directory. A real worktree would depend on where the
+ * checkout itself lives; this works on a CI checkout too.
+ */
+export function memberPathFor(claudeConfigDir: string): string {
+  return path.join(path.dirname(claudeConfigDir), 'hermit-member');
 }
 
 export const TITLES = {
@@ -561,6 +574,18 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
   all.push(
     ...simple(SESSION_IDS.serverSample, paths.server, Date.UTC(2026, 10, 15, 9, 0), '服务端会话样本', { tools: 1 }),
   );
+
+  // One conversation runs through a symlinked member spelling of the checkout.
+  // It belongs to the Hermit project, but its cwd is not the project root —
+  // the new-chat draft must keep the root, not inherit this session's cwd.
+  const memberPath = memberPathFor(claudeConfigDir);
+  mkdirSync(path.dirname(memberPath), { recursive: true });
+  try {
+    symlinkSync(repoRoot, memberPath, 'dir');
+  } catch {
+    // A previous corpus in the same directory already made the alias.
+  }
+  all.push(...simple(SESSION_IDS.member, memberPath, Date.UTC(2026, 9, 16, 9, 0), '成员拼写样本'));
 
   writeSessions(claudeConfigDir, all);
 

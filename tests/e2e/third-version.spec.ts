@@ -218,7 +218,7 @@ test('a project collapses to five sessions and resets after reopening', async ({
   const rows = group.locator('.session-row');
   await expect(rows).toHaveCount(5);
   await expect(group.locator('.session-show-all')).toContainText(`显示全部 ${expected.length} 项`);
-  expect(await group.locator('.session-title').allTextContents()).toEqual(expected.slice(0, 5));
+  expect(await group.locator('.session-title-text').allTextContents()).toEqual(expected.slice(0, 5));
 
   await group.locator('.session-show-all').click();
   await expect(rows).toHaveCount(expected.length);

@@ -88,7 +88,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
   await expect(page.locator('.settings-view')).toBeVisible();
   await expect(page.getByRole('button', { name: '外观' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Claude Code' })).toBeVisible();
-  await expect(page.getByRole('button', { name: '关于' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '版本与更新' })).toBeVisible();
 
   // Settings opens on 通用; appearance controls live behind the 外观 tab.
   await page.getByRole('button', { name: '外观', exact: true }).click();
@@ -134,7 +134,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
   await page.keyboard.press('Escape');
   await expect(rawDialog).toHaveCount(0);
 
-  await page.getByRole('button', { name: '关于' }).click();
+  await page.getByRole('button', { name: '版本与更新' }).click();
   await expect(page.getByText('Hermit', { exact: false }).first()).toBeVisible();
 
   await page.locator('.app-rail button[aria-label="会话"]').click();
@@ -160,7 +160,7 @@ test('settings page: tabs, dark mode and font sizes', async ({ page, request }) 
 test('a shell view owns the address bar until it is left', async ({ page }) => {
   const pathname = () => new URL(page.url()).pathname;
 
-  await page.locator('.app-rail button[aria-label="用量分析"]').click();
+  await page.locator('.app-rail button[aria-label="用量"]').click();
   await expect(page.locator('.costs-view')).toBeVisible();
   await expect.poll(pathname).toBe('/costs');
 

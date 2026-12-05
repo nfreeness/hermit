@@ -1,6 +1,7 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
 import type { SessionSummary } from '@hermit/protocol';
 import { NEW_CHAT_PROJECT_KEY } from '../../web/src/state/newChatProject';
+import { SESSION_IDS } from './corpus';
 import { readToken } from './token';
 
 const token = readToken();
@@ -23,26 +24,32 @@ async function readSessions(request: APIRequestContext): Promise<SessionSummary[
 
 async function sidebarSession(page: Page, id: string) {
   const row = page.locator(`.session-row[data-session-id="${id}"]`);
-  if ((await row.count()) === 0) await page.locator('.project-toggle').first().click();
+  // Projects start collapsed, and an open project previews only five rows;
+  // expand groups and then reveal the rest until the target is on screen.
+  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
+  while ((await row.count()) === 0 && (await collapsed.count()) > 0) await collapsed.first().click();
+  const showAll = page.locator('.session-show-all');
+  while ((await row.count()) === 0 && (await showAll.count()) > 0) await showAll.first().click();
   await expect(row).toBeVisible();
   return row;
 }
 
 test('a new chat starts where the last draft did, not in the conversation cwd', async ({ page, request }) => {
   const sessions = await readSessions(request);
-  // Every corpus conversation runs in the checkout's worktree, which the read
-  // model folds into the Hermit project as a member spelling.
-  const worktreeSession = sessions.find((session) => session.projectPath.includes('/.claude/worktrees/'));
-  expect(worktreeSession).toBeTruthy();
+  // One corpus conversation runs through a member spelling of the checkout, so
+  // its cwd is not the project root while the read model still groups it under
+  // the Hermit project.
+  const memberSession = sessions.find((session) => session.id === SESSION_IDS.member);
+  expect(memberSession).toBeTruthy();
 
   await openApp(page);
   await openNewChat(page);
   // A new chat with no memory starts in the project root, named plainly.
   await expect(page.locator('.project-pill-name')).toHaveText('Hermit');
 
-  // Opening that conversation moves the window into the worktree. The next
-  // draft must keep the root instead of inheriting the conversation's cwd.
-  await page.goto(`/session/${worktreeSession!.id}${TOKEN_QUERY}`);
+  // Opening that conversation moves the window into the member spelling. The
+  // next draft must keep the root instead of inheriting the conversation's cwd.
+  await page.goto(`/session/${memberSession!.id}${TOKEN_QUERY}`);
   await expect(page.locator('.sidebar')).toBeVisible();
   await openNewChat(page);
   await expect(page.locator('.project-pill-name')).toHaveText('Hermit');
@@ -51,18 +58,18 @@ test('a new chat starts where the last draft did, not in the conversation cwd', 
 
 test('browser back to a draft keeps the new-chat memory', async ({ page, request }) => {
   const sessions = await readSessions(request);
-  const worktreeSession = sessions.find((session) => session.projectPath.includes('/.claude/worktrees/'));
-  expect(worktreeSession).toBeTruthy();
+  const memberSession = sessions.find((session) => session.id === SESSION_IDS.member);
+  expect(memberSession).toBeTruthy();
 
   await openApp(page);
   await openNewChat(page);
   await expect(page.locator('.project-pill-name')).toHaveText('Hermit');
 
-  // A same-document step into the worktree conversation, then the browser's
-  // own Back. That popstate path restores the draft from the memory, not from
-  // the conversation it just left.
-  (await sidebarSession(page, worktreeSession!.id)).click();
-  await expect(page).toHaveURL(new RegExp(`/session/${worktreeSession!.id}`));
+  // A same-document step into the member-spelling conversation, then the
+  // browser's own Back. That popstate path restores the draft from the memory,
+  // not from the conversation it just left.
+  (await sidebarSession(page, memberSession!.id)).click();
+  await expect(page).toHaveURL(new RegExp(`/session/${memberSession!.id}`));
   await page.goBack();
   await expect(page.locator('.new-chat-view')).toBeVisible();
   await expect(page.locator('.project-pill-name')).toHaveText('Hermit');

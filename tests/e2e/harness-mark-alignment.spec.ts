@@ -43,6 +43,15 @@ async function expectMarkOnLine(page: Page) {
 
 /** Sidebar rows place the mark in their own flex cell, not beside one label. */
 async function expectSidebarMarksOnLine(page: Page) {
+  // Projects start collapsed on a fresh browser; a row has to be on screen
+  // before its mark can be measured.
+  await expect(page.locator('.project-group').first()).toBeVisible();
+  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
+  for (let guard = 0; guard < 20 && (await collapsed.count()) > 0; guard += 1) {
+    await collapsed.first().click();
+  }
+  await expect(page.locator('.session-row').first()).toBeVisible();
+
   const rows = await page.evaluate(() =>
     [...document.querySelectorAll('.session-row')].flatMap((row) => {
       const mark = row.querySelector('svg.engine-mark, svg.harness-logo');
