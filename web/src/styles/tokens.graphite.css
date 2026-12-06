@@ -58,10 +58,10 @@
   --send-btn-hover-bg: #303030;
   --send-btn-icon: #ffffff;
   --send-btn-pressed-bg: #414141;
-  --sidebar-bg: #fbfbfb;
-  --sidebar-item-active: #ededed;
+  --sidebar-bg: #f9f9f9;
+  --sidebar-item-active: #f0f0f0;
   --sidebar-item-active-fg: rgba(13, 13, 13, 0.85);
-  --sidebar-item-hover: rgba(13, 13, 13, 0.05);
+  --sidebar-item-hover: rgba(13, 13, 13, 0.025);
   --sidebar-item-meta: #5d5d5d;
   --sidebar-list-muted: #8f8f8f;
   --sidebar-nav-text: rgba(13, 13, 13, 0.85);

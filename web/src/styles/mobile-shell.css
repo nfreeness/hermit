@@ -662,11 +662,6 @@
 
 .mobile-sessions-page .project-name {
   font-size: calc(15.5px * var(--ui-scale));
-  font-weight: 600;
-}
-
-.mobile-sessions-page .project-folder-icon {
-  color: var(--text-tertiary);
 }
 
 .mobile-sessions-page .project-sessions,
@@ -781,7 +776,6 @@
 .mobile-sessions-page .session-title {
   flex: 1;
   min-width: 0;
-  font-weight: 500;
 }
 
 /* The date column keeps its full width; the title is what gives way. */
@@ -841,7 +835,6 @@
 .mobile-sessions-page .session-row-wrap.renaming .session-title .rename-input {
   height: 1.35em;
   font-size: calc(15.5px * var(--ui-scale));
-  font-weight: 500;
   line-height: 1.35;
 }
 

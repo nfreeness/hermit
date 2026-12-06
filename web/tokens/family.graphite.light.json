@@ -193,11 +193,11 @@
   },
   "sidebar-bg": {
     "$type": "color",
-    "$value": "#fbfbfb"
+    "$value": "#f9f9f9"
   },
   "sidebar-item-active": {
     "$type": "color",
-    "$value": "#ededed"
+    "$value": "#f0f0f0"
   },
   "sidebar-item-active-fg": {
     "$type": "color",
@@ -205,7 +205,7 @@
   },
   "sidebar-item-hover": {
     "$type": "color",
-    "$value": "rgba(13, 13, 13, 0.05)"
+    "$value": "rgba(13, 13, 13, 0.025)"
   },
   "sidebar-item-meta": {
     "$type": "color",

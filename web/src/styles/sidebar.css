@@ -400,6 +400,12 @@ img.brand-mark {
   margin-top: var(--sidebar-project-gap);
 }
 
+/* 展开的项目组把会话列表收在组内：列表最后一行与下一个项目名之间留出组间距，
+   收起时项目仍按紧凑的单行排列。 */
+.project-group:has(> .collapse.open) + .project-group {
+  margin-top: var(--sidebar-group-gap);
+}
+
 /* Dragging only moves the floating copy and the insertion line; the list
    itself keeps its rendered order until the pointer is released. */
 .section-toggle[draggable='true'] {
@@ -521,7 +527,7 @@ img.brand-mark {
 }
 
 .project-row:hover {
-  background: var(--sidebar-item-hover);
+  background: var(--sidebar-item-active);
 }
 
 /* The add-project row: same rhythm as a project row, a little air around it so
@@ -581,8 +587,8 @@ img.brand-mark {
   border: 0;
   border-radius: var(--sidebar-row-radius);
   background: transparent;
-  /* Project row: text-sm / font-normal / sidebar-list-muted — a step
-     fainter and lighter than the session title, so the container recedes. */
+  /* Project row: text-sm / font-normal / sidebar-list-muted — a step fainter
+     than the session title, so the container recedes. */
   color: var(--sidebar-list-muted);
   font-size: var(--text-md);
   font-weight: 400;
@@ -668,15 +674,15 @@ img.brand-mark {
 .project-name {
   flex: 1;
   min-width: 0;
-  /* Project row is 400. */
-  font-weight: 400;
 }
 
-/* A project with conversations is a live destination, so its name reads at the
-   session-title foreground; an empty project keeps the faint container label.
-   Only the name deepens — the folder glyph and the actions stay muted. */
+/* A project with conversations is a live destination, so its name and folder
+   read at the session-title foreground; an empty project keeps the faint
+   container label. The hover actions stay muted. A running folder keeps its
+   own status colour and breathing animation. */
 .project-row.has-sessions .project-name,
-.project-row.has-sessions .project-rename-input {
+.project-row.has-sessions .project-rename-input,
+.project-row.has-sessions .project-folder-icon:not(.running) {
   color: var(--sidebar-nav-text);
 }
 
@@ -829,8 +835,7 @@ img.brand-mark {
   border: 0;
   border-radius: var(--sidebar-row-radius);
   background: transparent;
-  /* Sidebar row: 14px / 400 / 20px — normal weight, not medium.
-     Titles still read above projects and section labels through color. */
+  /* Sidebar row: 14px / 400 / 20px. */
   color: var(--sidebar-nav-text);
   font-size: var(--text-md);
   font-weight: 400;
@@ -864,15 +869,15 @@ img.brand-mark {
 
 /* The row a context menu belongs to keeps its highlighted surface after the
    pointer moves onto the menu; otherwise nothing in the list says which
-   conversation the menu is acting on. Session rows share the hover/active
-   surface; project rows keep the lighter hover tint. */
+   conversation the menu is acting on. Project and session rows share the same
+   hover/active surface. */
 .session-row-wrap.menu-open .session-row {
   background: var(--sidebar-item-active);
   color: var(--sidebar-item-active-fg);
 }
 
 .project-row.menu-open {
-  background: var(--sidebar-item-hover);
+  background: var(--sidebar-item-active);
 }
 
 @media (hover: hover) {
@@ -1026,23 +1031,12 @@ img.brand-mark {
   color: color-mix(in srgb, var(--sidebar-item-active-fg) 65%, transparent);
 }
 
-/* A running conversation pulses its runtime mark in the running orange, the
-   same signal as a collapsed project folder with a live session. Running wins
-   over the selected row's dimmed foreground, as it does on the folder. */
+/* A running conversation paints its runtime mark in the running orange, the
+   same signal as a collapsed project folder with a live session, but it stays
+   steady: only the folder breathes. Running wins over the selected row's dimmed
+   foreground, as it does on the folder. */
 .session-engine-slot.running .session-engine-mark {
   color: var(--status-running);
-}
-
-.session-engine-slot.running {
-  animation: session-status-breathing 1.5s ease-in-out infinite;
-  will-change: opacity;
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .session-engine-slot.running {
-    animation: none;
-    will-change: auto;
-  }
 }
 
 /* 未选中的会话有未发送草稿:标题文字前显示铅笔。 */
@@ -1532,9 +1526,9 @@ img.brand-mark {
   border: 0;
   border-radius: var(--radius-control);
   background: transparent;
-  /* The "show all N" footer: text-xs / font-normal / item-meta. */
+  /* The "show all N" footer: text-md / font-normal / item-meta. */
   color: var(--sidebar-item-meta);
-  font-size: var(--text-sm);
+  font-size: var(--text-md);
   text-align: left;
 }
 
@@ -1547,7 +1541,7 @@ img.brand-mark {
   opacity: 0.75;
 }
 
-/* 空项目的占位行与“显示全部”同一套字号/行高，只是不可点。 */
+/* 空项目的占位行与“显示全部”对齐，只是不可点。 */
 .session-empty {
   display: flex;
   align-items: center;

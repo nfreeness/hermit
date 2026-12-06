@@ -158,12 +158,13 @@ const HINT_REVEAL_DELAY_MS = 500;
 
 /**
  * The runtime mark sits in the project row's 15px folder box. The slot stays
- * 15px so the title's left edge never moves; the glyph inside is a step
- * smaller, and Codex's dense flower takes another step down so it does not
- * read heavier than Claude's hollow face.
+ * 15px so the title's left edge never moves; the glyph inside is clearly
+ * smaller than the folder so the session level reads below the project level,
+ * and Codex's dense flower takes another step down so it does not read heavier
+ * than Claude's hollow face.
  */
-const SESSION_ENGINE_MARK_SIZE = 14;
-const SESSION_ENGINE_MARK_CODEX_SIZE = 13;
+const SESSION_ENGINE_MARK_SIZE = 12;
+const SESSION_ENGINE_MARK_CODEX_SIZE = 11;
 
 function SessionEngineMark({
   backend,
