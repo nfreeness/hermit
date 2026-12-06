@@ -232,6 +232,7 @@ import {
   type PlanHandoffText,
 } from './utils/planHandoff';
 import { resolvePermissionMode } from './utils/permissionModes';
+import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
 import { BackgroundTasksDock } from './components/BackgroundTasksDock';
 import { groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
 import { activityLabel } from './utils/tools';
@@ -293,6 +294,14 @@ const RemoteView = lazy(() =>
 
 /** How long streamed deltas wait before the batch is applied; see App. */
 const DELTA_FLUSH_MS = 32;
+/**
+ * While the user is typing, deltas wait this long. The composer keeps its own
+ * text, so a delta no longer re-renders it; this protects the frame the
+ * keystroke itself needs from a long Markdown parse and transcript reconcile.
+ */
+const TYPING_DELTA_FLUSH_MS = 250;
+/** A draft write hits storage; coalesce keystrokes instead of writing each one. */
+const DRAFT_WRITE_MS = 400;
 
 /** A full-page view that has not arrived yet: the same hint the transcript uses. */
 function ViewLoading() {
@@ -861,7 +870,13 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [instantLayout]);
   const [draftRunId, setDraftRunId] = useState<string | null>(null);
-  const [input, setInput] = useState(initialDraft.current.text);
+  /**
+   * Bumped whenever this component hands text to the editor. Typing never
+   * bumps it: the editor owns the live text, and the value passed down is read
+   * from `inputRef`, which the editor keeps current. A counter (not just the
+   * value) makes a fill land even when it repeats the text already there.
+   */
+  const [composerTextRequest, setComposerTextRequest] = useState(0);
   const [images, setImages] = useState<ImageRef[]>(initialDraft.current.images);
   /**
    * Whether the composer holds input this window actually produced. Loading a
@@ -2231,9 +2246,11 @@ export default function App() {
   activeProjectRef.current = activeProjectPath;
   const runsRef = useRef(runsState);
   runsRef.current = runsState;
-  const inputRef = useRef(input);
+  const inputRef = useRef(initialDraft.current.text);
   const imagesRef = useRef(images);
-  inputRef.current = input;
+  // Typing only updates `inputRef`; the state above is the app's last fill, so
+  // a keystroke never re-renders the workbench. `images` is rare enough to
+  // keep as state and mirror here.
   imagesRef.current = images;
 
   // Apply a mode change to the current conversation only. Without a session
@@ -2268,16 +2285,6 @@ export default function App() {
     }
   };
 
-  const changeInput = useCallback((value: string) => {
-    composerDirtyRef.current = true;
-    setInput(value);
-  }, []);
-
-  const changeImages = useCallback((next: ImageRef[]) => {
-    composerDirtyRef.current = true;
-    setImages(next);
-  }, []);
-
   const syncDraftPresence = useCallback((sessionId: string) => {
     setDraftSessionIds((prev) => {
       const has = hasComposerDraft(sessionId);
@@ -2298,6 +2305,84 @@ export default function App() {
     if (!text && images.length === 0) clearComposerDraft(sessionId);
     else saveComposerDraft(sessionId, { text, images });
   }, []);
+
+  const draftWriteTimer = useRef<number | null>(null);
+
+  /** Write the dirty composer now, from the refs the editor keeps current. */
+  const persistComposerDraft = useCallback(() => {
+    if (!composerDirtyRef.current) return;
+    const sessionId = activeSessionRef.current;
+    if (sessionId) {
+      persistSessionDraft(sessionId, inputRef.current, imagesRef.current);
+      syncDraftPresence(sessionId);
+    } else if (!draftRef.current) {
+      saveDraft({ text: inputRef.current, images: imagesRef.current });
+    }
+  }, [persistSessionDraft, syncDraftPresence]);
+
+  const cancelDraftWrite = useCallback(() => {
+    if (draftWriteTimer.current === null) return;
+    window.clearTimeout(draftWriteTimer.current);
+    draftWriteTimer.current = null;
+  }, []);
+
+  /** A keystroke only schedules the write; a burst lands as one storage call. */
+  const scheduleDraftWrite = useCallback(() => {
+    cancelDraftWrite();
+    draftWriteTimer.current = window.setTimeout(() => {
+      draftWriteTimer.current = null;
+      persistComposerDraft();
+    }, DRAFT_WRITE_MS);
+  }, [cancelDraftWrite, persistComposerDraft]);
+
+  // Page-hide listeners run after this render; this keeps them on the latest
+  // closure without re-subscribing on every callback identity change.
+  const persistComposerDraftRef = useRef(persistComposerDraft);
+  persistComposerDraftRef.current = persistComposerDraft;
+
+  /**
+   * Typing. The editor already holds the text; this only records it where the
+   * send path, draft writer and session hand-off read it. No state update, so a
+   * keystroke does not re-render the workbench while the model is streaming.
+   */
+  const changeInput = useCallback(
+    (value: string) => {
+      inputRef.current = value;
+      composerDirtyRef.current = true;
+      markComposerTyping();
+      scheduleDraftWrite();
+    },
+    [scheduleDraftWrite],
+  );
+
+  const changeImages = useCallback((next: ImageRef[]) => {
+    composerDirtyRef.current = true;
+    imagesRef.current = next;
+    setImages(next);
+  }, []);
+
+  /**
+   * Fill the editor from the app: a loaded draft, a rejected run, a prompt.
+   * The ref is the source of truth and the request counter forces the editor
+   * to take the value even when it equals the text already rendered.
+   */
+  const applyComposerText = useCallback(
+    (text: string) => {
+      cancelDraftWrite();
+      inputRef.current = text;
+      setComposerTextRequest((value) => value + 1);
+      if (composerDirtyRef.current) scheduleDraftWrite();
+    },
+    [cancelDraftWrite, scheduleDraftWrite],
+  );
+
+  /** Clear after send; the sent turn settles its own draft. */
+  const clearComposerInput = useCallback(() => {
+    cancelDraftWrite();
+    clearComposerTyping();
+    inputRef.current = '';
+    setComposerTextRequest((value) => value + 1);
+  }, [cancelDraftWrite]);
 
   /**
    * Retry a transcript read that raced the CLI's lazy jsonl write. Live runs
@@ -2370,19 +2455,31 @@ export default function App() {
     [sessionsData.refreshList, sessionsData.reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
   );
 
-  // Keep the per-conversation draft in sync with what this window typed.
-  // Loading a session also changes `input`, but that value came from storage:
-  // writing it back would race another window that edited the same draft.
+  // Keep the per-conversation draft in sync with what this window typed. Text
+  // writes are scheduled by `changeInput`; this effect covers attachments,
+  // which change rarely. Loading a session clears the dirty flag first, so a
+  // stored value is never written back over another window's edit.
   useEffect(() => {
     if (!composerDirtyRef.current) return;
-    const sessionId = activeSessionRef.current;
-    if (sessionId) {
-      persistSessionDraft(sessionId, input, images);
-      syncDraftPresence(sessionId);
-    } else if (!draftRef.current) {
-      saveDraft({ text: input, images });
-    }
-  }, [input, images, syncDraftPresence, persistSessionDraft]);
+    persistComposerDraft();
+  }, [images, persistComposerDraft]);
+
+  // A tab that closes inside the debounce window must still keep its draft.
+  useEffect(() => {
+    const flush = () => {
+      cancelDraftWrite();
+      persistComposerDraftRef.current();
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') flush();
+    };
+    window.addEventListener('pagehide', flush);
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [cancelDraftWrite]);
 
   useEffect(() => {
     const value = JSON.stringify({
@@ -2918,13 +3015,16 @@ export default function App() {
   const [rsbTabRequest, setRsbTabRequest] = useState<{ index: number; nonce: number } | null>(null);
 
   /** A wrap-up `{label}` action fills the composer; sending stays manual. */
-  const usePrompt = useCallback((text: string) => {
-    // Programmatic fills are still this window's draft: without the dirty flag
-    // switching away or reloading would drop the text the user was handed.
-    composerDirtyRef.current = true;
-    setInput(text);
-    setComposerFocusRequest((value) => value + 1);
-  }, []);
+  const usePrompt = useCallback(
+    (text: string) => {
+      // Programmatic fills are still this window's draft: without the dirty flag
+      // switching away or reloading would drop the text the user was handed.
+      composerDirtyRef.current = true;
+      applyComposerText(text);
+      setComposerFocusRequest((value) => value + 1);
+    },
+    [applyComposerText],
+  );
 
   /**
    * The order ⌘1–⌘9 follows: the same top-level blocks the sidebar renders,
@@ -3817,6 +3917,27 @@ export default function App() {
     return ids;
   }, [sessionsData.sessions, runsState.runs]);
 
+  /**
+   * The desktop shell throttles hidden windows by default. That turns a
+   * returning stream into one large burst and starves the delta batch timer
+   * while the turn is running. Keep throttling off only while a Hermit turn is
+   * generating; a paused run has no tokens to deliver, so it hands the power
+   * saving back. Browsers have no bridge and simply do their own thing.
+   */
+  const anyRunGenerating = useMemo(
+    () => Object.values(runsState.runs).some((run) => !run.ended && !run.paused),
+    [runsState.runs],
+  );
+  useEffect(() => {
+    desktopBridge?.setBackgroundBusy?.(anyRunGenerating);
+  }, [anyRunGenerating]);
+  useEffect(
+    () => () => {
+      desktopBridge?.setBackgroundBusy?.(false);
+    },
+    [],
+  );
+
   // The activity view is rebuilt from the same source list; `nowMs` is read at
   // render time so a list refresh crossing midnight lands in the right group.
   // It lives here, not in the Sidebar, so the number slots resolve against
@@ -4273,7 +4394,7 @@ export default function App() {
         }
         const title = trimmed.replace(/^\/branch\s*/, '').trim();
         if (!options?.preserveInput) {
-          setInput('');
+          clearComposerInput();
           settleDraftAfterSend(sessionId, false, []);
         }
         forkRef.current(title || undefined);
@@ -4315,6 +4436,8 @@ export default function App() {
         setToast(t`连接已断开，正在重连，输入已保留`);
         return false;
       }
+      // The user stopped typing to send: the next frame belongs to the stream.
+      clearComposerTyping();
       dispatch({
         type: 'local-run',
         runId,
@@ -4334,7 +4457,7 @@ export default function App() {
       }
       followBottomIntent();
       if (!options?.preserveInput) {
-        setInput('');
+        clearComposerInput();
         // A compact turn carried no attachments, so the draft keeps its images.
         settleDraftAfterSend(sessionId, compactTurn, images);
       }
@@ -4353,6 +4476,7 @@ export default function App() {
       draftPromptPick,
       syncDraftPresence,
       followBottomIntent,
+      clearComposerInput,
     ],
   );
 
@@ -4364,30 +4488,33 @@ export default function App() {
    * Only fills an empty composer so a newer draft wins, and only in the window
    * that sent it: another window gets the message without a stray draft.
    */
-  const restoreRejectedRun = useCallback((runId: string, message: string, actions?: ToastContent['actions']) => {
-    const run = runsRef.current.runs[runId];
-    const sent = run?.items.find((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user');
-    // The error can arrive after the user switched conversations; never paste
-    // the rejected text into a different one.
-    const stillViewing = run?.sessionId
-      ? activeSessionRef.current === run.sessionId
-      : draftRef.current?.runId === runId;
-    // A compact turn deliberately keeps the composer's images, so a non-empty
-    // composer no longer means the draft changed after sending. Restore the
-    // text unless the rejected item carried images that are already back.
-    const sentImages = sent?.images ?? [];
-    const canRestore = imagesRef.current.length === 0 || sentImages.length === 0;
-    if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore) {
-      composerDirtyRef.current = true;
-      setInput(sent.text);
-      if (sentImages.length > 0 && imagesRef.current.length === 0) setImages(sentImages);
-    }
-    if (draftRef.current?.runId === runId) {
-      draftRef.current = null;
-      setDraftRunId(null);
-    }
-    setToast({ message, ...(actions ? { actions } : {}) });
-  }, []);
+  const restoreRejectedRun = useCallback(
+    (runId: string, message: string, actions?: ToastContent['actions']) => {
+      const run = runsRef.current.runs[runId];
+      const sent = run?.items.find((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user');
+      // The error can arrive after the user switched conversations; never paste
+      // the rejected text into a different one.
+      const stillViewing = run?.sessionId
+        ? activeSessionRef.current === run.sessionId
+        : draftRef.current?.runId === runId;
+      // A compact turn deliberately keeps the composer's images, so a non-empty
+      // composer no longer means the draft changed after sending. Restore the
+      // text unless the rejected item carried images that are already back.
+      const sentImages = sent?.images ?? [];
+      const canRestore = imagesRef.current.length === 0 || sentImages.length === 0;
+      if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore) {
+        composerDirtyRef.current = true;
+        applyComposerText(sent.text);
+        if (sentImages.length > 0 && imagesRef.current.length === 0) setImages(sentImages);
+      }
+      if (draftRef.current?.runId === runId) {
+        draftRef.current = null;
+        setDraftRunId(null);
+      }
+      setToast({ message, ...(actions ? { actions } : {}) });
+    },
+    [applyComposerText],
+  );
 
   const repairPromptBinding = useCallback(
     async (sessionId: string) => {
@@ -4437,6 +4564,8 @@ export default function App() {
   // Stream deltas are folded into one dispatch per window. 32ms is below what
   // the eye resolves, and a timer (unlike an animation frame) still fires while
   // the window is hidden, so a backgrounded tab never holds a half-written row.
+  // While a keystroke landed recently, the window stretches: the composer has
+  // its own text now, but the transcript re-render still competes with the key.
   const pendingDeltas = useRef<ServerMsg[]>([]);
   const deltaTimer = useRef<number | null>(null);
   const flushBlockDeltas = useCallback(() => {
@@ -4449,6 +4578,24 @@ export default function App() {
     pendingDeltas.current = [];
     dispatch({ type: 'events', messages });
   }, []);
+
+  // A hidden window may have been throttled, so its timer has not run and a
+  // backlog is waiting. Returning to the window applies it at once instead of
+  // letting the next 32ms tick (or the next delta) reveal a stale transcript.
+  useEffect(() => {
+    const resume = () => {
+      if (document.visibilityState === 'hidden') return;
+      flushBlockDeltas();
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('focus', resume);
+    window.addEventListener('pageshow', resume);
+    return () => {
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('focus', resume);
+      window.removeEventListener('pageshow', resume);
+    };
+  }, [flushBlockDeltas]);
 
   /**
    * Wake the approval waiting on `exit_plan`. The server answers a success
@@ -4472,10 +4619,13 @@ export default function App() {
       if (message.type === 'block_delta') {
         pendingDeltas.current.push(message);
         if (deltaTimer.current === null) {
-          deltaTimer.current = window.setTimeout(() => {
-            deltaTimer.current = null;
-            flushBlockDeltas();
-          }, DELTA_FLUSH_MS);
+          deltaTimer.current = window.setTimeout(
+            () => {
+              deltaTimer.current = null;
+              flushBlockDeltas();
+            },
+            isComposerTypingRecently() ? TYPING_DELTA_FLUSH_MS : DELTA_FLUSH_MS,
+          );
         }
         return;
       }
@@ -4559,7 +4709,7 @@ export default function App() {
         if (message.error) {
           if (pending) {
             composerDirtyRef.current = true;
-            setInput(pending.text);
+            applyComposerText(pending.text);
             setImages(pending.images);
           }
           const actions = promptRepairActions(message.code, message.sessionId);
@@ -4956,6 +5106,7 @@ export default function App() {
       flushBlockDeltas,
       settlePlanExit,
       capabilitiesBackend,
+      applyComposerText,
     ],
   );
 
@@ -5491,7 +5642,7 @@ export default function App() {
     setActiveSessionId(session.id);
     setActiveProjectPath(session.projectPath);
     setDraftRunId(null);
-    setInput(draft.text);
+    applyComposerText(draft.text);
     setImages(draft.images);
     composerDirtyRef.current = false;
     setView('chat');
@@ -5533,7 +5684,7 @@ export default function App() {
     activeSessionRef.current = id;
     setActiveSessionId(id);
     setDraftRunId(null);
-    setInput(draft.text);
+    applyComposerText(draft.text);
     setImages(draft.images);
     composerDirtyRef.current = false;
   };
@@ -5831,6 +5982,9 @@ export default function App() {
       persistSessionDraft(previousId, inputRef.current, imagesRef.current);
       syncDraftPresence(previousId);
     }
+    // The text just written belongs to the conversation being left; a pending
+    // debounce must not fire after the composer has no session.
+    cancelDraftWrite();
     const wasDraft = !activeSessionRef.current;
     // A new draft starts from the account's remembered runtime; one already
     // open keeps what the user picked in it. The model and effort are read
@@ -5867,7 +6021,7 @@ export default function App() {
     const restoreDraft = !wasDraft && options.restoreDraft !== false;
     if (restoreDraft) {
       const draft = loadDraft();
-      setInput(draft.text);
+      applyComposerText(draft.text);
       setImages(draft.images);
       composerDirtyRef.current = false;
     }
@@ -6103,7 +6257,7 @@ export default function App() {
       setDraftRunId(null);
       activeSessionRef.current = id;
       setActiveSessionId(id);
-      setInput(draft.text);
+      applyComposerText(draft.text);
       setImages(draft.images);
       composerDirtyRef.current = false;
       stickRef.current = true;
@@ -6524,7 +6678,7 @@ export default function App() {
         setActiveSessionId(result.sessionId);
         setActiveProjectPath(result.projectPath);
         setDraftRunId(null);
-        setInput('');
+        clearComposerInput();
         setImages([]);
         composerDirtyRef.current = false;
         setView('chat');
@@ -7021,7 +7175,7 @@ export default function App() {
   };
 
   const interject = (mode: 'now' | 'queue', options: { forceQueue?: boolean } = {}) => {
-    const trimmed = input.trim();
+    const trimmed = inputRef.current.trim();
     // The CLI only reads `/compact` as a command when the message is plain
     // text; one attachment makes it an ordinary prompt. Send the command alone
     // and leave the draft's images in the composer.
@@ -7040,11 +7194,11 @@ export default function App() {
       // A rejected enqueue restores the draft, including images a compact
       // turn deliberately kept out of the message.
       pendingInterjects.current.set(clientId, { text: trimmed, images: compactTurn ? images : attachments });
-      setInput('');
+      clearComposerInput();
       settleDraftAfterSend(sessionId, compactTurn, images);
     };
     if ((!current || current.ended) && !options.forceQueue) {
-      sendChat(input);
+      sendChat(inputRef.current);
       return;
     }
     if (!current || current.ended) {
@@ -8593,13 +8747,14 @@ export default function App() {
           ) : (
             <Composer
               focusRequest={composerFocusRequest}
-              value={input}
+              value={inputRef.current}
               onChange={changeInput}
+              textRequest={composerTextRequest}
               images={images}
               onImagesChange={changeImages}
               onSend={() => {
                 if (externalBusy) interject('queue', { forceQueue: true });
-                else sendChat(input);
+                else sendChat(inputRef.current);
               }}
               onStop={stopRun}
               onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}

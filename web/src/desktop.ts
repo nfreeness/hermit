@@ -150,6 +150,11 @@ interface HermitDesktopBridge {
   ready(): void;
   /** Optional: older packaged shells do not know this channel. */
   setLocale?(locale: string): void;
+  /**
+   * Optional: keep a hidden window running at full speed while a turn streams.
+   * Older shells ignore the channel and keep Chromium's default throttling.
+   */
+  setBackgroundBusy?(busy: boolean): void;
   /** Resolves false where the platform has no numeric badge (Windows). */
   setBadge(count: number): Promise<boolean>;
   /** Windows only: match the native caption buttons to the current theme. */

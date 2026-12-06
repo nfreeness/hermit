@@ -386,7 +386,7 @@ export function ThinkingBlock({
       </button>
       {open && (
         <div className="thinking-body">
-          <Markdown text={block.text} />
+          <Markdown streaming={running} text={block.text} />
         </div>
       )}
     </div>

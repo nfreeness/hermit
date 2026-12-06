@@ -128,6 +128,12 @@ i18n.on('change', () => {
 interface Props {
   value: string;
   onChange: (value: string) => void;
+  /**
+   * Bumped when `value` is a fill from outside. Typing keeps the live text
+   * here, so the parent's value can be stale; the counter is what tells the
+   * editor a fill is authoritative even when the string did not change.
+   */
+  textRequest?: number;
   images: ImageRef[];
   onImagesChange: (images: ImageRef[]) => void;
   onSend: () => void;
@@ -223,6 +229,7 @@ interface Props {
 export function Composer({
   value,
   onChange,
+  textRequest,
   images,
   onImagesChange,
   onSend,
@@ -287,6 +294,34 @@ export function Composer({
   draft = false,
   focusRequest = 0,
 }: Props) {
+  // The editor owns the live text. Mirroring it here keeps the command palette
+  // and the send button in step with typing without lifting every keystroke to
+  // the page, which would re-render the whole workbench.
+  const [text, setText] = useState(value);
+  const [editorTextRequest, setEditorTextRequest] = useState(0);
+  // Only a new request makes `value` authoritative. The page passes its copy
+  // of the text on every render, and a render that started before a keystroke
+  // can carry an older string; trusting `value` itself would erase that key.
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const lastTextRequest = useRef(textRequest ?? 0);
+  useEffect(() => {
+    const request = textRequest ?? 0;
+    if (lastTextRequest.current === request) return;
+    lastTextRequest.current = request;
+    setText(valueRef.current);
+    setEditorTextRequest((current) => current + 1);
+  }, [textRequest]);
+  /** A fill the composer makes itself (a slash pick, Escape). */
+  const replaceText = (next: string) => {
+    setText(next);
+    setEditorTextRequest((current) => current + 1);
+    onChange(next);
+  };
+  const changeText = (next: string) => {
+    setText(next);
+    onChange(next);
+  };
   const editorRef = useRef<ComposerEditorHandle | null>(null);
   const fileRef = useRef<HTMLInputElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
@@ -359,9 +394,9 @@ export function Composer({
   }, [editing?.id]);
 
   const slashQuery = useMemo(() => {
-    const match = /^\/([^\s]*)$/.exec(value);
+    const match = /^\/([^\s]*)$/.exec(text);
     return match ? match[1].toLowerCase() : null;
-  }, [value]);
+  }, [text]);
 
   const slashMatches = useMemo(() => {
     if (slashQuery === null) return [];
@@ -465,7 +500,7 @@ export function Composer({
 
   const pickSlash = (entry: SlashEntry) => {
     const name = entry.name.replace(/^\/+/, '');
-    onChange(`/${name} `);
+    replaceText(`/${name} `);
     editorRef.current?.focus();
   };
 
@@ -476,7 +511,7 @@ export function Composer({
 
   /** Same as Escape: drop the command trigger, keep whatever else was typed. */
   const dismissSlash = () => {
-    onChange(value.replace(/^\//, ''));
+    replaceText(text.replace(/^\//, ''));
   };
 
   // The composer's command and `@` panels float over the page like the pill
@@ -497,7 +532,7 @@ export function Composer({
       setMentionQuery(null);
       return;
     }
-    const referenced = parseSessionReferences(value);
+    const referenced = parseSessionReferences(text);
     if (
       referenced.length >= MAX_SESSION_REFERENCES &&
       !referenced.some((reference) => reference.sessionId === item.session.id)
@@ -511,7 +546,7 @@ export function Composer({
 
   /** A conversation dragged from the sidebar becomes the same inline reference. */
   const acceptDroppedSession = (session: { sessionId: string; label: string }) => {
-    const decision = sessionDropDecision(value, session.sessionId, currentSessionId);
+    const decision = sessionDropDecision(text, session.sessionId, currentSessionId);
     if (decision === 'self') {
       onToast(t`不能引用当前会话`);
       return;
@@ -564,7 +599,7 @@ export function Composer({
   // no entry that would send a literal command or be refused.
   const canCompact = supportsFeature(backends, backend, 'compact');
   const canGoal = supportsFeature(backends, backend, 'goal');
-  const hasContent = value.trim().length > 0 || images.length > 0;
+  const hasContent = text.trim().length > 0 || images.length > 0;
   const canSend = !disabled && uploading === 0 && hasContent;
   const inputPlaceholder = externalBusy ? t`${externalBusyLabel ?? t`终端正在运行`}，发送将排队…` : placeholder;
 
@@ -1052,8 +1087,9 @@ export function Composer({
         >
           <ComposerEditor
             ref={editorRef}
-            value={value}
-            onChange={onChange}
+            value={text}
+            onChange={changeText}
+            textRequest={editorTextRequest}
             onMention={(next) => setMentionQuery(next?.query ?? null)}
             onPasteImages={acceptPastedImages}
             ariaLabel={t`消息输入框`}
@@ -1113,7 +1149,7 @@ export function Composer({
                         return;
                       }
                       /* Images do not block a command: typing `/` keeps them. */
-                      if (value.trim().length > 0 || !editorRef.current?.insertCommandTrigger()) {
+                      if (text.trim().length > 0 || !editorRef.current?.insertCommandTrigger()) {
                         onToast(t`清空输入后使用命令`);
                         editorRef.current?.focus();
                       }

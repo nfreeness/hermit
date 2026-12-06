@@ -53,6 +53,8 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
   ready: () => ipcRenderer.send('hermit:renderer-ready'),
   /** Keep native menus and dialogs in the language the renderer is showing. */
   setLocale: (locale: unknown) => ipcRenderer.send('hermit:set-locale', locale),
+  /** Whether a streamed turn needs this window to keep its timer cadence. */
+  setBackgroundBusy: (busy: unknown) => ipcRenderer.send('hermit:background-busy', busy),
   setBadge: (count: unknown) => ipcRenderer.invoke('hermit:set-badge', count),
   setTitleBarOverlay: (options: unknown) => ipcRenderer.invoke('hermit:set-titlebar-overlay', options),
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */

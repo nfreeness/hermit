@@ -1,4 +1,4 @@
-import { createContext, isValidElement, memo, useContext, useEffect, useRef, useState } from 'react';
+import { createContext, isValidElement, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import type { ComponentProps, ReactNode } from 'react';
 import ReactMarkdown, { type Components, type Options, defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -11,6 +11,7 @@ import { SessionReferenceChip, type SessionOpenHandler } from './ui/SessionRefer
 import { Tip } from './ui/Tooltip';
 import { t } from '@lingui/core/macro';
 import { useOptionalLocale } from '../i18n/LocaleProvider';
+import { splitMarkdownChunks, streamingRenderInterval } from '../utils/markdownStream';
 
 /**
  * Open a path Claude Code linked from prose (`config.ts:311`). The default is
@@ -248,106 +249,195 @@ function nodeText(children: ReactNode): string {
   return '';
 }
 
+type RemarkPlugins = NonNullable<Options['remarkPlugins']>;
+
+/**
+ * Show streamed text at a size-dependent pace. The whole text is what gets
+ * parsed once the turn ends; while tokens arrive, a timer decides when the
+ * latest snapshot is worth a parse. A rewrite (not an append) is shown at once:
+ * the throttle is about growth, not about hiding corrections.
+ */
+function useStreamingText(text: string, streaming: boolean): string {
+  const [shown, setShown] = useState(text);
+  const latest = useRef(text);
+  const timer = useRef<number | null>(null);
+
+  const cancel = () => {
+    if (timer.current === null) return;
+    window.clearTimeout(timer.current);
+    timer.current = null;
+  };
+
+  useEffect(() => {
+    latest.current = text;
+    if (!streaming || !text.startsWith(shown)) {
+      cancel();
+      if (shown !== text) setShown(text);
+      return;
+    }
+    if (text === shown || timer.current !== null) return;
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      setShown(latest.current);
+    }, streamingRenderInterval(text.length));
+  }, [text, streaming, shown]);
+
+  useEffect(() => cancel, []);
+
+  return streaming ? shown : text;
+}
+
+/**
+ * One parsed chunk. A chunk that is no longer growing gets the same props on
+ * every later delta, so memo keeps its parse out of the streaming work.
+ */
+const MarkdownBody = memo(function MarkdownBody({
+  text,
+  components,
+  remarkPlugins,
+  rehypePlugins,
+}: {
+  text: string;
+  components: Components;
+  remarkPlugins: RemarkPlugins;
+  rehypePlugins: RehypePlugins | undefined;
+}) {
+  // The transcript re-renders on a language switch; the static HTML export
+  // renders outside the provider and has no switch to follow.
+  useOptionalLocale();
+  return (
+    <ReactMarkdown
+      remarkPlugins={remarkPlugins}
+      rehypePlugins={rehypePlugins}
+      urlTransform={urlTransform}
+      components={components}
+    >
+      {text}
+    </ReactMarkdown>
+  );
+});
+
 /**
  * Parsing markdown is the expensive part of a transcript row, and the text is
  * the whole input: memo keeps an unchanged paragraph from being reparsed when
  * its turn re-renders (a sibling tool run finishing, a footer action).
  *
+ * A streamed answer is split at top-level block boundaries: finished chunks are
+ * memoized and only the growing tail is parsed again. `streaming` also paces
+ * those parses so typing keeps the main thread.
+ *
  * `copyBlocks` is opt-in: the transcript shows the hover copy buttons, while
  * static surfaces (the HTML export) and read-only previews keep the plain
  * rendering.
  */
-export const Markdown = memo(function Markdown({ text, copyBlocks = false }: { text: string; copyBlocks?: boolean }) {
-  // The transcript re-renders on a language switch; the static HTML export
-  // renders outside the provider and has no switch to follow.
-  useOptionalLocale();
+export const Markdown = memo(function Markdown({
+  text,
+  copyBlocks = false,
+  streaming = false,
+}: {
+  text: string;
+  copyBlocks?: boolean;
+  /** The text is still arriving: render it at stream pace. */
+  streaming?: boolean;
+}) {
   const rehypePlugins = useHighlightPlugins();
   const onFileLink = useContext(FileLinkContext);
   const onFileMenu = useContext(FileMenuContext);
   const onSessionLink = useContext(SessionLinkContext);
-  const components: Components = {
-    a: ({ node: _node, href, onClick, children, ...props }) => {
-      // A `/session/<id>` path also looks like an absolute file path, so the
-      // conversation destinations are classified before file links.
-      const session = sessionHrefTarget(href);
-      if (session?.kind === 'anchor') return <>{children}</>;
-      if (session?.kind === 'mention') {
-        const label = nodeText(children).trim().replace(/^@/u, '') || session.sessionId;
-        return <SessionReferenceChip label={label} sessionId={session.sessionId} onOpen={onSessionLink ?? undefined} />;
-      }
-      if (session?.kind === 'route') {
-        if (!onSessionLink) return <>{children}</>;
-        const open = onSessionLink;
+  const components = useMemo<Components>(() => {
+    const next: Components = {
+      a: ({ node: _node, href, onClick, children, ...props }) => {
+        // A `/session/<id>` path also looks like an absolute file path, so the
+        // conversation destinations are classified before file links.
+        const session = sessionHrefTarget(href);
+        if (session?.kind === 'anchor') return <>{children}</>;
+        if (session?.kind === 'mention') {
+          const label = nodeText(children).trim().replace(/^@/u, '') || session.sessionId;
+          return (
+            <SessionReferenceChip label={label} sessionId={session.sessionId} onOpen={onSessionLink ?? undefined} />
+          );
+        }
+        if (session?.kind === 'route') {
+          if (!onSessionLink) return <>{children}</>;
+          const open = onSessionLink;
+          return (
+            <a
+              {...props}
+              href={href}
+              onClick={(event) => {
+                onClick?.(event);
+                if (event.defaultPrevented) return;
+                event.preventDefault();
+                open(session.sessionId);
+              }}
+            >
+              {children}
+            </a>
+          );
+        }
+        const target = onFileLink ? parseFileLink(href) : null;
+        if (target && onFileLink) {
+          const open = onFileLink;
+          const menu = onFileMenu;
+          return (
+            <a
+              {...props}
+              href={href}
+              onClick={(event) => {
+                onClick?.(event);
+                if (event.defaultPrevented) return;
+                event.preventDefault();
+                open(target.path, target.line, event.metaKey || event.altKey || event.ctrlKey);
+              }}
+              // The menu carries actions a click cannot express (show in the file
+              // manager, copy the resolved path); without a handler the link keeps
+              // the browser's own menu, so text selection stays available.
+              onContextMenu={
+                menu
+                  ? (event) => {
+                      event.preventDefault();
+                      menu(target.path, target.line, { x: event.clientX, y: event.clientY });
+                    }
+                  : undefined
+              }
+            >
+              {children}
+            </a>
+          );
+        }
         return (
-          <a
-            {...props}
-            href={href}
-            onClick={(event) => {
-              onClick?.(event);
-              if (event.defaultPrevented) return;
-              event.preventDefault();
-              open(session.sessionId);
-            }}
-          >
+          <a {...props} href={href} target="_blank" rel="noreferrer noopener">
             {children}
           </a>
         );
-      }
-      const target = onFileLink ? parseFileLink(href) : null;
-      if (target && onFileLink) {
-        const open = onFileLink;
-        const menu = onFileMenu;
-        return (
-          <a
-            {...props}
-            href={href}
-            onClick={(event) => {
-              onClick?.(event);
-              if (event.defaultPrevented) return;
-              event.preventDefault();
-              open(target.path, target.line, event.metaKey || event.altKey || event.ctrlKey);
-            }}
-            // The menu carries actions a click cannot express (show in the file
-            // manager, copy the resolved path); without a handler the link keeps
-            // the browser's own menu, so text selection stays available.
-            onContextMenu={
-              menu
-                ? (event) => {
-                    event.preventDefault();
-                    menu(target.path, target.line, { x: event.clientX, y: event.clientY });
-                  }
-                : undefined
-            }
-          >
-            {children}
-          </a>
-        );
-      }
-      return (
-        <a {...props} href={href} target="_blank" rel="noreferrer noopener">
-          {children}
-        </a>
-      );
-    },
-  };
-  if (copyBlocks) {
-    components.pre = CopyablePre;
-    components.table = CopyableTable;
-  }
+      },
+    };
+    if (copyBlocks) {
+      next.pre = CopyablePre;
+      next.table = CopyableTable;
+    }
+    return next;
+  }, [copyBlocks, onFileLink, onFileMenu, onSessionLink]);
+  const remarkPlugins = useMemo<RemarkPlugins>(
+    () =>
+      onFileLink
+        ? [remarkGfm, remarkLocalFileLinks, remarkSessionReferenceMentions]
+        : [remarkGfm, remarkSessionReferenceMentions],
+    [onFileLink],
+  );
+  const shown = useStreamingText(text, streaming);
+  const chunks = useMemo(() => splitMarkdownChunks(shown), [shown]);
   return (
     <div className="markdown">
-      <ReactMarkdown
-        remarkPlugins={
-          onFileLink
-            ? [remarkGfm, remarkLocalFileLinks, remarkSessionReferenceMentions]
-            : [remarkGfm, remarkSessionReferenceMentions]
-        }
-        rehypePlugins={rehypePlugins}
-        urlTransform={urlTransform}
-        components={components}
-      >
-        {text}
-      </ReactMarkdown>
+      {chunks.map((chunk) => (
+        <MarkdownBody
+          key={chunk.start}
+          text={chunk.content}
+          components={components}
+          remarkPlugins={remarkPlugins}
+          rehypePlugins={rehypePlugins}
+        />
+      ))}
     </div>
   );
 });

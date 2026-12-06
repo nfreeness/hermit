@@ -666,6 +666,7 @@ function TimelineNodeView({
   node,
   waiting = false,
   liveThinking = null,
+  streaming = false,
   onPreviewFile,
   onPreviewImage,
   onUsePrompt,
@@ -679,6 +680,8 @@ function TimelineNodeView({
   waiting?: boolean;
   /** The thinking block still receiving Hermit-run tokens, if this turn has one. */
   liveThinking?: ThinkingBlockData | null;
+  /** This row's text is still arriving, so Markdown should render at stream pace. */
+  streaming?: boolean;
   onUsePrompt?: (text: string) => void;
   onOpenActivity?: (activity: TurnActivity) => void;
   /** The task output a background activity reads when its row expands. */
@@ -728,7 +731,7 @@ function TimelineNodeView({
   if (node.kind === 'text') {
     return (
       <div className="turn-text" data-timeline-key={node.key}>
-        <Markdown copyBlocks text={node.text.text} />
+        <Markdown copyBlocks streaming={streaming} text={node.text.text} />
       </div>
     );
   }
@@ -1549,6 +1552,7 @@ function TurnViewImpl({
           key={group.key}
           node={group.node}
           liveThinking={liveThinking}
+          streaming={streaming}
           waiting={group.node.kind === 'tool' && pendingToolIds.has(group.node.block.id)}
           onPreviewFile={onPreviewFile}
           onPreviewImage={onPreviewImage}

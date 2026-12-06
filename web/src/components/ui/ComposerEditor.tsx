@@ -78,6 +78,12 @@ export interface ComposerEditorHandle {
 interface Props {
   value: string;
   onChange: (value: string) => void;
+  /**
+   * Bumped when the page fills the editor. Typing keeps the page's `value`
+   * stale, so this counter is what makes an external fill authoritative even
+   * when it happens to equal the last string the page held.
+   */
+  textRequest?: number;
   /** The active `@query`, or null when the caret is outside one. */
   onMention: (mention: { query: string } | null) => void;
   /** Return true when the pasted images were accepted. */
@@ -209,6 +215,7 @@ function $caretNeedsSpace(): boolean {
 function EditorBridge({
   value,
   onChange,
+  textRequest,
   onMention,
   onPasteImages,
   ariaLabel,
@@ -258,12 +265,15 @@ function EditorBridge({
   }, [disabled, editor]);
 
   useEffect(() => {
-    const removeUpdate = editor.registerUpdateListener(({ editorState }) => {
+    const removeUpdate = editor.registerUpdateListener(({ editorState, tags }) => {
       editorState.read(() => {
         const serialized = $serialize();
         if (serialized !== lastSerialized.current) {
           lastSerialized.current = serialized;
-          onChangeRef.current(serialized);
+          // A fill from the page is already known there. Reporting it as a
+          // keystroke would mark a stored draft dirty and open the typing
+          // window for a programmatic change.
+          if (!tags.has('history-merge')) onChangeRef.current(serialized);
         }
         if (!composing.current) reportMention();
       });
@@ -351,19 +361,25 @@ function EditorBridge({
     };
   }, [editor]);
 
+  const valueRef = useRef(value);
+  valueRef.current = value;
   useEffect(() => {
+    // A request, not a value change, is what makes the page authoritative:
+    // typing leaves the page's copy behind, and applying that stale copy would
+    // erase the keystrokes since it was rendered.
     if (composing.current) return;
+    const next = valueRef.current;
     const current = editor.getEditorState().read(() => $serialize());
-    if (current === value) {
-      lastSerialized.current = value;
+    if (current === next) {
+      lastSerialized.current = next;
       return;
     }
-    lastSerialized.current = value;
+    lastSerialized.current = next;
     editor.update(() => {
       $addUpdateTag('history-merge');
-      $replaceAll(value);
+      $replaceAll(next);
     });
-  }, [editor, value]);
+  }, [editor, textRequest]);
 
   useEffect(() => {
     // The request counter starts at 0; a mount with 0 must not steal the caret.

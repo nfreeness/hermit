@@ -1662,6 +1662,16 @@ function setupRendererBridge(): void {
     windowViews.set(win.id, typeof value.view === 'string' ? value.view.slice(0, 32) : 'chat');
   });
 
+  // Chromium pauses timers for a hidden window. That is the right default, but
+  // a running turn would then arrive as one burst when the window returns;
+  // the renderer turns throttling off only while its model is generating.
+  ipcMain.on('hermit:background-busy', (event, raw: unknown) => {
+    if (!trustedSender(event)) return;
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || win.isDestroyed() || win.webContents.isDestroyed()) return;
+    win.webContents.setBackgroundThrottling(raw !== true);
+  });
+
   ipcMain.handle('hermit:open-window', (event, raw: unknown) => {
     if (!trustedSender(event)) return false;
     const sessionId = validSessionId(raw);
