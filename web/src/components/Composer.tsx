@@ -302,16 +302,17 @@ export function Composer({
   // Only a new request makes `value` authoritative. The page passes its copy
   // of the text on every render, and a render that started before a keystroke
   // can carry an older string; trusting `value` itself would erase that key.
+  // Adjusting during render (React's "derive state from props" pattern) hands
+  // the fill to the editor in the same commit, before the next keystroke can
+  // reach the still-old editor.
   const valueRef = useRef(value);
   valueRef.current = value;
-  const lastTextRequest = useRef(textRequest ?? 0);
-  useEffect(() => {
-    const request = textRequest ?? 0;
-    if (lastTextRequest.current === request) return;
-    lastTextRequest.current = request;
+  const [handledTextRequest, setHandledTextRequest] = useState(textRequest ?? 0);
+  if ((textRequest ?? 0) !== handledTextRequest) {
+    setHandledTextRequest(textRequest ?? 0);
     setText(valueRef.current);
     setEditorTextRequest((current) => current + 1);
-  }, [textRequest]);
+  }
   /** A fill the composer makes itself (a slash pick, Escape). */
   const replaceText = (next: string) => {
     setText(next);

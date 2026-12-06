@@ -66,7 +66,8 @@ function startsChunk(line: string): boolean {
  * Split a Markdown document at top-level block boundaries so a transcript can
  * memoize the finished prefix. Only blank lines outside fenced code are
  * candidates, and only when the next line starts a self-contained block.
- * A document using reference definitions or raw HTML is returned whole.
+ * A document using reference definitions, raw HTML, or an indented fence (which
+ * may belong to a list item) is returned whole.
  */
 export function splitMarkdownChunks(text: string): MarkdownChunk[] {
   const splits: number[] = [];
@@ -85,6 +86,11 @@ export function splitMarkdownChunks(text: string): MarkdownChunk[] {
     } else {
       const open = FENCE_OPEN.exec(line)?.[1];
       if (open) {
+        // An indented fence can belong to a list item. Whether its closing line
+        // is still inside that item depends on the content's indentation, which
+        // a line scan cannot know; guessing wrong moves prose in or out of the
+        // code block. Such a document stays whole.
+        if (line.startsWith(' ')) return [{ start: 0, content: text }];
         fence = { marker: open[0] ?? '`', length: open.length };
       } else if (REFERENCE_DEFINITION.test(line) || HTML_BLOCK_START.test(line)) {
         return [{ start: 0, content: text }];

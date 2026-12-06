@@ -7,7 +7,7 @@
  * captured label; typing, IME, selection and undo stay Lexical's job.
  */
 
-import { forwardRef, useEffect, useImperativeHandle, useRef, type ReactElement } from 'react';
+import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, type ReactElement } from 'react';
 import { LexicalComposer } from '@lexical/react/LexicalComposer';
 import { ContentEditable } from '@lexical/react/LexicalContentEditable';
 import { LexicalErrorBoundary } from '@lexical/react/LexicalErrorBoundary';
@@ -363,10 +363,11 @@ function EditorBridge({
 
   const valueRef = useRef(value);
   valueRef.current = value;
-  useEffect(() => {
+  useLayoutEffect(() => {
     // A request, not a value change, is what makes the page authoritative:
     // typing leaves the page's copy behind, and applying that stale copy would
-    // erase the keystrokes since it was rendered.
+    // erase the keystrokes since it was rendered. Layout timing matters here:
+    // the fill must land before the browser can deliver the next keystroke.
     if (composing.current) return;
     const next = valueRef.current;
     const current = editor.getEditorState().read(() => $serialize());

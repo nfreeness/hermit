@@ -35,6 +35,17 @@ test('blank lines inside a fence do not split it', () => {
   assert.equal(reconstruct(chunks), text);
 });
 
+test('an indented fence keeps the document whole', () => {
+  // A fenced block inside a list item: its closing line is indented too, and
+  // whether it still belongs to the item depends on the content indentation.
+  // The code and the document as a whole must be long enough that a correct
+  // line scan would otherwise split it, so this test fails if the bail is lost.
+  const body = Array.from({ length: 400 }, (_, index) => `print(${index})`).join('\n');
+  const text = `- 第一步\n\n  \`\`\`python\n${body}\n  \`\`\`\n\n说明：脚本会打印每一行。`;
+  assert.ok(text.length > 4_000);
+  assert.equal(splitMarkdownChunks(text).length, 1);
+});
+
 test('a reference definition keeps the document whole', () => {
   const text = `${paragraph('Intro', 900)}\n\n${paragraph('More', 900)}\n\n[ref]: https://example.com`;
   assert.equal(splitMarkdownChunks(text).length, 1);

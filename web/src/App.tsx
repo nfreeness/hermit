@@ -5981,6 +5981,10 @@ export default function App() {
     if (previousId && composerDirtyRef.current) {
       persistSessionDraft(previousId, inputRef.current, imagesRef.current);
       syncDraftPresence(previousId);
+    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+      // Restarting from a new-chat draft reloads the global draft below; the
+      // last keystrokes must land there before the debounce is canceled.
+      saveDraft({ text: inputRef.current, images: imagesRef.current });
     }
     // The text just written belongs to the conversation being left; a pending
     // debounce must not fire after the composer has no session.
@@ -6250,6 +6254,10 @@ export default function App() {
       if (previousId && composerDirtyRef.current) {
         persistSessionDraft(previousId, inputRef.current, imagesRef.current);
         syncDraftPresence(previousId);
+      } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+        // Leaving a not-yet-promoted new chat: keep its unpersisted text in the
+        // global draft instead of letting the fill below cancel the write.
+        saveDraft({ text: inputRef.current, images: imagesRef.current });
       }
       const draft = getComposerDraft(id);
       clearAbandonedDraftPrompt();
@@ -6673,6 +6681,9 @@ export default function App() {
           ...(options.upToMessageId ? { upToMessageId: options.upToMessageId } : {}),
         });
         await sessionsData.refreshList();
+        // Switching to the fork clears the composer, and the draft write is
+        // debounced: keep the last keystrokes before they are canceled.
+        persistComposerDraft();
         activeSessionRef.current = result.sessionId;
         activeProjectRef.current = result.projectPath;
         setActiveSessionId(result.sessionId);
@@ -6698,7 +6709,7 @@ export default function App() {
         });
       }
     },
-    [promptRepairActions, sessionsData.refreshList],
+    [promptRepairActions, sessionsData.refreshList, persistComposerDraft],
   );
 
   const forkSession = (session: SessionSummary, title?: string) => runFork(session.id, title ? { title } : {});
