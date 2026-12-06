@@ -4,9 +4,10 @@ import { api } from '../../api';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { Input } from '../ui/Input';
-import { Select } from '../ui/Select';
 import { Textarea } from '../ui/Textarea';
 import { PlusIcon, TrashIcon, XIcon } from '../Icons';
+import { RowMenu } from '../ui/RowMenu';
+import { SettingActionRow, SettingPicker } from './SettingRows';
 import { backendName } from '../../utils/backend';
 import { builtinPromptChoices, builtinPromptId, isBuiltinPromptId } from '../../utils/prompts';
 import { t } from '@lingui/core/macro';
@@ -192,33 +193,25 @@ export function SystemPromptsSection({
         </div>
       )}
 
+      <h3 className="settings-subhead">{t`默认提示词`}</h3>
       <div className="settings-card">
         {backendDefaults.map(({ backend, defaultId, options }) => (
-          <div className="settings-row" key={backend}>
-            <div className="settings-row-label">
-              <div>{t`${backendName(backend)} 默认提示词`}</div>
-              <p>{t`只影响之后新建的会话`}</p>
-            </div>
-            <Select
-              value={defaultId}
-              options={options}
-              onChange={(id) => onDefaultChange(backend, id)}
-              label={t`${backendName(backend)} 默认提示词`}
-            />
-          </div>
+          <SettingPicker
+            key={backend}
+            label={t`${backendName(backend)} 默认提示词`}
+            description={t`只影响之后新建的会话`}
+            value={defaultId}
+            options={options}
+            onChange={(id) => onDefaultChange(backend, id)}
+          />
         ))}
       </div>
 
-      <div className="settings-subhead-row">
-        <h3 className="settings-subhead">{t`自定义提示词`}</h3>
-        <Button variant="primary" size="sm" onClick={openCreate} disabled={corrupt} aria-label={t`新建提示词`}>
-          <PlusIcon size={14} />
-          {t`新建`}
-        </Button>
-      </div>
-      {!corrupt && prompts !== null && (
-        <div className="settings-card">
-          {userPrompts.length === 0 ? (
+      <h3 className="settings-subhead">{t`自定义提示词`}</h3>
+      <div className="settings-card">
+        {!corrupt &&
+          prompts !== null &&
+          (userPrompts.length === 0 ? (
             <div className="settings-row">
               <div className="settings-row-label">
                 <p>{t`还没有自定义提示词。`}</p>
@@ -227,35 +220,44 @@ export function SystemPromptsSection({
           ) : (
             userPrompts.map((prompt) => {
               const isDefault = Object.values(defaultPromptIds).includes(prompt.id);
+              const promptName = prompt.name || t`未命名提示词`;
               return (
-                <div className="settings-row" key={prompt.id}>
-                  <div className="settings-row-label">
-                    <div>
-                      {prompt.name || t`未命名提示词`}
-                      {isDefault && <span className="cs-badge">{t`默认`}</span>}
-                    </div>
-                    {prompt.charCount !== undefined && <p>{t`${prompt.charCount} 个字符`}</p>}
-                  </div>
-                  <div className="settings-row-actions">
-                    <Button size="sm" onClick={() => void openEdit(prompt)} disabled={loadingText}>
-                      {t`编辑`}
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="icon"
-                      aria-label={t`删除提示词`}
-                      disabled={isDefault}
-                      onClick={() => setConfirmDelete(prompt)}
-                    >
-                      <TrashIcon size={15} />
-                    </Button>
-                  </div>
+                <div className="settings-row settings-open-row" key={prompt.id}>
+                  <button
+                    type="button"
+                    className="settings-open-button"
+                    disabled={loadingText}
+                    onClick={() => void openEdit(prompt)}
+                  >
+                    <span className="settings-row-label">
+                      <span className="settings-row-title">
+                        {promptName}
+                        {isDefault && <span className="cs-badge">{t`默认`}</span>}
+                      </span>
+                      {prompt.charCount !== undefined && (
+                        <span className="settings-row-desc">{t`${prompt.charCount} 个字符`}</span>
+                      )}
+                    </span>
+                  </button>
+                  <RowMenu
+                    label={t`${promptName} 的更多操作`}
+                    items={[
+                      {
+                        key: 'delete',
+                        label: t`删除`,
+                        icon: <TrashIcon size={15} />,
+                        danger: true,
+                        disabled: isDefault,
+                        onSelect: () => setConfirmDelete(prompt),
+                      },
+                    ]}
+                  />
                 </div>
               );
             })
-          )}
-        </div>
-      )}
+          ))}
+        <SettingActionRow label={t`新建提示词`} icon={<PlusIcon size={16} />} onClick={openCreate} disabled={corrupt} />
+      </div>
 
       {draft && (
         <Dialog

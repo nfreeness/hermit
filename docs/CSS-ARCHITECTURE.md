@@ -9,7 +9,7 @@
 | 按钮 | `components/ui/Button.tsx` + `styles/controls.css` 的 `.btn` |
 | 输入框 / 文本域 | `components/ui/Input.tsx`、`Textarea.tsx` + 共享描边契约 |
 | 单选组 / 分段标签 | `components/ui/SegmentedTabs.tsx` |
-| 开关 | `components/ui/Switch.tsx` |
+| 开关 | `components/ui/Switch.tsx`（控件本体）；设置里用 `components/settings/SettingSwitch.tsx`（整行就是开关） |
 | 加载占位 | `components/ui/Skeleton.tsx` + `styles/controls.css` 的 `.hm-skeleton` |
 | 下拉选择 | `components/ui/Select.tsx` + `styles/menus.css` |
 | 弹窗 | `components/ui/Dialog.tsx`；确认框用 `ConfirmDialog` |

@@ -792,12 +792,13 @@ test.describe('mobile layout', () => {
     // Settings is a root index, and its sections are pushed pages too.
     await page.locator('.mobile-tab', { hasText: '设置' }).click();
     await expect(page.locator('.mobile-settings-index')).toBeVisible();
-    await expect(page.locator('.mobile-settings-row')).toHaveText([
+    await expect(page.locator('.mobile-settings-index .mobile-settings-label')).toHaveText([
       '通用',
       '外观',
       '通知',
       '系统提示词',
       '归档',
+      '版本与更新',
       '远程连接',
     ]);
     await page.locator('.mobile-settings-row', { hasText: '外观' }).click();
@@ -813,6 +814,36 @@ test.describe('mobile layout', () => {
     await expect(page.locator('.mobile-tabbar')).toHaveCount(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth)).toBeLessThanOrEqual(0);
     await page.screenshot({ path: path.join(artifacts, 'mobile-settings-light.png') });
+
+    // A switch row is one target: the row carries the switch state and the
+    // label toggles it, instead of a 36×20 track inside a dead row.
+    await page.locator('.mobile-nav-head .mobile-head-btn').first().click();
+    await page.locator('.mobile-settings-row', { hasText: '通用' }).click();
+    const switchRow = page.locator('.settings-switch-row', { hasText: '内部事件' });
+    const toggle = switchRow;
+    const before = await toggle.getAttribute('aria-checked');
+    expect((await toggle.boundingBox())?.height ?? 0).toBeGreaterThanOrEqual(44);
+    await switchRow.locator('.settings-row-title').click();
+    await expect(toggle).toHaveAttribute('aria-checked', before === 'true' ? 'false' : 'true');
+    await toggle.click();
+    await expect(toggle).toHaveAttribute('aria-checked', before ?? 'false');
+
+    // An enum row shows its current value and opens a bottom sheet on a phone.
+    const language = page.locator('.settings-picker-row', { hasText: '界面语言' });
+    await language.click();
+    await expect(page.locator('.session-sheet')).toBeVisible();
+    // Picking an option closes the sheet and writes the new value back to the
+    // row; switch back so the rest of the suite keeps the Chinese copy.
+    await page.locator('.session-sheet .session-menu-row', { hasText: 'English' }).click();
+    await expect(page.locator('.session-sheet')).toHaveCount(0);
+    await expect(page.locator('.settings-picker-row', { hasText: 'English' })).toBeVisible();
+    await page.locator('.settings-picker-row', { hasText: 'English' }).click();
+    await page.locator('.session-sheet .session-menu-row', { hasText: '简体中文' }).click();
+    await expect(page.locator('.session-sheet')).toHaveCount(0);
+    await expect(language).toBeVisible();
+    await language.click();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('.session-sheet')).toHaveCount(0);
   });
 
   test('double-tapping the header scrolls its page back to the top', async ({ page }) => {

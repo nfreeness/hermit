@@ -363,6 +363,11 @@ msgstr "{0} 次呼叫 · 前 8 種（共 {1} 種）"
 msgid "{0} 的 Hook 命令"
 msgstr "{0} 的 Hook 指令"
 
+#. placeholder {0}: session.title
+#: src/components/settings/ArchivedSection.tsx
+msgid "{0} 的更多操作"
+msgstr "{0} 的更多操作"
+
 #. placeholder {0}: items.length
 #. placeholder {0}: value.length
 #: src/components/settings/claude-code/values.ts
@@ -518,6 +523,10 @@ msgstr "{primary} 切換分頁"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "{primary} 切换标签页，{secondary} 切换会话"
 msgstr "{primary} 切換分頁，{secondary} 切換工作階段"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "{promptName} 的更多操作"
+msgstr "{promptName} 的更多操作"
 
 #. placeholder {0}: formatDurationMinutes((resetAt - now) / 60_000)
 #: src/components/costs/PlanUsageCard.tsx
@@ -1758,10 +1767,6 @@ msgstr "僅保留網路隔離，指令可讀寫任意路徑"
 msgid "仅允许本机"
 msgstr "僅允許本機"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "仅最终回答"
-msgstr "僅最終回答"
-
 #: src/components/extensions/shared.tsx
 msgid "仅名称"
 msgstr "僅名稱"
@@ -2162,6 +2167,10 @@ msgstr "儲存預設提示詞失敗"
 msgid "保留 Co-Authored-By"
 msgstr "保留 Co-Authored-By"
 
+#: src/components/settings/GeneralSection.tsx
+msgid "保留全部回复"
+msgstr "保留全部回覆"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "信任 .mcp.json 中声明的全部服务器"
 msgstr "信任 .mcp.json 中宣告的全部伺服器"
@@ -2257,7 +2266,6 @@ msgstr "停用時，執行階段不會執行任何 Hooks，包括來自外掛的
 
 #: src/App.tsx
 #: src/components/extensions/McpPage.tsx
-#: src/components/settings/NotificationsSection.tsx
 msgid "允许"
 msgstr "允許"
 
@@ -2407,10 +2415,6 @@ msgstr "全部 Hooks"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "全部可编辑项。"
 msgstr "全部可編輯項。"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "全部回复"
-msgstr "全部回覆"
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
@@ -2859,11 +2863,6 @@ msgstr "建立分區"
 msgid "删除"
 msgstr "刪除"
 
-#. placeholder {0}: session.title
-#: src/components/settings/ArchivedSection.tsx
-msgid "删除：{0}"
-msgstr "刪除：{0}"
-
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "删除「{deletingName}」？已创建的会话不受影响。"
 msgstr "刪除「{deletingName}」？已建立的工作階段不受影響。"
@@ -2941,7 +2940,6 @@ msgid "刷新间隔"
 msgstr "重新整理間隔"
 
 #: src/components/settings/AboutSection.tsx
-#: src/components/settings/SettingsView.tsx
 #: src/components/ui/LazyBoundary.tsx
 msgid "刷新页面"
 msgstr "重新整理頁面"
@@ -4201,8 +4199,8 @@ msgid "工作步骤展示"
 msgstr "工作步驟展示"
 
 #: src/components/settings/GeneralSection.tsx
-msgid "工作步骤收起后，保留哪些助手回复"
-msgstr "工作步驟收合後，保留哪些助手回覆"
+msgid "工作步骤收起后保留所有助手回复；关闭时只保留最终回答。"
+msgstr "工作步驟收起後保留所有助理回覆；關閉時只保留最終回答。"
 
 #: src/utils/process.ts
 msgid "工作流"
@@ -5597,10 +5595,6 @@ msgstr "收起"
 msgid "收起主侧栏"
 msgstr "收合主側邊欄"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "收起后显示的回复"
-msgstr "收合後顯示的回覆"
-
 #: src/shortcuts/registry.ts
 msgid "收起或展开左侧项目与会话列表"
 msgstr "收合或展開左側專案與工作階段清單"
@@ -5760,10 +5754,6 @@ msgstr "檔案預覽"
 #: src/shortcuts/registry.ts
 msgid "新会话"
 msgstr "新增工作階段"
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "新建"
-msgstr "新建"
 
 #: src/components/Sidebar.tsx
 msgid "新建会话或添加项目"
@@ -6201,6 +6191,7 @@ msgid "更多 {overflow} 项"
 msgstr "更多 {overflow} 項"
 
 #: src/components/Composer.tsx
+#: src/components/ui/RowMenu.tsx
 msgid "更多操作"
 msgstr "更多操作"
 
@@ -8143,7 +8134,6 @@ msgstr "快取時間"
 #: src/components/Message.tsx
 #: src/components/QuestionReview.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
-#: src/components/settings/SystemPromptsSection.tsx
 #: src/utils/tools.ts
 msgid "编辑"
 msgstr "編輯"
@@ -9752,6 +9742,10 @@ msgstr "預設開啟。.ignore 一律生效。"
 #: src/components/ModelSelector.tsx
 msgid "默认推理等级说明"
 msgstr "預設推理等級說明"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "默认提示词"
+msgstr "預設提示詞"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "默认权限模式"

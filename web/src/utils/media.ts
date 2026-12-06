@@ -1,9 +1,31 @@
+import { useEffect, useState } from 'react';
+
 /**
  * The one query that separates the phone shell from the desktop shell.
  * `pointer: coarse` matters: a narrow desktop window keeps the desktop
  * layout and only collapses its panels.
  */
 export const MOBILE_QUERY = '(max-width: 860px) and (pointer: coarse)';
+
+/** Subscribe to a media query; the value updates when the window crosses it. */
+export function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window === 'undefined' ? false : window.matchMedia(query).matches,
+  );
+  useEffect(() => {
+    const media = window.matchMedia(query);
+    const onChange = () => setMatches(media.matches);
+    media.addEventListener('change', onChange);
+    setMatches(media.matches);
+    return () => media.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
+}
+
+/** Whether the current window is the phone shell. */
+export function usePhoneLayout(): boolean {
+  return useMediaQuery(MOBILE_QUERY);
+}
 
 /** Whether this window is currently the phone layout. */
 export function isPhoneLayout(): boolean {

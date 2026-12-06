@@ -1,6 +1,6 @@
 import type { ProjectInfo, SessionSummary } from '@hermit/protocol';
-import { ArchiveIcon, TrashIcon } from '../Icons';
-import { Tip } from '../ui/Tooltip';
+import { ArchiveIcon, ArchiveRestoreIcon, TrashIcon } from '../Icons';
+import { RowMenu } from '../ui/RowMenu';
 import { formatDayLabel } from '../../utils/time';
 import { projectMembership } from '../../utils/projectPaths';
 import { useServerClock } from '../../state/serverClock';
@@ -86,19 +86,24 @@ export function ArchivedSection({ sessions, projects, loading = false, onOpen, o
                   </span>
                 </button>
                 <div className="archived-actions">
-                  <button type="button" className="btn-ghost small" onClick={() => onRestore(session)}>
-                    {t`取消归档`}
-                  </button>
-                  <Tip text={t`删除`} side="top">
-                    <button
-                      type="button"
-                      className="btn-icon archived-delete"
-                      onClick={() => onDelete(session)}
-                      aria-label={t`删除：${session.title}`}
-                    >
-                      <TrashIcon size={15} />
-                    </button>
-                  </Tip>
+                  <RowMenu
+                    label={t`${session.title} 的更多操作`}
+                    items={[
+                      {
+                        key: 'restore',
+                        label: t`取消归档`,
+                        icon: <ArchiveRestoreIcon size={15} />,
+                        onSelect: () => onRestore(session),
+                      },
+                      {
+                        key: 'delete',
+                        label: t`删除`,
+                        icon: <TrashIcon size={15} />,
+                        danger: true,
+                        onSelect: () => onDelete(session),
+                      },
+                    ]}
+                  />
                 </div>
               </div>
             );

@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import type {
   DisplayPreferences,
-  FoldedReplies,
   ProjectInfo,
   ProjectMerge,
   ProjectVisibility,
@@ -10,13 +9,13 @@ import type {
 import { api, type DevStatus } from '../../api';
 import { Button } from '../ui/Button';
 import { Tip } from '../ui/Tooltip';
-import { ArrowLeftIcon, ChevronRight } from '../Icons';
+import { ArrowLeftIcon } from '../Icons';
 import { cachedDevStatus, loadDevStatus, rememberDevStatus } from '../../dev-status';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
-import { Select } from '../ui/Select';
 import { i18n, type AppLocale } from '../../i18n/core';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { SettingSwitch } from './SettingSwitch';
+import { SettingNavRow, SettingPicker, SettingStaticRow } from './SettingRows';
 import { projectForPath } from '../../utils/projectPaths';
 import { t } from '@lingui/core/macro';
 
@@ -155,25 +154,20 @@ export function GeneralSection({
       </header>
 
       <div className="settings-card">
-        <div className="settings-row">
-          <div className="settings-row-label">
-            <div>{t`界面语言`}</div>
-          </div>
-          <Select
-            value={locale}
-            options={LOCALE_MENU_ORDER.map((locale) => ({
-              value: locale,
-              label: LOCALE_LABELS[locale],
-            }))}
-            onChange={(next) => setLocale(next as AppLocale)}
-            label={t`界面语言`}
-          />
-        </div>
+        <SettingPicker
+          label={t`界面语言`}
+          value={locale}
+          options={LOCALE_MENU_ORDER.map((locale) => ({
+            value: locale,
+            label: LOCALE_LABELS[locale],
+          }))}
+          onChange={(next) => setLocale(next as AppLocale)}
+        />
       </div>
 
       <h3 className="settings-subhead">{t`对话`}</h3>
       <div className="settings-card">
-        <div className="settings-row">
+        <div className="settings-row settings-stacked-row">
           <div className="settings-row-label">
             <div>{t`工作步骤展示`}</div>
             <p>{t`选择工作步骤默认展开的程度`}</p>
@@ -185,21 +179,12 @@ export function GeneralSection({
             label={t`工作步骤展示`}
           />
         </div>
-        <div className="settings-row">
-          <div className="settings-row-label">
-            <div>{t`收起后显示的回复`}</div>
-            <p>{t`工作步骤收起后，保留哪些助手回复`}</p>
-          </div>
-          <Select
-            value={display.foldedReplies}
-            options={[
-              { value: 'final', label: t`仅最终回答` },
-              { value: 'all', label: t`全部回复` },
-            ]}
-            onChange={(next) => onChange({ foldedReplies: next as FoldedReplies })}
-            label={t`收起后显示的回复`}
-          />
-        </div>
+        <SettingSwitch
+          checked={display.foldedReplies === 'all'}
+          label={t`保留全部回复`}
+          description={t`工作步骤收起后保留所有助手回复；关闭时只保留最终回答。`}
+          onChange={(next) => onChange({ foldedReplies: next ? 'all' : 'final' })}
+        />
         <SettingSwitch
           checked={display.showInternalEvents}
           label={t`内部事件`}
@@ -217,15 +202,11 @@ export function GeneralSection({
           onChange={(next) => onProjectVisibility(next ? 'all' : 'manual')}
         />
         {projectMerges.length > 0 && (
-          <button type="button" className="settings-row settings-row-button" onClick={() => setMergedPane(true)}>
-            <div className="settings-row-label">
-              <div>{t`已合并的项目`}</div>
-            </div>
-            <span className="settings-row-value">
-              {t`${projectMerges.length} 个项目`}
-              <ChevronRight size={16} />
-            </span>
-          </button>
+          <SettingNavRow
+            label={t`已合并的项目`}
+            value={t`${projectMerges.length} 个项目`}
+            onClick={() => setMergedPane(true)}
+          />
         )}
       </div>
 
@@ -240,12 +221,7 @@ export function GeneralSection({
               onChange={setShareData}
               disabled={dev.overriddenByEnv}
             />
-            <div className="settings-row">
-              <div className="settings-row-label">
-                <div>{t`当前数据目录`}</div>
-              </div>
-              <div className="settings-value mono">{dev.dataDir}</div>
-            </div>
+            <SettingStaticRow label={t`当前数据目录`} value={dev.dataDir} mono />{' '}
             {dev.overriddenByEnv && (
               <div className="settings-hint">
                 <span>{t`数据目录由 HERMIT_DATA_DIR 指定，此开关不生效。`}</span>

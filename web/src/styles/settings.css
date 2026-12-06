@@ -166,35 +166,31 @@
   line-height: 1.55;
 }
 
-/* A whole settings row that opens another page: same geometry as the static
-   rows, but with a hover surface and a value/chevron on the right. */
-.settings-row-button {
-  width: 100%;
-  border: 0;
-  border-bottom: var(--line-width) solid var(--border-default);
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  cursor: default;
-}
-
-.settings-row-button:last-child {
-  border-bottom: 0;
-}
-
-.settings-row-button:hover {
-  background: var(--surface-hover);
-}
-
 .settings-row-value {
   display: inline-flex;
-  flex: none;
+  flex: 0 1 auto;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 60%;
   color: var(--text-secondary);
   font-size: var(--text-sm);
   white-space: nowrap;
+}
+
+.settings-row-value-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.settings-row-value.mono {
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-align: right;
 }
 
 .settings-subhead {
@@ -202,21 +198,6 @@
   color: var(--text-secondary);
   font-size: var(--text-md);
   font-weight: 500;
-}
-
-/* A group heading with its own action on the right (the prompt library's
-   create button). The wrapper owns the spacing so the heading keeps its type
-   scale without a second margin. */
-.settings-subhead-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  margin: 18px 0 0;
-}
-
-.settings-subhead-row .settings-subhead {
-  margin: 0;
 }
 
 /* The first group sits right under the page title; the section gap is enough. */
@@ -239,6 +220,147 @@
   min-height: 58px;
   padding: 12px 16px;
   border-bottom: var(--line-width) solid var(--border-default);
+}
+
+/* A row is a control, not a card: the shared button safety net would give it
+   the control radius and make every divider look like a separate surface. */
+.settings-nav-row,
+.settings-switch-row,
+.settings-action-row {
+  width: 100%;
+  border: 0;
+  border-bottom: var(--line-width) solid var(--border-default);
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+@media (hover: hover) {
+  .settings-nav-row:hover,
+  .settings-switch-row:hover:not(:disabled),
+  .settings-action-row:hover:not(:disabled) {
+    background: var(--surface-hover);
+  }
+
+  .settings-row-menu:hover,
+  .settings-row-menu[aria-expanded='true'] {
+    background: var(--surface-hover);
+    color: var(--text-primary);
+  }
+}
+
+.settings-nav-row:active,
+.settings-switch-row:active:not(:disabled),
+.settings-action-row:active:not(:disabled) {
+  background: var(--surface-hover-soft);
+}
+
+.settings-nav-row:disabled,
+.settings-switch-row:disabled,
+.settings-action-row:disabled {
+  color: var(--text-disabled);
+}
+
+.settings-nav-row:focus-visible,
+.settings-switch-row:focus-visible,
+.settings-action-row:focus-visible {
+  /* Keep the global keyboard ring; only add the row tint underneath it. */
+  background: var(--surface-hover-soft);
+}
+
+.settings-nav-row:last-child,
+.settings-switch-row:last-child,
+.settings-action-row:last-child {
+  border-bottom: 0;
+}
+
+/* The label is two spans in rows that are themselves buttons; keep the same
+   type scale the div/p rows use. */
+.settings-row-title {
+  display: block;
+  font-size: var(--text-md);
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.settings-row-desc {
+  display: block;
+  margin-top: 3px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  line-height: 1.5;
+}
+
+.settings-switch-row {
+  cursor: pointer;
+}
+
+.settings-switch-row .settings-row-label,
+.settings-nav-row .settings-row-label {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-height: 52px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.settings-action-row > svg {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+}
+
+.settings-action-row.is-danger,
+.settings-action-row.is-danger > svg {
+  color: var(--danger);
+}
+
+/* A row whose primary target opens an editor, with a separate "…" beside it.
+   The two targets are siblings so the whole left side stays one button. */
+.settings-open-row {
+  gap: 8px;
+}
+
+.settings-open-button {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.settings-open-button:disabled {
+  color: var(--text-disabled);
+}
+
+.settings-row-menu {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-tertiary);
+}
+
+.settings-row-menu:active {
+  background: var(--surface-hover-soft);
 }
 
 .settings-row:last-child {
@@ -303,13 +425,6 @@
 
 /* ---------------------------- system prompts ---------------------------- */
 
-.settings-row-actions {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex: 0 0 auto;
-}
-
 .prompt-dialog {
   display: flex;
   flex-direction: column;
@@ -347,12 +462,6 @@
   color: var(--text-secondary);
   font-size: var(--text-sm);
   text-align: right;
-}
-
-.settings-value.mono {
-  font-family: var(--mono);
-  font-size: calc(11px * var(--code-scale));
-  overflow-wrap: anywhere;
 }
 
 /* ---------------------------- archived chats ---------------------------- */
@@ -416,15 +525,6 @@
   align-items: center;
   gap: 6px;
   flex: 0 0 auto;
-}
-
-.archived-delete {
-  color: var(--text-tertiary);
-}
-
-.archived-delete:hover {
-  background: var(--danger-soft);
-  color: var(--danger);
 }
 
 /* The appearance pickers: a 2px ring around a 92×60 thumbnail with the

@@ -117,7 +117,7 @@ import { TokenGate } from './components/TokenGate';
 import { Toast, type ToastContent } from './components/ui/Toast';
 import { ScrollArea } from './components/ui/ScrollArea';
 import { Tip } from './components/ui/Tooltip';
-import { MOBILE_QUERY, TOUCH_QUERY } from './utils/media';
+import { MOBILE_QUERY, TOUCH_QUERY, useMediaQuery } from './utils/media';
 import {
   builtinPromptChoices,
   builtinPromptId,
@@ -663,20 +663,6 @@ const PROMPT_REPAIR_CODES = new Set([
 /** Errors that leave a session-level binding the user can clear and retry. */
 function promptBindingNeedsRepair(code: string | undefined): boolean {
   return code !== undefined && PROMPT_REPAIR_CODES.has(code);
-}
-
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() =>
-    typeof window === 'undefined' ? false : window.matchMedia(query).matches,
-  );
-  useEffect(() => {
-    const media = window.matchMedia(query);
-    const onChange = () => setMatches(media.matches);
-    media.addEventListener('change', onChange);
-    setMatches(media.matches);
-    return () => media.removeEventListener('change', onChange);
-  }, [query]);
-  return matches;
 }
 
 /** The address a bottom-bar destination owns. */

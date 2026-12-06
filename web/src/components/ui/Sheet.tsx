@@ -17,6 +17,8 @@ interface Props {
   title: string;
   /** Accessible name for the action list, e.g. 会话操作. */
   label: string;
+  /** Action menus use `menu`; a value picker uses `radiogroup`. */
+  listRole?: 'menu' | 'radiogroup';
   onClose: () => void;
   children: ReactNode;
 }
@@ -27,7 +29,7 @@ interface Props {
  * only the rows differ. `Dialog` owns the same modal contract for real dialogs,
  * so a sheet also holds the global shortcut gate while it is on screen.
  */
-export function Sheet({ title, label, onClose, children }: Props) {
+export function Sheet({ title, label, listRole = 'menu', onClose, children }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
@@ -232,7 +234,7 @@ export function Sheet({ title, label, onClose, children }: Props) {
         <div
           ref={scrollRef}
           className={`session-sheet-scroll${scrollable ? '' : ' is-static'}`}
-          role="menu"
+          role={listRole}
           aria-label={label}
         >
           {children}

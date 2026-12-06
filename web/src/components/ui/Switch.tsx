@@ -1,7 +1,9 @@
 /**
  * Binary switch. The visual contract lives in `styles/controls.css`
- * (`.hm-switch`); callers own layout only. Settings rows compose this with
- * their label via `SettingSwitch`.
+ * (`.hm-switch`); callers own layout only. Settings rows whose whole row is
+ * the control use `components/settings/SettingSwitch.tsx`, which draws the
+ * same `.hm-switch` track as a passive indicator instead of mounting this
+ * button inside the row button.
  *
  * A switch is strictly on/off: ARIA treats `aria-checked="mixed"` on
  * `role="switch"` as `false`, so a value the CLI picks per account is shown as

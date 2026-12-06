@@ -363,6 +363,11 @@ msgstr "{0, plural, one {# call} other {# calls}} · top 8 tools ({1} total)"
 msgid "{0} 的 Hook 命令"
 msgstr "Hook command for {0}"
 
+#. placeholder {0}: session.title
+#: src/components/settings/ArchivedSection.tsx
+msgid "{0} 的更多操作"
+msgstr "More actions for {0}"
+
 #. placeholder {0}: items.length
 #. placeholder {0}: value.length
 #: src/components/settings/claude-code/values.ts
@@ -518,6 +523,10 @@ msgstr "{primary} switches tabs"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "{primary} 切换标签页，{secondary} 切换会话"
 msgstr "{primary} switches tabs, {secondary} switches sessions"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "{promptName} 的更多操作"
+msgstr "More actions for {promptName}"
 
 #. placeholder {0}: formatDurationMinutes((resetAt - now) / 60_000)
 #: src/components/costs/PlanUsageCard.tsx
@@ -1758,10 +1767,6 @@ msgstr "Keep network isolation only; commands can read and write any path"
 msgid "仅允许本机"
 msgstr "Local access only"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "仅最终回答"
-msgstr "Final answer only"
-
 #: src/components/extensions/shared.tsx
 msgid "仅名称"
 msgstr "Name only"
@@ -2162,6 +2167,10 @@ msgstr "Could not save the default prompt"
 msgid "保留 Co-Authored-By"
 msgstr "Keep Co-Authored-By"
 
+#: src/components/settings/GeneralSection.tsx
+msgid "保留全部回复"
+msgstr "Keep all replies"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "信任 .mcp.json 中声明的全部服务器"
 msgstr "Trust all servers declared in .mcp.json"
@@ -2257,7 +2266,6 @@ msgstr "When disabled, the runtime runs no hooks, including hooks from plugins."
 
 #: src/App.tsx
 #: src/components/extensions/McpPage.tsx
-#: src/components/settings/NotificationsSection.tsx
 msgid "允许"
 msgstr "Allow"
 
@@ -2407,10 +2415,6 @@ msgstr "All Hooks"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "全部可编辑项。"
 msgstr "All editable items."
-
-#: src/components/settings/GeneralSection.tsx
-msgid "全部回复"
-msgstr "All replies"
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
@@ -2859,11 +2863,6 @@ msgstr "Create section"
 msgid "删除"
 msgstr "Delete"
 
-#. placeholder {0}: session.title
-#: src/components/settings/ArchivedSection.tsx
-msgid "删除：{0}"
-msgstr "Delete: {0}"
-
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "删除「{deletingName}」？已创建的会话不受影响。"
 msgstr "Delete “{deletingName}”? Existing sessions aren't affected."
@@ -2941,7 +2940,6 @@ msgid "刷新间隔"
 msgstr "Refresh interval"
 
 #: src/components/settings/AboutSection.tsx
-#: src/components/settings/SettingsView.tsx
 #: src/components/ui/LazyBoundary.tsx
 msgid "刷新页面"
 msgstr "Reload page"
@@ -4201,8 +4199,8 @@ msgid "工作步骤展示"
 msgstr "Work step display"
 
 #: src/components/settings/GeneralSection.tsx
-msgid "工作步骤收起后，保留哪些助手回复"
-msgstr "Which assistant replies stay visible after work steps fold"
+msgid "工作步骤收起后保留所有助手回复；关闭时只保留最终回答。"
+msgstr "Keep every assistant reply after work steps collapse; off keeps only the final answer."
 
 #: src/utils/process.ts
 msgid "工作流"
@@ -5597,10 +5595,6 @@ msgstr "Collapse"
 msgid "收起主侧栏"
 msgstr "Collapse main sidebar"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "收起后显示的回复"
-msgstr "Reply to show when folded"
-
 #: src/shortcuts/registry.ts
 msgid "收起或展开左侧项目与会话列表"
 msgstr "Collapse or expand the project and session list"
@@ -5760,10 +5754,6 @@ msgstr "File preview"
 #: src/shortcuts/registry.ts
 msgid "新会话"
 msgstr "New session"
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "新建"
-msgstr "New"
 
 #: src/components/Sidebar.tsx
 msgid "新建会话或添加项目"
@@ -6201,6 +6191,7 @@ msgid "更多 {overflow} 项"
 msgstr "Show {overflow} more"
 
 #: src/components/Composer.tsx
+#: src/components/ui/RowMenu.tsx
 msgid "更多操作"
 msgstr "More actions"
 
@@ -8143,7 +8134,6 @@ msgstr "Cached"
 #: src/components/Message.tsx
 #: src/components/QuestionReview.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
-#: src/components/settings/SystemPromptsSection.tsx
 #: src/utils/tools.ts
 msgid "编辑"
 msgstr "Edit"
@@ -9752,6 +9742,10 @@ msgstr "On by default. .ignore always applies."
 #: src/components/ModelSelector.tsx
 msgid "默认推理等级说明"
 msgstr "About the default effort level"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "默认提示词"
+msgstr "Default prompt"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "默认权限模式"

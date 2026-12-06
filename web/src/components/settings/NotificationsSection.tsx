@@ -3,6 +3,7 @@ import type { NotificationPreferences } from '@hermit/protocol';
 import { BellIcon } from '../Icons';
 import { Button } from '../ui/Button';
 import { SettingSwitch } from './SettingSwitch';
+import { SettingActionRow } from './SettingRows';
 import {
   notificationCapability,
   notificationPermission,
@@ -133,28 +134,26 @@ export function NotificationsSection({ notifications, onChange }: Props) {
               ? t`浏览器已拒绝通知权限，请在地址栏的站点设置中重新允许。`
               : t`浏览器尚未获得通知权限。允许后系统通知才会弹出。`}
           </span>
-          {permission === 'default' && (
-            <Button variant="ghost" size="sm" onClick={() => void ensurePermission()}>
-              {t`允许`}
-            </Button>
-          )}
         </div>
       )}
 
-      <div className="settings-actions">
-        <Button variant="ghost" size="sm" disabled={!canTest} onClick={() => void runTest()}>
-          {testLabel}
-        </Button>
-        <span className="settings-actions-note">
-          {!systemCapable
-            ? t`当前平台没有系统通知，只能测试提示音。`
-            : !canTest
-              ? t`打开“提示音”或“系统通知”后可测试。`
-              : permission === 'desktop'
-                ? t`点击系统通知可直接跳到对应会话。`
-                : t`浏览器通知需要保持页面打开；桌面应用可在后台提醒。`}
-        </span>
+      <div className="settings-card">
+        <SettingActionRow
+          label={testLabel}
+          icon={<BellIcon size={16} />}
+          disabled={!canTest}
+          onClick={() => void runTest()}
+        />
       </div>
+      <p className="settings-actions-note">
+        {!systemCapable
+          ? t`当前平台没有系统通知，只能测试提示音。`
+          : !canTest
+            ? t`打开“提示音”或“系统通知”后可测试。`
+            : permission === 'desktop'
+              ? t`点击系统通知可直接跳到对应会话。`
+              : t`浏览器通知需要保持页面打开；桌面应用可在后台提醒。`}
+      </p>
 
       {testResult && (
         <div className="settings-hint" role="status">

@@ -1,6 +1,11 @@
-import { Switch } from '../ui/Switch';
+import { useId } from 'react';
 
-/** One label/description row with a switch, shared by the settings tabs. */
+/**
+ * One label/description row with a switch. The row itself is the switch: a
+ * phone-sized row is the target, not the 36×20 track inside it. The track is
+ * drawn as a passive indicator, so the whole row owns the ARIA state and the
+ * keyboard focus.
+ */
 export function SettingSwitch({
   checked,
   label,
@@ -14,13 +19,29 @@ export function SettingSwitch({
   onChange: (next: boolean) => void;
   disabled?: boolean;
 }) {
+  const descriptionId = useId();
   return (
-    <div className="settings-row">
-      <div className="settings-row-label">
-        <div>{label}</div>
-        {description && <p>{description}</p>}
-      </div>
-      <Switch checked={checked} label={label} onChange={onChange} disabled={disabled} />
-    </div>
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      aria-describedby={description ? descriptionId : undefined}
+      className={`settings-row settings-switch-row${checked ? ' is-on' : ''}`}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span className="settings-row-label">
+        <span className="settings-row-title">{label}</span>
+        {description && (
+          <span className="settings-row-desc" id={descriptionId}>
+            {description}
+          </span>
+        )}
+      </span>
+      <span className={`hm-switch${checked ? ' on' : ''}`} aria-hidden="true">
+        <span className="hm-switch-thumb" />
+      </span>
+    </button>
   );
 }

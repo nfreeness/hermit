@@ -21,11 +21,9 @@ import {
   BellIcon,
   KeyboardIcon,
   MonitorSmartphoneIcon,
-  RefreshIcon,
   ScrollTextIcon,
   SettingsIcon,
 } from '../Icons';
-import { isMobileApp } from '../../mobile';
 import { hasAvailableBackend } from '../../utils/backend-tabs';
 import { MobileDetailHeader, MobileRootHeader } from '../mobile/MobileShell';
 import { HarnessLogo } from '../HarnessLogo';
@@ -173,7 +171,7 @@ i18n.on('change', () => {
 });
 
 /** Settings that only make sense on the desktop shell. */
-const MOBILE_HIDDEN: SettingsTab[] = ['shortcuts', 'claude', 'codex', 'about'];
+const MOBILE_HIDDEN: SettingsTab[] = ['shortcuts', 'claude', 'codex'];
 
 function TabIcon({ item, size }: { item: SettingsTabItem; size: number }) {
   if (item.mark) return <HarnessLogo source={item.mark} size={size} />;
@@ -346,8 +344,12 @@ export function SettingsView({
                       onClick={() => onMobilePageChange?.(item.id)}
                     >
                       <TabIcon item={item} size={19} />
-                      <span>{item.label}</span>
-                      <ChevronRight size={16} className="mobile-settings-chevron" />
+                      <span className="mobile-settings-label">{item.label}</span>
+                      {item.id === 'about' && webUpdateAvailable ? (
+                        <span className="mobile-settings-note">{t`有新版本`}</span>
+                      ) : (
+                        <ChevronRight size={16} className="mobile-settings-chevron" />
+                      )}
                     </button>
                   ))}
                 </div>
@@ -356,17 +358,8 @@ export function SettingsView({
                 {onOpenRemote && (
                   <button type="button" className="mobile-settings-row" onClick={onOpenRemote}>
                     <MonitorSmartphoneIcon size={19} />
-                    <span>{t`远程连接`}</span>
+                    <span className="mobile-settings-label">{t`远程连接`}</span>
                     <ChevronRight size={16} className="mobile-settings-chevron" />
-                  </button>
-                )}
-                {isMobileApp() && (
-                  <button type="button" className="mobile-settings-row" onClick={() => location.reload()}>
-                    <RefreshIcon size={19} />
-                    <span>
-                      {t`刷新页面`}
-                      {webUpdateAvailable ? ` · ${t`有新版本`}` : ''}
-                    </span>
                   </button>
                 )}
               </div>

@@ -948,7 +948,7 @@
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 4px 18px calc(28px + var(--safe-bottom));
+  padding: 8px 16px calc(28px + var(--safe-bottom));
 }
 
 .mobile-settings-index {
@@ -1016,7 +1016,7 @@
   color: var(--text-secondary);
 }
 
-.mobile-settings-row > span {
+.mobile-settings-row > .mobile-settings-label {
   flex: 1;
   min-width: 0;
 }
@@ -1024,6 +1024,12 @@
 .mobile-settings-chevron {
   flex: 0 0 auto;
   color: var(--text-tertiary);
+}
+
+.mobile-settings-row > .mobile-settings-note {
+  flex: 0 0 auto;
+  color: var(--text-secondary);
+  font-size: calc(14px * var(--ui-scale));
 }
 
 .mobile-settings-content .settings-section {
@@ -1035,7 +1041,8 @@
 }
 
 .mobile-settings-content .settings-subhead {
-  margin: 22px 0 4px;
+  margin: 22px 0 8px;
+  padding: 0 4px;
   color: var(--text-tertiary);
   font-size: 12.5px;
   font-weight: 600;
@@ -1046,16 +1053,10 @@
   margin-top: 4px;
 }
 
-/* The heading row carries the margins; the heading itself must not add its
-   own, or the first group would lose the phone's top spacing. */
-.mobile-settings-content .settings-subhead-row {
-  margin: 22px 0 4px;
-}
-
-.mobile-settings-content .settings-subhead-row .settings-subhead {
-  margin: 0;
-}
-
+/* The phone page already paints the group background. A second bordered card
+   around each group only adds a 16px inset and a border the index does not
+   have, so the inner pages keep the index's flat list: rows on the page, one
+   divider per row, group spacing from the subhead. */
 .mobile-settings-content .settings-card {
   border: 0;
   border-radius: 0;
@@ -1063,16 +1064,23 @@
   overflow: visible;
 }
 
+/* Consecutive cards without a subhead still need the group gap the card edge
+   used to imply. */
+.mobile-settings-content .settings-card + .settings-card {
+  margin-top: 22px;
+}
+
 .mobile-settings-content .settings-row {
-  /* settings.css stacks rows below 860px for a narrow desktop window. A phone
-     keeps the desktop reading order: title and description on the left, the
-     control on the right edge. */
+  /* The phone keeps the desktop reading order: title and description on the
+     left, the control on the right edge. Rows stay in one structure; a wide
+     control gets its own line through `.settings-stacked-row`, not through
+     `:has()` guessing at the control inside. */
   flex-direction: row;
   align-items: center;
   gap: 12px;
   min-height: 56px;
-  padding: 12px 0;
-  border-bottom: var(--mobile-separator-width) solid var(--mobile-separator);
+  padding: 12px 2px;
+  border-bottom: var(--line-width) solid var(--border-default);
 }
 
 .mobile-settings-content .settings-row:last-child {
@@ -1102,16 +1110,82 @@
   margin-left: 0;
 }
 
+.mobile-settings-content .settings-stacked-row .hm-segmented {
+  align-self: stretch;
+  display: flex;
+  width: 100%;
+}
+
+.mobile-settings-content .settings-stacked-row .hm-segmented-item {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+/* The switch is a state indicator inside a row that is itself the control;
+   the whole row must be the finger target, not this 20px-tall track. */
+.mobile-settings-content .settings-switch-row .hm-switch {
+  width: 44px;
+  height: 26px;
+}
+
+.mobile-settings-content .settings-switch-row .hm-switch-thumb {
+  width: 20px;
+  height: 20px;
+}
+
+.mobile-settings-content .settings-switch-row .hm-switch.on .hm-switch-thumb {
+  transform: translateX(18px);
+}
+
+/* "…" and row-opening rows share the phone's 44px rhythm. */
+.mobile-settings-content .settings-row-menu {
+  width: 44px;
+  height: 44px;
+}
+
+.mobile-settings-content .settings-open-row {
+  gap: 4px;
+}
+
+.mobile-settings-content .settings-open-button {
+  min-height: 44px;
+}
+
 /* Complex controls keep their own line: a theme picker, a text field or a
    full-width slider does not share the row with its label once the screen is
-   390px wide. Switches and short segmented tabs stay on the right. */
+   390px wide. Switches, values and short segmented tabs stay on the right. */
 .mobile-settings-content .settings-row.theme-row,
+.mobile-settings-content .settings-row.settings-stacked-row,
 .mobile-settings-content .settings-row:has(.size-control),
 .mobile-settings-content .settings-row:has(.settings-field),
-.mobile-settings-content .settings-row:has(.select-trigger),
 .mobile-settings-content .settings-row:has(.cs-control input) {
   flex-direction: column;
   align-items: stretch;
+}
+
+/* Three theme cards share one line on the phone. A fixed 104px card plus the
+   row inset only fits two on a 390px screen, which left the third mode on a
+   line of its own; equal columns fit any width and keep both pickers aligned. */
+.mobile-settings-content .picker-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  width: 100%;
+}
+
+.mobile-settings-content .picker-card {
+  width: auto;
+  min-width: 0;
+}
+
+.mobile-settings-content .picker-ring {
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.mobile-settings-content .mode-thumb,
+.mobile-settings-content .family-swatch {
+  width: 100%;
 }
 
 .mobile-settings-content .cs-control {
@@ -1222,6 +1296,36 @@
   padding-right: 0;
 }
 
+.mobile-settings-content .settings-hint {
+  flex-wrap: wrap;
+  margin: 10px 4px 0;
+  line-height: 1.5;
+}
+
+.mobile-settings-content .settings-hint .btn {
+  margin-left: 0;
+  min-height: 40px;
+}
+
+.mobile-settings-content .settings-hint.warning {
+  padding: 10px 12px;
+  background: var(--warning-soft);
+}
+
+.mobile-settings-content .settings-actions {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.mobile-settings-content .settings-actions .btn {
+  width: 100%;
+}
+
+.mobile-settings-content .settings-actions-note {
+  margin: 8px 4px 0;
+}
+
 /* The pushed page already says 快捷键; the desktop heading would repeat it. */
 .mobile-settings-content .shortcut-page-head h2 {
   display: none;
@@ -1231,6 +1335,49 @@
 .mobile-settings-content .archived-row {
   flex-direction: row;
   align-items: center;
+}
+
+.mobile-settings-content .archived-open {
+  min-height: 44px;
+}
+
+/* About is typography on the desktop; on a phone its facts and actions read
+   as the same inset cards as every other section. */
+.mobile-settings-content .about-section {
+  gap: 18px;
+}
+
+.mobile-settings-content .about-lockup {
+  padding: 4px;
+}
+
+.mobile-settings-content .about-facts {
+  max-width: none;
+  gap: 10px 20px;
+  padding: 14px 16px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.mobile-settings-content .about-action {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  padding: 14px 16px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-surface);
+  background: var(--surface-elevated);
+}
+
+.mobile-settings-content .about-action .settings-actions {
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.mobile-settings-content .about-action .settings-actions .btn {
+  width: auto;
 }
 
 /* Claude Code groups are cards on the desktop; on a phone the group header is

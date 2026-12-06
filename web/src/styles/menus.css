@@ -152,15 +152,6 @@
   outline: none;
 }
 
-/* A created conversation keeps the prompt it started with: the row shows the
-   value but does not open the list. */
-.model-option.is-locked,
-.model-option.is-locked:hover {
-  background: transparent;
-  color: var(--text-secondary);
-  cursor: default;
-}
-
 /* The chosen row is weight + check, not a filled block. */
 .popover-row.selected,
 .model-option.selected,
