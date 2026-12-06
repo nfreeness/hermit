@@ -189,28 +189,53 @@ function withoutProxyEnv() {
   return env;
 }
 
+function recentSubmissionId(name, since, credentials) {
+  try {
+    const raw = capture(
+      'xcrun',
+      ['notarytool', 'history', '--output-format', 'json', ...credentials.args],
+      desktop,
+      withoutProxyEnv(),
+    );
+    const history = JSON.parse(raw).history ?? [];
+    return (
+      history
+        .filter((entry) => entry.name === name && Date.parse(entry.createdDate) >= since)
+        .sort((a, b) => Date.parse(b.createdDate) - Date.parse(a.createdDate))[0]?.id ?? ''
+    );
+  } catch {
+    return '';
+  }
+}
+
 function notarize(file, label, credentials, stapleTarget = file) {
   log(`提交 ${label} 到 Apple 公证（${credentials.label}，可能需要几分钟）`);
   // notarytool 1.1.0 的 --wait 轮询时会偶发 SIGBUS；提交后自己查状态。
-  // 提交本身也可能偶发崩溃，重试几次。
-  let uploaded = '';
+  // 提交进程也可能在上传完成后崩溃，此时从 history 找回提交 id。
+  let id = '';
+  const name = path.basename(file);
   for (let attempt = 1; ; attempt++) {
     try {
-      uploaded = capture(
+      const uploaded = capture(
         'xcrun',
         ['notarytool', 'submit', file, '--no-wait', '--no-progress', ...credentials.args],
         desktop,
         withoutProxyEnv(),
       );
+      id = uploaded.match(/\bid:\s*([0-9a-f-]{36})/i)?.[1] ?? '';
+      if (!id) fail(`公证提交没有返回 id：\n${uploaded.trim()}`);
       break;
     } catch (error) {
+      id = recentSubmissionId(name, Date.now() - 2 * 60 * 1000, credentials);
+      if (id) {
+        log(`公证提交进程崩溃，已从 history 找回 ${id}`);
+        break;
+      }
       if (attempt >= 3) throw error;
       log(`公证提交失败（${error.signal ?? error.status ?? '未知'}），第 ${attempt} 次重试`);
       execFileSync('sleep', ['10']);
     }
   }
-  const id = uploaded.match(/\bid:\s*([0-9a-f-]{36})/i)?.[1];
-  if (!id) fail(`公证提交没有返回 id：\n${uploaded.trim()}`);
   log(`公证提交 ${id}，等待 Apple 处理`);
 
   const deadline = Date.now() + 45 * 60 * 1000;
