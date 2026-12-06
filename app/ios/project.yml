@@ -16,8 +16,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
     SDKROOT: iphoneos
-    MARKETING_VERSION: "0.1.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "0.2.0-beta.1"
+    CURRENT_PROJECT_VERSION: "3"
     HERMIT_APP_NAME: Hermit
     HERMIT_SERVER_PORT: "443"
 

@@ -1,7 +1,7 @@
 {
   "name": "@hermit/desktop",
   "private": true,
-  "version": "0.1.1",
+  "version": "0.2.0-beta.1",
   "description": "Hermit 桌面外壳：拉起本地 server，给它一个窗口和托盘",
   "main": "electron/dist/main.js",
   "scripts": {
