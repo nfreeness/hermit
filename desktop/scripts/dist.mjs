@@ -28,7 +28,8 @@ import { FEED_BASE } from '../update-feed.mjs';
  *
  * Apple 公证排队可能超过 `--notary-timeout`（默认 45 分钟）。进程超时退出后，
  * 产物还在原来的输出目录，可以用 `--resume-app=<id>` / `--resume-dmg=<id>`
- * 接着等已提交的公证，再 staple 并完成后续步骤，不必重新打包或重传。
+ * 接着等已成功上传的公证，再 staple 并完成后续步骤，不必重新打包或重传；
+ * `--reuse-app` 复用已打包签名的 app，只重传 app、dmg 公证并继续后续步骤。
  *
  * `--no-notarize` skips the two Apple submissions but still signs with a
  * Developer ID. `--no-dmg` skips the disk image entirely: `install.mjs` copies
@@ -114,15 +115,17 @@ function fail(message) {
 }
 
 // Apple 公证偶尔排到几十分钟甚至更久；超时后可以用 --resume-app /
-// --resume-dmg 带着已提交的 id 接着等，不必重新打包或重传。
+// --resume-dmg 带着已成功上传的 id 接着等，不必重新打包或重传。
+// --reuse-app 复用已经打包签名的 app，只重传公证并继续 dmg / 更新归档。
 const resumeAppId = argValue(process.argv, 'resume-app');
 const resumeDmgId = argValue(process.argv, 'resume-dmg');
+const reuseApp = process.argv.includes('--reuse-app');
 const notaryTimeoutMinutes = Number(argValue(process.argv, 'notary-timeout') ?? 45);
 if (!Number.isFinite(notaryTimeoutMinutes) || notaryTimeoutMinutes <= 0) {
   fail('--notary-timeout 需要正数分钟');
 }
-if ((resumeAppId || resumeDmgId) && skipNotarize) {
-  fail('--resume-app / --resume-dmg 不能和 --no-notarize 一起用');
+if ((resumeAppId || resumeDmgId || reuseApp) && skipNotarize) {
+  fail('--resume-app / --resume-dmg / --reuse-app 不能和 --no-notarize 一起用');
 }
 
 /**
@@ -205,25 +208,6 @@ function withoutProxyEnv() {
   return env;
 }
 
-function recentSubmissionId(name, since, credentials) {
-  try {
-    const raw = capture(
-      'xcrun',
-      ['notarytool', 'history', '--output-format', 'json', ...credentials.args],
-      desktop,
-      withoutProxyEnv(),
-    );
-    const history = JSON.parse(raw).history ?? [];
-    return (
-      history
-        .filter((entry) => entry.name === name && Date.parse(entry.createdDate) >= since)
-        .sort((a, b) => Date.parse(b.createdDate) - Date.parse(a.createdDate))[0]?.id ?? ''
-    );
-  } catch {
-    return '';
-  }
-}
-
 function waitForNotarization(id, credentials) {
   const deadline = Date.now() + notaryTimeoutMinutes * 60 * 1000;
   for (;;) {
@@ -260,9 +244,10 @@ function waitForNotarization(id, credentials) {
 function notarize(file, label, credentials, stapleTarget = file) {
   log(`提交 ${label} 到 Apple 公证（${credentials.label}，可能需要几分钟）`);
   // notarytool 1.1.0 的 --wait 轮询时会偶发 SIGBUS；提交后自己查状态。
-  // 提交进程也可能在上传完成后崩溃，此时从 history 找回提交 id。
+  // 上传出错时它会在 SwiftNIO 线程上递归格式化错误，最终栈溢出（SIGBUS）。
+  // 崩溃的提交只创建了记录，上传并没有完成，history 里的 id 永远停在
+  // In Progress；只能重新上传，不能复用。
   let id = '';
-  const name = path.basename(file);
   for (let attempt = 1; ; attempt++) {
     try {
       const uploaded = capture(
@@ -275,14 +260,9 @@ function notarize(file, label, credentials, stapleTarget = file) {
       if (!id) fail(`公证提交没有返回 id：\n${uploaded.trim()}`);
       break;
     } catch (error) {
-      id = recentSubmissionId(name, Date.now() - 2 * 60 * 1000, credentials);
-      if (id) {
-        log(`公证提交进程崩溃，已从 history 找回 ${id}`);
-        break;
-      }
-      if (attempt >= 3) throw error;
+      if (attempt >= 6) throw error;
       log(`公证提交失败（${error.signal ?? error.status ?? '未知'}），第 ${attempt} 次重试`);
-      execFileSync('sleep', ['10']);
+      execFileSync('sleep', ['15']);
     }
   }
   log(`公证提交 ${id}，等待 Apple 处理`);
@@ -323,9 +303,14 @@ const outputDir = path.join(outputRoot, `mac-${targetArch}`);
 const appPath = path.join(outputDir, 'Hermit.app');
 // 续跑：app / dmg 已经打好，只差等已提交的公证结果。
 const resuming = Boolean(resumeAppId || resumeDmgId);
-if (resuming) {
-  if (!notarizing) fail('--resume-app / --resume-dmg 需要 Developer ID 与公证凭据');
-  log(`续跑公证（app ${resumeAppId ?? '已公证'}，dmg ${resumeDmgId ?? '未提交'}）`);
+const reusing = resuming || reuseApp;
+if (reusing) {
+  if (!notarizing) fail('--resume-app / --resume-dmg / --reuse-app 需要 Developer ID 与公证凭据');
+  log(
+    reuseApp
+      ? `复用已打包的 app（${path.relative(repoRoot, appPath)}）`
+      : `续跑公证（app ${resumeAppId ?? '已公证'}，dmg ${resumeDmgId ?? '未提交'}）`,
+  );
 } else {
   log(`打包 server + web（stage: ${stageDir}）`);
   const stageArgs = [
@@ -445,6 +430,13 @@ if (resumeAppId) {
   run('xcrun', ['stapler', 'staple', appPath]);
   run('xcrun', ['stapler', 'validate', appPath]);
   rmSync(path.join(outputRoot, `.Hermit-${targetArch}.zip`), { force: true });
+} else if (reuseApp) {
+  // 复用已签名的 app，重新提交一次公证（上传失败后重试走这里）。
+  const zipPath = path.join(outputRoot, `.Hermit-${targetArch}.zip`);
+  rmSync(zipPath, { force: true });
+  run('ditto', ['-c', '-k', '--keepParent', appPath, zipPath]);
+  notarize(zipPath, `${targetArch} app`, credentials, appPath);
+  rmSync(zipPath, { force: true });
 } else if (resuming) {
   // 只续跑 dmg 时 app 早已 staple；确认一次，避免把没票据的 app 打进 dmg。
   run('xcrun', ['stapler', 'validate', appPath]);
