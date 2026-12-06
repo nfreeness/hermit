@@ -32,7 +32,13 @@ pnpm release <version>
 
 ## 第二步：用户定稿后才继续
 
-用户明确确认发布说明后：
+用户明确确认发布说明后，先执行本机发布 hook（如果配置了）：
+
+```bash
+if [ -n "${HERMIT_RELEASE_HOOK:-}" ]; then "$HERMIT_RELEASE_HOOK" pre; fi
+```
+
+hook 负责本机特有的环境准备（例如代理模式）。没设置就跳过；设置了但失败就停下确认，不要忽略。然后运行：
 
 ```bash
 pnpm release <version> --continue --yes
@@ -42,6 +48,14 @@ pnpm release <version> --continue --yes
 
 - `--continue` 会推送 tag，是对外发布动作且不可撤销；没有用户确认绝不执行。
 - tag 推上去不能删、不能改指向。
+
+发布结束（成功或放弃重试）后恢复本机环境：
+
+```bash
+if [ -n "${HERMIT_RELEASE_HOOK:-}" ]; then "$HERMIT_RELEASE_HOOK" post; fi
+```
+
+失败还要重试时不要 post；post 失败要说明，不要静默放过；会话中断也要手动检查本机环境。
 
 ## 失败与续跑
 
