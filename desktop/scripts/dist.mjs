@@ -26,6 +26,10 @@ import { FEED_BASE } from '../update-feed.mjs';
  *   node scripts/dist.mjs --arch=x64 --no-notarize
  *   node scripts/dist.mjs --no-notarize --no-dmg   # local verification build
  *
+ * Apple 公证排队可能超过 `--notary-timeout`（默认 45 分钟）。进程超时退出后，
+ * 产物还在原来的输出目录，可以用 `--resume-app=<id>` / `--resume-dmg=<id>`
+ * 接着等已提交的公证，再 staple 并完成后续步骤，不必重新打包或重传。
+ *
  * `--no-notarize` skips the two Apple submissions but still signs with a
  * Developer ID. `--no-dmg` skips the disk image entirely: `install.mjs` copies
  * the .app, so a local verification run has no use for it. `--no-zip` skips
@@ -107,6 +111,18 @@ function executable(file) {
 function fail(message) {
   console.error(`[dist:${targetArch}] ${message}`);
   process.exit(1);
+}
+
+// Apple 公证偶尔排到几十分钟甚至更久；超时后可以用 --resume-app /
+// --resume-dmg 带着已提交的 id 接着等，不必重新打包或重传。
+const resumeAppId = argValue(process.argv, 'resume-app');
+const resumeDmgId = argValue(process.argv, 'resume-dmg');
+const notaryTimeoutMinutes = Number(argValue(process.argv, 'notary-timeout') ?? 45);
+if (!Number.isFinite(notaryTimeoutMinutes) || notaryTimeoutMinutes <= 0) {
+  fail('--notary-timeout 需要正数分钟');
+}
+if ((resumeAppId || resumeDmgId) && skipNotarize) {
+  fail('--resume-app / --resume-dmg 不能和 --no-notarize 一起用');
 }
 
 /**
@@ -208,6 +224,39 @@ function recentSubmissionId(name, since, credentials) {
   }
 }
 
+function waitForNotarization(id, credentials) {
+  const deadline = Date.now() + notaryTimeoutMinutes * 60 * 1000;
+  for (;;) {
+    let status = '';
+    try {
+      const raw = capture(
+        'xcrun',
+        ['notarytool', 'info', id, '--output-format', 'json', ...credentials.args],
+        desktop,
+        withoutProxyEnv(),
+      );
+      status = JSON.parse(raw).status ?? '';
+    } catch (error) {
+      log(`查询公证状态失败，重试：${String(error).slice(0, 200)}`);
+    }
+    if (status === 'Accepted') {
+      log(`公证通过（${id}）`);
+      return;
+    }
+    if (status === 'Invalid' || status === 'Rejected') {
+      let detail = '';
+      try {
+        detail = capture('xcrun', ['notarytool', 'log', id, ...credentials.args], desktop, withoutProxyEnv());
+      } catch {
+        /* 日志拿不到就只报状态 */
+      }
+      fail(`公证未通过（${status}）${detail ? `：\n${detail}` : ''}`);
+    }
+    if (Date.now() > deadline) fail(`公证等待超时（${id}：${status || '未知状态'}）`);
+    execFileSync('sleep', ['15']);
+  }
+}
+
 function notarize(file, label, credentials, stapleTarget = file) {
   log(`提交 ${label} 到 Apple 公证（${credentials.label}，可能需要几分钟）`);
   // notarytool 1.1.0 的 --wait 轮询时会偶发 SIGBUS；提交后自己查状态。
@@ -237,35 +286,7 @@ function notarize(file, label, credentials, stapleTarget = file) {
     }
   }
   log(`公证提交 ${id}，等待 Apple 处理`);
-
-  const deadline = Date.now() + 45 * 60 * 1000;
-  for (;;) {
-    let status = '';
-    try {
-      const raw = capture(
-        'xcrun',
-        ['notarytool', 'info', id, '--output-format', 'json', ...credentials.args],
-        desktop,
-        withoutProxyEnv(),
-      );
-      status = JSON.parse(raw).status ?? '';
-    } catch (error) {
-      log(`查询公证状态失败，重试：${String(error).slice(0, 200)}`);
-    }
-    if (status === 'Accepted') break;
-    if (status === 'Invalid' || status === 'Rejected') {
-      let detail = '';
-      try {
-        detail = capture('xcrun', ['notarytool', 'log', id, ...credentials.args], desktop, withoutProxyEnv());
-      } catch {
-        /* 日志拿不到就只报状态 */
-      }
-      fail(`公证未通过（${status}）${detail ? `：\n${detail}` : ''}`);
-    }
-    if (Date.now() > deadline) fail(`公证等待超时（${id}：${status || '未知状态'}）`);
-    execFileSync('sleep', ['15']);
-  }
-  log(`公证通过（${id}）`);
+  waitForNotarization(id, credentials);
   // 提交的是 zip 时，票据要钉在解压后的 app 上；dmg 则钉在镜像本身。
   log(`staple ${label}`);
   run('xcrun', ['stapler', 'staple', stapleTarget]);
@@ -298,53 +319,60 @@ if (skipNotarize) {
   log('缺少公证凭据，跳过公证');
 }
 
-log(`打包 server + web（stage: ${stageDir}）`);
-const stageArgs = [
-  path.join(desktop, 'scripts', 'stage-server.mjs'),
-  `--arch=${targetArch}`,
-  `--stage-dir=${stageDir}`,
-];
-if (skipWebBuild) stageArgs.push('--skip-web-build');
-run(process.execPath, stageArgs, repoRoot);
-
-if (skipMainBuild) {
-  for (const name of ['main.js', 'preload.js']) {
-    const file = path.join(desktop, 'electron', 'dist', name);
-    if (!existsSync(file)) fail(`--skip-main-build 但缺少 ${file}`);
-  }
-  log('跳过 Electron main 编译（复用现有 electron/dist）');
-} else {
-  log('编译 Electron main');
-  run(process.execPath, [path.join(desktop, 'scripts', 'build-main.mjs')]);
-}
-
-log('electron-builder');
-const builderEnv = { ...process.env, HERMIT_STAGE_DIR: stageForBuilder };
-if (identity) {
-  // electron-builder rejects the "Developer ID Application:" prefix in
-  // CSC_NAME and picks the certificate from the remainder itself.
-  builderEnv.CSC_NAME = identity.replace(/^Developer ID Application:\s*/, '');
-} else {
-  builderEnv.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
-}
-run(
-  path.join(desktop, 'node_modules', '.bin', 'electron-builder'),
-  ['--mac', 'dir', `--${targetArch}`, `--config.directories.output=${outputRoot}`],
-  desktop,
-  builderEnv,
-);
-
-// electron-builder names the x64 output `dist/mac` and arm64 `dist/mac-arm64`.
-// Normalize both to `mac-<arch>` so the two builds read the same way.
-const builtDir = path.join(outputRoot, targetArch === 'x64' ? 'mac' : `mac-${targetArch}`);
 const outputDir = path.join(outputRoot, `mac-${targetArch}`);
-if (builtDir !== outputDir) {
-  if (!existsSync(builtDir)) fail(`electron-builder 未产出 ${builtDir}`);
-  rmSync(outputDir, { recursive: true, force: true });
-  renameSync(builtDir, outputDir);
+const appPath = path.join(outputDir, 'Hermit.app');
+// 续跑：app / dmg 已经打好，只差等已提交的公证结果。
+const resuming = Boolean(resumeAppId || resumeDmgId);
+if (resuming) {
+  if (!notarizing) fail('--resume-app / --resume-dmg 需要 Developer ID 与公证凭据');
+  log(`续跑公证（app ${resumeAppId ?? '已公证'}，dmg ${resumeDmgId ?? '未提交'}）`);
+} else {
+  log(`打包 server + web（stage: ${stageDir}）`);
+  const stageArgs = [
+    path.join(desktop, 'scripts', 'stage-server.mjs'),
+    `--arch=${targetArch}`,
+    `--stage-dir=${stageDir}`,
+  ];
+  if (skipWebBuild) stageArgs.push('--skip-web-build');
+  run(process.execPath, stageArgs, repoRoot);
+
+  if (skipMainBuild) {
+    for (const name of ['main.js', 'preload.js']) {
+      const file = path.join(desktop, 'electron', 'dist', name);
+      if (!existsSync(file)) fail(`--skip-main-build 但缺少 ${file}`);
+    }
+    log('跳过 Electron main 编译（复用现有 electron/dist）');
+  } else {
+    log('编译 Electron main');
+    run(process.execPath, [path.join(desktop, 'scripts', 'build-main.mjs')]);
+  }
+
+  log('electron-builder');
+  const builderEnv = { ...process.env, HERMIT_STAGE_DIR: stageForBuilder };
+  if (identity) {
+    // electron-builder rejects the "Developer ID Application:" prefix in
+    // CSC_NAME and picks the certificate from the remainder itself.
+    builderEnv.CSC_NAME = identity.replace(/^Developer ID Application:\s*/, '');
+  } else {
+    builderEnv.CSC_IDENTITY_AUTO_DISCOVERY = 'false';
+  }
+  run(
+    path.join(desktop, 'node_modules', '.bin', 'electron-builder'),
+    ['--mac', 'dir', `--${targetArch}`, `--config.directories.output=${outputRoot}`],
+    desktop,
+    builderEnv,
+  );
+
+  // electron-builder names the x64 output `dist/mac` and arm64 `dist/mac-arm64`.
+  // Normalize both to `mac-<arch>` so the two builds read the same way.
+  const builtDir = path.join(outputRoot, targetArch === 'x64' ? 'mac' : `mac-${targetArch}`);
+  if (builtDir !== outputDir) {
+    if (!existsSync(builtDir)) fail(`electron-builder 未产出 ${builtDir}`);
+    rmSync(outputDir, { recursive: true, force: true });
+    renameSync(builtDir, outputDir);
+  }
 }
 
-const appPath = path.join(outputDir, 'Hermit.app');
 const resources = path.join(appPath, 'Contents', 'Resources');
 if (!existsSync(appPath)) fail(`未找到 ${appPath}`);
 
@@ -410,7 +438,17 @@ if (identity) {
 
 // Notarize the app before packaging the dmg, so the copy inside the image
 // already carries its ticket (MotionKeep's order).
-if (notarizing) {
+if (resumeAppId) {
+  log(`复用已提交的 app 公证 ${resumeAppId}`);
+  waitForNotarization(resumeAppId, credentials);
+  log(`staple ${targetArch} app`);
+  run('xcrun', ['stapler', 'staple', appPath]);
+  run('xcrun', ['stapler', 'validate', appPath]);
+  rmSync(path.join(outputRoot, `.Hermit-${targetArch}.zip`), { force: true });
+} else if (resuming) {
+  // 只续跑 dmg 时 app 早已 staple；确认一次，避免把没票据的 app 打进 dmg。
+  run('xcrun', ['stapler', 'validate', appPath]);
+} else if (notarizing) {
   const zipPath = path.join(outputRoot, `.Hermit-${targetArch}.zip`);
   rmSync(zipPath, { force: true });
   run('ditto', ['-c', '-k', '--keepParent', appPath, zipPath]);
@@ -419,7 +457,13 @@ if (notarizing) {
 }
 
 const dmgPath = path.join(outputRoot, `Hermit-${appVersion}-${targetArch}.dmg`);
-if (skipDmg) {
+if (resumeDmgId) {
+  if (!existsSync(dmgPath)) fail(`--resume-dmg 需要已生成的 ${dmgPath}`);
+  log(`复用已提交的 dmg 公证 ${resumeDmgId}`);
+  waitForNotarization(resumeDmgId, credentials);
+  run('xcrun', ['stapler', 'staple', dmgPath]);
+  run('xcrun', ['stapler', 'validate', dmgPath]);
+} else if (skipDmg) {
   // 本地验证装的是 .app（install.mjs 直接 ditto bundle），镜像没有用处。
   // 不删已有文件：上一轮公证过的 dmg 可能还要用，只是这里不再重新生成。
   log(existsSync(dmgPath) ? '--no-dmg：跳过 dmg，保留已有文件（未重新生成）' : '--no-dmg：跳过 dmg');
