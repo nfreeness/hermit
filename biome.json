@@ -42,6 +42,8 @@
         "useSemanticElements": "off"
       },
       "correctness": {
+        "noUnusedVariables": "error",
+        "noUnusedImports": "error",
         "useExhaustiveDependencies": "off"
       },
       "suspicious": {

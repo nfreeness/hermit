@@ -13,6 +13,8 @@
 pnpm install
 pnpm verify             # 提交前全量检查（CI 跑同一组命令）
 pnpm check              # Biome 格式与 lint
+pnpm deadcode           # 未使用的文件、导出与依赖（knip）
+pnpm audit:css          # CSS 未引用选择器/变量（只报告）
 pnpm format             # 自动格式化
 pnpm dev                # server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
@@ -44,7 +46,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 ## 3. 测试
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。每日 `main-full` 额外跑 `pnpm deadcode`，目前只报告、不阻塞。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）

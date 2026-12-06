@@ -199,6 +199,12 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
 
+      # 非阻塞观察：未使用的文件、导出与依赖。先跑一段时间看噪声和误报，
+      # 稳定后再考虑升级为门禁。
+      - name: dead code
+        continue-on-error: true
+        run: pnpm deadcode
+
       - name: i18n catalogs
         run: |
           pnpm -C web exec lingui extract --clean

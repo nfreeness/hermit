@@ -1,0 +1,29 @@
+{
+  "$schema": "https://unpkg.com/knip@6/schema.json",
+  "workspaces": {
+    ".": {
+      "entry": ["scripts/*.mjs", "tests/**/*.test.ts"],
+      "project": ["scripts/**/*.mjs", "tests/**/*.{ts,tsx}"],
+      "ignore": ["tests/fixtures/**"]
+    },
+    "server": {
+      "entry": ["src/costs/indexer-worker.mjs", "src/costs/parse-worker.mjs", "src/claude/settings-probe.worker.mjs"],
+      "project": ["src/**/*.{ts,mjs}"]
+    },
+    "web": {
+      "entry": ["src/main.tsx", "src/state/sessionCacheWorker.ts", "vite.config.ts"],
+      "project": ["src/**/*.{ts,tsx}", "tokens/*.mjs"]
+    },
+    "desktop": {
+      "entry": ["electron/main.ts", "electron/preload.ts"],
+      "project": ["electron/**/*.ts", "scripts/**/*.mjs"],
+      "ignoreDependencies": ["electron-builder"]
+    },
+    "packages/protocol": {
+      "project": ["src/**/*.ts"]
+    }
+  },
+  "vite": false,
+  "ignoreExportsUsedInFile": true,
+  "ignoreBinaries": ["lingui", "file", "dist", "xcodegen", "rg"]
+}
