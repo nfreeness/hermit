@@ -26,11 +26,6 @@ export function switchDefault(field: SwitchDefaultField): SwitchDefault {
   return field.defaultOn ? 'on' : 'off';
 }
 
-/** Whether an absent switch should render as on (dynamic shows off). */
-export function switchShowsOn(field: SwitchDefaultField): boolean {
-  return switchDefault(field) === 'on';
-}
-
 /** Badge shown beside an unset switch. */
 export function switchDefaultLabel(state: SwitchDefault): string {
   if (state === 'on') return t`默认开启`;

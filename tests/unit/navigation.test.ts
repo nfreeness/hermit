@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  clearNavigation,
   commitNavigation,
   initNavigation,
   moveNavigation,
@@ -9,6 +8,7 @@ import {
   reconcileNavigation,
   registerNavigationTab,
   replaceNavigation,
+  resetNavigationForTests,
 } from '../../web/src/state/navigation.ts';
 
 interface ChatState {
@@ -18,7 +18,7 @@ interface ChatState {
 let activated: (string | null)[] = [];
 
 function useChatTab() {
-  clearNavigation('chat');
+  resetNavigationForTests('chat');
   activated = [];
   registerNavigationTab<ChatState>('chat', {
     keyOf: (state) => state.sessionId ?? '',

@@ -154,8 +154,6 @@
      wizard and the composer) caps here and pads with `--chat-gutter`, leaving
      exactly `--chat-column-width` of content. Phones only change the gutter. */
   --chat-dock-width: calc(var(--chat-column-width) + 2 * var(--chat-gutter));
-  --transcript-width: 768px;
-  --transcript-gap: 24px;
   /* Content scroll areas reserve a gutter on both inline edges; the bottom
      dock and its fade step inside it so the scrollbar stays visible all the
      way down the pane. 10px = 2px edge + 6px thumb + 2px edge, so the thumb

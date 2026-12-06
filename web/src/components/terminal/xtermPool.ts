@@ -8,10 +8,8 @@ export {
   fitTerminal,
   focusTerminal,
   markOpened,
-  resetTerminal,
   setTerminalFont,
   setTerminalTheme,
-  writeTerminal,
 } from './xtermPoolCore';
 
 const FALLBACK_FONT_FAMILY = "'SF Mono', ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace";

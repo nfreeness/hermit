@@ -2,7 +2,7 @@ import { i18n } from '@lingui/core';
 import { LOCALES, type AppLocale } from '@hermit/protocol';
 import { getDevicePrefsSnapshot, setLocalePreference } from '../prefs/store';
 
-export { LOCALES, type AppLocale } from '@hermit/protocol';
+export type { AppLocale } from '@hermit/protocol';
 
 function isLocale(value: unknown): value is AppLocale {
   return typeof value === 'string' && (LOCALES as readonly string[]).includes(value);

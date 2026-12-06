@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { randomUUID } from 'node:crypto';
-import { BUILTIN_RUNTIMES, type BuiltinRuntime, type Item, type TurnInfo } from '@hermit/protocol';
+import { AGENT_BACKENDS, type BuiltinRuntime, type Item, type TurnInfo } from '@hermit/protocol';
 
 /**
  * The turn-identity contract every harness's read side must satisfy.
@@ -163,7 +163,7 @@ const FIXTURES: Record<BuiltinRuntime, Fixture> = {
   codex: codexFixture(),
 };
 
-for (const runtime of BUILTIN_RUNTIMES) {
+for (const runtime of AGENT_BACKENDS) {
   test(`${runtime}: the transcript names turns by the id the live run broadcasts`, () => {
     const fixture = FIXTURES[runtime];
     const turn = fixture.turns.find((candidate) => candidate.id === fixture.clientTurnId);

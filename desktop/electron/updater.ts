@@ -5,12 +5,7 @@ import { LOG_DIR } from './paths.js';
 import type { UpdateAdapter } from './updateCoordinator.js';
 
 export { createUpdateCoordinator } from './updateCoordinator.js';
-export type {
-  InstallResult,
-  UpdateAdapter,
-  UpdateCoordinator,
-  UpdateCoordinatorOptions,
-} from './updateCoordinator.js';
+export type { InstallResult, UpdateAdapter, UpdateCoordinator } from './updateCoordinator.js';
 
 /* ------------------------------ adapters --------------------------------- */
 

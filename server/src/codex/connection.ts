@@ -227,7 +227,6 @@ function configPath(): string {
 }
 
 export class CodexConnection {
-  private readonly key: string;
   private readonly cwd: string;
   private readonly idleMs: number;
   private readonly onDisposed?: () => void;
@@ -270,7 +269,6 @@ export class CodexConnection {
   private inFlight = 0;
 
   constructor(options: CodexConnectionOptions) {
-    this.key = options.key;
     this.cwd = options.cwd;
     this.idleMs = options.idleMs ?? CODEX_IDLE_MS;
     this.onDisposed = options.onDisposed;

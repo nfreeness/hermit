@@ -201,8 +201,8 @@ export function readNavigationStatus(tab: NavigationTabId): NavigationStatus {
   return status;
 }
 
-/** Forget a tab's trail (a new window's history starts empty). */
-export function clearNavigation(tab: NavigationTabId): void {
+/** Test hook: the module's stacks outlive one test case, so each starts empty. */
+export function resetNavigationForTests(tab: NavigationTabId): void {
   if (!stacks.delete(tab)) return;
   emit();
 }

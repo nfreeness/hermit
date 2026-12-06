@@ -26,15 +26,10 @@ export function createLogger(bindings: Record<string, unknown> = {}): Logger {
   return Object.keys(bindings).length > 0 ? logger.child(bindings) : logger;
 }
 
-export { Logger, LOG_LEVELS, isLogLevel, normalizeLogLevel } from './logger.js';
-export type { LogBindings, LogData, LogLevel, LoggerOptions } from './logger.js';
-export { redactRecord, redactText } from './redact.js';
+export { Logger } from './logger.js';
 export {
-  DEFAULT_LOG_LIMIT,
-  MAX_LOG_LIMIT,
   isServerLogLevel,
   normalizeLogLimit,
   readLogs,
-  type ReadLogsOptions,
 } from './read.js';
-export { SERVER_LOG_FILE, LOGS_DIR } from '../config.js';
+export { SERVER_LOG_FILE } from '../config.js';

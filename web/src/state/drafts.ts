@@ -1,17 +1,7 @@
 import { browserLocalStorage } from './viewStorage';
 import { draftKey, listDraftIds, migrateDrafts, readDraft, writeDraft, type ComposerDraft } from './draftStore';
 
-export {
-  draftKey,
-  isDraftStorageKey,
-  listDraftIds,
-  migrateDrafts,
-  parseDraft,
-  parseDraftTable,
-  readDraft,
-  writeDraft,
-  type ComposerDraft,
-} from './draftStore';
+export { isDraftStorageKey, type ComposerDraft } from './draftStore';
 
 let migrated = false;
 

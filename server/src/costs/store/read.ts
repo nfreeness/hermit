@@ -25,7 +25,6 @@ import type { AppConfig } from '../../config.js';
 import type { ProjectGroupIndex } from '../../claude/project-merge.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CostCoverage, CostHourlyTokens, CostSourceInfo } from '@hermit/protocol';
-import { getMeta } from './schema.js';
 import { countIndexedFiles } from './write.js';
 
 const WINDOW_MS = 5 * 3_600_000;
@@ -489,8 +488,4 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
   const offset = Math.max(0, Math.trunc(query.offset ?? 0));
   const sessionsSlice = summary.sessions.slice(offset, offset + limit);
   return { ...summary, sessions: sessionsSlice, coverage: query.coverage };
-}
-
-export function rollupSeq(db: DatabaseSync): number {
-  return Number(getMeta(db, 'rollup_seq') ?? 0);
 }

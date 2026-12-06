@@ -3,7 +3,7 @@ import { messages as zhCN } from '../locales/zh-CN.po';
 import { messages as zhTW } from '../locales/zh-TW.po';
 import { detectLocale, i18n, type AppLocale } from './core';
 
-export { getLocale, setLocale, LOCALES, i18n } from './core';
+export { i18n } from './core';
 export type { AppLocale } from './core';
 
 function initI18n(): AppLocale {

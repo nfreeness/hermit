@@ -581,5 +581,3 @@ export function useCostsData({
     setSessionSortField,
   };
 }
-
-type CostsData = ReturnType<typeof useCostsData>;

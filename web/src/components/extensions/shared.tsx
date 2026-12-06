@@ -12,7 +12,6 @@ import type {
   ExtensionScope,
   ExtensionToggleRequest,
   HookExtensionItem,
-  HookInfo,
   McpExtensionItem,
   McpServerConfig,
   McpServerInfo,
@@ -584,17 +583,6 @@ export function skillStatusLabel(skill: SkillInfo, projectScope: boolean): strin
 
 function pluginLabel(plugins: PluginInfo[], id: string): string {
   return plugins.find((plugin) => plugin.id === id)?.name ?? id;
-}
-
-export function hookMatches(hook: HookInfo, needle: string, plugins: PluginInfo[]): boolean {
-  if (!needle) return true;
-  return [
-    hook.event,
-    hook.matcher ?? '',
-    hook.command ?? '',
-    hook.scope === 'plugin' ? pluginLabel(plugins, hook.source) : '',
-    hook.projectName ?? '',
-  ].some((value) => value.toLowerCase().includes(needle));
 }
 
 export function mcpSourceLabel(server: McpServerInfo, plugins: PluginInfo[]): string {

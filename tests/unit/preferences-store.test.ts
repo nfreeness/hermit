@@ -43,7 +43,7 @@ test('migrates legacy appearance and locale into the device store', async () => 
 test('adopts server defaults once per field and never over a local edit', async () => {
   install();
   const store = await loadStore();
-  store.updateDisplay({ timeline: 'concise' });
+  store.setDisplay({ timeline: 'concise', foldedReplies: 'final', showInternalEvents: false });
   store.adoptServerDefaults({
     appearance: {
       themeFamily: 'clay',
@@ -94,7 +94,7 @@ test('a write keeps a field another window stored after this one loaded', async 
   const store = await loadStore();
   // The other window knows only the locale; this one has not heard yet.
   storage.setItem(store.DEVICE_PREFS_KEY, JSON.stringify({ version: 1, values: { locale: 'en' } }));
-  store.updateDisplay({ timeline: 'detailed' });
+  store.setDisplay({ timeline: 'detailed', foldedReplies: 'final', showInternalEvents: false });
 
   const written = JSON.parse(storage.getItem(store.DEVICE_PREFS_KEY) ?? '{}') as {
     values: Record<string, unknown>;
@@ -116,7 +116,7 @@ test('keeps working in memory when localStorage writes fail', async () => {
   globalStore.localStorage = storage as unknown as Storage;
   const store = await loadStore();
 
-  store.updateNotifications({
+  store.setNotifications({
     sound: false,
     system: false,
     needsReply: true,
@@ -146,7 +146,7 @@ test('keeps working in memory when localStorage writes fail', async () => {
 test('display readiness is true once a display value exists', async () => {
   install();
   const store = await loadStore();
-  store.updateDisplay({ timeline: 'detailed' });
+  store.setDisplay({ timeline: 'detailed', foldedReplies: 'final', showInternalEvents: false });
   assert.equal(store.isDeviceDisplayReady(), true);
 });
 

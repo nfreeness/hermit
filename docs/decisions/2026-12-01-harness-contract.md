@@ -25,7 +25,7 @@ Status: accepted (2026-12-01)
 
 在此之上做了四个决定：
 
-1. **`RuntimeId` 在协议边界开放为 `string`，内部装配保持闭合。** 服务端装配、默认值与旧记录兼容使用 `BUILTIN_RUNTIMES`（与既有 `AGENT_BACKENDS` 同源），Web 只读声明。
+1. **`RuntimeId` 在协议边界开放为 `string`，内部装配保持闭合。** 服务端装配、默认值与旧记录兼容使用 `AGENT_BACKENDS`，Web 只读声明。
 2. **`SkillRef` 是唯一的协议核心技能形状，放在 `packages/protocol/src/harness.ts`。** Claude 的 `SkillInfo` 与 Codex 的 `CodexSkillInfo` 保留为各自 provider 的管理投影并标 `@deprecated`，兼容窗口后收敛。
 3. **`ReadModelProfile` 按字段落地。** transcript 格式、history、标题来源、外部会话与 resume 都是运行时声明；watcher 问画像，不问 backend 名。后续只允许加可选字段，形状不再改。
 4. **未知扩展 item 使用有形状的 `GenericExtensionItem`。** 已知 kind 各有具体类型；未知 kind 落到 `kind: 'generic'` + `providerKind`，仍然可判别、可渲染。

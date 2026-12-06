@@ -3,17 +3,6 @@ import { getViewId } from './viewId';
 import { browserLocalStorage, writeJson } from './viewStorage';
 import { isAnyWindowFocused, isSessionWatched, prunePresence, readPresence, PRESENCE_KEY } from './presenceCore';
 
-export {
-  isAnyWindowFocused,
-  isSessionWatched,
-  parsePresence,
-  prunePresence,
-  readPresence,
-  STALE_MS,
-  type PresenceEntry,
-  type PresenceMap,
-} from './presenceCore';
-
 const HEARTBEAT_MS = 15_000;
 
 function localVisibility(): { visible: boolean; focused: boolean } {

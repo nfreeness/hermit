@@ -13,5 +13,3 @@ extensions.register(claudeExtensionProvider);
 extensions.register(codexExtensionProvider);
 
 export { extensions };
-export { ExtensionProviderRegistry } from './registry.js';
-export type { ExtensionListContext, ExtensionProvider, ExtensionWriteOutcome } from './provider.js';

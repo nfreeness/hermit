@@ -241,13 +241,6 @@ export const AGENT_BACKENDS = ['claude-code', 'codex'] as const;
  */
 export type AgentBackend = (typeof AGENT_BACKENDS)[number];
 
-/**
- * The runtimes this build ships an adapter for. The protocol boundary uses the
- * open `RuntimeId`; this closed union is only for internal assembly, defaults
- * and legacy records, and it never drives a web branch.
- */
-export const BUILTIN_RUNTIMES = AGENT_BACKENDS;
-
 export type BuiltinRuntime = AgentBackend;
 
 /**

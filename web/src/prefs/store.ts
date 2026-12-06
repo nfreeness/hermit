@@ -1,7 +1,5 @@
 import {
   DEFAULT_APPEARANCE,
-  DEFAULT_DISPLAY,
-  DEFAULT_NOTIFICATIONS,
   LOCALES,
   normalizeAppearance,
   normalizeDisplay,
@@ -408,19 +406,9 @@ export function setDisplay(next: DisplayPreferences): void {
   commitField('display', normalizeDisplay(next));
 }
 
-export function updateDisplay(patch: Partial<DisplayPreferences>): void {
-  initialize();
-  setDisplay({ ...(values.display ?? DEFAULT_DISPLAY), ...patch });
-}
-
 export function setNotifications(next: NotificationPreferences): void {
   initialize();
   commitField('notifications', normalizeNotifications(next));
-}
-
-export function updateNotifications(patch: Partial<NotificationPreferences>): void {
-  initialize();
-  setNotifications({ ...(values.notifications ?? DEFAULT_NOTIFICATIONS), ...patch });
 }
 
 export function setPrimaryNumberShortcutTarget(target: NumberShortcutTarget): void {

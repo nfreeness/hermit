@@ -21,10 +21,8 @@ import {
 
 export {
   DRAFT_SESSION_KEY,
-  EMPTY_SESSION_TABS,
   MAX_TABS_PER_SESSION,
   activeTabOfPanel,
-  findSessionOf,
   newTerminalId,
   selectedTabOfPanel,
   tabsOfPanel,

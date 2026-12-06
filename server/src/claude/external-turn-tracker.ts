@@ -1,11 +1,11 @@
 import type { ReadModelProfile, ServerMsg } from '@hermit/protocol';
 import type { SessionPulse } from './parser.js';
 import { externalSource, type ExternalSession } from './session-registry.js';
-import { classifyWaiting, externalWaitingEpisode, type WaitKind } from './waiting.js';
+import { classifyWaiting, externalWaitingEpisode } from './waiting.js';
 
 // Kept on this module because the turn tracker is the public surface tests and
 // notification policy already import.
-export { classifyWaiting, type WaitKind };
+export { classifyWaiting };
 
 /**
  * Turns written by an interactive Claude Code process (terminal or Claude

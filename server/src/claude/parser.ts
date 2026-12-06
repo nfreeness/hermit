@@ -43,7 +43,7 @@ import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from '.
 // tracker; it lives in `agent/` so a harness contract does not import a
 // backend module. Re-exported here for the existing callers.
 import type { SessionPulse, TurnEndPulse, TurnPulse } from '../agent/turn-pulse.js';
-export type { SessionPulse, TurnEndPulse, TurnPulse };
+export type { SessionPulse, TurnEndPulse };
 
 interface ParsedSession {
   summary: SessionSummary;

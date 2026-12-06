@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  BUILTIN_RUNTIMES,
+  AGENT_BACKENDS,
   type BuiltinRuntime,
   type Capabilities,
   type ExtensionItem,
@@ -94,7 +94,7 @@ test('a runtime is declared, not branched on by backend name', () => {
   assert.equal(custom, 'custom:agent');
 
   // ...while internal assembly keeps the closed builtin list.
-  const builtins = [...BUILTIN_RUNTIMES] satisfies BuiltinRuntime[];
+  const builtins = [...AGENT_BACKENDS] satisfies BuiltinRuntime[];
   assert.deepEqual(builtins, ['claude-code', 'codex']);
 
   // @ts-expect-error a custom runtime is not a built-in

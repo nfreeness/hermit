@@ -5,7 +5,6 @@ import {
   switchDefault,
   switchDefaultLabel,
   switchDefaultTip,
-  switchShowsOn,
   switchUnsetLabel,
 } from '../../web/src/components/settings/switch-defaults.ts';
 
@@ -87,12 +86,6 @@ test('switchDefault: explicit flags win, dynamic beats on', () => {
   assert.equal(switchDefault({ type: 'switch', defaultOn: true }), 'on');
   assert.equal(switchDefault({ type: 'switch', defaultDynamic: true }), 'dynamic');
   assert.equal(switchDefault({ type: 'switch', defaultOn: true, defaultDynamic: true }), 'dynamic');
-});
-
-test('switchShowsOn only claims on for a plain default-on switch', () => {
-  assert.equal(switchShowsOn({ type: 'switch', defaultOn: true }), true);
-  assert.equal(switchShowsOn({ type: 'switch', defaultDynamic: true }), false);
-  assert.equal(switchShowsOn({ type: 'switch' }), false);
 });
 
 test('labels and tooltips describe an absent key, not a saved value', () => {

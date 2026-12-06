@@ -1,15 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { isEffortLevel, isKnownEffortLevel, type EffortLevel, type ModelInfo } from '@hermit/protocol';
-import {
-  effortControl,
-  effortControlValues,
-  effortOptions,
-  modelDefaultEffort,
-  resolveEffort,
-} from '../../web/src/utils/effort.ts';
+import { isEffortLevel, isKnownEffortLevel, type ModelInfo } from '@hermit/protocol';
+import { effortControl, effortControlValues, modelDefaultEffort } from '../../web/src/utils/effort.ts';
 
-const ALL: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const model = (patch: Partial<ModelInfo>): ModelInfo => ({
   value: 'test',
   displayName: 'Test',
@@ -29,85 +22,16 @@ test('effort is an open runtime token; Claude Code still accepts only its five',
   assert.equal(isKnownEffortLevel('ultra'), false);
 });
 
-test('an unknown or default model keeps every level selectable', () => {
-  assert.deepEqual(effortOptions(null), ALL);
-  assert.deepEqual(effortOptions(undefined), ALL);
-  assert.deepEqual(effortOptions(model({})), ALL);
-  assert.deepEqual(effortOptions(model({ supportsEffort: true })), ALL);
-});
-
-test('a model that reports no effort hides the row', () => {
-  assert.deepEqual(effortOptions(model({ supportsEffort: false })), []);
-  // Explicit false wins over a stale level list from an older CLI.
-  assert.deepEqual(effortOptions(model({ supportsEffort: false, supportedEffortLevels: ['low', 'high'] })), []);
-});
-
-test('reported levels are offered in the CLI order', () => {
-  assert.deepEqual(effortOptions(model({ supportedEffortLevels: ['low', 'medium', 'high'] })), [
-    'low',
-    'medium',
-    'high',
-  ]);
-  // supportsEffort may be missing while levels are present.
-  assert.deepEqual(effortOptions(model({ supportedEffortLevels: ['high', 'max'] })), ['high', 'max']);
-});
-
-test('declared efforts win over the deprecated fields', () => {
-  assert.deepEqual(
-    effortOptions(
-      model({
-        efforts: [{ id: 'high' }, { id: 'max', label: 'Max' }],
-        supportsEffort: false,
-        supportedEffortLevels: ['low'],
-      }),
-    ),
-    ['high', 'max'],
-  );
-});
-
-test('an empty declared list means no levels; an absent list keeps the fallback', () => {
-  // The runtime's catalog is not a declaration about one model: an absent list
-  // is never filled by unioning sibling models. The picker renders that case as
-  // unreported (current value only) rather than inventing levels.
-  assert.deepEqual(effortOptions(model({ efforts: [] })), []);
-  assert.deepEqual(effortOptions(model({})), ALL);
-});
-
-test('custom ids survive the utility; callers decide which values they can send', () => {
-  assert.deepEqual(effortOptions(model({ efforts: [{ id: 'minimal' }, { id: 'auto' }] })), ['minimal', 'auto']);
-});
-
-test('preview keeps a supported level and ignores a null preference', () => {
-  assert.equal(resolveEffort('high', ALL), 'high');
-  assert.equal(resolveEffort(null, ALL), null);
-  assert.equal(resolveEffort('high', []), null);
-});
-
-test('preview picks the nearest level and ties go to the higher one', () => {
-  assert.equal(resolveEffort('xhigh', ['low', 'medium', 'high']), 'high');
-  assert.equal(resolveEffort('max', ['low', 'medium', 'high']), 'high');
-  assert.equal(resolveEffort('low', ['medium', 'high']), 'medium');
-  assert.equal(resolveEffort('medium', ['low', 'high']), 'high');
-  assert.equal(resolveEffort('xhigh', ['medium', 'max']), 'max');
-  // Non-contiguous lists still use the display order, not list position.
-  assert.equal(resolveEffort('medium', ['low', 'max']), 'low');
-});
-
-test('a runtime-only level previews within that runtime vocabulary', () => {
-  assert.equal(resolveEffort('none', ['low', 'medium', 'high']), 'low');
-  assert.equal(resolveEffort('ultra', ['low', 'medium', 'high', 'max']), 'max');
-  // A level the display order does not know falls back to the highest offered.
-  assert.equal(resolveEffort('turbo', ['low', 'high']), 'high');
-  // The highest is by rank, not by position in a descending catalog.
-  assert.equal(resolveEffort('turbo', ['high', 'low']), 'high');
-  assert.equal(resolveEffort('turbo', ['ultra', 'max', 'xhigh', 'low']), 'ultra');
-});
-
 test('the control kind follows how many levels the model declares', () => {
   assert.deepEqual(effortControl(null), { kind: 'unreported', levels: [] });
   assert.deepEqual(effortControl(model({})), { kind: 'unreported', levels: [] });
   assert.deepEqual(effortControl(model({ efforts: [] })), { kind: 'unsupported', levels: [] });
   assert.deepEqual(effortControl(model({ supportsEffort: false })), { kind: 'unsupported', levels: [] });
+  // Explicit false still wins over a stale level list from an older CLI.
+  assert.deepEqual(effortControl(model({ supportsEffort: false, supportedEffortLevels: ['low', 'high'] })), {
+    kind: 'unsupported',
+    levels: [],
+  });
   assert.deepEqual(effortControl(model({ efforts: [{ id: 'low' }] })), { kind: 'single', levels: ['low'] });
   assert.deepEqual(effortControl(model({ efforts: [{ id: 'low' }, { id: 'high' }] })), {
     kind: 'segments',

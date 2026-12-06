@@ -26,7 +26,6 @@ import { CLAUDE_READ_MODEL } from './read-model-profile.js';
 
 export { listProjects, listSessions, sessionFilePath, sessionsForProject };
 export { projectIdFor, projectPathFromId };
-export { knownProjectPaths } from '../read-model/model.js';
 // Existing callers and tests reach the parser through the store; keep that
 // surface stable while the implementation lives in `parser.ts`.
 export {
