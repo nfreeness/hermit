@@ -91,8 +91,8 @@ function run(command, args, cwd = desktop, env = process.env) {
   execFileSync(command, args, { cwd, stdio: 'inherit', env });
 }
 
-function capture(command, args, cwd = desktop) {
-  return execFileSync(command, args, { cwd, encoding: 'utf8' });
+function capture(command, args, cwd = desktop, env = process.env) {
+  return execFileSync(command, args, { cwd, encoding: 'utf8', env });
 }
 
 function executable(file) {
@@ -182,9 +182,45 @@ function withoutProxyEnv() {
 
 function notarize(file, label, credentials, stapleTarget = file) {
   log(`提交 ${label} 到 Apple 公证（${credentials.label}，可能需要几分钟）`);
-  // notarytool 1.1.0 在非 TTY 下渲染进度会 SIGBUS；JSON 只在结束时输出结果。
-  const quiet = process.stdout.isTTY ? [] : ['--no-progress', '--output-format', 'json'];
-  run('xcrun', ['notarytool', 'submit', file, '--wait', ...quiet, ...credentials.args], desktop, withoutProxyEnv());
+  // notarytool 1.1.0 的 --wait 轮询时会偶发 SIGBUS；提交后自己查状态。
+  const uploaded = capture(
+    'xcrun',
+    ['notarytool', 'submit', file, '--no-wait', '--no-progress', ...credentials.args],
+    desktop,
+    withoutProxyEnv(),
+  );
+  const id = uploaded.match(/\bid:\s*([0-9a-f-]{36})/i)?.[1];
+  if (!id) fail(`公证提交没有返回 id：\n${uploaded.trim()}`);
+  log(`公证提交 ${id}，等待 Apple 处理`);
+
+  const deadline = Date.now() + 45 * 60 * 1000;
+  for (;;) {
+    let status = '';
+    try {
+      const raw = capture(
+        'xcrun',
+        ['notarytool', 'info', id, '--output-format', 'json', ...credentials.args],
+        desktop,
+        withoutProxyEnv(),
+      );
+      status = JSON.parse(raw).status ?? '';
+    } catch (error) {
+      log(`查询公证状态失败，重试：${String(error).slice(0, 200)}`);
+    }
+    if (status === 'Accepted') break;
+    if (status === 'Invalid' || status === 'Rejected') {
+      let detail = '';
+      try {
+        detail = capture('xcrun', ['notarytool', 'log', id, ...credentials.args], desktop, withoutProxyEnv());
+      } catch {
+        /* 日志拿不到就只报状态 */
+      }
+      fail(`公证未通过（${status}）${detail ? `：\n${detail}` : ''}`);
+    }
+    if (Date.now() > deadline) fail(`公证等待超时（${id}：${status || '未知状态'}）`);
+    execFileSync('sleep', ['15']);
+  }
+  log(`公证通过（${id}）`);
   // 提交的是 zip 时，票据要钉在解压后的 app 上；dmg 则钉在镜像本身。
   log(`staple ${label}`);
   run('xcrun', ['stapler', 'staple', stapleTarget]);
