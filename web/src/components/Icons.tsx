@@ -8,6 +8,7 @@ import {
   ArrowUpDown,
   ArrowUpRight,
   Bell,
+  Binary,
   Bot,
   Brain,
   Blocks,
@@ -57,8 +58,8 @@ import {
   Map as MapIcon,
   Maximize,
   Menu,
-  MessageCircle,
   MessageSquare,
+  MessageSquareText,
   MessagesSquare,
   Minimize,
   MonitorSmartphone,
@@ -75,11 +76,12 @@ import {
   PinOff,
   Play,
   Plus,
+  Puzzle,
   RefreshCw,
   RotateCcw,
   Rows2,
+  ScrollText,
   Search,
-  Server,
   Settings,
   Shield,
   SlidersHorizontal,
@@ -112,7 +114,6 @@ function wrap(Component: LucideIcon, defaultProps?: LucideProps) {
 }
 
 export const PlusIcon = wrap(Plus);
-export const ServerIcon = wrap(Server);
 export const ZapIcon = wrap(Zap);
 export const HandIcon = wrap(Hand);
 export const CodeXmlIcon = wrap(CodeXml);
@@ -132,9 +133,12 @@ export const FolderInputIcon = wrap(FolderInput);
 export const ArrowDownIcon = wrap(ArrowDown);
 export const XIcon = wrap(X);
 export const SparkIcon = wrap(Sparkles);
+export const PuzzleIcon = wrap(Puzzle);
+export const ScrollTextIcon = wrap(ScrollText);
 export const ToolIcon = wrap(Wrench);
 export const WorkflowIcon = wrap(Workflow);
 export const BrainIcon = wrap(Brain);
+export const BinaryIcon = wrap(Binary);
 export const TrashIcon = wrap(Trash2);
 export const CheckIcon = wrap(Check);
 export const QuestionIcon = wrap(CircleHelp);
@@ -164,7 +168,7 @@ export const SideChatIcon = wrap(MessagesSquare);
 export const DollarIcon = wrap(CircleDollarSign);
 export const EyeIcon = wrap(Eye);
 export const MessageIcon = wrap(MessageSquare);
-export const MessageCircleIcon = wrap(MessageCircle);
+export const MessageSquareTextIcon = wrap(MessageSquareText);
 export const RefreshIcon = wrap(RefreshCw);
 export const ArrowLeftIcon = wrap(ArrowLeft);
 export const ExternalIcon = wrap(ExternalLink);

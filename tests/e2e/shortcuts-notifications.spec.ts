@@ -188,7 +188,7 @@ test.describe('shortcuts', () => {
       const row = page.locator('.shortcut-row').filter({ hasText: '主侧栏' }).first();
       await row.locator('.shortcut-key').first().click();
       await page.keyboard.press('Meta+N');
-      await expect(page.locator('.shortcut-error[role="alert"]')).toContainText('已绑定给“新建会话”');
+      await expect(page.locator('.shortcut-error[role="alert"]')).toContainText('已绑定给“新会话”');
       await page.keyboard.press('Escape');
       await expect(row.locator('.shortcut-key').first()).toHaveText('⌘B');
     } finally {

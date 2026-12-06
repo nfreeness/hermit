@@ -2,15 +2,16 @@ import type {
   AgentBackend,
   Capabilities,
   ContextUsage,
-  EffortLevel,
   GoalState,
   ImageRef,
+  InputPart,
   PermissionMode,
   PlanApprovalOption,
   PromptKind,
   ServerMsg,
-  TaskOutput,
+  SkillRef,
 } from '@hermit/protocol';
+import type { BackgroundTaskSource } from './task-source.js';
 
 /**
  * The contract a harness implements so the run manager can drive a turn
@@ -21,10 +22,32 @@ import type {
  * protocol types, and honour the controls below. Nothing in this file may
  * import a harness SDK: that is what keeps the run manager, the WebSocket hub
  * and the UI free of backend-specific types.
+ *
+ * Connection lifetime: one execution connection belongs to one session and is
+ * never shared across sessions. A harness may keep it alive across turns
+ * (an app-server connection, a long-lived process), so a turn ending does not
+ * close it; `interrupt` stops the current turn while the connection stays
+ * usable, and `abort` only tears down what this turn owns. Connections that
+ * only serve inventory or extension reads may live separately and stay warm;
+ * Hermit never runs a global execution pool. This stage defines the semantics
+ * only — no connection layer is implemented here.
  */
 
-/** Model/command/agent lists as the UI consumes them, already mapped. */
-export type CapabilitiesPayload = Pick<Capabilities, 'models' | 'commands' | 'agents'>;
+/** Model/command/agent/skill lists as the UI consumes them, already mapped. */
+export type CapabilitiesPayload = Pick<Capabilities, 'models' | 'commands' | 'agents'> & {
+  /** Absent means this report did not include skills; keep the previous list. */
+  skills?: SkillRef[];
+};
+
+/**
+ * One builtin system prompt a harness offers. The contract carries only the id
+ * and the kind it resolves to here; how that kind becomes a request (a preset
+ * name, no base instructions) stays inside the harness's own prompt mapping.
+ */
+export interface BuiltinPromptDeclaration {
+  id: string;
+  kind: 'preset' | 'none';
+}
 
 /** A prompt fixed to one session when it was created. */
 export interface SessionPromptBinding {
@@ -49,8 +72,17 @@ export type ResolvedPrompt =
 export interface RunOptions {
   runId: string;
   sessionId: string | null;
+  /** The runtime this turn runs on. Fixed when the session was created. */
+  backend: AgentBackend;
   cwd: string;
   text: string;
+  /**
+   * Tokens the composer parsed and lowering resolved. A harness that accepts
+   * structured input (Codex's skill items) builds its request from these; one
+   * whose runtime reads sigils from the text ignores them. The user's text is
+   * still the truth of what was written.
+   */
+  parts?: InputPart[];
   /** The prompt fixed for this turn; `none` means send no systemPrompt. */
   prompt: ResolvedPrompt;
   /**
@@ -63,10 +95,11 @@ export interface RunOptions {
   images: ImageRef[];
   model?: string;
   /** Desired session effort; omit to let the CLI resolve it. */
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /**
-   * Resume only up to this message id (used by edit-and-resend). Harnesses
-   * without message-level resume may ignore it.
+   * The cut point for an edit-and-resend: a message id for a harness with a
+   * message chain, or a turn id for one that can only truncate by turn.
+   * Harnesses without either may ignore it.
    */
   resumeSessionAt?: string;
   /**
@@ -78,9 +111,13 @@ export interface RunOptions {
   emit: (msg: ServerMsg) => void;
   onSession: (sessionId: string) => void;
   /**
-   * The backend process that ran this turn has exited (its final transcript
-   * writes, including Claude Code's leaf checkpoint, are on disk). Edit-and-
-   * resend uses this to re-read the branch before letting another run start.
+   * The transcript writes of this turn are on disk (including Claude Code's
+   * leaf checkpoint). Edit-and-resend uses this to re-read the branch before
+   * letting another run start.
+   *
+   * This is a write-barrier, not a process-exit signal: a harness with a
+   * long-lived per-session connection fires it when the turn's writes have
+   * landed while the connection stays open and usable for the next turn.
    */
   onProcessExit?: () => void;
   /**
@@ -105,39 +142,54 @@ export interface RunHandle {
   runId: string;
   /** Kept in sync by the run manager once the harness reports a session id. */
   sessionId: string | null;
-  /** Kill the run and every process it owns. */
+  /**
+   * Kill the run and every process this turn owns. A harness that keeps one
+   * connection per session must not tear that connection down here: the turn
+   * ends, the session stays resumable in the same connection. `forceClose`
+   * is the teardown path.
+   */
   abort: () => void;
   /**
-   * Close the backend even after `turn_end`, when `abort` has already become
-   * a no-op. The edit gate uses this to reap a process that outlived its
-   * turn; a harness whose process ends with the turn can leave it unset.
+   * Close the session's backend after `turn_end`, when `abort` has already
+   * become a no-op. The edit gate uses this to reap a connection that outlived
+   * its turn; a harness whose connection ends with the turn can leave it unset.
    */
   forceClose?: () => void;
   /**
+   * Whether this run's edit-and-resend already landed in the runtime, without
+   * waiting for a transcript checkpoint. A runtime that truncates the branch
+   * synchronously (its own revert method answered before the new turn) says so
+   * here; the edit gate then releases the session without re-reading rows.
+   * Absent means the manager verifies the transcript itself.
+   */
+  editApplied?: () => boolean;
+  /**
    * Stop the current turn without killing work the harness still owns in the
-   * background. A harness without background work may simply abort.
+   * background. A per-session connection stays open; the next turn reuses it.
    */
   interrupt: () => void;
   /**
-   * Stop one background task. Returns false when the task is gone or the
-   * handle can no longer talk to its backend.
+   * Background tasks this harness owns. The manager reads the inventory here
+   * and routes stops and output reads through it; leave it off when the
+   * harness starts no background work.
    */
-  stopTask: (taskId: string) => Promise<boolean>;
-  /**
-   * Read the end of one shell or Monitor task's output on demand. Returns null
-   * when the harness cannot read this task's output (an agent, an external
-   * session, or a process that is already gone).
-   */
-  taskOutput: (taskId: string) => Promise<TaskOutput | null>;
+  tasks?: BackgroundTaskSource;
   /**
    * Send a message while a turn is running: the in-flight request is cut and
    * this message opens a new turn of its own in the same process, so the
    * handle moves its turn id before the next assistant event.
    *
    * Returns the turn id the message landed in, or null once the stream is
-   * closed.
+   * closed or the runtime refused the steer. A promise lets a harness that
+   * answers over the wire finish delivering before the manager shows the
+   * message and acks the client; a synchronous harness returns its id.
    */
-  steer: (input: { text: string; images: ImageRef[]; uuid: string }) => string | null;
+  steer: (input: {
+    text: string;
+    images: ImageRef[];
+    uuid: string;
+    parts?: InputPart[];
+  }) => string | null | Promise<string | null>;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   setModel: (model?: string) => Promise<void>;
   /**
@@ -145,9 +197,9 @@ export interface RunHandle {
    * CLI fall back to the model default. Returns the applied level, or
    * `undefined` when the harness cannot read it back.
    */
-  setEffort?: (effort: EffortLevel | null) => Promise<EffortLevel | null | undefined>;
+  setEffort?: (effort: string | null) => Promise<string | null | undefined>;
   /** Read the effort the CLI will apply on its next request. */
-  getEffort?: () => Promise<EffortLevel | null | undefined>;
+  getEffort?: () => Promise<string | null | undefined>;
   getContextUsage: (detail?: 'summary' | 'full') => Promise<ContextUsage | null>;
   /** Re-run the harness's capability handshake, already mapped. */
   reinitialize: () => Promise<CapabilitiesPayload | null>;
@@ -168,12 +220,15 @@ export interface RunHandle {
     annotations?: Record<string, { preview?: string; notes?: string }>,
   ) => boolean;
   answerApproval: (approvalId: string, approved: boolean, message?: string, targetMode?: PermissionMode) => boolean;
-  /**
-   * Background agents/shells/monitors the harness still owns, for health and
-   * quit confirmation. Non-activity watchers should be left out.
-   */
-  backgroundTaskCount: () => number;
 }
 
-/** Starts one turn on a harness. `RunManager` is constructed with one. */
+/**
+ * Starts one turn on a harness. `RunManager` is constructed with one.
+ *
+ * A harness that keeps a per-session connection may open or reuse it here;
+ * one turn is not one process. A turn may end while the connection stays open
+ * for the session's next turn, and a harness may serve inventory or extension
+ * reads over a separate long-lived connection. Execution connections are never
+ * shared between sessions and never pooled globally.
+ */
 export type StartRun = (options: RunOptions) => RunHandle;

@@ -20,7 +20,7 @@ i18n.on('change', () => {
   PROCESS_KIND_LABEL = buildProcessKindLabels();
 });
 
-export function processKindOf(taskType: string | null | undefined): ProcessKind {
+function processKindOf(taskType: string | null | undefined): ProcessKind {
   if (taskType === 'local_agent') return 'agent';
   if (taskType === 'local_bash') return 'command';
   if (taskType === 'monitor') return 'monitor';

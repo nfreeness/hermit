@@ -29,7 +29,7 @@
 .costs-title {
   margin: 0;
   font-size: var(--text-title);
-  font-weight: 560;
+  font-weight: 500;
   letter-spacing: -0.02em;
 }
 
@@ -105,11 +105,20 @@
   gap: 12px;
 }
 
-.costs-project {
-  /* Hug the trigger so `margin-left: auto` puts its right edge on the row's
-     right edge, matching the right-aligned project dropdown. */
-  margin-left: auto;
-  max-width: 260px;
+/* The project and runtime filters narrow the same data with the same weight:
+   they sit side by side in the phone's order (project, then source), each
+   capped so a long name truncates instead of widening the row. */
+.costs-project,
+.costs-source {
+  max-width: 240px;
+}
+
+/* Files a source keeps but the ledger could not read. It stays out of the
+   filter row so the controls do not reflow when a pass discovers one. */
+.costs-source-note {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
 }
 
 .costs-error {
@@ -155,6 +164,50 @@
   border-top-color: var(--accent-cta-bg);
   border-radius: var(--radius-circle);
   animation: spin 0.8s linear infinite;
+}
+
+/* The first scan's placeholder: the same cards the answer paints, with bars
+   where the numbers and rows will be. */
+.costs-skeleton {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.costs-skeleton-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.costs-skeleton-list > div {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+/* The middle bar takes whatever the name and the value leave, so a long
+   placeholder never pushes the row past its card. */
+.costs-skeleton-list > div > .hm-skeleton:nth-child(2) {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.costs-skeleton-list > div > .hm-skeleton:last-child {
+  margin-left: auto;
+}
+
+.costs-skeleton-table {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.costs-skeleton-table > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) repeat(3, minmax(0, 1fr));
+  align-items: center;
+  gap: 16px;
 }
 
 .costs-cards {
@@ -209,31 +262,9 @@
   color: var(--stat-tone);
 }
 
-.costs-stat-rows {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  margin-top: 1px;
-}
-
-.costs-stat-rows > div {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 12px;
-  font-size: 12px;
-  color: var(--text-secondary);
-}
-
-.costs-stat-rows b {
-  color: var(--text-primary);
-  font-weight: 520;
-  font-variant-numeric: tabular-nums;
-}
-
 .costs-stat strong {
   font-size: calc(var(--text-title) * 0.92);
-  font-weight: 560;
+  font-weight: 600;
   letter-spacing: -0.02em;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -245,10 +276,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.costs-stat-pct {
-  font-size: 11px;
 }
 
 .costs-grid {
@@ -383,13 +410,13 @@
 
 .costs-quota-head strong {
   color: var(--text-primary);
-  font-weight: 560;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
 
 .costs-quota-row.is-active .costs-quota-head span:first-child {
   color: var(--text-primary);
-  font-weight: 520;
+  font-weight: 600;
 }
 
 /* The 5-hour countdown is the one reset worth showing without hovering. */
@@ -786,7 +813,7 @@
 .costs-window strong {
   color: var(--text-primary);
   font-size: 12px;
-  font-weight: 560;
+  font-weight: 600;
 }
 
 .costs-window.active strong {
@@ -997,8 +1024,20 @@
 
 .costs-table .title {
   max-width: 320px;
+}
+
+.costs-cell-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.costs-cell-title > span {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* The project is a short label, so it gets a fixed slice instead of whatever
@@ -1034,7 +1073,7 @@
   color: inherit;
   font: inherit;
   text-align: inherit;
-  cursor: pointer;
+  cursor: default;
 }
 
 .costs-sort.num .costs-sort-btn {
@@ -1060,12 +1099,6 @@
 }
 
 /* Phone detail lists have no header row to tap, so the sort is a control. */
-.costs-sort-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 .costs-empty {
   display: flex;
   align-items: center;
@@ -1082,11 +1115,6 @@
 
   .costs-grid {
     grid-template-columns: minmax(0, 1fr);
-  }
-
-  .costs-project {
-    margin-left: 0;
-    width: 100%;
   }
 }
 

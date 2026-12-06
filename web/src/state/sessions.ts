@@ -14,7 +14,8 @@ import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from 
 import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
-import { applyUpdatedItems, mergeOlderPage } from './transcriptPage';
+import { MEMORY_ROWS, MEMORY_SESSIONS, WINDOW_ROWS, evictWeighted, totalWeight } from './memoryBudget';
+import { applyUpdatedItems, foldLocalNotices, lastServerRow, mergeOlderPage, trimTailWindow } from './transcriptPage';
 import {
   deleteCachedTranscript,
   hasCachedList,
@@ -107,13 +108,13 @@ function pageBudget(): { limit: number; maxBytes: number } {
 /**
  * Conversations kept parsed in memory. Switching back to one is then a render,
  * not an IndexedDB read plus a revalidation round trip — the difference between
- * "instant" and "a second of spinner" on a phone.
+ * "instant" and "a second of spinner" on a phone. The row budget in
+ * `memoryBudget` keeps those conversations from adding up to a heap the window
+ * cannot afford, and the conversation on screen is never evicted.
  */
-const MEMORY_SESSIONS = 8;
-
 type ListResult = { projects: ProjectInfo[]; sessions: SessionSummary[] } | null;
 
-export type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
+type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
 
 /**
  * Why an older page was fetched. A reader page keeps the reading position and
@@ -174,6 +175,17 @@ interface SessionsData {
    */
   refreshDetail: (id?: string | null) => Promise<SessionDetail | null>;
   /**
+   * Fold the finishing run's client-only notices into the open window so
+   * dropping the run does not erase them. The server never writes their ids, so
+   * the transcript is the only place they can survive.
+   */
+  keepRunNotices: (sessionId: string, runItems: Item[]) => void;
+  /**
+   * Apply the window cap again without waiting for a delta. A run that held
+   * rows pinned to the window releases them when it is dropped.
+   */
+  trimWindow: () => void;
+  /**
    * Fetch the page in front of `detail.before` and hold it for
    * `consumeOlder`; no-op at the start or while another page is pending.
    */
@@ -205,7 +217,16 @@ interface SessionsData {
   setUnauthorized: (value: boolean) => void;
 }
 
-export function useSessionsData(activeSessionId: string | null): SessionsData {
+export function useSessionsData(
+  activeSessionId: string | null,
+  followTail: { current: boolean },
+  /**
+   * Item ids the open run still renders, built on demand. The window may not
+   * trim them: the renderer merges live rows by appending what the window
+   * lacks, so a trimmed live row would resurface at the bottom of its turn.
+   */
+  liveRowIds?: { current: () => ReadonlySet<string> },
+): SessionsData {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [detail, setDetail] = useState<SessionDetail | null>(null);
@@ -232,15 +253,26 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
    * is what `detail` holds; the rest make a switch synchronous.
    */
   const memoryRef = useRef(new Map<string, SessionDetail>());
+  /** Rows per cached conversation, the weight the budget evicts by. */
+  const memoryRows = useRef(new Map<string, number>());
   const remember = useCallback((next: SessionDetail) => {
     const map = memoryRef.current;
+    const rows = memoryRows.current;
     const id = next.summary.id;
     map.delete(id);
+    rows.delete(id);
     map.set(id, next);
-    while (map.size > MEMORY_SESSIONS) {
-      const oldest = map.keys().next().value;
-      if (!oldest || oldest === activeRef.current) break;
-      map.delete(oldest);
+    rows.set(id, next.items.length);
+    const victims = evictWeighted(
+      map.keys(),
+      rows,
+      totalWeight(rows),
+      { entries: MEMORY_SESSIONS, weight: MEMORY_ROWS },
+      activeRef.current,
+    );
+    for (const victim of victims) {
+      map.delete(victim);
+      rows.delete(victim);
     }
   }, []);
 
@@ -641,7 +673,10 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
       if (!target || !current || current.summary.id !== target || current.items.length === 0) {
         return reloadDetail(target);
       }
-      const cursor = current.items[current.items.length - 1]!.id;
+      const last = lastServerRow(current.items);
+      // A window of only folded notices has no row the server can page from.
+      if (!last) return reloadDetail(target);
+      const cursor = last.id;
       // Two callers ask at once on a cold start — the switch effect and the
       // first `sessions_changed` — and both would send the same cursor. Share
       // the request instead of paying for it twice.
@@ -687,7 +722,7 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
             void deleteCachedTranscript(target);
             return reloadDetail(target, true);
           }
-          const next: SessionDetail = {
+          const merged: SessionDetail = {
             ...base,
             summary: delta.summary,
             // Rows rewritten in place (the open turn's plan card) keep their
@@ -695,8 +730,16 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
             items: applyUpdatedItems(mergeDeltaItems(base.items, delta.items), delta.updatedItems),
             ...(delta.turns ? { turns: delta.turns } : {}),
             ...(delta.tasks !== undefined ? { tasks: delta.tasks } : {}),
+            ...(delta.tasksStale !== undefined ? { tasksStale: delta.tasksStale } : {}),
             ...(delta.branches !== undefined ? { branches: delta.branches } : {}),
           };
+          // A reader following the tail is not looking at the oldest rows;
+          // dropping them keeps a window open for days from accumulating every
+          // turn it ever showed. A reader scrolled up keeps what they loaded.
+          const next =
+            target === activeRef.current && followTail.current
+              ? trimTailWindow(merged, WINDOW_ROWS, liveRowIds?.current())
+              : merged;
           setMissingSessionId(null);
           // A copy whose start cursor is unknown (the tail chunk painted before
           // the whole cache read) must not be written back: it would lose the
@@ -730,8 +773,33 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
       deltaRef.current = { id: target, cursor, promise };
       return promise;
     },
-    [apply, beginDetailRequest, reloadDetail],
+    [apply, beginDetailRequest, reloadDetail, liveRowIds],
   );
+
+  const keepRunNotices = useCallback(
+    (sessionId: string, runItems: Item[]) => {
+      const current = detailRef.current;
+      if (!current || current.summary.id !== sessionId) return;
+      const items = foldLocalNotices(current.items, runItems);
+      if (items === current.items) return;
+      const next = apply({ ...current, items });
+      // Same rule as a delta: a window without a start cursor is not written back.
+      if (!(next.hasMoreBefore && !next.before)) scheduleCachedTranscript(sessionId, next, null);
+    },
+    [apply],
+  );
+
+  const trimWindow = useCallback(() => {
+    if (!followTail.current) return;
+    const current = detailRef.current;
+    if (!current || current.items.length <= WINDOW_ROWS) return;
+    const next = trimTailWindow(current, WINDOW_ROWS, liveRowIds?.current());
+    if (next === current) return;
+    const applied = apply(next);
+    if (!(applied.hasMoreBefore && !applied.before)) {
+      scheduleCachedTranscript(applied.summary.id, applied, null);
+    }
+  }, [apply, followTail, liveRowIds]);
 
   const loadOlder = useCallback(
     async (source: OlderPageSource = 'reader') => {
@@ -996,6 +1064,7 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
   const removeSessionLocal = useCallback((id: string) => {
     setSessions((current) => current.filter((item) => item.id !== id));
     memoryRef.current.delete(id);
+    memoryRows.current.delete(id);
     setDetail((current) => (current?.summary.id === id ? null : current));
     void deleteCachedTranscript(id);
   }, []);
@@ -1020,6 +1089,8 @@ export function useSessionsData(activeSessionId: string | null): SessionsData {
     refreshList,
     reloadDetail,
     refreshDetail,
+    keepRunNotices,
+    trimWindow,
     loadOlder,
     consumeOlder,
     discardOlder,

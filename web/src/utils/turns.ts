@@ -2,10 +2,10 @@ import type { Item } from '@hermit/protocol';
 
 type AssistantItem = Extract<Item, { kind: 'assistant' }>;
 
-export type TurnPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };
+type TurnPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };
 
 /** One assistant turn: its process rows and the dividers inside it. */
-export interface TurnEntry {
+interface TurnEntry {
   kind: 'turn';
   id: string;
   parts: TurnPart[];
@@ -14,7 +14,7 @@ export interface TurnEntry {
 }
 
 /** Anything that stays a standalone row between turns. */
-export interface SingleEntry {
+interface SingleEntry {
   kind: 'single';
   item: Item;
 }

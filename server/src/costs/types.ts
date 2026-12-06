@@ -149,11 +149,13 @@ export interface SourceFileRef {
   path: string;
   mtimeMs: number;
   size: number;
-  /** 64-bit inode as a string; a number would lose precision above 2^53. */
+  /** Inode as a string; a number would lose precision above 2^53. */
   ino?: string;
   ctimeMs?: number;
   /** Path-derived hint, used to group a conversation before it is parsed. */
   conversationId?: string;
+  /** How the bytes are packed; the reader still verifies the file name/magic. */
+  format?: 'plain' | 'zstd' | 'gzip';
 }
 
 /**
@@ -164,6 +166,41 @@ export interface SourceFileRef {
 export interface SourceDiscovery {
   files: SourceFileRef[];
   complete: boolean;
+  /**
+   * Files that exist but cannot be read: a permission error or a damaged
+   * archive. They are not facts, but the caller surfaces them as coverage so
+   * the page can say part of a source is missing instead of silently omitting
+   * it.
+   */
+  unreadable?: { path: string; reason: 'permission' | 'format' | 'corrupt' }[];
+  /**
+   * File names (basename) a source still keeps but can no longer parse at all.
+   * The files are absent from `files`, yet the thread exists: the caller must
+   * not delete its facts as if the user had removed it. Name-based, not
+   * id-based: a compressed child rollout's facts are keyed by its parent, so
+   * the id in the ledger and the id in the file name are allowed to differ.
+   */
+  retainedFileNames?: string[];
+}
+
+/**
+ * How a source's files behave on disk. A line source only appends, so a suffix
+ * can be resumed by byte offset. A whole source rewrites its file (or packs
+ * it), so any change means reading the whole file again.
+ */
+type SourceReading = 'line' | 'whole';
+
+/**
+ * What a source can report. The UI reads this instead of naming a runtime:
+ * a new harness that only knows tokens must still render correctly.
+ */
+interface UsageCapabilities {
+  /** `reported`: the runtime states a cost; `estimated`: tokens priced by the table. */
+  billing: 'reported' | 'estimated' | 'mixed';
+  cache: { read: boolean; write: 'none' | '5m' | '5m+1h' };
+  /** Whether the source produces user/assistant message facts. */
+  messages: boolean;
+  subagents: boolean;
 }
 
 /**
@@ -177,6 +214,14 @@ export interface SourceDiscovery {
 export interface UsageSource {
   id: string;
   label: string;
+  /**
+   * Bumped by the adapter whenever its projection changes. Only this source's
+   * stored files are reparsed; a global version would invalidate every harness
+   * for one adapter's change.
+   */
+  schemaVersion: number;
+  reading: SourceReading;
+  capabilities: UsageCapabilities;
   discover(): SourceDiscovery;
   /** `null` means the file could not be read; the core keeps the previous facts. */
   parseFile(file: SourceFileRef, options?: ParseOptions): Promise<SourceBatch | null>;

@@ -67,6 +67,11 @@ msgstr ", shared with "
 msgid "，公网入口开启时 6 位码不能单独使用，请改用二维码。"
 msgstr ", and a 6-digit code cannot be used alone while the public entry is on. Use the QR code instead."
 
+#. placeholder {0}: fields.length
+#: src/components/settings/CodexSection.tsx
+msgid "，已设置 {0} 项"
+msgstr ", {0, plural, one {# item set} other {# items set}}"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "，已设置 {ownCount} 项"
 msgstr ", {ownCount, plural, one {# item set} other {# items set}}"
@@ -156,10 +161,6 @@ msgstr "(Image)"
 msgid "（已关闭）"
 msgstr " (off)"
 
-#: src/components/ModelSelector.tsx
-msgid "（当前 {effectiveLabel}）"
-msgstr " (current: {effectiveLabel})"
-
 #: src/export/session-export.ts
 #: src/export/SessionExportDocument.tsx
 msgid "（无内容）"
@@ -195,15 +196,19 @@ msgstr " (some rebound)"
 msgid "[图片]"
 msgstr "[Image]"
 
-#. placeholder {0}: server.enabled ? t`停用` : pendingApproval ? t`允许` : t`启用`
-#. placeholder {1}: server.name
+#. placeholder {0}: enabled ? t`停用` : (toggleLabel ?? t`启用`)
 #: src/components/extensions/McpPage.tsx
-msgid "{0} {1}"
-msgstr "{0} {1}"
+msgid "{0} {name}"
+msgstr "{0} {name}"
 
+#. placeholder {0}: enabled ? t`停用` : t`启用`
 #. placeholder {0}: install.enabled ? t`停用` : t`启用`
+#. placeholder {0}: skill.enabled ? t`停用` : t`启用`
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/CodexPluginDetail.tsx
+#: src/components/extensions/CodexSkillDetail.tsx
+#: src/components/extensions/ExtensionRowCard.tsx
 #: src/components/extensions/PluginDialog.tsx
-#: src/components/extensions/PluginsPage.tsx
 msgid "{0} {title}"
 msgstr "{0} {title}"
 
@@ -215,6 +220,19 @@ msgstr "{0} {title}"
 #: src/components/Sidebar.tsx
 msgid "{0} 个会话"
 msgstr "{0, plural, one {# session} other {# sessions}}"
+
+#. placeholder {0}: summary.sessions.length
+#. placeholder {1}: summary.totalSessions
+#: src/components/mobile/MobileCostsView.tsx
+msgid "{0} 个会话 · 共 {1} 个"
+msgstr "{0, plural, one {# session} other {# sessions}} · {1, plural, one {# total} other {# total}}"
+
+#. placeholder {0}: summary.sessions.length
+#. placeholder {1}: summary.totalSessions
+#. placeholder {2}: summary.indexedFiles
+#: src/components/costs/CostsView.tsx
+msgid "{0} 个会话 · 共 {1} 个 · {2} 个文件"
+msgstr "{0, plural, one {# session} other {# sessions}} · {1, plural, one {# total} other {# total}} · {2, plural, one {# file} other {# files}}"
 
 #. placeholder {0}: running.length
 #: src/components/BackgroundTasksDock.tsx
@@ -233,21 +251,24 @@ msgstr "{0, plural, one {# background monitor task is keeping this turn alive.} 
 msgid "{0} 个字符"
 msgstr "{0} characters"
 
+#. placeholder {0}: tools.length
+#: src/components/extensions/McpPage.tsx
+msgid "{0} 个工具"
+msgstr "{0} tools"
+
 #. placeholder {0}: components.skills
-#. placeholder {0}: group.items.length
+#. placeholder {0}: items.length
 #: src/components/extensions/shared.tsx
 #: src/components/extensions/SkillsPage.tsx
 msgid "{0} 个技能"
 msgstr "{0, plural, one {# skill} other {# skills}}"
 
-#. placeholder {0}: globals.length
-#. placeholder {0}: project.plugins.length
+#. placeholder {0}: items.length
 #: src/components/extensions/PluginsPage.tsx
 msgid "{0} 个插件"
 msgstr "{0, plural, one {# plugin} other {# plugins}}"
 
-#. placeholder {0}: globalServers.length
-#. placeholder {0}: project.mcp.length
+#. placeholder {0}: items.length
 #: src/components/extensions/McpPage.tsx
 msgid "{0} 个服务器"
 msgstr "{0, plural, one {# server} other {# servers}}"
@@ -276,14 +297,26 @@ msgstr "{0, plural, one {# project} other {# projects}}"
 msgid "{0} 天前"
 msgstr "{0, plural, one {# day ago} other {# days ago}}"
 
+#. placeholder {0}: backendName(permission.backend)
+#. placeholder {1}: permission.toolName
+#: src/components/PermissionCards.tsx
+msgid "{0} 想执行 {1}"
+msgstr "{0} wants to run {1}"
+
+#. placeholder {0}: selectedCodexSkill.displayName ?? selectedCodexSkill.name
 #. placeholder {0}: selectedSkill.name
 #: src/components/extensions/SkillsPage.tsx
 msgid "{0} 技能"
 msgstr "{0} skill"
 
-#. placeholder {0}: pluginHooks.length
-#. placeholder {0}: project.hooks.length
-#. placeholder {0}: userHooks.length
+#. placeholder {0}: note.label
+#. placeholder {1}: note.files
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "{0} 有 {1} 个文件未计入"
+msgstr "{0} has {1, plural, one {# file} other {# files}} not counted"
+
+#. placeholder {0}: hooks.length
 #: src/components/extensions/HooksPage.tsx
 msgid "{0} 条"
 msgstr "{0, plural, one {# hook} other {# hooks}}"
@@ -325,11 +358,26 @@ msgstr "{0} calls · {1} types"
 msgid "{0} 次调用 · 前 8 种（共 {1} 种）"
 msgstr "{0, plural, one {# call} other {# calls}} · top 8 tools ({1} total)"
 
+#. placeholder {0}: hook.event
+#: src/components/extensions/HooksPage.tsx
+msgid "{0} 的 Hook 命令"
+msgstr "Hook command for {0}"
+
 #. placeholder {0}: items.length
 #. placeholder {0}: value.length
 #: src/components/settings/claude-code/values.ts
 msgid "{0} 项"
 msgstr "{0, plural, one {# item} other {# items}}"
+
+#. placeholder {0}: changed.length
+#: src/components/settings/CodexSection.tsx
+msgid "{0} 项待保存"
+msgstr "{0} unsaved changes"
+
+#. placeholder {0}: backendName(backend)
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "{0} 默认提示词"
+msgstr "{0} default prompt"
 
 #. placeholder {0}: formatHourMinute(active.start)
 #. placeholder {1}: formatHourMinute(active.end)
@@ -400,10 +448,6 @@ msgstr "{0}Added {1}"
 msgid "{0}秒"
 msgstr "{0}s"
 
-#: src/components/extensions/PluginsPage.tsx
-msgid "{copyCount} 份安装"
-msgstr "{copyCount, plural, one {# install} other {# installs}}"
-
 #: src/components/remote/DevicePanel.tsx
 msgid "{count} 台"
 msgstr "{count, plural, one {# device} other {# devices}}"
@@ -432,6 +476,14 @@ msgstr "{label} (px)"
 #: src/components/remote/device-format.ts
 msgid "{minutes} 分钟前"
 msgstr "{minutes, plural, one {# minute ago} other {# minutes ago}}"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "{missingNames} 的默认提示词已不存在，将使用内置默认；重新选择即可清除。"
+msgstr "The default prompt for {missingNames} no longer exists; the built-in default will be used. Choose another to clear this."
+
+#: src/components/extensions/McpPage.tsx
+msgid "{name} 的工具"
+msgstr "{name} tools"
 
 #. placeholder {0}: totals.added
 #. placeholder {1}: totals.removed
@@ -480,6 +532,10 @@ msgstr "{range} · Reset"
 msgid "{remaining} 秒内有效，仅可使用一次"
 msgstr "Valid for {remaining, plural, one {# second} other {# seconds}}. Single use only."
 
+#: src/components/ModelSelector.tsx
+msgid "{runtimeName} 内置"
+msgstr "Built into {runtimeName}"
+
 #. placeholder {0}: scopeFile?.exists ? t`已存在` : t`尚未创建`
 #. placeholder {1}: ownCount > 0 ? t`，已设置 ${ownCount} 项` : ''
 #: src/components/settings/ClaudeCodeSection.tsx
@@ -517,6 +573,11 @@ msgstr "{title} · waiting for you to approve the plan"
 msgid "{title} · 运行失败"
 msgstr "{title} · run failed"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "{title} MCP 服务器"
+msgstr "{title} MCP server"
+
+#: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/PluginDialog.tsx
 msgid "{title} 插件"
 msgstr "{title} plugin"
@@ -801,6 +862,10 @@ msgstr "Bash edit diff notice"
 msgid "basic（系统与工具）"
 msgstr "basic (system and tools)"
 
+#: src/components/extensions/shared.tsx
+msgid "Bearer 令牌"
+msgstr "Bearer token"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "Bedrock 认证失效时运行，用来刷新 AWS 凭据"
 msgstr "Runs when Bedrock authentication fails, to refresh AWS credentials"
@@ -812,10 +877,6 @@ msgstr "chat looks only at user message checkpoints; transcript uses the full re
 #: src/i18n/server-errors.ts
 msgid "Claude Code 会丢弃这个文件里的全部设置，改动已撤销"
 msgstr "Claude Code would discard every setting in this file, so the change was reverted"
-
-#: src/components/extensions/PluginDialog.tsx
-msgid "Claude Code 内置"
-msgstr "Built in Claude Code"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "Claude Code 原生 hooks，键为事件名"
@@ -857,11 +918,6 @@ msgstr "Claude Code's own interface preferences; Hermit does not change their me
 msgid "Claude Code 进程意外结束，本轮可能被中断，重新发送即可继续"
 msgstr "Claude Code exited unexpectedly. This turn may have been interrupted — send it again to continue"
 
-#: src/components/ModelSelector.tsx
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "Claude Code 默认"
-msgstr "Claude Code default"
-
 #: src/App.tsx
 msgid "Claude Desktop 正在运行"
 msgstr "Claude Desktop is running"
@@ -874,18 +930,9 @@ msgstr "Claude keeps working toward this goal until it's reached or you stop it.
 msgid "Claude 可在任务过程中推送通知"
 msgstr "Claude can push notifications during a task"
 
-#. placeholder {0}: permission.toolName
-#: src/components/PermissionCards.tsx
-msgid "Claude 想执行 {0}"
-msgstr "Claude wants to run {0}"
-
 #: src/components/ApprovalCards.tsx
 msgid "Claude 提议一个目标"
 msgstr "Claude proposes a goal"
-
-#: src/components/QuestionWizard.tsx
-msgid "Claude 正在提问"
-msgstr "Claude is asking a question"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "Claude 生成反馈草稿时的提示方式"
@@ -946,6 +993,10 @@ msgstr "CLI color theme"
 #: src/components/settings/claude-code/schema.ts
 msgid "Cloud 会话使用的环境 ID"
 msgstr "Environment ID used by Cloud sessions"
+
+#: src/components/settings/CodexSection.tsx
+msgid "Codex 暂时不可用"
+msgstr "Codex is temporarily unavailable"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "console（按量计费）"
@@ -1077,8 +1128,8 @@ msgid "hold（暂存待审）"
 msgstr "hold (hold for review)"
 
 #: src/components/extensions/HooksPage.tsx
-msgid "Hooks 配置在 Claude Code 的 settings.json 中。"
-msgstr "Hooks are configured in Claude Code's settings.json."
+msgid "Hooks 配置在运行时的设置文件中。"
+msgstr "Hooks are configured in the runtime's settings file."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "HTTP hook 允许的地址"
@@ -1095,6 +1146,14 @@ msgstr "HTTP can't be added to the home screen or opened offline"
 #: src/components/settings/claude-code/schema.ts
 msgid "HTTP 代理端口"
 msgstr "HTTP proxy port"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "HTTP 头"
+msgstr "HTTP headers"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "HTTP 服务器"
+msgstr "HTTP server"
 
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "HTTPS 仍指向"
@@ -1119,10 +1178,6 @@ msgstr "Allows cloud MCP while managed-mcp.json has exclusive control."
 #: src/components/settings/claude-code/schema.ts
 msgid "MCP 与插件"
 msgstr "MCP and plugins"
-
-#: src/components/extensions/McpPage.tsx
-msgid "MCP 服务器按项目启用。全局只列定义，切换在对应项目中进行。"
-msgstr "MCP servers are enabled per project. The global group lists definitions only; switch them in the matching project."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "MCP 白名单只认托管层"
@@ -1352,9 +1407,17 @@ msgstr "Previous image"
 msgid "上一级"
 msgstr "Up one level"
 
+#: src/components/settings/CodexSection.tsx
+msgid "上下文上限、压缩与工具输出。"
+msgstr "Context limits, compaction, and tool output."
+
 #: src/components/settings/claude-code/schema.ts
 msgid "上下文与压缩"
 msgstr "Context and compaction"
+
+#: src/components/settings/CodexSection.tsx
+msgid "上下文与工具"
+msgstr "Context & tools"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "上下文将满时自动 compact"
@@ -1374,6 +1437,7 @@ msgid "上下文用量未知"
 msgstr "Context usage unknown"
 
 #: src/components/ContextRing.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "上下文窗口"
 msgstr "Context window"
 
@@ -1466,10 +1530,6 @@ msgstr "Stops running commands declared by marketplaces to generate plugins."
 msgid "不再询问任何操作"
 msgstr "Does not ask for any operation"
 
-#: src/components/extensions/shared.tsx
-msgid "不出现在 Claude Code 中"
-msgstr "Not shown in Claude Code"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "不加载账号侧的云端 MCP 连接器"
 msgstr "Don't load cloud MCP connectors from your account"
@@ -1526,6 +1586,10 @@ msgid "不能小于 {0}"
 msgstr "Can't be less than {0}"
 
 #: src/components/Composer.tsx
+msgid "不能引用当前会话"
+msgstr "Cannot reference the current conversation"
+
+#: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "不询问"
 msgstr "Don't ask"
@@ -1546,9 +1610,10 @@ msgstr "When run alongside the release build, states like pinning and archiving 
 msgid "与电脑上的 Hermit 权限相同。配对或解除其他设备请在电脑上操作。"
 msgstr "Has the same permissions as Hermit on your computer. Pair or unpair other devices on your computer."
 
-#: src/components/ModelSelector.tsx
-msgid "与直接用 Claude Code 时一致"
-msgstr "Same as using Claude Code directly"
+#. placeholder {0}: backendName(backend)
+#: src/utils/prompts.ts
+msgid "与直接用 {0} 时一致"
+msgstr "Same as using {0} directly"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "丢弃并加载"
@@ -1790,6 +1855,10 @@ msgstr "Code blocks, file previews, and terminal"
 msgid "代码字号"
 msgstr "Code font size"
 
+#: src/components/settings/CodexSection.tsx
+msgid "代码审查使用的模型"
+msgstr "Model used for code review"
+
 #: src/i18n/server-errors.ts
 msgid "令牌由 HERMIT_TOKEN 环境变量管理，请修改环境变量后重启"
 msgstr "The token is managed by the HERMIT_TOKEN environment variable. Change it and restart"
@@ -1848,7 +1917,9 @@ msgstr "This will unpair this device and revoke its token immediately. Your comp
 
 #: src/App.tsx
 #: src/components/Composer.tsx
+#: src/components/costs/CostsView.tsx
 #: src/components/costs/tables.tsx
+#: src/components/mobile/MobileCostsView.tsx
 #: src/components/mobile/MobileShell.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/SessionMenu.tsx
@@ -1875,6 +1946,10 @@ msgstr "Session doesn't exist or was deleted"
 #: src/components/settings/claude-code/schema.ts
 msgid "会话保留天数"
 msgstr "Session retention days"
+
+#: src/components/ModelSelector.tsx
+msgid "会话创建时未记录提示词，后续按内置默认运行"
+msgstr "This session did not record its prompt; later runs use the built-in default."
 
 #: src/components/settings/GeneralSection.tsx
 msgid "会话和费用显示在目标项目下。取消合并后执行目录不变。"
@@ -1947,6 +2022,10 @@ msgstr "The conversation's prompt text is corrupt"
 msgid "会话被分叉或移动后，子代理的对话记录不会跟着复制。这里只能显示它的启动记录和结束状态。"
 msgstr "When a session is forked or moved, subagent conversations aren't copied. Only its start record and end state can be shown here."
 
+#: src/components/settings/CodexSection.tsx
+msgid "会话默认使用的模型"
+msgstr "Model used by default for conversations"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "传给检查器，例如 en_GB。留空用检查器默认值"
 msgstr "Passed to the checker, for example en_GB. Leave empty to use the checker's default"
@@ -1967,13 +2046,16 @@ msgstr "Refuses to start below this version."
 #. placeholder {1}: exact(summary.assistantMessages)
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
-msgid "你 {0} · Claude {1}"
-msgstr "You {0} · Claude {1}"
+msgid "你 {0} · 助手 {1}"
+msgstr "You {0} · Assistant {1}"
 
-#. placeholder {0}: effectiveLabel ? t`（当前 ${effectiveLabel}）` : ''
 #: src/components/ModelSelector.tsx
-msgid "使用 Claude Code 自身配置{0}"
-msgstr "Use Claude Code's own configuration{0}"
+msgid "使用 {runtimeName} 自身配置"
+msgstr "Use {runtimeName}'s own configuration"
+
+#: src/components/ModelSelector.tsx
+msgid "使用 {runtimeName} 自身配置（当前 {effectiveLabel}）"
+msgstr "Use {runtimeName}'s own configuration (now {effectiveLabel})"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "使用某个内置或自定义代理的系统提示、工具限制与模型"
@@ -2007,17 +2089,25 @@ msgstr "The side question failed"
 msgid "侧边提问失败：{detail}"
 msgstr "The side question failed: {detail}"
 
+#: src/i18n/server-errors.ts
+msgid "侧边提问超时，会话已释放，请重试"
+msgstr "The side question timed out. The session is available again; please retry."
+
 #: src/components/Composer.tsx
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/components/SectionNameDialog.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 #: src/components/settings/SystemPromptsSection.tsx
 #: src/components/Sidebar.tsx
 msgid "保存"
 msgstr "Save"
 
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/SkillDetail.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "保存中…"
 msgstr "Saving…"
@@ -2034,7 +2124,9 @@ msgstr "Failed to save sidebar settings"
 msgid "保存后会替换当前目标，轮次与计时从 0 开始。"
 msgstr "Saving replaces the current goal. Turn count and timer restart from 0."
 
+#: src/components/extensions/useExtensionsData.ts
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "保存失败"
 msgstr "Save failed"
 
@@ -2074,6 +2166,10 @@ msgstr "Keep Co-Authored-By"
 msgid "信任 .mcp.json 中声明的全部服务器"
 msgstr "Trust all servers declared in .mcp.json"
 
+#: src/components/extensions/SkillsPage.tsx
+msgid "修改"
+msgstr "Edit"
+
 #. placeholder {0}: definition.label
 #. placeholder {1}: binding ? formatCombo(binding, platform) : t`未绑定`
 #: src/components/settings/ShortcutsSection.tsx
@@ -2084,13 +2180,25 @@ msgstr "Change the “{0}” shortcut, currently {1}"
 msgid "修改了文件"
 msgstr "Edited files"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "修改会写入 Codex 的用户配置"
+msgstr "Changes are written to Codex's user config"
+
+#: src/components/settings/CodexSection.tsx
+msgid "修改先暂存，点「保存」写入用户配置文件。"
+msgstr "Edits are held until you click Save, then written to the user configuration file."
+
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "修改只写入当前范围；清空即恢复其他范围的值。保存前会校验格式，写坏会立即恢复；运行中的会话从下一轮生效。"
-msgstr "Changes apply only to the current scope; clearing restores other scopes. Format is validated before saving and rolled back on failure; running sessions pick it up next turn."
+msgid "修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。"
+msgstr "Changes save immediately and only to the current scope; clearing a value restores other scopes. Environment variables and raw JSON need Save. Running sessions pick them up next turn."
 
 #: src/components/extensions/useExtensionsData.ts
 msgid "修改失败"
 msgstr "Update failed"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "值"
+msgstr "Value"
 
 #. placeholder {0}: result.runs
 #: src/components/remote/useRemoteConnection.ts
@@ -2122,10 +2230,16 @@ msgstr "Timed out stopping the run. Try again in a moment"
 msgid "停止这个任务"
 msgstr "Stop this task"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/CodexPluginDetail.tsx
+#: src/components/extensions/CodexSkillDetail.tsx
+#: src/components/extensions/ExtensionRowCard.tsx
+#: src/components/extensions/ExtensionsView.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/PluginDialog.tsx
 #: src/components/extensions/PluginsPage.tsx
 #: src/components/extensions/shared.tsx
+#: src/components/extensions/SkillsPage.tsx
 msgid "停用"
 msgstr "Disable"
 
@@ -2133,9 +2247,13 @@ msgstr "Disable"
 msgid "停用全部 Hooks"
 msgstr "Disable all Hooks"
 
+#: src/components/extensions/shared.tsx
+msgid "停用后不再提供给模型"
+msgstr "No longer provided to the model when off"
+
 #: src/components/extensions/HooksPage.tsx
-msgid "停用时，Claude Code 不会运行任何 Hooks，包括来自插件的 Hooks。"
-msgstr "When disabled, Claude Code runs no hooks at all, including hooks from plugins."
+msgid "停用时，运行时不会运行任何 Hooks，包括来自插件的 Hooks。"
+msgstr "When disabled, the runtime runs no hooks, including hooks from plugins."
 
 #: src/App.tsx
 #: src/components/extensions/McpPage.tsx
@@ -2180,8 +2298,8 @@ msgid "允许发送 Apple Events（macOS）"
 msgstr "Allow sending Apple Events (macOS)"
 
 #: src/components/extensions/shared.tsx
-msgid "允许后 Claude Code 才能连接"
-msgstr "Claude Code can connect after you allow it"
+msgid "允许后运行时才能连接"
+msgstr "The runtime can connect after you allow it"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "允许嵌套 user namespace（Linux）"
@@ -2247,10 +2365,6 @@ msgstr "Open a session first"
 msgid "先打开一个会话再分叉"
 msgstr "Open a session before forking"
 
-#: src/App.tsx
-msgid "先添加一个项目"
-msgstr "Add a project first"
-
 #: src/components/RightSidebar/SideChatTab.tsx
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "先选择一个会话"
@@ -2263,10 +2377,7 @@ msgstr "Select a session first"
 msgid "先选择一个项目"
 msgstr "Select a project first"
 
-#: src/components/extensions/HooksPage.tsx
-#: src/components/extensions/PluginsPage.tsx
 #: src/components/extensions/shared.tsx
-#: src/components/extensions/SkillsPage.tsx
 #: src/components/settings/claude-code/schema.ts
 msgid "全局"
 msgstr "Global"
@@ -2274,10 +2385,6 @@ msgstr "Global"
 #: src/components/extensions/shared.tsx
 msgid "全局安装"
 msgstr "Global install"
-
-#: src/components/extensions/McpPage.tsx
-msgid "全局定义"
-msgstr "Global definitions"
 
 #: src/shortcuts/registry.ts
 msgid "全局搜索会话"
@@ -2313,6 +2420,10 @@ msgstr "Bypass permissions"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "全部权限规则、hooks、环境变量和模型设置都未生效。请修正这些键后保存："
 msgstr "All permission rules, hooks, environment variables, and model settings are inactive. Fix these keys and save:"
+
+#: src/components/ModelSelector.tsx
+msgid "全部运行时"
+msgstr "All runtimes"
 
 #: src/components/settings/ShortcutsSection.tsx
 msgid "全部重置"
@@ -2355,7 +2466,6 @@ msgstr "The public entry is provided by Tailscale Funnel or a reverse proxy; Her
 msgid "共用正式环境数据"
 msgstr "Share release data"
 
-#: src/components/settings/AboutSection.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "关于"
 msgstr "About"
@@ -2365,6 +2475,7 @@ msgid "关键词触发 Workflow"
 msgstr "Keyword-triggered Workflow"
 
 #: src/components/ConfirmDialog.tsx
+#: src/components/extensions/shared.tsx
 #: src/components/FsPicker.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/remote/PairingDialog.tsx
@@ -2450,10 +2561,6 @@ msgstr "Dismiss summary"
 msgid "关闭提示"
 msgstr "Dismiss"
 
-#: src/components/extensions/PluginDialog.tsx
-msgid "关闭插件详情"
-msgstr "Close plugin details"
-
 #: src/components/SearchPalette.tsx
 msgid "关闭搜索"
 msgstr "Close search"
@@ -2499,6 +2606,7 @@ msgid "其中有等待你处理的会话"
 msgstr "Contains sessions waiting for you"
 
 #: src/components/QuestionWizard.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "其他"
 msgstr "Other"
 
@@ -2538,6 +2646,11 @@ msgstr "Toggles for built-in tools, skills, plugins, and Workflows."
 msgid "内置提示词不可修改"
 msgstr "Built-in prompts cannot be edited"
 
+#: src/components/ModelSelector.tsx
+#: src/utils/prompts.ts
+msgid "内置默认"
+msgstr "Built-in default"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "内部事件"
 msgstr "Internal events"
@@ -2576,7 +2689,7 @@ msgid "最小化提问"
 msgstr "Minimize question"
 
 #: src/components/ModelSelector.tsx
-#: src/components/settings/SystemPromptsSection.tsx
+#: src/utils/prompts.ts
 msgid "最小提示"
 msgstr "Minimal prompt"
 
@@ -2587,19 +2700,6 @@ msgstr "Managed plugins that run first"
 #: src/components/settings/claude-code/schema.ts
 msgid "最晚执行的托管插件"
 msgstr "Managed plugins that run last"
-
-#. placeholder {0}: summary.sessions.length
-#. placeholder {1}: summary.totalSessions
-#: src/components/mobile/MobileCostsView.tsx
-msgid "最近 {0} 个会话 · 共 {1} 个"
-msgstr "Latest {0} of {1} sessions"
-
-#. placeholder {0}: summary.sessions.length
-#. placeholder {1}: summary.totalSessions
-#. placeholder {2}: summary.indexedFiles
-#: src/components/costs/CostsView.tsx
-msgid "最近 {0} 个会话 · 共 {1} 个 · {2} 个文件"
-msgstr "Latest {0} of {1} sessions · {2} files"
 
 #: src/components/Sidebar.tsx
 msgid "最近 7 天"
@@ -2619,8 +2719,6 @@ msgid "最近一次改动前"
 msgstr "Before the last change"
 
 #: src/components/Composer.tsx
-#: src/components/costs/CostsView.tsx
-#: src/components/mobile/MobileCostsView.tsx
 #: src/components/SearchPalette.tsx
 msgid "最近会话"
 msgstr "Recent sessions"
@@ -2767,8 +2865,8 @@ msgid "删除：{0}"
 msgstr "Delete: {0}"
 
 #: src/components/settings/SystemPromptsSection.tsx
-msgid "删除「{deletingName}」？已创建的对话不受影响。"
-msgstr "Delete “{deletingName}”? Existing conversations aren't affected."
+msgid "删除「{deletingName}」？已创建的会话不受影响。"
+msgstr "Delete “{deletingName}”? Existing sessions aren't affected."
 
 #: src/shortcuts/registry.ts
 msgid "删除会话"
@@ -2799,6 +2897,10 @@ msgstr "Delete prompt"
 msgid "删除环境变量 {0}"
 msgstr "Delete environment variable {0}"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "删除这一行"
+msgstr "Remove this row"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "删除这个环境变量"
 msgstr "Delete this environment variable"
@@ -2808,12 +2910,22 @@ msgstr "Delete this environment variable"
 #: src/components/RightSidebar/ChangesTab.tsx
 #: src/components/RightSidebar/FilesTab.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "刷新"
 msgstr "Refresh"
+
+#. placeholder {0}: viewLabel(activeView)
+#: src/components/extensions/ExtensionsView.tsx
+msgid "刷新 {0}"
+msgstr "Refresh {0}"
 
 #: src/components/ModelSelector.tsx
 msgid "刷新中…"
 msgstr "Refreshing…"
+
+#: src/components/extensions/useExtensionsData.ts
+msgid "刷新失败"
+msgstr "Refresh failed"
 
 #: src/components/costs/PlanUsageCard.tsx
 msgid "刷新失败："
@@ -2872,8 +2984,10 @@ msgstr "Loading verb"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/useCostsData.ts
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/ExtensionsView.tsx
-#: src/components/extensions/SkillDetail.tsx
+#: src/components/extensions/SkillContent.tsx
 #: src/components/extensions/useExtensionsData.ts
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/NetworkPanel.tsx
@@ -2930,8 +3044,17 @@ msgid "包含 trailer。空字符串表示不显示"
 msgstr "Includes the trailer. An empty string hides it"
 
 #: src/components/extensions/HooksPage.tsx
+msgid "匹配全部"
+msgstr "Matches all"
+
+#: src/components/extensions/HooksPage.tsx
 msgid "匹配器"
 msgstr "Matcher"
+
+#. placeholder {0}: hook.matcher
+#: src/components/extensions/HooksPage.tsx
+msgid "匹配器：{0}"
+msgstr "Matcher: {0}"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "协作代理如何被拉起，auto 按环境选择"
@@ -2957,14 +3080,20 @@ msgstr "A prompt cannot exceed 64 KiB"
 msgid "单次上传不能超过 20MB"
 msgstr "Uploads cannot exceed 20 MB"
 
+#: src/components/settings/CodexSection.tsx
+msgid "单次工具结果保留的 Token"
+msgstr "Tokens kept per tool result"
+
 #: src/components/Composer.tsx
 msgid "危险操作前询问"
 msgstr "Ask before risky actions"
 
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/PluginDialog.tsx
 msgid "卸载"
 msgstr "Uninstall"
 
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/PluginDialog.tsx
 msgid "卸载 {title}？"
 msgstr "Uninstall {title}?"
@@ -3017,13 +3146,23 @@ msgstr "Raw settings JSON"
 msgid "原提示词已被删除，已改用默认提示词"
 msgstr "The original prompt was deleted; using the default prompt instead"
 
+#. placeholder {0}: fallback.source
 #: src/components/NewChatView.tsx
-msgid "原目录 {fallbackSource} 不存在，已在“{name}”中新建会话。"
-msgstr "The original directory {fallbackSource} no longer exists, so this conversation starts in “{name}”."
+msgid "原目录 {0} 不存在，已在“{name}”中新建会话。"
+msgstr "The original directory {0} no longer exists, so this conversation starts in “{name}”."
+
+#. placeholder {0}: fallback.source
+#: src/components/NewChatView.tsx
+msgid "原目录 {0} 已不在项目列表中，已在“{name}”中新建会话。"
+msgstr "The original directory {0} is no longer in the project list, so this conversation starts in “{name}”."
 
 #: src/components/Sidebar.tsx
 msgid "原项目"
 msgstr "Original project"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "参数"
+msgstr "Arguments"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "反向开关，任一来源开启都会停用。与上一项冲突时以禁用为准"
@@ -3070,6 +3209,7 @@ msgstr "Send test notification"
 
 #: src/components/Composer.tsx
 #: src/components/ConfirmDialog.tsx
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/FsPicker.tsx
 #: src/components/InteractionBars.tsx
 #: src/components/MergeProjectDialog.tsx
@@ -3090,6 +3230,10 @@ msgstr "Cancel merge"
 #: src/App.tsx
 msgid "取消合并失败"
 msgstr "Could not cancel merge"
+
+#: src/components/ModelSelector.tsx
+msgid "取消固定"
+msgstr "Unpin"
 
 #: src/components/SessionMenu.tsx
 #: src/components/settings/ArchivedSection.tsx
@@ -3131,6 +3275,10 @@ msgstr "Change source"
 msgid "变更面板"
 msgstr "Changes panel"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "变量名"
+msgstr "Variable"
+
 #: src/components/preview/ImageLightbox.tsx
 msgid "另存为"
 msgstr "Save as"
@@ -3167,7 +3315,7 @@ msgstr "Only allow read paths declared by policy"
 msgid "只允许这些来源的市场"
 msgstr "Only allow marketplaces from these sources"
 
-#: src/components/ModelSelector.tsx
+#: src/utils/prompts.ts
 msgid "只发送最小系统提示"
 msgstr "Send only a minimal system prompt"
 
@@ -3181,7 +3329,7 @@ msgstr "Managed layer only; cannot be changed here."
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "只影响之后新建的会话"
-msgstr "Only affects conversations created afterwards"
+msgstr "Only affects sessions created afterwards"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "只影响终端里的 claude。Hermit 的主题在外观页设置"
@@ -3297,9 +3445,17 @@ msgstr "Background tasks"
 msgid "后台任务会显示在这里。"
 msgstr "Background tasks will appear here."
 
+#: src/i18n/server-errors.ts
+msgid "后台任务已结束，但 Claude Code 没有继续响应，重新发送即可继续"
+msgstr "Background work finished, but Claude Code did not continue. Send again to resume."
+
 #: src/components/settings/claude-code/schema.ts
 msgid "后台任务的 argv 前缀，等价于 CLAUDE_CODE_PROCESS_WRAPPER；项目与本地层不生效"
 msgstr "argv prefix for background tasks, equivalent to CLAUDE_CODE_PROCESS_WRAPPER; not applied to project or local layers"
+
+#: src/components/InteractionBars.tsx
+msgid "后台任务运行中"
+msgstr "Background tasks running"
 
 #: src/shortcuts/registry.ts
 msgid "后台任务面板"
@@ -3326,13 +3482,37 @@ msgstr "Back"
 msgid "向你提出了问题"
 msgstr "Asked you questions"
 
+#: src/components/settings/CodexSection.tsx
+msgid "启动与更新行为。"
+msgstr "Startup and update behavior."
+
+#: src/components/extensions/shared.tsx
+msgid "启动中"
+msgstr "Starting"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "启动公告"
 msgstr "Startup announcement"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "启动命令"
+msgstr "Start command"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "启动命令和服务器地址至少填一个"
+msgstr "Enter a start command or a server URL"
+
+#: src/components/settings/CodexSection.tsx
+msgid "启动时向 Codex 查询新版本"
+msgstr "Ask Codex for a new version on startup"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "启动时开启 Remote Control"
 msgstr "Start Remote Control on launch"
+
+#: src/components/settings/CodexSection.tsx
+msgid "启动时检查更新"
+msgstr "Check for updates on startup"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "启动时的记录视图"
@@ -3346,10 +3526,16 @@ msgstr "Script run at startup to produce managed settings."
 msgid "启动时阻塞直到远程托管设置拉取成功。"
 msgstr "Blocks startup until remote managed settings are fetched."
 
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/CodexPluginDetail.tsx
+#: src/components/extensions/CodexSkillDetail.tsx
+#: src/components/extensions/ExtensionRowCard.tsx
+#: src/components/extensions/ExtensionsView.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/PluginDialog.tsx
 #: src/components/extensions/PluginsPage.tsx
 #: src/components/extensions/shared.tsx
+#: src/components/extensions/SkillsPage.tsx
 msgid "启用"
 msgstr "Enable"
 
@@ -3419,6 +3605,18 @@ msgstr "Command"
 msgid "命令与技能"
 msgstr "Commands and skills"
 
+#: src/components/settings/CodexSection.tsx
+msgid "命令执行前的审批与隔离方式。"
+msgstr "Approval and isolation applied before commands run."
+
+#: src/components/settings/CodexSection.tsx
+msgid "命令执行前的确认要求"
+msgstr "Confirmation required before commands run"
+
+#: src/components/settings/CodexSection.tsx
+msgid "命令的文件系统与网络隔离"
+msgstr "Filesystem and network isolation for commands"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "命令行"
 msgstr "Command line"
@@ -3428,12 +3626,12 @@ msgid "命令输出的截断长度与 shell 行为。"
 msgstr "Command output truncation length and shell behavior."
 
 #: src/components/QuestionWizard.tsx
-msgid "和 Claude 讨论"
-msgstr "Discuss with Claude"
+msgid "和助手讨论"
+msgstr "Discuss with the assistant"
 
 #: src/components/QuestionWizard.tsx
-msgid "和 Claude 讨论这些问题"
-msgstr "Discuss these questions with Claude"
+msgid "和助手讨论这些问题"
+msgstr "Discuss these questions with the assistant"
 
 #: src/App.tsx
 msgid "回到底部"
@@ -3462,6 +3660,10 @@ msgstr "Reply language"
 #: src/components/settings/claude-code/schema.ts
 msgid "团队共享的市场来源"
 msgstr "Marketplace sources shared by the team"
+
+#: src/components/ModelSelector.tsx
+msgid "固定"
+msgstr "Pin"
 
 #: src/export/session-export.ts
 msgid "图片"
@@ -3538,6 +3740,10 @@ msgstr "Open in sidebar"
 #: src/components/message/changes.tsx
 msgid "在侧边栏查看"
 msgstr "View in sidebar"
+
+#: src/components/InteractionBars.tsx
+msgid "在别处运行中"
+msgstr "Running elsewhere"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "在原始 JSON 中编辑"
@@ -3636,6 +3842,14 @@ msgstr "View Git changes in the auxiliary sidebar"
 msgid "在辅助侧栏查看子代理和后台任务"
 msgstr "View subagents and background tasks in the auxiliary sidebar"
 
+#: src/components/extensions/PluginsPage.tsx
+msgid "在运行时的插件管理里安装后，会出现在这里。"
+msgstr "Install a plugin through the runtime's own plugin manager and it appears here."
+
+#: src/components/extensions/McpPage.tsx
+msgid "在运行时的配置中添加。"
+msgstr "Add it in the runtime's configuration."
+
 #: src/shortcuts/registry.ts
 msgid "在项目视图与最近活动之间切换"
 msgstr "Switch between the project view and recent activity"
@@ -3670,6 +3884,7 @@ msgstr "Copy code"
 msgid "复制会话 ID"
 msgstr "Copy session ID"
 
+#: src/components/extensions/HooksPage.tsx
 #: src/components/process/TaskOutput.tsx
 msgid "复制命令"
 msgstr "Copy command"
@@ -3679,6 +3894,7 @@ msgid "复制图片"
 msgstr "Copy image"
 
 #: src/App.tsx
+#: src/components/extensions/CodexSkillDetail.tsx
 #: src/components/extensions/PluginDialog.tsx
 #: src/components/extensions/SkillDetail.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
@@ -3695,6 +3911,7 @@ msgstr "Couldn't copy. Text selected."
 msgid "复制表格"
 msgstr "Copy table"
 
+#: src/components/extensions/CodexSkillDetail.tsx
 #: src/components/extensions/SkillDetail.tsx
 #: src/components/FileLinkMenu.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
@@ -3755,6 +3972,10 @@ msgstr "Failed"
 #: src/export/SessionExportDocument.tsx
 msgid "失败，退出码 {exitCode}"
 msgstr "Failed, exit code {exitCode}"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "头名称"
+msgstr "Header"
 
 #: src/components/settings/AppearanceSection.tsx
 msgid "奶油陶土"
@@ -3864,6 +4085,10 @@ msgstr "Completion notifications"
 msgid "完整工具输出"
 msgstr "Full tool output"
 
+#: src/components/ApprovalCards.tsx
+msgid "实施计划"
+msgstr "Implement plan"
+
 #: src/components/ContextRing.tsx
 msgid "实时用量"
 msgstr "Live usage"
@@ -3872,11 +4097,18 @@ msgstr "Live usage"
 msgid "实时输出"
 msgstr "Live output"
 
+#: src/components/settings/CodexSection.tsx
+msgid "审批策略"
+msgstr "Approval policy"
+
+#: src/components/settings/CodexSection.tsx
+msgid "审查模型"
+msgstr "Review model"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "Corresponds to /output-style, such as Explanatory or Learning"
 
-#: src/components/mobile/MobileShell.tsx
 #: src/components/settings/GeneralSection.tsx
 msgid "对话"
 msgstr "Conversation"
@@ -3976,6 +4208,10 @@ msgstr "Which assistant replies stay visible after work steps fold"
 msgid "工作流"
 msgstr "Workflow"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "工作目录"
+msgstr "Working directory"
+
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "工具"
 msgstr "Tools"
@@ -3993,6 +4229,10 @@ msgstr "Tool usage"
 #: src/export/SessionExportDocument.tsx
 msgid "工具图片"
 msgstr "Tool image"
+
+#: src/components/settings/CodexSection.tsx
+msgid "工具输出上限"
+msgstr "Tool output limit"
 
 #: src/export/session-export.ts
 msgid "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
@@ -4026,6 +4266,11 @@ msgstr "Forked from this reply"
 msgid "已从这条消息重新生成"
 msgstr "Regenerated from this message"
 
+#: src/components/extensions/useExtensionsData.ts
+#: src/components/settings/CodexSection.tsx
+msgid "已保存"
+msgstr "Saved"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "已保存，重启 pnpm dev 后生效；重开窗口不算重启。"
 msgstr "Saved; restart pnpm dev to apply. Reopening the window does not restart the server."
@@ -4037,6 +4282,7 @@ msgid "已停止"
 msgstr "Stopped"
 
 #: src/components/extensions/HooksPage.tsx
+#: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已停用"
 msgstr "Disabled"
@@ -4049,26 +4295,30 @@ msgstr "Written to the native settings.json"
 msgid "已写入文件"
 msgstr "Wrote files"
 
+#: src/components/settings/CodexSection.tsx
+msgid "已写入用户配置，但有更高层的配置覆盖了它们。"
+msgstr "Written to the user configuration, but a higher layer overrides them."
+
 #: src/App.tsx
 msgid "已切换为手动排序（所有项目）"
 msgstr "Switched to manual sorting (all projects)"
+
+#: src/App.tsx
+#: src/components/ModelSelector.tsx
+msgid "已创建会话不能切换系统提示词"
+msgstr "A created session cannot switch its system prompt"
+
+#: src/components/ModelSelector.tsx
+msgid "已创建会话不能切换运行时"
+msgstr "A created session cannot switch runtimes"
 
 #: src/App.tsx
 msgid "已创建分叉会话"
 msgstr "Forked session created"
 
 #: src/App.tsx
-msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原对话的提示词"
-msgstr "Forked the conversation, but the prompt binding was not written; the new session may keep the original conversation's prompt"
-
-#: src/components/ModelSelector.tsx
-msgid "已创建对话不能切换"
-msgstr "A created conversation cannot switch"
-
-#: src/App.tsx
-#: src/components/ModelSelector.tsx
-msgid "已创建对话不能切换系统提示词"
-msgstr "A created conversation cannot switch its system prompt"
+msgid "已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词"
+msgstr "Created a forked session, but its prompt binding was not written; the new session may keep the original session's prompt."
 
 #: src/utils/processActivity.ts
 msgid "已协调子代理"
@@ -4079,6 +4329,7 @@ msgid "已卸载"
 msgstr "Uninstalled"
 
 #: src/App.tsx
+#: src/components/extensions/shared.tsx
 #: src/components/Message.tsx
 #: src/components/QuestionReview.tsx
 msgid "已取消"
@@ -4108,6 +4359,7 @@ msgid "已合并的项目"
 msgstr "Merged projects"
 
 #: src/components/extensions/HooksPage.tsx
+#: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已启用"
 msgstr "Enabled"
@@ -4124,6 +4376,7 @@ msgstr "Shown in the file manager"
 msgid "已在文件资源管理器中显示"
 msgstr "Shown in File Explorer"
 
+#: src/components/extensions/HooksPage.tsx
 #: src/components/Markdown.tsx
 #: src/components/Message.tsx
 #: src/components/remote/CopyAction.tsx
@@ -4146,6 +4399,7 @@ msgstr "Session ID copied"
 msgid "已复制命令"
 msgstr "Command copied"
 
+#: src/components/extensions/CodexSkillDetail.tsx
 #: src/components/extensions/PluginDialog.tsx
 #: src/components/extensions/SkillDetail.tsx
 msgid "已复制路径"
@@ -4154,6 +4408,10 @@ msgstr "Path copied"
 #: src/components/process/TaskOutput.tsx
 msgid "已复制输出"
 msgstr "Output copied"
+
+#: src/components/ModelSelector.tsx
+msgid "已失效"
+msgstr "Unavailable"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "已存在"
@@ -4320,6 +4578,7 @@ msgstr "Ran workflows"
 msgid "已运行时长"
 msgstr "Elapsed time"
 
+#: src/components/extensions/shared.tsx
 #: src/components/remote/PairingDialog.tsx
 #: src/components/remote/PhonePanel.tsx
 #: src/PairPage.tsx
@@ -4339,9 +4598,17 @@ msgstr "Paired “{0}”"
 msgid "已配对设备"
 msgstr "Paired devices"
 
+#: src/components/extensions/useExtensionsData.ts
+msgid "已重新加载 MCP 配置"
+msgstr "MCP configuration reloaded"
+
 #: src/components/costs/PlanUsageCard.tsx
 msgid "已重置"
 msgstr "Reset"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "已隐藏，保持占位符则不修改"
+msgstr "Hidden; keep the placeholder to leave it unchanged"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "市场白名单"
@@ -4364,6 +4631,12 @@ msgstr "Common"
 #: src/components/mobile/MobileCostsView.tsx
 msgid "平均 {0} / 会话"
 msgstr "{0} per session"
+
+#: src/components/extensions/CodexPluginDetail.tsx
+#: src/components/settings/CodexSection.tsx
+#: src/components/settings/SettingsView.tsx
+msgid "应用"
+msgstr "App"
 
 #: src/components/settings/AboutSection.tsx
 msgid "应用更新"
@@ -4412,6 +4685,10 @@ msgstr "Start"
 #: src/App.tsx
 msgid "开始使用"
 msgstr "Get started"
+
+#: src/components/settings/CodexSection.tsx
+msgid "开源模型供应商"
+msgstr "Open-source model provider"
 
 #: src/components/Composer.tsx
 msgid "引用"
@@ -4472,6 +4749,14 @@ msgstr "A side question is already running in this session"
 msgid "当前会话已被删除"
 msgstr "The current session was deleted"
 
+#: src/i18n/server-errors.ts
+msgid "当前会话有侧边提问正在进行，请稍候"
+msgstr "A side question is running in this session. Please wait."
+
+#: src/i18n/server-errors.ts
+msgid "当前会话的运行时不支持此操作"
+msgstr "This session's runtime does not support this action"
+
 #: src/components/Composer.tsx
 msgid "当前位置"
 msgstr "Breadcrumb"
@@ -4488,11 +4773,6 @@ msgstr "Using the default (enabled)"
 msgid "当前只允许本机访问"
 msgstr "Only local access is allowed"
 
-#. placeholder {0}: effortName(effectiveEffort)
-#: src/components/ModelSelector.tsx
-msgid "当前实际按 {0} 运行"
-msgstr "Currently running at {0}"
-
 #: src/components/settings/NotificationsSection.tsx
 msgid "当前平台没有系统通知，只能测试提示音。"
 msgstr "This platform has no system notifications; only the sound can be tested."
@@ -4508,10 +4788,6 @@ msgstr "Current data directory"
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"
 msgstr "This build does not receive automatic updates."
-
-#: src/components/ModelSelector.tsx
-msgid "当前模型未报告档位；提供方可能映射、忽略或拒绝"
-msgstr "This model does not report effort levels; the provider may map, ignore, or reject them"
 
 #: src/components/Composer.tsx
 msgid "当前没有可用命令"
@@ -4549,17 +4825,6 @@ msgstr "Controlled by project settings"
 msgid "当前视图无法填入输入框"
 msgstr "Can't fill the input in the current view"
 
-#. placeholder {0}: effortName(effort)
-#: src/components/ModelSelector.tsx
-msgid "当前选择 {0}，当前模型不支持"
-msgstr "{0} is selected, but this model does not support it"
-
-#. placeholder {0}: effortName(effort)
-#. placeholder {1}: effortName(effortPreview)
-#: src/components/ModelSelector.tsx
-msgid "当前选择 {0}，当前模型不支持；预计按 {1} 运行"
-msgstr "{0} is selected, but this model does not support it; it will likely run at {1}"
-
 #: src/components/RightSidebar/ChangesTab.tsx
 msgid "当前项目不是 git 仓库"
 msgstr "This project isn't a git repository"
@@ -4585,12 +4850,20 @@ msgid "待处理会话尚未出现在列表中，稍后再试"
 msgstr "The pending session isn't in the list yet. Try again later."
 
 #: src/components/ApprovalCards.tsx
+msgid "待实施"
+msgstr "Ready"
+
+#: src/components/ApprovalCards.tsx
 msgid "待批准"
 msgstr "Awaiting approval"
 
 #: src/components/settings/AboutSection.tsx
 msgid "待重启"
 msgstr "Restart pending"
+
+#: src/components/extensions/McpPage.tsx
+msgid "待重新加载"
+msgstr "Reload to apply"
 
 #: src/components/settings/SettingsView.tsx
 msgid "快捷键"
@@ -4636,6 +4909,10 @@ msgstr "Thinking: {text}"
 #: src/components/RightSidebar/SideChatTab.tsx
 msgid "思考中…"
 msgstr "Thinking…"
+
+#: src/components/settings/CodexSection.tsx
+msgid "思考过程摘要的详细程度"
+msgstr "Detail level of reasoning summaries"
 
 #: src/components/PermissionCards.tsx
 msgid "总是允许"
@@ -4688,6 +4965,11 @@ msgstr "Defaults to bash on all platforms."
 #: src/components/settings/claude-code/schema.ts
 msgid "所有提交必须使用公司邮箱"
 msgstr "All commits must use your company email"
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "所有来源"
+msgstr "All sources"
 
 #: src/components/ShortcutHelpDialog.tsx
 msgid "所有绑定都能在设置里改。改动同步到每一台设备。"
@@ -4854,6 +5136,7 @@ msgstr "Subagent not found"
 msgid "找不到这条原始记录"
 msgstr "Raw record not found"
 
+#: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/shared.tsx
 #: src/utils/tools.ts
 msgid "技能"
@@ -4877,8 +5160,8 @@ msgid "技能描述长度上限"
 msgstr "Skill description length limit"
 
 #: src/components/extensions/SkillsPage.tsx
-msgid "技能放在 ~/.claude/skills 或项目的 .claude/skills 中。"
-msgstr "Skills live in ~/.claude/skills or a project's .claude/skills."
+msgid "技能放在运行时的技能目录或项目的技能目录中。"
+msgstr "Skills live in the runtime's skill directory or the project's skill directory."
 
 #: src/components/extensions/shared.tsx
 msgid "技能目录"
@@ -4895,6 +5178,10 @@ msgstr "Put the cursor back in the composer"
 #: src/shortcuts/registry.ts
 msgid "把当前会话标记为未读"
 msgstr "Mark this session as unread"
+
+#: src/components/settings/CodexSection.tsx
+msgid "把环境信息一并发送给模型"
+msgstr "Include environment information with requests"
 
 #: src/shortcuts/registry.ts
 msgid "把辅助侧栏铺满窗口，再按一次回到分栏"
@@ -5006,6 +5293,10 @@ msgstr "Get another"
 msgid "换一个关键词，或直接编辑原始 JSON。"
 msgstr "Try another keyword, or edit the raw JSON."
 
+#: src/components/settings/CodexSection.tsx
+msgid "换一个关键词试试。"
+msgstr "Try another keyword."
+
 #: src/components/Sidebar.tsx
 #: src/components/SidebarMenu.tsx
 msgid "排序与分区"
@@ -5044,12 +5335,17 @@ msgid "接收会话 JSON 并输出一行状态。type 会自动写成 command"
 msgstr "Receives session JSON and prints one status line. type is always written as command."
 
 #: src/components/settings/claude-code/schema.ts
+#: src/components/settings/CodexSection.tsx
 msgid "推理强度"
 msgstr "Effort"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "推理强度上限"
 msgstr "Maximum effort"
+
+#: src/components/settings/CodexSection.tsx
+msgid "推理摘要"
+msgstr "Reasoning summary"
 
 #: src/components/ModelSelector.tsx
 msgid "推理等级"
@@ -5129,8 +5425,8 @@ msgid "提示词库已损坏，已暂停编辑"
 msgstr "Prompt library is corrupt; editing is paused"
 
 #: src/App.tsx
-msgid "提示词库已损坏，新会话默认已改用 Claude Code 默认提示词"
-msgstr "The prompt library is corrupt; new conversations now use Claude Code's default prompt"
+msgid "提示词库已损坏，新会话已改用内置默认提示词"
+msgstr "The prompt library is corrupted; new sessions now use the built-in default prompt."
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "提示词库已损坏，编辑已暂停。修复 system-prompts.json 后重启。"
@@ -5185,6 +5481,10 @@ msgstr "Plugin ID"
 msgid "插件信任提示文案"
 msgstr "Plugin trust message"
 
+#: src/i18n/server-errors.ts
+msgid "插件图标不存在"
+msgstr "Plugin icon not found"
+
 #: src/components/extensions/SkillDetail.tsx
 msgid "插件技能由插件整体启停。"
 msgstr "Plugin skills are enabled and disabled with the plugin."
@@ -5193,6 +5493,7 @@ msgstr "Plugin skills are enabled and disabled with the plugin."
 msgid "插件配置"
 msgstr "Plugin config"
 
+#: src/components/extensions/ExtensionsView.tsx
 #: src/utils/tools.ts
 msgid "搜索"
 msgstr "Search"
@@ -5200,6 +5501,10 @@ msgstr "Search"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "搜索 Claude Code 设置"
 msgstr "Search Claude Code settings"
+
+#: src/components/settings/CodexSection.tsx
+msgid "搜索 Codex 设置"
+msgstr "Search Codex settings"
 
 #: src/components/extensions/shared.tsx
 msgid "搜索 Hooks"
@@ -5230,6 +5535,10 @@ msgstr "Search titles and content across all sessions…"
 msgid "搜索所有会话的标题和对话内容"
 msgstr "Search titles and conversation content across all sessions"
 
+#: src/components/extensions/ExtensionsView.tsx
+msgid "搜索扩展"
+msgstr "Search extensions"
+
 #: src/components/extensions/shared.tsx
 msgid "搜索技能"
 msgstr "Search skills"
@@ -5251,6 +5560,7 @@ msgid "搜索覆盖全部设置。"
 msgstr "Search covers all settings."
 
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "搜索设置"
 msgstr "Search settings"
 
@@ -5261,6 +5571,10 @@ msgstr "Undo"
 #: src/components/settings/claude-code/schema.ts
 msgid "支持 ~/ 前缀。默认为 ~/.claude/projects/<项目>/memory/"
 msgstr "Supports a ~/ prefix. Defaults to ~/.claude/projects/<project>/memory/"
+
+#: src/components/settings/CodexSection.tsx
+msgid "支持 effort 的模型生效"
+msgstr "Applies to models that support effort"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "支持 effort 的模型生效；会话内的推理等级选择不会改写这里"
@@ -5347,6 +5661,10 @@ msgstr "Number shortcuts"
 msgid "数字快捷键目标"
 msgstr "Number shortcut target"
 
+#: src/components/settings/SettingsView.tsx
+msgid "数据"
+msgstr "Data"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "数据目录由 HERMIT_DATA_DIR 指定，此开关不生效。"
 msgstr "HERMIT_DATA_DIR sets the data directory; this switch has no effect."
@@ -5385,6 +5703,14 @@ msgstr "The file contains comments or trailing commas, so Claude Code ignores it
 msgid "文件和会话"
 msgstr "Files and sessions"
 
+#: src/components/settings/CodexSection.tsx
+msgid "文件尚未创建"
+msgstr "File not created yet"
+
+#: src/components/settings/CodexSection.tsx
+msgid "文件已存在"
+msgstr "File exists"
+
 #: src/components/FileLinkMenu.tsx
 msgid "文件操作"
 msgstr "File actions"
@@ -5406,6 +5732,7 @@ msgstr "File checkpoints"
 msgid "文件超过 1 MB，只显示前 1 MB"
 msgstr "File is over 1 MB. Only the first 1 MB is shown."
 
+#: src/components/extensions/CodexSkillDetail.tsx
 #: src/components/extensions/SkillDetail.tsx
 msgid "文件较长，只显示前 512 KB。"
 msgstr "The file is long; only the first 512 KB is shown."
@@ -5427,28 +5754,16 @@ msgid "文件预览"
 msgstr "File preview"
 
 #: src/App.tsx
-msgid "新会话"
-msgstr "New session"
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "新会话默认"
-msgstr "New conversation default"
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "新会话默认系统提示词"
-msgstr "Default system prompt for new conversations"
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "新建"
-msgstr "New"
-
-#: src/App.tsx
 #: src/components/layout/WorkspaceHeader.tsx
 #: src/components/Sidebar.tsx
 #: src/components/SidebarBlankMenu.tsx
 #: src/shortcuts/registry.ts
-msgid "新建会话"
+msgid "新会话"
 msgstr "New session"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "新建"
+msgstr "New"
 
 #: src/components/Sidebar.tsx
 msgid "新建会话或添加项目"
@@ -5502,6 +5817,10 @@ msgstr "Invalid run ID"
 msgid "无法修改扩展"
 msgstr "Could not update the extension"
 
+#: src/i18n/server-errors.ts
+msgid "无法写入配置"
+msgstr "Could not write the configuration"
+
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "无法加载状态"
 msgstr "Couldn't load status"
@@ -5525,6 +5844,10 @@ msgstr "Couldn't load device list: "
 #: src/i18n/server-errors.ts
 msgid "无法卸载插件"
 msgstr "Could not uninstall the plugin"
+
+#: src/components/Composer.tsx
+msgid "无法引用该路径"
+msgstr "Cannot reference this path"
 
 #: src/i18n/server-errors.ts
 msgid "无法打开或定位文件"
@@ -5558,13 +5881,26 @@ msgstr "Couldn't generate a pairing code"
 msgid "无法解析订阅额度数据"
 msgstr "Couldn't parse subscription usage data"
 
+#. placeholder {0}: backendName(selected)
+#: src/components/extensions/ExtensionsView.tsx
+msgid "无法读取 {0} 的扩展"
+msgstr "Could not read {0} extensions"
+
 #: src/components/message/blocks.tsx
 msgid "无法读取原始记录"
 msgstr "Couldn’t read the raw record"
 
 #: src/i18n/server-errors.ts
+msgid "无法读取扩展"
+msgstr "Could not read extensions"
+
+#: src/i18n/server-errors.ts
 msgid "无法读取技能文件"
 msgstr "Could not read the skill file"
+
+#: src/i18n/server-errors.ts
+msgid "无法读取插件详情"
+msgstr "Couldn't read plugin details"
 
 #: src/i18n/server-errors.ts
 msgid "无法读取目录"
@@ -5578,10 +5914,18 @@ msgstr "Could not read usage data"
 msgid "无法连接更新服务器，请检查网络。"
 msgstr "Can't reach the update server. Check your connection."
 
+#: src/i18n/server-errors.ts
+msgid "无法重新加载 MCP 配置"
+msgstr "Could not reload the MCP configuration"
+
 #. placeholder {0}: (file.size / 1024).toFixed(1)
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "无法预览二进制文件（{0} KB）"
 msgstr "Can't preview binary files ({0} KB)"
+
+#: src/components/extensions/shared.tsx
+msgid "无需认证"
+msgstr "No authentication"
 
 #: src/components/QuestionWizard.tsx
 msgid "无预览"
@@ -5627,9 +5971,22 @@ msgstr "Light or dark"
 msgid "昨天"
 msgstr "Yesterday"
 
+#: src/components/settings/CodexSection.tsx
+msgid "是否允许模型搜索网页"
+msgstr "Allow the model to search the web"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "显示"
 msgstr "Show"
+
+#: src/components/extensions/PluginsPage.tsx
+#: src/components/extensions/SkillsPage.tsx
+msgid "显示上次读取的结果，刷新失败。"
+msgstr "Showing the last result; refresh failed."
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "显示为 [redacted] 的值保持原样；删除该行才会移除它。"
+msgstr "Values shown as [redacted] stay unchanged; delete the row to remove one."
 
 #: src/components/Sidebar.tsx
 msgid "显示全部"
@@ -5638,10 +5995,6 @@ msgstr "Show all"
 #: src/components/settings/claude-code/schema.ts
 msgid "显示思考摘要"
 msgstr "Show thinking summaries"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "显示所有 Claude Code 项目"
-msgstr "Show all Claude Code projects"
 
 #: src/components/message/blocks.tsx
 #: src/components/SearchPalette.tsx
@@ -5656,6 +6009,10 @@ msgstr "Show more ({hiddenQueue})"
 #: src/components/settings/claude-code/schema.ts
 msgid "显示消息时间戳"
 msgstr "Show message timestamps"
+
+#: src/components/settings/GeneralSection.tsx
+msgid "显示自动发现的项目"
+msgstr "Show automatically discovered projects"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "显示轮次耗时"
@@ -5706,9 +6063,9 @@ msgstr "No sessions"
 msgid "暂无会话数据"
 msgstr "No session data"
 
-#: src/components/extensions/HooksPage.tsx
-msgid "暂无匹配的 Hooks"
-msgstr "No matching Hooks"
+#: src/components/extensions/ExtensionsView.tsx
+msgid "暂无内容"
+msgstr "No content yet"
 
 #: src/components/extensions/McpPage.tsx
 msgid "暂无匹配的 MCP 服务器"
@@ -5735,6 +6092,7 @@ msgid "暂无匹配的模型"
 msgstr "No matching models"
 
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "暂无匹配的设置项"
 msgstr "No matching settings"
 
@@ -5821,10 +6179,6 @@ msgid "暂无进行中的窗口"
 msgstr "No window in progress"
 
 #: src/components/Sidebar.tsx
-msgid "暂无项目，点上方文件夹图标添加"
-msgstr "No projects. Click the folder icon above to add one."
-
-#: src/components/Sidebar.tsx
 msgid "暂无项目，点右上角 + 添加"
 msgstr "No projects. Click + in the top right to add one."
 
@@ -5833,9 +6187,10 @@ msgstr "No projects. Click + in the top right to add one."
 msgid "暂无项目数据"
 msgstr "No project data"
 
+#. placeholder {0}: backendName(capabilitiesBackend)
 #: src/App.tsx
-msgid "暂时无法获取模型列表，请检查 Claude Code 是否可用"
-msgstr "Can't get the model list right now. Check that Claude Code is available."
+msgid "暂时无法获取模型列表，请检查 {0} 是否可用"
+msgstr "Can't get the model list right now. Check that {0} is available."
 
 #: src/i18n/server-errors.ts
 msgid "暂时读不到推理等级状态，请稍后重试"
@@ -5893,12 +6248,8 @@ msgid "更新文件校验失败，请重试。"
 msgstr "The update file failed verification. Try again."
 
 #: src/App.tsx
-msgid "更早的消息已被 Claude Code 在压缩时删除，无法显示"
-msgstr "Earlier messages were removed by Claude Code during compaction and can't be shown."
-
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "替换 Claude Code 的默认系统提示词，需自行包含工具与行为说明。"
-msgstr "Replaces Claude Code's default system prompt; include your own tool and behavior instructions."
+msgid "更早的消息已被运行时在压缩时删除，无法显示"
+msgstr "Earlier messages were removed by the runtime during compaction and can't be shown."
 
 #: src/PairPage.tsx
 msgid "替换并连接"
@@ -5907,6 +6258,20 @@ msgstr "Replace and connect"
 #: src/components/settings/claude-code/schema.ts
 msgid "替换或补充 spinner 提示"
 msgstr "Replace or add spinner tips"
+
+#: src/components/settings/SystemPromptsSection.tsx
+msgid "替换运行时的默认系统提示词，需自行包含工具与行为说明。"
+msgstr "Replaces the runtime's default system prompt; include the tool and behavior instructions yourself."
+
+#. placeholder {0}: view.issues.length
+#: src/components/extensions/SkillsPage.tsx
+msgid "有 {0} 个技能文件未能加载："
+msgstr "{0} skill files could not be loaded:"
+
+#. placeholder {0}: view.issues.length
+#: src/components/extensions/PluginsPage.tsx
+msgid "有 {0} 个插件市场未能加载："
+msgstr "{0} plugin marketplaces could not be loaded:"
 
 #: src/i18n/server-errors.ts
 msgid "有多个同名文件，请用完整路径"
@@ -5930,12 +6295,17 @@ msgid "服务只监听本机"
 msgstr "The server only listens on localhost"
 
 #: src/components/costs/options.ts
+#: src/components/extensions/shared.tsx
 msgid "服务器"
 msgstr "Server"
 
 #: src/i18n/server-errors.ts
 msgid "服务器内部错误"
 msgstr "Internal server error"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "服务器地址"
+msgstr "Server URL"
 
 #: src/i18n/server-errors.ts
 msgid "服务正在关闭，无法新建终端"
@@ -5948,6 +6318,14 @@ msgstr "Model used by the server-side advisor tool. Leave empty to disable."
 #: src/components/settings/claude-code/schema.ts
 msgid "服务端、MDM 与 managed-settings.json 的叠加方式"
 msgstr "How server, MDM, and managed-settings.json layers combine"
+
+#: src/components/settings/CodexSection.tsx
+msgid "服务等级"
+msgstr "Service tier"
+
+#: src/components/extensions/shared.tsx
+msgid "未启动"
+msgstr "Not started"
 
 #: src/components/costs/tables.tsx
 #: src/components/SearchPalette.tsx
@@ -5968,6 +6346,10 @@ msgstr "Untitled prompt"
 #: src/utils/questionReply.ts
 msgid "未回答"
 msgstr "Unanswered"
+
+#: src/components/ModelSelector.tsx
+msgid "未固定"
+msgstr "Not fixed"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "未安装"
@@ -5996,9 +6378,17 @@ msgstr "Unpriced model details"
 msgid "未开启"
 msgstr "Off"
 
+#: src/components/settings/CodexSection.tsx
+msgid "未归类的可编辑项。"
+msgstr "Editable keys not covered above."
+
 #: src/i18n/server-errors.ts
 msgid "未授权，请重新配对"
 msgstr "Not authorized. Pair this device again"
+
+#: src/components/extensions/McpPage.tsx
+msgid "未提供地址"
+msgstr "No address provided"
 
 #: src/components/costs/rank.tsx
 msgid "未标注模型"
@@ -6008,12 +6398,20 @@ msgstr "Unlabeled model"
 msgid "未添加项目"
 msgstr "Not added"
 
+#: src/components/extensions/shared.tsx
+msgid "未登录"
+msgstr "Not signed in"
+
 #: src/components/ContextRing.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/export/session-export.ts
 #: src/export/SessionExportDocument.tsx
 msgid "未知"
 msgstr "Unknown"
+
+#: src/components/extensions/McpPage.tsx
+msgid "未知传输"
+msgstr "Unknown transport"
 
 #: src/i18n/server-errors.ts
 msgid "未知的扩展类型"
@@ -6024,8 +6422,16 @@ msgid "未知的推理等级"
 msgstr "Unknown effort level"
 
 #: src/i18n/server-errors.ts
-msgid "未知的权限模式"
-msgstr "Unknown permission mode"
+msgid "未知的费用来源"
+msgstr "Unknown usage source"
+
+#: src/i18n/server-errors.ts
+msgid "未知的运行时"
+msgstr "Unknown runtime"
+
+#: src/components/extensions/shared.tsx
+msgid "未知认证"
+msgstr "Unknown auth"
 
 #: src/components/remote/device-format.ts
 msgid "未知设备"
@@ -6040,8 +6446,13 @@ msgstr "Unbound"
 msgid "未能用 Claude Code 校验这处改动，请确认值合法"
 msgstr "Could not verify this change with Claude Code. Check that the values are valid."
 
+#: src/components/ModelSelector.tsx
+msgid "未记录"
+msgstr "Not recorded"
+
 #: src/components/settings/claude-code/fields.tsx
 #: src/components/settings/claude-code/values.ts
+#: src/components/settings/switch-defaults.ts
 msgid "未设置"
 msgstr "Not set"
 
@@ -6065,10 +6476,15 @@ msgstr "Not set (follows account)"
 msgid "未设置时使用 Claude Code 原生默认；打开或关闭会写入当前范围。"
 msgstr "Uses Claude Code's native default while unset; toggling writes it to the current scope."
 
+#: src/components/settings/switch-defaults.ts
+msgid "未设置时由账号决定；点击会显式开启，写入当前范围。"
+msgstr "When unset, the account decides; clicking turns it on explicitly and writes it to the current scope."
+
 #: src/components/Sidebar.tsx
 msgid "未读"
 msgstr "Unread"
 
+#: src/components/extensions/shared.tsx
 #: src/components/remote/NetworkPanel.tsx
 msgid "未连接"
 msgstr "Not connected"
@@ -6100,6 +6516,15 @@ msgstr "Always allow for this session"
 msgid "本地"
 msgstr "Local"
 
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/McpPage.tsx
+msgid "本地命令"
+msgstr "Local command"
+
+#: src/components/settings/CodexSection.tsx
+msgid "本地或自建 provider 的名称"
+msgstr "Name of a local or self-hosted provider"
+
 #: src/components/extensions/shared.tsx
 msgid "本地插件"
 msgstr "Local plugin"
@@ -6125,6 +6550,10 @@ msgstr "The local token cannot be revoked, only rotated"
 #: src/components/extensions/shared.tsx
 msgid "本机安装"
 msgstr "Local install"
+
+#: src/components/ModelSelector.tsx
+msgid "本机未安装，无法新建会话"
+msgstr "Not installed on this machine, so a session can't be created"
 
 #: src/components/remote/device-format.ts
 msgid "本机浏览器"
@@ -6166,6 +6595,10 @@ msgstr "Note"
 msgid "权限"
 msgstr "Permissions"
 
+#: src/components/settings/CodexSection.tsx
+msgid "权限与沙盒"
+msgstr "Permissions & sandbox"
+
 #: src/i18n/server-errors.ts
 msgid "权限模式没有生效"
 msgstr "The permission mode did not take effect"
@@ -6182,13 +6615,16 @@ msgstr "Push to your phone when a permission request or question is pending."
 msgid "来源不在白名单"
 msgstr "Source not in allowlist"
 
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "来源筛选"
+msgstr "Source filter"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "来自{sourceLabel}设置"
 msgstr "From {sourceLabel} settings"
 
-#: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/shared.tsx
-#: src/components/extensions/SkillsPage.tsx
 msgid "来自插件"
 msgstr "From plugin"
 
@@ -6220,26 +6656,14 @@ msgstr "While the find bar is open, jump to the next match"
 msgid "查看"
 msgstr "View"
 
-#. placeholder {0}: skill.name
+#: src/components/extensions/ExtensionRowCard.tsx
 #: src/components/extensions/SkillsPage.tsx
-msgid "查看 {0} 详情"
-msgstr "View {0} details"
-
-#: src/components/extensions/PluginsPage.tsx
 msgid "查看 {title} 详情"
 msgstr "View {title} details"
 
-#: src/components/extensions/shared.tsx
-msgid "查看为 Claude Code 提供外部工具的服务器。"
-msgstr "See the MCP servers that give Claude Code external tools."
-
-#: src/components/extensions/shared.tsx
-msgid "查看全局、插件与各项目的 Hooks。"
-msgstr "View Hooks from global, plugins and each project."
-
-#: src/components/extensions/shared.tsx
-msgid "查看全局、插件与各项目的技能。"
-msgstr "View skills from global, plugins and each project."
+#: src/components/settings/CodexSection.tsx
+msgid "查看 Codex 运行时的配置，并修改下面这些常用项。"
+msgstr "View the Codex runtime configuration and edit these common settings."
 
 #: src/shortcuts/registry.ts
 msgid "查看全部快捷键与当前绑定"
@@ -6264,6 +6688,10 @@ msgstr "View notices"
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "查看大图"
 msgstr "View full size"
+
+#: src/components/extensions/HooksPage.tsx
+msgid "查看完整命令"
+msgstr "View full command"
 
 #: src/components/process/ActivityRow.tsx
 msgid "查看完整对话"
@@ -6353,6 +6781,10 @@ msgstr "Model: "
 msgid "模型不会自动调用，只在你输入 /名称时使用"
 msgstr "The model won't invoke it automatically. It's only used when you type /name"
 
+#: src/components/ModelSelector.tsx
+msgid "模型不可用"
+msgstr "Model unavailable"
+
 #: src/i18n/server-errors.ts
 msgid "模型不能为空"
 msgstr "The model cannot be empty"
@@ -6361,17 +6793,41 @@ msgstr "The model cannot be empty"
 msgid "模型与思考"
 msgstr "Model and thinking"
 
+#: src/components/settings/CodexSection.tsx
+msgid "模型与推理"
+msgstr "Model & reasoning"
+
+#: src/components/ModelSelector.tsx
+msgid "模型与推理等级"
+msgstr "Model and effort"
+
+#: src/components/settings/CodexSection.tsx
+msgid "模型供应商"
+msgstr "Model provider"
+
 #: src/components/extensions/shared.tsx
 msgid "模型可以自动调用，也可以输入 /名称使用"
 msgstr "The model can invoke it automatically, or you can type /name"
+
+#: src/components/settings/CodexSection.tsx
+msgid "模型可用的 Token 上限"
+msgstr "Token limit available to the model"
 
 #: src/utils/processActivity.ts
 msgid "模型回复中"
 msgstr "Replying"
 
+#: src/components/settings/CodexSection.tsx
+msgid "模型回答的篇幅"
+msgstr "Verbosity of model answers"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "模型提议目标"
 msgstr "Model-proposed goals"
+
+#: src/components/settings/CodexSection.tsx
+msgid "模型请求使用的 provider"
+msgstr "Provider used for model requests"
 
 #. placeholder {0}: state.percent ?? 0
 #: src/i18n/desktop-update.ts
@@ -6395,11 +6851,12 @@ msgstr "Writing files"
 msgid "正在刷新…"
 msgstr "Refreshing…"
 
+#. placeholder {0}: viewLabel(activeView)
 #: src/components/extensions/ExtensionsView.tsx
-msgid "正在加载 Claude Code 配置…"
-msgstr "Loading Claude Code config…"
+msgid "正在加载 {0}…"
+msgstr "Loading {0}…"
 
-#: src/components/extensions/SkillDetail.tsx
+#: src/components/extensions/SkillContent.tsx
 msgid "正在加载 SKILL.md…"
 msgstr "Loading SKILL.md…"
 
@@ -6412,6 +6869,14 @@ msgstr "Loading…"
 #: src/components/settings/ArchivedSection.tsx
 msgid "正在加载会话…"
 msgstr "Loading sessions…"
+
+#: src/components/extensions/ExtensionsView.tsx
+msgid "正在加载扩展…"
+msgstr "Loading extensions…"
+
+#: src/components/extensions/CodexPluginDetail.tsx
+msgid "正在加载插件详情…"
+msgstr "Loading plugin details…"
 
 #: src/App.tsx
 msgid "正在加载更早的消息…"
@@ -6433,6 +6898,10 @@ msgstr "Merging global, project, and local settings."
 msgid "正在回复"
 msgstr "Replying"
 
+#: src/components/ApprovalCards.tsx
+msgid "正在实施…"
+msgstr "Implementing…"
+
 #: src/App.tsx
 msgid "正在导出 HTML…"
 msgstr "Exporting HTML…"
@@ -6446,6 +6915,10 @@ msgstr "Exporting Markdown…"
 #: src/utils/tools.ts
 msgid "正在思考"
 msgstr "Thinking"
+
+#: src/components/QuestionWizard.tsx
+msgid "正在提问"
+msgstr "Asking a question"
 
 #: src/components/SearchPalette.tsx
 msgid "正在搜索…"
@@ -6508,6 +6981,14 @@ msgstr "Finishing the content index…"
 #: src/utils/processActivity.ts
 msgid "正在访问网页"
 msgstr "Visiting pages"
+
+#: src/components/settings/CodexSection.tsx
+msgid "正在读取 Codex 配置…"
+msgstr "Reading Codex configuration…"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "正在读取 MCP 配置…"
+msgstr "Reading MCP configuration…"
 
 #: src/utils/processActivity.ts
 msgid "正在读取文件"
@@ -6629,6 +7110,14 @@ msgstr "One per line: anthropic / bedrock / vertex / foundry / anthropicAws / ma
 #: src/components/settings/claude-code/schema.ts
 msgid "每行一个别名或模型 ID，优先于白名单。"
 msgstr "One alias or model ID per line; takes priority over the allowlist."
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "每行一个参数"
+msgstr "One argument per line"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "每行一个变量名，从运行时环境透传"
+msgstr "One variable name per line, passed through from the runtime environment"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "每行一个变量名。设置后每个 hook 只能读取交集内的变量"
@@ -6758,6 +7247,10 @@ msgstr "Sandbox writable paths"
 msgid "沙盒命令免询问"
 msgstr "Auto-allow sandboxed commands"
 
+#: src/components/settings/CodexSection.tsx
+msgid "沙盒模式"
+msgstr "Sandbox mode"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "沙盒禁写路径"
 msgstr "Sandbox write-denied paths"
@@ -6830,6 +7323,10 @@ msgstr "The browser hasn't been granted notification permission. Allow it for sy
 msgid "浏览器已拒绝通知权限，请在地址栏的站点设置中重新允许。"
 msgstr "The browser blocked notification permission. Allow it again in the site settings in the address bar."
 
+#: src/components/Composer.tsx
+msgid "浏览器无法读取文件夹路径，请在桌面 App 中拖入"
+msgstr "The browser cannot read folder paths; drop the folder in the desktop app"
+
 #: src/components/TokenGate.tsx
 msgid "浏览器没能保存令牌。允许本站使用存储后再试，否则每次刷新都要重新粘贴。"
 msgstr "The browser couldn't save the token. Allow storage for this site and try again, or you'll have to paste it after every refresh."
@@ -6877,8 +7374,12 @@ msgid "添加"
 msgstr "Add"
 
 #: src/App.tsx
-msgid "添加一个项目目录，就能在桌面或手机上使用 Claude Code。"
-msgstr "Add a project directory to use Claude Code on desktop or mobile."
+msgid "添加一个项目目录，就能在桌面或手机上开始对话。"
+msgstr "Add a project directory to start chatting on desktop or mobile."
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "添加一行"
+msgstr "Add row"
 
 #. placeholder {0}: dateOf(device.createdAt)
 #. placeholder {0}: dateOf(self.createdAt)
@@ -6983,6 +7484,11 @@ msgstr "Select an answer, then submit"
 msgid "热力图指标"
 msgstr "Heatmap metric"
 
+#: src/components/settings/AboutSection.tsx
+#: src/components/settings/SettingsView.tsx
+msgid "版本与更新"
+msgstr "Version & updates"
+
 #: src/utils/status.ts
 msgid "状态未知"
 msgstr "Unknown status"
@@ -6995,6 +7501,11 @@ msgstr "Status line"
 msgid "状态栏脚本自己渲染 vim.mode 时开启"
 msgstr "Turn on when your status line script renders vim.mode itself."
 
+#: src/components/settings/CodexSection.tsx
+msgid "环境上下文"
+msgstr "Environment context"
+
+#: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "环境变量"
 msgstr "Environment variables"
@@ -7025,13 +7536,9 @@ msgstr "The existing settings file cannot be parsed. Repair it in the raw editor
 msgid "生成中…"
 msgstr "Generating…"
 
-#: src/components/extensions/McpPage.tsx
-msgid "用 Claude Code 的 /mcp 添加。"
-msgstr "Use /mcp in Claude Code to add one."
-
-#: src/components/extensions/PluginsPage.tsx
-msgid "用 Claude Code 的 /plugin 安装后，会出现在这里。"
-msgstr "Install one with /plugin in Claude Code and it will appear here."
+#: src/components/settings/CodexSection.tsx
+msgid "用户配置"
+msgstr "User config"
 
 #: src/components/remote/RemoteView.tsx
 msgid "用手机 App 扫描“配对设备”里的二维码连接。"
@@ -7045,6 +7552,8 @@ msgstr "Scan the QR code with the phone app to connect."
 msgid "用配对码连接"
 msgstr "Connect with a code"
 
+#: src/App.tsx
+#: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "用量"
@@ -7053,11 +7562,6 @@ msgstr "Usage"
 #: src/components/settings/claude-code/schema.ts
 msgid "用量上限后自动继续"
 msgstr "Continue after hitting the usage limit"
-
-#: src/App.tsx
-#: src/components/costs/CostsView.tsx
-msgid "用量分析"
-msgstr "Usage analysis"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
@@ -7077,10 +7581,6 @@ msgstr "Open in the default application"
 msgid "由 {activeSource} 发起"
 msgstr "Started by {activeSource}"
 
-#: src/components/ModelSelector.tsx
-msgid "由 Claude Code 决定"
-msgstr "Let Claude Code decide"
-
 #: src/components/Composer.tsx
 msgid "由 Claude 判断是否放行"
 msgstr "Claude decides whether to allow it"
@@ -7093,7 +7593,6 @@ msgstr "Exported by Hermit. Tool output may be truncated. Images are inlined whe
 msgid "由本机命令输出主机名的 SSH 条目（Claude Desktop 使用）"
 msgstr "SSH entries whose hostname comes from a local command (for Claude Desktop)"
 
-#: src/components/extensions/McpPage.tsx
 #: src/components/extensions/PluginDialog.tsx
 #: src/components/extensions/shared.tsx
 msgid "由组织管理"
@@ -7110,6 +7609,10 @@ msgstr "UI font size"
 #: src/components/settings/GeneralSection.tsx
 msgid "界面语言"
 msgstr "Interface language"
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "留空则使用默认目录"
+msgstr "Empty uses the default directory"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "留空则跟随 CLI 默认。Hermit 会话内的临时切换不写入这里"
@@ -7455,8 +7958,8 @@ msgid "简洁"
 msgstr "Concise"
 
 #: src/components/extensions/shared.tsx
-msgid "管理全局与各项目安装的插件。"
-msgstr "Manage global and per-project plugins."
+msgid "管理员"
+msgstr "Admin"
 
 #: src/components/ModelSelector.tsx
 msgid "管理提示词…"
@@ -7474,6 +7977,7 @@ msgstr "Paste token"
 msgid "粘贴本机令牌进入。它保存在运行 Hermit 的这台电脑上："
 msgstr "Paste the local token to continue. It's stored on the computer running Hermit: "
 
+#: src/components/extensions/shared.tsx
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/ShortcutHelpDialog.tsx
 msgid "系统"
@@ -7514,7 +8018,6 @@ msgid "累计增删行数，同一文件多次编辑按次累加"
 msgstr "Line counts are cumulative; repeated edits to one file add up"
 
 #: src/components/extensions/shared.tsx
-#: src/components/extensions/SkillsPage.tsx
 msgid "组织"
 msgstr "Organization"
 
@@ -7622,6 +8125,10 @@ msgstr "Still working"
 msgid "继续目标"
 msgstr "Resume goal"
 
+#: src/components/ApprovalCards.tsx
+msgid "继续规划"
+msgstr "Keep planning"
+
 #. placeholder {0}: hitRate.toFixed(1)
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
@@ -7640,6 +8147,10 @@ msgstr "Cached"
 #: src/utils/tools.ts
 msgid "编辑"
 msgstr "Edit"
+
+#: src/components/extensions/McpPage.tsx
+msgid "编辑 {name} 配置"
+msgstr "Edit {name} configuration"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "编辑 Claude Code 原生的"
@@ -7674,6 +8185,10 @@ msgstr "Edit goal"
 msgid "编辑笔记本"
 msgstr "Edit notebook"
 
+#: src/components/extensions/McpPage.tsx
+msgid "编辑配置"
+msgstr "Edit configuration"
+
 #: src/components/preview/ImageLightbox.tsx
 msgid "缩小"
 msgstr "Zoom out"
@@ -7705,6 +8220,10 @@ msgstr "Network and login"
 #: src/components/remote/NetworkPanel.tsx
 msgid "网络详情"
 msgstr "Network details"
+
+#: src/components/settings/CodexSection.tsx
+msgid "网页搜索"
+msgstr "Web search"
 
 #: src/components/SessionMenu.tsx
 #: src/components/Sidebar.tsx
@@ -7752,6 +8271,7 @@ msgid "自动压缩窗口"
 msgstr "Auto-compact window"
 
 #: src/components/ContextRing.tsx
+#: src/components/settings/CodexSection.tsx
 msgid "自动压缩阈值"
 msgstr "Auto-compact threshold"
 
@@ -7878,8 +8398,24 @@ msgid "计划"
 msgstr "Plan"
 
 #: src/components/ApprovalCards.tsx
+msgid "计划共 {steps} 步，批准后会退出计划模式并作为下一轮发送。"
+msgstr "The plan has {steps} steps. Approving leaves plan mode and sends it as the next turn."
+
+#: src/components/ApprovalCards.tsx
 msgid "计划内容为空，请查看对话中的计划。"
 msgstr "The plan is empty. Check the plan in the conversation."
+
+#: src/components/ApprovalCards.tsx
+msgid "计划待实施"
+msgstr "Plan ready to implement"
+
+#: src/App.tsx
+msgid "计划批准失败"
+msgstr "Plan approval failed"
+
+#: src/App.tsx
+msgid "计划批准没有返回可发送的内容"
+msgstr "Plan approval returned nothing to send"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "计划文件目录"
@@ -7961,6 +8497,10 @@ msgstr "Settings scope"
 msgid "设置范围无效"
 msgstr "Invalid settings scope"
 
+#: src/components/Composer.tsx
+msgid "该会话已在引用中"
+msgstr "This conversation is already referenced"
+
 #: src/i18n/server-errors.ts
 msgid "该回合没有这个文件的 diff"
 msgstr "This turn has no diff for that file"
@@ -8021,6 +8561,10 @@ msgstr "Answer in the external session; this view only shows the question and wi
 msgid "请求体过大"
 msgstr "The request is too large"
 
+#: src/components/settings/CodexSection.tsx
+msgid "请求使用的服务层级"
+msgstr "Service tier used for requests"
+
 #. placeholder {0}: response.status
 #: src/api.ts
 msgid "请求失败 ({0})"
@@ -8038,6 +8582,10 @@ msgstr "Malformed request"
 msgid "请输入数字"
 msgstr "Enter a number"
 
+#: src/components/settings/CodexSection.tsx
+msgid "请输入有效的数字"
+msgstr "Enter a valid number"
+
 #: src/i18n/server-errors.ts
 msgid "请选择一个已添加的项目"
 msgstr "Select a project first"
@@ -8053,6 +8601,10 @@ msgstr "Read"
 #: src/components/settings/GeneralSection.tsx
 msgid "读取 ~/.hermit-ai 中的项目、偏好与附件；令牌、进程和运行状态仍独立。"
 msgstr "Reads projects, preferences, and attachments from ~/.hermit-ai; tokens, processes, and run state stay separate."
+
+#: src/components/settings/CodexSection.tsx
+msgid "读取 Codex 配置失败"
+msgstr "Could not read Codex configuration"
 
 #: src/components/message/blocks.tsx
 msgid "读取原始记录…"
@@ -8106,6 +8658,10 @@ msgstr "Extra usage · {used} of {limit}"
 #: src/components/costs/charts.tsx
 msgid "趋势指标"
 msgstr "Trend metric"
+
+#: src/components/ModelSelector.tsx
+msgid "跟随模型默认等级"
+msgstr "Follow the model's default level"
 
 #: src/components/settings/AppearanceSection.tsx
 msgid "跟随系统"
@@ -8228,9 +8784,17 @@ msgstr "Output unavailable"
 msgid "输出包含 AWS 凭据的 JSON，供 Bedrock 使用"
 msgstr "Output JSON containing AWS credentials for Bedrock."
 
+#: src/components/settings/CodexSection.tsx
+msgid "输出详细度"
+msgstr "Output verbosity"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "输出风格"
 msgstr "Output style"
+
+#: src/components/settings/CodexSection.tsx
+msgid "达到后自动压缩上下文"
+msgstr "Compact context once this limit is reached"
 
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "过滤当前目录"
@@ -8271,6 +8835,18 @@ msgstr "Run failed: {detail}"
 msgid "运行已结束"
 msgstr "The run has ended"
 
+#: src/components/extensions/ExtensionsView.tsx
+#: src/components/extensions/shared.tsx
+#: src/components/ModelSelector.tsx
+#: src/components/settings/SettingsView.tsx
+msgid "运行时"
+msgstr "Runtime"
+
+#. placeholder {0}: backendName(selected)
+#: src/components/extensions/ExtensionsView.tsx
+msgid "运行时：{0}"
+msgstr "Runtime: {0}"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "运行该命令输出 Proxy-Authorization 头的值"
 msgstr "Run this command to output the Proxy-Authorization header value."
@@ -8291,8 +8867,8 @@ msgstr "Last 30 days"
 msgid "近 7 天"
 msgstr "Last 7 days"
 
-#: src/components/extensions/SkillDetail.tsx
 #: src/components/mobile/MobileShell.tsx
+#: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
 msgid "返回"
 msgstr "Back"
@@ -8308,10 +8884,6 @@ msgstr "Back to session"
 #: src/components/QuestionWizard.tsx
 msgid "返回修改"
 msgstr "Back to edit"
-
-#: src/components/extensions/SkillDetail.tsx
-msgid "返回技能列表"
-msgstr "Back to skill list"
 
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "返回文件列表"
@@ -8399,6 +8971,42 @@ msgid "这个计划选项已失效"
 msgstr "This plan option has expired"
 
 #: src/i18n/server-errors.ts
+msgid "这个运行时不支持侧边提问"
+msgstr "This runtime doesn't support side questions"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不支持压缩上下文"
+msgstr "This runtime doesn't support context compaction"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不支持目标"
+msgstr "This runtime doesn't support goals"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不支持编辑重发"
+msgstr "This runtime doesn't support edit and resend"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不支持该权限模式"
+msgstr "This runtime does not support that permission mode"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不支持这项操作"
+msgstr "This runtime does not support this action"
+
+#: src/i18n/server-errors.ts
+msgid "这个运行时不能停止这个任务"
+msgstr "This runtime cannot stop this task"
+
+#: src/components/extensions/ExtensionsView.tsx
+msgid "这个运行时暂时不可用"
+msgstr "This runtime is temporarily unavailable"
+
+#: src/i18n/server-errors.ts
+msgid "这个配置值不能写入"
+msgstr "This configuration value cannot be written here"
+
+#: src/i18n/server-errors.ts
 msgid "这个问题已失效"
 msgstr "This question has expired"
 
@@ -8413,6 +9021,10 @@ msgstr "this project"
 #: src/components/costs/rank.tsx
 msgid "这个项目不能作为合并源"
 msgstr "This project cannot be a merge source"
+
+#: src/components/RightSidebar/TasksTab.tsx
+msgid "这些任务来自上次运行，可能已结束；是否仍在运行以运行时为准。"
+msgstr "These tasks are from a previous run and may have ended; the runtime is the final word."
 
 #: src/PairPage.tsx
 msgid "这台浏览器已经连接过。继续会用新的配对替换当前的访问令牌。"
@@ -8448,8 +9060,12 @@ msgid "这是上次检测到的地址，当前无法确认；扫码可能连接�
 msgstr "This is the last address seen. It cannot be confirmed now, so scanning may fail."
 
 #: src/i18n/server-errors.ts
-msgid "这是新会话默认提示词，请先更换默认值"
-msgstr "This is the default prompt for new conversations; choose another default first"
+msgid "这是默认提示词，请先更换默认值"
+msgstr "This is the default prompt; choose another default first."
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "这条 MCP 服务器定义会从 Codex 用户配置中移除。"
+msgstr "This MCP server definition will be removed from Codex's user config."
 
 #: src/i18n/server-errors.ts
 msgid "这条排队消息已失效"
@@ -8458,6 +9074,10 @@ msgstr "This queued message has expired"
 #: src/i18n/server-errors.ts
 msgid "这条权限请求已失效"
 msgstr "This permission request has expired"
+
+#: src/i18n/server-errors.ts
+msgid "这条消息已经不在会话历史里，无法重新生成"
+msgstr "This message is no longer in the conversation history, so it cannot be regenerated."
 
 #: src/i18n/server-errors.ts
 msgid "这次编辑没有生效，已恢复原会话"
@@ -8513,6 +9133,10 @@ msgstr "Connect"
 msgid "连接 Hermit"
 msgstr "Connect to Hermit"
 
+#: src/components/extensions/shared.tsx
+msgid "连接失败"
+msgstr "Connection failed"
+
 #: src/App.tsx
 msgid "连接已断开，正在重连"
 msgstr "Connection lost. Reconnecting…"
@@ -8562,6 +9186,10 @@ msgstr "Exit code {exitCode}"
 msgid "退出计划模式"
 msgstr "Exit plan mode"
 
+#: src/App.tsx
+msgid "退出计划模式失败"
+msgstr "Could not leave plan mode"
+
 #: src/components/remote/PhonePanel.tsx
 msgid "退出这台设备"
 msgstr "Leave this device"
@@ -8607,10 +9235,22 @@ msgstr "Select a target project"
 msgid "选择系统提示词"
 msgstr "Choose a system prompt"
 
+#: src/components/ModelSelector.tsx
+msgid "选择运行时"
+msgstr "Choose runtime"
+
 #: src/App.tsx
 #: src/components/NewChatView.tsx
 msgid "选择项目"
 msgstr "Choose project"
+
+#: src/components/settings/CodexSection.tsx
+msgid "选择项目后可查看项目层配置。"
+msgstr "Select a project to see project-level configuration."
+
+#: src/components/extensions/CodexMcpDialog.tsx
+msgid "透传环境变量"
+msgstr "Pass-through variables"
 
 #: src/components/settings/GeneralSection.tsx
 #: src/components/settings/SettingsView.tsx
@@ -8666,6 +9306,18 @@ msgstr "Pair device"
 #: src/PairPage.tsx
 msgid "配对这台设备"
 msgstr "Pair this device"
+
+#: src/i18n/server-errors.ts
+msgid "配置文件已被外部修改，刷新后再试；这次写入没有覆盖它"
+msgstr "The configuration file changed externally. Refresh and try again; this write did not overwrite it."
+
+#: src/components/settings/CodexSection.tsx
+msgid "配置文件已被外部修改，这次没有写入。刷新后再试。"
+msgstr "The configuration file changed externally, so this write was skipped. Refresh and try again."
+
+#: src/components/settings/CodexSection.tsx
+msgid "配置由 Codex 运行时解析；这里只展示结果。"
+msgstr "The Codex runtime parses the configuration; this page only shows the result."
 
 #: src/components/costs/PlanUsageCard.tsx
 msgid "采集时间"
@@ -8726,6 +9378,18 @@ msgstr "Rename project"
 msgid "重新加载"
 msgstr "Reload"
 
+#: src/components/extensions/ExtensionsView.tsx
+msgid "重新加载 MCP"
+msgstr "Reload MCP"
+
+#: src/components/extensions/ExtensionsView.tsx
+msgid "重新加载 MCP：让运行时重读配置，不改动文件"
+msgstr "Reload MCP: makes the runtime reread its config; no file is changed"
+
+#: src/components/extensions/useExtensionsData.ts
+msgid "重新加载失败"
+msgstr "Reload failed"
+
 #: src/components/terminal/TerminalPane.tsx
 msgid "重新启动"
 msgstr "Restart"
@@ -8760,6 +9424,8 @@ msgstr "Reset zoom"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
+#: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/ExtensionsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/DevicePanel.tsx
@@ -8870,10 +9536,6 @@ msgstr "Hide"
 msgid "隐藏内置 vim 模式提示"
 msgstr "Hide the built-in vim mode indicator"
 
-#: src/components/extensions/PluginsPage.tsx
-msgid "随 Claude Code 提供"
-msgstr "Included with Claude Code"
-
 #: src/components/settings/AboutSection.tsx
 msgid "随 Hermit 分发，未修改；使用受 Anthropic 条款约束。"
 msgstr "Shipped with Hermit unmodified; use is subject to Anthropic's terms."
@@ -8882,6 +9544,10 @@ msgstr "Shipped with Hermit unmodified; use is subject to Anthropic's terms."
 #: src/components/extensions/shared.tsx
 msgid "随插件停用"
 msgstr "Disabled with plugin"
+
+#: src/components/extensions/PluginsPage.tsx
+msgid "随运行时提供"
+msgstr "Bundled with the runtime"
 
 #: src/components/settings/ShortcutsSection.tsx
 msgid "需要 ⌘/Ctrl/Alt 组合，或 Shift+Tab、方向键、F1–F24。"
@@ -8902,6 +9568,10 @@ msgstr "Compute summaries ahead of time in the background when needed. Only appl
 #: src/components/settings/claude-code/schema.ts
 msgid "需要本机安装 aspell / hunspell / ispell"
 msgstr "Requires aspell / hunspell / ispell on this computer."
+
+#: src/components/extensions/shared.tsx
+msgid "需要登录"
+msgstr "Sign-in required"
 
 #: src/components/TokenGate.tsx
 msgid "需要访问令牌"
@@ -8977,6 +9647,10 @@ msgstr "Enabled for project"
 #: src/components/extensions/shared.tsx
 msgid "项目安装"
 msgstr "Project install"
+
+#: src/components/settings/CodexSection.tsx
+msgid "项目层的配置按当前选中的项目解析。"
+msgstr "Project-level configuration resolves against the selected project."
 
 #: src/components/Sidebar.tsx
 msgid "项目操作"
@@ -9075,9 +9749,9 @@ msgstr "On by default"
 msgid "默认开启。.ignore 始终生效"
 msgstr "On by default. .ignore always applies."
 
-#: src/components/settings/SystemPromptsSection.tsx
-msgid "默认提示词已不存在，新会话使用 Claude Code 默认；重新选择即可清除。"
-msgstr "The default prompt no longer exists; new sessions use the Claude Code default. Select another to clear this."
+#: src/components/ModelSelector.tsx
+msgid "默认推理等级说明"
+msgstr "About the default effort level"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "默认权限模式"
@@ -9085,8 +9759,13 @@ msgstr "Default permission mode"
 
 #: src/components/ModelSelector.tsx
 #: src/components/settings/claude-code/schema.ts
+#: src/components/settings/CodexSection.tsx
 msgid "默认模型"
 msgstr "Default model"
+
+#: src/components/settings/CodexSection.tsx
+msgid "默认模型、推理强度与服务层级。"
+msgstr "Default model, effort, and service tier."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "默认模型与推理、缓存设置。会话里的临时切换由 Hermit 单独记录。"
@@ -9096,10 +9775,6 @@ msgstr "Default model, reasoning, and cache settings. Hermit tracks per-session 
 msgid "默认模型也受白名单限制"
 msgstr "Enforce the allowlist on the default model"
 
-#: src/components/ModelSelector.tsx
-msgid "默认模型尚未报告档位；发送后按实际运行值更新"
-msgstr "The default model has not reported effort levels; the chip updates after a turn shows the applied value"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "默认署名项目"
 msgstr "Default attribution project"
@@ -9107,7 +9782,3 @@ msgstr "Default attribution project"
 #: src/components/settings/claude-code/schema.ts
 msgid "默认记录视图"
 msgstr "Default transcript view"
-
-#: src/components/settings/switch-defaults.ts
-msgid "默认跟随账号"
-msgstr "Follows account"

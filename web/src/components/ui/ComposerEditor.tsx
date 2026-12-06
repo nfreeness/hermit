@@ -44,7 +44,7 @@ import {
   type SessionReference,
 } from '@hermit/protocol/session-reference';
 import { activeMentionQuery } from '../../utils/mention';
-import { fileMentionToken } from '../../utils/fileMention';
+import { formatFileMention } from '@hermit/protocol/file-mention';
 import { $createFileChipNode, $isFileChipNode, FileChipNode, type FileChipKind } from './fileChipNode';
 import { $createSessionChipNode, $isSessionChipNode, SessionChipNode } from './sessionChipNode';
 
@@ -188,6 +188,22 @@ function $removeMentionRange(point: MentionPoint | null): void {
 function $selectEndIfNeeded(): void {
   if ($isRangeSelection($getSelection())) return;
   $getRoot().selectEnd();
+}
+
+/**
+ * A reference inserted right after a word needs one separating space, or the
+ * `@` runs into the word and neither the chip nor the server's parser sees a
+ * token boundary. An empty draft and a caret after whitespace need none.
+ */
+function $caretNeedsSpace(): boolean {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || !selection.isCollapsed()) return false;
+  const anchor = selection.anchor;
+  if (anchor.type !== 'text') return false;
+  const node = anchor.getNode();
+  if (!$isTextNode(node)) return false;
+  const before = node.getTextContent().slice(0, anchor.offset);
+  return before.length > 0 && !/\s$/u.test(before);
 }
 
 function EditorBridge({
@@ -388,7 +404,8 @@ function EditorBridge({
           $selectEndIfNeeded();
           const selection = $getSelection();
           if (!$isRangeSelection(selection)) return;
-          selection.insertNodes([$createFileChipNode(file.path, file.kind), $createTextNode(' ')]);
+          const lead = $caretNeedsSpace() ? [$createTextNode(' ')] : [];
+          selection.insertNodes([...lead, $createFileChipNode(file.path, file.kind), $createTextNode(' ')]);
           mentionPoint.current = null;
           dismissedQuery.current = null;
         });
@@ -399,7 +416,7 @@ function EditorBridge({
           $removeMentionRange(mentionPoint.current);
           $selectEndIfNeeded();
           const selection = $getSelection();
-          if ($isRangeSelection(selection)) selection.insertText(fileMentionToken(path, 'dir'));
+          if ($isRangeSelection(selection)) selection.insertText(formatFileMention(path, 'dir'));
           mentionPoint.current = null;
           dismissedQuery.current = null;
         });
@@ -422,7 +439,9 @@ function EditorBridge({
           $selectEndIfNeeded();
           const selection = $getSelection();
           if (!$isRangeSelection(selection)) return;
+          const lead = $caretNeedsSpace() ? [$createTextNode(' ')] : [];
           selection.insertNodes([
+            ...lead,
             $createSessionChipNode(formatSessionReferenceMention(reference), reference.label, reference.sessionId),
             $createTextNode(' '),
           ]);

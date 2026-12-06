@@ -1,10 +1,10 @@
 import { existsSync } from 'node:fs';
 import path from 'node:path';
-import type { ProjectInfo, SessionSummary } from '@hermit/protocol';
+import type { AgentBackend, ProjectInfo, SessionSummary } from '@hermit/protocol';
 import { loadConfig, normalizeHiddenProjects, normalizeProjectVisibility } from '../config.js';
 import type { AppConfig } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
-import { findSessionFile } from '../claude/parser.js';
+import { findTranscriptFile } from '../agent/registry.js';
 import { canonicalPath, directoryExists } from '../claude/fsutil.js';
 import { projectIdFor } from '../claude/project-id.js';
 import { createProjectResolver } from '../claude/project-merge.js';
@@ -25,6 +25,8 @@ import { resolveVisibleProjects } from '../claude/project-visibility.js';
 
 export interface ReadModelSession {
   id: string;
+  /** The backend that owns this transcript; it decides how it is parsed. */
+  backend: AgentBackend;
   /** Physical file; newest mtime when the same id exists under two cwds. */
   file: string;
   /** `${mtimeMs}:${size}` of the file this record was parsed from. */
@@ -65,9 +67,10 @@ export function resetSnapshot(): void {
 }
 
 /** Sessions that are conversations; command-only transcripts are excluded. */
-function conversationSessions(): ReadModelSession[] {
+function conversationSessions(backend?: AgentBackend): ReadModelSession[] {
   const out: ReadModelSession[] = [];
   for (const session of snapshot.sessions.values()) {
+    if (backend && session.backend !== backend) continue;
     if (session.summary.messageCount > 0 && session.substantive) out.push(session);
   }
   return out;
@@ -77,9 +80,12 @@ function conversationSessions(): ReadModelSession[] {
  * The sidebar list: every conversation, most recently prompted first. Like
  * the reference harnesses, creation time is only the summary's fallback and
  * never wins over a later human prompt.
+ *
+ * One projection holds every backend's conversations, so a caller that speaks
+ * for one backend filters here rather than re-deriving its own list.
  */
-export function listSessions(): SessionSummary[] {
-  const sessions = conversationSessions().map((session) => session.summary);
+export function listSessions(backend?: AgentBackend): SessionSummary[] {
+  const sessions = conversationSessions(backend).map((session) => session.summary);
   sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   return sessions;
 }
@@ -94,8 +100,8 @@ export function listSessions(): SessionSummary[] {
  * one the user or the transcript used, and a hidden spelling cannot come back
  * under another spelling.
  */
-export function listProjects(config: AppConfig = loadConfig()): ProjectInfo[] {
-  const sessions = conversationSessions();
+export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBackend): ProjectInfo[] {
+  const sessions = conversationSessions(backend);
 
   const canonicalCache = new Map<string, string>();
   const canonical = (target: string): string => {
@@ -286,8 +292,8 @@ export function knownProjectPaths(): Set<string> {
 }
 
 /** Sessions across a project group: the root and its merged sources. */
-export function sessionsForProject(projectPath: string): SessionSummary[] {
-  const sessions = listSessions();
+export function sessionsForProject(projectPath: string, backend?: AgentBackend): SessionSummary[] {
+  const sessions = listSessions(backend);
   const groups = createProjectResolver(loadConfig().projectMerges, worktrees);
   const target = groups.groupOfCanonical(canonicalPath(projectPath));
   // Group match, not exact-first: the target may have sessions of its own and
@@ -317,7 +323,7 @@ export function sessionFilePath(id: string): string | null {
   const snapshotFile = snapshot.sessions.get(id)?.file;
   if (snapshotFile && existsSync(snapshotFile)) return snapshotFile;
   try {
-    return findSessionFile(id);
+    return findTranscriptFile(id, snapshot.sessions.get(id)?.backend);
   } catch {
     // The projects root can vanish or become unreadable between requests; a
     // detail read is then a miss, not an unhandled rejection.

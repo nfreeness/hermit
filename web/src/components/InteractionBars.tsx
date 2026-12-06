@@ -4,6 +4,7 @@ import { PauseIcon, PlayIcon, SquarePenIcon, TargetIcon, TrashIcon } from './Ico
 import { Dialog } from './ui/Dialog';
 import { Tip } from './ui/Tooltip';
 import { formatDuration as formatElapsed } from '../utils/duration';
+import { activityIsWork, type RunActivity } from '../utils/runActivity';
 import { t } from '@lingui/core/macro';
 
 /** Chip clock: `12分05秒`, `1小时05分`, `1天02小时05分`. */
@@ -23,40 +24,51 @@ function useElapsed(setAt: number | undefined, active: boolean): number | null {
 /**
  * The goal chip is backed by Claude Code's own goal instead of a separate
  * orchestration harness: the CLI has no "goal mode", only a session Stop hook
- * that is either moving or interrupted. Pausing therefore means "no turn is
- * running"; continuing sends the next message, which is exactly what the CLI
- * itself says to do.
+ * that is either moving or interrupted. "Paused" therefore means "nothing is
+ * generating"; continuing sends the next message, which is exactly what the
+ * CLI itself says to do.
  *
- * A turn running in an attached CLI is progress too, but Hermit cannot stop it,
- * so that case shows the working state without the pause button.
+ * The four activity states are deliberately not collapsed into a boolean: a
+ * turn generating, a run waiting on background tasks, an idle session, and a
+ * session owned by another process need different words and different
+ * controls. The external state is read-only — another writer owns the
+ * session, so nothing here may write to it (continued sending, goal edits and
+ * clears included).
  */
 export function GoalBar({
   goal,
-  running,
-  externalBusy = false,
+  activity,
   onStop,
   onContinue,
   onClear,
   onEdit,
 }: {
   goal: GoalState;
-  running: boolean;
-  externalBusy?: boolean;
+  activity: RunActivity;
   onStop: () => void;
   onContinue: () => void;
   onClear: () => void;
   onEdit: () => void;
 }) {
-  const working = running || externalBusy;
+  const working = activityIsWork(activity);
+  const external = activity === 'external';
+  const title =
+    activity === 'generating'
+      ? t`目标运行中`
+      : activity === 'waiting-background'
+        ? t`后台任务运行中`
+        : activity === 'external'
+          ? t`在别处运行中`
+          : t`已暂停`;
   // The clock only exists while the goal is actually moving;
   // a paused goal shows no time rather than a frozen one.
   const elapsed = useElapsed(goal.setAt, working);
   return (
     // `goal-paused` marks the resting state for tests and future styling; the
     // chip itself stays neutral.
-    <div className={`interaction-bar goal-bar ${working ? '' : 'goal-paused'}`}>
+    <div className={`interaction-bar goal-bar ${activity === 'idle' ? 'goal-paused' : ''}`}>
       <TargetIcon size={14} strokeWidth={2} className="interaction-icon" />
-      <span className="interaction-title">{working ? t`目标运行中` : t`已暂停`}</span>
+      <span className="interaction-title">{title}</span>
       <Tip text={goal.condition} side="top" wide>
         <span className="goal-condition">{goal.condition}</span>
       </Tip>
@@ -72,30 +84,37 @@ export function GoalBar({
           <span className="goal-meta goal-elapsed">{formatElapsed(elapsed)}</span>
         </Tip>
       )}
-      <Tip text={t`编辑目标`} side="top">
-        <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
-          <SquarePenIcon size={14} strokeWidth={2} />
-        </button>
-      </Tip>
-      {working && running && (
-        <Tip text={t`暂停目标`} side="top">
-          <button className="interaction-btn" onClick={onStop} aria-label={t`暂停目标`}>
-            <PauseIcon size={14} strokeWidth={2} />
-          </button>
-        </Tip>
+      {/* A process that is not this one owns the session: every action here
+          would write to a conversation this window cannot drive. Observation
+          only, until that writer lets go. */}
+      {!external && (
+        <>
+          <Tip text={t`编辑目标`} side="top">
+            <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
+              <SquarePenIcon size={14} strokeWidth={2} />
+            </button>
+          </Tip>
+          {activity === 'generating' && (
+            <Tip text={t`暂停目标`} side="top">
+              <button className="interaction-btn" onClick={onStop} aria-label={t`暂停目标`}>
+                <PauseIcon size={14} strokeWidth={2} />
+              </button>
+            </Tip>
+          )}
+          {(activity === 'idle' || activity === 'waiting-background') && (
+            <Tip text={t`继续目标`} side="top">
+              <button className="interaction-btn continue" onClick={onContinue} aria-label={t`继续目标`}>
+                <PlayIcon size={14} strokeWidth={2.5} />
+              </button>
+            </Tip>
+          )}
+          <Tip text={t`清除目标`} side="top">
+            <button className="interaction-btn danger" onClick={onClear} aria-label={t`清除目标`}>
+              <TrashIcon size={14} strokeWidth={2} />
+            </button>
+          </Tip>
+        </>
       )}
-      {!working && (
-        <Tip text={t`继续目标`} side="top">
-          <button className="interaction-btn continue" onClick={onContinue} aria-label={t`继续目标`}>
-            <PlayIcon size={14} strokeWidth={2.5} />
-          </button>
-        </Tip>
-      )}
-      <Tip text={t`清除目标`} side="top">
-        <button className="interaction-btn danger" onClick={onClear} aria-label={t`清除目标`}>
-          <TrashIcon size={14} strokeWidth={2} />
-        </button>
-      </Tip>
     </div>
   );
 }

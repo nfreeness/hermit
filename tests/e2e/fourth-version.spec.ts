@@ -178,7 +178,7 @@ test('new-chat draft survives session and project switches', async ({ page, requ
   await expect(page.locator('.image-chip:not(.uploading)')).toHaveCount(1);
 
   if (uniqueProjects.length > 1) {
-    await page.locator('.project-pill').click();
+    await page.locator('.new-chat-controls .project-pill').click();
     const options = page.locator('.project-popover-item');
     const count = await options.count();
     for (let index = 0; index < count; index += 1) {

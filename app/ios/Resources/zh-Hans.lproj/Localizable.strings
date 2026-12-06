@@ -31,6 +31,7 @@
 /* WebView */
 "web.retry" = "重试";
 "web.change_server" = "更换服务器";
+"web.blocked" = "已拦截非当前服务器的页面";
 
 /* Connection errors */
 "errors.network_unavailable" = "网络不可用，检查手机网络";

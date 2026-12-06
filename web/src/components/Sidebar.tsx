@@ -2,6 +2,8 @@ import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from '
 import { createPortal } from 'react-dom';
 import {
   reorderSubsequence,
+  type AgentBackend,
+  type AgentBackendInfo,
   type ProjectInfo,
   type SessionSortMode,
   type SessionSummary,
@@ -32,6 +34,7 @@ import {
   SlidersHorizontalIcon,
   SquarePenIcon,
 } from './Icons';
+import { EngineMark } from './EngineMark';
 import { ProjectMenu } from './ProjectMenu';
 import { Collapse } from './ui/Collapse';
 import { SectionMenu } from './SectionMenu';
@@ -59,6 +62,7 @@ import type { SidebarMode } from './sidebar/mode';
 import { Brand } from './Brand';
 import { MobileRootHeader } from './mobile/MobileShell';
 import { useOverlayBack } from '../utils/overlayBack';
+import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
 import { browserLocalStorage, browserSessionStorage, writeJson } from '../state/viewStorage';
 import { t } from '@lingui/core/macro';
@@ -81,12 +85,15 @@ export type SidebarSessionTarget = SessionContainer | { kind: 'pinned' };
 /**
  * A drag only identifies what is moving. The list keeps its rendered order for
  * the whole gesture; the insertion line is the only thing that follows the
- * pointer, and the order is computed once on drop.
+ * pointer, and the order is computed once on drop. A `reference` drag has no
+ * insertion target at all: it only carries a conversation to the composer, so
+ * every reorder handler ignores it.
  */
 type DragState =
   | { kind: 'project'; id: string }
   | { kind: 'block'; id: string }
-  | { kind: 'session'; id: string; container: SidebarSessionTarget };
+  | { kind: 'session'; id: string; container: SidebarSessionTarget }
+  | { kind: 'reference'; id: string };
 
 /**
  * Where the dragged item would be inserted: next to an anchor row/block, or at
@@ -150,6 +157,33 @@ const PLUS_MENU_WIDTH = 208;
 const HINT_REVEAL_DELAY_MS = 500;
 
 /**
+ * The runtime mark sits in the project row's 15px folder box. The slot stays
+ * 15px so the title's left edge never moves; the glyph inside is a step
+ * smaller, and Codex's dense flower takes another step down so it does not
+ * read heavier than Claude's hollow face.
+ */
+const SESSION_ENGINE_MARK_SIZE = 14;
+const SESSION_ENGINE_MARK_CODEX_SIZE = 13;
+
+function SessionEngineMark({
+  backend,
+  running = false,
+}: {
+  backend: AgentBackend | null | undefined;
+  running?: boolean;
+}) {
+  return (
+    <span className={`session-engine-slot${running ? ' running' : ''}`}>
+      <EngineMark
+        backend={backend}
+        size={backend === 'codex' ? SESSION_ENGINE_MARK_CODEX_SIZE : SESSION_ENGINE_MARK_SIZE}
+        className="session-engine-mark"
+      />
+    </span>
+  );
+}
+
+/**
  * The held-modifier flag lives in this leaf instead of the list: pressing ⌘
  * for copy or paste toggles one class, not a render of every session row.
  */
@@ -174,6 +208,8 @@ function HintModifierSync({ modifier }: { modifier: ShortcutModifierKey | null }
 interface Props {
   projects: ProjectInfo[];
   sessions: SessionSummary[];
+  /** Registered runtimes; the session menu reads their declared features. */
+  backends: AgentBackendInfo[] | null;
   projectOrder: string[];
   pinnedOrder: string[];
   sessionSortMode: SessionSortMode;
@@ -257,6 +293,7 @@ interface Props {
 export function Sidebar({
   projects,
   sessions,
+  backends,
   projectOrder,
   pinnedOrder,
   sessionSortMode,
@@ -1098,11 +1135,29 @@ export function Sidebar({
   /** Empty space below the projects: after the last project group. */
   const beginSessionDrag = (event: React.DragEvent, session: SessionSummary, container: SidebarSessionTarget) => {
     if (event.dataTransfer) {
-      event.dataTransfer.effectAllowed = 'move';
+      // A row can be dropped back into the list (move) or into the composer
+      // (copy, as a reference); the drop target picks which one it is.
+      event.dataTransfer.effectAllowed = 'copyMove';
       event.dataTransfer.setData('text/plain', '');
+      writeSessionDrag(event.dataTransfer, session);
     }
     setDragGhost(event, (event.currentTarget as HTMLElement).closest('.session-row-wrap'));
     applyDrag({ kind: 'session', id: session.id, container });
+  };
+
+  /**
+   * The activity view has no sortable container, so its rows only carry a
+   * reference. They still use the drag state so the ghost is cleaned up when
+   * the row unmounts mid-drag; reorder handlers ignore this kind.
+   */
+  const beginReferenceDrag = (event: React.DragEvent, session: SessionSummary) => {
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'copy';
+      event.dataTransfer.setData('text/plain', '');
+      writeSessionDrag(event.dataTransfer, session);
+    }
+    setDragGhost(event, (event.currentTarget as HTMLElement).closest('.session-row-wrap'));
+    applyDrag({ kind: 'reference', id: session.id });
   };
 
   const beginPinnedDrag = (event: React.DragEvent, session: SessionSummary) => {
@@ -1349,7 +1404,9 @@ export function Sidebar({
     const rowDrop = rowTarget ? sessionDropFor(rowTarget, session.id) : null;
     const dropBefore = rowDrop !== null && !rowDrop.after;
     const dropAfter = rowDrop?.after === true;
-    const draggable = !page && !activity && (pinned || Boolean(container));
+    // Activity rows have no container to reorder into, but they can still be
+    // dragged into the composer as a reference.
+    const draggable = !page && (activity || pinned || Boolean(container));
     // The phone list has no keyboard affordance and its action strip is
     // always visible, so the held-modifier hints stay on the desktop layout.
     const shortcut = !page ? sessionShortcutHints.get(session.id) : undefined;
@@ -1371,18 +1428,24 @@ export function Sidebar({
     // server deliberately does not refresh on every token). Paused runs carry
     // their own label even though they have no spinner.
     const subText = sessionActivity?.get(session.id) ?? preview;
+    const engineMark = <SessionEngineMark backend={session.backend} running={running} />;
+    const draftMark = hasDraft ? (
+      <PencilLineIcon size={12} className="session-draft-icon" role="img" aria-label={t`有未发送草稿`} />
+    ) : null;
+    const titleText = page ? (
+      // Touch has no hover-to-scroll: the phone uses a plain ellipsis so a
+      // long title never hides part of the date column.
+      <span className="session-title-text">{title}</span>
+    ) : (
+      <ScrollingText className="session-title-text" text={title} hoverRoot=".session-row-wrap" />
+    );
     const titleSlot = (
       <>
-        {hasDraft && (
-          <PencilLineIcon size={12} className="session-draft-icon" role="img" aria-label={t`有未发送草稿`} />
-        )}
-        {page ? (
-          // Touch has no hover-to-scroll: the phone uses a plain ellipsis so a
-          // long title never hides part of the date column.
-          <span className="session-title-text">{title}</span>
-        ) : (
-          <ScrollingText className="session-title-text" text={title} hoverRoot=".session-row-wrap" />
-        )}
+        {/* The runtime the row belongs to, before the title like the project
+            row's folder glyph. Status keeps its own trailing slot. */}
+        {engineMark}
+        {draftMark}
+        {titleText}
       </>
     );
     const statusSlot = (
@@ -1442,12 +1505,14 @@ export function Sidebar({
       if (page) {
         return (
           <div key={session.id} className="session-row-wrap renaming">
+            <span className="session-mark session-mark-engine">{engineMark}</span>
             <span className="session-main">
               <span className="session-title">{renameField}</span>
               <time className="session-time" dateTime={session.updatedAt}>
                 {timeLabel}
               </time>
             </span>
+            {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
             <span className="session-sub">
               <span className="session-preview">{subText}</span>
               {statusSlot}
@@ -1458,6 +1523,7 @@ export function Sidebar({
       if (activity) {
         return (
           <div key={session.id} className="session-row-wrap renaming activity">
+            <SessionEngineMark backend={session.backend} running={running} />
             {renameField}
             {projectLabel}
             {statusSlot}
@@ -1466,6 +1532,7 @@ export function Sidebar({
       }
       return (
         <div key={session.id} className="session-row-wrap renaming">
+          <SessionEngineMark backend={session.backend} running={running} />
           {renameField}
         </div>
       );
@@ -1523,6 +1590,7 @@ export function Sidebar({
               ? (event) => {
                   if (pinned) beginPinnedDrag(event, session);
                   else if (container) beginSessionDrag(event, session, container);
+                  else if (activity) beginReferenceDrag(event, session);
                 }
               : undefined
           }
@@ -1546,12 +1614,17 @@ export function Sidebar({
         >
           {page ? (
             <>
+              {/* The phone row is a two-line grid with one icon column: the
+                  runtime mark on the title line, the draft mark on the preview
+                  line. Both lines then start at the same left edge. */}
+              <span className="session-mark session-mark-engine">{engineMark}</span>
               <span className="session-main">
-                <span className="session-title">{titleSlot}</span>
+                <span className="session-title">{titleText}</span>
                 <time className="session-time" dateTime={session.updatedAt}>
                   {timeLabel}
                 </time>
               </span>
+              {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
               <span className="session-sub">
                 <span className="session-preview">{subText}</span>
                 {statusSlot}
@@ -2003,7 +2076,15 @@ export function Sidebar({
         )}
         <Collapse fade open={sectionsOpen.projects}>
           {orderedProjects.map(projectRow)}
-          {orderedProjects.length === 0 && <div className="empty-hint">{t`暂无项目，点上方文件夹图标添加`}</div>}
+          {/* The head's plus appears only on hover. With no projects there is
+              nothing below it to lead the eye, so offer the action as a row;
+              once the list exists, hover on a project carries the action. */}
+          {orderedProjects.length === 0 && (
+            <button type="button" className="sidebar-add-project" onClick={onAddProject}>
+              <PlusIcon size={14} />
+              <span>{t`添加项目`}</span>
+            </button>
+          )}
         </Collapse>
       </section>
     );
@@ -2087,7 +2168,7 @@ export function Sidebar({
     <>
       {open && <div className="drawer-scrim" onClick={onClose} />}
       <aside
-        className={`sidebar ${open ? 'open' : ''}${page ? ' sidebar-page' : ''}${drag ? ' dragging' : ''}`}
+        className={`sidebar ${open ? 'open' : ''}${page ? ' sidebar-page' : ''}${drag && drag.kind !== 'reference' ? ' dragging' : ''}`}
         onPointerEnter={onPointerEnter}
         onPointerLeave={onPointerLeave}
         onDragOver={(event) => {
@@ -2144,7 +2225,7 @@ export function Sidebar({
                 <button
                   type="button"
                   className="mobile-head-btn"
-                  aria-label={mode === 'activity' ? t`新建会话` : t`新建会话或添加项目`}
+                  aria-label={mode === 'activity' ? t`新会话` : t`新建会话或添加项目`}
                   aria-haspopup="menu"
                   aria-expanded={plusMenu !== null}
                   onClick={(event) => openPlusMenu(event.currentTarget)}
@@ -2157,7 +2238,7 @@ export function Sidebar({
         ) : (
           <div className="sidebar-head">
             {/* The wordmark sits in the conversation sidebar, not in the rail.
-                It is a static label: the "新建会话" action below owns starting a
+                It is a static label: the "新会话" action below owns starting a
                 chat, so the mark carries no click target and no tooltip. */}
             <div className="sidebar-brand">{brand}</div>
             <div className="sidebar-head-actions">
@@ -2219,12 +2300,12 @@ export function Sidebar({
             <button
               className={`new-chat-btn ${newChatActive ? 'active' : ''}`}
               onClick={createChat}
-              aria-label={t`新建会话`}
+              aria-label={t`新会话`}
               aria-current={newChatActive ? 'page' : undefined}
               disabled={!canCreateChat}
             >
               <SquarePenIcon size={14} />
-              <span>{t`新建会话`}</span>
+              <span>{t`新会话`}</span>
             </button>
           </nav>
         )}
@@ -2298,7 +2379,7 @@ export function Sidebar({
             <div
               className="mobile-plus-menu"
               role="menu"
-              aria-label={mode === 'activity' ? t`新建会话` : t`新建会话或添加项目`}
+              aria-label={mode === 'activity' ? t`新会话` : t`新建会话或添加项目`}
               style={{ top: plusMenu.top, right: plusMenu.right }}
               onClick={(event) => event.stopPropagation()}
             >
@@ -2314,7 +2395,7 @@ export function Sidebar({
                 }}
               >
                 <SquarePenIcon size={22} />
-                <span>{t`新建会话`}</span>
+                <span>{t`新会话`}</span>
               </button>
               {mode === 'projects' && (
                 <>
@@ -2381,6 +2462,7 @@ export function Sidebar({
       {menu && (
         <SessionMenu
           session={menu.session}
+          backends={backends}
           x={menu.x}
           y={menu.y}
           alignRight={menu.alignRight}

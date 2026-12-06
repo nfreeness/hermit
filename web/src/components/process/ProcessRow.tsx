@@ -17,7 +17,7 @@ const STATUS_ICON: Record<SubagentStatus, ReactNode> = {
 };
 
 /** The only status mark a task-like row uses. */
-export function ProcessStatusMark({ status, className = '' }: { status: SubagentStatus; className?: string }) {
+function ProcessStatusMark({ status, className = '' }: { status: SubagentStatus; className?: string }) {
   return (
     <span className={`process-status ${status}${className ? ` ${className}` : ''}`} aria-hidden>
       {status === 'running' ? <LoaderCircleIcon size={12} className="focus-spinner" /> : STATUS_ICON[status]}
@@ -41,7 +41,7 @@ export function useElapsed(startedAt: string | null | undefined, running: boolea
   return formatDuration(Math.max(0, (running ? now : serverNowMs()) - start));
 }
 
-export interface ProcessRowProps {
+interface ProcessRowProps {
   status: SubagentStatus;
   kind: ProcessKind;
   label: string;

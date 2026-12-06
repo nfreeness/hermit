@@ -1,9 +1,15 @@
-import type { ContextUsage, EffortLevel, PermissionMode } from '@hermit/protocol';
+import type { AgentBackend, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { STATE_FILE, readJson, withFileLock, writeJsonAtomic } from '../config.js';
 
 interface SessionState {
   pinnedAt?: string;
   archivedAt?: string;
+  /**
+   * The runtime this conversation runs on. Recorded when Hermit starts the
+   * session, so the backend is known before the first transcript row exists
+   * and never has to be guessed from an id. A session cannot change it.
+   */
+  backend?: AgentBackend;
   /** Present means the session has something the reader has not acknowledged. */
   unreadAt?: string;
   /**
@@ -14,9 +20,9 @@ interface SessionState {
   waitingAck?: string;
   model?: string | null;
   /** The effort the CLI was last observed to apply. */
-  effort?: EffortLevel | null;
+  effort?: string | null;
   /** The effort the user picked in Hermit; null means no override. */
-  preferredEffort?: EffortLevel | null;
+  preferredEffort?: string | null;
   /**
    * The session's permission mode, owned by Hermit. The transcript is a
    * fallback for sessions that predate this record; it cannot represent a
@@ -54,12 +60,21 @@ export function allSessionStates(): Record<string, SessionState> {
   return load().sessions;
 }
 
-async function update(sessionId: string, patch: Partial<SessionState>): Promise<SessionState> {
+async function update(
+  sessionId: string,
+  patch: Partial<SessionState>,
+  stillWanted?: () => boolean,
+): Promise<SessionState> {
   // The whole read-modify-write is one critical section: a dev instance
   // sharing `state.json` with the packaged app must not overwrite an
   // acknowledgement the other side just wrote.
   return withFileLock(STATE_FILE, () => {
     const state = load();
+    // A queued write can be overtaken while it waits for the lock. Writing
+    // its stale value then would silently revert the newer one, so the
+    // caller decides inside the same critical section whether it still wants
+    // this write.
+    if (stillWanted && !stillWanted()) return { ...(state.sessions[sessionId] ?? {}) };
     const next: SessionState = {
       ...(state.sessions[sessionId] ?? {}),
       ...patch,
@@ -156,8 +171,17 @@ export async function setSessionModel(sessionId: string, model: string | null): 
   return update(sessionId, { model });
 }
 
-export async function setSessionEffort(sessionId: string, preferredEffort: EffortLevel | null): Promise<SessionState> {
+export async function setSessionEffort(sessionId: string, preferredEffort: string | null): Promise<SessionState> {
   return update(sessionId, { preferredEffort });
+}
+
+/**
+ * Fix the session's backend the first time Hermit runs it. A session keeps
+ * this answer for life: its transcript format, resume id and permission model
+ * belong to the runtime that wrote them.
+ */
+export async function setSessionBackend(sessionId: string, backend: AgentBackend): Promise<SessionState> {
+  return update(sessionId, { backend });
 }
 
 /**
@@ -173,15 +197,20 @@ export async function setSessionModeState(
     planBaseMode: PermissionMode | null;
     bypassAvailable: boolean;
   },
+  stillWanted?: () => boolean,
 ): Promise<SessionState> {
-  return update(sessionId, {
-    permissionMode: value.permissionMode,
-    planBaseMode: value.planBaseMode,
-    bypassAvailable: value.bypassAvailable,
-  });
+  return update(
+    sessionId,
+    {
+      permissionMode: value.permissionMode,
+      planBaseMode: value.planBaseMode,
+      bypassAvailable: value.bypassAvailable,
+    },
+    stillWanted,
+  );
 }
 
-export async function setSessionAppliedEffort(sessionId: string, effort: EffortLevel | null): Promise<SessionState> {
+export async function setSessionAppliedEffort(sessionId: string, effort: string | null): Promise<SessionState> {
   return update(sessionId, { effort });
 }
 

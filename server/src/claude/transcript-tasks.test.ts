@@ -225,6 +225,46 @@ test('killed maps to stopped', () => {
   assert.equal(parse('killed').tasks![0].status, 'stopped');
 });
 
+test('a TaskStop receipt settles the task even without a notification', () => {
+  const rows = launched({ name: 'stop-tool', result: 'Command running in background with ID: k1' });
+  rows.push(
+    row({
+      sessionId: 'stop-tool',
+      type: 'assistant',
+      uuid: 'stop-tool-a2',
+      parentUuid: 'stop-tool-r1',
+      timestamp: '2026-01-01T10:01:30.000Z',
+      message: {
+        id: 'm2',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'tool_use', id: 'call_stop', name: 'TaskStop', input: { task_id: 'k1' } }],
+      },
+    }),
+    row({
+      sessionId: 'stop-tool',
+      type: 'user',
+      uuid: 'stop-tool-r2',
+      parentUuid: 'stop-tool-a2',
+      timestamp: '2026-01-01T10:01:31.000Z',
+      message: {
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: 'call_stop',
+            content: JSON.stringify({ message: 'Successfully stopped task: k1', task_id: 'k1' }),
+          },
+        ],
+      },
+    }),
+  );
+  writeSession('stop-tool', rows);
+  const [task] = parse('stop-tool').tasks!;
+  assert.equal(task.status, 'stopped');
+  assert.equal(task.endedAt, '2026-01-01T10:01:31.000Z');
+  assert.equal(task.durationMs, 85_000);
+});
+
 test('an async agent is recognized from its result, without run_in_background', () => {
   const rows = launched({
     name: 'async-agent',

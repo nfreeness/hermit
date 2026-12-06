@@ -74,7 +74,7 @@ export function AboutSection({ webUpdateAvailable = false }: Props) {
   return (
     <div className="settings-section about-section">
       <header className="settings-section-head">
-        <h2>{t`关于`}</h2>
+        <h2>{t`版本与更新`}</h2>
       </header>
 
       <div className="about-lockup">

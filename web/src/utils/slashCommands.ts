@@ -1,4 +1,4 @@
-import type { SlashCommandInfo } from '@hermit/protocol';
+import type { SkillRef, SlashCommandInfo } from '@hermit/protocol';
 
 /**
  * Built-in CLI entries the composer should not offer.
@@ -54,4 +54,42 @@ export function visibleSlashCommands(commands: readonly SlashCommandInfo[]): Sla
   return commands.filter(
     (command) => command.source !== 'builtin' || !HIDDEN_BUILTINS.has(command.name.replace(/^\/+/, '')),
   );
+}
+
+/**
+ * One palette row. Commands and skills are separate sources on the wire; the
+ * palette is where they meet, and a skill already reported as a command is not
+ * repeated.
+ */
+export interface SlashEntry {
+  kind: 'command' | 'skill';
+  name: string;
+  aliases?: string[];
+  description?: string;
+  argumentHint?: string;
+  source?: string;
+}
+
+export function slashEntries(commands: readonly SlashCommandInfo[], skills: readonly SkillRef[]): SlashEntry[] {
+  const entries: SlashEntry[] = visibleSlashCommands(commands).map((command) => ({
+    kind: 'command',
+    name: command.name,
+    ...(command.aliases ? { aliases: command.aliases } : {}),
+    ...(command.description ? { description: command.description } : {}),
+    ...(command.argumentHint ? { argumentHint: command.argumentHint } : {}),
+    ...(command.source ? { source: command.source } : {}),
+  }));
+  const seen = new Set(entries.map((entry) => entry.name.replace(/^\/+/, '')));
+  for (const skill of skills) {
+    if (skill.enabled === false || skill.userInvocable === false) continue;
+    const name = skill.name.replace(/^\/+/, '');
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    entries.push({
+      kind: 'skill',
+      name,
+      ...(skill.description ? { description: skill.description } : {}),
+    });
+  }
+  return entries;
 }

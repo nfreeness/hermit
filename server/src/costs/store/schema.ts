@@ -20,7 +20,7 @@ import { prepared } from './statements.js';
 // an older ledger is backed up and rebuilt rather than migrated in place.
 export const SCHEMA_VERSION = 4;
 
-export const COSTS_DIR = path.join(STATE_DIR, 'costs');
+const COSTS_DIR = path.join(STATE_DIR, 'costs');
 export const DB_PATH = path.join(COSTS_DIR, 'ledger.sqlite');
 
 const DDL = `

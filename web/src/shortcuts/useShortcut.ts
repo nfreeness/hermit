@@ -24,7 +24,7 @@ export function useShortcutLabel(id: ShortcutId): string {
   return combo ? formatCombo(combo, getShortcutPlatform()) : '';
 }
 
-export interface ShortcutState {
+interface ShortcutState {
   overrides: ReturnType<typeof getShortcutOverrides>;
   platform: ReturnType<typeof getShortcutPlatform>;
   effective: Map<ShortcutId, ShortcutCombo | null>;

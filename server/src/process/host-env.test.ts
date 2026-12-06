@@ -135,10 +135,12 @@ test("the baseline keeps Hermit's own configuration", () => {
     HOST: '::',
     CLAUDE_BIN: '/opt/claude',
     CLAUDE_CONFIG_DIR: '/tmp/claude',
+    CODEX_BIN: '/opt/codex',
+    CODEX_HOME: '/tmp/codex',
     NODE_ENV: 'production',
   };
   applyBaselineEnv(env);
-  assert.equal(Object.keys(env).length, 7);
+  assert.equal(Object.keys(env).length, 9);
 });
 
 test('the baseline drops whatever the launching shell added', () => {
@@ -162,6 +164,9 @@ test('the baseline decides by name, not by value', () => {
   assert.equal(isBaselineEnv('PATH'), true);
   assert.equal(isBaselineEnv('LC_CTYPE'), true);
   assert.equal(isBaselineEnv('HERMIT_ALLOWED_SOURCES'), true);
+  assert.equal(isBaselineEnv('CLAUDE_CONFIG_DIR'), true);
+  assert.equal(isBaselineEnv('CODEX_BIN'), true);
+  assert.equal(isBaselineEnv('CODEX_HOME'), true);
   assert.equal(isBaselineEnv('ANTHROPIC_API_KEY'), false);
   assert.equal(isBaselineEnv('NODE_OPTIONS'), false);
 });

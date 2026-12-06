@@ -10,7 +10,7 @@ import { unmappedAddress } from '../remote/address.js';
  * turn it off. A probe failure must never open the pairing gate.
  */
 
-export interface PublicStateInput {
+interface PublicStateInput {
   /** Funnel entries from the latest successful serve probe. */
   funnelOrigins: string[];
   /** `HERMIT_PUBLIC_ORIGINS`, parsed once at module load. */

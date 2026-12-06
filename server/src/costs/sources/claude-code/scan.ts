@@ -10,10 +10,10 @@
  * keyed by `mtime + size`. Everything that needs the *file* as a whole
  * (cost-state grouping, title, covered rows) is decided here.
  */
-import { createHash } from 'node:crypto';
-import { closeSync, createReadStream, existsSync, openSync, readSync, readdirSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { CLAUDE_PROJECTS_DIR } from '../../../config.js';
+import { readTranscript } from '../../../transcript/read.js';
 import type {
   ConversationFact,
   ParseOptions,
@@ -24,93 +24,15 @@ import type {
   UsageEvent,
   UsageTokens,
 } from '../../types.js';
+import { emptyUsage } from '../shared.js';
 
 const SOURCE = 'claude-code';
-const PREFIX_BYTES = 64 * 1024;
-
-function prefixHash(file: string, bytes: number): string {
-  const fd = openSync(file, 'r');
-  try {
-    const buffer = Buffer.allocUnsafe(bytes);
-    let read = 0;
-    while (read < bytes) {
-      const count = readSync(fd, buffer, read, bytes - read, read);
-      if (count <= 0) break;
-      read += count;
-    }
-    return createHash('sha256').update(buffer.subarray(0, read)).digest('hex');
-  } finally {
-    closeSync(fd);
-  }
-}
-
-function isCompleteJson(text: string): boolean {
-  try {
-    JSON.parse(text);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-interface LineState {
-  consumedBytes: number;
-}
-
-/**
- * Yield complete lines and advance the checkpoint past each one. A trailing
- * line without a newline is only consumed when it is already valid JSON;
- * otherwise it is a half-written row and the next read starts before it.
- */
-async function* readLines(file: string, start: number, state: LineState): AsyncGenerator<string> {
-  const stream = createReadStream(file, { start });
-  let pending: Buffer = Buffer.alloc(0);
-  state.consumedBytes = start;
-  try {
-    for await (const chunk of stream) {
-      const buffer = chunk as Buffer;
-      let from = 0;
-      for (;;) {
-        const newline = buffer.indexOf(0x0a, from);
-        if (newline < 0) break;
-        const line =
-          pending.length > 0
-            ? Buffer.concat([pending, buffer.subarray(from, newline)])
-            : buffer.subarray(from, newline);
-        pending = Buffer.alloc(0);
-        state.consumedBytes += line.length + 1;
-        yield line.toString('utf8');
-        from = newline + 1;
-      }
-      if (from < buffer.length) pending = Buffer.concat([pending, buffer.subarray(from)]);
-    }
-  } finally {
-    stream.destroy();
-  }
-  if (pending.length > 0) {
-    const text = pending.toString('utf8');
-    if (!text.trim()) {
-      state.consumedBytes += pending.length;
-    } else if (isCompleteJson(text)) {
-      state.consumedBytes += pending.length;
-      yield text;
-    }
-  }
-}
 
 interface ParsedCostState {
   startTime: number;
   totalCostUsd: number;
   models: Record<string, UsageTokens & { costUsd: number }>;
 }
-
-const emptyUsage = (): UsageTokens => ({
-  input: 0,
-  output: 0,
-  cacheRead: 0,
-  cacheWrite: 0,
-  cacheWrite1h: 0,
-});
 
 function number(value: unknown): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : 0;
@@ -238,23 +160,6 @@ function eventId(
 
 export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOptions = {}): Promise<SourceBatch | null> {
   const file = ref.path;
-  let size: number;
-  try {
-    size = statSync(file).size;
-  } catch {
-    return null;
-  }
-  const requested = options.startOffset ?? 0;
-  // Hash exactly the bytes the checkpoint already covered (capped at the
-  // stable prefix). Hashing everything below 64 KB would make the hash of a
-  // small transcript change on every append, defeating resume.
-  const hashedBytes =
-    requested > 0 && requested <= size ? Math.min(PREFIX_BYTES, requested) : Math.min(PREFIX_BYTES, size);
-  const prefix = prefixHash(file, hashedBytes);
-  const resume =
-    requested > 0 && requested <= size && Boolean(options.expectedPrefixHash) && options.expectedPrefixHash === prefix;
-  const start = resume ? requested : 0;
-  const eventBase = resume ? Math.max(0, options.eventBase ?? 0) : 0;
   const relative = path.relative(CLAUDE_PROJECTS_DIR, file);
   const parts = relative.split(path.sep);
   const projectDir = parts[0] ?? '';
@@ -275,83 +180,55 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
   let lastAt: string | null = null;
   let lastCostStateIndex = -1;
   let coveredUntil: string | null = null;
+  let eventBase = 0;
+  let resumed = false;
 
-  const lineState: LineState = { consumedBytes: start };
-  try {
-    for await (const line of readLines(file, start, lineState)) {
-      if (!line.trim()) continue;
-      let row: Record<string, unknown>;
-      try {
-        row = JSON.parse(line) as Record<string, unknown>;
-      } catch {
-        continue; // half-written trailing line
+  const handle = (line: string): void => {
+    if (!line.trim()) return;
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return; // half-written trailing line
+    }
+    const type = typeof row.type === 'string' ? row.type : '';
+    if (type === 'cost-state') {
+      const record = parseCostState(row);
+      if (record) {
+        costStateRecords.push(record);
+        lastCostStateIndex = events.length;
+        coveredUntil = lastAt;
       }
-      const type = typeof row.type === 'string' ? row.type : '';
-      if (type === 'cost-state') {
-        const record = parseCostState(row);
-        if (record) {
-          costStateRecords.push(record);
-          lastCostStateIndex = events.length;
-          coveredUntil = lastAt;
-        }
-        continue;
-      }
-      if (typeof row.cwd === 'string' && !projectCwd) projectCwd = row.cwd;
-      if (type === 'custom-title' && typeof row.customTitle === 'string' && row.customTitle.trim()) {
-        explicitTitle = row.customTitle.trim();
-        continue;
-      }
-      if (type === 'ai-title' && typeof row.aiTitle === 'string' && row.aiTitle.trim()) {
-        if (!explicitTitle) explicitTitle = row.aiTitle.trim();
-        continue;
-      }
-      if (type !== 'user' && type !== 'assistant') continue;
-      const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
-      // `firstAt`/`lastAt` include rows dropped below: a tool result still
-      // places the conversation in time, and the summary's span relies on it.
-      if (timestamp) {
-        if (!firstAt) firstAt = timestamp;
-        if (!lastAt || timestamp > lastAt) lastAt = timestamp;
-      }
-      const message = row.message && typeof row.message === 'object' ? (row.message as Record<string, unknown>) : {};
-      const content = message.content;
+      return;
+    }
+    if (typeof row.cwd === 'string' && !projectCwd) projectCwd = row.cwd;
+    if (type === 'custom-title' && typeof row.customTitle === 'string' && row.customTitle.trim()) {
+      explicitTitle = row.customTitle.trim();
+      return;
+    }
+    if (type === 'ai-title' && typeof row.aiTitle === 'string' && row.aiTitle.trim()) {
+      if (!explicitTitle) explicitTitle = row.aiTitle.trim();
+      return;
+    }
+    if (type !== 'user' && type !== 'assistant') return;
+    const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+    // `firstAt`/`lastAt` include rows dropped below: a tool result still
+    // places the conversation in time, and the summary's span relies on it.
+    if (timestamp) {
+      if (!firstAt) firstAt = timestamp;
+      if (!lastAt || timestamp > lastAt) lastAt = timestamp;
+    }
+    const message = row.message && typeof row.message === 'object' ? (row.message as Record<string, unknown>) : {};
+    const content = message.content;
 
-      if (type === 'user') {
-        const real = row.isMeta !== true && row.isCompactSummary !== true && !hasToolResult(content);
-        if (!real) continue;
-        const text = textOfContent(content);
-        if (text && !fallbackTitle) fallbackTitle = summarizeTitle(text);
-        events.push({
-          id: eventId(
-            typeof row.uuid === 'string' ? row.uuid : null,
-            typeof row.requestRef === 'string' ? row.requestRef : null,
-            typeof row.uuid === 'string' ? row.uuid : null,
-            file,
-            eventBase + events.length,
-          ),
-          source: SOURCE,
-          conversationId: sessionId,
-          occurredAt: timestamp,
-          user: true,
-          assistant: false,
-          model: null,
-          tokens: emptyUsage(),
-          tools: [],
-          covered: false,
-          subagent: isSubagent,
-        });
-        continue;
-      }
-
-      const model = typeof message.model === 'string' ? message.model : null;
-      const usage = message.usage && typeof message.usage === 'object' ? usageOf(message) : emptyUsage();
-      const hasUsage = Boolean(message.usage && typeof message.usage === 'object');
-      const tools = toolUses(content);
-      // `<synthetic>` rows are API errors or local notices: no tokens, no bill.
-      const billable = hasUsage && model !== '<synthetic>';
+    if (type === 'user') {
+      const real = row.isMeta !== true && row.isCompactSummary !== true && !hasToolResult(content);
+      if (!real) return;
+      const text = textOfContent(content);
+      if (text && !fallbackTitle) fallbackTitle = summarizeTitle(text);
       events.push({
         id: eventId(
-          typeof message.id === 'string' ? message.id : null,
+          typeof row.uuid === 'string' ? row.uuid : null,
           typeof row.requestRef === 'string' ? row.requestRef : null,
           typeof row.uuid === 'string' ? row.uuid : null,
           file,
@@ -360,17 +237,66 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
         source: SOURCE,
         conversationId: sessionId,
         occurredAt: timestamp,
-        user: false,
-        assistant: billable,
-        model: billable ? model : null,
-        tokens: billable ? usage : emptyUsage(),
-        tools,
+        user: true,
+        assistant: false,
+        model: null,
+        tokens: emptyUsage(),
+        tools: [],
         covered: false,
         subagent: isSubagent,
       });
+      return;
     }
+
+    const model = typeof message.model === 'string' ? message.model : null;
+    const usage = message.usage && typeof message.usage === 'object' ? usageOf(message) : emptyUsage();
+    const hasUsage = Boolean(message.usage && typeof message.usage === 'object');
+    const tools = toolUses(content);
+    // `<synthetic>` rows are API errors or local notices: no tokens, no bill.
+    const billable = hasUsage && model !== '<synthetic>';
+    events.push({
+      id: eventId(
+        typeof message.id === 'string' ? message.id : null,
+        typeof row.requestRef === 'string' ? row.requestRef : null,
+        typeof row.uuid === 'string' ? row.uuid : null,
+        file,
+        eventBase + events.length,
+      ),
+      source: SOURCE,
+      conversationId: sessionId,
+      occurredAt: timestamp,
+      user: false,
+      assistant: billable,
+      model: billable ? model : null,
+      tokens: billable ? usage : emptyUsage(),
+      tools,
+      covered: false,
+      subagent: isSubagent,
+    });
+  };
+
+  let consumedBytes = 0;
+  let checkpointHash = '';
+  try {
+    const read = await readTranscript(
+      file,
+      {
+        mode: 'line',
+        startOffset: options.startOffset,
+        expectedPrefixHash: options.expectedPrefixHash,
+        format: ref.format,
+        onOpen: (info) => {
+          resumed = info.resumed;
+          eventBase = info.resumed ? Math.max(0, options.eventBase ?? 0) : 0;
+        },
+      },
+      (line) => handle(line.text),
+    );
+    consumedBytes = read.consumedBytes;
+    checkpointHash = read.prefixHash;
   } catch {
-    // A file removed or truncated mid-read is not a reason to fail the page.
+    // A file removed, truncated, or unreadable mid-read is not a reason to
+    // fail the page; the previous facts stay in the ledger.
     return null;
   }
 
@@ -420,20 +346,12 @@ export async function parseClaudeCodeFile(ref: SourceFileRef, options: ParseOpti
     titleExplicit: Boolean(explicitTitle),
   };
 
-  // The next read resumes at `consumedBytes`, and compares its own
-  // `min(PREFIX_BYTES, requested)` hash against this one. Hashing the offset
-  // the read started from would be one checkpoint behind for files smaller
-  // than the prefix cap, so hash the new checkpoint instead. A trailing
-  // partial line is not consumed and must not be part of the hash.
-  const checkpointBytes = Math.min(PREFIX_BYTES, lineState.consumedBytes);
-  const checkpointHash = checkpointBytes === hashedBytes ? prefix : prefixHash(file, checkpointBytes);
-
   return {
     events,
     sessionCosts,
     conversations: [conversation],
-    resumed: resume,
-    consumedBytes: lineState.consumedBytes,
+    resumed,
+    consumedBytes,
     prefixHash: checkpointHash,
     ...(lastCostStateIndex >= 0 ? { coveredEvents: eventBase + lastCostStateIndex } : {}),
   };

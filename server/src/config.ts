@@ -15,11 +15,13 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';
 import {
+  AGENT_BACKENDS,
   applyShortcutPatch,
   DEFAULT_APPEARANCE,
   DEFAULT_DISPLAY,
   DEFAULT_NOTIFICATIONS,
   isEffortLevel,
+  isKnownEffortLevel,
   isSafeSidebarKey,
   mergeProjectOrder,
   mergeSectionOrder,
@@ -42,6 +44,7 @@ import {
 import type {
   AgentBackend,
   AppearancePreferences,
+  BackendSelection,
   EffortLevel,
   NotificationPreferences,
   NumberShortcutTarget,
@@ -115,11 +118,17 @@ export const DATA_DIR = process.env.HERMIT_DATA_DIR || (DEV_SHARE_DATA_AT_BOOT ?
 export const CONFIG_FILE = process.env.HERMIT_CONFIG_FILE || path.join(DATA_DIR, 'config.json');
 export const STATE_FILE = path.join(DATA_DIR, 'state.json');
 export const CAPABILITIES_FILE = path.join(STATE_DIR, 'models.json');
+/** Skill/command projections, keyed by runtime and directory (disposable). */
+export const INVENTORY_FILE = path.join(STATE_DIR, 'inventory.json');
+/** Extension module containers, keyed by runtime and scope (disposable). */
+export const EXTENSIONS_FILE = path.join(STATE_DIR, 'extensions.json');
 export const ATTACHMENTS_DIR = path.join(DATA_DIR, 'attachments');
 export const QUEUE_FILE = path.join(STATE_DIR, 'queue.json');
 export const RUNS_FILE = path.join(STATE_DIR, 'runs.json');
 const TOKEN_FILE = path.join(STATE_DIR, 'token');
-const LOGS_DIR = path.join(STATE_DIR, 'logs');
+export const LOGS_DIR = path.join(STATE_DIR, 'logs');
+/** Structured server log (JSON lines); see `logging/`. */
+export const SERVER_LOG_FILE = path.join(LOGS_DIR, 'server.jsonl');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');
 export const PROCESSES_FILE = path.join(STATE_DIR, 'processes.json');
 
@@ -148,6 +157,14 @@ export interface AppConfig {
   projects: { path: string; name: string; addedAt: string }[];
   defaultModel?: string | null;
   lastModel?: string | null;
+  /**
+   * Per-runtime memory for the last created conversation. `lastModel` /
+   * `lastEffort` remain the Claude Code compatibility fields (P4 removes
+   * them).
+   */
+  lastBackend?: AgentBackend;
+  lastSelection?: Partial<Record<AgentBackend, BackendSelection>>;
+  pinnedBackends?: AgentBackend[];
   lastPermissionMode?: PermissionMode | null;
   lastEffort?: EffortLevel | null;
   /** Default system prompt for new conversations, per harness backend. */
@@ -478,8 +495,6 @@ export function loadConfig(): AppConfig {
   return config;
 }
 
-const AGENT_BACKENDS: AgentBackend[] = ['claude-code'];
-
 function normalizeDefaultSystemPromptIds(value: unknown): Partial<Record<AgentBackend, string>> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
   const out: Partial<Record<AgentBackend, string>> = {};
@@ -491,6 +506,85 @@ function normalizeDefaultSystemPromptIds(value: unknown): Partial<Record<AgentBa
     out[backend] = trimmed;
   }
   return out;
+}
+
+function isBackend(value: unknown): value is AgentBackend {
+  return typeof value === 'string' && (AGENT_BACKENDS as readonly string[]).includes(value);
+}
+
+/** Unknown keys and malformed values are dropped; the survive keys keep their order. */
+function normalizeBackendSelection(value: unknown): BackendSelection | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const record = value as Record<string, unknown>;
+  const out: BackendSelection = {};
+  if ('model' in record) {
+    const model = record.model;
+    if (model === null) out.model = null;
+    else if (typeof model === 'string') out.model = model.trim() ? model : null;
+  }
+  if ('effort' in record) {
+    const effort = record.effort;
+    if (effort === null) out.effort = null;
+    else if (isEffortLevel(effort)) out.effort = effort;
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function normalizeLastSelection(value: unknown): Partial<Record<AgentBackend, BackendSelection>> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const out: Partial<Record<AgentBackend, BackendSelection>> = {};
+  const record = value as Record<string, unknown>;
+  // Iterate the known list, not the input's keys: an unknown runtime's entry
+  // must not survive into preferences a client reads.
+  for (const backend of AGENT_BACKENDS) {
+    if (!Object.hasOwn(record, backend)) continue;
+    const selection = normalizeBackendSelection(record[backend]);
+    if (selection) out[backend] = selection;
+  }
+  return out;
+}
+
+const MAX_PINNED_BACKENDS = 2;
+
+export function normalizePinnedBackends(value: unknown): AgentBackend[] {
+  if (!Array.isArray(value)) return [];
+  const out: AgentBackend[] = [];
+  for (const item of value) {
+    if (!isBackend(item) || out.includes(item)) continue;
+    out.push(item);
+    if (out.length >= MAX_PINNED_BACKENDS) break;
+  }
+  return out;
+}
+
+/**
+ * The stored selection, with the pre-per-backend fields as the Claude Code
+ * fallback. Only a missing `lastSelection` is migrated: an explicit empty
+ * object means the user has no remembered selection.
+ */
+function readLastSelection(config: AppConfig): Partial<Record<AgentBackend, BackendSelection>> {
+  if (config.lastSelection !== undefined) return normalizeLastSelection(config.lastSelection);
+  const model = typeof config.lastModel === 'string' ? config.lastModel : null;
+  const effort = isEffortLevel(config.lastEffort) ? config.lastEffort : null;
+  if (model === null && effort === null) return {};
+  return { 'claude-code': { model, effort } };
+}
+
+function normalizeLastBackend(value: unknown): AgentBackend {
+  return isBackend(value) ? value : 'claude-code';
+}
+
+/**
+ * Keeps the pre-per-backend fields readable by older clients. A custom effort
+ * has no legacy spelling, so only a known level survives in `lastEffort`.
+ * Without a Claude Code entry there is nothing newer to translate, so the old
+ * fields keep their value instead of being cleared.
+ */
+function writeClaudeCompat(config: AppConfig, selection: BackendSelection | undefined): void {
+  if (!selection) return;
+  const effort = selection.effort ?? null;
+  config.lastModel = selection.model ?? null;
+  config.lastEffort = isEffortLevel(effort) ? effort : null;
 }
 
 export function saveConfig(config: AppConfig): void {
@@ -516,8 +610,11 @@ export function getPreferences(): Preferences {
   return {
     defaultModel: config.defaultModel ?? null,
     lastModel: config.lastModel ?? null,
+    lastBackend: normalizeLastBackend(config.lastBackend),
+    lastSelection: readLastSelection(config),
+    pinnedBackends: normalizePinnedBackends(config.pinnedBackends),
     lastPermissionMode: isPermissionMode(config.lastPermissionMode) ? config.lastPermissionMode : null,
-    lastEffort: isEffortLevel(config.lastEffort) ? config.lastEffort : null,
+    lastEffort: isKnownEffortLevel(config.lastEffort) ? config.lastEffort : null,
     defaultSystemPromptIds: normalizeDefaultSystemPromptIds(config.defaultSystemPromptIds),
     appearance: config.appearance ? normalizeAppearance(config.appearance) : { ...DEFAULT_APPEARANCE },
     display: config.display ? normalizeDisplay(config.display) : { ...DEFAULT_DISPLAY },
@@ -560,12 +657,36 @@ export interface PreferencesPatch extends Preferences {
 
 export function applyPreferencesPatch(config: AppConfig, patch: PreferencesPatch): void {
   if ('defaultModel' in patch) config.defaultModel = patch.defaultModel ?? null;
-  if ('lastModel' in patch) config.lastModel = patch.lastModel ?? null;
+  if ('lastBackend' in patch) config.lastBackend = normalizeLastBackend(patch.lastBackend);
+  if ('lastModel' in patch || 'lastEffort' in patch || patch.lastSelection !== undefined) {
+    const next = readLastSelection(config);
+    if ('lastModel' in patch || 'lastEffort' in patch) {
+      const claude: BackendSelection = { ...(next['claude-code'] ?? {}) };
+      if ('lastModel' in patch) {
+        const model = patch.lastModel;
+        claude.model = typeof model === 'string' && model.trim() ? model : null;
+      }
+      if ('lastEffort' in patch) claude.effort = isEffortLevel(patch.lastEffort) ? patch.lastEffort : null;
+      next['claude-code'] = claude;
+    }
+    if (patch.lastSelection !== undefined) {
+      const normalized = normalizeLastSelection(patch.lastSelection);
+      for (const backend of AGENT_BACKENDS) {
+        if (Object.hasOwn(normalized, backend)) next[backend] = normalized[backend];
+      }
+    }
+    for (const backend of AGENT_BACKENDS) {
+      const entry = next[backend];
+      if (entry && Object.keys(entry).length === 0) delete next[backend];
+    }
+    config.lastSelection = next;
+    writeClaudeCompat(config, next['claude-code']);
+  }
+  if (patch.pinnedBackends !== undefined) {
+    config.pinnedBackends = normalizePinnedBackends(patch.pinnedBackends);
+  }
   if ('lastPermissionMode' in patch) {
     config.lastPermissionMode = isPermissionMode(patch.lastPermissionMode) ? patch.lastPermissionMode : null;
-  }
-  if ('lastEffort' in patch) {
-    config.lastEffort = isEffortLevel(patch.lastEffort) ? patch.lastEffort : null;
   }
   if (patch.defaultSystemPromptIds !== undefined) {
     config.defaultSystemPromptIds = normalizeDefaultSystemPromptIds(patch.defaultSystemPromptIds);
@@ -626,7 +747,7 @@ export type SidebarCommandError =
   | 'section_order_invalid'
   | 'sidebar_limit';
 
-export type SidebarCommandResult =
+type SidebarCommandResult =
   | { ok: true; preferences: Preferences; changed: boolean }
   | { ok: false; error: SidebarCommandError };
 

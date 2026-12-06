@@ -275,7 +275,7 @@ export function externalSessions(): Map<string, ExternalSession> {
   return rows;
 }
 
-export interface TtyProbe {
+interface TtyProbe {
   /** Test seam: returns raw `ps -A -o pid=,tty=` output. */
   runPs?: () => Promise<string>;
 }

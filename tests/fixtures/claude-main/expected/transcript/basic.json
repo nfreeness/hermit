@@ -1,0 +1,279 @@
+{
+  "detail": {
+    "summary": {
+      "id": "11111111-2222-4333-8444-555555555555",
+      "projectId": "L2hvbWUvZml4dHVyZS9wcm9qZWN0LWFscGhh",
+      "projectPath": "/home/fixture/project-alpha",
+      "title": "Fixture 基线会话",
+      "createdAt": "2026-01-05T09:00:01.000Z",
+      "updatedAt": "2026-01-05T09:00:06.000Z",
+      "messageCount": 7,
+      "model": "claude-sonnet-4-5",
+      "permissionMode": "default",
+      "planBaseMode": null,
+      "bypassAvailable": false,
+      "costUsd": null,
+      "size": 5526,
+      "goal": null,
+      "context": {
+        "usedTokens": 1860,
+        "maxTokens": 200000,
+        "percentage": 0.9,
+        "categories": [
+          {
+            "name": "Messages",
+            "tokens": 1860,
+            "kind": "messages"
+          }
+        ],
+        "source": "transcript",
+        "estimated": true,
+        "model": "claude-sonnet-4-5",
+        "contextAt": "2026-01-05T09:00:10.000Z"
+      },
+      "preview": "构建通过，没有报错。",
+      "turnEnded": true,
+      "lastTurnId": "u2"
+    },
+    "items": [
+      {
+        "kind": "user",
+        "id": "u1",
+        "timestamp": "2026-01-05T09:00:01.000Z",
+        "text": "请检查 fixture 项目的构建配置。",
+        "turnId": "u1"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_1",
+        "timestamp": "2026-01-05T09:00:02.000Z",
+        "blocks": [
+          {
+            "kind": "thinking",
+            "text": "先看构建脚本。",
+            "done": true
+          },
+          {
+            "kind": "text",
+            "text": "我会先读 package.json。"
+          },
+          {
+            "kind": "tool",
+            "id": "tool_1",
+            "name": "Read",
+            "input": {
+              "file_path": "/home/fixture/project-alpha/package.json"
+            },
+            "running": false,
+            "result": "{\"scripts\":{\"build\":\"vite build\"}}",
+            "isError": false
+          }
+        ],
+        "messageId": "msg_1",
+        "chainUuid": "a1",
+        "turnId": "u1"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_2",
+        "timestamp": "2026-01-05T09:00:04.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "构建脚本是 vite build。"
+          }
+        ],
+        "messageId": "msg_2",
+        "chainUuid": "a2",
+        "turnId": "u1"
+      },
+      {
+        "kind": "user",
+        "id": "u2",
+        "timestamp": "2026-01-05T09:00:06.000Z",
+        "text": "再检查一下 web 的构建输出。",
+        "parentId": "d1",
+        "turnId": "u2"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_3",
+        "timestamp": "2026-01-05T09:00:07.000Z",
+        "blocks": [
+          {
+            "kind": "tool",
+            "id": "tool_2",
+            "name": "Bash",
+            "input": {
+              "command": "pnpm -C web build",
+              "description": "构建 Web"
+            },
+            "running": false,
+            "result": "Build succeeded in 4.2s",
+            "isError": false
+          }
+        ],
+        "messageId": "msg_3",
+        "chainUuid": "a3",
+        "turnId": "u2"
+      },
+      {
+        "kind": "assistant",
+        "id": "msg_4",
+        "timestamp": "2026-01-05T09:00:09.000Z",
+        "blocks": [
+          {
+            "kind": "text",
+            "text": "构建通过，没有报错。"
+          },
+          {
+            "kind": "text",
+            "text": "构建通过，没有报错。"
+          }
+        ],
+        "messageId": "msg_4",
+        "chainUuid": "a5",
+        "turnId": "u2"
+      }
+    ],
+    "turns": [
+      {
+        "id": "u1",
+        "startedAt": "2026-01-05T09:00:01.000Z",
+        "endedAt": "2026-01-05T09:00:05.000Z",
+        "source": "span"
+      },
+      {
+        "id": "u2",
+        "startedAt": "2026-01-05T09:00:06.000Z",
+        "endedAt": "2026-01-05T09:00:11.000Z",
+        "source": "span"
+      }
+    ],
+    "branches": [],
+    "pulse": {
+      "interrupted": false,
+      "turnHadContent": true,
+      "lastActivityAt": "2026-01-05T09:00:10.000Z",
+      "lastTurnEnd": {
+        "key": "d2",
+        "at": "2026-01-05T09:00:11.000Z",
+        "durationMs": 21000,
+        "pendingAgents": 0,
+        "pendingWorkflows": 0,
+        "open": false,
+        "aborted": false,
+        "hadContent": true
+      },
+      "turnEnded": true
+    },
+    "historyTruncated": false,
+    "substantive": true,
+    "goal": null
+  },
+  "index": {
+    "summary": {
+      "id": "11111111-2222-4333-8444-555555555555",
+      "projectId": "L2hvbWUvZml4dHVyZS9wcm9qZWN0LWFscGhh",
+      "projectPath": "/home/fixture/project-alpha",
+      "title": "Fixture 基线会话",
+      "createdAt": "2026-01-05T09:00:01.000Z",
+      "updatedAt": "2026-01-05T09:00:06.000Z",
+      "messageCount": 7,
+      "model": "claude-sonnet-4-5",
+      "permissionMode": "default",
+      "planBaseMode": null,
+      "bypassAvailable": false,
+      "costUsd": null,
+      "size": 5526,
+      "goal": null,
+      "context": {
+        "usedTokens": 1860,
+        "maxTokens": 200000,
+        "percentage": 0.9,
+        "categories": [
+          {
+            "name": "Messages",
+            "tokens": 1860,
+            "kind": "messages"
+          }
+        ],
+        "source": "transcript",
+        "estimated": true,
+        "model": "claude-sonnet-4-5",
+        "contextAt": "2026-01-05T09:00:10.000Z"
+      },
+      "preview": "构建通过，没有报错。",
+      "turnEnded": true,
+      "lastTurnId": "u2"
+    },
+    "substantive": true,
+    "units": [
+      {
+        "id": "user:u1",
+        "itemId": "u1",
+        "turnId": "u1",
+        "role": "user",
+        "timestamp": "2026-01-05T09:00:01.000Z",
+        "text": "请检查 fixture 项目的构建配置。"
+      },
+      {
+        "id": "msg_1:0",
+        "itemId": "msg_1",
+        "turnId": "u1",
+        "role": "assistant",
+        "timestamp": "2026-01-05T09:00:02.000Z",
+        "text": "我会先读 package.json。"
+      },
+      {
+        "id": "msg_2:0",
+        "itemId": "msg_2",
+        "turnId": "u1",
+        "role": "assistant",
+        "timestamp": "2026-01-05T09:00:04.000Z",
+        "text": "构建脚本是 vite build。"
+      },
+      {
+        "id": "user:u2",
+        "itemId": "u2",
+        "turnId": "u2",
+        "role": "user",
+        "timestamp": "2026-01-05T09:00:06.000Z",
+        "text": "再检查一下 web 的构建输出。"
+      },
+      {
+        "id": "msg_4:0",
+        "itemId": "msg_4",
+        "turnId": "u2",
+        "role": "assistant",
+        "timestamp": "2026-01-05T09:00:09.000Z",
+        "text": "构建通过，没有报错。"
+      },
+      {
+        "id": "msg_4:1",
+        "itemId": "msg_4",
+        "turnId": "u2",
+        "role": "assistant",
+        "timestamp": "2026-01-05T09:00:09.000Z",
+        "text": "构建通过，没有报错。"
+      }
+    ],
+    "pulse": {
+      "interrupted": false,
+      "turnHadContent": true,
+      "lastActivityAt": "2026-01-05T09:00:10.000Z",
+      "lastTurnEnd": {
+        "key": "d2",
+        "at": "2026-01-05T09:00:11.000Z",
+        "durationMs": 21000,
+        "pendingAgents": 0,
+        "pendingWorkflows": 0,
+        "open": false,
+        "aborted": false,
+        "hadContent": true
+      },
+      "turnEnded": true,
+      "messageCount": 7
+    }
+  }
+}

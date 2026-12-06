@@ -31,7 +31,7 @@ export type Reachability =
       staleHost?: string;
     };
 
-export type BlockedReason =
+type BlockedReason =
   | 'no-tailscale'
   | 'offline'
   | 'stale-serve'

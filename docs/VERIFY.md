@@ -8,8 +8,8 @@
 
 - 优先用现有入口：`pnpm dev`、`pnpm test:e2e`、各包脚本。不另写 harness。
 - 复用已在跑的 dev：Vite 热更新能反映改动就直接验证；只有 dev 没开、改的是 server 或构建配置，或热更新没生效时才启动/重启。
-- 不写 Hermit 自己的正式状态（`~/.hermit-ai`）：用 e2e 沙箱或 `~/.hermit-ai-dev`。手动起的 dev 与会话层仍读真实 `~/.claude`，不要手动删除/重命名/fork；`pnpm test:e2e` 的沙箱自带生成语料（`tests/e2e/corpus.ts`），不读也不写真实 jsonl。临时起隔离实例时同时设置 `HERMIT_STATE_DIR` 与 `HERMIT_DATA_DIR`（必要时再设 `HERMIT_CONFIG_FILE`）；只设 `HERMIT_STATE_DIR` 时，若 dev 开着“共用正式环境数据”，配置仍会写进 `~/.hermit-ai`。
-- worktree 用独立 web 端口跑 dev 时，同时设 `HERMIT_ALLOWED_ORIGINS=http://127.0.0.1:<端口>,http://localhost:<端口>`；否则真实浏览器的 POST/PATCH/DELETE 会 403 `origin not allowed`，GET 不受影响。
+- 不写 Hermit 自己的正式状态（`~/.hermit-ai`）：用 e2e 沙箱或 dev 实例。手动起的 dev 与会话层仍读真实 `~/.claude`，不要手动删除/重命名/fork；`pnpm test:e2e` 的沙箱自带生成语料（`tests/e2e/corpus.ts`、`tests/e2e/codex-corpus.ts`），不读也不写真实 `~/.claude` / `~/.codex`。临时起隔离实例时同时设置 `HERMIT_STATE_DIR` 与 `HERMIT_DATA_DIR`（必要时再设 `HERMIT_CONFIG_FILE`）；只设 `HERMIT_STATE_DIR` 时，若 dev 开着“共用正式环境数据”，配置仍会写进 `~/.hermit-ai`。
+- dev 的端口、状态目录和 token 以实例目录下的 `instance.json` 为准（只在实例运行时存在）：在 worktree 里默认是 `<worktree>/tmp/dev-state/instance.json`，主仓库是 `~/.hermit-ai-dev/instance.json`。自定义 Vite 端口由 `HERMIT_WEB_PORT` 声明后会通过 Origin 校验，不需要再设 `HERMIT_ALLOWED_ORIGINS`。
 - 证据落盘：截图放 `artifacts/`（已 ignore）；记录命令、退出码、关键响应。
 - 先跑受影响包的检查，再做真实运行验证；最后按改动面跑 `pnpm verify` 对应的检查。
 
@@ -19,8 +19,9 @@
 
 1. `pnpm -C server typecheck && pnpm test:server`；跨 `packages/protocol` 时加 `pnpm typecheck`。
 2. 起真实服务：`HERMIT_NO_DESKTOP=1 pnpm dev`（或复用已在跑的 dev）。
-3. 用 `curl` + `~/.hermit-ai-dev/token` 检查受影响接口：
+3. 从 `<状态目录>/instance.json` 取端口和 token 路径，用 `curl` 检查受影响接口：
    `TOKEN=$(cat ~/.hermit-ai-dev/token); curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8788/api/...`
+   （worktree 里把 `~/.hermit-ai-dev` 换成 `instance.json` 里的 `stateDir`，端口按 `port` / `webPort`。）
    - `GET /api/health`：pid、buildId、活跃 run/task；
    - 会话：列表、`GET /api/sessions/:id`、`?after=` 增量与重连快照；
    - 权限/设置/设备：按改动面各取一条真实响应。
@@ -31,7 +32,7 @@
 
 1. `pnpm -C web exec tsc --noEmit`；改 CSS 必须 `pnpm build`。
 2. 优先跑相关 e2e：`pnpm test:e2e tests/e2e/<spec>.spec.ts`（沙箱自带 server + Vite）。
-3. 需要看真实布局/动画/输入法时，复用已在跑的 dev，用浏览器打开 `http://127.0.0.1:5173/?token=$(cat ~/.hermit-ai-dev/token)`；没跑就先 `HERMIT_NO_DESKTOP=1 pnpm dev --takeover`。
+3. 需要看真实布局/动画/输入法时，复用已在跑的 dev，用浏览器打开 `instance.json` 里的 `webUrl`（`http://127.0.0.1:<webPort>/?token=$(cat <tokenFile>)`）；没跑就先 `HERMIT_NO_DESKTOP=1 pnpm dev --takeover`。
 4. 至少走完一条完整用户流程（例如：打开会话 → 滚动/加载更早 → 发送 → 切分支/搜索/设置），断言可见结果，不只断言 DOM 存在。
 5. 记录：截图、console error（除资源 404 外应为空）、窄窗口与浅/深色各一张（涉及布局时）。
 

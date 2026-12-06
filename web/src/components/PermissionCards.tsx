@@ -1,5 +1,6 @@
 import type { PendingPermission, PermissionPersistScope } from '@hermit/protocol';
 import { ToolIcon } from './Icons';
+import { backendName } from '../utils/backend';
 import { t } from '@lingui/core/macro';
 import { i18n } from '../i18n/core';
 
@@ -42,7 +43,9 @@ export function PermissionCards({ permissions, onAnswer }: Props) {
             <span className="permission-icon">
               <ToolIcon size={14} />
             </span>
-            <span className="permission-title">{permission.title || t`Claude 想执行 ${permission.toolName}`}</span>
+            <span className="permission-title">
+              {permission.title || t`${backendName(permission.backend)} 想执行 ${permission.toolName}`}
+            </span>
             <span className="permission-tool">{permission.toolName}</span>
           </div>
           <div className="permission-body">

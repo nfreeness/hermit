@@ -301,11 +301,13 @@ test('a temporarily unreadable file is never replaced by one new device', () => 
 
   // Force the next load past the mtime cache, then make the read fail the way
   // an ACL change or fd pressure would. `load()` returns an empty list for
-  // that; saving it would erase every key on disk.
+  // that; saving it would erase every key on disk. The timestamp has to differ
+  // from the write: same-millisecond utimes keeps the cache key and the test
+  // would pass without ever reading the file.
   fs.chmodSync(DEVICES_FILE, 0o000);
-  const now = new Date();
+  const later = new Date(Date.now() + 5_000);
   try {
-    fs.utimesSync(DEVICES_FILE, now, now);
+    fs.utimesSync(DEVICES_FILE, later, later);
     assert.throws(() => addDevice('新设备'), /暂时无法加载/);
   } finally {
     fs.chmodSync(DEVICES_FILE, 0o600);

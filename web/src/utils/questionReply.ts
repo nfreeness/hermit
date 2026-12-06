@@ -5,13 +5,13 @@ import { parseQuestionAnswer, visibleAskOptions } from './questions';
 type QuestionItem = Extract<Item, { kind: 'question' }>;
 
 /** One choice the reader could have picked. */
-export interface QuestionReplyOption {
+interface QuestionReplyOption {
   label: string;
   description: string;
 }
 
 /** One asked question with the choices and what the reader answered. */
-export interface QuestionReplyPair {
+interface QuestionReplyPair {
   /** The model's short heading, empty when it adds nothing. */
   header: string;
   question: string;

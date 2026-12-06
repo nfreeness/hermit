@@ -6,7 +6,7 @@ import { detectLocale, i18n, type AppLocale } from './core';
 export { getLocale, setLocale, LOCALES, i18n } from './core';
 export type { AppLocale } from './core';
 
-export function initI18n(): AppLocale {
+function initI18n(): AppLocale {
   const locale = detectLocale();
   i18n.load({ 'zh-CN': zhCN, en, 'zh-TW': zhTW });
   i18n.activate(locale);

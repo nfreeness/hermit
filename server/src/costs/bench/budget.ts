@@ -23,7 +23,7 @@ export interface BenchMeasurements {
   ledgerMB?: number;
 }
 
-export interface BenchBudget {
+interface BenchBudget {
   firstTodayMs: number;
   coldBuildMs: number;
   appendP95Ms: number | null;
@@ -34,7 +34,7 @@ export interface BenchBudget {
   ledgerMB: number;
 }
 
-export interface BudgetFailure {
+interface BudgetFailure {
   metric: keyof BenchMeasurements;
   actual: number;
   budget: number;

@@ -41,7 +41,24 @@
 .settings-nav nav {
   display: flex;
   flex-direction: column;
+  gap: 18px;
+}
+
+/* A group keeps its items tight; the nav's gap is the space between groups. */
+.settings-nav-group {
+  display: flex;
+  flex-direction: column;
   gap: 3px;
+}
+
+/* Heading for a group of settings. Matches the item's leading padding so the
+   label of the first group lines up with the icons below it. */
+.settings-nav-label {
+  padding: 0 12px;
+  margin-bottom: 2px;
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+  font-weight: 500;
 }
 
 .settings-nav-item {
@@ -134,7 +151,7 @@
   border-radius: var(--radius-circle);
   background: transparent;
   color: var(--text-secondary);
-  cursor: pointer;
+  cursor: default;
 }
 
 .settings-back:hover {
@@ -159,7 +176,7 @@
   color: inherit;
   font: inherit;
   text-align: left;
-  cursor: pointer;
+  cursor: default;
 }
 
 .settings-row-button:last-child {
@@ -184,7 +201,7 @@
   margin: 18px 0 0;
   color: var(--text-secondary);
   font-size: var(--text-md);
-  font-weight: 550;
+  font-weight: 500;
 }
 
 /* A group heading with its own action on the right (the prompt library's
@@ -770,7 +787,7 @@
   margin-bottom: 4px;
   color: var(--text-primary);
   font-size: var(--text-md);
-  font-weight: 550;
+  font-weight: 600;
 }
 
 .settings-empty p {
@@ -875,7 +892,20 @@
 
   .settings-nav nav {
     flex-direction: row;
+    gap: 10px;
     overflow-x: auto;
+  }
+
+  /* A scrolling strip has no room for headings; the gap between groups still
+     reads as a boundary. Groups must keep their content width, or the items
+     inside them overlap. */
+  .settings-nav-group {
+    flex: 0 0 auto;
+    flex-direction: row;
+  }
+
+  .settings-nav-label {
+    display: none;
   }
 
   .settings-nav-item {
@@ -938,6 +968,20 @@
   gap: 12px;
   flex-wrap: wrap;
   margin-top: 6px;
+}
+
+/* Codex has a single writable scope, so the row carries its name instead of
+   scope tabs. */
+.cs-scope-label {
+  display: inline-flex;
+  align-items: center;
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-chip);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  font-weight: 500;
 }
 
 /* The scope tabs are the shared `.hm-segmented`; only the status dot is this
@@ -1106,7 +1150,7 @@
 
 .cs-group-title strong {
   font-size: var(--text-base);
-  font-weight: 550;
+  font-weight: 600;
 }
 
 .cs-group-title span {
@@ -1164,9 +1208,9 @@
 }
 
 /*
- * Native default shown beside an unset switch. The dashed edge marks a value
- * that is not in any settings file: the CLI supplies it, and clearing an
- * explicit value brings the switch back to this state.
+ * State shown beside an unset switch. The dashed edge marks a value that is
+ * not in any settings file: either the CLI's native default, or "unset" when
+ * the CLI decides it per account. Clearing an explicit value returns here.
  */
 .cs-badge.default {
   padding: 0 5px;
@@ -1324,6 +1368,23 @@
   overflow-wrap: anywhere;
 }
 
+/* Editable scalar settings: the control sits where the value would. */
+.codex-config-field {
+  align-items: center;
+}
+
+/* Text fields share one width; selects follow their content and stay in the
+   same right-aligned control column, as on the Claude Code page. */
+.codex-config-control {
+  width: 240px;
+}
+
+
+.codex-config-pending {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
 .cs-raw-body .cs-raw-editor {
   flex: 1;
   min-height: 0;
@@ -1462,7 +1523,7 @@
 }
 
 /* Dialog actions sit at the right. Their pill shape comes from the shared
-   button defaults in ui.css, like the settings CTA (the personalization
+   button defaults in controls.css, like the settings CTA (the personalization
    "保存" button). Every modal footer uses `.modal-actions` or `.confirm-actions`,
    so the two are styled together. */
 .modal-actions,
@@ -1497,7 +1558,6 @@
 
 .cs-masked {
   -webkit-text-security: disc;
-  text-security: disc;
   letter-spacing: 1px;
 }
 
@@ -1837,7 +1897,7 @@
 .shortcut-dialog-head h2 {
   margin: 0 0 4px;
   font-size: var(--text-title);
-  font-weight: 550;
+  font-weight: 500;
   letter-spacing: -0.02em;
 }
 

@@ -6,7 +6,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import type { CostDayPoint, CostSummary, CostToolUsage } from '@hermit/protocol';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
-import { ChartColumnIcon, ChartLineIcon, DollarIcon, LayersIcon, MessageIcon, SideChatIcon } from '../Icons';
+import { BinaryIcon, ChartColumnIcon, ChartLineIcon, DollarIcon, MessageSquareTextIcon, SideChatIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
 import { formatDayShort, formatDurationMinutes, formatHourMinute } from '../../utils/time';
 import { getLocale, i18n } from '../../i18n/core';
@@ -55,7 +55,7 @@ export function SummaryCards({ summary }: { summary: CostSummary }) {
       <div className="costs-stat tone-2">
         <div className="costs-stat-top">
           <span>{t`Token 总量`}</span>
-          <LayersIcon size={26} className="costs-stat-icon" />
+          <BinaryIcon size={26} className="costs-stat-icon" />
         </div>
         <strong>{compact(total)}</strong>
         <small>{hitRate === null ? t`暂无缓存数据` : t`缓存命中 ${hitRate.toFixed(1)}%`}</small>
@@ -71,10 +71,10 @@ export function SummaryCards({ summary }: { summary: CostSummary }) {
       <div className="costs-stat tone-4">
         <div className="costs-stat-top">
           <span>{t`消息数`}</span>
-          <MessageIcon size={26} className="costs-stat-icon" />
+          <MessageSquareTextIcon size={26} className="costs-stat-icon" />
         </div>
         <strong>{exact(summary.userMessages + summary.assistantMessages)}</strong>
-        <small>{t`你 ${exact(summary.userMessages)} · Claude ${exact(summary.assistantMessages)}`}</small>
+        <small>{t`你 ${exact(summary.userMessages)} · 助手 ${exact(summary.assistantMessages)}`}</small>
       </div>
     </div>
   );
@@ -83,7 +83,7 @@ export function SummaryCards({ summary }: { summary: CostSummary }) {
 /** Which measure a chart draws. Every chart that uses it carries its own switch. */
 export type CostMetric = 'cost' | 'tokens';
 /** How the trend is drawn: columns compare, a line shows movement. */
-export type TrendShape = 'bar' | 'line';
+type TrendShape = 'bar' | 'line';
 
 function metricText(metric: CostMetric, value: number): string {
   return metric === 'cost' ? money(value) : `${compact(value)} Token`;

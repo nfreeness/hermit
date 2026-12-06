@@ -13,6 +13,7 @@ import {
   writeSettingsObject,
   writeSettingsText,
 } from '../claude/settings.js';
+import { invalidateExtensionCache } from '../extensions/cache.js';
 import { sendError } from './errors.js';
 import { registeredProjectPath } from './paths.js';
 
@@ -61,6 +62,29 @@ export function claudeSettingsRouter(deps: Deps): Router {
     return typeof header === 'string' && header.length > 0 && header.length <= 64 ? header : null;
   };
 
+  /**
+   * A settings write can change what the extension provider reports — hooks,
+   * enabled plugins and MCP servers all live in these files. Drop the cached
+   * claude-code snapshot before telling every window, so a page that ask again
+   * inside the TTL does not get the pre-write answer.
+   */
+  const notifySettingsChanged = (
+    req: Request,
+    scope: ClaudeSettingsScope,
+    cwd: string | null,
+    written: { path: string; version: string | null },
+  ): void => {
+    invalidateExtensionCache('claude-code');
+    deps.broadcast({
+      type: 'claude_settings_changed',
+      scope,
+      cwd,
+      path: written.path,
+      version: written.version,
+      origin: originOf(req),
+    });
+  };
+
   router.get('/claude-settings', async (req, res) => {
     const resolved = settingsCwd(req.query.cwd);
     if ('error' in resolved) {
@@ -99,14 +123,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
       // Restoring is an ordinary write: it is version-checked and re-validated
       // by the CLI, so an outdated snapshot fails cleanly instead of landing.
       const written = await restoreSettingsSnapshot(scope, resolved.cwd, req.body.id, req.body?.ifVersion);
-      deps.broadcast({
-        type: 'claude_settings_changed',
-        scope,
-        cwd: resolved.cwd,
-        path: written.path,
-        version: written.version,
-        origin: originOf(req),
-      });
+      notifySettingsChanged(req, scope, resolved.cwd, written);
       res.json({
         ok: true,
         path: written.path,
@@ -182,14 +199,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
     if (next === null) return sendError(res, 400, 'settings_patch_invalid', '设置内容格式无效');
     try {
       const written = await writeSettingsObject(scope, resolved.cwd, next, req.body?.ifVersion);
-      deps.broadcast({
-        type: 'claude_settings_changed',
-        scope,
-        cwd: resolved.cwd,
-        path: written.path,
-        version: written.version,
-        origin: originOf(req),
-      });
+      notifySettingsChanged(req, scope, resolved.cwd, written);
       res.json({
         ok: true,
         path: written.path,
@@ -232,14 +242,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
     }
     try {
       const written = await writeSettingsText(scope, resolved.cwd, req.body.text, req.body?.ifVersion);
-      deps.broadcast({
-        type: 'claude_settings_changed',
-        scope,
-        cwd: resolved.cwd,
-        path: written.path,
-        version: written.version,
-        origin: originOf(req),
-      });
+      notifySettingsChanged(req, scope, resolved.cwd, written);
       res.json({
         ok: true,
         path: written.path,

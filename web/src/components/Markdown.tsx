@@ -18,14 +18,14 @@ import { useOptionalLocale } from '../i18n/LocaleProvider';
  * the linked line; `preferExternal` (a modifier-click) hands the file to the
  * host's default application instead.
  */
-export type FileLinkHandler = (path: string, line?: number, preferExternal?: boolean) => void;
+type FileLinkHandler = (path: string, line?: number, preferExternal?: boolean) => void;
 
 /**
  * The context-menu counterpart of `FileLinkHandler`: a right-click opens a
  * small menu beside the pointer. Point is in viewport coordinates so the menu
  * can be portalled next to the cursor.
  */
-export type FileMenuHandler = (path: string, line: number | undefined, point: { x: number; y: number }) => void;
+type FileMenuHandler = (path: string, line: number | undefined, point: { x: number; y: number }) => void;
 
 const FileLinkContext = createContext<FileLinkHandler | null>(null);
 
@@ -64,7 +64,7 @@ export function ProseLinkProvider({
  * paste, and they keep the cell structure that plain text would lose. Cell
  * newlines collapse to spaces so one cell cannot break the row.
  */
-export function tableToTsv(table: HTMLTableElement): string {
+function tableToTsv(table: HTMLTableElement): string {
   const rows = Array.from(table.querySelectorAll('tr'));
   if (rows.length === 0) return '';
   return rows

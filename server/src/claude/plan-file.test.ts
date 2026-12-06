@@ -21,6 +21,8 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.CLAUDE_CONFIG_DIR = configDir;
 
 const { exitPlanInput, recoverPlanForSession, resolvePlanPayload } = await import('./plan-file.js');
+// Transcript files resolve through the harness registry, as at server boot.
+await import('./backend.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 

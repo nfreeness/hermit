@@ -22,7 +22,7 @@ const MIN_SEED_LENGTH = 10;
 /** Match the CLI's own input ceiling. */
 const MAX_SEED_LENGTH = 2000;
 
-export interface SkillInvocation {
+interface SkillInvocation {
   /** Canonical skill name, without the leading slash. */
   name: string;
   args: string;

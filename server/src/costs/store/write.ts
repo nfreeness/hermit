@@ -79,7 +79,7 @@ function inTransaction<T>(db: DatabaseSync, run: () => T): T {
   }
 }
 
-export function markDirty(db: DatabaseSync, source: string, conversationId: string, reason: string): void {
+function markDirty(db: DatabaseSync, source: string, conversationId: string, reason: string): void {
   if (!conversationId) return;
   prepared(
     db,
@@ -111,7 +111,7 @@ export function markAllSessionsDirty(db: DatabaseSync, reason: string): void {
   });
 }
 
-export function clearDirty(db: DatabaseSync, source: string, conversationId: string, version: number): boolean {
+function clearDirty(db: DatabaseSync, source: string, conversationId: string, version: number): boolean {
   const result = prepared(
     db,
     'DELETE FROM dirty_sessions WHERE source = ? AND conversation_id = ? AND version = ?',
@@ -1739,10 +1739,16 @@ function appendRollup(
 }
 
 /** Count of files whose mtime can still contain rows of the given period. */
-export function countIndexedFiles(db: DatabaseSync, floorMs: number | null): number {
+export function countIndexedFiles(db: DatabaseSync, floorMs: number | null, source?: string): number {
   const row =
     floorMs === null
-      ? (prepared(db, 'SELECT COUNT(*) AS n FROM files').get() as { n: number })
-      : (prepared(db, 'SELECT COUNT(*) AS n FROM files WHERE mtime_ms >= ?').get(floorMs) as { n: number });
+      ? source === undefined
+        ? (prepared(db, 'SELECT COUNT(*) AS n FROM files').get() as { n: number })
+        : (prepared(db, 'SELECT COUNT(*) AS n FROM files WHERE source = ?').get(source) as { n: number })
+      : source === undefined
+        ? (prepared(db, 'SELECT COUNT(*) AS n FROM files WHERE mtime_ms >= ?').get(floorMs) as { n: number })
+        : (prepared(db, 'SELECT COUNT(*) AS n FROM files WHERE mtime_ms >= ? AND source = ?').get(floorMs, source) as {
+            n: number;
+          });
   return Number(row?.n ?? 0);
 }

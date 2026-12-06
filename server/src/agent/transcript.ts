@@ -1,4 +1,5 @@
 import type { GoalState, PermissionMode, ProjectInfo, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type { SessionPulse } from './turn-pulse.js';
 
 /**
  * The read-only view of a harness's conversation history that the rest of the
@@ -38,4 +39,9 @@ export interface TranscriptSource {
    */
   readGoal(id: string): GoalState | null | undefined;
   readSessionPermissionMode(id: string): PermissionMode | null;
+  /**
+   * 回合边界，供外部回合追踪使用。只有 transcript 会被外部写入者的
+   * harness 才需要实现；读取失败返回 null，由调用方重试。
+   */
+  readPulse?(id: string): Promise<SessionPulse | null>;
 }

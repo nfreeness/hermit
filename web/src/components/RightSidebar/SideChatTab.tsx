@@ -7,7 +7,7 @@ import { useLocale } from '../../i18n/LocaleProvider';
 import { errorText } from '../../i18n/server-errors';
 import { isNearBottom, selectionTouches, viewportMetrics } from '../../utils/scrollFollow';
 
-export interface SideChatMessage {
+interface SideChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;

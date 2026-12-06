@@ -15,6 +15,12 @@ type Annotations = Record<string, { preview?: string; notes?: string }>;
 
 interface Props {
   questions: PendingQuestion[];
+  /**
+   * The runtime reads the picks back when the user declines to answer
+   * ("Chat about this"). Without it the row is absent: declining then means
+   * abandoning the question, not discussing it.
+   */
+  canChat: boolean;
   onAnswer: (requestId: string, answers: Record<string, string> | null, annotations?: Annotations) => void;
   /** Esc / 取消, and the "Chat about this" row. */
   onReject: (
@@ -34,18 +40,28 @@ function hasResponse(answer: AnswerDraft | undefined): boolean {
   return answer.selected.length > 0 || answer.custom.trim().length > 0 || answer.notes.trim().length > 0;
 }
 
-export function QuestionWizard({ questions, onAnswer, onReject }: Props) {
+export function QuestionWizard({ questions, canChat, onAnswer, onReject }: Props) {
   const pending = questions[0];
   if (!pending) return null;
-  return <QuestionWizardBody key={pending.requestId} pending={pending} onAnswer={onAnswer} onReject={onReject} />;
+  return (
+    <QuestionWizardBody
+      key={pending.requestId}
+      pending={pending}
+      canChat={canChat}
+      onAnswer={onAnswer}
+      onReject={onReject}
+    />
+  );
 }
 
 function QuestionWizardBody({
   pending,
+  canChat,
   onAnswer,
   onReject,
 }: {
   pending: PendingQuestion;
+  canChat: boolean;
   onAnswer: Props['onAnswer'];
   onReject: Props['onReject'];
 }) {
@@ -374,6 +390,7 @@ function QuestionWizardBody({
         return;
       }
       if (row === chatRowNumber(question)) {
+        if (!canChat) return;
         event.preventDefault();
         reject('chat');
       }
@@ -401,7 +418,7 @@ function QuestionWizardBody({
             disabled={submitting}
             aria-label={t`恢复提问`}
           >
-            <span className="question-minimized-title">{t`Claude 正在提问`}</span>
+            <span className="question-minimized-title">{t`正在提问`}</span>
             <span className="question-minimized-meta">{reviewing ? t`预览回答` : `${index + 1} / ${list.length}`}</span>
           </button>
           <Button
@@ -600,7 +617,7 @@ function QuestionWizardBody({
                     </div>
                   )}
 
-                  {options.length > 0 && question && (
+                  {canChat && options.length > 0 && question && (
                     <>
                       <div className="ask-chat-sep" aria-hidden="true" />
                       <button
@@ -612,7 +629,7 @@ function QuestionWizardBody({
                         <span className="ask-marker ask-marker-chat">{chatRowNumber(question)}</span>
                         <span className="ask-option-body">
                           <span className="ask-option-label">
-                            {list.length > 1 ? t`和 Claude 讨论这些问题` : t`和 Claude 讨论`}
+                            {list.length > 1 ? t`和助手讨论这些问题` : t`和助手讨论`}
                           </span>
                           <span className="ask-option-desc">{t`不回答，回到对话里说明`}</span>
                         </span>

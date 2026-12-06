@@ -55,7 +55,7 @@ export function SidebarBlankMenu({ x, y, onNewChat, onCreateSection, onAddProjec
       role="menu"
       aria-label={t`侧栏操作`}
     >
-      <MenuRow icon={<SquarePenIcon size={14} />} label={t`新建会话`} onClick={run(onNewChat)} />
+      <MenuRow icon={<SquarePenIcon size={14} />} label={t`新会话`} onClick={run(onNewChat)} />
       <MenuRow icon={<FolderPlusIcon size={14} />} label={t`新建分区`} onClick={run(onCreateSection)} />
       <MenuRow icon={<PlusIcon size={14} />} label={t`添加项目`} onClick={run(onAddProject)} />
     </PopoverLayer>

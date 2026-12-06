@@ -518,7 +518,7 @@
 }
 
 .turn-running:not(.static) {
-  cursor: pointer;
+  cursor: default;
 }
 
 .turn-running:hover {
@@ -1091,7 +1091,7 @@
   color: var(--muted);
   font: inherit;
   font-size: 11px;
-  cursor: pointer;
+  cursor: default;
 }
 
 .tool-text-more:hover {

@@ -3,8 +3,12 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
   "exports": {
     ".": "./src/index.ts",
+    "./file-mention": "./src/file-mention.ts",
     "./search": "./src/search.ts",
     "./session-reference": "./src/session-reference.ts",
     "./weigh": "./src/weigh.ts"

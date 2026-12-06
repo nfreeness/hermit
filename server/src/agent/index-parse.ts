@@ -1,0 +1,30 @@
+import type { ReadModelProfile } from '@hermit/protocol';
+import type { IndexParseResult } from '../claude/parser.js';
+
+/**
+ * The one place a transcript file is routed to the parser its runtime
+ * declared.
+ *
+ * It exists for the worker, which must be able to take a job for any backend
+ * without loading every parser up front: a Claude-only corpus never pays for
+ * the Codex reader, and vice versa. Routing reads `profile.transcript` rather
+ * than a backend name, so a new runtime only declares its format.
+ */
+export async function parseIndexForBackend(
+  profile: ReadModelProfile,
+  file: string,
+  sessionId: string,
+  collectText: boolean,
+): Promise<IndexParseResult | null> {
+  if (profile.transcript === 'rollout') {
+    const { parseCodexForIndex } = await import('../codex/rollout/parse.js');
+    return parseCodexForIndex(file, sessionId, collectText, profile.title.source);
+  }
+  if (profile.transcript === 'native-jsonl') {
+    const { parseForIndex } = await import('../claude/parser.js');
+    return parseForIndex(file, sessionId, collectText, false, profile.title.source);
+  }
+  // `hermit-log` / `replay` have no index parser yet; an undeclared format is
+  // not silently read as some other runtime's jsonl.
+  return null;
+}

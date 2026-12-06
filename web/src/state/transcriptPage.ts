@@ -14,10 +14,112 @@ export function applyUpdatedItems(items: Item[], updated: Item[] | undefined): I
   return items.map((item) => revised.get(item.id) ?? item);
 }
 
-export interface OlderPageMerge {
+interface OlderPageMerge {
   detail: SessionDetail;
   /** The page contributed rows in front of the window. */
   prepended: boolean;
+}
+
+/**
+ * Bound the window from the newest end. Only applied while the reader follows
+ * the tail: the trimmed rows are far above the viewport, and `before` moves to
+ * the new first row so the next scroll up pages them back in.
+ *
+ * `pinned` rows (the open run's items) are never dropped. The renderer merges
+ * the live run into the window by appending rows the window lacks, so a row the
+ * run still owns would come back at the bottom instead of its real position;
+ * the window may therefore grow past `maxRows` until that run is dropped.
+ */
+export function trimTailWindow(
+  detail: SessionDetail,
+  maxRows: number,
+  pinned?: ReadonlySet<string> | null,
+): SessionDetail {
+  if (detail.items.length <= maxRows) return detail;
+  let cut = detail.items.length - maxRows;
+  if (pinned && pinned.size > 0) {
+    for (let index = 0; index < cut; index += 1) {
+      const item = detail.items[index];
+      if (item && pinned.has(item.id)) {
+        cut = index;
+        break;
+      }
+    }
+  }
+  if (cut <= 0) return detail;
+  const items = detail.items.slice(cut);
+  // The cursor must name a row the server knows; a folded notice at the cut
+  // would make the next page request reset the whole window.
+  const first = items.find((item) => !isLocalRow(item));
+  return {
+    ...detail,
+    items,
+    before: first?.id ?? detail.before ?? null,
+    hasMoreBefore: true,
+  };
+}
+
+/** A row the server never writes; the window keeps it across run drops. */
+export function isLocalRow(item: Item): item is Extract<Item, { kind: 'notice' }> {
+  return item.kind === 'notice' && item.local === true;
+}
+
+/** The last row a delta cursor can name: the server does not know local rows. */
+export function lastServerRow(items: Item[]): Item | undefined {
+  for (let at = items.length - 1; at >= 0; at -= 1) {
+    const item = items[at];
+    if (item && !isLocalRow(item)) return item;
+  }
+  return undefined;
+}
+
+/**
+ * Fold client-only notices from the finishing run into the transcript before
+ * the run is dropped. Only `local` notices qualify: the server never writes
+ * their ids, so without this they vanish with the run, while a notice the
+ * parser also writes would otherwise show twice under two different ids.
+ *
+ * Each notice lands after the last run row the window has, or before the next
+ * one when the page starts mid-turn, so a paged window keeps it inside its
+ * turn instead of at the very top.
+ */
+export function foldLocalNotices(items: Item[], runItems: Item[]): Item[] {
+  const index = new Map(items.map((item, at) => [item.id, at]));
+  const positions = runItems.map((item) => index.get(item.id) ?? -1);
+  // Nearest loaded row after each run position: a notice before the page's
+  // first loaded row belongs in front of that row, not before older turns.
+  const nextKnown: number[] = new Array(runItems.length).fill(-1);
+  let next = -1;
+  for (let at = runItems.length - 1; at >= 0; at -= 1) {
+    const position = positions[at];
+    if (position !== undefined && position >= 0) next = position;
+    nextKnown[at] = next;
+  }
+  const inserts: { at: number; item: Item }[] = [];
+  let after = -1;
+  for (let at = 0; at < runItems.length; at += 1) {
+    const item = runItems[at];
+    const position = positions[at];
+    if (!item || position === undefined) continue;
+    if (position >= 0) {
+      after = position;
+      continue;
+    }
+    if (!isLocalRow(item)) continue;
+    const following = nextKnown[at] ?? -1;
+    const target = after >= 0 ? after + 1 : following >= 0 ? following : items.length;
+    inserts.push({ at: target, item });
+  }
+  if (inserts.length === 0) return items;
+  const merged = [...items];
+  // Insert from the last notice back: the targets are original indexes and an
+  // earlier splice would shift every index after it.
+  for (let at = inserts.length - 1; at >= 0; at -= 1) {
+    const insert = inserts[at];
+    if (!insert) continue;
+    merged.splice(insert.at, 0, insert.item);
+  }
+  return merged;
 }
 
 /**

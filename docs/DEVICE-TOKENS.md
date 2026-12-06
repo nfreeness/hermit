@@ -83,7 +83,7 @@
 
 **被拦截的页面（`TokenGate`）** 按来源分三种：桌面壳提示重启并给 `cat ~/.hermit-ai/token`；本机浏览器主路径是粘贴本机令牌，不显示配对入口；其他设备主路径是用手机 App 扫码，浏览器可点「用配对码连接」进入 `/pair` 手输 6 位码，或粘贴已有令牌。`/api/local` 还返回 `publicMode`：公网入口开启时，用 Mac 上的 MagicDNS 地址打开会被当成远程，页面提示改用 `http://localhost:<port>`。
 
-**手机 App 的配对**由原生完成：扫码后 `POST /api/pair` 换令牌，写 Keystore / Keychain，再加载 `${origin}/`；只有在原生存储失败时才退回 `?token=` 交接。WebView 加载时以原生存储为权威，重配同一台服务器后旧 localStorage 令牌不会继续生效。**浏览器配对页 `/pair`** 作兜底：带 `?code=`（含 `k`）的链接自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框；带裸 `code` 且浏览器已有令牌时先确认再替换。成功显示「已连接 · iPhone · Safari」→ 存令牌 → 跳 `/`；失败按稳定 code 提示，`pair_code_invalid` 要求重新生成，`pair_secret_required` 说明公网入口开启时 6 位码不能单独使用；`device_limit` 可在解除设备后重试；读完 query 立即 `replaceState`，`code` 和 `k` 都不留在地址栏。
+**手机 App 的配对**由原生完成：扫码后 `POST /api/pair` 换令牌，写 Keystore / Keychain，再加载 `${origin}/`；原生存储失败时令牌只留在进程内存里，由 WebView 的桥在下一次 `saveToken` 重试写入，不再放进 URL。WebView 加载时以原生存储为权威，重配同一台服务器后旧 localStorage 令牌不会继续生效。**浏览器配对页 `/pair`** 作兜底：带 `?code=`（含 `k`）的链接自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框；带裸 `code` 且浏览器已有令牌时先确认再替换。成功显示「已连接 · iPhone · Safari」→ 存令牌 → 跳 `/`；失败按稳定 code 提示，`pair_code_invalid` 要求重新生成，`pair_secret_required` 说明公网入口开启时 6 位码不能单独使用；`device_limit` 可在解除设备后重试；读完 query 立即 `replaceState`，`code` 和 `k` 都不留在地址栏。
 
 **桌面端**不变：加载 `127.0.0.1`，继续用主人钥匙；主人钥匙不是可撤销设备，设备列表没有它的行。
 
@@ -101,7 +101,7 @@
 ## 9. 已知边界
 
 - **run / PTY 归属不是租户**：归属只决定撤销时停哪些 run、丢哪些排队消息；不做按设备资源隔离，协议里不带该字段。
-- **URL 里的令牌**已从图片和 WebSocket 中去掉：图片用按附件 id 签名的 URL（密钥由令牌派生，轮换即失效），WebSocket 用一次性 ticket。配对链接 `?token=` 仍是一次性交接，前端读完立即从地址栏抹掉。
+- **URL 里的令牌**已从图片和 WebSocket 中去掉：图片用按附件 id 签名的 URL（密钥由令牌派生，轮换即失效），WebSocket 用一次性 ticket。配对链接 `?token=` 仍是一次性交接，前端读完立即从地址栏抹掉；浏览器和旧版原生壳仍走这条路，新原生壳改为进程内暂存。新壳里 `?token=` 仍优先于 Keystore/Keychain 副本，所以点开一条同源的 `/?token=…` 链接会替换本机令牌（自伤 DoS，不泄露给第三方），后续可用桥能力位关闭。
 - **`HERMIT_TOKEN` 环境下不能轮换**是既有行为；设备撤销不受影响。
 - **dev 状态目录**：只要以 `HERMIT_OWNER=dev` 启动（`pnpm dev`、`dev:fast`、`pnpm -C server dev` 都如此），实例状态就落在 `~/.hermit-ai-dev`；只有显式设置 `HERMIT_STATE_DIR` 才会共用实例状态。设备表跟着 `STATE_DIR` 走，这里不额外加 owner 校验。
 - 改名接口只返回脱敏视图；设备 id 生成时重试到唯一；配对限流按最近使用淘汰；开发壳的 `devToken()` 在无响应时重试（最长 10 秒）。

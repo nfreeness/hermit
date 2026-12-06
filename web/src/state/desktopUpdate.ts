@@ -8,7 +8,7 @@ import { desktopBridge, type DesktopUpdateState } from '../desktop';
  * snapshot and exposes the three actions. In a browser or an older shell the
  * bridge is absent, so `supported` stays false and no update UI renders.
  */
-export interface DesktopUpdateSnapshot {
+interface DesktopUpdateSnapshot {
   supported: boolean;
   state: DesktopUpdateState | null;
 }

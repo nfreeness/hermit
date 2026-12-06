@@ -24,24 +24,28 @@ import {
 import type { AppConfig } from '../../config.js';
 import type { ProjectGroupIndex } from '../../claude/project-merge.js';
 import type { DatabaseSync } from 'node:sqlite';
-import type { CostCoverage, CostHourlyTokens } from '@hermit/protocol';
+import type { CostCoverage, CostHourlyTokens, CostSourceInfo } from '@hermit/protocol';
 import { getMeta } from './schema.js';
 import { countIndexedFiles } from './write.js';
 
 const WINDOW_MS = 5 * 3_600_000;
 const WINDOW_QUERY_MS = 70 * 3_600_000;
 
-export interface StoreQuery {
+interface StoreQuery {
   kind: CostPeriodKind;
   customStart?: string;
   customEnd?: string;
   timeZone?: string;
   projectPath?: string;
+  /** Runtime id; only that source's sessions, files and totals are read. */
+  source?: string;
   limit?: number;
   offset?: number;
   sessionSort?: CostSessionSort;
   sessionOrder?: CostSortOrder;
   coverage: CostCoverage;
+  /** Per-runtime labels and coverage from the indexer status. */
+  sourceInfo?: CostSourceInfo[];
 }
 
 interface SessionRow {
@@ -365,14 +369,15 @@ function allowedKeys(
   sessions: SessionRow[],
   groups: ProjectGroupIndex,
   projectPath: string | undefined,
+  source: string | undefined,
 ): Set<string> | null {
-  if (!projectPath) return null;
-  const filter = groups.groupOfCanonical(canonicalPath(projectPath));
+  if (!projectPath && !source) return null;
+  const filter = projectPath ? groups.groupOfCanonical(canonicalPath(projectPath)) : null;
   const allowed = new Set<string>();
   for (const session of sessions) {
-    if (groups.groupOfCanonical(canonicalPath(session.project_key)) === filter) {
-      allowed.add(conversationKey(session.source, session.conversation_id));
-    }
+    if (source !== undefined && session.source !== source) continue;
+    if (filter !== null && groups.groupOfCanonical(canonicalPath(session.project_key)) !== filter) continue;
+    allowed.add(conversationKey(session.source, session.conversation_id));
   }
   return allowed;
 }
@@ -384,7 +389,10 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
   const sessions = db
     .prepare('SELECT source, conversation_id, project_key, title, item_first_ms, item_last_ms FROM sessions')
     .all() as unknown as SessionRow[];
-  const allowed = allowedKeys(sessions, groups, query.projectPath);
+  const allowed = allowedKeys(sessions, groups, query.projectPath, query.source);
+  // The source filter's own options come from the ledger, not from the
+  // filtered answer: a filtered page must still know every runtime exists.
+  const availableSources = [...new Set(sessions.map((row) => row.source))].sort();
   const candidates =
     allowed === null
       ? sessions
@@ -470,7 +478,9 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
     now,
     canMergeGroup,
     windowEvents,
-    indexedFiles: countIndexedFiles(db, floor),
+    availableSources,
+    sourceInfo: query.sourceInfo ?? [],
+    indexedFiles: countIndexedFiles(db, floor, query.source),
     sessionSort: query.sessionSort,
     sessionOrder: query.sessionOrder,
   });

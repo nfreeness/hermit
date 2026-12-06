@@ -35,7 +35,7 @@
 - 同一会话只能有一个 run；队列、插话、编辑重发、fork 都不能绕过这个约束。
 - `prompt` 是流式输入；中断只停当前回合，后台任务按声明保留或终止。
 - `result` 是唯一正常结束信号；`turn_end` 必须先落任务终态再广播。后台任务结束后欠的唤醒回合没到之前 run 不能关（可能正在自动压缩，实测数十秒到数分钟），计时器只能当泄漏兜底，不能当关闭条件。
-- 唤醒义务一旦建立就必须有守卫：3 秒短收尾定时器触发时若发现义务已建立（通知在计时期间到达），要升级为 15 分钟泄漏守卫，不能直接返回；清定时器的每条路径都要确认之后还会重新排。
+- 唤醒义务一旦建立就必须有守卫：3 秒短收尾定时器触发时若发现义务已建立（通知在计时期间到达），要升级为 15 分钟泄漏守卫，不能直接返回；清定时器的每条路径都要确认之后还会重新排。`stopped` 不一律算义务：Monitor 到期由 CLI 结算成 `stopped`、但仍会开唤醒回合，要按 `task_notification.tool_use_id` 对应到 `Monitor` 才建立，并用 `stoppedTasks`（面板停止）、`TaskStop` 调用（回执可能晚于结算帧）与 `worker_restart` 排除；中断只切当前回合，不影响之后到期的 Monitor。`killed`（后台命令到时限被 CLI 终止）同样会开唤醒回合，但它只出现在 `task_updated.patch.status`，随后的 `task_notification` 仍是 `stopped`：按 patch 记住 taskId、在 `stopped` 结算时消费，并排除面板停止、模型 `TaskStop` 与 `worker_restart`；普通 `stopped` 与中断结算不唤醒，中断也不排除之后 CLI 自己的终止。Monitor 结算缺 `tool_use_id` 时按 tracker 的任务类型回退。其余 `stopped` 走 3 秒短收尾。`--resume` 之后用 0 轮 `result` 答复保存的通知，那条 `result` 表示义务已清。
 - 失败的 `result` 只有 run 已处于暂停（`turnPaused`，即失败的是唤醒回合本身）才视为义务已被错误作答并清掉；回合进行中的失败必须保留义务，CLI 仍欠一个唤醒回合。任何进入暂停分支的失败 `result` 都必须留下错误，在守卫释放、进程消失或短收尾时随 `turn_end` 上报；用户中断不上报。
 - `health.activeRuns` 必须包含等待唤醒的 run（桌面退出、应用内更新、安装脚本据此确认，杀掉会丢压缩中的唤醒回合）；`health.drainableRuns` 只给 dev supervisor 的 drain 用。
 - 服务端重启、CLI 退出、socket 断开后，状态是否与磁盘记录一致。

@@ -16,6 +16,7 @@ pnpm check              # Biome 格式与 lint
 pnpm format             # 自动格式化
 pnpm dev                # server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
+pnpm dev --slot 2       # worktree 端口撞槽时换一套端口（状态仍属于该 worktree）
 HERMIT_NO_DESKTOP=1 pnpm dev   # 只起 server + vite（无窗口环境）
 pnpm dev:fast           # 只起 server watch + vite，不拉桌面窗口
 
@@ -31,7 +32,11 @@ pnpm app:ios:sim          # iOS 模拟器构建（无签名）
 
 生产启动与构建见 [OPERATIONS.md](OPERATIONS.md#3-构建与安装)。
 
-开发实例与正式实例默认互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788。需要共用正式数据时，在「设置 → 通用 → 共用正式环境数据」打开开关并重启 dev 服务；显式 `HERMIT_DATA_DIR` 会覆盖该开关。
+开发实例与正式实例默认互不干扰：主仓库的状态在 `~/.hermit-ai-dev`，端口 8788。需要共用正式数据时，在「设置 → 通用 → 共用正式环境数据」打开开关并重启 dev 服务；显式 `HERMIT_DATA_DIR` 会覆盖该开关。
+
+linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写环境变量：状态在 `<worktree>/tmp/dev-state`，端口按 worktree 路径稳定分配（server `8901–8999`，Vite `5201–5299`），桌面窗口用独立 userData，可以和主仓库或其他 worktree 的 dev 同时运行。这类实例会同时启动 `web/build:watch` 重建 `web/dist`，因为直接访问 server 端口的页面（包括手机）读的是构建产物而不是 Vite 页面；watcher 只做 token 生成和 `vite build --watch`，需要完整校验仍跑 `pnpm -C web build`。两个 worktree 撞到同一槽位时，其中一个用 `pnpm dev --slot <1–99>`（或 `HERMIT_DEV_SLOT`）换一套端口；状态目录仍属于该 worktree，同一 worktree 同时只有一套 dev 环境，重启用 `--takeover` 接管。`PORT` / `HERMIT_WEB_PORT` / `HERMIT_STATE_DIR` 显式设置时优先于自动分配。
+
+每个实例启动后会写 `<状态目录>/instance.json`，给出 worktree、slot、server/Vite 端口、状态目录、token 路径、页面 URL 和隔离的桌面 userData，退出时删除；其他会话和脚本直接读它，不要猜端口或状态目录。两个 worktree 撞到同一槽位时启动会因端口占用退出，用 `--slot` 换一个。
 
 同一状态目录与端口只能有一套 dev 环境。不带 `--takeover` 时，`pnpm dev` 发现同一状态目录的 supervisor（状态目录下的 `supervisor.json`）或端口被占用就直接退出并给出提示；`--takeover`（`HERMIT_DEV_TAKEOVER=1` 同义）会先停掉旧的 dev 环境再启动：锁文件给出 supervisor 和它拉起的进程组（记录 pid + 启动时间，按 pid 复用时不会被误杀），发 `SIGTERM` 后最多等约 9 秒（server 自身的关闭上限），端口释放后仍存活的残留（桌面壳不响应 SIGTERM）直接 `SIGKILL`；supervisor 已死、子进程还在的残留按「命令行 + cwd 在本仓库 + 同一 `HERMIT_STATE_DIR`」识别后清理。worktree 或另一个状态目录的 dev 环境不会被碰；端口上认不出的进程会让接管放弃。旧环境里未结束的运行会被中断——另一终端有长任务时用普通 `pnpm dev` 让它拒绝启动。接管依赖 `ps`/`lsof`，Windows 上会直接报错而不是假装成功。
 
@@ -55,7 +60,7 @@ pnpm test:e2e           # e2e；自带隔离的 server :8898 + Vite :5174
 - `server/src/**/*.test.ts`：与实现同目录，覆盖鉴权/Origin、进程登记与回收、run 路由、后台任务、会话分页、增量解析、未读状态与 presence、设置写入等。
 - `tests/e2e/`：Playwright；默认自带隔离的 server + Vite，不需要先跑 `pnpm dev`。
 
-e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，Vite 用 `:5174`（`strictPort`，端口被占直接失败而不是漂移），每次运行前清空。Hermit 自己的配置、状态、附件、令牌和会话语料都在沙箱内。会话不是从本机复制的：`tests/e2e/corpus.ts` 生成一份确定性语料（项目、compact 边界、目标已达成、子代理、长消息、分页长会话等），`CLAUDE_CONFIG_DIR` 指向它，所以干净检出和 CI 跑的断言与开发者本机完全一致，也不会读写 `~/.claude`。项目列表与置顶/归档状态同样由生成器写入。偏好（详细程度、外观、快捷键、上次权限模式等）**不复制**，从默认值开始——用例改偏好只影响沙箱。语言、外观、详细程度、通知、数字键目标是设备级：用例用 `page.addInitScript` 在页面启动前写设备 store（`tests/e2e/display.ts`），Playwright 每个 test 一个新 context，所以设备状态天然隔离，不需要服务端 PATCH 恢复。跑完可以直接删 `tmp/e2e-sandbox`；沙箱目录必须位于仓库 `tmp/` 下，指到别处（比如 `~/.hermit-ai`）会直接拒绝启动。
+e2e 默认在 `tmp/e2e-sandbox` 里起一套隔离环境：server 用 `:8898`，Vite 用 `:5174`（`strictPort`，端口被占直接失败而不是漂移），每次运行前清空。Hermit 自己的配置、状态、附件、令牌和会话语料都在沙箱内。会话不是从本机复制的：`tests/e2e/corpus.ts` 生成一份确定性语料（项目、compact 边界、目标已达成、子代理、长消息、分页长会话等），`CLAUDE_CONFIG_DIR` 指向它；`tests/e2e/codex-corpus.ts` 生成一份 Codex rollout（一个已完成回合、一次已回答的 `request_user_input`），`CODEX_HOME` 指向沙箱。所以干净检出和 CI 跑的断言与开发者本机完全一致，也不会读写 `~/.claude` 或 `~/.codex`。项目列表与置顶/归档状态同样由生成器写入。偏好（详细程度、外观、快捷键、上次权限模式等）**不复制**，从默认值开始——用例改偏好只影响沙箱。语言、外观、详细程度、通知、数字键目标是设备级：用例用 `page.addInitScript` 在页面启动前写设备 store（`tests/e2e/display.ts`），Playwright 每个 test 一个新 context，所以设备状态天然隔离，不需要服务端 PATCH 恢复。跑完可以直接删 `tmp/e2e-sandbox`；沙箱目录必须位于仓库 `tmp/` 下，指到别处（比如 `~/.hermit-ai`）会直接拒绝启动。
 
 想对已经在跑的实例跑测试时，设置 `HERMIT_URL`（例如 `HERMIT_URL=http://127.0.0.1:5173 pnpm test:e2e`，指向 `pnpm dev` 的 Vite），此时不再启动沙箱，也不再生成语料。令牌优先用 `HERMIT_E2E_TOKEN`，否则按端口从 `~/.hermit-ai-dev/token` / `~/.hermit-ai/token` 里找。注意这条路径会让用例直接写该实例的偏好，用例也会按该实例的真实会话查找目标，缺少某种形状时会 `test.skip`。
 
@@ -129,7 +134,7 @@ pnpm merge:main
 - `GET /api/health`：实例 pid、owner、buildId、活跃 run/task 计数；排空期间仍可读。
 - `GET /api/meta`：运行时元信息。
 - server 日志：桌面壳写入 `~/.hermit-ai/logs/server.log`；`HERMIT_LOG_FILE` 可覆盖。
-- 状态目录：默认 `~/.hermit-ai`；dev 是 `~/.hermit-ai-dev`。排查时可以临时指向空目录，避免污染真实状态。
+- 状态目录：默认 `~/.hermit-ai`；主仓库 dev 是 `~/.hermit-ai-dev`，worktree dev 是 `<worktree>/tmp/dev-state`（运行时以 `instance.json` 为准）。排查时可以临时指向空目录，避免污染真实状态。
 - 进程残留：`processes.json` 记录 server 启动的 run 与终端；下次启动会清扫。
 - 端口冲突：server 与 Vite 端口都可配置（`PORT`、`HERMIT_API_PORT`、`HERMIT_WEB_PORT`）。
 

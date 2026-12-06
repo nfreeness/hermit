@@ -39,6 +39,8 @@ const {
   shutdownReadModel,
   startReadModel,
 } = await import('./index.js');
+// The read model scans through the registry; register Claude Code as boot does.
+await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
 const { sessionsRootReadable } = await import('../claude/parser.js');
 const { READ_MODEL_FILE, buildPersisted, loadPersisted, savePersisted } = await import('./persist.js');
@@ -222,6 +224,7 @@ test('installPersisted keeps metadata but drops text for a hidden project', asyn
         'hidden',
         {
           id: 'hidden',
+          backend: 'claude-code',
           file,
           key: `${stat.mtimeMs}:${stat.size}`,
           summary: summary('hidden'),
@@ -260,6 +263,7 @@ test('a missing projects root preserves the snapshot instead of emptying it', as
   __setReadModelForTests([
     {
       id: 'kept',
+      backend: 'claude-code',
       file: path.join(projectsDir, '-tmp-a', 'kept.jsonl'),
       key: '0:0',
       summary: summary('kept'),
@@ -304,6 +308,7 @@ test('installPersisted keeps sessions when the projects root is missing', async 
         'kept',
         {
           id: 'kept',
+          backend: 'claude-code',
           file,
           key: '0:0',
           summary: summary('kept'),
@@ -337,6 +342,7 @@ test('installPersisted survives an unreadable projects root', async (t) => {
         'kept',
         {
           id: 'kept',
+          backend: 'claude-code',
           file,
           key: '0:0',
           summary: summary('kept'),
@@ -377,6 +383,7 @@ test('installPersisted keeps sessions inside an unreadable project directory', a
         'locked',
         {
           id: 'locked',
+          backend: 'claude-code',
           file,
           key: '0:0',
           summary: summary('locked'),
@@ -423,6 +430,7 @@ test('reconcile keeps sessions inside an unreadable project directory', async (t
   __setReadModelForTests([
     {
       id: 'locked',
+      backend: 'claude-code',
       file: moved,
       key: `${stat.mtimeMs}:${stat.size}`,
       summary: summary('locked'),
@@ -475,6 +483,7 @@ const rows = [
 fs.writeFileSync(path.join(projects, id + '.jsonl'), rows.map((row) => JSON.stringify(row)).join('\\n') + '\\n');
 fs.writeFileSync(path.join(root, 'config.json'), JSON.stringify({ projects: [{ path: projectPath, name: 'Spin', addedAt: '2026-01-01T00:00:00.000Z' }], projectVisibility: 'manual', hiddenProjects: [] }));
 const index = await import(process.env.SPIN_INDEX!);
+await import(process.env.SPIN_BACKEND!);
 const model = await import(process.env.SPIN_MODEL!);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 index.startReadModel({ notifySessionsChanged() {} });
@@ -525,6 +534,7 @@ process.exit(0);
       CLAUDE_CONFIG_DIR: claude,
       SPIN_ROOT: spinRoot,
       SPIN_INDEX: pathToFileURL(path.join(serverDir, 'src', 'read-model', 'index.ts')).href,
+      SPIN_BACKEND: pathToFileURL(path.join(serverDir, 'src', 'claude', 'backend.ts')).href,
       SPIN_MODEL: pathToFileURL(path.join(serverDir, 'src', 'read-model', 'model.ts')).href,
     },
   });

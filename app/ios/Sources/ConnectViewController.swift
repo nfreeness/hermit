@@ -231,6 +231,12 @@ final class ConnectViewController: UIViewController {
             // so the key must be kept even when the screen was dismissed while
             // the request was in flight. Only the navigation is skipped.
             let saved = SecureStore.shared.saveToken(token, for: target.origin)
+            if !saved {
+                // Keep the key in process memory even when this screen is
+                // being dismissed: the WebView may still be started by the
+                // caller, and the bridge reads the pending copy.
+                SecureStore.shared.stashToken(token, for: target.origin)
+            }
             SecureStore.shared.upsert(
                 origin: target.origin,
                 label: result.label ?? URL(string: target.origin)?.host,

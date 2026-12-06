@@ -125,7 +125,7 @@ async function projectUnderTest(
   const paths = new Set(project.paths?.length ? project.paths : [project.path]);
   const rows = sessions
     .filter((session) => paths.has(session.projectPath) && !session.pinnedAt && !session.archivedAt)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id))
     .map((session) => session.title);
   return { project, rows };
 }
@@ -207,7 +207,6 @@ test('a project collapses to five sessions and resets after reopening', async ({
     return;
   }
   const { project, rows: expected } = under;
-  // The project group sorts by last activity; the API order is not it.
   test.skip(expected.length <= 5, 'Hermit project has no collapsed preview');
 
   await page.goto(`/?token=${encodeURIComponent(token)}`);
@@ -219,7 +218,7 @@ test('a project collapses to five sessions and resets after reopening', async ({
   const rows = group.locator('.session-row');
   await expect(rows).toHaveCount(5);
   await expect(group.locator('.session-show-all')).toContainText(`显示全部 ${expected.length} 项`);
-  expect(await group.locator('.session-title').allTextContents()).toEqual(expected.slice(0, 5));
+  expect(await group.locator('.session-title-text').allTextContents()).toEqual(expected.slice(0, 5));
 
   await group.locator('.session-show-all').click();
   await expect(rows).toHaveCount(expected.length);

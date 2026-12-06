@@ -31,7 +31,7 @@ const LEGACY_LOCALE_KEY = 'hermit.locale.v1';
 const CHANNEL = 'hermit.prefs.v1';
 const DISPLAY_READY_TIMEOUT_MS = 800;
 
-export interface DevicePrefsValues {
+interface DevicePrefsValues {
   locale?: AppLocale;
   appearance?: AppearancePreferences;
   display?: DisplayPreferences;
@@ -39,7 +39,7 @@ export interface DevicePrefsValues {
   primaryNumberShortcutTarget?: NumberShortcutTarget;
 }
 
-export interface DevicePrefsSnapshot {
+interface DevicePrefsSnapshot {
   values: Readonly<DevicePrefsValues>;
 }
 

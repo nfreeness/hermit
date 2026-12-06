@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { SessionSummary } from '@hermit/protocol';
+import type { AgentBackendInfo, SessionSummary } from '@hermit/protocol';
 import { SessionMenu } from '../SessionMenu';
 import { HistoryControls } from './HistoryControls';
 import { Kbd } from '../ui/Kbd';
@@ -14,6 +14,8 @@ interface Props {
   pendingCount: number;
   rightOpen: boolean;
   session: SessionSummary | null;
+  /** Registered runtimes; the session menu reads their declared features. */
+  backends: AgentBackendInfo[] | null;
   sidebarCollapsed: boolean;
   /** Settings has no workbench or terminal, so their controls are hidden. */
   hidePanelControls?: boolean;
@@ -54,6 +56,7 @@ export function WorkspaceHeader({
   pendingCount,
   rightOpen,
   session,
+  backends,
   sidebarCollapsed,
   hidePanelControls = false,
   hideRightToggle = false,
@@ -219,8 +222,8 @@ export function WorkspaceHeader({
           {showHistory && <HistoryControls />}
 
           {sidebarCollapsed && onNewChat && (
-            <TipItem text={t`新建会话`} side="bottom">
-              <button className="btn-icon" onClick={onNewChat} aria-label={t`新建会话`}>
+            <TipItem text={t`新会话`} side="bottom">
+              <button className="btn-icon" onClick={onNewChat} aria-label={t`新会话`}>
                 <SquarePenIcon size={17} />
               </button>
             </TipItem>
@@ -342,6 +345,7 @@ export function WorkspaceHeader({
       {menu && session && (
         <SessionMenu
           session={session}
+          backends={backends}
           x={menu.x}
           y={menu.y}
           alignRight={menu.alignRight}

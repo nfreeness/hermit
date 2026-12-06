@@ -28,14 +28,19 @@ final class AppRouter {
     }
 
     func start() {
+        // An old profile may still carry `:443`, an uppercase host or a
+        // trailing dot; the page reports `location.origin`, so migration must
+        // run before the token lookup and before the WebView is built.
+        SecureStore.shared.migrateOrigins()
         // Pairing now happens natively, so a profile without a token is still
         // unconnected: the WebView has nothing to authenticate with, and
         // `/pair` is only the browser fallback.
         if let profile = SecureStore.shared.activeProfile(),
+           let origin = Origins.normalizeOrigin(profile.origin),
            profile.paired,
-           SecureStore.shared.loadToken(profile.origin) != nil,
-           let url = URL(string: profile.origin + "/") {
-            showWeb(origin: profile.origin, url: url)
+           SecureStore.shared.loadToken(origin) != nil,
+           let url = URL(string: origin + "/") {
+            showWeb(origin: origin, url: url)
         } else {
             showConnect(from: nil)
         }
@@ -59,19 +64,14 @@ final class AppRouter {
         tokenFallback: String?,
         presenting: UIViewController?
     ) {
-        // The connect screen already saved the Keychain copy and the profile;
-        // the token here exists only because that save failed, in which case
-        // the WebView's existing one-time `?token=` handoff takes over.
-        let suffix: String
+        // The connect screen already saved the Keychain copy and the profile.
+        // If that save failed it keeps the key in process memory instead; the
+        // WebView's bridge reads it from there. No token goes into the URL.
+        guard let origin = Origins.normalizeOrigin(origin),
+              let url = URL(string: origin + "/") else { return }
         if let tokenFallback {
-            let encoded = tokenFallback.addingPercentEncoding(
-                withAllowedCharacters: .urlQueryAllowed
-            ) ?? tokenFallback
-            suffix = "/?token=\(encoded)"
-        } else {
-            suffix = "/"
+            SecureStore.shared.stashToken(tokenFallback, for: origin)
         }
-        guard let url = URL(string: origin + suffix) else { return }
         let web = WebViewController(router: self, origin: origin, initialURL: url)
         guard let presenting else {
             window.rootViewController = web

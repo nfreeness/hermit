@@ -26,6 +26,8 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 | 改费用统计、接入新的用量来源 | [COSTS.md](COSTS.md) |
 | 做高风险改动前的审查 | [REVIEW.md](REVIEW.md) |
 | 确认某能力与 CLI 的对应关系或差异 | [CLI-PARITY.md](CLI-PARITY.md) |
+| 查运行、连接、终端、设备的隐式状态与不变量 | [STATE-MACHINES.md](STATE-MACHINES.md) |
+| 改多 harness 相关代码后逐项回归 | [REGRESSION.md](REGRESSION.md) |
 | 查某个决定当时为什么这么定 | [decisions/](decisions/README.md) |
 
 ## 分层

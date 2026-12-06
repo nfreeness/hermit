@@ -1,5 +1,7 @@
 import { useEffect } from 'react';
 import type {
+  AgentBackend,
+  AgentBackendInfo,
   AppearancePreferences,
   DisplayPreferences,
   NotificationPreferences,
@@ -20,16 +22,18 @@ import {
   KeyboardIcon,
   MonitorSmartphoneIcon,
   RefreshIcon,
+  ScrollTextIcon,
   SettingsIcon,
-  SparkIcon,
-  TerminalIcon,
 } from '../Icons';
 import { isMobileApp } from '../../mobile';
+import { hasAvailableBackend } from '../../utils/backend-tabs';
 import { MobileDetailHeader, MobileRootHeader } from '../mobile/MobileShell';
+import { HarnessLogo } from '../HarnessLogo';
 import { AboutSection } from './AboutSection';
 import { AppearanceSection } from './AppearanceSection';
 import { ArchivedSection } from './ArchivedSection';
 import { ClaudeCodeSection } from './ClaudeCodeSection';
+import { CodexSection } from './CodexSection';
 import { GeneralSection } from './GeneralSection';
 import { NotificationsSection } from './NotificationsSection';
 import { ShortcutsSection } from './ShortcutsSection';
@@ -46,6 +50,7 @@ export type SettingsTab =
   | 'prompts'
   | 'archived'
   | 'claude'
+  | 'codex'
   | 'about';
 
 interface Props {
@@ -80,10 +85,16 @@ interface Props {
   webUpdateAvailable?: boolean;
   tab: SettingsTab;
   onTabChange: (tab: SettingsTab) => void;
-  /** Prompt library and the new-conversation default. */
+  /** Prompt library and the new-conversation defaults. */
   systemPrompts: SystemPromptsResponse | null;
-  defaultSystemPromptId: string;
-  onDefaultSystemPromptChange: (id: string) => void;
+  /**
+   * Runtimes this build knows. Their presence decides the per-backend default
+   * rows and the scope notice on the Claude Code section.
+   */
+  backends?: AgentBackendInfo[] | null;
+  /** Configured default prompt per runtime; absent keys use that runtime's builtin. */
+  defaultSystemPromptIds: Partial<Record<AgentBackend, string>>;
+  onDefaultSystemPromptChange: (backend: AgentBackend, id: string) => void;
   onRefreshSystemPrompts: () => void;
   onToast: (message: string) => void;
   /** Archived conversations live here now that the sidebar no longer lists them. */
@@ -104,23 +115,72 @@ interface Props {
   onOpenRemote?: () => void;
 }
 
-function buildTabs(): { id: SettingsTab; label: string; icon: typeof PaletteIcon }[] {
+interface SettingsTabItem {
+  id: SettingsTab;
+  label: string;
+  /** Line icon for app settings; runtime tabs draw `mark` instead. */
+  icon?: typeof PaletteIcon;
+  /** Harness source whose official product mark replaces the line icon. */
+  mark?: string;
+}
+
+interface SettingsTabGroup {
+  id: string;
+  /** Group heading; null for the standalone entry kept at the bottom. */
+  label: string | null;
+  items: SettingsTabItem[];
+}
+
+function buildTabGroups(): SettingsTabGroup[] {
   return [
-    { id: 'general', label: t`通用`, icon: SettingsIcon },
-    { id: 'appearance', label: t`外观`, icon: PaletteIcon },
-    { id: 'notifications', label: t`通知`, icon: BellIcon },
-    { id: 'shortcuts', label: t`快捷键`, icon: KeyboardIcon },
-    { id: 'prompts', label: t`系统提示词`, icon: SparkIcon },
-    { id: 'claude', label: 'Claude Code', icon: TerminalIcon },
-    { id: 'archived', label: t`归档`, icon: ArchiveIcon },
-    { id: 'about', label: t`关于`, icon: InfoIcon },
+    {
+      id: 'app',
+      label: t`应用`,
+      items: [
+        { id: 'general', label: t`通用`, icon: SettingsIcon },
+        { id: 'appearance', label: t`外观`, icon: PaletteIcon },
+        { id: 'notifications', label: t`通知`, icon: BellIcon },
+        { id: 'shortcuts', label: t`快捷键`, icon: KeyboardIcon },
+      ],
+    },
+    {
+      id: 'agents',
+      label: t`运行时`,
+      items: [
+        { id: 'claude', label: 'Claude Code', mark: 'claude-code' },
+        { id: 'codex', label: 'Codex', mark: 'codex' },
+        { id: 'prompts', label: t`系统提示词`, icon: ScrollTextIcon },
+      ],
+    },
+    {
+      id: 'data',
+      label: t`数据`,
+      items: [{ id: 'archived', label: t`归档`, icon: ArchiveIcon }],
+    },
+    {
+      id: 'about-group',
+      label: t`关于`,
+      items: [{ id: 'about', label: t`版本与更新`, icon: InfoIcon }],
+    },
   ];
 }
 
-let TABS = buildTabs();
+let TAB_GROUPS = buildTabGroups();
+let ALL_TABS = TAB_GROUPS.flatMap((group) => group.items);
 i18n.on('change', () => {
-  TABS = buildTabs();
+  TAB_GROUPS = buildTabGroups();
+  ALL_TABS = TAB_GROUPS.flatMap((group) => group.items);
 });
+
+/** Settings that only make sense on the desktop shell. */
+const MOBILE_HIDDEN: SettingsTab[] = ['shortcuts', 'claude', 'codex', 'about'];
+
+function TabIcon({ item, size }: { item: SettingsTabItem; size: number }) {
+  if (item.mark) return <HarnessLogo source={item.mark} size={size} />;
+  if (!item.icon) return null;
+  const Icon = item.icon;
+  return <Icon size={size} />;
+}
 
 export function SettingsView({
   appearance,
@@ -147,7 +207,8 @@ export function SettingsView({
   tab,
   onTabChange,
   systemPrompts,
-  defaultSystemPromptId,
+  backends = null,
+  defaultSystemPromptIds,
   onDefaultSystemPromptChange,
   onRefreshSystemPrompts,
   onToast,
@@ -178,9 +239,36 @@ export function SettingsView({
     return () => document.removeEventListener('keydown', onKey);
   }, [onBack, mobile, mobilePage, onMobilePageChange]);
 
+  // Codex's settings tab exists only when this machine can start it: an old
+  // server that never reports it, or a machine without the CLI, must not grow
+  // a dead entry. A tab restored from another machine falls back to general
+  // instead of rendering an empty page.
+  const hasCodex = hasAvailableBackend(backends, 'codex');
+  // Unknown (the list has not arrived) is not "unavailable": keep a restored
+  // section alive so the shell and its content agree, and let the App settle it
+  // once the answer is known. Only the nav waits for the answer.
+  const codexUnavailable = backends !== null && !hasCodex;
+  // Filtering happens per group: a group that loses every item disappears with
+  // its heading instead of leaving an empty section in the nav.
+  const visibleGroups = TAB_GROUPS.map((group) => ({
+    ...group,
+    items: group.items.filter((item) => item.id !== 'codex' || hasCodex),
+  })).filter((group) => group.items.length > 0);
+  // The phone index is the app's settings, not the desktop developer console.
+  const mobileGroups = visibleGroups
+    .map((group) => ({
+      ...group,
+      items: group.items.filter((item) => !MOBILE_HIDDEN.includes(item.id)),
+    }))
+    .filter((group) => group.items.length > 0);
+  const activeTab = tab === 'codex' && codexUnavailable ? 'general' : tab;
+  // The phone pushes one section at a time; a section that is no longer
+  // available reads as the index page instead of an empty detail shell.
+  const page = mobilePage === 'codex' && codexUnavailable ? null : mobilePage;
+
   const section = (
     <>
-      {tab === 'general' && (
+      {activeTab === 'general' && (
         <GeneralSection
           display={display}
           onChange={onDisplay}
@@ -191,16 +279,17 @@ export function SettingsView({
           onUnmergeProject={onUnmergeProject}
         />
       )}
-      {tab === 'prompts' && (
+      {activeTab === 'prompts' && (
         <SystemPromptsSection
           prompts={systemPrompts}
-          defaultPromptId={defaultSystemPromptId}
+          backends={backends ?? []}
+          defaultPromptIds={defaultSystemPromptIds}
           onDefaultChange={onDefaultSystemPromptChange}
           onRefresh={onRefreshSystemPrompts}
           onToast={onToast}
         />
       )}
-      {tab === 'appearance' && (
+      {activeTab === 'appearance' && (
         <AppearanceSection
           appearance={appearance}
           onThemeFamily={onThemeFamily}
@@ -209,8 +298,10 @@ export function SettingsView({
           onCodeFontSize={onCodeFontSize}
         />
       )}
-      {tab === 'notifications' && <NotificationsSection notifications={notifications} onChange={onNotifications} />}
-      {tab === 'shortcuts' && (
+      {activeTab === 'notifications' && (
+        <NotificationsSection notifications={notifications} onChange={onNotifications} />
+      )}
+      {activeTab === 'shortcuts' && (
         <ShortcutsSection
           overrides={shortcuts}
           platform={shortcutPlatform}
@@ -221,7 +312,7 @@ export function SettingsView({
           onClearAll={onClearShortcuts}
         />
       )}
-      {tab === 'archived' && (
+      {activeTab === 'archived' && (
         <ArchivedSection
           sessions={sessions}
           projects={projects}
@@ -231,61 +322,61 @@ export function SettingsView({
           onDelete={onDeleteSession}
         />
       )}
-      {tab === 'claude' && <ClaudeCodeSection cwd={cwd} revision={settingsRevision} />}
-      {tab === 'about' && <AboutSection webUpdateAvailable={webUpdateAvailable} />}
+      {activeTab === 'claude' && <ClaudeCodeSection cwd={cwd} revision={settingsRevision} />}
+      {activeTab === 'codex' && <CodexSection cwd={cwd} revision={settingsRevision} />}
+      {activeTab === 'about' && <AboutSection webUpdateAvailable={webUpdateAvailable} />}
     </>
   );
 
   if (mobile) {
-    if (!mobilePage) {
+    if (!page) {
       return (
         <div className="mobile-settings">
           <MobileRootHeader title={t`设置`} />
           <div className="mobile-settings-scroll" data-mobile-scroll="">
             <div className="mobile-settings-index">
-              {/* The phone index is the app's settings, not the desktop
-                  developer console: shortcuts, CLI config and About stay on
-                  the desktop surface. */}
-              {TABS.filter((item) => item.id !== 'shortcuts' && item.id !== 'claude' && item.id !== 'about').map(
-                (item) => {
-                  const Icon = item.icon;
-                  return (
+              {mobileGroups.map((group) => (
+                <div key={group.id} className="mobile-settings-group">
+                  {group.label && <div className="mobile-settings-group-label">{group.label}</div>}
+                  {group.items.map((item) => (
                     <button
                       key={item.id}
                       type="button"
                       className="mobile-settings-row"
                       onClick={() => onMobilePageChange?.(item.id)}
                     >
-                      <Icon size={19} />
+                      <TabIcon item={item} size={19} />
                       <span>{item.label}</span>
                       <ChevronRight size={16} className="mobile-settings-chevron" />
                     </button>
-                  );
-                },
-              )}
-              {onOpenRemote && (
-                <button type="button" className="mobile-settings-row" onClick={onOpenRemote}>
-                  <MonitorSmartphoneIcon size={19} />
-                  <span>{t`远程连接`}</span>
-                  <ChevronRight size={16} className="mobile-settings-chevron" />
-                </button>
-              )}
-              {isMobileApp() && (
-                <button type="button" className="mobile-settings-row" onClick={() => location.reload()}>
-                  <RefreshIcon size={19} />
-                  <span>
-                    {t`刷新页面`}
-                    {webUpdateAvailable ? ` · ${t`有新版本`}` : ''}
-                  </span>
-                </button>
-              )}
+                  ))}
+                </div>
+              ))}
+              <div className="mobile-settings-group">
+                {onOpenRemote && (
+                  <button type="button" className="mobile-settings-row" onClick={onOpenRemote}>
+                    <MonitorSmartphoneIcon size={19} />
+                    <span>{t`远程连接`}</span>
+                    <ChevronRight size={16} className="mobile-settings-chevron" />
+                  </button>
+                )}
+                {isMobileApp() && (
+                  <button type="button" className="mobile-settings-row" onClick={() => location.reload()}>
+                    <RefreshIcon size={19} />
+                    <span>
+                      {t`刷新页面`}
+                      {webUpdateAvailable ? ` · ${t`有新版本`}` : ''}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
       );
     }
 
-    const label = TABS.find((item) => item.id === mobilePage)?.label ?? t`设置`;
+    const label = ALL_TABS.find((item) => item.id === page)?.label ?? t`设置`;
     return (
       <div className="mobile-settings detail">
         <MobileDetailHeader title={label} onBack={() => onMobilePageChange?.(null)} />
@@ -303,20 +394,22 @@ export function SettingsView({
           <h1>{t`设置`}</h1>
         </div>
         <nav aria-label={t`设置分类`}>
-          {TABS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                className={`settings-nav-item ${tab === item.id ? 'active' : ''}`}
-                onClick={() => onTabChange(item.id)}
-                aria-current={tab === item.id ? 'page' : undefined}
-              >
-                <Icon size={16} />
-                {item.label}
-              </button>
-            );
-          })}
+          {visibleGroups.map((group) => (
+            <div key={group.id} className="settings-nav-group">
+              {group.label && <div className="settings-nav-label">{group.label}</div>}
+              {group.items.map((item) => (
+                <button
+                  key={item.id}
+                  className={`settings-nav-item ${activeTab === item.id ? 'active' : ''}`}
+                  onClick={() => onTabChange(item.id)}
+                  aria-current={activeTab === item.id ? 'page' : undefined}
+                >
+                  <TabIcon item={item} size={16} />
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          ))}
         </nav>
       </aside>
       <div className="settings-content hm-scroll-reserve">

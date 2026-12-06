@@ -4,10 +4,10 @@ import { Button } from '../ui/Button';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { Dialog } from '../ui/Dialog';
 import { Switch } from '../ui/Switch';
-import { XIcon } from '../Icons';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import { t } from '@lingui/core/macro';
 import {
+  ExtDetailHead,
   Tag,
   enabledScopeLabel,
   pluginComponents,
@@ -27,6 +27,9 @@ interface Props {
   copies: PluginInstall[];
   /** Layer the switch writes: null is the user layer, a path is the local layer. */
   targetPath: string | null;
+  /** The module declares its write entries; an undeclared one is not shown. */
+  canToggle: boolean;
+  canUninstall: boolean;
   pending: ReadonlySet<string>;
   onToggle: (request: ExtensionToggleRequest, cwd: string | null) => void;
   onUninstall: (id: string, installScope: PluginInstall['installScope'], cwd: string | null) => Promise<boolean>;
@@ -51,6 +54,8 @@ export function PluginDialog({
   install,
   copies,
   targetPath,
+  canToggle,
+  canUninstall,
   pending,
   onToggle,
   onUninstall,
@@ -63,7 +68,8 @@ export function PluginDialog({
   const switchKey = requestKey('plugin', plugin.id, writeScope, targetPath);
   const removingKey = (copy: PluginInstall) => uninstallKey(plugin.id, copy.installScope, installCwd(copy));
   const busyHere = pending.has(switchKey) || (confirm !== null && pending.has(removingKey(confirm)));
-  const canUninstall = (copy: PluginInstall) => plugin.source === 'marketplace' && copy.installPath !== null;
+  const canRemove = (copy: PluginInstall) =>
+    canUninstall && plugin.source === 'marketplace' && copy.installPath !== null;
   const components = pluginComponents(plugin, install.components);
   const installPlace = install.installScope === 'user' ? t`所有项目` : (install.projectName ?? install.projectPath);
   const control = enabledScopeLabel(install.enabledScope);
@@ -90,50 +96,50 @@ export function PluginDialog({
   return (
     <>
       <Dialog className="ext-plugin-dialog" label={t`${title} 插件`} onClose={onClose}>
-        <div className="ext-skill-head">
-          <div className="ext-skill-heading">
-            <h2 className="ext-skill-title">
-              {title}
-              {install.version && <span className="ext-version">v{install.version}</span>}
-            </h2>
-            {plugin.description && <p className="ext-skill-desc">{plugin.description}</p>}
-            <div className="ext-skill-tags">
+        <ExtDetailHead
+          title={title}
+          version={install.version}
+          description={plugin.description}
+          tags={
+            <>
               <Tag soft>{pluginSourceLabel(plugin)}</Tag>
               {!isBuiltin && <Tag>{pluginInstallLabel(install)}</Tag>}
               {control && <Tag>{control}</Tag>}
               {install.enabledScope === 'managed' && <Tag>{t`由组织管理`}</Tag>}
-            </div>
-          </div>
-          <div className="ext-skill-actions">
-            {canUninstall(install) && (
-              <Button size="sm" danger disabled={busyHere} onClick={() => setConfirm(install)}>
-                {t`卸载`}
-              </Button>
-            )}
-            <Switch
-              checked={install.enabled}
-              disabled={busyHere}
-              label={t`${install.enabled ? t`停用` : t`启用`} ${title}`}
-              onChange={(next) =>
-                onToggle({ kind: 'plugin', id: plugin.id, enabled: next, scope: writeScope }, targetPath)
-              }
-            />
-            <Button variant="icon" aria-label={t`关闭插件详情`} onClick={onClose}>
-              <XIcon size={16} />
-            </Button>
-          </div>
-        </div>
+            </>
+          }
+          actions={
+            <>
+              {canRemove(install) && (
+                <Button size="sm" danger disabled={busyHere} onClick={() => setConfirm(install)}>
+                  {t`卸载`}
+                </Button>
+              )}
+              <Switch
+                checked={install.enabled}
+                disabled={busyHere || !canToggle}
+                label={t`${install.enabled ? t`停用` : t`启用`} ${title}`}
+                onChange={(next) =>
+                  onToggle({ kind: 'plugin', id: plugin.id, enabled: next, scope: writeScope }, targetPath)
+                }
+              />
+            </>
+          }
+          onClose={onClose}
+        />
 
         {targetPath && <p className="ext-note">{t`这里的开关写入项目本地设置，只影响这个项目。`}</p>}
 
         <div className="ext-plugin-detail">
-          <div className="ext-components">
-            {plugin.source === 'builtin' ? (
-              <span>{t`Claude Code 内置`}</span>
-            ) : (
-              components.map((label) => <span key={label}>{label}</span>)
-            )}
-          </div>
+          {/* The source tag above already says built-in; repeating it here as a
+              component would read as a second, different fact. */}
+          {!isBuiltin && (
+            <div className="ext-components">
+              {components.map((label) => (
+                <span key={label}>{label}</span>
+              ))}
+            </div>
+          )}
 
           <div className="ext-plugin-meta">
             <div className="ext-plugin-meta-row">
@@ -171,7 +177,7 @@ export function PluginDialog({
                   </span>
                   {item.version && <span className="ext-version">v{item.version}</span>}
                   {sameCopy(item, install) && <Tag>{t`当前使用`}</Tag>}
-                  {canUninstall(item) && (
+                  {canRemove(item) && (
                     <Button size="sm" danger disabled={pending.has(removingKey(item))} onClick={() => setConfirm(item)}>
                       {t`卸载`}
                     </Button>

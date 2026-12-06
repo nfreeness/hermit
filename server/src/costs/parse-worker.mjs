@@ -4,7 +4,7 @@ import { register } from 'tsx/esm/api';
 register();
 
 const { sourceById } = await import('./sources/index.ts');
-const { parseForIndex } = await import('../claude/parser.ts');
+const { parseIndexForBackend } = await import('../agent/index-parse.ts');
 
 /**
  * One worker module for both transcript jobs. Cost scans and read-model parses
@@ -21,9 +21,9 @@ parentPort.on('message', async (message) => {
   try {
     let data;
     if (message.kind === 'index') {
-      // `parseForIndex` never touches the parser's caches, so one file's parsed
-      // objects are released when this handler returns.
-      data = parseForIndex(message.file, message.sessionId, message.collectText === true);
+      // Each parser never touches another session's caches, so one file's
+      // parsed objects are released when this handler returns.
+      data = await parseIndexForBackend(message.profile, message.file, message.sessionId, message.collectText === true);
     } else {
       const source = sourceById(message.source);
       data = source ? await source.parseFile(message.file, message.options) : null;

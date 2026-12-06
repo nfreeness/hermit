@@ -50,7 +50,6 @@
 
   /* shape scale */
   --radius-sm: 8px;
-  --radius-md: 10px;
   --radius-lg: 12px;
   --radius-xl: 16px;
   --radius-full: 9999px;
@@ -96,7 +95,6 @@
   --menu-item-padding: 6px var(--menu-inline-inset);
   --menu-item-min-height: 34px;
   --dialog-radius: var(--radius-surface);
-  --dialog-padding: 20px;
   --toast-radius: var(--radius-surface);
   --toast-padding: 12px 16px;
   --tooltip-radius: var(--radius-control);
@@ -144,7 +142,6 @@
   --text-md: calc(14px * var(--ui-scale));
   --text-lg: calc(15px * var(--ui-scale));
   --text-xl: calc(18px * var(--ui-scale));
-  --text-2xl: calc(22px * var(--ui-scale));
   --text-title: calc(24px * var(--ui-scale));
   /* One reading column. The transcript, the dock cards above the composer and
      the composer card all cap at this width and keep the same inline gutter, so
@@ -165,9 +162,6 @@
      sits 2px from the pane edge with symmetric caps. */
   --scrollbar-gutter-width: 10px;
   --bubble-bg: var(--surface-elevated-soft);
-  --leading-tight: 1.35;
-  --leading-normal: 1.571;
-  --leading-relaxed: 1.7;
 
   /* Transcript typography. This is one type system for every theme: the
      numbers are 14.5px prose at 1.68, h1 20 / h2 17 / h3 15.5 /

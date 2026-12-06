@@ -1,16 +1,36 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import type { EffortLevel, ModelInfo, SessionPromptSummary, SystemPromptInfo } from '@hermit/protocol';
-import { CheckIcon, ChevronDown, ChevronRight, LockIcon } from './Icons';
+import type {
+  AgentBackend,
+  AgentBackendInfo,
+  ModelInfo,
+  SessionPromptSummary,
+  SystemPromptInfo,
+} from '@hermit/protocol';
+import { CheckIcon, ChevronDown, ChevronRight, EllipsisIcon, InfoIcon, PinIcon, PinOffIcon } from './Icons';
+import { EngineMark } from './EngineMark';
 import { useOverlayBack } from '../utils/overlayBack';
-import { effortOptions, resolveEffort } from '../utils/effort';
+import {
+  DEFAULT_MODEL_VALUE,
+  effortControl,
+  effortControlValues,
+  isDefaultModelEntry,
+  modelDefaultEffort,
+} from '../utils/effort';
 import { modelSubtitle } from '../utils/model-description';
+import { builtinPromptChoices } from '../utils/prompts';
+import { backendName, backendOf } from '../utils/backend';
+import { visibleBackendTabs } from '../utils/backend-tabs';
+import { isPhoneLayout } from '../utils/media';
 import { t } from '@lingui/core/macro';
 import { PopoverLayer } from './ui/PopoverLayer';
 import { Tip } from './ui/Tooltip';
+import { SegmentedTabs } from './ui/SegmentedTabs';
+import { Select } from './ui/Select';
+import { RangeSlider } from './ui/RangeSlider';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 
-/** Claude Code's own "default" entry, which Hermit's no-override row stands for. */
-const DEFAULT_MODEL_VALUE = 'default';
+/** The slider's leftmost item is Hermit's "do not override", not a level. */
+const DEFAULT_EFFORT_VALUE = '__default__';
 
 /** Slot aliases whose display name is replaced by a concrete model id. */
 const SLOT_LABELS: Partial<Record<string, string>> = {
@@ -19,12 +39,6 @@ const SLOT_LABELS: Partial<Record<string, string>> = {
   haiku: 'Haiku',
   fable: 'Fable',
 };
-
-/** Short lists are faster to scan than to filter; only bind the search field
- * once the popover has enough rows to make it useful. */
-const SEARCH_MIN_MODELS = 8;
-
-const isDefaultEntry = (model: ModelInfo) => model.value === DEFAULT_MODEL_VALUE;
 
 /**
  * The slot a model entry stands for, when its name no longer says it. Claude
@@ -56,16 +70,33 @@ function matchesQuery(model: ModelInfo, query: string): boolean {
 
 interface Props {
   models: ModelInfo[];
+  /** The runtime's list is still being read; show placeholder rows. */
+  loading?: boolean;
   value: string | null;
   effective?: string | null;
   /** User's preferred effort; null means "do not override the CLI default". */
-  effort: EffortLevel | null;
-  /** What the running CLI actually applies, when it has reported it. */
-  effectiveEffort?: EffortLevel | null;
-  running?: boolean;
+  effort: string | null;
   refreshing?: boolean;
   /** The prompt fixed into this conversation, when the backend records one. */
   prompt?: SessionPromptSummary;
+  /** A created conversation whose prompt binding was never recorded. */
+  promptUnrecorded?: boolean;
+  /** Why the model list could not be read, when the fetch failed. */
+  modelsError?: string | null;
+  /** Runtime of this conversation; the builtin prompt rows belong to it. */
+  backend?: AgentBackend | null;
+  /** Registered runtimes; a draft with a choice lists them in the header. */
+  backends?: readonly AgentBackendInfo[] | null;
+  /** The draft's runtime; absent once the conversation exists, which cannot switch. */
+  draftBackend?: AgentBackend | null;
+  /** Present only while the conversation can still be created on another runtime. */
+  onSelectBackend?: (backend: AgentBackend) => void;
+  /** The account's pinned runtimes, shown in the header when there are many. */
+  pinnedBackends?: readonly AgentBackend[];
+  /** Pin toggle on the harness page; absent hides the control. */
+  onTogglePinnedBackend?: (backend: AgentBackend) => void;
+  /** A created conversation: its runtime is a read-only identity. */
+  created?: boolean;
   /** User-defined prompts (builtins excluded). */
   prompts: SystemPromptInfo[];
   /**
@@ -77,19 +108,27 @@ interface Props {
   onManagePrompts: () => void;
   onToast: (message: string) => void;
   onChange: (value: string | null) => void;
-  onEffortChange: (value: EffortLevel | null) => void;
+  onEffortChange: (value: string | null) => void;
   onRefresh: () => void;
 }
 
 export function ModelSelector({
   models,
+  loading = false,
   value,
   effective,
   effort,
-  effectiveEffort,
-  running,
   refreshing,
   prompt,
+  promptUnrecorded = false,
+  modelsError = null,
+  backend,
+  backends = null,
+  draftBackend = null,
+  onSelectBackend,
+  pinnedBackends = [],
+  onTogglePinnedBackend,
+  created = false,
   prompts,
   promptLocked,
   onPromptChange,
@@ -100,21 +139,27 @@ export function ModelSelector({
   onRefresh,
 }: Props) {
   const [open, setOpen] = useState(false);
-  const [view, setView] = useState<'root' | 'prompts' | 'models' | 'effort'>('root');
+  const [view, setView] = useState<'root' | 'prompts' | 'backends'>('root');
   const [query, setQuery] = useState('');
   const ref = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const searchRef = useRef<HTMLInputElement | null>(null);
+  // A corrupted/missing entry still has to read as itself: remember the last
+  // label each runtime printed, keyed by backend+value, rather than showing an
+  // opaque id after the model leaves the list.
+  const lastModelLabels = useRef(new Map<string, string>());
   // A floating menu on a phone: back returns to the root list, then closes.
   // Register only the visible view so each back step gets its own guard entry.
   useOverlayBack(open && view === 'root', () => setOpen(false));
   useOverlayBack(open && view !== 'root', () => setView('root'));
-  const showSearch = models.length >= SEARCH_MIN_MODELS;
-  const queryText = showSearch ? query.trim().toLowerCase() : '';
+  // The search row is always present: a harness switch must not change the
+  // panel's height, and short lists are still quick to filter.
+  const queryText = query.trim().toLowerCase();
   const searched = useMemo(() => {
     // The CLI's `default` entry and Hermit's own no-override row are the same
     // choice; the row below renders the CLI's wording once, so it is not listed
     // again here.
-    const list = models.filter((model) => !isDefaultEntry(model));
+    const list = models.filter((model) => !isDefaultModelEntry(model));
     if (!queryText) return list;
     return list.filter((model) => matchesQuery(model, queryText));
   }, [models, queryText]);
@@ -147,17 +192,20 @@ export function ModelSelector({
     }
   }, [open]);
 
-  // If the list shrinks below the search threshold while open, drop the filter
-  // with the field so a later expansion cannot hide rows unexpectedly.
+  // Typing is the point of the search row, but a phone would pop its keyboard
+  // over the list the moment the panel opens. Focus only where a pointer that
+  // hovers exists.
   useEffect(() => {
-    if (!showSearch) setQuery('');
-  }, [showSearch]);
+    if (!open || view !== 'root' || isPhoneLayout()) return;
+    const frame = requestAnimationFrame(() => searchRef.current?.focus());
+    return () => cancelAnimationFrame(frame);
+  }, [open, view]);
 
   const selected = models.find((model) => model.value === value);
   const effectiveModel = effective
     ? models.find(
         (model) =>
-          !isDefaultEntry(model) &&
+          !isDefaultModelEntry(model) &&
           (model.value === effective || model.resolvedModel === effective || model.displayName === effective),
       )
     : undefined;
@@ -165,65 +213,61 @@ export function ModelSelector({
   // row. Show it once, with the CLI's own wording, so a stock subscription
   // keeps the familiar "Default (recommended)" and a custom model does not
   // produce two default rows.
-  const defaultEntry = models.find(isDefaultEntry);
+  const defaultEntry = models.find(isDefaultModelEntry);
   // Capabilities belong to the model that will actually run: an explicit pick,
   // otherwise the model the CLI resolved, otherwise the default row's own
-  // report. A default model often reports nothing, so `effortOptions` then
-  // keeps every level visible instead of hiding the whole control.
+  // report.
   const capabilityModel =
-    (selected && !isDefaultEntry(selected) ? selected : undefined) ?? effectiveModel ?? defaultEntry;
-  const levels = effortOptions(capabilityModel);
-  const levelsReported = Boolean(capabilityModel?.supportedEffortLevels?.length);
-  const capabilityIsDefault = !capabilityModel || capabilityModel === defaultEntry;
-  const showEffort = levels.length > 0;
+    (selected && !isDefaultModelEntry(selected) ? selected : undefined) ?? effectiveModel ?? defaultEntry;
+  const effortUi = effortControl(capabilityModel);
+  const effortReported =
+    effortUi.kind === 'single' ||
+    effortUi.kind === 'segments' ||
+    effortUi.kind === 'slider' ||
+    effortUi.kind === 'select';
+  // The footer must show the level the next run will send, even when this model
+  // does not declare it: an existing conversation can carry a stale preferred
+  // level, and hiding it behind 「默认」 would make display and send disagree.
+  const chosenEffort = effort;
   // Effort levels stay in English across locales: they are the values `/effort`
   // and the provider APIs use, so low / medium / high / xhigh / max are not
   // translated.
-  const effortName = (level: EffortLevel): string => level;
-  // While a run is live the applied value wins, including an applied `null`;
-  // between runs the user's pick wins so a just-chosen level does not flicker
-  // back to the previous turn's applied value.
-  const knownEffort = running
-    ? effectiveEffort !== undefined
-      ? effectiveEffort
-      : effort
-    : (effort ?? (effectiveEffort !== undefined ? effectiveEffort : undefined));
-  const effortText = showEffort ? (knownEffort ? effortName(knownEffort) : t`默认`) : null;
-  const effortUnsupported = effort !== null && !levels.includes(effort);
-  const effortPreview = resolveEffort(effort, levels);
-  const appliedDiffers =
-    running && effectiveEffort !== undefined && effectiveEffort !== (effort ?? null) && effectiveEffort !== null;
-  const defaultSelected = !value || value === DEFAULT_MODEL_VALUE;
+  const effortName = (level: string): string => level;
+  const effortText = chosenEffort ? effortName(chosenEffort) : t`默认`;
   const defaultName = defaultEntry?.displayName || t`默认模型`;
+  const defaultSelected = !value || value === DEFAULT_MODEL_VALUE;
   const effectiveLabel = effective && effective !== DEFAULT_MODEL_VALUE ? effective : null;
-  // Hermit's own row, so its description follows the UI language rather than
-  // the CLI's English wording.
-  const defaultDescription = t`使用 Claude Code 自身配置${effectiveLabel ? t`（当前 ${effectiveLabel}）` : ''}`;
+  const runtimeName = backendName(backend);
+  const defaultDescription = effectiveLabel
+    ? t`使用 ${runtimeName} 自身配置（当前 ${effectiveLabel}）`
+    : t`使用 ${runtimeName} 自身配置`;
   const defaultMatches =
     !queryText ||
     t`默认模型`.includes(queryText) ||
     (defaultEntry
       ? matchesQuery(defaultEntry, queryText)
       : defaultName.toLowerCase().includes(queryText) || defaultDescription.toLowerCase().includes(queryText));
+  // A model that left the runtime's list keeps its last printed name and gains
+  // a failure marker; the raw id is never the visible label.
+  const modelKey = `${backendOf(backend)}|${value ?? ''}`;
+  if (selected && value) lastModelLabels.current.set(modelKey, modelLabel(selected));
+  const modelMissing = Boolean(value && value !== DEFAULT_MODEL_VALUE && !selected);
+  const missingModelLabel = lastModelLabels.current.get(modelKey) ?? t`模型不可用`;
   const label = value
     ? value === DEFAULT_MODEL_VALUE
       ? defaultName
       : selected
         ? modelLabel(selected)
-        : value
+        : missingModelLabel
     : effectiveModel
       ? modelLabel(effectiveModel)
       : (effectiveLabel ?? defaultName);
-  const promptLabel = !prompt
-    ? t`Claude Code 默认`
-    : prompt.kind === 'none'
-      ? t`最小提示`
-      : prompt.kind === 'preset'
-        ? prompt.name || t`Claude Code 默认`
-        : prompt.name || t`自定义提示词`;
-  const promptEntries: { id: string; name: string; description?: string }[] = [
-    { id: 'claude_code', name: t`Claude Code 默认`, description: t`与直接用 Claude Code 时一致` },
-    { id: 'none', name: t`最小提示`, description: t`只发送最小系统提示` },
+  // Builtin rows come from the runtime's own declaration on `/api/backends`:
+  // Claude Code never shows Codex's runtime default, and a new runtime needs
+  // no change here.
+  const builtinPrompts = builtinPromptChoices(backends, backend);
+  const promptEntries = [
+    ...builtinPrompts,
     ...prompts
       .filter((entry) => !entry.builtin)
       .map((entry) => ({
@@ -232,13 +276,63 @@ export function ModelSelector({
         description: entry.charCount !== undefined ? t`${entry.charCount} 个字符` : undefined,
       })),
   ];
+  const builtinPromptName = prompt ? builtinPrompts.find((entry) => entry.id === prompt.id)?.name : undefined;
+  const promptDisplay = promptUnrecorded
+    ? t`未记录`
+    : prompt
+      ? (builtinPromptName ??
+        (prompt.kind === 'none'
+          ? t`最小提示`
+          : prompt.kind === 'preset'
+            ? prompt.name || t`内置默认`
+            : prompt.name || t`自定义提示词`))
+      : created
+        ? t`未固定`
+        : (builtinPrompts[0]?.name ?? t`默认`);
+  const promptMissing = Boolean(
+    prompt && prompt.kind !== 'none' && !promptEntries.some((entry) => entry.id === prompt.id),
+  );
   const choosePrompt = (id: string) => {
     if (promptLocked) {
-      onToast(t`已创建对话不能切换系统提示词`);
+      onToast(t`已创建会话不能切换系统提示词`);
       return;
     }
     onPromptChange(id);
-    setOpen(false);
+    setView('root');
+  };
+
+  // The header lists the runtime the draft will start on. A created
+  // conversation is a single read-only identity instead.
+  const tabBackend = backendOf(draftBackend ?? backend);
+  const tabs = visibleBackendTabs(backends, pinnedBackends, tabBackend);
+  const allBackends = backends ?? [];
+  const backendPageReachable =
+    !created && Boolean(onSelectBackend) && allBackends.filter((info) => info.available).length > 4;
+  const pinnedSet = new Set(pinnedBackends);
+
+  const chooseModel = (next: string) => {
+    onChange(next);
+    // The panel stays open; the footer must switch now. A level the new model
+    // does not declare snaps to its own default, then to no override.
+    const info = next === DEFAULT_MODEL_VALUE ? defaultEntry : models.find((model) => model.value === next);
+    const control = effortControl(info ?? null);
+    const reported =
+      control.kind === 'single' ||
+      control.kind === 'segments' ||
+      control.kind === 'slider' ||
+      control.kind === 'select';
+    if (effort !== null && !(reported && control.levels.includes(effort))) {
+      onEffortChange(reported ? modelDefaultEffort(info, control.levels) : null);
+    }
+  };
+
+  // The control offers the declared levels plus the current one when it is no
+  // longer declared, so selecting it never silently changes what is sent.
+  const effortValues = effortControlValues(effortUi.levels, effort);
+  const effortChoices = effortValues.map((choice) => choice ?? DEFAULT_EFFORT_VALUE);
+  const effortIndex = effortValues.indexOf(effort);
+  const chooseEffortIndex = (index: number) => {
+    onEffortChange(effortValues[index] ?? null);
   };
 
   return (
@@ -247,14 +341,16 @@ export function ModelSelector({
         ref={triggerRef}
         className="composer-pill model-chip"
         onClick={() => setOpen((current) => !current)}
-        aria-haspopup="listbox"
+        aria-haspopup="dialog"
         aria-expanded={open}
       >
-        {/* No leading marks: the chip is a plain text trigger.
-            Hermit has no per-source branding to show,
-            so a generic square glyph would only add noise. */}
+        {/* The runtime mark leads the chip so the identity is read first;
+            the model name follows and still gives up width to the effort
+            level when the bar runs out of room. */}
+        {backend && <EngineMark backend={backend} size={14} variant="brand" className="model-engine-mark" />}
         <span className="model-label">{label}</span>
-        {effortText && (
+        {modelMissing && <span className="model-invalid">{t`已失效`}</span>}
+        {effortText && (effortReported || effort !== null) && (
           <>
             <span className="model-effort-sep" aria-hidden="true">
               ·
@@ -269,58 +365,232 @@ export function ModelSelector({
         <PopoverLayer
           anchor={triggerRef.current}
           placement="top-end"
-          maxWidth={272}
-          maxHeight={430}
-          className="model-popover"
-          role="listbox"
+          maxWidth={344}
+          maxHeight={470}
+          className="model-popover model-picker"
+          role="dialog"
+          aria-label={t`模型与推理等级`}
         >
           {view === 'root' ? (
             <>
-              <div className="model-popover-scroll hm-scroll-auto hm-scroll-sm" role="presentation">
-                {prompt && (
-                  <Tip
-                    text={promptLocked ? t`已创建对话不能切换` : t`选择系统提示词`}
-                    side="left"
-                    disabled={!promptLocked}
-                  >
-                    <button
-                      className={`model-option model-effort-entry ${promptLocked ? 'is-locked' : ''}`}
-                      aria-disabled={promptLocked}
-                      onClick={() => {
-                        if (promptLocked) {
-                          onToast(t`已创建对话不能切换系统提示词`);
-                          return;
-                        }
-                        setView('prompts');
+              <div className="model-picker-head">
+                {created || !onSelectBackend ? (
+                  /* A created conversation keeps the draft's runtime switcher
+                     shape so the header does not change personality, but the
+                     runtime is already fixed: every tab is inert and says why. */
+                  <SegmentedTabs
+                    small
+                    label={t`运行时`}
+                    items={tabs.map((item) => ({
+                      id: item,
+                      label: <EngineMark backend={item} size={15} variant="brand" />,
+                      ariaLabel: backendName(item),
+                      tip: created ? t`已创建会话不能切换运行时` : backendName(item),
+                      disabled: true,
+                    }))}
+                    value={tabBackend}
+                    onChange={() => {}}
+                  />
+                ) : (
+                  <>
+                    <SegmentedTabs
+                      small
+                      label={t`运行时`}
+                      items={tabs.map((item) => ({
+                        id: item,
+                        label: <EngineMark backend={item} size={15} variant="brand" />,
+                        ariaLabel: backendName(item),
+                        tip: backendName(item),
+                        disabled: allBackends.find((entry) => entry.backend === item)?.available === false,
+                      }))}
+                      value={tabBackend}
+                      onChange={(next) => {
+                        if (next === tabBackend) return;
+                        onSelectBackend?.(next);
                       }}
+                    />
+                    {backendPageReachable && (
+                      <Tip text={t`全部运行时`} side="top">
+                        <button
+                          type="button"
+                          className="model-picker-more"
+                          aria-label={t`全部运行时`}
+                          onClick={() => setView('backends')}
+                        >
+                          <EllipsisIcon size={14} />
+                        </button>
+                      </Tip>
+                    )}
+                  </>
+                )}
+                {created || promptLocked ? (
+                  <Tip
+                    text={
+                      promptUnrecorded ? t`会话创建时未记录提示词，后续按内置默认运行` : t`已创建会话不能切换系统提示词`
+                    }
+                    side="top"
+                    touch
+                  >
+                    <span className="model-picker-prompt is-readonly">
+                      <span className="model-picker-prompt-label">{t`系统提示词`}</span>
+                      <span className="model-picker-prompt-value">{promptDisplay}</span>
+                      {promptMissing && <span className="model-invalid">{t`已失效`}</span>}
+                    </span>
+                  </Tip>
+                ) : (
+                  <Tip text={t`选择系统提示词`} side="top">
+                    <button
+                      type="button"
+                      className="model-picker-prompt"
+                      aria-label={t`选择系统提示词`}
+                      onClick={() => setView('prompts')}
                     >
-                      <span className="model-option-name model-effort-label">{t`系统提示词`}</span>
-                      <span className="model-effort-value">{promptLabel}</span>
-                      {promptLocked ? (
-                        <LockIcon size={12} className="model-effort-chevron" />
-                      ) : (
-                        <ChevronRight size={13} className="model-effort-chevron" />
-                      )}
+                      <span className="model-picker-prompt-label">{t`系统提示词`}</span>
+                      <span className="model-picker-prompt-value">{promptDisplay}</span>
+                      {promptMissing && <span className="model-invalid">{t`已失效`}</span>}
+                      <ChevronRight size={13} className="model-picker-prompt-icon" />
                     </button>
                   </Tip>
                 )}
-                <button className="model-option model-effort-entry" onClick={() => setView('models')}>
-                  <span className="model-option-name model-effort-label">{t`模型`}</span>
-                  <span className="model-effort-value">{label}</span>
-                  <ChevronRight size={13} className="model-effort-chevron" />
-                </button>
-                {showEffort && (
-                  <button className="model-option model-effort-entry" onClick={() => setView('effort')}>
-                    <span className="model-option-name model-effort-label">{t`推理等级`}</span>
-                    <span className="model-effort-value">{effortText}</span>
-                    <ChevronRight size={13} className="model-effort-chevron" />
-                  </button>
+              </div>
+
+              <div className="model-search">
+                <input
+                  ref={searchRef}
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder={t`搜索模型`}
+                  spellCheck={false}
+                />
+              </div>
+              <div className="model-picker-list hm-scroll-auto hm-scroll-sm" role="listbox" aria-label={t`模型`}>
+                {loading && models.length === 0 ? (
+                  <div className="model-skeleton" aria-hidden="true">
+                    {[0, 1, 2].map((row) => (
+                      <div className="model-skeleton-row" key={row}>
+                        <span />
+                        <span />
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    {defaultMatches && (
+                      <button
+                        className={`model-option ${defaultSelected ? 'selected' : ''}`}
+                        role="option"
+                        aria-selected={defaultSelected}
+                        onClick={() => chooseModel(DEFAULT_MODEL_VALUE)}
+                      >
+                        <span className="model-option-body">
+                          <span className="model-option-name">{defaultName}</span>
+                          <span className="model-option-desc">{defaultDescription}</span>
+                        </span>
+                        {defaultSelected && <CheckIcon size={14} className="menu-check" />}
+                      </button>
+                    )}
+                    {searched.map((model) => {
+                      const name = modelLabel(model);
+                      const subtitle = modelSubtitle(model.description);
+                      return (
+                        <button
+                          key={model.value}
+                          className={`model-option ${value === model.value ? 'selected' : ''}`}
+                          role="option"
+                          aria-selected={value === model.value}
+                          onClick={() => chooseModel(model.value)}
+                        >
+                          <span className="model-option-body">
+                            <span className="model-option-name">{name}</span>
+                            {subtitle && <span className="model-option-desc">{subtitle}</span>}
+                          </span>
+                          {value === model.value && <CheckIcon size={14} className="menu-check" />}
+                        </button>
+                      );
+                    })}
+                    {searched.length === 0 && models.length === 0 && (
+                      <div className="empty-hint">{modelsError ?? t`暂无模型列表。发送一条消息后自动获取。`}</div>
+                    )}
+                    {searched.length === 0 && models.length > 0 && queryText && !defaultMatches && (
+                      <div className="empty-hint">{t`暂无匹配的模型`}</div>
+                    )}
+                    {models.length === 0 && (
+                      <button className="btn-ghost small model-refresh" onClick={onRefresh} disabled={refreshing}>
+                        {refreshing ? t`刷新中…` : t`重新获取`}
+                      </button>
+                    )}
+                  </>
                 )}
               </div>
+
+              {(effortUi.kind !== 'unsupported' || effort !== null) && (
+                <div className="model-picker-effort">
+                  <div className="model-picker-effort-head">
+                    <span className="model-picker-effort-label">{t`推理等级`}</span>
+                    <span className="model-picker-effort-value">
+                      <span className="model-picker-effort-value-text">{effortText}</span>
+                      {chosenEffort === null && (
+                        <Tip text={t`跟随模型默认等级`} side="top" touch>
+                          <span className="model-picker-effort-info" tabIndex={0} aria-label={t`默认推理等级说明`}>
+                            <InfoIcon size={12} />
+                          </span>
+                        </Tip>
+                      )}
+                    </span>
+                  </div>
+                  {(effortUi.kind === 'single' || effortUi.kind === 'segments') && (
+                    <SegmentedTabs
+                      small
+                      label={t`推理等级`}
+                      items={effortChoices.map((choice) => ({
+                        id: choice,
+                        label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
+                      }))}
+                      value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
+                      onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
+                    />
+                  )}
+                  {effortUi.kind === 'slider' && (
+                    <div className="model-picker-slider">
+                      <RangeSlider
+                        label={t`推理等级`}
+                        min={0}
+                        max={effortChoices.length - 1}
+                        value={effortIndex}
+                        onChange={chooseEffortIndex}
+                      />
+                      <span className="model-picker-slider-dots" aria-hidden="true">
+                        {effortChoices.map((choice, index) => (
+                          <span
+                            key={choice}
+                            className={index === effortIndex ? 'current' : index < effortIndex ? 'on' : ''}
+                          />
+                        ))}
+                      </span>
+                    </div>
+                  )}
+                  {effortUi.kind === 'select' && (
+                    <Select
+                      label={t`推理等级`}
+                      value={chosenEffort ?? DEFAULT_EFFORT_VALUE}
+                      options={effortChoices.map((choice) => ({
+                        value: choice,
+                        label: choice === DEFAULT_EFFORT_VALUE ? t`默认` : effortName(choice),
+                      }))}
+                      onChange={(next) => onEffortChange(next === DEFAULT_EFFORT_VALUE ? null : next)}
+                    />
+                  )}
+                </div>
+              )}
             </>
           ) : view === 'prompts' ? (
-            <div className="model-popover-scroll hm-scroll-auto hm-scroll-sm" role="presentation">
-              {promptEntries.map((entry) => {
+            <div className="model-picker-sub">
+              <button className="model-picker-back" onClick={() => setView('root')}>
+                <ChevronLeftGlyph />
+                {t`返回`}
+              </button>
+              <div className="model-picker-group">{t`${runtimeName} 内置`}</div>
+              {builtinPrompts.map((entry) => {
                 const selectedEntry = prompt?.id === entry.id;
                 return (
                   <button
@@ -328,6 +598,7 @@ export function ModelSelector({
                     className={`model-option ${selectedEntry ? 'selected' : ''}`}
                     role="option"
                     aria-selected={selectedEntry}
+                    disabled={promptLocked}
                     onClick={() => choosePrompt(entry.id)}
                   >
                     <span className="model-option-body">
@@ -338,6 +609,30 @@ export function ModelSelector({
                   </button>
                 );
               })}
+              <div className="model-picker-group">{t`自定义提示词`}</div>
+              {prompts
+                .filter((entry) => !entry.builtin)
+                .map((entry) => {
+                  const selectedEntry = prompt?.id === entry.id;
+                  return (
+                    <button
+                      key={entry.id}
+                      className={`model-option ${selectedEntry ? 'selected' : ''}`}
+                      role="option"
+                      aria-selected={selectedEntry}
+                      disabled={promptLocked}
+                      onClick={() => choosePrompt(entry.id)}
+                    >
+                      <span className="model-option-body">
+                        <span className="model-option-name">{entry.name || t`未命名提示词`}</span>
+                        {entry.charCount !== undefined && (
+                          <span className="model-option-desc">{t`${entry.charCount} 个字符`}</span>
+                        )}
+                      </span>
+                      {selectedEntry && <CheckIcon size={14} className="menu-check" />}
+                    </button>
+                  );
+                })}
               <div className="model-popover-divider" role="separator" />
               <button
                 className="btn-ghost small model-refresh"
@@ -349,134 +644,71 @@ export function ModelSelector({
                 {t`管理提示词…`}
               </button>
             </div>
-          ) : view === 'models' ? (
-            <>
-              {showSearch && (
-                <div className="model-search">
-                  <input
-                    value={query}
-                    onChange={(event) => setQuery(event.target.value)}
-                    placeholder={t`搜索模型`}
-                    autoFocus
-                    spellCheck={false}
-                  />
-                </div>
-              )}
-              {/* Only the rows scroll: the search field stays reachable
-                  however long the model list is. */}
-              <div className="model-popover-scroll hm-scroll-auto hm-scroll-sm" role="presentation">
-                {defaultMatches && (
-                  <button
-                    className={`model-option ${defaultSelected ? 'selected' : ''}`}
-                    role="option"
-                    aria-selected={defaultSelected}
-                    onClick={() => {
-                      // The SDK treats `default` as "reset to the session default",
-                      // the same as omitting the model, so a live run switches too.
-                      onChange(DEFAULT_MODEL_VALUE);
-                      setOpen(false);
-                    }}
-                  >
-                    <span className="model-option-body">
-                      <span className="model-option-name">{defaultName}</span>
-                      <span className="model-option-desc">{defaultDescription}</span>
-                    </span>
-                    {defaultSelected && <CheckIcon size={14} className="menu-check" />}
-                  </button>
-                )}
-                {searched.map((model) => {
-                  // A slot alias keeps its value (`opus`, `sonnet`, …) but the CLI
-                  // shows the concrete model id as its name once an external editor
-                  // points the slot at a custom model; modelLabel names the slot so
-                  // three such rows stay distinguishable.
-                  const name = modelLabel(model);
-                  const subtitle = modelSubtitle(model.description);
-                  return (
+          ) : (
+            <div className="model-picker-sub">
+              <button className="model-picker-back" onClick={() => setView('root')}>
+                <ChevronLeftGlyph />
+                {t`返回`}
+              </button>
+              <div className="model-picker-group">{t`选择运行时`}</div>
+              {allBackends.map((info) => {
+                const chosen = backendOf(draftBackend) === info.backend;
+                const pinned = pinnedSet.has(info.backend);
+                return (
+                  <div key={info.backend} className="model-picker-harness-row">
                     <button
-                      key={model.value}
-                      className={`model-option ${value === model.value ? 'selected' : ''}`}
+                      className={`model-option ${chosen ? 'selected' : ''}`}
                       role="option"
-                      aria-selected={value === model.value}
+                      aria-selected={chosen}
+                      disabled={!info.available}
                       onClick={() => {
-                        onChange(model.value);
-                        setOpen(false);
+                        if (!info.available) return;
+                        if (!chosen) onSelectBackend?.(info.backend);
+                        setView('root');
                       }}
                     >
+                      <EngineMark backend={info.backend} size={15} variant="brand" />
                       <span className="model-option-body">
-                        <span className="model-option-name">{name}</span>
-                        {subtitle && <span className="model-option-desc">{subtitle}</span>}
+                        <span className="model-option-name">{backendName(info.backend)}</span>
+                        {!info.available && <span className="model-option-desc">{t`本机未安装，无法新建会话`}</span>}
                       </span>
-                      {value === model.value && <CheckIcon size={14} className="menu-check" />}
+                      {chosen && <CheckIcon size={14} className="menu-check" />}
                     </button>
-                  );
-                })}
-                {searched.length === 0 && models.length === 0 && (
-                  <div className="empty-hint">{t`暂无模型列表。发送一条消息后自动获取。`}</div>
-                )}
-                {searched.length === 0 && models.length > 0 && queryText && !defaultMatches && (
-                  <div className="empty-hint">{t`暂无匹配的模型`}</div>
-                )}
-                {models.length === 0 && (
-                  <button className="btn-ghost small model-refresh" onClick={onRefresh} disabled={refreshing}>
-                    {refreshing ? t`刷新中…` : t`重新获取`}
-                  </button>
-                )}
-              </div>
-            </>
-          ) : (
-            <div className="model-popover-scroll hm-scroll-auto hm-scroll-sm" role="presentation">
-              <button
-                className={`model-option ${effort === null ? 'selected' : ''}`}
-                role="option"
-                aria-selected={effort === null}
-                onClick={() => {
-                  onEffortChange(null);
-                  setOpen(false);
-                }}
-              >
-                <span className="model-option-body">
-                  <span className="model-option-name">{t`由 Claude Code 决定`}</span>
-                </span>
-                {effort === null && <CheckIcon size={14} className="menu-check" />}
-              </button>
-              {levels.map((level) => (
-                <button
-                  key={level}
-                  className={`model-option ${effort === level ? 'selected' : ''}`}
-                  role="option"
-                  aria-selected={effort === level}
-                  onClick={() => {
-                    onEffortChange(level);
-                    setOpen(false);
-                  }}
-                >
-                  <span className="model-option-body">
-                    <span className="model-option-name">{effortName(level)}</span>
-                  </span>
-                  {effort === level && <CheckIcon size={14} className="menu-check" />}
-                </button>
-              ))}
-              {effortUnsupported && effort && (
-                <div className="model-effort-note">
-                  {effortPreview && effortPreview !== effort
-                    ? t`当前选择 ${effortName(effort)}，当前模型不支持；预计按 ${effortName(effortPreview)} 运行`
-                    : t`当前选择 ${effortName(effort)}，当前模型不支持`}
-                </div>
-              )}
-              {appliedDiffers && effectiveEffort && (
-                <div className="model-effort-note">{t`当前实际按 ${effortName(effectiveEffort)} 运行`}</div>
-              )}
-              {!levelsReported && (
-                <div className="model-effort-note">
-                  {capabilityIsDefault
-                    ? t`默认模型尚未报告档位；发送后按实际运行值更新`
-                    : t`当前模型未报告档位；提供方可能映射、忽略或拒绝`}
-                </div>
-              )}
+                    {onTogglePinnedBackend && (
+                      <Tip text={pinned ? t`取消固定` : t`固定`} side="left">
+                        <button
+                          type="button"
+                          className={`model-picker-pin ${pinned ? 'on' : ''}`}
+                          aria-label={pinned ? t`取消固定` : t`固定`}
+                          aria-pressed={pinned}
+                          onClick={() => onTogglePinnedBackend(info.backend)}
+                        >
+                          {pinned ? <PinOffIcon size={13} /> : <PinIcon size={13} />}
+                        </button>
+                      </Tip>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </PopoverLayer>
       )}
     </div>
+  );
+}
+
+/** A local mark keeps the back row from pulling in a whole icon module. */
+function ChevronLeftGlyph() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 12 12" fill="none" aria-hidden="true">
+      <path
+        d="M7.5 2.5 4 6l3.5 3.5"
+        stroke="currentColor"
+        strokeWidth="1.3"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
   );
 }

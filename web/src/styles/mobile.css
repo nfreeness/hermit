@@ -3,6 +3,12 @@
  * window keeps the desktop shell instead: it auto-collapses the panels (see
  * App.tsx and layout.css) rather than becoming a phone. */
 
+/* The scrim element only renders while the phone drawer is open; the media
+   block below switches it on. */
+.drawer-scrim {
+  display: none;
+}
+
 @media (max-width: 860px) and (pointer: coarse) {
   /* The narrow layout has no fixed column: every surface is the pane minus one
      gutter, so the transcript, dock cards and composer share one edge. */
@@ -57,6 +63,11 @@
   }
 
   .drawer-scrim {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: var(--overlay-modal);
+    animation: fade-in 0.15s ease-out;
     z-index: 60;
     /* Same top edge as the drawer: the app bar stays live above the scrim. */
     top: calc(var(--titlebar-height) + var(--safe-top));
@@ -219,6 +230,17 @@
     max-height: 55vh;
   }
 
+  /* The footer stays on screen; only the model list gives up height. */
+  .model-popover.model-picker {
+    width: auto;
+  }
+
+  .model-popover.model-picker .model-picker-list {
+    flex: 1 1 auto;
+    height: auto;
+    min-height: 0;
+  }
+
   .composer-popover {
     position: fixed;
     left: 9px;
@@ -332,6 +354,16 @@
 
   .welcome h1 {
     font-size: 19px;
+  }
+
+  /* The empty-state welcome sits higher than on desktop, where it also carries
+     the product name; the chat welcome keeps its own 8vh below. */
+  .welcome {
+    margin-top: 7vh;
+  }
+
+  .modal {
+    height: min(680px, 88vh);
   }
 }
 

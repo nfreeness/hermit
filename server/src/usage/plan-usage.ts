@@ -22,7 +22,7 @@ const PROBE_TIMEOUT_MS = 8_000;
 
 type ProbeRunner = (options: { timeoutMs: number }) => Promise<PlanUsageData>;
 
-export interface PlanUsageServiceOptions {
+interface PlanUsageServiceOptions {
   probe?: ProbeRunner;
   now?: () => number;
   entryTtlMs?: number;
@@ -35,7 +35,7 @@ export interface PlanUsageServiceOptions {
   probeTimeoutMs?: number;
 }
 
-export interface PlanUsageService {
+interface PlanUsageService {
   get: (options?: { force?: boolean }) => Promise<PlanUsageSnapshot>;
 }
 

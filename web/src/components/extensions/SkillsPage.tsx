@@ -1,186 +1,254 @@
 import { useState } from 'react';
-import type { SkillInfo } from '@hermit/protocol';
+import type { ExtensionModuleGroup, SkillExtensionItem, SkillInfo } from '@hermit/protocol';
 import { Dialog } from '../ui/Dialog';
-import { ChevronRight, SparkIcon } from '../Icons';
+import { Tip } from '../ui/Tooltip';
+import { SparkIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
+import { ExtensionRowCard, ExtensionRowToggle } from './ExtensionRowCard';
 import {
   ExtEmpty,
   ExtPageScaffold,
   ExtSectionHead,
   Tag,
+  extensionGroupLabel,
+  isClaudeSkill,
+  isCodexSkill,
+  isSkillItem,
+  moduleGroups,
+  moduleHasAction,
   originLabel,
-  skillKeyOf,
+  pluginNameFromModules,
+  requestKey,
   skillStatusLabel,
   writableScope,
-  type ExtPageContext,
+  type ModulePageProps,
 } from './shared';
 import { SkillDetail } from './SkillDetail';
+import { CodexSkillDetail } from './CodexSkillDetail';
 
-interface SkillGroup {
-  id: string;
-  label: string;
-  items: SkillInfo[];
-  projectPath: string | null;
-  projectName: string | null;
+interface GroupRow {
+  group: ExtensionModuleGroup;
+  items: SkillExtensionItem[];
 }
 
-function groupsOf(context: ExtPageContext): SkillGroup[] {
-  const { overview } = context;
-  const globalGroups: SkillGroup[] = [
-    {
-      id: 'user',
-      label: t`全局`,
-      items: overview.skills.filter((skill) => skill.scope === 'user'),
-      projectPath: null,
-      projectName: null,
-    },
-    {
-      id: 'plugin',
-      label: t`来自插件`,
-      items: overview.skills.filter((skill) => skill.scope === 'plugin'),
-      projectPath: null,
-      projectName: null,
-    },
-    {
-      id: 'managed',
-      label: t`组织`,
-      items: overview.skills.filter((skill) => skill.scope === 'managed'),
-      projectPath: null,
-      projectName: null,
-    },
-  ];
-  return [
-    ...globalGroups,
-    ...overview.projects.map((project) => ({
-      id: `project:${project.path}`,
-      label: project.name,
-      items: project.skills,
-      projectPath: project.path,
-      projectName: project.name,
-    })),
-  ];
+function groupRows(view: ModulePageProps['view'], groups: ExtensionModuleGroup[]): GroupRow[] {
+  return groups.map((group) => ({
+    group,
+    items: view.items.filter(
+      (item): item is SkillExtensionItem => isSkillItem(item) && (item.groupId ?? 'default') === group.id,
+    ),
+  }));
+}
+
+function matches(title: string, subtitle: string | undefined, path: string | undefined, needle: string): boolean {
+  if (!needle) return true;
+  return [title, subtitle ?? '', path ?? ''].some((value) => value.toLowerCase().includes(needle));
 }
 
 function SkillCard({
-  skill,
+  title,
+  subtitle,
+  enabled,
+  command,
+  state,
   projectScope,
   projectName,
+  scope,
+  openable,
+  writable,
+  busy,
+  onToggle,
   onOpen,
 }: {
-  skill: SkillInfo;
+  title: string;
+  subtitle?: string;
+  enabled: boolean;
+  command: boolean;
+  state: string;
   projectScope: boolean;
   projectName: string | null;
+  scope: string;
+  openable: boolean;
+  /**
+   * Codex skills are on/off switches; Claude skills carry an override tier,
+   * which is edited in the detail dialog instead of a card switch.
+   */
+  writable: boolean;
+  busy: boolean;
+  onToggle: (next: boolean) => void;
   onOpen: () => void;
 }) {
   return (
-    <article className={`ext-skill-card${skill.enabled ? '' : ' is-off'}`}>
-      <button type="button" className="ext-skill-card-open" aria-label={t`查看 ${skill.name} 详情`} onClick={onOpen} />
-      <span className="ext-skill-glyph" aria-hidden="true">
-        <SparkIcon size={18} />
-      </span>
-      <div className="ext-skill-card-main">
-        <div className="ext-skill-card-title">
-          <h4>{skill.name}</h4>
-          {skill.kind === 'command' && <Tag>{t`命令`}</Tag>}
-          {projectScope && <Tag soft>{originLabel(skill.scope, projectName)}</Tag>}
-        </div>
-        {skill.description && <p>{skill.description}</p>}
-      </div>
-      <div className="ext-skill-card-side">
-        <span className="ext-skill-card-state">{skillStatusLabel(skill, projectScope)}</span>
-        <ChevronRight size={16} className="ext-skill-chevron" aria-hidden="true" />
-      </div>
-    </article>
+    <ExtensionRowCard
+      title={title}
+      description={subtitle}
+      glyph={<SparkIcon size={16} />}
+      titleExtra={
+        <>
+          {command && <Tag>{t`命令`}</Tag>}
+          {projectScope && <Tag soft>{originLabel(scope as SkillInfo['scope'], projectName)}</Tag>}
+        </>
+      }
+      openable={openable}
+      onOpen={onOpen}
+      control={
+        writable ? (
+          <ExtensionRowToggle title={title} enabled={enabled} busy={busy} onToggle={onToggle} />
+        ) : openable ? (
+          <Tip text={t`修改`}>
+            <button
+              type="button"
+              className="ext-row-state ext-row-state-button"
+              aria-label={t`查看 ${title} 详情`}
+              onClick={onOpen}
+            >
+              {state}
+            </button>
+          </Tip>
+        ) : (
+          <span className="ext-row-state">{state}</span>
+        )
+      }
+    />
   );
 }
 
-function SkillGrid({
-  items,
-  group,
-  onOpen,
-}: {
-  items: SkillInfo[];
-  group: SkillGroup;
-  onOpen: (skill: SkillInfo) => void;
-}) {
-  return (
-    <div className="ext-skill-card-grid">
-      {items.map((skill) => (
-        <SkillCard
-          key={skillKeyOf(skill)}
-          skill={skill}
-          projectScope={group.projectPath !== null}
-          projectName={group.projectName}
-          onOpen={() => onOpen(skill)}
-        />
-      ))}
-    </div>
-  );
-}
-
-export function SkillsPage(context: ExtPageContext) {
-  const { query, pending, onToggle, onToast } = context;
-  const [selected, setSelected] = useState<{ groupId: string; key: string } | null>(null);
-
+export function SkillsPage({ view, backend, modules, readOnly, query, pending, onToggle, onToast }: ModulePageProps) {
+  const [selected, setSelected] = useState<{ groupId: string; itemId: string } | null>(null);
+  const groups = groupRows(view, moduleGroups(view));
   const needle = query.trim().toLowerCase();
-  const match = (skill: SkillInfo) =>
-    !needle ||
-    skill.name.toLowerCase().includes(needle) ||
-    skill.key.toLowerCase().includes(needle) ||
-    (skill.description ?? '').toLowerCase().includes(needle) ||
-    (skill.plugin ?? '').toLowerCase().includes(needle);
+  const canRead = moduleHasAction(view, 'read-skill') && !readOnly;
+  const canToggle = moduleHasAction(view, 'toggle') && !readOnly;
 
-  const allGroups = groupsOf(context);
-  // Project groups already contain only what the project defines or overrides;
-  // inherited global skills are not repeated there.
-  const groups = allGroups
-    .map((group) => ({
-      ...group,
-      items: group.items.filter(match),
+  const visible = groups
+    .map((entry) => ({
+      ...entry,
+      items: entry.items.filter((item) => matches(item.title, item.subtitle, item.skill.path, needle)),
     }))
-    .filter((group) => group.items.length > 0);
+    .filter((entry) => entry.items.length > 0);
 
-  // More than one group has `projectPath: null` (global, plugin, managed), so
-  // the selection has to identify the group itself, not just the project.
-  const selectedKey = selected?.key ?? null;
-  const selectedGroup = selected ? (allGroups.find((group) => group.id === selected.groupId) ?? null) : null;
-  const selectedSkill = selectedGroup
-    ? (selectedGroup.items.find((skill) => skillKeyOf(skill) === selectedKey) ?? null)
+  const allItems = groups.flatMap((entry) => entry.items);
+  const selectedItem = selected
+    ? (groups.find((entry) => entry.group.id === selected.groupId)?.items.find((item) => item.id === selected.itemId) ??
+      null)
     : null;
-  const selectedProjectPath = selectedGroup?.projectPath ?? null;
-  const selectedProjectName = selectedGroup?.projectName ?? null;
-  const projectScope = selectedProjectPath !== null;
+  const selectedDetail = selectedItem?.detail;
+  const selectedSkill = isClaudeSkill(selectedDetail) ? selectedDetail : null;
+  const selectedCodexSkill = isCodexSkill(selectedDetail) ? selectedDetail : null;
+  const selectedGroup = selected ? groups.find((entry) => entry.group.id === selected.groupId) : null;
 
   return (
-    <ExtPageScaffold context={context}>
-      {allGroups.every((group) => group.items.length === 0) ? (
-        <ExtEmpty title={t`暂无技能`} detail={t`技能放在 ~/.claude/skills 或项目的 .claude/skills 中。`} />
-      ) : groups.length === 0 ? (
+    <ExtPageScaffold>
+      {view.error && (
+        <div className="settings-hint cs-error">
+          <span>{view.error.message}</span>
+        </div>
+      )}
+      {view.issues && view.issues.length > 0 && (
+        <div className="settings-hint">
+          <span>{t`有 ${view.issues.length} 个技能文件未能加载：`}</span>
+          <ul className="ext-issues">
+            {view.issues.map((issue, index) => (
+              <li key={`${issue.path ?? ''}:${index}`}>
+                {issue.path && <code className="ext-path">{issue.path}</code>} {issue.message}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+      {view.stale && !view.error && <div className="ext-note">{t`显示上次读取的结果，刷新失败。`}</div>}
+      {allItems.length === 0 ? (
+        <ExtEmpty title={t`暂无技能`} detail={t`技能放在运行时的技能目录或项目的技能目录中。`} />
+      ) : visible.length === 0 ? (
         <ExtEmpty title={t`暂无匹配的技能`} />
       ) : (
-        groups.map((group) => {
-          const open = (skill: SkillInfo) => setSelected({ groupId: group.id, key: skillKeyOf(skill) });
-          return (
-            <section className={`ext-section${group.items.length === 1 ? ' is-single' : ''}`} key={group.id}>
-              <ExtSectionHead title={group.label} count={t`${group.items.length} 个技能`} />
-              <SkillGrid items={group.items} group={group} onOpen={open} />
-            </section>
-          );
-        })
+        visible.map(({ group, items }) => (
+          <section className={`ext-section${items.length === 1 ? ' is-single' : ''}`} key={group.id}>
+            <ExtSectionHead title={extensionGroupLabel(group)} count={t`${items.length} 个技能`} />
+            <div className="ext-row-grid">
+              {items.map((item) => {
+                const claudeSkill = isClaudeSkill(item.detail) ? item.detail : null;
+                const codexSkill = isCodexSkill(item.detail) ? item.detail : null;
+                const detail = claudeSkill ?? codexSkill;
+                const projectScope = Boolean(group.path);
+                const openable = canRead && detail !== null;
+                const toggleKey = requestKey(
+                  'skill',
+                  item.skill.path ?? item.skill.name,
+                  writableScope(group.path ?? null),
+                  group.path ?? null,
+                );
+                return (
+                  <SkillCard
+                    key={item.id}
+                    title={item.title}
+                    subtitle={item.subtitle}
+                    enabled={item.enabled === true}
+                    command={claudeSkill?.kind === 'command'}
+                    state={
+                      claudeSkill
+                        ? skillStatusLabel(claudeSkill, projectScope)
+                        : item.enabled === true
+                          ? t`启用`
+                          : t`停用`
+                    }
+                    projectScope={projectScope}
+                    projectName={group.path ? group.label : null}
+                    scope={detail?.scope ?? item.skill.scope ?? 'user'}
+                    openable={openable}
+                    writable={canToggle && codexSkill !== null}
+                    busy={pending.has(toggleKey)}
+                    onToggle={(next) =>
+                      onToggle(
+                        { kind: 'skill', id: item.skill.path ?? item.skill.name, enabled: next },
+                        group.path ?? null,
+                      )
+                    }
+                    onOpen={() => setSelected({ groupId: group.id, itemId: item.id })}
+                  />
+                );
+              })}
+            </div>
+          </section>
+        ))
       )}
 
-      {selectedSkill && (
+      {selectedSkill && selectedItem && selectedGroup && (
         <Dialog className="ext-skill-dialog" label={t`${selectedSkill.name} 技能`} onClose={() => setSelected(null)}>
           <SkillDetail
+            backend={backend}
             skill={selectedSkill}
-            cwd={selectedProjectPath}
-            projectName={selectedProjectName}
-            projectScope={projectScope}
-            writeScope={writableScope(selectedProjectPath)}
+            cwd={selectedGroup.group.path ?? null}
+            projectName={selectedGroup.group.path ? selectedGroup.group.label : null}
+            projectScope={Boolean(selectedGroup.group.path)}
+            writeScope={writableScope(selectedGroup.group.path ?? null)}
             pending={pending}
-            onToggle={(request) => onToggle(request, selectedProjectPath)}
+            onToggle={(request) => onToggle(request, selectedGroup.group.path ?? null)}
             onToast={onToast}
-            onBack={() => setSelected(null)}
+            onClose={() => setSelected(null)}
+          />
+        </Dialog>
+      )}
+
+      {selectedCodexSkill && selectedItem && selectedGroup && (
+        <Dialog
+          className="ext-skill-dialog"
+          label={t`${selectedCodexSkill.displayName ?? selectedCodexSkill.name} 技能`}
+          onClose={() => setSelected(null)}
+        >
+          <CodexSkillDetail
+            backend={backend}
+            skill={selectedCodexSkill}
+            cwd={selectedGroup.group.path ?? null}
+            pluginName={
+              selectedCodexSkill.pluginId ? pluginNameFromModules(modules, selectedCodexSkill.pluginId) : null
+            }
+            pending={pending}
+            onToggle={(next) =>
+              onToggle({ kind: 'skill', id: selectedCodexSkill.path, enabled: next }, selectedGroup.group.path ?? null)
+            }
+            onToast={onToast}
+            onClose={() => setSelected(null)}
           />
         </Dialog>
       )}

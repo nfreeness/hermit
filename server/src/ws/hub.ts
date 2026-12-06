@@ -7,7 +7,8 @@ import type { RunManager } from '../agent/run-manager.js';
 import { SideQuestionManager } from '../agent/side-question.js';
 import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { TranscriptSource } from '../agent/transcript.js';
-import { getCapabilities, allModelCaches } from '../claude/capabilities.js';
+import { backendOfSession, effortAllowedForBackend, permissionModesFor, supportsFeature } from '../agent/registry.js';
+import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
 import { externalOwner, isExternallyHolding } from '../claude/session-registry.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
@@ -52,13 +53,16 @@ export class Hub {
   private heartbeat: NodeJS.Timeout;
   private revision = 0;
   private runManager: RunManager;
-  private sideQuestions = new SideQuestionManager();
   private interrupted: InterruptedRun[];
+  private closed = false;
 
   constructor(
     runManager: RunManager,
     private transcript: TranscriptSource,
     private prompts: PromptStore,
+    // Shared with `RunManager` through its `isSessionBusy` callback: the two
+    // managers must agree on whether a side question owns a session.
+    private sideQuestions: SideQuestionManager = new SideQuestionManager(),
   ) {
     this.runManager = runManager;
     this.interrupted = takeInterruptedRuns().map((run) => ({
@@ -113,6 +117,7 @@ export class Hub {
   }
 
   close(): void {
+    this.closed = true;
     clearInterval(this.heartbeat);
     this.sideQuestions.close();
     for (const client of [...this.clients.keys()]) {
@@ -310,13 +315,19 @@ export class Hub {
           message.allow,
           message.remember === true,
           message.message,
+          this.clients.get(ws)?.record.deviceId ?? null,
         );
         if (!ok)
           this.fail(ws, '这条权限请求已失效', { requestId: message.requestId, code: 'permission_request_expired' });
         return;
       }
       case 'question_answer': {
-        const ok = this.runManager.answerQuestion(message.requestId, message.answers, message.annotations);
+        const ok = this.runManager.answerQuestion(
+          message.requestId,
+          message.answers,
+          message.annotations,
+          this.clients.get(ws)?.record.deviceId ?? null,
+        );
         if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
         return;
       }
@@ -326,6 +337,7 @@ export class Hub {
           message.kind,
           message.answers,
           message.annotations,
+          this.clients.get(ws)?.record.deviceId ?? null,
         );
         if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
         return;
@@ -336,6 +348,7 @@ export class Hub {
           message.approved,
           message.message,
           message.optionId,
+          this.clients.get(ws)?.record.deviceId ?? null,
         );
         if (!result.ok) this.fail(ws, result.error, { requestId: message.approvalId, code: result.code });
         return;
@@ -346,8 +359,10 @@ export class Hub {
           return;
         }
         try {
-          const ok = await this.runManager.setPermissionMode(message.runId, message.permissionMode);
-          if (!ok) this.fail(ws, '运行已结束，无法切换权限模式', { runId: message.runId, code: 'run_not_active' });
+          const result = await this.runManager.setPermissionMode(message.runId, message.permissionMode);
+          if (!result.ok) {
+            this.fail(ws, result.error, { runId: message.runId, code: result.code });
+          }
         } catch (error) {
           this.fail(ws, errorMessage(error), {
             runId: message.runId,
@@ -427,7 +442,12 @@ export class Hub {
         return;
       }
       case 'set_effort': {
-        if (message.effort !== null && !isEffortLevel(message.effort)) {
+        const runBackend = this.runManager.runBackend(message.runId);
+        if (
+          message.effort !== null &&
+          (!isEffortLevel(message.effort) ||
+            (runBackend !== null && !effortAllowedForBackend(runBackend, message.effort)))
+        ) {
           this.fail(ws, '未知的推理等级', { runId: message.runId, code: 'effort_level_unknown' });
           return;
         }
@@ -459,9 +479,10 @@ export class Hub {
         try {
           const refreshed = await this.runManager.refreshCapabilities(cwd, message.runId);
           if (!refreshed) {
-            const cached = getCapabilities(cwd);
-            this.send(ws, { type: 'models_update', cwd, models: cached.models });
-            this.send(ws, { type: 'commands_update', cwd, commands: cached.commands });
+            const backend = message.backend ?? 'claude-code';
+            const cached = getCapabilities(cwd, backend);
+            this.send(ws, { type: 'models_update', backend, cwd, models: cached.models });
+            this.send(ws, { type: 'commands_update', backend, cwd, commands: cached.commands });
             if (cached.models.length === 0) {
               this.fail(ws, '需要先发送一轮消息才能获取模型列表', { code: 'models_need_turn' });
             }
@@ -481,6 +502,21 @@ export class Hub {
           this.fail(ws, '会话不存在', { requestId: message.requestId, code: 'session_missing' });
           return;
         }
+        // Side questions resume the session through the Claude SDK. A session
+        // whose runtime does not declare that capability must be told here,
+        // not by a driver failure after the panel already started spinning.
+        const sideBackend =
+          this.runManager.sessionBackend(message.sessionId) ?? backendOfSession(message.sessionId) ?? 'claude-code';
+        if (!supportsFeature(sideBackend, 'sideQuestion')) {
+          this.broadcast({
+            type: 'side_done',
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            error: '这个运行时不支持侧边提问',
+            code: 'side_question_unsupported',
+          });
+          return;
+        }
         const cwd = registeredProjectPath(sessionPath || message.cwd, () => this.transcript.knownProjectPaths());
         if (!cwd) {
           this.fail(ws, '会话所属项目不在列表中', {
@@ -495,7 +531,7 @@ export class Hub {
         }
         let prompt: ReturnType<typeof this.prompts.bindingForRun>['resolved'];
         try {
-          prompt = this.prompts.bindingForRun({ sessionId: message.sessionId }).resolved;
+          prompt = this.prompts.bindingForRun({ sessionId: message.sessionId, backend: sideBackend }).resolved;
         } catch (error) {
           // The client already added the optimistic side-chat entry when it
           // sent this request. Only `side_done` clears its pending state, so a
@@ -525,6 +561,12 @@ export class Hub {
           )
           .catch(() => {
             /* ask reports its own failures through side_done */
+          })
+          .finally(() => {
+            // A queued message may have been held back by this side question;
+            // the side writer is gone now, so let the queue run. The hub is
+            // closed during shutdown, when starting new work is wrong.
+            if (!this.closed) this.runManager.flushIdleExternalQueues();
           });
         return;
       }
@@ -546,8 +588,15 @@ export class Hub {
           return;
         }
         try {
-          const ok = await this.runManager.stopTask(message.runId, taskId);
-          if (!ok) this.fail(ws, '这个任务已经结束', { runId: message.runId, code: 'task_ended' });
+          const outcome = await this.runManager.stopTask(message.runId, taskId);
+          if (outcome === 'gone') {
+            this.fail(ws, '这个任务已经结束', { runId: message.runId, code: 'task_ended' });
+          } else if (outcome === 'unsupported') {
+            this.fail(ws, '这个运行时不能停止这个任务', {
+              runId: message.runId,
+              code: 'task_stop_unsupported',
+            });
+          }
         } catch (error) {
           this.fail(ws, error instanceof Error ? error.message : '停止任务失败', {
             runId: message.runId,
@@ -595,7 +644,7 @@ export class Hub {
           return;
         }
         if (message.effort !== undefined && message.effort !== null && !isEffortLevel(message.effort)) {
-          ack({ error: '未知的推理等级', code: 'effort_level_unknown' });
+          ack({ error: '推理等级无效', code: 'effort_level_unknown' });
           return;
         }
         const requested = Array.isArray(message.images) ? message.images : [];
@@ -620,12 +669,13 @@ export class Hub {
           ack({ error: '消息不能为空', code: 'message_required' });
           return;
         }
-        const result = this.runManager.interject({
+        const result = await this.runManager.interject({
           ...(typeof message.clientId === 'string' && message.clientId ? { clientId: message.clientId } : {}),
           sessionId,
           ...(typeof message.runId === 'string' && message.runId ? { runId: message.runId } : {}),
           cwd,
           text: message.text,
+          ...(Array.isArray(message.parts) && message.parts.length > 0 ? { parts: message.parts } : {}),
           images,
           permissionMode: message.permissionMode,
           ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
@@ -668,7 +718,7 @@ export class Hub {
         return;
       }
       case 'queue_send_now': {
-        const sent = this.runManager.queueSendNow(message.sessionId, message.runId ?? null, message.itemId);
+        const sent = await this.runManager.queueSendNow(message.sessionId, message.runId ?? null, message.itemId);
         if (!sent.ok) {
           this.fail(ws, sent.error, {
             code: sent.code,
@@ -732,6 +782,16 @@ export class Hub {
       this.reject(ws, '未知的权限模式', message.runId, 'permission_mode_unknown');
       return;
     }
+    // A runtime that has no such mode must not silently run with different
+    // semantics: the composer only offers a backend's own modes, and a stale
+    // client that still sends another is told so.
+    const backend = sessionId
+      ? (this.runManager.sessionBackend(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code')
+      : (message.backend ?? 'claude-code');
+    if (!permissionModesFor(backend).includes(message.permissionMode)) {
+      this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown');
+      return;
+    }
 
     const images: ImageRef[] = [];
     const requested = Array.isArray(message.images) ? message.images : [];
@@ -766,15 +826,17 @@ export class Hub {
 
     const model = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
     if (message.effort !== undefined && message.effort !== null && !isEffortLevel(message.effort)) {
-      this.reject(ws, '未知的推理等级', message.runId, 'effort_level_unknown');
+      this.reject(ws, '推理等级无效', message.runId, 'effort_level_unknown');
       return;
     }
 
     const result = this.runManager.start({
       runId: message.runId,
       sessionId,
+      ...(message.backend === 'codex' || message.backend === 'claude-code' ? { backend: message.backend } : {}),
       cwd,
       text,
+      ...(Array.isArray(message.parts) && message.parts.length > 0 ? { parts: message.parts } : {}),
       permissionMode: message.permissionMode,
       ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
       images,
@@ -805,15 +867,17 @@ export class Hub {
 
     // A brand-new run's cwd may not have been queried before; seed the
     // per-project capabilities so model/command pickers have something.
-    const cached = getCapabilities(cwd);
+    const cached = getCapabilities(cwd, backend);
     if (cached.models.length > 0 || cached.commands.length > 0) {
       this.send(ws, {
         type: 'models_update',
+        backend,
         cwd,
         models: cached.models,
       });
       this.send(ws, {
         type: 'commands_update',
+        backend,
         cwd,
         commands: cached.commands,
       });

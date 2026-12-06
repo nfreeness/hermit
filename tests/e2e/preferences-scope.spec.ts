@@ -121,7 +121,7 @@ test('appearance and locale stay local while account writes leave them alone', a
 
     const writes = trackPreferenceWrites(page);
     await openSettings(page, '通用');
-    await page.getByRole('switch', { name: '显示所有 Claude Code 项目' }).click();
+    await page.getByRole('switch', { name: '显示自动发现的项目' }).click();
     await expect.poll(() => writes.length).toBe(1);
 
     // The account broadcast comes back with appearance still in it; this

@@ -21,7 +21,7 @@ export const SIDEBAR_STATE_KEYS = {
 
 export type SectionKey = 'pinned' | 'projects';
 
-export const ACTIVITY_BUCKETS: ActivityBucket[] = ['running', 'today', 'yesterday', 'week'];
+const ACTIVITY_BUCKETS: ActivityBucket[] = ['running', 'today', 'yesterday', 'week'];
 
 function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : [];

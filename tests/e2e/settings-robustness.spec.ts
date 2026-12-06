@@ -263,14 +263,15 @@ test('an unset switch shows the CLI default instead of looking off', async ({ pa
     await expect(offRow.locator('.hm-switch')).toHaveAttribute('aria-checked', 'false');
     await expect(offRow.locator('.cs-badge.default')).toHaveText('默认关闭');
 
-    // A default the CLI decides per account/install stays indeterminate until
+    // A default the CLI decides per account/install cannot be shown as on or
+    // off, so the switch stays off and the badge says the key is unset until
     // the user makes an explicit choice.
     await search.fill('显示思考摘要');
     const dynRow = page.locator('.settings-row').filter({ hasText: '显示思考摘要' }).first();
     const dynSwitch = dynRow.locator('.hm-switch');
-    await expect(dynSwitch).toHaveAttribute('aria-checked', 'mixed');
-    await expect(dynSwitch).toHaveClass(/indeterminate/);
-    await expect(dynRow.locator('.cs-badge.default')).toHaveText('默认跟随账号');
+    await expect(dynSwitch).toHaveAttribute('aria-checked', 'false');
+    await expect(dynSwitch).not.toHaveClass(/indeterminate/);
+    await expect(dynRow.locator('.cs-badge.default')).toHaveText('未设置');
 
     await dynSwitch.click();
     await expect(dynSwitch).toHaveAttribute('aria-checked', 'true');

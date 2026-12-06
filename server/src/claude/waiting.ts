@@ -28,7 +28,7 @@ export function classifyWaiting(waitingFor: string | null): WaitKind | null {
 }
 
 /** The registry fields an episode is derived from. */
-export interface WaitingEpisodeFields {
+interface WaitingEpisodeFields {
   pid?: number;
   statusUpdatedAt?: number;
   waitingFor?: string | null;

@@ -17,7 +17,7 @@ import {
 const noteConnectionOpened = createSourceThrottle('connection.opened', 60_000);
 const noteConnectionClosed = createSourceThrottle('connection.closed', 60_000);
 
-export type ConnectionKind = 'chat' | 'terminal';
+type ConnectionKind = 'chat' | 'terminal';
 
 /**
  * One live WebSocket, as the owner sees it in settings. `deviceId` ties it to

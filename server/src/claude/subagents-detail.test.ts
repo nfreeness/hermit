@@ -12,6 +12,8 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.CLAUDE_CONFIG_DIR = configDir;
 
 const { getSubagent } = await import('./subagents.js');
+// Transcript files resolve through the harness registry, as at server boot.
+await import('./backend.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 

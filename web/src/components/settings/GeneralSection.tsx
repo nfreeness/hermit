@@ -14,7 +14,7 @@ import { ArrowLeftIcon, ChevronRight } from '../Icons';
 import { cachedDevStatus, loadDevStatus, rememberDevStatus } from '../../dev-status';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
-import { i18n, LOCALES, type AppLocale } from '../../i18n/core';
+import { i18n, type AppLocale } from '../../i18n/core';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { SettingSwitch } from './SettingSwitch';
 import { projectForPath } from '../../utils/projectPaths';
@@ -25,6 +25,9 @@ const LOCALE_LABELS: Record<AppLocale, string> = {
   en: 'English',
   'zh-TW': '繁體中文（台灣）',
 };
+
+/** Menu order follows the locale code alphabetically; the protocol enum keeps its own order. */
+const LOCALE_MENU_ORDER: readonly AppLocale[] = ['en', 'zh-CN', 'zh-TW'];
 
 function buildTimelineItems() {
   return [
@@ -158,7 +161,7 @@ export function GeneralSection({
           </div>
           <Select
             value={locale}
-            options={LOCALES.map((locale) => ({
+            options={LOCALE_MENU_ORDER.map((locale) => ({
               value: locale,
               label: LOCALE_LABELS[locale],
             }))}
@@ -209,7 +212,7 @@ export function GeneralSection({
       <div className="settings-card">
         <SettingSwitch
           checked={projectVisibility === 'all'}
-          label={t`显示所有 Claude Code 项目`}
+          label={t`显示自动发现的项目`}
           description={t`关闭后只显示手动添加的项目。`}
           onChange={(next) => onProjectVisibility(next ? 'all' : 'manual')}
         />

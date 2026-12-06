@@ -5,7 +5,6 @@ enum Ui {
     // Mirrors app/android/app/src/main/res/values/colors.xml.
     static let paper = UIColor(red: 0.949, green: 0.949, blue: 0.929, alpha: 1)
     static let bg = UIColor(red: 0.047, green: 0.051, blue: 0.063, alpha: 1)
-    static let surface = UIColor(red: 0.090, green: 0.098, blue: 0.114, alpha: 1)
     static let text = UIColor(red: 0.949, green: 0.953, blue: 0.961, alpha: 1)
     static let muted = UIColor(red: 0.604, green: 0.627, blue: 0.651, alpha: 1)
     static let line = UIColor(red: 0.165, green: 0.176, blue: 0.200, alpha: 1)
@@ -57,19 +56,3 @@ enum Ui {
     }
 }
 
-/** UITextField has no content inset; the connect screen's field needs one. */
-final class PaddedTextField: UITextField {
-    var textInsets = UIEdgeInsets(top: 0, left: 14, bottom: 0, right: 14)
-
-    override func textRect(forBounds bounds: CGRect) -> CGRect {
-        bounds.inset(by: textInsets)
-    }
-
-    override func editingRect(forBounds bounds: CGRect) -> CGRect {
-        bounds.inset(by: textInsets)
-    }
-
-    override func placeholderRect(forBounds bounds: CGRect) -> CGRect {
-        bounds.inset(by: textInsets)
-    }
-}

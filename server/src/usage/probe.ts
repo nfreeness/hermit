@@ -24,7 +24,7 @@ export class PlanUsageProbeError extends Error {
 
 type QueryFactory = (params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options }) => Query;
 
-export interface ProbeOptions {
+interface ProbeOptions {
   /** Test seam; production uses the SDK's `query`. */
   queryFn?: QueryFactory;
   /** Test seam for the 5-hour row's active flag. */

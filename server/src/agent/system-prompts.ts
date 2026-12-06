@@ -10,15 +10,16 @@ import {
   writeFileSync,
 } from 'node:fs';
 import path from 'node:path';
-import type {
-  AgentBackend,
-  Preferences,
-  PromptKind,
-  ServerErrorCode,
-  SessionPromptSummary,
-  SystemPromptDetail,
-  SystemPromptInfo,
-  SystemPromptsResponse,
+import {
+  AGENT_BACKENDS,
+  type AgentBackend,
+  type Preferences,
+  type PromptKind,
+  type ServerErrorCode,
+  type SessionPromptSummary,
+  type SystemPromptDetail,
+  type SystemPromptInfo,
+  type SystemPromptsResponse,
 } from '@hermit/protocol';
 import {
   CONFIG_FILE,
@@ -30,9 +31,14 @@ import {
   withFileLock,
 } from '../config.js';
 import type { ResolvedPrompt, SessionPromptBinding } from './harness.js';
+import {
+  allBuiltinPromptIds,
+  builtinPromptFor,
+  builtinPromptIdForKind,
+  builtinPromptsFor,
+  defaultBuiltinPromptId,
+} from './registry.js';
 
-const BACKENDS: AgentBackend[] = ['claude-code'];
-const BUILTIN_IDS = new Set(['claude_code', 'none']);
 const RESERVED_MARKER = '__SYSTEM_PROMPT_DYNAMIC_BOUNDARY__';
 const MAX_TEXT_BYTES = 64 * 1024;
 const MAX_STORE_BYTES = 1024 * 1024;
@@ -72,7 +78,7 @@ function isPromptKind(value: string): value is PromptKind {
 }
 
 function isBackend(value: string): value is AgentBackend {
-  return BACKENDS.includes(value as AgentBackend);
+  return (AGENT_BACKENDS as readonly string[]).includes(value);
 }
 
 function isSessionId(value: string): boolean {
@@ -140,13 +146,21 @@ function infoFor(id: string, prompt: StoredPrompt): SystemPromptInfo {
   };
 }
 
-function builtinInfo(id: 'claude_code' | 'none'): SystemPromptInfo {
-  return { id, kind: id === 'claude_code' ? 'preset' : 'none', builtin: true };
+function builtinInfo(id: string, kind: PromptKind): SystemPromptInfo {
+  return { id, kind, builtin: true };
 }
 
-function bindingSummary(binding: SessionPromptBinding): SessionPromptSummary {
-  if (binding.kind === 'preset') return { id: 'claude_code', kind: 'preset' };
-  if (binding.kind === 'none') return { id: 'none', kind: 'none' };
+/**
+ * 显示会话实际使用的提示词。旧绑定可能记着别的后端；按会话后端的声明归类
+ * 内置项，后者没有这种 kind 时显示它自己的默认内置项，避免把 Codex 的运行时
+ * 默认显示成 Claude preset。
+ */
+function bindingSummary(binding: SessionPromptBinding, backend?: AgentBackend): SessionPromptSummary {
+  const effective = backend ?? binding.backend;
+  if (binding.kind === 'preset' || binding.kind === 'none') {
+    const id = builtinPromptIdForKind(effective, binding.kind) ?? binding.kind;
+    return { id, kind: binding.kind };
+  }
   return {
     id: binding.promptId ?? (binding.textHash ? `blob:${binding.textHash.slice(0, 12)}` : 'custom'),
     kind: binding.kind,
@@ -223,7 +237,7 @@ export class PromptStore {
   list(backend: AgentBackend = 'claude-code'): SystemPromptsResponse {
     if (!isBackend(backend)) backend = 'claude-code';
     const { prompts, corrupt } = this.readLibrary(false);
-    const builtins = backend === 'claude-code' ? [builtinInfo('claude_code'), builtinInfo('none')] : [];
+    const builtins = builtinPromptsFor(backend).map((prompt) => builtinInfo(prompt.id, prompt.kind));
     const user = [...prompts.entries()]
       .map(([id, prompt]) => infoFor(id, prompt))
       .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? ''));
@@ -231,7 +245,7 @@ export class PromptStore {
   }
 
   get(id: string): SystemPromptDetail {
-    if (BUILTIN_IDS.has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词没有可编辑正文');
+    if (allBuiltinPromptIds().has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词没有可编辑正文');
     const { prompts } = this.readLibrary(true);
     const prompt = prompts.get(id);
     if (!prompt) throw new PromptStoreError('system_prompt_unknown', '提示词不存在');
@@ -257,7 +271,7 @@ export class PromptStore {
   }
 
   async update(id: string, patch: { name?: string; text?: string }): Promise<SystemPromptInfo> {
-    if (BUILTIN_IDS.has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词不可编辑');
+    if (allBuiltinPromptIds().has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词不可编辑');
     const name = patch.name === undefined ? undefined : validName(patch.name);
     const text = patch.text === undefined ? undefined : validText(patch.text);
     return withFileLock(this.promptsFile, () => {
@@ -280,11 +294,11 @@ export class PromptStore {
   }
 
   async delete(id: string): Promise<void> {
-    if (BUILTIN_IDS.has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词不可删除');
+    if (allBuiltinPromptIds().has(id)) throw new PromptStoreError('system_prompt_builtin', '内置提示词不可删除');
     await withFileLock(CONFIG_FILE, async () => {
       const config = loadConfig();
-      if (config.defaultSystemPromptIds?.['claude-code'] === id) {
-        throw new PromptStoreError('system_prompt_is_default', '这是新会话默认提示词，请先更换默认值');
+      if (AGENT_BACKENDS.some((backend) => config.defaultSystemPromptIds?.[backend] === id)) {
+        throw new PromptStoreError('system_prompt_is_default', '这是默认提示词，请先更换默认值');
       }
       await withFileLock(this.promptsFile, () => {
         const prompts = this.readLibraryForWrite();
@@ -298,7 +312,7 @@ export class PromptStore {
     await withFileLock(CONFIG_FILE, async () => {
       const config = loadConfig();
       const next = { ...(config.defaultSystemPromptIds ?? {}) };
-      for (const backend of BACKENDS) {
+      for (const backend of AGENT_BACKENDS) {
         if (!Object.hasOwn(patch, backend)) continue;
         const id = patch[backend];
         if (id === null) {
@@ -308,7 +322,11 @@ export class PromptStore {
         if (typeof id !== 'string' || !id) {
           throw new PromptStoreError('system_prompt_unknown', '提示词不存在');
         }
-        if (backend !== 'claude-code' || BUILTIN_IDS.has(id)) {
+        if (allBuiltinPromptIds().has(id)) {
+          // 内置值属于某一个后端：不能把 Claude 的 preset 记成 Codex 的默认。
+          if (!builtinPromptFor(id, backend)) {
+            throw new PromptStoreError('system_prompt_unknown', '该后端没有这个内置提示词');
+          }
           next[backend] = id;
           continue;
         }
@@ -476,12 +494,12 @@ export class PromptStore {
     return binding;
   }
 
-  bindingForSummary(sessionId: string): SessionPromptSummary | undefined {
+  bindingForSummary(sessionId: string, backend?: AgentBackend): SessionPromptSummary | undefined {
     try {
       // A list request must stay read-only: do not retry a failed write or a
       // failed directory read here. The run path performs those retries.
       const binding = this.readBinding(sessionId, { retryPending: false, retryLoad: false });
-      return binding ? bindingSummary(binding) : undefined;
+      return binding ? bindingSummary(binding, backend) : undefined;
     } catch {
       // readBinding already recorded the exact code (missing blob vs corrupt);
       // the summary simply has no row to show.
@@ -660,42 +678,58 @@ export class PromptStore {
     if (input.sessionId) {
       const binding = this.readBinding(input.sessionId);
       if (!binding) return { resolved: { kind: 'none' }, source: 'absent' };
+      // A binding is fixed when the session starts, including the backend it
+      // was resolved for. An old Codex session may carry a `claude-code` row
+      // from before prompts were backend-aware; reading it is still safe:
+      // preset resolves to the runtime's own instructions on Codex, and a
+      // custom/append text is backend-neutral.
       return { resolved: this.resolveBinding(binding), binding, source: 'session' };
     }
 
+    const backend = input.backend ?? 'claude-code';
     const requested = input.draftSystemPromptId;
     let id = requested;
     let source: 'draft' | 'default' = 'draft';
     if (!id) {
-      id = getPreferences().defaultSystemPromptIds?.['claude-code'] ?? 'claude_code';
+      id = getPreferences().defaultSystemPromptIds?.[backend] ?? defaultBuiltinPromptId(backend) ?? 'none';
       source = 'default';
     }
-    const built = this.bindingForId(id, requested !== undefined);
+    const built = this.bindingForId(id, requested !== undefined, backend);
     return { resolved: built.resolved, binding: built.binding, source };
   }
 
-  private bindingForId(id: string, explicit: boolean): { resolved: ResolvedPrompt; binding: SessionPromptBinding } {
+  private bindingForId(
+    id: string,
+    explicit: boolean,
+    backend: AgentBackend = 'claude-code',
+  ): { resolved: ResolvedPrompt; binding: SessionPromptBinding } {
     const at = now();
-    if (id === 'claude_code') {
-      return { resolved: { kind: 'preset' }, binding: { backend: 'claude-code', kind: 'preset', createdAt: at } };
+    const builtin = builtinPromptFor(id, backend);
+    if (builtin) {
+      return {
+        resolved: builtin.kind === 'preset' ? { kind: 'preset' } : { kind: 'none' },
+        binding: { backend, kind: builtin.kind, createdAt: at },
+      };
     }
-    if (id === 'none') {
-      return { resolved: { kind: 'none' }, binding: { backend: 'claude-code', kind: 'none', createdAt: at } };
+    // A builtin of another runtime is not a library prompt: the run boundary
+    // validates `(id, backend)` and must not silently resolve it here.
+    if (allBuiltinPromptIds().has(id)) {
+      throw new PromptStoreError('system_prompt_unknown', '该后端没有这个内置提示词');
     }
     let prompt: StoredPrompt;
     try {
       prompt = this.userPrompt(id);
     } catch (error) {
       // A draft's configured default is not an explicit choice. If the library
-      // is corrupt or the prompt no longer exists, start from the builtin
-      // preset instead of failing the first message; an explicit pick still
-      // reports the real error.
+      // is corrupt or the prompt no longer exists, start from the backend's
+      // own builtin instead of failing the first message; an explicit pick
+      // still reports the real error.
       if (
         !explicit &&
         error instanceof PromptStoreError &&
         (error.code === 'system_prompt_store_corrupt' || error.code === 'system_prompt_unknown')
       ) {
-        return this.bindingForId('claude_code', true);
+        return this.bindingForId(defaultBuiltinPromptId(backend) ?? 'none', true, backend);
       }
       throw error;
     }
@@ -703,7 +737,7 @@ export class PromptStore {
     return {
       resolved: { kind: 'custom', text: prompt.text },
       binding: {
-        backend: 'claude-code',
+        backend,
         kind: 'custom',
         promptId: id,
         name: prompt.name,

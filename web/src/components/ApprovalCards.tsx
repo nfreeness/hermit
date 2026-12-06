@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import type { ApprovalRequest } from '@hermit/protocol';
-import { CheckIcon, PlanIcon, TargetIcon, XIcon } from './Icons';
+import { CheckIcon, ClipboardListIcon, PlanIcon, TargetIcon, XIcon } from './Icons';
 import { Markdown } from './Markdown';
 import { t } from '@lingui/core/macro';
 
@@ -89,6 +89,55 @@ function ApprovalCard({
         >
           {!plan && <CheckIcon size={13} />}
           {plan ? (primary ? planOptionLabel(primary.targetMode) : t`批准并执行`) : t`批准目标`}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Plan approval for a runtime that hands the handoff to the client.
+ *
+ * The plan itself stays in the transcript; this card only says it is ready and
+ * offers the two next steps.
+ */
+export function PlanHandoffCard({
+  steps,
+  busy,
+  error,
+  onApprove,
+  onDismiss,
+}: {
+  steps: number;
+  busy: boolean;
+  error: string | null;
+  onApprove: () => void;
+  onDismiss: () => void;
+}) {
+  return (
+    <div className="approval-card approval-plan" aria-busy={busy}>
+      <div className="approval-head">
+        <span className="approval-icon">
+          <ClipboardListIcon size={15} />
+        </span>
+        <span className="approval-title">{t`计划待实施`}</span>
+        <span className="approval-tag">{t`待实施`}</span>
+      </div>
+
+      <div className="approval-handoff-body">{t`计划共 ${steps} 步，批准后会退出计划模式并作为下一轮发送。`}</div>
+
+      {error && (
+        <div className="approval-handoff-error" role="alert">
+          {error}
+        </div>
+      )}
+
+      <div className="approval-actions">
+        <button className="btn-ghost small" disabled={busy} onClick={onDismiss}>
+          {t`继续规划`}
+        </button>
+        <button className="btn-primary small" disabled={busy} onClick={onApprove}>
+          {busy ? t`正在实施…` : t`实施计划`}
         </button>
       </div>
     </div>

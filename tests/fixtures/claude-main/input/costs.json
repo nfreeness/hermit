@@ -1,0 +1,106 @@
+[
+  {
+    "name": "anthropic tariff, all token kinds",
+    "resolved": {
+      "entry": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75,
+        "peakBasis": "flat",
+        "source": "bundled"
+      },
+      "provider": "anthropic",
+      "providerName": "Anthropic",
+      "key": "claude-sonnet-4-5",
+      "basis": "bundled",
+      "peak": null,
+      "factor": 1
+    },
+    "usage": {
+      "input": 500000,
+      "output": 120000,
+      "cacheRead": 800000,
+      "cacheWrite": 100000,
+      "cacheWrite1h": 50000
+    }
+  },
+  {
+    "name": "non-anthropic tariff falls back to the 5m write rate",
+    "resolved": {
+      "entry": {
+        "input": 0.27,
+        "output": 1.1,
+        "cacheRead": 0.07,
+        "cacheWrite": 0.27,
+        "peakBasis": "flat",
+        "source": "bundled"
+      },
+      "provider": "deepseek",
+      "providerName": "DeepSeek",
+      "key": "deepseek-chat",
+      "basis": "bundled",
+      "peak": null,
+      "factor": 1
+    },
+    "usage": {
+      "input": 1000000,
+      "output": 250000,
+      "cacheRead": 2000000,
+      "cacheWrite": 0,
+      "cacheWrite1h": 400000
+    }
+  },
+  {
+    "name": "explicit 1h price wins over the fallback",
+    "resolved": {
+      "entry": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75,
+        "peakBasis": "flat",
+        "source": "bundled",
+        "cacheWrite1h": 6
+      },
+      "provider": "anthropic",
+      "providerName": "Anthropic",
+      "key": "claude-sonnet-4-5",
+      "basis": "bundled",
+      "peak": null,
+      "factor": 1
+    },
+    "usage": {
+      "input": 0,
+      "output": 0,
+      "cacheRead": 0,
+      "cacheWrite": 0,
+      "cacheWrite1h": 1000000
+    }
+  },
+  {
+    "name": "peak factor applies to every token kind",
+    "resolved": {
+      "entry": {
+        "input": 3,
+        "output": 15,
+        "cacheRead": 0.3,
+        "cacheWrite": 3.75,
+        "peakBasis": "off-peak",
+        "source": "bundled"
+      },
+      "provider": "deepseek",
+      "providerName": "DeepSeek",
+      "key": "deepseek-chat",
+      "basis": "bundled",
+      "peak": null,
+      "factor": 2
+    },
+    "usage": {
+      "input": 1000000,
+      "output": 1000000,
+      "cacheRead": 0,
+      "cacheWrite": 0
+    }
+  }
+]

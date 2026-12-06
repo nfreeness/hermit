@@ -10,7 +10,7 @@
  */
 
 /** Parsed local destination: a relative or absolute path plus an optional line. */
-export type FileLink = { path: string; line?: number };
+type FileLink = { path: string; line?: number };
 
 /**
  * A markdown destination that names a local file. `file://` is decoded; a real

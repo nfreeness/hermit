@@ -93,6 +93,11 @@ export interface CostModelBreakdown extends CostTokens {
 export interface CostSessionSummary extends CostTokens {
   sessionId: string;
   /**
+   * The runtime that produced this session (`claude-code`, `codex`, …), not
+   * the money source of `CostModelBreakdown.source`.
+   */
+  source: string;
+  /**
    * The session's real cwd id. A worktree session keeps its own id even though
    * its group summary is keyed by the main checkout.
    */
@@ -142,6 +147,38 @@ export interface CostCoverage {
   rollupSeq: number;
 }
 
+/**
+ * One runtime's share of the filtered period. The rows sum to the summary's
+ * own totals, so a source filter never leaves the page with two answers.
+ */
+export interface CostSourceSummary extends CostTokens {
+  /** Runtime id: `claude-code`, `codex`, … */
+  source: string;
+  costUsd: number;
+  sessionCount: number;
+  messageCount: number;
+}
+
+/**
+ * What the ledger knows about one runtime, before any period or project
+ * filter. The page uses it for labels and coverage; it is not a substitute for
+ * `availableSources`, which is derived from indexed sessions.
+ */
+export interface CostSourceInfo {
+  id: string;
+  label: string;
+  /** How this runtime's cost is obtained; drives the "estimated" label. */
+  billing: 'reported' | 'estimated' | 'mixed';
+  files: number;
+  indexedFiles: number;
+  pendingFiles: number;
+  /** Files that exist but could not be read (permission, damaged archive). */
+  unreadableFiles: number;
+  /** Files kept for a thread this build cannot open at all. */
+  retainedFiles: number;
+  lastError: { code: string; message: string } | null;
+}
+
 export interface CostSummary {
   generatedAt: string;
   timeZone: string;
@@ -162,6 +199,15 @@ export interface CostSummary {
   days: CostDayPoint[];
   projects: CostProjectSummary[];
   models: CostModelBreakdown[];
+  /** Totals per runtime inside the filtered period; the rows add up to the totals above. */
+  sources: CostSourceSummary[];
+  /**
+   * Runtimes present in the indexed ledger, independent of the `source`
+   * filter. The page offers a source filter only when there is more than one.
+   */
+  availableSources: string[];
+  /** Per-source labels and file coverage, independent of the period. */
+  sourceInfo: CostSourceInfo[];
   /** The requested page; `totalSessions` and every total count the full set. */
   sessions: CostSessionSummary[];
   /** Tool names from assistant `tool_use` blocks, most used first. */
@@ -198,6 +244,8 @@ export interface CostStatus {
   lastError: { code: string; message: string } | null;
   pricing: { stale: boolean; version: string };
   db: { schemaVersion: number; rollupSeq: number; sizeBytes: number };
+  /** Per-runtime progress and coverage; an empty list before the first pass. */
+  sources: CostSourceInfo[];
 }
 
 export interface CostPricingOverride {

@@ -5,6 +5,7 @@ import type { ComponentProps } from 'react';
  * (`.hm-input`); callers add layout classes but never redeclare border,
  * background or focus.
  */
-export function Input({ className, ...rest }: ComponentProps<'input'>) {
-  return <input className={className ? `hm-input ${className}` : 'hm-input'} {...rest} />;
+export function Input({ className, large = false, ...rest }: ComponentProps<'input'> & { large?: boolean }) {
+  const classes = ['hm-input', large ? 'large' : '', className ?? ''].filter(Boolean).join(' ');
+  return <input className={classes} {...rest} />;
 }

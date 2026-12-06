@@ -86,6 +86,8 @@ function state(startTime: number, totalCostUsd: number, model: string, tokens: U
 function file(
   over: {
     sessionId?: string;
+    /** Runtime id; defaults to Claude Code. */
+    source?: string;
     parentSessionId?: string | null;
     cwd?: string;
     projectDir?: string;
@@ -100,6 +102,7 @@ function file(
   } = {},
 ): SourceBatch {
   const sessionId = over.sessionId ?? `session-${++seq}`;
+  const source = over.source ?? 'claude-code';
   const conversationId = over.parentSessionId ?? sessionId;
   const subagent = Boolean(over.parentSessionId);
   const coveredUntil = over.coveredUntil ?? null;
@@ -108,17 +111,18 @@ function file(
   return {
     events: (over.messages ?? []).map((event) => ({
       ...event,
+      source,
       conversationId,
       subagent: subagent || event.subagent,
     })),
     sessionCosts: (over.costStates ?? []).map((fact) => ({
       ...fact,
-      source: 'claude-code',
+      source,
       conversationId,
     })),
     conversations: [
       {
-        source: 'claude-code',
+        source,
         id: conversationId,
         title: over.title ?? '',
         projectPath: over.cwd ?? '/repo/alpha',
@@ -1112,4 +1116,76 @@ test('a model tie picks the alphabetically first id in either insertion order', 
     'beta',
   );
   assert.equal(pickSessionModel([]), null);
+});
+
+test('a single-source period reports that source in its totals and rows', () => {
+  const result = summary([
+    file({ sessionId: 'only', messages: [message('only-1', AT_10, MODEL, usage({ input: 1_000_000 }))] }),
+  ]);
+
+  assert.equal(result.sources.length, 1);
+  const source = result.sources[0];
+  assert.equal(source.source, 'claude-code');
+  assert.equal(source.sessionCount, 1);
+  assert.equal(source.messageCount, 1);
+  assert.equal(source.inputTokens, 1_000_000);
+  assert.ok(Math.abs(source.costUsd - result.totalCostUsd) < 1e-9);
+  assert.equal(result.sessions[0].source, 'claude-code');
+  assert.deepEqual(result.availableSources, ['claude-code']);
+});
+
+test('two runtimes add up to the same totals, priced or not', () => {
+  const files = [
+    file({ sessionId: 'cc', messages: [message('cc-1', AT_10, MODEL, usage({ input: 1_000_000 }))] }),
+    file({
+      sessionId: 'cx',
+      source: 'codex',
+      messages: [message('cx-1', AT_11, 'gpt-5-codex', usage({ input: 2_000_000 }))],
+    }),
+  ];
+  const result = summary(files);
+
+  assert.deepEqual(
+    result.sources.map((row) => row.source),
+    ['claude-code', 'codex'],
+  );
+  const [claude, codex] = result.sources;
+  assert.ok(Math.abs(claude.costUsd - 3) < 1e-9, `claude ${claude.costUsd}`);
+  // No bundled OpenAI price: tokens count, dollars stay zero, the model stays
+  // in `unpricedModels` instead of being silently priced as free.
+  assert.equal(codex.costUsd, 0);
+  assert.equal(codex.inputTokens, 2_000_000);
+  assert.deepEqual(result.unpricedModels, ['gpt-5-codex']);
+  assert.equal(result.hasUnknownCost, true);
+
+  const sourceCost = result.sources.reduce((sum, row) => sum + row.costUsd, 0);
+  assert.ok(Math.abs(sourceCost - result.totalCostUsd) < 1e-9);
+  assert.equal(
+    result.sources.reduce((sum, row) => sum + row.sessionCount, 0),
+    result.totalSessions,
+  );
+  assert.equal(
+    result.sources.reduce((sum, row) => sum + row.inputTokens, 0),
+    result.inputTokens,
+  );
+  assert.deepEqual(result.availableSources, ['claude-code', 'codex']);
+  assert.deepEqual(result.sessions.map((session) => session.source).sort(), ['claude-code', 'codex']);
+
+  const onlyCodex = buildCostSummary(files, { ...PERIOD, source: 'codex' });
+  assert.equal(onlyCodex.totalSessions, 1);
+  assert.equal(onlyCodex.totalCostUsd, 0);
+  assert.equal(onlyCodex.sessions[0].source, 'codex');
+  assert.deepEqual(
+    onlyCodex.sources.map((row) => row.source),
+    ['codex'],
+  );
+  // The filter's own options still name every runtime in the ledger.
+  assert.deepEqual(onlyCodex.availableSources, ['claude-code', 'codex']);
+  // Unpriced is a property of the model, not of the filter: it must survive.
+  assert.deepEqual(onlyCodex.unpricedModels, ['gpt-5-codex']);
+  assert.equal(onlyCodex.hasUnknownCost, true);
+  // Project, model and session rows still fold to the filtered total.
+  assert.ok(Math.abs(onlyCodex.projects.reduce((sum, row) => sum + row.costUsd, 0) - onlyCodex.totalCostUsd) < 1e-9);
+  assert.ok(Math.abs(onlyCodex.models.reduce((sum, row) => sum + row.costUsd, 0) - onlyCodex.totalCostUsd) < 1e-9);
+  assert.ok(Math.abs(onlyCodex.sessions.reduce((sum, row) => sum + row.costUsd, 0) - onlyCodex.totalCostUsd) < 1e-9);
 });

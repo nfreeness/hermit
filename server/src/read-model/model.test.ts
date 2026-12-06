@@ -43,6 +43,9 @@ const {
   sessionFilePath,
   sessionsForProject,
 } = await import('./model.js');
+// The registry resolves a session's file through its backend, so the Claude
+// harness must be registered here exactly as the server registers it at boot.
+await import('../claude/backend.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 
 test.after(() => {
@@ -79,6 +82,7 @@ function install(sessions: SessionSummary[], discovered: string[] = []): void {
         item.id,
         {
           id: item.id,
+          backend: 'claude-code',
           file: path.join(claude, 'projects', '-tmp-a', `${item.id}.jsonl`),
           key: '1:10',
           summary: item,
@@ -90,6 +94,44 @@ function install(sessions: SessionSummary[], discovered: string[] = []): void {
     builtAt: null,
   });
 }
+
+test('a backend-scoped list sees only its own conversations', () => {
+  // One projection holds every backend. A harness asking for "its" list must
+  // get its own rows only, and a project's count must not be doubled by two
+  // harnesses reporting the same conversation.
+  setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
+  const entry = (id: string, backend: 'claude-code' | 'codex') => ({
+    id,
+    backend,
+    file: path.join(claude, 'projects', '-tmp-a', `${id}.jsonl`),
+    key: '1:10',
+    summary: summary(id, projA, backend === 'codex' ? { backend } : {}),
+    substantive: true,
+  });
+  replaceSnapshot({
+    sessions: new Map([
+      ['c1', entry('c1', 'claude-code')],
+      ['x1', entry('x1', 'codex')],
+    ]),
+    discoveredPaths: new Set([projA]),
+    builtAt: null,
+  });
+
+  assert.deepEqual(
+    listSessions().map((session) => session.id),
+    ['c1', 'x1'],
+  );
+  assert.deepEqual(
+    listSessions('claude-code').map((session) => session.id),
+    ['c1'],
+  );
+  assert.deepEqual(
+    listSessions('codex').map((session) => session.id),
+    ['x1'],
+  );
+  assert.equal(listProjects().find((project) => project.path === projA)?.sessionCount, 2);
+  assert.equal(listProjects(undefined, 'codex').find((project) => project.path === projA)?.sessionCount, 1);
+});
 
 test('manual visibility shows claimed projects only, minus tombstones', () => {
   setConfig({
@@ -185,6 +227,7 @@ test('listSessions drops command-only transcripts and sorts by last prompt', () 
   const snapshot = getSnapshot();
   snapshot.sessions.set('command', {
     id: 'command',
+    backend: 'claude-code',
     file: '/tmp/command.jsonl',
     key: '1:1',
     summary: summary('command', projA, { messageCount: 0 }),

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mapSdkCapabilities } from './capabilities.js';
+import { mapSdkCapabilities, mapSkillNames } from './capabilities.js';
 
 test('model effort capabilities keep true and false', () => {
   const { models } = mapSdkCapabilities({
@@ -17,7 +17,7 @@ test('model effort capabilities keep true and false', () => {
   assert.equal('supportsEffort' in unknown, false);
 });
 
-test('supported effort levels are validated, deduped and keep CLI order', () => {
+test('supported effort levels are dual-written: efforts keeps the raw order, the old field stays known-only', () => {
   const [model] = mapSdkCapabilities({
     models: [
       {
@@ -26,7 +26,21 @@ test('supported effort levels are validated, deduped and keep CLI order', () => 
       },
     ],
   }).models;
+  assert.deepEqual(model?.efforts, [
+    { id: 'high', label: 'high' },
+    { id: 'low', label: 'low' },
+    { id: 'bogus', label: 'bogus' },
+    { id: 'max', label: 'max' },
+  ]);
   assert.deepEqual(model?.supportedEffortLevels, ['high', 'low', 'max']);
+});
+
+test('an empty reported list means no levels in both fields', () => {
+  const [model] = mapSdkCapabilities({
+    models: [{ value: 'a', supportedEffortLevels: [] }],
+  }).models;
+  assert.deepEqual(model?.efforts, []);
+  assert.deepEqual(model?.supportedEffortLevels, []);
 });
 
 test('a non-array level list is dropped instead of guessed', () => {
@@ -34,6 +48,7 @@ test('a non-array level list is dropped instead of guessed', () => {
     models: [{ value: 'a', supportedEffortLevels: 'high' }],
   }).models;
   assert.equal('supportedEffortLevels' in model!, false);
+  assert.equal('efforts' in model!, false);
 });
 
 test('adaptive thinking is mapped only when the CLI reports a boolean', () => {
@@ -60,4 +75,11 @@ test('command aliases are validated and deduped; an empty list is dropped', () =
   assert.deepEqual(commands[0]?.aliases, ['review']);
   assert.equal('aliases' in commands[1]!, false);
   assert.equal('aliases' in commands[2]!, false);
+});
+
+test('init skill names are deduped and projected to the shared shape', () => {
+  assert.deepEqual(mapSkillNames(['release', 'release', '', 3, 'verify']), [
+    { name: 'release', source: 'runtime', enabled: true, userInvocable: true, modelInvocable: true },
+    { name: 'verify', source: 'runtime', enabled: true, userInvocable: true, modelInvocable: true },
+  ]);
 });

@@ -22,7 +22,7 @@ export interface ComposerDraft {
 
 /** The single table used before drafts became per-session keys. */
 export const LEGACY_KEY = 'hermit.drafts.v1';
-export const DRAFT_PREFIX = 'hermit.draft.v1.';
+const DRAFT_PREFIX = 'hermit.draft.v1.';
 
 function isImageRef(value: unknown): value is ImageRef {
   if (!value || typeof value !== 'object') return false;

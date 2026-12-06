@@ -3,6 +3,96 @@
  * Layout only for the page chrome; the two forms intentionally share one
  * filled field and one 48px control row.
  */
+
+/* --------------------------------- gate --------------------------------- */
+
+.gate {
+  height: 100dvh;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: var(--bg-subtle);
+}
+
+.gate-card {
+  width: min(420px, 100%);
+  /* A grid item's automatic minimum is its min-content width; the long numeric
+     field would otherwise push the card past a phone's viewport. */
+  min-width: 0;
+  background: var(--card);
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--dialog-radius);
+  padding: 26px 24px;
+  box-shadow: var(--shadow);
+}
+
+.gate-brand {
+  margin-bottom: 18px;
+}
+
+.gate-card h1 {
+  font-size: 18px;
+  margin: 0 0 8px;
+}
+
+.gate-card p {
+  font-size: 13px;
+  color: var(--muted);
+  line-height: 1.6;
+  margin: 0 0 16px;
+}
+
+.gate-card code {
+  display: block;
+  margin-top: 8px;
+  padding: 8px 10px;
+  background: var(--code-bg);
+  border-radius: var(--radius-control);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  color: var(--text-soft);
+}
+
+.gate-hint {
+  display: block;
+  margin-top: 8px;
+  font-size: 12px;
+}
+
+.gate-card form {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+/* The token field is the app's standard `.hm-input`; the pairing code keeps
+   its own large numeric treatment below. The field takes whatever the submit
+   button leaves, so a longer translated label cannot push the form past the
+   card. */
+.gate-card form .hm-input {
+  flex: 1 1 0;
+  min-width: 0;
+  width: auto;
+}
+
+.gate-card input:not(.hm-input) {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 11px;
+  border: var(--line-width) solid var(--border-strong);
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  outline: 0;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.gate-card input:not(.hm-input):focus {
+  border-color: var(--text-tertiary-stone);
+}
+
 .gate-card input.pair-code {
   height: 32px;
   text-align: center;

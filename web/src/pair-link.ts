@@ -9,7 +9,7 @@
 const SECRET_PATTERN = /^[A-Za-z0-9_-]{16,64}$/;
 const CODE_PATTERN = /^\d{6}$/;
 
-export interface PairLink {
+interface PairLink {
   /** Six digits, or an empty string when the link carries no usable code. */
   code: string;
   /** The public-entry secret, or null when absent or malformed. */

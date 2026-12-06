@@ -146,45 +146,27 @@ final class WebViewController: UIViewController {
     }
 
     private func load(_ url: URL) {
+        guard isTrusted(url) else {
+            dismissSplash()
+            showError(NSLocalizedString("web.blocked", comment: "Blocked a page from another server"))
+            return
+        }
         webView.load(URLRequest(url: url))
     }
 
     private func isTrusted(_ url: URL) -> Bool {
-        guard let originURL = URL(string: origin),
-              let scheme = url.scheme?.lowercased(),
-              scheme == originURL.scheme?.lowercased(),
-              let host = url.host?.lowercased(),
-              host == originURL.host?.lowercased() else { return false }
-        let port = url.port ?? (scheme == "http" ? 80 : 443)
-        let originPort = originURL.port
-            ?? (originURL.scheme?.lowercased() == "http" ? 80 : 443)
-        return port == originPort
+        Origins.normalizeOrigin(url.absoluteString) == origin
     }
 
     private func isTrusted(_ securityOrigin: WKSecurityOrigin) -> Bool {
-        guard let originURL = URL(string: origin),
-              let scheme = originURL.scheme?.lowercased(),
-              securityOrigin.`protocol`.lowercased() == scheme,
-              let host = originURL.host,
-              hostKey(securityOrigin.host) == hostKey(host) else {
-            return false
-        }
-        // WebKit reports port 0 for a default-port origin (e.g. https://host/),
-        // so a zero is the default port rather than a mismatch.
-        let originPort = originURL.port ?? (scheme == "http" ? 80 : 443)
-        let port = securityOrigin.port
-        return port == originPort || (port == 0 && originURL.port == nil)
-    }
-
-    /// `WKSecurityOrigin.host` keeps IPv6 brackets while `URL.host` drops
-    /// them; compare the address without brackets either way.
-    private func hostKey(_ host: String) -> String {
-        var value = host.lowercased()
-        if value.hasPrefix("["), value.hasSuffix("]") {
-            value.removeFirst()
-            value.removeLast()
-        }
-        return value
+        let scheme = securityOrigin.`protocol`.lowercased()
+        // WebKit reports port 0 for a default-port origin, so zero means the
+        // scheme's default rather than a mismatch. Its IPv6 host may or may not
+        // keep the brackets; restore them before parsing.
+        let rawHost = securityOrigin.host
+        let host = rawHost.contains(":") && !rawHost.hasPrefix("[") ? "[\(rawHost)]" : rawHost
+        let port = securityOrigin.port == 0 ? "" : ":\(securityOrigin.port)"
+        return Origins.normalizeOrigin("\(scheme)://\(host)\(port)") == origin
     }
 
     private func openExternally(_ url: URL) {

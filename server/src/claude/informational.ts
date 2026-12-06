@@ -12,7 +12,7 @@ const LEVELS: Record<string, NoticeLevel> = {
   warning: 'warning',
 };
 
-export interface InformationalFeedback {
+interface InformationalFeedback {
   id: string;
   text: string;
   level: NoticeLevel;

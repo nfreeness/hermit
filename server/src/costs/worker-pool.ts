@@ -16,11 +16,21 @@
  */
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
+import type { ReadModelProfile } from '@hermit/protocol';
 import type { IndexParseResult } from '../claude/parser.js';
 import { sourceById } from './sources/index.js';
 import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
 
 type JobKind = 'cost' | 'index';
+
+/** Absent declarations read as Claude Code, the compatibility default. */
+const LEGACY_INDEX_PROFILE: ReadModelProfile = {
+  transcript: 'native-jsonl',
+  history: 'native',
+  title: { source: 'appended-line', lineTypes: ['custom-title', 'ai-title'] },
+  externalSessions: true,
+  resume: 'native',
+};
 
 interface CostJob {
   kind: 'cost';
@@ -34,6 +44,8 @@ interface IndexJob {
   file: string;
   sessionId: string;
   collectText: boolean;
+  /** The runtime's read declaration decides the parser and title source. */
+  profile: ReadModelProfile;
 }
 
 type PoolJob = CostJob | IndexJob;
@@ -106,6 +118,8 @@ function dispatch(worker: Worker, entry: QueueEntry): void {
     file: job.file,
     sessionId: job.sessionId,
     collectText: job.collectText,
+    // 解析器由运行时声明决定；漏传会让非 jsonl 文件按 Claude 解析。
+    profile: job.profile,
   });
 }
 
@@ -260,8 +274,13 @@ export function indexInPool(job: {
   file: string;
   sessionId: string;
   collectText: boolean;
+  /** The runtime's read declaration; absent reads as Claude Code's jsonl. */
+  profile?: ReadModelProfile;
 }): Promise<IndexParseResult | null> {
-  return submit<IndexParseResult | null>({ kind: 'index', ...job });
+  // A legacy caller that only knows the file format still gets the baseline
+  // declaration rather than a mis-routed parser.
+  const profile = job.profile ?? LEGACY_INDEX_PROFILE;
+  return submit<IndexParseResult | null>({ kind: 'index', ...job, profile });
 }
 
 /** The pool's concurrency budget, for callers that want to pace submissions. */

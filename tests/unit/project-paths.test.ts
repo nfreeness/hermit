@@ -57,7 +57,7 @@ test('a deleted source falls back to the target and reports the source', () => {
   });
   assert.deepEqual(resolveNewChatTarget([target], '/repo/wt-link'), {
     path: '/repo/main',
-    fallbackSource: '/repo/wt-link',
+    fallback: { source: '/repo/wt-link', reason: 'missing' },
   });
 });
 
@@ -85,14 +85,26 @@ test('a deleted worktree spelling falls back to the project root and reports it'
   });
   assert.deepEqual(resolveNewChatTarget([target], worktree), {
     path: '/repo/main',
-    fallbackSource: worktree,
+    fallback: { source: worktree, reason: 'missing' },
   });
 });
 
-test('an unknown cwd falls back to the first usable project', () => {
+test('an unknown cwd falls back to the first usable project and reports it', () => {
   const gone = project({ path: '/repo/gone', exists: false });
   const live = project({ path: '/repo/live' });
-  assert.deepEqual(resolveNewChatTarget([gone, live], '/repo/unknown'), { path: '/repo/live' });
+  assert.deepEqual(resolveNewChatTarget([gone, live], '/repo/unknown'), {
+    path: '/repo/live',
+    fallback: { source: '/repo/unknown', reason: 'unlisted' },
+  });
+});
+
+test('no usable project resolves to an empty target', () => {
+  const gone = project({ path: '/repo/gone', exists: false });
+  assert.deepEqual(resolveNewChatTarget([gone], '/repo/gone'), {
+    path: '',
+    fallback: { source: '/repo/gone', reason: 'missing' },
+  });
+  assert.deepEqual(resolveNewChatTarget([], null), { path: '' });
 });
 
 test('a partial list drops a source that an incoming group absorbed', () => {

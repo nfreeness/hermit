@@ -27,7 +27,10 @@ function planName(value: string | null): string {
     team: 'Team',
     enterprise: 'Enterprise',
   };
-  return known[value.toLowerCase()] ?? value;
+  // The card is Claude's account-level quota. It stays on the page when the
+  // ledger is filtered to another runtime, so the name has to say whose quota
+  // this is instead of reading like the current source's.
+  return `Claude ${known[value.toLowerCase()] ?? value}`;
 }
 
 function rowLabel(row: PlanUsageRow): string {

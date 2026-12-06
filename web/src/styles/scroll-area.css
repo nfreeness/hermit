@@ -66,7 +66,7 @@
 }
 
 /* Fields grow while the user types, so every textarea reserves its bar. The
-   width stays in ui.css with the other slim bars. */
+   width stays in scroll-area.css with the other slim bars. */
 textarea {
   scrollbar-gutter: stable;
 }
@@ -91,4 +91,66 @@ textarea {
 .chat-pane-inner :not(.messages)::-webkit-scrollbar {
   width: 8px;
   height: 8px;
+}
+
+/* ------------------------------ bars ------------------------------ */
+/* Scrollbars: two widths, one colour. Every scrollable area — sidebar,
+   transcript, dropdown, text input — paints the same opaque `--scrollbar-thumb`
+   token, so the bar reads identically wherever it sits. The thumb is always
+   visible — no hover/scroll reveal — and never changes colour.
+   A translucent thumb would composite over each panel's own background
+   (`--sidebar-bg` vs `--bg`) and look like a different shade in every pane,
+   which is why the palette stores the flattened value rather than a
+   transparency derived from `--text-tertiary`.
+   The stored value is ~16% of `--text-tertiary` flattened on the page surface:
+   a 5–7% contrast step, faint enough to read as a hint of scrollability rather
+   than a control. It is an opaque hex, not an alpha — the palette bakes the
+   blend in so the thumb cannot shift colour when it crosses a panel with a
+   different background.
+   Content and sidebar: 10px gutter, 2px transparent edge -> 6px thumb, so the
+   thumb sits 2px from the pane edge on both sides with symmetric caps. The
+   sidebar only pulls its scroll box 2px over its right inset so the track sits
+   next to the pane hairline (see sidebar.css).
+   Slim: 8px gutter, 2px transparent edge -> 4px thumb, for text inputs and
+   menus (menus own their sizing in menus.css).
+   Widths are WebKit-only; modern Chrome ignores ::-webkit-scrollbar as soon as
+   `scrollbar-width`/`scrollbar-color` is set, so the standard properties live
+   in the Firefox-only block below. */
+*::-webkit-scrollbar {
+  width: var(--scrollbar-gutter-width, 10px);
+  height: var(--scrollbar-gutter-width, 10px);
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: var(--radius-pill);
+  background: var(--scrollbar-thumb);
+  background-clip: padding-box;
+}
+
+/* Slim variant: same thumb, thinner gutter. Menus own their 8px rule in
+   menus.css; every text field uses the slim bar regardless of where it lives. */
+textarea::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+textarea::-webkit-scrollbar-thumb {
+  border-width: 2px;
+}
+
+/* Firefox cannot size scrollbars in pixels; use its thin native scrollbar. */
+@supports (-moz-appearance: none) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
+  }
 }

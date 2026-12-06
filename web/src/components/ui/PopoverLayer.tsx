@@ -21,7 +21,7 @@ import { createPortal } from 'react-dom';
 import { isPhoneLayout } from '../../utils/media';
 import { registerFloatingLayer } from './floatingLayers';
 
-export type PopoverPlacement =
+type PopoverPlacement =
   | 'top'
   | 'top-start'
   | 'top-end'

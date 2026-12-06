@@ -127,7 +127,7 @@
   background: var(--accent);
   color: var(--accent-cta-fg);
   font-size: 12.8px;
-  font-weight: 550;
+  font-weight: 500;
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -171,6 +171,12 @@
   padding: 0 10px;
   border-radius: var(--field-radius);
   font-size: var(--text-sm);
+}
+
+/* The page-toolbar step: pairs with the large select and tab strip. */
+.hm-input.large {
+  height: 34px;
+  font-size: var(--text-base);
 }
 
 .hm-input.mono {
@@ -243,40 +249,48 @@
 
 .hm-switch.on {
   border-color: transparent;
-  background: var(--accent-cta-bg);
+  background: var(--switch-on-bg);
 }
 
 .hm-switch.on .hm-switch-thumb {
   transform: translateX(16px);
-  background: var(--accent-cta-fg);
+  background: var(--switch-on-fg);
 }
 
-/*
- * An absent key whose native default is decided per account/plan/install. The
- * thumb sits in the middle with a track-coloured dash, so the switch reads as
- * "no explicit choice" rather than off. Clicking picks on explicitly.
- */
-.hm-switch.indeterminate {
-  border-color: var(--border-strong);
-  background: var(--surface-chip);
-}
+/* ------------------------------- skeleton -------------------------------- */
 
-.hm-switch.indeterminate .hm-switch-thumb {
-  left: 50%;
-  transform: translateX(-50%);
-  background: var(--text-tertiary);
-}
-
-.hm-switch.indeterminate .hm-switch-thumb::after {
-  content: '';
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  width: 6px;
-  height: 1.5px;
+/* One placeholder bar; a page composes these into the shape it is about to
+   draw. The shimmer says "content is coming" without a spinner moving the
+   layout around it. */
+.hm-skeleton {
+  display: block;
+  flex: none;
   border-radius: var(--radius-pill);
-  background: var(--surface-chip);
-  transform: translate(-50%, -50%);
+  background-color: var(--surface-hover);
+  background-image: linear-gradient(
+    90deg,
+    var(--surface-hover) 0%,
+    var(--surface-hover-strong) 50%,
+    var(--surface-hover) 100%
+  );
+  background-size: 240% 100%;
+  animation: hm-skeleton-shift 1.4s ease-in-out infinite;
+}
+
+@keyframes hm-skeleton-shift {
+  from {
+    background-position: 100% 0;
+  }
+  to {
+    background-position: -100% 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .hm-skeleton {
+    animation: none;
+    background-image: none;
+  }
 }
 
 /* --------------------------- segmented tabs ------------------------------ */
@@ -296,6 +310,18 @@
 
 .hm-segmented.small {
   --segmented-pad: 1px;
+}
+
+/* A page toolbar that opens a page without a heading carries the top of the
+   page itself, so it sits one step above the inline control size. */
+.hm-segmented.large {
+  --segmented-pad: 1px;
+}
+
+.hm-segmented.large .hm-segmented-item {
+  height: 32px;
+  padding: 0 14px;
+  font-size: calc(13.5px * var(--ui-scale));
 }
 
 .hm-segmented-indicator {
@@ -343,7 +369,78 @@
 
 .hm-segmented-item:disabled {
   color: var(--text-disabled);
-  cursor: not-allowed;
+  /* A disabled tab is a read-only identity, not a form control: its reason
+     still appears on hover, so keep the normal cursor instead of not-allowed. */
+  cursor: default;
+}
+
+/* ------------------------------ range ----------------------------------- */
+
+/* The native range is only a pointer surface: the track and thumb are painted
+   here so the control matches the segmented strip's inset track. `--range-fill`
+   is set by the component and follows the thumb between ticks. */
+.hm-range {
+  --range-fill: 0%;
+  width: 100%;
+  height: 18px;
+  margin: 0;
+  appearance: none;
+  background: transparent;
+  cursor: default;
+}
+
+.hm-range::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: linear-gradient(
+    to right,
+    var(--accent) var(--range-fill),
+    var(--surface-chip) var(--range-fill)
+  );
+}
+
+.hm-range::-moz-range-track {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-chip);
+}
+
+.hm-range::-moz-range-progress {
+  height: 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent);
+}
+
+.hm-range::-webkit-slider-thumb {
+  width: 14px;
+  height: 14px;
+  margin-top: -5px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  appearance: none;
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.hm-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  box-shadow: var(--shadow-popover);
+}
+
+.hm-range:focus-visible {
+  outline: none;
+}
+
+.hm-range:focus-visible::-webkit-slider-thumb {
+  border-color: var(--accent);
+}
+
+.hm-range:focus-visible::-moz-range-thumb {
+  border-color: var(--accent);
 }
 
 /* ------------------------------- dialog --------------------------------- */
@@ -408,7 +505,7 @@
   color: var(--link);
   font: inherit;
   white-space: nowrap;
-  cursor: pointer;
+  cursor: default;
 }
 
 .hm-toast-link:hover {
@@ -431,7 +528,7 @@
   color: var(--text-primary);
   font: inherit;
   font-size: var(--text-sm);
-  font-weight: 550;
+  font-weight: 500;
   white-space: nowrap;
   transition:
     background-color var(--motion-fast) var(--motion-ease-move),
@@ -561,7 +658,7 @@
   color: var(--text-secondary);
   font-family: inherit;
   font-size: var(--text-xs);
-  font-weight: 550;
+  font-weight: 500;
   line-height: 1;
   letter-spacing: 0.01em;
   white-space: nowrap;
@@ -619,4 +716,414 @@
   height: 4px;
   border-radius: var(--radius-circle);
   background: currentColor;
+}
+
+/* ------------------------------ shared primitives ------------------------------ */
+/* ------------------------- control shape defaults ------------------------ */
+/*
+ * Shape roles live in `tokens.css`. Every interactive rectangle uses
+ * `--radius-control`; pill and circle are explicit opt-ins, never the default.
+ * Components consume these defaults instead of writing their own radius.
+ */
+
+/*
+ * Safety net: a native control that forgets to opt into a primitive still gets
+ * the control shape instead of the browser default (0). `:where()` keeps the
+ * specificity at zero, so every component rule can override it.
+ */
+:where(
+  button,
+  input:not([type='range']):not([type='checkbox']):not([type='radio']),
+  select,
+  textarea
+) {
+  border-radius: var(--radius-control);
+}
+
+.cs-history-restore,
+.settings-nav-item,
+.select-trigger,
+.cs-raw-editor,
+.goal-input {
+  border-radius: var(--radius-control);
+}
+
+.hm-switch,
+.cs-badge,
+.cs-history-tag {
+  border-radius: var(--radius-pill);
+}
+
+.cs-toast {
+  border-radius: var(--toast-radius);
+}
+
+/*
+ * Shared select. The trigger follows the new-chat project picker exactly:
+ * content-width pill, 6px gap before a 12px chevron, border shown on hover
+ * (a form field keeps a resting border, which is the only deliberate
+ * difference). The list reuses the floating-menu surface and rows in
+ * menus.css so there is one dropdown look across the app.
+ */
+.ui-select {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.select-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  max-width: 100%;
+  padding: 0 10px;
+  border: var(--line-width) solid var(--border-default);
+  background: var(--surface-card-ivory);
+  color: var(--text-primary);
+  font: inherit;
+  font-size: var(--text-sm);
+  font-weight: 500;
+  transition:
+    background-color var(--motion-fast) var(--motion-ease-move),
+    border-color var(--motion-fast) var(--motion-ease-move),
+    color var(--motion-fast) var(--motion-ease-move);
+}
+
+.select-trigger:hover:not(:disabled),
+.select-trigger[aria-expanded='true'] {
+  border-color: var(--border-strong);
+  background: var(--surface-elevated-soft);
+  color: var(--text-primary);
+}
+
+.select-trigger:focus-visible {
+  border-color: var(--text-tertiary-stone);
+  box-shadow: none;
+  outline: none;
+}
+
+.select-trigger:disabled {
+  color: var(--text-disabled);
+  cursor: not-allowed;
+}
+
+/* The page-toolbar step, matching the large tab strip beside it. */
+.select-trigger.large {
+  height: 34px;
+  padding: 0 12px;
+  font-size: var(--text-base);
+}
+
+.select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* A leading mark is a flex row; the text alone keeps the plain ellipsis the
+   date range trigger has always used. */
+.select-value.has-icon {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.select-value.has-icon .select-value-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-value.has-icon > svg,
+.select-option > svg {
+  flex: 0 0 auto;
+}
+
+.select-value.is-placeholder {
+  color: var(--text-tertiary);
+}
+
+.select-trigger > svg {
+  flex: 0 0 auto;
+}
+
+.select-popover {
+  position: fixed;
+  z-index: var(--z-menu);
+  width: max-content;
+  min-width: 190px;
+  overflow-y: auto;
+  animation: ui-menu-in var(--motion-fast) var(--motion-ease-out);
+}
+
+.select-option {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  font: inherit;
+}
+
+.select-option > span {
+  flex: 1;
+  min-width: 0;
+}
+
+/* A disabled control emits no pointer events, so `Tip` hangs its handlers on
+   this wrapper. `display: contents` leaves the control as the real layout box. */
+.ui-tip-anchor {
+  display: contents;
+}
+
+.ui-tip {
+  position: fixed;
+  /* Above every full-screen layer: the previews, dialogs and menus all carry
+     tooltipped controls, and the bubble is portalled to the body, so it has
+     to outrank whatever container asked for it. Below toasts. */
+  z-index: var(--z-tooltip);
+  max-width: 420px;
+  padding: 6px 9px;
+  border-radius: var(--tooltip-radius);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-fg);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  pointer-events: none;
+  overflow-wrap: anywhere;
+  box-shadow: var(--shadow-popover);
+  animation: ui-tip-in-top var(--motion-fast) var(--motion-ease-out);
+}
+
+.ui-tip.wide {
+  max-width: min(520px, calc(100vw - 24px));
+  white-space: normal;
+}
+
+/* A path only breaks at its separators, so filling to the max width would
+   leave the first line far short of the bubble's edge. Fitting the bubble to
+   the widest segment keeps the text and the surface the same size; a segment
+   longer than the cap still breaks inside itself. */
+.ui-tip.path {
+  width: min-content;
+  overflow-wrap: break-word;
+}
+
+/* Multi-line tooltips (title / value / meta) get the container radius and
+   roomier padding so the three rows read as one block. */
+.ui-tip.rich {
+  padding: 10px 13px;
+  border-radius: var(--radius-surface);
+  font-size: 12.5px;
+  line-height: 1.5;
+}
+
+/* Enter from the side the tip sits on, so the motion reads as the tip
+   travelling out of the trigger rather than fading in place. */
+.ui-tip.top {
+  animation-name: ui-tip-in-top;
+}
+
+.ui-tip.bottom {
+  animation-name: ui-tip-in-bottom;
+}
+
+.ui-tip.left {
+  animation-name: ui-tip-in-left;
+}
+
+.ui-tip.right {
+  animation-name: ui-tip-in-right;
+}
+
+@keyframes ui-tip-in-top {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ui-tip-in-bottom {
+  from {
+    opacity: 0;
+    transform: translateY(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes ui-tip-in-left {
+  from {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ui-tip-in-right {
+  from {
+    opacity: 0;
+    transform: translateX(-6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+/* One bubble per row of neighbouring buttons (`TipGroup`). It stays mounted
+   and is moved with --tip-x / --tip-y, so retargeting tweens its position and
+   width and the bubble travels between triggers (transitions.dev
+   tooltip-open-close: opens at once, travels, instant out). */
+.ui-tip-group {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: var(--z-tooltip);
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0;
+  overflow: hidden;
+  /* The bubble slides out of its trigger instead of scaling: the 6px appear
+     offset matches the single-tip animation and points away from the side the
+     tip sits on. `[data-show='true']` below resets it to the measured spot, so
+     travelling between triggers still only moves x and width. */
+  translate: var(--tip-x, 0px) calc(var(--tip-y, 0px) + 6px);
+  padding: 6px 9px;
+  border-radius: var(--tooltip-radius);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-fg);
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  box-shadow: var(--shadow-popover);
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 50ms var(--motion-ease-out),
+    translate var(--motion-fast) var(--motion-ease-out),
+    width var(--motion-fast) var(--motion-ease-out);
+}
+
+/* The appear offset points away from the side the tip sits on, matching the
+   single-tip animation: a tip above its trigger slides up out of it. */
+.ui-tip-group[data-side='bottom'] {
+  translate: var(--tip-x, 0px) calc(var(--tip-y, 0px) - 6px);
+}
+
+.ui-tip-group[data-side='left'] {
+  translate: calc(var(--tip-x, 0px) + 6px) var(--tip-y, 0px);
+}
+
+.ui-tip-group[data-side='right'] {
+  translate: calc(var(--tip-x, 0px) - 6px) var(--tip-y, 0px);
+}
+
+.ui-tip-group[data-show='true'] {
+  opacity: 1;
+  translate: var(--tip-x, 0px) var(--tip-y, 0px);
+  transition:
+    opacity var(--motion-fast) var(--motion-ease-out),
+    translate var(--motion-fast) var(--motion-ease-out),
+    width var(--motion-fast) var(--motion-ease-out);
+}
+
+.ui-tip-group-text {
+  white-space: nowrap;
+}
+
+/* The trigger wrapper keeps the button as the flex item of its row. */
+.ui-tip-item {
+  display: inline-flex;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-tip-group {
+    transition: none;
+  }
+}
+
+/* Announcements that must be readable but not seen (live regions). */
+.hm-sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.spinner {
+  width: 11px;
+  height: 11px;
+  border: 2px solid color-mix(in srgb, currentColor 28%, transparent);
+  border-top-color: currentColor;
+  border-radius: var(--radius-circle);
+  animation: spin 0.7s linear infinite;
+  display: inline-block;
+}
+
+.spinner.dark {
+  color: var(--muted);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(63, 191, 107, 0.45);
+  }
+  70% {
+    box-shadow: 0 0 0 5px rgba(63, 191, 107, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(63, 191, 107, 0);
+  }
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pop-in {
+  from {
+    opacity: 0;
+    transform: scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
 }

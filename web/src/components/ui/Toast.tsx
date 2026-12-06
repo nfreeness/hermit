@@ -3,9 +3,9 @@ import type { ReactNode } from 'react';
 import { XIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 
-export type ToastTone = 'info' | 'error' | 'success';
+type ToastTone = 'info' | 'error' | 'success';
 
-export interface ToastAction {
+interface ToastAction {
   label: string;
   onClick: () => void;
   /** `primary` is the dark pill, used for the decision the toast recommends. */

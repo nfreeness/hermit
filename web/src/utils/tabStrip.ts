@@ -10,7 +10,7 @@ import type { RefObject } from 'react';
  * Measured with rects rather than `scrollIntoView`: the strips sit inside panes
  * that may themselves scroll, and only the strip should move.
  */
-export function revealTab(strip: HTMLElement | null, tab: HTMLElement | null): void {
+function revealTab(strip: HTMLElement | null, tab: HTMLElement | null): void {
   if (!strip || !tab) return;
   const box = strip.getBoundingClientRect();
   const target = tab.getBoundingClientRect();

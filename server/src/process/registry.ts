@@ -21,7 +21,7 @@ import {
  * instances have separate directories and never sweep each other's children.
  */
 
-export type ProcessKind = 'claude' | 'terminal';
+type ProcessKind = 'claude' | 'terminal';
 
 export interface ProcessRecord {
   id: string;

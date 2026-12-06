@@ -17,10 +17,7 @@ const SESSION_PATH = /^\/session\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
 
 /** What a link in prose points at, as far as the transcript is concerned. */
-export type SessionHref =
-  | { kind: 'mention'; sessionId: string }
-  | { kind: 'route'; sessionId: string }
-  | { kind: 'anchor' };
+type SessionHref = { kind: 'mention'; sessionId: string } | { kind: 'route'; sessionId: string } | { kind: 'anchor' };
 
 /**
  * Classify a markdown link destination.

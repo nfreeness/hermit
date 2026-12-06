@@ -8,6 +8,7 @@ import {
   useReducer,
   useRef,
   useState,
+  type ComponentProps,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from 'react';
@@ -20,10 +21,11 @@ import {
 } from '@hermit/protocol';
 import type {
   AccountPreferences,
+  AgentBackend,
+  AgentBackendInfo,
   Capabilities,
   ClientMsg,
   DisplayPreferences,
-  EffortLevel,
   GoalState,
   ImageRef,
   Item,
@@ -43,6 +45,8 @@ import type {
   TurnInfo,
 } from '@hermit/protocol';
 import { api, ApiError, clientId } from './api';
+import { resolveDraftBackend, resolveDraftSelection } from './utils/draft-selection';
+import { isDevBuild } from './env';
 import {
   setDisplay as persistDisplay,
   setNotifications as persistNotifications,
@@ -53,7 +57,7 @@ import { useLocale } from './i18n/LocaleProvider';
 import { errorText } from './i18n/server-errors';
 import { loadDevStatus } from './dev-status';
 import type { ExportFormat } from './export/session-export';
-import { ApprovalCards } from './components/ApprovalCards';
+import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
 import { Composer, type ChatMode } from './components/Composer';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { UpdateReadyDialog } from './components/UpdateReadyDialog';
@@ -114,6 +118,14 @@ import { Toast, type ToastContent } from './components/ui/Toast';
 import { ScrollArea } from './components/ui/ScrollArea';
 import { Tip } from './components/ui/Tooltip';
 import { MOBILE_QUERY, TOUCH_QUERY } from './utils/media';
+import {
+  builtinPromptChoices,
+  builtinPromptId,
+  isBuiltinPromptId,
+  promptAppliesToBackend,
+  promptPickSurvivesBackendChange,
+} from './utils/prompts';
+import { pinnedAfterToggle, hasAvailableBackend } from './utils/backend-tabs';
 import { consumeOverlayBack, dismissPhoneOverlays } from './utils/overlayBack';
 import {
   activeRunForSession,
@@ -131,6 +143,7 @@ import {
   totalPending,
   trimFromEdit,
 } from './state/runs';
+import { isLocalRow, lastServerRow } from './state/transcriptPage';
 import {
   clearComposerDraft,
   draftSessionIds as listDraftSessionIds,
@@ -200,13 +213,25 @@ import {
   type ShellView,
 } from './utils/route';
 import { serverNowIso, syncServerClock } from './state/serverClock';
+import { loadNewChatProjectPath, saveNewChatProjectPath } from './state/newChatProject';
 import { useWebUpdate } from './state/webUpdate';
 import { isUpdateVisible, runDesktopUpdateAction, useDesktopUpdate } from './state/desktopUpdate';
 import { closeUpdateReadyPrompt, openUpdateReadyPrompt } from './state/updatePrompt';
 import { updateRailLabel } from './i18n/desktop-update';
 import { buildSessionActivities, type TurnActivity } from './utils/activity';
 import { mergeTasks } from './utils/tasks';
-import { projectForPath, resolveNewChatTarget } from './utils/projectPaths';
+import { sessionActivity as resolveSessionActivity } from './utils/runActivity';
+import { projectForPath, resolveNewChatTarget, type NewChatFallback, type NewChatTarget } from './utils/projectPaths';
+import { backendName, backendOf, capabilitiesBackendFor, capabilityKey, questionCardActions } from './utils/backend';
+import {
+  offersPlanHandoff,
+  PlanHandoffFailure,
+  planHandoffKey,
+  planHandoffText,
+  runPlanHandoff,
+  type PlanHandoffText,
+} from './utils/planHandoff';
+import { resolvePermissionMode } from './utils/permissionModes';
 import { BackgroundTasksDock } from './components/BackgroundTasksDock';
 import { groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
 import { activityLabel } from './utils/tools';
@@ -326,6 +351,139 @@ function readActiveFrom(kind: 'local' | 'session'): { projectPath: string | null
 /** A run before its first assistant row: the status line has no timeline. */
 const EMPTY_TURN_PARTS: Parameters<typeof TurnView>[0]['parts'] = [];
 const EMPTY_TURNS: TurnInfo[] = [];
+/** A session that has no side conversation yet. */
+const EMPTY_SIDE_CHAT: SideChatState = { messages: [], pending: false, activeRequestId: null };
+
+type WorkbenchSidebarProps = Omit<
+  ComponentProps<typeof RightSidebar>,
+  'phone' | 'open' | 'maximized' | 'onOpenBottomTerminal' | 'onToggleMaximize' | 'onClose' | 'onToast'
+>;
+
+type WorkbenchPaneProps = {
+  /**
+   * Everything both shells wire the same way. The differing props below are
+   * explicit so phone behaviour cannot silently follow the desktop shell.
+   */
+  sidebar: WorkbenchSidebarProps;
+  phone: boolean;
+  open: boolean;
+  maximized: boolean;
+  onOpenBottomTerminal?: () => void;
+  onToggleMaximize: () => void;
+  onClose: () => void;
+  onToast: (message: string) => void;
+};
+
+/**
+ * The right workbench as both shells render it. Module level on purpose: a
+ * component declared inside `App` is a new type on every render, which would
+ * remount the panel and lose its tabs, terminal and scroll position.
+ */
+function WorkbenchPane({
+  sidebar,
+  phone,
+  open,
+  maximized,
+  onOpenBottomTerminal,
+  onToggleMaximize,
+  onClose,
+  onToast,
+}: WorkbenchPaneProps) {
+  return (
+    <RightSidebar
+      {...sidebar}
+      phone={phone || undefined}
+      open={open}
+      maximized={maximized}
+      onOpenBottomTerminal={onOpenBottomTerminal}
+      onToggleMaximize={onToggleMaximize}
+      onClose={onClose}
+      onToast={onToast}
+    />
+  );
+}
+
+type WorkbenchOverlaysProps = {
+  pickerOpen: boolean;
+  onClosePicker: () => void;
+  onPickProject: (projectPath: string) => void;
+  goalDialog: { open: boolean; initial?: string };
+  onSubmitGoal: (condition: string) => void;
+  onCloseGoal: () => void;
+  lightbox: LightboxState | null;
+  onCloseLightbox: () => void;
+  onLightboxIndex: (index: number) => void;
+  filePreview: FileTarget | null;
+  onCloseFilePreview: () => void;
+  onOpenImage: (url: string, name: string) => void;
+  onOpenInRightBar: (path: string) => void;
+  fileLinkMenu: { path: string; line?: number; x: number; y: number } | null;
+  onCloseFileLinkMenu: () => void;
+  onCopyFilePath: (path: string) => void;
+  onOpenFileExternally: (path: string) => void;
+  onRevealFilePath: (path: string) => void;
+  notify: (message: string) => void;
+};
+
+/**
+ * Pickers and overlays that sit above the shell. Rendered as a fragment so
+ * their DOM position (a sibling of the shell, not a child) is unchanged.
+ */
+function WorkbenchOverlays({
+  pickerOpen,
+  onClosePicker,
+  onPickProject,
+  goalDialog,
+  onSubmitGoal,
+  onCloseGoal,
+  lightbox,
+  onCloseLightbox,
+  onLightboxIndex,
+  filePreview,
+  onCloseFilePreview,
+  onOpenImage,
+  onOpenInRightBar,
+  fileLinkMenu,
+  onCloseFileLinkMenu,
+  onCopyFilePath,
+  onOpenFileExternally,
+  onRevealFilePath,
+  notify,
+}: WorkbenchOverlaysProps) {
+  return (
+    <>
+      <FsPicker open={pickerOpen} onClose={onClosePicker} onPick={onPickProject} />
+
+      <GoalDialog open={goalDialog.open} initial={goalDialog.initial} onSubmit={onSubmitGoal} onClose={onCloseGoal} />
+
+      {lightbox && (
+        <ImageLightbox state={lightbox} onClose={onCloseLightbox} onIndexChange={onLightboxIndex} onToast={notify} />
+      )}
+
+      {fileLinkMenu && (
+        <FileLinkMenu
+          x={fileLinkMenu.x}
+          y={fileLinkMenu.y}
+          revealLabel={canShowFileManagerActions() ? fileManagerActionLabel(fileManagerPlatform(), 'reveal') : null}
+          onCopyPath={() => onCopyFilePath(fileLinkMenu.path)}
+          onOpenExternal={() => onOpenFileExternally(fileLinkMenu.path)}
+          onReveal={() => onRevealFilePath(fileLinkMenu.path)}
+          onClose={onCloseFileLinkMenu}
+        />
+      )}
+
+      {filePreview && (
+        <FilePreviewOverlay
+          target={filePreview}
+          onClose={onCloseFilePreview}
+          onOpenImage={onOpenImage}
+          onOpenInRightBar={onOpenInRightBar}
+          onToast={notify}
+        />
+      )}
+    </>
+  );
+}
 /**
  * How much content must still sit above the viewport before the next older
  * page is asked for. One and a half screens means the request normally lands
@@ -492,26 +650,8 @@ function clearDraft(): void {
   }
 }
 
-const DRAFT_PROMPT_KEY = 'rqnvzu.prompt.draft';
-
-/** The prompt pick rides with the freeform draft across reloads. */
-function loadDraftSystemPromptId(): string | undefined {
-  try {
-    const value = localStorage.getItem(DRAFT_PROMPT_KEY);
-    return value && /^[A-Za-z0-9_-]{1,128}$/.test(value) ? value : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function saveDraftSystemPromptId(id: string | undefined): void {
-  try {
-    if (id) localStorage.setItem(DRAFT_PROMPT_KEY, id);
-    else localStorage.removeItem(DRAFT_PROMPT_KEY);
-  } catch {
-    /* ignore */
-  }
-}
+/** The pre-per-runtime prompt key; a draft's prompt pick is memory-only now. */
+const LEGACY_DRAFT_PROMPT_KEY = 'rqnvzu.prompt.draft';
 
 const PROMPT_REPAIR_CODES = new Set([
   'system_prompt_binding_corrupt',
@@ -579,7 +719,7 @@ type ConfirmState =
 type ChatNavigationState = {
   sessionId: string | null;
   projectPath?: string;
-  fallbackSource?: string;
+  fallback?: NewChatFallback;
 };
 
 const chatNavigationKey = (state: ChatNavigationState): string => state.sessionId ?? `draft:${state.projectPath ?? ''}`;
@@ -589,8 +729,11 @@ const chatNavigationKey = (state: ChatNavigationState): string => state.sessionI
  * ring, the goal bar). It is not composed from the box, so it carries no
  * attachments and leaves the draft alone. `preserveInput` keeps the draft for
  * actions that are still invoked from the composer, like forking.
+ * `afterPlanExit`: the caller has already left plan mode through the server,
+ * so this turn must not declare `plan` even while the local mode state is
+ * still catching up.
  */
-type SendChatOptions = { preserveInput?: boolean; command?: boolean };
+type SendChatOptions = { preserveInput?: boolean; command?: boolean; afterPlanExit?: boolean };
 
 /**
  * The context rewrite is matched by exact command name, not by a leading `/`:
@@ -704,12 +847,12 @@ export default function App() {
   const [activeSessionId, setActiveSessionId] = useState<string | null>(initialActive.current.sessionId);
   /** Source of the merge dialog; null closes it. */
   const [mergeSource, setMergeSource] = useState<{ path: string; name: string } | null>(null);
-  /** A new chat was placed in the merge target because its source directory is gone. */
-  const [newChatFallbackSource, setNewChatFallbackSource] = useState<string | null>(null);
+  /** A new chat fell back because its remembered directory cannot host it. */
+  const [newChatFallback, setNewChatFallback] = useState<NewChatFallback | null>(null);
   // The trail records this with a draft entry; effects that read it from an
   // older render (the popstate handler) must not see a stale value.
-  const newChatFallbackSourceRef = useRef(newChatFallbackSource);
-  newChatFallbackSourceRef.current = newChatFallbackSource;
+  const newChatFallbackRef = useRef(newChatFallback);
+  newChatFallbackRef.current = newChatFallback;
   // The frame is window-level; the right sidebar and terminal are per conversation. See `layout.ts`.
   const layoutState = useLayout(activeSessionId, { startFocused: START_FOCUSED });
   const { layout } = layoutState;
@@ -746,20 +889,62 @@ export default function App() {
   const [chatMode, setChatMode] = useState<ChatMode>('normal');
   const [permissionMode, setPermissionMode] = useState<PermissionMode>('auto');
   const [draftModel, setDraftModel] = useState<string | null | undefined>(undefined);
-  const [draftEffort, setDraftEffort] = useState<EffortLevel | null | undefined>(undefined);
+  const [draftEffort, setDraftEffort] = useState<string | null | undefined>(undefined);
+  /** The runtime a new conversation starts on; fixed once the session exists. */
+  const [draftBackend, setDraftBackend] = useState<AgentBackend>('claude-code');
+  // An explicit pick in this window wins over the account's remembered runtime,
+  // which seeds the draft once the preference and runtime lists arrive.
+  const draftBackendPickedRef = useRef(false);
+  const draftBackendSeededRef = useRef(false);
   const [systemPrompts, setSystemPrompts] = useState<SystemPromptsResponse | null>(null);
+  // Runtimes this build drives: the new-chat picker, per-backend prompt
+  // defaults and the honest "this page is Claude Code only" notices. Null means
+  // unknown — before the first answer, or after a request that failed — and
+  // capability checks then fall back to the Claude Code baseline. A retry is
+  // scheduled on the next connection/visibility change; null is never a claim
+  // that another runtime exists.
+  const [backends, setBackends] = useState<AgentBackendInfo[] | null>(null);
+  // The popstate handler outlives this render; read the current list from here
+  // instead of capturing the one it was registered with.
+  const backendsRef = useRef(backends);
+  backendsRef.current = backends;
+  /**
+   * Client-side plan approval state: the card's own busy/error for the open
+   * session, and the plan item the reader chose to keep planning on. Both are
+   * view state, so they stay in this window.
+   */
+  const [planHandoffState, setPlanHandoffState] = useState<{
+    sessionId: string;
+    busy: boolean;
+    error: string | null;
+  } | null>(null);
+  const [dismissedPlanHandoff, setDismissedPlanHandoff] = useState<string | null>(null);
+  /**
+   * Plans this window already approved, keyed by session and turn. Approving
+   * sends the next turn, which normally makes the card disappear on its own;
+   * a run the server refuses drops that optimistic turn, leaving the approved
+   * one latest again, so the key is kept as a fallback. View state, like the
+   * dismissal above.
+   */
+  const [approvedPlanHandoffs, setApprovedPlanHandoffs] = useState<string[]>([]);
+  /**
+   * `exit_plan` has no acknowledgement of its own; the server's `session_mode`
+   * broadcast is the proof that the target mode was stored. The approval waits
+   * on that, because a run sent before it would carry `plan` again.
+   */
+  const planExitWaiters = useRef(
+    new Map<string, { resolve: () => void; reject: (error: Error) => void; timer: number }>(),
+  );
   // A library GET and a `system_prompts_update` broadcast can overlap. Only the
   // newest source may write state; a slow GET must not resurrect an old list.
   const systemPromptsSeqRef = useRef(0);
-  // Only the prompt this draft explicitly picked. Undefined follows the
-  // account's new-conversation default, so changing that default in settings
-  // takes effect in the current draft without a reload.
-  const [draftSystemPromptPick, setDraftSystemPromptPick] = useState<string | undefined>(() =>
-    loadDraftSystemPromptId(),
-  );
+  // Only the prompt this draft explicitly picked, and only for this window:
+  // a draft's runtime is memory-only, so a reload starts from the account
+  // default rather than a pick made for a runtime that is no longer active.
+  const [draftSystemPromptPick, setDraftSystemPromptPick] = useState<string | undefined>(undefined);
   const [sessionModelOverrides, setSessionModelOverrides] = useState<Record<string, string | null>>({});
   const [sessionEffortOverrides, setSessionEffortOverrides] = useState<
-    Record<string, { value: EffortLevel | null; pending: boolean }>
+    Record<string, { value: string | null; pending: boolean }>
   >({});
   // Serializes an optimistic effort pick with its response: a slower earlier
   // request must not overwrite a newer click (or another window's write).
@@ -1093,6 +1278,9 @@ export default function App() {
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
+  /** Why the model/command fetch failed, so an empty picker can say it. */
+  const [capabilitiesError, setCapabilitiesError] = useState<string | null>(null);
+  const [capabilitiesLoading, setCapabilitiesLoading] = useState(false);
   const [refreshingModels, setRefreshingModels] = useState(false);
   const [rsbIntent, setRsbIntent] = useState<{
     kind: RsbTabKind;
@@ -1263,6 +1451,18 @@ export default function App() {
     return () => window.removeEventListener('storage', onStorage);
   }, []);
   const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  // A Codex section restored from history, or left behind when the runtime
+  // disappeared, is not a page on this machine. Converge the state so the
+  // detail shell, the tab bar and the back gesture all read the same answer.
+  const codexSettingsUnavailable =
+    mobileSettingsPage === 'codex' && backends !== null && !hasAvailableBackend(backends, 'codex');
+  useEffect(() => {
+    if (!codexSettingsUnavailable) return;
+    setMobileSettingsPage(null);
+    if (settingsTab === 'codex') setSettingsTab('general');
+  }, [codexSettingsUnavailable, settingsTab]);
+  /** The settings section the shell should treat as pushed, if any. */
+  const effectiveMobileSettingsPage = codexSettingsUnavailable ? null : mobileSettingsPage;
   const [settingsRevision, setSettingsRevision] = useState(0);
   /** Bumped when a paired device appeared, left, or changed its name. */
   const [devicesRevision, setDevicesRevision] = useState(0);
@@ -1304,7 +1504,20 @@ export default function App() {
     setRevealedMessage(null);
   }, [activeSessionId]);
 
-  const sessionsData = useSessionsData(activeSessionId);
+  /**
+   * Whether the reader follows the newest row. The transcript hook reads it to
+   * bound the loaded window: trimming the oldest rows is only safe while they
+   * are far above the viewport.
+   */
+  const stickRef = useRef(true);
+  /**
+   * Rows the active session's runs still own, built only when the window is
+   * actually trimmed. `useSessionsData` reads this ref when it bounds the
+   * window: trimming a live row would make the renderer put it back at the end
+   * of its turn instead of where it belongs.
+   */
+  const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
+  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef);
   // The popstate handler registered below outlives preference updates, so the
   // last-picked fallback must come from a ref that every render refreshes.
   const preferencesSnapshotRef = useRef(sessionsData.preferences);
@@ -1393,6 +1606,13 @@ export default function App() {
   const appearance = useAppearance(sessionsData.deviceDefaults?.appearance);
   useDesktopTitleBar(appearance.appearance, appearance.resolved);
   const [runsState, dispatch] = useReducer(runsReducer, emptyRuns);
+  // Dropping a run releases the rows it pinned to the window; trim now rather
+  // than waiting for the next delta, which an idle window may never receive.
+  useEffect(() => {
+    sessionsData.trimWindow();
+    // `trimWindow` reads the run state through `liveRowIdsRef`; the state itself
+    // changing is the only signal that a run was released.
+  }, [runsState]);
 
   // Mode choices made here that the transcript has not confirmed yet. Keyed by
   // session so an unsent plan/goal pick survives switching conversations; the
@@ -1429,7 +1649,7 @@ export default function App() {
     view === 'chat'
       ? !mobileChatOpen
       : view === 'settings'
-        ? mobileSettingsPage === null
+        ? effectiveMobileSettingsPage === null
         : view === 'costs' || view === 'extensions';
   const mobileRootActiveRef = useRef(mobileRootActive);
   mobileRootActiveRef.current = mobileRootActive;
@@ -1462,7 +1682,6 @@ export default function App() {
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatPaneInnerRef = useRef<HTMLDivElement | null>(null);
   const chatDockRef = useRef<HTMLDivElement | null>(null);
-  const stickRef = useRef(true);
   /**
    * The row the reader left the tail at, and the rows shown when it was taken.
    * `stopFollowing` records it; the count is always derived from the current
@@ -2151,9 +2370,6 @@ export default function App() {
       clearDraft();
       draftRef.current = null;
       setDraftRunId(null);
-      // The draft became a conversation: the next draft starts with the
-      // configured default rather than this pick.
-      saveDraftSystemPromptId(undefined);
       layoutState.adoptDraftLayout(sessionId);
       adoptDraftTerminals(sessionId);
       activeSessionRef.current = sessionId;
@@ -2258,11 +2474,27 @@ export default function App() {
     },
     [displayPreferences],
   );
-  /** The project a fresh conversation should start in. */
+  /**
+   * Restore points only resolve a draft against a complete project list: a
+   * partial scan may simply not have reached the remembered project yet, and
+   * treating that as "deleted" would move the draft and overwrite the memory.
+   */
+  const listReady = !sessionsData.loading && !sessionsData.indexBuilding;
+  const listReadyRef = useRef(listReady);
+  listReadyRef.current = listReady;
+  const restoredDraftTarget = useCallback(
+    (raw: string | null): NewChatTarget =>
+      listReadyRef.current ? resolveNewChatTarget(projectsSnapshotRef.current, raw) : { path: raw ?? '' },
+    [],
+  );
+  /**
+   * Where a fresh conversation should start: the directory the last draft used,
+   * not the cwd of whichever conversation is on screen. Browsing a worktree
+   * conversation must not drag the next draft into it.
+   */
   const newChatProjectPath = useCallback(
-    (): { path: string; fallbackSource?: string } =>
-      resolveNewChatTarget(sessionsData.projects, activeProjectRef.current),
-    [sessionsData.projects],
+    (): NewChatTarget => restoredDraftTarget(loadNewChatProjectPath()),
+    [restoredDraftTarget],
   );
   const mergeProject = useCallback((source: { path: string; name: string }) => {
     setMergeSource(source);
@@ -2610,10 +2842,11 @@ export default function App() {
   );
 
   const saveDefaultSystemPrompt = useCallback(
-    (id: string) => {
-      // Account-wide: every device starts new conversations the same way.
+    (backend: AgentBackend, id: string) => {
+      // Account-wide: every device starts new conversations of this runtime the
+      // same way. Other backends keep their own key.
       void api
-        .savePreferences({ defaultSystemPromptIdsPatch: { 'claude-code': id } })
+        .savePreferences({ defaultSystemPromptIdsPatch: { [backend]: id } })
         .then((saved) => sessionsData.applyServerPreferences(saved))
         .catch((error: unknown) => {
           setToast(error instanceof Error ? error.message : t`保存默认提示词失败`);
@@ -2758,6 +2991,13 @@ export default function App() {
   }, [activeSessionId, sessionsData.sessions, sessionsData.detail]);
   sessionTitleRef.current = sessionSummary?.title ?? '';
 
+  /**
+   * Whose capabilities the pickers should read: an open conversation keeps the
+   * runtime it was created with, a draft uses the one it will start on. Until a
+   * just-promoted session's summary lands, the draft's pick is still its own.
+   */
+  const capabilitiesBackend: AgentBackend = capabilitiesBackendFor(sessionSummary, draftBackend);
+
   const draftRun = draftRunId ? (runsState.runs[draftRunId] ?? null) : null;
   const viewRun = activeSessionId ? runForSession(runsState, activeSessionId) : draftRun;
   // Between promotion and the first transcript read there is no summary yet.
@@ -2774,10 +3014,30 @@ export default function App() {
   // as soon as the reader picks a conversation; the scroller keeps the old
   // rows until the new detail lands.
   detailIdRef.current = detail?.summary.id ?? null;
+  // A run that ended while its session was in the background never reached the
+  // turn_end fold. Once its transcript is open, fold the client-only notices
+  // and release it, so the server dropping its snapshot cannot erase them.
+  useEffect(() => {
+    if (!detail || detail.summary.id !== activeSessionId) return;
+    const transcript = new Set(detail.items.map((item) => item.id));
+    for (const runId of runsState.order) {
+      const run = runsState.runs[runId];
+      if (!run || run.sessionId !== activeSessionId || !run.ended || run.error) continue;
+      if (!run.items.some((item) => isLocalRow(item))) continue;
+      const last = lastServerRow(run.items);
+      if (!last || !transcript.has(last.id)) continue;
+      sessionsData.keepRunNotices(activeSessionId, run.items);
+      dispatch({ type: 'drop-run', runId });
+    }
+  }, [activeSessionId, detail, runsState, sessionsData.keepRunNotices]);
   // The run knows what the CLI reported live; the transcript knows what an
   // earlier read (or another app) recorded. Keep both: a finished task must
   // survive `turn_end`, and a stale terminal row must not hide a resumed run.
   const sessionTasks = useMemo(() => mergeTasks(viewRun?.tasks, detail?.tasks), [viewRun?.tasks, detail?.tasks]);
+  // The detail read says tasks came from a previous process because the
+  // runtime could not be asked. A live run in this window is fresher than that
+  // read, so its presence already clears the warning.
+  const tasksStale = detail?.tasksStale === true && !(viewRun && !viewRun.ended);
   // An external session has no `subagent_event` stream: the task snapshot is
   // the first thing that says a new agent exists. Pull the list once per id
   // the list does not know yet.
@@ -2819,12 +3079,14 @@ export default function App() {
     const lastPicked = resolveLastPicked(sessionsData.preferences);
     if (!activeSessionId) {
       // Until preferences arrive a fresh chat still falls back to `auto` rather
-      // than inheriting the mode of the conversation we just left.
-      const key = `draft:${activeProjectPath ?? ''}|${lastPicked}`;
+      // than inheriting the mode of the conversation we just left. A runtime
+      // that does not run `auto` starts from the nearest mode it accepts.
+      const permissionMode = resolvePermissionMode(backends, draftBackend, lastPicked);
+      const key = `draft:${activeProjectPath ?? ''}|${lastPicked}|${draftBackend}|${permissionMode}`;
       if (modeSyncRef.current === key) return;
       modeSyncRef.current = key;
       setChatMode('normal');
-      setPermissionMode(lastPicked);
+      setPermissionMode(permissionMode);
       return;
     }
     const summary =
@@ -2839,22 +3101,24 @@ export default function App() {
       null;
     const planBase =
       live?.planBaseMode ?? summary?.planBaseMode ?? runForSession(runsState, activeSessionId)?.planBaseMode ?? null;
-    const key = `${activeSessionId}|${recorded ?? `fallback:${lastPicked}`}|${planBase ?? ''}`;
+    const backend = capabilitiesBackend;
+    const pick = localModesRef.current[activeSessionId];
+    const picked = pick && pick.recorded === recorded ? pick.modes : null;
+    // A mode recorded by another runtime (a stale merged record) is not a pick
+    // this runtime can run; the composer must not show a value the server
+    // rejects.
+    const next: ConversationModes = picked ?? modesFromRecorded(recorded, planBase, lastPicked);
+    const permissionMode = resolvePermissionMode(backends, backend, next.permissionMode);
+    const key = `${activeSessionId}|${recorded ?? `fallback:${lastPicked}`}|${planBase ?? ''}|${backend}|${permissionMode}`;
     if (modeSyncRef.current === key) return;
     modeSyncRef.current = key;
     modeSourceRef.current = { sessionId: activeSessionId, recorded };
-    const pick = localModesRef.current[activeSessionId];
-    let next: ConversationModes;
-    if (pick && pick.recorded === recorded) {
-      // Nothing the session recorded has moved since the pick was made.
-      next = pick.modes;
-    } else {
+    if (!picked && pick) {
       // The server or a run from another client moved on; it wins.
-      if (pick) delete localModesRef.current[activeSessionId];
-      next = modesFromRecorded(recorded, planBase, lastPicked);
+      delete localModesRef.current[activeSessionId];
     }
     setChatMode(next.chatMode);
-    setPermissionMode(next.permissionMode);
+    setPermissionMode(permissionMode);
   }, [
     activeSessionId,
     activeProjectPath,
@@ -2862,6 +3126,9 @@ export default function App() {
     sessionsData.sessions,
     sessionsData.detail,
     runsState,
+    backends,
+    draftBackend,
+    capabilitiesBackend,
   ]);
 
   const hasLiveContext = focusSessionId !== null && Object.hasOwn(runsState.contexts, focusSessionId);
@@ -2871,20 +3138,39 @@ export default function App() {
       : (detail?.summary.context ?? null)
     : null;
 
+  // The fetch for the previous runtime may still be on screen for one paint
+  // after the session changes; its rows must never stand in for another's.
+  const currentCapabilities =
+    capabilities && backendOf(capabilities.backend) === capabilitiesBackend ? capabilities : null;
+
   const models = useMemo(() => {
     if (!cwd) return [];
-    const live = runsState.models[cwd];
+    // A model belongs to the runtime that listed it; the same directory has
+    // one cached list per backend and none may stand in for another.
+    const live = runsState.models[capabilityKey(capabilitiesBackend, cwd)];
     if (live && live.length > 0) return live;
-    return capabilities?.models ?? live ?? [];
-  }, [cwd, runsState.models, capabilities]);
+    return currentCapabilities?.models ?? live ?? [];
+  }, [cwd, runsState.models, currentCapabilities, capabilitiesBackend]);
 
   const commands = useMemo(() => {
     if (!cwd) return [];
-    const live = runsState.commands[cwd];
+    const live = runsState.commands[capabilityKey(capabilitiesBackend, cwd)];
     if (live && live.length > 0) return live;
-    return capabilities?.commands ?? live ?? [];
-  }, [cwd, runsState.commands, capabilities]);
+    return currentCapabilities?.commands ?? live ?? [];
+  }, [cwd, runsState.commands, currentCapabilities, capabilitiesBackend]);
 
+  // Skills arrive with the capability projection (the runtime handshake for
+  // Claude, the service inventory for Codex); the palette merges them with
+  // commands and the command registry without owning a second list.
+  const skills = useMemo(() => currentCapabilities?.skills ?? [], [currentCapabilities]);
+
+  // Account memory is per runtime and holds the intent of the last created
+  // conversation. A value the runtime no longer offers is not sent: the model
+  // falls back to the account default, the effort to the model's declared
+  // default, then to no explicit choice.
+  const remembered = resolveDraftSelection(sessionsData.preferences, capabilitiesBackend, models);
+  const rememberedModel = remembered.model;
+  const rememberedEffort = remembered.effort;
   const selectedModel = activeSessionId
     ? Object.hasOwn(sessionModelOverrides, activeSessionId)
       ? sessionModelOverrides[activeSessionId]
@@ -2892,10 +3178,10 @@ export default function App() {
         ? (sessionSummary.preferredModel ?? null)
         : draftModel !== undefined
           ? draftModel
-          : (sessionsData.preferences?.lastModel ?? null)
+          : rememberedModel
     : draftModel !== undefined
       ? draftModel
-      : (sessionsData.preferences?.lastModel ?? null);
+      : rememberedModel;
   const effectiveModel = viewRun?.model ?? sessionSummary?.model ?? null;
   const selectedEffort = activeSessionId
     ? Object.hasOwn(sessionEffortOverrides, activeSessionId)
@@ -2904,13 +3190,10 @@ export default function App() {
         ? (sessionSummary.preferredEffort ?? null)
         : draftEffort !== undefined
           ? draftEffort
-          : (sessionsData.preferences?.lastEffort ?? null)
+          : rememberedEffort
     : draftEffort !== undefined
       ? draftEffort
-      : (sessionsData.preferences?.lastEffort ?? null);
-  // `null` is a real applied value (the model sends no effort parameter), so
-  // it must not fall through to the preference; only `undefined` means unknown.
-  const effectiveEffort = viewRun?.effort !== undefined ? viewRun.effort : sessionSummary?.effort;
+      : rememberedEffort;
 
   const refreshSystemPrompts = useCallback(async () => {
     const seq = ++systemPromptsSeqRef.current;
@@ -2928,23 +3211,38 @@ export default function App() {
     void refreshSystemPrompts();
   }, [refreshSystemPrompts]);
 
-  // The configured default. A user default that is not in the library means
-  // the store is corrupt (deletion of the default is refused), so the builtin
-  // preset is the only safe fallback.
-  const defaultSystemPromptForDraft = useCallback((): string => {
-    const configured = sessionsData.preferences?.defaultSystemPromptIds?.['claude-code'];
-    if (!configured) return 'claude_code';
-    if (configured === 'claude_code' || configured === 'none') return configured;
-    return systemPrompts?.prompts.some((prompt) => prompt.id === configured) ? configured : 'claude_code';
-  }, [sessionsData.preferences, systemPrompts]);
+  // The configured default for one runtime. A user default that is not in the
+  // library means the store is corrupt (deletion of the default is refused),
+  // so that runtime's builtin is the only safe fallback.
+  const defaultSystemPromptFor = useCallback(
+    (backend: AgentBackend): string => {
+      const configured = sessionsData.preferences?.defaultSystemPromptIds?.[backend];
+      if (!configured) return builtinPromptId(backends, backend);
+      if (builtinPromptChoices(backends, backend).some((choice) => choice.id === configured)) return configured;
+      return systemPrompts?.prompts.some((prompt) => prompt.id === configured)
+        ? configured
+        : builtinPromptId(backends, backend);
+    },
+    [backends, sessionsData.preferences, systemPrompts],
+  );
 
   // Only an explicit pick is stored; otherwise the draft follows the account
   // default live. A settings change therefore reaches the current draft
   // without a reload, and a send without a pick lets the server resolve the
   // default when the run starts.
+  //
+  // The pick must also belong to the runtime this draft starts on: the server
+  // validates `(id, backend)`, so Claude's `claude_code` sent to Codex (or
+  // Codex's `runtime_default` sent to Claude Code) fails the run. Custom
+  // prompts are text and stay valid; an inapplicable builtin is simply not
+  // sent.
+  const draftPromptPick =
+    draftSystemPromptPick && promptAppliesToBackend(draftSystemPromptPick, draftBackend, backends)
+      ? draftSystemPromptPick
+      : undefined;
   const defaultDraftSystemPromptId =
-    sessionsData.preferences && systemPrompts ? defaultSystemPromptForDraft() : undefined;
-  const draftSystemPromptId = draftSystemPromptPick ?? defaultDraftSystemPromptId;
+    sessionsData.preferences && systemPrompts && backends ? defaultSystemPromptFor(draftBackend) : undefined;
+  const draftSystemPromptId = draftPromptPick ?? defaultDraftSystemPromptId;
 
   // A corrupted library cannot offer the configured user prompt, so the
   // configured default falls back to Claude Code's preset. Say so once; this
@@ -2954,11 +3252,11 @@ export default function App() {
     if (corruptPromptWarningShownRef.current) return;
     if (activeSessionId || !sessionsData.preferences || !systemPrompts) return;
     const configured = sessionsData.preferences.defaultSystemPromptIds?.['claude-code'];
-    if (configured && configured !== 'claude_code' && configured !== 'none' && systemPrompts.corrupt) {
+    if (configured && !isBuiltinPromptId(backends, configured) && systemPrompts.corrupt) {
       corruptPromptWarningShownRef.current = true;
-      setToast(t`提示词库已损坏，新会话默认已改用 Claude Code 默认提示词`);
+      setToast(t`提示词库已损坏，新会话已改用内置默认提示词`);
     }
-  }, [activeSessionId, sessionsData.preferences, systemPrompts, setToast]);
+  }, [activeSessionId, backends, sessionsData.preferences, systemPrompts, setToast]);
 
   const selectedSystemPrompt: SessionPromptSummary | undefined = activeSessionId
     ? sessionSummary?.systemPrompt
@@ -2968,18 +3266,37 @@ export default function App() {
           kind: 'preset',
         })
       : undefined;
+  // A created conversation may predate prompt bindings, or be an external
+  // session Hermit never bound. The row still tells what is in effect: with no
+  // binding, later turns run on the runtime's own default.
+  const promptUnrecorded = Boolean(activeSessionId && sessionSummary && !sessionSummary.systemPrompt);
+  // A created conversation keeps the runtime it was started on. A draft uses
+  // the runtime it will start on, including while a promoted session's summary
+  // has not arrived yet.
+  const composerBackend: AgentBackend = capabilitiesBackend;
 
-  // Another window edited the library: a draft explicitly pointing at a prompt
-  // that no longer exists clears the pick and follows the configured default
-  // instead of failing the first run.
+  // A draft's explicit pick must stay valid for its runtime. Switching the
+  // draft backend, restoring a persisted pick, or another window's library
+  // edit can all leave a pick the server would reject; clear it instead of
+  // failing the first run. Builtins are checked against the backend first —
+  // this used to return early for them, which let a Codex pick survive into a
+  // Claude Code draft (and the reverse) across reloads.
   useEffect(() => {
-    if (!systemPrompts || activeSessionId || draftSystemPromptPick === undefined) return;
-    if (draftSystemPromptPick === 'claude_code' || draftSystemPromptPick === 'none') return;
+    if (activeSessionId || draftSystemPromptPick === undefined) return;
+    // Builtins are judged by the runtime's declaration; before `/api/backends`
+    // answers there is nothing to judge against, and clearing here would throw
+    // away a valid restored pick. The effect reruns when the list arrives.
+    if (!backends) return;
+    if (!promptAppliesToBackend(draftSystemPromptPick, draftBackend, backends)) {
+      setDraftSystemPromptPick(undefined);
+      return;
+    }
+    if (!systemPrompts) return;
+    if (isBuiltinPromptId(backends, draftSystemPromptPick)) return;
     if (systemPrompts.prompts.some((prompt) => prompt.id === draftSystemPromptPick)) return;
     setDraftSystemPromptPick(undefined);
-    saveDraftSystemPromptId(undefined);
     if (!systemPrompts.corrupt) setToast(t`原提示词已被删除，已改用默认提示词`);
-  }, [activeSessionId, draftSystemPromptPick, systemPrompts, setToast]);
+  }, [activeSessionId, backends, draftBackend, draftSystemPromptPick, systemPrompts, setToast]);
 
   // Drop the optimistic pick once the session summary echoes it, so another
   // window's later change is not pinned by this one.
@@ -3016,6 +3333,24 @@ export default function App() {
     // replacement prompt from the one it replaced.
     return mergeItems(base, live, { userDedupe: 'id' });
   }, [detail, viewRun, editAnchor, runsState, activeSessionId]);
+
+  // The rows `items` still merges live must not be trimmed: `mergeItems` appends
+  // what the window lacks, so a cut live row would move to the end of its turn.
+  // Built on demand — a set per streamed event would cost more than the trim.
+  liveRowIdsRef.current = () => {
+    const detailItems = detail?.items ?? [];
+    let live: Item[];
+    if (!editAnchor) {
+      live = viewRun?.items ?? [];
+    } else {
+      const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
+      live =
+        base !== detailItems
+          ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
+          : (viewRun?.items ?? []);
+    }
+    return new Set(live.map((item) => item.id));
+  };
 
   /**
    * Turn metadata by id. The transcript is authoritative once it has the row;
@@ -3418,6 +3753,11 @@ export default function App() {
   const externalHeld = Boolean(
     activeSessionId && !running && externalOwner && (sessionSummary?.held ?? sessionSummary?.running),
   );
+  const goalActivity = resolveSessionActivity({
+    hasRun: running,
+    paused,
+    external: externalOwner ? { running: sessionSummary?.running === true, held: sessionSummary?.held === true } : null,
+  });
   // Held, but not generating: an interactive CLI is blocked on the reader.
   // The turn stays live (and its fold must not close), yet "运行中" would be
   // wrong and the pending question cannot be answered here.
@@ -3570,43 +3910,163 @@ export default function App() {
     return project?.name || baseName(cwd);
   }, [sessionsData.projects, cwd]);
 
+  // Which runtimes this machine can start, and whether each CLI is installed.
+  // The picker only appears when there is a choice, so a single-runtime install
+  // looks exactly as before.
+  //
+  // One failure must not hide Claude Code's entries for the rest of the page's
+  // life: the list stays null (unknown, read as the Claude Code baseline) and
+  // the retry effects below ask again when the socket comes back, the network
+  // returns, or the page becomes visible. Those are one request per event, not
+  // a poll.
+  const backendsSeqRef = useRef(0);
+  const refreshBackends = useCallback(async () => {
+    const seq = ++backendsSeqRef.current;
+    try {
+      const result = await api.backends();
+      if (seq === backendsSeqRef.current) setBackends(result.backends);
+    } catch {
+      // An older server has no such route, or the request failed mid-start.
+      // Keep the list unknown rather than inventing a runtime; a later
+      // connection or visibility change tries again.
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshBackends();
+  }, [refreshBackends]);
+
+  // The draft prompt pick is per window now. Drop the key an older build
+  // persisted once, at startup; no other localStorage key is touched.
+  useEffect(() => {
+    try {
+      localStorage.removeItem(LEGACY_DRAFT_PROMPT_KEY);
+    } catch {
+      /* ignore */
+    }
+  }, []);
+
+  // The remembered runtime must still exist here: fall back to the first one
+  // this machine can actually start. The old runtime's model, effort and
+  // prompt pick do not carry over.
+  useEffect(() => {
+    if (!backends || backends.length === 0) return;
+    if (backends.some((info) => info.backend === draftBackend && info.available)) return;
+    const fallback = backends.find((info) => info.available);
+    if (!fallback) return;
+    setDraftBackend(fallback.backend);
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    setDraftSystemPromptPick(undefined);
+  }, [backends, draftBackend]);
+
+  // On load the draft starts on the account's last created runtime. This runs
+  // once, when both answers are in; later drafts are seeded by `applyNewChat`,
+  // and an explicit pick in this window always wins.
+  useEffect(() => {
+    if (draftBackendSeededRef.current || draftBackendPickedRef.current) return;
+    if (!sessionsData.preferences || !backends || backends.length === 0) return;
+    if (activeSessionRef.current) return;
+    draftBackendSeededRef.current = true;
+    const next = resolveDraftBackend(sessionsData.preferences, backends);
+    if (next === draftBackend) return;
+    setDraftBackend(next);
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    setDraftSystemPromptPick(undefined);
+  }, [backends, draftBackend, sessionsData.preferences]);
+
   useEffect(() => {
     if (!cwd) {
       setCapabilities(null);
+      setCapabilitiesError(null);
+      setCapabilitiesLoading(false);
       return;
     }
     let cancelled = false;
     setCapabilities(null);
+    setCapabilitiesError(null);
+    setCapabilitiesLoading(true);
     void api
-      .capabilities(cwd, { warm: true })
+      .capabilities(cwd, capabilitiesBackend, { warm: true })
       .then((result) => {
-        if (!cancelled) setCapabilities(result);
+        if (cancelled) return;
+        setCapabilities(result);
+        setCapabilitiesError(null);
+        setCapabilitiesLoading(false);
       })
-      .catch(() => {
-        if (!cancelled) setCapabilities(null);
+      .catch((error: unknown) => {
+        if (cancelled) return;
+        setCapabilities(null);
+        setCapabilitiesError(error instanceof Error ? error.message : String(error));
+        setCapabilitiesLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [cwd]);
+  }, [cwd, capabilitiesBackend]);
 
   useEffect(() => {
-    if (sessionsData.loading) return;
+    // A partial scan omits rows it has not reached yet; treating those as gone
+    // would rewrite the draft to another project before the user acts.
+    if (sessionsData.loading || sessionsData.indexBuilding) return;
     // A project whose folder is gone can still be browsed for its history,
     // but it must not become the default for a new conversation.
-    const firstUsable = sessionsData.projects.find((project) => project.exists !== false);
     if (!activeProjectPath) {
-      if (firstUsable) setActiveProjectPath(firstUsable.path);
+      // With no conversation on screen the draft belongs where the last draft
+      // started; a fresh window must not inherit whichever project sorts first.
+      const remembered = activeSessionId ? null : loadNewChatProjectPath();
+      const target = resolveNewChatTarget(sessionsData.projects, remembered);
+      if (!target.path) {
+        setNewChatFallback(null);
+        return;
+      }
+      setActiveProjectPath(target.path);
+      if (!activeSessionId) {
+        setNewChatFallback(target.fallback ?? null);
+        // Only a real fallback moves the memory. With no remembered path the
+        // resolver just picks the first project, which is not the user's choice.
+        if (target.fallback) saveNewChatProjectPath(target.path);
+      }
       return;
     }
-    if (!projectForPath(sessionsData.projects, activeProjectPath)) {
-      if (firstUsable) setActiveProjectPath(firstUsable.path);
+    const project = projectForPath(sessionsData.projects, activeProjectPath);
+    if (!project) {
+      // The remembered project disappeared from the list; move the draft to a
+      // surviving one instead of opening it in a directory nothing describes.
+      const target = resolveNewChatTarget(sessionsData.projects, activeProjectPath);
+      if (target.path === activeProjectPath) return;
+      setActiveProjectPath(target.path || null);
+      if (!activeSessionId) {
+        setNewChatFallback(target.path ? (target.fallback ?? null) : null);
+        // The draft moved; remember where it actually landed so the next draft
+        // does not fall back (and warn) a second time.
+        if (target.path) saveNewChatProjectPath(target.path);
+      }
+      return;
     }
-  }, [sessionsData.loading, sessionsData.projects, activeProjectPath]);
+    // A restored draft can still name a worktree (or another member spelling)
+    // whose directory has since been deleted. Never rewrite a live
+    // conversation's cwd; only the new-chat target may fall back.
+    if (activeSessionId) return;
+    const unusable =
+      project.exists === false ||
+      (activeProjectPath !== project.path && project.missingPaths?.includes(activeProjectPath));
+    if (!unusable) return;
+    const target = resolveNewChatTarget(sessionsData.projects, activeProjectPath);
+    if (target.path !== activeProjectPath) {
+      setActiveProjectPath(target.path || null);
+      setNewChatFallback(target.path ? (target.fallback ?? null) : null);
+      if (target.path) saveNewChatProjectPath(target.path);
+    }
+  }, [sessionsData.loading, sessionsData.indexBuilding, sessionsData.projects, activeProjectPath, activeSessionId]);
 
   useEffect(() => {
     const summary = detail?.summary;
     if (!summary) return;
+    // A detail that arrives after the reader left its conversation must not
+    // drag the current draft (or the next one) back to that cwd.
+    if (summary.id !== activeSessionRef.current) return;
     if (summary.projectPath !== activeProjectRef.current) {
       setActiveProjectPath(summary.projectPath);
     }
@@ -3631,7 +4091,6 @@ export default function App() {
       activeSessionRef.current = null;
       setActiveSessionId(null);
       setDraftSystemPromptPick(undefined);
-      saveDraftSystemPromptId(undefined);
       setToast(t`会话不存在或已被删除`);
     } else {
       setToast(t`会话暂时无法加载，请稍后重试`);
@@ -3736,6 +4195,73 @@ export default function App() {
     setAttentionBadge(attentionCount);
   }, [attentionCount]);
 
+  /**
+   * Clear the composer state a sent message carried. The caller passes the
+   * session id the message was sent to: while a queued message settles, the
+   * user may already have switched conversations, and the draft that belongs
+   * to the old session is the one to clear.
+   */
+  const settleDraftAfterSend = (sessionId: string | null, compactTurn: boolean, images: ImageRef[]) => {
+    const keptImages = compactTurn && images.length > 0;
+    if (keptImages) {
+      // An images-only draft remains; the sync effect persists it for an
+      // open session, and a new draft has no run-bound effect to do that.
+      if (!sessionId) saveDraft({ text: '', images });
+    } else {
+      setImages([]);
+      if (sessionId) {
+        clearComposerDraft(sessionId);
+        syncDraftPresence(sessionId);
+      } else {
+        clearDraft();
+      }
+    }
+    composerDirtyRef.current = keptImages;
+  };
+
+  /**
+   * Re-read the project's capabilities after another window or the CLI wrote
+   * settings. Only the project still on screen takes the result; the old list
+   * stays usable when the request fails and the next run's init retries.
+   */
+  const refreshCapabilities = (project: string) => {
+    void api
+      .capabilities(project, capabilitiesBackend, { warm: true, refresh: true })
+      .then((result) => {
+        if (activeProjectRef.current === project) setCapabilities(result);
+      })
+      .catch(() => {});
+  };
+
+  /**
+   * What the socket handler needs to decide and word a notification. Reads
+   * only refs, so a memoized handler keeps working from an older render.
+   */
+  const notificationContext = (sessionId: string | null) => {
+    const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
+    const title = known?.title || (sessionId ? 'Hermit' : sessionTitleRef.current) || 'Hermit';
+    const prefs = devicePrefsRef.current.values.notifications;
+    const { hidden, away } = notificationGate({
+      sessionId,
+      activeSessionId: activeSessionRef.current,
+      view: viewRef.current,
+      transcriptVisible: transcriptVisibleRef.current,
+      documentHidden: document.visibilityState === 'hidden',
+      windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
+    });
+    // Another window may already be reading this conversation; this window
+    // being away is not the same as the application being away.
+    const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
+    return { title, prefs, hidden, awayGlobal };
+  };
+
+  /**
+   * A wheel or touch gesture pulling earlier rows into view. A reader still
+   * following the tail is not reading history; the short-page fill owns that.
+   */
+  const shouldRequestOlderOnGesture = (element: HTMLElement) =>
+    !stickRef.current && nearOlderEdge(viewportMetrics(element)) && !pendingBottomRef.current && !restoreRef.current;
+
   const sendChat = useCallback(
     (text: string, options?: SendChatOptions) => {
       const trimmed = text.trim();
@@ -3750,6 +4276,10 @@ export default function App() {
         setToast(t`先选择一个项目`);
         return false;
       }
+      // The first turn fixes where this draft really runs (a restored draft can
+      // name a worktree); later drafts remember that directory, not the
+      // conversation the reader happened to open.
+      if (!sessionId) saveNewChatProjectPath(projectPath);
       if (trimmed === '/branch' || trimmed.startsWith('/branch ')) {
         if (!sessionId) {
           setToast(t`先打开一个会话再分叉`);
@@ -3758,10 +4288,7 @@ export default function App() {
         const title = trimmed.replace(/^\/branch\s*/, '').trim();
         if (!options?.preserveInput) {
           setInput('');
-          setImages([]);
-          clearComposerDraft(sessionId);
-          syncDraftPresence(sessionId);
-          composerDirtyRef.current = false;
+          settleDraftAfterSend(sessionId, false, []);
         }
         forkRef.current(title || undefined);
         return true;
@@ -3775,21 +4302,28 @@ export default function App() {
       // the live echo reuses it as the turn id, and the optimistic bubble below
       // is the same item.
       const turnUuid = uid();
-      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      // After a client-side plan handoff the server already resolved the exit
+      // target; this turn is an ordinary one even if `chatMode` has not yet
+      // re-rendered to `normal`.
+      const planTurn = chatMode === 'plan' && !options?.afterPlanExit;
+      const effectiveMode: PermissionMode = planTurn ? 'plan' : permissionMode;
       const model = selectedModel ?? undefined;
       const sent = sendRef.current({
         type: 'run',
         runId,
         sessionId,
+        // A draft picks its runtime here; an existing session keeps the one it
+        // was created with, so the field is never sent for it.
+        ...(sessionId ? {} : { backend: draftBackend }),
         cwd: projectPath,
         text: trimmed,
         uuid: turnUuid,
         permissionMode: effectiveMode,
-        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(planTurn ? { planBaseMode: permissionMode } : {}),
         ...(attachments.length > 0 ? { images: attachments.map((image) => image.id) } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
-        ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+        ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
       if (!sent) {
         setToast(t`连接已断开，正在重连，输入已保留`);
@@ -3804,7 +4338,7 @@ export default function App() {
         text: trimmed,
         images: attachments,
         permissionMode: effectiveMode,
-        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(planTurn ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
       });
@@ -3816,21 +4350,7 @@ export default function App() {
       if (!options?.preserveInput) {
         setInput('');
         // A compact turn carried no attachments, so the draft keeps its images.
-        const keptImages = compactTurn && images.length > 0;
-        if (keptImages) {
-          // An images-only draft remains; the sync effect persists it for an
-          // open session, and a new draft has no run-bound effect to do that.
-          if (!sessionId) saveDraft({ text: '', images });
-        } else {
-          setImages([]);
-          if (sessionId) {
-            clearComposerDraft(sessionId);
-            syncDraftPresence(sessionId);
-          } else {
-            clearDraft();
-          }
-        }
-        composerDirtyRef.current = keptImages;
+        settleDraftAfterSend(sessionId, compactTurn, images);
       }
       return true;
     },
@@ -3839,10 +4359,12 @@ export default function App() {
       permissionMode,
       selectedModel,
       selectedEffort,
+      draftBackend,
       images,
-      // Only an explicit pick rides with the send; without one the server
-      // resolves the current new-conversation default when the run starts.
-      draftSystemPromptPick,
+      // Only an explicit pick that belongs to this runtime rides with the
+      // send; without one the server resolves the current new-conversation
+      // default when the run starts.
+      draftPromptPick,
       syncDraftPresence,
       followBottomIntent,
     ],
@@ -3942,6 +4464,20 @@ export default function App() {
     dispatch({ type: 'events', messages });
   }, []);
 
+  /**
+   * Wake the approval waiting on `exit_plan`. The server answers a success
+   * with `session_mode` and a failure with a session-scoped error; either one
+   * settles the wait, so the card never sticks on its loading state.
+   */
+  const settlePlanExit = useCallback((sessionId: string, error?: Error) => {
+    const waiter = planExitWaiters.current.get(sessionId);
+    if (!waiter) return;
+    planExitWaiters.current.delete(sessionId);
+    window.clearTimeout(waiter.timer);
+    if (error) waiter.reject(error);
+    else waiter.resolve();
+  }, []);
+
   const handleServerMessage = useCallback(
     (message: ServerMsg) => {
       // Stream deltas are the only per-token traffic. Fold one frame window
@@ -3995,6 +4531,18 @@ export default function App() {
         setSystemPrompts({ backend: 'claude-code', prompts: message.prompts });
         return;
       }
+      if (message.type === 'extensions_changed') {
+        // A runtime wrote extension or settings state through Hermit. The
+        // window that made the write already applied the response; every
+        // other window refetches the settings page and extension container.
+        if (message.origin === clientId) return;
+        setSettingsRevision((value) => value + 1);
+        const project = activeProjectRef.current;
+        if (project && message.backend === capabilitiesBackend) {
+          refreshCapabilities(project);
+        }
+        return;
+      }
       if (message.type === 'claude_settings_changed') {
         // A settings file can add, remove or rename models without a turn, and
         // CLI-facing editors write it outside Hermit. Re-read the
@@ -4003,14 +4551,7 @@ export default function App() {
         const project = activeProjectRef.current;
         const affectsModels = message.scope === 'user' || (message.cwd !== null && message.cwd === project);
         if (project && affectsModels) {
-          void api
-            .capabilities(project, { warm: true, refresh: true })
-            .then((result) => {
-              if (activeProjectRef.current === project) setCapabilities(result);
-            })
-            .catch(() => {
-              // The old list stays usable; the next run's init retries.
-            });
+          refreshCapabilities(project);
         }
         // Another tab (or the CLI-facing editor) wrote a settings file; the
         // settings page refetches the merged view instead of polling. This tab's
@@ -4066,6 +4607,8 @@ export default function App() {
           planBaseMode: message.planBaseMode ?? null,
         });
         dispatch({ type: 'event', message });
+        // A plan handoff left plan mode; the stored target is now authoritative.
+        if (message.permissionMode !== 'plan') settlePlanExit(message.sessionId);
         return;
       }
       if (message.type === 'sessions_changed') {
@@ -4088,7 +4631,6 @@ export default function App() {
           activeSessionRef.current = null;
           setActiveSessionId(null);
           setDraftSystemPromptPick(undefined);
-          saveDraftSystemPromptId(undefined);
           setToast(t`当前会话已被删除`);
         }
         void sessionsData.refreshList();
@@ -4170,7 +4712,7 @@ export default function App() {
         const sessionId = message.sessionId;
         if (invisibleIdsRef.current.has(sessionId)) return;
         const known = sessionsRef.current.find((session) => session.id === sessionId);
-        const title = known?.title || 'Claude Code';
+        const title = known?.title || 'Hermit';
         const prefs = devicePrefsRef.current.values.notifications;
         const { hidden, away } = notificationGate({
           sessionId,
@@ -4217,20 +4759,7 @@ export default function App() {
         }
         if (!message.aborted) {
           const sessionId = message.sessionId ?? undefined;
-          const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
-          const title = known?.title || (sessionId ? 'Claude Code' : sessionTitleRef.current) || 'Claude Code';
-          const prefs = devicePrefsRef.current.values.notifications;
-          const { hidden, away } = notificationGate({
-            sessionId: sessionId ?? null,
-            activeSessionId: activeSessionRef.current,
-            view: viewRef.current,
-            transcriptVisible: transcriptVisibleRef.current,
-            documentHidden: document.visibilityState === 'hidden',
-            windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
-          });
-          // Another window may already be reading this conversation; this
-          // window being away is not the same as the application being away.
-          const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
+          const { title, prefs, hidden, awayGlobal } = notificationContext(sessionId ?? null);
           if (message.error) {
             if (prefs?.errors ?? true) {
               notifyEvent({
@@ -4290,11 +4819,46 @@ export default function App() {
           window.setTimeout(() => {
             void sessionsData.refreshList();
             if (activeSessionRef.current === endedSessionId) {
-              if (answered) {
-                void sessionsData.reloadDetail(endedSessionId);
-              } else {
-                void sessionsData.refreshDetail();
-              }
+              const refresh = answered ? sessionsData.reloadDetail(endedSessionId) : sessionsData.refreshDetail();
+              // Once the transcript carries the run's last row, the run has
+              // nothing left to render; dropping it releases the turn's items
+              // instead of keeping every turn of a long-lived window in memory.
+              void refresh.then((next) => {
+                const runId = message.runId;
+                if (!runId || !next) return;
+                const run = runsRef.current.runs[runId];
+                if (!run) return;
+                // A failed turn's reason lives only on the run (`TurnMeta`):
+                // the transcript has no error field. Keep the run; it is
+                // cleared when the next turn ends or the page reconnects.
+                if (run.error) return;
+                // A turn may end on a client-only notice (a codex runtime
+                // row), so the gate is the last row the transcript writes.
+                const last = lastServerRow(run.items);
+                if (!last) return;
+                if (next.items.some((item) => item.id === last.id)) {
+                  // The transcript now carries this run's last row, so its turn
+                  // ids are final: if the live turn is still missing, a harness
+                  // failed to alias its runtime id and the turn rendered twice
+                  // until this refresh landed.
+                  let liveTurnId: string | undefined;
+                  for (let i = run.items.length - 1; i >= 0; i -= 1) {
+                    const item = run.items[i];
+                    if (item.kind === 'assistant' && item.turnId) {
+                      liveTurnId = item.turnId;
+                      break;
+                    }
+                  }
+                  if (isDevBuild && liveTurnId && !next.items.some((item) => item.turnId === liveTurnId)) {
+                    console.warn(`[turn-identity] ${endedSessionId} transcript is missing the live turn ${liveTurnId}`);
+                  }
+                  // Client-only notices have ids the server never writes; fold
+                  // them into the window before the run that carries them goes
+                  // away.
+                  sessionsData.keepRunNotices(endedSessionId, run.items);
+                  dispatch({ type: 'drop-run', runId });
+                }
+              });
             }
           }, 550);
         }
@@ -4320,6 +4884,11 @@ export default function App() {
         return;
       }
       if (message.type === 'error' && !message.runId) {
+        // An `exit_plan` failure is session-scoped: settle a waiting handoff
+        // with the same readable text the toast shows.
+        if (message.sessionId) {
+          settlePlanExit(message.sessionId, new Error(errorText(message.code, message.message, message.detail)));
+        }
         const actions = promptRepairActions(message.code, message.sessionId);
         setToast({
           message: errorText(message.code, message.message, message.detail),
@@ -4346,18 +4915,7 @@ export default function App() {
       ) {
         const run = runsRef.current.runs[message.runId];
         const sessionId = run?.sessionId ?? undefined;
-        const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
-        const title = known?.title || (sessionId ? 'Claude Code' : sessionTitleRef.current) || 'Claude Code';
-        const prefs = devicePrefsRef.current.values.notifications;
-        const { hidden, away } = notificationGate({
-          sessionId: sessionId ?? null,
-          activeSessionId: activeSessionRef.current,
-          view: viewRef.current,
-          transcriptVisible: transcriptVisibleRef.current,
-          documentHidden: document.visibilityState === 'hidden',
-          windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
-        });
-        const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
+        const { title, prefs, hidden, awayGlobal } = notificationContext(sessionId ?? null);
         if ((prefs?.needsReply ?? true) && awayGlobal) {
           const base = {
             kind: 'needs-reply' as const,
@@ -4410,6 +4968,8 @@ export default function App() {
       refreshSystemPrompts,
       promptRepairActions,
       flushBlockDeltas,
+      settlePlanExit,
+      capabilitiesBackend,
     ],
   );
 
@@ -4417,6 +4977,33 @@ export default function App() {
   // one, instead of reconnecting forever with a token that will never work.
   const socket = useSocket(handleServerMessage, () => sessionsData.setUnauthorized(true));
   sendRef.current = socket.send;
+
+  // `/api/backends` may fail while the server is still starting, and the first
+  // request is the only one that ever runs otherwise. The socket coming back
+  // is the cheapest signal that the server is now reachable; ask once more and
+  // let the sequence guard decide what lands. Never poll.
+  useEffect(() => {
+    if (!socket.connected || backends !== null) return;
+    void refreshBackends();
+  }, [socket.connected, backends, refreshBackends]);
+
+  // The same retry for the cases the socket does not change for: a network
+  // that returns while the socket stayed open, or a tab the user switched back
+  // to after the server finished booting. Subscribed only while the list is
+  // unknown, so an answered list adds no listeners.
+  useEffect(() => {
+    if (backends !== null) return;
+    const retry = () => void refreshBackends();
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') retry();
+    };
+    window.addEventListener('online', retry);
+    document.addEventListener('visibilitychange', onVisible);
+    return () => {
+      window.removeEventListener('online', retry);
+      document.removeEventListener('visibilitychange', onVisible);
+    };
+  }, [backends, refreshBackends]);
 
   // The phone app has no browser reload affordance. A toast offers the reload
   // while it is visible; the Settings refresh row carries the same state after
@@ -4895,7 +5482,6 @@ export default function App() {
   const clearAbandonedDraftPrompt = () => {
     if (!draftRef.current) return;
     setDraftSystemPromptPick(undefined);
-    saveDraftSystemPromptId(undefined);
   };
 
   const applySession = (session: SessionSummary) => {
@@ -5248,25 +5834,35 @@ export default function App() {
 
   const applyNewChat = (
     projectPath: string,
-    options: { restoreDraft?: boolean; updateUrl?: boolean; fallbackSource?: string } = {},
+    options: { restoreDraft?: boolean; updateUrl?: boolean; fallback?: NewChatFallback } = {},
   ) => {
-    if (!projectPath) {
-      setToast(t`先添加一个项目`);
-      return;
-    }
-    setNewChatFallbackSource(options.fallbackSource ?? null);
+    // No usable project is still a valid new-chat page: the picker asks for one,
+    // and the composer refuses to send until a directory exists.
+    const path = projectPath || null;
+    setNewChatFallback(path ? (options.fallback ?? null) : null);
     const previousId = activeSessionRef.current;
     if (previousId && composerDirtyRef.current) {
       persistSessionDraft(previousId, inputRef.current, imagesRef.current);
       syncDraftPresence(previousId);
     }
     const wasDraft = !activeSessionRef.current;
+    // A new draft starts from the account's remembered runtime; one already
+    // open keeps what the user picked in it. The model and effort are read
+    // from account memory while they stay undefined.
+    const memoryReady = Boolean(sessionsData.preferences) && Boolean(backends && backends.length > 0);
+    const nextBackend =
+      !wasDraft && memoryReady && backends ? resolveDraftBackend(sessionsData.preferences, backends) : draftBackend;
+    if (!wasDraft) {
+      setDraftBackend(nextBackend);
+      setDraftModel(undefined);
+      setDraftEffort(undefined);
+    }
     activeSessionRef.current = null;
-    activeProjectRef.current = projectPath;
+    activeProjectRef.current = path;
     draftRef.current = null;
     setDraftRunId(null);
     setActiveSessionId(null);
-    setActiveProjectPath(projectPath);
+    setActiveProjectPath(path);
     // A new conversation starts from the mode last picked in the UI, or `auto`
     // when nothing was ever picked; the mode of the session we just left must
     // not follow it here. Resolve it directly too: staying in a same-project
@@ -5274,15 +5870,15 @@ export default function App() {
     // again. The popstate handler calls this from an older render, which is why
     // the pick comes from a ref rather than this render's preferences.
     const lastPicked = resolveLastPicked(preferencesSnapshotRef.current);
-    modeSyncRef.current = `draft:${projectPath}|${lastPicked}`;
+    // The runtime this draft will start on may not run the remembered mode.
+    const permissionMode = resolvePermissionMode(backends, nextBackend, lastPicked);
+    modeSyncRef.current = `draft:${path ?? ''}|${lastPicked}|${nextBackend}|${permissionMode}`;
     setChatMode('normal');
-    setPermissionMode(lastPicked);
+    setPermissionMode(permissionMode);
     // The explicit prompt pick is per draft and never follows the previous
     // chat; without one the new draft follows the configured default live.
-    // Restoring the freeform draft also restores the pick saved with it.
+    setDraftSystemPromptPick(undefined);
     const restoreDraft = !wasDraft && options.restoreDraft !== false;
-    setDraftSystemPromptPick(restoreDraft ? loadDraftSystemPromptId() : undefined);
-    if (!restoreDraft) saveDraftSystemPromptId(undefined);
     if (restoreDraft) {
       const draft = loadDraft();
       setInput(draft.text);
@@ -5294,21 +5890,24 @@ export default function App() {
     if (options.updateUrl !== false) pushSessionPath(null);
   };
 
-  const newChat = (projectPath: string, fallbackSource?: string) => {
+  const newChat = (projectPath: string, fallback?: NewChatFallback) => {
     setView('chat');
     if (isMobile) setMobileChatOpen(true);
-    applyNewChat(projectPath, { fallbackSource });
+    // The next draft defaults to the directory this one actually got. A page
+    // with no usable project keeps the previous memory instead of erasing it.
+    if (projectPath) saveNewChatProjectPath(projectPath);
+    applyNewChat(projectPath, { fallback });
     // The draft is a page of its own in the conversation tab's trail, so 后退
     // returns to the conversation it was started from.
     if (!isMobile && projectPath) {
-      commitNavigation('chat', { sessionId: null, projectPath, fallbackSource });
+      commitNavigation('chat', { sessionId: null, projectPath, fallback });
     }
   };
 
   /** New conversation in the active project, keeping a merged source's real cwd. */
   const startNewChat = () => {
     const target = newChatProjectPath();
-    newChat(target.path, target.fallbackSource);
+    newChat(target.path, target.fallback);
   };
 
   /**
@@ -5318,15 +5917,20 @@ export default function App() {
   const applyChatNavigation = (state: ChatNavigationState) => {
     if (state.sessionId === null) {
       // A draft is restored in the project it was started from, not in
-      // whichever project the trail left active.
-      const target = resolveNewChatTarget(
-        projectsSnapshotRef.current,
-        state.projectPath ?? activeProjectRef.current ?? sessionsRef.current[0]?.projectPath ?? '',
+      // whichever project the trail left active. A trail entry without a
+      // project (recorded before this memory existed) follows the new-chat
+      // memory, never the conversation the trail happened to leave.
+      const target = restoredDraftTarget(
+        state.projectPath ??
+          loadNewChatProjectPath() ??
+          activeProjectRef.current ??
+          sessionsRef.current[0]?.projectPath ??
+          '',
       );
       applyNewChat(target.path, {
         restoreDraft: true,
         updateUrl: false,
-        fallbackSource: state.fallbackSource ?? target.fallbackSource,
+        fallback: state.fallback ?? target.fallback,
       });
       return;
     }
@@ -5351,7 +5955,7 @@ export default function App() {
     initNavigation('chat', {
       sessionId: activeSessionRef.current,
       projectPath: activeSessionRef.current === null ? (activeProjectRef.current ?? undefined) : undefined,
-      fallbackSource: activeSessionRef.current === null ? (newChatFallbackSourceRef.current ?? undefined) : undefined,
+      fallback: activeSessionRef.current === null ? (newChatFallbackRef.current ?? undefined) : undefined,
     });
   }, [isMobile]);
 
@@ -5366,7 +5970,7 @@ export default function App() {
     replaceNavigation('chat', {
       sessionId: activeSessionId,
       projectPath: activeSessionId === null ? (activeProjectRef.current ?? undefined) : undefined,
-      fallbackSource: activeSessionId === null ? (newChatFallbackSourceRef.current ?? undefined) : undefined,
+      fallback: activeSessionId === null ? (newChatFallbackRef.current ?? undefined) : undefined,
     });
   }, [activeSessionId, isMobile, activeProjectPath]);
 
@@ -5431,8 +6035,13 @@ export default function App() {
             shellView === 'settings'
               ? ((window.history.state as { mobileSettingsPage?: SettingsTab } | null)?.mobileSettingsPage ?? null)
               : null;
-          setMobileSettingsPage(page);
-          if (page) setSettingsTab(page);
+          // A section for a runtime this machine cannot start is not a page
+          // here; before the list arrives, restore optimistically and let the
+          // convergence effect settle it.
+          const reachable =
+            page !== 'codex' || backendsRef.current === null || hasAvailableBackend(backendsRef.current, 'codex');
+          setMobileSettingsPage(reachable ? page : null);
+          if (page) setSettingsTab(reachable ? page : 'general');
         }
         return;
       }
@@ -5453,7 +6062,7 @@ export default function App() {
               ? {
                   sessionId: null,
                   projectPath: activeProjectRef.current ?? undefined,
-                  fallbackSource: newChatFallbackSourceRef.current ?? undefined,
+                  fallback: newChatFallbackRef.current ?? undefined,
                 }
               : { sessionId: id },
           );
@@ -5472,19 +6081,19 @@ export default function App() {
           setMobileChatOpen(false);
           return;
         }
-        const target = resolveNewChatTarget(
-          projectsSnapshotRef.current,
-          activeProjectRef.current ?? sessionsRef.current[0]?.projectPath ?? '',
-        );
+        // The browser's own back/forward built this step; it carries no trail
+        // record. Restore the draft where the new-chat memory points, not in
+        // the conversation the history happened to leave.
+        const target = restoredDraftTarget(loadNewChatProjectPath());
         applyNewChat(target.path, {
           restoreDraft: true,
           updateUrl: false,
-          fallbackSource: target.fallbackSource,
+          fallback: target.fallback,
         });
         reconcileNavigation('chat', {
           sessionId: null,
           projectPath: target.path,
-          fallbackSource: target.fallbackSource,
+          fallback: target.fallback,
         });
         return;
       }
@@ -5829,7 +6438,10 @@ export default function App() {
         setToast(t`先打开一个会话`);
         return;
       }
-      if (!item.parentId) {
+      // The cut point: a runtime with a message chain resumes before the
+      // parent row, one that can only truncate by turn uses the turn id.
+      const parentId = item.parentId ?? item.editTurnId;
+      if (!parentId) {
         setToast(t`第一条消息没有可恢复的父链，不能修改`);
         return;
       }
@@ -5846,7 +6458,7 @@ export default function App() {
         uuid: turnUuid,
         permissionMode: effectiveMode,
         ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
-        resumeSessionAt: item.parentId,
+        resumeSessionAt: parentId,
         editFrom: item.id,
         ...(item.timestamp ? { editFromAt: item.timestamp } : {}),
         ...(images.length > 0 ? { images: images.map((image) => image.id) } : {}),
@@ -5934,7 +6546,7 @@ export default function App() {
         pendingBottomRef.current = true;
         setToast(
           result.systemPromptWarning === 'binding_write_failed'
-            ? t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原对话的提示词`
+            ? t`已创建分叉会话，但提示词绑定未写入；新会话可能沿用原会话的提示词`
             : (options.toast ?? t`已创建分叉会话`),
         );
       } catch (error) {
@@ -5996,7 +6608,6 @@ export default function App() {
         activeSessionRef.current = null;
         setActiveSessionId(null);
         setDraftSystemPromptPick(undefined);
-        saveDraftSystemPromptId(undefined);
       }
       setConfirm(null);
       setToast({ message: t`会话已删除`, icon: <TrashIcon size={15} /> });
@@ -6033,7 +6644,6 @@ export default function App() {
         setActiveProjectPath(null);
         setActiveSessionId(null);
         setDraftSystemPromptPick(undefined);
-        saveDraftSystemPromptId(undefined);
       }
       setConfirm(null);
       await sessionsData.refreshList();
@@ -6171,33 +6781,123 @@ export default function App() {
     }
   };
 
+  /**
+   * Leave plan mode for a client-side approval and wait until the server has
+   * stored the exit target. `exit_plan` has no reply of its own; the
+   * `session_mode` broadcast (or a session-scoped error) settles it.
+   */
+  const exitPlanForHandoff = (sessionId: string) =>
+    new Promise<void>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        if (!planExitWaiters.current.delete(sessionId)) return;
+        reject(new PlanHandoffFailure('exit_timeout'));
+      }, 10_000);
+      planExitWaiters.current.set(sessionId, { resolve, reject, timer });
+      if (!sendRef.current({ type: 'exit_plan', sessionId })) {
+        planExitWaiters.current.delete(sessionId);
+        window.clearTimeout(timer);
+        reject(new PlanHandoffFailure('disconnected'));
+      }
+    });
+
+  const planHandoffErrorMessage = (error: unknown): string => {
+    if (error instanceof PlanHandoffFailure) {
+      switch (error.reason) {
+        case 'empty_prompt':
+          return t`计划批准没有返回可发送的内容`;
+        case 'disconnected':
+          return t`连接已断开，正在重连`;
+        case 'exit_timeout':
+          return errorText('permission_mode_not_applied', t`退出计划模式失败`);
+      }
+    }
+    if (error instanceof Error && error.message) return error.message;
+    return t`计划批准失败`;
+  };
+
+  /**
+   * Approve the plan a runtime handed to the client: fetch the next turn's
+   * prompt, leave plan mode through the server, then send that prompt as an
+   * ordinary run. The card keeps the plan mode until the server confirms the
+   * exit, so a failure leaves the reader where they were.
+   */
+  const approvePlanHandoff = async (text: PlanHandoffText) => {
+    const sessionId = activeSessionRef.current;
+    if (!sessionId || (planHandoffState?.sessionId === sessionId && planHandoffState.busy)) return;
+    setPlanHandoffState({ sessionId, busy: true, error: null });
+    try {
+      await runPlanHandoff({
+        prepare: () => api.preparePlanApproval(sessionId, text.markdown),
+        exitPlan: async () => {
+          await exitPlanForHandoff(sessionId);
+          if (activeSessionRef.current === sessionId) rememberModes({ chatMode: 'normal' });
+        },
+        send: (prompt) => {
+          // The reader moved to another conversation while the mode switch was
+          // in flight; the exit stands, but there is no longer a composer to
+          // send from, and that is not a failure of this approval.
+          if (activeSessionRef.current !== sessionId) return true;
+          return sendChatRef.current(prompt, { preserveInput: true, afterPlanExit: true });
+        },
+      });
+      setPlanHandoffState(null);
+      setApprovedPlanHandoffs((keys) => {
+        const key = planHandoffKey(sessionId, text);
+        return keys.includes(key) ? keys : [...keys, key];
+      });
+    } catch (error) {
+      setPlanHandoffState({ sessionId, busy: false, error: planHandoffErrorMessage(error) });
+    }
+  };
+
   const changeSystemPrompt = (id: string) => {
     // The prompt is fixed into the session at creation; switching after that
     // would invalidate the cached prefix. A draft's first run already captured
     // its binding even before `session_started` promotes the session, so the
     // same lock applies while that run is in flight.
     if (activeSessionRef.current || draftRunId) {
-      setToast(t`已创建对话不能切换系统提示词`);
+      setToast(t`已创建会话不能切换系统提示词`);
       return;
     }
     setDraftSystemPromptPick(id);
-    saveDraftSystemPromptId(id);
+  };
+
+  /**
+   * Draft runtime pick. A model or effort chosen for the old runtime does not
+   * carry over; a library prompt is text and stays, while a builtin belongs to
+   * the runtime that declared it and is dropped.
+   */
+  const changeDraftBackend = (backend: AgentBackend) => {
+    if (backend === draftBackend) return;
+    draftBackendPickedRef.current = true;
+    setDraftBackend(backend);
+    setDraftModel(undefined);
+    setDraftEffort(undefined);
+    if (!promptPickSurvivesBackendChange(draftSystemPromptPick, backends, systemPrompts?.prompts)) {
+      setDraftSystemPromptPick(undefined);
+    }
+  };
+
+  /** Pin the runtimes the header keeps at hand; the account holds at most two. */
+  const togglePinnedBackend = (backend: AgentBackend) => {
+    const current = sessionsData.preferences;
+    if (!current) return;
+    const pinnedBackends = pinnedAfterToggle(current.pinnedBackends, backend);
+    sessionsData.applyServerPreferences({ ...current, pinnedBackends });
+    api
+      .savePreferences({ pinnedBackends })
+      .then((saved) => sessionsData.applyServerPreferences(saved))
+      .catch((error) => {
+        sessionsData.applyServerPreferences(current);
+        setToast(error instanceof Error ? error.message : String(error));
+      });
   };
 
   const changeModel = async (model: string | null) => {
     const targetSession = activeSessionRef.current;
-    // `default` is the CLI's row, not a model id. Hermit's remembered default
-    // is "no explicit model", so store null there; the session keeps the CLI
-    // sentinel so its picker still shows the CLI's own wording.
-    void api
-      .savePreferences({ lastModel: model === 'default' ? null : model })
-      .then((saved) => sessionsData.applyServerPreferences(saved))
-      .catch(() => {
-        /* remembering is best effort */
-      });
+    // Account memory is written by the server when a session is created; an
+    // in-session change stays with this conversation.
     if (targetSession) {
-      // The account-level `lastModel` now carries this pick; a stale draft
-      // sentinel would otherwise override it in the next new chat.
       setDraftModel(undefined);
       setSessionModelOverrides((current) => ({ ...current, [targetSession]: model }));
       if (viewRun && !viewRun.ended) {
@@ -6219,14 +6919,8 @@ export default function App() {
     }
   };
 
-  const changeEffort = async (effort: EffortLevel | null) => {
+  const changeEffort = async (effort: string | null) => {
     const targetSession = activeSessionRef.current;
-    void api
-      .savePreferences({ lastEffort: effort })
-      .then((saved) => sessionsData.applyServerPreferences(saved))
-      .catch(() => {
-        /* remembering is best effort */
-      });
     if (!targetSession) {
       setDraftEffort(effort);
       return;
@@ -6280,14 +6974,19 @@ export default function App() {
       return;
     }
     void api
-      .capabilities(cwd, { warm: true })
+      .capabilities(cwd, capabilitiesBackend, { warm: true })
       .then((result) => {
         setCapabilities(result);
+        setCapabilitiesError(null);
         if (result.models.length === 0) {
-          setToast(t`暂时无法获取模型列表，请检查 Claude Code 是否可用`);
+          setToast(t`暂时无法获取模型列表，请检查 ${backendName(capabilitiesBackend)} 是否可用`);
         }
       })
-      .catch((error) => setToast(error instanceof Error ? error.message : String(error)))
+      .catch((error: unknown) => {
+        const message = error instanceof Error ? error.message : String(error);
+        setCapabilitiesError(message);
+        setToast(message);
+      })
       .finally(() => setRefreshingModels(false));
   };
 
@@ -6356,21 +7055,7 @@ export default function App() {
       // turn deliberately kept out of the message.
       pendingInterjects.current.set(clientId, { text: trimmed, images: compactTurn ? images : attachments });
       setInput('');
-      const keptImages = compactTurn && images.length > 0;
-      if (keptImages) {
-        // An images-only draft remains; the sync effect persists it for an
-        // open session, and a new draft has no run-bound effect to do that.
-        if (!sessionId) saveDraft({ text: '', images });
-      } else {
-        setImages([]);
-        if (sessionId) {
-          clearComposerDraft(sessionId);
-          syncDraftPresence(sessionId);
-        } else {
-          clearDraft();
-        }
-      }
-      composerDirtyRef.current = keptImages;
+      settleDraftAfterSend(sessionId, compactTurn, images);
     };
     if ((!current || current.ended) && !options.forceQueue) {
       sendChat(input);
@@ -6394,7 +7079,7 @@ export default function App() {
         ...(model ? { model } : {}),
         effort: selectedEffort,
         mode: 'queue',
-        ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+        ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
       });
       if (!sent) {
         setToast(t`连接已断开，正在重连，输入已保留`);
@@ -6419,7 +7104,7 @@ export default function App() {
       ...(model ? { model } : {}),
       effort: selectedEffort,
       mode,
-      ...(sessionId || !draftSystemPromptPick ? {} : { systemPromptId: draftSystemPromptPick }),
+      ...(sessionId || !draftPromptPick ? {} : { systemPromptId: draftPromptPick }),
     });
     if (!sent) {
       setToast(t`连接已断开，正在重连，输入已保留`);
@@ -7175,7 +7860,8 @@ export default function App() {
         tab={settingsTab}
         onTabChange={setSettingsTab}
         systemPrompts={systemPrompts}
-        defaultSystemPromptId={sessionsData.preferences?.defaultSystemPromptIds?.['claude-code'] ?? 'claude_code'}
+        backends={backends}
+        defaultSystemPromptIds={sessionsData.preferences?.defaultSystemPromptIds ?? {}}
         onDefaultSystemPromptChange={saveDefaultSystemPrompt}
         onRefreshSystemPrompts={() => void refreshSystemPrompts()}
         onToast={notify}
@@ -7189,7 +7875,7 @@ export default function App() {
         onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
         onBack={closeSettings}
         mobile={isMobile}
-        mobilePage={mobileSettingsPage}
+        mobilePage={effectiveMobileSettingsPage}
         onMobilePageChange={changeMobileSettingsPage}
         onOpenRemote={openRemote}
       />
@@ -7209,7 +7895,7 @@ export default function App() {
           <div className="welcome">
             <LogoMark className="welcome-icon" />
             <h1>{t`开始使用`}</h1>
-            <p>{t`添加一个项目目录，就能在桌面或手机上使用 Claude Code。`}</p>
+            <p>{t`添加一个项目目录，就能在桌面或手机上开始对话。`}</p>
             <button className="btn-primary" onClick={() => void addProjectFromSystem()}>
               {t`添加项目`}
             </button>
@@ -7232,8 +7918,8 @@ export default function App() {
   // instead of a placeholder title.
   const headerTitle = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : '');
   // The phone's navigation bar always names the page; a draft has no session
-  // title yet, so it reads 新建会话 instead of the generic fallback.
-  const mobileHeaderTitle = headerTitle || (activeSessionId ? t`会话` : t`新建会话`);
+  // title yet, so it reads 新会话 instead of the generic fallback.
+  const mobileHeaderTitle = headerTitle || (activeSessionId ? t`会话` : t`新会话`);
   // The new-chat page replaces the conversation column, so the title bar has
   // no pane boundary to draw there.
   const newChatPage = !activeSessionId && items.length === 0;
@@ -7242,6 +7928,7 @@ export default function App() {
     <Sidebar
       projects={sessionsData.projects}
       sessions={sessionsData.sessions}
+      backends={backends}
       projectOrder={projectOrder}
       pinnedOrder={pinnedOrder}
       sessionSortMode={sessionSortMode}
@@ -7366,7 +8053,7 @@ export default function App() {
         },
         {
           id: 'costs',
-          label: t`用量分析`,
+          label: t`用量`,
           icon: <CostIcon size={18} />,
           active: view === 'costs',
           onClick: openCosts,
@@ -7436,6 +8123,38 @@ export default function App() {
 
   const rsbKey = rightSidebarKey(activeSessionId, cwd);
   const pendingQuestions = viewRun && viewRun.questions.length > 0 ? viewRun.questions : null;
+  // The question card is shared; only a runtime that carries the picks back on
+  // a declined question offers "Chat about this".
+  const questionActions = questionCardActions(backends, capabilitiesBackend);
+
+  /**
+   * A runtime that hands plan approval to the client gets one card, and only
+   * while the session is idle in plan mode with text to approve. The plan
+   * itself is already in the transcript; this only opens the next step.
+   */
+  const planHandoffTextOfSession = planHandoffText(items);
+  const pendingApprovalCards = Boolean(
+    viewRun && (viewRun.approvals.length > 0 || viewRun.questions.length > 0 || viewRun.permissions.length > 0),
+  );
+  const planHandoffOffered = offersPlanHandoff({
+    backends,
+    backend: composerBackend,
+    chatMode,
+    sessionId: activeSessionId,
+    busy: running || externalBusy || externalHeld || Boolean(pendingQuestions) || pendingApprovalCards,
+    text: planHandoffTextOfSession,
+  });
+  const planHandoffId =
+    planHandoffTextOfSession && activeSessionId ? planHandoffKey(activeSessionId, planHandoffTextOfSession) : null;
+  const planHandoff =
+    planHandoffOffered &&
+    planHandoffTextOfSession &&
+    planHandoffId &&
+    dismissedPlanHandoff !== planHandoffId &&
+    !approvedPlanHandoffs.includes(planHandoffId)
+      ? planHandoffTextOfSession
+      : null;
+  const planHandoffCard = planHandoffState?.sessionId === activeSessionId ? planHandoffState : null;
 
   const draftMode = !activeSessionId && items.length === 0 && !sessionsData.loading;
   // The macro does not pass values for named ICU plural arguments here, so the
@@ -7514,14 +8233,7 @@ export default function App() {
             // a half, not the edge: the request should land before the reader
             // reaches the loaded window's first row. A reader still following
             // the tail is not reading history; the short-page fill owns that.
-            if (
-              !stickRef.current &&
-              nearOlderEdge(viewportMetrics(element)) &&
-              !pendingBottomRef.current &&
-              !restoreRef.current
-            ) {
-              requestOlder();
-            }
+            if (shouldRequestOlderOnGesture(element)) requestOlder();
           }}
           onKeyDown={(event) => {
             if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -7549,14 +8261,7 @@ export default function App() {
             const element = event.currentTarget;
             if (scrollsNestedElement(event.target, element)) return;
             if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
-            if (
-              !stickRef.current &&
-              nearOlderEdge(viewportMetrics(element)) &&
-              !pendingBottomRef.current &&
-              !restoreRef.current
-            ) {
-              requestOlder();
-            }
+            if (shouldRequestOlderOnGesture(element)) requestOlder();
           }}
           onTouchEnd={() => {
             touchActiveRef.current = false;
@@ -7655,7 +8360,7 @@ export default function App() {
             <NewChatView
               projects={sessionsData.projects}
               projectPath={activeProjectPath ?? cwd}
-              fallbackSource={newChatFallbackSource}
+              fallback={newChatFallback}
               onSelectProject={newChat}
               onAddProject={() => void addProjectFromSystem()}
             />
@@ -7681,7 +8386,7 @@ export default function App() {
                 of letting the first row look like the start of the session. */}
               {!detail?.hasMoreBefore && detail?.historyTruncated && (
                 <div className="notice notice-info">
-                  <span>{t`更早的消息已被 Claude Code 在压缩时删除，无法显示`}</span>
+                  <span>{t`更早的消息已被运行时在压缩时删除，无法显示`}</span>
                 </div>
               )}
               {activeSessionId && runsState.interrupted[activeSessionId] && (
@@ -7704,6 +8409,8 @@ export default function App() {
                             onEditResend={editResend}
                             onUsePrompt={usePrompt}
                             onOpenSession={openSessionLink}
+                            backends={backends}
+                            backend={composerBackend}
                           />
                         </div>
                       ))}
@@ -7773,6 +8480,8 @@ export default function App() {
                         onEditResend={editResend}
                         onUsePrompt={usePrompt}
                         onOpenSession={openSessionLink}
+                        backends={backends}
+                        backend={composerBackend}
                         followUpText={followUpByEntry.get(entryIndex) ?? null}
                         pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
                       />
@@ -7863,6 +8572,17 @@ export default function App() {
           {viewRun && viewRun.permissions.length > 0 && (
             <PermissionCards permissions={viewRun.permissions} onAnswer={answerPermission} />
           )}
+          {planHandoff && (
+            <div className="approval-stack">
+              <PlanHandoffCard
+                steps={planHandoff.steps}
+                busy={planHandoffCard?.busy ?? false}
+                error={planHandoffCard?.error ?? null}
+                onApprove={() => void approvePlanHandoff(planHandoff)}
+                onDismiss={() => setDismissedPlanHandoff(planHandoffId)}
+              />
+            </div>
+          )}
 
           {/* The run can be paused on work the reader cannot see from the
             composer. The trigger counts live tasks only and opens the task
@@ -7878,7 +8598,12 @@ export default function App() {
           />
 
           {pendingQuestions ? (
-            <QuestionWizard questions={pendingQuestions} onAnswer={answerQuestion} onReject={rejectQuestion} />
+            <QuestionWizard
+              questions={pendingQuestions}
+              canChat={questionActions.chat}
+              onAnswer={answerQuestion}
+              onReject={rejectQuestion}
+            />
           ) : (
             <Composer
               focusRequest={composerFocusRequest}
@@ -7894,6 +8619,7 @@ export default function App() {
               onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}
               running={working}
               paused={paused}
+              goalActivity={goalActivity}
               disabled={!cwd || !socket.connected || !sessionsData.projects.length}
               externalBusy={externalBusy}
               externalBusyLabel={externalLabel}
@@ -7904,22 +8630,30 @@ export default function App() {
               context={context}
               onCompact={runCompact}
               models={models}
+              modelsLoading={capabilitiesLoading}
               selectedModel={selectedModel}
               effectiveModel={effectiveModel}
               onModelChange={(model) => void changeModel(model)}
               prompt={selectedSystemPrompt}
+              promptUnrecorded={promptUnrecorded}
+              modelsError={capabilitiesError}
+              backend={composerBackend}
+              backends={backends}
+              draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
+              onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
+              pinnedBackends={sessionsData.preferences?.pinnedBackends ?? []}
+              onTogglePinnedBackend={togglePinnedBackend}
+              created={Boolean(activeSessionId || draftRunId)}
               prompts={systemPrompts?.prompts ?? []}
-              promptLocked={Boolean(
-                (activeSessionId && sessionSummary?.systemPrompt) || (!activeSessionId && draftRunId),
-              )}
+              promptLocked={Boolean(activeSessionId || draftRunId)}
               onPromptChange={changeSystemPrompt}
               onManagePrompts={openPromptsSettings}
               selectedEffort={selectedEffort}
-              effectiveEffort={effectiveEffort}
               onEffortChange={(effort) => void changeEffort(effort)}
               onRefreshModels={refreshModels}
               refreshingModels={refreshingModels}
               commands={commands}
+              skills={skills}
               goal={goal}
               onExitPlan={exitPlan}
               onContinueGoal={() => sendChat(t`继续`)}
@@ -7948,6 +8682,38 @@ export default function App() {
     </ProseLinkProvider>
   );
 
+  /**
+   * Everything both shells pass to the workbench unchanged. Only the phone's
+   * open/maximize flags and the bottom-terminal shortcut differ.
+   */
+  const workbenchSidebar: WorkbenchSidebarProps = {
+    tabSetKey: rsbKey,
+    tabRequest: rsbTabRequest,
+    cwd,
+    sessionId: activeSessionId,
+    backends,
+    backend: composerBackend,
+    turns: detail?.turns ?? EMPTY_TURNS,
+    turnsLoaded: !activeSessionId || detail?.summary.id === activeSessionId,
+    agentVersion: subagentVersion,
+    agents: subagents,
+    agentsLoading: subagentsLoading,
+    showInternalEvents: displayPreferences.showInternalEvents,
+    onPreviewImage: previewImages,
+    onPreviewFile: previewFile,
+    tasks: sessionTasks,
+    tasksStale,
+    taskRunId: viewRun && !viewRun.ended ? viewRun.runId : null,
+    onStopTask: stopTask,
+    sideChat: activeSessionId ? (sideChats[activeSessionId] ?? EMPTY_SIDE_CHAT) : null,
+    onAskSide: askSide,
+    intent: rsbIntent,
+    resolvedTheme: appearance.resolved,
+    themeFamily: appearance.appearance.themeFamily,
+    codeFontSize: appearance.appearance.codeFontSize,
+    onOpenTerminal: openRightTerminal,
+  };
+
   // ---------------------------------------------------------------------------
   // Phone shell.
   //
@@ -7962,7 +8728,7 @@ export default function App() {
       view === 'chat'
         ? mobileChatOpen || mobileChatMounted
         : view === 'settings'
-          ? mobileSettingsPage !== null
+          ? effectiveMobileSettingsPage !== null
           : view === 'remote';
     // A draft has no workbench to show; the panel returns with a conversation.
     const mobileRightOpen = view === 'chat' && mobileChatOpen && rightVisible && Boolean(activeSessionId);
@@ -7978,6 +8744,7 @@ export default function App() {
           pendingCount={totalPendingCount}
           rightOpen={rightVisible}
           session={sessionSummary}
+          backends={backends}
           onBack={() => {
             // The workbench sheet sits on top of the conversation: the first
             // back closes it, exactly like the system back gesture.
@@ -8050,7 +8817,15 @@ export default function App() {
       extensions: (
         <div className="mobile-root-page">
           <LazyBoundary fallback={<ViewLoading />}>
-            <ExtensionsView revision={settingsRevision} projects={sessionsData.projects} onToast={notify} phone />
+            <ExtensionsView
+              backend={capabilitiesBackend}
+              cwd={cwd}
+              revision={settingsRevision}
+              projects={sessionsData.projects}
+              backends={backends}
+              onToast={notify}
+              phone
+            />
           </LazyBoundary>
         </div>
       ),
@@ -8091,42 +8866,13 @@ export default function App() {
             pageForTab={(next) => mobileTabPages[next]}
             rightOpen={mobileRightOpen}
             right={
-              <RightSidebar
-                tabSetKey={rsbKey}
-                tabRequest={rsbTabRequest}
-                cwd={cwd}
-                sessionId={activeSessionId}
-                turns={detail?.turns ?? EMPTY_TURNS}
-                turnsLoaded={!activeSessionId || detail?.summary.id === activeSessionId}
-                agentVersion={subagentVersion}
-                agents={subagents}
-                agentsLoading={subagentsLoading}
-                showInternalEvents={displayPreferences.showInternalEvents}
+              // The workbench is a full-screen sheet here: the terminal is a
+              // tab inside it, not a second bottom sheet.
+              <WorkbenchPane
+                sidebar={workbenchSidebar}
                 phone
-                onPreviewImage={previewImages}
-                onPreviewFile={previewFile}
-                tasks={sessionTasks}
-                taskRunId={viewRun && !viewRun.ended ? viewRun.runId : null}
-                onStopTask={stopTask}
-                sideChat={
-                  activeSessionId
-                    ? (sideChats[activeSessionId] ?? {
-                        messages: [],
-                        pending: false,
-                        activeRequestId: null,
-                      })
-                    : null
-                }
-                onAskSide={askSide}
-                intent={rsbIntent}
-                maximized={false}
                 open={mobileRightOpen}
-                resolvedTheme={appearance.resolved}
-                themeFamily={appearance.appearance.themeFamily}
-                codeFontSize={appearance.appearance.codeFontSize}
-                // The workbench is a full-screen sheet here: the terminal is a
-                // tab inside it, not a second bottom sheet.
-                onOpenTerminal={openRightTerminal}
+                maximized={false}
                 onToggleMaximize={toggleRightMaximized}
                 onClose={closeRight}
                 onToast={notify}
@@ -8134,40 +8880,30 @@ export default function App() {
             }
           />
 
-          <FsPicker
-            open={pickerOpen}
-            onClose={() => setPickerOpen(false)}
-            onPick={(projectPath) => void addProject(projectPath)}
+          <WorkbenchOverlays
+            pickerOpen={pickerOpen}
+            onClosePicker={() => setPickerOpen(false)}
+            onPickProject={(projectPath) => void addProject(projectPath)}
+            goalDialog={goalDialog}
+            onSubmitGoal={submitGoal}
+            onCloseGoal={() => setGoalDialog({ open: false })}
+            lightbox={lightbox}
+            onCloseLightbox={() => setLightbox(null)}
+            onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
+            filePreview={filePreview}
+            onCloseFilePreview={() => setFilePreview(null)}
+            onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+            onOpenInRightBar={() => {
+              openRight();
+              setRsbIntent({ kind: 'files', nonce: Date.now() });
+            }}
+            fileLinkMenu={null}
+            onCloseFileLinkMenu={closeFileLinkMenu}
+            onCopyFilePath={(path) => void copyFileLinkPath(path)}
+            onOpenFileExternally={(path) => openFileExternally(path)}
+            onRevealFilePath={(path) => void revealFileLink(path)}
+            notify={notify}
           />
-
-          <GoalDialog
-            open={goalDialog.open}
-            initial={goalDialog.initial}
-            onSubmit={submitGoal}
-            onClose={() => setGoalDialog({ open: false })}
-          />
-
-          {lightbox && (
-            <ImageLightbox
-              state={lightbox}
-              onClose={() => setLightbox(null)}
-              onIndexChange={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
-              onToast={notify}
-            />
-          )}
-
-          {filePreview && (
-            <FilePreviewOverlay
-              target={filePreview}
-              onClose={() => setFilePreview(null)}
-              onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
-              onOpenInRightBar={() => {
-                openRight();
-                setRsbIntent({ kind: 'files', nonce: Date.now() });
-              }}
-              onToast={notify}
-            />
-          )}
 
           {searchPaletteNode}
           {shortcutHelpDialog}
@@ -8227,7 +8963,14 @@ export default function App() {
               </LazyBoundary>
             ) : (
               <LazyBoundary fallback={<ViewLoading />}>
-                <ExtensionsView revision={settingsRevision} projects={sessionsData.projects} onToast={notify} />
+                <ExtensionsView
+                  backend={capabilitiesBackend}
+                  cwd={cwd}
+                  revision={settingsRevision}
+                  projects={sessionsData.projects}
+                  backends={backends}
+                  onToast={notify}
+                />
               </LazyBoundary>
             )
           }
@@ -8294,6 +9037,7 @@ export default function App() {
               pendingCount={view === 'settings' ? 0 : totalPendingCount}
               rightOpen={rightVisible}
               session={view === 'settings' ? null : sessionSummary}
+              backends={backends}
               sidebarCollapsed={!leftColumnOpen}
               onToggleSidebar={toggleSidebar}
               // In the narrow band the click can only pin a floating sheet, so
@@ -8341,44 +9085,16 @@ export default function App() {
           chat={view === 'settings' ? settingsNode : chatPane}
           right={
             view === 'settings' ? null : (
-              <RightSidebar
-                tabSetKey={rsbKey}
-                tabRequest={rsbTabRequest}
-                cwd={cwd}
-                sessionId={activeSessionId}
-                turns={detail?.turns ?? EMPTY_TURNS}
-                turnsLoaded={!activeSessionId || detail?.summary.id === activeSessionId}
-                agentVersion={subagentVersion}
-                agents={subagents}
-                agentsLoading={subagentsLoading}
-                showInternalEvents={displayPreferences.showInternalEvents}
-                onPreviewImage={previewImages}
-                onPreviewFile={previewFile}
-                tasks={sessionTasks}
-                taskRunId={viewRun && !viewRun.ended ? viewRun.runId : null}
-                onStopTask={stopTask}
-                sideChat={
-                  activeSessionId
-                    ? (sideChats[activeSessionId] ?? {
-                        messages: [],
-                        pending: false,
-                        activeRequestId: null,
-                      })
-                    : null
-                }
-                onAskSide={askSide}
-                intent={rsbIntent}
+              <WorkbenchPane
+                sidebar={workbenchSidebar}
+                phone={false}
                 // Only a shown workbench may own the window: closing it with the
                 // panel shortcut leaves `rightMaximized` behind, and the fixed sheet
                 // would then fade out over the whole window instead of collapsing.
                 maximized={!isMobile && rightVisible && layout.rightMaximized}
                 open={rightVisible}
-                resolvedTheme={appearance.resolved}
-                themeFamily={appearance.appearance.themeFamily}
-                codeFontSize={appearance.appearance.codeFontSize}
-                // The card always opens a tab inside the workbench; only the row's
-                // menu and the bottom-terminal shortcut use the bottom panel.
-                onOpenTerminal={openRightTerminal}
+                // The row's menu and the bottom-terminal shortcut open the bottom
+                // panel; the card itself opens a tab inside the workbench.
                 onOpenBottomTerminal={openBottomTerminal}
                 onToggleMaximize={toggleRightMaximized}
                 onClose={closeRight}
@@ -8401,52 +9117,30 @@ export default function App() {
           }
         />
 
-        <FsPicker
-          open={pickerOpen}
-          onClose={() => setPickerOpen(false)}
-          onPick={(projectPath) => void addProject(projectPath)}
+        <WorkbenchOverlays
+          pickerOpen={pickerOpen}
+          onClosePicker={() => setPickerOpen(false)}
+          onPickProject={(projectPath) => void addProject(projectPath)}
+          goalDialog={goalDialog}
+          onSubmitGoal={submitGoal}
+          onCloseGoal={() => setGoalDialog({ open: false })}
+          lightbox={lightbox}
+          onCloseLightbox={() => setLightbox(null)}
+          onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
+          filePreview={filePreview}
+          onCloseFilePreview={() => setFilePreview(null)}
+          onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+          onOpenInRightBar={(path) => {
+            openRight();
+            setRsbIntent({ kind: 'files', nonce: Date.now(), filePath: path, line: filePreview?.line });
+          }}
+          fileLinkMenu={fileLinkMenu}
+          onCloseFileLinkMenu={closeFileLinkMenu}
+          onCopyFilePath={(path) => void copyFileLinkPath(path)}
+          onOpenFileExternally={(path) => openFileExternally(path)}
+          onRevealFilePath={(path) => void revealFileLink(path)}
+          notify={notify}
         />
-
-        <GoalDialog
-          open={goalDialog.open}
-          initial={goalDialog.initial}
-          onSubmit={submitGoal}
-          onClose={() => setGoalDialog({ open: false })}
-        />
-
-        {lightbox && (
-          <ImageLightbox
-            state={lightbox}
-            onClose={() => setLightbox(null)}
-            onIndexChange={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
-            onToast={notify}
-          />
-        )}
-
-        {fileLinkMenu && (
-          <FileLinkMenu
-            x={fileLinkMenu.x}
-            y={fileLinkMenu.y}
-            revealLabel={canShowFileManagerActions() ? fileManagerActionLabel(fileManagerPlatform(), 'reveal') : null}
-            onCopyPath={() => void copyFileLinkPath(fileLinkMenu.path)}
-            onOpenExternal={() => openFileExternally(fileLinkMenu.path)}
-            onReveal={() => void revealFileLink(fileLinkMenu.path)}
-            onClose={closeFileLinkMenu}
-          />
-        )}
-
-        {filePreview && (
-          <FilePreviewOverlay
-            target={filePreview}
-            onClose={() => setFilePreview(null)}
-            onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
-            onOpenInRightBar={(path) => {
-              openRight();
-              setRsbIntent({ kind: 'files', nonce: Date.now(), filePath: path, line: filePreview.line });
-            }}
-            onToast={notify}
-          />
-        )}
 
         {searchPaletteNode}
 

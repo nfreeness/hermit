@@ -12,7 +12,15 @@ import {
 } from 'electron';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { CrashLoopGuard, loggedUrl, shouldReloadAfterCrash } from './crashRecovery.js';
+import {
+  CrashLoopGuard,
+  MEMORY_EXEC_TIMEOUT_MS,
+  MEMORY_SAMPLE_INTERVAL_MS,
+  loggedUrl,
+  memoryLogDue,
+  settleWithin,
+  shouldReloadAfterCrash,
+} from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, type ServerHealth } from './localServer.js';
 import { decideNotification } from './notificationPolicy.js';
@@ -365,12 +373,27 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
 }
 
 function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
-  // A text selection gets one native action the page cannot draw itself: Copy.
-  // Right-clicking anything without a selection stays with the renderer's own
-  // menus, so no browser-style entries (Back, Reload, Inspect) appear.
+  // Editable fields get the native text menu; a text selection elsewhere gets
+  // the one action the page cannot draw itself: Copy. Right-clicking anything
+  // else stays with the renderer's own menus, so no browser-style entries
+  // (Back, Reload, Inspect) appear.
   win.webContents.on('context-menu', (_event, params) => {
+    if (params.isEditable) {
+      const flags = params.editFlags;
+      Menu.buildFromTemplate([
+        { role: 'undo', label: tr('menu.edit.undo'), enabled: flags.canUndo },
+        { role: 'redo', label: tr('menu.edit.redo'), enabled: flags.canRedo },
+        { type: 'separator' },
+        { role: 'cut', label: tr('menu.edit.cut'), enabled: flags.canCut },
+        { role: 'copy', label: tr('menu.edit.copy'), enabled: flags.canCopy },
+        { role: 'paste', label: tr('menu.edit.paste'), enabled: flags.canPaste },
+        { type: 'separator' },
+        { role: 'selectAll', label: tr('menu.edit.selectAll'), enabled: flags.canSelectAll },
+      ]).popup({ window: win });
+      return;
+    }
     if (!params.selectionText.trim()) return;
-    Menu.buildFromTemplate([{ role: 'copy' }]).popup({ window: win });
+    Menu.buildFromTemplate([{ role: 'copy', label: tr('menu.edit.copy') }]).popup({ window: win });
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -411,6 +434,9 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
     crashGuards.delete(win.id);
     crashDialogs.delete(win.id);
     unresponsiveDialogs.delete(win.id);
+    rendererMemory.delete(win.id);
+    memoryLoggedAt.delete(win.id);
+    heapReadPending.delete(win.id);
   });
 
   // A load that fails while the server is down leaves a blank window. The
@@ -445,7 +471,7 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   // A hung page still holds the window. Waiting sometimes recovers; otherwise
   // the hung renderer is replaced and the crash path above loads a fresh page.
   win.webContents.on('unresponsive', () => {
-    logShell('renderer-unresponsive', win);
+    logShell('renderer-unresponsive', win, memoryFields(win));
     void askAboutUnresponsive(win);
   });
   win.webContents.on('responsive', () => {
@@ -520,7 +546,7 @@ async function recoverCrashedRenderer(win: BrowserWindow, reason: string, exitCo
   if (!alive(win)) return;
   const target = windowTargets.get(win.id) ?? win.webContents.getURL();
   if (quitting || !shouldReloadAfterCrash(reason)) return;
-  logShell('renderer-gone', win, { reason, exitCode, url: loggedUrl(target) });
+  logShell('renderer-gone', win, { reason, exitCode, url: loggedUrl(target), ...memoryFields(win) });
 
   const guard = crashGuardFor(win.id);
   if (guard.record(Date.now())) {
@@ -592,6 +618,110 @@ function logShell(event: string, win: BrowserWindow, fields: Record<string, stri
     appendFileSync(DESKTOP_LOG_FILE, `${line}\n`);
   } catch {
     /* A log that cannot be written must not break the window. */
+  }
+}
+
+/** The last sample per window, kept so a crash can say how large the page was. */
+interface RendererMemorySample {
+  workingSetKb: number;
+  heapMb?: number;
+  at: number;
+}
+
+const rendererMemory = new Map<number, RendererMemorySample>();
+/** Last `renderer-memory` line per window; the cooldown between them. */
+const memoryLoggedAt = new Map<number, number>();
+/** Windows that already wrote the opt-in heap snapshot. */
+const heapSnapshotted = new Set<number>();
+
+/** The last sample as log fields, empty until the first sample lands. */
+function memoryFields(win: BrowserWindow): Record<string, number> {
+  const sample = rendererMemory.get(win.id);
+  if (!sample) return {};
+  return {
+    workingSetMb: Math.round(sample.workingSetKb / 1024),
+    ...(sample.heapMb !== undefined ? { heapMb: sample.heapMb } : {}),
+    sampledSecAgo: Math.round((Date.now() - sample.at) / 1000),
+  };
+}
+
+/**
+ * Sample every live renderer once a minute. A line is only written when the
+ * window is in the trouble zone (and at most every ten minutes), so a healthy
+ * app leaves no trace; every sample is kept for the crash line. This watches,
+ * it never kills or reloads — the crash guard owns recovery.
+ *
+ * `HERMIT_HEAP_SNAPSHOT=1` writes one `.heapsnapshot` per window on the first
+ * line, so the retaining graph can be read offline.
+ */
+async function sampleRendererMemory(): Promise<void> {
+  const metrics = app.getAppMetrics();
+  // A page that stopped answering must not delay the other windows' samples.
+  await Promise.all([...windows].map((win) => sampleWindowMemory(win, metrics)));
+}
+
+/** Window ids whose heap read has not settled; a hung page keeps its one read. */
+const heapReadPending = new Set<number>();
+
+/**
+ * The page's JS heap in MiB. A hung renderer never answers `executeJavaScript`,
+ * so the read is raced against a deadline and a window whose earlier read is
+ * still pending is skipped: one stuck page leaves one pending call behind, not
+ * one per minute.
+ */
+async function rendererHeapMb(win: BrowserWindow): Promise<number | undefined> {
+  if (heapReadPending.has(win.id)) return undefined;
+  heapReadPending.add(win.id);
+  try {
+    const read = win.webContents
+      .executeJavaScript('globalThis.performance?.memory?.usedJSHeapSize ?? 0', true)
+      .finally(() => heapReadPending.delete(win.id));
+    const used = await settleWithin(read as Promise<unknown>, MEMORY_EXEC_TIMEOUT_MS);
+    return typeof used === 'number' && used > 0 ? Math.round(used / (1024 * 1024)) : undefined;
+  } catch {
+    // A destroyed webContents throws before there is a promise to settle.
+    heapReadPending.delete(win.id);
+    return undefined;
+  }
+}
+
+async function sampleWindowMemory(win: BrowserWindow, metrics: ReturnType<typeof app.getAppMetrics>): Promise<void> {
+  if (!alive(win) || win.webContents.isDestroyed()) return;
+  try {
+    const pid = win.webContents.getOSProcessId();
+    const metric = metrics.find((entry) => entry.pid === pid);
+    if (!metric) return;
+    const at = Date.now();
+    const heapMb = await rendererHeapMb(win);
+    const workingSetKb = metric.memory.workingSetSize;
+    rendererMemory.set(win.id, { workingSetKb, ...(heapMb !== undefined ? { heapMb } : {}), at });
+    if (!memoryLogDue(workingSetKb, at, memoryLoggedAt.get(win.id) ?? null)) return;
+    memoryLoggedAt.set(win.id, at);
+    logShell('renderer-memory', win, {
+      workingSetMb: Math.round(workingSetKb / 1024),
+      peakWorkingSetMb: Math.round(metric.memory.peakWorkingSetSize / 1024),
+      ...(heapMb !== undefined ? { heapMb } : {}),
+    });
+    // A heap read that timed out means the page is hung; the snapshot would
+    // wait on the same renderer and hold the pass open. Skip it and try on the
+    // next healthy sample.
+    if (process.env.HERMIT_HEAP_SNAPSHOT === '1' && heapMb !== undefined && !heapSnapshotted.has(win.id)) {
+      heapSnapshotted.add(win.id);
+      await writeHeapSnapshot(win);
+    }
+  } catch {
+    /* the window may be closing; the next pass skips it */
+  }
+}
+
+async function writeHeapSnapshot(win: BrowserWindow): Promise<void> {
+  try {
+    mkdirSync(LOG_DIR, { recursive: true });
+    const file = path.join(LOG_DIR, `heap-window${win.id}-${Date.now()}.heapsnapshot`);
+    await win.webContents.takeHeapSnapshot(file);
+    logShell('renderer-heap-snapshot', win, { file });
+  } catch (error) {
+    console.warn('[hermit] 堆快照写入失败', error);
   }
 }
 
@@ -1778,6 +1908,10 @@ if (!gotLock) {
     setupTitleBarOverlay();
     setupDirectoryPicker();
     installDockIcon(isDev);
+
+    // Watch renderer growth for the whole app life; the first pass runs after
+    // a minute, so a window that is still booting is not sampled mid-load.
+    setInterval(() => void sampleRendererMemory(), MEMORY_SAMPLE_INTERVAL_MS);
 
     powerMonitor.on('resume', () => updater?.noteActivity());
     powerMonitor.on('unlock-screen', () => updater?.noteActivity());

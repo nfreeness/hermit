@@ -101,7 +101,7 @@ export function findTimelineRow(scroller: HTMLElement, key: string): HTMLElement
   return scroller.querySelector<HTMLElement>(`[data-timeline-key="${CSS.escape(key)}"]`);
 }
 
-export interface TimelineRowAtTop {
+interface TimelineRowAtTop {
   id: string;
   row: HTMLElement;
 }

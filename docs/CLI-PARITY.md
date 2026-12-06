@@ -21,7 +21,7 @@
 | rewind | CLI `/rewind` 会留下被放弃的行和文件快照 | 能解析 rewind 后的视图，但工作台不提供回滚入口 | 已知缺口 |
 | 分支查看 / 切换 | resume 时由 checkpoint 和叶子裁决 | 解析叶子并显示分支徽标；没有持久钉选，也不提供显式切换 | 已知缺口 |
 | 删除 / 重命名 | SDK 原生操作写会话文件 | 只由用户主动触发时调用原生操作 | 一致；这是 `~/.claude/projects` 只读的唯一例外 |
-| 标题 | 显式 `custom-title` / `ai-title` 优先，否则回退首条用户消息 | 同样优先显式标题；技能开头的会话按 init 技能名补 `ai-title` | 部分差异：非技能 message-first 命令和技能别名不补 |
+| 标题 | 显式 `custom-title` / `ai-title` 优先，否则回退首条用户消息 | 同样优先显式标题；watcher 只读新增字节，命中这两类标题行就重解析，运行中的会话也能跟上原生 AI 标题；技能开头的会话按 init 技能名补 `ai-title`，`onSessionTitle` 只作兜底 | 部分差异：非技能 message-first 命令和技能别名不补 |
 | `/clear` | CLI 本地命令，可能把运行移到新 session id | 发送命令并跟随新的会话 id | 一致 |
 | `/goal` | CLI 本地命令，状态写在 transcript | 原生目标条；设置/清除都发 `/goal` | 一致 |
 
@@ -32,9 +32,9 @@
 | 能力 | CLI / SDK 语义 | Hermit | 状态 |
 | --- | --- | --- | --- |
 | 权限模式 | 六种模式；CLI 2.1.283+ 交互会话默认 `auto`（不可用时回退 `default` / Manual）；危险操作按规则询问 | 服务端按会话保存模式；新会话未选过时从 `auto` 开始，设置禁用 auto 时回退 `default`；权限 chip 在会话运行中或空闲时切换，询问卡片提供拒绝/允许一次/持久规则 | 一致；外部 CLI 对已有会话的实时模式变更见下方缺口 |
-| 系统提示词 | `claude_code` preset、`none`、custom/append | 默认走 preset；按会话固化 binding，编辑库不影响已建会话 | 一致；固化方式是有意偏离，见 [决策](decisions/2026-11-18-system-prompt-binding.md) |
+| 系统提示词 | `claude_code` preset、`none`、custom/append | Claude 默认走 preset；内置项由各运行时（harness）声明并经 `/api/backends` 交给客户端；每个会话按创建时的后端固化 binding，编辑库不影响已建会话；Codex 的默认是运行时自身的指令 | 一致；固化方式是有意偏离，见 [决策](decisions/2026-11-18-system-prompt-binding.md) |
 | 模型 / 推理等级 | SDK 选项；运行中可切换 | 会话记录意图与实际值；能力列表来自 init | 一致 |
-| Slash 命令 / 技能 | CLI 解析并执行；技能可能触发 CLI 自己的标题生成 | Composer 提供命令面板，按原文发送；技能开头补标题 | 一致 |
+| Slash 命令 / 技能 | CLI 解析并执行；技能可能触发 CLI 自己的标题生成 | Composer 的命令面板与扩展页读同一份服务端清单，面板只列当前会话项目能执行的命令与技能（另加 Hermit 本机动作）；按原文发送，未知 `/xxx` 原样当文本、不报错；只有第一项技能交给 CLI 解析，其余 `/name` 保持文本；技能开头补标题。本机动作是否可用由能力位决定，不支持的发送被同一道检查拦下 | 一致 |
 | 文件 / 目录引用 | `@` 补全文件与目录；文件在 25k token 内内联内容，目录只给列表 | Composer 补全项目内文件与目录（空格分词 + 每段前缀匹配，Tab / 行尾箭头进入目录，面包屑回上级），插入 `@相对路径`；内容与目录列表交给 CLI 展开 | 一致；补全范围限于当前会话的项目 |
 | 计划模式 | CLI 计划模式与批准；批准菜单按会话是否用过 bypass 给目标 | 计划卡、批准卡；批准目标由服务端按 bypass 事实与设置禁用项计算，经 SDK 会话级 setMode 应用 | 一致；空计划只提供手动批准 |
 | 队列 / 插话 | CLI 的 steer / 排队；运行中插入的消息并回当前回合，上一回合结束后再发才开新回合 | 运行中 Enter 排队、`Ctrl+Enter` / `Cmd+Enter` 立即切开当前回合；暂停后插话开新回合，运行中插话沿用当前回合；队列可编辑、暂停 | 一致 |
@@ -60,21 +60,58 @@
 | 插件 / 技能 / Hooks / MCP | 读 Claude 配置与项目配置；`enabledPlugins` 按 user < project < local 逐 key 合并；插件技能不受 `skillOverrides` 影响 | 读取 CLI 实际使用的配置，写入前复校验；固定入口按全局与各项目分组，内置插件并入全局组，项目组只列项目自有或覆盖的条目、不重复全局条目，项目开关写本机设置；插件详情列出全部安装副本 | 部分差异：内置/技能目录插件只能停用，MCP 全局组只列定义；单条 Hook 没有项目级开关，沿用全局的 Hook 只在全局组列出 |
 | Hooks / 状态反馈 | `system/informational` 按级别显示；`info` 只在 transcript 模式 | 映射为 notice；`info` 不显示 | 一致 |
 | Claude 设置 | 用户 / 项目 / 本地三层 `settings.json` | 直接编辑同一批文件；表单覆盖原生键 | 一致 |
-| 系统提示词库 | CLI 没有独立的提示词库 | Hermit 自己的库 + 会话 binding | 工作台扩展 |
-| 费用 / 用量 | CLI 在 transcript 里写 token 与 cost-state | 扫描 transcript 聚合并计价；运行型来源尚未接入 | 工作台扩展 + 已知缺口，见 [COSTS.md](COSTS.md#6-已知缺口运行型用量) |
+| 系统提示词库 | CLI 没有独立的提示词库 | Hermit 自己的库 + 按运行时声明的内置项与会话 binding | 工作台扩展 |
+| 费用 / 用量 | CLI 在 transcript 里写 token 与 cost-state | 扫描 transcript 聚合并计价；Claude Code 与 Codex 进同一份账本，费用页可按来源筛选；运行型来源尚未接入 | 工作台扩展 + 已知缺口，见 [COSTS.md](COSTS.md#6-已知缺口运行型用量) |
+| 结构化日志 | CLI 没有统一的按 run 回查接口 | run 生命周期、两个 runner、权限/提问回答、HTTP 5xx 与带错误码的 4xx 写 `logs/server.jsonl`，行上带 `runId` / `sessionId` / `backend` / `turnId`（HTTP 为 `requestId`），`GET /api/diagnostics/logs` 按这些字段回查 | 工作台扩展，见 [OPERATIONS.md](OPERATIONS.md) |
 | 终端 | CLI 没有终端界面 | 服务端 PTY，归创建它的窗口独占 | 工作台扩展 |
 | 远程 / 多端 | CLI 是单机进程 | 设备钥匙、配对、Tailscale / 反代 | 工作台扩展，见 [DEVICE-TOKENS.md](DEVICE-TOKENS.md) |
 | 通知 / 未读 / 归档 / 置顶 / 搜索 | CLI 没有跨端列表状态 | 服务端保存未读与列表状态；客户端只留视图状态 | 工作台扩展 |
 
-## 4. 明确不做
+## 4. Codex 运行时
 
-- 账号系统、云端中转、第三方 CLI 适配、内置代码编辑器和内置浏览器面板。
+Codex 是第二个运行时，走 `codex app-server` 的 JSON-RPC，不解析 `codex exec` 的文本。会话与 Claude 走同一份注册表、读模型和运行管理器，取舍见 [决策](decisions/2026-11-28-multi-harness.md)；多 harness 的协议形状与能力声明见 [harness 接入契约](decisions/2026-12-01-harness-contract.md)。
+
+服务端与 UI 都以 harness 声明的能力位为准：能力位只覆盖有入口开关的能力（分叉、压缩、改名、删除、归档、目标、编辑重发、提问讨论、侧问、扩展、计划交接），未声明的入口不在 UI 出现，绕过 UI 的请求在服务端被拒绝。读侧形状（token、上下文用量、标题）、由运行时能力列表驱动的选择器（模型、推理档、slash 命令、图片）和按事件渲染的卡片不占能力位。每个能力位的消费点与实现入口登记在 `server/src/agent/feature-contract.ts`，契约测试保证「声明了就必须有实现」。分叉、压缩、改名与删除已接运行时自己的原生操作；编辑重发已接 `thread/revert`（按回合截断）；目标与侧问仍未接，分别返回 `goal_unsupported` / `side_question_unsupported`。计划批准不是 Claude 的 `ExitPlanMode` 卡：Codex 声明 `planHandoff`，计划模式空闲时由客户端显示「计划待实施」卡，调用 `POST /api/sessions/:id/plan-approval` 取回下一回合提示词，再退出计划模式并作为普通 run 发送；`planApproval` 能力位不声明。权限模式在启动、切换与运行边界按该运行时的列表拒绝，客户端显式请求不支持的模式返回 `permission_mode_unknown`。
+
+| 能力 | Codex app-server 语义 | Hermit | 状态 |
+| --- | --- | --- | --- |
+| 驱动 | `codex app-server` 是常驻进程，stdio 上的 NDJSON，一个进程可以并发承载多个 thread；实验字段要求 `initialize` 声明 `capabilities.experimentalApi` | 每个会话一条执行连接，跨回合常驻；空闲 60 秒且没有进行中的回合与后台终端时才关闭，释放该 thread 的 writer lock。进程崩溃或服务端重启不接管进行中的回合，立即以 `turn_end` 结算，下一条消息用新进程 `thread/resume`。清单、设置与扩展共用另一条常驻操作连接。与 Claude 同一个 `StartRun`，进程归运行管理器；取舍见 [决策](decisions/2026-12-02-codex-resident-connection.md) | 一致；60 秒空闲窗口是有意取舍 |
+| 模型预热 | `model/list` 是 app-server 的一次性请求，不需要先跑一个回合 | harness 声明无回合预热（`warmCapabilities`），服务端启动时按项目依次预热所有已注册运行时，选模型/刷新时再补取；请求走常驻操作连接，不按次启动进程；失败只是没有新列表，不影响其它后端 | 一致 |
+| 会话 | `thread/start` / `thread/resume`；thread id 是会话真相 | 创建时绑定后端，终生不变 | 一致 |
+| 输入 / 技能 | `turn/start` / `turn/steer` 的 `input` 数组接受 `{ type: 'skill', name, path }`、`text`、`localImage`；没有 `@` 内联内容和会话引用 hook | 由 `Harness.input` 声明：`/` 沿用面板语法，技能可出现在任意位置、一条消息可带多个；命中的名字下发成结构化 skill item 并从文本里移除符号，未知名字保持文本。`$name` 是原生效别名，只对清单里的技能生效，`$HOME`、`$5` 等保持文本。`@path` 只传路径、不内联内容。会话引用以 `## Referenced sessions` 开头的上下文块并入用户文本，读回气泡时过滤，技能 item 还原成 `/name` | 一致 |
+| 读侧 | `~/.codex/sessions` 的 rollout JSONL；`session_index.jsonl` 记录 thread 名称 | 扫描、索引、搜索、未读与 Claude 同一份投影；原生名称覆盖首条提示词派生的标题；`.jsonl.zst` 与 `archived_sessions/` 里的 rollout 和未压缩文件一样扫描、索引与读取，超出读取窗口时同样保留头尾并标截断；详情读取同步解压，上限 64 MiB | 部分差异：解压后超过 64 MiB 的归档只能索引，详情不可打开 |
+| 外部回合 | `task_complete` 是 transcript 里的回合边界，运行时没有进程注册表 | 与 Claude 共用同一套 `ExternalTurnTracker`：按后端读 pulse，外部回合结束标未读并通知；等待与审批状态不追踪，所以没有「等待用户回复」的通知 | 部分差异：只跟踪回合结束 |
+| 权限 | `approvalPolicy` 与 `sandbox` 是两个独立开关；没有分类器，也没有单独的「只免编辑审批」开关 | 只声明 `default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk` 五种。映射：`default` = `on-request` + `workspace-write`；`acceptEdits` = `never` + `workspace-write`（近似「编辑免问」，实际连命令审批一起关闭，只保留工作区沙箱）；`plan` = `on-request` + `read-only` + 计划协作模式；`bypassPermissions` = `never` + `danger-full-access`；`dontAsk` = `on-request` + `workspace-write`，运行时的请求一律转为拒绝，不弹卡。不提供 `auto`；旧版本存过 `auto` 的会话在启动时把它当作未记录，按默认或当次请求落到支持的模式，不因此报错，只有客户端显式请求不支持的模式才报 `permission_mode_unknown` | 部分差异：`acceptEdits` / `dontAsk` 是近似语义，没有 `auto` |
+| 计划模式 | `turn/start.collaborationMode` 的 `plan`，配只读沙箱；模式对 thread 有粘性，所以每回合都要显式声明目标模式。批准由客户端完成：`thread/prepareApprovedPlan { threadId, markdown }` 把已批准的计划转成下一回合的提示词 | 进入运行时的 plan 协作模式并显示计划内容；没有 Claude 的 `ExitPlanMode` 审批卡，也不伪造。声明 `planHandoff`：计划模式空闲时，若本回合有运行时的计划快照，就显示「计划待实施」卡（只认计划快照，不把助手散文当计划），批准后由客户端调用 `POST /api/sessions/:id/plan-approval`，服务端用 `thread/prepareApprovedPlan` 取回提示词，客户端再退出计划模式并把它作为普通 run 发送；发给运行时的 markdown 是运行时的计划原文，不重新编号（标题只用于展示，不算步骤）。服务端不自动切模式，也不声明 `planApproval`。离开计划就是切回目标模式，下一回合显式声明 | 部分差异：有计划内容与客户端批准卡，无 ExitPlanMode 卡 |
+| 推理档 | `reasoning_effort`；模型目录会列出自己接受的档位，可能有闭集外的名字（`none` / `minimal` / `ultra`） | 档位由模型的 `efforts` 声明决定，目录里有的档位都出现在选择器里，字符串按 token 规则原样发送，`max` 不再映射为 `xhigh`；旧客户端仍读 `supportedEffortLevels` / `supportsEffort`。Claude Code 的 SDK 边界仍只收 `low` / `medium` / `high` / `xhigh` / `max`，别的运行时的词汇不会混进去 | 一致 |
+| 系统提示词 | `thread/start` 的 `baseInstructions` / `developerInstructions`；不传则用运行时自带指令 | 提示词库按会话后端绑定：custom 替换 `baseInstructions`，append 追加 `developerInstructions`；Codex 的内置项是「内置默认」，不冒充 Claude 的 `claude_code` | 一致 |
+| 改名 / 删除 | `thread/name/set`、`thread/delete`；writer lock 只认加载该 thread 的进程 | 改名写运行时索引并由读侧覆盖标题；删除同时移除 rollout 与索引项；失败按原样报错。操作走持有该 thread 的执行连接（冷 thread 用新连接并在空闲后回收），会话正在运行时拒绝，不另起进程与 writer lock 冲突 | 一致 |
+| 标题 | app-server 没有标题生成接口，只有 `thread/name/set`；rollout 不记录标题 | 标题取首条真实用户消息；`thread/name/set` 写运行时索引，读侧覆盖显示；分叉写 `[Fork] 原标题`。没有 AI 标题生成 | 部分差异：无自动标题 |
+| 分叉 | `thread/fork { threadId, beforeTurnId?, lastTurnId? }` → 新 thread，带 `forkedFromId`；新 rollout 只写自己的行，源历史通过 `session_meta.history_base` 引用；fork 被加载进回答的进程并持有 writer lock | 声明 `fork`；会话菜单分叉整段对话。按回复分叉时把读侧条目解析成运行时原生回合 id（`TurnInfo.nativeId`，旧数据回退 UI 回合 id）作为 `lastTurnId`；新会话记录后端、复制提示词 binding，并用 `thread/name/set` 写 `[Fork] 原标题`；读侧沿 `history_base` 读源历史，分叉打开时带着原对话。fork 的标题写入与首回合复用加载它的源连接，不另起进程撞 writer lock。消息级分叉按钮仍只在有 chain uuid 的 Claude 条目出现 | 一致；切点按回合，标题带 [Fork] 前缀 |
+| 压缩 | `thread/compact/start { threadId }` → `{}`；运行时自己开一个压缩回合，落 `compacted` 行与 `ContextCompaction` item | 声明 `compact`；`/compact` 在 run 内改调 `thread/compact/start`，不把命令当文本发给模型；压缩回合结束后 transcript 显示边界（读侧以 `compacted` 行为准，同回合的 `ContextCompaction` item 去重）。运行中的压缩不能切开当前回合：插话路径不认它，由 Hermit 队列排队到回合结束；「立即发送」保留在队列里并提示重发。`/compact <instructions>` 的附加文本没有对应参数，会被丢弃 | 部分差异：不能带压缩指令；运行中只排队 |
+| 目标 | `thread/goal/{get,set,clear}`；`set` 带 `objective` 时新建或更新目标，并立即启动自动续跑回合；不带 `objective` 只更新已有目标，没有目标时报 `no goal exists` | 不声明 `goal`；`/goal` 仍按能力拒绝并返回 `goal_unsupported`。运行时的目标是一个自动续跑的循环，Hermit 的 run 模型不持有这种回合 | 有意偏离：不提供 |
+| 队列 | `thread/queue/{list,add,update,delete,reorder,start}`；`add` 需要 `clientUserMessageId`，运行中排队，回合结束后运行时自动开下一回合 | 不接运行时队列。Hermit 的排队与插话已经覆盖：运行中 Enter 排队，`Ctrl+Enter` / `Cmd+Enter` 用 `turn/steer` 切开当前回合。Hermit 从不调用 `thread/queue/add`，所以不会出现 UI 看不到的运行时排队消息 | 一致；复用 Hermit 队列 |
+| 编辑重发 | `thread/revert { threadId, beforeTurnId }` 截断到该回合之前，随后同 thread `turn/start`；没有消息级 resume。revert 要求 thread 已在调用进程加载 | 声明 `editResend`：编辑某条用户消息时，服务端用该条目所在回合的原生 `turnId`（`editTurnId`）作切点，在会话执行连接上 resume → revert → 开新回合，revert 成功后才发新输入；本地裁剪与确认按回合级，确认信号是 revert 响应，不等 transcript 检查点。会话有运行中的回合时服务端先以 `session_busy` 拒绝，不把 interrupt 当编辑前置。ephemeral / 旧格式返回 `edit_resend_unsupported`，切点已不存在返回 `edit_resend_failed`。同一回合内的助手/工具消息不能单独作为切点 | 一致；切点按回合 |
+| 侧问 | 未确认 | 未声明入口不出现，显式请求返回 `side_question_unsupported` | 有意不做 |
+| 提问卡 | server→client 请求 `item/tool/requestUserInput`，回答形状 `{ answers: { [questionId]: { answers: [label, ...] } } }`；该工具只在 plan 协作模式提供；请求顶层带 `isBlocking`，`autoResolutionMs` 是已废弃的顶层可选字段 | 翻成现有提问卡，复用 `question_request` / `question_resolved` 与 `answerQuestion` / `rejectQuestion` 契约；回答按问题文本回填到运行时的问题 id。用户取消、`dontAsk`、带 `autoResolutionMs` 的请求到期都回空 `answers`；`isBlocking: false` 的请求不弹卡、直接回空并在 run 日志记 `question_nonblocking`。拒绝时不带回已选答案的运行时（Codex）不声明 `questionChat`，卡片因此不显示「和助手讨论」，只保留取消/跳过 | 一致；工具可用性随运行时的 plan 模式 |
+| 子代理 | collab 子线程、`SubAgentActivity` / `CollabAgentToolCall`；子线程有自己的 rollout，`session_meta.parent_thread_id` 确认归属；没有客户端专用的 stop / close 方法，通用 `turn/interrupt` 只能从拥有子线程的执行连接发 | 右栏子代理列表与详情读 collab 子线程：父子 thread id、`agent_path` / 昵称 / 角色、状态（父 rollout 的 `completed` / `interrupted`、子线程的 `task_complete` / `turn_aborted` 与 collab `errored` / `shutdown`）、token、消息与工具数；`token_count` 给用量，纯文本或压缩成 `.jsonl.zst` 的 rollout 都可打开详情。`turn_aborted` 是终态：被外部或模型中断的子代理不会继续显示 running。已删除或读取失败（损坏、超过详情解压上限）的子线程只显示启动记录并标 `transcriptMissing`；子线程 rollout 不进会话列表。当前不提供逐个停止入口，也不暗示可停止 | 部分差异：可读，无客户端专用停止 |
+| 后台任务 | `thread/backgroundTerminals/{list,clean,terminate}`；`process/*` 是另一条连接级进程通道，回合结束后工作仍可能继续 | 接线程级终端：运行时不发任务变更通知，驱动侧每 2 秒读 `thread/backgroundTerminals/list`，映射为 `local_bash`（`processId` 作 task id、`itemId` 作 `toolUseId`、命令作标签），停止走 `terminate`；运行时没有可读的终端输出，输出入口如实返回不可用。`process/spawn|outputDelta|exited|kill` 与线程终端不互通（`process/kill` 传终端 `processId` 报 no active process），Hermit 不启动这类进程，因此不接入。连接跟着任务走：回合结束后终端仍在跑就不进入空闲回收，不主动终止；最后一个终端结算后等下一个 60 秒空闲窗口再关。进程崩溃或服务端重启时终端随之消失，连接层把仍 running 的结算为 `stopped`；服务端另把每个会话最近一次清册存进应用状态目录，重启后 `GET /api/sessions/:id/tasks` 返回上次清单，运行时能查（有活的 run）就以运行时为准，否则把 running 标为 `unknown` 并在面板注明可能已结束。后台任务不按能力位开关，由运行时事件与句柄决定 | 部分差异：有清册与停止；无终端输出 |
+| 用量 | rollout 的 `token_usage_record` 与 `event_msg/token_count`、`Account/rateLimits/read` | rollout 的两种用量行已进同一份账本并对账去重（旧格式 count、新格式 record、混合文件都不重不漏），压缩成 `.jsonl.zst` 的归档也直接解压计入；费用页可按来源筛选到 Codex。collab 子线程的 token 归入父会话、不单独成行（父 rollout 不含子线程用量，两份相加不重复）；会话详情 `costUsd` 仍为空（运行时没有原生金额），费用页按价表估算，查不到价的模型只计 token 并标为未定价，订阅额度不折成美元 | 部分差异：token 一致，金额为估算或未定价 |
+| 归档 | 运行时把归档 thread 移入 `archived_sessions/`，或留下同名的 `.jsonl.zst` | 读侧与费用账本都扫 `sessions/` 与 `archived_sessions/`，移动不等于删除，watcher 也观察归档目录；`.jsonl.zst` 由共享 transcript 层读取：索引流式保留头尾（与未压缩的大文件一致），会话列表、搜索与未读始终能看到只剩压缩包的 thread；详情同步解压，上限 64 MiB，超过时不可打开，子代理详情标 `transcriptMissing`。同一 thread 的未压缩文件与同名压缩副本只读一次，优先未压缩。Hermit 自己的归档仍是应用状态，不移动运行时文件 | 部分差异：解压后超过 64 MiB 的压缩归档详情不可用 |
+| 设置 | `config/read`；`config/value/write`、`config/batchWrite`，带 `expectedVersion` | 设置页按运行时分开：Claude Code 继续编辑 `settings.json`；Codex 用 `config/read` 显示脱敏后的视图，并把页面已有的顶层标量项做成结构化表单（模型、推理档、权限策略、沙箱等固定键，带枚举的用闭合选项）。一次保存把所有改动合并为一次 `config/batchWrite`，带页面读到的用户层版本；服务端在锁内重新 `config/read` 并校验版本，外部修改导致版本不符时返回 `config_version_conflict`，不覆盖。写入后热载运行时的用户配置，失效清单与扩展缓存并广播；凭据类与非标量项只读显示。其余键仍是只读，不提供任意 TOML/键值编辑器 | 部分差异：只覆盖已有设置面 |
+| 插件 | `plugin/installed`（0.132+）只返回已安装插件及其 enabled 状态；更早的运行时回退 `plugin/list`，并限定 `marketplaceKinds` 为 0.130 起就存在的三种（local / workspace-directory / shared-with-me）。`plugin/read` 读单个插件详情。`plugin/list` 默认还会带上远程精选目录，本机实测约 1.7 万条、单行约 50 MB，超过 app-server 客户端 16 MiB 的单行上限，不能作为默认读取 | 插件清单是 Codex 扩展页的独立模块：容器里先声明 `lazy: true`，切到该 tab 才读 `plugin/installed`，按 marketplace 分组展示已安装/已启用的插件；点开一行按需读 `plugin/read`，详情显示描述、marketplace、版本、技能、Hooks、MCP 与应用，详情内的开关写用户配置 `[plugins."<id>"] enabled`（`config/batchWrite` + `upsert` + `expectedVersion` + `reloadUserConfig`，串行执行），不提供安装/卸载入口。读取有 10 秒超时，失败保留上次结果并标 `stale`/`error`，没有上次结果时显示模块错误；运行时两个清单方法都不存在时从模块列表移除，不留空 tab。手动刷新按模块重读；插件读取不阻塞技能与 MCP 首屏。回退路径看不到远程 marketplace 的已安装项 | 一致（清单、详情与启停；无安装/卸载） |
+| 扩展 | `skills/list`、`skills/config/write`、MCP 配置、`plugin/installed`（旧运行时 `plugin/list`） | 扩展页按 harness 的 provider 取：Claude Code 读写原生配置；Codex 的技能可启停（写运行时的 `[[skills.config]]`，按路径选择），技能可点开详情并预览 `SKILL.md`（只允许清单里的路径，512 KiB 截断），插件可启停并查看详情（见上一行），MCP 可开关、编辑已有条目并卸载（写用户层 `mcp_servers.<name>`，`config/batchWrite` + `replace` + `expectedVersion` + `reloadUserConfig`，串行执行），不提供新增，也可 `config/mcpServer/reload`，hooks 不出现。Codex 的技能清单与 MCP 运行状态只有 `server/src/codex/inventory.ts` 一处读取；用户层自建的 MCP 条目另由扩展 provider 在列表时用一次 `config/read` 补全名称、启用与传输，配置本身不进清单与持久化投影。扩展页按整机项目集查询一次，命令面板与 `/api/capabilities` 按当前项目读同一清单；技能先返回，MCP 状态作为独立 live section 后台读取后合并，手刷会等 MCP 完成再返回；MCP 失败不影响技能；`skills/changed`、MCP 启动状态推送和技能目录文件变更使清单失效并在后台刷新，失败时保留上次列表并标 `stale`；页面挂载只读已有快照，冷启动先显示持久化投影。读请求走常驻操作连接，不额外 spawn；有会话在跑或有后台终端时拒绝重载，等结束后再试；写配置后尽力重载 MCP，有执行中的回合或后台任务时跳过，用户可手动刷新。Claude 的扩展扫描不走运行时，服务端按 `(cwd, 项目集)` 复用 30 秒快照，写入后失效，手动刷新带 `refresh=1` 绕过。两家都把结果投影成同一份 `ExtensionsSnapshot.moduleViews`：模块带 groups、按 kind 判别的 item、各自的 `stale`/`error`，以及 `lazy`（声明了但按需读取）；Web 按模块 kind 选页面、不按后端分支；手动刷新可带 `module=` 只刷一段，Codex 的 `stale`、MCP 错误与插件模块也按段独立。Claude 的整机容器持久化到 `STATE_DIR/extensions.json`，冷启动先出上次容器再后台重扫 | 部分差异：Codex 技能、插件与已有 MCP 可写，不提供 MCP 新增 |
+| 能力位 | 无对应概念 | 只登记有入口开关的能力：未声明时 UI 不出现入口，绕过 UI 的请求在服务端被拒绝。每个能力位在 `server/src/agent/feature-contract.ts` 登记消费点与实现入口，契约测试核对声明与实现；读侧形状、能力列表与按事件渲染的卡片不占能力位 | 工作台扩展 |
+
+## 5. 明确不做
+
+- 账号系统、云端中转、任意第三方 CLI 的通用适配层、内置代码编辑器和内置浏览器面板。
 - Windows 的 PTY 与桌面产物未验证；Linux 桌面未验证。
 - 已中断 run 中尚未写入 jsonl 的片段不做持久化。
 
 边界见 [README](../README.md#已知限制)、[SECURITY.md](SECURITY.md) 与 [MOBILE-APP.md](MOBILE-APP.md#8-验证状态)。
 
-## 5. 维护规则
+## 6. 维护规则
 
 - 只登记改变执行、会话、权限、jsonl 语义的能力；不维护完整的 CLI flag 清单。
 - 新增能力先读 CLI 实际行为，再更新本表对应行和 owner 文档。

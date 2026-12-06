@@ -70,28 +70,52 @@ export function mergeTargets(projects: ProjectInfo[], sourcePath: string): Proje
   return projects.filter((project) => !projectPaths(project).includes(sourcePath));
 }
 
+/**
+ * Why a remembered directory could not host the draft. `missing` means the
+ * folder is gone; `unlisted` means the folder may still exist but no project
+ * claims it any more (removed, hidden or filtered out of the list).
+ */
+export interface NewChatFallback {
+  source: string;
+  reason: 'missing' | 'unlisted';
+}
+
 export interface NewChatTarget {
   path: string;
-  /** The member spelling we left because its directory is gone. */
-  fallbackSource?: string;
+  /** The spelling we left because it cannot host this draft. */
+  fallback?: NewChatFallback;
 }
 
 /**
  * Where a fresh conversation should run. Any live spelling keeps its real cwd:
  * a merged source, a symlink history, or the worktree the current conversation
- * runs in. A spelling whose folder is gone falls back to the project root and
- * reports which cwd was left behind, so the caller can say so instead of
- * silently changing directories.
+ * runs in. A spelling whose folder is gone — or that no project claims any
+ * more — falls back to a surviving directory and reports which cwd was left
+ * behind, so the caller can say so instead of silently changing directories.
+ * An empty `path` means no project can host a conversation right now.
  */
 export function resolveNewChatTarget(projects: ProjectInfo[], raw: string | null | undefined): NewChatTarget {
   const active = projectForPath(projects, raw);
-  const member = Boolean(raw && active && projectPaths(active).includes(raw));
-  const memberMissing = Boolean(raw && active?.missingPaths?.includes(raw));
-  if (active && raw && member && !memberMissing) return { path: raw };
-  const fallbackSource = memberMissing && raw ? raw : undefined;
+  const missing = new Set(active?.missingPaths ?? []);
+  // A single-spelling project reports its state on `exists`; a merged one
+  // reports each deleted spelling in `missingPaths`.
+  const rawMissing = Boolean(raw && active && (missing.has(raw) || (raw === active.path && active.exists === false)));
+  if (active && raw && !rawMissing) return { path: raw };
+  // A path no project claims may still be a real folder; say "not listed"
+  // rather than claiming it is gone.
+  const fallback: NewChatFallback | undefined =
+    typeof raw !== 'string' || !raw ? undefined : { source: raw, reason: rawMissing ? 'missing' : 'unlisted' };
+  // Prefer a surviving spelling of this project over an unrelated project: a
+  // deleted root can still have a live worktree.
+  const liveMember = active
+    ? projectPaths(active).find(
+        (candidate) =>
+          candidate !== raw && !missing.has(candidate) && !(candidate === active.path && active.exists === false),
+      )
+    : undefined;
   const target =
     active && active.exists !== false
       ? active.path
-      : (projects.find((project) => project.exists !== false)?.path ?? active?.path ?? raw ?? '');
-  return fallbackSource ? { path: target, fallbackSource } : { path: target };
+      : (liveMember ?? projects.find((project) => project.exists !== false)?.path ?? '');
+  return fallback ? { path: target, fallback } : { path: target };
 }

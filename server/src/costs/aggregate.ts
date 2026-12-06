@@ -30,6 +30,8 @@ import type {
   CostSessionSummary,
   CostSessionSort,
   CostSortOrder,
+  CostSourceInfo,
+  CostSourceSummary,
   CostSummary,
   CostToolUsage,
   CostWindow,
@@ -860,7 +862,7 @@ function emptyHourTokens(): CostHourlyTokens {
  * one-pass summary used. Day tokens stay items-only while the session tokens
  * include buckets; `corpus.test.ts` freezes that difference.
  */
-export function aggregateCostedSession(
+function aggregateCostedSession(
   session: ConversationRecord,
   costed: { items: CostedEvent[]; buckets: SessionBucket[] },
   withinPeriod: (at: number) => boolean,
@@ -1054,6 +1056,14 @@ export function summarizeAggregates(
     coverage?: CostCoverage;
     sessionSort?: CostSessionSort;
     sessionOrder?: CostSortOrder;
+    /**
+     * Runtimes present before the source filter; the page decides whether to
+     * offer the filter from this, so a filtered answer must still name every
+     * runtime the ledger holds.
+     */
+    availableSources?: string[];
+    /** Per-runtime labels and file coverage; period-independent. */
+    sourceInfo?: CostSourceInfo[];
   },
 ): CostSummary {
   const { period, timeZone, now } = options;
@@ -1080,6 +1090,7 @@ export function summarizeAggregates(
   const projectMap = new Map<string, CostProjectSummary>();
   const modelMap = new Map<string, CostModelBreakdown>();
   const modelSessions = new Map<string, Set<string>>();
+  const sourceMap = new Map<string, CostSourceSummary>();
   const sessionList: CostSessionSummary[] = [];
   const toolMap = new Map<string, number>();
   const unpriced = new Set<string>();
@@ -1129,6 +1140,7 @@ export function summarizeAggregates(
 
     sessionList.push({
       sessionId: aggregate.conversationId,
+      source: aggregate.source,
       projectId: projectIdFor(aggregate.projectPath),
       projectPath: aggregate.projectPath,
       projectName: aggregate.projectName,
@@ -1181,6 +1193,25 @@ export function summarizeAggregates(
     }
     projectMap.set(aggregate.groupKey, project);
 
+    const source = sourceMap.get(aggregate.source) ?? {
+      source: aggregate.source,
+      costUsd: 0,
+      sessionCount: 0,
+      messageCount: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+    source.costUsd += aggregate.costUsd;
+    source.sessionCount += 1;
+    source.messageCount += aggregate.messageCount;
+    source.inputTokens += aggregate.input;
+    source.outputTokens += aggregate.output;
+    source.cacheReadTokens += aggregate.cacheRead;
+    source.cacheWriteTokens += aggregate.cacheWrite;
+    sourceMap.set(aggregate.source, source);
+
     for (const row of aggregate.models) {
       const model = modelMap.get(row.model) ?? {
         model: row.model,
@@ -1230,9 +1261,13 @@ export function summarizeAggregates(
   // period's ranking.
   const sessionSort = options.sessionSort ?? 'lastAt';
   const descending = (options.sessionOrder ?? 'desc') === 'desc' ? -1 : 1;
+  // Two runtimes may reuse a conversation id; the source is part of the row's
+  // identity, so it breaks ties before the order can depend on insert order.
+  const compareId = (a: CostSessionSummary, b: CostSessionSummary) =>
+    a.sessionId.localeCompare(b.sessionId) || a.source.localeCompare(b.source);
   const compareText = (a: CostSessionSummary, b: CostSessionSummary) => {
     const cmp = (a.lastAt ?? '').localeCompare(b.lastAt ?? '');
-    return cmp !== 0 ? cmp * descending : a.sessionId.localeCompare(b.sessionId);
+    return cmp !== 0 ? cmp * descending : compareId(a, b);
   };
   const compareNumber = (
     a: CostSessionSummary,
@@ -1241,7 +1276,7 @@ export function summarizeAggregates(
   ) => {
     const left = value(a);
     const right = value(b);
-    return left !== right ? (left - right) * descending : a.sessionId.localeCompare(b.sessionId);
+    return left !== right ? (left - right) * descending : compareId(a, b);
   };
   const tokens = (session: CostSessionSummary) =>
     session.inputTokens + session.outputTokens + session.cacheReadTokens + session.cacheWriteTokens;
@@ -1282,6 +1317,9 @@ export function summarizeAggregates(
     days: [...days.values()],
     projects,
     models: [...modelMap.values()].sort((a, b) => b.costUsd - a.costUsd),
+    sources: [...sourceMap.values()].sort((a, b) => b.costUsd - a.costUsd || a.source.localeCompare(b.source)),
+    availableSources: options.availableSources ?? [...sourceMap.keys()].sort(),
+    sourceInfo: options.sourceInfo ?? [],
     sessions: sessionList,
     tools,
     windows: buildWindows(options.windowEvents, period, now),
@@ -1324,6 +1362,8 @@ export function buildCostSummary(
     customEnd?: string;
     timeZone?: string;
     projectPath?: string;
+    /** Runtime id; only its sessions are summarized. */
+    source?: string;
     scannedFiles?: number;
   },
 ): CostSummary {
@@ -1335,9 +1375,14 @@ export function buildCostSummary(
   const { config, groups, canMergeGroup } = costSummaryContext();
   const allSessions = buildConversations(batches, groups, config);
   dedupeEvents(allSessions);
+  const availableSources = [...new Set(allSessions.map((session) => session.source))].sort();
   const projectFilter = options.projectPath ? canonicalPath(options.projectPath) : null;
   const groupFilter = projectFilter === null ? null : groups.groupOfCanonical(projectFilter);
-  const sessions = groupFilter ? allSessions.filter((session) => session.groupKey === groupFilter) : allSessions;
+  const sessions = allSessions.filter(
+    (session) =>
+      (groupFilter === null || session.groupKey === groupFilter) &&
+      (options.source === undefined || session.source === options.source),
+  );
 
   const allCosted = new Map<string, { items: CostedEvent[]; buckets: SessionBucket[] }>();
   let earliest: string | null = null;
@@ -1393,6 +1438,7 @@ export function buildCostSummary(
     now,
     canMergeGroup,
     windowEvents,
+    availableSources,
     indexedFiles: options.scannedFiles ?? batches.reduce((sum, batch) => sum + batch.conversations.length, 0),
   });
 }

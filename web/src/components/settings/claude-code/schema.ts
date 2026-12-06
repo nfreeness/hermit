@@ -22,7 +22,7 @@ import {
   ToolIcon,
 } from '../../Icons';
 
-export type FieldType =
+type FieldType =
   | 'switch'
   | 'text'
   | 'number'
@@ -66,12 +66,13 @@ export interface Field {
   defaultOn?: boolean;
   /**
    * The native default depends on the account, plan, install or a server-side
-   * flag. The switch shows an indeterminate state instead of claiming on/off.
+   * flag. An unset switch shows off and says "未设置" instead of claiming a
+   * default it cannot know.
    */
   defaultDynamic?: boolean;
 }
 
-export interface Group {
+interface Group {
   id: string;
   title: string;
   desc: string;

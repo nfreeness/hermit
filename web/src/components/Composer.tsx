@@ -1,8 +1,9 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
+  AgentBackend,
+  AgentBackendInfo,
   ContextUsage,
-  EffortLevel,
   FileSearchItem,
   GoalState,
   ImageRef,
@@ -11,6 +12,7 @@ import type {
   QueueState,
   SessionPromptSummary,
   SessionSummary,
+  SkillRef,
   SlashCommandInfo,
   SystemPromptInfo,
 } from '@hermit/protocol';
@@ -23,7 +25,7 @@ import { matchTextQuery, parsePathListing } from '@hermit/protocol/search';
 import { api, imageUrl } from '../api';
 import { ComposerEditor, type ComposerEditorHandle } from './ui/ComposerEditor';
 import { matchSessionsForMention, projectLabel } from '../utils/mention';
-import { visibleSlashCommands } from '../utils/slashCommands';
+import { slashEntries, type SlashEntry } from '../utils/slashCommands';
 import { ContextRing } from './ContextRing';
 import { GoalBar } from './InteractionBars';
 import { ModelSelector } from './ModelSelector';
@@ -34,6 +36,12 @@ import { PopoverLayer } from './ui/PopoverLayer';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { usePointerMoved } from './ui/usePointerMoved';
 import { useOverlayBack } from '../utils/overlayBack';
+import { readSessionDrag, SESSION_DRAG_MIME, sessionDropDecision } from '../utils/sessionDrag';
+import { classifyDroppedFiles, directoriesIn } from '../utils/droppedFiles';
+import { desktopPathForFile } from '../desktop';
+import { supportsFeature } from '../utils/backend';
+import { filterPermissionOptions } from '../utils/permissionModes';
+import type { RunActivity } from '../utils/runActivity';
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -132,6 +140,8 @@ interface Props {
    * Sending a message opens a new turn inside it, like the CLI's prompt.
    */
   paused?: boolean;
+  /** What the goal bar should say: generating, waiting on tasks, idle, or external. */
+  goalActivity: RunActivity;
   disabled?: boolean;
   /** The session is held by a terminal CLI, a desktop app or another Hermit. */
   externalBusy?: boolean;
@@ -145,23 +155,44 @@ interface Props {
   context: ContextUsage | null;
   onCompact: () => void;
   models: ModelInfo[];
+  /** The model list for this runtime is still being read. */
+  modelsLoading?: boolean;
   selectedModel: string | null;
   effectiveModel?: string | null;
   onModelChange: (model: string | null) => void;
   /** The system prompt fixed into this conversation, when it has one. */
   prompt?: SessionPromptSummary;
+  /** A created conversation whose prompt binding was never recorded. */
+  promptUnrecorded?: boolean;
+  /** Why the model list could not be read, when the fetch failed. */
+  modelsError?: string | null;
+  /** Runtime of this conversation; builtin prompt rows belong to it. */
+  backend?: AgentBackend | null;
+  /** The draft's runtime, while it can still be changed. */
+  draftBackend?: AgentBackend | null;
+  /** Picks the draft's runtime; absent once the conversation exists. */
+  onSelectBackend?: (backend: AgentBackend) => void;
+  /** The account's pinned runtimes, shown in the harness header when many exist. */
+  pinnedBackends?: readonly AgentBackend[];
+  /** Pin toggle on the harness page; absent hides the control. */
+  onTogglePinnedBackend?: (backend: AgentBackend) => void;
+  /** A created conversation: its runtime is a read-only identity. */
+  created?: boolean;
+  /** Registered runtimes; permission rows, goal and compact follow their declarations. */
+  backends?: readonly AgentBackendInfo[] | null;
   /** User-defined prompts, without the builtin rows. */
   prompts: SystemPromptInfo[];
   /** A created conversation cannot switch prompts. */
   promptLocked: boolean;
   onPromptChange: (id: string) => void;
   onManagePrompts: () => void;
-  selectedEffort: EffortLevel | null;
-  effectiveEffort?: EffortLevel | null;
-  onEffortChange: (effort: EffortLevel | null) => void;
+  selectedEffort: string | null;
+  onEffortChange: (effort: string | null) => void;
   onRefreshModels: () => void;
   refreshingModels?: boolean;
   commands: SlashCommandInfo[];
+  /** Skills the current runtime + cwd can invoke; listed beside commands. */
+  skills?: SkillRef[];
   goal: GoalState | null;
   onExitPlan: () => void;
   onContinueGoal: () => void;
@@ -199,6 +230,7 @@ export function Composer({
   onInterject,
   running,
   paused = false,
+  goalActivity,
   disabled,
   externalBusy,
   externalBusyLabel,
@@ -209,20 +241,30 @@ export function Composer({
   context,
   onCompact,
   models,
+  modelsLoading = false,
   selectedModel,
   effectiveModel,
   onModelChange,
   prompt,
+  promptUnrecorded,
+  modelsError,
+  backend,
+  draftBackend,
+  onSelectBackend,
+  pinnedBackends = [],
+  onTogglePinnedBackend,
+  created = false,
+  backends = null,
   prompts,
   promptLocked,
   onPromptChange,
   onManagePrompts,
   selectedEffort,
-  effectiveEffort,
   onEffortChange,
   onRefreshModels,
   refreshingModels,
   commands,
+  skills = [],
   goal,
   onExitPlan,
   onContinueGoal,
@@ -323,25 +365,25 @@ export function Composer({
 
   const slashMatches = useMemo(() => {
     if (slashQuery === null) return [];
-    const nameHits: { command: SlashCommandInfo; score: number }[] = [];
-    const descriptionHits: { command: SlashCommandInfo; score: number }[] = [];
-    for (const command of visibleSlashCommands(commands)) {
-      const name = command.name.replace(/^\/+/, '');
+    const nameHits: { entry: SlashEntry; score: number }[] = [];
+    const descriptionHits: { entry: SlashEntry; score: number }[] = [];
+    for (const entry of slashEntries(commands, skills)) {
+      const name = entry.name.replace(/^\/+/, '');
       // A name (or alias) hit outranks a description hit, so `/rev` offers
       // `/review` before a command that merely mentions reviewing.
       let nameScore = matchTextQuery(slashQuery, name);
-      for (const alias of command.aliases ?? []) {
+      for (const alias of entry.aliases ?? []) {
         const aliasScore = matchTextQuery(slashQuery, alias);
         if (aliasScore !== null && (nameScore === null || aliasScore > nameScore)) nameScore = aliasScore;
       }
       if (nameScore !== null) {
-        nameHits.push({ command, score: nameScore + 4 });
+        nameHits.push({ entry, score: nameScore + 4 });
         continue;
       }
       // Descriptions match as a solid substring: a long skill blurb would
       // otherwise match most letter combinations.
-      if (command.description?.toLowerCase().includes(slashQuery)) {
-        descriptionHits.push({ command, score: 0 });
+      if (entry.description?.toLowerCase().includes(slashQuery)) {
+        descriptionHits.push({ entry, score: 0 });
       }
     }
     // Descriptions only speak when no name does: a long skill blurb matches
@@ -350,8 +392,8 @@ export function Composer({
     // list shows — the palette scrolls instead of truncating.
     const scored = nameHits.length > 0 ? nameHits : descriptionHits;
     scored.sort((a, b) => b.score - a.score);
-    return scored.map((entry) => entry.command);
-  }, [commands, slashQuery]);
+    return scored.map((hit) => hit.entry);
+  }, [commands, skills, slashQuery]);
 
   useEffect(() => {
     setSlashIndex(0);
@@ -421,8 +463,8 @@ export function Composer({
     return () => window.clearTimeout(timer);
   }, [filesQuery, cwd]);
 
-  const pickSlash = (command: SlashCommandInfo) => {
-    const name = command.name.replace(/^\/+/, '');
+  const pickSlash = (entry: SlashEntry) => {
+    const name = entry.name.replace(/^\/+/, '');
     onChange(`/${name} `);
     editorRef.current?.focus();
   };
@@ -432,8 +474,25 @@ export function Composer({
     editorRef.current?.dismissMention();
   };
 
+  /** Same as Escape: drop the command trigger, keep whatever else was typed. */
+  const dismissSlash = () => {
+    onChange(value.replace(/^\//, ''));
+  };
+
+  // The composer's command and `@` panels float over the page like the pill
+  // menus above: on a phone the first back closes the panel, not the page.
+  useOverlayBack(slashMatches.length > 0, dismissSlash);
+  useOverlayBack(mentionOpen, dismissMention);
+
   const pickMention = (item: MentionItem) => {
     if (item.kind === 'file') {
+      // The wire grammar has no escaping: a path with a quote cannot be
+      // written as a reference that reads back as itself. Refuse it instead of
+      // silently pointing the runtime at a shorter path.
+      if (item.file.path.includes('"')) {
+        onToast(t`无法引用该路径`);
+        return;
+      }
       editorRef.current?.insertFile({ path: item.file.path, kind: item.file.kind });
       setMentionQuery(null);
       return;
@@ -450,26 +509,68 @@ export function Composer({
     setMentionQuery(null);
   };
 
+  /** A conversation dragged from the sidebar becomes the same inline reference. */
+  const acceptDroppedSession = (session: { sessionId: string; label: string }) => {
+    const decision = sessionDropDecision(value, session.sessionId, currentSessionId);
+    if (decision === 'self') {
+      onToast(t`不能引用当前会话`);
+      return;
+    }
+    if (decision === 'duplicate') {
+      onToast(t`该会话已在引用中`);
+      editorRef.current?.focus();
+      return;
+    }
+    if (decision === 'limit') {
+      onToast(t`一条消息最多引用 3 个会话`);
+      return;
+    }
+    editorRef.current?.insertSession({ sessionId: session.sessionId, label: session.label });
+  };
+
+  /** OS drops become the same file/folder references; images keep uploading. */
+  const acceptDroppedFiles = (dataTransfer: DataTransfer) => {
+    const files = Array.from(dataTransfer.files);
+    const dropped = classifyDroppedFiles(files, directoriesIn(dataTransfer.items, files), desktopPathForFile);
+    if (dropped.folderWithoutPath) {
+      onToast(t`浏览器无法读取文件夹路径，请在桌面 App 中拖入`);
+      return;
+    }
+    if (dropped.unsupportedPath) {
+      onToast(t`无法引用该路径`);
+      return;
+    }
+    for (const reference of dropped.references) editorRef.current?.insertFile(reference);
+    if (dropped.images.length > 0) void uploadFiles(dropped.images);
+  };
+
   /** Browse into a folder: the query becomes `@that/path/`. */
   const drillMention = (path: string) => {
+    if (path.includes('"')) {
+      onToast(t`无法引用该路径`);
+      return;
+    }
     editorRef.current?.drillMention(path);
     setMentionIndex(0);
   };
 
-  const permission = PERMISSION_OPTIONS.find((item) => item.value === permissionMode);
+  // The runtime declares which modes it can run; a mode it does not run must
+  // not appear in the menu (its pick would be rejected at send time).
+  const permissionOptions = filterPermissionOptions(backends, backend, PERMISSION_OPTIONS);
+  const permission =
+    permissionOptions.find((item) => item.value === permissionMode) ??
+    PERMISSION_OPTIONS.find((item) => item.value === permissionMode);
+  // `/compact` and `/goal` are native commands; the runtime without them gets
+  // no entry that would send a literal command or be refused.
+  const canCompact = supportsFeature(backends, backend, 'compact');
+  const canGoal = supportsFeature(backends, backend, 'goal');
   const hasContent = value.trim().length > 0 || images.length > 0;
   const canSend = !disabled && uploading === 0 && hasContent;
   const inputPlaceholder = externalBusy ? t`${externalBusyLabel ?? t`终端正在运行`}，发送将排队…` : placeholder;
 
   const uploadFiles = async (files: File[]) => {
     const candidates = files.filter((file) => file.type.startsWith('image/'));
-    if (candidates.length === 0) {
-      for (const file of files) {
-        const name = file.webkitRelativePath || file.name;
-        if (name) editorRef.current?.insertText(`@${name} `);
-      }
-      return;
-    }
+    if (candidates.length === 0) return;
     const room = MAX_IMAGES - images.length;
     if (room <= 0) {
       onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
@@ -595,7 +696,7 @@ export function Composer({
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onChange(value.replace(/^\//, ''));
+        dismissSlash();
         return;
       }
     }
@@ -619,11 +720,10 @@ export function Composer({
     <div className={`composer ${compact ? 'composer-compact' : ''} ${draft ? 'composer-draft' : ''}`}>
       {/* The native goal is cleared once it is met, failed or cleared, so the
           bar only exists while the goal is still set. */}
-      {goal?.active && (
+      {goal?.active && canGoal && (
         <GoalBar
           goal={goal}
-          running={running}
-          externalBusy={externalBusy}
+          activity={goalActivity}
           onStop={onStopGoal}
           onContinue={onContinueGoal}
           onClear={onClearGoal}
@@ -635,15 +735,27 @@ export function Composer({
         ref={boxRef}
         className={`composer-box ${dragOver ? 'drag-over' : ''}`}
         onDragOver={(event) => {
-          if (!event.dataTransfer.types.includes('Files')) return;
+          const types = event.dataTransfer.types;
+          if (types.includes('Files')) {
+            event.preventDefault();
+            setDragOver(true);
+            return;
+          }
+          if (!types.includes(SESSION_DRAG_MIME)) return;
           event.preventDefault();
+          event.dataTransfer.dropEffect = 'copy';
           setDragOver(true);
         }}
         onDragLeave={() => setDragOver(false)}
         onDrop={(event) => {
           event.preventDefault();
           setDragOver(false);
-          void uploadFiles(Array.from(event.dataTransfer.files));
+          const session = readSessionDrag(event.dataTransfer);
+          if (session) {
+            acceptDroppedSession(session);
+            return;
+          }
+          acceptDroppedFiles(event.dataTransfer);
         }}
       >
         {queueItems.length > 0 && (
@@ -777,7 +889,7 @@ export function Composer({
 
         {slashMatches.length > 0 && (
           <SlashPalette
-            commands={slashMatches}
+            entries={slashMatches}
             activeIndex={slashIndex}
             onPick={pickSlash}
             onHover={hoverArmed ? setSlashIndex : undefined}
@@ -995,7 +1107,7 @@ export function Composer({
                     className="popover-row"
                     onClick={() => {
                       setPlusOpen(false);
-                      if (visibleSlashCommands(commands).length === 0) {
+                      if (slashEntries(commands, skills).length === 0) {
                         onToast(t`当前没有可用命令`);
                         editorRef.current?.focus();
                         return;
@@ -1026,17 +1138,19 @@ export function Composer({
                       `/goal` Stop hook and plan is a permission mode, so they
                       are two independent switches rather than one "mode" pick.
                       The rows carry no description column. */}
-                  <button
-                    role="menuitem"
-                    className="popover-row"
-                    onClick={() => {
-                      setPlusOpen(false);
-                      onOpenGoalDialog();
-                    }}
-                  >
-                    <TargetIcon size={14} />
-                    <span>{goal?.active ? t`编辑目标` : t`新建目标`}</span>
-                  </button>
+                  {canGoal && (
+                    <button
+                      role="menuitem"
+                      className="popover-row"
+                      onClick={() => {
+                        setPlusOpen(false);
+                        onOpenGoalDialog();
+                      }}
+                    >
+                      <TargetIcon size={14} />
+                      <span>{goal?.active ? t`编辑目标` : t`新建目标`}</span>
+                    </button>
+                  )}
                   <button
                     role="menuitemcheckbox"
                     aria-checked={chatMode === 'plan'}
@@ -1103,7 +1217,7 @@ export function Composer({
                     className="composer-popover permission-popover"
                     role="menu"
                   >
-                    {PERMISSION_OPTIONS.map((option) => (
+                    {permissionOptions.map((option) => (
                       <Fragment key={option.value}>
                         {option.dividerBefore && <div className="popover-sep" role="separator" />}
                         <button
@@ -1130,16 +1244,24 @@ export function Composer({
           </div>
 
           <div className="composer-right">
-            {!draft && <ContextRing usage={context} onCompact={onCompact} />}
+            {!draft && canCompact && <ContextRing usage={context} onCompact={onCompact} />}
             <ModelSelector
               models={models}
+              loading={modelsLoading}
               value={selectedModel}
               effective={effectiveModel}
               effort={selectedEffort}
-              effectiveEffort={effectiveEffort}
-              running={running}
               refreshing={refreshingModels}
               prompt={prompt}
+              promptUnrecorded={promptUnrecorded}
+              modelsError={modelsError}
+              backend={backend}
+              backends={backends}
+              draftBackend={draftBackend}
+              onSelectBackend={onSelectBackend}
+              pinnedBackends={pinnedBackends}
+              onTogglePinnedBackend={onTogglePinnedBackend}
+              created={created}
               prompts={prompts}
               promptLocked={promptLocked}
               onPromptChange={onPromptChange}

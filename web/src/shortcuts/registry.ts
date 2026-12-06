@@ -15,7 +15,7 @@ import { i18n } from '@lingui/core';
  */
 
 export type ShortcutPlatform = 'darwin' | 'win32' | 'linux';
-export type ShortcutScope = 'app' | 'composer';
+type ShortcutScope = 'app' | 'composer';
 
 /** `KeyboardEvent.code` of the backtick key. */
 const BACKQUOTE_CODE = 'Backquote';
@@ -153,7 +153,7 @@ function buildShortcutDefinitions(): readonly ShortcutDefinition[] {
     {
       id: 'new-chat',
       scope: 'app',
-      label: t`新建会话`,
+      label: t`新会话`,
       description: t`在当前项目里开始一个新会话`,
       group: 'conversation',
       rebindable: true,

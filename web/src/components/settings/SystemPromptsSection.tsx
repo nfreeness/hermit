@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import type { SystemPromptInfo, SystemPromptsResponse } from '@hermit/protocol';
+import type { AgentBackend, AgentBackendInfo, SystemPromptInfo, SystemPromptsResponse } from '@hermit/protocol';
 import { api } from '../../api';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
@@ -7,13 +7,17 @@ import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import { Textarea } from '../ui/Textarea';
 import { PlusIcon, TrashIcon, XIcon } from '../Icons';
+import { backendName } from '../../utils/backend';
+import { builtinPromptChoices, builtinPromptId, isBuiltinPromptId } from '../../utils/prompts';
 import { t } from '@lingui/core/macro';
 
 interface Props {
   prompts: SystemPromptsResponse | null;
-  /** Resolved default for a new conversation; never undefined. */
-  defaultPromptId: string;
-  onDefaultChange: (id: string) => void;
+  /** Runtimes this build knows; one default row each. */
+  backends: AgentBackendInfo[];
+  /** Configured default per runtime; an absent key uses that runtime's builtin. */
+  defaultPromptIds: Partial<Record<AgentBackend, string>>;
+  onDefaultChange: (backend: AgentBackend, id: string) => void;
   /** Re-read the library after a write, instead of waiting for the broadcast. */
   onRefresh: () => void;
   onToast: (message: string) => void;
@@ -29,19 +33,25 @@ interface Draft {
 const NAME_LIMIT = 80;
 const TEXT_LIMIT = 64 * 1024;
 
-function isBuiltin(id: string): boolean {
-  return id === 'claude_code' || id === 'none';
-}
-
 /**
- * The prompt library and the new-conversation default.
+ * The prompt library and the new-conversation defaults.
  *
- * Editing or deleting a prompt only affects conversations created afterwards:
- * each conversation pins the resolved text when it starts, so its transcript
- * and cache prefix stay byte-identical. That is also why a prompt in use is not
- * protected from deletion — only the configured default is.
+ * The library is shared by every runtime, but the builtin rows and the default
+ * are per backend: Claude Code's preset is not a Codex value, and Codex's
+ * runtime default is not Claude's. Editing or deleting a prompt only affects
+ * conversations created afterwards: each conversation pins the resolved text
+ * when it starts, so its transcript and cache prefix stay byte-identical. That
+ * is also why a prompt in use is not protected from deletion — only the
+ * configured defaults are.
  */
-export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange, onRefresh, onToast }: Props) {
+export function SystemPromptsSection({
+  prompts,
+  backends,
+  defaultPromptIds,
+  onDefaultChange,
+  onRefresh,
+  onToast,
+}: Props) {
   const [draft, setDraft] = useState<Draft | null>(null);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -52,6 +62,12 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
 
   const userPrompts = prompts?.prompts.filter((prompt) => !prompt.builtin) ?? [];
   const corrupt = prompts?.corrupt === true;
+  // Before `/api/backends` answers (or if it fails) keep the one runtime the
+  // library was built around; the section must stay usable.
+  const backendList: AgentBackend[] = backends.length > 0 ? backends.map((info) => info.backend) : ['claude-code'];
+  // An empty list is "not answered yet", not "no runtime declares a builtin",
+  // so the helpers fall back to the Claude Code baseline until it arrives.
+  const knownBackends = backends.length > 0 ? backends : null;
 
   useEffect(() => {
     if (!draft) return;
@@ -122,25 +138,41 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
     }
   };
 
-  const missingDefault =
-    prompts !== null && !isBuiltin(defaultPromptId) && !userPrompts.some((prompt) => prompt.id === defaultPromptId);
-  const options = [
-    { value: 'claude_code', label: t`Claude Code 默认` },
-    { value: 'none', label: t`最小提示` },
+  const backendDefaults = backendList.map((backend) => {
+    const builtins = builtinPromptChoices(knownBackends, backend);
+    const defaultId = defaultPromptIds[backend] ?? builtinPromptId(knownBackends, backend);
     // The configured default can point at an id the library no longer has:
     // during corruption, or after the documented recovery replaces the file
     // with an empty library. Keep it visible and replaceable instead of
     // letting Select render a bare id.
-    ...(missingDefault
-      ? [
-          {
-            value: defaultPromptId,
-            label: corrupt ? t`当前默认（提示词库不可用）` : t`当前默认（提示词已不存在）`,
-          },
-        ]
-      : []),
-    ...userPrompts.map((prompt) => ({ value: prompt.id, label: prompt.name || t`未命名提示词` })),
-  ];
+    const known =
+      builtins.some((choice) => choice.id === defaultId) || userPrompts.some((prompt) => prompt.id === defaultId);
+    const options = [
+      ...builtins.map((choice) => ({ value: choice.id, label: choice.name })),
+      ...(prompts !== null && !known
+        ? [
+            {
+              value: defaultId,
+              label: corrupt ? t`当前默认（提示词库不可用）` : t`当前默认（提示词已不存在）`,
+            },
+          ]
+        : []),
+      ...userPrompts.map((prompt) => ({ value: prompt.id, label: prompt.name || t`未命名提示词` })),
+    ];
+    return { backend, defaultId, options };
+  });
+  const missingDefaults =
+    prompts === null || corrupt
+      ? []
+      : backendList.filter((backend) => {
+          const configured = defaultPromptIds[backend];
+          return (
+            configured !== undefined &&
+            !isBuiltinPromptId(knownBackends, configured) &&
+            !userPrompts.some((prompt) => prompt.id === configured)
+          );
+        });
+  const missingNames = missingDefaults.map((backend) => backendName(backend)).join('、');
   const deletingName = confirmDelete?.name || t`未命名提示词`;
 
   return (
@@ -154,25 +186,27 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
           <span>{t`提示词库已损坏，编辑已暂停。修复 system-prompts.json 后重启。`}</span>
         </div>
       )}
-      {missingDefault && !corrupt && (
+      {missingDefaults.length > 0 && (
         <div className="settings-hint warning">
-          <span>{t`默认提示词已不存在，新会话使用 Claude Code 默认；重新选择即可清除。`}</span>
+          <span>{t`${missingNames} 的默认提示词已不存在，将使用内置默认；重新选择即可清除。`}</span>
         </div>
       )}
 
       <div className="settings-card">
-        <div className="settings-row">
-          <div className="settings-row-label">
-            <div>{t`新会话默认`}</div>
-            <p>{t`只影响之后新建的会话`}</p>
+        {backendDefaults.map(({ backend, defaultId, options }) => (
+          <div className="settings-row" key={backend}>
+            <div className="settings-row-label">
+              <div>{t`${backendName(backend)} 默认提示词`}</div>
+              <p>{t`只影响之后新建的会话`}</p>
+            </div>
+            <Select
+              value={defaultId}
+              options={options}
+              onChange={(id) => onDefaultChange(backend, id)}
+              label={t`${backendName(backend)} 默认提示词`}
+            />
           </div>
-          <Select
-            value={defaultPromptId}
-            options={options}
-            onChange={onDefaultChange}
-            label={t`新会话默认系统提示词`}
-          />
-        </div>
+        ))}
       </div>
 
       <div className="settings-subhead-row">
@@ -192,7 +226,7 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
             </div>
           ) : (
             userPrompts.map((prompt) => {
-              const isDefault = defaultPromptId === prompt.id;
+              const isDefault = Object.values(defaultPromptIds).includes(prompt.id);
               return (
                 <div className="settings-row" key={prompt.id}>
                   <div className="settings-row-label">
@@ -248,7 +282,7 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
               setError(null);
             }}
           />
-          <p className="prompt-dialog-hint">{t`替换 Claude Code 的默认系统提示词，需自行包含工具与行为说明。`}</p>
+          <p className="prompt-dialog-hint">{t`替换运行时的默认系统提示词，需自行包含工具与行为说明。`}</p>
           <Textarea
             className="prompt-dialog-text"
             value={draft.text}
@@ -281,7 +315,7 @@ export function SystemPromptsSection({ prompts, defaultPromptId, onDefaultChange
           <div className="confirm-head">
             <h2 id={`${titleId}-delete`}>{t`删除提示词`}</h2>
           </div>
-          <p className="confirm-message">{t`删除「${deletingName}」？已创建的对话不受影响。`}</p>
+          <p className="confirm-message">{t`删除「${deletingName}」？已创建的会话不受影响。`}</p>
           <div className="confirm-actions">
             <Button onClick={() => setConfirmDelete(null)}>{t`取消`}</Button>
             <Button variant="primary" danger onClick={() => void remove()} disabled={saving}>

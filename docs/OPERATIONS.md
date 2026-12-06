@@ -18,7 +18,8 @@
 | `HERMIT_CONFIG_FILE` | `$DATA_DIR/config.json` | 项目与偏好文件；可单独指向共享配置 |
 | `HERMIT_OWNER` | 未设置 | 实例归属：`desktop` / `dev` / 未设置（cli） |
 | `HERMIT_BUILD_ID` | 空 | 构建标识，桌面壳用来判断实例版本 |
-| `HERMIT_LOG_FILE` | 空 | server 日志路径（桌面壳写入 `~/.hermit-ai/logs/server.log`） |
+| `HERMIT_LOG_FILE` | 空 | server 进程的 stdout/stderr 落盘路径（桌面壳写入 `~/.hermit-ai/logs/server.log`） |
+| `HERMIT_LOG_LEVEL` | `info` | 结构化日志级别：`debug` / `info` / `warn` / `error`，只落盘不低于该级别的行 |
 | `HERMIT_KEEP_AWAKE` | 未设置 | 设为 `1` 时在 macOS 上阻止空闲睡眠 |
 | `HERMIT_TERMINAL_DISABLED` | 未设置 | 设为 `1` 关闭终端 |
 | `HERMIT_TERMINAL_OWNER_GRACE_MS` | `30000` | 窗口断线后保留其终端的宽限毫秒数 |
@@ -27,7 +28,9 @@
 | `HERMIT_TIME_ZONE` | 系统时区 | 费用分组、日期边界的 IANA 时区 |
 | `HERMIT_COST_WORKERS` | CPU 并行度（上限 8） | 解析 worker 数；未设置时费用索引器按可用并行度的一半（上限 4）另建池，显式设置则两个池都遵守 |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code 配置目录 |
-| `CLAUDE_BIN` | SDK 自带 | 指定 `claude` 可执行文件路径 |
+| `CODEX_HOME` | `~/.codex` | Codex 会话与配置根目录 |
+| `CLAUDE_BIN` | SDK 自带 | 指定 `claude` 可执行文件：绝对路径或 PATH 中的命令名；相对路径不接受 |
+| `CODEX_BIN` | PATH 中的 `codex` | 指定 codex 可执行文件：绝对路径或 PATH 中的命令名；相对路径不接受 |
 
 桌面壳相关变量（`HERMIT_DESKTOP_*`、`HERMIT_NO_DESKTOP`）见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)；e2e 专用变量（`HERMIT_E2E_*`、`HERMIT_URL`、`HERMIT_E2E_TOKEN`）见 [DEVELOPMENT.md](DEVELOPMENT.md#3-测试)。
 
@@ -46,6 +49,7 @@
 | `dev.json` | dev 实例的「共用正式环境数据」开关；正式实例忽略 |
 | `attachments/` | 按 sha256 去重的图片 |
 | `models.json` | 按 cwd 缓存的能力 |
+| `inventory.json` | 按运行时与目录缓存的技能/命令清单投影（可丢弃，冷启动先用它再后台刷新） |
 | `queue.json` / `runs.json` | 排队消息与活跃 run 的恢复记录 |
 | `server.json` | 当前实例的 pid、端口、归属与构建标识 |
 | `processes.json` | server 启动的 run 与终端进程面包屑 |
@@ -55,8 +59,9 @@
 | `costs/ledger.sqlite` | 费用事实与 rollup（可丢弃重建；WAL 模式，`-wal` / `-shm` 同目录） |
 | `read-model.json` | 会话列表与搜索投影（可丢弃重建；旧的 `search-index.json` 不再读写） |
 | `settings-backups/` | Claude 设置写入前备份 |
-| `logs/server.log` | 桌面壳启动的 server 日志 |
-| `logs/desktop.log` | 桌面壳的渲染进程崩溃与无响应事件（URL 去掉 token） |
+| `logs/server.log` | 桌面壳启动的 server 进程输出（人类可读） |
+| `logs/server.jsonl` | 结构化日志（JSON lines，0600）；轮转见「日志」 |
+| `logs/desktop.log` | 桌面壳的崩溃、无响应与渲染进程内存采样（URL 去掉 token；采样说明见「日志」） |
 | `token` | 本机令牌（0600） |
 | `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
 | `audit.log` / `audit.log.1` | 安全事件流水（0600） |
@@ -148,6 +153,35 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 
 ## 4. 排错
 
+### 日志
+
+服务端写两份日志：
+
+- `~/.hermit-ai/logs/server.log`：进程的 stdout/stderr，桌面壳负责写入，仍是给人看的开发视图。
+- `~/.hermit-ai/logs/server.jsonl`：结构化日志，一行一个 JSON 对象，字段固定为 `ts`、`level`、`msg`、`bindings`，事件字段放在 `data`：
+
+```json
+{"ts":"2026-01-01T00:00:00.000Z","level":"info","msg":"turn_end","bindings":{"runId":"…","sessionId":"…","backend":"codex","turnId":"…"},"data":{"status":"completed","durationMs":1234}}
+```
+
+`bindings` 是写日志的上下文（`runId`、`sessionId`、`backend`、`turnId`，HTTP 失败行还有 `requestId`），所以一次运行的全过程可以直接按 `runId` 串起来。令牌、`Authorization`、附件签名（URL 里的 `sig=`）和其他常见凭据在落盘前会被替换为 `[redacted]`。
+
+- **级别**：`HERMIT_LOG_LEVEL=debug|info|warn|error`，默认 `info`；文件和控制台同时生效。`level` 查询参数按「不低于」解释。
+- **轮转**：单个文件超过 10 MiB 时轮转，保留当前文件加 `server.jsonl.1`–`.3` 三份；更旧的行由轮转丢弃。每个进程只写自己的 `STATE_DIR`。
+- **按 run 查**：诊断接口需要正常令牌，返回最新的行（`level` 默认按全部级别，`limit` 默认 200、上限 1000）：
+
+```bash
+curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
+  'http://localhost:8787/api/diagnostics/logs?runId=<runId>&level=warn&limit=50' | jq '.entries'
+```
+
+返回按新到旧排列。没有页面入口，先用 `curl` / `jq`；日志行同时可以用 `rg 'run=…'` 在 `server.jsonl` 里直接搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
+
+桌面壳另写一份 `~/.hermit-ai/logs/desktop.log`，一行一个事件，带 `window` 编号；URL 去掉 token。渲染进程崩溃（`renderer-gone`）、无响应（`renderer-unresponsive`）和内存采样（`renderer-memory`）都会带上最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`）。
+
+- **内存采样**：桌面壳每分钟对每个窗口采样一次，各窗口并行、互不阻塞；读取渲染进程 JS 堆最多等 5 秒，无响应的窗口本轮直接跳过，且前一次读取未返回时不会每分钟再堆一个挂起调用。只有工作集超过 1.5 GiB 才写 `renderer-memory` 行，同一窗口最多每 10 分钟一条；采样只记录，不会重载或结束窗口。
+- **堆快照**：定位内存持有链时用 `HERMIT_HEAP_SNAPSHOT=1` 启动桌面壳，窗口第一次超过上述阈值会写 `logs/heap-window<编号>-<时间>.heapsnapshot`，用 Chrome DevTools 的 Memory 面板打开；文件可能很大，看完删除。
+
 ### 终端起不来
 
 `pnpm install` 会执行 `server/scripts/fix-node-pty.mjs`，修复部分环境下 `node-pty` 预编译 `spawn-helper` 缺少执行位导致的 `posix_spawnp failed`。如果终端仍无法启动：
@@ -184,7 +218,7 @@ chmod +x node_modules/.pnpm/node-pty@*/node_modules/node-pty/prebuilds/*/spawn-h
 
 ### 提示词库损坏
 
-设置页会提示「提示词库已损坏」并暂停用户提示词编辑，内置的 Claude Code 默认 / 最小提示仍可选。原 `system-prompts.json` 保留不动；任何一次被拒的写入都会在同目录生成 `.corrupt-<时间戳>` 副本。修复 JSON（例如把内容改成 `{"version":1,"prompts":{}}` 从空库开始）后重启服务即可恢复编辑。已创建会话的 `prompt-bindings/` 与 `prompt-blobs/` 不受影响，继续按创建时的文本运行。如果默认仍指向已被清空的提示词，设置页会标出「当前默认（提示词已不存在）」并提示新会话实际使用 Claude Code 默认；重新选择一次即可清除。
+设置页会提示「提示词库已损坏」并暂停用户提示词编辑，内置默认 / 最小提示仍可选。原 `system-prompts.json` 保留不动；任何一次被拒的写入都会在同目录生成 `.corrupt-<时间戳>` 副本。修复 JSON（例如把内容改成 `{"version":1,"prompts":{}}` 从空库开始）后重启服务即可恢复编辑。已创建会话的 `prompt-bindings/` 与 `prompt-blobs/` 不受影响，继续按创建时的文本运行。如果默认仍指向已被清空的提示词，设置页会标出「当前默认（提示词已不存在）」并提示新会话实际使用内置默认；重新选择一次即可清除。
 
 ### 会话提示词绑定损坏
 

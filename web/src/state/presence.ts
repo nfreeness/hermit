@@ -23,7 +23,7 @@ function localVisibility(): { visible: boolean; focused: boolean } {
   return { visible, focused };
 }
 
-export function publishPresence(input: { sessionId: string | null; view: string }): void {
+function publishPresence(input: { sessionId: string | null; view: string }): void {
   const storage = browserLocalStorage();
   if (!storage) return;
   const map = prunePresence(readPresence(storage));
@@ -36,7 +36,7 @@ export function publishPresence(input: { sessionId: string | null; view: string 
   writeJson(storage, PRESENCE_KEY, map);
 }
 
-export function clearPresence(): void {
+function clearPresence(): void {
   const storage = browserLocalStorage();
   if (!storage) return;
   const map = readPresence(storage);

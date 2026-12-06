@@ -76,6 +76,8 @@
   --surface-hover: rgba(38, 49, 72, 0.06);
   --surface-hover-soft: rgba(38, 49, 72, 0.04);
   --surface-hover-strong: rgba(38, 49, 72, 0.10);
+  --switch-on-bg: #0169cc;
+  --switch-on-fg: #ffffff;
   --syntax-comment: #949494;
   --syntax-function: #c0660d;
   --syntax-keyword: #0169cc;

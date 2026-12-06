@@ -13,7 +13,10 @@ process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const projectDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-count');
 fs.mkdirSync(projectDir, { recursive: true });
 
-const { readSessionMessageCount, resolveForkPoint } = await import('./store.js');
+const { readSessionMessageCount, readSessionModeInfo, resolveForkPoint } = await import('./store.js');
+// Transcript files resolve through the harness registry, as at server boot.
+await import('./backend.js');
+const { replaceSnapshot, resetSnapshot } = await import('../read-model/model.js');
 const { shutdownScanPool } = await import('../costs/worker-pool.js');
 
 test.after(async () => {
@@ -308,4 +311,47 @@ test('a disabled pool falls back to a main-thread summary parse', async () => {
   // shutting the pool down is permanent.
   await shutdownScanPool();
   assert.equal(await readSessionMessageCount('count-1'), 2);
+});
+
+test('mode facts are read only from a Claude-owned session, never another runtime', () => {
+  // The file is Claude-shaped on purpose: a Codex session id that happens to
+  // point at it must still be answered by Codex's read side, not by parsing a
+  // rollout with this parser.
+  const id = 'codex-owned-mode';
+  const file = path.join(projectDir, `${id}.jsonl`);
+  fs.writeFileSync(
+    file,
+    `${JSON.stringify({
+      type: 'permission-mode',
+      sessionId: id,
+      cwd: '/tmp/count',
+      permissionMode: 'acceptEdits',
+      timestamp: '2026-10-31T10:00:00.000Z',
+    })}\n`,
+  );
+  const summary = {
+    id,
+    projectId: 'tmp-count',
+    projectPath: '/tmp/count',
+    title: 'mode',
+    createdAt: '2026-10-31T10:00:00.000Z',
+    updatedAt: '2026-10-31T10:00:00.000Z',
+    messageCount: 0,
+    model: null,
+    permissionMode: 'acceptEdits',
+    costUsd: null,
+    size: 1,
+  };
+  const snapshot = (backend: 'claude-code' | 'codex') => ({
+    sessions: new Map([[id, { id, backend, file, key: '1:1', summary, substantive: true }]]),
+    discoveredPaths: new Set<string>(),
+    builtAt: null,
+  });
+
+  replaceSnapshot(snapshot('codex'));
+  assert.equal(readSessionModeInfo(id), null);
+
+  replaceSnapshot(snapshot('claude-code'));
+  assert.equal(readSessionModeInfo(id)?.mode, 'acceptEdits');
+  resetSnapshot();
 });

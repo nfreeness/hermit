@@ -38,6 +38,8 @@ const {
   __setReadModelForTests,
   shutdownReadModel,
 } = await import('./index.js');
+// The read model scans through the registry; register Claude Code as boot does.
+await import('../claude/backend.js');
 const { getSnapshot, listSessions } = await import('./model.js');
 
 test.after(async () => {
@@ -104,6 +106,7 @@ function seed(file: string, id: string, title: string): void {
   __setReadModelForTests([
     {
       id,
+      backend: 'claude-code',
       file,
       key,
       summary: summary(id, title),
@@ -157,6 +160,7 @@ test('pruning drops text requests that are already satisfied', () => {
   __setReadModelForTests([
     {
       id: 'satisfied',
+      backend: 'claude-code',
       file: satisfied,
       key,
       summary: summary('satisfied', 'satisfied'),
@@ -173,6 +177,7 @@ test('pruning drops text requests that are already satisfied', () => {
     },
     {
       id: 'waiting',
+      backend: 'claude-code',
       file: waiting,
       key,
       summary: summary('waiting', 'waiting'),

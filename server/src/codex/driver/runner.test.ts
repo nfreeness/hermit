@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+/**
+ * A Codex approval is answered by an app-server that lives for one turn. There
+ * is no persisted rule to write, so the card must not offer "always allow".
+ */
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-approval-'));
+process.env.HERMIT_STATE_DIR = stateDir;
+
+const { codexAnswers, codexApprovalCard, codexQuestions, isCompactCommand, questionAutoResolutionMs } = await import(
+  './runner.js'
+);
+
+test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+test('a command approval card never promises a persisted allow', () => {
+  const card = codexApprovalCard(
+    'command',
+    { itemId: 'item-1', approvalId: 'approval-1', command: ['bash', '-lc', 'ls'], cwd: '/repo', reason: 'needs cwd' },
+    undefined,
+  );
+  assert.equal(card.requestId, 'approval-1');
+  assert.equal(card.toolName, 'Bash');
+  assert.equal(card.toolUseId, 'item-1');
+  assert.equal(card.description, 'needs cwd');
+  assert.deepEqual(card.input, { command: 'bash -lc ls', cwd: '/repo' });
+  assert.equal(card.canPersistAllow, false);
+});
+
+test('a file change approval card has nothing to remember either', () => {
+  const card = codexApprovalCard(
+    'file',
+    { itemId: 'item-2', grantRoot: '/repo' },
+    { changes: [{ path: '/repo/a.ts' }] },
+  );
+  assert.equal(card.toolName, 'Edit');
+  assert.deepEqual(card.input, { changes: [{ path: '/repo/a.ts' }], grantRoot: '/repo' });
+  assert.equal(card.canPersistAllow, false);
+});
+
+const questionFrame = {
+  threadId: 'thread-1',
+  turnId: 'turn-1',
+  itemId: 'item-question',
+  questions: [
+    {
+      id: 'free_day',
+      header: '问题一',
+      question: '突然多出一天空闲时间，你想怎么过？',
+      isOther: true,
+      isSecret: false,
+      isBlocking: true,
+      autoResolutionMs: 60_000,
+      options: [{ label: '独自旅行', description: '去没去过的城市走走。' }, { label: '宅家充电' }],
+    },
+    { id: 'empty', header: '问题二', question: '没有选项的问题？', options: [] },
+  ],
+};
+
+test('requestUserInput becomes the existing question card', () => {
+  const entries = codexQuestions(questionFrame);
+  // A question with no options cannot be answered on the card, so it is
+  // dropped rather than rendered as an unanswerable row.
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].id, 'free_day');
+  assert.deepEqual(entries[0].question, {
+    question: '突然多出一天空闲时间，你想怎么过？',
+    header: '问题一',
+    multiSelect: false,
+    options: [
+      { label: '独自旅行', description: '去没去过的城市走走。' },
+      { label: '宅家充电', description: '' },
+    ],
+  });
+});
+
+test('question answers map back to the runtime question ids', () => {
+  const entries = codexQuestions(questionFrame);
+  assert.deepEqual(codexAnswers(entries, { '突然多出一天空闲时间，你想怎么过？': '独自旅行' }), {
+    answers: { free_day: { answers: ['独自旅行'] } },
+  });
+  // Rejecting, cancelling or timing out sends an empty answer set; the runtime
+  // reads that as "no answers" and the turn can continue.
+  assert.deepEqual(codexAnswers(entries, null), { answers: {} });
+  assert.deepEqual(codexAnswers(entries, {}), { answers: {} });
+});
+
+test('the question deadline is read from the request, not from each question', () => {
+  // `autoResolutionMs` is a top-level field of `ToolRequestUserInputParams`;
+  // reading it from the questions left the timer unarmed (it silently timed
+  // out never). Both spellings the runtime has used are accepted.
+  assert.equal(questionAutoResolutionMs({ autoResolutionMs: 30_000, questions: [] }), 30_000);
+  assert.equal(questionAutoResolutionMs({ auto_resolution_ms: 5_000 }), 5_000);
+  assert.equal(questionAutoResolutionMs({ questions: [{ autoResolutionMs: 30_000 }] }), undefined);
+  assert.equal(questionAutoResolutionMs({ autoResolutionMs: 0 }), undefined);
+  assert.equal(questionAutoResolutionMs({}), undefined);
+});
+
+test('only the compact command becomes thread/compact/start', () => {
+  assert.equal(isCompactCommand('/compact'), true);
+  assert.equal(isCompactCommand('  /compact  '), true);
+  // Claude accepts trailing instructions; the runtime method has no parameter
+  // for them, but the command is still the compact command.
+  assert.equal(isCompactCommand('/compact 保留公开接口'), true);
+  // A message that merely starts with the word is not the command.
+  assert.equal(isCompactCommand('/compaction'), false);
+  assert.equal(isCompactCommand('please /compact'), false);
+  assert.equal(isCompactCommand(''), false);
+});

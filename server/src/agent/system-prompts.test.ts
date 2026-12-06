@@ -14,6 +14,9 @@ process.env.HERMIT_STATE_DIR = dataDir;
 
 const { PromptStore, PromptStoreError } = await import('./system-prompts.js');
 const { getPreferences } = await import('../config.js');
+// 内置提示词的白名单由注册表派生；这里注册真实的 harness，不 mock 后端名。
+await import('../claude/backend.js');
+await import('../codex/backend.js');
 
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
@@ -51,6 +54,24 @@ test('an empty library still lists both builtin rows', () => {
       ['claude_code', 'preset', true],
       ['none', 'none', true],
     ],
+  );
+});
+
+test('builtins are listed per backend instead of copying the Claude rows', () => {
+  const prompts = store();
+  const claude = prompts.list('claude-code');
+  assert.deepEqual(
+    claude.prompts.map((prompt) => [prompt.id, prompt.kind, prompt.builtin]),
+    [
+      ['claude_code', 'preset', true],
+      ['none', 'none', true],
+    ],
+  );
+  const codex = prompts.list('codex');
+  assert.equal(codex.backend, 'codex');
+  assert.deepEqual(
+    codex.prompts.map((prompt) => [prompt.id, prompt.kind, prompt.builtin]),
+    [['runtime_default', 'none', true]],
   );
 });
 
@@ -147,6 +168,70 @@ test('a draft resolves the explicit id, then the configured default', async () =
     'system_prompt_unknown',
   );
   await prompts.updateDefaults({ 'claude-code': 'claude_code' });
+});
+
+test('a Codex draft falls back to the runtime default and records the real backend', async () => {
+  const prompts = store();
+  const run = prompts.bindingForRun({ sessionId: null, backend: 'codex' });
+  assert.deepEqual(run.resolved, { kind: 'none' });
+  assert.equal(run.source, 'default');
+  assert.equal(run.binding?.backend, 'codex');
+  assert.equal(run.binding?.kind, 'none');
+
+  await prompts.updateDefaults({ codex: 'runtime_default' });
+  assert.equal(getPreferences().defaultSystemPromptIds?.codex, 'runtime_default');
+  // 内置值属于各自后端，不能把 Claude 的 preset 记成 Codex 的默认。
+  assert.equal(await rejection(() => prompts.updateDefaults({ codex: 'claude_code' })), 'system_prompt_unknown');
+  assert.equal(
+    await rejection(() => prompts.updateDefaults({ 'claude-code': 'runtime_default' })),
+    'system_prompt_unknown',
+  );
+  await prompts.updateDefaults({ codex: null });
+});
+
+test('a Codex draft resolves a custom prompt and keeps it across restarts', async () => {
+  const prompts = store();
+  const created = await prompts.create({ name: 'Codex custom', text: 'Codex prompt.' });
+  const run = prompts.bindingForRun({ sessionId: null, backend: 'codex', draftSystemPromptId: created.id });
+  assert.deepEqual(run.resolved, { kind: 'custom', text: 'Codex prompt.' });
+  assert.equal(run.binding?.backend, 'codex');
+  assert.equal(run.binding?.promptId, created.id);
+
+  assert.ok(run.binding);
+  prompts.saveBinding('session-codex', run.binding);
+  const reopened = store();
+  assert.deepEqual(reopened.bindingForRun({ sessionId: 'session-codex', backend: 'codex' }).resolved, {
+    kind: 'custom',
+    text: 'Codex prompt.',
+  });
+
+  await prompts.updateDefaults({ codex: created.id });
+  assert.equal(await rejection(() => prompts.delete(created.id)), 'system_prompt_is_default');
+  await prompts.updateDefaults({ codex: 'runtime_default' });
+  await prompts.delete(created.id);
+});
+
+test('a binding recorded before backend awareness still reads for Codex', async () => {
+  const prompts = store();
+  // 旧绑定总是写 backend: 'claude-code'；Codex 会话创建时可能已经带着它。
+  prompts.saveBinding('session-legacy-preset', { backend: 'claude-code', kind: 'preset', createdAt: 'now' });
+  const preset = prompts.bindingForRun({ sessionId: 'session-legacy-preset', backend: 'codex' });
+  assert.deepEqual(preset.resolved, { kind: 'preset' });
+  assert.equal(preset.binding?.backend, 'claude-code');
+  // 显示按会话后端归类：Codex 上 preset 实际就是运行时默认。
+  assert.deepEqual(prompts.bindingForSummary('session-legacy-preset', 'codex'), {
+    id: 'runtime_default',
+    kind: 'preset',
+  });
+
+  const created = await prompts.create({ name: 'Legacy custom', text: 'Legacy text.' });
+  const built = prompts.bindingForRun({ sessionId: null, draftSystemPromptId: created.id }).binding;
+  assert.ok(built);
+  prompts.saveBinding('session-legacy-custom', built);
+  assert.deepEqual(prompts.bindingForRun({ sessionId: 'session-legacy-custom', backend: 'codex' }).resolved, {
+    kind: 'custom',
+    text: 'Legacy text.',
+  });
 });
 
 test('an existing session never follows the current default', async () => {

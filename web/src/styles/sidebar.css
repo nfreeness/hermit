@@ -64,6 +64,21 @@
   height: 22px;
   border-radius: var(--radius-control);
   object-fit: contain;
+  background: linear-gradient(
+    145deg,
+    var(--sidebar-item-active),
+    color-mix(in srgb, var(--sidebar-item-active) 78%, #000)
+  );
+  color: var(--sidebar-item-active-fg);
+  font-size: 12px;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+}
+
+/* The bitmap logo brings its own artwork; the drawn mark keeps the gradient. */
+img.brand-mark {
+  background: none;
 }
 
 /* The wordmark stays on one line: with the header's navigation pair the row
@@ -163,6 +178,7 @@
 
 .new-chat-btn:hover:not(:disabled) {
   background: var(--sidebar-item-hover);
+  border-color: var(--muted);
   color: var(--sidebar-nav-text);
 }
 
@@ -508,6 +524,32 @@
   background: var(--sidebar-item-hover);
 }
 
+/* The add-project row: same rhythm as a project row, a little air around it so
+   it reads as an action under the list rather than another project. */
+.sidebar-add-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: var(--sidebar-row-height);
+  margin: 6px 0 8px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: var(--sidebar-row-radius);
+  background: transparent;
+  color: var(--sidebar-list-muted);
+  font-size: var(--text-md);
+  font-weight: 400;
+  line-height: var(--sidebar-text-line);
+  text-align: left;
+  transition: background var(--motion-fast) var(--motion-ease-move);
+}
+
+.sidebar-add-project:hover {
+  background: var(--sidebar-item-hover);
+  color: var(--sidebar-nav-text);
+}
+
 /* 重命名时行保持高亮：指针可能已经移到菜单或别处，靠底色说明改的是哪一行。 */
 .project-row.renaming {
   background: var(--sidebar-item-hover);
@@ -626,7 +668,7 @@
 .project-name {
   flex: 1;
   min-width: 0;
-  /* Project row is 400 (styles.css still carries the legacy 500). */
+  /* Project row is 400. */
   font-weight: 400;
 }
 
@@ -739,6 +781,22 @@
 .project-sessions .session-title-text {
   margin-left: calc(-1.0714 * var(--text-md) - 8px);
   padding-left: calc(1.0714 * var(--text-md) + 8px);
+}
+
+/* The runtime mark now owns the start of the title: the scrolling text no
+   longer borrows the project icon column, or it would slide over the mark. */
+.project-sessions .session-row:has(.engine-mark) .session-title-text {
+  margin-left: 0;
+  padding-left: 0;
+}
+
+/* Pull the slot into the project row's icon column so the title text keeps the
+   same left edge as the project name and "show all". The right margin gives the
+   column back to the title: icon column − 15px slot + 3px, because the title
+   group's 5px gap is 3px tighter than the project row's 8px gap. */
+.project-sessions .session-row:has(.engine-mark) .session-engine-slot {
+  margin-left: calc(-1.0714 * var(--text-md) - 8px);
+  margin-right: calc(1.0714 * var(--text-md) - 12px);
 }
 
 /* 重命名输入框沿用同样的文字缩进，pill 仍铺满整行。 */
@@ -876,10 +934,12 @@
   display: flex;
   align-items: center;
   gap: 5px;
-  /* The legacy stylesheet clips here, but that is the title's text column: a clip
-     at this box would eat the strip the scrolling title borrows from the icon
-     column, and the left fade with it. Truncation lives in .scrolling-text. */
+  /* This box must not clip: a clip here would eat the strip the scrolling
+     title borrows from the icon column, and the left fade with it. Truncation
+     lives in .scrolling-text. */
   overflow: visible;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   /* The text-sm step carries a 20px line box; keep it in step with the UI size. */
   line-height: var(--sidebar-text-line);
 }
@@ -942,6 +1002,46 @@
 @media (prefers-reduced-motion: reduce) {
   .scrolling-text-inner {
     transition: none;
+  }
+}
+
+/* The fixed 15px slot keeps the title column steady while the glyph is drawn
+   one step smaller inside it. */
+.session-engine-slot {
+  display: inline-flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+}
+
+/* 会话行左侧的运行时标记，占住项目行的图标列位置；mono mark 跟随这里的颜色。 */
+.session-engine-mark {
+  color: var(--sidebar-list-muted);
+}
+
+.session-row-wrap.active .session-engine-mark,
+.session-row.active .session-engine-mark {
+  color: color-mix(in srgb, var(--sidebar-item-active-fg) 65%, transparent);
+}
+
+/* A running conversation pulses its runtime mark in the running orange, the
+   same signal as a collapsed project folder with a live session. Running wins
+   over the selected row's dimmed foreground, as it does on the folder. */
+.session-engine-slot.running .session-engine-mark {
+  color: var(--status-running);
+}
+
+.session-engine-slot.running {
+  animation: session-status-breathing 1.5s ease-in-out infinite;
+  will-change: opacity;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-engine-slot.running {
+    animation: none;
+    will-change: auto;
   }
 }
 
@@ -1250,6 +1350,20 @@
   background: var(--sidebar-item-hover);
 }
 
+/* The runtime mark stays put while the title is edited, so entering rename
+   does not shift the text; the input takes the rest of the row. */
+.session-row-wrap.renaming:has(.engine-mark) {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.session-row-wrap.renaming:has(.engine-mark) .rename-input {
+  flex: 1;
+  width: auto;
+  min-width: 0;
+}
+
 /* Editing an activity row keeps the same single line: the input takes the
    title column and the status slot keeps the right edge. The project label
    steps aside — it cannot hug a title that is now an editable field. */
@@ -1341,9 +1455,10 @@
    straight from a sidebar row, so their rows run tighter than the shared
    rhythm and use the sidebar's 13px base instead of the 14px menu tier. The
    panel, hover pill and shortcut tier are still the shared ones. Scoped to
-   `.is-compact` so no other dropdown changes. */
+   `.is-compact` so no other dropdown changes. The width hugs the widest row
+   past a small floor instead of reserving a fixed column. */
 .ctx-menu.is-compact {
-  min-width: 200px;
+  min-width: 156px;
   padding: 3px;
 }
 
@@ -1377,7 +1492,6 @@
   color: var(--text-tertiary);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
-  letter-spacing: 0.02em;
 }
 
 /* Nested menu -------------------------------------------------------------
@@ -1587,4 +1701,62 @@
 .sidebar.dragging .session-show-all:hover {
   background: transparent;
   color: var(--sidebar-nav-text);
+}
+
+/* ------------------------------ disclosure ------------------------------ */
+/* ------------------------------ disclosure ------------------------------ */
+/*
+ * Section disclosure for the sidebar: a grid row that opens from 0fr to 1fr.
+ * The component mounts children a frame before flipping `.open`, so the first
+ * animated frame already has its subtree laid out; closing drops the children
+ * at once, and `hidden` keeps a closed section out of layout and focus order.
+ */
+.collapse {
+  display: grid;
+  grid-template-rows: 0fr;
+  /* The app owns scroll capture and bottom pinning; browser scroll anchoring
+     would adjust the offset on every animated frame and fight it. */
+  overflow-anchor: none;
+  transition:
+    grid-template-rows var(--motion-base) var(--motion-ease-out),
+    opacity var(--motion-base) var(--motion-ease-move);
+}
+
+.collapse.open {
+  grid-template-rows: 1fr;
+}
+
+.collapse-inner {
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* `display: grid` is an author rule and would otherwise beat the UA's
+   `[hidden]`; a settled-closed group must leave the flow entirely so the
+   surrounding gap list does not count an empty row. */
+.collapse[hidden] {
+  display: none;
+}
+
+.collapse.fade {
+  opacity: 0;
+}
+
+.collapse.fade.open {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .collapse {
+    transition: none;
+  }
+}
+
+/* Compact session rows: a denser title step and the gap between groups. */
+.session-row.compact .session-title {
+  font-size: 13px;
+}
+
+.project-group {
+  margin-bottom: 1px;
 }

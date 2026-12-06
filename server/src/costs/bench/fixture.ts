@@ -22,7 +22,7 @@ import {
 } from 'node:fs';
 import path from 'node:path';
 
-export interface FixtureOptions {
+interface FixtureOptions {
   /** Becomes `CLAUDE_CONFIG_DIR`; must be empty or absent. */
   outDir: string;
   targetBytes: number;

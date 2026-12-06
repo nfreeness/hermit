@@ -1,6 +1,6 @@
-import type { SlashCommandInfo } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { useEffect, useRef } from 'react';
+import type { SlashEntry } from '../utils/slashCommands';
 import { PaletteRow } from './ui/PaletteRow';
 import { PopoverLayer } from './ui/PopoverLayer';
 
@@ -9,15 +9,15 @@ function normalize(name: string): string {
 }
 
 export function SlashPalette({
-  commands,
+  entries,
   activeIndex,
   onPick,
   onHover,
   anchor,
 }: {
-  commands: SlashCommandInfo[];
+  entries: SlashEntry[];
   activeIndex: number;
-  onPick: (command: SlashCommandInfo) => void;
+  onPick: (entry: SlashEntry) => void;
   /**
    * Pointer motion moves the same highlight the arrow keys move. Left out
    * until the pointer has really moved, so the panel cannot steal the
@@ -32,9 +32,9 @@ export function SlashPalette({
   // highlight past the fold instead of leaving it off screen.
   useEffect(() => {
     activeRef.current?.scrollIntoView({ block: 'nearest' });
-  }, [activeIndex, commands]);
+  }, [activeIndex, entries]);
 
-  if (commands.length === 0) return null;
+  if (entries.length === 0) return null;
   return (
     <PopoverLayer
       anchor={anchor}
@@ -46,16 +46,16 @@ export function SlashPalette({
       aria-label={t`命令与技能`}
     >
       <div className="menu-head">{t`命令与技能`}</div>
-      {commands.map((command, index) => (
+      {entries.map((entry, index) => (
         <PaletteRow
-          key={command.name}
+          key={`${entry.kind}:${entry.name}`}
           ref={index === activeIndex ? activeRef : undefined}
           active={index === activeIndex}
-          name={`/${normalize(command.name)}`}
-          alias={command.argumentHint}
-          detail={command.description}
+          name={`/${normalize(entry.name)}`}
+          alias={entry.argumentHint}
+          detail={entry.description}
           onHover={onHover ? () => onHover(index) : undefined}
-          onPick={() => onPick(command)}
+          onPick={() => onPick(entry)}
         />
       ))}
     </PopoverLayer>

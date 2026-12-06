@@ -1,7 +1,7 @@
 import type { BackgroundTaskInfo } from '@hermit/protocol';
 
 /** Who can still own a transcript task, and therefore prove it is alive. */
-export interface TaskLiveness {
+interface TaskLiveness {
   /** A writer holds the session: a Hermit run or a live external process. */
   alive: boolean;
   /** When the writer that owns the session started: a Hermit run, or the live

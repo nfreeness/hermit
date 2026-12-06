@@ -6,6 +6,7 @@ import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { Skeleton } from '../ui/Skeleton';
 import { useServerClock } from '../../state/serverClock';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { i18n } from '../../i18n/core';
@@ -28,9 +29,10 @@ import {
   windowHeadText,
 } from './charts';
 import { SessionTable } from './tables';
+import { HarnessLogo } from '../HarnessLogo';
 import { dayRange } from './format';
 import { buildModelRows, buildProjectRows, rankByTokens } from './rank';
-import { buildMetrics, buildPeriods, buildZones } from './options';
+import { buildMetrics, buildPeriods, buildZones, sourceCoverageNotes, sourceLabel } from './options';
 import { useCostsData } from './useCostsData';
 
 let PERIODS = buildPeriods();
@@ -62,6 +64,109 @@ interface Props {
 /** How many rows the project and model rankings show before "还有 N 个". */
 const RANK_ROWS = 7;
 
+function CostsSkeletonList({ rows }: { rows: number }) {
+  return (
+    <div className="costs-skeleton-list">
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index}>
+          <Skeleton width={`${32 + ((index * 9) % 26)}%`} height={11} />
+          <Skeleton width={`${24 + ((index * 17) % 46)}%`} height={8} />
+          <Skeleton width={52} height={11} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function CostsSkeletonTable({ rows }: { rows: number }) {
+  return (
+    <div className="costs-skeleton-table">
+      {Array.from({ length: rows }, (_, index) => (
+        <div key={index}>
+          <Skeleton width="100%" height={10} />
+          <Skeleton width="82%" height={10} />
+          <Skeleton width="64%" height={10} />
+          <Skeleton width="48%" height={10} />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * The overview's shape while the first scan runs: a bar per number and a block
+ * per chart, in the cards the answer will paint. The head, filters and quota
+ * card above it are already real, so only the body changes when data lands.
+ */
+function CostsSkeleton() {
+  return (
+    <div className="costs-skeleton" role="status" aria-busy="true" aria-label={t`正在统计…`}>
+      <div className="costs-cards">
+        {[0, 1, 2, 3].map((key) => (
+          <div className="costs-stat" key={key}>
+            <div className="costs-stat-top">
+              <Skeleton width="36%" height={12} />
+              <Skeleton width={24} height={24} radius={6} />
+            </div>
+            <Skeleton width="54%" height={26} radius={6} />
+            <Skeleton width="64%" height={11} />
+          </div>
+        ))}
+      </div>
+
+      <section className="costs-card">
+        <div className="costs-card-head">
+          <Skeleton width={72} height={15} />
+          <Skeleton width={188} height={28} radius={8} />
+        </div>
+        <Skeleton width="100%" height={240} radius={8} />
+      </section>
+
+      <div className="costs-grid">
+        <section className="costs-card">
+          <div className="costs-card-head">
+            <Skeleton width={88} height={15} />
+            <Skeleton width={132} height={24} radius={8} />
+          </div>
+          <Skeleton width="100%" height={110} radius={6} />
+        </section>
+        <section className="costs-card">
+          <div className="costs-card-head">
+            <Skeleton width={64} height={15} />
+            <Skeleton width={96} height={12} />
+          </div>
+          <CostsSkeletonList rows={5} />
+        </section>
+      </div>
+
+      <div className="costs-grid">
+        <section className="costs-card">
+          <div className="costs-card-head">
+            <Skeleton width={44} height={15} />
+            <Skeleton width={64} height={12} />
+          </div>
+          <CostsSkeletonList rows={5} />
+        </section>
+        <section className="costs-card">
+          <div className="costs-card-head">
+            <Skeleton width={44} height={15} />
+            <Skeleton width={64} height={12} />
+          </div>
+          <CostsSkeletonList rows={5} />
+        </section>
+      </div>
+
+      <section className="costs-card">
+        <div className="costs-card-head">
+          <Skeleton width={40} height={15} />
+          <Skeleton width={76} height={12} />
+        </div>
+        <CostsSkeletonTable rows={5} />
+      </section>
+    </div>
+  );
+}
+
 export function CostsView({ projects, sessions, revision, onOpenSession, onToast, onMergeProject, active }: Props) {
   useServerClock();
   // The "all projects" label is translated at build time; a memo that only
@@ -77,6 +182,8 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
     pickRange,
     projectPath,
     setProjectPath,
+    source,
+    setSource,
     summary,
     loading,
     refreshing,
@@ -91,7 +198,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
     sessionSort,
     sessionOrder,
     toggleSessionSort,
-  } = useCostsData({ active, revision });
+  } = useCostsData({ active, revision, projects });
   // The trend owns its two switches; every other card shows both measures, so
   // there is no page-wide metric to keep in sync.
   const { metric: heatmapMetric, setMetric: setHeatmapMetric } = useHeatmapMetric();
@@ -104,6 +211,25 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
     // `locale` is a real dependency: t`…` is baked per language.
     [projects, locale],
   );
+
+  // The source filter only appears when the ledger holds more than one
+  // runtime; its options come from the ledger, not from the filtered answer.
+  const sourceOptions = useMemo(
+    () => [
+      { value: '', label: t`所有来源` },
+      // `availableSources` stays the authoritative filter set: a source with
+      // only pending or unreadable files has no sessions to show. `sourceInfo`
+      // supplies the label and the coverage note.
+      ...(summary?.availableSources ?? []).map((id) => ({
+        value: id,
+        label: sourceLabel(id, summary?.sourceInfo),
+        icon: <HarnessLogo source={id} variant="brand" />,
+      })),
+    ],
+    // `locale` is a real dependency: t`…` is baked per language.
+    [summary?.availableSources, summary?.sourceInfo, locale],
+  );
+  const sourceNotes = summary ? sourceCoverageNotes(summary.sourceInfo) : [];
 
   const openSession = (id: string) => {
     const session = sessions.find((item) => item.id === id);
@@ -213,7 +339,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
   const sessionCard = summary && (
     <section className="costs-card">
       <div className="costs-card-head">
-        <h2>{t`最近会话`}</h2>
+        <h2>{t`会话`}</h2>
         <span>{t`${summary.totalSessions} 个会话`}</span>
       </div>
       <SessionTable
@@ -225,7 +351,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
       />
       <div className="costs-session-footer">
         <span>
-          {t`最近 ${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个 · ${summary.indexedFiles} 个文件`}
+          {t`${summary.sessions.length} 个会话 · 共 ${summary.totalSessions} 个 · ${summary.indexedFiles} 个文件`}
         </span>
       </div>
     </section>
@@ -237,7 +363,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
         <div className="costs-inner">
           <div className="costs-head">
             <div className="costs-head-text">
-              <h2 className="costs-title">{t`用量分析`}</h2>
+              <h2 className="costs-title">{t`用量`}</h2>
               <p className="costs-sub">
                 {summary ? (
                   <>
@@ -316,7 +442,19 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
             <div className="costs-project">
               <Select label={t`项目筛选`} value={projectPath} options={projectOptions} onChange={setProjectPath} />
             </div>
+
+            {summary && summary.availableSources.length > 1 && (
+              <div className="costs-source">
+                <Select label={t`来源筛选`} value={source} options={sourceOptions} onChange={setSource} />
+              </div>
+            )}
           </div>
+
+          {sourceNotes.length > 0 && (
+            <p className="costs-source-note" role="status">
+              {sourceNotes.map((note) => t`${note.label} 有 ${note.files} 个文件未计入`).join(' · ')}
+            </p>
+          )}
 
           <PlanUsageCard plan={plan} refreshing={planRefreshing} onRetry={() => void loadPlan({ force: true })} />
 
@@ -331,10 +469,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
           )}
 
           {loading && !summary ? (
-            <div className="costs-loading">
-              <span className="costs-spinner" />
-              {t`正在统计…`}
-            </div>
+            <CostsSkeleton />
           ) : summary ? (
             <>
               <SummaryCards summary={summary} />

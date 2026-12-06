@@ -112,8 +112,8 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 1. 启动主 WebView。没有 active profile、或 active profile 没有令牌时，转到原生连接页（Android `ConnectActivity`，iOS `ConnectViewController`）：只有扫码按钮；连接失败且可重试时出现「重试」。不再提供地址输入或配对码输入。
 2. 扫码读取 `${origin}/pair?code=NNNNNN`；公网入口开启时链接还带 `k=<secret>`。两端 `parsePairTarget` 都要求严格的 6 位 ASCII 数字和 base64url secret。相册选择是扫码的兜底（Android ZXing 解码图片，iOS CoreImage `CIDetector`），识别失败留在扫码页提示。
 3. 原生直接 `POST /api/pair` 换令牌，不再加载 web 的 `/pair` 页面：正式版 Release 只接受 HTTPS 且只连 443 入口；dev 版（含 Release）接受 HTTPS 和局域网 HTTP，不限端口；Debug 构建始终允许 HTTP。新 MagicDNS 首次 403 会重试一次。超时、网络错误和 5xx 显示「重试」；`pair_code_invalid`、`pair_secret_required`、`device_limit` 提示重新扫码；其余错误码由客户端按稳定 code 本地化，不显示服务端原文。
-4. 配对成功：原生把令牌写 Keystore / Keychain，profile 标为 paired 并设为 active，然后加载 `${origin}/`。只有原生存储失败时才退回现有的 `?token=` 一次性交接；冷启动不再经过 `/pair`。即使配对进行中用户取消，返回的成功结果也会先写入原生存储（服务端已创建设备并作废配对码），只跳过导航。
-5. 冷启动：document-start 注入桥 → `main.tsx` 在本次加载不是 `?token=` 交接时总是 `loadToken(location.origin)` → `setToken` 覆盖 localStorage → 正常渲染 App。原生存储是权威，重配同一台服务器后旧令牌不会继续生效。不使用 `?token=` 时不清除原生令牌。
+4. 配对成功：原生把令牌写 Keystore / Keychain，profile 标为 paired 并设为 active，然后加载 `${origin}/`。原生存储失败时，令牌暂存在进程内存里，WebView 首次 `loadToken` 会拿到它，下一次 `saveToken` 再重试写入；新壳不再把令牌放进 URL。`?token=` 仍供浏览器和旧壳使用，且优先级最高。冷启动不再经过 `/pair`。即使配对进行中用户取消，返回的成功结果也会先写入原生存储（服务端已创建设备并作废配对码），只跳过导航。
+5. 冷启动：document-start 注入桥（WebView 不支持时退回 page-start）→ `main.tsx` 在原生壳中先等桥最多 2 秒 → 本次加载没有 `?token=` 时 `loadToken(location.origin)` → `setToken` 覆盖 localStorage → 正常渲染 App。URL 上的 `?token=` 在任何 await 之前被摘掉，并优先于原生副本：旧壳在 Keystore 失败时只有 URL 里带着新令牌。原生存储是权威，重配同一台服务器后旧令牌不会继续生效。不使用 `?token=` 时不清除原生令牌。
 6. Web 的 `/pair` 只服务浏览器：打开带 code 的链接时自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框；带裸 code 且浏览器已有令牌时先确认再替换。4002（设备撤销）时主 socket 在 App 里打开原生连接页、浏览器回到 `/pair`；终端 socket 两条路径都回 `/pair`；`setToken('')` 会同步清掉原生令牌。
 7. 退出这台设备后手机没有令牌，下一次冷启动回到原生连接页，必须重新扫码。当前 UI 只保留一台服务器，换服务器即替换，成功配对后旧 profile 和令牌会被删除。
 
@@ -122,7 +122,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 - profile 列表：Android 在 `SharedPreferences`，iOS 在 `UserDefaults`（键 `servers`）。两端 JSON 形状一致。
 - 令牌单独按 origin 存：Android 用 Keystore 的 AES-256-GCM（密钥不可导出）；iOS 用 Keychain generic password，service 由当前 bundle id 加 `.token` 派生、account 为 origin、`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`。
 - Android `allowBackup=false`；iOS 令牌不进 iCloud Keychain（`ThisDeviceOnly`）。
-- 一个 origin 一条令牌；切换服务器只注入 active profile 的令牌。当前 UI 只暴露一台服务器，配对成功后 `saveToken` 删除其他 profile 和令牌。
+- 一个 origin 一条令牌；切换服务器只注入 active profile 的令牌。当前 UI 只暴露一台服务器：Android `saveToken` 成功后会删除其他 profile 和令牌；iOS 不删，历史记录保留但 Web 没有切换入口。迁移遇到归一后相同的 origin 时保留第一个 profile，合并 `active`/`paired`/`label`；规范键上已有的令牌优先，只有规范键为空时才从第一个持令牌的重复项复制。
 
 ## 4. 桥契约
 
@@ -136,14 +136,15 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 - Android：`HermitNative` 的 Java 对象对所有 frame 可见，因此每次调用都带一个只存在于主框架脚本里的随机 secret；跨域 iframe 拿不到它。
 - iOS：`WKUserScript` 在 document-start 只注入主框架，脚本自己校验 `location.origin`；`WKScriptMessageHandler` 再校验 `message.frameInfo.isMainFrame`、`WKSecurityOrigin`、secret 和当前页面 URL。注意 WebKit 对默认端口（443/80）的 `securityOrigin.port` 报 0，判定时要把它当作默认端口。
 - 原生对每个方法校验当前主页面 origin 必须是 active profile origin；`loadToken` 还要求请求的 origin 与 active origin 一致。
-- origin 进入壳前统一成 `scheme://host[:port]`：默认端口（443/80）去掉，否则 `location.origin` 永远不相等；IPv6 比较时剥掉方括号，因为 `WKSecurityOrigin.host` 保留而 `URL.host` 去掉。
+- origin 进入壳前统一成 WHATWG 规范形：scheme/host 小写、默认端口（443/80）去掉、IPv4 必须是严格四段、数字尾标签与 `%`/非 ASCII 拒绝；IPv6 必须已是规范形，存储和加载带方括号，比较用去方括号的规范形。不能只依赖 `URL.host`/`Uri.getHost()`：Foundation 不归一 IPv6，Android 的宽松解析会把裸 IPv6 拆成别的主机。启动时先归一旧 profile 并搬移令牌键，归一等价但写法不同的 origin 会合并。
+- Android 的外部 Intent 不能指定 URL：导出的启动 Activity 只认布尔 `EXTRA_RELOAD`；带该值的 Intent（任意应用均可发送）最多触发一次「重读 active profile 并加载 `$origin/`」，不带则不触发加载，也不会采用 Intent 里的任何地址。
 - iOS 的 message handler 用弱引用代理挂到 `WKUserContentController`，避免 `userContentController` 强引用 controller、换服务器后旧 WebView 不释放。
-- 不新增 `onBack`。返回由原生 `canGoBack()` / `goBack()`（Android）或 `allowsBackForwardNavigationGestures`（iOS）触发现有的 history/popstate。
+- 不新增 `onBack`。返回由原生 `canGoBack()` / `goBack()`（Android）或 `allowsBackForwardNavigationGestures`（iOS）触发现有的 history/popstate。Android 换服务器时清空 WebView 历史，否则返回会载入旧 origin 的页面并被拦截恢复逻辑反复重载。
 
 ## 5. Web 适配
 
 - `web/src/mobile.ts`：桥类型、能力检测、令牌镜像、原生 Connect、主题同步。
-- `main.tsx`：首帧前从 Keystore 恢复令牌；`flushSync` 提交首棵 React 树后调 `pageReady`；安装 `hermit:appearance` → `setTheme`。
+- `main.tsx`：先摘掉 URL 上的 `?token=`（在任何 await 之前），原生壳按 UA 判定后等桥最多 2 秒，用一次等待到的桥取原生令牌；URL 令牌优先，其次原生副本。首帧前 `flushSync` 提交首棵 React 树后调 `pageReady`；安装 `hermit:appearance` → `setTheme`。
 - `api.ts`：`setToken` 成功/清空时同步原生，覆盖配对、粘贴令牌、撤销三条路径。
 - `PairPage`：浏览器兜底页。带 `code` 的链接（含 `k`）自动提交并写 localStorage；裸 `/pair` 提供 6 位码输入框。App 不会加载这个页面，App 的配对由原生 `ServerCheck.pair` 完成。
 - `TokenGate`：App 模式显示扫码入口，调原生 `openConnect`；浏览器远程模式提示用手机 App 扫码，不再显示配对入口。
@@ -185,7 +186,7 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 
 已知缺口：
 
-- Android WebView renderer 仍可能因长会话页面内存占用过高而 OOM（12 GB 机型实测单 renderer PSS 约 500 MB）；壳只负责崩溃后恢复，页面级内存控制（长会话 DOM 上限、图片懒加载）尚未做。
+- Android WebView renderer 仍可能因长会话页面内存占用过高而 OOM（12 GB 机型实测单 renderer PSS 约 500 MB）；壳只负责崩溃后恢复。页面级内存控制已做一部分：跟随底部时消息窗口限 2000 行（活跃回合仍在渲染的行不裁，窗口可能临时超出，run 释放后立即重裁）、向上翻页回填、会话解析缓存按行数淘汰、代码高亮按字符预算；图片懒加载尚未做。
 - iOS 文件选择依赖 `runOpenPanelWith`，只在 iOS 18.4+ 存在；17–18.3 的 `<input type=file>` 仍不会弹选择器。
 - 应用内下载保存、分享、触觉、常亮、多服务器管理 UI。
 - 锁屏/后台推送。

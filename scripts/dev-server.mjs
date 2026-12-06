@@ -13,21 +13,93 @@ import { fileURLToPath } from 'node:url';
 // `packages/protocol/src` itself, waits for in-flight runs to finish, and only
 // then restarts the server — with its own backoff if the new build crashes.
 //
-// Dev lives beside the real app, not inside it: port 8788 and `~/.hermit-ai-dev`
-// for runtime state. Whether user data (projects, preferences, per-session
-// state, attachments) comes from the production directory is the server's own
-// `dev.json` switch; `dev:fast` reads the same switch, but it has no supervisor,
-// no desktop window and no remote listener.
+// Dev lives beside the real app, not inside it: the primary checkout uses port
+// 8788 and `~/.hermit-ai-dev`, while a linked worktree gets its own slot, state
+// under that worktree's `tmp/`, and an isolated desktop window. Whether user
+// data (projects, preferences, per-session state, attachments) comes from the
+// production directory is the server's own `dev.json` switch; `dev:fast` reads
+// the same switch, but it has no supervisor, no desktop window and no remote
+// listener.
 
 // `path.resolve` drops the trailing slash `new URL('..')` produces; every cwd
 // comparison below relies on a normalized root.
 const repoRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
 const PNPM = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 
-const PORT = Number(process.env.PORT || 8788);
-const WEB_PORT = Number(process.env.HERMIT_WEB_PORT || 5173);
-const STATE_DIR = process.env.HERMIT_STATE_DIR || path.join(os.homedir(), '.hermit-ai-dev');
+/**
+ * A linked worktree is its own dev instance: state, ports and desktop window
+ * all belong to that checkout. That lets several sessions verify in several
+ * worktrees at once without touching the primary checkout's dev environment or
+ * each other's window.
+ */
+function isLinkedWorktree() {
+  try {
+    const gitDir = execFileSync('git', ['rev-parse', '--git-dir'], { cwd: repoRoot, encoding: 'utf8' }).trim();
+    const commonDir = execFileSync('git', ['rev-parse', '--git-common-dir'], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+    }).trim();
+    return path.resolve(repoRoot, gitDir) !== path.resolve(repoRoot, commonDir);
+  } catch {
+    return false;
+  }
+}
+
+/** Stable per-checkout slot: one worktree keeps the same ports across restarts. */
+function pathSlot(value) {
+  let hash = 2166136261;
+  for (const ch of value) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash, 16777619);
+  }
+  return ((hash >>> 0) % 99) + 1;
+}
+
+/** `--slot 2`, `--slot=2`, or `HERMIT_DEV_SLOT=2` for a second instance. */
+function requestedSlot() {
+  const argv = process.argv;
+  const index = argv.findIndex((arg) => arg === '--slot' || arg.startsWith('--slot='));
+  const raw =
+    index >= 0
+      ? argv[index].includes('=')
+        ? argv[index].slice('--slot='.length)
+        : argv[index + 1]
+      : process.env.HERMIT_DEV_SLOT;
+  if (!raw) return null;
+  const slot = Number(raw);
+  if (!Number.isInteger(slot) || slot < 1 || slot > 99) {
+    console.error('[dev] --slot / HERMIT_DEV_SLOT 需要 1–99 的整数');
+    process.exit(1);
+  }
+  return slot;
+}
+
+const LINKED_WORKTREE = isLinkedWorktree();
+const DEFAULT_STATE_DIR = path.join(os.homedir(), '.hermit-ai-dev');
+const SLOT = LINKED_WORKTREE ? (requestedSlot() ?? pathSlot(repoRoot)) : null;
+
+/**
+ * `pnpm dev` started from a Hermit terminal inherits that instance's own PORT
+ * and HERMIT_STATE_DIR. Adopting them would write production state and fight
+ * the running app for its port, so the app's defaults are ignored; any other
+ * value still counts as an explicit override.
+ */
+const APP_PORT = 8787;
+const APP_STATE_DIR = path.join(os.homedir(), '.hermit-ai');
+const INHERITED_APP_PORT = process.env.PORT === String(APP_PORT);
+const INHERITED_APP_STATE = process.env.HERMIT_STATE_DIR === APP_STATE_DIR;
+
+// The primary checkout keeps its historical 8788/5173 and ~/.hermit-ai-dev.
+// A linked worktree derives 8901–8999 / 5201–5299 and keeps state inside its
+// own `tmp/`, so no two checkouts can collide by default.
+const PORT = Number((INHERITED_APP_PORT ? undefined : process.env.PORT) || (SLOT ? 8900 + SLOT : 8788));
+const WEB_PORT = Number(process.env.HERMIT_WEB_PORT || (SLOT ? 5200 + SLOT : 5173));
+const STATE_DIR =
+  (INHERITED_APP_STATE ? undefined : process.env.HERMIT_STATE_DIR) ||
+  (LINKED_WORKTREE ? path.join(repoRoot, 'tmp', 'dev-state') : DEFAULT_STATE_DIR);
 const TOKEN_FILE = path.join(STATE_DIR, 'token');
+const ISOLATED_DESKTOP = LINKED_WORKTREE || STATE_DIR !== DEFAULT_STATE_DIR;
+const DESKTOP_USER_DATA = path.join(STATE_DIR, 'desktop-user-data');
 
 const HEALTH_URL = `http://127.0.0.1:${PORT}/api/health`;
 const POLL_MS = 500;
@@ -93,6 +165,12 @@ const env = {
   HERMIT_REMOTE: '1',
   HERMIT_API_PORT: String(PORT),
   HERMIT_WEB_PORT: String(WEB_PORT),
+  // The dev shell opens the page already authorized and labels its tray with
+  // this instance's port. An isolated window gets its own single-instance
+  // lock, so worktrees do not fight the primary checkout's dev window.
+  HERMIT_DESKTOP_DEV_HOME: STATE_DIR,
+  HERMIT_DESKTOP_DEV_PORT: String(PORT),
+  ...(ISOLATED_DESKTOP ? { HERMIT_DESKTOP_USER_DATA: DESKTOP_USER_DATA } : {}),
 };
 // Started from a Hermit terminal, the dev run inherits that instance's config
 // and log paths; they would point the dev server at the packaged app's files.
@@ -180,6 +258,9 @@ function startTimeOf(pid) {
     const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      // `lstart` is locale-formatted; the lock is compared by other processes
+      // with their own locale, so pin the format at both ends.
+      env: { ...process.env, LC_ALL: 'C' },
     });
     return out.trim() || null;
   } catch {
@@ -651,20 +732,29 @@ async function refuseIfBusy() {
       process.exit(1);
     }
     const supervisor = rows.find((row) => row.pid === lock.value.supervisorPid);
-    const alive =
-      supervisor &&
-      supervisor.command.includes('scripts/dev-server.mjs') &&
-      insideRepo(cwdOf(supervisor.pid)) &&
-      (!lock.value.supervisorStart || startTimeOf(supervisor.pid) === lock.value.supervisorStart);
-    if (alive) {
-      console.error(
-        `[dev] 已有 dev 环境在运行（supervisor pid=${lock.value.supervisorPid}, ` +
-          `server :${lock.value.port ?? PORT}, web :${lock.value.webPort ?? WEB_PORT}）。` +
-          '重跑一次会接管它：pnpm dev --takeover',
-      );
-      process.exit(1);
+    if (supervisor) {
+      const cwd = cwdOf(supervisor.pid);
+      // A live pid with our command in this checkout is a running supervisor,
+      // even if the recorded start time looks different (old lock files carry
+      // a locale-formatted time). Deleting its claim would let two supervisors
+      // share one state directory, so a mismatch is not proof of staleness.
+      if (supervisor.command.includes('scripts/dev-server.mjs') && cwd !== null && insideRepo(cwd)) {
+        console.error(
+          `[dev] 已有 dev 环境在运行（supervisor pid=${lock.value.supervisorPid}, ` +
+            `server :${lock.value.port ?? PORT}, web :${lock.value.webPort ?? WEB_PORT}）。` +
+            '重跑一次会接管它：pnpm dev --takeover',
+        );
+        process.exit(1);
+      }
+      if (cwd === null) {
+        console.error(
+          `[dev] supervisor.json 指向的进程 pid=${lock.value.supervisorPid} 仍存在，` +
+            '但读不到它的工作目录（lsof 不可用），不能确认是残留；请手动检查后再启动',
+        );
+        process.exit(1);
+      }
     }
-    // Verified stale: the recorded supervisor is gone or its pid was reused.
+    // Verified stale: the recorded pid is gone or now belongs to another job.
     removeLockIfSupervisor(lock.value.supervisorPid);
   }
   for (const port of new Set([PORT, WEB_PORT])) {
@@ -672,7 +762,8 @@ async function refuseIfBusy() {
     if (pids.length === 0) continue;
     console.error(
       `[dev] 端口 ${port} 已被占用（pid=${pids.join(',')}）。` +
-        '如果是残留的 dev 环境，用 pnpm dev --takeover 接管；否则先停掉它。',
+        '如果是残留的 dev 环境，用 pnpm dev --takeover 接管；否则先停掉它。' +
+        (LINKED_WORKTREE ? '多个 worktree 撞到同一槽位时用 pnpm dev --slot <1–99> 换一套端口。' : ''),
     );
     process.exit(1);
   }
@@ -684,6 +775,48 @@ function readToken() {
     return value || null;
   } catch {
     return null;
+  }
+}
+
+/**
+ * One place other sessions and scripts can read: which checkout this instance
+ * serves, its ports, state directory and token path. Written next to the
+ * supervisor lock and removed on exit, so a file on disk means a running dev
+ * environment — not a guess about ports or state.
+ */
+function writeInstanceFile() {
+  const file = instanceFilePath();
+  const value = {
+    worktree: repoRoot,
+    linkedWorktree: LINKED_WORKTREE,
+    ...(SLOT ? { slot: SLOT } : {}),
+    port: PORT,
+    webPort: WEB_PORT,
+    stateDir: STATE_DIR,
+    tokenFile: TOKEN_FILE,
+    webUrl: `http://localhost:${WEB_PORT}/`,
+    ...(ISOLATED_DESKTOP ? { desktopUserData: DESKTOP_USER_DATA } : {}),
+  };
+  try {
+    mkdirSync(STATE_DIR, { recursive: true });
+    writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
+  } catch (error) {
+    console.warn(`[dev] 无法写入 ${file}：${error?.message ?? error}`);
+  }
+}
+
+function instanceFilePath() {
+  return path.join(STATE_DIR, 'instance.json');
+}
+
+/** Remove the file only while it still describes this instance. */
+function removeInstanceFile() {
+  try {
+    const value = JSON.parse(readFileSync(instanceFilePath(), 'utf8'));
+    if (value.worktree !== repoRoot || value.port !== PORT) return;
+    unlinkSync(instanceFilePath());
+  } catch {
+    /* missing or unreadable: nothing to remove */
   }
 }
 
@@ -826,14 +959,16 @@ function startServer() {
 }
 
 /**
- * Remote dev (`hmdev`) reaches the server on 8788, which serves `web/dist`,
- * not the Vite page on 5173. Keep that build current while the HTTPS origin is
- * configured so a phone refresh after a CSS edit picks up the new assets; the
- * in-process Vite server only ever serves the desktop window.
+ * The server on PORT serves `web/dist`, not the Vite page on WEB_PORT, so any
+ * page loaded from the server itself (a phone through the HTTPS proxy, or
+ * another device on the tailnet) reads the build. Keep it current for remote
+ * dev (`HERMIT_HTTPS_ORIGIN`) and for linked worktrees, whose dev instances are
+ * reachable from other devices; the primary checkout's localhost flow keeps
+ * using Vite's HMR and does not pay for a second build process.
  */
 function startDistWatch() {
   if (stopping) return;
-  console.log('[dev] 远程调试：监听 web/dist，手机刷新远程地址即可看到改动');
+  console.log('[dev] 监听 web/dist，直接访问 server 端口的页面刷新后即可看到改动');
   const child = spawn(PNPM, ['-C', 'web', 'build:watch'], {
     cwd: repoRoot,
     env,
@@ -845,7 +980,7 @@ function startDistWatch() {
   child.on('exit', (code, signal) => {
     if (distChild === child) distChild = null;
     if (stopping) return;
-    console.error(`[dev] web/dist 监听退出（${signal ?? code}），远程页面不会再自动更新`);
+    console.error(`[dev] web/dist 监听退出（${signal ?? code}），服务端页面不会再自动更新`);
   });
   child.on('error', (error) => {
     console.warn(`[dev] web/dist 监听启动失败：${error.message}`);
@@ -1066,11 +1201,24 @@ process.on('SIGINT', () => {
 });
 process.on('SIGTERM', () => void shutdown(0));
 // SIGKILL leaves the file behind; takeover validates the pid before trusting it.
-process.on('exit', releaseSupervisorLock);
+process.on('exit', () => {
+  releaseSupervisorLock();
+  removeInstanceFile();
+});
 
+const instanceLabel = SLOT ? `worktree 实例 slot ${SLOT}` : '主仓库实例';
+if (INHERITED_APP_PORT || INHERITED_APP_STATE) {
+  const ignored = [
+    INHERITED_APP_PORT ? `PORT=${APP_PORT}` : null,
+    INHERITED_APP_STATE ? `HERMIT_STATE_DIR=${APP_STATE_DIR}` : null,
+  ].filter(Boolean);
+  console.log(`[dev] 忽略继承自 Hermit 实例的 ${ignored.join('、')}，dev 用自己的一套端口与状态`);
+}
 console.log(
-  `[dev] server :${PORT}（状态 ${STATE_DIR}），web :${WEB_PORT}${DESKTOP_ENABLED ? '，桌面窗口随 web 启动' : ''}`,
+  `[dev] ${instanceLabel}：server :${PORT}（状态 ${STATE_DIR}），web :${WEB_PORT}${DESKTOP_ENABLED ? '，桌面窗口随 web 启动' : ''}`,
 );
+console.log(`[dev] 页面 http://localhost:${WEB_PORT}/，token 在 ${TOKEN_FILE}`);
+console.log(`[dev] 实例信息 ${instanceFilePath()}`);
 if (TAKEOVER) {
   try {
     await takeover();
@@ -1087,6 +1235,7 @@ try {
   console.error(`[dev] 无法占用 dev 状态目录：${error?.message ?? error}`);
   process.exit(1);
 }
+writeInstanceFile();
 startServer();
 webChild = spawn(PNPM, ['-C', 'web', 'dev'], {
   cwd: repoRoot,
@@ -1100,8 +1249,10 @@ webChild.on('exit', (code, signal) => {
   console.error(`[dev] web 退出（${signal ?? code}），停止其余进程`);
   void shutdown(signal === 'SIGINT' ? 130 : (code ?? 1));
 });
-// Only the remote path needs dist: localhost keeps using Vite's HMR.
-if (process.env.HERMIT_HTTPS_ORIGIN) startDistWatch();
+// Pages loaded from the server read web/dist: remote dev and linked worktrees
+// need it current, while the primary checkout's localhost flow keeps using
+// Vite's HMR.
+if (LINKED_WORKTREE || process.env.HERMIT_HTTPS_ORIGIN) startDistWatch();
 void startDesktop();
 
 watchTree('server/src');

@@ -5,7 +5,6 @@ import {
   compareVersions,
   isBusyPhase,
   isNewerVersion,
-  isVisiblePhase,
   nextCheckDelayMs,
   normalizeProgress,
   type UpdatePresentation,
@@ -61,11 +60,7 @@ test('error classification prefers structured codes over operation fallbacks', (
   assert.equal(classifyUpdateError(new Error('something else'), 'check'), 'check_failed');
 });
 
-test('the rail hides idle/checking and blocks new checks while working', () => {
-  assert.equal(isVisiblePhase('idle'), false);
-  assert.equal(isVisiblePhase('checking'), false);
-  assert.equal(isVisiblePhase('available'), true);
-  assert.equal(isVisiblePhase('error'), true);
+test('new checks are blocked while working', () => {
   assert.equal(isBusyPhase('checking'), true);
   assert.equal(isBusyPhase('downloading'), true);
   assert.equal(isBusyPhase('ready'), false);

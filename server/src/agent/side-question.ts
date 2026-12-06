@@ -14,12 +14,22 @@ interface SideRequest {
 }
 
 /**
+ * A side question is one no-tool turn. If it never settles, the session stays
+ * owned by it and every later send or queued message is refused, so the wait
+ * needs a ceiling. The watchdog aborts the SDK query and the `finally` below
+ * releases the session; Hub can then flush the waiting queue.
+ */
+const SIDE_QUESTION_TIMEOUT_MS = 5 * 60_000;
+
+/**
  * `/btw` side questions: an ephemeral resume of the session that never writes
  * a transcript (`persistSession: false`), cannot use tools and stops after one
  * turn. It is intentionally independent of RunManager.
  */
 export class SideQuestionManager {
   private active = new Map<string, { sessionId: string; controller: AbortController }>();
+
+  constructor(private readonly timeoutMs = SIDE_QUESTION_TIMEOUT_MS) {}
 
   isRunning(sessionId: string): boolean {
     for (const entry of this.active.values()) {
@@ -62,7 +72,17 @@ export class SideQuestionManager {
     });
 
     let text = '';
-    let finished = false;
+    let settled = false;
+    let timedOut = false;
+    const watchdog = setTimeout(() => {
+      timedOut = true;
+      try {
+        controller.abort();
+      } catch {
+        /* ignore */
+      }
+    }, this.timeoutMs);
+    watchdog.unref?.();
     try {
       const systemPrompt = request.prompt ? toSdkSystemPrompt(request.prompt) : undefined;
       const stream = query({
@@ -119,7 +139,9 @@ export class SideQuestionManager {
           continue;
         }
         if (message.type === 'result') {
-          finished = true;
+          if (settled) continue;
+          settled = true;
+          clearTimeout(watchdog);
           const fromCli = message.result ?? message.error;
           const error =
             message.subtype && message.subtype !== 'success'
@@ -139,26 +161,36 @@ export class SideQuestionManager {
           });
         }
       }
-      if (!finished) {
+      if (!settled) {
+        settled = true;
         emit({
           type: 'side_done',
           requestId: request.requestId,
           sessionId: request.sessionId,
           ...(text ? { text } : {}),
+          ...(timedOut ? { error: '侧边提问超时', code: 'side_question_timeout' as const, aborted: true } : {}),
         });
       }
     } catch (error) {
-      emit({
-        type: 'side_done',
-        requestId: request.requestId,
-        sessionId: request.sessionId,
-        ...(text ? { text } : {}),
-        error: error instanceof Error ? error.message : '侧边提问失败',
-        code: 'side_question_failed',
-        ...(error instanceof Error ? { detail: error.message } : {}),
-        ...(controller.signal.aborted ? { aborted: true } : {}),
-      });
+      if (!settled) {
+        settled = true;
+        emit({
+          type: 'side_done',
+          requestId: request.requestId,
+          sessionId: request.sessionId,
+          ...(text ? { text } : {}),
+          ...(timedOut
+            ? { error: '侧边提问超时', code: 'side_question_timeout' as const, aborted: true }
+            : {
+                error: error instanceof Error ? error.message : '侧边提问失败',
+                code: 'side_question_failed' as const,
+                ...(error instanceof Error ? { detail: error.message } : {}),
+                ...(controller.signal.aborted ? { aborted: true } : {}),
+              }),
+        });
+      }
     } finally {
+      clearTimeout(watchdog);
       this.active.delete(request.requestId);
     }
   }

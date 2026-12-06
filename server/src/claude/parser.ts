@@ -15,6 +15,7 @@ import type {
   Plan,
   PlanItem,
   PlanStatus,
+  ReadModelProfile,
   SessionActivity,
   SessionSummary,
   TurnChangePartial,
@@ -38,45 +39,11 @@ import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from '.
  * visibility. `parseForIndex` is the cache-free entry a worker uses.
  */
 
-/**
- * The turn boundary an external CLI wrote, captured cheaply enough to ride
- * along with the index parse. It is not part of `SessionSummary`: only the
- * server's external-turn tracker reads it.
- */
-export interface TurnEndPulse {
-  key: string;
-  at: string | null;
-  durationMs?: number;
-  pendingAgents: number;
-  pendingWorkflows: number;
-  /** The CLI still owned background work when it stamped the end. */
-  open: boolean;
-  aborted: boolean;
-  hadContent: boolean;
-  entrypoint?: string;
-}
-
-export interface TurnPulse {
-  /** A `[Request interrupted by user]` row is still the latest event. */
-  interrupted: boolean;
-  /** The current turn has produced assistant output. */
-  turnHadContent: boolean;
-  /** Last prompt/assistant row the parser saw; the registry-only path uses it. */
-  lastActivityAt: string | null;
-  lastTurnEnd: TurnEndPulse | null;
-  /**
-   * The newest turn was closed by the CLI's own terminal marker (a
-   * `turn_duration` with no open work, a stop-hook summary, or a terminal
-   * assistant stop_reason) and no newer prompt has arrived. A registry row
-   * can stay `busy` between turns; this is the transcript evidence that
-   * overrides it.
-   */
-  turnEnded: boolean;
-}
-
-export interface SessionPulse extends TurnPulse {
-  messageCount: number;
-}
+// The pulse shape is shared with the other runtimes and the external-turn
+// tracker; it lives in `agent/` so a harness contract does not import a
+// backend module. Re-exported here for the existing callers.
+import type { SessionPulse, TurnEndPulse, TurnPulse } from '../agent/turn-pulse.js';
+export type { SessionPulse, TurnEndPulse, TurnPulse };
 
 interface ParsedSession {
   summary: SessionSummary;
@@ -170,6 +137,28 @@ function taskCallInfo(input: unknown): { description: string; command?: string; 
   };
 }
 
+/**
+ * The task a successful TaskStop names. The tool call carries `task_id`; the
+ * CLI's JSON receipt repeats it and is the fallback for a call whose input was
+ * not retained. A failed stop has no `Successfully stopped` message and must
+ * not settle anything.
+ */
+function stoppedTaskId(input: unknown, result: string): string | null {
+  if (input && typeof input === 'object') {
+    const value = (input as Record<string, unknown>).task_id;
+    if (typeof value === 'string' && value) return value;
+  }
+  const trimmed = result.trimStart();
+  if (!trimmed.startsWith('{')) return null;
+  try {
+    const value = JSON.parse(trimmed) as Record<string, unknown>;
+    if (typeof value.message === 'string' && !value.message.startsWith('Successfully stopped')) return null;
+    return typeof value.task_id === 'string' && value.task_id ? value.task_id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** The task id a tool result launched, or null when it stayed foreground. */
 function launchedTask(name: string, result: string): { taskId: string; taskType: string } | null {
   const head = result.trimStart();
@@ -247,7 +236,7 @@ function settleTaskRecord(
  * cat'ed a transcript), so the scan stops at the first result: only the fields
  * before it belong to this row, and text inside a result is never parsed.
  */
-export interface TaskNotificationBlock {
+interface TaskNotificationBlock {
   /** One block may settle several tasks with the same status. */
   taskIds: string[];
   toolUseId: string | null;
@@ -1919,6 +1908,15 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       // no `run_in_background`.
       if (target) {
         const text = contentToText(block.content);
+        // The model can stop a background task itself with the CLI's
+        // TaskStop tool. That receipt is the only settlement the transcript
+        // gets when the task was not launched from this window; without it
+        // the row stays "running" forever after a reload.
+        if (target.name === 'TaskStop' && block.is_error !== true) {
+          const taskId = stoppedTaskId(target.input, text);
+          const task = taskId ? state.tasks.get(taskId) : undefined;
+          if (task) settleTaskRecord(state, task, 'stopped', timestamp ?? new Date().toISOString());
+        }
         // A successful SendMessage starts a new run of an existing agent. The
         // receipt time is what lets a later completion count as a new end.
         if (target.name === 'SendMessage' && block.is_error !== true && timestamp) {
@@ -2137,12 +2135,32 @@ function sessionUpdatedAt(state: ParseState, mtimeMs: number): string {
   return state.lastPromptAt && state.lastPromptAt > fallback ? state.lastPromptAt : fallback;
 }
 
+/**
+ * The title the runtime's read-model profile promises: an appended title row
+ * wins (with the first prompt as fallback), a first-message runtime never
+ * lets a later row rewrite it, and `none` supplies no title at all.
+ */
+function titleForSource(
+  state: { title: string; firstUserText: string },
+  source: ReadModelProfile['title']['source'],
+): string {
+  switch (source) {
+    case 'appended-line':
+      return state.title || summarizeTitle(state.firstUserText);
+    case 'first-user-message':
+      return summarizeTitle(state.firstUserText);
+    case 'none':
+      return '';
+  }
+}
+
 function finishParse(
   state: ParseState,
   stat: { size: number; mtimeMs: number },
   file: string,
   id: string,
   view: ResolvedView,
+  titleSource: ReadModelProfile['title']['source'] = 'appended-line',
 ): ParsedSession {
   const projectPath = state.cwd || fallbackProjectPath(path.basename(path.dirname(file)));
   if (state.collectItems) {
@@ -2178,7 +2196,7 @@ function finishParse(
     id,
     projectId: projectIdFor(projectPath),
     projectPath,
-    title: state.title || summarizeTitle(state.firstUserText),
+    title: titleForSource(state, titleSource),
     createdAt: state.createdAt,
     updatedAt: sessionUpdatedAt(state, stat.mtimeMs),
     messageCount: state.messageCount,
@@ -2634,6 +2652,7 @@ function parseFresh(
   collectItems: boolean,
   includeSidechain: boolean,
   remember: boolean,
+  titleSource: ReadModelProfile['title']['source'] = 'appended-line',
 ): { parsed: ParsedSession; weight: number } {
   const raw = readFileSync(file, 'utf8');
   // The CLI appends while this runs, so the file can grow between `statSync`
@@ -2663,7 +2682,7 @@ function parseFresh(
   for (const entry of rows) {
     consumeEntry(state, entry, view);
   }
-  const parsed = finishParse(state, parsedStat, file, id, view);
+  const parsed = finishParse(state, parsedStat, file, id, view, titleSource);
 
   const weight =
     remember && collectItems
@@ -2683,6 +2702,11 @@ export interface IndexParseResult {
   units: SearchUnit[] | null;
   /** Turn boundary for the external-turn tracker; no wire cost. */
   pulse: SessionPulse;
+  /**
+   * The file is a subagent thread, not a session: the read model must not
+   * list it. A backend whose subagents live in their own files sets this.
+   */
+  subagent?: boolean;
 }
 
 export function parseForIndex(
@@ -2690,9 +2714,10 @@ export function parseForIndex(
   id: string,
   collectText: boolean,
   includeSidechain = false,
+  titleSource: ReadModelProfile['title']['source'] = 'appended-line',
 ): IndexParseResult {
   const stat = statSync(file);
-  const { parsed } = parseFresh(file, id, stat, collectText, includeSidechain, false);
+  const { parsed } = parseFresh(file, id, stat, collectText, includeSidechain, false, titleSource);
   return {
     summary: parsed.summary,
     substantive: parsed.substantive,

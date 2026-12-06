@@ -8,6 +8,7 @@ import type {
 } from '@hermit/protocol';
 import { getCostStatus, getCostSummary, notifyPricingChanged, warmPricing } from './index.js';
 import { pricingInfo, pricingOverrides, pricingRoutes, savePricingOverrides, savePricingRoutes } from './pricing.js';
+import { SOURCES } from './sources/index.js';
 import { sendJson } from '../http/send.js';
 import { sendError } from '../http/errors.js';
 import { SERVER_TIME_ZONE } from '../time.js';
@@ -37,6 +38,21 @@ function readSessionSort(value: unknown): CostSessionSort | undefined {
 function readSortOrder(value: unknown): CostSortOrder | undefined {
   if (value === 'asc' || value === 'desc') return value;
   return undefined;
+}
+
+const SOURCE_IDS = new Set(SOURCES.map((source) => source.id));
+
+/**
+ * The runtime filter. Absent or empty means every source; a repeated
+ * parameter or an id no adapter registers is a bad request, not an empty
+ * answer — a typo must not look like "this runtime has no usage".
+ */
+function readSource(value: unknown): { source?: string } | null {
+  if (value === undefined) return {};
+  if (typeof value !== 'string') return null;
+  const source = value.trim();
+  if (!source) return {};
+  return SOURCE_IDS.has(source) ? { source } : null;
 }
 
 function readOverrides(value: unknown): CostPricingOverride[] {
@@ -90,6 +106,10 @@ export function costsRouter(): Router {
     if (kind === 'custom' && (!customStart || !customEnd)) {
       return sendError(res, 400, 'costs_range_required', '自定义时段需要 start 和 end（YYYY-MM-DD）');
     }
+    const source = readSource(req.query.source);
+    if (source === null) {
+      return sendError(res, 400, 'costs_source_invalid', '未知的费用来源');
+    }
     const limit = Number(req.query.limit);
     const offset = Number(req.query.offset);
     warmPricing();
@@ -99,6 +119,7 @@ export function costsRouter(): Router {
         customStart,
         customEnd,
         projectPath,
+        source: source.source,
         timeZone: readTimeZone(req.query.tz),
         force: req.query.force === '1',
         ...(Number.isFinite(limit) && limit > 0 ? { limit } : {}),
