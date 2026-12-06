@@ -171,10 +171,19 @@ function notaryCredentials() {
 }
 
 // notarytool goes through a proxy badly (MotionKeep hit this); strip the usual
-// variables for the submission only.
+// variables for the submission only. pnpm also sets __CF_USER_TEXT_ENCODING,
+// which makes notarytool crash while formatting output (SIGBUS).
 function withoutProxyEnv() {
   const env = { ...process.env };
-  for (const key of ['http_proxy', 'https_proxy', 'all_proxy', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) {
+  for (const key of [
+    'http_proxy',
+    'https_proxy',
+    'all_proxy',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    '__CF_USER_TEXT_ENCODING',
+  ]) {
     delete env[key];
   }
   return env;
