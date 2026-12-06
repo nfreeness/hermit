@@ -22,20 +22,20 @@
     "postinstall": "node scripts/fix-node-pty.mjs"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.332",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.335",
     "@hermit/protocol": "workspace:*",
     "compression": "^1.8.2",
     "express": "^4.21.2",
     "node-pty": "^1.0.0",
     "tsx": "^4.19.2",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/compression": "^1.8.1",
     "@types/express": "^5.0.0",
-    "@types/node": "^22.10.5",
+    "@types/node": "^22.20.7",
     "@types/ws": "^8.5.13",
-    "fast-check": "^4.10.3",
+    "fast-check": "^4.11.0",
     "typescript": "^5.7.3"
   }
 }
