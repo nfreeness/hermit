@@ -100,7 +100,7 @@ pnpm desktop:install    # 把打好的 App 安全替换到 /Applications
 
 安装用 `desktop:install`，不要手工 `rm -rf /Applications/Hermit.app` 再复制：脚本会先用 `ps` 和 `/api/health` 确认旧实例，让 App 自己退出并停掉 server，校验签名后用同卷 rename 原子替换，最后启动并轮询健康检查。有会话在跑时默认拒绝，`--force` 才会中断；`--dry-run` 只报告会做什么。
 
-有 Developer ID 证书时用 hardened runtime 签名并公证 app 与 dmg；没有证书则退回 ad-hoc。公证凭据读 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`；缺凭据时跳过公证（`--no-notarize` 可强制跳过）。
+有 Developer ID 证书时用 hardened runtime 签名并公证 app 与 dmg；没有证书则退回 ad-hoc。公证凭据优先读 `NOTARY_KEYCHAIN_PROFILE`（notarytool 钥匙串 profile），也支持 `APPLE_ID` / `APPLE_PASSWORD` / `APPLE_TEAM_ID`，或 `APPLE_API_KEY` / `APPLE_API_ISSUER` / `APPLE_API_KEY_PATH`；缺凭据时跳过公证（`--no-notarize` 可强制跳过）。
 
 日常验证用 `*:fast` 系列（底层是 `--no-notarize --no-dmg --no-zip`）：省掉两次 Apple 提交、dmg 和更新归档的生成，产物仍是 Developer ID 签名的 `Hermit.app`，`desktop:install` 直接装它。`desktop:dist:fast` 按本机架构构建，`desktop:dist:arm64:fast` / `desktop:dist:x64:fast` 指定架构，`desktop:dist:all:fast` 两个架构并行。fast 模式不产生 dmg、更新 zip、blockmap 或 `latest-mac.yml`，也不会更新已有的这些文件；发版用 `pnpm release`（§5），它会先完整构建，不能拿残留的更新产物发版。
 
@@ -122,7 +122,17 @@ pnpm app:ios:sim          # iOS 模拟器构建
 有 Apple Developer Program 账号：
 
 1. 在 Apple Developer 后台或 Xcode 创建 “Developer ID Application” 证书，安装到登录钥匙串。
-2. 提供公证凭据，二选一：
+2. 提供公证凭据，三选一（推荐钥匙串 profile）：
+   - `NOTARY_KEYCHAIN_PROFILE`：先创建 notarytool 钥匙串 profile，密码按提示输入，
+     不会出现在命令行或构建日志里：
+
+     ```bash
+     xcrun notarytool store-credentials apple-notary \
+       --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID"
+     export NOTARY_KEYCHAIN_PROFILE=apple-notary
+     ```
+
+     同一个 profile 可以给多个项目共用。
    - `APPLE_ID` + `APPLE_PASSWORD` + `APPLE_TEAM_ID`。`APPLE_PASSWORD` 是
      [app-specific password](https://appleid.apple.com)，不是 Apple ID 登录密码。
    - `APPLE_API_KEY` + `APPLE_API_ISSUER` + `APPLE_API_KEY_PATH`（App Store Connect API Key）。

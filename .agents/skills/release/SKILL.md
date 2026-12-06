@@ -14,7 +14,7 @@ description: 发布 Hermit 新版本。用户说「发版」「发布 0.1.2」�
 
 - `git status --short` 必须干净；`git fetch origin main` 后本地 `main` 必须等于 `origin/main`。落后先同步，领先先向用户说明并推送——发布要求干净且同步的 `main`。
 - 必须在主工作区的 `main` 上执行，不能在任务分支或 worktree 里发版。
-- 本机需要 `gh` 登录、Developer ID 证书和 `APPLE_*` 公证凭据；缺了会构建失败，先确认再跑。
+- 本机需要 `gh` 登录、Developer ID 证书和公证凭据（`NOTARY_KEYCHAIN_PROFILE`，或 `APPLE_*` 环境变量）；缺了会构建失败，先确认再跑。
 
 ## 第一步：只准备，然后停下
 

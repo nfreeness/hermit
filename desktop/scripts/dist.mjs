@@ -42,7 +42,8 @@ import { FEED_BASE } from '../update-feed.mjs';
  * work is done once and each architecture gets isolated working directories.
  *
  * Signing uses a "Developer ID Application" certificate from the Keychain
- * (override with APPLE_SIGNING_IDENTITY). Notarization needs either
+ * (override with APPLE_SIGNING_IDENTITY). Notarization prefers the notarytool
+ * Keychain profile named by NOTARY_KEYCHAIN_PROFILE; without it, it accepts
  * APPLE_ID / APPLE_PASSWORD / APPLE_TEAM_ID or
  * APPLE_API_KEY / APPLE_API_ISSUER / APPLE_API_KEY_PATH. Without a
  * certificate the build falls back to ad-hoc signing, and without credentials
@@ -114,6 +115,19 @@ function fail(message) {
   process.exit(1);
 }
 
+function redactSecrets(text) {
+  const secret = process.env.APPLE_PASSWORD;
+  return secret ? String(text).split(secret).join('<redacted>') : String(text);
+}
+
+// execFileSync 的错误对象带完整 argv（用 Apple ID 时含 --password），
+// 直接打印就等于把密码写进构建日志。对外只保留退出信号、状态码和 stderr。
+function errorSummary(error) {
+  const status = error?.signal ?? error?.status ?? '未知错误';
+  const stderr = redactSecrets(String(error?.stderr ?? '').trim());
+  return [status, stderr].filter(Boolean).join('：\n');
+}
+
 // Apple 公证偶尔排到几十分钟甚至更久；超时后可以用 --resume-app /
 // --resume-dmg 带着已成功上传的 id 接着等，不必重新打包或重传。
 // --reuse-app 复用已经打包签名的 app，只重传公证并继续 dmg / 更新归档。
@@ -159,6 +173,14 @@ function detectSigningIdentity() {
 }
 
 function notaryCredentials() {
+  // 钥匙串 profile 把账号、Team ID 和密码都留在 Keychain 里，命令行和日志
+  // 只剩 profile 名；优先用它，避免 app-specific 密码出现在进程参数里。
+  if (process.env.NOTARY_KEYCHAIN_PROFILE) {
+    return {
+      args: ['--keychain-profile', process.env.NOTARY_KEYCHAIN_PROFILE],
+      label: `钥匙串 profile ${process.env.NOTARY_KEYCHAIN_PROFILE}`,
+    };
+  }
   if (process.env.APPLE_ID && process.env.APPLE_PASSWORD && process.env.APPLE_TEAM_ID) {
     return {
       args: [
@@ -221,7 +243,7 @@ function waitForNotarization(id, credentials) {
       );
       status = JSON.parse(raw).status ?? '';
     } catch (error) {
-      log(`查询公证状态失败，重试：${String(error).slice(0, 200)}`);
+      log(`查询公证状态失败，重试：${errorSummary(error)}`);
     }
     if (status === 'Accepted') {
       log(`公证通过（${id}）`);
@@ -257,10 +279,10 @@ function notarize(file, label, credentials, stapleTarget = file) {
         withoutProxyEnv(),
       );
       id = uploaded.match(/\bid:\s*([0-9a-f-]{36})/i)?.[1] ?? '';
-      if (!id) fail(`公证提交没有返回 id：\n${uploaded.trim()}`);
+      if (!id) fail(`公证提交没有返回 id：\n${redactSecrets(uploaded.trim())}`);
       break;
     } catch (error) {
-      if (attempt >= 6) throw error;
+      if (attempt >= 6) fail(`公证提交失败：${errorSummary(error)}`);
       log(`公证提交失败（${error.signal ?? error.status ?? '未知'}），第 ${attempt} 次重试`);
       execFileSync('sleep', ['15']);
     }
