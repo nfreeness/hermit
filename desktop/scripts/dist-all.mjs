@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
  *   node scripts/dist-all.mjs --no-notarize   # 跳过公证
  *   node scripts/dist-all.mjs --fast          # 不公证、不打 dmg，只留 Hermit.app
  *   node scripts/dist-all.mjs --keep-work     # 保留 stage-<arch> / dist-<arch>
+ *   node scripts/dist-all.mjs --serial        # 串行构建（notarytool 并发会崩）
  *
  * web 与 Electron main 只构建一次，两个架构并行跑 dist.mjs。每个架构用
  * `stage-<arch>` 与 `dist-<arch>`，避免 electron-builder 的图标缓存、
@@ -29,6 +30,8 @@ const ARCHES = ['arm64', 'x64'];
 const fast = process.argv.includes('--fast');
 const skipNotarize = fast || process.argv.includes('--no-notarize');
 const keepWork = process.argv.includes('--keep-work');
+/** notarytool 并发提交会 SIGBUS；--serial 或 HERMIT_DIST_SERIAL=1 改为逐架构构建。 */
+const serial = process.argv.includes('--serial') || process.env.HERMIT_DIST_SERIAL === '1';
 
 function parseArches(argv) {
   const values = [];
@@ -127,7 +130,13 @@ function buildArch(arch) {
   });
 }
 
-const results = await Promise.all(arches.map(buildArch));
+const results = [];
+if (serial) {
+  console.log('[dist-all] 串行构建（公证工具并发会崩）');
+  for (const arch of arches) results.push(await buildArch(arch));
+} else {
+  results.push(...(await Promise.all(arches.map(buildArch))));
+}
 
 let failed = false;
 for (const result of results) {
