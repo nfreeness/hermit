@@ -79,6 +79,12 @@ import { FileLinkMenu } from './components/FileLinkMenu';
 import { ImageLightbox, type LightboxState } from './components/preview/ImageLightbox';
 import { ShortcutHelpDialog } from './components/ShortcutHelpDialog';
 import { LazyBoundary } from './components/ui/LazyBoundary';
+import { CostsPageSkeleton } from './components/costs/CostsSkeleton';
+import { ExtensionsPageSkeleton } from './components/extensions/ExtensionsSkeleton';
+import { MobileCostsPageSkeleton } from './components/mobile/MobileCostsSkeleton';
+import { RemotePageSkeleton } from './components/remote/RemotePageSkeleton';
+import { SettingsSkeleton } from './components/settings/SettingsSkeleton';
+import { preloadIdleViews, preloadViewOnIntent, viewChunks, type LazyViewId } from './viewChunks';
 import { QuestionWizard } from './components/QuestionWizard';
 import { SearchPalette } from './components/SearchPalette';
 import { FindBar } from './components/FindBar';
@@ -257,35 +263,16 @@ import { Trans } from '@lingui/react/macro';
 /**
  * Views that are never on the first screen: the first paint on a phone is the
  * conversation list, and a cold start over Funnel pays for every byte. Each
- * import below is its own chunk, fetched when the view is actually shown.
- * Keep the chat transcript (`Message`, markdown) static: a deep link opens a
+ * import is its own chunk; `viewChunks` is shared with the preloaders so a
+ * hover or an idle warmup fetches the module the render will reuse. Keep the
+ * chat transcript (`Message`, markdown) static: a deep link opens a
  * conversation immediately and a lazy fallback there would read as blank.
  */
-const SettingsView = lazy(() =>
-  import('./components/settings/SettingsView').then((module) => ({
-    default: module.SettingsView,
-  })),
-);
-const CostsView = lazy(() =>
-  import('./components/costs/CostsView').then((module) => ({
-    default: module.CostsView,
-  })),
-);
-const MobileCostsView = lazy(() =>
-  import('./components/mobile/MobileCostsView').then((module) => ({
-    default: module.MobileCostsView,
-  })),
-);
-const ExtensionsView = lazy(() =>
-  import('./components/extensions/ExtensionsView').then((module) => ({
-    default: module.ExtensionsView,
-  })),
-);
-const RemoteView = lazy(() =>
-  import('./components/remote/RemoteView').then((module) => ({
-    default: module.RemoteView,
-  })),
-);
+const SettingsView = lazy(viewChunks.settings);
+const CostsView = lazy(viewChunks.costs);
+const MobileCostsView = lazy(viewChunks.mobileCosts);
+const ExtensionsView = lazy(viewChunks.extensions);
+const RemoteView = lazy(viewChunks.remote);
 /*
  * The lightbox, file preview and shortcut sheet stay in the main bundle: each
  * is under 2 KB gzipped, and a lazy chunk would make the first open wait a
@@ -302,16 +289,6 @@ const DELTA_FLUSH_MS = 32;
 const TYPING_DELTA_FLUSH_MS = 250;
 /** A draft write hits storage; coalesce keystrokes instead of writing each one. */
 const DRAFT_WRITE_MS = 400;
-
-/** A full-page view that has not arrived yet: the same hint the transcript uses. */
-function ViewLoading() {
-  return (
-    <div className="center-hint">
-      <LoaderCircleIcon size={14} className="focus-spinner" />
-      <span>{t`正在加载…`}</span>
-    </div>
-  );
-}
 
 const ACTIVE_KEY = 'hermit.active.v1';
 const DRAFT_KEY = 'hermit.draft.v1';
@@ -827,6 +804,16 @@ export default function App() {
   // sheets. A narrow desktop window stays on the desktop shell and collapses
   // panels by width instead; `pointer: coarse` separates the two, not width.
   const isMobile = useMediaQuery(MOBILE_QUERY);
+  // Warm the full-page chunks once the first screen is idle. The policy is
+  // loopback-only and skips saveData / 2G, so a phone over Funnel keeps the
+  // lazy split the boot comment describes. Hover and tab presses also preload
+  // (see the rail and mobile shell); this is only the cold-open shortcut.
+  useEffect(() => {
+    const ids: LazyViewId[] = isMobile
+      ? ['settings', 'mobileCosts', 'extensions', 'remote']
+      : ['costs', 'extensions', 'remote'];
+    return preloadIdleViews(ids);
+  }, [isMobile]);
   // Entering a chat page focuses the composer on pointer-driven devices; a
   // touch-first one would get the software keyboard over the page instead.
   const touchFirst = useMediaQuery(TOUCH_QUERY);
@@ -6476,6 +6463,8 @@ export default function App() {
   }, [isMobile]);
 
   const openRemote = useCallback(() => {
+    // A phone opens this from inside settings, where the rail cannot preload.
+    preloadViewOnIntent('remote');
     setView('remote');
     pushViewPath('remote');
   }, []);
@@ -7985,7 +7974,15 @@ export default function App() {
   );
 
   const settingsNode = (
-    <LazyBoundary fallback={<ViewLoading />}>
+    <LazyBoundary
+      fallback={
+        <SettingsSkeleton
+          mobile={isMobile}
+          page={isMobile ? effectiveMobileSettingsPage : null}
+          onBack={() => changeMobileSettingsPage(null)}
+        />
+      }
+    >
       <SettingsView
         appearance={appearance.appearance}
         onThemeFamily={appearance.setFamily}
@@ -8201,6 +8198,7 @@ export default function App() {
           icon: <ExtensionsIcon size={18} />,
           active: view === 'extensions',
           onClick: openExtensions,
+          onPreload: () => preloadViewOnIntent('extensions'),
         },
         {
           id: 'costs',
@@ -8208,6 +8206,7 @@ export default function App() {
           icon: <CostIcon size={18} />,
           active: view === 'costs',
           onClick: openCosts,
+          onPreload: () => preloadViewOnIntent('costs'),
         },
       ]}
       footer={[
@@ -8258,6 +8257,7 @@ export default function App() {
           icon: <MonitorSmartphoneIcon size={18} />,
           active: view === 'remote',
           onClick: openRemote,
+          onPreload: () => preloadViewOnIntent('remote'),
         },
         // Settings sits at the very bottom: the least-used destination.
         {
@@ -8266,6 +8266,7 @@ export default function App() {
           icon: <SettingsIcon size={18} />,
           active: view === 'settings',
           onClick: openSettings,
+          onPreload: () => preloadViewOnIntent('settings'),
         },
       ]}
       onDoubleClick={toggleSidebar}
@@ -8968,7 +8969,7 @@ export default function App() {
       ),
       extensions: (
         <div className="mobile-root-page">
-          <LazyBoundary fallback={<ViewLoading />}>
+          <LazyBoundary fallback={<ExtensionsPageSkeleton phone />}>
             <ExtensionsView
               backend={capabilitiesBackend}
               cwd={cwd}
@@ -8983,7 +8984,7 @@ export default function App() {
       ),
       costs: (
         <div className="mobile-root-page">
-          <LazyBoundary fallback={<ViewLoading />}>
+          <LazyBoundary fallback={<MobileCostsPageSkeleton />}>
             <MobileCostsView
               projects={sessionsData.projects}
               sessions={sessionsData.sessions}
@@ -8999,7 +9000,7 @@ export default function App() {
         view === 'remote' ? (
           <div className="mobile-remote-page">
             <MobileDetailHeader title={t`远程连接`} onBack={closeRemote} />
-            <LazyBoundary fallback={<ViewLoading />}>
+            <LazyBoundary fallback={<RemotePageSkeleton />}>
               <RemoteView devicesRevision={devicesRevision} onToast={notify} phoneView />
             </LazyBoundary>
           </div>
@@ -9014,6 +9015,11 @@ export default function App() {
           <MobileShell
             tab={mobileTab}
             onTab={switchMobileTab}
+            onPreloadTab={(next) => {
+              if (next === 'costs') preloadViewOnIntent('mobileCosts');
+              else if (next === 'extensions') preloadViewOnIntent('extensions');
+              else if (next === 'settings') preloadViewOnIntent('settings');
+            }}
             detail={mobileDetail}
             pageForTab={(next) => mobileTabPages[next]}
             rightOpen={mobileRightOpen}
@@ -9098,7 +9104,7 @@ export default function App() {
           sidebar={shellSidebar}
           chat={
             view === 'costs' ? (
-              <LazyBoundary fallback={<ViewLoading />}>
+              <LazyBoundary fallback={<CostsPageSkeleton />}>
                 <CostsView
                   projects={sessionsData.projects}
                   sessions={sessionsData.sessions}
@@ -9110,11 +9116,11 @@ export default function App() {
                 />
               </LazyBoundary>
             ) : view === 'remote' ? (
-              <LazyBoundary fallback={<ViewLoading />}>
+              <LazyBoundary fallback={<RemotePageSkeleton />}>
                 <RemoteView devicesRevision={devicesRevision} onToast={notify} />
               </LazyBoundary>
             ) : (
-              <LazyBoundary fallback={<ViewLoading />}>
+              <LazyBoundary fallback={<ExtensionsPageSkeleton />}>
                 <ExtensionsView
                   backend={capabilitiesBackend}
                   cwd={cwd}

@@ -37,7 +37,7 @@ import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { Select } from '../ui/Select';
-import { Skeleton } from '../ui/Skeleton';
+import { MobileCostsSectionsSkeleton, MobileCostsSkeleton } from './MobileCostsSkeleton';
 import { Tip } from '../ui/Tooltip';
 import { ArrowDownIcon, ArrowUpIcon, InfoIcon, RefreshIcon } from '../Icons';
 import { useServerClock } from '../../state/serverClock';
@@ -60,75 +60,6 @@ i18n.on('change', () => {
 
 /** Rows the phone rankings show before "还有 N 个". */
 const RANK_ROWS = 5;
-
-function MobileSkeletonList({ rows }: { rows: number }) {
-  return (
-    <div className="mobile-costs-skeleton-list">
-      {Array.from({ length: rows }, (_, index) => (
-        <div key={index}>
-          <Skeleton width={`${40 + ((index * 11) % 34)}%`} height={12} />
-          <Skeleton width={`${22 + ((index * 17) % 52)}%`} height={9} />
-          <Skeleton width={48} height={12} />
-        </div>
-      ))}
-    </div>
-  );
-}
-
-/** The headline and the three facts under it, before the first scan lands. */
-function MobileCostsSkeleton() {
-  return (
-    <div className="mobile-costs-skeleton" role="status" aria-busy="true" aria-label={t`正在统计…`}>
-      <section className="mobile-costs-hero">
-        <div className="mobile-costs-hero-top">
-          <Skeleton width={52} height={13} />
-        </div>
-        <Skeleton width={172} height={34} radius={8} />
-      </section>
-      <div className="mobile-costs-stats">
-        {[0, 1, 2].map((key) => (
-          <div className="mobile-costs-stat" key={key}>
-            <Skeleton width="58%" height={11} />
-            <Skeleton width="76%" height={16} />
-            <Skeleton width="88%" height={10} />
-          </div>
-        ))}
-      </div>
-    </div>
-  );
-}
-
-/** The sections below the quota card, shaped as the trend, the heatmap and
-    the lists they will become. */
-function MobileCostsSectionsSkeleton() {
-  return (
-    <div className="mobile-costs-skeleton-sections" role="status" aria-busy="true" aria-label={t`正在统计…`}>
-      <section className="mobile-costs-section">
-        <div className="mobile-costs-section-head">
-          <Skeleton width={64} height={15} />
-          <Skeleton width={128} height={26} radius={8} />
-        </div>
-        <Skeleton width="100%" height={200} radius={8} />
-      </section>
-      <section className="mobile-costs-section">
-        <div className="mobile-costs-section-head">
-          <Skeleton width={80} height={15} />
-          <Skeleton width={112} height={24} radius={8} />
-        </div>
-        <Skeleton width="100%" height={100} radius={6} />
-      </section>
-      {[0, 1, 2, 3].map((key) => (
-        <section className="mobile-costs-section" key={key}>
-          <div className="mobile-costs-section-head">
-            <Skeleton width={key < 2 ? 56 : 44} height={15} />
-            <Skeleton width={72} height={12} />
-          </div>
-          <MobileSkeletonList rows={5} />
-        </section>
-      ))}
-    </div>
-  );
-}
 
 interface Props {
   projects: ProjectInfo[];

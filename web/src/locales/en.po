@@ -5077,6 +5077,7 @@ msgid "执行失败（{detail}）"
 msgstr "Run failed ({detail})"
 
 #: src/App.tsx
+#: src/components/extensions/ExtensionsSkeleton.tsx
 #: src/components/extensions/ExtensionsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "扩展"
@@ -6851,7 +6852,6 @@ msgstr "Loading {0}…"
 msgid "正在加载 SKILL.md…"
 msgstr "Loading SKILL.md…"
 
-#: src/App.tsx
 #: src/components/BootSplash.tsx
 #: src/components/SearchPalette.tsx
 msgid "正在加载…"
@@ -6861,6 +6861,7 @@ msgstr "Loading…"
 msgid "正在加载会话…"
 msgstr "Loading sessions…"
 
+#: src/components/extensions/ExtensionsSkeleton.tsx
 #: src/components/extensions/ExtensionsView.tsx
 msgid "正在加载扩展…"
 msgstr "Loading extensions…"
@@ -6956,8 +6957,9 @@ msgstr "Confirming the previous edit. Try again shortly."
 msgid "正在索引 {0} 个文件…"
 msgstr "Indexing {0} files…"
 
+#: src/components/costs/CostsSkeleton.tsx
 #: src/components/costs/CostsView.tsx
-#: src/components/mobile/MobileCostsView.tsx
+#: src/components/mobile/MobileCostsSkeleton.tsx
 msgid "正在统计…"
 msgstr "Calculating…"
 
@@ -7545,6 +7547,7 @@ msgstr "Connect with a code"
 
 #: src/App.tsx
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsSkeleton.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "用量"
@@ -8458,6 +8461,7 @@ msgstr "Device limit reached. Remove unused devices on the computer first"
 
 #: src/App.tsx
 #: src/components/mobile/MobileShell.tsx
+#: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
 #: src/shortcuts/registry.ts
 msgid "设置"
@@ -8467,6 +8471,7 @@ msgstr "Settings"
 msgid "设置内容格式无效"
 msgstr "Invalid settings payload"
 
+#: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "设置分类"
 msgstr "Settings categories"
@@ -8860,6 +8865,7 @@ msgstr "Last 7 days"
 #: src/components/mobile/MobileShell.tsx
 #: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
+#: src/components/settings/SettingsSkeleton.tsx
 msgid "返回"
 msgstr "Back"
 

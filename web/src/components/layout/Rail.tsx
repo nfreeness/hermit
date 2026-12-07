@@ -12,6 +12,8 @@ interface RailItem {
       pointer can peek; touch keeps its click/drawer gesture. */
   onPeekEnter?: () => void;
   onPeekLeave?: () => void;
+  /** Start the destination's chunk before the click lands. */
+  onPreload?: () => void;
   /** Small attention dot, e.g. an update is available or ready. */
   badge?: 'accent' | 'success' | 'danger';
   /** 0–100 in-place progress ring (the update download). */
@@ -34,8 +36,12 @@ function RailButton({ item }: { item: RailItem }) {
         aria-current={item.active ? 'page' : undefined}
         aria-busy={progress !== null || undefined}
         onClick={item.onClick}
+        onFocus={() => item.onPreload?.()}
         onPointerEnter={(event) => {
-          if (event.pointerType === 'mouse') item.onPeekEnter?.();
+          if (event.pointerType === 'mouse') {
+            item.onPreload?.();
+            item.onPeekEnter?.();
+          }
         }}
         onPointerLeave={(event) => {
           if (event.pointerType === 'mouse') item.onPeekLeave?.();

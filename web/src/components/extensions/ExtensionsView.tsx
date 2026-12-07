@@ -16,13 +16,13 @@ import {
   ExtEmpty,
   ExtPageScaffold,
   ExtSearch,
-  ExtensionsSkeleton,
   errorMessage,
   moduleHasAction,
   moduleMeta,
   type ExtensionModule,
   type ModulePageProps,
 } from './shared';
+import { ExtensionsSkeleton } from './ExtensionsSkeleton';
 import { ExtensionRowCard } from './ExtensionRowCard';
 import { useExtensionsData, MCP_RELOAD_PENDING_KEY, SCAN_PENDING_KEY } from './useExtensionsData';
 import { adoptCompleteViews, resolveExtensionViews, type LazyReadRequests } from './lazyViews';

@@ -392,6 +392,8 @@ function useTabSwipe(
 interface ShellProps {
   tab: MobileTab;
   onTab: (tab: MobileTab) => void;
+  /** Start a destination's chunk as the finger lands on its tab. */
+  onPreloadTab?: (tab: MobileTab) => void;
   /** A pushed page owns the screen: the tab bar steps aside. */
   detail: boolean;
   /** The page that owns each bottom-bar destination. */
@@ -406,7 +408,7 @@ interface ShellProps {
  * it; there is no bottom terminal on a phone). It deliberately owns no desktop
  * geometry — the desktop shell stays in `AppShell`.
  */
-export function MobileShell({ tab, onTab, detail, pageForTab, right, rightOpen }: ShellProps) {
+export function MobileShell({ tab, onTab, onPreloadTab, detail, pageForTab, right, rightOpen }: ShellProps) {
   // The workbench is a pushed page like a conversation: its exit has to keep
   // the panel mounted until the slide finishes, or the chat would flash back
   // in underneath.
@@ -487,6 +489,7 @@ export function MobileShell({ tab, onTab, detail, pageForTab, right, rightOpen }
                 type="button"
                 className={`mobile-tab${active ? ' active' : ''}`}
                 aria-current={active ? 'page' : undefined}
+                onPointerDown={() => onPreloadTab?.(item.id)}
                 onClick={() => {
                   // Land any commit animation before switching, so the delayed
                   // swipe target cannot override the tapped tab.

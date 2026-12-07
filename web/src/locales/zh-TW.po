@@ -5077,6 +5077,7 @@ msgid "执行失败（{detail}）"
 msgstr "執行失敗（{detail}）"
 
 #: src/App.tsx
+#: src/components/extensions/ExtensionsSkeleton.tsx
 #: src/components/extensions/ExtensionsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "扩展"
@@ -6851,7 +6852,6 @@ msgstr "正在載入 {0}…"
 msgid "正在加载 SKILL.md…"
 msgstr "正在載入 SKILL.md…"
 
-#: src/App.tsx
 #: src/components/BootSplash.tsx
 #: src/components/SearchPalette.tsx
 msgid "正在加载…"
@@ -6861,6 +6861,7 @@ msgstr "載入中…"
 msgid "正在加载会话…"
 msgstr "正在載入工作階段…"
 
+#: src/components/extensions/ExtensionsSkeleton.tsx
 #: src/components/extensions/ExtensionsView.tsx
 msgid "正在加载扩展…"
 msgstr "正在載入擴充功能…"
@@ -6956,8 +6957,9 @@ msgstr "正在確認上一次編輯生效，請稍後再試"
 msgid "正在索引 {0} 个文件…"
 msgstr "正在索引 {0} 個檔案…"
 
+#: src/components/costs/CostsSkeleton.tsx
 #: src/components/costs/CostsView.tsx
-#: src/components/mobile/MobileCostsView.tsx
+#: src/components/mobile/MobileCostsSkeleton.tsx
 msgid "正在统计…"
 msgstr "正在統計…"
 
@@ -7545,6 +7547,7 @@ msgstr "用配對碼連線"
 
 #: src/App.tsx
 #: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsSkeleton.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/mobile/MobileShell.tsx
 msgid "用量"
@@ -8458,6 +8461,7 @@ msgstr "裝置數量已達上限，請先在電腦上解除不用的裝置"
 
 #: src/App.tsx
 #: src/components/mobile/MobileShell.tsx
+#: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
 #: src/shortcuts/registry.ts
 msgid "设置"
@@ -8467,6 +8471,7 @@ msgstr "設定"
 msgid "设置内容格式无效"
 msgstr "設定內容格式無效"
 
+#: src/components/settings/SettingsSkeleton.tsx
 #: src/components/settings/SettingsView.tsx
 msgid "设置分类"
 msgstr "設定分類"
@@ -8860,6 +8865,7 @@ msgstr "近 7 天"
 #: src/components/mobile/MobileShell.tsx
 #: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
+#: src/components/settings/SettingsSkeleton.tsx
 msgid "返回"
 msgstr "返回"
 

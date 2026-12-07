@@ -1,6 +1,7 @@
 import { ScrollArea } from '../ui/ScrollArea';
 import { ConfirmDialog } from '../ConfirmDialog';
 import { DevicePanel } from './DevicePanel';
+import { RemoteBodySkeleton } from './RemotePageSkeleton';
 import { NetworkPanel } from './NetworkPanel';
 import { PairingDialog } from './PairingDialog';
 import { PhonePanel } from './PhonePanel';
@@ -17,35 +18,6 @@ interface Props {
   /** The phone shell only reads this page: device management stays on the
       computer even when the browser is not itself a paired device. */
   phoneView?: boolean;
-}
-
-function PageSkeleton() {
-  return (
-    <div className="remote-skeleton" aria-busy="true">
-      <section className="settings-card remote-status">
-        <div className="remote-status-main">
-          <span className="remote-skeleton-line w-30" />
-          <span className="remote-skeleton-line w-60" />
-        </div>
-      </section>
-      <section className="settings-card remote-devices">
-        <div className="remote-device">
-          <span className="remote-dot" data-tone="muted" />
-          <div className="remote-device-text">
-            <span className="remote-skeleton-line w-40" />
-            <span className="remote-skeleton-line w-25" />
-          </div>
-        </div>
-        <div className="remote-device">
-          <span className="remote-dot" data-tone="muted" />
-          <div className="remote-device-text">
-            <span className="remote-skeleton-line w-35" />
-            <span className="remote-skeleton-line w-20" />
-          </div>
-        </div>
-      </section>
-    </div>
-  );
 }
 
 /**
@@ -75,7 +47,7 @@ export function RemoteView({ devicesRevision, onToast, phoneView = false }: Prop
           </header>
 
           {!conn.identityKnown ? (
-            <PageSkeleton />
+            <RemoteBodySkeleton />
           ) : conn.phone || phoneView ? (
             <PhonePanel self={conn.self} origin={conn.origin} />
           ) : (
