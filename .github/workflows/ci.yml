@@ -170,7 +170,7 @@ jobs:
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-test-results
           path: test-results
@@ -255,7 +255,7 @@ jobs:
           --pass-with-no-tests --output test-results/quarantine
 
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flake-watch-results
           path: test-results
