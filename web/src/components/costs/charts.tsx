@@ -606,6 +606,21 @@ function monthShort(day: string): string {
  */
 export function CalendarHeatmap({ days, metric }: { days: CostDayPoint[]; metric: CostMetric }) {
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const monthsRef = useRef<HTMLDivElement | null>(null);
+  // A month label is wider than the week column it sits on ("Sept.", "12月"),
+  // and how much wider depends on the locale. The calendar keeps a trailing
+  // gutter as wide as the widest label it rendered, so that label can use the
+  // gutter instead of turning a desktop card into a sideways scroller. This
+  // runs before the scroll effect below, which must not mistake the label
+  // overflow for a calendar that genuinely does not fit.
+  useLayoutEffect(() => {
+    const months = monthsRef.current;
+    const inner = months?.parentElement;
+    if (!months || !inner) return;
+    let widest = 0;
+    for (const label of Array.from(months.children)) widest = Math.max(widest, (label as HTMLElement).scrollWidth);
+    inner.style.setProperty('--sky-label-gutter', `${widest + 1}px`);
+  });
   // A calendar wider than its card starts at the newest week, which is the
   // one a reader opens the card to see.
   useLayoutEffect(() => {
@@ -628,7 +643,7 @@ export function CalendarHeatmap({ days, metric }: { days: CostDayPoint[]; metric
     <div className="costs-sky">
       <div className="costs-sky-scroll hm-scroll-hidden" ref={scrollRef}>
         <div className="costs-sky-inner" style={{ '--weeks': weeks } as CSSProperties}>
-          <div className="costs-sky-months" aria-hidden="true">
+          <div className="costs-sky-months" aria-hidden="true" ref={monthsRef}>
             {monthLabels.map((label, week) => (
               <span key={week}>{label}</span>
             ))}

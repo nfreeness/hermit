@@ -821,7 +821,8 @@
 }
 
 /* Year calendar: one cell per day, columns are weeks, rows are weekdays. The
-   columns share the card width, so a desktop never scrolls sideways. */
+   columns share the card width; the trailing gutter below keeps the month
+   labels from making a desktop card scroll sideways. */
 .costs-sky {
   display: flex;
   flex-direction: column;
@@ -836,6 +837,11 @@
   display: flex;
   flex-direction: column;
   gap: 4px;
+  /* A month label is wider than one week column, and how much wider depends
+     on the locale. CalendarHeatmap measures the widest rendered label and sets
+     --sky-label-gutter, so the trailing label can overflow into this gutter
+     instead of widening the scroll area. */
+  padding-right: var(--sky-label-gutter, 0px);
   min-width: 0;
 }
 
