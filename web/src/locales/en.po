@@ -931,10 +931,6 @@ msgstr "Claude Code exited unexpectedly. This turn may have been interrupted —
 msgid "Claude Desktop 正在运行"
 msgstr "Claude Desktop is running"
 
-#: src/components/InteractionBars.tsx
-msgid "Claude 会持续朝这个目标工作，直到达成或你停止。条件最多 4000 个字符。"
-msgstr "Claude keeps working toward this goal until it's reached or you stop it. Conditions can be up to 4,000 characters."
-
 #: src/components/settings/claude-code/schema.ts
 msgid "Claude 可在任务过程中推送通知"
 msgstr "Claude can push notifications during a task"
@@ -2125,10 +2121,6 @@ msgstr "Failed to save the session permission mode"
 msgid "保存侧栏设置失败"
 msgstr "Failed to save sidebar settings"
 
-#: src/components/InteractionBars.tsx
-msgid "保存后会替换当前目标，轮次与计时从 0 开始。"
-msgstr "Saving replaces the current goal. Turn count and timer restart from 0."
-
 #: src/components/extensions/useExtensionsData.ts
 #: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/CodexSection.tsx
@@ -2142,10 +2134,6 @@ msgstr "Couldn't save keyboard shortcuts"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "保存文件"
 msgstr "Save file"
-
-#: src/components/InteractionBars.tsx
-msgid "保存目标"
-msgstr "Save goal"
 
 #: src/i18n/server-errors.ts
 msgid "保存设备失败，请稍后重试"
@@ -3209,7 +3197,6 @@ msgstr "Send test notification"
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/FsPicker.tsx
-#: src/components/InteractionBars.tsx
 #: src/components/MergeProjectDialog.tsx
 #: src/components/Message.tsx
 #: src/components/remote/DevicePanel.tsx
@@ -4684,10 +4671,6 @@ msgstr "When on, Claude works until the PR is mergeable or a self-contained next
 msgid "开启后本次会话始终按动态工作流调度。交互开关不会写回 settings"
 msgstr "When on, this session always runs on dynamic workflow scheduling. The UI switch doesn't write back to settings."
 
-#: src/components/InteractionBars.tsx
-msgid "开始"
-msgstr "Start"
-
 #: src/App.tsx
 msgid "开始使用"
 msgstr "Get started"
@@ -5370,14 +5353,6 @@ msgstr "Reasoning summary"
 msgid "推理等级"
 msgstr "Effort"
 
-#: src/components/InteractionBars.tsx
-msgid "描述要让 Claude 持续达成的目标…"
-msgstr "Describe the goal you want Claude to keep working toward…"
-
-#: src/components/InteractionBars.tsx
-msgid "描述这个目标要达成什么…"
-msgstr "Describe what this goal should achieve…"
-
 #: src/components/QuestionWizard.tsx
 msgid "提交"
 msgstr "Submit"
@@ -5796,7 +5771,6 @@ msgid "新建标签页"
 msgstr "New tab"
 
 #: src/components/Composer.tsx
-#: src/components/InteractionBars.tsx
 msgid "新建目标"
 msgstr "New goal"
 
@@ -7443,6 +7417,10 @@ msgstr "Clear filters"
 msgid "清空输入后使用命令"
 msgstr "Clear the input to use commands"
 
+#: src/components/Composer.tsx
+msgid "清空输入后编辑目标"
+msgstr "Clear the input to edit the goal"
+
 #: src/App.tsx
 msgid "清除"
 msgstr "Clear"
@@ -7474,8 +7452,8 @@ msgid "清除目标？"
 msgstr "Clear goal?"
 
 #: src/App.tsx
-msgid "清除目标后，Claude 不再围绕当前条件持续工作。"
-msgstr "After you clear the goal, Claude stops working toward the current conditions."
+msgid "清除目标后，运行时不再围绕当前条件持续工作。"
+msgstr "After you clear the goal, the runtime stops working toward the current conditions."
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "清除这里的设置，恢复默认值或其他范围的设置"
@@ -7670,7 +7648,6 @@ msgid "目录不存在，无法新建会话"
 msgstr "The directory doesn't exist, so a session can't be created"
 
 #: src/components/ApprovalCards.tsx
-#: src/components/InteractionBars.tsx
 msgid "目标"
 msgstr "Goal"
 
@@ -7682,6 +7659,11 @@ msgstr "Goal met"
 msgid "目标已达成：{detail}"
 msgstr "Goal met: {detail}"
 
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "目标是完成条件，只接受文字；请先移除图片"
+msgstr "A goal is a completion condition and takes text only; remove the images first"
+
 #: src/i18n/server-errors.ts
 msgid "目标未达成"
 msgstr "Goal not met"
@@ -7689,6 +7671,19 @@ msgstr "Goal not met"
 #: src/i18n/server-errors.ts
 msgid "目标未达成：{detail}"
 msgstr "Goal not met: {detail}"
+
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "目标条件不能引用其他会话，请改为文字描述"
+msgstr "A goal condition cannot reference other conversations; describe it in text instead"
+
+#: src/App.tsx
+msgid "目标条件最多 4000 个字符"
+msgstr "A goal condition is limited to 4000 characters"
+
+#: src/i18n/server-errors.ts
+msgid "目标正在运行，等当前回合结束后再压缩，或先暂停目标"
+msgstr "The goal is running. Compact after the current turn ends, or pause the goal first."
 
 #: src/components/InteractionBars.tsx
 msgid "目标运行中"
@@ -8574,6 +8569,10 @@ msgid "请在外部会话中回答；这里只显示问题，不会代替输入�
 msgstr "Answer in the external session; this view only shows the question and will not submit for you."
 
 #: src/i18n/server-errors.ts
+msgid "请填写目标条件"
+msgstr "Enter a goal condition"
+
+#: src/i18n/server-errors.ts
 msgid "请求体过大"
 msgstr "The request is too large"
 
@@ -8732,10 +8731,6 @@ msgstr "Skip this question"
 msgid "转发到远程端的权限弹窗等待多久后按默认处理"
 msgstr "How long a permission dialog forwarded to a remote waits before the default applies."
 
-#: src/components/InteractionBars.tsx
-msgid "轮"
-msgstr "turns"
-
 #: src/components/mobile/MobileShell.tsx
 #: src/components/RightSidebar/RightSidebar.tsx
 #: src/shortcuts/registry.ts
@@ -8773,6 +8768,10 @@ msgstr "Type, then tap Submit"
 #: src/components/settings/claude-code/schema.ts
 msgid "输入框 ! 命令的 shell"
 msgstr "Shell for ! commands in the composer"
+
+#: src/components/Composer.tsx
+msgid "输入框已有目标草稿，请先发送或清空"
+msgstr "The composer already holds a goal draft. Send or clear it first."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "输入框拼写检查"

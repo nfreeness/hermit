@@ -931,10 +931,6 @@ msgstr "Claude Code 程序意外結束，本輪可能被中斷，重新傳送即
 msgid "Claude Desktop 正在运行"
 msgstr "Claude Desktop 正在執行"
 
-#: src/components/InteractionBars.tsx
-msgid "Claude 会持续朝这个目标工作，直到达成或你停止。条件最多 4000 个字符。"
-msgstr "Claude 會持續朝這個目標工作，直到達成或你停止。條件最多 4000 個字元。"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "Claude 可在任务过程中推送通知"
 msgstr "Claude 可在任務過程中推送通知"
@@ -2125,10 +2121,6 @@ msgstr "儲存工作階段權限模式失敗"
 msgid "保存侧栏设置失败"
 msgstr "儲存側欄設定失敗"
 
-#: src/components/InteractionBars.tsx
-msgid "保存后会替换当前目标，轮次与计时从 0 开始。"
-msgstr "儲存後會取代目前目標，輪次與計時從 0 開始。"
-
 #: src/components/extensions/useExtensionsData.ts
 #: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/CodexSection.tsx
@@ -2142,10 +2134,6 @@ msgstr "儲存快速鍵失敗"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "保存文件"
 msgstr "儲存檔案"
-
-#: src/components/InteractionBars.tsx
-msgid "保存目标"
-msgstr "儲存目標"
 
 #: src/i18n/server-errors.ts
 msgid "保存设备失败，请稍后重试"
@@ -3209,7 +3197,6 @@ msgstr "傳送測試通知"
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/FsPicker.tsx
-#: src/components/InteractionBars.tsx
 #: src/components/MergeProjectDialog.tsx
 #: src/components/Message.tsx
 #: src/components/remote/DevicePanel.tsx
@@ -4684,10 +4671,6 @@ msgstr "開啟後，Claude 會一直做到 PR 可合併，或留下可獨立接�
 msgid "开启后本次会话始终按动态工作流调度。交互开关不会写回 settings"
 msgstr "開啟後，本次工作階段一律依動態工作流程調度。介面上的開關不會寫回 settings。"
 
-#: src/components/InteractionBars.tsx
-msgid "开始"
-msgstr "開始"
-
 #: src/App.tsx
 msgid "开始使用"
 msgstr "開始使用"
@@ -5370,14 +5353,6 @@ msgstr "推理摘要"
 msgid "推理等级"
 msgstr "推理等級"
 
-#: src/components/InteractionBars.tsx
-msgid "描述要让 Claude 持续达成的目标…"
-msgstr "描述你希望 Claude 持續達成的目標…"
-
-#: src/components/InteractionBars.tsx
-msgid "描述这个目标要达成什么…"
-msgstr "描述這個目標要達成什麼…"
-
 #: src/components/QuestionWizard.tsx
 msgid "提交"
 msgstr "提交"
@@ -5796,7 +5771,6 @@ msgid "新建标签页"
 msgstr "新增分頁"
 
 #: src/components/Composer.tsx
-#: src/components/InteractionBars.tsx
 msgid "新建目标"
 msgstr "新增目標"
 
@@ -7443,6 +7417,10 @@ msgstr "清除篩選"
 msgid "清空输入后使用命令"
 msgstr "清空輸入後使用指令"
 
+#: src/components/Composer.tsx
+msgid "清空输入后编辑目标"
+msgstr "清空輸入後編輯目標"
+
 #: src/App.tsx
 msgid "清除"
 msgstr "清除"
@@ -7474,8 +7452,8 @@ msgid "清除目标？"
 msgstr "清除目標？"
 
 #: src/App.tsx
-msgid "清除目标后，Claude 不再围绕当前条件持续工作。"
-msgstr "清除目標後，Claude 不再圍繞目前條件持續工作。"
+msgid "清除目标后，运行时不再围绕当前条件持续工作。"
+msgstr "清除目標後，執行階段不再圍繞目前條件持續工作。"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "清除这里的设置，恢复默认值或其他范围的设置"
@@ -7670,7 +7648,6 @@ msgid "目录不存在，无法新建会话"
 msgstr "目錄不存在，無法新增工作階段"
 
 #: src/components/ApprovalCards.tsx
-#: src/components/InteractionBars.tsx
 msgid "目标"
 msgstr "目標"
 
@@ -7682,6 +7659,11 @@ msgstr "目標已達成"
 msgid "目标已达成：{detail}"
 msgstr "目標已達成：{detail}"
 
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "目标是完成条件，只接受文字；请先移除图片"
+msgstr "目標是完成條件，只接受文字；請先移除圖片"
+
 #: src/i18n/server-errors.ts
 msgid "目标未达成"
 msgstr "目標未達成"
@@ -7689,6 +7671,19 @@ msgstr "目標未達成"
 #: src/i18n/server-errors.ts
 msgid "目标未达成：{detail}"
 msgstr "目標未達成：{detail}"
+
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "目标条件不能引用其他会话，请改为文字描述"
+msgstr "目標條件不能引用其他會話，請改為文字描述"
+
+#: src/App.tsx
+msgid "目标条件最多 4000 个字符"
+msgstr "目標條件最多 4000 個字元"
+
+#: src/i18n/server-errors.ts
+msgid "目标正在运行，等当前回合结束后再压缩，或先暂停目标"
+msgstr "目標正在執行，等目前回合結束後再壓縮，或先暫停目標。"
 
 #: src/components/InteractionBars.tsx
 msgid "目标运行中"
@@ -8574,6 +8569,10 @@ msgid "请在外部会话中回答；这里只显示问题，不会代替输入�
 msgstr "請在外部工作階段中回答；這裡只顯示問題，不會代替輸入。"
 
 #: src/i18n/server-errors.ts
+msgid "请填写目标条件"
+msgstr "請填寫目標條件"
+
+#: src/i18n/server-errors.ts
 msgid "请求体过大"
 msgstr "請求主體過大"
 
@@ -8732,10 +8731,6 @@ msgstr "略過此題"
 msgid "转发到远程端的权限弹窗等待多久后按默认处理"
 msgstr "轉送到遠端的權限彈窗等待多久後依預設處理。"
 
-#: src/components/InteractionBars.tsx
-msgid "轮"
-msgstr "輪"
-
 #: src/components/mobile/MobileShell.tsx
 #: src/components/RightSidebar/RightSidebar.tsx
 #: src/shortcuts/registry.ts
@@ -8773,6 +8768,10 @@ msgstr "輸入後點選提交"
 #: src/components/settings/claude-code/schema.ts
 msgid "输入框 ! 命令的 shell"
 msgstr "輸入框 ! 指令的 shell"
+
+#: src/components/Composer.tsx
+msgid "输入框已有目标草稿，请先发送或清空"
+msgstr "輸入框已有目標草稿，請先傳送或清空。"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "输入框拼写检查"
