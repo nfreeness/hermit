@@ -22,6 +22,8 @@ open "http://127.0.0.1:5173/?token=$(cat ~/.hermit-ai-dev/token)"
 | 日志接口 | `pnpm -C server test`（`http/diagnostics-logs.test.ts`）；`curl -H "Authorization: Bearer $(cat ~/.hermit-ai-dev/token)" 'http://127.0.0.1:8788/api/diagnostics/logs?limit=5'` | 响应含 `entries` 与 `limit`，行上带 `runId` / `sessionId` / `backend`；不带令牌返回 401。 |
 | 后台任务面板 | `pnpm -C server test`（`codex/driver/tasks.test.ts`、`http/tasks-route.test.ts`、`http/stale-tasks.test.ts`）；`pnpm test:e2e tests/e2e/third-version.spec.ts` | 打开会话辅助侧栏 → 任务；外部 Codex 会话重启后显示上次清册，运行中可停止，无法确认时标注可能已结束。 |
 | 计划交接卡 | `pnpm test:e2e tests/e2e/capabilities.spec.ts`；`pnpm test:unit`（`plan-handoff`） | Codex 会话进入计划模式，且该回合产出了计划快照后出现「计划待实施」；纯文本回合不出现。Claude 只显示自己的审批卡，直接调 `POST /api/sessions/:id/plan-approval` 返回 `session_backend_unsupported`。 |
+| 目标循环 | `pnpm -C server test`（`codex/driver/runner.test.ts`、`codex/driver/runner.goal-loop.test.ts`、`codex/rollout/rollout.test.ts`、`agent/registry.test.ts`） | Codex 会话发 `/goal <条件>`：条件立即作为用户气泡出现（刷新/重连由 run 快照重放，目标停止后随 run 消失），目标条出现，会话列表出现以该条件为标题的会话（无用户消息也可见），运行时自动续跑多个回合而 run 不结束，插话直接生效；间隙停止保留进程与后台终端，目标转为 paused；`/goal resume` 不出现在会话里，也不改标题；`/goal clear` 或暂停后运行结束，重建会话时目标仍能读回；目标完成后在完成回合内显示「目标已达成」，刷新后仍在；暂停后刷新，目标条仍显示「已暂停」，继续不会打断正在进行的普通回合；空 `/goal` 返回明确错误而不是发给模型，带图片或会话引用的 `/goal` 在发送边界被拒绝；目标运行中切换模型、推理档或权限，下一个自动回合使用新值；清除或暂停时若运行时回合仍在跑，run 等该回合完成再结束，不提前释放槽位。Claude 的 `/goal` 仍按对话内命令执行。 |
+| 消息级分叉 | `pnpm test:e2e tests/e2e/fork.spec.ts`；`pnpm -C server test`（`claude/session-actions.test.ts`、`agent/registry.test.ts`） | 从某条 AI 回复处分叉：Claude 用条目的 chain uuid、Codex 用条目所在回合 id 作为切点；新会话标题带 `[Fork]`，打开后保留切点之前的对话，切点之后的回复不再出现。 |
 
 ## 能力位收窄
 

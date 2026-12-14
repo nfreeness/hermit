@@ -269,7 +269,7 @@ CSS 约定：
 
 输入框现状（标准描边输入框）：
 
-- 视觉契约是同一条 `:is(.hm-input, .hm-textarea, .settings-input, .settings-textarea, .goal-input)`：
+- 视觉契约是同一条 `:is(.hm-input, .hm-textarea, .settings-input, .settings-textarea)`：
   边框、底色、文字色、placeholder、聚焦只变边框色、无 outline。
 - React 封装 `components/ui/Input.tsx`、`Textarea.tsx`；**页面只加尺寸/宽度/等宽字体**，
   不再重复声明边框、背景、focus。
@@ -305,12 +305,12 @@ CSS 约定：
   `createPortal` 挂到 `document.body`：手机壳的滑动轨道（`.mobile-swipe-track`）带
   `translate3d`，会成为 `position: fixed` 的包含块，弹窗留在原树里会被整列推出屏幕。
 - 面板表面契约 `.hm-dialog`（边框、`--dialog-radius`、`--surface-elevated`、`--shadow-dialog`）；
-  具体宽度/内边距/动画仍由 `.confirm-dialog`、`.goal-dialog`、`.modal`、`.cs-raw-modal`
+  具体宽度/内边距/动画仍由 `.confirm-dialog`、`.modal`、`.cs-raw-modal`
   这类调用方类叠加（同属 `components` 层，靠后导入者生效）。遮罩统一走 `.modal-scrim`
   的 `--overlay-modal`，不要在调用方另写颜色或模糊。
 - 行为由 Dialog 拥有，调用方不再各写一遍：Esc / Tab 只在栈顶弹窗生效（capture 阶段并
   `stopPropagation`，不会同时触发页面的「退出设置」）；焦点进面板、关闭后还给打开者；
-  `initialFocus` 指定安全默认项（确认框给「取消」，目标框给输入框）。
+  `initialFocus` 指定安全默认项（确认框给「取消」，分区命名框给名称输入框）。
 - 多个弹窗可叠放：非栈顶弹窗标 `aria-hidden`，只有栈顶能关；标题 id 用 `useId`，
   不允许写死（页面上可能同时挂两个 `ConfirmDialog`）。
 

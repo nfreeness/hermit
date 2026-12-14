@@ -13,6 +13,7 @@
 | 启动中 | `status = 'running'`，`endedAt = null` |
 | 等用户 | `status = 'requires_action'`（有 permission/question/approval 任一） |
 | 暂停 | `paused = true`（回复结束，只剩后台任务/等待唤醒） |
+| 目标间隙（Codex 原生目标） | `status = 'running'`，`endedAt = null`，没有活动回合；thread 槽位仍由该 run 占用，等运行时开下一回合 |
 | 已结束 | `status = 'idle'`，`endedAt != null`，快照保留到清理 |
 
 转移：
@@ -20,7 +21,8 @@
 - `start()`：无同 runId、无编辑门、无同会话运行、外部写入者未持有、无侧边提问 → 建 entry、启动 harness。
 - harness 事件：`approval_request` / `question_request` / `permission_request` → `requires_action`；对应 resolved / 回答 → 回到 `running`。
 - `turn_end`：置 `idle + endedAt`，清空该 run 的 approvals/questions/permissions；编辑运行转入编辑门；否则释放 `runBySession`、触发队列。
-- `abort(hard)` / `abort()`：硬停调 harness `abort()`，软停调 `interrupt()`；运行真正结束仍以 harness 的 `turn_end` 为准。
+- 原生目标循环（`goalControl: 'native'`）：运行时自己开续跑回合，这些回合之间的 `turn/completed` 只结算当前回合，不结束 run、不释放 thread 槽位；目标完成、暂停、清除或失败时才发一次 `turn_end`。间隙没有活动回合，但 run 仍是 `running`。
+- `abort(hard)` / `abort()`：硬停调 harness `abort()`，软停调 `interrupt()`；运行真正结束仍以 harness 的 `turn_end` 为准。目标循环中先暂停运行时目标，再结算 run，避免 sink 消失后运行时继续开回合。间隙停止同样先用 `thread/read` 确认运行时没有已开的下一回合：有回合但 id 未知就关连接销毁，确认 idle 才本地释放槽位。启动序列里 `thread/resume`、`thread/goal/get`、`thread/goal/set`、`thread/revert` 这些 await 之后都重新检查 `aborted || ended`。停止落在目标读回或目标命令的 await 窗口里时，硬停不立即结算，把 thread 槽位保留到该请求应答；应答后由该调用方暂停运行时可能刚置 active 的目标，再用 `thread/read` 确认有没有已开回合，有就关连接销毁，没有才释放槽位。提前释放会让下一个 run 在旧命令落地前接管同一 thread。
 - 清理：`SNAPSHOT_TTL_MS` 后移除 entry；有活后台任务时延后，最多 `CLEANUP_DEFERRAL_LIMIT` 次。
 
 不变量：
@@ -105,6 +107,7 @@
 - `close()`：主动关闭，`CLOSE_GRACE_MS → SIGTERM → KILL_GRACE_MS → SIGKILL`。
 - 初始化失败：settle、杀进程，等真实 exit 再让 registry 移除；同 key 的下一轮会等待并重建。
 - 二进制指纹变化：空闲连接先 close，等旧进程退出再起新进程；忙连接继续服务当前回合。
+- 目标循环：自动回合之间的间隙没有活动回合，但 run 仍持有连接与 thread 槽位，不按空闲关闭；目标结束、暂停或清除并发出 `turn_end` 后才进入空闲计时。
 
 不变量：同一连接同一时刻最多一个子进程；`onDisposed` 只在真实退出后发生。
 
@@ -115,12 +118,14 @@
 `connection.activeTurns` 是 thread 的唯一回合槽位。运行时不会拒绝第二个 `turn/start`，而是把输入并入当前回合，所以槽位必须由 Hermit 守住。
 
 - `claimThread` / `startTurn` 原子占用；`endTurn` 释放。
-- 正常 `turn/completed`：先 `endTurn` 再发 `turn_end`，让下一轮立即接管。
-- 硬停：运行时有回合在飞时，先发 `turn/interrupt`，槽位保持占用；等 completion 到达；超时则在同一个同步收尾块里 `endTurn` → `turn_end` → 关闭连接（销毁回合），外部观察不到中间态。
+- 正常 `turn/completed`：普通回合先 `endTurn` 再发 `turn_end`，让下一轮立即接管；目标循环中的自动回合只结算当前回合并复位回合状态，槽位保持到循环结束。
+- 目标间隙：`currentTurnId = null`、`turnStarted = false`，槽位仍占用。用户消息到来时由驱动直接 `turn/start` 开新回合，并带该消息自己的 `clientUserMessageId`；有回合在飞时走 `turn/steer`。循环完成、暂停、清除或失败时才 `endTurn` → `turn_end`。结束前用 `thread/read` 确认 thread 不是 active；仍有回合就等它的 `turn/completed`，不凭本地没收到 `turn/started` 猜。运行时的这个回答同时记入本地回合状态，间隙里按停止会因回合 id 未知走「关连接销毁回合」的收尾，而不是释放槽位。
+- 目标 await 窗口：`thread/goal/get`、`thread/goal/set`、`thread/goal/clear` 在途时停止，槽位保留到请求应答；调用方随后暂停目标并走同一条 `thread/read` 确认再释放。启动、间隙插话（steer）和 `/goal` 命令共用这条路。
+- 硬停：运行时有回合在飞时，先发 `turn/interrupt`，槽位保持占用；等 completion 到达；超时则在同一个同步收尾块里 `endTurn` → `turn_end` → 关闭连接（销毁回合），外部观察不到中间态。目标循环先暂停目标，再按同一路径收尾。
 - `turn/start` 已发出但结果未知（超时/非 RPC 拒绝）：不本地释放槽位，关闭连接后收尾。
 - 运行时明确拒绝 `turn/start`（`CodexRpcError`）：没有回合，安全释放。
 
-不变量：运行时回合活着 ⇒ 槽位被占用；`turn_end` 不得早于槽位可安全释放。
+不变量：运行时回合活着 ⇒ 槽位被占用；目标循环活着 ⇒ 槽位跨间隙保持；`turn_end` 不得早于槽位可安全释放，且每个 run 最多一次。
 
 模型：`CodexTurnSlot.tla`。
 
