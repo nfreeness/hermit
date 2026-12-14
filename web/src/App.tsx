@@ -7479,7 +7479,16 @@ export default function App() {
 
   useAppShortcut('new-window', (event) => {
     if (terminalOwnsKey(event)) return false;
-    openWindow(activeSessionRef.current);
+    // A new window is a fresh start, not a second view of this conversation.
+    openWindow(null);
+  });
+
+  useAppShortcut('new-window-session', (event) => {
+    if (terminalOwnsKey(event)) return false;
+    // No conversation to copy on the new-chat page; leave the key to the page.
+    const sessionId = activeSessionRef.current;
+    if (!sessionId) return false;
+    openWindow(sessionId);
   });
 
   useAppShortcut(

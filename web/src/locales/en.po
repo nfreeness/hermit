@@ -3755,10 +3755,6 @@ msgid "在对话中查找"
 msgstr "Find in conversation"
 
 #: src/shortcuts/registry.ts
-msgid "在当前会话打开一个新窗口"
-msgstr "Open this session in a new window"
-
-#: src/shortcuts/registry.ts
 msgid "在当前对话里查找，Enter 跳到下一个"
 msgstr "Find in this conversation; Enter jumps to the next match"
 
@@ -3785,6 +3781,10 @@ msgstr "Show in File Explorer"
 #: src/components/SessionMenu.tsx
 msgid "在新窗口打开"
 msgstr "Open in new window"
+
+#: src/shortcuts/registry.ts
+msgid "在新窗口打开会话"
+msgstr "Open session in new window"
 
 #: src/components/ProjectMenu.tsx
 #: src/components/Sidebar.tsx
@@ -5008,6 +5008,10 @@ msgstr "Open: {0}"
 msgid "打开“提示音”或“系统通知”后可测试。"
 msgstr "Turn on Sound or System notifications to test."
 
+#: src/shortcuts/registry.ts
+msgid "打开一个新窗口并进入新会话页面"
+msgstr "Open a new window on a new chat page"
+
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "打开底部终端"
 msgstr "Open bottom terminal"
@@ -5173,6 +5177,10 @@ msgstr "Map Anthropic model IDs to provider IDs such as Bedrock."
 #: src/shortcuts/registry.ts
 msgid "把光标放回输入框"
 msgstr "Put the cursor back in the composer"
+
+#: src/shortcuts/registry.ts
+msgid "把当前会话复制到一个新窗口，原窗口保持不动"
+msgstr "Copy this conversation into a new window; the current window stays put"
 
 #: src/shortcuts/registry.ts
 msgid "把当前会话标记为未读"

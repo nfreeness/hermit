@@ -3755,10 +3755,6 @@ msgid "在对话中查找"
 msgstr "在对话中查找"
 
 #: src/shortcuts/registry.ts
-msgid "在当前会话打开一个新窗口"
-msgstr "在当前会话打开一个新窗口"
-
-#: src/shortcuts/registry.ts
 msgid "在当前对话里查找，Enter 跳到下一个"
 msgstr "在当前对话里查找，Enter 跳到下一个"
 
@@ -3785,6 +3781,10 @@ msgstr "在文件资源管理器中显示"
 #: src/components/SessionMenu.tsx
 msgid "在新窗口打开"
 msgstr "在新窗口打开"
+
+#: src/shortcuts/registry.ts
+msgid "在新窗口打开会话"
+msgstr "在新窗口打开会话"
 
 #: src/components/ProjectMenu.tsx
 #: src/components/Sidebar.tsx
@@ -5008,6 +5008,10 @@ msgstr "打开：{0}"
 msgid "打开“提示音”或“系统通知”后可测试。"
 msgstr "打开“提示音”或“系统通知”后可测试。"
 
+#: src/shortcuts/registry.ts
+msgid "打开一个新窗口并进入新会话页面"
+msgstr "打开一个新窗口并进入新会话页面"
+
 #: src/components/RightSidebar/RightSidebar.tsx
 msgid "打开底部终端"
 msgstr "打开底部终端"
@@ -5173,6 +5177,10 @@ msgstr "把 Anthropic 模型 ID 映射到 Bedrock 等供应商 ID。"
 #: src/shortcuts/registry.ts
 msgid "把光标放回输入框"
 msgstr "把光标放回输入框"
+
+#: src/shortcuts/registry.ts
+msgid "把当前会话复制到一个新窗口，原窗口保持不动"
+msgstr "把当前会话复制到一个新窗口，原窗口保持不动"
 
 #: src/shortcuts/registry.ts
 msgid "把当前会话标记为未读"

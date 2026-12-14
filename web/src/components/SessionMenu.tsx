@@ -134,6 +134,7 @@ function SessionActions({
   const deleteKey = useShortcutLabel('delete-session');
   const unreadKey = useShortcutLabel('mark-session-unread');
   const findKey = useShortcutLabel('find-in-conversation');
+  const newWindowKey = useShortcutLabel('new-window-session');
   const iconSize = sheet ? 18 : 14;
   const shortcut = (key: string) => (sheet ? undefined : key);
   const showFileManager = canShowFileManagerActions();
@@ -223,7 +224,12 @@ function SessionActions({
     ),
     // A phone has no second window to put the conversation in.
     'new-window': (
-      <MenuRow icon={<ExternalIcon size={iconSize} />} label={t`在新窗口打开`} onClick={onOpenInNewWindow} />
+      <MenuRow
+        icon={<ExternalIcon size={iconSize} />}
+        label={t`在新窗口打开`}
+        shortcut={shortcut(newWindowKey)}
+        onClick={onOpenInNewWindow}
+      />
     ),
     reveal: (
       <MenuRow

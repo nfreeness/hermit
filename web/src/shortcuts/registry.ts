@@ -23,6 +23,7 @@ const BACKQUOTE_CODE = 'Backquote';
 export const SHORTCUT_IDS = [
   'new-chat',
   'new-window',
+  'new-window-session',
   'search-conversations',
   'find-in-conversation',
   'find-next',
@@ -165,12 +166,23 @@ function buildShortcutDefinitions(): readonly ShortcutDefinition[] {
       id: 'new-window',
       scope: 'app',
       label: t`新建窗口`,
-      description: t`在当前会话打开一个新窗口`,
+      description: t`打开一个新窗口并进入新会话页面`,
       group: 'system',
       rebindable: true,
       // Chrome keeps Cmd/Ctrl+Shift+N for incognito in a plain browser; the
       // desktop shell receives it, and the session menu is the reliable entry.
       getDefaultCombo: (platform) => mod('KeyN', platform, { shift: true }),
+    },
+    {
+      id: 'new-window-session',
+      scope: 'app',
+      label: t`在新窗口打开会话`,
+      description: t`把当前会话复制到一个新窗口，原窗口保持不动`,
+      group: 'conversation',
+      rebindable: true,
+      // ⌥⌘N sits next to ⌘N (new chat) and ⇧⌘N (new window); the browser and
+      // the OS leave it alone.
+      getDefaultCombo: (platform) => mod('KeyN', platform, { alt: true }),
     },
     {
       id: 'search-conversations',
