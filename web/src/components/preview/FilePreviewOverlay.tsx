@@ -183,16 +183,21 @@ export function FilePreviewOverlay({ target, onClose, onOpenImage, onOpenInRight
         <div className="file-preview-body hm-scroll-reserve">
           {loading && <div className="file-preview-state">{t`加载中…`}</div>}
           {error && <div className="file-preview-state error">{error}</div>}
-          {file?.kind === 'image' && file.dataUrl && (
-            <div className="file-preview-image">
-              <button onClick={() => onOpenImage?.(file.dataUrl!, file.name)} aria-label={t`放大图片`}>
-                <img src={file.dataUrl} alt={file.name} />
-              </button>
-              <button className="btn-primary small" onClick={() => onOpenImage?.(file.dataUrl!, file.name)}>
-                {t`查看大图`}
-              </button>
-            </div>
-          )}
+          {file?.kind === 'image' &&
+            (file.url ? (
+              <div className="file-preview-image">
+                <button onClick={() => onOpenImage?.(file.url!, file.name)} aria-label={t`放大图片`}>
+                  <img src={file.url} alt={file.name} />
+                </button>
+                <button className="btn-primary small" onClick={() => onOpenImage?.(file.url!, file.name)}>
+                  {t`查看大图`}
+                </button>
+              </div>
+            ) : (
+              // The server omits the URL when the image exceeds its preview
+              // limit; opening a partial picture here would offer a broken copy.
+              <div className="file-preview-state">{t`文件过大，无法预览`}</div>
+            ))}
           {file?.kind === 'markdown' && (
             <div className="file-preview-markdown">
               <Markdown text={file.content ?? ''} />

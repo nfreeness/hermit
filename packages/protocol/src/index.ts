@@ -1137,7 +1137,8 @@ export interface FileContent {
   name: string;
   kind: 'text' | 'markdown' | 'image' | 'binary';
   content?: string;
-  dataUrl?: string;
+  /** Signed read-only URL for an image; absent when the file is too large to preview. */
+  url?: string;
   truncated: boolean;
   size: number;
   mediaType?: string;

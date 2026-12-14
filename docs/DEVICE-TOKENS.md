@@ -101,7 +101,7 @@
 ## 9. 已知边界
 
 - **run / PTY 归属不是租户**：归属只决定撤销时停哪些 run、丢哪些排队消息；不做按设备资源隔离，协议里不带该字段。
-- **URL 里的令牌**已从图片和 WebSocket 中去掉：图片用按附件 id 签名的 URL（密钥由令牌派生，轮换即失效），WebSocket 用一次性 ticket。配对链接 `?token=` 仍是一次性交接，前端读完立即从地址栏抹掉；浏览器和旧版原生壳仍走这条路，新原生壳改为进程内暂存。新壳里 `?token=` 仍优先于 Keystore/Keychain 副本，所以点开一条同源的 `/?token=…` 链接会替换本机令牌（自伤 DoS，不泄露给第三方），后续可用桥能力位关闭。
+- **URL 里的令牌**已从图片和 WebSocket 中去掉：图片用按附件 id 或文件 realpath/大小/mtime 签名的 URL（密钥由令牌派生，轮换即失效），WebSocket 用一次性 ticket。配对链接 `?token=` 仍是一次性交接，前端读完立即从地址栏抹掉；浏览器和旧版原生壳仍走这条路，新原生壳改为进程内暂存。新壳里 `?token=` 仍优先于 Keystore/Keychain 副本，所以点开一条同源的 `/?token=…` 链接会替换本机令牌（自伤 DoS，不泄露给第三方），后续可用桥能力位关闭。
 - **`HERMIT_TOKEN` 环境下不能轮换**是既有行为；设备撤销不受影响。
 - **dev 状态目录**：只要以 `HERMIT_OWNER=dev` 启动（`pnpm dev`、`dev:fast`、`pnpm -C server dev` 都如此），实例状态就落在 `~/.hermit-ai-dev`；只有显式设置 `HERMIT_STATE_DIR` 才会共用实例状态。设备表跟着 `STATE_DIR` 走，这里不额外加 owner 校验。
 - 改名接口只返回脱敏视图；设备 id 生成时重试到唯一；配对限流按最近使用淘汰；开发壳的 `devToken()` 在无响应时重试（最长 10 秒）。

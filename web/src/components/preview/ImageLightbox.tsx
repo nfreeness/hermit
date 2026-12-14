@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { copyTextToClipboard } from '../../utils/clipboard';
 import { useOverlayBack } from '../../utils/overlayBack';
 import { ChevronDown, CopyIcon, DownloadIcon, RotateCcwIcon, XIcon, ZoomInIcon, ZoomOutIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
@@ -21,6 +20,74 @@ interface Props {
 
 const MIN_ZOOM = 1;
 const MAX_ZOOM = 8;
+// A hard ceiling before allocating a canvas; the platform's own area limit is
+// checked on the real canvas, since WebKit's is lower than this.
+const MAX_COPY_PIXELS = 32 * 1024 * 1024;
+const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+
+class ImageCopyError extends Error {}
+
+function hasPngSignature(head: Uint8Array): boolean {
+  return PNG_SIGNATURE.every((byte, index) => head[index] === byte);
+}
+
+async function fetchImageBlob(source: string): Promise<Blob> {
+  const response = await fetch(source);
+  if (!response.ok) throw new ImageCopyError(t`图片读取失败，请另存为`);
+  return response.blob();
+}
+
+/**
+ * The clipboard only takes `image/png`; a phone photo arrives as JPEG and a
+ * write in its own type is rejected. Decode and re-encode rather than hand
+ * back the URL: the reader asked for the picture.
+ */
+async function readImagePng(source: string): Promise<Blob> {
+  const blob = await fetchImageBlob(source);
+  const head = new Uint8Array(await blob.slice(0, PNG_SIGNATURE.length).arrayBuffer());
+  if (hasPngSignature(head)) return blob;
+
+  const url = URL.createObjectURL(blob);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode().catch(() => {
+      throw new ImageCopyError(t`图片无法解码，请另存为`);
+    });
+    const { naturalWidth: width, naturalHeight: height } = image;
+    if (width <= 0 || height <= 0 || width * height > MAX_COPY_PIXELS) {
+      throw new ImageCopyError(t`图片过大，无法复制，请另存为`);
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    if (canvas.width !== width || canvas.height !== height) {
+      throw new ImageCopyError(t`图片过大，无法复制，请另存为`);
+    }
+    const context = canvas.getContext('2d');
+    if (!context) throw new ImageCopyError(t`复制失败`);
+    // Past its area limit WebKit can hand back a blank backing store instead
+    // of throwing, which would put an empty PNG on the clipboard. A far-corner
+    // write tells a usable canvas apart before the image is drawn.
+    try {
+      context.fillStyle = '#000';
+      context.fillRect(width - 1, height - 1, 1, 1);
+      if (context.getImageData(width - 1, height - 1, 1, 1).data[3] !== 255) {
+        throw new ImageCopyError(t`图片过大，无法复制，请另存为`);
+      }
+      context.clearRect(width - 1, height - 1, 1, 1);
+    } catch (error) {
+      if (error instanceof ImageCopyError) throw error;
+      throw new ImageCopyError(t`图片过大，无法复制，请另存为`);
+    }
+    context.drawImage(image, 0, 0);
+    return await new Promise<Blob>((resolve, reject) => {
+      canvas.toBlob((png) => (png ? resolve(png) : reject(new ImageCopyError(t`复制失败`))), 'image/png');
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
 
 export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props) {
   const [zoom, setZoom] = useState(1);
@@ -115,20 +182,24 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
 
   if (!state || !source) return null;
 
-  const copy = async () => {
-    try {
-      const response = await fetch(source);
-      const blob = await response.blob();
-      if (navigator.clipboard?.write && typeof ClipboardItem !== 'undefined') {
-        await navigator.clipboard.write([new ClipboardItem({ [blob.type]: blob })]);
-        onToast?.(t`图片已复制`);
-        return;
-      }
-    } catch {
-      /* fall back to copying the URL */
+  const copy = () => {
+    if (!navigator.clipboard?.write || typeof ClipboardItem === 'undefined') {
+      onToast?.(t`当前环境无法复制图片，请另存为`);
+      return;
     }
-    const ok = await copyTextToClipboard(source);
-    onToast?.(ok ? t`图片地址已复制` : t`复制失败`);
+    // The write has to start inside the click: Safari drops the user
+    // activation once an await runs. A promise in the item defers the bytes,
+    // not the gesture.
+    const png = readImagePng(source);
+    png.catch(() => undefined); // readImagePng's failure also surfaces through write()
+    try {
+      void navigator.clipboard.write([new ClipboardItem({ 'image/png': png })]).then(
+        () => onToast?.(t`图片已复制`),
+        (error: unknown) => onToast?.(error instanceof ImageCopyError ? error.message : t`复制失败`),
+      );
+    } catch {
+      onToast?.(t`复制失败`);
+    }
   };
 
   const name = state.name || `image-${state.index + 1}`;

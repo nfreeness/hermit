@@ -131,14 +131,21 @@ export function FilesTab({
           </Tip>
           <span className="file-preview-size">{formatBytes(file.size)}</span>
         </div>
-        {file.truncated && <div className="file-note">{t`文件超过 1 MB，只显示前 1 MB`}</div>}
+        {file.truncated && file.kind !== 'image' && <div className="file-note">{t`文件超过 1 MB，只显示前 1 MB`}</div>}
         <div className="file-view hm-scroll-reserve">
           {file.kind === 'markdown' ? (
             <div className="file-markdown">
               <Markdown text={file.content ?? ''} />
             </div>
           ) : file.kind === 'image' ? (
-            <img className="file-image" src={file.dataUrl} alt={file.name} />
+            file.url ? (
+              <img className="file-image" src={file.url} alt={file.name} />
+            ) : (
+              <div className="rsb-placeholder">
+                <FileIcon size={22} />
+                <span>{t`文件过大，无法预览`}</span>
+              </div>
+            )
           ) : file.kind === 'binary' ? (
             <div className="rsb-placeholder">
               <FileIcon size={22} />

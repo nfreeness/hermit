@@ -11,6 +11,7 @@ import { isBlockedPath } from './path-policy.js';
 import { needsOpenConfirmation, openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from './shell.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { sniffImageType } from '../state/attachments.js';
+import { fileImageRef, fileImageUrl } from './file-image-url.js';
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -463,12 +464,16 @@ export function filesRouter(transcript: TranscriptSource): Router {
 
     let payload: FileContent;
     if (imageType) {
+      // The bytes go through the signed image route instead of base64 in this
+      // JSON response: the 1 MB text cap would otherwise cut every phone photo
+      // in half. A file over the image limit has no URL and says so.
+      const url = fileImageUrl(target);
       payload = {
         path: displayPath(root, target),
         name,
         kind: 'image',
-        dataUrl: `data:${imageType};base64,${buffer.toString('base64')}`,
-        truncated,
+        ...(url ? { url } : {}),
+        truncated: url === null,
         size,
         mediaType: imageType,
       };
@@ -491,6 +496,25 @@ export function filesRouter(transcript: TranscriptSource): Router {
       };
     }
     res.json(payload);
+  });
+
+  /**
+   * The bytes behind an image preview URL. `checkHttpAccess` already accepted
+   * the signature, but the route verifies it again so the file cannot be read
+   * by reaching the handler another way. `sendFile` supplies Range, ETag and
+   * Last-Modified; the signature pins path, size and mtime, so caching the
+   * response for a day is safe.
+   */
+  router.get('/files/image', (req, res) => {
+    const ref = fileImageRef(req.query as Record<string, unknown>);
+    if (!ref) return sendError(res, 404, 'file_missing', '文件不存在');
+    res.setHeader('Content-Type', ref.mediaType);
+    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.sendFile(ref.path, { dotfiles: 'allow' }, (error) => {
+      if (!error || res.headersSent) return;
+      sendFileFailure(res, error);
+    });
   });
 
   /**

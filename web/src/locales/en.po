@@ -3678,12 +3678,20 @@ msgid "图片为空"
 msgstr "The image is empty"
 
 #: src/components/preview/ImageLightbox.tsx
-msgid "图片地址已复制"
-msgstr "Image link copied"
-
-#: src/components/preview/ImageLightbox.tsx
 msgid "图片已复制"
 msgstr "Image copied"
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片无法解码，请另存为"
+msgstr "Could not decode the image. Save it instead."
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片读取失败，请另存为"
+msgstr "Could not read the image. Save it instead."
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片过大，无法复制，请另存为"
+msgstr "The image is too large to copy. Save it instead."
 
 #: src/i18n/server-errors.ts
 msgid "图片附件不存在，请重新上传"
@@ -4795,6 +4803,10 @@ msgstr "No commands are available"
 msgid "当前没有可用的访问地址"
 msgstr "No access address is available right now"
 
+#: src/components/preview/ImageLightbox.tsx
+msgid "当前环境无法复制图片，请另存为"
+msgstr "This environment cannot copy images. Save it instead."
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "当前生效："
 msgstr "Currently active: "
@@ -5741,6 +5753,7 @@ msgid "文件较长，只显示前 512 KB。"
 msgstr "The file is long; only the first 512 KB is shown."
 
 #: src/components/preview/FilePreviewOverlay.tsx
+#: src/components/RightSidebar/FilesTab.tsx
 msgid "文件过大，无法预览"
 msgstr "File is too large to preview"
 

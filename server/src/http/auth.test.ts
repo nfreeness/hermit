@@ -519,3 +519,31 @@ test('a forged plugin icon query is refused', () => {
   assert.equal(access.ok, false);
   assert.equal(access.status, 401);
 });
+
+test('a signed file preview image is readable without a header', async () => {
+  const { fileImageUrl } = await import('./file-image-url.js');
+  const home = fs.mkdtempSync(path.join(stateDir, 'image-'));
+  const file = path.join(home, 'shot.png');
+  fs.writeFileSync(file, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+  const url = fileImageUrl(file);
+  assert.ok(url);
+  const query = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
+  const access = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/files/image',
+    query,
+  } as unknown as Request);
+  assert.equal(access.ok, true);
+});
+
+test('a forged file preview image query is refused', () => {
+  const access = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/files/image',
+    query: { p: 'L2V0Yy9wYXNzd2Q', s: '3', m: '0', sig: 'A'.repeat(43) },
+  } as unknown as Request);
+  assert.equal(access.ok, false);
+  assert.equal(access.status, 401);
+});

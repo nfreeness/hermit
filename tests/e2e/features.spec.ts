@@ -16,6 +16,12 @@ const PNG = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
   'base64',
 );
+// A phone upload arrives as JPEG; the clipboard only takes PNG, so the copy
+// path has to decode and re-encode. 1×1 keeps the fixture small.
+const JPEG = Buffer.from(
+  '/9j/4AAQSkZJRgABAQAASABIAAD/4QBMRXhpZgAATU0AKgAAAAgAAYdpAAQAAAABAAAAGgAAAAAAA6ABAAMAAAABAAEAAKACAAQAAAABAAAAAaADAAQAAAABAAAAAQAAAAD/7QA4UGhvdG9zaG9wIDMuMAA4QklNBAQAAAAAAAA4QklNBCUAAAAAABDUHYzZjwCyBOmACZjs+EJ+/8AAEQgAAQABAwEiAAIRAQMRAf/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/EAB8BAAMBAQEBAQEBAQEAAAAAAAABAgMEBQYHCAkKC//EALURAAIBAgQEAwQHBQQEAAECdwABAgMRBAUhMQYSQVEHYXETIjKBCBRCkaGxwQkjM1LwFWJy0QoWJDThJfEXGBkaJicoKSo1Njc4OTpDREVGR0hJSlNUVVZXWFlaY2RlZmdoaWpzdHV2d3h5eoKDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uLj5OXm5+jp6vLz9PX29/j5+v/bAEMAAgICAgICAwICAwUDAwMFBgUFBQUGCAYGBgYGCAoICAgICAgKCgoKCgoKCgwMDAwMDA4ODg4ODw8PDw8PDw8PD//bAEMBAgICBAQEBwQEBxALCQsQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEP/dAAQAAf/aAAwDAQACEQMRAD8A+mKKKK/Kz/QA/9k=',
+  'base64',
+);
 
 function trackErrors(page: Page) {
   const errors: string[] = [];
@@ -215,6 +221,66 @@ test('image attachments enforce limits and open a lightbox', async ({ page }) =>
   expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
 });
 
+test('copying a JPEG attachment puts a PNG image on the clipboard', async ({ page }) => {
+  const errors = trackErrors(page);
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await newChatInProject(page, 'Hermit');
+  const input = page.locator('.composer input[type="file"]');
+  await input.setInputFiles([{ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: JPEG }]);
+  await expect(page.locator('.image-chip:not(.uploading)')).toHaveCount(1);
+
+  await page.locator('.image-preview-btn').first().click();
+  await expect(page.locator('.image-lightbox')).toBeVisible();
+  await page.getByRole('button', { name: '复制图片' }).click();
+
+  // The point of the conversion: the clipboard gets a picture, not its URL.
+  await expect(page.locator('.hm-toast')).toContainText('图片已复制');
+  const copied = await page.evaluate(async () => {
+    const items = await navigator.clipboard.read();
+    const item = items.find((entry) => entry.types.includes('image/png'));
+    if (!item) return { types: items.flatMap((entry) => entry.types), signature: [] };
+    const blob = await item.getType('image/png');
+    const head = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
+    return { types: item.types, signature: Array.from(head) };
+  });
+  expect(copied.types).toContain('image/png');
+  // A PNG type is not enough: the bytes must be a real PNG, not an empty canvas.
+  expect(copied.signature).toEqual([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  await page.screenshot({ path: path.join(artifacts, 'lightbox-copy-jpeg.png') });
+  expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+});
+
+test('a canvas that cannot hold the photo reports the size instead of a blank copy', async ({ page }) => {
+  // WebKit past its canvas area limit can hand back a blank backing store
+  // rather than throwing. Make the far-corner probe read transparent, as it
+  // would on such a canvas, and the copy must refuse instead of reporting
+  // success for an empty PNG.
+  await page.addInitScript(() => {
+    const original = CanvasRenderingContext2D.prototype.getImageData;
+    CanvasRenderingContext2D.prototype.getImageData = function (
+      sx: number,
+      sy: number,
+      sw: number,
+      sh: number,
+      settings?: ImageDataSettings,
+    ) {
+      const data = original.call(this, sx, sy, sw, sh, settings);
+      if (sw === 1 && sh === 1) data.data[3] = 0;
+      return data;
+    };
+  });
+  await newChatInProject(page, 'Hermit');
+  const input = page.locator('.composer input[type="file"]');
+  await input.setInputFiles([{ name: 'photo.jpg', mimeType: 'image/jpeg', buffer: JPEG }]);
+  await expect(page.locator('.image-chip:not(.uploading)')).toHaveCount(1);
+
+  await page.locator('.image-preview-btn').first().click();
+  await expect(page.locator('.image-lightbox')).toBeVisible();
+  await page.getByRole('button', { name: '复制图片' }).click();
+
+  await expect(page.locator('.hm-toast')).toContainText('图片过大，无法复制，请另存为');
+});
+
 test('tool file paths open the file preview overlay', async ({ page, request }) => {
   const restore = await withCompact(page, false);
   try {
@@ -241,6 +307,51 @@ test('tool file paths open the file preview overlay', async ({ page, request }) 
     await page.screenshot({ path: path.join(artifacts, 'file-preview-light.png') });
     await page.getByRole('button', { name: '关闭文件预览' }).click();
     await expect(page.locator('.file-preview')).toHaveCount(0);
+  } finally {
+    await restore();
+  }
+});
+
+test('an image over the preview limit stays a placeholder instead of opening the lightbox', async ({
+  page,
+  request,
+}) => {
+  const restore = await withCompact(page, false);
+  try {
+    const picked = await findToolFileSession(request);
+    test.skip(!picked, 'no session calls a tool on a file inside its project');
+
+    // The read response omits the signed URL once an image exceeds the preview
+    // limit. The overlay must not hand the lightbox a partial picture or open
+    // an empty one.
+    await page.route('**/api/files/read?**', (route) =>
+      route.fulfill({
+        json: {
+          path: picked!.file,
+          name: 'photo.jpg',
+          kind: 'image',
+          truncated: true,
+          size: 40 * 1024 * 1024,
+          mediaType: 'image/jpeg',
+        },
+      }),
+    );
+
+    await page.goto(`/session/${picked!.id}?token=${encodeURIComponent(token)}`);
+    await expect(page.locator('.head-title')).toHaveText(picked!.title);
+    await loadWholeTranscript(page);
+    await openAllTurns(page);
+    await openAllProcessGroups(page);
+
+    const link = page.locator(`.tool-head .tool-file-link[aria-label="${picked!.file}"]`).first();
+    await expect(link).toBeVisible();
+    await link.click();
+    await expect(page.locator('.file-preview')).toBeVisible();
+    await expect(page.locator('.file-preview-state')).toHaveText('文件过大，无法预览');
+    await expect(page.locator('.file-preview-image')).toHaveCount(0);
+    await expect(page.getByRole('button', { name: '查看大图' })).toHaveCount(0);
+
+    await page.screenshot({ path: path.join(artifacts, 'file-preview-image-too-large.png') });
   } finally {
     await restore();
   }

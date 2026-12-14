@@ -3678,12 +3678,20 @@ msgid "图片为空"
 msgstr "圖片為空"
 
 #: src/components/preview/ImageLightbox.tsx
-msgid "图片地址已复制"
-msgstr "圖片網址已複製"
-
-#: src/components/preview/ImageLightbox.tsx
 msgid "图片已复制"
 msgstr "圖片已複製"
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片无法解码，请另存为"
+msgstr "圖片無法解碼，請另存新檔"
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片读取失败，请另存为"
+msgstr "圖片讀取失敗，請另存新檔"
+
+#: src/components/preview/ImageLightbox.tsx
+msgid "图片过大，无法复制，请另存为"
+msgstr "圖片過大，無法複製，請另存新檔"
 
 #: src/i18n/server-errors.ts
 msgid "图片附件不存在，请重新上传"
@@ -4795,6 +4803,10 @@ msgstr "目前沒有可用指令"
 msgid "当前没有可用的访问地址"
 msgstr "目前沒有可用的存取位址"
 
+#: src/components/preview/ImageLightbox.tsx
+msgid "当前环境无法复制图片，请另存为"
+msgstr "目前環境無法複製圖片，請另存新檔"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "当前生效："
 msgstr "目前生效："
@@ -5741,6 +5753,7 @@ msgid "文件较长，只显示前 512 KB。"
 msgstr "檔案較長，只顯示前 512 KB。"
 
 #: src/components/preview/FilePreviewOverlay.tsx
+#: src/components/RightSidebar/FilesTab.tsx
 msgid "文件过大，无法预览"
 msgstr "檔案過大，無法預覽"
 

@@ -11,6 +11,7 @@ import { LEGACY_DEVICE_ID, deviceById, devicesUnavailable, resolveDeviceToken } 
 import { consumeWsTicket } from '../state/ws-tickets.js';
 import { verifyAttachmentSignature } from './attachment-signature.js';
 import { extensionIconRef } from '../extensions/icons.js';
+import { fileImageRef } from './file-image-url.js';
 import { isLoopbackHost, isPublicHost, publicMode } from '../state/public-access.js';
 
 /**
@@ -611,6 +612,14 @@ export function checkHttpAccess(req: Request): AccessDecision {
   // path, size and mtime, so this reads one unmodified icon and nothing else.
   if (req.method === 'GET' && req.path === '/extensions/icon') {
     if (extensionIconRef(req.query as Record<string, unknown>)) {
+      return { ok: true, status: 200 };
+    }
+  }
+  // A file-preview image is the same shape. The preview response mints the URL
+  // only after the normal path policy passed, and the signature keeps it bound
+  // to that one image and unmodified bytes.
+  if (req.method === 'GET' && req.path === '/files/image') {
+    if (fileImageRef(req.query as Record<string, unknown>)) {
       return { ok: true, status: 200 };
     }
   }
