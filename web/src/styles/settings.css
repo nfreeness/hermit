@@ -293,10 +293,6 @@
   line-height: 1.5;
 }
 
-.settings-switch-row {
-  cursor: pointer;
-}
-
 .settings-switch-row .settings-row-label,
 .settings-nav-row .settings-row-label {
   flex: 1 1 auto;
@@ -310,7 +306,6 @@
   gap: 8px;
   min-height: 52px;
   font-weight: 500;
-  cursor: pointer;
 }
 
 .settings-action-row > svg {

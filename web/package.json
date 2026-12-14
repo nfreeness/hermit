@@ -7,8 +7,9 @@
     "tokens": "node tokens/build.mjs",
     "check:shape": "node scripts/check-shape.mjs",
     "check:scrollbar": "node scripts/check-scrollbar.mjs",
+    "check:cursor": "node scripts/check-cursor.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
-    "build": "node tokens/build.mjs && node scripts/check-shape.mjs && node scripts/check-scrollbar.mjs && node scripts/check-i18n.mjs && tsc --noEmit && vite build",
+    "build": "node tokens/build.mjs && node scripts/check-shape.mjs && node scripts/check-scrollbar.mjs && node scripts/check-cursor.mjs && node scripts/check-i18n.mjs && tsc --noEmit && vite build",
     "build:watch": "node tokens/build.mjs && vite build --watch --clearScreen false",
     "preview": "vite preview"
   },

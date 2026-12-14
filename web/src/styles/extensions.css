@@ -135,7 +135,6 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
-  cursor: pointer;
 }
 
 .ext-mcp-tools:hover {
@@ -516,7 +515,6 @@
   background: none;
   font: inherit;
   font-size: 12px;
-  cursor: pointer;
 }
 
 /* The plugin detail has less to say than a skill preview; a narrower card
@@ -1040,7 +1038,6 @@
   background: transparent;
   color: inherit;
   text-align: left;
-  cursor: pointer;
 }
 
 .ext-hook-command-trigger:hover .ext-hook-command {

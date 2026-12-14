@@ -422,6 +422,7 @@ CSS 约定：
 
 - `node scripts/check-css-hardcoded.mjs`：列出组件样式里的硬编码颜色。
 - `node scripts/check-css-hardcoded.mjs --strict`：发现硬编码即失败，可用于门禁。
+- `pnpm -C web check:cursor`：`web/src` 里出现手型光标（`cursor: pointer` 或内联 `cursor: 'pointer'`）即失败；`build` 会跑。点击性靠 hover 颜色表达，见 `styles/reset.css`。
 - mask 渐变里的 `#000` 是遮罩 alpha，不是主题颜色，脚本会跳过整个声明；其他刻意的固定色用 `/* hardcoded-ok */` 标注。
 - 每套 family × mode 用 Playwright 截关键页，人工验收对比度。
 
