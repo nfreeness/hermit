@@ -139,6 +139,12 @@ export interface AgentInfo {
 export interface GoalState {
   condition: string;
   active: boolean;
+  /**
+   * Only meaningful while `active`: the runtime has paused the goal (or can
+   * make no progress on it), so it keeps its condition but starts no turns
+   * until resumed. Absent means an active goal is running its loop.
+   */
+  paused?: boolean;
   met?: boolean;
   /** The goal's check was judged impossible (the native `failed` row). */
   failed?: boolean;
@@ -316,6 +322,18 @@ export interface AgentBackendInfo {
    * Code baseline (an older server).
    */
   input?: import('./harness.js').InputProfile;
+  /**
+   * The id a message-level fork cuts at; absent means `chainUuid`. The client
+   * picks the turn id from its own rows for `turnId` runtimes.
+   */
+  forkCut?: 'chainUuid' | 'turnId';
+  /**
+   * How this runtime drives a goal. `slash` (absent) runs it as a command in
+   * the conversation; `native` keeps the goal in the runtime, which starts
+   * the turns itself — the client continues it with `/goal resume` and sends
+   * while it runs instead of queueing.
+   */
+  goalControl?: 'slash' | 'native';
 }
 
 export type PromptKind = 'preset' | 'none' | 'custom' | 'append';
@@ -665,6 +683,14 @@ export interface Plan {
  */
 export type WrapUpAction = { label: string; action?: undefined } | { action: string; label?: string };
 
+/**
+ * How a runtime labels an assistant message inside a turn. Codex marks a
+ * mid-turn progress message `commentary` and only the closing reply
+ * `final_answer`; the transcript folds the former with the turn's work.
+ * Runtimes that do not distinguish the two leave it unset.
+ */
+export type AssistantPhase = 'commentary' | 'final_answer';
+
 export type Item =
   | {
       kind: 'user';
@@ -699,6 +725,8 @@ export type Item =
        */
       chainUuid?: string;
       turnId?: string;
+      /** The runtime's own label for this message, when it has one. */
+      phase?: AssistantPhase;
     }
   | {
       kind: 'notice';
@@ -2259,6 +2287,8 @@ export type ServerMsg =
       timestamp: string | null;
       /** Turn the item belongs to; mirrors `Item.turnId` on the transcript. */
       turnId?: string;
+      /** Mirrors `Item.phase` for a runtime that labels assistant messages. */
+      phase?: AssistantPhase;
       /**
        * Working time the turn has accumulated up to this event, including the
        * activity segment that is open now; the client re-bases its clock here.
@@ -2759,6 +2789,14 @@ export type ServerErrorCode =
   | 'compact_unsupported'
   /** 运行时不声明目标能力。 */
   | 'goal_unsupported'
+  /** 原生目标命令缺少条件：空 `/goal` 不能被当成模型提示词。 */
+  | 'goal_condition_missing'
+  /** 原生目标的条件是文字，图片不会被运行时消费。 */
+  | 'goal_attachments_unsupported'
+  /** 原生目标的条件是文字，会话引用不会被运行时消费。 */
+  | 'goal_session_reference_unsupported'
+  /** 原生目标的自动回合还在运行，压缩会切断它；先暂停目标再压缩。 */
+  | 'goal_compact_busy'
   | 'subagent_missing'
   | 'output_missing'
   | 'row_missing'

@@ -77,6 +77,12 @@ export interface ReadModelProfile {
   };
   externalSessions: boolean;
   resume: 'native' | 'adapter' | 'none';
+  /**
+   * The id a message-level fork cuts at. A transcript with a message chain
+   * (Claude Code) forks from a chain entry; a rollout without one addresses
+   * the runtime's turn id instead. Absent means `chainUuid`.
+   */
+  forkCut?: 'chainUuid' | 'turnId';
 }
 
 /** One runtime's skill-call syntax, as opposed to Hermit's shared rules. */

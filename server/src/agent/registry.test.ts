@@ -34,9 +34,10 @@ test('每个已注册 harness 都声明了合法且不重复的能力', () => {
 
 test('featuresFor 与 supportsFeature 读取注册表', () => {
   assert.equal(supportsFeature('claude-code', 'fork'), true);
-  // 分叉、压缩、改名与删除都已接上 app-server。
+  // 分叉、压缩、目标、改名与删除都已接上 app-server。
   assert.equal(supportsFeature('codex', 'fork'), true);
   assert.equal(supportsFeature('codex', 'compact'), true);
+  assert.equal(supportsFeature('codex', 'goal'), true);
   assert.equal(supportsFeature('codex', 'rename'), true);
   assert.equal(supportsFeature('codex', 'delete'), true);
   assert.ok(featuresFor('codex').includes('extensions'));
@@ -45,6 +46,17 @@ test('featuresFor 与 supportsFeature 读取注册表', () => {
   assert.equal(supportsFeature('claude-code', 'planHandoff'), false);
   const info = listBackends().find((backend) => backend.backend === 'codex');
   assert.deepEqual(info?.features, featuresFor('codex'));
+});
+
+test('消息级分叉与 goal 的驱动方式按后端声明', () => {
+  const codex = listBackends().find((backend) => backend.backend === 'codex');
+  const claude = listBackends().find((backend) => backend.backend === 'claude-code');
+  // Codex 的 rollout 没有消息链，切点是回合 id；目标是运行时自己续跑。
+  assert.equal(codex?.forkCut, 'turnId');
+  assert.equal(codex?.goalControl, 'native');
+  // 缺省就是 Claude 的基线：chainUuid 与对话内命令。
+  assert.equal(claude?.forkCut ?? 'chainUuid', 'chainUuid');
+  assert.equal(claude?.goalControl ?? 'slash', 'slash');
 });
 
 test('没有消费入口的能力不声明', () => {
@@ -56,8 +68,6 @@ test('没有消费入口的能力不声明', () => {
   // 客户端交接另立能力位，Claude 的 ExitPlanMode 卡不走它。
   assert.equal(codex.includes('planHandoff'), true);
   assert.equal(claude.includes('planHandoff'), false);
-  // 目标由运行时自动续跑，Hermit 不提供；运行时队列也不接。
-  assert.equal(codex.includes('goal'), false);
   // 快速模式属于 settings / ModelInfo.supportsFastMode，不是后端能力。
   assert.equal(isBackendFeature('serviceTier'), false);
   assert.equal(claude.includes('serviceTier'), false);
@@ -67,10 +77,13 @@ test('没有消费入口的能力不声明', () => {
     assert.equal(isBackendFeature(feature), false, feature);
   }
   // Claude 接上了、Codex 没有的入口。
-  for (const feature of ['goal', 'questionChat', 'sideQuestion']) {
+  for (const feature of ['questionChat', 'sideQuestion']) {
     assert.equal(claude.includes(feature), true, feature);
     assert.equal(codex.includes(feature), false, feature);
   }
+  // 目标两边都接了：Claude 在对话里跑，Codex 由运行时自动续跑。
+  assert.equal(claude.includes('goal'), true);
+  assert.equal(codex.includes('goal'), true);
   // 编辑重发两边都接了：Claude 按消息续写，Codex 按回合截断。
   assert.equal(claude.includes('editResend'), true);
   assert.equal(codex.includes('editResend'), true);

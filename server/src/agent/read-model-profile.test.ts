@@ -39,6 +39,8 @@ test('Codex declares a first-message title, no registry and an adapter resume', 
     title: { source: 'first-user-message' },
     externalSessions: false,
     resume: 'adapter',
+    // The rollout keeps whole turns, so a message-level fork cuts at a turn id.
+    forkCut: 'turnId',
   });
 });
 

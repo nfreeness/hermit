@@ -19,10 +19,12 @@ import type {
   ServerMsg,
   TaskOutput,
 } from '@hermit/protocol';
+import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { getCapabilities, setCapabilities } from './capabilities.js';
 import { isExternallyHolding } from '../claude/session-registry.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
+import { CodedError } from '../coded-error.js';
 import { createLogger } from '../logging/index.js';
 import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
@@ -43,8 +45,14 @@ import {
 } from './mode-policy.js';
 import { findTaskOutputFile, readTaskOutputFile, rememberedTaskOutputFile } from './task-outputs.js';
 import type { TaskStopOutcome } from './task-source.js';
-import { effortAllowedForBackend, permissionModesFor, runtimeInfoFor, supportsFeature } from './registry.js';
-import { lowerComposerInput } from './input.js';
+import {
+  effortAllowedForBackend,
+  harnessForBackend,
+  permissionModesFor,
+  runtimeInfoFor,
+  supportsFeature,
+} from './registry.js';
+import { localCommandName, lowerComposerInput } from './input.js';
 
 // Kept on this module because the release policy has always been part of the
 // run manager's public surface; the pure rules live in `mode-policy.ts`.
@@ -240,6 +248,15 @@ interface RunEntry {
   deviceId: string | null;
   /** The turn the run is on now; a "send now" message moves it forward. */
   turnUuid: string;
+  /**
+   * The runtime's latest turn id, for a native goal loop. The runtime starts
+   * turns by itself there, and the transcript groups by these ids; the live
+   * view follows the same ids instead of folding every automatic turn into
+   * the run's first prompt.
+   */
+  runtimeTurnId?: string;
+  /** One goal-queue drain is in flight for this run; see `flushGoalQueue`. */
+  goalFlush?: boolean;
   /**
    * The UI turn's clock: its start and the working time banked so far. A
    * message sent while the run is working joins this turn; one sent after the
@@ -755,6 +772,8 @@ export class RunManager {
     if (lowered.unsupported) {
       return { ok: false, error: lowered.unsupported.message, code: lowered.unsupported.code as ServerErrorCode };
     }
+    const goalRefusal = this.goalInputRefusal(backend, input.text, input.images.length > 0);
+    if (goalRefusal) return { ok: false, ...goalRefusal };
     if (!effortAllowedForBackend(backend, input.effort)) {
       return { ok: false, error: '未知的推理等级', code: 'effort_level_unknown' };
     }
@@ -781,7 +800,15 @@ export class RunManager {
 
     if (promptError) return promptError;
 
-    if (input.mode === 'now') {
+    // A native goal keeps one run alive across the runtime's own turns, so a
+    // queued message would wait for a `turn_end` that only comes when the goal
+    // stops. Send it into the running turn instead; the driver starts a turn
+    // itself when the goal is between automatic turns. A paused goal is not a
+    // loop: its run is an ordinary one and keeps the queue's semantics.
+    const nativeGoalLoop = active ? this.nativeGoalLoopActive(active) : false;
+    const mode = nativeGoalLoop ? ('now' as const) : input.mode;
+
+    if (mode === 'now') {
       if (active) {
         if (input.effort !== undefined) {
           active.preferredEffort = input.effort;
@@ -802,6 +829,9 @@ export class RunManager {
             ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
           });
         } catch (error) {
+          // A coded refusal is a final answer (the runtime cannot take this
+          // message now), not a delivery failure to hide behind the queue.
+          if (error instanceof CodedError) return { ok: false, error: error.message, code: error.code };
           this.runLog(active).warn('steer_failed', { error });
         }
         if (turnId) {
@@ -809,32 +839,33 @@ export class RunManager {
           this.runLog(active).info('turn_start', { source: 'steer' });
           // A message sent while the model is working joins the running turn:
           // the CLI keeps its promptId, and so does the live view. Only a run
-          // paused on background work starts a turn of its own.
-          if (wasPaused) {
-            active.turnUuid = turnId;
-            beginTurnClock(active.clock, now);
-          } else {
-            resumeTurnClock(active.clock, now);
-          }
+          // paused on background work starts a turn of its own. A native goal
+          // loop is the other exception: the turn the steer landed in is a
+          // transcript turn of its own.
+          this.adoptSteerTurn(active, turnId, wasPaused, now);
           // The transcript row for this message carries the uuid we minted, so
           // the live bubble and the row it becomes are the same item. The clock
           // is read at this instant, not from the bank: a steer into a working
           // turn leaves its activity segment open, and sending only the bank
-          // would make the client restart the timer at zero.
-          this.emit(active, {
-            type: 'user_item',
-            runId: active.runId,
-            turnStartedAt: active.clock.turnStartedAt,
-            turnActiveMs: activeMsAt(active.clock, now),
-            item: {
-              kind: 'user',
-              id: itemId,
-              turnId: active.turnUuid,
-              text: input.text,
-              timestamp: new Date().toISOString(),
-              ...(input.images.length > 0 ? { images: input.images } : {}),
-            },
-          });
+          // would make the client restart the timer at zero. A native goal
+          // condition has no row but is still the prompt the user sent, so it
+          // keeps its bubble; only goal controls are not echoed.
+          if (!this.isNativeGoalControlCommand(active.backend, input.text)) {
+            this.emit(active, {
+              type: 'user_item',
+              runId: active.runId,
+              turnStartedAt: active.clock.turnStartedAt,
+              turnActiveMs: activeMsAt(active.clock, now),
+              item: {
+                kind: 'user',
+                id: itemId,
+                turnId: active.turnUuid,
+                text: input.text,
+                timestamp: new Date().toISOString(),
+                ...(input.images.length > 0 ? { images: input.images } : {}),
+              },
+            });
+          }
           return { ok: true, itemId, runId: active.runId };
         }
         // The stream is already closed and the run is settling: queue it and
@@ -919,6 +950,78 @@ export class RunManager {
     return this.sessionBackend(sessionId) ?? this.callbacks.resolveBackend?.(sessionId) ?? 'claude-code';
   }
 
+  /** Whether this run is the owner of a live native goal loop right now. */
+  private nativeGoalLoopActive(entry: RunEntry): boolean {
+    if (!entry.sessionId) return false;
+    const goal = this.sessionGoals.get(entry.sessionId);
+    return goal?.active === true && goal.paused !== true && harnessForBackend(entry.backend)?.goalControl === 'native';
+  }
+
+  /**
+   * Deliver queued messages into a live native goal loop. The loop emits no
+   * `turn_end` between automatic turns, so the normal per-turn queue release
+   * never runs. One drain at a time: two steers that both see a gap would send
+   * overlapping `turn/start`s. A refusal puts the item back and stops this
+   * drain; the next goal update or turn start retries it.
+   */
+  private flushGoalQueue(sessionId: string, entry: RunEntry): void {
+    if (entry.goalFlush) return;
+    entry.goalFlush = true;
+    void (async () => {
+      try {
+        while (this.runs.get(entry.runId) === entry && this.nativeGoalLoopActive(entry)) {
+          const key = this.queueKey(sessionId);
+          const queue = key ? this.queues.get(key) : null;
+          const first = queue?.items[0];
+          if (!queue || queue.paused || !first) break;
+          const result = await this.queueSendNow(sessionId, entry.runId, first.id);
+          if (!result.ok) break;
+        }
+      } finally {
+        entry.goalFlush = false;
+      }
+    })();
+  }
+
+  /**
+   * Move the run's UI turn to the turn a steer landed in. A native goal loop
+   * starts turns by itself; each one is a separate turn in the transcript, so
+   * the live view adopts its runtime id (and restarts the clock) instead of
+   * folding every automatic turn into the prompt that set the goal. A steer
+   * into the turn already on screen keeps that turn.
+   */
+  private adoptSteerTurn(entry: RunEntry, turnId: string, wasPaused: boolean, now: number): void {
+    if (wasPaused) {
+      entry.turnUuid = turnId;
+      beginTurnClock(entry.clock, now);
+      return;
+    }
+    if (this.nativeGoalLoopActive(entry) && turnId !== entry.runtimeTurnId) {
+      entry.runtimeTurnId = turnId;
+      entry.turnUuid = turnId;
+      beginTurnClock(entry.clock, now);
+      return;
+    }
+    resumeTurnClock(entry.clock, now);
+  }
+
+  /**
+   * A native goal control command (`resume`, `clear`) moves the runtime's goal
+   * but carries no message of its own: it has no transcript row and nothing
+   * was said to the model. Echoing it live would leave a bubble that vanishes
+   * on reload. A condition is different: it is the prompt that started the
+   * goal and reads like one, so the run echoes it.
+   */
+  private isNativeGoalControlCommand(backend: AgentBackend, text: string): boolean {
+    return (
+      harnessForBackend(backend)?.goalControl === 'native' &&
+      localCommandName(text) === 'goal' &&
+      // A condition may itself start with `clear` or `resume`; only the exact
+      // control words are commands (the driver parses the same shape).
+      /^\/goal\s+(?:resume|clear|continue)\s*$/i.test(text.trim())
+    );
+  }
+
   /**
    * The turn-level entries that depend on a runtime capability. A client can
    * hide these buttons, but the server must not deliver work the bound runtime
@@ -942,6 +1045,37 @@ export class RunManager {
     }
     if ((editFrom || input.resumeSessionAt) && !supportsFeature(backend, 'editResend')) {
       return { error: '这个运行时不支持编辑重发', code: 'edit_resend_unsupported' };
+    }
+    return this.goalInputRefusal(backend, input.text, input.images.length > 0);
+  }
+
+  /**
+   * A goal command is a runtime mutation, not a prompt: its condition is text
+   * and either runtime would drop the images and session references without
+   * telling anyone. Refuse at every entry that can reach the runtime, including
+   * interject and the queue's "send now", which steer without going through the
+   * send path. A bare `/goal` is not this case: a native runtime words its own
+   * missing condition, and a slash runtime never received one.
+   */
+  private goalInputRefusal(
+    backend: AgentBackend,
+    text: string,
+    hasImages: boolean,
+  ): { error: string; code: ServerErrorCode } | null {
+    const goalCommand =
+      supportsFeature(backend, 'goal') && localCommandName(text) === 'goal' && /^\/goal\s+\S/.test(text.trim());
+    if (!goalCommand) return null;
+    if (hasImages) {
+      return {
+        error: '目标是完成条件，只接受文字；请先移除图片',
+        code: 'goal_attachments_unsupported',
+      };
+    }
+    if (sessionReferenceSegments(text).some((segment) => segment.kind === 'reference')) {
+      return {
+        error: '目标条件不能引用其他会话，请改为文字描述',
+        code: 'goal_session_reference_unsupported',
+      };
     }
     return null;
   }
@@ -1196,6 +1330,8 @@ export class RunManager {
             code: lowered.unsupported.code as ServerErrorCode,
           };
         }
+        const goalRefusal = this.goalInputRefusal(active.backend, item.text, item.imageIds.length > 0);
+        if (goalRefusal) return { ok: false, ...goalRefusal };
         // "Send now" is Ctrl+Enter: the running request is cut and this queued
         // message becomes the next turn, in the process that is already alive.
         // The item's captured effort governs this turn; the session keeps its
@@ -1220,6 +1356,11 @@ export class RunManager {
             ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
           });
         } catch (error) {
+          if (error instanceof CodedError) {
+            queue.items.splice(index, 0, item);
+            this.broadcastQueue(queue);
+            return { ok: false, error: error.message, code: error.code };
+          }
           this.runLog(active).warn('steer_failed', { error });
         }
         if (!turnId) {
@@ -1230,13 +1371,9 @@ export class RunManager {
         const now = Date.now();
         this.runLog(active).info('turn_start', { source: 'queued-now' });
         // A paused run has finished its reply, so this message opens the
-        // next turn; a working run keeps the turn it is on.
-        if (wasPaused) {
-          active.turnUuid = turnId;
-          beginTurnClock(active.clock, now);
-        } else {
-          resumeTurnClock(active.clock, now);
-        }
+        // next turn; a working run keeps the turn it is on. A goal loop's
+        // automatic turns are separate turns, so their ids are adopted.
+        this.adoptSteerTurn(active, turnId, wasPaused, now);
         this.emit(active, {
           type: 'user_item',
           runId: active.runId,
@@ -1707,6 +1844,13 @@ export class RunManager {
       onGoal: (sessionId, goal) => {
         this.sessionGoals.set(sessionId, goal);
         this.emit(entry, { type: 'goal_update', sessionId, goal });
+        // A message sent while the goal was still being set was queued: the
+        // manager did not know the run would become a loop yet. A goal loop
+        // emits no `turn_end` for its automatic turns, so the queue would wait
+        // until the goal ends. Deliver the head of it into the live loop now;
+        // a refused steer puts it back and the later goal updates retry.
+        if (!goal?.active || goal.paused === true) return;
+        this.flushGoalQueue(sessionId, entry);
       },
     });
     entry.handle = handle;
@@ -1735,23 +1879,27 @@ export class RunManager {
 
     // Echo the prompt before any harness event so a reconnecting client can
     // rebuild the current turn from the run snapshot. The id is the turn uuid,
-    // so the live bubble and the jsonl row it becomes are the same item.
-    const seedItem = {
-      kind: 'user' as const,
-      id: turnUuid,
-      turnId: turnUuid,
-      text: input.text,
-      timestamp: entry.startedAt,
-      ...(input.images.length > 0 ? { images: input.images } : {}),
-    };
-    entry.seedItem = seedItem;
-    this.emit(entry, {
-      type: 'user_item',
-      runId: input.runId,
-      turnStartedAt: entry.clock.turnStartedAt,
-      turnActiveMs: entry.clock.activeMs,
-      item: seedItem,
-    });
+    // so the live bubble and the jsonl row it becomes are the same item. A
+    // native goal condition has no jsonl row but is the prompt that starts the
+    // goal, so it is echoed too; only goal controls stay out of the transcript.
+    if (!this.isNativeGoalControlCommand(backend, input.text)) {
+      const seedItem = {
+        kind: 'user' as const,
+        id: turnUuid,
+        turnId: turnUuid,
+        text: input.text,
+        timestamp: entry.startedAt,
+        ...(input.images.length > 0 ? { images: input.images } : {}),
+      };
+      entry.seedItem = seedItem;
+      this.emit(entry, {
+        type: 'user_item',
+        runId: input.runId,
+        turnStartedAt: entry.clock.turnStartedAt,
+        turnActiveMs: entry.clock.activeMs,
+        item: seedItem,
+      });
+    }
     this.runLog(entry).info('turn_start', { source: 'start' });
     this.callbacks.broadcast({
       type: 'run_status',
@@ -1921,13 +2069,22 @@ export class RunManager {
         // every event that carries the field. After a pause the segment starts
         // here, so the value is just the bank.
         const now = Date.now();
-        resumeTurnClock(entry.clock, now);
+        const nativeLoop = this.nativeGoalLoopActive(entry);
+        if (nativeLoop && message.turnId && message.turnId !== entry.runtimeTurnId) {
+          // A new automatic goal turn: give it its own UI turn and clock so
+          // the live view matches the transcript's turn boundaries.
+          entry.runtimeTurnId = message.turnId;
+          entry.turnUuid = message.turnId;
+          beginTurnClock(entry.clock, now);
+        } else {
+          resumeTurnClock(entry.clock, now);
+        }
         message.turnActiveMs = activeMsAt(entry.clock, now);
         entry.paused = false;
-        // The UI turn id is the one this run is on, not the internal id the
-        // runner uses to match results: a message sent mid-turn joins the
-        // transcript turn it was sent into.
-        message.turnId = entry.turnUuid;
+        // Otherwise the UI turn id is the one this run is on, not the internal
+        // id the runner uses to match results: a message sent mid-turn joins
+        // the transcript turn it was sent into.
+        if (!nativeLoop || !message.turnId) message.turnId = entry.turnUuid;
         break;
       }
       case 'turn_end': {
@@ -1987,6 +2144,11 @@ export class RunManager {
       }
       default:
         break;
+    }
+    // A turn just opened (or the start sequence finally issued its prompt):
+    // a queue flush refused during startup can be delivered into this turn.
+    if (message.type === 'assistant_started' && entry.sessionId) {
+      this.flushGoalQueue(entry.sessionId, entry);
     }
     this.recomputeStatus(entry);
   }

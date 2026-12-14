@@ -10,7 +10,7 @@ import type {
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { fileMentionSegments } from '@hermit/protocol/file-mention';
-import { supportsFeature } from './registry.js';
+import { harnessForBackend, supportsFeature } from './registry.js';
 
 /**
  * The one place a submitted draft becomes what a runtime receives.
@@ -88,6 +88,17 @@ function localCommand(name: string): LocalCommand | null {
 }
 
 /**
+ * The Hermit local command a message starts with, without the slash. Used by
+ * the run boundary to tell a runtime mutation (`/goal`, `/compact`) from prompt
+ * text before it becomes a chat bubble.
+ */
+export function localCommandName(text: string): string | null {
+  const match = /^\s*\/([A-Za-z0-9][A-Za-z0-9:_-]*)/.exec(text);
+  const command = match ? localCommand(match[1] ?? '') : null;
+  return command ? command.name.replace(/^\/+/, '') : null;
+}
+
+/**
  * A command the runtime cannot execute, reported before anything reaches the
  * model. Shared by the run manager's boundary and the lowering result so a
  * queued or steered message is refused on the same rule as a direct send.
@@ -96,8 +107,17 @@ function unsupportedCommandFor(backend: AgentBackend, text: string): { error: st
   const match = /^\s*\/([A-Za-z0-9][A-Za-z0-9:_-]*)/.exec(text);
   if (!match) return null;
   const command = localCommand(match[1] ?? '');
-  if (!command?.requires || supportsFeature(backend, command.requires)) return null;
-  return { error: command.unsupportedMessage, code: command.unsupportedCode };
+  if (!command?.requires) return null;
+  if (!supportsFeature(backend, command.requires)) {
+    return { error: command.unsupportedMessage, code: command.unsupportedCode };
+  }
+  // A native goal is a runtime mutation, not prompt text: a bare `/goal` would
+  // be handed to the model, because the runtime's own parser needs a condition.
+  // The composer writes one; this catches the command typed by hand.
+  if (command.name === 'goal' && harnessForBackend(backend)?.goalControl === 'native' && text.trim() === '/goal') {
+    return { error: '请填写目标条件', code: 'goal_condition_missing' };
+  }
+  return null;
 }
 
 function cleanName(name: string): string {

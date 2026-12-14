@@ -59,7 +59,13 @@ const transcript: TranscriptSource = {
     }
     return out;
   },
-  readGoal: () => null,
+  // The rollout only carries the goal snapshots the runtime wrote into the
+  // conversation (`thread_goal_updated`, the `tools.update_goal` result); a
+  // clear is runtime-only and leaves no row. Treating the last row as the goal
+  // would turn a cleared goal back on, so live reconciliation keeps reading
+  // the runtime through `thread/goal/get`. The summary still publishes a
+  // completed goal for the transcript's completion notice.
+  readGoal: () => undefined,
   readSessionPermissionMode: () => null,
   readPulse: async (id: string) => {
     const snapshotFile = getSnapshot().sessions.get(id)?.file;

@@ -3,15 +3,17 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
+  AssistantPhase,
   BackgroundTaskInfo,
   ContextUsage,
+  GoalState,
   ImageRef,
   InputPart,
   NoticeLevel,
   ServerErrorCode,
   UserQuestion,
 } from '@hermit/protocol';
-import { errorMessage } from '../../coded-error.js';
+import { CodedError, errorMessage } from '../../coded-error.js';
 import { asArray, asObject, asString } from '../../json-guards.js';
 import { createLogger } from '../../logging/index.js';
 import { readAttachment } from '../../state/attachments.js';
@@ -25,6 +27,7 @@ import {
   type CodexConnectionClosedEvent,
   type CodexThreadSink,
 } from '../connection.js';
+import { codexGoalState } from '../goal-state.js';
 import { CodexRpcError, METHOD_NOT_FOUND } from './client.js';
 import { loadCodexCapabilities } from './capabilities.js';
 import { policyForMode } from './policy.js';
@@ -55,6 +58,8 @@ import {
 const THREAD_TIMEOUT_MS = 30_000;
 const TURN_TIMEOUT_MS = 30_000;
 const INTERRUPT_TIMEOUT_MS = 2_000;
+/** A goal teardown asks the runtime for its thread status before releasing the slot. */
+const GOAL_STATUS_TIMEOUT_MS = 5_000;
 
 /**
  * `/compact` is the runtime's compaction command, but app-server has a method
@@ -66,6 +71,27 @@ const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
 
 export function isCompactCommand(text: string): boolean {
   return COMPACT_COMMAND.test(text.trim());
+}
+
+/**
+ * `/goal` is Hermit's command for the runtime's native goal. app-server has
+ * `thread/goal/set` / `thread/goal/clear` instead of a slash command the model
+ * reads, so the driver intercepts the text and never sends it as a prompt.
+ */
+const GOAL_COMMAND = /^\/goal(?:\s+([\s\S]*))?$/;
+
+export type CodexGoalCommand = { kind: 'set'; objective: string } | { kind: 'resume' } | { kind: 'clear' };
+
+export function parseCodexGoalCommand(text: string): CodexGoalCommand | null {
+  const match = GOAL_COMMAND.exec(text.trim());
+  if (!match) return null;
+  const body = (match[1] ?? '').trim();
+  if (!body) return null;
+  if (/^clear$/i.test(body)) return { kind: 'clear' };
+  // The client's "continue goal" action asks the runtime to resume the goal
+  // it already has; `set` without an objective only updates that goal.
+  if (/^(?:resume|continue)$/i.test(body)) return { kind: 'resume' };
+  return { kind: 'set', objective: body };
 }
 
 type Dict = Record<string, unknown>;
@@ -277,8 +303,16 @@ export function startCodexRun(options: RunOptions): RunHandle {
   let processExitNotified = false;
   let currentTurnId: string | null = null;
   let turnStarted = false;
+  /**
+   * The start sequence has not yet issued or declined its own first turn. A
+   * steer that opened a turn before that would race the prompt this run is
+   * about to send, and two `turn/start`s on one thread merge or are refused.
+   */
+  let startupPending = true;
   /** Turns an edit removed; their late completion frames are not this run's. */
   const staleTurnIds = new Set<string>();
+  /** Turns already settled; a goal loop sees many, so completion must dedupe. */
+  const settledTurnIds = new Set<string>();
   /** The branch cut for an edit run has already happened in the runtime. */
   let editApplied = false;
   /** This run claimed the thread's turn slot; only then may it release it. */
@@ -288,6 +322,32 @@ export function startCodexRun(options: RunOptions): RunHandle {
   let lastUsageRaw: unknown = null;
   let tempDir: string | null = null;
   let stopTimer: NodeJS.Timeout | null = null;
+  /** The runtime goal this run is following, once one is set or read back. */
+  let activeGoal: GoalState | null = null;
+  /**
+   * This run is the goal's loop: the runtime starts the next turn itself, so
+   * the run stays alive and keeps the thread slot until the goal stops being
+   * active. Without the slot and the sink, automatic turns would run unseen.
+   */
+  let goalLoop = false;
+  /** A goal-loop teardown is asking the runtime whether a turn is still live. */
+  let goalEnding = false;
+  /**
+   * A gap stop is waiting on the runtime's own answer. A second stop must not
+   * release the slot locally while that read is still on the wire.
+   */
+  let gapAbortPending = false;
+  /**
+   * A goal read or command is on the wire. A stop must keep the thread slot
+   * until it answers: only then can this run know whether the runtime started
+   * a turn from that goal, and releasing early would let the next run take the
+   * slot and have its input merged into that unseen turn.
+   */
+  let goalAwaitPending = 0;
+  /** A stop landed while a goal await was on the wire; that caller settles. */
+  let abortAfterGoalAwait = false;
+  /** That settlement is in progress; the slot is still this run's. */
+  let goalAwaitSettling = false;
 
   const assistants = new Map<string, LiveAssistant>();
   const rawItems = new Map<string, Dict>();
@@ -550,11 +610,18 @@ export function startCodexRun(options: RunOptions): RunHandle {
     return started === undefined ? null : new Date(started).toISOString();
   };
 
+  /** Codex labels progress messages `commentary`, the closing reply `final_answer`. */
+  const assistantPhaseOf = (item: Dict): AssistantPhase | undefined => {
+    const phase = asString(item.phase);
+    return phase === 'commentary' || phase === 'final_answer' ? phase : undefined;
+  };
+
   const ensureAssistant = (itemId: string, timestamp: string | null): LiveAssistant | null => {
     const existing = assistants.get(itemId);
     if (existing) return existing;
     const raw = rawItems.get(itemId);
     if (!raw) return null;
+    const phase = assistantPhaseOf(raw);
     const plan = planItem(raw);
     if (plan.kind === 'ignore' || plan.kind === 'notice') return null;
     const blockId = `${itemId}:0`;
@@ -569,7 +636,14 @@ export function startCodexRun(options: RunOptions): RunHandle {
       sawDelta: false,
     };
     assistants.set(itemId, live);
-    emit({ type: 'assistant_started', runId, itemId, timestamp, ...(currentTurnId ? { turnId: currentTurnId } : {}) });
+    emit({
+      type: 'assistant_started',
+      runId,
+      itemId,
+      timestamp,
+      ...(phase ? { phase } : {}),
+      ...(currentTurnId ? { turnId: currentTurnId } : {}),
+    });
     emit({ type: 'block_started', runId, itemId, blockId, block });
     return live;
   };
@@ -708,6 +782,199 @@ export function startCodexRun(options: RunOptions): RunHandle {
     lastUsageRaw = tokenUsage ?? params;
   };
 
+  /**
+   * Stop the runtime's automatic continuation. The run is ending, so the goal
+   * must not keep starting turns in a thread whose sink is gone.
+   */
+  const pauseGoal = (): Promise<void> => {
+    if (!goalLoop || !activeGoal?.active || !threadId) return Promise.resolve();
+    goalLoop = false;
+    // Record the pause locally first: the request is fire-and-forget and the
+    // run may end before its answer arrives. A stale `active` here would keep
+    // the manager's queue bypass on and let the runtime's next automatic turn
+    // start with nobody watching. A later `thread/goal/get` corrects it.
+    const paused: GoalState = { ...activeGoal, paused: true };
+    activeGoal = paused;
+    if (sessionId) options.onGoal(sessionId, paused);
+    // Callers that are about to release the connection can await this so the
+    // pause is on disk before the process may be torn down; the others keep
+    // firing it and settle the run without waiting.
+    return connection
+      .request('thread/goal/set', { threadId, origin: 'user', status: 'paused' }, INTERRUPT_TIMEOUT_MS)
+      .then(
+        () => undefined,
+        () => undefined,
+      );
+  };
+
+  /**
+   * Ask the runtime whether a turn is still live. Local flags are only the
+   * events this process happened to observe; `thread/read` is the runtime's
+   * own answer, which closes the window between a goal command's response and
+   * a delayed `turn/started`.
+   */
+  const runtimeTurnLive = async (): Promise<'live' | 'idle' | 'unknown'> => {
+    if (turnStarted || currentTurnId !== null) return 'live';
+    if (!threadId) return 'idle';
+    try {
+      const response = await connection.request<Dict>('thread/read', { threadId }, GOAL_STATUS_TIMEOUT_MS);
+      const status = asString(asObject(asObject(response?.thread)?.status)?.type);
+      // Waiting on approval or input is `active` plus an `activeFlags` entry,
+      // so the status alone says a turn is live.
+      const live = status === 'active';
+      // Record the runtime's answer: abort and the interrupted-completion
+      // filter read the local flag, and a stop taken before `turn/started`
+      // arrives must not release a slot whose turn the runtime just confirmed.
+      if (live) turnStarted = true;
+      return live ? 'live' : 'idle';
+    } catch (error) {
+      if (error instanceof CodexRpcError) {
+        // A runtime that cannot answer predates native goals; keep the local
+        // observation rather than inventing a wait that may never end.
+        log('goal_status_read_unsupported', { error: errorMessage(error) });
+        return 'idle';
+      }
+      // The connection itself failed or the read timed out. Do not stamp the
+      // local flag with an answer we do not have: callers close the connection
+      // on `unknown`, which is the only way to be sure no turn outlives it.
+      log('goal_status_read_failed', { error: errorMessage(error) });
+      return 'unknown';
+    }
+  };
+
+  /**
+   * Settle a run that was stopped while a goal read or command was on the
+   * wire. `hardAbort` kept the thread slot on purpose: the answer may have
+   * left an active goal, and the runtime may have started a turn from it that
+   * this run never observed. Pause the goal, ask the runtime, then settle.
+   * Closing the connection is safe here because the slot is still ours; by the
+   * time it is released, no later run can be using the connection.
+   */
+  const settleGoalAwaitAbort = async (): Promise<void> => {
+    abortAfterGoalAwait = false;
+    goalAwaitSettling = true;
+    try {
+      if (goalLoop) await pauseGoal();
+      if (ended) return;
+      const state = threadId && turnClaimed ? await runtimeTurnLive() : 'idle';
+      if (state !== 'idle') log('run_abort_unconfirmed', { reason: `goal-await-${state}-turn` });
+      finishAbortLocally(state !== 'idle');
+    } finally {
+      goalAwaitSettling = false;
+      // A second stop during the settle may have re-armed the deferral; the
+      // settle just finished it, so nothing is left to call again.
+      abortAfterGoalAwait = false;
+    }
+  };
+
+  /**
+   * End the goal loop only after the runtime confirms no turn is live. If a
+   * turn is still running, drop the loop flag and let its completion settle
+   * the run; releasing the slot now would let the next prompt merge into it.
+   */
+  const endGoalLoop = async (status: 'completed' | 'interrupted'): Promise<void> => {
+    if (ended || goalEnding) return;
+    goalEnding = true;
+    goalLoop = false;
+    try {
+      const state = await runtimeTurnLive();
+      if (ended) return;
+      // A stop landed while the probe was on the wire. `hardAbort` kept the
+      // slot for this answer, so settle it here instead of leaving a live turn
+      // with no sink (the probe may have just confirmed one).
+      if (aborted) {
+        await settleGoalAwaitAbort();
+        return;
+      }
+      if (state === 'live') return;
+      if (state === 'unknown') {
+        // No turn_end will arrive for a goal loop once the last turn settled.
+        // The answer is unknowable, so destroy the connection and settle;
+        // closing is the only way to be sure an unobserved turn cannot outlive
+        // this run.
+        log('goal_end_unconfirmed');
+        finishGoalLoop(status, true);
+        return;
+      }
+      finishGoalLoop(status);
+    } finally {
+      goalEnding = false;
+    }
+  };
+
+  /**
+   * End the run that owns the goal loop. Everything a normal turn end does,
+   * plus dropping the loop flag so no later frame restarts anything.
+   */
+  const finishGoalLoop = (status: 'completed' | 'interrupted', closeConnection = false): void => {
+    if (ended) return;
+    ended = true;
+    finishingTurn = true;
+    goalLoop = false;
+    clearTimers();
+    resolveApprovals(false);
+    settleQuestions();
+    if (threadId && turnClaimed) connection.endTurn(threadId);
+    notifyProcessExit();
+    finalStatus = status;
+    emit({
+      type: 'turn_end',
+      runId,
+      sessionId,
+      durationMs: Date.now() - runStartedAt,
+      ...(lastUsageRaw === null || lastUsageRaw === undefined ? {} : { usage: lastUsageRaw }),
+      ...(status === 'interrupted' ? { aborted: true } : {}),
+    });
+    log('goal_loop_end', { status, connectionClosed: closeConnection });
+    cleanupTemp();
+    if (threadId) {
+      if (closeConnection) {
+        connection.unsubscribe(threadId, sink);
+        void connection.close(status === 'interrupted' ? 'interrupted' : 'closed');
+      } else if (connection.runningTaskCount(threadId) > 0) {
+        connection.startTaskPolling(threadId);
+      } else {
+        connection.unsubscribe(threadId, sink);
+      }
+    }
+  };
+
+  /**
+   * Apply a `/goal` command to the runtime. The answer says whether the goal
+   * is now active, i.e. whether this run must stay alive to own its automatic
+   * turns. Errors propagate: a failed command is a failed run at the start
+   * boundary, and a refused steer for a message sent into a live loop.
+   */
+  const applyGoalCommand = async (command: CodexGoalCommand): Promise<boolean> => {
+    if (!threadId) throw new Error('goal command without a thread');
+    if (command.kind === 'clear') {
+      await connection.request('thread/goal/clear', { threadId, origin: 'user' }, TURN_TIMEOUT_MS);
+      activeGoal = null;
+      goalLoop = false;
+      if (sessionId) options.onGoal(sessionId, null);
+      return false;
+    }
+    const response = await connection.request<Dict>(
+      'thread/goal/set',
+      {
+        threadId,
+        origin: 'user',
+        ...(command.kind === 'set' ? { objective: command.objective } : {}),
+        status: 'active',
+      },
+      TURN_TIMEOUT_MS,
+    );
+    const rawGoal = asObject(response?.goal);
+    const goal = codexGoalState(rawGoal);
+    activeGoal = goal;
+    // Set the loop before notifying: a listener that delivers queued messages
+    // asks the driver to steer them, and that path depends on the loop flag.
+    const active = asString(rawGoal?.status) === 'active';
+    goalLoop = active;
+    if (sessionId && goal) options.onGoal(sessionId, goal);
+    return active;
+  };
+
   const completeTurn = (params: Dict) => {
     if (ended || finishingTurn) return;
     finishingTurn = true;
@@ -727,6 +994,26 @@ export function startCodexRun(options: RunOptions): RunHandle {
       if (sessionId) options.onContext(sessionId, usage);
     }
     const usageRaw = turn.usage ?? lastUsageRaw;
+    // A goal loop outlives one automatic turn. The runtime starts the next
+    // turn itself, so settle this turn without ending the run or releasing
+    // the thread: the sink must stay to answer its approvals and questions.
+    // A failed turn stops the loop instead; leaving the goal active would let
+    // the runtime keep working with nobody watching.
+    if (goalLoop && !interrupted && !failed) {
+      finishingTurn = false;
+      currentTurnId = null;
+      // No turn is in flight in a gap, even though the thread's slot stays
+      // claimed for the loop. A stop here must end the run locally instead of
+      // waiting for an interrupt the runtime has nothing to interrupt.
+      turnStarted = false;
+      if (threadId) void connection.refreshTasks(threadId).catch(() => {});
+      log('goal_turn_complete', { turnStatus: status, durationMs });
+      return;
+    }
+    // The runtime can end a goal turn by itself (interrupted/cancelled). Pause
+    // the goal before settling, or it would keep starting turns after this
+    // run's sink is gone. A user stop has already paused it; this is a no-op.
+    if (goalLoop && (failed || interrupted)) void pauseGoal();
     if (interrupted) finalStatus = 'interrupted';
     else if (failed) {
       finalStatus = 'failed';
@@ -785,8 +1072,33 @@ export function startCodexRun(options: RunOptions): RunHandle {
       case 'thread/name/updated':
         if (sessionId) options.onSessionTitle?.(sessionId);
         return;
+      case 'thread/goal/updated': {
+        const rawGoal = asObject(frame.goal);
+        const status = asString(rawGoal?.status);
+        const goal = codexGoalState(rawGoal);
+        activeGoal = goal;
+        if (sessionId) options.onGoal(sessionId, goal);
+        // The runtime's own lifecycle ends the loop: only `active` keeps
+        // starting automatic turns; `complete`, `paused` and the limited
+        // states do not. With a turn in flight, let its completion settle the
+        // run so the final answer still reaches the transcript.
+        if (goalLoop && status !== 'active') void endGoalLoop('completed');
+        return;
+      }
+      case 'thread/goal/cleared':
+        activeGoal = null;
+        if (sessionId) options.onGoal(sessionId, null);
+        if (goalLoop) void endGoalLoop('completed');
+        return;
       case 'turn/started':
         currentTurnId = turnIdOf(frame) ?? asString(asObject(frame.turn)?.id) ?? currentTurnId;
+        // A goal's automatic turns never pass through this run's `turn/start`,
+        // so the notice is the only proof a turn is live. Abort and the
+        // interrupted-completion filter both read this flag.
+        turnStarted = true;
+        // The runtime starts the next goal turn itself after the previous one
+        // settled; the run is live again without a new `turn_end`.
+        if (goalLoop) finishingTurn = false;
         return;
       case 'thread/reverted': {
         // The response already confirmed the cut for the editing run; the
@@ -814,6 +1126,13 @@ export function startCodexRun(options: RunOptions): RunHandle {
           log('turn_completed_stale', { turnId: frameTurnId ?? undefined });
           return;
         }
+        // A goal loop settles several turns in one run; a repeated completion
+        // frame must not settle the same turn twice.
+        if (frameTurnId && settledTurnIds.has(frameTurnId)) {
+          log('turn_completed_repeated', { turnId: frameTurnId });
+          return;
+        }
+        if (frameTurnId) settledTurnIds.add(frameTurnId);
         completeTurn(frame);
         return;
       }
@@ -924,24 +1243,49 @@ export function startCodexRun(options: RunOptions): RunHandle {
     }
   }
 
-  const turnParams = (input: unknown[]): Dict => {
-    const runtimeEffort = effortForRuntime(effort);
+  const collaborationModeParams = (
+    modePolicy: typeof policy = policy,
+    nextModel: string | undefined = model,
+    nextEffort: string | null | undefined = effort,
+  ): Dict | undefined => {
+    if (nextModel === undefined) return undefined;
     // The runtime's plan mode is sticky for the thread, so every turn states
     // the mode it wants instead of only the plan turns. The settings carry the
     // current model and effort because the mode takes precedence over both.
-    const collaborationMode =
-      model === undefined
-        ? undefined
-        : {
-            mode: policy.plan ? 'plan' : 'default',
-            settings: {
-              model,
-              reasoning_effort: runtimeEffort ?? null,
-              // `null` would inject the built-in marker on every turn; an
-              // empty string keeps the thread's own prompt history untouched.
-              developer_instructions: policy.plan ? null : '',
-            },
-          };
+    return {
+      mode: modePolicy.plan ? 'plan' : 'default',
+      settings: {
+        model: nextModel,
+        // A null here is the only way to clear a thread-level effort: the
+        // top-level `effort: null` on settings/update preserves the old one.
+        reasoning_effort: effortForRuntime(nextEffort) ?? null,
+        // `null` would inject the built-in marker on every turn; an empty
+        // string keeps the thread's own prompt history untouched.
+        developer_instructions: modePolicy.plan ? null : '',
+      },
+    };
+  };
+
+  /**
+   * Make the thread's sticky settings match this run before the runtime starts
+   * the goal's own turns. Those turns are not built by `turnParams`, so the
+   * collaboration mode (plan/default) has to live on the thread; otherwise a
+   * goal set while the UI shows plan runs with the thread's default mode.
+   */
+  const syncGoalThreadSettings = async (): Promise<void> => {
+    try {
+      await connection.request('thread/settings/update', threadSettingsParams(policy), TURN_TIMEOUT_MS);
+      log('goal_settings_synced');
+    } catch (error) {
+      // An older runtime without the method still runs the goal; the mode is
+      // then whatever the thread already had. The run itself is not refused.
+      log('goal_settings_sync_failed', { error: errorMessage(error) });
+    }
+  };
+
+  const turnParams = (input: unknown[]): Dict => {
+    const runtimeEffort = effortForRuntime(effort);
+    const collaborationMode = collaborationModeParams();
     return {
       threadId,
       input,
@@ -952,6 +1296,32 @@ export function startCodexRun(options: RunOptions): RunHandle {
       ...(runtimeEffort ? { effort: runtimeEffort } : {}),
       ...(collaborationMode ? { collaborationMode } : {}),
       clientUserMessageId: options.turnUuid,
+    };
+  };
+
+  /**
+   * The same policy a `turn/start` would carry, for
+   * `thread/settings/update`. The goal loop's later turns are started by the
+   * runtime, so a live change has to reach the thread itself. `overrides`
+   * lets a caller describe the value it is about to apply; an explicit
+   * `effort: null` still travels through the collaboration mode, which is
+   * what clears a thread-level effort.
+   */
+  const threadSettingsParams = (
+    modePolicy: typeof policy,
+    overrides: { model?: string; effort?: string | null } = {},
+  ): Dict => {
+    const nextModel = overrides.model ?? model;
+    const nextEffort = overrides.effort === undefined ? effort : overrides.effort;
+    const runtimeEffort = effortForRuntime(nextEffort);
+    const collaborationMode = collaborationModeParams(modePolicy, nextModel, nextEffort);
+    return {
+      threadId,
+      approvalPolicy: modePolicy.approvalPolicy,
+      sandboxPolicy: modePolicy.sandboxPolicy,
+      ...(nextModel ? { model: nextModel } : {}),
+      ...(runtimeEffort ? { effort: runtimeEffort } : {}),
+      ...(collaborationMode ? { collaborationMode } : {}),
     };
   };
 
@@ -985,10 +1355,139 @@ export function startCodexRun(options: RunOptions): RunHandle {
     parts?: InputPart[];
   }): Promise<string | null> => {
     // Compaction is its own RPC and cuts whatever turn is open, so it cannot
-    // ride `turn/steer`. Null tells the manager to queue it; the next run
-    // compacts once this turn has ended.
-    if (isCompactCommand(input.text)) return null;
-    if (ended || !threadId || !currentTurnId || !connection.hasActiveTurn(threadId)) return null;
+    // ride `turn/steer`. Without a goal loop, null tells the manager to queue
+    // it; the next run compacts once this turn has ended. A goal loop never
+    // ends on its own, so the queue would never run there: compact in the gap,
+    // and refuse while a turn is in flight so the message cannot be stranded.
+    if (isCompactCommand(input.text)) {
+      if (!goalLoop) return null;
+      if (startupPending) return null;
+      if (turnStarted || currentTurnId !== null) {
+        throw new CodedError('goal_compact_busy', '目标运行中，请等当前回合结束后再压缩');
+      }
+      try {
+        turnStarted = true;
+        await connection.request('thread/compact/start', { threadId }, TURN_TIMEOUT_MS);
+        return input.uuid;
+      } catch (error) {
+        log('goal_compact_failed', { error: errorMessage(error) });
+        if (!(error instanceof CodexRpcError)) {
+          turnStarted = false;
+          await pauseGoal();
+          finishGoalLoop('interrupted', true);
+        } else {
+          turnStarted = false;
+          await pauseGoal();
+          await endGoalLoop('interrupted');
+        }
+        return null;
+      }
+    }
+    if (ended || !threadId) return null;
+    if (startupPending) return null;
+    // `/goal` is a runtime mutation, not prompt text. While the goal loop owns
+    // the run there is no new run to apply it, so it is translated here; the
+    // manager would otherwise deliver it to the model as ordinary words.
+    const goalCommand = parseCodexGoalCommand(input.text);
+    if (goalCommand) {
+      let applied = true;
+      goalAwaitPending += 1;
+      try {
+        // The runtime starts the loop's turns itself, so the mode and policy
+        // have to be on the thread before a resumed or replaced goal runs.
+        if (goalCommand.kind !== 'clear') await syncGoalThreadSettings();
+        await applyGoalCommand(goalCommand);
+      } catch (error) {
+        applied = false;
+        log('goal_command_failed', { action: goalCommand.kind, error: errorMessage(error) });
+      } finally {
+        goalAwaitPending -= 1;
+      }
+      // The command's await is another stop window. If the stop landed in a
+      // goal gap, the abort kept the slot for this answer: pause the goal the
+      // command set and settle with the runtime's own state. With a known
+      // turn, interrupt owns the completion and only the pause is due here.
+      if (aborted || ended) {
+        if (abortAfterGoalAwait) await settleGoalAwaitAbort();
+        else if (goalLoop) await pauseGoal();
+        return null;
+      }
+      if (!applied) {
+        // The message is a runtime mutation and it did not land. Leaving the
+        // loop running would queue it behind a `turn_end` that never comes, so
+        // pause the goal and end this run; the manager's queue then starts a
+        // fresh run that retries the command and can surface its failure.
+        await pauseGoal();
+        await endGoalLoop('interrupted');
+        return null;
+      }
+      log('goal_applied', { action: goalCommand.kind, source: 'steer' });
+      // Between automatic turns nothing else settles the run; a cleared or
+      // paused goal ends it here. With a turn in flight, its completion ends
+      // the run because the loop flag is already off.
+      if (!goalLoop) await endGoalLoop('completed');
+      // Tell the manager the command landed so it is not queued behind a
+      // `turn_end` that only comes when the goal stops. With no turn in
+      // flight the run may already be settled; the returned id is then only
+      // the client's own message id.
+      return currentTurnId ?? input.uuid;
+    }
+    // Between a goal's automatic turns there is no turn to steer into. The
+    // reader's message opens one; the goal keeps running after it. A turn
+    // already starting (or a compact or goal command on the wire) holds the
+    // gap: a second follow-up must queue instead of sending another
+    // `turn/start`. Claim `turnStarted` synchronously before any await so two
+    // interjections arriving in the same tick cannot both open a turn.
+    if (goalLoop && !currentTurnId && !turnStarted && goalAwaitPending === 0 && !goalEnding) {
+      turnStarted = true;
+      try {
+        const referenceContext = options.referenceContext
+          ? await options.referenceContext(input.text, options.sessionId ?? null).catch(() => null)
+          : null;
+        // A stop can land while the reference read is on the wire. `hardAbort`
+        // then saw a turn start pending (we claimed `turnStarted` above) and
+        // settled by closing the connection; starting a turn now would open
+        // one nobody observes.
+        if (aborted || ended) return null;
+        const started = await connection.request<Dict>(
+          'turn/start',
+          {
+            ...turnParams(buildInput(input.text, input.images, input.parts, referenceContext)),
+            // The turn belongs to this message, not to the run's first prompt;
+            // the read side aliases turns by this client id.
+            clientUserMessageId: input.uuid,
+          },
+          TURN_TIMEOUT_MS,
+        );
+        const startedTurnId = turnIdOf(started) ?? asString(asObject(started?.turn)?.id);
+        if (startedTurnId) currentTurnId = startedTurnId;
+        finishingTurn = false;
+        // The turn is on the wire even when the answer omitted its id (an
+        // older runtime): reporting null would make the manager queue the same
+        // message again. The client's own id is the turn id the live view uses
+        // until `turn/started` names the runtime turn.
+        return startedTurnId ?? input.uuid;
+      } catch (error) {
+        log('goal_follow_up_failed', { error: errorMessage(error) });
+        if (aborted || ended) return null;
+        // The message did not land. A runtime rejection is definitive (no turn
+        // exists); a timeout may have started one. Either way the loop cannot
+        // keep waiting for a turn that may never come: pause the goal and end
+        // the run so the queued message gets a turn_end and a fresh run.
+        if (error instanceof CodexRpcError) {
+          turnStarted = false;
+          await pauseGoal();
+          await endGoalLoop('interrupted');
+        } else {
+          // Unknown: destroy the connection so an unobserved turn cannot
+          // outlive this run, then settle.
+          await pauseGoal();
+          finishGoalLoop('interrupted', true);
+        }
+        return null;
+      }
+    }
+    if (!currentTurnId || !connection.hasActiveTurn(threadId)) return null;
     // `turn/steer` answers over the wire. Awaiting the answer is what makes
     // the message real: a refused steer (the turn just ended, the id moved,
     // or the runtime predates the method) must come back as null so the
@@ -998,6 +1497,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       const referenceContext = options.referenceContext
         ? await options.referenceContext(input.text, options.sessionId ?? null).catch(() => null)
         : null;
+      if (aborted || ended) return null;
       const response = await connection.request<Dict>('turn/steer', {
         threadId,
         expectedTurnId: expected,
@@ -1054,13 +1554,51 @@ export function startCodexRun(options: RunOptions): RunHandle {
    * runtime confirms, or rebuild the connection when it does not answer.
    */
   const hardAbort = () => {
-    if (ended) return;
+    if (ended || gapAbortPending) return;
     aborted = true;
+    // Stop the automatic continuation before ending the run. The turn itself,
+    // when one is in flight, is interrupted below like any other turn.
+    const goalTurn = goalLoop && currentTurnId !== null;
+    // Between automatic turns the runtime may already have started the next
+    // one, while `turn/started` is still in flight. Local flags cannot tell,
+    // so a gap stop asks the runtime before releasing the slot.
+    const goalGap = goalLoop && currentTurnId === null && !turnStarted;
+    // A goal read or command is about to answer, or its stop is already being
+    // settled, and may leave an active goal behind. Keep the slot; that caller
+    // pauses the goal and settles this run.
+    // `goalEnding` is another read that may leave a turn running: the loop has
+    // already dropped `goalLoop`, so the gap test above is false while its
+    // `thread/read` is on the wire. Deferring to that caller keeps the slot
+    // until the runtime has answered.
+    const goalAwaitInFlight = goalAwaitPending > 0 || goalAwaitSettling || goalEnding;
+    void pauseGoal();
     clearTimers();
     resolveApprovals(false);
     settleQuestions();
-    const turnInFlight = Boolean(threadId && turnClaimed && turnStarted && connection.hasActiveTurn(threadId));
+    const turnInFlight =
+      goalTurn || Boolean(threadId && turnClaimed && turnStarted && connection.hasActiveTurn(threadId));
     if (!turnInFlight) {
+      if (goalAwaitInFlight && threadId && turnClaimed) {
+        abortAfterGoalAwait = true;
+        return;
+      }
+      if (goalGap && threadId && turnClaimed) {
+        gapAbortPending = true;
+        void (async () => {
+          const state = await runtimeTurnLive();
+          if (ended) return;
+          if (state !== 'idle') {
+            // The runtime named a live turn we cannot target, or could not
+            // answer at all. Closing the connection is the only way to be sure
+            // it cannot swallow the next prompt.
+            log('run_abort_unconfirmed', { reason: `runtime-${state}-turn` });
+            finishAbortLocally(true);
+            return;
+          }
+          finishAbortLocally(false);
+        })();
+        return;
+      }
       finishAbortLocally(false);
       return;
     }
@@ -1090,6 +1628,9 @@ export function startCodexRun(options: RunOptions): RunHandle {
       return;
     }
     aborted = true;
+    // Stopping the run stops the loop with it; an active goal would otherwise
+    // let the runtime start turns after this run's sink is gone.
+    void pauseGoal();
     // A question card is not an approval: the cut turn means the runtime must
     // get an answer now instead of waiting for a click that will not come.
     settleQuestions();
@@ -1135,17 +1676,43 @@ export function startCodexRun(options: RunOptions): RunHandle {
     tasks: taskSource,
     steer,
     setPermissionMode: async (next) => {
+      const nextPolicy = policyForMode(next);
       // Approval policy is fixed when a turn starts; a mode change made while
-      // this run is live applies to the next turn, not retroactively.
+      // this run is live applies to the next turn, not retroactively. In a
+      // goal loop the next turns are started by the runtime, which reads the
+      // thread's own settings instead of this run's turn params: write the
+      // change there first, or the UI would report a mode the automatic turns
+      // never see. A failed write leaves the old mode in place.
+      if (goalLoop && threadId) {
+        await connection.request('thread/settings/update', threadSettingsParams(nextPolicy), TURN_TIMEOUT_MS);
+      }
       permissionMode = next;
-      policy = policyForMode(next);
-      log('mode_change', { mode: next, appliesTo: 'next-turn' });
+      policy = nextPolicy;
+      log('mode_change', { mode: next, appliesTo: goalLoop ? 'runtime-turns' : 'next-turn' });
     },
     setModel: async (next) => {
+      // Same rule as the permission switch: a goal loop's next turns are
+      // started by the runtime and read the thread's own model.
+      if (goalLoop && threadId) {
+        await connection.request(
+          'thread/settings/update',
+          threadSettingsParams(policy, { model: next }),
+          TURN_TIMEOUT_MS,
+        );
+      }
       model = next;
-      log('model_change', { appliesTo: 'next-turn' });
+      log('model_change', { appliesTo: goalLoop ? 'runtime-turns' : 'next-turn' });
     },
     setEffort: async (next) => {
+      // A null selects the model's default; only the collaboration mode can
+      // clear a thread-level effort, so it is always included here.
+      if (goalLoop && threadId) {
+        await connection.request(
+          'thread/settings/update',
+          threadSettingsParams(policy, { effort: next }),
+          TURN_TIMEOUT_MS,
+        );
+      }
       effort = next;
       return next;
     },
@@ -1257,6 +1824,42 @@ export function startCodexRun(options: RunOptions): RunHandle {
       });
       announceSession(reportedModel);
       void refreshModels();
+      // The goal lives in the runtime, not the rollout: read it back after the
+      // thread loads so a reconnect shows the bar before the next turn ends.
+      // An older runtime without the method answers METHOD_NOT_FOUND; goals
+      // are then simply unavailable, not an error on an ordinary prompt.
+      try {
+        goalAwaitPending += 1;
+        try {
+          const goalResponse = await connection.request<Dict>(
+            'thread/goal/get',
+            { threadId: nextThreadId },
+            THREAD_TIMEOUT_MS,
+          );
+          const rawGoal = asObject(goalResponse?.goal);
+          const goal = codexGoalState(rawGoal);
+          activeGoal = goal;
+          // Only `active` keeps starting turns on its own. A paused or blocked
+          // goal stays visible but must not hold an ordinary run open.
+          if (asString(rawGoal?.status) === 'active') goalLoop = true;
+          if (sessionId) options.onGoal(sessionId, goal);
+        } finally {
+          goalAwaitPending -= 1;
+        }
+      } catch {
+        /* optional capability */
+      }
+      // The read is one more await in the start sequence: a stop can land while
+      // it is on the wire. If the abort deferred its settlement for this
+      // answer, the slot is still ours: pause the goal it may have left active
+      // and confirm with the runtime before dropping the sink. Returning
+      // otherwise would let it keep starting turns with nobody watching, or
+      // start a prompt turn unseen.
+      if (aborted || ended) {
+        if (abortAfterGoalAwait) await settleGoalAwaitAbort();
+        else if (goalLoop) await pauseGoal();
+        return;
+      }
       // Background terminals carry over from the previous turn: publish the
       // level the connection already knows before polling again.
       if (connection.tasks(nextThreadId).length > 0) emitTasks();
@@ -1271,8 +1874,67 @@ export function startCodexRun(options: RunOptions): RunHandle {
         if (aborted || ended) return;
       }
 
+      // `/goal` is a native goal mutation, not a prompt. A set or resume keeps
+      // this run as the goal's loop; the runtime starts the automatic turns
+      // itself and the sink above answers their approvals and questions.
+      const goalCommand = parseCodexGoalCommand(options.text);
+      if (goalCommand) {
+        enterPhase('turn');
+        // The runtime will start this goal's turns itself; put the mode and
+        // policy on the thread before it does. Clearing has nothing to run.
+        if (goalCommand.kind !== 'clear') {
+          await syncGoalThreadSettings();
+          if (aborted || ended) {
+            if (abortAfterGoalAwait) await settleGoalAwaitAbort();
+            else if (goalLoop) await pauseGoal();
+            return;
+          }
+        }
+        const goalStartedAt = Date.now();
+        // This branch never sends a prompt turn of its own; a queued message
+        // delivered from the goal update below is the run's only turn.
+        startupPending = false;
+        let active = false;
+        let goalError: unknown;
+        goalAwaitPending += 1;
+        try {
+          active = await applyGoalCommand(goalCommand);
+        } catch (error) {
+          goalError = error;
+        } finally {
+          goalAwaitPending -= 1;
+        }
+        if (goalError === undefined) {
+          log('goal_applied', {
+            action: goalCommand.kind,
+            durationMs: Date.now() - goalStartedAt,
+            source: 'run',
+          });
+        }
+        // A stop can land while the command is on the wire. The abort keeps
+        // the slot for this answer: pause the goal the command may have left
+        // active and confirm with the runtime before releasing, instead of
+        // returning with automatic turns that have nobody watching. A failure
+        // while stopped is moot; the settle above owns the outcome.
+        if (aborted || ended) {
+          if (abortAfterGoalAwait) await settleGoalAwaitAbort();
+          else if (goalLoop) await pauseGoal();
+          return;
+        }
+        if (goalError !== undefined) throw goalError;
+        if (active) {
+          // The runtime owns the next turns from here. Keep the thread slot
+          // and the sink: releasing either would leave its automatic turns
+          // running with nobody to show or approve them.
+          return;
+        }
+        await endGoalLoop('completed');
+        return;
+      }
+
       enterPhase('turn');
       const turnRequestedAt = Date.now();
+      startupPending = false;
       turnStarted = true;
       if (isCompactCommand(options.text)) {
         // The runtime starts a compaction turn of its own and reports it as
@@ -1300,6 +1962,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
       if (ended) return;
       ended = true;
       finishingTurn = true;
+      // A goal read back as active before this turn failed would keep starting
+      // runtime turns with no sink once the thread idles. Pause it while the
+      // connection is still up; waiting for the answer is what makes the pause
+      // durable before the teardown below may close the process.
+      await pauseGoal();
       clearTimers();
       resolveApprovals(false);
       settleQuestions();

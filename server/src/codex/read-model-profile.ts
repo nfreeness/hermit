@@ -10,4 +10,7 @@ export const CODEX_READ_MODEL: ReadModelProfile = {
   title: { source: 'first-user-message' },
   externalSessions: false,
   resume: 'adapter',
+  // The rollout keeps whole turns, not a message chain, so a message-level
+  // fork names the runtime's turn id.
+  forkCut: 'turnId',
 };

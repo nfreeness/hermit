@@ -2,17 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { CommandInfo, LowerInputRequest, SkillRef } from '@hermit/protocol';
 import { formatSessionReferenceMention } from '@hermit/protocol/session-reference';
-import { lowerComposerInput } from './input.js';
+import { localCommandName, lowerComposerInput } from './input.js';
 import { registerHarness, runtimeInfoFor } from './registry.js';
 
 function declare(
   backend: 'claude-code' | 'codex' | 'test-runtime',
   features: string[],
   input: LowerInputRequest['runtime']['input'],
+  goalControl?: 'slash' | 'native',
 ): void {
   registerHarness({
     backend,
     features,
+    ...(goalControl ? { goalControl } : {}),
     builtinPrompts: [{ id: 'none', kind: 'none' }],
     input,
     availability: () => ({ available: true }),
@@ -41,7 +43,7 @@ const claudeInput = {
   session: { injection: 'prompt-context' as const, channel: 'UserPromptSubmit' },
 };
 
-declare('codex', ['compact'], codexInput);
+declare('codex', ['compact'], codexInput, 'native');
 declare('claude-code', ['compact', 'goal'], claudeInput);
 
 const skills: SkillRef[] = [
@@ -140,6 +142,28 @@ test('a file token ends where the shared grammar ends', () => {
 test('a command the runtime cannot execute is reported, not sent as text', () => {
   const result = lower('codex', '/goal 测试通过');
   assert.equal(result.unsupported?.code, 'goal_unsupported');
+});
+
+test('a bare native goal command is refused before it reaches the model', () => {
+  // The runtime's goal setter needs a condition. Without this guard the text
+  // would reach the model as an ordinary prompt while the live echo is hidden,
+  // so the command would look like it was accepted and do nothing.
+  declare('codex', ['compact', 'goal'], codexInput, 'native');
+  assert.equal(lower('codex', '/goal').unsupported?.code, 'goal_condition_missing');
+  assert.equal(lower('codex', '/goal   ').unsupported?.code, 'goal_condition_missing');
+  assert.equal(lower('codex', '/goal resume').unsupported, undefined);
+  assert.equal(lower('codex', '/goal 修复登录').unsupported, undefined);
+  // Claude Code reads `/goal` itself; a bare one is the CLI's to interpret.
+  assert.equal(lower('claude-code', '/goal').unsupported, undefined);
+});
+
+test('only a real local command is recognized by name', () => {
+  assert.equal(localCommandName('/goal 修复登录'), 'goal');
+  assert.equal(localCommandName('  /compact 保留公开接口'), 'compact');
+  assert.equal(localCommandName('/goal'), 'goal');
+  assert.equal(localCommandName('/goals'), null);
+  assert.equal(localCommandName('/humanizer 看看'), null);
+  assert.equal(localCommandName('请 /goal 修复'), null);
 });
 
 test('client parts are trusted but still checked against the inventory', () => {

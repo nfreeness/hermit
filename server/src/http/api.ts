@@ -1726,6 +1726,36 @@ export function apiRouter(deps: ApiDeps): Router {
   });
 
   /**
+   * The runtime's current goal. A goal outlives the run that set it but not
+   * the window that watched its events, so a refreshed page has to ask the
+   * runtime; the rollout only records the snapshots the runtime wrote into the
+   * conversation. `thread/goal/get` is a plain read, safe while another
+   * process owns the thread, and a missing runtime or an old server simply
+   * means no bar — never a failed page.
+   */
+  router.get(
+    '/sessions/:id/goal',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      if (!sessionKnown(req.params.id)) {
+        return sendError(res, 404, 'session_missing', 'session not found');
+      }
+      const harness = harnessForBackend(backendOfSession(req.params.id) ?? 'claude-code');
+      // The harness declares whether it keeps a goal outside the conversation.
+      // A read failure is not an empty goal: the client must keep the bar it
+      // has instead of overwriting it with a null it cannot retry.
+      if (harness?.goalControl !== 'native' || !harness.readGoal) {
+        return res.json({ goal: null, native: false });
+      }
+      try {
+        res.json({ goal: await harness.readGoal(req.params.id), native: true });
+      } catch (error) {
+        console.warn('[goal] 读取运行时目标失败:', errorMessage(error));
+        sendError(res, 502, 'internal_error', 'could not read the runtime goal');
+      }
+    }),
+  );
+
+  /**
    * The raw row behind one internal event, read by the physical line number the
    * parser stamped. The client asks for it when the reader opens the
    * disclosure, so a transcript's bookkeeping rows never ride along with the

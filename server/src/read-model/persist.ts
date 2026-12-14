@@ -26,7 +26,11 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 // 7: a session records its backend. A v6 projection cannot say which parser
 // owns a file, and guessing would mis-read one backend's transcript with
 // another's rules.
-export const READ_MODEL_VERSION = 7;
+// 8: a Codex goal counts as user intent. A v7 projection hid goal-first
+// sessions (no user message) and gave them no title.
+// 9: a completed Codex goal is published with the summary and becomes a
+// completion notice in its turn. A v8 projection had neither.
+export const READ_MODEL_VERSION = 9;
 export const READ_MODEL_FILE = path.join(STATE_DIR, 'read-model.json');
 
 interface PersistedSession {
@@ -38,7 +42,7 @@ interface PersistedSession {
 }
 
 interface PersistedReadModel {
-  version: 7;
+  version: 9;
   builtAt: string;
   discoveredPaths: string[];
   sessions: Record<string, PersistedSession>;
@@ -212,7 +216,7 @@ export function buildPersisted(snapshot: ReadModelSnapshot): PersistedReadModel 
     if (session.units) units[id] = session.units;
   }
   return {
-    version: 7,
+    version: 9,
     builtAt: new Date().toISOString(),
     discoveredPaths: [...discovered],
     sessions,

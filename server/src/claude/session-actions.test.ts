@@ -187,6 +187,31 @@ test('Codex 从一条回复分叉时把条目解析成回合', async () => {
   );
 });
 
+test('Codex 的消息级分叉也接受回合 id', async () => {
+  const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+  const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+    calls.push(request);
+    if (request.method === 'thread/fork') return { thread: { id: 'codex-fork' } };
+    return {};
+  };
+
+  // The client's fork point is the row's turn id, resolved to the native one.
+  await forkSessionAction('codex-session', { upToMessageId: 'turn-9' }, prompts, { codexRequest });
+  assert.deepEqual(calls[0], {
+    method: 'thread/fork',
+    params: { threadId: 'codex-session', lastTurnId: 'turn-native-9' },
+    cwd: '/work/codex',
+  });
+
+  // A turn without a native id keeps the UI id, as the item path does.
+  await forkSessionAction('codex-session', { upToMessageId: 'turn-10' }, prompts, { codexRequest });
+  assert.deepEqual(calls[2], {
+    method: 'thread/fork',
+    params: { threadId: 'codex-session', lastTurnId: 'turn-10' },
+    cwd: '/work/codex',
+  });
+});
+
 test('Codex 分叉失败原样上抛，不写标题', async () => {
   const calls: string[] = [];
   const codexRequest = async (request: { method: string }) => {

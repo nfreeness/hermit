@@ -1,3 +1,4 @@
+import type { GoalState } from '@hermit/protocol';
 import {
   acquireExecutionConnection,
   aliasExecutionConnection,
@@ -5,6 +6,7 @@ import {
   type CodexConnection,
 } from '../connection.js';
 import { asObject, asString } from '../../json-guards.js';
+import { codexGoalState } from '../goal-state.js';
 
 /**
  * Session operations that the runtime only exposes over its own RPC.
@@ -121,7 +123,20 @@ export const runCodexSequence: CodexSequenceRunner = async (calls) => {
   return results;
 };
 
-/** Run several reads on one connection; results follow the request order. */
+/**
+ * `thread/goal/get`. A plain read: it neither loads the thread into the
+ * calling process nor takes its writer lock, so it answers for an idle session
+ * and for one another process is driving (verified against codex 0.172.0).
+ * The shared operations connection is enough; opening a conversation must not
+ * spawn a per-session execution process just to draw the goal bar.
+ */
+export async function readCodexGoal(threadId: string): Promise<GoalState | null> {
+  return withCodexAppServer('', async (connection) => {
+    const response = await connection.request('thread/goal/get', { threadId }, REQUEST_TIMEOUT_MS);
+    return codexGoalState(asObject(response)?.goal);
+  });
+}
+
 /** `thread/name/set`; the thread id is Hermit's session id. */
 export async function renameCodexThread(
   threadId: string,

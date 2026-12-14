@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { codexGoalState } from '../goal-state.js';
 
 /**
  * A Codex approval is answered by an app-server that lives for one turn. There
@@ -11,9 +12,14 @@ import test from 'node:test';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-approval-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { codexAnswers, codexApprovalCard, codexQuestions, isCompactCommand, questionAutoResolutionMs } = await import(
-  './runner.js'
-);
+const {
+  codexAnswers,
+  codexApprovalCard,
+  codexQuestions,
+  isCompactCommand,
+  parseCodexGoalCommand,
+  questionAutoResolutionMs,
+} = await import('./runner.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -110,4 +116,74 @@ test('only the compact command becomes thread/compact/start', () => {
   assert.equal(isCompactCommand('/compaction'), false);
   assert.equal(isCompactCommand('please /compact'), false);
   assert.equal(isCompactCommand(''), false);
+});
+
+test('/goal becomes the runtime goal mutation', () => {
+  assert.deepEqual(parseCodexGoalCommand('/goal 修复登录问题'), { kind: 'set', objective: '修复登录问题' });
+  assert.deepEqual(parseCodexGoalCommand('  /goal   发布 0.3  '), { kind: 'set', objective: '发布 0.3' });
+  assert.deepEqual(parseCodexGoalCommand('/goal clear'), { kind: 'clear' });
+  assert.deepEqual(parseCodexGoalCommand('/goal CLEAR'), { kind: 'clear' });
+  assert.deepEqual(parseCodexGoalCommand('/goal resume'), { kind: 'resume' });
+  assert.deepEqual(parseCodexGoalCommand('/goal continue'), { kind: 'resume' });
+  // No objective and no clear is not a mutation; it stays an ordinary send.
+  assert.equal(parseCodexGoalCommand('/goal'), null);
+  assert.equal(parseCodexGoalCommand('/goal   '), null);
+  assert.equal(parseCodexGoalCommand('/goals'), null);
+  assert.equal(parseCodexGoalCommand('please /goal x'), null);
+});
+
+test('a runtime goal maps into Hermit goal state', () => {
+  const state = codexGoalState({
+    objective: '发布 beta',
+    status: 'active',
+    createdAt: 1_700_000_000,
+    tokensUsed: 1234,
+    timeUsedSeconds: 42,
+  });
+  assert.deepEqual(state, {
+    condition: '发布 beta',
+    active: true,
+    setAt: 1_700_000_000_000,
+    tokens: 1234,
+    durationMs: 42_000,
+  });
+
+  // The bar's clock must follow the runtime's own active time, not wall time
+  // since creation: a goal paused for a while still reports only the seconds
+  // it ran. `updatedAt - timeUsedSeconds` is the instant that clock was zero.
+  assert.deepEqual(
+    codexGoalState({
+      objective: '发布 beta',
+      status: 'active',
+      createdAt: 1_700_000_000,
+      updatedAt: 1_700_000_500,
+      timeUsedSeconds: 100,
+    }),
+    {
+      condition: '发布 beta',
+      active: true,
+      setAt: 1_700_000_400_000,
+      durationMs: 100_000,
+    },
+  );
+
+  // `complete` is the runtime's own end state; the bar drops out.
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'complete' }), {
+    condition: '发布 beta',
+    active: false,
+    met: true,
+  });
+
+  // Paused / blocked / limited keep the condition but start no turns, so the
+  // bar can offer a resume while the queue keeps its ordinary semantics.
+  for (const status of ['paused', 'blocked', 'usageLimited', 'budgetLimited']) {
+    assert.deepEqual(codexGoalState({ objective: '发布 beta', status }), {
+      condition: '发布 beta',
+      active: true,
+      paused: true,
+    });
+  }
+
+  assert.equal(codexGoalState(null), null);
+  assert.equal(codexGoalState({ status: 'active' }), null);
 });

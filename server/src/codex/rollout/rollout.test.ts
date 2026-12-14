@@ -13,6 +13,7 @@ import { codexRead } from './transcript.js';
 import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
 import { parseRolloutFileName } from './io.js';
 import { parseCodexForIndex } from './parse.js';
+import { readCodexRollout } from './view.js';
 import { sessionIdFromRolloutFile } from '../watch.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-rollout-'));
@@ -162,6 +163,200 @@ test('the index parse derives the summary from item_completed rows', async () =>
   assert.equal(result.pulse.lastTurnEnd?.at, T8);
   assert.equal(result.pulse.lastTurnEnd?.durationMs, 1234);
   assert.equal(result.pulse.lastTurnEnd?.hadContent, true);
+});
+
+test('a goal-first rollout takes its title from the goal and stays listable', async () => {
+  // Setting a goal starts the work without writing a user message. The
+  // internal context row and the goal event are the only evidence of what the
+  // reader asked for; the sidebar must still list the session with that title.
+  const context =
+    '<codex_internal_context source="user_goal">\nUser set the goal: "运行200秒的ping"\nUser set goal status: "active".\n</codex_internal_context>';
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    {
+      timestamp: T1,
+      type: 'response_item',
+      payload: { type: 'message', id: 'msg-goal', role: 'user', content: [{ type: 'input_text', text: context }] },
+    },
+    {
+      timestamp: T1,
+      type: 'event_msg',
+      payload: {
+        type: 'thread_goal_updated',
+        turn_id: 'turn-1',
+        goal: { objective: '运行200秒的ping', status: 'active' },
+      },
+    },
+    turnContext(),
+    taskStarted(),
+    completed(agentMessage, T3),
+    taskComplete(),
+  ]);
+
+  const result = await parseCodexForIndex(file, id, false);
+  assert.ok(result);
+  assert.equal(result.summary.title, '运行200秒的ping');
+  assert.equal(result.substantive, true);
+  // Only a completed goal is a durable transcript fact; an active one stays
+  // live state and is re-read from the runtime on the next run.
+  assert.equal(result.summary.goal, undefined);
+
+  const detail = readCodexRollout(file, id);
+  assert.ok(detail);
+  assert.equal(detail.summary.title, '运行200秒的ping');
+  // The goal context is internal: it is not rendered as a user bubble.
+  assert.equal(detail.items.filter((item) => item.kind === 'user').length, 0);
+});
+
+test('a completed goal is published with the summary', async () => {
+  // The model completes a goal through `tools.update_goal`; its result is the
+  // goal object and is the only durable record of the completion. The
+  // transcript rebuilds its achieved footer from this.
+  const context =
+    '<codex_internal_context source="user_goal">\nUser set the goal: "运行200秒的ping"\nUser set goal status: "active".\n</codex_internal_context>';
+  const goalResult = JSON.stringify({
+    goal: {
+      threadId: 'thread-goal',
+      objective: '运行200秒的ping',
+      status: 'complete',
+      tokensUsed: 37149,
+      timeUsedSeconds: 334,
+      createdAt: 1796608437,
+      updatedAt: 1796608829,
+    },
+    remainingTokens: null,
+  });
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    {
+      timestamp: T1,
+      type: 'response_item',
+      payload: { type: 'message', id: 'msg-goal', role: 'user', content: [{ type: 'input_text', text: context }] },
+    },
+    {
+      timestamp: T1,
+      type: 'event_msg',
+      payload: {
+        type: 'thread_goal_updated',
+        goal: { objective: '运行200秒的ping', status: 'active', timeUsedSeconds: 0, createdAt: 1796608437 },
+      },
+    },
+    turnContext(),
+    taskStarted(),
+    completed(agentMessage, T3),
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'custom_tool_call_output',
+        call_id: 'call-goal',
+        output: [
+          { type: 'input_text', text: 'Script completed\nWall time 0.1 seconds\nOutput:\n' },
+          { type: 'input_text', text: goalResult },
+        ],
+      },
+    },
+    // The model keeps talking after the goal tool returned; the completion
+    // notice must not split that answer in two.
+    completed({ type: 'AgentMessage', id: 'item-final', text: '已完成目标，汇总如下。' }, T3),
+    taskComplete(),
+  ]);
+
+  const result = await parseCodexForIndex(file, id, false);
+  assert.ok(result);
+  assert.deepEqual(result.summary.goal, {
+    condition: '运行200秒的ping',
+    active: false,
+    met: true,
+    // The runtime's own clock: updatedAt (1796608829) minus 334s used.
+    setAt: 1796608495000,
+    tokens: 37149,
+    durationMs: 334000,
+  });
+
+  const detail = readCodexRollout(file, id);
+  assert.ok(detail);
+  assert.deepEqual(detail.summary.goal, result.summary.goal);
+  // The completion is a transcript fact inside the turn that was running when
+  // the runtime recorded it, but it is that turn's outcome: it sits after the
+  // turn's last message instead of splitting the reply where the tool ran.
+  const notice = detail.items.find((item) => item.kind === 'notice');
+  assert.ok(notice);
+  assert.equal(notice.turnId, 'turn-1');
+  assert.equal(notice.code, 'goal_met');
+  assert.equal(notice.level, 'success');
+  assert.equal(notice.detail, '运行200秒的ping');
+  assert.equal(detail.items.at(-1), notice);
+});
+
+test('a command that completes after its turn ended joins the live turn', async () => {
+  // A long-running command started in the interrupted goal turn reports when
+  // it finishes, during the resumed turn, but keeps the old turn_id. Rendering
+  // it under the closed turn would show that turn's "已取消" header a second
+  // time in the middle of the transcript.
+  const command = {
+    type: 'CommandExecution',
+    id: 'item-cmd',
+    command: 'ping -c 200 -i 1 8.8.8.8',
+    status: 'completed',
+    aggregatedOutput: 'ok',
+    exitCode: 0,
+  };
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed(agentMessage, T2),
+    {
+      timestamp: T2,
+      type: 'event_msg',
+      payload: { type: 'turn_aborted', turn_id: 'turn-1', reason: 'interrupted', duration_ms: 197973 },
+    },
+    {
+      timestamp: T2,
+      type: 'event_msg',
+      payload: { type: 'task_started', turn_id: 'turn-2', started_at: 1767323047 },
+    },
+    completed({ type: 'AgentMessage', id: 'item-agent-2', text: '继续检查' }, T2, 'turn-2'),
+    completed(command, T3, 'turn-1'),
+    completed({ type: 'AgentMessage', id: 'item-agent-3', text: '统计完成' }, T3, 'turn-2'),
+    {
+      timestamp: T3,
+      type: 'event_msg',
+      payload: { type: 'task_complete', turn_id: 'turn-2', duration_ms: 143902 },
+    },
+  ]);
+
+  const detail = readCodexRollout(file, id);
+  assert.ok(detail);
+  const tool = detail.items.find(
+    (item) => item.kind === 'assistant' && item.blocks.some((block) => block.kind === 'tool'),
+  );
+  assert.ok(tool);
+  assert.equal(tool.turnId, 'turn-2');
+  assert.equal(detail.turns?.length, 2);
+});
+
+test('the goal context alone names a session when the event row is absent', async () => {
+  const context =
+    '<codex_internal_context source="user_goal">\nUser set the goal: "发布 0.3"\nUser set goal status: "active".\n</codex_internal_context>';
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    {
+      timestamp: T1,
+      type: 'response_item',
+      payload: { type: 'message', id: 'msg-goal', role: 'user', content: [{ type: 'input_text', text: context }] },
+    },
+    turnContext(),
+    taskStarted(),
+    completed(agentMessage, T3),
+    taskComplete(),
+  ]);
+
+  const result = await parseCodexForIndex(file, id, false);
+  assert.ok(result);
+  assert.equal(result.summary.title, '发布 0.3');
+  assert.equal(result.substantive, true);
 });
 
 test('collectText produces search units only for user and assistant text', async () => {
@@ -452,7 +647,12 @@ test('a file without item_completed falls back to response_item rows', async () 
     {
       timestamp: T3,
       type: 'response_item',
-      payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'all good' }] },
+      payload: {
+        type: 'message',
+        role: 'assistant',
+        phase: 'final_answer',
+        content: [{ type: 'output_text', text: 'all good' }],
+      },
     },
   ];
   const { file, id } = writeRollout(rows);
@@ -471,6 +671,8 @@ test('a file without item_completed falls back to response_item rows', async () 
   assert.ok(bash);
   assert.deepEqual(bash.input, { command: 'bash -lc pnpm test' });
   assert.equal(bash.result, 'passed');
+  // The legacy row family carries the same label as `item_completed`.
+  assert.equal(assistantItems(detail.items).at(-1)?.phase, 'final_answer');
 });
 
 function responseItem(timestamp: string, payload: unknown): unknown {
@@ -511,6 +713,26 @@ test('two assistant messages in one turn stay two items (item_completed shape)',
   assert.equal(assistants[0].blocks[0].kind === 'thinking' ? assistants[0].blocks[0].text : '', '先想第一步');
   assert.equal(assistants[1].blocks[0].kind === 'text' ? assistants[1].blocks[0].text : '', '第一条回复');
   assert.equal(assistants[3].blocks[0].kind === 'text' ? assistants[3].blocks[0].text : '', '第二条回复');
+});
+
+test('an assistant message keeps the runtime phase label', () => {
+  const { id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed({ type: 'AgentMessage', id: 'msg-note', text: '先说一下进度。', phase: 'commentary' }, T2),
+    completed({ type: 'AgentMessage', id: 'msg-answer', text: '已经完成。', phase: 'final_answer' }, T3),
+    taskComplete(),
+  ]);
+
+  const detail = codexRead.transcript.getSession(id);
+  assert.ok(detail);
+  // The UI folds commentary with the turn's work and keeps the final answer;
+  // without the runtime's label both would read as ordinary replies.
+  assert.deepEqual(
+    assistantItems(detail.items).map((item) => item.phase),
+    ['commentary', 'final_answer'],
+  );
 });
 
 test('two assistant messages in one turn stay two items (response_item shape)', async () => {
@@ -901,7 +1123,9 @@ test('the transcript source lists only codex sessions and reads a detail from th
   assert.ok(detail);
   assert.equal(detail.summary.id, id);
   assert.equal(detail.items.length > 0, true);
-  assert.equal(codexRead.transcript.readGoal(id), null);
+  // The rollout has no goal row; undefined means "not recorded here", so a
+  // refresh keeps the runtime's own goal instead of wiping it.
+  assert.equal(codexRead.transcript.readGoal(id), undefined);
   assert.equal(codexRead.transcript.readSessionPermissionMode(id), null);
 });
 

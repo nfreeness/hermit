@@ -173,12 +173,19 @@ export async function forkSessionAction(
  */
 function resolveCodexTurnForMessage(sessionId: string, messageId: string): string {
   const detail = transcripts.getSession(sessionId);
-  const item = detail?.items.find((entry) => entry.id === messageId);
-  if (!item?.turnId) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+  if (!detail) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+  const item = detail.items.find((entry) => entry.id === messageId);
+  // The client reports the turn id the read model declares; an older client
+  // still reports the row id, which resolves through the same turn table. A
+  // caller that kept the runtime's own turn id is accepted too: the read model
+  // keeps it on `nativeId` next to the UI id.
+  const uiTurnId =
+    item?.turnId ?? detail.turns?.find((turn) => turn.id === messageId || turn.nativeId === messageId)?.id;
+  if (!uiTurnId) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
   // `turnId` is the UI id the live stream uses; `thread/fork` addresses the
   // runtime's own turn, which the read side keeps when the two differ.
-  const turn = detail?.turns?.find((candidate) => candidate.id === item.turnId);
-  return turn?.nativeId ?? item.turnId;
+  const turn = detail.turns?.find((candidate) => candidate.id === uiTurnId);
+  return turn?.nativeId ?? uiTurnId;
 }
 
 /**

@@ -1,6 +1,8 @@
 import { statSync } from 'node:fs';
 import type {
+  AssistantPhase,
   Block,
+  GoalState,
   Item,
   PermissionMode,
   Plan,
@@ -14,6 +16,7 @@ import type {
 import { isSessionReferenceContext, sessionReferencePlainText } from '@hermit/protocol/session-reference';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
 import { projectIdFor } from '../../claude/project-id.js';
+import { codexGoalState } from '../goal-state.js';
 import { readRolloutRows, type RolloutRow } from './io.js';
 import { parentThreadIdOf } from './meta.js';
 
@@ -53,6 +56,15 @@ interface CodexStats extends TurnPulse {
   lastUserAt: string | null;
   /** Newest user or assistant text, one line, for the list subtitle. */
   preview: string | null;
+  /**
+   * The goal as the rollout last recorded it. A goal is runtime state, but the
+   * runtime writes it into the transcript: `thread_goal_updated` for set /
+   * pause, and the `tools.update_goal` tool result for the model's completion.
+   * Only a completed goal is published in the summary; an active or paused one
+   * may have been cleared since and is re-read from the runtime when a client
+   * opens the conversation.
+   */
+  goal: GoalState | null;
 }
 
 interface CodexFold {
@@ -89,6 +101,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     lastActivityAt: null,
     lastTurnEnd: null,
     turnEnded: false,
+    goal: null,
   };
   const items: Item[] = [];
   const turns = new Map<string, TurnInfo>();
@@ -164,7 +177,13 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     });
   };
 
-  const pushAssistant = (block: Block, id: string, timestamp: string | null, turnId: string | undefined): void => {
+  const pushAssistant = (
+    block: Block,
+    id: string,
+    timestamp: string | null,
+    turnId: string | undefined,
+    phase?: AssistantPhase,
+  ): void => {
     if (!options.items) return;
     const existing = assistantItems.get(id);
     if (existing) {
@@ -177,6 +196,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       timestamp,
       blocks: [block],
       ...(turnId ? { turnId } : {}),
+      ...(phase ? { phase } : {}),
     };
     assistantItems.set(id, item);
     items.push(item);
@@ -216,6 +236,72 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     pushUser(text, timestamp, turnId, clientId);
   };
 
+  /**
+   * A goal is the reader's own intent, so it makes the session substantive and
+   * supplies its title even though it never becomes a chat bubble.
+   */
+  const noteGoalContext = (objective: string, timestamp: string | null): void => {
+    const text = objective.trim();
+    if (!text) return;
+    stats.substantive = true;
+    if (stats.firstUserText === null) stats.firstUserText = text;
+    // The goal is the reader's own prompt, so it moves the session's activity
+    // time even though it never becomes a user row. Without this a goal-first
+    // session stays at its creation time in the sidebar while it works.
+    if (timestamp) {
+      if (!stats.lastUserAt || timestamp > stats.lastUserAt) stats.lastUserAt = timestamp;
+      stats.lastActivityAt = timestamp;
+    }
+  };
+
+  /**
+   * The newest goal snapshot wins; later clears are runtime-only and unknown
+   * here. The first `complete` snapshot becomes a transcript notice in the turn
+   * that was running when the runtime recorded it, the same shape Claude's goal
+   * rows produce, so the outcome stays where it happened.
+   */
+  const noteGoal = (raw: unknown, timestamp: string | null): void => {
+    const goal = codexGoalState(raw);
+    if (!goal) return;
+    const wasMet = stats.goal?.met === true;
+    stats.goal = goal;
+    if (!goal.met || wasMet || !options.items) return;
+    items.push({
+      kind: 'notice',
+      // One goal completes once; the start time keeps a later goal's notice
+      // from reusing the id when both happened in the same turn.
+      id: `goal-notice:${goal.setAt ?? 'unknown'}:${currentTurnId ?? synthetic++}`,
+      timestamp,
+      text: `目标已达成：${goal.condition}`,
+      level: 'success',
+      code: 'goal_met',
+      detail: goal.condition,
+      ...(currentTurnId ? { turnId: currentTurnId } : {}),
+    });
+  };
+
+  /**
+   * The model completes a goal by calling `tools.update_goal` inside the exec
+   * tool; its result is the goal object, and unlike `thread_goal_updated` that
+   * result is written to the rollout. This is the only durable record of a
+   * completion, so the transcript's completion notice is rebuilt from it.
+   */
+  const noteGoalOutput = (payload: Record_, timestamp: string | null): void => {
+    if (String(payload.type ?? '').toLowerCase() !== 'custom_tool_call_output' || !Array.isArray(payload.output)) {
+      return;
+    }
+    for (const entry of payload.output) {
+      const text = str(rec(entry)?.text);
+      if (!text || !text.includes('"goal"')) continue;
+      try {
+        const goal = rec(JSON.parse(text) as unknown)?.goal;
+        if (goal) noteGoal(goal, timestamp);
+      } catch {
+        /* ordinary tool output, not the goal result */
+      }
+    }
+  };
+
   const noteAssistant = (text: string, timestamp: string | null): void => {
     stats.assistantMessages += 1;
     stats.turnHadContent = true;
@@ -243,6 +329,11 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     switch (kind) {
       case 'usermessage': {
         const text = userTextOf(item.content ?? item.message ?? item.text);
+        const goalObjective = goalObjectiveOf(text);
+        if (goalObjective) {
+          noteGoalContext(goalObjective, timestamp);
+          return;
+        }
         const clientId = aliasTurn(turnId, item);
         noteUser(text, timestamp, turnId, clientId);
         return;
@@ -250,7 +341,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       case 'agentmessage': {
         const text = textOf(item.text ?? item.content ?? item.message);
         noteAssistant(text, timestamp);
-        if (text.trim()) pushAssistant({ kind: 'text', text }, itemId, timestamp, turnId);
+        if (text.trim()) pushAssistant({ kind: 'text', text }, itemId, timestamp, turnId, assistantPhaseOf(item));
         return;
       }
       case 'reasoning': {
@@ -358,13 +449,20 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         if (role === 'user') {
           if (seen.has(itemId)) return;
           seen.add(itemId);
+          const goalObjective = goalObjectiveOf(text);
+          if (goalObjective) {
+            noteGoalContext(goalObjective, timestamp);
+            return;
+          }
           const clientId = aliasTurn(turnId, payload);
           noteUser(text, timestamp, turnId, clientId);
         } else if (role === 'assistant') {
           if (seen.has(itemId)) return;
           seen.add(itemId);
           noteAssistant(text, timestamp);
-          if (text.trim()) pushAssistant({ kind: 'text', text }, itemId, timestamp, turnId);
+          if (text.trim()) {
+            pushAssistant({ kind: 'text', text }, itemId, timestamp, turnId, assistantPhaseOf(payload));
+          }
         }
         return;
       }
@@ -399,6 +497,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       }
       case 'function_call_output':
       case 'custom_tool_call_output': {
+        noteGoalOutput(payload, timestamp);
         const callId = str(payload.call_id);
         if (!callId) return;
         const output = clip(resultText(payload.output), MAX_TOOL_RESULT);
@@ -517,8 +616,22 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       if (turnId) currentTurnId = turnId;
     } else if (type === 'event_msg') {
       const event = str(payload.type);
-      const eventTurnId = str(payload.turn_id) ?? str(payload.turnId);
-      if (eventTurnId) currentTurnId = eventTurnId;
+      const namedTurnId = str(payload.turn_id) ?? str(payload.turnId);
+      // A long-running command reports its result in the turn that is live at
+      // that moment, but names the turn that started it. Re-adopting the old
+      // id would reopen a closed turn mid-transcript, so the old turn's header
+      // (and its `已取消` state) would render a second time. Place the late
+      // result in the current turn instead; the runtime's own UI does the same.
+      const lateFromEndedTurn =
+        // Only an item completion reports after its turn closed; turn
+        // boundaries name the turn they are opening or closing.
+        event === 'item_completed' &&
+        namedTurnId !== undefined &&
+        currentTurnId !== undefined &&
+        namedTurnId !== currentTurnId &&
+        turns.get(namedTurnId)?.endedAt !== undefined;
+      const eventTurnId = lateFromEndedTurn ? currentTurnId : namedTurnId;
+      if (eventTurnId && !lateFromEndedTurn) currentTurnId = eventTurnId;
       if (event === 'item_completed') {
         handleItem(payload.item, timestamp, eventTurnId ?? currentTurnId);
       } else if (event === 'task_started') {
@@ -569,6 +682,12 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
           hadContent: stats.turnHadContent,
         };
         stats.turnEnded = true;
+      } else if (event === 'thread_goal_updated') {
+        // The goal event carries the objective on every turn of a goal loop,
+        // so it is the durable source for a goal-first session's title.
+        const objective = str(rec(payload.goal)?.objective)?.trim();
+        if (objective) noteGoalContext(objective, timestamp);
+        noteGoal(payload.goal, timestamp);
       } else if (event === 'thread_settings_applied') {
         const settings = rec(payload.thread_settings) ?? rec(payload.threadSettings);
         if (settings) {
@@ -591,21 +710,37 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
           ...(currentTurnId ? { turnId: currentTurnId } : {}),
         });
       }
-    } else if (type === 'response_item' && isQuestionRow(payload)) {
-      const rowTurnId = responseTurnId(payload) ?? currentTurnId;
-      if (rowTurnId) currentTurnId = rowTurnId;
-      handleQuestionRow(payload, timestamp, rowTurnId);
-    } else if (type === 'response_item' && !hasCompletedItems) {
-      const rowTurnId = responseTurnId(payload) ?? currentTurnId;
-      if (rowTurnId) currentTurnId = rowTurnId;
-      handleResponseItem(payload, timestamp, rowTurnId);
+    } else if (type === 'response_item') {
+      noteGoalOutput(payload, timestamp);
+      // The goal context lives only in raw rows; a newer file reads its
+      // conversation from `item_completed`, so it is handled before that gate.
+      const goalObjective = goalObjectiveOf(textOf(payload.content ?? payload.text));
+      if (goalObjective) {
+        noteGoalContext(goalObjective, timestamp);
+      } else if (isQuestionRow(payload)) {
+        const rowTurnId = responseTurnId(payload) ?? currentTurnId;
+        if (rowTurnId) currentTurnId = rowTurnId;
+        handleQuestionRow(payload, timestamp, rowTurnId);
+      } else if (!hasCompletedItems) {
+        const rowTurnId = responseTurnId(payload) ?? currentTurnId;
+        if (rowTurnId) currentTurnId = rowTurnId;
+        handleResponseItem(payload, timestamp, rowTurnId);
+      }
     }
   }
 
   // The runtime's turn ids are internal; every item and turn leaves this fold
   // named by the UI turn id the live stream uses.
   const aliasedTurns = applyTurnAliases(turns, turnAliases);
-  if (options.items) applyItemTurnAliases(items, turnAliases);
+  if (options.items) {
+    applyItemTurnAliases(items, turnAliases);
+    // A goal completion is the turn's outcome, not a step inside it. The
+    // runtime records it when the model calls `tools.update_goal`, often
+    // before the turn's final answer; left there it splits the reply. Move it
+    // to the end of the turn that completed the goal, where Claude's
+    // stop-hook notice already lands.
+    placeGoalNoticesAtTurnEnd(items);
+  }
   if (stats.lastTurnEnd) {
     stats.lastTurnEnd.key = turnAliases.get(stats.lastTurnEnd.key) ?? stats.lastTurnEnd.key;
   }
@@ -654,6 +789,32 @@ function applyItemTurnAliases(items: Item[], aliases: Map<string, string>): void
     if (!item.turnId) continue;
     const alias = aliases.get(item.turnId);
     if (alias) item.turnId = alias;
+  }
+}
+
+/**
+ * Move a completed goal's notice to the end of the turn that completed it.
+ * The runtime writes the completion when the model calls `tools.update_goal`,
+ * which usually happens before the turn's final answer; keeping the notice
+ * there would put a system event between two halves of the reply. A notice
+ * without a turn id has no boundary to move to and stays where it is.
+ */
+function placeGoalNoticesAtTurnEnd(items: Item[]): void {
+  for (const notice of items.filter(
+    (item): item is Extract<Item, { kind: 'notice' }> => item.kind === 'notice' && item.code === 'goal_met',
+  )) {
+    if (notice.turnId === undefined) continue;
+    const from = items.indexOf(notice);
+    if (from === -1) continue;
+    let last = from;
+    for (let index = from + 1; index < items.length; index += 1) {
+      if (items[index]?.turnId === notice.turnId) last = index;
+    }
+    if (last === from) continue;
+    items.splice(from, 1);
+    // Removing the notice shifted the anchor one slot left; inserting at the
+    // anchor's old index puts it directly after the turn's last item.
+    items.splice(last, 0, notice);
   }
 }
 
@@ -891,6 +1052,12 @@ function str(value: unknown): string | undefined {
   return typeof value === 'string' && value ? value : undefined;
 }
 
+/** Codex's own label on an assistant message; older writers omit it. */
+function assistantPhaseOf(value: unknown): AssistantPhase | undefined {
+  const phase = str(rec(value)?.phase);
+  return phase === 'commentary' || phase === 'final_answer' ? phase : undefined;
+}
+
 function num(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
 }
@@ -1073,9 +1240,31 @@ function isInjectedUserText(text: string): boolean {
     trimmed.startsWith('<user_instructions>') ||
     trimmed.startsWith('<permissions instructions>') ||
     trimmed.startsWith('<turn_aborted>') ||
+    trimmed.startsWith('<codex_internal_context') ||
     trimmed.startsWith('# AGENTS.md instructions') ||
     /^<[a-z][a-z0-9_ -]* instructions>/i.test(trimmed)
   );
+}
+
+/**
+ * A goal the runtime records as an internal context row. Setting a goal starts
+ * the work, but the runtime never writes a user message for it: a goal-first
+ * session would otherwise have no user text, no title and no place in the
+ * sidebar. The objective is what the reader asked for, so it seeds the title.
+ */
+function goalObjectiveOf(text: string): string | null {
+  const trimmed = text.trimStart();
+  if (!trimmed.startsWith('<codex_internal_context')) return null;
+  // The objective is a quoted string the runtime writes as-is, so an objective
+  // typed with Shift+Enter spans lines. Read it out of the block instead of
+  // splitting first; the status line (when present) is the real terminator.
+  // Greedy to the last quote before it: an objective may itself contain one.
+  const withStatus = /User set the goal:\s*"([\s\S]*)"\s*\n\s*User set goal status:/.exec(trimmed);
+  if (withStatus) return withStatus[1]?.trim() || null;
+  const line = trimmed.split('\n').find((candidate) => candidate.trimStart().startsWith('User set the goal:'));
+  if (!line) return null;
+  const match = /^User set the goal:\s*"([\s\S]*)"\s*$/.exec(line.trim());
+  return match?.[1]?.trim() || null;
 }
 
 /** The sidebar title: one line, tags and extra whitespace removed. */
@@ -1125,6 +1314,10 @@ export function codexSummary(
     size: source.size,
     ...(fold.stats.preview ? { preview: fold.stats.preview } : {}),
     ...(fold.stats.turnEnded ? { turnEnded: true } : {}),
+    // A completed goal is a transcript fact and its completion notice is
+    // rebuilt from it. An active or paused goal stays live-only: the runtime
+    // may have cleared it without writing anything the rollout can see.
+    ...(fold.stats.goal?.met ? { goal: fold.stats.goal } : {}),
     ...(lastTurn ? { lastTurnId: lastTurn.id } : {}),
   };
   return summary;

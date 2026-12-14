@@ -43,10 +43,12 @@ function declareHarness(
   backend: 'claude-code' | 'codex',
   features: string[],
   permissionModes: readonly string[],
+  goalControl?: 'native',
 ): void {
   registerHarness({
     backend,
     features,
+    ...(goalControl ? { goalControl } : {}),
     builtinPrompts: [{ id: backend === 'codex' ? 'runtime_default' : 'claude_code', kind: 'none' }],
     availability: () => ({ available: true }),
     startRun: () => {
@@ -62,7 +64,7 @@ function declareHarness(
 }
 
 declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES);
-// Codex 的压缩已接 `thread/compact/start`；目标与编辑重发仍未接。
+// 这里只声明本文件用到的最小能力集；真实的 codex 还声明了 fork、goal 等。
 declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
 
 /** These tests drive the manager directly; no harness ever starts a run. */
@@ -949,6 +951,7 @@ type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
 
 function boundaryManager(backend: 'claude-code' | 'codex') {
   const starts: Record<string, unknown>[] = [];
+  const broadcasts: Record<string, unknown>[] = [];
   const startRun = ((options: Record<string, unknown>) => {
     starts.push(options);
     return {
@@ -967,7 +970,7 @@ function boundaryManager(backend: 'claude-code' | 'codex') {
   }) as never;
   const manager = new RunManager(
     {
-      broadcast: () => {},
+      broadcast: (message: Record<string, unknown>) => broadcasts.push(message),
       notifySessionsChanged: () => {},
       onSessionChanged: () => {},
       resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? backend,
@@ -975,7 +978,7 @@ function boundaryManager(backend: 'claude-code' | 'codex') {
     startRun,
     promptStore,
   );
-  return { manager, starts };
+  return { manager, starts, broadcasts };
 }
 
 function runInput(overrides: Partial<StartInput> = {}): StartInput {
@@ -1036,6 +1039,68 @@ test('Codex 拒绝目标命令', () => {
   for (const text of ['/goal', '/goal clear', '/goal 测试全绿']) {
     assertRejected(manager.start(runInput({ text })), 'goal_unsupported');
   }
+  assert.equal(starts.length, 0);
+});
+
+test('a Codex goal condition is echoed as the prompt that starts it', () => {
+  const modes = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'];
+  declareHarness('codex', ['fork', 'compact', 'goal'], modes, 'native');
+  try {
+    const { manager, starts, broadcasts } = boundaryManager('codex');
+    const result = manager.start(runInput({ sessionId: 'codex-goal', text: '/goal 测试全绿' }));
+    assert.equal(result.ok, true);
+    assert.equal(starts.length, 1);
+    // The condition is what the user sent; it reads like any other prompt and
+    // gives the empty session its first row instead of the start page.
+    const echoed = broadcasts.find((message) => message.type === 'user_item');
+    assert.ok(echoed);
+    assert.equal((echoed.item as { text: string }).text, '/goal 测试全绿');
+  } finally {
+    declareHarness('codex', ['fork', 'compact'], modes);
+  }
+});
+
+test('a Codex goal control is delivered without a bubble', async () => {
+  const modes = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'];
+  declareHarness('codex', ['fork', 'compact', 'goal'], modes, 'native');
+  try {
+    const { manager, broadcasts, entry } = codexActive();
+    entry.paused = true;
+    const resumed = await manager.interject({
+      sessionId: 'session-1',
+      cwd: stateDir,
+      text: '/goal resume',
+      images: [],
+      permissionMode: 'default',
+      mode: 'now',
+    });
+    assert.equal(resumed.ok, true);
+    assert.equal(
+      broadcasts.some((message) => message.type === 'user_item'),
+      false,
+    );
+  } finally {
+    declareHarness('codex', ['fork', 'compact'], modes);
+  }
+});
+
+test('目标命令带图片在启动前被拒绝', () => {
+  const { manager, starts } = boundaryManager('claude-code');
+  const image = { id: 'img-1', url: '/uploads/img-1.png', mediaType: 'image/png' as const, byteLength: 68 };
+  assertRejected(manager.start(runInput({ text: '/goal 测试全绿', images: [image] })), 'goal_attachments_unsupported');
+  assert.equal(starts.length, 0);
+  // The same condition without an image still reaches the runtime.
+  assert.equal(manager.start(runInput({ text: '/goal 测试全绿' })).ok, true);
+  assert.equal(starts.length, 1);
+});
+
+test('目标命令带会话引用在启动前被拒绝', () => {
+  const { manager, starts } = boundaryManager('claude-code');
+  const mention = '@[旧会话](hermit-session:c2Vzc2lvbi0x)';
+  assertRejected(
+    manager.start(runInput({ text: `/goal 参考 ${mention} 的做法` })),
+    'goal_session_reference_unsupported',
+  );
   assert.equal(starts.length, 0);
 });
 
@@ -1264,6 +1329,90 @@ test('a Codex queued /goal is refused without entering the queue', async () => {
   assert.deepEqual(result, { ok: false, error: '这个运行时不支持目标', code: 'goal_unsupported' });
   const queues = (manager as unknown as { queues: Map<string, { items: unknown[] }> }).queues;
   assert.equal(queues.get('s:session-1')?.items.length ?? 0, 0);
+});
+
+test('a goal interject with images is refused before it steers or queues', async () => {
+  const { manager, entry } = seededRun();
+  let steered = 0;
+  entry.handle.steer = () => {
+    steered += 1;
+    return 'new-turn';
+  };
+  const image = { id: 'img-1', url: '/uploads/img-1.png', mediaType: 'image/png' as const, byteLength: 68 };
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal 测试全绿',
+    images: [image],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '目标是完成条件，只接受文字；请先移除图片',
+    code: 'goal_attachments_unsupported',
+  });
+  const queues = (manager as unknown as { queues: Map<string, { items: unknown[] }> }).queues;
+  assert.equal(queues.get('s:session-1')?.items.length ?? 0, 0);
+  // The refused message never reached the live turn either.
+  assert.equal(steered, 0);
+});
+
+test('a goal interject with a session reference is refused before it steers', async () => {
+  const { manager, entry } = seededRun();
+  let steered = 0;
+  entry.handle.steer = () => {
+    steered += 1;
+    return 'new-turn';
+  };
+  const mention = '@[旧会话](hermit-session:c2Vzc2lvbi0x)';
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: `/goal 参考 ${mention} 的做法`,
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '目标条件不能引用其他会话，请改为文字描述',
+    code: 'goal_session_reference_unsupported',
+  });
+  assert.equal(steered, 0);
+});
+
+test('send-now keeps a queued goal with images in the queue', async () => {
+  const { manager, entry } = seededRun();
+  // The active run carries the backend the queued message will steer into.
+  (entry as unknown as { backend?: string }).backend = 'claude-code';
+  const queues = (
+    manager as unknown as {
+      queues: Map<
+        string,
+        {
+          sessionId: string;
+          items: { id: string; text: string; sessionId: string; imageIds: string[] }[];
+          paused: boolean;
+        }
+      >;
+    }
+  ).queues;
+  queues.set('s:session-1', {
+    sessionId: 'session-1',
+    items: [{ id: 'q-goal', sessionId: 'session-1', text: '/goal 测试全绿', imageIds: ['img-1'] }],
+    paused: false,
+  });
+  const result = await manager.queueSendNow('session-1', 'run-1', 'q-goal');
+  assert.deepEqual(result, {
+    ok: false,
+    error: '目标是完成条件，只接受文字；请先移除图片',
+    code: 'goal_attachments_unsupported',
+  });
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.id),
+    ['q-goal'],
+  );
 });
 
 test('send-now keeps a queued Codex /compact when the live turn cannot take it', async () => {

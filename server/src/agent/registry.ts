@@ -121,6 +121,20 @@ export interface Harness {
    */
   input?: InputProfile;
   /**
+   * How the runtime drives a goal. `slash` (default) runs it as a command in
+   * the conversation; `native` keeps the goal in the runtime and starts its
+   * turns itself, so the owning run must stay alive and queued messages must
+   * go in immediately instead of waiting for a turn end that never comes.
+   */
+  goalControl?: 'slash' | 'native';
+  /**
+   * Read the goal this runtime currently holds for a session. Absent means the
+   * goal only exists as conversation history (the slash baseline), so a
+   * refreshed page has nothing to ask for. The HTTP layer calls this
+   * declaration instead of importing a backend driver or checking its name.
+   */
+  readGoal?(sessionId: string): Promise<GoalState | null>;
+  /**
    * A fixed effort vocabulary this runtime accepts for every model. Absent
    * means the model catalog is the only truth: the runtime maps or rejects the
    * level itself, so validation stops at a well-formed token.
@@ -263,6 +277,8 @@ export function listBackends(): AgentBackendInfo[] {
     features: [...harness.features],
     builtinPromptIds: harness.builtinPrompts.map((prompt) => prompt.id),
     input: harness.input ?? CLAUDE_INPUT_PROFILE,
+    forkCut: harness.readModel?.forkCut ?? 'chainUuid',
+    goalControl: harness.goalControl ?? 'slash',
   }));
 }
 

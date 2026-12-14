@@ -44,6 +44,7 @@ export const FEATURE_CONTRACT: Record<BackendFeature, FeatureContract> = {
     consumer: { file: 'server/src/agent/input.ts', marker: 'supportsFeature(backend, command.requires)' },
     implementations: {
       'claude-code': { file: 'server/src/agent/claude-runner.ts', marker: "'active_goal'" },
+      codex: { file: 'server/src/codex/driver/runner.ts', marker: "'thread/goal/set'" },
     },
   },
   compact: {
