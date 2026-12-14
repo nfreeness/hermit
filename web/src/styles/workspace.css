@@ -219,6 +219,19 @@
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, #000 24px);
 }
 
+/* The pane accepts drags from its gutters; the column resets chrome to
+   unselectable, and index.css re-opts content back in. */
+.messages:has(> .message-list) {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: auto;
+}
+
+.messages:has(> .message-list) > .message-list {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .message-list {
   display: flex;
   flex-direction: column;
