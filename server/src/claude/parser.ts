@@ -88,6 +88,7 @@ import {
   laterContext,
   looksLikeInjectedContext,
   parseContextCommand,
+  parseLocalCommandOutput,
   reportedWindow,
   TERMINAL_STOP_REASONS,
   truncate,
@@ -1558,8 +1559,15 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       const parsed = contextFromRow(row, timestamp) ?? parseContextCommand(text, timestamp);
       if (parsed) {
         state.contextSnapshot = laterContext(state.contextSnapshot, parsed);
-      } else if (subtype === 'local_command_output' && text) {
-        pushNotice(state, text, 'info', timestamp, String(row.uuid ?? 'local'));
+      } else {
+        // Persisted local commands carry their output inside a stdout/stderr
+        // tag; live events already carry the output itself. Either way the
+        // UI renders it as a notice, not as a model reply.
+        const output = parseLocalCommandOutput(text);
+        const shown = output ? output.text : subtype === 'local_command_output' ? text : '';
+        if (shown) {
+          pushNotice(state, shown, output?.level ?? 'info', timestamp, String(row.uuid ?? 'local'));
+        }
       }
     } else if (subtype === 'informational') {
       // Status lines and hook feedback. Keep the same levels as the live

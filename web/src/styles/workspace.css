@@ -815,6 +815,12 @@
   border-radius: var(--radius-surface);
 }
 
+.notice span {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .notice-success {
   /* Goal completion is a status line, not a celebration: keep it in the same
      neutral chip language as the other status bars. */

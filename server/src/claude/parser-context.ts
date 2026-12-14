@@ -286,6 +286,27 @@ export function contentToText(content: unknown): string {
   return parts.join('\n');
 }
 
+/**
+ * A local command's output is wrapped in a stdout/stderr tag when the CLI
+ * writes it to the transcript. Unwrap the envelope so the UI shows the text
+ * the command printed (live events carry the same output).
+ */
+export function parseLocalCommandOutput(raw: string): { text: string; level: 'info' | 'error' } | null {
+  const trimmed = raw.trim();
+  for (const [tag, level] of [
+    ['local-command-stdout', 'info'],
+    ['local-command-stderr', 'error'],
+  ] as const) {
+    const open = `<${tag}>`;
+    if (!trimmed.startsWith(open)) continue;
+    let inner = trimmed.slice(open.length);
+    const close = `</${tag}>`;
+    if (inner.endsWith(close)) inner = inner.slice(0, -close.length);
+    return { text: inner.trim(), level };
+  }
+  return null;
+}
+
 export function looksLikeInjectedContext(text: string): boolean {
   const trimmed = text.trimStart();
   if (!trimmed) return true;
@@ -294,6 +315,7 @@ export function looksLikeInjectedContext(text: string): boolean {
   if (trimmed.startsWith('<command-name>')) return false; // handled separately
   if (trimmed.startsWith('<command-message>')) return true;
   if (trimmed.startsWith('<local-command-stdout>')) return true;
+  if (trimmed.startsWith('<local-command-stderr>')) return true;
   // A background task's wake-up row. It is addressed to the model, not typed
   // by the user, so it must not open a turn or render as a user bubble. The
   // marker has to start the row: a real prompt that merely pastes a transcript
