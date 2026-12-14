@@ -92,7 +92,11 @@ test('a row the reader opened keeps its group open while the live-only rule appl
   assert.equal(groupBodyOpen({ defaultOpen: true, choice: null, holdRows: false, heldRow: false }), true);
 });
 
-const text = (key: string): FoldableGroupFacts => ({ kind: 'node', key, node: { kind: 'text', key } });
+const text = (key: string, phase?: 'commentary' | 'final_answer'): FoldableGroupFacts => ({
+  kind: 'node',
+  key,
+  node: { kind: 'text', key, ...(phase ? { phase } : {}) },
+});
 const divider = (kind: string, trigger?: string): FoldableGroupFacts => ({
   kind: 'node',
   key: 'd1',
@@ -121,6 +125,44 @@ test('a finished turn hides intermediate prose only when keeping the final answe
   assert.equal(foldableGroup(text('t1'), 'final', 't2', false), true);
   assert.equal(foldableGroup(text('t2'), 'final', 't2', false), false);
   assert.equal(foldableGroup(text('t1'), 'all', 't2', false), false);
+});
+
+test('runtime-labelled commentary folds as work, not as the closing answer', () => {
+  // Codex names the mid-turn progress row itself; it folds even when another
+  // answer follows it.
+  assert.equal(foldableGroup(text('c1', 'commentary'), 'final', 't2', false), true);
+  assert.equal(foldableGroup(text('c1', 'commentary'), 'all', 't2', false), false);
+  // A running turn still keeps every paragraph, labelled or not.
+  assert.equal(foldableGroup(text('c1', 'commentary'), 'final', 't2', true), false);
+  // The final answer is never folded, even when it is also the last row.
+  assert.equal(foldableGroup(text('t2', 'final_answer'), 'final', 't2', false), false);
+});
+
+test('the closing answer skips a runtime commentary row', () => {
+  assert.equal(
+    closingAnswerKey([
+      { kind: 'text', key: 'c1', phase: 'commentary' },
+      { kind: 'text', key: 't2', phase: 'final_answer' },
+    ]),
+    't2',
+  );
+  assert.equal(
+    closingAnswerKey([
+      { kind: 'text', key: 't2', phase: 'final_answer' },
+      { kind: 'text', key: 'c1', phase: 'commentary' },
+    ]),
+    't2',
+  );
+  // A turn that only narrated progress has no closing answer to keep.
+  assert.equal(closingAnswerKey([{ kind: 'text', key: 'c1', phase: 'commentary' }]), null);
+  // Prose without a label keeps the old rule: the last text row is the answer.
+  assert.equal(
+    closingAnswerKey([
+      { kind: 'text', key: 't1' },
+      { kind: 'text', key: 't2' },
+    ]),
+    't2',
+  );
 });
 
 test('the plan and automatic compaction fold with the process', () => {

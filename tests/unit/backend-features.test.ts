@@ -4,6 +4,9 @@ import type { AgentBackendInfo } from '@hermit/protocol';
 import {
   capabilitiesBackendFor,
   capabilityKey,
+  goalControlFor,
+  isNativeGoalCommand,
+  isNativeGoalControlCommand,
   questionCardActions,
   supportsFeature,
 } from '../../web/src/utils/backend.ts';
@@ -54,6 +57,37 @@ test('features come from the declaration, not from a hardcoded backend', () => {
   assert.equal(supportsFeature([claude, codex], 'codex', 'goal'), false);
   assert.equal(supportsFeature([claude, codex], 'claude-code', 'fork'), true);
   assert.equal(supportsFeature([claude, codex], undefined, 'rename'), true);
+});
+
+test('a native goal command is a runtime mutation, not a chat row', () => {
+  const native = { ...info('codex', ['goal']), goalControl: 'native' as const };
+  assert.equal(goalControlFor([claude, native], 'codex'), 'native');
+  assert.equal(goalControlFor([claude, native], 'claude-code'), 'slash');
+  // Absent declaration (an old server) keeps the slash-command baseline.
+  assert.equal(goalControlFor([claude, codex], 'codex'), 'slash');
+
+  assert.equal(isNativeGoalCommand([claude, native], 'codex', '/goal 发布 0.3'), true);
+  assert.equal(isNativeGoalCommand([claude, native], 'codex', '/goal resume'), true);
+  assert.equal(isNativeGoalCommand([claude, native], 'codex', '  /goal clear'), true);
+  // Not the command: an ordinary message beginning with the same letters.
+  assert.equal(isNativeGoalCommand([claude, native], 'codex', '/goals 看看'), false);
+  assert.equal(isNativeGoalCommand([claude, native], 'codex', '说说 /goal'), false);
+  // Claude Code reads its own `/goal`; its command row is real.
+  assert.equal(isNativeGoalCommand([claude, native], 'claude-code', '/goal 发布 0.3'), false);
+  assert.equal(isNativeGoalCommand(null, 'codex', '/goal 发布 0.3'), false);
+});
+
+test('only a native goal control stays out of the live transcript', () => {
+  const native = { ...info('codex', ['goal']), goalControl: 'native' as const };
+  // A condition is the prompt that started the goal: it keeps its bubble.
+  assert.equal(isNativeGoalControlCommand([claude, native], 'codex', '/goal 发布 0.3'), false);
+  assert.equal(isNativeGoalControlCommand([claude, native], 'codex', '/goal clear the build cache'), false);
+  // Controls carry no message of their own.
+  assert.equal(isNativeGoalControlCommand([claude, native], 'codex', '/goal resume'), true);
+  assert.equal(isNativeGoalControlCommand([claude, native], 'codex', '  /goal CLEAR '), true);
+  assert.equal(isNativeGoalControlCommand([claude, native], 'codex', '/goal continue'), true);
+  // Claude Code reads its own `/goal`; its command row is real.
+  assert.equal(isNativeGoalControlCommand([claude, native], 'claude-code', '/goal clear'), false);
 });
 
 test('a declared capability has an entry; an undeclared one stays hidden', () => {

@@ -20,6 +20,7 @@ test('a capability the runtime does not declare reads as a sentence, not the ser
   // rejection must explain itself in the reader's language.
   assert.equal(errorText('compact_unsupported', 'compact unsupported'), '这个运行时不支持压缩上下文');
   assert.equal(errorText('goal_unsupported', 'goal unsupported'), '这个运行时不支持目标');
+  assert.equal(errorText('goal_condition_missing', 'goal condition missing'), '请填写目标条件');
   assert.equal(errorText('edit_resend_unsupported', 'edit resend unsupported'), '这个运行时不支持编辑重发');
   assert.equal(errorText('session_backend_unsupported', 'backend unsupported'), '当前会话的运行时不支持此操作');
 });

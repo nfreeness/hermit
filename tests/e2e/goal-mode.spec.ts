@@ -6,6 +6,10 @@ import { SESSION_IDS } from './corpus';
 const token = readToken();
 const headers = { authorization: `Bearer ${token}` };
 const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
+const PNG = Buffer.from(
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'base64',
+);
 
 /** The transcript that recorded a goal the CLI already marked as met. */
 const MET_GOAL_SESSION = SESSION_IDS.compact;
@@ -30,23 +34,75 @@ test('a goal the CLI already achieved is not shown as active', async ({ page, re
   await expect(page.locator('.goal-bar')).toHaveCount(0);
 });
 
-test('the goal dialog mirrors the native 4000-character limit', async ({ page }) => {
+test('a new goal is written as the native /goal command in the composer', async ({ page }) => {
   await page.goto(`/${TOKEN_QUERY}`);
   await expect(page.locator('.sidebar')).toBeVisible();
   await page.locator('.new-chat-btn').click();
   await page.locator('.composer-plus').click();
   await page.getByText('新建目标', { exact: true }).click();
 
-  const dialog = page.locator('.goal-dialog');
-  await expect(dialog).toBeVisible();
-  await expect(dialog.locator('#goal-dialog-title')).toHaveText('新建目标');
-  await expect(dialog.locator('.goal-desc')).toContainText('4000');
-  await expect(dialog.locator('.goal-input')).toHaveAttribute('maxlength', '4000');
-  // The dialog starts disabled and Enter submits once there is a condition.
-  const start = dialog.getByRole('button', { name: '开始' });
-  await expect(start).toBeDisabled();
-  await dialog.locator('.goal-input').fill('所有测试通过');
-  await expect(start).toBeEnabled();
-  await page.keyboard.press('Escape');
-  await expect(dialog).toHaveCount(0);
+  // A goal is the runtime's command, not a second input surface.
+  const input = page.locator('.composer-input');
+  await expect(input).toContainText('/goal');
+  await expect(input).toBeFocused();
+  await page.keyboard.type('所有测试通过');
+  await expect(input).toContainText('/goal 所有测试通过');
+});
+
+test('text already in the composer becomes the goal condition', async ({ page }) => {
+  await page.goto(`/${TOKEN_QUERY}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.new-chat-btn').click();
+  const input = page.locator('.composer-input');
+  await input.fill('让所有测试通过');
+  await page.locator('.composer-plus').click();
+  await page.getByText('新建目标', { exact: true }).click();
+
+  await expect(input).toContainText('/goal 让所有测试通过');
+});
+
+test('the command palette lists /goal again', async ({ page }) => {
+  await page.goto(`/${TOKEN_QUERY}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.new-chat-btn').click();
+  await page.locator('.composer-input').fill('/go');
+  await expect(page.locator('.slash-palette')).toContainText('/goal');
+});
+
+test('a goal refuses images before sending', async ({ page }) => {
+  await page.goto(`/${TOKEN_QUERY}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.new-chat-btn').click();
+  await page
+    .locator('.composer input[type="file"]')
+    .setInputFiles([{ name: 'goal.png', mimeType: 'image/png', buffer: PNG }]);
+  await expect(page.locator('.image-chip:not(.uploading)')).toHaveCount(1);
+
+  const input = page.locator('.composer-input');
+  await input.fill('/goal 所有测试通过');
+  await input.press('Enter');
+
+  await expect(page.getByText('目标是完成条件，只接受文字；请先移除图片')).toBeVisible();
+  // The refused command stays in the composer; nothing was sent.
+  await expect(input).toContainText('/goal 所有测试通过');
+  await expect(page.locator('.goal-bar')).toHaveCount(0);
+});
+
+test('a goal refuses session references before sending', async ({ page }) => {
+  await page.goto(`/${TOKEN_QUERY}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await page.locator('.new-chat-btn').click();
+  const row = page.locator('.sidebar .session-row[data-session-id]').first();
+  test.skip((await row.count()) === 0, 'the corpus needs a conversation to reference');
+  const sessionId = await row.getAttribute('data-session-id');
+  const input = page.locator('.composer-input');
+  await input.fill('/goal ');
+  // A real chip carries the canonical mention, and the condition is text.
+  await row.dragTo(page.locator('.composer-box'));
+  await expect(page.locator(`.composer-session-ref[data-session-id="${sessionId}"]`)).toHaveCount(1);
+  await input.press('Enter');
+
+  await expect(page.getByText('目标条件不能引用其他会话，请改为文字描述')).toBeVisible();
+  await expect(input).toContainText('/goal');
+  await expect(page.locator('.goal-bar')).toHaveCount(0);
 });

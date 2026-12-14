@@ -41,6 +41,38 @@ test('a stale transcript and the live tail of one turn render as one turn', () =
   );
 });
 
+test('a live-only prompt leads the turn it started, not the output above it', () => {
+  const promptId = 'client-turn-1';
+  const runtimeTurn = 'native-turn-1';
+  // The runtime minted its own turn id and wrote no user row: only the
+  // assistant ids relate the live prompt to the transcript turn.
+  const detail: Item[] = [
+    user('u0', 'prior-turn'),
+    assistant('prior-a', 'prior-turn', 'previous answer'),
+    { kind: 'notice', id: 'goal-notice', timestamp: null, text: 'goal met', level: 'success', turnId: runtimeTurn },
+    assistant('a1', runtimeTurn, 'done'),
+  ];
+  const live: Item[] = [user(promptId, promptId), assistant('a1', promptId, 'done')];
+
+  const merged = mergeItems(detail, live, { leadUserIds: new Set([promptId]) });
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    ['u0', 'prior-a', promptId, 'goal-notice', 'a1'],
+  );
+});
+
+test('a live-only prompt stays at the tail while its output is not in the transcript', () => {
+  const promptId = 'client-turn-1';
+  const detail: Item[] = [user('u0', 'prior-turn'), assistant('prior-a', 'prior-turn', 'previous answer')];
+  const live: Item[] = [user(promptId, promptId), assistant('a1', promptId, 'working')];
+
+  const merged = mergeItems(detail, live, { leadUserIds: new Set([promptId]) });
+  assert.deepEqual(
+    merged.map((item) => item.id),
+    ['u0', 'prior-a', promptId, 'a1'],
+  );
+});
+
 test('grouping stays strict about turn ids instead of hiding a harness mismatch', () => {
   // Two ids that a runtime failed to alias must stay two groups: guessing here
   // would hide the read-model bug that the turn-identity suite exists to catch.
