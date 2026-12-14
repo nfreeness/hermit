@@ -4,6 +4,7 @@ import {
   codexOperationInitialize,
   forkCodexThread,
   prepareCodexApprovedPlan,
+  setCodexThreadName,
   type CodexOneShot,
 } from './thread-ops.js';
 
@@ -78,6 +79,20 @@ test('标题写入失败不影响已经创建的分叉', async () => {
     throw new Error('index is read-only');
   };
   assert.equal(await forkCodexThread('thread-1', { name: '[Fork] 原标题' }, '/repo', request), 'fork-1');
+});
+
+test('生成标题的写入走持有 thread 的连接，也不受运行中保护阻挡', async () => {
+  const calls: unknown[] = [];
+  const connection = {
+    hasActiveTurn: () => true,
+    ensure: async () => {},
+    request: async (method: string, params: unknown) => {
+      calls.push({ method, params });
+      return {};
+    },
+  };
+  await setCodexThreadName('thread-1', '新标题', '/repo', () => connection as never);
+  assert.deepEqual(calls, [{ method: 'thread/name/set', params: { threadId: 'thread-1', name: '新标题' } }]);
 });
 
 test('批准计划请求映射到运行时的方法，并取回提示词', async () => {

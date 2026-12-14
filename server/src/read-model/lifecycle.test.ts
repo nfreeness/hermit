@@ -174,6 +174,23 @@ test('a config visibility change drops text and rebuilds it', async () => {
   await waitFor(() => Boolean(getSnapshot().sessions.get('vis')?.units));
 });
 
+test('a metadata-only notification names its ids in the broadcast', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('meta', 'metadata title');
+  const notifications: string[][] = [];
+  startReadModel({ notifySessionsChanged: (ids) => notifications.push(ids) });
+  await waitReady();
+  await waitFor(() => notifications.length > 0);
+  notifications.length = 0;
+
+  // A title overlay or app-state change leaves transcript bytes untouched, so
+  // no parse runs; the broadcast still has to carry the affected session id.
+  notifySessionsChanged(['meta'], { reparse: false });
+  await waitFor(() => notifications.length > 0);
+  assert.deepEqual(notifications.at(-1), ['meta']);
+});
+
 test('an incremental reparse does not report a build', async () => {
   await freshCorpus();
   writeConfig();

@@ -479,6 +479,162 @@ test('a turn is started through the injected harness', () => {
   assert.ok(runs.has('run-injected'));
 });
 
+test('a new session offers its opening prompt for a title exactly once', () => {
+  const titles: Array<Record<string, unknown>> = [];
+  let emit: ((message: unknown) => void) | null = null;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: () => 'codex',
+      onSessionFirstTurn: (info: Record<string, unknown>) => titles.push(info),
+    } as never,
+    ((options: { runId: string; emit: (message: unknown) => void }) => {
+      emit = options.emit;
+      return {
+        runId: options.runId,
+        sessionId: null,
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  const result = manager.start({
+    runId: 'run-title',
+    sessionId: null,
+    backend: 'codex',
+    cwd: stateDir,
+    text: '修复登录失败的问题',
+    permissionMode: 'default',
+    model: 'session-model',
+    images: [],
+  });
+  assert.equal(result.ok, true, JSON.stringify(result));
+  emit!({ type: 'session_started', runId: 'run-title', sessionId: 'session-title' });
+  emit!({ type: 'assistant_started', runId: 'run-title', itemId: 'item-1' });
+  emit!({ type: 'assistant_started', runId: 'run-title', itemId: 'item-2' });
+  emit!({ type: 'turn_end', runId: 'run-title', sessionId: 'session-title' });
+  assert.deepEqual(titles, [
+    {
+      sessionId: 'session-title',
+      backend: 'codex',
+      cwd: stateDir,
+      text: '修复登录失败的问题',
+      model: 'session-model',
+    },
+  ]);
+});
+
+test('an existing session never asks for a generated title', () => {
+  const titles: unknown[] = [];
+  let emit: ((message: unknown) => void) | null = null;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: () => 'codex',
+      onSessionFirstTurn: (info: unknown) => titles.push(info),
+    } as never,
+    ((options: { runId: string; emit: (message: unknown) => void }) => {
+      emit = options.emit;
+      return {
+        runId: options.runId,
+        sessionId: 'existing-session',
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  manager.start({
+    runId: 'run-existing-title',
+    sessionId: 'existing-session',
+    backend: 'codex',
+    cwd: stateDir,
+    text: '继续刚才的工作',
+    permissionMode: 'default',
+    images: [],
+  });
+  emit!({ type: 'assistant_started', runId: 'run-existing-title', itemId: 'item-1' });
+  emit!({ type: 'turn_end', runId: 'run-existing-title', sessionId: 'existing-session' });
+  assert.deepEqual(titles, []);
+});
+
+test('a clean turn without an assistant event still offers the title', () => {
+  const titles: unknown[] = [];
+  let emit: ((message: unknown) => void) | null = null;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: () => 'codex',
+      onSessionFirstTurn: (info: unknown) => titles.push(info),
+    } as never,
+    ((options: { runId: string; emit: (message: unknown) => void }) => {
+      emit = options.emit;
+      return {
+        runId: options.runId,
+        sessionId: null,
+        abort: () => {},
+        interrupt: () => {},
+        stopTask: async () => false,
+        taskOutput: async () => null,
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        getContextUsage: async () => null,
+        reinitialize: async () => null,
+        answerPermission: () => false,
+        answerQuestion: () => false,
+        rejectQuestion: () => false,
+        answerApproval: () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never,
+    promptStore,
+  );
+
+  manager.start({
+    runId: 'run-title-turn-end',
+    sessionId: null,
+    backend: 'codex',
+    cwd: stateDir,
+    text: '发布新版本',
+    permissionMode: 'default',
+    images: [],
+  });
+  emit!({ type: 'session_started', runId: 'run-title-turn-end', sessionId: 'session-title-end' });
+  emit!({ type: 'turn_end', runId: 'run-title-turn-end', sessionId: 'session-title-end' });
+  assert.equal(titles.length, 1);
+});
+
 test('turn_end reports the session and whether it was aborted', () => {
   const ends: { sessionId: string; aborted: boolean }[] = [];
   const order: string[] = [];

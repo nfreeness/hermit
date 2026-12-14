@@ -49,6 +49,7 @@ import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './
 import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
 import { closeCodexConnections } from './codex/connection.js';
+import { generateCodexSessionTitle } from './codex/title.js';
 import { watchCodexSessions } from './codex/watch.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
@@ -267,6 +268,23 @@ const runManager = new RunManager(
         .then((preferences) => hub.broadcast({ type: 'preferences_changed', preferences }))
         .catch((error) => {
           console.warn('[preferences] 保存最近选择失败', error);
+        });
+    },
+    // Codex has no title RPC: its desktop client starts an ephemeral thread,
+    // asks the model to name the first prompt, and writes the name back. Only
+    // new Hermit-created sessions reach here; an existing session's native
+    // name is never touched, and a failure leaves the prompt-derived title.
+    onSessionFirstTurn: (info) => {
+      if (info.backend !== 'codex') return;
+      void generateCodexSessionTitle(info)
+        .then((title) => {
+          // `thread/name/set` only updates the runtime's name index; the
+          // rollout bytes are unchanged, so a reparse would find nothing new
+          // and never broadcast the new title.
+          if (title) notifyReadModel([info.sessionId], { reparse: false });
+        })
+        .catch((error) => {
+          console.warn('[codex] 自动标题失败', error);
         });
     },
     onEffortChanged: (sessionId, value) => {

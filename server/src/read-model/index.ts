@@ -822,8 +822,9 @@ export function startReadModel(options: { notifySessionsChanged: (ids: string[])
 
 /**
  * The single incremental entry point. A transcript change sets `reparse`; a
- * pin/archive/model/project-config change only needs a broadcast (and, for a
- * project change, a visibility recompute).
+ * pin/archive/model/project-config or title-overlay change only needs a
+ * broadcast naming the affected ids (and, for a project change, a visibility
+ * recompute). Empty ids keep the "refresh everything" broadcast.
  */
 export function notifySessionsChanged(ids: string[], options: { reparse?: boolean } = {}): void {
   if (!started) return;
@@ -835,6 +836,10 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
     if (ids.length > 0) scheduleDirtyFlush();
     return;
   }
+  // Metadata-only changes never touch the transcript, so nothing enters the
+  // dirty queue; still name the ids in the broadcast or clients cannot know
+  // which session changed.
+  for (const id of ids) changedIds.add(id);
   refreshVisibility();
   persistDirty = true;
   schedulePersist();

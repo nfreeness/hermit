@@ -189,6 +189,19 @@ interface RunManagerCallbacks {
     selection: { backend: AgentBackend; model: string | null; effort: string | null },
   ) => void;
   /**
+   * A new session's first turn is under way. A runtime may use the opening
+   * prompt to fill in a title now; called at most once per session, and a
+   * failed or aborted first turn that never produced an assistant event does
+   * not call it. Fire-and-forget: it must not affect the run.
+   */
+  onSessionFirstTurn?: (info: {
+    sessionId: string;
+    backend: AgentBackend;
+    cwd: string;
+    text: string;
+    model?: string;
+  }) => void;
+  /**
    * Whether another in-process writer owns this session right now (a `/btw`
    * side question resumes the same transcript with its own Claude process).
    * Every start path goes through `start()`, so the check belongs there; the
@@ -312,6 +325,14 @@ interface RunEntry {
   editFromAt?: string;
   /** The opening prompt, kept outside the bounded event log. */
   seedItem?: Extract<Item, { kind: 'user' }>;
+  /**
+   * The first prompt of a session this run created. A runtime that names
+   * sessions with its own model uses it once, while the first turn is under
+   * way; an existing session never gets a seed and is never renamed.
+   */
+  titleSeed?: string;
+  /** The title callback already ran (or had nothing to do) for this run. */
+  titleRequested?: boolean;
   /** The CLI process exited; onExit can arrive before turn_end. */
   processExitSeen?: boolean;
 }
@@ -1764,6 +1785,9 @@ export class RunManager {
               : undefined,
       ...(editFrom ? { editFrom } : {}),
       ...(editFromAt ? { editFromAt } : {}),
+      // A draft has no session id yet; the opening prompt is what the runtime
+      // gets to name it with. An existing session keeps its native name.
+      ...(input.sessionId === null && lowered.text.trim() ? { titleSeed: lowered.text } : {}),
       processExitSeen: false,
     };
     this.runs.set(input.runId, entry);
@@ -2085,6 +2109,10 @@ export class RunManager {
         // id the runner uses to match results: a message sent mid-turn joins
         // the transcript turn it was sent into.
         if (!nativeLoop || !message.turnId) message.turnId = entry.turnUuid;
+        // The first turn is producing output. The title only needs the opening
+        // prompt, so it can run in parallel with the model's answer instead of
+        // waiting for the whole turn to finish.
+        this.requestSessionTitle(entry);
         break;
       }
       case 'turn_end': {
@@ -2120,6 +2148,11 @@ export class RunManager {
           runElapsedMs: Date.now() - Date.parse(entry.startedAt),
         });
         recordTurn(entry.sessionId, message.costUsd, message.durationMs);
+        // A turn can finish without a live assistant block (a tool-only turn
+        // or a runtime that reports only the completed turn). A clean end is
+        // still early enough to name a new session; a failed or stopped first
+        // turn is not.
+        if (message.aborted !== true && !message.error) this.requestSessionTitle(entry);
         // An edit run is not released here: its new branch is only on disk
         // once the CLI exits and stamps the leaf. Hold the session until then
         // so no queued or follow-up run resumes the old branch.
@@ -2151,6 +2184,35 @@ export class RunManager {
       this.flushGoalQueue(entry.sessionId, entry);
     }
     this.recomputeStatus(entry);
+  }
+
+  /**
+   * Hand a new session's opening prompt to the title worker once. The runtime
+   * decides whether it can actually name the session; the manager only knows
+   * that this run started with no session id, so the title belongs to a
+   * session the user just created.
+   */
+  private requestSessionTitle(entry: RunEntry): void {
+    if (entry.titleRequested || entry.titleSeed === undefined) return;
+    const sessionId = entry.sessionId;
+    const text = entry.titleSeed.trim();
+    if (!sessionId || !text) return;
+    entry.titleRequested = true;
+    const callback = this.callbacks.onSessionFirstTurn;
+    if (!callback) return;
+    try {
+      callback({
+        sessionId,
+        backend: entry.backend,
+        cwd: entry.cwd,
+        text,
+        ...(entry.model ? { model: entry.model } : {}),
+      });
+    } catch (error) {
+      this.runLog(entry).warn('session_title_request_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   private recomputeStatus(entry: RunEntry): void {

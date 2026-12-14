@@ -147,6 +147,28 @@ export async function renameCodexThread(
   await request({ method: 'thread/name/set', params: { threadId, name }, cwd });
 }
 
+/**
+ * `thread/name/set` for a generated title.
+ *
+ * A title is produced in the background while the session may already be
+ * running its next turn. The method only rewrites the runtime's name index, so
+ * the idle guard that protects fork/delete/rename from concurrent session work
+ * is not needed here; using it would drop the title whenever the user sends a
+ * follow-up before generation finishes. The request still rides the connection
+ * that owns the thread, because a second app-server would be refused by the
+ * writer lock.
+ */
+export async function setCodexThreadName(
+  threadId: string,
+  name: string,
+  cwd: string,
+  connect: (threadId: string, cwd: string) => CodexConnection = acquireExecutionConnection,
+): Promise<void> {
+  const connection = connect(threadId, cwd);
+  await connection.ensure();
+  await connection.request('thread/name/set', { threadId, name }, REQUEST_TIMEOUT_MS);
+}
+
 /** `thread/delete`; removes the rollout and the runtime's index entry. */
 export async function deleteCodexThread(
   threadId: string,
