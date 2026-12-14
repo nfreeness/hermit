@@ -63,7 +63,6 @@ import { ConfirmDialog } from './components/ConfirmDialog';
 import { UpdateReadyDialog } from './components/UpdateReadyDialog';
 import { WhatsNewDialog } from './components/WhatsNewDialog';
 import { FsPicker } from './components/FsPicker';
-import { GoalDialog } from './components/InteractionBars';
 import { AppShell } from './components/layout/AppShell';
 import { Rail } from './components/layout/Rail';
 import { WorkspaceHeader } from './components/layout/WorkspaceHeader';
@@ -218,6 +217,9 @@ import {
   viewFromPath,
   type ShellView,
 } from './utils/route';
+import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
+import { commandCatalog } from './utils/slashCommands';
+import { CommandCatalogProvider } from './state/commandCatalog';
 import { serverNowIso, syncServerClock } from './state/serverClock';
 import { loadNewChatProjectPath, saveNewChatProjectPath } from './state/newChatProject';
 import { useWebUpdate } from './state/webUpdate';
@@ -228,7 +230,17 @@ import { buildSessionActivities, type TurnActivity } from './utils/activity';
 import { mergeTasks } from './utils/tasks';
 import { sessionActivity as resolveSessionActivity } from './utils/runActivity';
 import { projectForPath, resolveNewChatTarget, type NewChatFallback, type NewChatTarget } from './utils/projectPaths';
-import { backendName, backendOf, capabilitiesBackendFor, capabilityKey, questionCardActions } from './utils/backend';
+import {
+  backendName,
+  backendOf,
+  capabilitiesBackendFor,
+  capabilityKey,
+  forkCutFor,
+  goalControlFor,
+  isNativeGoalCommand,
+  isNativeGoalControlCommand,
+  questionCardActions,
+} from './utils/backend';
 import {
   offersPlanHandoff,
   PlanHandoffFailure,
@@ -393,9 +405,6 @@ type WorkbenchOverlaysProps = {
   pickerOpen: boolean;
   onClosePicker: () => void;
   onPickProject: (projectPath: string) => void;
-  goalDialog: { open: boolean; initial?: string };
-  onSubmitGoal: (condition: string) => void;
-  onCloseGoal: () => void;
   lightbox: LightboxState | null;
   onCloseLightbox: () => void;
   onLightboxIndex: (index: number) => void;
@@ -419,9 +428,6 @@ function WorkbenchOverlays({
   pickerOpen,
   onClosePicker,
   onPickProject,
-  goalDialog,
-  onSubmitGoal,
-  onCloseGoal,
   lightbox,
   onCloseLightbox,
   onLightboxIndex,
@@ -439,8 +445,6 @@ function WorkbenchOverlays({
   return (
     <>
       <FsPicker open={pickerOpen} onClose={onClosePicker} onPick={onPickProject} />
-
-      <GoalDialog open={goalDialog.open} initial={goalDialog.initial} onSubmit={onSubmitGoal} onClose={onCloseGoal} />
 
       {lightbox && (
         <ImageLightbox state={lightbox} onClose={onCloseLightbox} onIndexChange={onLightboxIndex} onToast={notify} />
@@ -713,6 +717,22 @@ type SendChatOptions = { preserveInput?: boolean; command?: boolean; afterPlanEx
  * images. `/compact <instructions>` is still the same command.
  */
 const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
+
+/**
+ * What a goal draft must not carry. Shared by the send button and the
+ * interjection path so the two boundaries cannot drift; the server repeats
+ * the image/reference checks for clients that do not run this code.
+ */
+function goalDraftError(text: string, hasImages: boolean): string | null {
+  if (hasImages) return t`目标是完成条件，只接受文字；请先移除图片`;
+  if (sessionReferenceSegments(text).some((segment) => segment.kind === 'reference')) {
+    return t`目标条件不能引用其他会话，请改为文字描述`;
+  }
+  const condition = text.replace(/^\/goal\s+/, '');
+  // The control words are far shorter than the limit; no exemption needed.
+  if (condition.length > 4000) return t`目标条件最多 4000 个字符`;
+  return null;
+}
 
 const ACTIVITY_DWELL_MS = 650;
 
@@ -1259,9 +1279,6 @@ export default function App() {
     );
     return toastSeq.current;
   }, []);
-  const [goalDialog, setGoalDialog] = useState<{ open: boolean; initial?: string }>({
-    open: false,
-  });
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
@@ -3073,13 +3090,6 @@ export default function App() {
 
   const draftRun = draftRunId ? (runsState.runs[draftRunId] ?? null) : null;
   const viewRun = activeSessionId ? runForSession(runsState, activeSessionId) : draftRun;
-  // Between promotion and the first transcript read there is no summary yet.
-  // Show what the user just wrote instead of a generic "会话" header.
-  const provisionalTitle = useMemo(() => {
-    if (!activeSessionId || sessionSummary?.title) return null;
-    const first = viewRun?.items.find((item) => item.kind === 'user' && item.text.trim());
-    return first?.kind === 'user' ? draftSessionTitle(first.text) || null : null;
-  }, [activeSessionId, sessionSummary?.title, viewRun]);
   const focusSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
   const cwd = activeProjectPath ?? sessionsData.detail?.summary.projectPath ?? null;
   const detail = activeSessionId ? sessionsData.detail : null;
@@ -3137,6 +3147,21 @@ export default function App() {
       ? runsState.goals[focusSessionId]
       : (detail?.summary.goal ?? null)
     : null;
+
+  // Between promotion and the first transcript read there is no summary yet.
+  // Show what the user just wrote instead of a generic "会话" header. A
+  // goal-first session has no chat message, so its objective is the title.
+  const provisionalTitle = useMemo(() => {
+    if (!activeSessionId || sessionSummary?.title) return null;
+    // A native goal command is an optimistic bubble with no transcript row;
+    // titling the session `/goal …` would survive only until the reload.
+    const first = viewRun?.items.find(
+      (item) =>
+        item.kind === 'user' && item.text.trim() && !isNativeGoalCommand(backends, capabilitiesBackend, item.text),
+    );
+    if (first?.kind === 'user') return draftSessionTitle(first.text) || null;
+    return goal?.condition ? draftSessionTitle(goal.condition) || null : null;
+  }, [activeSessionId, sessionSummary?.title, viewRun, goal?.condition, backends, capabilitiesBackend]);
 
   // Claude Code stores the permission mode on the session, so switching
   // conversations must show that conversation's mode rather than the one just
@@ -3236,6 +3261,10 @@ export default function App() {
   // Claude, the service inventory for Codex); the palette merges them with
   // commands and the command registry without owning a second list.
   const skills = useMemo(() => currentCapabilities?.skills ?? [], [currentCapabilities]);
+
+  // The token renderer reads the full catalog: a sent `/clear` or `/model` is
+  // still a command even though the palette keeps those rows hidden.
+  const commandEntries = useMemo(() => commandCatalog(commands, skills), [commands, skills]);
 
   // Account memory is per runtime and holds the intent of the last created
   // conversation. A value the runtime no longer offers is not sent: the model
@@ -3396,16 +3425,42 @@ export default function App() {
 
   const items: Item[] = useMemo(() => {
     const detailItems = detail?.items ?? [];
-    if (!editAnchor) return mergeItems(detailItems, viewRun?.items ?? []);
-    const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
-    const trimmed = base !== detailItems;
-    const live = trimmed
-      ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
-      : (viewRun?.items ?? []);
-    // Same text, different row: during an anchor only the id distinguishes the
-    // replacement prompt from the one it replaced.
-    return mergeItems(base, live, { userDedupe: 'id' });
-  }, [detail, viewRun, editAnchor, runsState, activeSessionId]);
+    // A native goal condition has no transcript row, but it is still the
+    // prompt that opened the run's turn: the merge leads that turn with it
+    // instead of appending it below the output it started. Only the run's
+    // first prompt qualifies; a condition steered into a running turn is a
+    // mid-turn change and stays where it was sent.
+    const leadUserIds = (live: Item[]) => {
+      const opening = live[0];
+      if (opening?.kind !== 'user') return undefined;
+      if (goalControlFor(backends, capabilitiesBackend) !== 'native') return undefined;
+      return isNativeGoalCommand(backends, capabilitiesBackend, opening.text) &&
+        !isNativeGoalControlCommand(backends, capabilitiesBackend, opening.text)
+        ? new Set([opening.id])
+        : undefined;
+    };
+    let merged: Item[];
+    if (!editAnchor)
+      merged = mergeItems(detailItems, viewRun?.items ?? [], { leadUserIds: leadUserIds(viewRun?.items ?? []) });
+    else {
+      const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
+      const trimmed = base !== detailItems;
+      const live = trimmed
+        ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
+        : (viewRun?.items ?? []);
+      // Same text, different row: during an anchor only the id distinguishes
+      // the replacement prompt from the one it replaced.
+      merged = mergeItems(base, live, { userDedupe: 'id', leadUserIds: leadUserIds(live) });
+    }
+    // A native goal *control* (`resume`/`clear`) is a runtime mutation with no
+    // transcript row and no message of its own, so it stays out of the live
+    // view. A condition is the prompt that started the goal: hide only its
+    // session title, never the bubble the run echoes.
+    if (goalControlFor(backends, capabilitiesBackend) !== 'native') return merged;
+    return merged.filter(
+      (item) => !(item.kind === 'user' && isNativeGoalControlCommand(backends, capabilitiesBackend, item.text)),
+    );
+  }, [detail, viewRun, editAnchor, runsState, activeSessionId, backends, capabilitiesBackend]);
 
   // The rows `items` still merges live must not be trimmed: `mergeItems` appends
   // what the window lacks, so a cut live row would move to the end of its turn.
@@ -3831,6 +3886,10 @@ export default function App() {
     paused,
     external: externalOwner ? { running: sessionSummary?.running === true, held: sessionSummary?.held === true } : null,
   });
+  // The bar describes the goal, not whatever run occupies the session: a goal
+  // the runtime paused stays paused while an ordinary turn runs, and only
+  // another writer's ownership outranks that.
+  const goalBarActivity = goal?.paused && goalActivity !== 'external' ? 'idle' : goalActivity;
   // Held, but not generating: an interactive CLI is blocked on the reader.
   // The turn stays live (and its fold must not close), yet "运行中" would be
   // wrong and the pending question cannot be answered here.
@@ -4069,6 +4128,42 @@ export default function App() {
     setDraftEffort(undefined);
     setDraftSystemPromptPick(undefined);
   }, [backends, draftBackend, sessionsData.preferences]);
+
+  // A runtime goal outlives its run but not the window that watched its
+  // events: the transcript only records the snapshots the runtime wrote into
+  // the conversation, so an active or paused goal has to be asked for when a
+  // conversation opens. `thread/goal/get` is a plain read — no thread load,
+  // no writer lock — and an old server or a missing runtime simply means no
+  // bar.
+  //
+  // The epoch tells the reducer whether a live event landed while this read
+  // was on the wire. A reconnect bumps `helloSeq`, so a clear this window
+  // missed offline is read back instead of staying on screen.
+  const goalEpochRef = useRef<Record<string, number>>({});
+  goalEpochRef.current = runsState.goalEpoch;
+  useEffect(() => {
+    if (!activeSessionId || goalControlFor(backends, capabilitiesBackend) !== 'native') return;
+    const epoch = goalEpochRef.current[activeSessionId] ?? 0;
+    const controller = new AbortController();
+    let cancelled = false;
+    void api
+      .sessionGoal(activeSessionId, controller.signal)
+      .then((result) => {
+        if (cancelled) return;
+        // The server resolved the session's own runtime. A draft backend that
+        // has not caught up must not write a null goal onto a session whose
+        // real runtime has no native goal at all.
+        if (!result.native) return;
+        dispatch({ type: 'goal-restore', sessionId: activeSessionId, goal: result.goal, epoch });
+      })
+      .catch(() => {
+        /* a failed read leaves the transcript view as it was */
+      });
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [activeSessionId, capabilitiesBackend, backends, runsState.helloSeq]);
 
   useEffect(() => {
     if (!cwd) {
@@ -4356,12 +4451,36 @@ export default function App() {
   const shouldRequestOlderOnGesture = (element: HTMLElement) =>
     !stickRef.current && nearOlderEdge(viewportMetrics(element)) && !pendingBottomRef.current && !restoreRef.current;
 
+  /**
+   * A `/goal` the runtime consumes itself. The declaration from `/api/backends`
+   * can arrive after the command list; a runtime that offers `goal` in its
+   * palette treats it as its own command, and both shipped runtimes drive goals
+   * natively. The server is still the authority at the send boundary.
+   */
+  const isGoalTurn = useCallback(
+    (text: string) =>
+      isNativeGoalCommand(backends, capabilitiesBackend, text) ||
+      (commands.some((command) => command.name.replace(/^\/+/, '') === 'goal') && /^\/goal(?:\s|$)/.test(text.trim())),
+    [backends, capabilitiesBackend, commands],
+  );
+
   const sendChat = useCallback(
     (text: string, options?: SendChatOptions) => {
       const trimmed = text.trim();
       // A compact turn is the command alone. The draft's images stay in the
       // composer: sending the command does not consume them.
       const compactTurn = COMPACT_COMMAND.test(trimmed);
+      // A native goal is also a command: its condition is text, so images and
+      // session references have no meaning inside it. Refuse before anything
+      // is sent and leave the draft intact.
+      const goalTurn = isGoalTurn(trimmed);
+      if (goalTurn && !options?.command) {
+        const problem = goalDraftError(trimmed, images.length > 0);
+        if (problem) {
+          setToast(problem);
+          return false;
+        }
+      }
       const attachments = options?.command || compactTurn ? [] : images;
       if (!trimmed && attachments.length === 0) return false;
       const projectPath = activeProjectRef.current;
@@ -4464,6 +4583,9 @@ export default function App() {
       syncDraftPresence,
       followBottomIntent,
       clearComposerInput,
+      backends,
+      capabilitiesBackend,
+      isGoalTurn,
     ],
   );
 
@@ -4547,6 +4669,36 @@ export default function App() {
     },
     [draftRun, runsState],
   );
+
+  /**
+   * Resume a runtime-native goal. With a run in flight the command is steered
+   * into it: the driver applies the goal and lets the current turn finish, so
+   * resuming never cuts work the reader started. With no run the command opens
+   * one, like any other command.
+   */
+  const continueNativeGoal = useCallback(() => {
+    const sessionId = activeSessionRef.current;
+    const current = sessionId ? activeRunForSession(runsState, sessionId) : draftRun;
+    if (!sessionId || !current || current.ended) {
+      queueCommand('/goal resume');
+      return;
+    }
+    const cwd = current.cwd || activeProjectRef.current;
+    if (!cwd) return;
+    const sent = sendRef.current({
+      type: 'interject',
+      clientId: uid(),
+      sessionId,
+      cwd,
+      text: '/goal resume',
+      permissionMode: chatMode === 'plan' ? 'plan' : permissionMode,
+      ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+      ...(selectedModel ? { model: selectedModel } : {}),
+      effort: selectedEffort,
+      mode: 'now',
+    });
+    if (!sent) setToast(t`连接已断开，正在重连，输入已保留`);
+  }, [draftRun, runsState, queueCommand, chatMode, permissionMode, selectedModel, selectedEffort]);
 
   // Stream deltas are folded into one dispatch per window. 32ms is below what
   // the eye resolves, and a timer (unlike an animation frame) still fires while
@@ -7130,13 +7282,6 @@ export default function App() {
       .finally(() => setRefreshingModels(false));
   };
 
-  const submitGoal = (condition: string) => {
-    setGoalDialog({ open: false });
-    // `/goal` is Claude Code's own command; the goal bar appears when the CLI
-    // reports the goal as active, not before.
-    queueCommand(`/goal ${condition}`);
-  };
-
   const answerApproval = (approvalId: string, approved: boolean, message?: string, optionId?: string) => {
     // The server applies the option's target mode and persists it; the run
     // status it broadcasts moves this window out of plan with the CLI's target.
@@ -7180,6 +7325,15 @@ export default function App() {
     // text; one attachment makes it an ordinary prompt. Send the command alone
     // and leave the draft's images in the composer.
     const compactTurn = COMPACT_COMMAND.test(trimmed);
+    // The same boundary applies to a native goal: its condition is text.
+    const goalTurn = isGoalTurn(trimmed);
+    if (goalTurn) {
+      const problem = goalDraftError(trimmed, images.length > 0);
+      if (problem) {
+        setToast(problem);
+        return;
+      }
+    }
     const attachments = compactTurn ? [] : images;
     if (!trimmed && attachments.length === 0) return;
     const projectPath = activeProjectRef.current;
@@ -7888,7 +8042,7 @@ export default function App() {
               ? t`“${confirm.project.name}”会从主侧栏消失，项目文件和会话都不会删除。重新添加该路径后会话会再次显示。`
               : confirm?.kind === 'open-web-document'
                 ? t`这个文件是 HTML 或 SVG，用默认应用打开时可能执行其中的脚本。`
-                : t`清除目标后，Claude 不再围绕当前条件持续工作。`
+                : t`清除目标后，运行时不再围绕当前条件持续工作。`
         }
         detail={
           confirm?.kind === 'delete-session'
@@ -8323,525 +8477,539 @@ export default function App() {
   const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
   const bottomLabel = newContentCount > 0 ? t`回到底部，${newContentText}` : t`回到底部`;
   const chatPane = (
-    <ProseLinkProvider
-      onFile={openFileLink}
-      onFileMenu={isMobile ? undefined : openFileMenu}
-      onSession={openSessionLink}
-    >
-      <div
-        className={`chat-pane-inner ${draftMode ? 'draft' : ''}${!draftMode && moreBelow ? ' more-below' : ''}`}
-        ref={chatPaneInnerRef}
+    <CommandCatalogProvider entries={commandEntries}>
+      <ProseLinkProvider
+        onFile={openFileLink}
+        onFileMenu={isMobile ? undefined : openFileMenu}
+        onSession={openSessionLink}
       >
-        {/* The top fade describes a transcript that scrolls under the header. The
+        <div
+          className={`chat-pane-inner ${draftMode ? 'draft' : ''}${!draftMode && moreBelow ? ' more-below' : ''}`}
+          ref={chatPaneInnerRef}
+        >
+          {/* The top fade describes a transcript that scrolls under the header. The
           bottom fade belongs to the dock (layout.css), so it cannot dim the
           scrollbar. The draft page never scrolls, so both stay off. */}
-        <ScrollArea
-          /* The phone transcript uses the slim bar; the desktop keeps 12px. */
-          size={isMobile ? 'sm' : 'md'}
-          align="center"
-          className={`messages${draftMode ? '' : `${scrolledFromTop ? ' scrolled-top' : ''}`}`}
-          ref={scrollRef}
-          data-mobile-scroll=""
-          onClick={revealMessageMeta}
-          // A disclosure is a reading gesture: the reader is opening or
-          // closing this row, not asking for the newest one. Leave the tail
-          // before the row changes height, or the resize observer re-pins the
-          // bottom while the body grows and drags the row out of view. Follow
-          // resumes when the reader lands on the floor again.
-          onClickCapture={(event) => {
-            const target = event.target;
-            if (!(target instanceof Element)) return;
-            if (!target.closest('button[aria-expanded], [role="button"][aria-expanded]')) return;
-            stopFollowing();
-          }}
-          // The same intent from the keyboard. The tool rows are divs with a
-          // role, so their Enter/Space never becomes a click.
-          onKeyDownCapture={(event) => {
-            if (event.key !== 'Enter' && event.key !== ' ') return;
-            const target = event.target;
-            if (!(target instanceof Element)) return;
-            if (!target.closest('[aria-expanded]')) return;
-            stopFollowing();
-          }}
-          // Wheel, touch, keyboard and scrollbar drags are the reader's intent,
-          // delivered before or alongside the browser moving the scroller. A
-          // scroll event alone cannot tell them apart from a fold clamp, so
-          // follow state is only detached here.
-          onPointerDown={(event) => {
-            const element = event.currentTarget;
-            if (event.button !== 0) return;
-            // A press on the transcript is the reader taking the viewport back:
-            // a jump still settling must not keep correcting under their finger.
-            cancelDestination();
-            if (event.target !== element) return;
-            const rect = element.getBoundingClientRect();
-            // The vertical scrollbar belongs to the element, outside its content
-            // box. Presses on rows target the row instead.
-            if (event.clientX - rect.left < element.clientWidth) return;
-            scrollbarDragRef.current = { startTop: element.scrollTop };
-          }}
-          onWheel={(event) => {
-            const element = event.currentTarget;
-            if (event.deltaY >= 0) return;
-            // A nested code block or inner pane consumes its own wheel first.
-            if (scrollsNestedElement(event.target, element)) return;
-            if (shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element))) {
+          <ScrollArea
+            /* The phone transcript uses the slim bar; the desktop keeps 12px. */
+            size={isMobile ? 'sm' : 'md'}
+            align="center"
+            className={`messages${draftMode ? '' : `${scrolledFromTop ? ' scrolled-top' : ''}`}`}
+            ref={scrollRef}
+            data-mobile-scroll=""
+            onClick={revealMessageMeta}
+            // A disclosure is a reading gesture: the reader is opening or
+            // closing this row, not asking for the newest one. Leave the tail
+            // before the row changes height, or the resize observer re-pins the
+            // bottom while the body grows and drags the row out of view. Follow
+            // resumes when the reader lands on the floor again.
+            onClickCapture={(event) => {
+              const target = event.target;
+              if (!(target instanceof Element)) return;
+              if (!target.closest('button[aria-expanded], [role="button"][aria-expanded]')) return;
               stopFollowing();
-            }
-            // A prepended page can leave the reader near the start; a wheel
-            // there produces no scroll event, so the scroll handler alone
-            // would never ask for the next page. The threshold is a screen and
-            // a half, not the edge: the request should land before the reader
-            // reaches the loaded window's first row. A reader still following
-            // the tail is not reading history; the short-page fill owns that.
-            if (shouldRequestOlderOnGesture(element)) requestOlder();
-          }}
-          onKeyDown={(event) => {
-            if (event.metaKey || event.ctrlKey || event.altKey) return;
-            const target = event.target;
-            if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) {
-              return;
-            }
-            if (!(['PageUp', 'ArrowUp', 'Home'].includes(event.key) || (event.shiftKey && event.key === ' '))) {
-              return;
-            }
-            const element = event.currentTarget;
-            // Only keys pressed inside the transcript scroll this scrollport.
-            if (!(target instanceof Node) || !element.contains(target)) return;
-            if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
-          }}
-          onTouchStart={(event) => {
-            touchActiveRef.current = true;
-            touchStartYRef.current = event.touches[0]?.clientY ?? null;
-          }}
-          onTouchMove={(event) => {
-            const start = touchStartYRef.current;
-            const current = event.touches[0]?.clientY;
-            // A finger moving down pulls earlier rows into view.
-            if (start === null || current === undefined || current - start <= 8) return;
-            const element = event.currentTarget;
-            if (scrollsNestedElement(event.target, element)) return;
-            if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
-            if (shouldRequestOlderOnGesture(element)) requestOlder();
-          }}
-          onTouchEnd={() => {
-            touchActiveRef.current = false;
-            touchStartYRef.current = null;
-          }}
-          onTouchCancel={() => {
-            touchActiveRef.current = false;
-            touchStartYRef.current = null;
-          }}
-          onScroll={(event) => {
-            const element = event.currentTarget;
-            const metrics = viewportMetrics(element);
-            const previousTop = lastScrollTopRef.current;
-            lastScrollTopRef.current = metrics.top;
-            setScrolledFromTop(metrics.top > 2);
-            setMoreBelow(distanceFromBottom(metrics) > 2);
-
-            // `movedByReader` compares against where our own writes left the
-            // scroller: a shrink clamps onto the new floor (equal), content
-            // growth leaves the offset alone, and the pin acknowledges first.
-            // Only a real reader position is worth remembering for the next open.
-            const id = activeSessionRef.current;
-            const readerMoved = movedByReader(metrics, ackTopRef.current);
-            // Fold the reader's own movement into a pending anchor before
-            // acknowledging it. The correction restores an absolute position,
-            // so the next settle pass has to measure growth from where the
-            // reader is now, not from where the page happened to land.
-            const olderAnchor = olderAnchorRef.current;
-            if (readerMoved && olderAnchor) {
-              rebaseOlderAnchor(olderAnchor, metrics.top, ackTopRef.current, metrics.floor);
-            }
-            ackTopRef.current = metrics.top;
-            if (readerMoved && id && detailIdRef.current === id && !pendingBottomRef.current && !restoreRef.current) {
-              if (captureFrameRef.current === null) {
-                captureFrameRef.current = requestAnimationFrame(() => {
-                  captureFrameRef.current = null;
-                  rememberReadingPosition(id);
-                });
+            }}
+            // The same intent from the keyboard. The tool rows are divs with a
+            // role, so their Enter/Space never becomes a click.
+            onKeyDownCapture={(event) => {
+              if (event.key !== 'Enter' && event.key !== ' ') return;
+              const target = event.target;
+              if (!(target instanceof Element)) return;
+              if (!target.closest('[aria-expanded]')) return;
+              stopFollowing();
+            }}
+            // Wheel, touch, keyboard and scrollbar drags are the reader's intent,
+            // delivered before or alongside the browser moving the scroller. A
+            // scroll event alone cannot tell them apart from a fold clamp, so
+            // follow state is only detached here.
+            onPointerDown={(event) => {
+              const element = event.currentTarget;
+              if (event.button !== 0) return;
+              // A press on the transcript is the reader taking the viewport back:
+              // a jump still settling must not keep correcting under their finger.
+              cancelDestination();
+              if (event.target !== element) return;
+              const rect = element.getBoundingClientRect();
+              // The vertical scrollbar belongs to the element, outside its content
+              // box. Presses on rows target the row instead.
+              if (event.clientX - rect.left < element.clientWidth) return;
+              scrollbarDragRef.current = { startTop: element.scrollTop };
+            }}
+            onWheel={(event) => {
+              const element = event.currentTarget;
+              if (event.deltaY >= 0) return;
+              // A nested code block or inner pane consumes its own wheel first.
+              if (scrollsNestedElement(event.target, element)) return;
+              if (shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element))) {
+                stopFollowing();
               }
-            }
+              // A prepended page can leave the reader near the start; a wheel
+              // there produces no scroll event, so the scroll handler alone
+              // would never ask for the next page. The threshold is a screen and
+              // a half, not the edge: the request should land before the reader
+              // reaches the loaded window's first row. A reader still following
+              // the tail is not reading history; the short-page fill owns that.
+              if (shouldRequestOlderOnGesture(element)) requestOlder();
+            }}
+            onKeyDown={(event) => {
+              if (event.metaKey || event.ctrlKey || event.altKey) return;
+              const target = event.target;
+              if (
+                target instanceof HTMLElement &&
+                target.closest('input, textarea, select, [contenteditable="true"]')
+              ) {
+                return;
+              }
+              if (!(['PageUp', 'ArrowUp', 'Home'].includes(event.key) || (event.shiftKey && event.key === ' '))) {
+                return;
+              }
+              const element = event.currentTarget;
+              // Only keys pressed inside the transcript scroll this scrollport.
+              if (!(target instanceof Node) || !element.contains(target)) return;
+              if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+            }}
+            onTouchStart={(event) => {
+              touchActiveRef.current = true;
+              touchStartYRef.current = event.touches[0]?.clientY ?? null;
+            }}
+            onTouchMove={(event) => {
+              const start = touchStartYRef.current;
+              const current = event.touches[0]?.clientY;
+              // A finger moving down pulls earlier rows into view.
+              if (start === null || current === undefined || current - start <= 8) return;
+              const element = event.currentTarget;
+              if (scrollsNestedElement(event.target, element)) return;
+              if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+              if (shouldRequestOlderOnGesture(element)) requestOlder();
+            }}
+            onTouchEnd={() => {
+              touchActiveRef.current = false;
+              touchStartYRef.current = null;
+            }}
+            onTouchCancel={() => {
+              touchActiveRef.current = false;
+              touchStartYRef.current = null;
+            }}
+            onScroll={(event) => {
+              const element = event.currentTarget;
+              const metrics = viewportMetrics(element);
+              const previousTop = lastScrollTopRef.current;
+              lastScrollTopRef.current = metrics.top;
+              setScrolledFromTop(metrics.top > 2);
+              setMoreBelow(distanceFromBottom(metrics) > 2);
 
-            // A scrollbar drag is the only upward gesture without a wheel/touch
-            // event of its own. Releasing the pointer resumes the pin above.
-            const drag = scrollbarDragRef.current;
-            if (
-              drag &&
-              shouldDetachOnScrollbarDrag({
-                dragging: true,
-                scrollDelta: metrics.top - drag.startTop,
+              // `movedByReader` compares against where our own writes left the
+              // scroller: a shrink clamps onto the new floor (equal), content
+              // growth leaves the offset alone, and the pin acknowledges first.
+              // Only a real reader position is worth remembering for the next open.
+              const id = activeSessionRef.current;
+              const readerMoved = movedByReader(metrics, ackTopRef.current);
+              // Fold the reader's own movement into a pending anchor before
+              // acknowledging it. The correction restores an absolute position,
+              // so the next settle pass has to measure growth from where the
+              // reader is now, not from where the page happened to land.
+              const olderAnchor = olderAnchorRef.current;
+              if (readerMoved && olderAnchor) {
+                rebaseOlderAnchor(olderAnchor, metrics.top, ackTopRef.current, metrics.floor);
+              }
+              ackTopRef.current = metrics.top;
+              if (readerMoved && id && detailIdRef.current === id && !pendingBottomRef.current && !restoreRef.current) {
+                if (captureFrameRef.current === null) {
+                  captureFrameRef.current = requestAnimationFrame(() => {
+                    captureFrameRef.current = null;
+                    rememberReadingPosition(id);
+                  });
+                }
+              }
+
+              // A scrollbar drag is the only upward gesture without a wheel/touch
+              // event of its own. Releasing the pointer resumes the pin above.
+              const drag = scrollbarDragRef.current;
+              if (
+                drag &&
+                shouldDetachOnScrollbarDrag({
+                  dragging: true,
+                  scrollDelta: metrics.top - drag.startTop,
+                  metrics,
+                })
+              ) {
+                stopFollowing();
+              }
+
+              // Fetch the page above before the reader reaches the loaded
+              // window's first row. A reader still following the tail is not
+              // reading history: opening a short page must not prefetch behind
+              // them. The ref guards inside `loadOlder` already keep one request
+              // in flight, so the scroll a prepend causes can safely ask for the
+              // next page.
+              if (
+                !pendingBottomRef.current &&
+                !restoreRef.current &&
+                !stickRef.current &&
+                metrics.floor > 240 &&
+                nearOlderEdge(metrics)
+              ) {
+                requestOlder();
+              }
+
+              if (pendingBottomRef.current || restoreRef.current) return;
+
+              // A destination owns the viewport until it settles. Outside one, a
+              // foreign move away from the bottom detaches (find, Tab focus, a
+              // selection moving the page), and re-attaching needs real movement
+              // onto the floor — the echo of our own pin must not re-arm the
+              // follow and fight the next jump.
+              const next = resolveFollowOnScroll({
+                following: stickRef.current,
                 metrics,
-              })
-            ) {
-              stopFollowing();
-            }
-
-            // Fetch the page above before the reader reaches the loaded
-            // window's first row. A reader still following the tail is not
-            // reading history: opening a short page must not prefetch behind
-            // them. The ref guards inside `loadOlder` already keep one request
-            // in flight, so the scroll a prepend causes can safely ask for the
-            // next page.
-            if (
-              !pendingBottomRef.current &&
-              !restoreRef.current &&
-              !stickRef.current &&
-              metrics.floor > 240 &&
-              nearOlderEdge(metrics)
-            ) {
-              requestOlder();
-            }
-
-            if (pendingBottomRef.current || restoreRef.current) return;
-
-            // A destination owns the viewport until it settles. Outside one, a
-            // foreign move away from the bottom detaches (find, Tab focus, a
-            // selection moving the page), and re-attaching needs real movement
-            // onto the floor — the echo of our own pin must not re-arm the
-            // follow and fight the next jump.
-            const next = resolveFollowOnScroll({
-              following: stickRef.current,
-              metrics,
-              delta: metrics.top - previousTop,
-              readerMoved,
-              owned: destinationRef.current !== null,
-            });
-            if (!next && stickRef.current) stopFollowing();
-            else if (next && !stickRef.current) followBottomIntent();
-          }}
-        >
-          {sessionsData.loading ? null : sessionsData.loadingDetail && items.length === 0 ? (
-            <div className="center-hint">
-              <LoaderCircleIcon size={14} className="focus-spinner" />
-              <span>{t`加载会话…`}</span>
-            </div>
-          ) : items.length === 0 && !activeSessionId ? (
-            <NewChatView
-              projects={sessionsData.projects}
-              projectPath={activeProjectPath ?? cwd}
-              fallback={newChatFallback}
-              onSelectProject={newChat}
-              onAddProject={() => void addProjectFromSystem()}
-            />
-          ) : items.length === 0 ? (
-            <div className="welcome chat-welcome">
-              <LogoMark className="welcome-icon" />
-              <h1>{cwd ? t`在 ${projectName || baseName(cwd)} 开始` : t`选择项目`}</h1>
-              <p>
-                {cwd
-                  ? t`在下面输入消息。会话会自动保存，在手机和电脑上都能继续。`
-                  : t`从左侧选择一个项目，或添加新项目。`}
-              </p>
-            </div>
-          ) : (
-            <div
-              className="message-list"
-              // Older pages arrive on their own as the reader scrolls up; these
-              // two flags are the only observable state of that background load.
-              data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
-              data-loading-older={sessionsData.loadingOlder ? 'true' : 'false'}
-            >
-              {/* The list starts here and cannot go further back: say so instead
+                delta: metrics.top - previousTop,
+                readerMoved,
+                owned: destinationRef.current !== null,
+              });
+              if (!next && stickRef.current) stopFollowing();
+              else if (next && !stickRef.current) followBottomIntent();
+            }}
+          >
+            {sessionsData.loading ? null : sessionsData.loadingDetail && items.length === 0 ? (
+              <div className="center-hint">
+                <LoaderCircleIcon size={14} className="focus-spinner" />
+                <span>{t`加载会话…`}</span>
+              </div>
+            ) : items.length === 0 && !activeSessionId ? (
+              <NewChatView
+                projects={sessionsData.projects}
+                projectPath={activeProjectPath ?? cwd}
+                fallback={newChatFallback}
+                onSelectProject={newChat}
+                onAddProject={() => void addProjectFromSystem()}
+              />
+            ) : items.length === 0 ? (
+              <div className="welcome chat-welcome">
+                <LogoMark className="welcome-icon" />
+                <h1>{cwd ? t`在 ${projectName || baseName(cwd)} 开始` : t`选择项目`}</h1>
+                <p>
+                  {cwd
+                    ? t`在下面输入消息。会话会自动保存，在手机和电脑上都能继续。`
+                    : t`从左侧选择一个项目，或添加新项目。`}
+                </p>
+              </div>
+            ) : (
+              <div
+                className="message-list"
+                // Older pages arrive on their own as the reader scrolls up; these
+                // two flags are the only observable state of that background load.
+                data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
+                data-loading-older={sessionsData.loadingOlder ? 'true' : 'false'}
+              >
+                {/* The list starts here and cannot go further back: say so instead
                 of letting the first row look like the start of the session. */}
-              {!detail?.hasMoreBefore && detail?.historyTruncated && (
-                <div className="notice notice-info">
-                  <span>{t`更早的消息已被运行时在压缩时删除，无法显示`}</span>
-                </div>
-              )}
-              {activeSessionId && runsState.interrupted[activeSessionId] && (
-                <div className="notice notice-warning">
-                  <span>{t`上次生成因服务端重启中断`}</span>
-                </div>
-              )}
-              {renderRows.map((row) => {
-                if (row.kind === 'internal') {
-                  return (
-                    <div className="internal-group" key={row.key}>
-                      {row.items.map((item) => (
-                        <div className="message-anchor" key={item.id} data-item-id={item.id} data-message-id={item.id}>
-                          <MessageItem
-                            item={item}
-                            sessionId={activeSessionId}
-                            revealed={revealedMessage === item.id}
-                            onPreviewImage={previewImages}
-                            onPreviewFile={previewFile}
-                            onEditResend={editResend}
-                            onUsePrompt={usePrompt}
-                            onOpenSession={openSessionLink}
-                            backends={backends}
-                            backend={composerBackend}
-                          />
-                        </div>
-                      ))}
-                    </div>
-                  );
-                }
-                const entry = row.entry;
-                const entryIndex = row.index;
-                // The turn in progress is always the last rendered group; live
-                // items merge into on-disk rows, so comparing item ids is not
-                // reliable while streaming.
-                const isCurrentTurn = entryIndex === renderEntries.length - 1;
-                // Only the turn the session is still working on bypasses the
-                // level's default. `turnLive` is stable for the whole turn — a
-                // paused run or a CLI waiting on a prompt keeps it true — so the
-                // fold cannot flip while a tool comes and goes.
-                const isLiveTurn = isCurrentTurn && turnLive;
-                if (entry.kind === 'turn') {
-                  const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
-                  return (
-                    <TurnView
-                      key={row.key}
-                      parts={entry.parts}
-                      startedAt={entry.startedAt}
-                      timeline={timeline}
-                      foldedReplies={displayPreferences.foldedReplies}
-                      active={isLiveTurn}
-                      streaming={isLiveTurn && !externalOwner}
-                      activeSource={externalHeld ? externalSourceName : undefined}
-                      externalWaiting={externalWaiting}
-                      externalBusy={externalBusy}
-                      pendingQuestionId={isLiveTurn ? pendingQuestionId : null}
-                      durationMs={turn?.durationMs}
-                      turnActiveMs={isLiveTurn ? viewRun?.turnActiveMs : undefined}
-                      turnActiveAt={isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined}
-                      aborted={turn?.aborted}
-                      shutdown={turn?.shutdown}
-                      messageId={entry.id}
-                      turnId={entry.turnId}
-                      changes={turn?.changes}
-                      onOpenTurnReview={openTurnReview}
-                      onPreviewTurnDiff={previewTurnDiff}
-                      revealed={revealedMessage === entry.id}
-                      activities={activities}
-                      onOpenActivity={openActivity}
-                      sessionId={activeSessionId}
-                      onFork={forkFromMessage}
-                      onManualToggle={detachFromBottom}
-                      onViewportWrite={acknowledgeViewport}
-                      onPreviewImage={previewImages}
-                      onPreviewFile={previewFile}
-                      onUsePrompt={usePrompt}
-                      onOpenSession={openSessionLink}
-                      followUpText={followUpByEntry.get(entryIndex) ?? null}
-                    />
-                  );
-                }
-                const cancelledHere = entry.item.kind === 'user' && cancelledPromptIds.has(entry.item.id);
-                return (
-                  <Fragment key={entry.item.id}>
-                    <div className="message-anchor" data-item-id={entry.item.id} data-message-id={entry.item.id}>
-                      <MessageItem
-                        item={entry.item}
-                        revealed={revealedMessage === entry.item.id}
+                {!detail?.hasMoreBefore && detail?.historyTruncated && (
+                  <div className="notice notice-info">
+                    <span>{t`更早的消息已被运行时在压缩时删除，无法显示`}</span>
+                  </div>
+                )}
+                {activeSessionId && runsState.interrupted[activeSessionId] && (
+                  <div className="notice notice-warning">
+                    <span>{t`上次生成因服务端重启中断`}</span>
+                  </div>
+                )}
+                {renderRows.map((row) => {
+                  if (row.kind === 'internal') {
+                    return (
+                      <div className="internal-group" key={row.key}>
+                        {row.items.map((item) => (
+                          <div
+                            className="message-anchor"
+                            key={item.id}
+                            data-item-id={item.id}
+                            data-message-id={item.id}
+                          >
+                            <MessageItem
+                              item={item}
+                              sessionId={activeSessionId}
+                              revealed={revealedMessage === item.id}
+                              onPreviewImage={previewImages}
+                              onPreviewFile={previewFile}
+                              onEditResend={editResend}
+                              onUsePrompt={usePrompt}
+                              onOpenSession={openSessionLink}
+                              backends={backends}
+                              backend={composerBackend}
+                            />
+                          </div>
+                        ))}
+                      </div>
+                    );
+                  }
+                  const entry = row.entry;
+                  const entryIndex = row.index;
+                  // The turn in progress is always the last rendered group; live
+                  // items merge into on-disk rows, so comparing item ids is not
+                  // reliable while streaming.
+                  const isCurrentTurn = entryIndex === renderEntries.length - 1;
+                  // Only the turn the session is still working on bypasses the
+                  // level's default. `turnLive` is stable for the whole turn — a
+                  // paused run or a CLI waiting on a prompt keeps it true — so the
+                  // fold cannot flip while a tool comes and goes.
+                  const isLiveTurn = isCurrentTurn && turnLive;
+                  if (entry.kind === 'turn') {
+                    const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
+                    return (
+                      <TurnView
+                        key={row.key}
+                        parts={entry.parts}
+                        startedAt={entry.startedAt}
+                        timeline={timeline}
+                        foldedReplies={displayPreferences.foldedReplies}
+                        active={isLiveTurn}
+                        streaming={isLiveTurn && !externalOwner}
+                        activeSource={externalHeld ? externalSourceName : undefined}
+                        externalWaiting={externalWaiting}
+                        externalBusy={externalBusy}
+                        pendingQuestionId={isLiveTurn ? pendingQuestionId : null}
+                        durationMs={turn?.durationMs}
+                        turnActiveMs={isLiveTurn ? viewRun?.turnActiveMs : undefined}
+                        turnActiveAt={isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined}
+                        aborted={turn?.aborted}
+                        shutdown={turn?.shutdown}
+                        messageId={entry.id}
+                        turnId={entry.turnId}
+                        changes={turn?.changes}
+                        onOpenTurnReview={openTurnReview}
+                        onPreviewTurnDiff={previewTurnDiff}
+                        revealed={revealedMessage === entry.id}
+                        activities={activities}
+                        onOpenActivity={openActivity}
+                        sessionId={activeSessionId}
+                        forkCut={forkCutFor(backends, capabilitiesBackend)}
+                        onFork={forkFromMessage}
+                        onManualToggle={detachFromBottom}
+                        onViewportWrite={acknowledgeViewport}
                         onPreviewImage={previewImages}
                         onPreviewFile={previewFile}
-                        onEditResend={editResend}
                         onUsePrompt={usePrompt}
                         onOpenSession={openSessionLink}
-                        backends={backends}
-                        backend={composerBackend}
                         followUpText={followUpByEntry.get(entryIndex) ?? null}
-                        pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
                       />
-                    </div>
-                    {cancelledHere && <div className="turn-cancelled">{t`已取消`}</div>}
-                  </Fragment>
-                );
-              })}
-              {showRunningIndicator && (
-                <TurnView
-                  parts={EMPTY_TURN_PARTS}
-                  startedAt={runningStartedAt}
-                  turnActiveMs={viewRun?.turnActiveMs}
-                  turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
-                  active
-                  streaming={working}
-                  activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
-                  externalBusy={externalBusy}
-                  externalWaiting={externalWaiting}
-                  pendingQuestionId={pendingQuestionId}
-                />
-              )}
-              {viewRun?.ended && (
-                <TurnMeta
-                  aborted={viewRun.aborted}
-                  error={viewRun.error}
-                  code={viewRun.errorCode}
-                  detail={viewRun.errorDetail}
-                />
-              )}
-            </div>
-          )}
-        </ScrollArea>
+                    );
+                  }
+                  const cancelledHere = entry.item.kind === 'user' && cancelledPromptIds.has(entry.item.id);
+                  return (
+                    <Fragment key={entry.item.id}>
+                      <div className="message-anchor" data-item-id={entry.item.id} data-message-id={entry.item.id}>
+                        <MessageItem
+                          item={entry.item}
+                          revealed={revealedMessage === entry.item.id}
+                          onPreviewImage={previewImages}
+                          onPreviewFile={previewFile}
+                          onEditResend={editResend}
+                          onUsePrompt={usePrompt}
+                          onOpenSession={openSessionLink}
+                          backends={backends}
+                          backend={composerBackend}
+                          followUpText={followUpByEntry.get(entryIndex) ?? null}
+                          pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
+                        />
+                      </div>
+                      {cancelledHere && <div className="turn-cancelled">{t`已取消`}</div>}
+                    </Fragment>
+                  );
+                })}
+                {showRunningIndicator && (
+                  <TurnView
+                    parts={EMPTY_TURN_PARTS}
+                    startedAt={runningStartedAt}
+                    turnActiveMs={viewRun?.turnActiveMs}
+                    turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
+                    active
+                    streaming={working}
+                    activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
+                    externalBusy={externalBusy}
+                    externalWaiting={externalWaiting}
+                    pendingQuestionId={pendingQuestionId}
+                  />
+                )}
+                {viewRun?.ended && (
+                  <TurnMeta
+                    aborted={viewRun.aborted}
+                    error={viewRun.error}
+                    code={viewRun.errorCode}
+                    detail={viewRun.errorDetail}
+                  />
+                )}
+              </div>
+            )}
+          </ScrollArea>
 
-        {/* On a slow link an older page takes seconds; without this chip the
+          {/* On a slow link an older page takes seconds; without this chip the
           top of the transcript looks stuck rather than busy. It sits outside
           the scroll content, so showing it never changes the list's height. */}
-        {sessionsData.loadingOlder && detail?.hasMoreBefore && (
-          <div className="older-loading" role="status" aria-live="polite">
-            <LoaderCircleIcon size={14} className="focus-spinner" />
-            <span>{t`正在加载更早的消息…`}</span>
-          </div>
-        )}
-
-        {findOpen && activeSessionId && (
-          <FindBar
-            sessionId={activeSessionId}
-            items={items}
-            scrollRef={scrollRef}
-            focusRequest={findFocusRequest}
-            onClose={closeFind}
-            onNavigate={handleFindNavigate}
-          />
-        )}
-
-        {items.length > 0 && <MessageNav items={items} onJump={jumpToItem} />}
-
-        {/* Everything below the transcript: the jump-to-bottom pill is anchored
-          to this dock, so it rises with the composer instead of covering it. */}
-        <div className="chat-bottom" ref={chatDockRef}>
-          {/* The count is announced only when it changes; scrolling itself is
-            not a live region. */}
-          <span className="hm-sr-only" role="status" aria-live="polite">
-            {newContentCount > 0 ? newContentText : ''}
-          </span>
-          {/* Geometry, not a remembered flag: there is content below the
-            viewport to scroll to. Collapsing the transcript removes it. */}
-          {moreBelow && items.length > 0 && (
-            <Tip text={t`回到底部`}>
-              <button
-                className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
-                aria-label={bottomLabel}
-                onClick={() => {
-                  const element = scrollRef.current;
-                  followBottomIntent();
-                  if (element) pinToBottom(element, true);
-                }}
-              >
-                <ArrowDownIcon size={16} />
-                {newContentCount > 0 && <span className="scroll-bottom-count">{newContentText}</span>}
-              </button>
-            </Tip>
-          )}
-
-          {viewRun && viewRun.approvals.length > 0 && (
-            <ApprovalCards approvals={viewRun.approvals} onAnswer={answerApproval} />
-          )}
-          {viewRun && viewRun.permissions.length > 0 && (
-            <PermissionCards permissions={viewRun.permissions} onAnswer={answerPermission} />
-          )}
-          {planHandoff && (
-            <div className="approval-stack">
-              <PlanHandoffCard
-                steps={planHandoff.steps}
-                busy={planHandoffCard?.busy ?? false}
-                error={planHandoffCard?.error ?? null}
-                onApprove={() => void approvePlanHandoff(planHandoff)}
-                onDismiss={() => setDismissedPlanHandoff(planHandoffId)}
-              />
+          {sessionsData.loadingOlder && detail?.hasMoreBefore && (
+            <div className="older-loading" role="status" aria-live="polite">
+              <LoaderCircleIcon size={14} className="focus-spinner" />
+              <span>{t`正在加载更早的消息…`}</span>
             </div>
           )}
 
-          {/* The run can be paused on work the reader cannot see from the
-            composer. The trigger counts live tasks only and opens the task
-            panel; settled history stays there. */}
-          <BackgroundTasksDock
-            tasks={sessionTasks}
-            agents={subagents}
-            onOpen={() => {
-              const wasVisible = rightVisible;
-              openRight();
-              setRsbIntent({ kind: 'tasks', nonce: Date.now(), toggle: wasVisible });
-            }}
-          />
-
-          {pendingQuestions ? (
-            <QuestionWizard
-              questions={pendingQuestions}
-              canChat={questionActions.chat}
-              onAnswer={answerQuestion}
-              onReject={rejectQuestion}
-            />
-          ) : (
-            <Composer
-              focusRequest={composerFocusRequest}
-              value={inputRef.current}
-              onChange={changeInput}
-              textRequest={composerTextRequest}
-              images={images}
-              onImagesChange={changeImages}
-              onSend={() => {
-                if (externalBusy) interject('queue', { forceQueue: true });
-                else sendChat(inputRef.current);
-              }}
-              onStop={stopRun}
-              onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}
-              running={working}
-              paused={paused}
-              goalActivity={goalActivity}
-              disabled={!cwd || !socket.connected || !sessionsData.projects.length}
-              externalBusy={externalBusy}
-              externalBusyLabel={externalLabel}
-              chatMode={chatMode}
-              onTogglePlan={togglePlan}
-              permissionMode={permissionMode}
-              onPermissionModeChange={changePermissionMode}
-              context={context}
-              onCompact={runCompact}
-              models={models}
-              modelsLoading={capabilitiesLoading}
-              selectedModel={selectedModel}
-              effectiveModel={effectiveModel}
-              onModelChange={(model) => void changeModel(model)}
-              prompt={selectedSystemPrompt}
-              promptUnrecorded={promptUnrecorded}
-              modelsError={capabilitiesError}
-              backend={composerBackend}
-              backends={backends}
-              draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
-              onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
-              pinnedBackends={sessionsData.preferences?.pinnedBackends ?? []}
-              onTogglePinnedBackend={togglePinnedBackend}
-              created={Boolean(activeSessionId || draftRunId)}
-              prompts={systemPrompts?.prompts ?? []}
-              promptLocked={Boolean(activeSessionId || draftRunId)}
-              onPromptChange={changeSystemPrompt}
-              onManagePrompts={openPromptsSettings}
-              selectedEffort={selectedEffort}
-              onEffortChange={(effort) => void changeEffort(effort)}
-              onRefreshModels={refreshModels}
-              refreshingModels={refreshingModels}
-              commands={commands}
-              skills={skills}
-              goal={goal}
-              onExitPlan={exitPlan}
-              onContinueGoal={() => sendChat(t`继续`)}
-              onEditGoal={() => setGoalDialog({ open: true, initial: goal?.condition })}
-              onClearGoal={() => setConfirm({ kind: 'clear-goal' })}
-              onStopGoal={stopRun}
-              onOpenGoalDialog={() => setGoalDialog({ open: true, initial: goal?.condition })}
-              onToast={notify}
-              placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
-              cwd={cwd}
-              sessions={sessionsData.sessions}
-              currentSessionId={activeSessionId}
-              queue={queue}
-              onEditQueue={editQueueItem}
-              onRemoveQueue={removeQueueItem}
-              onSendQueueNow={sendQueueNow}
-              onResumeQueue={resumeQueue}
-              onPreviewImage={previewImages}
-              draft={draftMode}
+          {findOpen && activeSessionId && (
+            <FindBar
+              sessionId={activeSessionId}
+              items={items}
+              scrollRef={scrollRef}
+              focusRequest={findFocusRequest}
+              onClose={closeFind}
+              onNavigate={handleFindNavigate}
             />
           )}
-        </div>
 
-        <BootSplash active={sessionsData.loading && sessionsData.cacheChecked} building={sessionsData.indexBuilding} />
-      </div>
-    </ProseLinkProvider>
+          {items.length > 0 && <MessageNav items={items} onJump={jumpToItem} />}
+
+          {/* Everything below the transcript: the jump-to-bottom pill is anchored
+          to this dock, so it rises with the composer instead of covering it. */}
+          <div className="chat-bottom" ref={chatDockRef}>
+            {/* The count is announced only when it changes; scrolling itself is
+            not a live region. */}
+            <span className="hm-sr-only" role="status" aria-live="polite">
+              {newContentCount > 0 ? newContentText : ''}
+            </span>
+            {/* Geometry, not a remembered flag: there is content below the
+            viewport to scroll to. Collapsing the transcript removes it. */}
+            {moreBelow && items.length > 0 && (
+              <Tip text={t`回到底部`}>
+                <button
+                  className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
+                  aria-label={bottomLabel}
+                  onClick={() => {
+                    const element = scrollRef.current;
+                    followBottomIntent();
+                    if (element) pinToBottom(element, true);
+                  }}
+                >
+                  <ArrowDownIcon size={16} />
+                  {newContentCount > 0 && <span className="scroll-bottom-count">{newContentText}</span>}
+                </button>
+              </Tip>
+            )}
+
+            {viewRun && viewRun.approvals.length > 0 && (
+              <ApprovalCards approvals={viewRun.approvals} onAnswer={answerApproval} />
+            )}
+            {viewRun && viewRun.permissions.length > 0 && (
+              <PermissionCards permissions={viewRun.permissions} onAnswer={answerPermission} />
+            )}
+            {planHandoff && (
+              <div className="approval-stack">
+                <PlanHandoffCard
+                  steps={planHandoff.steps}
+                  busy={planHandoffCard?.busy ?? false}
+                  error={planHandoffCard?.error ?? null}
+                  onApprove={() => void approvePlanHandoff(planHandoff)}
+                  onDismiss={() => setDismissedPlanHandoff(planHandoffId)}
+                />
+              </div>
+            )}
+
+            {/* The run can be paused on work the reader cannot see from the
+            composer. The trigger counts live tasks only and opens the task
+            panel; settled history stays there. */}
+            <BackgroundTasksDock
+              tasks={sessionTasks}
+              agents={subagents}
+              onOpen={() => {
+                const wasVisible = rightVisible;
+                openRight();
+                setRsbIntent({ kind: 'tasks', nonce: Date.now(), toggle: wasVisible });
+              }}
+            />
+
+            {pendingQuestions ? (
+              <QuestionWizard
+                questions={pendingQuestions}
+                canChat={questionActions.chat}
+                onAnswer={answerQuestion}
+                onReject={rejectQuestion}
+              />
+            ) : (
+              <Composer
+                focusRequest={composerFocusRequest}
+                value={inputRef.current}
+                onChange={changeInput}
+                textRequest={composerTextRequest}
+                images={images}
+                onImagesChange={changeImages}
+                onSend={() => {
+                  if (externalBusy) interject('queue', { forceQueue: true });
+                  else sendChat(inputRef.current);
+                }}
+                onStop={stopRun}
+                onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}
+                running={working}
+                paused={paused}
+                goalActivity={goalBarActivity}
+                disabled={!cwd || !socket.connected || !sessionsData.projects.length}
+                externalBusy={externalBusy}
+                externalBusyLabel={externalLabel}
+                chatMode={chatMode}
+                onTogglePlan={togglePlan}
+                permissionMode={permissionMode}
+                onPermissionModeChange={changePermissionMode}
+                context={context}
+                onCompact={runCompact}
+                models={models}
+                modelsLoading={capabilitiesLoading}
+                selectedModel={selectedModel}
+                effectiveModel={effectiveModel}
+                onModelChange={(model) => void changeModel(model)}
+                prompt={selectedSystemPrompt}
+                promptUnrecorded={promptUnrecorded}
+                modelsError={capabilitiesError}
+                backend={composerBackend}
+                backends={backends}
+                draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
+                onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
+                pinnedBackends={sessionsData.preferences?.pinnedBackends ?? []}
+                onTogglePinnedBackend={togglePinnedBackend}
+                created={Boolean(activeSessionId || draftRunId)}
+                prompts={systemPrompts?.prompts ?? []}
+                promptLocked={Boolean(activeSessionId || draftRunId)}
+                onPromptChange={changeSystemPrompt}
+                onManagePrompts={openPromptsSettings}
+                selectedEffort={selectedEffort}
+                onEffortChange={(effort) => void changeEffort(effort)}
+                onRefreshModels={refreshModels}
+                refreshingModels={refreshingModels}
+                commands={commands}
+                skills={skills}
+                goal={goal}
+                onExitPlan={exitPlan}
+                onContinueGoal={() =>
+                  goalControlFor(backends, capabilitiesBackend) === 'native' ? continueNativeGoal() : sendChat(t`继续`)
+                }
+                onClearGoal={() => setConfirm({ kind: 'clear-goal' })}
+                onStopGoal={stopRun}
+                onToast={notify}
+                placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
+                cwd={cwd}
+                sessions={sessionsData.sessions}
+                currentSessionId={activeSessionId}
+                queue={queue}
+                onEditQueue={editQueueItem}
+                onRemoveQueue={removeQueueItem}
+                onSendQueueNow={sendQueueNow}
+                onResumeQueue={resumeQueue}
+                onPreviewImage={previewImages}
+                draft={draftMode}
+              />
+            )}
+          </div>
+
+          <BootSplash
+            active={sessionsData.loading && sessionsData.cacheChecked}
+            building={sessionsData.indexBuilding}
+          />
+        </div>
+      </ProseLinkProvider>
+    </CommandCatalogProvider>
   );
 
   /**
@@ -9051,9 +9219,6 @@ export default function App() {
             pickerOpen={pickerOpen}
             onClosePicker={() => setPickerOpen(false)}
             onPickProject={(projectPath) => void addProject(projectPath)}
-            goalDialog={goalDialog}
-            onSubmitGoal={submitGoal}
-            onCloseGoal={() => setGoalDialog({ open: false })}
             lightbox={lightbox}
             onCloseLightbox={() => setLightbox(null)}
             onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
@@ -9288,9 +9453,6 @@ export default function App() {
           pickerOpen={pickerOpen}
           onClosePicker={() => setPickerOpen(false)}
           onPickProject={(projectPath) => void addProject(projectPath)}
-          goalDialog={goalDialog}
-          onSubmitGoal={submitGoal}
-          onCloseGoal={() => setGoalDialog({ open: false })}
           lightbox={lightbox}
           onCloseLightbox={() => setLightbox(null)}
           onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}

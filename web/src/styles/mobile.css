@@ -378,6 +378,14 @@
     gap: 8px;
     padding: 0 6px 0 10px;
   }
+
+  /* A phone keeps only the goal itself and its controls. The status word and
+     the clock would leave the condition almost no width; the play/pause
+     button already says whether the goal is moving. */
+  .goal-bar .interaction-title,
+  .goal-bar .goal-clock {
+    display: none;
+  }
 }
 
 @media (pointer: coarse) {

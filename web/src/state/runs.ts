@@ -99,6 +99,15 @@ interface RunsState {
   models: Record<string, ModelInfo[]>;
   commands: Record<string, SlashCommandInfo[]>;
   goals: Record<string, GoalState | null>;
+  /**
+   * How many live goal events this window has applied per session. A goal
+   * restore carries the value it saw when its request started; the reducer
+   * applies it only when no live event landed in between. A key that exists
+   * from an older read is not evidence of a newer value.
+   */
+  goalEpoch: Record<string, number>;
+  /** Bumped on every `hello`, so effects can refetch state a reconnect missed. */
+  helloSeq: number;
   contexts: Record<string, ContextUsage | null>;
   queues: Record<string, QueueState>;
   interrupted: Record<string, true>;
@@ -111,6 +120,8 @@ export const emptyRuns: RunsState = {
   models: {},
   commands: {},
   goals: {},
+  goalEpoch: {},
+  helloSeq: 0,
   contexts: {},
   queues: {},
   interrupted: {},
@@ -292,6 +303,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
             blocks: [],
             messageId: message.itemId,
             ...(message.turnId ? { turnId: message.turnId } : {}),
+            ...(message.phase ? { phase: message.phase } : {}),
           },
         ],
       };
@@ -634,6 +646,17 @@ type RunsAction =
       editFrom?: string;
       editFromAt?: string;
     }
+  | {
+      /**
+       * A goal read back from the runtime when a conversation opens. Live
+       * events win: the read is a snapshot from before they landed, and
+       * `epoch` is the counter value the request saw when it started.
+       */
+      type: 'goal-restore';
+      sessionId: string;
+      goal: GoalState | null;
+      epoch: number;
+    }
   | { type: 'session-deleted'; sessionId: string }
   | { type: 'drop-run'; runId: string }
   | { type: 'set-time'; runId: string; startedAt: number };
@@ -712,13 +735,16 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         if (run.status !== 'idle') run.status = 'requires_action';
       }
       const goals = { ...state.goals };
+      const goalEpoch = { ...state.goalEpoch };
       const contexts = { ...state.contexts };
       for (const snapshot of action.message.runs) {
         // Absent goal = the server has no record; keep whatever a live
         // `goal_update` already taught this window. An explicit null is a
-        // known clear and must stop the transcript fallback.
+        // known clear and must stop the transcript fallback. The snapshot is
+        // newer than any read already on the wire, so it bumps the epoch.
         if (!snapshot.sessionId || !Object.hasOwn(snapshot, 'goal')) continue;
         goals[snapshot.sessionId] = snapshot.goal ?? null;
+        goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
       }
       const queues: Record<string, QueueState> = {};
       for (const queue of action.message.queues ?? []) {
@@ -736,6 +762,8 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         telemetry: action.message.telemetry,
         models: { ...state.models, ...action.message.models },
         goals,
+        goalEpoch,
+        helloSeq: state.helloSeq + 1,
         contexts,
         queues,
         interrupted,
@@ -770,6 +798,17 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         order: [...state.order, action.runId],
       };
     }
+    case 'goal-restore': {
+      // A `goal_update` may have arrived while the read was on the wire; that
+      // live event is newer than the snapshot. The epoch counts exactly those
+      // events, so an old key from an earlier read no longer blocks a newer
+      // restore (the runtime is the authority) while a raced event still wins.
+      if ((state.goalEpoch[action.sessionId] ?? 0) !== action.epoch) return state;
+      return {
+        ...state,
+        goals: { ...state.goals, [action.sessionId]: action.goal },
+      };
+    }
     case 'events': {
       // Same rules as one event, applied in order. The intermediate states are
       // private to this call: React renders once, after the whole batch.
@@ -785,6 +824,10 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         return {
           ...state,
           goals: { ...state.goals, [message.sessionId]: message.goal },
+          goalEpoch: {
+            ...state.goalEpoch,
+            [message.sessionId]: (state.goalEpoch[message.sessionId] ?? 0) + 1,
+          },
         };
       }
       if (message.type === 'context_update') {
@@ -846,10 +889,12 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
           return true;
         });
         const goals = { ...state.goals };
+        const goalEpoch = { ...state.goalEpoch };
         const contexts = { ...state.contexts };
         delete goals[message.sessionId];
+        delete goalEpoch[message.sessionId];
         delete contexts[message.sessionId];
-        return { ...state, runs, order, goals, contexts };
+        return { ...state, runs, order, goals, goalEpoch, contexts };
       }
       if (message.type === 'run_removed') {
         const kept = state.runs[message.runId];
@@ -924,10 +969,12 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         return true;
       });
       const goals = { ...state.goals };
+      const goalEpoch = { ...state.goalEpoch };
       const contexts = { ...state.contexts };
       delete goals[action.sessionId];
+      delete goalEpoch[action.sessionId];
       delete contexts[action.sessionId];
-      return { ...state, runs, order, goals, contexts };
+      return { ...state, runs, order, goals, goalEpoch, contexts };
     }
     case 'drop-run': {
       if (!state.runs[action.runId]) return state;
@@ -1230,7 +1277,11 @@ function mergeAssistantItem(
   };
 }
 
-export function mergeItems(detail: Item[], live: Item[], options: { userDedupe?: 'content' | 'id' } = {}): Item[] {
+export function mergeItems(
+  detail: Item[],
+  live: Item[],
+  options: { userDedupe?: 'content' | 'id'; leadUserIds?: ReadonlySet<string> } = {},
+): Item[] {
   if (live.length === 0) return detail;
   const userDedupe = options.userDedupe ?? 'content';
   const ids = new Set(detail.map((item) => item.id));
@@ -1280,7 +1331,27 @@ export function mergeItems(detail: Item[], live: Item[], options: { userDedupe?:
     if (item.kind === 'question' && item.toolUseId) questionTools.add(item.toolUseId);
   }
 
+  // A prompt the transcript has no row for (a native goal condition) still
+  // opened the turn its run produced, so appending it would put it below its
+  // own output. Locate that turn through a live assistant row the transcript
+  // already has, then walk back over the turn's rows so a notice or a steered
+  // row at its head is not jumped over. With no matched row yet there is no
+  // output above it either, and the tail is the right place.
+  let leadPosition: number | undefined;
+  if (options.leadUserIds && options.leadUserIds.size > 0) {
+    for (const item of live) {
+      if (item.kind !== 'assistant') continue;
+      const position = assistantPositions.get(assistantKey(item));
+      if (position === undefined) continue;
+      const turnId = detail[position].turnId;
+      let start = position;
+      while (turnId !== undefined && start > 0 && detail[start - 1].turnId === turnId) start -= 1;
+      if (leadPosition === undefined || start < leadPosition) leadPosition = start;
+    }
+  }
+
   const merged = detail.slice();
+  const leads: Item[] = [];
   for (const item of live) {
     if (item.kind === 'user') {
       // While an edit anchor is active the transcript may already hold the new
@@ -1289,6 +1360,10 @@ export function mergeItems(detail: Item[], live: Item[], options: { userDedupe?:
       const duplicate =
         userDedupe === 'id' ? detailUserIds.has(item.id) : detail.some((existing) => sameUserMessage(existing, item));
       if (duplicate) continue;
+      if (leadPosition !== undefined && options.leadUserIds?.has(item.id)) {
+        leads.push(item);
+        continue;
+      }
     }
     if (item.kind === 'assistant') {
       const position = assistantPositions.get(assistantKey(item));
@@ -1342,6 +1417,7 @@ export function mergeItems(detail: Item[], live: Item[], options: { userDedupe?:
     ids.add(item.id);
     merged.push(item);
   }
+  if (leadPosition !== undefined && leads.length > 0) merged.splice(leadPosition, 0, ...leads);
   return merged;
 }
 

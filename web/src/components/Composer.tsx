@@ -26,6 +26,8 @@ import { api, imageUrl } from '../api';
 import { ComposerEditor, type ComposerEditorHandle } from './ui/ComposerEditor';
 import { matchSessionsForMention, projectLabel } from '../utils/mention';
 import { slashEntries, type SlashEntry } from '../utils/slashCommands';
+import { commandEntry } from '../utils/commandTokens';
+import { useCommandCatalog } from '../state/commandCatalog';
 import { ContextRing } from './ContextRing';
 import { GoalBar } from './InteractionBars';
 import { ModelSelector } from './ModelSelector';
@@ -202,10 +204,8 @@ interface Props {
   goal: GoalState | null;
   onExitPlan: () => void;
   onContinueGoal: () => void;
-  onEditGoal: () => void;
   onClearGoal: () => void;
   onStopGoal: () => void;
-  onOpenGoalDialog: () => void;
   onToast: (message: string) => void;
   placeholder: string;
   cwd: string | null;
@@ -275,10 +275,8 @@ export function Composer({
   goal,
   onExitPlan,
   onContinueGoal,
-  onEditGoal,
   onClearGoal,
   onStopGoal,
-  onOpenGoalDialog,
   onToast,
   placeholder,
   cwd,
@@ -324,6 +322,9 @@ export function Composer({
     onChange(next);
   };
   const editorRef = useRef<ComposerEditorHandle | null>(null);
+  // The same catalog a sent bubble reads, so a picked or written command
+  // becomes the same token in both places.
+  const commandEntries = useCommandCatalog();
   const fileRef = useRef<HTMLInputElement | null>(null);
   const boxRef = useRef<HTMLDivElement | null>(null);
   const plusRef = useRef<HTMLDivElement | null>(null);
@@ -501,8 +502,54 @@ export function Composer({
 
   const pickSlash = (entry: SlashEntry) => {
     const name = entry.name.replace(/^\/+/, '');
-    replaceText(`/${name} `);
-    editorRef.current?.focus();
+    editorRef.current?.replaceCommand(name, ' ', entry.description);
+  };
+
+  /**
+   * A goal is the runtime's own `/goal` command, so the composer is its only
+   * editor: "new goal" writes the command and the condition is typed like any
+   * other text. No second input surface, and no goal-only draft state.
+   */
+  const startGoal = (condition?: string) => {
+    const current = text.trim();
+    const alreadyGoal = /^\/goal(?:\s|$)/.test(current);
+    // The menu item unmounts on click and the editor takes a new value in the
+    // same commit; focusing after that commit is what keeps the caret here.
+    const focusComposer = () => window.setTimeout(() => editorRef.current?.focusEnd(), 0);
+    const writeGoal = (rest: string) => {
+      // A known command is a token even before the catalog arrives; the
+      // description is the only part that waits for it.
+      editorRef.current?.replaceCommand('goal', rest, commandEntry('goal', commandEntries)?.description);
+      focusComposer();
+    };
+    if (condition !== undefined) {
+      // Editing a live goal replaces the condition; a draft already in the box
+      // would be overwritten, so it has to be dealt with first. That includes
+      // another goal condition the reader is still writing: a second click on
+      // the pencil must not silently throw it away.
+      if (current && !alreadyGoal) {
+        onToast(t`清空输入后编辑目标`);
+        focusComposer();
+        return;
+      }
+      const typed = current.replace(/^\/goal\s*/, '').trim();
+      if (typed && typed !== condition.trim()) {
+        onToast(t`输入框已有目标草稿，请先发送或清空`);
+        focusComposer();
+        return;
+      }
+      writeGoal(` ${condition}`);
+    } else if (!current) {
+      writeGoal(' ');
+    } else if (alreadyGoal) {
+      focusComposer();
+    } else if (current.startsWith('/')) {
+      onToast(t`清空输入后使用命令`);
+      focusComposer();
+    } else {
+      // Text already in the box reads as the condition the user was writing.
+      writeGoal(` ${current}`);
+    }
   };
 
   const dismissMention = () => {
@@ -763,7 +810,7 @@ export function Composer({
           onStop={onStopGoal}
           onContinue={onContinueGoal}
           onClear={onClearGoal}
-          onEdit={onEditGoal}
+          onEdit={() => startGoal(goal.condition)}
         />
       )}
 
@@ -1101,6 +1148,7 @@ export function Composer({
             }
             disabled={disabled}
             focusRequest={focusRequest}
+            commandCatalog={commandEntries}
           />
         </div>
 
@@ -1181,7 +1229,8 @@ export function Composer({
                       className="popover-row"
                       onClick={() => {
                         setPlusOpen(false);
-                        onOpenGoalDialog();
+                        if (goal?.active) startGoal(goal.condition);
+                        else startGoal();
                       }}
                     >
                       <TargetIcon size={14} />

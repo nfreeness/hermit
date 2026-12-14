@@ -96,6 +96,10 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   edit_resend_failed: () => t`这条消息已经不在会话历史里，无法重新生成`,
   compact_unsupported: () => t`这个运行时不支持压缩上下文`,
   goal_unsupported: () => t`这个运行时不支持目标`,
+  goal_condition_missing: () => t`请填写目标条件`,
+  goal_attachments_unsupported: () => t`目标是完成条件，只接受文字；请先移除图片`,
+  goal_session_reference_unsupported: () => t`目标条件不能引用其他会话，请改为文字描述`,
+  goal_compact_busy: () => t`目标正在运行，等当前回合结束后再压缩，或先暂停目标`,
 
   // HTTP-level failures.
   body_empty: () => t`空的请求体`,

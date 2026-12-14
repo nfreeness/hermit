@@ -12,13 +12,14 @@ import type { SkillRef, SlashCommandInfo } from '@hermit/protocol';
  */
 const HIDDEN_BUILTINS = new Set([
   // The GUI already has the control: new conversation, model/effort/fast
-  // switches, goal bar, context ring, usage page, rename, autocompact setting,
-  // settings, extensions, subagent and session lists.
+  // switches, context ring, usage page, rename, autocompact setting, settings,
+  // extensions, subagent and session lists. `/goal` stays in the palette: it is
+  // how a goal is written, and hiding it makes a typed `/goal …` read like
+  // ordinary text.
   'clear',
   'model',
   'effort',
   'fast',
-  'goal',
   'context',
   'usage',
   'rename',
@@ -71,7 +72,22 @@ export interface SlashEntry {
 }
 
 export function slashEntries(commands: readonly SlashCommandInfo[], skills: readonly SkillRef[]): SlashEntry[] {
-  const entries: SlashEntry[] = visibleSlashCommands(commands).map((command) => ({
+  return entriesFrom(visibleSlashCommands(commands), skills);
+}
+
+/**
+ * Every command the runtime reported plus its invocable skills, hidden
+ * built-ins included. A sent prompt or a draft may name a command the palette
+ * deliberately does not offer (the GUI owns `/clear`, `/model`, …), and that
+ * text still came from the runtime's own catalog; rendering it as a token is
+ * what keeps a command from reading like prose.
+ */
+export function commandCatalog(commands: readonly SlashCommandInfo[], skills: readonly SkillRef[]): SlashEntry[] {
+  return entriesFrom(commands, skills);
+}
+
+function entriesFrom(commands: readonly SlashCommandInfo[], skills: readonly SkillRef[]): SlashEntry[] {
+  const entries: SlashEntry[] = commands.map((command) => ({
     kind: 'command',
     name: command.name,
     ...(command.aliases ? { aliases: command.aliases } : {}),

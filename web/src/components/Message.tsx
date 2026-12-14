@@ -2,6 +2,7 @@ import { Fragment, memo, useCallback, useEffect, useId, useLayoutEffect, useMemo
 import type {
   AgentBackend,
   AgentBackendInfo,
+  AssistantPhase,
   Block,
   FoldedReplies,
   ImageRef,
@@ -394,7 +395,7 @@ function formatWorked(ms: number): string {
 
 type FocusPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };
 
-type TextNode = { key: string; text: string };
+type TextNode = { key: string; text: string; phase?: AssistantPhase };
 
 /**
  * A turn in transcript order: prose, every tool call, and thinking as their
@@ -403,7 +404,7 @@ type TextNode = { key: string; text: string };
  * rhythm: a paragraph, a few calls, the next paragraph.
  */
 type TimelineNode =
-  | { kind: 'text'; key: string; text: TextNode; at: number | null }
+  | { kind: 'text'; key: string; text: TextNode; phase?: AssistantPhase; at: number | null }
   | {
       kind: 'thinking';
       key: string;
@@ -470,7 +471,7 @@ function buildTimeline(
     }[] = [];
     const flushText = () => {
       if (!text) return;
-      out.push({ kind: 'text', key: text.key, text, at: textAt });
+      out.push({ kind: 'text', key: text.key, text, ...(text.phase ? { phase: text.phase } : {}), at: textAt });
       text = null;
       textAt = null;
     };
@@ -491,7 +492,13 @@ function buildTimeline(
         if (block.kind === 'text') {
           if (!block.text.trim()) return;
           flushThinking();
-          text = text ? { ...text, text: `${text.text}\n\n${block.text}` } : { key: `x:${key}`, text: block.text };
+          // Adjacent text from different phases is not one paragraph: a
+          // commentary note followed by the final answer must stay two rows so
+          // the fold can keep the answer.
+          if (text && text.phase !== item.phase) flushText();
+          text = text
+            ? { ...text, text: `${text.text}\n\n${block.text}` }
+            : { key: `x:${key}`, text: block.text, ...(item.phase ? { phase: item.phase } : {}) };
           if (textAt === null && at !== null) textAt = at;
           return;
         }
@@ -1104,6 +1111,7 @@ function TurnViewImpl({
   activities,
   onOpenActivity,
   sessionId = null,
+  forkCut = 'chainUuid',
   onFork,
   onPreviewFile,
   onPreviewImage,
@@ -1170,6 +1178,11 @@ function TurnViewImpl({
   onOpenActivity?: (activity: TurnActivity) => void;
   /** The session whose task output an expanded activity row reads. */
   sessionId?: string | null;
+  /**
+   * Which id the fork reports: a chain entry or the runtime's turn id. The
+   * server declaration decides; absent means the chain-uuid baseline.
+   */
+  forkCut?: 'chainUuid' | 'turnId';
   /** Fork the conversation right after this turn, at its last chain entry. */
   onFork?: (chainUuid: string) => Promise<unknown> | void;
   /** Fill the composer without sending; used by wrap-up `{label}` actions. */
@@ -1237,12 +1250,12 @@ function TurnViewImpl({
     [nodes],
   );
   const hasTimeline = nodes.length > 0;
-  const hasProcess = nodes.some(
-    (node) =>
-      node.kind === 'tool' ||
-      node.kind === 'thinking' ||
-      node.kind === 'question' ||
-      (node.kind === 'activity' && !staysOutsideRun(node)),
+  // Folding must actually hide something: a process row, or prose the current
+  // reply preference folds away. A turn that is just its final answer stays a
+  // plain reply with no digest.
+  const hasFoldable = useMemo(
+    () => groups.some((group) => foldableGroup(group, foldedReplies, foldedAnswerKey, active)),
+    [groups, foldedReplies, foldedAnswerKey, active],
   );
   const hasActivity = nodes.some((node) => node.kind === 'activity');
   // The waiting state is session-level: it reaches every turn, but only the
@@ -1292,7 +1305,7 @@ function TurnViewImpl({
   // standard and detailed open — and its top status row is the control, in the
   // digest's place. The manual choice wins for this mount. A stop stays open; a
   // turn with nothing to fold stays a plain reply.
-  const canToggle = hasProcess && !aborted;
+  const canToggle = hasFoldable && !aborted;
   const defaultOpen = defaultTurnOpen(active, policy.liveOpen, policy.finishedOpen);
   const open = canToggle ? (manualOpen ?? defaultOpen) : true;
   // The running status and the finished digest are the same control in the
@@ -1354,9 +1367,10 @@ function TurnViewImpl({
   }, [open, active, onViewportWrite]);
   const last = items[items.length - 1];
   const time = formatMessageTime(last?.timestamp);
-  // The last assistant item of the turn is the newest chain entry we can fork
-  // from. Live items have no chain uuid, so the button waits for the turn.
-  const forkPoint = last?.chainUuid;
+  // The last assistant item of the turn is the newest cut point we can fork
+  // from. A chain transcript names that entry; a turn-based one only has the
+  // turn id, which the server resolves to the runtime's own turn.
+  const forkPoint = forkCut === 'turnId' ? last?.turnId : last?.chainUuid;
   const canFork = Boolean(forkPoint) && !active && Boolean(onFork);
 
   // The clock starts when the turn starts, never at the first assistant row:
@@ -1400,8 +1414,10 @@ function TurnViewImpl({
         ? t`已完成 ${workedLabel}`
         : t`已完成`;
   // A shutdown turn with no process rows still needs its completion line; the
-  // finish is the only visible fact it has.
-  const showControl = active || hasProcess || hasActivity || aborted || shutdown;
+  // finish is the only visible fact it has. Every other turn earns its digest
+  // by having something to fold or a live activity to show; a plain reply,
+  // even one whose runtime reports a duration, stays a plain reply.
+  const showControl = active || canToggle || hasActivity || aborted || shutdown;
 
   const fork = async () => {
     if (!forkPoint || !onFork || forking) return;

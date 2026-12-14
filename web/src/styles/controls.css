@@ -143,10 +143,9 @@
 /*
  * One field contract: bordered surface, inherited type, no outline of its own
  * (layout.css draws the global focus ring; boxed fields replace it with a
- * border tint below). `.hm-input` / `.hm-textarea` are the app's fields; the
- * goal dialog's `.goal-input` joins the same contract until it migrates.
+ * border tint below). `.hm-input` / `.hm-textarea` are the app's fields.
  */
-:is(.hm-input, .hm-textarea, .goal-input) {
+:is(.hm-input, .hm-textarea) {
   border: var(--line-width) solid var(--border-default);
   background: var(--surface-card-ivory);
   color: var(--text-primary);
@@ -155,13 +154,13 @@
   transition: border-color var(--motion-fast) var(--motion-ease-move);
 }
 
-:is(.hm-input, .hm-textarea, .goal-input):focus {
+:is(.hm-input, .hm-textarea):focus {
   border-color: var(--text-tertiary-stone);
   box-shadow: none;
   outline: none;
 }
 
-:is(.hm-input, .hm-textarea, .goal-input)::placeholder {
+:is(.hm-input, .hm-textarea)::placeholder {
   color: var(--text-placeholder);
 }
 
@@ -447,8 +446,8 @@
 /* ------------------------------- dialog --------------------------------- */
 
 /*
- * Dialog surface shared by ConfirmDialog, FsPicker, the goal dialog and the
- * Claude Code raw editor. `.hm-dialog` is the base new code gets; the legacy
+ * Dialog surface shared by ConfirmDialog, FsPicker and the Claude Code raw
+ * editor. `.hm-dialog` is the base new code gets; the legacy
  * classes keep their own width/padding/radius on top.
  */
 .hm-dialog {
@@ -744,8 +743,7 @@
 .cs-history-restore,
 .settings-nav-item,
 .select-trigger,
-.cs-raw-editor,
-.goal-input {
+.cs-raw-editor {
   border-radius: var(--radius-control);
 }
 
@@ -923,6 +921,24 @@
   border-radius: var(--radius-surface);
   font-size: 12.5px;
   line-height: 1.5;
+}
+
+/* A command's tip names the token and then explains it on its own row. */
+.command-tip {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-width: 340px;
+}
+
+.command-tip-name {
+  font-weight: 600;
+}
+
+.command-tip-desc {
+  color: var(--tooltip-fg);
+  opacity: 0.72;
+  white-space: normal;
 }
 
 /* Enter from the side the tip sits on, so the motion reads as the tip

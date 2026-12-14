@@ -20,6 +20,7 @@ import {
 import { Markdown } from '../Markdown';
 import type { SessionOpenHandler } from '../ui/SessionReference';
 import { PromptReferenceText } from '../ui/PromptReferences';
+import { useCommandCatalog } from '../../state/commandCatalog';
 import { Tip } from '../ui/Tooltip';
 import { ProcessIcon } from '../process/ProcessIcon';
 import { useElapsed } from '../process/ProcessRow';
@@ -678,6 +679,7 @@ const USER_BUBBLE_MAX_HEIGHT = 400;
 
 /** Long user text defaults to a 400px-high bubble with an inline toggle. */
 export function UserBubble({ text, onOpenSession }: { text: string; onOpenSession?: SessionOpenHandler }) {
+  const commands = useCommandCatalog();
   const [expanded, setExpanded] = useState(false);
   const [overflowing, setOverflowing] = useState(false);
   const contentRef = useRef<HTMLDivElement | null>(null);
@@ -703,7 +705,7 @@ export function UserBubble({ text, onOpenSession }: { text: string; onOpenSessio
           overflowing && !expanded ? ' is-clipped' : ''
         }`}
       >
-        <PromptReferenceText text={text} onOpen={onOpenSession} />
+        <PromptReferenceText text={text} onOpen={onOpenSession} commands={commands} />
       </div>
       {overflowing && (
         <button

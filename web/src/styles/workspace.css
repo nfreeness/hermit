@@ -1810,9 +1810,17 @@
   color: var(--text-tertiary);
 }
 
-/* The description/condition is the only thing that shrinks. */
+/* The condition and its meta stay together; only the condition shrinks. */
+.goal-line {
+  flex: 0 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .goal-condition {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1820,11 +1828,32 @@
   color: var(--text-secondary);
 }
 
+.goal-clock {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.goal-sep {
+  color: var(--text-tertiary);
+  font-size: var(--text-sm);
+}
+
 .goal-meta {
   flex: 0 0 auto;
   color: var(--text-tertiary);
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
+}
+
+.goal-actions {
+  flex: 0 0 auto;
+  margin-left: auto;
+  display: flex;
+  align-items: center;
+  gap: 10px;
 }
 
 /* Icon-only controls, 28×28 round buttons. */
@@ -2888,138 +2917,6 @@ button.model-picker-prompt:hover {
   margin-top: 8px;
 }
 
-/* The goal dialog (modal-panel): 460px, 12px radius,
-   card surface, 16px padding, 15px title, pill actions. */
-.goal-scrim {
-  z-index: 90;
-  background: var(--overlay-modal);
-  backdrop-filter: blur(4px);
-  animation: goal-scrim-in var(--motion-enter) var(--motion-ease-out);
-}
-
-/* The modal-panel-in animation: fade in while rising 8px and scaling 0.96 → 1. */
-@keyframes goal-scrim-in {
-  from {
-    opacity: 0;
-  }
-}
-
-@keyframes goal-panel-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.96);
-  }
-}
-
-.goal-dialog {
-  width: min(460px, 100%);
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-  padding: 16px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--dialog-radius);
-  background: var(--surface-card-ivory);
-  box-shadow: var(--shadow-dialog);
-  animation: goal-panel-in var(--motion-enter) var(--motion-ease-out);
-}
-
-.goal-title {
-  margin: 0;
-  font-size: 15px;
-  font-weight: 500;
-  line-height: 1.4;
-  color: var(--text-primary);
-}
-
-.goal-desc {
-  margin: 0;
-  font-size: var(--text-sm);
-  line-height: 1.6;
-  /* The `--confirm-desc` tier is stone, not the lighter tertiary. */
-  color: var(--text-tertiary-stone);
-}
-
-/* The label and its textarea are one field with a 6px rhythm; the create
-   mode has no label, only the description above the textarea. */
-.goal-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-}
-
-.goal-label {
-  font-size: var(--text-sm);
-  font-weight: 500;
-  color: var(--text-primary);
-}
-
-/* Frame, surface, placeholder and focus tint come from the shared field
-   contract in `controls.css`. The dialog opens with the textarea already
-   focused and draws no focus ring on it, which the shared rule keeps. */
-.goal-input {
-  width: 100%;
-  min-height: 112px;
-  padding: 10px;
-  border-radius: var(--radius-control);
-  resize: none;
-  font-size: var(--text-base);
-  line-height: 1.55;
-}
-
-.goal-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-}
-
-/* The secondary/cta button pair: pill, 32px tall, 13px medium, and the
-   compact face (`px-3`) the dialogs use. Hover darkens the face toward the text
-   colour rather than swapping in the chip tint, which stays visible in both
-   themes. */
-.goal-btn {
-  height: 32px;
-  padding: 0 12px;
-  border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-control);
-  background: var(--surface-elevated);
-  color: var(--text-primary);
-  font-size: var(--text-base);
-  font-weight: 500;
-  transition:
-    background var(--motion-fast) var(--motion-ease-move),
-    border-color var(--motion-fast) var(--motion-ease-move);
-}
-
-.goal-btn:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--surface-elevated) 92%, var(--text-primary));
-}
-
-.goal-btn.cta {
-  border-color: var(--accent-cta-bg);
-  background: var(--accent-cta-bg);
-  color: var(--accent-cta-fg);
-}
-
-.goal-btn.cta:hover:not(:disabled) {
-  border-color: var(--accent-cta-bg-hover);
-  background: var(--accent-cta-bg-hover);
-}
-
-.goal-btn:disabled {
-  opacity: 0.6;
-  cursor: default;
-}
-
-/* The scrim already dims the page; disable the enter motion for reduced
-   motion without dropping the dialog itself. */
-@media (prefers-reduced-motion: reduce) {
-  .goal-scrim,
-  .goal-dialog {
-    animation: none;
-  }
-}
-
 .confirm-message code {
   padding: 1px 5px;
   border-radius: var(--radius-control);
@@ -3169,6 +3066,17 @@ button.model-picker-prompt:hover {
 /* A file mention has no destination; it only keeps the composer's spacing. */
 .message-file-ref {
   margin: 0 1px;
+}
+
+/* A command token in a sent bubble; hover explains it like a reference. */
+.message-command-ref {
+  margin: 0 1px;
+}
+
+.message-command-ref:hover .ref-label {
+  text-decoration: underline dotted currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.3em;
 }
 
 button.message-session-ref {

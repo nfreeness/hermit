@@ -1,4 +1,4 @@
-import type { FoldedReplies, TimelineDetail } from '@hermit/protocol';
+import type { AssistantPhase, FoldedReplies, TimelineDetail } from '@hermit/protocol';
 
 /**
  * How much room a display level gives one turn's process by default.
@@ -133,6 +133,7 @@ export interface FoldableGroupFacts {
   readonly node?: {
     readonly kind: string;
     readonly key: string;
+    readonly phase?: AssistantPhase;
     readonly item?: { readonly kind: string; readonly trigger?: string };
   };
 }
@@ -158,7 +159,11 @@ export function foldableGroup(
   if (group.kind === 'process' || group.kind === 'internal') return true;
   const node = group.node;
   if (node?.kind === 'text') {
-    return !live && foldedReplies === 'final' && node.key !== foldedAnswerKey;
+    // A runtime-labelled commentary row is progress the runtime itself marks
+    // as work, so it folds like the rows around it. Unlabelled prose folds
+    // only when it is not the closing answer.
+    const intermediate = node.phase === 'commentary' || node.key !== foldedAnswerKey;
+    return !live && foldedReplies === 'final' && intermediate;
   }
   if (node?.kind !== 'divider') return false;
   if (node.item?.kind === 'plan') return true;
@@ -172,10 +177,17 @@ export function foldableGroup(
  * A turn that ends on a tool call or a background task has no closing answer;
  * folding then leaves just the digest.
  */
-export function closingAnswerKey(nodes: readonly { kind: string; key: string }[]): string | null {
+export function closingAnswerKey(
+  nodes: readonly { kind: string; key: string; phase?: AssistantPhase }[],
+): string | null {
   for (let index = nodes.length - 1; index >= 0; index -= 1) {
     const node = nodes[index]!;
-    if (node.kind === 'text') return node.key;
+    if (node.kind === 'text') {
+      // A runtime-labelled commentary row is progress, not the turn's answer;
+      // keep looking for the reply it was working toward.
+      if (node.phase === 'commentary') continue;
+      return node.key;
+    }
     if (node.kind === 'tool' || node.kind === 'thinking' || node.kind === 'activity' || node.kind === 'question') {
       return null;
     }

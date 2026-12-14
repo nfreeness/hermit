@@ -53,6 +53,60 @@ export function supportsFeature(
 }
 
 /**
+ * Which id a message-level fork reports. A runtime whose transcript has a
+ * message chain cuts at a chain entry; one that only keeps whole turns cuts at
+ * its turn id. The declaration is the server's; absent means the legacy
+ * `chainUuid` baseline.
+ */
+export function forkCutFor(
+  backends: readonly AgentBackendInfo[] | null | undefined,
+  backend: AgentBackend | null | undefined,
+): 'chainUuid' | 'turnId' {
+  const info = backends?.find((item) => item.backend === backendOf(backend));
+  return info?.forkCut ?? 'chainUuid';
+}
+
+/**
+ * How the runtime drives a goal. `native` keeps it in the runtime: the bar's
+ * continue action resumes it there instead of sending words to the model.
+ * Absent means the slash-command baseline.
+ */
+export function goalControlFor(
+  backends: readonly AgentBackendInfo[] | null | undefined,
+  backend: AgentBackend | null | undefined,
+): 'slash' | 'native' {
+  const info = backends?.find((item) => item.backend === backendOf(backend));
+  return info?.goalControl ?? 'slash';
+}
+
+/**
+ * A `/goal` the runtime itself consumes. It leaves no transcript row — the
+ * driver turns it into a runtime mutation — so it must not seed the session
+ * title or be treated as a prompt.
+ */
+export function isNativeGoalCommand(
+  backends: readonly AgentBackendInfo[] | null | undefined,
+  backend: AgentBackend | null | undefined,
+  text: string,
+): boolean {
+  return goalControlFor(backends, backend) === 'native' && /^\/goal(?:\s|$)/.test(text.trim());
+}
+
+/**
+ * The native goal commands that only move the runtime's goal (`resume` and
+ * `clear`). They are controls, not something the user said to the model, so
+ * the live transcript hides them. A condition is different: it reads as the
+ * prompt that started the goal and stays visible while the goal runs.
+ */
+export function isNativeGoalControlCommand(
+  backends: readonly AgentBackendInfo[] | null | undefined,
+  backend: AgentBackend | null | undefined,
+  text: string,
+): boolean {
+  return isNativeGoalCommand(backends, backend, text) && /^\/goal\s+(?:resume|clear|continue)\s*$/i.test(text.trim());
+}
+
+/**
  * What the shared question card may offer for a runtime.
  *
  * The card itself is the same everywhere; "Chat about this" is not. It declines

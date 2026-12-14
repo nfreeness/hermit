@@ -25,6 +25,7 @@ import type {
   FsListing,
   GitDiff,
   GitStatus,
+  GoalState,
   ImageRef,
   McpServerConfig,
   McpServerRemoveRequest,
@@ -448,6 +449,13 @@ export const api = {
     ),
   session: (id: string, etag: string | null = null, signal?: AbortSignal) =>
     requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal),
+  /**
+   * The runtime's own goal, read back when a conversation opens. A goal
+   * outlives its run but not the window that saw its events; the transcript
+   * only records the snapshots the runtime wrote into the conversation.
+   */
+  sessionGoal: (id: string, signal?: AbortSignal) =>
+    request<{ goal: GoalState | null; native: boolean }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { signal }),
   /**
    * A window of the transcript: the tail when `before` is null, otherwise the
    * page in front of that cursor. Opening a conversation asks for this, not

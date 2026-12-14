@@ -94,13 +94,22 @@
   pointer-events: none;
 }
 
-/* A session mention, kept atomic so Backspace removes the whole reference. */
+/* A session mention or command token, kept atomic so Backspace removes the
+   whole reference instead of one character. */
 .composer-session-ref,
-.composer-file-ref {
+.composer-file-ref,
+.composer-command-ref {
   margin: 0 1px;
   font-size: inherit;
   line-height: inherit;
   vertical-align: baseline;
+}
+
+/* The command is a link-like token with no destination; hover explains it. */
+.composer-command-ref:hover .ref-label {
+  text-decoration: underline dotted currentColor;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.3em;
 }
 
 .composer-bar {

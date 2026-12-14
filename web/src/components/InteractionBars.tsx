@@ -1,24 +1,43 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GoalState } from '@hermit/protocol';
 import { PauseIcon, PlayIcon, SquarePenIcon, TargetIcon, TrashIcon } from './Icons';
-import { Dialog } from './ui/Dialog';
 import { Tip } from './ui/Tooltip';
 import { formatDuration as formatElapsed } from '../utils/duration';
+import { serverNowMs } from '../state/serverClock';
 import { activityIsWork, type RunActivity } from '../utils/runActivity';
 import { t } from '@lingui/core/macro';
 
-/** Chip clock: `12分05秒`, `1小时05分`, `1天02小时05分`. */
-
-/** The native `/goal` dialog ticks its elapsed time once a second while active. */
-function useElapsed(setAt: number | undefined, active: boolean): number | null {
-  const [now, setNow] = useState(() => Date.now());
+/**
+ * The native goal's own clock. It ticks from `setAt` once a second while the
+ * goal is moving; at rest the last value stays on screen instead of vanishing.
+ * A runtime that reports its own used time (Codex's `timeUsedSeconds`) is the
+ * authority at rest, since wall time would count the pause as well.
+ */
+function useElapsed(setAt: number | undefined, active: boolean, usedMs: number | undefined): number | null {
+  // `setAt` is the server's timestamp, so the tick has to read the same clock.
+  // A phone whose own clock is minutes off would otherwise open a running goal
+  // at 00:00 (or hours ahead).
+  const [now, setNow] = useState(serverNowMs);
+  const last = useRef<{ setAt: number | undefined; elapsed: number } | null>(null);
   useEffect(() => {
     if (!active || typeof setAt !== 'number') return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    setNow(serverNowMs());
+    const timer = window.setInterval(() => setNow(serverNowMs()), 1000);
     return () => window.clearInterval(timer);
   }, [active, setAt]);
-  if (!active || typeof setAt !== 'number') return null;
-  return Math.max(0, now - setAt);
+  useEffect(() => {
+    if (!active || typeof setAt !== 'number') return;
+    last.current = { setAt, elapsed: Math.max(0, now - setAt) };
+  }, [active, setAt, now]);
+  if (active && typeof setAt === 'number') return Math.max(0, now - setAt);
+  const used = typeof usedMs === 'number' ? Math.max(0, usedMs) : null;
+  // The pause event can carry the goal as it was before the last segment (the
+  // driver does not wait for the runtime's used-time answer). Keep the value
+  // this window already ticked out instead of dropping the clock to zero.
+  if (last.current && last.current.setAt === setAt) return Math.max(used ?? 0, last.current.elapsed);
+  // Resting and never observed live: wall time would include the pause (and
+  // the time the page was closed), so no clock is more honest than a wrong one.
+  return used;
 }
 
 /**
@@ -60,35 +79,36 @@ export function GoalBar({
         : activity === 'external'
           ? t`在别处运行中`
           : t`已暂停`;
-  // The clock only exists while the goal is actually moving;
-  // a paused goal shows no time rather than a frozen one.
-  const elapsed = useElapsed(goal.setAt, working);
+  const elapsed = useElapsed(goal.setAt, working, goal.durationMs);
   return (
     // `goal-paused` marks the resting state for tests and future styling; the
     // chip itself stays neutral.
     <div className={`interaction-bar goal-bar ${activity === 'idle' ? 'goal-paused' : ''}`}>
       <TargetIcon size={14} strokeWidth={2} className="interaction-icon" />
       <span className="interaction-title">{title}</span>
-      <Tip text={goal.condition} side="top" wide>
-        <span className="goal-condition">{goal.condition}</span>
-      </Tip>
-      {/* The turn counter is always shown, including `0 轮` right after the
-          goal is set; the native event carries it too. */}
-      {typeof goal.iterations === 'number' && (
-        <span className="goal-meta goal-iteration">
-          {goal.iterations} {t`轮`}
-        </span>
-      )}
-      {elapsed !== null && (
-        <Tip text={t`已运行时长`}>
-          <span className="goal-meta goal-elapsed">{formatElapsed(elapsed)}</span>
+      {/* The clock sits against the condition, not at the far edge: the eye
+          reads it as part of the goal, and the actions keep the free width.
+          The condition is the only part that truncates. */}
+      <span className="goal-line">
+        <Tip text={goal.condition} side="top" wide>
+          <span className="goal-condition">{goal.condition}</span>
         </Tip>
-      )}
+        {elapsed !== null && (
+          <span className="goal-clock">
+            <span className="goal-sep" aria-hidden>
+              ·
+            </span>
+            <Tip text={t`已运行时长`}>
+              <span className="goal-meta goal-elapsed">{formatElapsed(elapsed)}</span>
+            </Tip>
+          </span>
+        )}
+      </span>
       {/* A process that is not this one owns the session: every action here
           would write to a conversation this window cannot drive. Observation
           only, until that writer lets go. */}
       {!external && (
-        <>
+        <span className="goal-actions">
           <Tip text={t`编辑目标`} side="top">
             <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
               <SquarePenIcon size={14} strokeWidth={2} />
@@ -113,95 +133,8 @@ export function GoalBar({
               <TrashIcon size={14} strokeWidth={2} />
             </button>
           </Tip>
-        </>
+        </span>
       )}
     </div>
-  );
-}
-
-/**
- * The goal dialog, with Claude Code's own limits: the native goal takes a
- * single condition (≤4000 chars) and nothing else, so there is no advanced
- * section here — a budget or turn cap would be a second harness.
- */
-export function GoalDialog({
-  open,
-  initial,
-  onSubmit,
-  onClose,
-}: {
-  open: boolean;
-  initial?: string;
-  onSubmit: (condition: string) => void;
-  onClose: () => void;
-}) {
-  const [value, setValue] = useState(initial ?? '');
-  const inputRef = useRef<HTMLTextAreaElement | null>(null);
-  const editing = Boolean(initial);
-
-  // Only the open transition seeds the textarea: the
-  // caller passes a fresh `onClose` on every render, so depending on it here
-  // would re-seed (and wipe) whatever the user has typed mid-dialog. The seed
-  // is the `initial` captured by the render that flipped `open` to true.
-  // Focus lands on the textarea through the Dialog's `initialFocus`.
-  useEffect(() => {
-    if (!open) return;
-    setValue(initial ?? '');
-  }, [open]);
-
-  if (!open) return null;
-
-  return (
-    <Dialog
-      aria-labelledby="goal-dialog-title"
-      scrimClassName="goal-scrim"
-      className="goal-dialog"
-      initialFocus={inputRef}
-      onClose={onClose}
-    >
-      <h2 id="goal-dialog-title" className="goal-title">
-        {editing ? t`编辑目标` : t`新建目标`}
-      </h2>
-      {!editing && (
-        <p className="goal-desc">{t`Claude 会持续朝这个目标工作，直到达成或你停止。条件最多 4000 个字符。`}</p>
-      )}
-      <div className="goal-field">
-        {editing && (
-          <label htmlFor="goal-objective" className="goal-label">
-            {t`目标`}
-          </label>
-        )}
-        <textarea
-          id="goal-objective"
-          ref={inputRef}
-          className="goal-input"
-          maxLength={4000}
-          value={value}
-          placeholder={editing ? t`描述这个目标要达成什么…` : t`描述要让 Claude 持续达成的目标…`}
-          onChange={(event) => setValue(event.target.value)}
-          onKeyDown={(event) => {
-            // Same as the composer: Enter submits,
-            // Shift+Enter breaks the line, and an IME composition never submits.
-            if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              if (value.trim()) onSubmit(value.trim());
-            }
-          }}
-        />
-      </div>
-      {editing && <p className="goal-desc">{t`保存后会替换当前目标，轮次与计时从 0 开始。`}</p>}
-      <div className="goal-actions">
-        <button className="goal-btn" onClick={onClose}>
-          {t`取消`}
-        </button>
-        <button
-          className="goal-btn cta"
-          disabled={!value.trim()}
-          onClick={() => value.trim() && onSubmit(value.trim())}
-        >
-          {editing ? t`保存目标` : t`开始`}
-        </button>
-      </div>
-    </Dialog>
   );
 }

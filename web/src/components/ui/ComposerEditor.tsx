@@ -32,11 +32,14 @@ import {
   COMPOSITION_END_COMMAND,
   COMPOSITION_START_COMMAND,
   KEY_BACKSPACE_COMMAND,
+  KEY_DOWN_COMMAND,
   KEY_ENTER_COMMAND,
   PASTE_COMMAND,
   SKIP_DOM_SELECTION_TAG,
   $getEditor,
   type LexicalNode,
+  type ParagraphNode,
+  type PointType,
 } from 'lexical';
 import {
   formatSessionReferenceMention,
@@ -45,6 +48,9 @@ import {
 } from '@hermit/protocol/session-reference';
 import { activeMentionQuery } from '../../utils/mention';
 import { formatFileMention } from '@hermit/protocol/file-mention';
+import { leadingCommand } from '../../utils/commandTokens';
+import type { SlashEntry } from '../../utils/slashCommands';
+import { $createCommandChipNode, $isCommandChipNode, CommandChipNode } from './commandChipNode';
 import { $createFileChipNode, $isFileChipNode, FileChipNode, type FileChipKind } from './fileChipNode';
 import { $createSessionChipNode, $isSessionChipNode, SessionChipNode } from './sessionChipNode';
 
@@ -52,6 +58,8 @@ import { $createSessionChipNode, $isSessionChipNode, SessionChipNode } from './s
 export interface ComposerEditorHandle {
   /** Focus without moving the caret. */
   focus: () => void;
+  /** Focus and put the caret at the end of a just-written draft. */
+  focusEnd: () => void;
   /** Insert plain text at the caret, or at the end when nothing is selected. */
   insertText: (text: string) => void;
   /** Replace the active `@query` with a file chip and one trailing space. */
@@ -64,6 +72,11 @@ export interface ComposerEditorHandle {
   insertSession: (reference: SessionReference) => void;
   /** Insert an `@` trigger at the caret, separated from a preceding word. */
   insertMentionTrigger: () => void;
+  /**
+   * Replace the whole draft with one command token plus the text after it.
+   * Used when a command is picked from the palette or written by a control.
+   */
+  replaceCommand: (name: string, rest: string, description?: string) => void;
   /**
    * Replace an empty editor with `/` so the command palette opens.
    * Returns false when the editor already holds content.
@@ -93,6 +106,11 @@ interface Props {
   placeholder?: ReactElement | null;
   disabled?: boolean;
   focusRequest?: number;
+  /**
+   * The runtime's commands and skills. A leading `/name` listed here is one
+   * atomic token; anything else stays editable text.
+   */
+  commandCatalog?: readonly SlashEntry[];
 }
 
 interface MentionPoint {
@@ -108,7 +126,7 @@ function $serialize(): string {
 }
 
 function serializeNode(node: LexicalNode): string {
-  if ($isSessionChipNode(node) || $isFileChipNode(node)) return node.getToken();
+  if ($isSessionChipNode(node) || $isFileChipNode(node) || $isCommandChipNode(node)) return node.getToken();
   if ($isTextNode(node)) return node.getTextContent();
   if (node.getType() === 'linebreak') return '\n';
   if ($isElementNode(node))
@@ -119,12 +137,9 @@ function serializeNode(node: LexicalNode): string {
   return '';
 }
 
-/** Replace the whole editor with the wire text (draft switches, slash picks). */
-function $replaceAll(value: string): void {
-  const root = $getRoot();
-  root.clear();
-  const paragraph = $createParagraphNode();
-  for (const segment of sessionReferenceSegments(value)) {
+/** Append prompt text to a paragraph, keeping session chips and line breaks. */
+function $appendPromptText(paragraph: ParagraphNode, text: string): void {
+  for (const segment of sessionReferenceSegments(text)) {
     if (segment.kind === 'reference') {
       paragraph.append($createSessionChipNode(segment.raw, segment.label, segment.sessionId));
       continue;
@@ -134,6 +149,23 @@ function $replaceAll(value: string): void {
       if (index > 0) paragraph.append($createLineBreakNode());
       if (line) paragraph.append($createTextNode(line));
     });
+  }
+}
+
+/** Replace the whole editor with the wire text (draft switches, page fills). */
+function $replaceAll(value: string, commandCatalog: readonly SlashEntry[] = []): void {
+  const root = $getRoot();
+  root.clear();
+  const paragraph = $createParagraphNode();
+  // Only a name in the runtime's catalog is a command; the same leading
+  // `/name` that is not listed stays prose.
+  const command = commandCatalog.length > 0 ? leadingCommand(value, commandCatalog) : null;
+  if (command) {
+    $appendPromptText(paragraph, value.slice(0, command.start));
+    paragraph.append($createCommandChipNode(command.token, command.description));
+    $appendPromptText(paragraph, value.slice(command.end));
+  } else {
+    $appendPromptText(paragraph, value);
   }
   root.append(paragraph);
   root.selectEnd();
@@ -148,6 +180,96 @@ function $replaceAll(value: string): void {
   }
 }
 
+/** Replace the whole editor with one command token plus the text after it. */
+function $replaceAllWithCommand(name: string, rest: string, description?: string): void {
+  const root = $getRoot();
+  root.clear();
+  const paragraph = $createParagraphNode();
+  paragraph.append($createCommandChipNode(`/${name.replace(/^\/+/, '')}`, description));
+  $appendPromptText(paragraph, rest);
+  root.append(paragraph);
+  root.selectEnd();
+}
+
+/** A selection point's character offset in the whole draft. */
+function $pointOffset(point: PointType): number {
+  const node = point.getNode();
+  let total = point.offset;
+  if (point.type === 'element' && $isElementNode(node)) {
+    total = 0;
+    for (let i = 0; i < point.offset; i += 1) total += node.getChildAtIndex(i)?.getTextContentSize() ?? 0;
+  }
+  let current: LexicalNode | null = node;
+  while (current && current !== $getRoot()) {
+    let previous = current.getPreviousSibling();
+    while (previous) {
+      total += previous.getTextContentSize();
+      previous = previous.getPreviousSibling();
+    }
+    current = current.getParent();
+  }
+  return total;
+}
+
+function $captureSelectionOffsets(): { anchor: number; focus: number } | null {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection)) return null;
+  return { anchor: $pointOffset(selection.anchor), focus: $pointOffset(selection.focus) };
+}
+
+/** The node/offset a character offset lands on in the rebuilt draft. */
+function $pointAtOffset(offset: number): { key: string; offset: number; type: 'text' | 'element' } | null {
+  const root = $getRoot();
+  let remaining = offset;
+  for (const block of root.getChildren()) {
+    const blockSize = block.getTextContentSize();
+    if (remaining > blockSize) {
+      remaining -= blockSize;
+      continue;
+    }
+    if ($isTextNode(block)) return { key: block.getKey(), offset: remaining, type: 'text' };
+    if (!$isElementNode(block)) continue;
+    const children = block.getChildren();
+    for (let index = 0; index < children.length; index += 1) {
+      const child = children[index]!;
+      const size = child.getTextContentSize();
+      if ($isTextNode(child)) {
+        if (remaining <= size) return { key: child.getKey(), offset: remaining, type: 'text' };
+        remaining -= size;
+        continue;
+      }
+      if (remaining === 0) {
+        const previous = children[index - 1];
+        if (previous && $isTextNode(previous)) {
+          return { key: previous.getKey(), offset: previous.getTextContentSize(), type: 'text' };
+        }
+        return { key: block.getKey(), offset: index, type: 'element' };
+      }
+      if (remaining <= size) {
+        // An atomic chip has no editable inside; the caret sits next to it.
+        const next = children[index + 1];
+        if (next && $isTextNode(next)) return { key: next.getKey(), offset: 0, type: 'text' };
+        return { key: block.getKey(), offset: index + 1, type: 'element' };
+      }
+      remaining -= size;
+    }
+    const last = children[children.length - 1];
+    if (last && $isTextNode(last)) return { key: last.getKey(), offset: last.getTextContentSize(), type: 'text' };
+    return { key: block.getKey(), offset: children.length, type: 'element' };
+  }
+  return null;
+}
+
+function $restoreSelectionOffsets(anchor: number, focus: number): void {
+  const anchorPoint = $pointAtOffset(anchor);
+  const focusPoint = $pointAtOffset(focus);
+  if (!anchorPoint || !focusPoint) return;
+  const range = $createRangeSelection();
+  range.anchor.set(anchorPoint.key, anchorPoint.offset, anchorPoint.type);
+  range.focus.set(focusPoint.key, focusPoint.offset, focusPoint.type);
+  $setSelection(range);
+}
+
 /** The active mention at the caret, read from Lexical's current selection. */
 function $readMention(): MentionPoint | null {
   const selection = $getSelection();
@@ -160,6 +282,29 @@ function $readMention(): MentionPoint | null {
   const active = activeMentionQuery(before);
   if (!active) return null;
   return { query: active.query, nodeKey: node.getKey(), offset: active.start };
+}
+
+/**
+ * The command the caret just finished typing, at the very start of the draft.
+ * The space that follows it is what turns the name into one token.
+ */
+function $commandBeforeCaret(commandCatalog: readonly SlashEntry[]) {
+  const selection = $getSelection();
+  if (!$isRangeSelection(selection) || !selection.isCollapsed()) return null;
+  const anchor = selection.anchor;
+  if (anchor.type !== 'text') return null;
+  const node = anchor.getNode();
+  if (!$isTextNode(node)) return null;
+  const text = node.getTextContent();
+  if (anchor.offset !== text.length) return null;
+  const paragraph = node.getParent();
+  if (!$isElementNode(paragraph) || paragraph.getPreviousSibling() !== null) return null;
+  if (node.getPreviousSibling() !== null) return null;
+  const command = leadingCommand(text, commandCatalog);
+  // `leadingCommand` accepts leading whitespace (the wire text does too), so
+  // the same draft must become one token while it is being typed, not only
+  // after it is sent or restored.
+  return command && command.end === text.length && text.slice(0, command.start).trim() === '' ? command : null;
 }
 
 /** Insert text that may contain newlines, preserving them as line breaks. */
@@ -222,17 +367,24 @@ function EditorBridge({
   placeholder,
   disabled = false,
   focusRequest,
+  commandCatalog = [],
   handleRef,
 }: Props & { handleRef: React.ForwardedRef<ComposerEditorHandle> }) {
   const [editor] = useLexicalComposerContext();
   const onChangeRef = useRef(onChange);
   const onMentionRef = useRef(onMention);
   const onPasteImagesRef = useRef(onPasteImages);
+  const commandCatalogRef = useRef(commandCatalog);
   onChangeRef.current = onChange;
   onMentionRef.current = onMention;
   onPasteImagesRef.current = onPasteImages;
+  commandCatalogRef.current = commandCatalog;
   const lastSerialized = useRef<string | null>(null);
   const lastMention = useRef<string | null>(null);
+  /** A keystroke changed the draft; a programmatic fill does not count. */
+  const userEdited = useRef(false);
+  /** The catalog was already available when the editor mounted. */
+  const catalogReady = useRef((commandCatalog?.length ?? 0) > 0);
   const mentionPoint = useRef<MentionPoint | null>(null);
   const dismissedQuery = useRef<string | null>(null);
   const composing = useRef(false);
@@ -273,7 +425,10 @@ function EditorBridge({
           // A fill from the page is already known there. Reporting it as a
           // keystroke would mark a stored draft dirty and open the typing
           // window for a programmatic change.
-          if (!tags.has('history-merge')) onChangeRef.current(serialized);
+          if (!tags.has('history-merge')) {
+            userEdited.current = true;
+            onChangeRef.current(serialized);
+          }
         }
         if (!composing.current) reportMention();
       });
@@ -307,9 +462,37 @@ function EditorBridge({
             : $isElementNode(node) && anchor.offset > 0
               ? (node.getChildAtIndex(anchor.offset - 1) ?? null)
               : null;
-        if (!$isSessionChipNode(previous) && !$isFileChipNode(previous)) return false;
+        if (!$isSessionChipNode(previous) && !$isFileChipNode(previous) && !$isCommandChipNode(previous)) {
+          return false;
+        }
         event?.preventDefault();
         previous.remove();
+        return true;
+      },
+      COMMAND_PRIORITY_HIGH,
+    );
+    // A known command becomes one token the moment its name is followed by a
+    // space; the space itself is inserted here, so the wire text is unchanged.
+    const removeCommandSpace = editor.registerCommand(
+      KEY_DOWN_COMMAND,
+      (event) => {
+        if (composing.current || event.key !== ' ') return false;
+        const command = $commandBeforeCaret(commandCatalogRef.current);
+        const selection = $getSelection();
+        if (!command || !$isRangeSelection(selection) || !selection.isCollapsed()) return false;
+        const node = selection.anchor.getNode();
+        if (!$isTextNode(node)) return false;
+        const parent = node.getParent();
+        if (!$isElementNode(parent)) return false;
+        event.preventDefault();
+        const index = node.getIndexWithinParent();
+        node.remove();
+        const space = $createTextNode(' ');
+        parent.splice(index, 0, [$createCommandChipNode(command.token, command.description), space]);
+        const range = $createRangeSelection();
+        range.anchor.set(space.getKey(), 1, 'text');
+        range.focus.set(space.getKey(), 1, 'text');
+        $setSelection(range);
         return true;
       },
       COMMAND_PRIORITY_HIGH,
@@ -355,6 +538,7 @@ function EditorBridge({
     return () => {
       removeEnter();
       removeBackspace();
+      removeCommandSpace();
       removePaste();
       removeCompositionStart();
       removeCompositionEnd();
@@ -376,11 +560,40 @@ function EditorBridge({
       return;
     }
     lastSerialized.current = next;
+    userEdited.current = false;
     editor.update(() => {
       $addUpdateTag('history-merge');
-      $replaceAll(next);
+      $replaceAll(next, commandCatalogRef.current);
     });
   }, [editor, textRequest]);
+
+  useEffect(() => {
+    // Capabilities arrive after the composer mounts, so a restored draft that
+    // starts with `/goal` (or any command) is plain text at first. Once the
+    // catalog lands, retokenize that untouched draft; a draft the reader has
+    // typed into keeps its own text and tokenizes on the next typed space.
+    if (commandCatalog.length === 0) {
+      catalogReady.current = false;
+      return;
+    }
+    if (catalogReady.current) return;
+    catalogReady.current = true;
+    // A composition in progress owns the text and the caret; rewriting the
+    // editor now would drop the half-typed word. The draft stays plain until
+    // the next space or reload.
+    if (userEdited.current || composing.current) return;
+    editor.update(() => {
+      const text = $getRoot().getTextContent();
+      if (!leadingCommand(text, commandCatalog)) return;
+      // The reader may already have clicked into the restored draft; keep
+      // their caret where it was instead of jumping to the end.
+      const focused = Boolean($getEditor().getRootElement()?.contains(document.activeElement));
+      const offsets = focused ? $captureSelectionOffsets() : null;
+      $addUpdateTag('history-merge');
+      $replaceAll(text, commandCatalog);
+      if (offsets) $restoreSelectionOffsets(offsets.anchor, offsets.focus);
+    });
+  }, [commandCatalog, editor]);
 
   useEffect(() => {
     // The request counter starts at 0; a mount with 0 must not steal the caret.
@@ -402,6 +615,13 @@ function EditorBridge({
     handleRef,
     () => ({
       focus: () => editor.focus(),
+      focusEnd: () => {
+        editor.focus();
+        editor.update(() => {
+          $addUpdateTag('history-merge');
+          $getRoot().selectEnd();
+        });
+      },
       insertText: (text) => {
         editor.update(() => {
           $selectEndIfNeeded();
@@ -484,10 +704,16 @@ function EditorBridge({
         const current = editor.getEditorState().read(() => $serialize());
         if (current.trim().length > 0) return false;
         editor.update(() => {
-          $replaceAll('/');
+          $replaceAll('/', commandCatalogRef.current);
         });
         editor.focus();
         return true;
+      },
+      replaceCommand: (name, rest, description) => {
+        editor.update(() => {
+          $replaceAllWithCommand(name, rest, description);
+        });
+        editor.focus();
       },
       dismissMention: () => {
         dismissedQuery.current = mentionPoint.current?.query ?? null;
@@ -522,14 +748,15 @@ function EditorBridge({
 /** Composer text surface with inline `@session` chips. */
 export const ComposerEditor = forwardRef<ComposerEditorHandle, Props>(function ComposerEditor(props, ref) {
   const initialValue = useRef(props.value);
+  const initialCommands = useRef(props.commandCatalog ?? []);
   const initialConfig = useRef({
     namespace: 'hermit-composer',
-    nodes: [SessionChipNode, FileChipNode],
+    nodes: [SessionChipNode, FileChipNode, CommandChipNode],
     onError: (error: Error) => {
       console.error('[composer] editor error', error);
     },
     editorState: () => {
-      $replaceAll(initialValue.current);
+      $replaceAll(initialValue.current, initialCommands.current);
     },
   }).current;
   return (
