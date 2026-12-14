@@ -799,8 +799,11 @@ img.brand-mark {
 /* Pull the slot into the project row's icon column so the title text keeps the
    same left edge as the project name and "show all". The right margin gives the
    column back to the title: icon column − 15px slot + 3px, because the title
-   group's 5px gap is 3px tighter than the project row's 8px gap. */
-.project-sessions .session-row:has(.engine-mark) .session-engine-slot {
+   group's 5px gap is 3px tighter than the project row's 8px gap.
+
+   Renaming replaces the row button with the wrap below, so both structures
+   need the pull; the rename row's flex gap is the same 5px. */
+.project-sessions :is(.session-row, .session-row-wrap.renaming):has(.engine-mark) .session-engine-slot {
   margin-left: calc(-1.0714 * var(--text-md) - 8px);
   margin-right: calc(1.0714 * var(--text-md) - 12px);
 }

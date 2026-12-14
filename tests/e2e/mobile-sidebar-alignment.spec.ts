@@ -1,0 +1,106 @@
+import { test, expect, type Locator, type Page } from '@playwright/test';
+import { readToken } from './token';
+
+/**
+ * A phone can report `(hover: hover)` while its primary pointer is still
+ * coarse: the digitizer advertises hover. The desktop sidebar rules that
+ * reserve the trailing pin/archive strip on hover are gated by `hover:
+ * hover`, so on such a phone they run inside the mobile shell too, where the
+ * buttons are not rendered; tapping a row then leaves its time or count
+ * shifted left until the next tap.
+ *
+ * Playwright cannot emulate the hover/pointer media features, so the browser
+ * is launched with the same input profile Blink sees on the phone.
+ */
+
+const token = readToken();
+const headers = { authorization: `Bearer ${token}` };
+
+test.use({
+  viewport: { width: 390, height: 844 },
+  launchOptions: {
+    args: ['--blink-settings=primaryPointerType=2,availablePointerTypes=2,primaryHoverType=2,availableHoverTypes=2'],
+  },
+});
+
+async function openApp(page: Page) {
+  await page.goto(`/?token=${encodeURIComponent(token)}`);
+  await expect(page.locator('.mobile-sessions-page .sidebar')).toBeVisible();
+}
+
+async function expandProjects(page: Page) {
+  await expect(page.locator('.project-row').first()).toBeVisible();
+  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
+  while ((await collapsed.count()) > 0) await collapsed.first().click();
+  await expect(page.locator('.project-sessions .session-row').first()).toBeVisible();
+}
+
+function css(locator: Locator, property: string) {
+  return locator.evaluate((element, name) => getComputedStyle(element).getPropertyValue(name), property);
+}
+
+function right(locator: Locator) {
+  return locator.evaluate((element) => element.getBoundingClientRect().right);
+}
+
+test('hovering a phone row keeps the desktop action strip out of the layout', async ({ page }) => {
+  await openApp(page);
+  await expandProjects(page);
+
+  const projectRow = page.locator('.project-row').first();
+  const toggle = projectRow.locator('.project-toggle');
+  const count = toggle.locator('.project-count');
+  const countRight = await right(count);
+
+  await projectRow.hover();
+  await expect.poll(() => css(toggle, 'padding-right')).toBe('0px');
+  expect(Math.abs((await right(count)) - countRight)).toBeLessThanOrEqual(1);
+
+  const sessionRow = page.locator('.project-sessions .session-row').first();
+  const time = sessionRow.locator('.session-time');
+  const timeRight = await right(time);
+
+  await sessionRow.hover();
+  await expect.poll(() => css(sessionRow, 'padding-right')).toBe('18px');
+  expect(Math.abs((await right(time)) - timeRight)).toBeLessThanOrEqual(1);
+});
+
+test('an unread mark keeps the hover strip out of both the row and its project', async ({ page, request }) => {
+  await openApp(page);
+  await expandProjects(page);
+
+  const sessionRow = page.locator('.project-sessions .session-row').first();
+  const id = await sessionRow.getAttribute('data-session-id');
+  if (!id) throw new Error('the first project conversation has no id');
+  // The row unmounts when the project collapses, so the group is pinned by
+  // its position instead of by a descendant that disappears.
+  const groupIndex = await sessionRow.evaluate((row) => {
+    const group = row.closest('.project-group');
+    return [...document.querySelectorAll('.project-group')].indexOf(group as Element);
+  });
+  const project = page.locator('.project-group').nth(groupIndex);
+  const toggle = project.locator('.project-toggle');
+
+  await request.post(`/api/sessions/${id}/unread`, { headers, data: { unread: true } });
+  try {
+    const slot = sessionRow.locator('.session-sub .session-slot');
+    await expect(slot.locator('.session-unread')).toBeVisible();
+
+    await sessionRow.hover();
+    await expect.poll(() => css(sessionRow, 'padding-right')).toBe('18px');
+    await expect.poll(() => css(slot, 'position')).toBe('static');
+
+    // Collapsing moves the unread conversation into the project row as the
+    // attention dot; the desktop rule reserves a two-cell strip for it.
+    await toggle.click();
+    await expect(sessionRow).toHaveCount(0);
+    const projectSlot = toggle.locator('.session-slot');
+    await expect(projectSlot.locator('.session-unread')).toBeVisible();
+
+    await toggle.hover();
+    await expect.poll(() => css(toggle, 'padding-right')).toBe('0px');
+    await expect.poll(() => css(projectSlot, 'position')).toBe('static');
+  } finally {
+    await request.post(`/api/sessions/${id}/unread`, { headers, data: { unread: false } });
+  }
+});

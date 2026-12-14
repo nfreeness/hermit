@@ -629,6 +629,51 @@
   color: var(--text-tertiary);
 }
 
+/* A touch screen can report `(hover: hover)` when the digitizer advertises
+   hover (a pen, for example), and Blink then latches `:hover` on the tapped
+   row. The desktop rules that reserve the trailing pin/archive strip would
+   run here even though the phone renders no buttons, pushing the time or
+   count left until the next tap. The phone row owns its padding in every
+   pointer state, and the status slot stays in the second line. */
+.mobile-sessions-page .project-row:hover .project-toggle,
+.mobile-sessions-page .project-row:has(:focus-visible) .project-toggle,
+.mobile-sessions-page .project-row:hover .project-toggle:has(> .session-slot),
+.mobile-sessions-page .project-row:has(:focus-visible) .project-toggle:has(> .session-slot) {
+  padding-right: 0;
+}
+
+.mobile-sessions-page .project-row:hover .project-toggle > .session-slot,
+.mobile-sessions-page .project-row:has(:focus-visible) .project-toggle > .session-slot {
+  position: static;
+  transform: none;
+  margin-right: 0;
+}
+
+.mobile-sessions-page .session-row-wrap:hover .session-row,
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-row,
+.mobile-sessions-page .session-row-wrap:hover .session-row:has(.session-slot .session-unread),
+.mobile-sessions-page .session-row-wrap:hover .session-row:has(.session-slot .session-waiting),
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-row:has(.session-slot .session-unread),
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-row:has(.session-slot .session-waiting) {
+  padding-right: 18px;
+}
+
+.mobile-sessions-page .session-row-wrap:hover .session-slot:has(.session-unread, .session-waiting),
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-slot:has(.session-unread, .session-waiting) {
+  position: static;
+  transform: none;
+  margin-right: 0;
+}
+
+.mobile-sessions-page .session-row-wrap:hover .session-slot:not(:has(.session-unread, .session-waiting)),
+.mobile-sessions-page .session-row-wrap:has(:focus-visible) .session-slot:not(:has(.session-unread, .session-waiting)) {
+  display: grid;
+}
+
+.mobile-sessions-page .session-slot {
+  margin-right: 0;
+}
+
 /* The phone keeps one trailing "…", not the desktop's hover strip, so the
    title must not reserve 88px for buttons that are not there. */
 
@@ -725,8 +770,10 @@
    the draft mark, when present, on the preview line. Both text lines then start
    at the same left edge, under the project name. The desktop rule that pulls the
    runtime mark into the project icon column must not run here: the phone row's
-   18px inset already is that column, so a negative margin clips the mark. */
-.mobile-sessions-page .project-sessions .session-row:has(.engine-mark) .session-engine-slot {
+   18px inset already is that column, so a negative margin clips the mark. The
+   rename row keeps the same mark inside its first grid cell. */
+.mobile-sessions-page .project-sessions .session-row:has(.engine-mark) .session-engine-slot,
+.mobile-sessions-page .project-sessions .session-row-wrap.renaming .session-engine-slot {
   margin-left: 0;
   margin-right: 0;
 }
