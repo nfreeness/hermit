@@ -202,6 +202,37 @@ interface RunManagerCallbacks {
     model?: string;
   }) => void;
   /**
+   * A run adopted a session id: a draft's first real id, or a new id after
+   * `/clear` or a conversation reset. Hermit records the session's directory
+   * and opening prompt here, before the runtime has written anything the
+   * transcript read model considers substantive. `replaceTitle` is set when an
+   * origin record that never reached the runtime is being restarted fresh
+   * under the same id.
+   */
+  onSessionAdopted?: (
+    sessionId: string,
+    origin: {
+      backend: AgentBackend;
+      cwd: string;
+      titleSeed: string;
+      startedAt: string;
+      replaceTitle?: boolean;
+    },
+  ) => void;
+  /**
+   * A run stopped owning a session id: `/clear` / a reset moved it to another
+   * id, or an origin record turned out to have no runtime session behind it.
+   * The origin fields may be dropped; other Hermit state stays.
+   */
+  onSessionReleased?: (sessionId: string) => void;
+  /**
+   * Whether the runtime has a persisted session (transcript/thread) for this
+   * id that a resume can find. Absent means assume yes (a test or a harness
+   * that keeps its own state); false with an origin record means the record is
+   * an empty shell left by a run that never delivered its first prompt.
+   */
+  hasRuntimeSession?: (sessionId: string) => boolean;
+  /**
    * Whether another in-process writer owns this session right now (a `/btw`
    * side question resumes the same transcript with its own Claude process).
    * Every start path goes through `start()`, so the check belongs there; the
@@ -333,6 +364,18 @@ interface RunEntry {
   titleSeed?: string;
   /** The title callback already ran (or had nothing to do) for this run. */
   titleRequested?: boolean;
+  /**
+   * The submitted prompt text. Kept separately from `seedItem`: native goal
+   * controls are not echoed into the transcript but still carry the user's
+   * opening words for the session's record.
+   */
+  seedText?: string;
+  /**
+   * The session id came from an origin record with no runtime session behind
+   * it, and the harness can start a fresh conversation under that id instead
+   * of resuming.
+   */
+  freshSession?: boolean;
   /** The CLI process exited; onExit can arrive before turn_end. */
   processExitSeen?: boolean;
 }
@@ -592,7 +635,10 @@ export class RunManager {
    */
   private adoptSession(entry: RunEntry, sessionId: string): void {
     const previous = entry.sessionId;
-    if (previous && previous !== sessionId) {
+    const fresh = entry.freshSession === true;
+    entry.freshSession = false;
+    const idChanged = previous !== sessionId;
+    if (idChanged && previous) {
       if (this.runBySession.get(previous) === entry.runId) {
         this.runBySession.delete(previous);
       }
@@ -602,23 +648,42 @@ export class RunManager {
     }
     entry.sessionId = sessionId;
     entry.handle.sessionId = sessionId;
-    if (previous !== sessionId) {
+    // The old id is no longer owned by this run. Dropping only its origin
+    // fields keeps the sidebar from holding a ghost row when `/clear` left a
+    // control-only (or empty) transcript behind; its transcript, if
+    // substantive, lists it on its own and other Hermit state stays put.
+    if (idChanged && previous) this.callbacks.onSessionReleased?.(previous);
+    if (idChanged || fresh) {
       // A draft just got its real id: fix the backend before any transcript
       // row can land, so the read model never has to guess from the id.
       this.callbacks.onSessionBackend?.(sessionId, entry.backend);
       // Only creation, not `/clear` or `conversation_reset` moving an existing
       // session: a draft had no id before this point.
-      if (!previous) {
+      if (!previous && idChanged) {
         this.callbacks.onSessionCreated?.(sessionId, {
           backend: entry.backend,
           model: entry.model ?? null,
           effort: entry.preferredEffort ?? null,
         });
       }
+      // Whoever got this id (a draft, or `/clear` moving to a fresh one) owns
+      // it before its transcript can be read; record what the list and resume
+      // paths need. A cleared conversation starts without a title seed: the
+      // prompt that triggered it was the control command, not a first message.
+      // A fresh conversation reusing a stale record's id gets the new prompt's
+      // title instead, replacing the abandoned one.
+      const carriesSeed = !previous || fresh;
+      this.callbacks.onSessionAdopted?.(sessionId, {
+        backend: entry.backend,
+        cwd: entry.cwd,
+        titleSeed: carriesSeed ? this.titleSeedFor(entry.backend, entry.seedText ?? '') : '',
+        startedAt: entry.startedAt,
+        ...(fresh ? { replaceTitle: true } : {}),
+      });
     }
     // A draft learns its id here, and `/clear` moves it: persist the prompt
     // binding before the turn can end, so a resume never falls back to none.
-    if (previous !== sessionId && entry.promptBinding) {
+    if ((idChanged || fresh) && entry.promptBinding) {
       try {
         this.prompts.saveBinding(sessionId, entry.promptBinding);
       } catch (error) {
@@ -1041,6 +1106,17 @@ export class RunManager {
       // control words are commands (the driver parses the same shape).
       /^\/goal\s+(?:resume|clear|continue)\s*$/i.test(text.trim())
     );
+  }
+
+  /**
+   * What the sidebar should call the session until its transcript supplies a
+   * title. A native goal's condition is the user's first message; the `/goal`
+   * command syntax is not, and control words carry no title at all.
+   */
+  private titleSeedFor(backend: AgentBackend, text: string): string {
+    if (harnessForBackend(backend)?.goalControl !== 'native' || localCommandName(text) !== 'goal') return text;
+    const body = /^\s*\/goal(?:\s+([\s\S]*))?$/i.exec(text)?.[1]?.trim() ?? '';
+    return /^(?:resume|clear|continue)$/i.test(body) ? '' : body;
   }
 
   /**
@@ -1683,6 +1759,24 @@ export class RunManager {
     // request for this turn, and a draft has nothing stored yet. Resolving here
     // also restores plan's base across a refresh or a server restart.
     const backend = this.callbacks.resolveBackend?.(input.sessionId, input.backend) ?? input.backend ?? 'claude-code';
+    // An origin record without a runtime transcript/thread behind it is an
+    // empty shell (a run stopped before its first prompt reached the runtime).
+    // Resuming it would ask the runtime for a session it never wrote. A harness
+    // that can name a fresh conversation with the caller's id reuses the id so
+    // the sidebar entry stays where the reader left it; otherwise the shell is
+    // dropped and the send is refused instead of failing on every retry.
+    let freshSession = false;
+    if (input.sessionId) {
+      const persisted = this.callbacks.hasRuntimeSession?.(input.sessionId) ?? true;
+      if (!persisted && getSessionState(input.sessionId).origin === 'run') {
+        if (harnessForBackend(backend)?.presetSessionId) {
+          freshSession = true;
+        } else {
+          this.callbacks.onSessionReleased?.(input.sessionId);
+          return { ok: false, error: '会话还没有可续聊的内容，请重新发送', code: 'session_missing' };
+        }
+      }
+    }
     // An explicit request the runtime cannot run is refused. A mode that only
     // survives in stored/observed state is not a request: upgraded sessions
     // may still carry one their backend has dropped, and it is corrected below.
@@ -1788,6 +1882,8 @@ export class RunManager {
       // A draft has no session id yet; the opening prompt is what the runtime
       // gets to name it with. An existing session keeps its native name.
       ...(input.sessionId === null && lowered.text.trim() ? { titleSeed: lowered.text } : {}),
+      seedText: input.text,
+      ...(freshSession ? { freshSession: true } : {}),
       processExitSeen: false,
     };
     this.runs.set(input.runId, entry);
@@ -1812,7 +1908,7 @@ export class RunManager {
       permissionMode: launchMode,
       planBaseMode: launchBase,
       model: input.model,
-      resume: Boolean(input.sessionId),
+      resume: Boolean(input.sessionId) && !freshSession,
       deviceId: input.deviceId ?? null,
     });
 
@@ -1834,6 +1930,7 @@ export class RunManager {
       // though the session preference (and therefore app-state) is newer.
       effort: input.effort !== undefined ? input.effort : entry.preferredEffort,
       ...(input.resumeSessionAt ? { resumeSessionAt: input.resumeSessionAt } : {}),
+      ...(freshSession ? { freshSession: true } : {}),
       ...(this.callbacks.referenceContext ? { referenceContext: this.callbacks.referenceContext } : {}),
       emit: (message) => this.emit(entry, message),
       onSession: (sessionId) => {

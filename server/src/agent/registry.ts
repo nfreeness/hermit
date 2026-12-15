@@ -128,6 +128,13 @@ export interface Harness {
    */
   goalControl?: 'slash' | 'native';
   /**
+   * The runtime accepts a caller-chosen session id when starting a fresh
+   * conversation. Absent means a new conversation always gets a runtime-made
+   * id, so a Hermit origin record with no runtime session behind it cannot be
+   * continued under the same id.
+   */
+  presetSessionId?: boolean;
+  /**
    * Read the goal this runtime currently holds for a session. Absent means the
    * goal only exists as conversation history (the slash baseline), so a
    * refreshed page has nothing to ask for. The HTTP layer calls this
@@ -489,7 +496,8 @@ export const transcripts: TranscriptSource = {
     return harnessForSession(id)?.transcript.getSession(id) ?? null;
   },
   hasSession(id: string): boolean {
-    return harnessForSession(id) !== null;
+    const harness = harnessForSession(id);
+    return harness ? harness.hasSession(id) : false;
   },
   transcriptFile(id: string): string | null {
     return findTranscriptFile(id);

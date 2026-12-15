@@ -45,7 +45,7 @@
 | `system-prompts.json` | 自定义系统提示词库（0600） |
 | `prompt-bindings/` | 每个会话创建时固定的提示词元数据（0600） |
 | `prompt-blobs/` | 提示词正文，按 SHA-256 内容寻址（0600） |
-| `state.json` | 置顶、归档、会话模型、上下文快照、已确认的外部等待 episode |
+| `state.json` | 置顶、归档、会话模型、上下文快照、已确认的外部等待 episode、会话起点记录（后端、目录、标题种子、开始时间） |
 | `dev.json` | dev 实例的「共用正式环境数据」开关；正式实例忽略 |
 | `attachments/` | 按 sha256 去重的图片 |
 | `models.json` | 按 cwd 缓存的能力 |
@@ -66,7 +66,7 @@
 | `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
 | `audit.log` / `audit.log.1` | 安全事件流水（0600） |
 
-删除会话调用 SDK 原生 `deleteSession`，只删除 `<id>.jsonl` 和 `<id>/`（含 subagents）。Claude Code 的 `file-history/`、`session-env/` 等旁路数据**不会**清理。附件按 hash 共享，也不随会话删除。
+删除会话调用 SDK 原生 `deleteSession`，只删除 `<id>.jsonl` 和 `<id>/`（含 subagents）。只有 Hermit 起点记录、运行时还没有 transcript 的会话不调用原生删除，只清 Hermit 的状态与提示词绑定。Claude Code 的 `file-history/`、`session-env/` 等旁路数据**不会**清理。附件按 hash 共享，也不随会话删除。
 
 ### dev 与正式实例
 

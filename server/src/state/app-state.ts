@@ -1,7 +1,8 @@
 import type { AgentBackend, ContextUsage, PermissionMode } from '@hermit/protocol';
+import { summarizeSessionTitle } from '../agent/session-title.js';
 import { STATE_FILE, readJson, withFileLock, writeJsonAtomic } from '../config.js';
 
-interface SessionState {
+export interface SessionState {
   pinnedAt?: string;
   archivedAt?: string;
   /**
@@ -10,6 +11,19 @@ interface SessionState {
    * and never has to be guessed from an id. A session cannot change it.
    */
   backend?: AgentBackend;
+  /**
+   * How Hermit learned of this session. `run` means one of Hermit's own runs
+   * adopted the id; the record keeps the session listed and resumable until the
+   * runtime's transcript has substantive content. External sessions have no
+   * record.
+   */
+  origin?: 'run';
+  /** The directory the session was started in; the transcript may not exist yet. */
+  projectPath?: string;
+  /** The opening prompt's one-line title until the transcript supplies its own. */
+  titleSeed?: string;
+  /** When Hermit's run adopted the session id (ISO). */
+  createdAt?: string;
   /** Present means the session has something the reader has not acknowledged. */
   unreadAt?: string;
   /**
@@ -182,6 +196,69 @@ export async function setSessionEffort(sessionId: string, preferredEffort: strin
  */
 export async function setSessionBackend(sessionId: string, backend: AgentBackend): Promise<SessionState> {
   return update(sessionId, { backend });
+}
+
+/**
+ * Remember a session Hermit's own run adopted. Written as soon as the runtime
+ * names the id, before the transcript has anything the read model lists, so the
+ * sidebar, detail and resume paths can find the session. The stored seed is
+ * already the one-line title, never the raw prompt. The first title and start
+ * time win; a later adoption of the same id only fills gaps, unless the
+ * session is being restarted fresh under the same id (`replaceTitle`).
+ */
+export async function recordSessionOrigin(
+  sessionId: string,
+  input: {
+    backend: AgentBackend;
+    projectPath: string;
+    titleSeed: string;
+    startedAt: string;
+    replaceTitle?: boolean;
+  },
+): Promise<SessionState> {
+  const titleSeed = summarizeSessionTitle(input.titleSeed);
+  return withFileLock(STATE_FILE, () => {
+    const state = load();
+    const current = state.sessions[sessionId] ?? {};
+    const next: SessionState = {
+      ...current,
+      origin: 'run',
+      backend: input.backend,
+      projectPath: input.projectPath,
+      titleSeed: input.replaceTitle ? titleSeed : current.titleSeed || titleSeed,
+      createdAt: input.replaceTitle ? input.startedAt : (current.createdAt ?? input.startedAt),
+      updatedAt: new Date().toISOString(),
+    };
+    state.sessions[sessionId] = next;
+    save(state);
+    return next;
+  });
+}
+
+/**
+ * Drop the origin fields of a session Hermit's run no longer owns (it moved to
+ * another id after `/clear` / a reset, or an empty record is being discarded).
+ * Other Hermit state (backend, pin, archive, model, mode, unread) belongs to
+ * the session id and stays; if nothing but `updatedAt` was left, the entry is
+ * removed.
+ */
+export async function clearSessionOrigin(sessionId: string): Promise<boolean> {
+  return withFileLock(STATE_FILE, () => {
+    const state = load();
+    const current = state.sessions[sessionId];
+    if (!current || current.origin !== 'run') return false;
+    delete current.origin;
+    delete current.projectPath;
+    delete current.titleSeed;
+    delete current.createdAt;
+    if (Object.keys(current).every((key) => key === 'updatedAt')) {
+      delete state.sessions[sessionId];
+    } else {
+      current.updatedAt = new Date().toISOString();
+    }
+    save(state);
+    return true;
+  });
 }
 
 /**

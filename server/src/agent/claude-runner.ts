@@ -270,6 +270,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const { runId, emit } = options;
   const controller = new AbortController();
   let sessionId = options.sessionId;
+  /** A fresh conversation under a stale origin record's id: adopt on first init. */
+  let freshSessionPending = options.freshSession === true;
   let aborted = false;
   let ended = false;
   let sawResult = false;
@@ -450,7 +452,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     cwd: options.cwd,
     model: options.model,
     permissionMode,
-    resume: Boolean(options.sessionId),
+    resume: Boolean(options.sessionId) && !options.freshSession,
     turn: options.turnUuid,
   });
   /**
@@ -1138,7 +1140,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     info: { skills: string[] },
     commands: { name: string; description?: string }[],
   ): Promise<void> => {
-    if (options.sessionId !== null || titleRequested) return;
+    if ((options.sessionId !== null && !options.freshSession) || titleRequested) return;
     const invocation = parseSkillInvocation(options.text);
     if (!invocation || !info.skills.includes(invocation.name)) return;
     titleRequested = true;
@@ -1215,7 +1217,13 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         prompt: input,
         options: {
           cwd: options.cwd,
-          ...(options.sessionId ? { resume: options.sessionId } : {}),
+          ...(options.sessionId
+            ? options.freshSession
+              ? // A stale Hermit record with no transcript: start a new
+                // conversation under the same id instead of resuming nothing.
+                { sessionId: options.sessionId }
+              : { resume: options.sessionId }
+            : {}),
           ...(options.resumeSessionAt ? { resumeSessionAt: options.resumeSessionAt } : {}),
           ...(options.model ? { model: options.model } : {}),
           ...(options.effort && isKnownEffortLevel(options.effort) ? { effort: options.effort } : {}),
@@ -1474,8 +1482,14 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             if (nextSessionId !== sessionId) {
               sessionId = nextSessionId;
               handle.sessionId = sessionId;
+              freshSessionPending = false;
               options.onSession(sessionId);
               emit({ type: 'session_started', runId, sessionId });
+            } else if (freshSessionPending) {
+              freshSessionPending = false;
+              // A fresh conversation accepted the caller's id: the id did not
+              // change, but the origin record still needs the new title/start.
+              options.onSession(sessionId);
             }
             emit(parsed.event);
             void (async () => {

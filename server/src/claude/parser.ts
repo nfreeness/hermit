@@ -43,6 +43,7 @@ import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from '.
 // tracker; it lives in `agent/` so a harness contract does not import a
 // backend module. Re-exported here for the existing callers.
 import type { SessionPulse, TurnEndPulse, TurnPulse } from '../agent/turn-pulse.js';
+import { summarizeSessionTitle } from '../agent/session-title.js';
 export type { SessionPulse, TurnEndPulse };
 
 interface ParsedSession {
@@ -394,13 +395,9 @@ function fallbackProjectPath(dirName: string): string {
 }
 
 function summarizeTitle(text: string): string {
-  const cleaned = sessionReferencePlainText(text)
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
   // No text means no title; the interface supplies its own localized
   // placeholder instead of the server baking in a Chinese one.
-  return truncate(cleaned, 60);
+  return summarizeSessionTitle(text);
 }
 
 function materializeImage(block: Record<string, unknown>): ImageRef | null {

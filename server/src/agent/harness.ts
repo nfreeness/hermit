@@ -72,6 +72,13 @@ export type ResolvedPrompt =
 export interface RunOptions {
   runId: string;
   sessionId: string | null;
+  /**
+   * With `sessionId` set: start a fresh conversation under that caller-chosen
+   * id instead of resuming an existing one. Only passed when the harness
+   * declares `presetSessionId`; the runtime has no persisted session for the
+   * id yet.
+   */
+  freshSession?: boolean;
   /** The runtime this turn runs on. Fixed when the session was created. */
   backend: AgentBackend;
   cwd: string;

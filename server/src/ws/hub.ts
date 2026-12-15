@@ -12,7 +12,7 @@ import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
 import { externalOwner, isExternallyHolding } from '../claude/session-registry.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
-import { setSessionModel } from '../state/app-state.js';
+import { getSessionState, setSessionModel } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
@@ -108,6 +108,21 @@ export class Hub {
   /** A subagent transcript appeared or grew; only its session's list changes. */
   notifySubagentsChanged(sessionId: string): void {
     this.broadcast({ type: 'subagents_changed', sessionId });
+  }
+
+  /**
+   * The directory a session belongs to: the transcript when it exists, then
+   * the live run, then Hermit's own origin record. A run-created session can
+   * be addressed before the runtime writes anything the transcript read model
+   * lists.
+   */
+  private sessionDirectory(sessionId: string): string | null {
+    return (
+      this.transcript.getSession(sessionId)?.summary.projectPath ??
+      this.runManager.sessionCwd(sessionId) ??
+      getSessionState(sessionId).projectPath ??
+      null
+    );
   }
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
@@ -493,11 +508,11 @@ export class Hub {
         return;
       }
       case 'side_question': {
-        const session = this.transcript.getSession(message.sessionId);
-        // A live run can own the id before the transcript is readable; its
-        // directory is what the side question has to run beside.
-        const sessionPath = session ? session.summary.projectPath : this.runManager.sessionCwd(message.sessionId);
-        if (!session && !sessionPath) {
+        // A live run or Hermit's origin record can own the id before the
+        // transcript is readable; its directory is what the side question has
+        // to run beside.
+        const sessionPath = this.sessionDirectory(message.sessionId);
+        if (!sessionPath) {
           this.logMissingSession(ws, 'side_question', message.sessionId);
           this.fail(ws, '会话不存在', { requestId: message.requestId, code: 'session_missing' });
           return;
@@ -615,15 +630,10 @@ export class Hub {
           detail?: string;
         }) => this.send(ws, { type: 'queue_ack', clientId: message.clientId, ...extra });
         const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
-        const session = sessionId ? this.transcript.getSession(sessionId) : null;
-        // The transcript can lag behind the id a live run already owns; the
-        // run's own directory then stands in for the transcript's.
-        const sessionPath = session
-          ? session.summary.projectPath
-          : sessionId
-            ? this.runManager.sessionCwd(sessionId)
-            : null;
-        if (sessionId && !session && !sessionPath) {
+        // The transcript can lag behind the id a live run or Hermit's origin
+        // record already owns; their directory stands in for the transcript's.
+        const sessionPath = sessionId ? this.sessionDirectory(sessionId) : null;
+        if (sessionId && !sessionPath) {
           this.logMissingSession(ws, 'interject', sessionId);
           ack({ error: '会话不存在', code: 'session_missing' });
           return;
@@ -750,17 +760,12 @@ export class Hub {
     }
     const text = typeof message.text === 'string' ? message.text : '';
     const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
-    const session = sessionId ? this.transcript.getSession(sessionId) : null;
     // The CLI announces the id at init and writes the transcript at prompt
     // delivery. A client that already adopted the id can send in between; the
-    // live run still owns the directory, so the message is not for a missing
-    // session.
-    const sessionPath = session
-      ? session.summary.projectPath
-      : sessionId
-        ? this.runManager.sessionCwd(sessionId)
-        : null;
-    if (sessionId && !session && !sessionPath) {
+    // live run or Hermit's origin record still owns the directory, so the
+    // message is not for a missing session.
+    const sessionPath = sessionId ? this.sessionDirectory(sessionId) : null;
+    if (sessionId && !sessionPath) {
       this.logMissingSession(ws, 'run', sessionId);
       this.reject(ws, '会话不存在', message.runId, 'session_missing');
       return;

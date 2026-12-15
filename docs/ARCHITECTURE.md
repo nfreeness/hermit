@@ -75,7 +75,7 @@ app
 - 主要资源：项目、会话、会话分页、附件、文件、Git、能力、偏好、设备、配对、Claude 设置、扩展、费用、订阅用量、远程入口。
 - `/api/health` 在排空期间仍可读，并带 `X-Hermit-Shutting-Down: 1`。
 - `/api/projects` 与 `/api/sessions` 带 `X-Hermit-Index: epoch=<n>;building=<0|1>;phase=<summary|text|idle>;ready=<0|1>`；`/api/index/status` 给进度页。请求只查投影，不解析 transcript。端到端测试在 Playwright `globalSetup` 里用 sandbox token 轮询 `/api/index/status`，不靠 webServer 的无鉴权探测。
-- **未落盘的新会话**：CLI 在 init 报出 id，prompt 送达才写 jsonl；客户端切到会话后会立刻自动拉 subagent 列表。活动 run 仍拥有该 id 时，`GET /sessions/:id/subagents`（含单个 agent）按"还没有"回答，不报 `session_missing`——落盘前的空窗是正常状态，不是错误。
+- **未落盘的新会话**：CLI 在 init 报出 id，prompt 送达才写 jsonl；客户端切到会话后会立刻自动拉 subagent 列表。活动 run 或 Hermit 的会话起点记录仍拥有该 id 时，`GET /sessions/:id/subagents`（含单个 agent）按"还没有"回答，不报 `session_missing`——落盘前的空窗是正常状态，不是错误。run 被运行时命名 session id 时，Hermit 在 `state.json` 记下后端、目录、首个提示词的标题与开始时间；transcript 还没被读模型列出时，`GET /sessions` 补上这条记录，`GET /sessions/:id` 与置顶/未读等响应使用同一个判定并返回合成摘要加空条目，transcript 进入列表后以同 id 去重并取代记录。删除时以磁盘上是否有 runtime transcript 区分：有文件走运行时原生删除，没有文件才只清 Hermit 的记录与提示词绑定。无 transcript 的残留记录续聊时，支持预置 session id 的 harness 用同 id 开启新会话，其余 harness 清掉记录并拒绝。`/clear` 换 id 后清掉旧 id 的起点字段。
 
 ### WebSocket `/ws`
 
@@ -83,7 +83,7 @@ app
 - 之后是带序号的增量事件。客户端用快照整体替换，再用 `sessions` / 详情对账。
 - 广播覆盖：run 状态、文本/工具/思考、审批与问题、目标与上下文、`sessions_changed`、`subagents_changed`、`devices_changed`、后台任务快照（含终态历史）。
 - 客户端心跳 ping/pong；断线后重连并重新取快照。
-- **会话 id 校验**：`run` / `interject` / `side_question` 的 `sessionId` 先查 transcript；查不到但活动 run 仍拥有这个 id 时（CLI 在 init 报 id、prompt 送达才落盘），用该 run 的启动目录继续。两者都没有才回 `session_missing`，并留一行带消息类型、id 与设备的服务端日志——被拒消息不进 transcript，这行日志是唯一线索。
+- **会话 id 校验**：`run` / `interject` / `side_question` 的 `sessionId` 先查 transcript；查不到但活动 run 仍拥有这个 id（CLI 在 init 报 id、prompt 送达才落盘）或 Hermit 的会话起点记录存在时，用该会话的启动目录继续。都没有才回 `session_missing`，并留一行带消息类型、id 与设备的服务端日志——被拒消息不进 transcript，这行日志是唯一线索。
 
 ### WebSocket `/ws/term`
 

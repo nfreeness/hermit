@@ -24,7 +24,7 @@ process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
-const { getSessionState, setSessionModeState } = await import('../state/app-state.js');
+const { getSessionState, recordSessionOrigin, setSessionModeState } = await import('../state/app-state.js');
 const { STATE_FILE, withFileLock } = await import('../config.js');
 const { registerHarness } = await import('./registry.js');
 const promptStore = new PromptStore();
@@ -44,11 +44,13 @@ function declareHarness(
   features: string[],
   permissionModes: readonly string[],
   goalControl?: 'native',
+  presetSessionId?: boolean,
 ): void {
   registerHarness({
     backend,
     features,
     ...(goalControl ? { goalControl } : {}),
+    ...(presetSessionId ? { presetSessionId } : {}),
     builtinPrompts: [{ id: backend === 'codex' ? 'runtime_default' : 'claude_code', kind: 'none' }],
     availability: () => ({ available: true }),
     startRun: () => {
@@ -63,7 +65,7 @@ function declareHarness(
   } as never);
 }
 
-declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES);
+declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES, undefined, true);
 // 这里只声明本文件用到的最小能力集；真实的 codex 还声明了 fork、goal 等。
 declareHarness('codex', ['fork', 'compact'], ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk']);
 
@@ -1325,6 +1327,250 @@ test('a draft remembers its creation selection when the session id arrives', () 
   onSession('session-new');
   onSession('session-cleared');
   assert.equal(created.length, 1);
+});
+
+test('a run records each adopted session id with the opening prompt', () => {
+  const adopted: {
+    sessionId: string;
+    origin: { backend: string; cwd: string; titleSeed: string; startedAt: string };
+  }[] = [];
+  const released: string[] = [];
+  let options: Record<string, unknown> = {};
+  const startRun = ((input: Record<string, unknown>) => {
+    options = input;
+    return {
+      runId: input.runId,
+      sessionId: input.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'claude-code',
+      onSessionAdopted: (sessionId: string, origin: (typeof adopted)[number]['origin']) =>
+        adopted.push({ sessionId, origin }),
+      onSessionReleased: (sessionId: string) => released.push(sessionId),
+    } as never,
+    startRun,
+    promptStore,
+  );
+
+  assert.equal(manager.start(runInput({ text: '修一下 /compact 的标题' })).ok, true);
+  const onSession = options.onSession as (sessionId: string) => void;
+  onSession('session-new');
+  assert.equal(adopted.length, 1);
+  assert.equal(adopted[0]!.sessionId, 'session-new');
+  assert.equal(adopted[0]!.origin.backend, 'claude-code');
+  assert.equal(adopted[0]!.origin.cwd, stateDir);
+  assert.equal(adopted[0]!.origin.titleSeed, '修一下 /compact 的标题');
+  assert.ok(Date.parse(adopted[0]!.origin.startedAt) > 0);
+
+  // The same id announced again does not rewrite the record.
+  onSession('session-new');
+  assert.equal(adopted.length, 1);
+
+  // `/clear` moving the run to a new id records the new id without carrying
+  // the control command over as its title.
+  onSession('session-cleared');
+  assert.equal(adopted.length, 2);
+  assert.equal(adopted[1]!.sessionId, 'session-cleared');
+  assert.equal(adopted[1]!.origin.titleSeed, '');
+  assert.equal(adopted[1]!.origin.cwd, stateDir);
+  assert.deepEqual(released, ['session-new']);
+});
+
+test('a stale origin record restarts a fresh Claude session under the same id', async () => {
+  const sessionId = 'stale-claude-session';
+  await recordSessionOrigin(sessionId, {
+    backend: 'claude-code',
+    projectPath: stateDir,
+    titleSeed: '旧提示词',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const starts: Record<string, unknown>[] = [];
+  const released: string[] = [];
+  const adopted: { sessionId: string; origin: Record<string, unknown> }[] = [];
+  let options: Record<string, unknown> = {};
+  const startRun = ((input: Record<string, unknown>) => {
+    options = input;
+    starts.push(input);
+    return {
+      runId: input.runId,
+      sessionId: input.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'claude-code',
+      hasRuntimeSession: () => false,
+      onSessionReleased: (id: string) => released.push(id),
+      onSessionAdopted: (id: string, origin: Record<string, unknown>) => adopted.push({ sessionId: id, origin }),
+    } as never,
+    startRun,
+    promptStore,
+  );
+
+  const result = manager.start(runInput({ sessionId, text: '新的提示词' }));
+  assert.equal(result.ok, true);
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.freshSession, true);
+  assert.equal(released.length, 0);
+
+  // The SDK keeps the preset id; announcing the same id still refreshes the
+  // record because the conversation is a new one.
+  const onSession = options.onSession as (id: string) => void;
+  onSession(sessionId);
+  assert.equal(adopted.length, 1);
+  assert.equal(adopted[0]!.origin.titleSeed, '新的提示词');
+  assert.equal(adopted[0]!.origin.replaceTitle, true);
+});
+
+test('a stale origin record on a runtime without preset ids is released and refused', async () => {
+  const sessionId = 'stale-codex-session';
+  await recordSessionOrigin(sessionId, {
+    backend: 'codex',
+    projectPath: stateDir,
+    titleSeed: '旧提示词',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const starts: Record<string, unknown>[] = [];
+  const released: string[] = [];
+  const startRun = ((input: Record<string, unknown>) => {
+    starts.push(input);
+    return {};
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'codex',
+      hasRuntimeSession: () => false,
+      onSessionReleased: (id: string) => released.push(id),
+    } as never,
+    startRun,
+    promptStore,
+  );
+
+  const result = manager.start(runInput({ sessionId, backend: 'codex' }));
+  assertRejected(result, 'session_missing');
+  assert.equal(starts.length, 0);
+  assert.deepEqual(released, [sessionId]);
+});
+
+test('a stale origin record with a real runtime session is resumed normally', async () => {
+  const sessionId = 'live-claude-session';
+  await recordSessionOrigin(sessionId, {
+    backend: 'claude-code',
+    projectPath: stateDir,
+    titleSeed: '旧提示词',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const starts: Record<string, unknown>[] = [];
+  const released: string[] = [];
+  const startRun = ((input: Record<string, unknown>) => {
+    starts.push(input);
+    return {
+      runId: input.runId,
+      sessionId: input.sessionId,
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      setPermissionMode: async () => {},
+      setModel: async () => {},
+      setEffort: async () => true,
+      answerApproval: () => true,
+      stopTask: async () => false,
+      backgroundTaskCount: () => 0,
+    };
+  }) as never;
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      onSessionChanged: () => {},
+      resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'claude-code',
+      hasRuntimeSession: () => true,
+      onSessionReleased: (id: string) => released.push(id),
+    } as never,
+    startRun,
+    promptStore,
+  );
+
+  assert.equal(manager.start(runInput({ sessionId })).ok, true);
+  assert.equal(starts[0]!.freshSession, undefined);
+  assert.deepEqual(released, []);
+});
+
+test('a native goal seeds its title with the condition, not the command syntax', () => {
+  const modes = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'];
+  declareHarness('codex', ['fork', 'compact', 'goal'], modes, 'native');
+  try {
+    const adopted: { titleSeed: string }[] = [];
+    let captured: Record<string, unknown> = {};
+    const startRun = ((input: Record<string, unknown>) => {
+      captured = input;
+      return {
+        runId: input.runId,
+        sessionId: input.sessionId,
+        abort: () => {},
+        interrupt: () => {},
+        steer: () => null,
+        setPermissionMode: async () => {},
+        setModel: async () => {},
+        setEffort: async () => true,
+        answerApproval: () => true,
+        stopTask: async () => false,
+        backgroundTaskCount: () => 0,
+      };
+    }) as never;
+    const manager = new RunManager(
+      {
+        broadcast: () => {},
+        notifySessionsChanged: () => {},
+        onSessionChanged: () => {},
+        resolveBackend: (_sessionId: string | null, requested?: string) => requested ?? 'codex',
+        onSessionAdopted: (_id: string, origin: { titleSeed: string }) => adopted.push(origin),
+      } as never,
+      startRun,
+      promptStore,
+    );
+
+    assert.equal(manager.start(runInput({ backend: 'codex', text: '/goal 测试全绿' })).ok, true);
+    const onSession = captured.onSession as (id: string) => void;
+    onSession('goal-session-1');
+    assert.equal(adopted[0]!.titleSeed, '测试全绿');
+
+    assert.equal(manager.start(runInput({ backend: 'codex', text: '/goal clear' })).ok, true);
+    const onClear = captured.onSession as (id: string) => void;
+    onClear('goal-session-2');
+    assert.equal(adopted[1]!.titleSeed, '');
+  } finally {
+    declareHarness('codex', ['fork', 'compact'], modes);
+  }
 });
 
 /* --------------------- 旧状态与新入口的边界 --------------------- */

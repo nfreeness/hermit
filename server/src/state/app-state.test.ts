@@ -10,11 +10,13 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-app-state-test-')
 process.env.HERMIT_STATE_DIR = stateDir;
 
 const {
+  clearSessionOrigin,
   clearUnreadForSessions,
   clearUnreadIfMatches,
   clearWaitingAckForSessions,
   deleteSessionState,
   getSessionState,
+  recordSessionOrigin,
   setArchived,
   setSessionAppliedEffort,
   setSessionEffort,
@@ -66,6 +68,96 @@ test('deleting a session removes its state', async () => {
   await setUnread('s6', true);
   await deleteSessionState('s6');
   assert.deepEqual(getSessionState('s6'), {});
+});
+
+test('a session origin record keeps its first start time and can fill its title later', async () => {
+  await recordSessionOrigin('s-origin', {
+    backend: 'codex',
+    projectPath: '/repo',
+    titleSeed: '',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const first = getSessionState('s-origin');
+  assert.equal(first.origin, 'run');
+  assert.equal(first.backend, 'codex');
+  assert.equal(first.projectPath, '/repo');
+  assert.equal(first.createdAt, '2026-01-02T00:00:00.000Z');
+  assert.equal(first.titleSeed, '');
+
+  await recordSessionOrigin('s-origin', {
+    backend: 'codex',
+    projectPath: '/repo',
+    titleSeed: '第一条消息',
+    startedAt: '2026-01-03T00:00:00.000Z',
+  });
+  const second = getSessionState('s-origin');
+  assert.equal(second.titleSeed, '第一条消息');
+  assert.equal(second.createdAt, '2026-01-02T00:00:00.000Z');
+
+  // A non-empty seed is not overwritten by a later adoption.
+  await recordSessionOrigin('s-origin', {
+    backend: 'codex',
+    projectPath: '/repo',
+    titleSeed: '后面的消息',
+    startedAt: '2026-01-04T00:00:00.000Z',
+  });
+  assert.equal(getSessionState('s-origin').titleSeed, '第一条消息');
+
+  await deleteSessionState('s-origin');
+  assert.deepEqual(getSessionState('s-origin'), {});
+});
+
+test('an origin record stores the cleaned one-line title and can replace it on a fresh start', async () => {
+  await recordSessionOrigin('s-origin-fresh', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '  修一下 <tag>标题</tag>  ',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  assert.equal(getSessionState('s-origin-fresh').titleSeed, '修一下 标题');
+
+  await recordSessionOrigin('s-origin-fresh', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '新的提示词',
+    startedAt: '2026-02-02T00:00:00.000Z',
+    replaceTitle: true,
+  });
+  const replaced = getSessionState('s-origin-fresh');
+  assert.equal(replaced.titleSeed, '新的提示词');
+  assert.equal(replaced.createdAt, '2026-02-02T00:00:00.000Z');
+  await deleteSessionState('s-origin-fresh');
+});
+
+test('clearing an origin drops only the origin fields and keeps other session state', async () => {
+  await setUnread('s-origin-keep', true);
+  await recordSessionOrigin('s-origin-keep', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '标题',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  assert.equal(await clearSessionOrigin('s-origin-keep'), true);
+  const kept = getSessionState('s-origin-keep');
+  assert.ok(kept.unreadAt);
+  assert.equal(kept.origin, undefined);
+  assert.equal(kept.projectPath, undefined);
+  assert.equal(kept.titleSeed, undefined);
+  assert.equal(kept.createdAt, undefined);
+
+  await recordSessionOrigin('s-origin-only', {
+    backend: 'codex',
+    projectPath: '/repo',
+    titleSeed: '标题',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  assert.equal(await clearSessionOrigin('s-origin-only'), true);
+  const cleared = getSessionState('s-origin-only');
+  assert.equal(cleared.origin, undefined);
+  assert.equal(cleared.backend, 'codex');
+  assert.equal(await clearSessionOrigin('s-origin-only'), false);
+  await deleteSessionState('s-origin-keep');
+  await deleteSessionState('s-origin-only');
 });
 
 test('a waiting acknowledgement is stored per episode and can be cleared', async () => {

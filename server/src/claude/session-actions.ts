@@ -13,7 +13,7 @@ import {
   type CodexOneShotRunner,
   type CodexSequenceRunner,
 } from '../codex/driver/thread-ops.js';
-import { deleteSessionState, setSessionBackend } from '../state/app-state.js';
+import { deleteSessionState, getSessionState, setSessionBackend } from '../state/app-state.js';
 import { invalidateSession, resolveForkPoint } from './store.js';
 import { suppressAutoUnread } from './unread-guard.js';
 
@@ -230,11 +230,16 @@ export async function deleteSessionAction(
   prompts: PromptStore,
   deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
-  const { summary, backend } = resolveSession(sessionId, 'delete');
+  const backend = requireNativeSession(sessionId, 'delete');
+  const detail = transcripts.getSession(sessionId);
+  // A corrupt or half-written transcript still has a file/thread to remove;
+  // Hermit's origin record knows the directory the runtime wrote it under.
+  const projectPath = detail?.summary.projectPath ?? getSessionState(sessionId).projectPath;
+  if (!projectPath) throw new Error('会话不存在');
   if (backend === 'codex') {
-    await deleteCodexThread(sessionId, summary.projectPath, deps.codexRequest ?? runCodexOneShot);
+    await deleteCodexThread(sessionId, projectPath, deps.codexRequest ?? runCodexOneShot);
   } else {
-    await deleteSession(sessionId, { dir: summary.projectPath });
+    await deleteSession(sessionId, { dir: projectPath });
   }
   invalidateSession(sessionId);
   await deleteSessionState(sessionId);
@@ -245,5 +250,24 @@ export async function deleteSessionAction(
     // delete into an error the client would retry.
     console.warn('[prompts] 删除会话后清理 binding 失败', error);
   }
-  return { ok: true, sessionId, projectPath: summary.projectPath };
+  return { ok: true, sessionId, projectPath };
+}
+
+/**
+ * Delete a session Hermit's run recorded but the runtime has no transcript for
+ * yet. There is no runtime file to remove, so only Hermit's own state and
+ * prompt binding are cleared. If the runtime wrote its transcript in the
+ * meantime, hand it to the native delete instead of leaving the file behind.
+ */
+export async function deleteSessionRecord(sessionId: string, prompts: PromptStore): Promise<void> {
+  if (transcripts.getSession(sessionId) || transcripts.transcriptFile?.(sessionId)) {
+    await deleteSessionAction(sessionId, prompts);
+    return;
+  }
+  await deleteSessionState(sessionId);
+  try {
+    prompts.deleteBinding(sessionId);
+  } catch (error) {
+    console.warn('[prompts] 删除会话记录后清理 binding 失败', error);
+  }
 }

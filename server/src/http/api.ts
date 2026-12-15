@@ -44,11 +44,13 @@ import { externalSessions, externalSessionsFresh, isInteractiveExternalHolding }
 import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
 import {
   deleteSessionAction,
+  deleteSessionRecord,
   forkSessionAction,
   preparePlanApprovalAction,
   renameSessionAction,
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
+import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
 import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
@@ -61,6 +63,7 @@ import {
   PRODUCTION_DATA_DIR,
   applySidebarCommand,
   getPreferences,
+  loadConfig,
   isPermissionMode,
   normalizeAppearance,
   normalizeDisplay,
@@ -1468,9 +1471,23 @@ export function apiRouter(deps: ApiDeps): Router {
       // main checkout.
       if (!worktree) {
         try {
-          const sessionIds = deps.transcript.sessionsForProject(projectPath).map((session) => session.id);
-          await clearUnreadForSessions(sessionIds);
-          await clearWaitingAckForSessions(sessionIds);
+          const groups = createProjectResolver(loadConfig().projectMerges, worktrees);
+          const target = groups.groupOfCanonical(canonicalPath(projectPath));
+          const originIds = Object.entries(allSessionStates())
+            .filter(([, state]) => {
+              if (state.origin !== 'run' || !state.projectPath) return false;
+              return groups.groupOfCanonical(canonicalPath(state.projectPath)) === target;
+            })
+            .map(([id]) => id);
+          // Origin-record sessions are visible in the sidebar before their
+          // transcript is listed, so they carry unread/waiting marks too and
+          // must be cleared with the project like any other conversation.
+          const sessionIds = new Set([
+            ...deps.transcript.sessionsForProject(projectPath).map((session) => session.id),
+            ...originIds,
+          ]);
+          await clearUnreadForSessions([...sessionIds]);
+          await clearWaitingAckForSessions([...sessionIds]);
         } catch (error) {
           // A transcript scan must not turn "remove project" into a 500.
           console.error('[unread] 清理项目状态失败', error);
@@ -1549,16 +1566,24 @@ export function apiRouter(deps: ApiDeps): Router {
     res.json({ ok: true });
   });
 
+  /**
+   * The transcript summary for a session the read model actually lists. A
+   * transcript with only control rows is filtered out of the list (for example
+   * a skill-first turn); until it becomes substantive the origin record is the
+   * visible source, and detail/mutations must not switch to the empty
+   * transcript summary on their own.
+   */
+  const listedTranscript = (id: string): SessionSummary | null =>
+    deps.transcript.listSessions().find((session) => session.id === id) ?? null;
+
   const mergedSession = (id: string): SessionSummary | null => {
-    const detail = deps.transcript.getSession(id);
-    if (!detail) return null;
-    return mergeSummary(
-      detail.summary,
-      getSessionState(id),
-      deps.runManager.isWorking(id),
-      deps.runManager.isRunning(id),
-      prompts,
-    );
+    const state = getSessionState(id);
+    const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+    const listed = origin ? listedTranscript(id) : null;
+    const detail = origin && !listed ? null : deps.transcript.getSession(id);
+    const base = detail?.summary ?? listed ?? origin;
+    if (!base) return null;
+    return mergeSummary(base, state, deps.runManager.isWorking(id), deps.runManager.isRunning(id), prompts);
   };
 
   /**
@@ -1602,13 +1627,19 @@ export function apiRouter(deps: ApiDeps): Router {
   router.get('/sessions', (req, res) => {
     const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
     let sessions = deps.transcript.listSessions();
+    let matchesProject: ((projectPath: string) => boolean) | undefined;
     if (projectId) {
       const projectPath = deps.transcript.projectPathFromId(projectId);
       if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
       sessions = deps.transcript.sessionsForProject(projectPath);
+      // Same grouping as sessionsForProject: the root, its merged sources and
+      // worktree spellings all belong to one project.
+      const groups = createProjectResolver(loadConfig().projectMerges, worktrees);
+      const target = groups.groupOfCanonical(canonicalPath(projectPath));
+      matchesProject = (candidate) => groups.groupOfCanonical(canonicalPath(candidate)) === target;
     }
     const states = allSessionStates();
-    const merged = sessions.map((session) =>
+    const merged = withOriginRecords(sessions, states, matchesProject).map((session) =>
       mergeSummary(
         session,
         states[session.id] ?? {},
@@ -1630,9 +1661,22 @@ export function apiRouter(deps: ApiDeps): Router {
 
   router.get('/sessions/:id', (req, res) => {
     const stored = deps.transcript.getSession(req.params.id);
-    const detail = stored ? withSubagentChanges(req.params.id, stored) : null;
-    if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
     const state = getSessionState(req.params.id);
+    const origin = state.origin === 'run' ? sessionOriginSummary(req.params.id, state) : null;
+    // A run-created session can be opened before its transcript enters the
+    // read model's list. Use the same source as GET /sessions: a transcript
+    // that is listed wins; while it is filtered out (control rows only, or no
+    // file yet) the origin record supplies the summary and an empty body. A
+    // non-origin session keeps the old parse-on-demand behavior.
+    const listedStored = stored && (origin === null || listedTranscript(req.params.id) !== null) ? stored : null;
+    const detail = listedStored
+      ? withSubagentChanges(req.params.id, listedStored)
+      : origin
+        ? { summary: origin, items: [], turns: [] }
+        : stored
+          ? withSubagentChanges(req.params.id, stored)
+          : null;
+    if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
     const summary = mergeSummary(
       detail.summary,
       state,
@@ -1856,7 +1900,8 @@ export function apiRouter(deps: ApiDeps): Router {
   // fetches this automatically and would otherwise toast "会话不存在" on every
   // fresh conversation. `listSubagents` answers [] (or lists agents whose
   // files already landed) when the parent transcript is absent.
-  const sessionKnown = (id: string): boolean => deps.transcript.hasSession(id) || deps.runManager.isRunning(id);
+  const sessionKnown = (id: string): boolean =>
+    deps.transcript.hasSession(id) || deps.runManager.isRunning(id) || getSessionState(id).origin === 'run';
 
   /**
    * One file as a turn recorded it. The transcript's tool results are the
@@ -1970,7 +2015,8 @@ export function apiRouter(deps: ApiDeps): Router {
   router.delete('/sessions/:id', async (req, res) => {
     const sessionId = req.params.id;
     const force = req.query.force === '1' || req.query.force === 'true';
-    if (!deps.transcript.getSession(sessionId)) {
+    const recordOnly = getSessionState(sessionId).origin === 'run';
+    if (!deps.transcript.getSession(sessionId) && !recordOnly) {
       return sendError(res, 404, 'session_missing', 'session not found');
     }
     if (deps.runManager.isRunning(sessionId)) {
@@ -1988,7 +2034,16 @@ export function apiRouter(deps: ApiDeps): Router {
       return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
     }
     try {
-      await deleteSessionAction(sessionId, prompts);
+      // Re-read after the run stopped: the runtime may flush its transcript
+      // while winding down. Whether anything exists on disk — not whether it
+      // parses — decides if the runtime still owns a file/thread to delete.
+      const stored = deps.transcript.getSession(sessionId);
+      const runtimeFile = deps.transcript.transcriptFile?.(sessionId) ?? null;
+      // A record-only session has no runtime file to delete; only Hermit's
+      // own state and binding go. With a transcript, the runtime's native
+      // delete removes the transcript and Hermit's record with it.
+      if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts);
+      else await deleteSessionRecord(sessionId, prompts);
       clearTaskInventory(sessionId);
       const pruned = await pruneSessionFromSidebar(sessionId);
       const preferences = getPreferences();

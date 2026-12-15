@@ -15,11 +15,13 @@ import type { SessionSummary } from '@hermit/protocol';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-session-actions-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { registerHarness } = await import('../agent/registry.js');
+const { registerHarness, setRecordedBackendSource } = await import('../agent/registry.js');
 const { CodedError } = await import('../coded-error.js');
-const { deleteSessionAction, forkSessionAction, preparePlanApprovalAction, renameSessionAction } = await import(
-  './session-actions.js'
-);
+const { deleteSessionAction, deleteSessionRecord, forkSessionAction, preparePlanApprovalAction, renameSessionAction } =
+  await import('./session-actions.js');
+const { getSessionState, recordSessionOrigin } = await import('../state/app-state.js');
+// Production installs this in index.ts; read the recorded backend from state.
+setRecordedBackendSource((sessionId) => getSessionState(sessionId).backend ?? null);
 const { PromptStore } = await import('../agent/system-prompts.js');
 const prompts = new PromptStore();
 
@@ -127,6 +129,39 @@ test('Codex 改名走 thread/name/set，删除走 thread/delete', async () => {
     params: { threadId: 'codex-session' },
     cwd: '/work/codex',
   });
+});
+
+test('删除无法解析的会话时用起点记录里的目录走原生删除', async () => {
+  await recordSessionOrigin('codex-corrupt', {
+    backend: 'codex',
+    projectPath: '/work/codex',
+    titleSeed: '旧标题',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+  const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+    calls.push(request);
+  };
+
+  const deleted = await deleteSessionAction('codex-corrupt', prompts, { codexRequest });
+  assert.equal(deleted.projectPath, '/work/codex');
+  assert.deepEqual(calls[0], {
+    method: 'thread/delete',
+    params: { threadId: 'codex-corrupt' },
+    cwd: '/work/codex',
+  });
+  assert.deepEqual(getSessionState('codex-corrupt'), {});
+});
+
+test('只删除还没有运行时文件的起点记录', async () => {
+  await recordSessionOrigin('record-only', {
+    backend: 'claude-code',
+    projectPath: '/work/claude',
+    titleSeed: '旧标题',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  await deleteSessionRecord('record-only', prompts);
+  assert.deepEqual(getSessionState('record-only'), {});
 });
 
 test('Codex 分叉走 thread/fork，并按 Claude 语义写标题', async () => {

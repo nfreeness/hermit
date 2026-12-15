@@ -14,6 +14,7 @@
 | 能力 | CLI / SDK 语义 | Hermit | 状态 |
 | --- | --- | --- | --- |
 | 新建 / 继续 | `query` 带 `resume` 时按会话 id 继续；首轮由 CLI 决定 session id | 新建草稿，init 报出 id 后固定；继续走同一份 jsonl | 一致 |
+| init 后即可见 | CLI 在 init 报出 session id，transcript 在首条 prompt 送达后才写 | run 拿到 id 时在 Hermit 状态里记一条起点（后端、目录、首个提示词的标题、开始时间）；列表、详情、操作响应在 transcript 进入读模型列表前认它，进入后同 id 去重并优先。无 transcript 的残留记录：支持预置 id 的 harness 用同 id 开启新会话，其余清理记录并拒绝续聊。只影响 Hermit 自己的记录，不改写 transcript | 工作台扩展 |
 | 首轮工具集 | CLI 在首个请求前等 MCP server 连接完成，工具进入该轮工具集 | 每个 run 推首条 prompt 前轮询 `mcpServerStatus()` 到无 pending（5 秒封顶），慢 server 也不阻塞回合 | 一致 |
 | 分叉 | SDK `forkSession` 从指定位置分叉 | 服务端把切点移到回合结束；压缩前的回复也能分叉 | 一致，切点按回合边界 |
 | 编辑重发 | `resumeSessionAt` 从指定消息前续写 | 在同一文件写兄弟分支；服务端确认新 turn 落地后才放行 | 一致，额外有确认闸门 |

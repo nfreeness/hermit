@@ -44,6 +44,8 @@ const claudeHarness: Harness = {
     { id: 'claude_code', kind: 'preset' },
     { id: 'none', kind: 'none' },
   ],
+  // The SDK accepts a caller-chosen UUID when starting a new conversation.
+  presetSessionId: true,
   startRun: startClaudeRun,
   // The CLI reads the sigil from the message itself: only a line-start `/name`
   // expands, and only the first skill does. `@path` is expanded into content by

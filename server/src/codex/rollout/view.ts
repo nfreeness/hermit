@@ -13,8 +13,9 @@ import type {
   TurnInfo,
   UserQuestion,
 } from '@hermit/protocol';
-import { isSessionReferenceContext, sessionReferencePlainText } from '@hermit/protocol/session-reference';
+import { isSessionReferenceContext } from '@hermit/protocol/session-reference';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
+import { summarizeSessionTitle } from '../../agent/session-title.js';
 import { projectIdFor } from '../../claude/project-id.js';
 import { codexGoalState } from '../goal-state.js';
 import { readRolloutRows, type RolloutRow } from './io.js';
@@ -1269,11 +1270,7 @@ function goalObjectiveOf(text: string): string | null {
 
 /** The sidebar title: one line, tags and extra whitespace removed. */
 function summarizeTitle(text: string): string {
-  const cleaned = sessionReferencePlainText(text)
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned.length <= 60 ? cleaned : cleaned.slice(0, 60).trimEnd();
+  return summarizeSessionTitle(text);
 }
 
 /* ------------------------------- summaries -------------------------------- */

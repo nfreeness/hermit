@@ -203,6 +203,46 @@ test('an interject is steered into the live run, not rejected as missing', async
   assert.equal(ack?.error, undefined);
 });
 
+test('a run and interject for a record-only session use the recorded directory', async () => {
+  const { recordSessionOrigin } = await import('../state/app-state.js');
+  await recordSessionOrigin('recorded', {
+    backend: 'claude-code',
+    projectPath: projectDir,
+    titleSeed: '第一条消息',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const { sent, started, interjects, deliver } = harness();
+  // The client's cwd is ignored: the session belongs to the directory Hermit
+  // recorded when the run adopted it.
+  await deliver({
+    type: 'run',
+    runId: 'run-recorded',
+    sessionId: 'recorded',
+    cwd: os.tmpdir(),
+    text: 'hi',
+    permissionMode: 'default',
+  });
+  assert.equal(started.length, 1);
+  assert.equal(started[0]!.sessionId, 'recorded');
+  assert.equal(started[0]!.cwd, projectDir);
+  await deliver({
+    type: 'interject',
+    clientId: 'client-recorded',
+    sessionId: 'recorded',
+    cwd: os.tmpdir(),
+    text: 'more',
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(interjects.length, 1);
+  assert.equal(interjects[0]!.sessionId, 'recorded');
+  assert.equal(interjects[0]!.cwd, projectDir);
+  assert.equal(
+    sent.some((message) => message.type === 'error'),
+    false,
+  );
+});
+
 test('a side question whose prompt binding is unreadable ends with side_done', async () => {
   const sessionId = 'session-side-corrupt';
   const file = path.join(promptStore.bindingsDir, `${sessionId}.json`);

@@ -25,6 +25,7 @@ import './codex/backend.js';
 import { RunManager } from './agent/run-manager.js';
 import { SideQuestionManager } from './agent/side-question.js';
 import { buildSessionReferenceContext } from './agent/session-reference.js';
+import { sessionOriginSummary } from './agent/session-records.js';
 import { PromptStore } from './agent/system-prompts.js';
 import { markCapabilitiesStale, warmAllCapabilities } from './agent/capabilities.js';
 import { warmInventories } from './agent/inventory.js';
@@ -53,7 +54,9 @@ import { generateCodexSessionTitle } from './codex/title.js';
 import { watchCodexSessions } from './codex/watch.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
+  clearSessionOrigin,
   getSessionState,
+  recordSessionOrigin,
   setSessionAppliedEffort,
   setSessionBackend,
   setSessionEffort,
@@ -228,11 +231,23 @@ const runManager = new RunManager(
       backend && backend !== 'claude-code'
         ? { autoDisabled: false, bypassDisabled: false }
         : readPermissionModeAvailability(cwd),
-    readSessionCwd: (sessionId: string) => transcripts.getSession(sessionId)?.summary.projectPath ?? null,
+    readSessionCwd: (sessionId: string) =>
+      transcripts.getSession(sessionId)?.summary.projectPath ?? getSessionState(sessionId).projectPath ?? null,
+    // Whether the runtime has anything a resume can find. The composite source
+    // checks the recorded backend's files, not just the presence of an id.
+    hasRuntimeSession: (sessionId: string) => transcripts.hasSession(sessionId),
     // A prompt that names other conversations gets a bounded snapshot of each
     // one through the SDK's UserPromptSubmit hook; the user's text stays as typed.
+    // A run-created session whose transcript is not listed yet still resolves
+    // from its origin record, matching what the sidebar shows.
     referenceContext: async (text, sessionId) =>
-      buildSessionReferenceContext(text, sessionId, (id) => transcripts.getSession(id)),
+      buildSessionReferenceContext(text, sessionId, (id) => {
+        const detail = transcripts.getSession(id);
+        if (detail) return detail;
+        const state = getSessionState(id);
+        const summary = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+        return summary ? { summary, items: [], turns: [] } : null;
+      }),
     // Edit-and-resend: the CLI exit stamp must be on disk before the session
     // is released. Drop the parser copy so this read sees the new branch.
     verifyEditCheckpoint: (sessionId, turnUuid) => {
@@ -285,6 +300,31 @@ const runManager = new RunManager(
         })
         .catch((error) => {
           console.warn('[codex] 自动标题失败', error);
+        });
+    },
+    // A run-created session is Hermit's own record as soon as the runtime names
+    // it, before the transcript has substantive rows. Broadcast after the write
+    // so a client that looked while the session was still invisible gets it.
+    onSessionAdopted: (sessionId, origin) => {
+      void recordSessionOrigin(sessionId, {
+        backend: origin.backend,
+        projectPath: origin.cwd,
+        titleSeed: origin.titleSeed,
+        startedAt: origin.startedAt,
+        ...(origin.replaceTitle ? { replaceTitle: true } : {}),
+      })
+        .then(() => hub?.notifySessionsChanged([sessionId]))
+        .catch((error) => {
+          console.warn('[state] 保存会话起点失败', error);
+        });
+    },
+    onSessionReleased: (sessionId) => {
+      void clearSessionOrigin(sessionId)
+        .then((cleared) => {
+          if (cleared) hub?.notifySessionsChanged([sessionId]);
+        })
+        .catch((error) => {
+          console.warn('[state] 清理会话起点失败', error);
         });
     },
     onEffortChanged: (sessionId, value) => {
