@@ -65,10 +65,15 @@ import {
 import { hasVisibleViewer } from './state/connections.js';
 import { notifyCostsChanged, scheduleCostsWarmStart, shutdownCosts, warmPricing } from './costs/index.js';
 import { invalidateExtensionCache } from './extensions/cache.js';
-import { notifySessionsChanged as notifyReadModel, shutdownReadModel, startReadModel } from './read-model/index.js';
+import {
+  notifySessionsChanged as notifyReadModel,
+  shutdownReadModel,
+  startReadModel,
+  whenReadModelInitialPassDone,
+} from './read-model/index.js';
 import { classifyAppend } from './read-model/freshness.js';
 import { getSnapshot } from './read-model/model.js';
-import { shutdownScanPool } from './costs/worker-pool.js';
+import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
   attachIdentity,
@@ -1253,15 +1258,21 @@ server.listen(PORT, HOST, () => {
   // would otherwise land on the first cost page, competing with its scan.
   warmPricing();
 
-  // The ledger catches up in the background: transcript changes made while the
-  // page was closed are indexed now, not when the user first opens it.
-  scheduleCostsWarmStart();
-
   // Build the read model in the background. The first list/search can answer
   // from the persisted projection while the passes catch up.
   startReadModel({
     notifySessionsChanged: (ids) => hub.notifySessionsChanged(ids),
   });
+
+  // The ledger catches up in the background too, but only after the read
+  // model's first pass and its parked workers are gone: both indexers running
+  // at once doubles the parse workers and the process's peak memory.
+  void whenReadModelInitialPassDone()
+    .then(async () => {
+      await trimIdleScanPool();
+      scheduleCostsWarmStart(0);
+    })
+    .catch(() => undefined);
 
   // Non-blocking: probe the tailnet so its origins are allow-listed (and the
   // HTTPS self-probe can pass) before the first settings request arrives. The

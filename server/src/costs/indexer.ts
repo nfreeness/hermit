@@ -26,8 +26,8 @@ import {
   rollupSession,
 } from './store/write.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
-import type { ParseOptions, SourceFileRef } from './types.js';
-import { scanInPool, shutdownScanPool } from './worker-pool.js';
+import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
+import { isContentLimitError, scanInPool, shutdownScanPool } from './worker-pool.js';
 import { errorMessage } from '../coded-error.js';
 
 // A source's `schemaVersion` replaces the old global parse version: one
@@ -75,10 +75,31 @@ let pricingResumeChecked = false;
 let lastStatusAt = 0;
 let watchdog: NodeJS.Timeout | null = null;
 /** Per-source discovery counts, refreshed on every pass. */
-const sourceFiles = new Map<string, { files: number; unreadable: number; retained: number }>();
+const sourceFiles = new Map<string, { files: number; unreadable: number; retained: number; skipped: number }>();
 /** Files still queued (including in-flight ones) per source. */
 const sourcePending = new Map<string, number>();
 const sourceErrors = new Map<string, { code: string; message: string }>();
+/**
+ * Files whose parse exceeded the worker memory limit, keyed by source+path.
+ * The conclusion holds for the exact file metadata signature: unchanged bytes
+ * are not sent to a worker again, while any rewrite/append clears the skip.
+ */
+const contentLimitSkips = new Map<string, { source: string; path: string; signature: string; message: string }>();
+
+function contentLimitKey(source: string, filePath: string): string {
+  return `${source}\u0000${filePath}`;
+}
+
+function contentLimitSignature(file: SourceFileRef, source: UsageSource): string {
+  return `${source.schemaVersion}:${Math.round(file.mtimeMs)}:${Math.round(file.ctimeMs ?? 0)}:${file.size}:${file.ino ?? ''}`;
+}
+
+function contentLimitErrorFor(sourceId: string): { code: string; message: string } | null {
+  for (const skip of contentLimitSkips.values()) {
+    if (skip.source === sourceId) return { code: 'costs_source_content_limit', message: skip.message };
+  }
+  return null;
+}
 
 function addPending(source: string, delta: number): void {
   const next = Math.max(0, (sourcePending.get(source) ?? 0) + delta);
@@ -87,18 +108,18 @@ function addPending(source: string, delta: number): void {
 
 function refreshSourceStatus(): void {
   status.sources = SOURCES.map((source) => {
-    const counts = sourceFiles.get(source.id) ?? { files: 0, unreadable: 0, retained: 0 };
+    const counts = sourceFiles.get(source.id) ?? { files: 0, unreadable: 0, retained: 0, skipped: 0 };
     const pending = sourcePending.get(source.id) ?? 0;
     return {
       id: source.id,
       label: source.label,
       billing: source.capabilities.billing,
       files: counts.files,
-      indexedFiles: Math.max(0, counts.files - pending),
+      indexedFiles: Math.max(0, counts.files - pending - counts.skipped),
       pendingFiles: pending,
-      unreadableFiles: counts.unreadable,
+      unreadableFiles: counts.unreadable + counts.skipped,
       retainedFiles: counts.retained,
-      lastError: sourceErrors.get(source.id) ?? null,
+      lastError: sourceErrors.get(source.id) ?? contentLimitErrorFor(source.id),
     };
   });
 }
@@ -208,14 +229,19 @@ function resumeOptions(
   };
 }
 
-async function inPool(sourceId: string, file: SourceFileRef, options?: ParseOptions) {
+async function inPool(
+  sourceId: string,
+  file: SourceFileRef,
+  options?: ParseOptions,
+): Promise<{ batch: SourceBatch | null; contentLimit?: Error }> {
   try {
     const batch = await scanInPool(sourceId, file, options);
     sourceErrors.delete(sourceId);
-    return batch;
+    return { batch };
   } catch (error) {
+    if (isContentLimitError(error) && error instanceof Error) return { batch: null, contentLimit: error };
     sourceErrors.set(sourceId, { code: 'costs_source_parse_failed', message: errorMessage(error) });
-    return null;
+    return { batch: null };
   }
 }
 
@@ -327,6 +353,10 @@ interface DiscoveryPass {
   pending: Pending[];
   total: number;
   removed: { source: string; path: string }[];
+  /** Files skipped for unchanged content-limit bytes. */
+  skipped: number;
+  /** Stale content-limit skips cleared because the file changed or disappeared. */
+  skippedDropped: number;
 }
 
 /**
@@ -337,6 +367,8 @@ function discoverChanges(): DiscoveryPass {
   const pending: Pending[] = [];
   const removed: DiscoveryPass['removed'] = [];
   let total = 0;
+  let skipped = 0;
+  let skippedDropped = 0;
   sourceFiles.clear();
   for (const source of SOURCES) {
     const discovery = source.discover();
@@ -345,22 +377,46 @@ function discoverChanges(): DiscoveryPass {
     const seen = new Set<string>();
     const retained = new Set(discovery.retainedFileNames ?? []);
     const unreadable = new Set((discovery.unreadable ?? []).map((file) => threadKey(file.path)));
-    sourceFiles.set(source.id, {
-      files: discovery.files.length,
-      unreadable: discovery.unreadable?.length ?? 0,
-      retained: retained.size,
-    });
     const known = allFiles(db).filter((row) => row.source === source.id);
     const knownByPath = new Map(known.map((row) => [row.path, row]));
+    let sourceSkipped = 0;
     for (const file of discovery.files) {
       seen.add(file.path);
       total += 1;
+      const key = contentLimitKey(source.id, file.path);
+      const signature = contentLimitSignature(file, source);
+      const existingSkip = contentLimitSkips.get(key);
+      if (existingSkip) {
+        if (existingSkip.signature === signature) {
+          sourceSkipped += 1;
+          skipped += 1;
+          continue;
+        }
+        // The bytes or parser version changed; let this file through again.
+        contentLimitSkips.delete(key);
+        skippedDropped += 1;
+      }
       const row = knownByPath.get(file.path);
       if (changed(row, file, source)) {
         pending.push({ source: source.id, file, options: resumeOptions(row, file, source) });
       }
     }
+    sourceFiles.set(source.id, {
+      files: discovery.files.length,
+      unreadable: discovery.unreadable?.length ?? 0,
+      retained: retained.size,
+      skipped: sourceSkipped,
+    });
     if (discovery.complete) {
+      for (const [key, skip] of contentLimitSkips) {
+        if (skip.source !== source.id) continue;
+        // Same retention rule as facts: a path that is temporarily missing
+        // because its archive is unreadable or retained is not a deletion.
+        if (!seen.has(skip.path) && !retained.has(path.basename(skip.path)) && !unreadable.has(threadKey(skip.path))) {
+          contentLimitSkips.delete(key);
+          skippedDropped += 1;
+        }
+      }
       for (const row of known) {
         // A retained name is a thread the source still keeps in a form this
         // reader cannot open (a damaged archive): its file is gone from the
@@ -375,7 +431,7 @@ function discoverChanges(): DiscoveryPass {
       }
     }
   }
-  return { pending, total, removed };
+  return { pending, total, removed, skipped, skippedDropped };
 }
 
 async function sync(): Promise<void> {
@@ -396,13 +452,14 @@ async function sync(): Promise<void> {
 
     const pass = discoverChanges();
     const { pending, total } = pass;
+    let skipped = pass.skipped;
     // A removed path is handled after the parse pass: a plain rollout replaced
     // by a compressed copy must not lose its facts before the replacement has
     // been read successfully.
 
     status.files.total = total;
     status.files.pending = pending.length;
-    status.files.indexed = Math.max(0, total - pending.length);
+    status.files.indexed = Math.max(0, total - pending.length - skipped);
     sourcePending.clear();
     for (const item of pending) addPending(item.source, 1);
     setPendingRange(pending);
@@ -422,8 +479,33 @@ async function sync(): Promise<void> {
         addPending(item.source, -1);
         return;
       }
-      const batch = await inPool(item.source, item.file, item.options);
-      if (batch && batch.conversations.length > 1) {
+      const outcome = await inPool(item.source, item.file, item.options);
+      const batch = outcome.batch;
+      if (outcome.contentLimit) {
+        // A content OOM is deterministic for these bytes. Record the skip so
+        // the watchdog does not re-submit the same file every cycle; a changed
+        // size/mtime/ctime/inode/schema retries it.
+        const key = contentLimitKey(item.source, item.file.path);
+        const wasSkipped = contentLimitSkips.has(key);
+        contentLimitSkips.set(key, {
+          source: item.source,
+          path: item.file.path,
+          signature: contentLimitSignature(item.file, source),
+          message: errorMessage(outcome.contentLimit),
+        });
+        if (!wasSkipped) {
+          skipped += 1;
+          const counts = sourceFiles.get(item.source);
+          if (counts) counts.skipped += 1;
+        }
+        console.warn('[costs] 解析超出内存限制，跳过该文件', {
+          source: item.source,
+          file: item.file.path,
+          error: errorMessage(outcome.contentLimit),
+        });
+        remaining.delete(item);
+        addPending(item.source, -1);
+      } else if (batch && batch.conversations.length > 1) {
         // The ledger keys one file to one conversation. Refuse the batch
         // instead of writing the first fact and silently dropping the rest.
         sourceErrors.set(item.source, {
@@ -465,10 +547,11 @@ async function sync(): Promise<void> {
       }
       // A file that failed to parse keeps its previous facts and stays in
       // `remaining`: the next watchdog pass retries it, and coverage must not
-      // report a complete period while its rows are missing.
+      // report a complete period while its rows are missing. Content-limit
+      // files are skipped above and are not retried until the bytes change.
       processed += 1;
       status.files.pending = remaining.size;
-      status.files.indexed = Math.max(0, total - status.files.pending);
+      status.files.indexed = Math.max(0, total - status.files.pending - skipped);
       setPendingRange(remaining);
       // Without this the first page stays empty for the whole cold build:
       // parsing finishes newest-first, but readers only see session rollups.
@@ -579,7 +662,7 @@ watchdog = setInterval(() => {
     // A failed quiet pass changes nothing; the next full sync reports errors.
     return;
   }
-  if (pass.pending.length > 0 || pass.removed.length > 0) void sync();
+  if (pass.pending.length > 0 || pass.removed.length > 0 || pass.skippedDropped > 0) void sync();
 }, WATCHDOG_MS);
 watchdog.unref?.();
 void sync();

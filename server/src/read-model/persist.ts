@@ -30,30 +30,63 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 // sessions (no user message) and gave them no title.
 // 9: a completed Codex goal is published with the summary and becomes a
 // completion notice in its turn. A v8 projection had neither.
-export const READ_MODEL_VERSION = 9;
+// 10: each session records the parser version that produced its summary and
+// units, and `ignored` keeps the negative parse conclusions (child threads,
+// command-only transcripts and header-less rollouts) with their own key,
+// backend and parser version so an unchanged corpus does not re-parse them on
+// every start. Bumping a
+// backend's parser version invalidates only that backend; v7/v9 projections
+// had no parser version and load as stale entries (parserVersion 0), so the
+// first bounded pass rebuilds them once.
+// 11: sessions record search-unit truncation (`unitsTruncated`/`unitsDropped`)
+// so bounded search text survives a restart and stays attributable to the
+// session; the projection also enforces a shared unit budget. A v10
+// projection loads as stale entries (parserVersion 0) and is rebuilt once.
+//
+// Bump rules: parser output changes (summary, units, pulse, title, branch,
+// goal, ...) bump PARSER_VERSION for that backend only. Persisted shape,
+// field validation or version recognition changes bump READ_MODEL_VERSION and
+// must either migrate old shapes or explicitly accept a rebuild.
+export const READ_MODEL_VERSION = 11;
 export const READ_MODEL_FILE = path.join(STATE_DIR, 'read-model.json');
 
 interface PersistedSession {
   key: string;
   file: string;
   backend: AgentBackend;
+  parserVersion: number;
   summary: SessionSummary;
   substantive: boolean;
+  unitsTruncated?: boolean;
+  unitsDropped?: number;
 }
 
 interface PersistedReadModel {
-  version: 9;
+  version: number;
   builtAt: string;
   discoveredPaths: string[];
   sessions: Record<string, PersistedSession>;
   units: Record<string, SearchUnit[]>;
+  ignored: Record<string, PersistedIgnored>;
 }
+
+/** A transcript that parsed cleanly but is not a session of its own. */
+export interface PersistedIgnored {
+  key: string;
+  file: string;
+  backend: AgentBackend;
+  parserVersion: number;
+}
+
+/** Old projections whose shape can still seed the list while rewriting. */
+const STALE_LOADABLE_VERSIONS = new Set([7, 9, 10]);
 
 interface LoadedReadModel {
   sessions: Map<string, ReadModelSession>;
   discoveredPaths: Set<string>;
   builtAt: string | null;
   units: Map<string, SearchUnit[]>;
+  ignored: Map<string, PersistedIgnored>;
 }
 
 function isUnit(value: unknown): value is SearchUnit {
@@ -84,14 +117,35 @@ function isSummary(value: unknown): value is SessionSummary {
   );
 }
 
-function isPersistedSession(value: unknown): value is PersistedSession {
+function isParserVersion(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 0;
+}
+
+function isPersistedIgnored(value: unknown): value is PersistedIgnored {
+  if (!value || typeof value !== 'object') return false;
+  const record = value as Partial<PersistedIgnored>;
+  return (
+    typeof record.key === 'string' &&
+    typeof record.file === 'string' &&
+    (record.backend === 'claude-code' || record.backend === 'codex') &&
+    isParserVersion(record.parserVersion)
+  );
+}
+
+function isPersistedSession(value: unknown, requireParserVersion: boolean): value is PersistedSession {
   if (!value || typeof value !== 'object') return false;
   const session = value as Partial<PersistedSession>;
   return (
     typeof session.key === 'string' &&
     typeof session.file === 'string' &&
     (session.backend === 'claude-code' || session.backend === 'codex') &&
+    (!requireParserVersion || isParserVersion(session.parserVersion)) &&
     typeof session.substantive === 'boolean' &&
+    (session.unitsTruncated === undefined || typeof session.unitsTruncated === 'boolean') &&
+    (session.unitsDropped === undefined ||
+      (typeof session.unitsDropped === 'number' &&
+        Number.isInteger(session.unitsDropped) &&
+        session.unitsDropped >= 0)) &&
     isSummary(session.summary)
   );
 }
@@ -105,20 +159,27 @@ export function loadPersisted(): LoadedReadModel | null {
   if (!existsSync(READ_MODEL_FILE)) return null;
   try {
     const payload = JSON.parse(readFileSync(READ_MODEL_FILE, 'utf8')) as Partial<PersistedReadModel>;
-    if (payload.version !== READ_MODEL_VERSION) return null;
+    const version = payload.version;
+    const current = version === READ_MODEL_VERSION;
+    if (!current && (typeof version !== 'number' || !STALE_LOADABLE_VERSIONS.has(version))) return null;
     if (!payload.sessions || typeof payload.sessions !== 'object') return null;
     if (!payload.units || typeof payload.units !== 'object') return null;
 
     const sessions = new Map<string, ReadModelSession>();
     for (const [id, value] of Object.entries(payload.sessions)) {
-      if (!isPersistedSession(value)) continue;
+      if (!isPersistedSession(value, current)) continue;
       sessions.set(id, {
         id,
         backend: value.backend,
         file: value.file,
         key: value.key,
+        parserVersion: current ? value.parserVersion : 0,
         summary: value.summary,
         substantive: value.substantive,
+        ...(current && value.unitsTruncated === true ? { unitsTruncated: true } : {}),
+        ...(current && typeof value.unitsDropped === 'number' && value.unitsDropped > 0
+          ? { unitsDropped: value.unitsDropped }
+          : {}),
       });
     }
 
@@ -128,6 +189,11 @@ export function loadPersisted(): LoadedReadModel | null {
       if (!list.every(isUnit)) continue;
       units.set(id, list);
     }
+    for (const [id, session] of sessions) {
+      if (units.has(id)) continue;
+      delete session.unitsTruncated;
+      delete session.unitsDropped;
+    }
 
     const discoveredPaths = new Set<string>();
     if (Array.isArray(payload.discoveredPaths)) {
@@ -136,11 +202,25 @@ export function loadPersisted(): LoadedReadModel | null {
       }
     }
 
+    const ignored = new Map<string, PersistedIgnored>();
+    if (current && payload.ignored && typeof payload.ignored === 'object' && !Array.isArray(payload.ignored)) {
+      for (const [id, value] of Object.entries(payload.ignored)) {
+        if (sessions.has(id) || !isPersistedIgnored(value)) continue;
+        ignored.set(id, {
+          key: value.key,
+          file: value.file,
+          backend: value.backend,
+          parserVersion: value.parserVersion,
+        });
+      }
+    }
+
     return {
       sessions,
       discoveredPaths,
       builtAt: typeof payload.builtAt === 'string' ? payload.builtAt : null,
       units,
+      ignored,
     };
   } catch {
     // A corrupt cache is only a cache; the first pass rebuilds it.
@@ -189,12 +269,25 @@ async function serializePersisted(payload: PersistedReadModel): Promise<string> 
     parts.push(JSON.stringify(list));
     if (index > 0 && index % 25 === 0) await yieldToLoop();
   }
+  parts.push('},"ignored":{');
+  const ignored = Object.entries(payload.ignored);
+  for (let index = 0; index < ignored.length; index += 1) {
+    const [id, record] = ignored[index]!;
+    if (index > 0) parts.push(',');
+    parts.push(JSON.stringify(id));
+    parts.push(':');
+    parts.push(JSON.stringify(record));
+    if (index > 0 && index % 200 === 0) await yieldToLoop();
+  }
   parts.push('}}');
   return parts.join('');
 }
 
 /** Build the persisted shape from the live snapshot. */
-export function buildPersisted(snapshot: ReadModelSnapshot): PersistedReadModel {
+export function buildPersisted(
+  snapshot: ReadModelSnapshot,
+  ignoredInput: ReadonlyMap<string, PersistedIgnored> = new Map(),
+): PersistedReadModel {
   const sessions: Record<string, PersistedSession> = {};
   const units: Record<string, SearchUnit[]> = {};
   const discovered = new Set(snapshot.discoveredPaths);
@@ -209,18 +302,34 @@ export function buildPersisted(snapshot: ReadModelSnapshot): PersistedReadModel 
       key: session.key,
       file: session.file,
       backend: session.backend,
+      parserVersion: session.parserVersion,
       summary,
       substantive: session.substantive,
+      ...(session.units && session.unitsTruncated ? { unitsTruncated: true } : {}),
+      ...(session.units && session.unitsDropped && session.unitsDropped > 0
+        ? { unitsDropped: session.unitsDropped }
+        : {}),
     };
     discovered.add(session.summary.projectPath);
     if (session.units) units[id] = session.units;
   }
+  const ignored: Record<string, PersistedIgnored> = {};
+  for (const [id, record] of ignoredInput) {
+    if (sessions[id]) continue;
+    ignored[id] = {
+      key: record.key,
+      file: record.file,
+      backend: record.backend,
+      parserVersion: record.parserVersion,
+    };
+  }
   return {
-    version: 9,
+    version: READ_MODEL_VERSION,
     builtAt: new Date().toISOString(),
     discoveredPaths: [...discovered],
     sessions,
     units,
+    ignored,
   };
 }
 

@@ -28,6 +28,7 @@ import { readCostSummary } from './store/read.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
 import { getPricingFingerprint, refreshPricing, reloadPricingIfChanged } from './pricing.js';
 import { SOURCES } from './sources/index.js';
+import { parseWorkerResourceLimits } from './worker-pool.js';
 
 // The old per-file JSON cache is gone; remove it once so an upgrade does not
 // leave ~30 MB of unread files behind.
@@ -166,7 +167,9 @@ async function start(): Promise<void> {
   if (startPromise) return startPromise;
   const run = (async () => {
     ensureCostsDir();
-    const instance = new Worker(new URL('./indexer-worker.mjs', import.meta.url));
+    const instance = new Worker(new URL('./indexer-worker.mjs', import.meta.url), {
+      resourceLimits: parseWorkerResourceLimits(),
+    });
     logger.info('costs_indexer_start', { threadId: instance.threadId });
     instance.on('message', onMessage);
     instance.on('error', (error) => {
@@ -216,7 +219,7 @@ export async function ensureCostsStarted(): Promise<void> {
 
 const configuredWarmStart = process.env.HERMIT_COST_WARM_START_MS?.trim() ?? '';
 const configuredWarmStartMs = configuredWarmStart === '' ? Number.NaN : Number(configuredWarmStart);
-/** Boot catch-up delay: let the read model's first pass and the UI settle first. */
+/** Default catch-up delay for direct callers; server boot waits for the read model first. */
 const WARM_START_MS =
   Number.isFinite(configuredWarmStartMs) && configuredWarmStartMs >= 0 ? configuredWarmStartMs : 5_000;
 

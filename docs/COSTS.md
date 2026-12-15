@@ -59,7 +59,7 @@
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
 - 发现不完整时（目录读失败）不删除任何事实；完整发现时，除发现结果里标记为保留的会话外，把缺失文件当作删除处理。
 - 文件监听可能丢事件（网络盘、编辑器保存、`fs.watch` 自身）。索引器每 30 秒做一次静默发现：只比较元数据，不改变对外状态；发现变化才进入正常同步。`HERMIT_COST_WATCHDOG_MS` 可缩短间隔，测试用。
-- 索引器在 server 启动后由 `scheduleCostsWarmStart()` 延迟拉起（默认 5 秒，`HERMIT_COST_WARM_START_MS` 可调），不等费用页请求；transcript 变化也会在索引器未运行时把它拉起。启动后先跑一次发现，再按 mtime 从新到旧解析，最近的会话先出现在页面上。这样 App 启动前积压的变更在后台消化，打开费用页只是读快照。
+- 索引器在 server 启动后等读模型的首次摘要与正文 pass 完成、并回收空闲解析 worker 后立即拉起（`scheduleCostsWarmStart(0)`；单独调用 `scheduleCostsWarmStart()` 默认延迟 5 秒，`HERMIT_COST_WARM_START_MS` 可调），不等费用页请求；transcript 变化也会在索引器未运行时把它拉起。这样两套解析池不会在启动时叠加峰值。启动后先跑一次发现，再按 mtime 从新到旧解析，最近的会话先出现在页面上；App 启动前积压的变更在后台消化，打开费用页只是读快照。
 - 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。普通请求（包括冷启动后的第一个请求）只读当前快照，不等索引完成；只有 `force: true` 会等待一次同步。
 
 ### 覆盖状态与分页
@@ -71,7 +71,7 @@
 - `pricingStale`：价格已变、重算未完成，数字仍是旧价。
 - `rollupSeq`：rollup 的单调序号，可用来判断两次响应之间是否有新结果。
 
-`CostSummary.sourceInfo` 与 `CostStatus.sources` 按来源报告 `files` / `indexedFiles` / `pendingFiles` / `unreadableFiles` / `retainedFiles` / `lastError`。`availableSources` 仍是来源筛选的权威集合：只有已索引数据里出现过的来源才可选，`sourceInfo` 用来补标签和覆盖提示，不能反过来扩大筛选。有不可读或保留文件时，费用页在筛选区下方提示「来源 X 有 N 个文件未计入」，待解析数量仍只看 `coverage`。
+`CostSummary.sourceInfo` 与 `CostStatus.sources` 按来源报告 `files` / `indexedFiles` / `pendingFiles` / `unreadableFiles` / `retainedFiles` / `lastError`。解析内容超限的文件在索引器进程内按 `source+path+mtime/ctime/size/ino/schemaVersion` 跳过，直到文件签名变化才重试；期间不计入 `pendingFiles`/`indexedFiles`，计入 `unreadableFiles`，`lastError.code` 为 `costs_source_content_limit`。`availableSources` 仍是来源筛选的权威集合：只有已索引数据里出现过的来源才可选，`sourceInfo` 用来补标签和覆盖提示，不能反过来扩大筛选。有不可读或保留文件时，费用页在筛选区下方提示「来源 X 有 N 个文件未计入」，待解析数量仍只看 `coverage`。
 
 `GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
 
@@ -131,7 +131,7 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 
 按顺序做：
 
-1. 实现 `UsageSource`：声明 `id`、`label`、`schemaVersion`、`reading`（`line` / `whole`）与 `capabilities`；`discover()` 返回 `{ files, complete }`，每个文件带 `mtimeMs` / `size`，可带 `ino` / `ctimeMs` / `conversationId` / `format`（`plain` / `zstd` / `gzip`）；`parseFile()` 产出 `SourceBatch`。压缩文件只需在发现阶段填 `format`，读取、解压、按行交付与断点都在共享 transcript 层，不要在适配器里自己解压。发现不完整时 `complete: false`，索引器会保留旧事实；存在但读不了的文件放进 `unreadable`（权限、格式或损坏），会在来源状态与页面上报。`retainedFileNames` 只用于「文件还在、本构建确实无法解析、但旧事实必须保留」的格式；压缩归档能被读取后不应再走它。解析失败返回 `null`，上次事实保留，文件继续计入 pending；请求周期内的未完成解析会让 `filesComplete=false`，watchdog 会重试，直到文件可读。子代理/附加文件的身份由 `SourceBatch` 里的 `subagent` 与 `conversationId` 表达，不靠 `discover` 预分类。
+1. 实现 `UsageSource`：声明 `id`、`label`、`schemaVersion`、`reading`（`line` / `whole`）与 `capabilities`；`discover()` 返回 `{ files, complete }`，每个文件带 `mtimeMs` / `size`，可带 `ino` / `ctimeMs` / `conversationId` / `format`（`plain` / `zstd` / `gzip`）；`parseFile()` 产出 `SourceBatch`。压缩文件只需在发现阶段填 `format`，读取、解压、按行交付与断点都在共享 transcript 层，不要在适配器里自己解压。发现不完整时 `complete: false`，索引器会保留旧事实；存在但读不了的文件放进 `unreadable`（权限、格式或损坏），会在来源状态与页面上报。`retainedFileNames` 只用于「文件还在、本构建确实无法解析、但旧事实必须保留」的格式；压缩归档能被读取后不应再走它。解析失败返回 `null`，上次事实保留，文件继续计入 pending；请求周期内的未完成解析会让 `filesComplete=false`，watchdog 会重试，直到文件可读。若单个文件超出解析 worker 的内存上限，索引器按文件签名跳过直到签名变化，不留在 pending。子代理/附加文件的身份由 `SourceBatch` 里的 `subagent` 与 `conversationId` 表达，不靠 `discover` 预分类。
 2. 行内身份必须加自己的前缀，确保 `(source, id)` 全局唯一；来源内自己先做去重，**不要跨来源猜同一笔调用**。
 3. 在 `costs/sources/index.ts` 的 `SOURCES` 里注册。增量、worker、rollup、时区与聚合都会自动生效。
 4. 若来源能给出官方金额，产出 `SessionCostFact`；否则只产出事件，由价表估算。`capabilities.billing` 只用于对外说明来源能力，不改变计价路径。

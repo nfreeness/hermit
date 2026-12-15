@@ -6,8 +6,18 @@ import { TOOL_RESULT_OMISSION_MARKER, type Block, type ContextUsage, type Sessio
  * of the parser state machine so they can be read and tested on their own.
  */
 
+/**
+ * Copy a short string out of its parent before storing it. V8 represents
+ * `slice`/`trim` results as dependent strings that keep the whole source
+ * alive; a 200-character preview must not pin a multi-megabyte message.
+ */
+export function detachText(value: string): string {
+  return value.length === 0 ? value : Buffer.from(value, 'utf8').toString('utf8');
+}
+
 export function truncate(value: string, max: number): string {
-  return value.length > max ? value.slice(0, max) + '…' : value;
+  const cut = value.length > max ? `${value.slice(0, max)}…` : value;
+  return detachText(cut);
 }
 
 function isHighSurrogate(code: number): boolean {
@@ -40,7 +50,7 @@ export function clipMiddle(value: string, max: number): string {
   const tailBreak = value.indexOf('\n', tailStart);
   if (tailBreak >= 0 && tailBreak - tailStart <= 200) tailLength = value.length - tailBreak - 1;
   const tail = tailLength > 0 ? value.slice(-tailLength) : '';
-  return value.slice(0, headLength) + TOOL_RESULT_OMISSION_MARKER + tail;
+  return `${detachText(value.slice(0, headLength))}${TOOL_RESULT_OMISSION_MARKER}${detachText(tail)}`;
 }
 
 const ANSI_RE = /\u001b\[[0-9;]*m/g;

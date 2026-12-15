@@ -38,6 +38,7 @@ export interface SearchDoc {
   createdAt: string | null;
   updatedAt: string;
   units: SearchUnit[];
+  searchTruncated?: boolean;
 }
 
 interface SearchOptions {
@@ -68,10 +69,15 @@ function isLowSurrogate(code: number): boolean {
 }
 
 export function truncateUnit(text: string): string {
-  if (text.length <= MAX_UNIT_TEXT) return text;
-  let end = MAX_UNIT_TEXT;
-  if (isLowSurrogate(text.charCodeAt(end))) end -= 1;
-  return text.slice(0, end);
+  let value = text;
+  if (text.length > MAX_UNIT_TEXT) {
+    let end = MAX_UNIT_TEXT;
+    if (isLowSurrogate(text.charCodeAt(end))) end -= 1;
+    value = text.slice(0, end);
+  }
+  // Copy out of any dependent slice: a search unit is kept for the life of
+  // the index and must not pin the full message it came from.
+  return value.length === 0 ? value : Buffer.from(value, 'utf8').toString('utf8');
 }
 
 /**
@@ -273,6 +279,7 @@ export function searchDocs(
           title: doc.title,
           createdAt: doc.createdAt,
           updatedAt: doc.updatedAt,
+          ...(doc.searchTruncated ? { searchTruncated: true } : {}),
         },
         titleRanges,
         hits,

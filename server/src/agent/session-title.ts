@@ -17,6 +17,7 @@ export function summarizeSessionTitle(text: string): string {
   // Count code points, not UTF-16 units: cutting an emoji's surrogate pair
   // would leave an invalid half that renders as a replacement character.
   const characters = Array.from(cleaned);
-  if (characters.length <= TITLE_MAX) return cleaned;
+  if (characters.length <= TITLE_MAX)
+    return cleaned.length === 0 ? cleaned : Buffer.from(cleaned, 'utf8').toString('utf8');
   return `${characters.slice(0, TITLE_MAX).join('').trimEnd()}…`;
 }

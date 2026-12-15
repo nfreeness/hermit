@@ -1,12 +1,14 @@
-import { readFileSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import type { GoalState, PermissionMode, SessionDetail } from '@hermit/protocol';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { isPermissionMode, loadConfig } from '../config.js';
 import { indexInPool, poolDisabled } from '../costs/worker-pool.js';
 import { readTranscriptPulse } from '../agent/transcript-pulse.js';
-import { resolveView } from './view.js';
+import { MAX_INDEX_LINE_BYTES, preservesSnapshotPrefix, snapshotFd, streamFdLinesSync } from '../transcript/read.js';
+import { resolveView, type ViewGraph } from './view.js';
+import { CompactViewRows } from './view-rows.js';
 import {
-  buildViewGraph,
+  appendViewRow,
   invalidateSession as invalidateParserSession,
   isPromptRow,
   parseSessionFile,
@@ -57,8 +59,6 @@ export function getSession(id: string): SessionDetail | null {
   };
 }
 
-type RowEntry = { row: Record<string, unknown>; line: number };
-
 /**
  * Turn normalization for a fork point. The SDK copies rows up to and including
  * `atUuid`; cutting at an assistant row whose tool calls still wait for results
@@ -71,48 +71,101 @@ type RowEntry = { row: Record<string, unknown>; line: number };
  * button on exactly those. Forking there is meaningful — the copied prefix
  * ends on the reply the user picked.
  */
+let forkPointHook: ((file: string) => void) | null = null;
+/** Test hook: run between the two passes of resolveForkPoint. */
+export function __setForkPointHookForTests(hook: ((file: string) => void) | null): void {
+  forkPointHook = hook;
+}
+
 export function resolveForkPoint(sessionId: string, atUuid: string): string | undefined {
   const file = sessionFilePath(sessionId);
   if (!file) return undefined;
-  let raw: string;
+  let fd: number;
   try {
-    raw = readFileSync(file, 'utf8');
+    fd = openSync(file, 'r');
   } catch {
     return undefined;
   }
-  const rows: RowEntry[] = [];
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
+  try {
+    const beforeBig = snapshotFd(fd);
+    const size = Number(beforeBig.size);
+    if (!Number.isSafeInteger(size) || size < 0) return undefined;
+    const skipEmptyOrInvalid = (text: string): Record<string, unknown> | null => {
+      if (!text.trim()) return null;
+      try {
+        return JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    };
+    const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
+    let pass1Rows = 0;
+    const pass1 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
+      const row = skipEmptyOrInvalid(text);
+      if (!row) return;
+      appendViewRow(graph, { row, line: pass1Rows });
+      pass1Rows += 1;
+    });
+    if (pass1.bytesRead !== size) return undefined;
+    if (pass1.skippedLongLines > 0) {
+      console.warn('[transcript] 跳过长行', {
+        file,
+        scope: 'resolveForkPoint',
+        skippedLongLines: pass1.skippedLongLines,
+      });
+    }
+    if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) return undefined;
+    forkPointHook?.(file);
+    const view = resolveView(graph);
+    if (!view.history.has(atUuid)) return undefined;
+    const start = graph.rows.get(atUuid);
+    if (!start) return undefined;
+    // Never extend past the compaction seam that ends the picked reply's era:
+    // rows after it belong to the next era, and moving the cut there would
+    // swallow turns that came after the reply.
+    const seam = graph.boundaries.reduce<number | null>(
+      (earliest, boundary) =>
+        boundary.line > start.line && (earliest === null || boundary.line < earliest) ? boundary.line : earliest,
+      null,
+    );
+
+    let point = atUuid;
+    let stop = false;
+    let pass2Rows = 0;
+    const pass2 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
+      const row = skipEmptyOrInvalid(text);
+      if (!row) return;
+      const line = pass2Rows;
+      pass2Rows += 1;
+      if (stop) return;
+      if (line <= start.line) return;
+      if (seam !== null && line >= seam) {
+        stop = true;
+        return;
+      }
+      const uuid = row.uuid;
+      if (typeof uuid !== 'string' || !view.history.has(uuid)) return;
+      if (isPromptRow(row)) {
+        stop = true;
+        return;
+      }
+      if (row.type === 'user' || row.type === 'assistant') point = uuid;
+    });
+    if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
+      return undefined;
+    }
+    if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) return undefined;
+    return point;
+  } catch {
+    // Open/stat/read errors and concurrent rewrites all mean "no fork point".
+    return undefined;
+  } finally {
     try {
-      rows.push({ row: JSON.parse(line) as Record<string, unknown>, line: rows.length });
+      closeSync(fd);
     } catch {
-      // Skip a half-written line.
+      /* the descriptor is already gone */
     }
   }
-  const graph = buildViewGraph(rows);
-  const view = resolveView(graph);
-  if (!view.history.has(atUuid)) return undefined;
-  const start = graph.rows.get(atUuid);
-  if (!start) return undefined;
-  // Never extend past the compaction seam that ends the picked reply's era:
-  // rows after it belong to the next era, and moving the cut there would
-  // swallow turns that came after the reply.
-  const seam = graph.boundaries.reduce<number | null>(
-    (earliest, boundary) =>
-      boundary.line > start.line && (earliest === null || boundary.line < earliest) ? boundary.line : earliest,
-    null,
-  );
-
-  let point = atUuid;
-  for (let i = start.line + 1; i < rows.length; i += 1) {
-    if (seam !== null && i >= seam) break;
-    const entry = rows[i];
-    const uuid = entry.row.uuid;
-    if (typeof uuid !== 'string' || !view.history.has(uuid)) continue;
-    if (isPromptRow(entry.row)) break;
-    if (entry.row.type === 'user' || entry.row.type === 'assistant') point = uuid;
-  }
-  return point;
 }
 
 /**
@@ -194,7 +247,7 @@ export async function readSessionMessageCount(id: string): Promise<number | null
   if (!file) return null;
   try {
     const result = await indexInPool({ file, sessionId: id, collectText: false });
-    return result?.summary.messageCount ?? null;
+    return result && !('ignored' in result) ? result.summary.messageCount : null;
   } catch {
     if (!poolDisabled()) return null;
     try {

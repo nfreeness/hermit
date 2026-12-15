@@ -12,7 +12,7 @@ import { replaceSnapshot, resetSnapshot } from '../../read-model/model.js';
 import { codexRead } from './transcript.js';
 import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
 import { parseRolloutFileName } from './io.js';
-import { parseCodexForIndex } from './parse.js';
+import { parseCodexForIndex, parseCodexIndexOutcome } from './parse.js';
 import { readCodexRollout } from './view.js';
 import { sessionIdFromRolloutFile } from '../watch.js';
 
@@ -964,6 +964,17 @@ test('empty, half-written and unknown rows do not crash the reader', async () =>
   assert.deepEqual(detail.items, []);
 });
 
+test('a legacy rollout without session metadata is a deterministic ignored outcome', async () => {
+  const legacy = writeRollout([
+    { id: 'legacy', timestamp: T0, instructions: null },
+    { record_type: 'state' },
+    { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'old prompt' }] },
+  ]);
+  assert.deepEqual(await parseCodexIndexOutcome(legacy.file, legacy.id, false), { ignored: true });
+  // The public detail-facing helper keeps treating it as absent.
+  assert.equal(await parseCodexForIndex(legacy.file, legacy.id, false), null);
+});
+
 test('scan finds rollout files, ignores other names, and resolves a file by id', () => {
   const first = writeRollout([sessionMeta()]);
   const second = writeRollout([sessionMeta('/work/other')]);
@@ -1160,6 +1171,7 @@ test('the transcript source lists only codex sessions and reads a detail from th
         {
           id,
           backend: 'codex',
+          parserVersion: 3,
           file,
           key: '1:1',
           summary: parsed.summary,
@@ -1171,6 +1183,7 @@ test('the transcript source lists only codex sessions and reads a detail from th
         {
           id: 'claude-session',
           backend: 'claude-code',
+          parserVersion: 2,
           file: otherFile.file,
           key: '1:1',
           summary: claudeSummary,
@@ -1238,6 +1251,7 @@ test('the native thread name overrides the prompt-derived title', async () => {
         {
           id,
           backend: 'codex',
+          parserVersion: 3,
           file,
           key: '1:1',
           summary: parsed.summary,

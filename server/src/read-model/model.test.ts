@@ -83,6 +83,7 @@ function install(sessions: SessionSummary[], discovered: string[] = []): void {
         {
           id: item.id,
           backend: 'claude-code',
+          parserVersion: 2,
           file: path.join(claude, 'projects', '-tmp-a', `${item.id}.jsonl`),
           key: '1:10',
           summary: item,
@@ -105,6 +106,7 @@ test('a backend-scoped list sees only its own conversations', () => {
     backend,
     file: path.join(claude, 'projects', '-tmp-a', `${id}.jsonl`),
     key: '1:10',
+    parserVersion: backend === 'codex' ? 3 : 2,
     summary: summary(id, projA, backend === 'codex' ? { backend } : {}),
     substantive: true,
   });
@@ -228,6 +230,7 @@ test('listSessions drops command-only transcripts and sorts by last prompt', () 
   snapshot.sessions.set('command', {
     id: 'command',
     backend: 'claude-code',
+    parserVersion: 2,
     file: '/tmp/command.jsonl',
     key: '1:1',
     summary: summary('command', projA, { messageCount: 0 }),

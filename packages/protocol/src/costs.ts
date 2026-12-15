@@ -172,7 +172,7 @@ export interface CostSourceInfo {
   files: number;
   indexedFiles: number;
   pendingFiles: number;
-  /** Files that exist but could not be read (permission, damaged archive). */
+  /** Files that exist but could not be read (permission, damaged archive, parse content limit). */
   unreadableFiles: number;
   /** Files kept for a thread this build cannot open at all. */
   retainedFiles: number;

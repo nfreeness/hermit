@@ -16,6 +16,7 @@
  */
 
 import type { Branch } from '@hermit/protocol';
+import type { ViewRowMap } from './view-rows.js';
 
 type ViewReason = 'checkpoint' | 'last_row' | 'inferred' | 'checkpoint_pruned' | 'last_row_pruned' | 'none';
 
@@ -41,6 +42,8 @@ export interface ViewRow {
   messageId?: string;
   /** Short text for the branch menu. */
   preview: string;
+  /** Whether `preview` is non-empty without forcing a lazy store to decode it. */
+  hasPreview?: boolean;
   /** `lastRowForLeaf` skips file snapshots and fork briefings. */
   excludeFromLastRow: boolean;
 }
@@ -76,7 +79,7 @@ export interface ViewBoundary {
 }
 
 export interface ViewGraph {
-  rows: Map<string, ViewRow>;
+  rows: ViewRowMap;
   checkpoints: ViewCheckpoint[];
   boundaries: ViewBoundary[];
 }
@@ -90,7 +93,7 @@ export interface ResolvedView {
   cleared: boolean;
   /** Parent map after compaction relinking. */
   parents: Map<string, string | null>;
-  rows: Map<string, ViewRow>;
+  rows: ViewRowMap;
   /** Rows kept from before the last compaction. */
   preserved: Set<string>;
   /** Rows before this line are dropped unless preserved. */
@@ -247,13 +250,18 @@ function relinkPreserved(graph: ViewGraph, baseParents: Map<string, string | nul
   };
 }
 
-function buildChildren(parents: Map<string, string | null>): Map<string, string[]> {
-  const children = new Map<string, string[]>();
+type Children = Map<string, string | string[]>;
+
+/** Sidechain rows are filtered here so no traversal ever sees them. */
+function buildChildren(parents: Map<string, string | null>, graph: ViewGraph): Children {
+  const children: Children = new Map();
   for (const [uuid, parent] of parents) {
     if (!parent) continue;
-    const list = children.get(parent);
-    if (list) list.push(uuid);
-    else children.set(parent, [uuid]);
+    if (graph.rows.get(uuid)?.isSidechain) continue;
+    const existing = children.get(parent);
+    if (existing === undefined) children.set(parent, uuid);
+    else if (typeof existing === 'string') children.set(parent, [existing, uuid]);
+    else existing.push(uuid);
   }
   return children;
 }
@@ -358,8 +366,10 @@ function trailingSnapshot(graph: ViewGraph, preserved: Set<string>, deletedBefor
   return last?.type === 'system' && last.subtype === 'file_snapshot';
 }
 
-function childrenOf(uuid: string, children: Map<string, string[]>, graph: ViewGraph): string[] {
-  return (children.get(uuid) ?? []).filter((child) => graph.rows.get(child)?.isSidechain !== true);
+function childrenOf(uuid: string, children: Children): string[] {
+  const value = children.get(uuid);
+  if (value === undefined) return [];
+  return typeof value === 'string' ? [value] : value;
 }
 
 /**
@@ -399,26 +409,19 @@ function createFirstUserOrAssistant(
 function terminalLeaves(
   graph: ViewGraph,
   parents: Map<string, string | null>,
+  children: Children,
   firstUserOrAssistant: (uuid: string) => string | null,
 ): string[] {
-  const children = buildChildren(parents);
-  // `parents` already excludes rows dropped by `n_o`; sidechains are filtered
-  // here so a subagent row can never block a main-chain row (A23).
-  const hasChild = new Set<string>();
-  for (const [uuid, parent] of parents) {
-    if (!parent) continue;
-    if (graph.rows.get(uuid)?.isSidechain) continue;
-    hasChild.add(parent);
-  }
-
+  // `parents` already excludes rows dropped by `n_o`; `children` already
+  // excludes sidechains so a subagent row can never block a main-chain row.
   const out = new Set<string>();
   for (const uuid of parents.keys()) {
     const row = graph.rows.get(uuid);
     if (!row || row.isSidechain) continue;
-    if (hasChild.has(uuid)) continue;
+    if (children.has(uuid)) continue;
     const ancestor = firstUserOrAssistant(uuid);
     if (!ancestor) continue;
-    const kids = childrenOf(ancestor, children, graph);
+    const kids = childrenOf(ancestor, children);
     if (kids.some((child) => isUserOrAssistant(graph.rows.get(child)))) continue;
     out.add(ancestor);
   }
@@ -435,6 +438,7 @@ function maxTimestamp(rows: ViewRow[]): string | null {
 
 function lastPreview(rows: ViewRow[]): string {
   for (let i = rows.length - 1; i >= 0; i -= 1) {
+    if (rows[i]!.hasPreview === false) continue;
     if (rows[i]!.preview) return rows[i]!.preview;
   }
   return '';
@@ -491,10 +495,10 @@ function newestUserOrAssistant(graph: ViewGraph, preserved: Set<string>, deleted
   return best?.uuid ?? null;
 }
 
-function deepestDescendant(start: string, graph: ViewGraph, children: Map<string, string[]>): string {
+function deepestDescendant(start: string, graph: ViewGraph, children: Children): string {
   let best = start;
   let bestAt = timestampOf(graph.rows.get(start));
-  const stack = [...childrenOf(start, children, graph)];
+  const stack = [...childrenOf(start, children)];
   const seen = new Set<string>();
   while (stack.length > 0) {
     const uuid = stack.pop()!;
@@ -506,7 +510,7 @@ function deepestDescendant(start: string, graph: ViewGraph, children: Map<string
       best = uuid;
       bestAt = row.timestamp;
     }
-    for (const child of childrenOf(uuid, children, graph)) stack.push(child);
+    for (const child of childrenOf(uuid, children)) stack.push(child);
   }
   return best;
 }
@@ -516,14 +520,10 @@ function deepestDescendant(start: string, graph: ViewGraph, children: Map<string
  * metadata dead end. Picking the deepest row of any type would stop on a
  * trailing attachment and hide the reply the checkpoint was hiding.
  */
-function deepestUserOrAssistantDescendant(
-  start: string,
-  graph: ViewGraph,
-  children: Map<string, string[]>,
-): string | null {
+function deepestUserOrAssistantDescendant(start: string, graph: ViewGraph, children: Children): string | null {
   let best: string | null = null;
   let bestAt = '';
-  const stack = [...childrenOf(start, children, graph)];
+  const stack = [...childrenOf(start, children)];
   const seen = new Set<string>();
   while (stack.length > 0) {
     const uuid = stack.pop()!;
@@ -538,7 +538,7 @@ function deepestUserOrAssistantDescendant(
         bestAt = at;
       }
     }
-    for (const child of childrenOf(uuid, children, graph)) stack.push(child);
+    for (const child of childrenOf(uuid, children)) stack.push(child);
   }
   return best;
 }
@@ -577,7 +577,7 @@ function pruneLeaves(
 
 function emptyView(
   parents: Map<string, string | null>,
-  rows: Map<string, ViewRow>,
+  rows: ViewRowMap,
   preserved: Set<string>,
   deletedBefore: number | null,
   zeroUsage: Set<string>,
@@ -814,7 +814,7 @@ export function resolveView(graph: ViewGraph, options: ViewOptions = {}): Resolv
     parents.set(uuid, parent !== null && alive(parent, graph, preserved, deletedBefore) ? parent : null);
   }
   const firstUserOrAssistant = createFirstUserOrAssistant(graph, parents);
-  const children = buildChildren(parents);
+  const children = buildChildren(parents, graph);
 
   const checkpoint = lastCheckpoint(graph);
   const lastBoundaryLine = graph.boundaries.length > 0 ? graph.boundaries[graph.boundaries.length - 1]!.line : null;
@@ -855,7 +855,7 @@ export function resolveView(graph: ViewGraph, options: ViewOptions = {}): Resolv
       else reason = 'inferred';
     }
   } else {
-    const leaves = terminalLeaves(graph, parents, firstUserOrAssistant);
+    const leaves = terminalLeaves(graph, parents, children, firstUserOrAssistant);
     if (leaves.length === 1) {
       leaf = leaves[0]!;
       reason = 'inferred';
@@ -877,7 +877,7 @@ export function resolveView(graph: ViewGraph, options: ViewOptions = {}): Resolv
   }
   const stitched = stitchHistory(chain, graph, baseParents, boundaries);
   const history = includeParallelRows(stitched.history, graph, preserved, deletedBefore);
-  const branches = terminalLeaves(graph, parents, firstUserOrAssistant)
+  const branches = terminalLeaves(graph, parents, children, firstUserOrAssistant)
     .filter((tip) => tip !== leaf)
     .map((tip) => toBranch(tip, chain, graph, parents))
     .filter((branch): branch is Branch => branch !== null)

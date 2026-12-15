@@ -1,5 +1,5 @@
 import type { ReadModelProfile } from '@hermit/protocol';
-import type { IndexParseResult } from '../claude/parser.js';
+import type { IndexParseOutcome } from '../claude/parser.js';
 
 /**
  * The one place a transcript file is routed to the parser its runtime
@@ -15,10 +15,10 @@ export async function parseIndexForBackend(
   file: string,
   sessionId: string,
   collectText: boolean,
-): Promise<IndexParseResult | null> {
+): Promise<IndexParseOutcome | null> {
   if (profile.transcript === 'rollout') {
-    const { parseCodexForIndex } = await import('../codex/rollout/parse.js');
-    return parseCodexForIndex(file, sessionId, collectText, profile.title.source);
+    const { parseCodexIndexOutcome } = await import('../codex/rollout/parse.js');
+    return parseCodexIndexOutcome(file, sessionId, collectText, profile.title.source);
   }
   if (profile.transcript === 'native-jsonl') {
     const { parseForIndex } = await import('../claude/parser.js');

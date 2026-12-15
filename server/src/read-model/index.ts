@@ -1,20 +1,30 @@
 import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import type { IndexStatus } from '@hermit/protocol';
+import type { AgentBackend, IndexStatus } from '@hermit/protocol';
 import { CONFIG_FILE } from '../config.js';
 import {
   anyRootReadable,
   backendOfSession,
   findTranscriptFile,
+  parserVersionFor,
   readModelProfileFor,
   scanTranscripts,
   type ScannedTranscript,
 } from '../agent/registry.js';
 import { clearWorktreeCache } from '../claude/worktree-root.js';
-import { indexInPool, poolSize, poolDisabled } from '../costs/worker-pool.js';
-import { buildPersisted, loadPersisted, savePersisted } from './persist.js';
+import { indexInPool, isContentLimitError, poolSize, poolDisabled } from '../costs/worker-pool.js';
+import { __resetSkippedLongLinesForTests, noteSkippedLongLines, skippedLongLinesCount } from '../transcript/read.js';
+import { buildPersisted, loadPersisted, savePersisted, type PersistedIgnored } from './persist.js';
 import { forgetAppendCursor, noteParsedSize } from './freshness.js';
 import { getSnapshot, knownProjectPaths, replaceSnapshot, resetSnapshot, type ReadModelSession } from './model.js';
+import {
+  MAX_PROJECTION_UNIT_CHARS,
+  MAX_PROJECTION_UNITS,
+  MAX_SESSION_UNIT_CHARS,
+  MAX_SESSION_UNITS,
+  trimUnitsToBudget,
+} from '../search/extract.js';
+import type { SearchUnit } from '../search/session-search.js';
 
 /**
  * Lifecycle of the read model.
@@ -44,13 +54,89 @@ let total = 0;
 let textIndexed = 0;
 let textTotal = 0;
 let degraded = false;
+/** Files abandoned because their content exceeded the worker limit. */
+let contentLimitSkips = 0;
 let builtAt: string | null = null;
 let epoch = 0;
+/** Shared cap for search units across the whole projection. */
+let projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };
+/** Running totals of units attached to snapshot sessions. */
+let projectionUnitChars = 0;
+let projectionUnitCount = 0;
+
+function unitTotals(units: readonly SearchUnit[] | undefined): { chars: number; count: number } {
+  if (!units) return { chars: 0, count: 0 };
+  let chars = 0;
+  for (const unit of units) chars += unit.text.length;
+  return { chars, count: units.length };
+}
+
+function addProjectionUnits(units: readonly SearchUnit[]): void {
+  projectionUnitChars += unitTotals(units).chars;
+  projectionUnitCount += units.length;
+}
+
+function removeProjectionUnits(units: readonly SearchUnit[]): void {
+  projectionUnitChars -= unitTotals(units).chars;
+  projectionUnitCount -= units.length;
+}
+
+function recountProjectionUnits(): void {
+  projectionUnitChars = 0;
+  projectionUnitCount = 0;
+  for (const session of getSnapshot().sessions.values()) {
+    if (session.units) addProjectionUnits(session.units);
+  }
+}
+
+interface FittedUnits {
+  units: SearchUnit[];
+  truncated: boolean;
+  dropped: number;
+}
+
+/**
+ * Apply the per-session caps and the remaining global projection budget to a
+ * unit list. Under budget both passes are no-ops and return the same array.
+ */
+function fitUnits(
+  incoming: SearchUnit[],
+  truncated: boolean,
+  dropped: number,
+  availableChars: number,
+  availableUnits: number,
+): FittedUnits {
+  const perSession = trimUnitsToBudget(incoming, MAX_SESSION_UNIT_CHARS, MAX_SESSION_UNITS);
+  let nextTruncated = truncated || perSession.dropped > 0;
+  let nextDropped = dropped + perSession.dropped;
+  const global = trimUnitsToBudget(perSession.units, Math.max(0, availableChars), Math.max(0, availableUnits));
+  if (global.dropped > 0) {
+    nextTruncated = true;
+    nextDropped += global.dropped;
+  }
+  return { units: global.units, truncated: nextTruncated, dropped: nextDropped };
+}
+
+/** Budget left for one session, excluding its own current units. */
+function remainingUnitBudget(existing: ReadModelSession | undefined): { chars: number; units: number } {
+  const own = unitTotals(existing?.units);
+  return {
+    chars: Math.max(0, projectionUnitBudget.chars - (projectionUnitChars - own.chars)),
+    units: Math.max(0, projectionUnitBudget.units - (projectionUnitCount - own.count)),
+  };
+}
+
+function anyTruncatedSession(): boolean {
+  for (const session of getSnapshot().sessions.values()) {
+    if (session.unitsTruncated) return true;
+  }
+  return false;
+}
 
 /** Ids waiting for an incremental parse, with the path when the event had one. */
 const dirty = new Map<string, string | undefined>();
-/** Command-only transcripts; keyed by `mtime:size` so a changed file retries. */
-const ignored = new Map<string, string>();
+/** Transcripts with no session of their own; persisted with file/backend/parser freshness. */
+const ignored = new Map<string, PersistedIgnored>();
 /** Visible sessions that still need search text. */
 const pendingText = new Set<string>();
 /** Ids whose summary actually changed, for the next broadcast. */
@@ -67,6 +153,8 @@ let reconcileTimer: NodeJS.Timeout | null = null;
 let persistDirty = false;
 let pass1Promise: Promise<void> | null = null;
 let textPassPromise: Promise<void> | null = null;
+let firstPassDone = false;
+const firstPassWaiters: Array<() => void> = [];
 let configWatcher: FSWatcher | null = null;
 let configTimer: NodeJS.Timeout | null = null;
 
@@ -76,6 +164,39 @@ function yieldToLoop(): Promise<void> {
 
 function fileKey(mtimeMs: number, size: number): string {
   return `${mtimeMs}:${size}`;
+}
+
+function isFreshParser(session: ReadModelSession): boolean {
+  return session.parserVersion === parserVersionFor(session.backend);
+}
+
+function isFreshIgnored(record: PersistedIgnored, key: string, backend: AgentBackend): boolean {
+  return record.key === key && record.backend === backend && record.parserVersion === parserVersionFor(backend);
+}
+
+function rememberIgnored(id: string, record: PersistedIgnored): void {
+  const previous = ignored.get(id);
+  if (
+    previous &&
+    previous.key === record.key &&
+    previous.file === record.file &&
+    previous.backend === record.backend &&
+    previous.parserVersion === record.parserVersion
+  ) {
+    return;
+  }
+  ignored.set(id, record);
+  persistDirty = true;
+}
+
+function forgetIgnored(id: string): boolean {
+  if (!ignored.delete(id)) return false;
+  persistDirty = true;
+  return true;
+}
+
+function hasFreshUnits(session: ReadModelSession): boolean {
+  return session.units !== undefined && isFreshParser(session);
 }
 
 /** Whether a session file belongs to a project directory we could not list. */
@@ -148,7 +269,8 @@ export function readModelStatus(): IndexStatus {
     textIndexed,
     textTotal,
     pending: dirty.size + retries.size + pendingText.size,
-    degraded: degraded || poolDisabled(),
+    degraded:
+      degraded || poolDisabled() || contentLimitSkips > 0 || skippedLongLinesCount() > 0 || anyTruncatedSession(),
     builtAt,
   };
 }
@@ -207,7 +329,7 @@ async function persistNow(): Promise<void> {
     return;
   }
   persistDirty = false;
-  const payload = buildPersisted(getSnapshot());
+  const payload = buildPersisted(getSnapshot(), ignored);
   const ok = await savePersisted(payload);
   if (ok) builtAt = payload.builtAt;
   else {
@@ -232,6 +354,7 @@ function removeSession(id: string): boolean {
   }
   const existing = getSnapshot().sessions.get(id);
   if (!existing) return false;
+  if (existing.units) removeProjectionUnits(existing.units);
   getSnapshot().sessions.delete(id);
   changedIds.add(id);
   persistDirty = true;
@@ -283,7 +406,13 @@ function scheduleRetry(id: string, file: string, key: string): void {
 function prunePendingText(): void {
   for (const id of pendingText) {
     const session = getSnapshot().sessions.get(id);
-    if (!session || session.units || session.summary.messageCount <= 0 || !session.substantive || abandoned.has(id)) {
+    if (
+      !session ||
+      hasFreshUnits(session) ||
+      session.summary.messageCount <= 0 ||
+      !session.substantive ||
+      abandoned.has(id)
+    ) {
       pendingText.delete(id);
     }
   }
@@ -304,14 +433,22 @@ function refreshVisibility(): boolean {
   let changed = false;
   for (const [id, session] of getSnapshot().sessions) {
     if (session.units && !visible.has(session.summary.projectPath)) {
+      removeProjectionUnits(session.units);
       session.units = undefined;
+      delete session.unitsTruncated;
+      delete session.unitsDropped;
       pendingText.delete(id);
+      changed = true;
+      persistDirty = true;
+    } else if (!session.units && (session.unitsTruncated || session.unitsDropped !== undefined)) {
+      delete session.unitsTruncated;
+      delete session.unitsDropped;
       changed = true;
       persistDirty = true;
     }
     if (
       rootReadable &&
-      !session.units &&
+      !hasFreshUnits(session) &&
       session.summary.messageCount > 0 &&
       session.substantive &&
       visible.has(session.summary.projectPath) &&
@@ -350,7 +487,8 @@ async function indexFile(
   // The same bytes already failed six times; a reconcile must not retry them.
   if (abandoned.get(entry.id) === key) return false;
   const existing = getSnapshot().sessions.get(entry.id);
-  if (existing?.key !== key) abandoned.delete(entry.id);
+  if (abandoned.has(entry.id)) abandoned.delete(entry.id);
+  const parserVersion = parserVersionFor(entry.backend);
   if (existing && existing.key === key) {
     // Same bytes, different directory: keep the snapshot's pointer current so
     // detail reads do not keep hitting the old path.
@@ -358,10 +496,18 @@ async function indexFile(
       existing.file = entry.file;
       persistDirty = true;
     }
-    // Unchanged: only a missing text body can still need work.
-    if (!collectText || existing.units) return false;
+    // Unchanged bytes and parser version: only a missing text body can still
+    // need work. A stale parser version falls through and reparses once.
+    if (existing.parserVersion === parserVersion && (!collectText || existing.units)) return false;
   }
-  if (ignored.get(entry.id) === key) return false;
+  if (ignored.has(entry.id)) {
+    const record = ignored.get(entry.id)!;
+    if (isFreshIgnored(record, key, entry.backend)) return false;
+    // The file, backend or parser version moved on since this conclusion was
+    // recorded; drop it before parsing so a failed parse cannot leave a stale
+    // skip behind for the old bytes.
+    forgetIgnored(entry.id);
+  }
 
   let result;
   try {
@@ -371,10 +517,18 @@ async function indexFile(
       collectText,
       profile: readModelProfileFor(entry.backend),
     });
-  } catch {
+  } catch (error) {
+    if (isContentLimitError(error)) {
+      // The file itself exceeds the worker limit; retrying these exact bytes
+      // would only hit the same limit again. Abandon until the bytes change.
+      abandoned.set(entry.id, key);
+      contentLimitSkips += 1;
+      console.warn('[read-model] 解析超出内存限制，跳过该文件', { file: entry.file, sessionId: entry.id });
+      return false;
+    }
     if (!existsSync(entry.file) && canRemoveMissing(entry.file, unreadable)) {
       const removed = removeSession(entry.id);
-      ignored.delete(entry.id);
+      forgetIgnored(entry.id);
       return removed;
     }
     scheduleRetry(entry.id, entry.file, key);
@@ -386,39 +540,106 @@ async function indexFile(
   }
   clearRetry(entry.id);
   degraded = false;
+  if (!('ignored' in result) && result.skippedLongLines && result.skippedLongLines > 0) {
+    noteSkippedLongLines(result.skippedLongLines);
+    console.warn('[read-model] 跳过长行', {
+      file: entry.file,
+      skippedLongLines: result.skippedLongLines,
+    });
+  }
+  const parsedKey = result.key ?? key;
+  if (result.key) {
+    const separator = result.key.lastIndexOf(':');
+    const parsedSize = separator >= 0 ? Number(result.key.slice(separator + 1)) : Number.NaN;
+    if (Number.isFinite(parsedSize)) noteParsedSize(entry.id, entry.file, parsedSize);
+  }
+
+  if ('ignored' in result) {
+    // A readable transcript with no session header is deterministically not a
+    // session. Remember it like child threads and command-only transcripts.
+    rememberIgnored(entry.id, { key: parsedKey, file: entry.file, backend: entry.backend, parserVersion });
+    return removeSession(entry.id);
+  }
 
   if (result.subagent) {
     // A child thread is not a conversation of its own; its parent's subagent
     // provider serves it. Remember the bytes so reconcile does not re-parse
     // it until the file changes.
-    ignored.set(entry.id, key);
+    rememberIgnored(entry.id, { key: parsedKey, file: entry.file, backend: entry.backend, parserVersion });
     return removeSession(entry.id);
   }
 
   if (result.summary.messageCount === 0 || !result.substantive) {
     // Command-only transcripts are not conversations; remember the key so a
     // reconcile does not re-parse them until the file changes.
-    ignored.set(entry.id, key);
+    rememberIgnored(entry.id, { key: parsedKey, file: entry.file, backend: entry.backend, parserVersion });
     return removeSession(entry.id);
   }
 
-  ignored.delete(entry.id);
+  forgetIgnored(entry.id);
   const previous = getSnapshot().sessions.get(entry.id);
-  const units = result.units ?? (previous?.key === key ? previous.units : undefined);
+  // Old units from a different parser version may describe text the new
+  // parser no longer extracts; only reuse units from the same version.
+  const incomingUnits = result.units ?? null;
+  const reuseUnits =
+    incomingUnits === null && previous && previous.key === parsedKey && previous.parserVersion === parserVersion;
+  let units: SearchUnit[] | undefined;
+  let unitsTruncated = false;
+  let unitsDropped = 0;
+  if (incomingUnits !== null) {
+    const available = remainingUnitBudget(previous);
+    const fitted = fitUnits(
+      incomingUnits,
+      result.unitsTruncated === true,
+      result.unitsDropped ?? 0,
+      available.chars,
+      available.units,
+    );
+    units = fitted.units;
+    unitsTruncated = fitted.truncated;
+    unitsDropped = fitted.dropped;
+  } else if (reuseUnits && previous?.units) {
+    const available = remainingUnitBudget(previous);
+    const fitted = fitUnits(
+      previous.units,
+      previous.unitsTruncated === true,
+      previous.unitsDropped ?? 0,
+      available.chars,
+      available.units,
+    );
+    units = fitted.units;
+    unitsTruncated = fitted.truncated;
+    unitsDropped = fitted.dropped;
+  }
+  if (units && unitsTruncated) {
+    console.warn('[read-model] 搜索文本超出上限，中间内容未索引', {
+      file: entry.file,
+      sessionId: entry.id,
+      dropped: unitsDropped,
+    });
+  }
+  if (previous?.units) removeProjectionUnits(previous.units);
   const next: ReadModelSession = {
     id: entry.id,
     backend: entry.backend,
     file: entry.file,
-    key,
+    key: parsedKey,
+    parserVersion,
     summary: result.summary,
     substantive: result.substantive,
-    ...(units ? { units } : {}),
+    ...(units ? { units, ...(unitsTruncated ? { unitsTruncated: true } : {}) } : {}),
+    ...(units && unitsDropped > 0 ? { unitsDropped } : {}),
   };
+  if (next.units) addProjectionUnits(next.units);
   getSnapshot().sessions.set(entry.id, next);
   getSnapshot().discoveredPaths.add(result.summary.projectPath);
   if (units) pendingText.delete(entry.id);
   persistDirty = true;
-  const changed = !previous || previous.key !== key || summarySignature(previous) !== summarySignature(next);
+  const changed =
+    !previous ||
+    previous.key !== parsedKey ||
+    previous.parserVersion !== parserVersion ||
+    summarySignature(previous) !== summarySignature(next);
   if (changed) changedIds.add(entry.id);
   return changed;
 }
@@ -488,7 +709,7 @@ async function flushDirty(): Promise<void> {
 function textTargets(): { id: string; file: string }[] {
   const targets: { id: string; file: string }[] = [];
   for (const [id, session] of getSnapshot().sessions) {
-    if (session.units) continue;
+    if (hasFreshUnits(session)) continue;
     if (session.summary.messageCount <= 0 || !session.substantive) continue;
     if (!pendingText.has(id)) continue;
     targets.push({ id, file: session.file });
@@ -629,7 +850,12 @@ async function runPass1(): Promise<void> {
         removeSession(id);
       }
       for (const id of ignoredBefore) {
-        if (!seen.has(id)) ignored.delete(id);
+        if (seen.has(id)) continue;
+        const record = ignored.get(id);
+        if (!record) continue;
+        if (!scan.readableBackends.has(record.backend)) continue;
+        if (inUnreadableDir(record.file, scan.unreadableDirs)) continue;
+        forgetIgnored(id);
       }
     }
 
@@ -646,6 +872,7 @@ async function runPass1(): Promise<void> {
     building = false;
     scheduleBroadcast(true);
     schedulePersist();
+    markReadModelInitialPassDone();
   }
 }
 
@@ -677,8 +904,11 @@ async function reconcile(): Promise<void> {
       continue;
     }
     const key = fileKey(entry.mtimeMs, entry.size);
-    if (key !== session.key) abandoned.delete(id);
-    if (entry.file !== session.file || key !== session.key) {
+    const abandonedKey = abandoned.get(id);
+    if (abandonedKey !== undefined && abandonedKey !== key) abandoned.delete(id);
+    // The same bytes already failed; keep the last snapshot and wait for the
+    // file to change instead of re-queuing an OOM parse every reconcile.
+    if (abandonedKey !== key && (entry.file !== session.file || key !== session.key || !isFreshParser(session))) {
       dirty.set(id, entry.file);
       changed = true;
     }
@@ -688,11 +918,32 @@ async function reconcile(): Promise<void> {
   for (const entry of files) {
     if (getSnapshot().sessions.has(entry.id)) continue;
     const key = fileKey(entry.mtimeMs, entry.size);
-    if (ignored.get(entry.id) === key) continue;
+    const record = ignored.get(entry.id);
+    if (record) {
+      if (isFreshIgnored(record, key, entry.backend)) {
+        if (record.file !== entry.file) {
+          rememberIgnored(entry.id, { ...record, file: entry.file });
+          changed = true;
+        }
+        continue;
+      }
+      forgetIgnored(entry.id);
+      changed = true;
+    }
     // An exhausted file is retried only when its bytes change.
     if (abandoned.get(entry.id) === key) continue;
     abandoned.delete(entry.id);
     dirty.set(entry.id, entry.file);
+    changed = true;
+  }
+  for (const id of [...ignored.keys()]) {
+    if (getSnapshot().sessions.has(id)) continue;
+    if (byId.has(id)) continue;
+    const record = ignored.get(id);
+    if (!record) continue;
+    if (!scan.readableBackends.has(record.backend)) continue;
+    if (inUnreadableDir(record.file, scan.unreadableDirs)) continue;
+    forgetIgnored(id);
     changed = true;
   }
   // Recover text work that could not be queued while the projects root was
@@ -759,6 +1010,8 @@ function installPersisted(): void {
     builtAt: loaded.builtAt,
   };
   replaceSnapshot(snapshot);
+  projectionUnitChars = 0;
+  projectionUnitCount = 0;
   // A projection can outlive a move or deletion. Drop rows whose file is gone,
   // and repoint the ones that still exist under another cwd, before serving
   // them: a stale `file` makes every detail read fail.
@@ -787,9 +1040,14 @@ function installPersisted(): void {
     }
   }
   if (repaired) persistDirty = true;
+  for (const [id, record] of loaded.ignored) {
+    if (snapshot.sessions.has(id)) continue;
+    ignored.set(id, record);
+  }
   // The persisted text is only trusted for projects the *current* config
   // still shows; a removed or hidden project must not keep searchable text.
   const visible = knownProjectPaths();
+  let truncatedLoaded = 0;
   for (const [id, units] of loaded.units) {
     const session = snapshot.sessions.get(id);
     if (!session || !visible.has(session.summary.projectPath)) {
@@ -798,7 +1056,35 @@ function installPersisted(): void {
       persistDirty = true;
       continue;
     }
-    session.units = units;
+    const availableChars = Math.max(0, projectionUnitBudget.chars - projectionUnitChars);
+    const availableUnits = Math.max(0, projectionUnitBudget.units - projectionUnitCount);
+    const priorTruncated = session.unitsTruncated === true;
+    const priorDropped = session.unitsDropped ?? 0;
+    const fitted = fitUnits(units, priorTruncated, priorDropped, availableChars, availableUnits);
+    session.units = fitted.units;
+    if (fitted.truncated) {
+      session.unitsTruncated = true;
+      truncatedLoaded += 1;
+    } else {
+      delete session.unitsTruncated;
+    }
+    if (fitted.dropped > 0) session.unitsDropped = fitted.dropped;
+    else delete session.unitsDropped;
+    addProjectionUnits(fitted.units);
+    if (fitted.units !== units || fitted.truncated !== priorTruncated || fitted.dropped !== priorDropped) {
+      persistDirty = true;
+    }
+  }
+  for (const session of snapshot.sessions.values()) {
+    if (session.units) continue;
+    if (session.unitsTruncated || session.unitsDropped !== undefined) {
+      delete session.unitsTruncated;
+      delete session.unitsDropped;
+      persistDirty = true;
+    }
+  }
+  if (truncatedLoaded > 0) {
+    console.warn('[read-model] 已加载的会话搜索文本被截断', { sessions: truncatedLoaded });
   }
   ready = true;
   builtAt = loaded.builtAt;
@@ -818,6 +1104,22 @@ export function startReadModel(options: { notifySessionsChanged: (ids: string[])
   startConfigWatch();
   reconcileTimer = setInterval(() => void reconcile(), RECONCILE_MS);
   reconcileTimer.unref?.();
+}
+
+/**
+ * Resolves once the initial summary and text passes have finished (or failed).
+ * Boot coordination uses it so another full indexer does not overlap the read
+ * model's first pass and double the process's parsing memory.
+ */
+export function whenReadModelInitialPassDone(): Promise<void> {
+  if (firstPassDone) return Promise.resolve();
+  return new Promise((resolve) => firstPassWaiters.push(resolve));
+}
+
+function markReadModelInitialPassDone(): void {
+  if (firstPassDone) return;
+  firstPassDone = true;
+  for (const resolve of firstPassWaiters.splice(0)) resolve();
 }
 
 /**
@@ -870,12 +1172,28 @@ export async function shutdownReadModel(): Promise<void> {
 /** Test hook: replace the projection without touching disk. */
 export function __setReadModelForTests(sessions: ReadModelSession[]): void {
   resetSnapshot();
-  for (const session of sessions) getSnapshot().sessions.set(session.id, session);
+  projectionUnitChars = 0;
+  projectionUnitCount = 0;
+  for (const session of sessions) {
+    getSnapshot().sessions.set(session.id, session);
+    if (session.units) addProjectionUnits(session.units);
+  }
+}
+
+/** Test hook: override the shared projection unit budget (null restores defaults). */
+export function __setProjectionUnitBudgetForTests(budget: { chars: number; units: number } | null): void {
+  projectionUnitBudget = budget
+    ? { chars: budget.chars, units: budget.units }
+    : { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };
+  recountProjectionUnits();
 }
 
 /** Test hook: clear module state so a new corpus can be scanned in-process. */
 export function __resetReadModelForTests(): void {
   resetSnapshot();
+  projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };
+  projectionUnitChars = 0;
+  projectionUnitCount = 0;
   ready = false;
   building = false;
   textBuilding = false;
@@ -884,7 +1202,10 @@ export function __resetReadModelForTests(): void {
   textIndexed = 0;
   textTotal = 0;
   degraded = false;
+  contentLimitSkips = 0;
+  __resetSkippedLongLinesForTests();
   builtAt = null;
+  firstPassDone = false;
   epoch = 0;
   dirty.clear();
   ignored.clear();

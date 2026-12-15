@@ -224,6 +224,21 @@ export function readModelProfileFor(backend: AgentBackend | null | undefined): R
   return harnessForBackend(backend)?.readModel ?? LEGACY_READ_MODEL;
 }
 
+/**
+ * The parser projection version per backend. Changing what a backend's index
+ * parser outputs bumps only that backend's number; stored projections with a
+ * different number are stale and reparse once. The exhaustive Record makes a
+ * new harness declare its starting version.
+ */
+export const PARSER_VERSION: Record<AgentBackend, number> = {
+  'claude-code': 2,
+  codex: 3,
+};
+
+export function parserVersionFor(backend: AgentBackend): number {
+  return PARSER_VERSION[backend];
+}
+
 export function allHarnesses(): Harness[] {
   return [...harnesses.values()];
 }

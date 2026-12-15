@@ -70,6 +70,7 @@ function install(): void {
     sessions.set(id, {
       id,
       backend: 'claude-code',
+      parserVersion: 1,
       file: path.join(root, 'claude', 'projects', '-tmp', `${id}.jsonl`),
       key: '1:10',
       summary: summary(id, projectPath),

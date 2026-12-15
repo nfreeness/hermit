@@ -942,6 +942,8 @@ export interface SessionSearchGroup {
     updatedAt: string;
     pinnedAt?: string;
     archivedAt?: string;
+    /** Search text for this session was truncated at the retention cap. */
+    searchTruncated?: boolean;
   };
   /** Offsets into the session title. */
   titleRanges: SearchRange[];
@@ -963,7 +965,7 @@ export interface SessionSearchIndexStatus {
   textTotal?: number;
   /** Incremental work waiting for a worker. */
   pending?: number;
-  /** Worker failures pushed the read model into a backoff state. */
+  /** Indexing is degraded: worker failures, skipped input, or truncated search text. */
   degraded?: boolean;
   builtAt?: string | null;
 }
@@ -980,6 +982,7 @@ export interface IndexStatus {
   textIndexed: number;
   textTotal: number;
   pending: number;
+  /** Worker failures, skipped input, or truncated search text are limiting the index. */
   degraded: boolean;
   builtAt: string | null;
 }

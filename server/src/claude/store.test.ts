@@ -343,7 +343,9 @@ test('mode facts are read only from a Claude-owned session, never another runtim
     size: 1,
   };
   const snapshot = (backend: 'claude-code' | 'codex') => ({
-    sessions: new Map([[id, { id, backend, file, key: '1:1', summary, substantive: true }]]),
+    sessions: new Map([
+      [id, { id, backend, file, key: '1:1', parserVersion: backend === 'codex' ? 3 : 2, summary, substantive: true }],
+    ]),
     discoveredPaths: new Set<string>(),
     builtAt: null,
   });

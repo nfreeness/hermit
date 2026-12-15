@@ -6,6 +6,10 @@ register();
 const { sourceById } = await import('./sources/index.ts');
 const { parseIndexForBackend } = await import('../agent/index-parse.ts');
 
+function mb(bytes) {
+  return Math.round((bytes / (1024 * 1024)) * 10) / 10;
+}
+
 /**
  * One worker module for both transcript jobs. Cost scans and read-model parses
  * share the pool, so a worker must be able to take either one; per-kind workers
@@ -18,6 +22,7 @@ const { parseIndexForBackend } = await import('../agent/index-parse.ts');
 parentPort.postMessage({ ready: true });
 
 parentPort.on('message', async (message) => {
+  const started = performance.now();
   try {
     let data;
     if (message.kind === 'index') {
@@ -28,11 +33,30 @@ parentPort.on('message', async (message) => {
       const source = sourceById(message.source);
       data = source ? await source.parseFile(message.file, message.options) : null;
     }
-    parentPort.postMessage({ id: message.id, data });
+    const memory = process.memoryUsage();
+    const usage = process.resourceUsage();
+    parentPort.postMessage({
+      id: message.id,
+      data,
+      stats: {
+        ms: Math.round((performance.now() - started) * 10) / 10,
+        heapUsedMB: mb(memory.heapUsed),
+        rssMB: mb(memory.rss),
+        maxRssMB: mb(usage.maxRSS * 1024),
+      },
+    });
   } catch (error) {
+    const memory = process.memoryUsage();
+    const usage = process.resourceUsage();
     parentPort.postMessage({
       id: message.id,
       error: error instanceof Error ? error.message : String(error),
+      stats: {
+        ms: Math.round((performance.now() - started) * 10) / 10,
+        heapUsedMB: mb(memory.heapUsed),
+        rssMB: mb(memory.rss),
+        maxRssMB: mb(usage.maxRSS * 1024),
+      },
     });
   }
 });

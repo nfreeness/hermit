@@ -242,6 +242,7 @@ test('installPersisted keeps metadata but drops text for a hidden project', asyn
         {
           id: 'hidden',
           backend: 'claude-code',
+          parserVersion: 2,
           file,
           key: `${stat.mtimeMs}:${stat.size}`,
           summary: summary('hidden'),
@@ -281,6 +282,7 @@ test('a missing projects root preserves the snapshot instead of emptying it', as
     {
       id: 'kept',
       backend: 'claude-code',
+      parserVersion: 2,
       file: path.join(projectsDir, '-tmp-a', 'kept.jsonl'),
       key: '0:0',
       summary: summary('kept'),
@@ -326,6 +328,7 @@ test('installPersisted keeps sessions when the projects root is missing', async 
         {
           id: 'kept',
           backend: 'claude-code',
+          parserVersion: 2,
           file,
           key: '0:0',
           summary: summary('kept'),
@@ -360,6 +363,7 @@ test('installPersisted survives an unreadable projects root', async (t) => {
         {
           id: 'kept',
           backend: 'claude-code',
+          parserVersion: 2,
           file,
           key: '0:0',
           summary: summary('kept'),
@@ -401,6 +405,7 @@ test('installPersisted keeps sessions inside an unreadable project directory', a
         {
           id: 'locked',
           backend: 'claude-code',
+          parserVersion: 2,
           file,
           key: '0:0',
           summary: summary('locked'),
@@ -448,6 +453,7 @@ test('reconcile keeps sessions inside an unreadable project directory', async (t
     {
       id: 'locked',
       backend: 'claude-code',
+      parserVersion: 2,
       file: moved,
       key: `${stat.mtimeMs}:${stat.size}`,
       summary: summary('locked'),

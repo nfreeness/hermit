@@ -1,4 +1,14 @@
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, type Dirent } from 'node:fs';
+import {
+  closeSync,
+  existsSync,
+  fstatSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  readSync,
+  statSync,
+  type Dirent,
+} from 'node:fs';
 import path from 'node:path';
 import { weighValue } from '@hermit/protocol/weigh';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
@@ -26,12 +36,25 @@ import { changeFromToolResult, foldTurnChanges, mergeFileChange, type FileChange
 import { readInformational } from './informational.js';
 import { CLAUDE_PROJECTS_DIR, isPermissionMode } from '../config.js';
 import { saveAttachmentBase64 } from '../state/attachments.js';
-import { extractUnits } from '../search/extract.js';
+import { UnitCollector } from '../search/extract.js';
 import { plainText, type SearchUnit } from '../search/session-search.js';
 import { projectIdFor } from './project-id.js';
 import { parseQuestionAnswers } from './question-answers.js';
 import { normalizeQuestions } from './questions.js';
 import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from './view.js';
+import { CompactViewRows } from './view-rows.js';
+import {
+  MAX_INCREMENTAL_APPEND_BYTES,
+  MAX_INDEX_LINE_BYTES,
+  STREAM_THRESHOLD_BYTES,
+  TranscriptChangedError,
+  noteSkippedLongLines,
+  preservesSnapshotPrefix,
+  sameFdSnapshot,
+  snapshotFd,
+  streamFdLinesSync,
+  type FdSnapshot,
+} from '../transcript/read.js';
 
 /**
  * Parsing one transcript file. This module owns the jsonl format and the
@@ -647,6 +670,7 @@ function internalEvent(
   row: Record<string, unknown>,
   seed: string,
   line: number,
+  includeRaw = true,
 ): Extract<Item, { kind: 'internal' }> | null {
   const type = row.type;
   if (typeof type !== 'string' || INTERNAL_SKIP_TYPES.has(type)) return null;
@@ -665,10 +689,12 @@ function internalEvent(
   const text = internalEventText(row);
   if (!text) return null;
   let raw = '';
-  try {
-    raw = JSON.stringify(row, null, 2);
-  } catch {
-    raw = '';
+  if (includeRaw) {
+    try {
+      raw = JSON.stringify(row, null, 2);
+    } catch {
+      raw = '';
+    }
   }
   return {
     kind: 'internal',
@@ -686,7 +712,7 @@ interface ParseResult extends ParsedSession {
   goal: GoalState | null;
 }
 
-type RowEntry = { row: Record<string, unknown>; line: number };
+export type RowEntry = { row: Record<string, unknown>; line: number };
 
 function isCompactBoundary(row: Record<string, unknown>): boolean {
   return row.type === 'system' && row.subtype === 'compact_boundary';
@@ -698,12 +724,12 @@ function isCompactBoundary(row: Record<string, unknown>): boolean {
  * without re-reading the rows before it.
  */
 export function buildViewGraph(rows: RowEntry[]): ViewGraph {
-  const graph: ViewGraph = { rows: new Map(), checkpoints: [], boundaries: [] };
+  const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
   for (const entry of rows) appendViewRow(graph, entry);
   return graph;
 }
 
-function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
+export function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
   const row = entry.row;
   const type = String(row.type ?? '');
 
@@ -775,9 +801,46 @@ function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
  * appended transcript can be consumed row by row: a large conversation costs
  * one full parse, then only the rows written after it.
  */
+/**
+ * The minimal fields the parser's tail checks read from the last stored item.
+ * Index parses keep this instead of an items array so search text is emitted
+ * straight into the bounded collector.
+ */
+interface UnitTail {
+  kind: Item['kind'];
+  messageId?: string;
+  assistantItemId?: string;
+  assistantTextBlocks?: number;
+  timestamp?: string | null;
+  turnId?: string;
+  type?: string;
+  text?: string;
+}
+
 interface ParseState {
   collectItems: boolean;
   includeSidechain: boolean;
+  /**
+   * Index parses of a visible project need search units, not the full items
+   * array retained for detail rendering: user/assistant/recap units go
+   * straight to the bounded collector, while other kinds update only the
+   * minimal tail state the parser checks.
+   */
+  unitsOnly: boolean;
+  /** Present when unitsOnly is true; accumulates search units in stream order. */
+  unitCollector: UnitCollector | null;
+  /**
+   * Equivalent of `state.items[state.items.length - 1]` for unitsOnly. Every
+   * store path (including placeholder items and pending compaction flushes)
+   * must update it: assistant same-message merging and internal de-duplication
+   * depend on exactly which kind was stored last.
+   */
+  unitTail: UnitTail | null;
+  /**
+   * Index parses never render full items or write attachments: tool results
+   * and images are processed for turns and tasks, not retained.
+   */
+  indexOnly: boolean;
   items: Item[];
   toolBlocks: Map<string, Extract<Block, { kind: 'tool' }>>;
   questionItems: Map<string, Extract<Item, { kind: 'question' }>>;
@@ -878,10 +941,19 @@ interface ParseState {
   pendingWeights: Map<object, number> | null;
 }
 
-function createParseState(collectItems: boolean, includeSidechain: boolean): ParseState {
+function createParseState(
+  collectItems: boolean,
+  includeSidechain: boolean,
+  unitsOnly = false,
+  indexOnly = false,
+): ParseState {
   return {
     collectItems,
     includeSidechain,
+    unitsOnly,
+    unitCollector: unitsOnly && collectItems ? new UnitCollector() : null,
+    unitTail: null,
+    indexOnly,
     items: [],
     toolBlocks: new Map(),
     questionItems: new Map(),
@@ -1060,7 +1132,7 @@ function flushPendingCompact(state: ParseState, extendTurn = true): void {
   state.pendingCompact = null;
   if (!state.collectItems) return;
   if (extendTurn) {
-    state.items.push(attachTurn(state, pending));
+    storeItem(state, attachTurn(state, pending));
     return;
   }
   const turn = state.turnState.current;
@@ -1068,13 +1140,64 @@ function flushPendingCompact(state: ParseState, extendTurn = true): void {
     touchWeight(state, pending);
     pending.turnId = turn.id;
   }
-  state.items.push(pending);
+  storeItem(state, pending);
+}
+
+/**
+ * Emit an item's search units and update the minimal tail state in unitsOnly
+ * mode. Every item kind reaches here (directly or through pushInternal) so a
+ * placeholder breaks assistant merging exactly as it did when placeholders
+ * were stored in `state.items`.
+ */
+function storeUnitItem(state: ParseState, item: Item): void {
+  const collector = state.unitCollector;
+  if (item.kind === 'user') {
+    collector?.add(`user:${item.id}`, item.id, item.turnId, 'user', item.timestamp, item.text);
+    state.unitTail = { kind: 'user' };
+    return;
+  }
+  if (item.kind === 'assistant') {
+    let blockIndex = 0;
+    for (const block of item.blocks) {
+      if (block.kind !== 'text') continue;
+      collector?.addAssistantText(item.id, blockIndex, item.turnId, item.timestamp, block.text);
+      blockIndex += 1;
+    }
+    state.unitTail = {
+      kind: 'assistant',
+      ...(item.messageId ? { messageId: item.messageId } : {}),
+      assistantItemId: item.id,
+      assistantTextBlocks: blockIndex,
+      timestamp: item.timestamp,
+      ...(item.turnId ? { turnId: item.turnId } : {}),
+    };
+    return;
+  }
+  if (item.kind === 'recap') {
+    collector?.replaceRecap(item.id, item.id, item.turnId, item.timestamp, item.text);
+    state.unitTail = { kind: 'recap' };
+    return;
+  }
+  if (item.kind === 'internal') {
+    state.unitTail = { kind: 'internal', type: item.type, text: item.text };
+    return;
+  }
+  state.unitTail = { kind: item.kind };
+}
+
+function storeItem<T extends Item>(state: ParseState, item: T): void {
+  if (!state.collectItems) return;
+  if (state.unitsOnly) {
+    storeUnitItem(state, item);
+    return;
+  }
+  state.items.push(item);
 }
 
 /** Appends a visible item, filing a waiting compaction marker before it. */
 function pushItem<T extends Item>(state: ParseState, item: T): void {
   flushPendingCompact(state);
-  if (state.collectItems) state.items.push(attachTurn(state, item));
+  if (state.collectItems) storeItem(state, attachTurn(state, item));
 }
 
 /**
@@ -1083,7 +1206,7 @@ function pushItem<T extends Item>(state: ParseState, item: T): void {
  * reads command, then compaction, then whatever comes next.
  */
 function pushCompactCommandItem(state: ParseState, item: Extract<Item, { kind: 'user' }>): void {
-  if (state.collectItems) state.items.push(attachTurn(state, item));
+  if (state.collectItems) storeItem(state, attachTurn(state, item));
   flushPendingCompact(state);
 }
 
@@ -1290,7 +1413,7 @@ function pushNotice(
  */
 function pushInternal(state: ParseState, row: Record<string, unknown>, seed: string, line: number): void {
   if (!state.collectItems) return;
-  const event = internalEvent(row, `${seed}-${state.index}`, line);
+  const event = internalEvent(row, `${seed}-${state.index}`, line, !state.unitsOnly);
   if (!event) return;
   // A state row rewritten with the same value on a later turn says nothing new;
   // the first value and every change are enough. Action rows never collapse:
@@ -1301,11 +1424,11 @@ function pushInternal(state: ParseState, row: Record<string, unknown>, seed: str
   }
   // A run of identical action rows is still one line; the CLI can write the
   // same queue or file-history row twice in a row.
-  const last = state.items[state.items.length - 1];
+  const last = state.unitsOnly ? state.unitTail : state.items[state.items.length - 1];
   if (last?.kind === 'internal' && last.type === event.type && last.text === event.text) {
     return;
   }
-  state.items.push(event);
+  storeItem(state, event);
   state.index++;
 }
 
@@ -1495,7 +1618,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
           timestamp,
           text,
         };
-        state.recaps.push(recap);
+        if (!state.unitsOnly) state.recaps.push(recap);
         if (state.collectItems) pushItem(state, recap);
         state.index++;
       }
@@ -1670,29 +1793,69 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       if (blocks.length === 0) return;
       state.messageCount++;
       if (state.collectItems) {
-        const last = state.items[state.items.length - 1];
-        if (messageId && last?.kind === 'assistant' && last.messageId === messageId) {
-          // The transcript splits one API message into multiple rows
-          // (thinking / text / tool_use). Keep them as one item so live
-          // SDK items and on-disk items share a stable identity.
-          touchWeight(state, last);
-          last.blocks.push(...blocks.splice(0));
-          if (rowUuid) last.chainUuid = rowUuid;
+        if (state.unitsOnly) {
+          const tail = state.unitTail;
+          if (messageId && tail?.kind === 'assistant' && tail.messageId === messageId) {
+            // The transcript splits one API message into multiple rows.
+            // Merged text blocks continue the first row's item id, timestamp
+            // and turn; a placeholder in between changes `unitTail.kind` and
+            // breaks the merge just like the old last-item check did.
+            const itemId = tail.assistantItemId ?? messageId;
+            let blockIndex = tail.assistantTextBlocks ?? 0;
+            for (const block of blocks) {
+              if (block.kind !== 'text') continue;
+              state.unitCollector?.addAssistantText(
+                itemId,
+                blockIndex,
+                tail.turnId,
+                tail.timestamp ?? null,
+                block.text,
+              );
+              blockIndex += 1;
+            }
+            tail.assistantTextBlocks = blockIndex;
+            blocks.length = 0;
+          } else {
+            const id = messageId
+              ? state.assistantMessageIds.has(messageId)
+                ? `${messageId}:${state.index}`
+                : messageId
+              : `${String(row.uuid ?? 'assistant')}:${state.index}`;
+            if (messageId) state.assistantMessageIds.add(messageId);
+            pushItem(state, {
+              kind: 'assistant',
+              id,
+              timestamp,
+              blocks: blocks.splice(0),
+              ...(messageId ? { messageId } : {}),
+              ...(rowUuid ? { chainUuid: rowUuid } : {}),
+            });
+          }
         } else {
-          const id = messageId
-            ? state.assistantMessageIds.has(messageId)
-              ? `${messageId}:${state.index}`
-              : messageId
-            : `${String(row.uuid ?? 'assistant')}:${state.index}`;
-          if (messageId) state.assistantMessageIds.add(messageId);
-          pushItem(state, {
-            kind: 'assistant',
-            id,
-            timestamp,
-            blocks: blocks.splice(0),
-            ...(messageId ? { messageId } : {}),
-            ...(rowUuid ? { chainUuid: rowUuid } : {}),
-          });
+          const last = state.items[state.items.length - 1];
+          if (messageId && last?.kind === 'assistant' && last.messageId === messageId) {
+            // The transcript splits one API message into multiple rows
+            // (thinking / text / tool_use). Keep them as one item so live
+            // SDK items and on-disk items share a stable identity.
+            touchWeight(state, last);
+            last.blocks.push(...blocks.splice(0));
+            if (rowUuid) last.chainUuid = rowUuid;
+          } else {
+            const id = messageId
+              ? state.assistantMessageIds.has(messageId)
+                ? `${messageId}:${state.index}`
+                : messageId
+              : `${String(row.uuid ?? 'assistant')}:${state.index}`;
+            if (messageId) state.assistantMessageIds.add(messageId);
+            pushItem(state, {
+              kind: 'assistant',
+              id,
+              timestamp,
+              blocks: blocks.splice(0),
+              ...(messageId ? { messageId } : {}),
+              ...(rowUuid ? { chainUuid: rowUuid } : {}),
+            });
+          }
         }
       } else {
         blocks.length = 0;
@@ -1872,10 +2035,10 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       const target = state.toolBlocks.get(toolUseId);
       if (target) {
         touchWeight(state, target);
-        target.result = clipMiddle(contentToText(block.content), 20000);
+        if (!state.indexOnly) target.result = clipMiddle(contentToText(block.content), 20000);
         target.isError = block.is_error === true;
         target.running = false;
-        if (Array.isArray(block.content)) {
+        if (!state.indexOnly && Array.isArray(block.content)) {
           const resultImages: ImageRef[] = [];
           for (const part of block.content) {
             if (!part || typeof part !== 'object') continue;
@@ -1912,7 +2075,15 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       // background. This also catches Ctrl+B and async Agents whose input has
       // no `run_in_background`.
       if (target) {
-        const text = contentToText(block.content);
+        const name = target.name;
+        const needsText =
+          name === 'TaskStop' ||
+          name === 'SendMessage' ||
+          name === 'Bash' ||
+          name === 'Monitor' ||
+          name === 'Task' ||
+          name === 'Agent';
+        const text = needsText ? contentToText(block.content) : '';
         // The model can stop a background task itself with the CLI's
         // TaskStop tool. That receipt is the only settlement the transcript
         // gets when the task was not launched from this window; without it
@@ -2107,7 +2278,7 @@ function latestMessagePreview(view: ResolvedView): string | undefined {
   // input from hanging the whole server.
   for (let hops = 0; cursor && hops < 200_000; hops += 1) {
     const row = view.rows.get(cursor);
-    if (row && !row.isSidechain && row.preview && (row.isAssistant || row.isPrompt)) {
+    if (row && !row.isSidechain && (row.isAssistant || row.isPrompt) && row.hasPreview !== false && row.preview) {
       // The list reads like the rendered message, not its Markdown source.
       const text = plainText(row.preview);
       if (text) return truncate(text, 200);
@@ -2121,7 +2292,8 @@ function latestMessagePreview(view: ResolvedView): string | undefined {
   if (view.cleared) return undefined;
   let best: { line: number; preview: string } | null = null;
   for (const row of view.rows.values()) {
-    if (row.isSidechain || !row.preview || !(row.isAssistant || row.isPrompt)) continue;
+    if (row.isSidechain || !(row.isAssistant || row.isPrompt) || row.hasPreview === false) continue;
+    if (!row.preview) continue;
     if (best === null || row.line > best.line) best = { line: row.line, preview: row.preview };
   }
   if (!best) return undefined;
@@ -2174,7 +2346,7 @@ function finishParse(
   }
 
   // Claude Code only shows the newest recap; older ones remain in the file.
-  if (state.recaps.length > 1) {
+  if (!state.unitsOnly && state.recaps.length > 1) {
     const keep = state.recaps[state.recaps.length - 1]?.id;
     for (let i = state.items.length - 1; i >= 0; i--) {
       const item = state.items[i];
@@ -2371,6 +2543,7 @@ function rememberTranscript(
   view: ResolvedView,
   consumedRows: number,
   endsWithNewline: boolean,
+  tailBuffer?: Buffer,
 ): number {
   const weight = weighTranscript(state, view, graph.rows.size);
   transcriptCache.delete(file);
@@ -2383,7 +2556,7 @@ function rememberTranscript(
     mtimeMs: stat.mtimeMs,
     offset: stat.size,
     endsWithNewline,
-    tail: readTail(file, stat.size),
+    tail: tailBuffer ?? readTail(file, stat.size),
     state,
     consumedRows,
     graph,
@@ -2421,6 +2594,9 @@ function readTail(file: string, end: number): Buffer {
 function readAppended(file: string, from: number, size: number, tail: Buffer): Buffer | null {
   const length = size - from;
   if (length <= 0) return null;
+  // An append larger than the incremental budget falls back to the streaming
+  // full parse instead of borrowing the whole suffix on the main thread.
+  if (length > MAX_INCREMENTAL_APPEND_BYTES) return null;
   const fd = openSync(file, 'r');
   try {
     if (tail.length > 0) {
@@ -2491,7 +2667,7 @@ function tryIncrementalParse(
   // move the leaf forward (a new turn), but must never switch branches: a
   // rewind or a sibling branch needs the full read to rebuild every item.
   const graph: ViewGraph = {
-    rows: new Map(cached.graph.rows),
+    rows: cached.graph.rows instanceof CompactViewRows ? cached.graph.rows.clone() : new Map(cached.graph.rows),
     checkpoints: [...cached.graph.checkpoints],
     boundaries: [...cached.graph.boundaries],
   };
@@ -2605,8 +2781,20 @@ function tryIncrementalParse(
 }
 
 export function parseSessionFile(file: string, id: string, collectItems = true, includeSidechain = false): ParseResult {
+  try {
+    return parseSessionFileOnce(file, id, collectItems, includeSidechain);
+  } catch (error) {
+    // A transcript being appended or rewritten while the streaming detail
+    // parse runs is retried once from a fresh stat and cache decision; a
+    // second failure propagates to the caller.
+    if (!(error instanceof TranscriptChangedError)) throw error;
+    return parseSessionFileOnce(file, id, collectItems, includeSidechain);
+  }
+}
+
+function parseSessionFileOnce(file: string, id: string, collectItems: boolean, includeSidechain: boolean): ParseResult {
   const stat = statSync(file);
-  const cacheKey = `${stat.mtimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
+  const cacheKey = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
   const detail = detailCache.get(id);
   if (collectItems && detail && detail.key === cacheKey) {
     detailCache.delete(id);
@@ -2639,7 +2827,9 @@ export function parseSessionFile(file: string, id: string, collectItems = true, 
     }
   }
 
-  const { parsed, weight } = parseFresh(file, id, stat, collectItems, includeSidechain, true);
+  const { parsed, weight } = parseFresh(file, id, stat, collectItems, includeSidechain, true, 'appended-line', {
+    prefixSnapshot: true,
+  });
   rememberParsed(id, cacheKey, parsed, collectItems, weight);
   return { ...parsed, goal: parsed.summary.goal ?? null };
 }
@@ -2650,6 +2840,19 @@ export function parseSessionFile(file: string, id: string, collectItems = true, 
  * because a worker that retained parsed transcripts would multiply the main
  * process's cache budget by the pool size.
  */
+let streamThresholdBytes = STREAM_THRESHOLD_BYTES;
+let betweenPassHook: ((file: string) => void) | null = null;
+
+/** Test hook: force or disable the streaming path for a bounded fixture. */
+export function __setStreamThresholdForTests(bytes: number | null): void {
+  streamThresholdBytes = bytes ?? STREAM_THRESHOLD_BYTES;
+}
+
+/** Test hook: run between the two streaming passes to simulate a file race. */
+export function __setBetweenPassHookForTests(hook: ((file: string) => void) | null): void {
+  betweenPassHook = hook;
+}
+
 function parseFresh(
   file: string,
   id: string,
@@ -2658,7 +2861,30 @@ function parseFresh(
   includeSidechain: boolean,
   remember: boolean,
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
-): { parsed: ParsedSession; weight: number } {
+  options: { strictSnapshot?: boolean; prefixSnapshot?: boolean; unitsOnly?: boolean; indexOnly?: boolean } = {},
+): {
+  parsed: ParsedSession;
+  weight: number;
+  key?: string;
+  skippedLongLines?: number;
+  units?: SearchUnit[];
+  unitsTruncated?: boolean;
+  unitsDropped?: number;
+} {
+  if (stat.size > streamThresholdBytes) {
+    return parseFreshStreamed(
+      file,
+      id,
+      collectItems,
+      includeSidechain,
+      remember,
+      titleSource,
+      options.strictSnapshot === true,
+      options.prefixSnapshot === true,
+      options.unitsOnly === true,
+      options.indexOnly === true,
+    );
+  }
   const raw = readFileSync(file, 'utf8');
   // The CLI appends while this runs, so the file can grow between `statSync`
   // and `readFileSync`. `raw` is what was actually parsed: cache its byte
@@ -2683,7 +2909,12 @@ function parseFresh(
   const graph = buildViewGraph(rows);
   const view = resolveView(graph, { agent: includeSidechain });
 
-  const state = createParseState(collectItems, includeSidechain);
+  const state = createParseState(
+    collectItems,
+    includeSidechain,
+    options.unitsOnly === true,
+    options.indexOnly === true,
+  );
   for (const entry of rows) {
     consumeEntry(state, entry, view);
   }
@@ -2693,7 +2924,137 @@ function parseFresh(
     remember && collectItems
       ? rememberTranscript(file, id, parsedStat, includeSidechain, state, graph, view, rows.length, raw.endsWith('\n'))
       : 0;
-  return { parsed, weight };
+  return { parsed, weight, ...unitFields(state) };
+}
+
+function unitFields(state: ParseState): { units?: SearchUnit[]; unitsTruncated?: boolean; unitsDropped?: number } {
+  const collected = state.unitCollector?.result();
+  if (!collected) return {};
+  return {
+    units: collected.units,
+    ...(collected.truncated ? { unitsTruncated: true } : {}),
+    ...(collected.dropped > 0 ? { unitsDropped: collected.dropped } : {}),
+  };
+}
+
+/**
+ * Stream a large transcript in two passes over one open descriptor.
+ *
+ * Pass 1 builds only the compact view graph; pass 2 consumes every row in
+ * file order so metadata branches (`custom-title`, `permission-mode`,
+ * `cost-state`, goal attachments) keep their exact semantics. Both passes share
+ * the same successful-JSON-parse line counter and the same line cap, so
+ * `compact_boundary` / `deletedBefore` comparisons stay aligned. A strict
+ * snapshot (the index path) rejects the result if the inode's size or
+ * timestamps changed before, between, or after the passes.
+ */
+function parseFreshStreamed(
+  file: string,
+  id: string,
+  collectItems: boolean,
+  includeSidechain: boolean,
+  remember: boolean,
+  titleSource: ReadModelProfile['title']['source'],
+  strictSnapshot: boolean,
+  prefixSnapshot: boolean,
+  unitsOnly: boolean,
+  indexOnly: boolean,
+): {
+  parsed: ParsedSession;
+  weight: number;
+  key?: string;
+  skippedLongLines?: number;
+  units?: SearchUnit[];
+  unitsTruncated?: boolean;
+  unitsDropped?: number;
+} {
+  const fd = openSync(file, 'r');
+  try {
+    const beforeBig = snapshotFd(fd);
+    const beforeNum = fstatSync(fd);
+    const size = Number(beforeBig.size);
+    if (!Number.isSafeInteger(size) || size < 0)
+      throw new TranscriptChangedError('transcript size is not representable');
+    const snapshotValid = (after: FdSnapshot): boolean => {
+      if (strictSnapshot) return sameFdSnapshot(beforeBig, after);
+      if (prefixSnapshot) return preservesSnapshotPrefix(beforeBig, after);
+      return true;
+    };
+    const skipEmptyOrInvalid = (text: string): Record<string, unknown> | null => {
+      if (!text.trim()) return null;
+      try {
+        return JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    };
+    const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
+    let pass1Rows = 0;
+    const pass1 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
+      const row = skipEmptyOrInvalid(text);
+      if (!row) return;
+      const line = pass1Rows;
+      pass1Rows += 1;
+      appendViewRow(graph, { row, line });
+    });
+    if (pass1.bytesRead !== size) throw new TranscriptChangedError('transcript shortened during first pass');
+    betweenPassHook?.(file);
+    if (!snapshotValid(snapshotFd(fd))) {
+      throw new TranscriptChangedError('transcript changed between passes');
+    }
+    const view = resolveView(graph, { agent: includeSidechain });
+    const state = createParseState(collectItems, includeSidechain, unitsOnly, indexOnly);
+    let pass2Rows = 0;
+    const pass2 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES, tailBytes: TAIL_BYTES }, (text) => {
+      const row = skipEmptyOrInvalid(text);
+      if (!row) return;
+      const line = pass2Rows;
+      pass2Rows += 1;
+      consumeEntry(state, { row, line }, view);
+    });
+    if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
+      throw new TranscriptChangedError('transcript rows changed between passes');
+    }
+    const afterBig = snapshotFd(fd);
+    const afterNum = fstatSync(fd);
+    if (!snapshotValid(afterBig)) {
+      throw new TranscriptChangedError('transcript changed during parse');
+    }
+    const parsedStat = { size, mtimeMs: beforeNum.mtimeMs };
+    if (!indexOnly && pass1.skippedLongLines > 0) {
+      noteSkippedLongLines(pass1.skippedLongLines);
+      console.warn('[transcript] 跳过长行', {
+        file,
+        scope: 'sessionDetail',
+        skippedLongLines: pass1.skippedLongLines,
+      });
+    }
+    const parsed = finishParse(state, parsedStat, file, id, view, titleSource);
+    const weight =
+      remember && collectItems
+        ? rememberTranscript(
+            file,
+            id,
+            parsedStat,
+            includeSidechain,
+            state,
+            graph,
+            view,
+            pass1Rows,
+            pass2.endsWithNewline,
+            pass2.tail,
+          )
+        : 0;
+    return {
+      parsed,
+      weight,
+      key: `${afterNum.mtimeMs}:${afterNum.size}`,
+      skippedLongLines: pass1.skippedLongLines,
+      ...unitFields(state),
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -2712,7 +3073,32 @@ export interface IndexParseResult {
    * list it. A backend whose subagents live in their own files sets this.
    */
   subagent?: boolean;
+  /**
+   * `${mtimeMs}:${size}` of the descriptor snapshot the result was parsed
+   * from. The read model records this key instead of the scan's older stat.
+   */
+  key?: string;
+  /** Overlong lines skipped while streaming this transcript. */
+  skippedLongLines?: number;
+  /** A bounded read dropped middle rows (Codex rollout/history prefix). */
+  historyTruncated?: boolean;
+  /** Search units exceeded the per-session cap and the middle was dropped. */
+  unitsTruncated?: boolean;
+  /** Number of search units not retained because of the caps. */
+  unitsDropped?: number;
 }
+
+/**
+ * Readable transcript that cannot become a session (for example a legacy
+ * rollout without a session header). The read model remembers the bytes as
+ * ignored instead of retrying the same deterministic non-result.
+ */
+export interface IndexIgnoredResult {
+  ignored: true;
+  key?: string;
+}
+
+export type IndexParseOutcome = IndexParseResult | IndexIgnoredResult;
 
 export function parseForIndex(
   file: string,
@@ -2722,12 +3108,25 @@ export function parseForIndex(
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
 ): IndexParseResult {
   const stat = statSync(file);
-  const { parsed } = parseFresh(file, id, stat, collectText, includeSidechain, false, titleSource);
+  const { parsed, key, skippedLongLines, units, unitsTruncated, unitsDropped } = parseFresh(
+    file,
+    id,
+    stat,
+    collectText,
+    includeSidechain,
+    false,
+    titleSource,
+    { strictSnapshot: true, unitsOnly: collectText, indexOnly: true },
+  );
   return {
     summary: parsed.summary,
     substantive: parsed.substantive,
-    units: collectText ? extractUnits(parsed.items) : null,
+    units: collectText ? (units ?? []) : null,
     pulse: { ...parsed.pulse, messageCount: parsed.summary.messageCount },
+    ...(key ? { key } : {}),
+    ...(skippedLongLines ? { skippedLongLines } : {}),
+    ...(unitsTruncated ? { unitsTruncated: true } : {}),
+    ...(unitsDropped ? { unitsDropped } : {}),
   };
 }
 

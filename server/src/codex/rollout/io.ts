@@ -1,10 +1,10 @@
-import { closeSync, existsSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   joinTranscriptWindows,
   readPackedTranscript,
-  readPackedTranscriptPrefix,
+  readPackedTranscriptPrefixWindow,
   readPackedTranscriptWindow,
 } from '../../transcript/read.js';
 import { transcriptFormat, type TranscriptFormat } from '../../transcript/format.js';
@@ -154,12 +154,18 @@ async function readFileRowsAsync(file: string): Promise<RolloutRead> {
 async function readHistoryRowsAsync(file: string, base: HistoryBase, visited: Set<string>): Promise<RolloutRead> {
   if (base.endOrdinalExclusive === undefined && base.endByteOffset !== undefined) {
     const format = transcriptFormat(file);
-    const text =
+    const limit = Number.isFinite(base.endByteOffset) ? Math.max(0, Math.trunc(base.endByteOffset)) : 0;
+    const prefix =
       format === 'plain'
-        ? readUpToByte(file, base.endByteOffset)
-        : await readPackedTranscriptPrefix(file, format, base.endByteOffset);
-    const rows = parseRows(text).filter((row) => row.type !== 'session_meta');
-    return { rows, truncated: false };
+        ? readUpToByte(file, limit)
+        : await readPackedTranscriptPrefixWindow(file, format, {
+            maxPrefixBytes: limit,
+            maxBytes: MAX_ROLLOUT_BYTES,
+            headBytes: HEAD_BYTES,
+            tailBytes: MAX_ROLLOUT_BYTES - HEAD_BYTES,
+          });
+    const rows = parseRows(prefix.text).filter((row) => row.type !== 'session_meta');
+    return { rows, truncated: prefix.truncated };
   }
   const read = await readRolloutRowsAsyncRecursive(file, visited);
   const cutoff = base.endOrdinalExclusive;
@@ -306,8 +312,10 @@ function readHistoryRows(file: string, base: HistoryBase, visited: Set<string>):
   if (base.endOrdinalExclusive === undefined && base.endByteOffset !== undefined) {
     // A byte cut is the fallback shape; the source's own header is dropped so
     // the fork's `session_meta` stays the only one the fold applies.
-    const rows = parseRows(readUpToByte(file, base.endByteOffset)).filter((row) => row.type !== 'session_meta');
-    return { rows, truncated: false };
+    const limit = Number.isFinite(base.endByteOffset) ? Math.max(0, Math.trunc(base.endByteOffset)) : 0;
+    const prefix = readUpToByte(file, limit);
+    const rows = parseRows(prefix.text).filter((row) => row.type !== 'session_meta');
+    return { rows, truncated: prefix.truncated };
   }
   const read = readRolloutRowsRecursive(file, visited);
   const cutoff = base.endOrdinalExclusive;
@@ -335,20 +343,39 @@ function historyBaseOf(rows: RolloutRow[]): HistoryBase | null {
   };
 }
 
-function readUpToByte(file: string, offset: number): string {
+function readUpToByte(file: string, offset: number): { text: string; truncated: boolean } {
   const format = transcriptFormat(file);
   if (format !== 'plain') {
     // The recorded cut is a byte offset in the source's own text; a packed copy
     // holds the same bytes after decompression.
     const buffer = readPackedTranscript(file, format, MAX_PACKED_ROLLOUT_BYTES);
-    return buffer.subarray(0, Math.max(0, Math.min(offset, buffer.length))).toString('utf8');
+    const limit = Math.max(0, Math.min(offset, buffer.length));
+    if (limit <= MAX_ROLLOUT_BYTES) {
+      return { text: buffer.subarray(0, limit).toString('utf8'), truncated: false };
+    }
+    const headLength = HEAD_BYTES;
+    const tailLength = MAX_ROLLOUT_BYTES - HEAD_BYTES;
+    return {
+      text: joinTranscriptWindows(buffer.subarray(0, headLength), buffer.subarray(limit - tailLength, limit)),
+      truncated: true,
+    };
   }
   const fd = openSync(file, 'r');
   try {
-    const length = Math.max(0, Math.min(offset, statSync(file).size));
-    const buffer = Buffer.allocUnsafe(length);
-    readFully(fd, buffer, 0, length, 0);
-    return buffer.toString('utf8');
+    const size = fstatSync(fd).size;
+    const limit = Math.max(0, Math.min(offset, size));
+    if (limit <= MAX_ROLLOUT_BYTES) {
+      const buffer = Buffer.allocUnsafe(limit);
+      if (limit > 0) readFully(fd, buffer, 0, limit, 0);
+      return { text: buffer.toString('utf8'), truncated: false };
+    }
+    const headLength = Math.min(HEAD_BYTES, limit);
+    const tailLength = Math.min(MAX_ROLLOUT_BYTES - headLength, limit - headLength);
+    const head = Buffer.allocUnsafe(headLength);
+    const tail = Buffer.allocUnsafe(tailLength);
+    readFully(fd, head, 0, headLength, 0);
+    readFully(fd, tail, 0, tailLength, limit - tailLength);
+    return { text: joinTranscriptWindows(head, tail), truncated: true };
   } finally {
     closeSync(fd);
   }

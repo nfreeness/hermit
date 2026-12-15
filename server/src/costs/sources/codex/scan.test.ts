@@ -78,6 +78,50 @@ test('token rows become usage facts with the cached split and the turn model', a
   assert.equal(batch.conversations[0].projectPath, '/repo/alpha');
 });
 
+test('a large non-user response item is skipped without changing cost rows', async () => {
+  const id = '01a22b1d-75d7-7d52-a501-cd8356ebf0e1';
+  const largeFile = path.join(SESSIONS, `rollout-2026-01-05T12-00-00-${id}.jsonl`);
+  const largeRef: SourceFileRef = { path: largeFile, mtimeMs: 0, size: 0, conversationId: id };
+  const largeOutput = {
+    timestamp: '2026-01-05T10:00:09.000Z',
+    ordinal: 2,
+    type: 'response_item',
+    payload: { type: 'custom_tool_call_output', output: 'x'.repeat(300_000) },
+  };
+  writeFileSync(
+    largeFile,
+    [
+      JSON.stringify(row('session_meta', { id, cwd: '/repo/alpha' })),
+      JSON.stringify(row('turn_context', { turn_id: 't1', model: 'gpt-5-codex', cwd: '/repo/alpha' })),
+      JSON.stringify(
+        row('response_item', {
+          type: 'message',
+          id: 'msg-1',
+          role: 'user',
+          content: [{ type: 'input_text', text: 'Fix the failing test' }],
+        }),
+      ),
+      JSON.stringify(largeOutput),
+      JSON.stringify({ ...(USAGE as Record<string, unknown>), ordinal: 3 }),
+    ].join('\n') + '\n',
+  );
+  const batch = await codexSource.parseFile(largeRef);
+  assert.ok(batch);
+  assert.equal(batch.conversations[0]?.title, 'Fix the failing test');
+  assert.equal(batch.conversations[0]?.firstAt, '2026-01-05T10:00:00.000Z');
+  assert.equal(batch.conversations[0]?.lastAt, '2026-01-05T10:00:09.000Z');
+  assert.equal(batch.events.length, 2);
+  const assistant = batch.events.find((event) => event.assistant);
+  assert.ok(assistant);
+  assert.deepEqual(assistant.tokens, {
+    input: 600,
+    output: 30,
+    cacheRead: 400,
+    cacheWrite: 50,
+    cacheWrite1h: 0,
+  });
+});
+
 test('a resumed read starts at the checkpoint and keeps the same ids', async () => {
   const first = await codexSource.parseFile(REF);
   assert.ok(first);

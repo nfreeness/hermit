@@ -19,11 +19,12 @@ export async function readTranscriptPulse(
 ): Promise<SessionPulse | null> {
   try {
     const result = await indexInPool({ file, sessionId, collectText: false, profile });
-    return result?.pulse ?? null;
+    return result && !('ignored' in result) ? result.pulse : null;
   } catch {
     if (!poolDisabled()) return null;
     try {
-      return (await parseIndexForBackend(profile, file, sessionId, false))?.pulse ?? null;
+      const result = await parseIndexForBackend(profile, file, sessionId, false);
+      return result && !('ignored' in result) ? result.pulse : null;
     } catch {
       return null;
     }

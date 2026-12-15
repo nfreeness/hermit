@@ -1,4 +1,4 @@
-import { createReadStream, readFileSync, statSync } from 'node:fs';
+import { createReadStream, fstatSync, readFileSync, readSync, statSync } from 'node:fs';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream';
 import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from 'node:zlib';
@@ -6,6 +6,239 @@ import { prefixDigest } from './checkpoint.js';
 import { transcriptFormat, type TranscriptFormat } from './format.js';
 
 export type { TranscriptFormat } from './format.js';
+
+/** A single transcript line larger than this is skipped instead of buffered. */
+export const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
+
+let skippedLongLinesSeen = 0;
+
+/** Record overlong lines dropped by a streaming transcript read. */
+export function noteSkippedLongLines(count: number): void {
+  if (count > 0 && Number.isFinite(count)) skippedLongLinesSeen += Math.trunc(count);
+}
+
+/** Total overlong lines dropped in this process. */
+export function skippedLongLinesCount(): number {
+  return skippedLongLinesSeen;
+}
+
+/** Test hook: clear the process-wide skipped-long-lines count. */
+export function __resetSkippedLongLinesForTests(): void {
+  skippedLongLinesSeen = 0;
+}
+
+/** A transcript at or below this size is parsed in one pass. */
+export const STREAM_THRESHOLD_BYTES = 4 * 1024 * 1024;
+/** An incremental detail append at or below this size is buffered. */
+export const MAX_INCREMENTAL_APPEND_BYTES = 4 * 1024 * 1024;
+
+/** The file changed while a snapshot parse was reading it. */
+export class TranscriptChangedError extends Error {
+  constructor(message = 'transcript changed during parse') {
+    super(message);
+    this.name = 'TranscriptChangedError';
+  }
+}
+
+export interface FdSnapshot {
+  dev: bigint;
+  ino: bigint;
+  nlink: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}
+
+/** Identity of the file behind an open descriptor, for snapshot checks. */
+export function snapshotFd(fd: number): FdSnapshot {
+  const stat = fstatSync(fd, { bigint: true });
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    nlink: stat.nlink,
+    size: stat.size,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
+/**
+ * Whether the opened inode's content is unchanged. A rename over the path
+ * unlinks the opened inode and updates its ctime without touching its bytes;
+ * reducing the link count is the one ctime change that is not a rewrite.
+ */
+function unchangedOpenedContent(a: FdSnapshot, b: FdSnapshot): boolean {
+  if (a.dev !== b.dev || a.ino !== b.ino) return false;
+  if (a.size !== b.size || a.mtimeNs !== b.mtimeNs) return false;
+  if (a.ctimeNs === b.ctimeNs) return true;
+  return b.nlink < a.nlink;
+}
+
+export function sameFdSnapshot(a: FdSnapshot, b: FdSnapshot): boolean {
+  return unchangedOpenedContent(a, b);
+}
+
+/**
+ * Whether `after` still has the same immutable prefix as `before`: the same
+ * inode, not shortened, and an unchanged file when the size did not grow.
+ * Appends are allowed (active transcripts grow while being read); inode swaps,
+ * truncation and same-size rewrites are not. A same-size rewrite that restored
+ * mtime is caught by ctime, except when the path was replaced and the opened
+ * inode was merely unlinked.
+ */
+export function preservesSnapshotPrefix(before: FdSnapshot, after: FdSnapshot): boolean {
+  if (before.dev !== after.dev || before.ino !== after.ino) return false;
+  if (after.size < before.size) return false;
+  if (after.size === before.size) {
+    return unchangedOpenedContent(before, after);
+  }
+  return true;
+}
+
+export interface SyncLineStreamOptions {
+  fd: number;
+  /** Snapshot size in bytes; bytes at or after it are never read. */
+  size: number;
+  /** First byte offset (inclusive). */
+  start?: number;
+  /** Lines longer than this are discarded without accumulating their bytes. */
+  maxLineBytes?: number;
+  /** Keep this many trailing bytes of the range read. */
+  tailBytes?: number;
+}
+
+export interface SyncLineStreamResult {
+  /** Bytes actually read from the snapshot range. */
+  bytesRead: number;
+  skippedLongLines: number;
+  /** Total byte length of overlong lines discarded. */
+  skippedLongBytes: number;
+  endsWithNewline: boolean;
+  /** Last bytes of the range, bounded by `tailBytes`. */
+  tail: Buffer;
+}
+
+/**
+ * Stream a byte range of an open descriptor line by line, synchronously.
+ *
+ * The descriptor is read at explicit offsets so the same open file can be
+ * parsed in two passes; a concurrent writer cannot swap the inode under it.
+ * A line longer than `maxLineBytes` stops accumulating immediately and is
+ * skipped until the next newline, so a pathological row never enters the heap.
+ * Incomplete trailing content is delivered as a final line, matching
+ * `raw.split('\n')` followed by JSON.parse (a partial line simply fails it).
+ */
+export function streamFdLinesSync(
+  options: SyncLineStreamOptions,
+  onLine: (text: string, lineBytes: number) => void,
+): SyncLineStreamResult {
+  const start = Math.max(0, Math.trunc(options.start ?? 0));
+  const size = Math.trunc(options.size);
+  const maxLineBytes = Math.max(1, Math.trunc(options.maxLineBytes ?? MAX_INDEX_LINE_BYTES));
+  const tailBytes = Math.max(0, Math.trunc(options.tailBytes ?? 0));
+  if (!Number.isFinite(size) || size < start) throw new TranscriptChangedError('invalid snapshot size');
+  const chunkSize = 256 * 1024;
+  const chunk = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(1, size - start)));
+  let position = start;
+  let lastByte = -1;
+  let lineBuffer = Buffer.alloc(0);
+  let lineLength = 0;
+  let skipping = false;
+  let skippedLongLines = 0;
+  let skippedLongBytes = 0;
+  let tail = Buffer.alloc(0);
+  let bytesRead = 0;
+
+  const appendTail = (buffer: Buffer, offset: number, length: number): void => {
+    if (tailBytes <= 0 || length <= 0) return;
+    if (length >= tailBytes) {
+      tail = Buffer.from(buffer.subarray(offset + length - tailBytes, offset + length));
+    } else {
+      const combined = Buffer.allocUnsafe(tail.length + length);
+      tail.copy(combined, 0);
+      buffer.copy(combined, tail.length, offset, offset + length);
+      tail = combined.length > tailBytes ? Buffer.from(combined.subarray(combined.length - tailBytes)) : combined;
+    }
+  };
+
+  const ensureLineBuffer = (total: number): void => {
+    if (lineBuffer.length >= total) return;
+    const nextLength = Math.min(maxLineBytes, Math.max(total, Math.max(64 * 1024, lineBuffer.length * 2)));
+    const next = Buffer.allocUnsafe(nextLength);
+    if (lineLength > 0) lineBuffer.copy(next, 0, 0, lineLength);
+    lineBuffer = next;
+  };
+
+  while (position < size) {
+    const toRead = Math.min(chunk.length, size - position);
+    const read = readSync(options.fd, chunk, 0, toRead, position);
+    if (read <= 0) throw new TranscriptChangedError('transcript ended before the snapshot size');
+    bytesRead += read;
+    lastByte = chunk[read - 1]!;
+    appendTail(chunk, 0, read);
+    let from = 0;
+    for (;;) {
+      const newline = chunk.indexOf(0x0a, from);
+      if (newline < 0 || newline >= read) break;
+      const segmentLength = newline - from;
+      if (skipping) {
+        skippedLongBytes += segmentLength;
+        skipping = false;
+      } else if (lineLength === 0) {
+        if (segmentLength > maxLineBytes) {
+          skippedLongLines += 1;
+          skippedLongBytes += segmentLength;
+        } else {
+          onLine(chunk.toString('utf8', from, newline), segmentLength);
+        }
+      } else {
+        const total = lineLength + segmentLength;
+        if (total > maxLineBytes) {
+          skippedLongLines += 1;
+          skippedLongBytes += total;
+          lineLength = 0;
+        } else {
+          ensureLineBuffer(total);
+          chunk.copy(lineBuffer, lineLength, from, newline);
+          lineLength = total;
+          const text = lineBuffer.toString('utf8', 0, lineLength);
+          lineLength = 0;
+          onLine(text, total);
+        }
+      }
+      from = newline + 1;
+    }
+    if (from < read) {
+      const remaining = read - from;
+      if (skipping) {
+        skippedLongBytes += remaining;
+      } else if (lineLength + remaining > maxLineBytes) {
+        skippedLongLines += 1;
+        skippedLongBytes += lineLength + remaining;
+        lineLength = 0;
+        skipping = true;
+      } else if (remaining > 0) {
+        ensureLineBuffer(lineLength + remaining);
+        chunk.copy(lineBuffer, lineLength, from, read);
+        lineLength += remaining;
+      }
+    }
+    position += read;
+  }
+  if (!skipping && lineLength > 0) {
+    const text = lineBuffer.toString('utf8', 0, lineLength);
+    const lineBytes = lineLength;
+    lineLength = 0;
+    onLine(text, lineBytes);
+  }
+  return {
+    bytesRead,
+    skippedLongLines,
+    skippedLongBytes,
+    endsWithNewline: size > start && lastByte === 0x0a,
+    tail,
+  };
+}
 
 /**
  * Reading a transcript as lines, whatever its packing.
@@ -125,6 +358,8 @@ interface PackedWindowOptions {
   headBytes: number;
   /** Bytes kept from the end of the text once windowed. */
   tailBytes: number;
+  /** Stop after this many inflated bytes (a prefix cut); absent reads the whole file. */
+  stopAtBytes?: number;
 }
 
 interface PackedWindowRead {
@@ -150,9 +385,15 @@ export async function readPackedTranscriptWindow(
   const maxBytes = Math.max(0, Math.trunc(options.maxBytes));
   const headBytes = Math.max(0, Math.trunc(options.headBytes));
   const tailBytes = Math.max(0, Math.trunc(options.tailBytes));
+  const stopAtBytes =
+    options.stopAtBytes === undefined || !Number.isFinite(options.stopAtBytes)
+      ? undefined
+      : Math.max(0, Math.trunc(options.stopAtBytes));
+  if (stopAtBytes === 0) return { text: '', truncated: false };
   const stream = openStream(file, format, 0);
   const whole: Buffer[] = [];
   let wholeSize = 0;
+  let totalBytes = 0;
   let head = Buffer.alloc(0);
   let tailChunks: Buffer[] = [];
   let tailSize = 0;
@@ -172,11 +413,21 @@ export async function readPackedTranscriptWindow(
   };
   try {
     for await (const raw of stream) {
-      const chunk = raw as Buffer;
+      let chunk = raw as Buffer;
+      if (stopAtBytes !== undefined) {
+        const remaining = stopAtBytes - totalBytes;
+        if (remaining <= 0) break;
+        if (chunk.length > remaining) chunk = chunk.subarray(0, remaining);
+      }
+      totalBytes += chunk.length;
+      const reachedStop = stopAtBytes !== undefined && totalBytes >= stopAtBytes;
       if (!windowed) {
         whole.push(chunk);
         wholeSize += chunk.length;
-        if (wholeSize <= maxBytes) continue;
+        if (wholeSize <= maxBytes) {
+          if (reachedStop) break;
+          continue;
+        }
         // The text outgrew the whole-file budget: keep its head and a rolling
         // tail from here on.
         windowed = true;
@@ -188,9 +439,11 @@ export async function readPackedTranscriptWindow(
           tailChunks = [tail];
           tailSize = tail.length;
         }
+        if (reachedStop) break;
         continue;
       }
       append(chunk);
+      if (reachedStop) break;
     }
   } finally {
     stream.destroy();
@@ -201,32 +454,33 @@ export async function readPackedTranscriptWindow(
   return { text: joinTranscriptWindows(head, clipped), truncated: true };
 }
 
+export interface PackedPrefixWindowOptions {
+  /** Prefix size to read: stop after this many inflated bytes. */
+  maxPrefixBytes: number;
+  /** Inflated bytes retained whole before switching to head + cut-tail. */
+  maxBytes: number;
+  headBytes: number;
+  tailBytes: number;
+}
+
 /**
- * The first `maxBytes` of a packed transcript's text.
+ * A bounded prefix of a packed transcript's text for a fork's byte cut.
  *
- * A fork's byte cut is an offset in the source's own text. Reading stops once
- * the prefix is complete instead of inflating the rest of the archive.
+ * Decompression stops at the cut instead of inflating the rest of the archive.
+ * A prefix above `maxBytes` keeps only its head and the tail just before the
+ * cut and reports `truncated`; the middle is never joined into one buffer.
  */
-export async function readPackedTranscriptPrefix(
+export function readPackedTranscriptPrefixWindow(
   file: string,
   format: TranscriptFormat,
-  maxBytes: number,
-): Promise<string> {
-  const limit = Math.max(0, Math.trunc(maxBytes));
-  const stream = openStream(file, format, 0);
-  const chunks: Buffer[] = [];
-  let size = 0;
-  try {
-    for await (const raw of stream) {
-      const chunk = raw as Buffer;
-      chunks.push(chunk);
-      size += chunk.length;
-      if (size >= limit) break;
-    }
-  } finally {
-    stream.destroy();
-  }
-  return Buffer.concat(chunks).subarray(0, limit).toString('utf8');
+  options: PackedPrefixWindowOptions,
+): Promise<PackedWindowRead> {
+  return readPackedTranscriptWindow(file, format, {
+    maxBytes: options.maxBytes,
+    headBytes: options.headBytes,
+    tailBytes: options.tailBytes,
+    stopAtBytes: options.maxPrefixBytes,
+  });
 }
 
 export async function readTranscript(
@@ -258,7 +512,11 @@ export async function readTranscript(
   const stopAt = options.stopAt;
   await options.onOpen?.({ resumed, format, seekable, startOffset: start });
   const stream = openStream(file, format, start);
-  let pending: Buffer = Buffer.alloc(0);
+  // A line can span many stream chunks. Collecting the slices and joining once
+  // keeps a long row O(line) in memory; repeated Buffer.concat was quadratic
+  // and could transiently allocate hundreds of MB for a multi-megabyte line.
+  let pendingParts: Buffer[] = [];
+  let pendingBytes = 0;
   try {
     for await (const chunk of stream) {
       const buffer = chunk as Buffer;
@@ -266,11 +524,15 @@ export async function readTranscript(
       for (;;) {
         const newline = buffer.indexOf(0x0a, from);
         if (newline < 0) break;
-        const line =
-          pending.length > 0
-            ? Buffer.concat([pending, buffer.subarray(from, newline)])
-            : buffer.subarray(from, newline);
-        pending = Buffer.alloc(0);
+        let line: Buffer;
+        if (pendingBytes > 0) {
+          if (newline > from) pendingParts.push(buffer.subarray(from, newline));
+          line = Buffer.concat(pendingParts, pendingBytes + newline - from);
+          pendingParts = [];
+          pendingBytes = 0;
+        } else {
+          line = buffer.subarray(from, newline);
+        }
         const lineStart = consumedBytes;
         const lineEnd = lineStart + line.length + 1;
         if (resumed && lineStart === start && line.length === 0) {
@@ -289,13 +551,17 @@ export async function readTranscript(
         from = newline + 1;
       }
       if (stopped) break;
-      if (from < buffer.length) pending = Buffer.concat([pending, buffer.subarray(from)]);
+      if (from < buffer.length) {
+        pendingParts.push(buffer.subarray(from));
+        pendingBytes += buffer.length - from;
+      }
     }
   } finally {
     stream.destroy();
   }
 
-  if (!stopped && pending.length > 0) {
+  if (!stopped && pendingBytes > 0) {
+    const pending = Buffer.concat(pendingParts, pendingBytes);
     const text = pending.toString('utf8');
     if (!text.trim()) {
       consumedBytes += pending.length;

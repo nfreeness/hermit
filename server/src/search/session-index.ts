@@ -36,6 +36,7 @@ export function searchSessions(
       createdAt: session.summary.createdAt,
       updatedAt: session.summary.updatedAt,
       units: session.units,
+      ...(session.unitsTruncated ? { searchTruncated: true } : {}),
     });
   }
 

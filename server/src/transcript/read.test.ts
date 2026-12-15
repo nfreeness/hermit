@@ -1,5 +1,14 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  mkdtempSync,
+  openSync,
+  renameSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -7,10 +16,14 @@ import { gzipSync, zstdCompressSync } from 'node:zlib';
 import { alignToLineStart, DIGEST_WINDOW_BYTES } from './checkpoint.js';
 import { transcriptFormat } from './format.js';
 import {
+  preservesSnapshotPrefix,
   readTranscript,
   readPackedTranscript,
-  readPackedTranscriptPrefix,
+  readPackedTranscriptPrefixWindow,
   readPackedTranscriptWindow,
+  sameFdSnapshot,
+  snapshotFd,
+  streamFdLinesSync,
   type ReadTranscriptOptions,
 } from './read.js';
 
@@ -169,7 +182,14 @@ test('a streaming packed read above its budget keeps head and tail only', async 
 test('a streaming packed read rejects a damaged archive', async () => {
   const damaged = file('window-damaged.jsonl.zst', Buffer.from('not an archive'));
   await assert.rejects(readPackedTranscriptWindow(damaged, 'zstd', { maxBytes: 1024, headBytes: 64, tailBytes: 64 }));
-  await assert.rejects(readPackedTranscriptPrefix(damaged, 'zstd', 1024));
+  await assert.rejects(
+    readPackedTranscriptPrefixWindow(damaged, 'zstd', {
+      maxPrefixBytes: 1024,
+      maxBytes: 1024,
+      headBytes: 256,
+      tailBytes: 256,
+    }),
+  );
 });
 
 test('a packed prefix stops at the requested byte offset', async () => {
@@ -180,9 +200,36 @@ test('a packed prefix stops at the requested byte offset', async () => {
     file('prefix.jsonl.gz', gzipSync(Buffer.from(content))),
   ];
   for (const full of packed) {
-    const text = await readPackedTranscriptPrefix(full, transcriptFormat(full), first.length);
-    assert.equal(text, first);
+    const result = await readPackedTranscriptPrefixWindow(full, transcriptFormat(full), {
+      maxPrefixBytes: first.length,
+      maxBytes: 1024,
+      headBytes: 256,
+      tailBytes: 256,
+    });
+    assert.equal(result.text, first);
+    assert.equal(result.truncated, false);
   }
+});
+
+test('a packed prefix above its budget keeps head and the tail before the cut', async () => {
+  const headRows = '{"head":1}\n{"head":2}\n';
+  const middle = `${JSON.stringify({ middle: 'x'.repeat(512) })}\n`;
+  const tailRows = '{"tail":1}\n{"tail":2}\n';
+  const afterCut = '{"after-cut":1}\n';
+  const content = `${headRows}${middle}${tailRows}${afterCut}`;
+  const cut = Buffer.byteLength(`${headRows}${middle}${tailRows}`);
+  const packed = file('prefix-big.jsonl.zst', zstdCompressSync(Buffer.from(content)));
+  const result = await readPackedTranscriptPrefixWindow(packed, 'zstd', {
+    maxPrefixBytes: cut,
+    maxBytes: 64,
+    headBytes: headRows.length,
+    tailBytes: 24,
+  });
+  assert.equal(result.truncated, true);
+  assert.ok(result.text.startsWith(headRows));
+  assert.ok(result.text.endsWith('{"tail":1}\n{"tail":2}\n'));
+  assert.ok(!result.text.includes('"middle"'));
+  assert.ok(!result.text.includes('after-cut'));
 });
 
 test('the magic bytes override a plain file name', async () => {
@@ -222,10 +269,166 @@ test('alignment crosses a row longer than one digest window', async () => {
   assert.equal(alignToLineStart(full, start + DIGEST_WINDOW_BYTES * 2), start);
 });
 
+test('a line spanning many stream chunks is assembled once and followed by the next line', async () => {
+  const long = `{"text":"${'y'.repeat(300_000)}"}`;
+  const content = `${long}\n{"b":2}`;
+  const full = file('chunked-line.jsonl', content);
+  const { lines, result } = await read(full);
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0], long);
+  assert.equal(lines[1], '{"b":2}');
+  assert.equal(result.consumedBytes, Buffer.byteLength(content));
+});
+
 test('an empty file has an empty checkpoint', async () => {
   const full = file('empty.jsonl', '');
   const { lines, result } = await read(full);
   assert.deepEqual(lines, []);
   assert.equal(result.consumedBytes, 0);
   assert.equal(result.prefixHash, '');
+});
+
+test('streamFdLinesSync respects its snapshot range, start offset and tail budget', () => {
+  const content = 'aa\nbbb\n\nc';
+  const full = file('fd-lines.jsonl', content);
+  const fd = openSync(full, 'r');
+  try {
+    const lines: string[] = [];
+    const result = streamFdLinesSync({ fd, size: Buffer.byteLength(content), tailBytes: 4 }, (text) => {
+      lines.push(text);
+    });
+    assert.deepEqual(lines, ['aa', 'bbb', '', 'c']);
+    assert.equal(result.bytesRead, Buffer.byteLength(content));
+    assert.equal(result.endsWithNewline, false);
+    assert.equal(result.tail.toString('utf8'), 'b\n\nc');
+    assert.equal(result.skippedLongLines, 0);
+
+    const fromSecond: string[] = [];
+    const ranged = streamFdLinesSync({ fd, size: Buffer.byteLength(content), start: 3 }, (text) =>
+      fromSecond.push(text),
+    );
+    assert.deepEqual(fromSecond, ['bbb', '', 'c']);
+    assert.equal(ranged.bytesRead, Buffer.byteLength(content) - 3);
+    assert.equal(ranged.endsWithNewline, false);
+
+    // A size snapshot stops before appended bytes even if the file is larger.
+    const prefix: string[] = [];
+    const fixed = streamFdLinesSync({ fd, size: 3 }, (text) => prefix.push(text));
+    assert.deepEqual(prefix, ['aa']);
+    assert.equal(fixed.bytesRead, 3);
+    assert.equal(fixed.endsWithNewline, true);
+
+    const empty: string[] = [];
+    const none = streamFdLinesSync({ fd, size: 0 }, (text) => empty.push(text));
+    assert.deepEqual(empty, []);
+    assert.equal(none.bytesRead, 0);
+    assert.equal(none.endsWithNewline, false);
+    assert.throws(() => streamFdLinesSync({ fd, size: -1 }, () => undefined));
+  } finally {
+    closeSync(fd);
+  }
+});
+
+test('streamFdLinesSync skips overlong lines without buffering them', () => {
+  const overlong = 'x'.repeat(300);
+  const content = `short\n${overlong}\n${'y'.repeat(300_000)}\nlast`;
+  const full = file('fd-overlong.jsonl', content);
+  const fd = openSync(full, 'r');
+  try {
+    const lines: string[] = [];
+    const result = streamFdLinesSync({ fd, size: Buffer.byteLength(content), maxLineBytes: 100 }, (text) => {
+      lines.push(text);
+    });
+    assert.deepEqual(lines, ['short', 'last']);
+    assert.equal(result.skippedLongLines, 2);
+    assert.equal(result.skippedLongBytes, 300 + 300_000);
+    assert.equal(result.bytesRead, Buffer.byteLength(content));
+    assert.equal(result.endsWithNewline, false);
+
+    const trailingFull = file('fd-overlong-tail.jsonl', `ok\n${'z'.repeat(50)}`);
+    const fd2 = openSync(trailingFull, 'r');
+    try {
+      const out: string[] = [];
+      const tailResult = streamFdLinesSync({ fd: fd2, size: 53, maxLineBytes: 10 }, (text) => out.push(text));
+      assert.deepEqual(out, ['ok']);
+      assert.equal(tailResult.skippedLongLines, 1);
+      assert.equal(tailResult.skippedLongBytes, 50);
+    } finally {
+      closeSync(fd2);
+    }
+  } finally {
+    closeSync(fd);
+  }
+});
+
+test('streamFdLinesSync assembles lines across chunk boundaries', () => {
+  const longLine = 'a'.repeat(300_000);
+  const content = `${longLine}\nnext\n`;
+  const full = file('fd-chunks.jsonl', content);
+  const fd = openSync(full, 'r');
+  try {
+    const lines: string[] = [];
+    const result = streamFdLinesSync({ fd, size: Buffer.byteLength(content) }, (text) => lines.push(text));
+    assert.deepEqual(lines, [longLine, 'next']);
+    assert.equal(result.bytesRead, Buffer.byteLength(content));
+    assert.equal(result.endsWithNewline, true);
+  } finally {
+    closeSync(fd);
+  }
+});
+
+test('fd snapshots catch same-size rewrites with restored mtime but allow appends and unlink', () => {
+  const full = file('snapshot.jsonl', 'aaaa\n');
+  const fixed = new Date('2026-01-01T00:00:00.000Z');
+  utimesSync(full, fixed, fixed);
+  const fd = openSync(full, 'r');
+  try {
+    const before = snapshotFd(fd);
+    assert.equal(sameFdSnapshot(before, snapshotFd(fd)), true);
+    assert.equal(preservesSnapshotPrefix(before, snapshotFd(fd)), true);
+
+    // Same size and mtime, different bytes: ctime still moves.
+    writeFileSync(full, 'bbbb\n');
+    utimesSync(full, fixed, fixed);
+    const rewritten = snapshotFd(fd);
+    assert.equal(rewritten.size, before.size);
+    assert.equal(rewritten.mtimeNs, before.mtimeNs);
+    assert.notEqual(rewritten.ctimeNs, before.ctimeNs);
+    assert.equal(sameFdSnapshot(before, rewritten), false);
+    assert.equal(preservesSnapshotPrefix(before, rewritten), false);
+
+    // Appending to the open descriptor is allowed for prefix snapshots only.
+    appendFileSync(full, 'more\n');
+    const appended = snapshotFd(fd);
+    assert.equal(sameFdSnapshot(before, appended), false);
+    assert.equal(preservesSnapshotPrefix(before, appended), true);
+
+    // Truncation is never a prefix.
+    writeFileSync(full, 'x');
+    const truncated = snapshotFd(fd);
+    assert.equal(preservesSnapshotPrefix(before, truncated), false);
+    assert.equal(sameFdSnapshot(before, truncated), false);
+  } finally {
+    closeSync(fd);
+  }
+
+  // A rename over the path unlinks the opened inode without changing its bytes.
+  const renamed = file('snapshot-rename.jsonl', 'same-length\n');
+  const renamedFixed = new Date('2026-01-01T00:00:00.000Z');
+  utimesSync(renamed, renamedFixed, renamedFixed);
+  const fd2 = openSync(renamed, 'r');
+  try {
+    const before = snapshotFd(fd2);
+    const replacement = file('snapshot-replacement.jsonl', 'different!\n');
+    utimesSync(replacement, renamedFixed, renamedFixed);
+    renameSync(replacement, renamed);
+    const after = snapshotFd(fd2);
+    assert.ok(after.nlink < before.nlink);
+    assert.equal(after.size, before.size);
+    assert.equal(after.mtimeNs, before.mtimeNs);
+    assert.equal(sameFdSnapshot(before, after), true);
+    assert.equal(preservesSnapshotPrefix(before, after), true);
+  } finally {
+    closeSync(fd2);
+  }
 });

@@ -104,9 +104,10 @@ test('an index job rejects instead of parsing on the main thread', async () => {
 
   // Cold: the summary and text come out of the worker.
   const parsed = await indexInPool({ file, sessionId: 'session-1', collectText: true });
-  assert.equal(parsed?.summary.id, 'session-1');
-  assert.ok((parsed?.summary.messageCount ?? 0) > 0);
-  assert.ok((parsed?.units?.length ?? 0) > 0);
+  assert.ok(parsed && !('ignored' in parsed));
+  assert.equal(parsed.summary.id, 'session-1');
+  assert.ok(parsed.summary.messageCount > 0);
+  assert.ok((parsed.units?.length ?? 0) > 0);
 
   await shutdownScanPool();
   await assert.rejects(indexInPool({ file, sessionId: 'session-1', collectText: false }), /index worker unavailable/);

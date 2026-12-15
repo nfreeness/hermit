@@ -1,9 +1,17 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { SubagentDetail, SubagentInfo, SubagentStatus, SubagentTerminalReason } from '@hermit/protocol';
 import { parseTaskNotifications } from './parser.js';
 import { readJson } from '../config.js';
 import { parseSessionFile, sessionFilePath } from './store.js';
+import {
+  MAX_INDEX_LINE_BYTES,
+  TranscriptChangedError,
+  preservesSnapshotPrefix,
+  snapshotFd,
+  streamFdLinesSync,
+  type FdSnapshot,
+} from '../transcript/read.js';
 
 /** No live run reports tasks for this session: history or an external writer. */
 const NO_LIVE_AGENTS: ReadonlySet<string> = new Set();
@@ -90,6 +98,14 @@ interface ParentEvidence {
 const aggregateCache = new Map<string, Aggregate>();
 const AGGREGATE_LIMIT = 64;
 
+let afterReadHook: ((file: string, scope: 'aggregate' | 'parentScan') => void) | null = null;
+/** Test hook: run after the streamed read and before the final snapshot check. */
+export function __setSubagentReadHookForTests(
+  hook: ((file: string, scope: 'aggregate' | 'parentScan') => void) | null,
+): void {
+  afterReadHook = hook;
+}
+
 function usageTokens(usage: Record<string, unknown> | undefined): number | null {
   if (!usage) return null;
   const fields = ['input_tokens', 'cache_read_input_tokens', 'cache_creation_input_tokens', 'output_tokens'];
@@ -104,121 +120,22 @@ function usageTokens(usage: Record<string, unknown> | undefined): number | null 
   return found ? total : null;
 }
 
-/** A cheap single pass over an agent transcript; no item allocation. */
-function aggregateTranscript(file: string): Aggregate {
-  const stat = statSync(file);
-  const key = `${stat.mtimeMs}:${stat.size}`;
-  const cached = aggregateCache.get(file);
-  if (cached && cached.key === key) {
-    aggregateCache.delete(file);
-    aggregateCache.set(file, cached);
-    return cached;
-  }
-
-  let startedAt: string | null = null;
-  let endedAt: string | null = null;
-  let messageCount = 0;
-  let toolUses = 0;
-  let tokens: number | null = null;
-  let lastStatus: string | null = null;
-  let lastStatusTaskId: string | null = null;
-  let lastRow: 'assistant' | 'user' | null = null;
-  let answered = false;
-  let interrupted = false;
-  let interruptedAt: string | null = null;
-  const openTools = new Set<string>();
-
-  let raw = '';
-  try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    raw = '';
-  }
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    let row: Record<string, unknown>;
-    try {
-      row = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
-    if (timestamp) {
-      if (!startedAt || timestamp < startedAt) startedAt = timestamp;
-      if (!endedAt || timestamp > endedAt) endedAt = timestamp;
-    }
-    const attachment = row.attachment as Record<string, unknown> | undefined;
-    if (attachment?.type === 'task_status' && typeof attachment.status === 'string') {
-      lastStatus = attachment.status;
-      const taskId = attachment.taskId ?? attachment.task_id;
-      lastStatusTaskId = typeof taskId === 'string' && taskId ? taskId : null;
-      continue;
-    }
-    const type = row.type;
-    if (type !== 'user' && type !== 'assistant') continue;
-    if (row.isMeta === true) continue;
-    const message = row.message as Record<string, unknown> | undefined;
-    if (!message) continue;
-    messageCount++;
-    const content = message.content;
-    if (type === 'assistant') {
-      lastRow = 'assistant';
-      answered = false;
-      interrupted = false;
-      interruptedAt = null;
-      if (Array.isArray(content)) {
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue;
-          const entry = block as Record<string, unknown>;
-          if (entry.type === 'tool_use') {
-            toolUses++;
-            if (typeof entry.id === 'string') openTools.add(entry.id);
-          } else if (entry.type === 'text' && typeof entry.text === 'string' && entry.text.trim()) {
-            answered = true;
-          }
-        }
-      }
-      const usage = message.usage as Record<string, unknown> | undefined;
-      const next = usageTokens(usage);
-      if (next !== null) tokens = next;
-    } else {
-      lastRow = 'user';
-      answered = false;
-      // A cut turn writes this marker as a user row. It is an end, not a
-      // prompt: the turn it replaced never got an answer. The row can be a
-      // text block array or a bare string.
-      interrupted = isInterruptMarker(content);
-      interruptedAt = interrupted ? timestamp : null;
-      // A tool result closes the call it answers; anything unanswered means the
-      // agent was cut off mid-tool.
-      if (Array.isArray(content)) {
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue;
-          const entry = block as Record<string, unknown>;
-          if (entry.type === 'tool_result' && typeof entry.tool_use_id === 'string') {
-            openTools.delete(entry.tool_use_id);
-          }
-        }
-      }
-    }
-  }
-
-  let durationMs: number | null = null;
-  if (startedAt && endedAt) {
-    const delta = Date.parse(endedAt) - Date.parse(startedAt);
-    if (Number.isFinite(delta) && delta >= 0) durationMs = delta;
-  }
-  const aggregate: Aggregate = {
+function emptyAggregate(key = ''): Aggregate {
+  return {
     key,
-    info: { startedAt, endedAt, durationMs, messageCount, toolUses, tokens },
-    lastStatus,
-    lastStatusTaskId,
-    openTools: openTools.size,
-    lastRow,
-    answered,
-    interrupted,
-    interruptedAt,
+    info: { startedAt: null, endedAt: null, durationMs: null, messageCount: 0, toolUses: 0, tokens: null },
+    lastStatus: null,
+    lastStatusTaskId: null,
+    openTools: 0,
+    lastRow: null,
+    answered: false,
+    interrupted: false,
+    interruptedAt: null,
   };
+}
+
+function rememberAggregate(file: string, aggregate: Aggregate): Aggregate {
+  aggregateCache.delete(file);
   aggregateCache.set(file, aggregate);
   while (aggregateCache.size > AGGREGATE_LIMIT) {
     const first = aggregateCache.keys().next().value;
@@ -226,6 +143,169 @@ function aggregateTranscript(file: string): Aggregate {
     aggregateCache.delete(first);
   }
   return aggregate;
+}
+
+/** A cheap single pass over an agent transcript; no item allocation. */
+function aggregateTranscript(file: string): Aggregate {
+  // Preserve the old stat error for callers that treat a vanished file as an
+  // error; read/open failures after this point fall back to an empty result.
+  const stat = statSync(file);
+  let fd = -1;
+  try {
+    try {
+      fd = openSync(file, 'r');
+    } catch {
+      return rememberAggregate(file, emptyAggregate(`${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`));
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      let key = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}`;
+      let beforeBig: FdSnapshot | null = null;
+      try {
+        beforeBig = snapshotFd(fd);
+        key = `${beforeBig.mtimeNs}:${beforeBig.ctimeNs}:${beforeBig.size}`;
+        const cached = aggregateCache.get(file);
+        if (cached && cached.key === key) {
+          aggregateCache.delete(file);
+          aggregateCache.set(file, cached);
+          return cached;
+        }
+        const size = Number(beforeBig.size);
+        if (!Number.isSafeInteger(size) || size < 0) {
+          throw new TranscriptChangedError('transcript size is not representable');
+        }
+
+        let startedAt: string | null = null;
+        let endedAt: string | null = null;
+        let messageCount = 0;
+        let toolUses = 0;
+        let tokens: number | null = null;
+        let lastStatus: string | null = null;
+        let lastStatusTaskId: string | null = null;
+        let lastRow: 'assistant' | 'user' | null = null;
+        let answered = false;
+        let interrupted = false;
+        let interruptedAt: string | null = null;
+        const openTools = new Set<string>();
+
+        const handleLine = (line: string): void => {
+          if (!line.trim()) return;
+          let row: Record<string, unknown>;
+          try {
+            row = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+          if (timestamp) {
+            if (!startedAt || timestamp < startedAt) startedAt = timestamp;
+            if (!endedAt || timestamp > endedAt) endedAt = timestamp;
+          }
+          const attachment = row.attachment as Record<string, unknown> | undefined;
+          if (attachment?.type === 'task_status' && typeof attachment.status === 'string') {
+            lastStatus = attachment.status;
+            const taskId = attachment.taskId ?? attachment.task_id;
+            lastStatusTaskId = typeof taskId === 'string' && taskId ? taskId : null;
+            return;
+          }
+          const type = row.type;
+          if (type !== 'user' && type !== 'assistant') return;
+          if (row.isMeta === true) return;
+          const message = row.message as Record<string, unknown> | undefined;
+          if (!message) return;
+          messageCount++;
+          const content = message.content;
+          if (type === 'assistant') {
+            lastRow = 'assistant';
+            answered = false;
+            interrupted = false;
+            interruptedAt = null;
+            if (Array.isArray(content)) {
+              for (const block of content) {
+                if (!block || typeof block !== 'object') continue;
+                const entry = block as Record<string, unknown>;
+                if (entry.type === 'tool_use') {
+                  toolUses++;
+                  if (typeof entry.id === 'string') openTools.add(entry.id);
+                } else if (entry.type === 'text' && typeof entry.text === 'string' && entry.text.trim()) {
+                  answered = true;
+                }
+              }
+            }
+            const usage = message.usage as Record<string, unknown> | undefined;
+            const next = usageTokens(usage);
+            if (next !== null) tokens = next;
+          } else {
+            lastRow = 'user';
+            answered = false;
+            // A cut turn writes this marker as a user row. It is an end, not a
+            // prompt: the turn it replaced never got an answer. The row can be a
+            // text block array or a bare string.
+            interrupted = isInterruptMarker(content);
+            interruptedAt = interrupted ? timestamp : null;
+            // A tool result closes the call it answers; anything unanswered means the
+            // agent was cut off mid-tool.
+            if (Array.isArray(content)) {
+              for (const block of content) {
+                if (!block || typeof block !== 'object') continue;
+                const entry = block as Record<string, unknown>;
+                if (entry.type === 'tool_result' && typeof entry.tool_use_id === 'string') {
+                  openTools.delete(entry.tool_use_id);
+                }
+              }
+            }
+          }
+        };
+
+        const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
+        if (stream.bytesRead !== size) {
+          throw new TranscriptChangedError('transcript ended before the snapshot size');
+        }
+        if (stream.skippedLongLines > 0) {
+          console.warn('[transcript] 跳过长行', {
+            file,
+            scope: 'aggregateTranscript',
+            skippedLongLines: stream.skippedLongLines,
+          });
+        }
+        afterReadHook?.(file, 'aggregate');
+        if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) {
+          throw new TranscriptChangedError('transcript changed during agent aggregate');
+        }
+
+        let durationMs: number | null = null;
+        if (startedAt && endedAt) {
+          const delta = Date.parse(endedAt) - Date.parse(startedAt);
+          if (Number.isFinite(delta) && delta >= 0) durationMs = delta;
+        }
+        const aggregate: Aggregate = {
+          key,
+          info: { startedAt, endedAt, durationMs, messageCount, toolUses, tokens },
+          lastStatus,
+          lastStatusTaskId,
+          openTools: openTools.size,
+          lastRow,
+          answered,
+          interrupted,
+          interruptedAt,
+        };
+        return rememberAggregate(file, aggregate);
+      } catch (error) {
+        if (error instanceof TranscriptChangedError) {
+          if (attempt === 0) continue;
+          return emptyAggregate();
+        }
+        return rememberAggregate(file, emptyAggregate(key));
+      }
+    }
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* the descriptor is already gone */
+      }
+    }
+  }
 }
 
 function subagentsDir(sessionId: string): string | null {
@@ -683,7 +763,7 @@ function resultText(content: unknown): string {
  * payload are escaped, and reading raw text would miss every launch.
  */
 function parentScan(sessionId: string): ParentScan {
-  const empty: ParentScan = {
+  const empty = (): ParentScan => ({
     key: '',
     evidence: {
       results: new Map(),
@@ -692,147 +772,189 @@ function parentScan(sessionId: string): ParentScan {
       resumes: new Map(),
     },
     launches: [],
-  };
+  });
   const file = sessionFilePath(sessionId);
-  if (!file) return empty;
-  let key: string;
+  if (!file) return empty();
   try {
-    const stat = statSync(file);
-    key = `${stat.mtimeMs}:${stat.size}`;
+    statSync(file);
   } catch {
-    return empty;
+    return empty();
   }
-  const cached = parentScanCache.get(file);
-  if (cached && cached.key === key) {
-    parentScanCache.delete(file);
-    parentScanCache.set(file, cached);
-    return cached;
-  }
-  let raw = '';
+  let fd = -1;
   try {
-    raw = readFileSync(file, 'utf8');
-  } catch {
-    return empty;
-  }
-
-  const launched = new Map<string, ForkedSkillLaunch & { startedAt: string | null }>();
-  const statuses = new Map<string, 'completed' | 'failed' | 'stopped'>();
-  const calls = new Map<string, { name: string; to: string | null }>();
-  const results = new Map<string, ParentResult>();
-  const byTool = new Map<string, ParentTaskState>();
-  const byTask = new Map<string, ParentTaskState>();
-  const resumes = new Map<string, string>();
-  /** Calls whose result can settle something: agent launches and resumes. */
-  const wantedResults = new Set<string>();
-
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    const isResult = TOOL_RESULT_TYPE_RE.test(line);
-    if (isResult) {
-      // The id sits at the start of each result block; skip the 5 MB payloads
-      // of shell output that no agent will ever be matched against.
-      let wanted = false;
-      for (const match of line.matchAll(TOOL_RESULT_ID_RE)) {
-        if (wantedResults.has(match[1]!)) {
-          wanted = true;
-          break;
-        }
-      }
-      if (!wanted) continue;
-    } else if (
-      !TOOL_USE_TYPE_RE.test(line) &&
-      !line.includes('<task-notification>') &&
-      !line.includes('forked-skill-launch')
-    ) {
-      continue;
-    }
-    let row: Record<string, unknown>;
     try {
-      row = JSON.parse(line) as Record<string, unknown>;
+      fd = openSync(file, 'r');
     } catch {
-      continue;
+      return empty();
     }
-    if (row.isSidechain === true) continue;
-    const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
-    const message = row.message as Record<string, unknown> | undefined;
-    const text =
-      typeof row.content === 'string' ? row.content : typeof message?.content === 'string' ? message.content : '';
-
-    if (text.includes('forked-skill-launch')) {
-      for (const launch of parseForkedSkillLaunches(text)) {
-        if (!launched.has(launch.agentId)) {
-          launched.set(launch.agentId, { ...launch, startedAt: timestamp });
+    for (let attempt = 0; ; attempt += 1) {
+      let beforeBig: FdSnapshot;
+      let key: string;
+      try {
+        beforeBig = snapshotFd(fd);
+        key = `${beforeBig.mtimeNs}:${beforeBig.ctimeNs}:${beforeBig.size}`;
+        const cached = parentScanCache.get(file);
+        if (cached && cached.key === key) {
+          parentScanCache.delete(file);
+          parentScanCache.set(file, cached);
+          return cached;
         }
+        const size = Number(beforeBig.size);
+        if (!Number.isSafeInteger(size) || size < 0) {
+          throw new TranscriptChangedError('transcript size is not representable');
+        }
+
+        const launched = new Map<string, ForkedSkillLaunch & { startedAt: string | null }>();
+        const statuses = new Map<string, 'completed' | 'failed' | 'stopped'>();
+        const calls = new Map<string, { name: string; to: string | null }>();
+        const results = new Map<string, ParentResult>();
+        const byTool = new Map<string, ParentTaskState>();
+        const byTask = new Map<string, ParentTaskState>();
+        const resumes = new Map<string, string>();
+        /** Calls whose result can settle something: agent launches and resumes. */
+        const wantedResults = new Set<string>();
+
+        const handleLine = (line: string): void => {
+          if (!line.trim()) return;
+          const isResult = TOOL_RESULT_TYPE_RE.test(line);
+          if (isResult) {
+            // The id sits at the start of each result block; skip the 5 MB payloads
+            // of shell output that no agent will ever be matched against.
+            let wanted = false;
+            for (const match of line.matchAll(TOOL_RESULT_ID_RE)) {
+              if (wantedResults.has(match[1]!)) {
+                wanted = true;
+                break;
+              }
+            }
+            if (!wanted) return;
+          } else if (
+            !TOOL_USE_TYPE_RE.test(line) &&
+            !line.includes('<task-notification>') &&
+            !line.includes('forked-skill-launch')
+          ) {
+            return;
+          }
+          let row: Record<string, unknown>;
+          try {
+            row = JSON.parse(line) as Record<string, unknown>;
+          } catch {
+            return;
+          }
+          if (row.isSidechain === true) return;
+          const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+          const message = row.message as Record<string, unknown> | undefined;
+          const text =
+            typeof row.content === 'string' ? row.content : typeof message?.content === 'string' ? message.content : '';
+
+          if (text.includes('forked-skill-launch')) {
+            for (const launch of parseForkedSkillLaunches(text)) {
+              if (!launched.has(launch.agentId)) {
+                launched.set(launch.agentId, { ...launch, startedAt: timestamp });
+              }
+            }
+          }
+          // Request blobs replay earlier messages, including old notifications, and
+          // carry no timestamp. Accepting one would overwrite a newer end with an
+          // undated older one that nothing can supersede.
+          if (timestamp && text.includes('<task-notification>')) {
+            for (const block of parseTaskNotifications(text)) {
+              if (!block.status || block.status === 'running' || block.status === 'unknown') continue;
+              const state: ParentTaskState = { status: block.status, endedAt: timestamp };
+              for (const taskId of block.taskIds) {
+                byTask.set(taskId, state);
+                statuses.set(taskId, block.status);
+              }
+              if (block.toolUseId) byTool.set(block.toolUseId, state);
+            }
+          }
+
+          if (!Array.isArray(message?.content)) return;
+          for (const rawBlock of message.content) {
+            if (!rawBlock || typeof rawBlock !== 'object') continue;
+            const block = rawBlock as Record<string, unknown>;
+            if (row.type === 'assistant' && block.type === 'tool_use') {
+              if (typeof block.id !== 'string') continue;
+              const input = block.input as Record<string, unknown> | undefined;
+              const name = typeof block.name === 'string' ? block.name : '';
+              calls.set(block.id, {
+                name,
+                to: typeof input?.to === 'string' && input.to ? input.to : null,
+              });
+              if (RESULT_TOOLS.has(name)) wantedResults.add(block.id);
+            } else if (row.type === 'user' && block.type === 'tool_result') {
+              if (typeof block.tool_use_id !== 'string') continue;
+              const call = calls.get(block.tool_use_id);
+              const body = resultText(block.content);
+              const isError = block.is_error === true;
+              const prior = results.get(block.tool_use_id);
+              // A replayed blob must not erase the time of the original result.
+              if (prior?.at && !timestamp) continue;
+              results.set(block.tool_use_id, {
+                toolName: call?.name ?? prior?.toolName ?? '',
+                isError,
+                text: body,
+                at: timestamp,
+              });
+              // A successful SendMessage to a finished agent opens a new run. Its
+              // result time is the only evidence the parent has for that run.
+              if (call?.name === 'SendMessage' && call.to && timestamp && !isError && isResumeAck(body)) {
+                const prior = resumes.get(call.to);
+                if (!prior || timestamp > prior) resumes.set(call.to, timestamp);
+              }
+            }
+          }
+        };
+
+        const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
+        if (stream.bytesRead !== size) {
+          throw new TranscriptChangedError('transcript ended before the snapshot size');
+        }
+        if (stream.skippedLongLines > 0) {
+          console.warn('[transcript] 跳过长行', {
+            file,
+            scope: 'parentScan',
+            skippedLongLines: stream.skippedLongLines,
+          });
+        }
+        afterReadHook?.(file, 'parentScan');
+        if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) {
+          throw new TranscriptChangedError('transcript changed during parent scan');
+        }
+
+        const launches = [...launched.values()].map((record) => ({
+          ...record,
+          ...(statuses.has(record.agentId) ? { status: statuses.get(record.agentId)! } : {}),
+        }));
+        const scan: ParentScan = {
+          key,
+          evidence: { results, byTool, byTask, resumes },
+          launches,
+        };
+        parentScanCache.set(file, scan);
+        while (parentScanCache.size > PARENT_SCAN_LIMIT) {
+          const first = parentScanCache.keys().next().value;
+          if (first === undefined) break;
+          parentScanCache.delete(first);
+        }
+        return scan;
+      } catch (error) {
+        if (error instanceof TranscriptChangedError) {
+          if (attempt === 0) continue;
+          return empty();
+        }
+        return empty();
       }
     }
-    // Request blobs replay earlier messages, including old notifications, and
-    // carry no timestamp. Accepting one would overwrite a newer end with an
-    // undated older one that nothing can supersede.
-    if (timestamp && text.includes('<task-notification>')) {
-      for (const block of parseTaskNotifications(text)) {
-        if (!block.status || block.status === 'running' || block.status === 'unknown') continue;
-        const state: ParentTaskState = { status: block.status, endedAt: timestamp };
-        for (const taskId of block.taskIds) {
-          byTask.set(taskId, state);
-          statuses.set(taskId, block.status);
-        }
-        if (block.toolUseId) byTool.set(block.toolUseId, state);
-      }
-    }
-
-    if (!Array.isArray(message?.content)) continue;
-    for (const rawBlock of message.content) {
-      if (!rawBlock || typeof rawBlock !== 'object') continue;
-      const block = rawBlock as Record<string, unknown>;
-      if (row.type === 'assistant' && block.type === 'tool_use') {
-        if (typeof block.id !== 'string') continue;
-        const input = block.input as Record<string, unknown> | undefined;
-        const name = typeof block.name === 'string' ? block.name : '';
-        calls.set(block.id, {
-          name,
-          to: typeof input?.to === 'string' && input.to ? input.to : null,
-        });
-        if (RESULT_TOOLS.has(name)) wantedResults.add(block.id);
-      } else if (row.type === 'user' && block.type === 'tool_result') {
-        if (typeof block.tool_use_id !== 'string') continue;
-        const call = calls.get(block.tool_use_id);
-        const body = resultText(block.content);
-        const isError = block.is_error === true;
-        const prior = results.get(block.tool_use_id);
-        // A replayed blob must not erase the time of the original result.
-        if (prior?.at && !timestamp) continue;
-        results.set(block.tool_use_id, {
-          toolName: call?.name ?? prior?.toolName ?? '',
-          isError,
-          text: body,
-          at: timestamp,
-        });
-        // A successful SendMessage to a finished agent opens a new run. Its
-        // result time is the only evidence the parent has for that run.
-        if (call?.name === 'SendMessage' && call.to && timestamp && !isError && isResumeAck(body)) {
-          const prior = resumes.get(call.to);
-          if (!prior || timestamp > prior) resumes.set(call.to, timestamp);
-        }
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* the descriptor is already gone */
       }
     }
   }
-
-  const launches = [...launched.values()].map((record) => ({
-    ...record,
-    ...(statuses.has(record.agentId) ? { status: statuses.get(record.agentId)! } : {}),
-  }));
-  const scan: ParentScan = {
-    key,
-    evidence: { results, byTool, byTask, resumes },
-    launches,
-  };
-  parentScanCache.set(file, scan);
-  while (parentScanCache.size > PARENT_SCAN_LIMIT) {
-    const first = parentScanCache.keys().next().value;
-    if (first === undefined) break;
-    parentScanCache.delete(first);
-  }
-  return scan;
 }
 
 /**

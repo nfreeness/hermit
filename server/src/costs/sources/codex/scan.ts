@@ -44,6 +44,30 @@ const TAIL_BYTES = 1024 * 1024;
 /** A batch of records without counts cannot grow the pending set forever. */
 const MAX_PENDING_RECORDS = 32;
 
+/**
+ * Large `response_item` rows in a rollout are tool output or assistant text;
+ * the cost scan needs neither (only a user message's opening line supplies a
+ * title). Parsing a multi-megabyte JSON line just to discard it spikes a
+ * worker's heap, so a canonical Codex envelope that names a non-user message
+ * is skipped without materializing its payload. Any other shape falls through
+ * to the full parse.
+ */
+const LARGE_RESPONSE_ITEM_BYTES = 256 * 1024;
+const LARGE_RESPONSE_ITEM_PREFIX =
+  /^\{"timestamp":"[^"]*","ordinal":\d+,"type":"response_item","payload":\{"type":"([^"]+)"/;
+const HEAD_TIMESTAMP_RE = /^\{"timestamp":"([^"]+)"/;
+const MESSAGE_ROLE = /,"role":"([^"]+)"/;
+
+function isLargeNonUserResponseItem(text: string): boolean {
+  if (text.length < LARGE_RESPONSE_ITEM_BYTES) return false;
+  const head = text.slice(0, 1024);
+  const match = LARGE_RESPONSE_ITEM_PREFIX.exec(head);
+  if (!match) return false;
+  if (match[1] !== 'message') return true;
+  const role = MESSAGE_ROLE.exec(head)?.[1];
+  return role !== undefined && role !== 'user';
+}
+
 function sessionIdOf(file: string): string | null {
   const match = SESSION_ID.exec(path.basename(file));
   return match?.[1] ?? null;
@@ -393,6 +417,7 @@ async function scanPrefixRange(
   let sawModel = false;
   await readTranscript(file, { mode: 'line', fromOffset: start, stopAt: to, format }, (line) => {
     if (!line.text.trim()) return;
+    if (isLargeNonUserResponseItem(line.text)) return;
     let row: Record<string, unknown>;
     try {
       row = JSON.parse(line.text) as Record<string, unknown>;
@@ -551,6 +576,17 @@ export async function parseCodexCostFile(ref: SourceFileRef, options: ParseOptio
 
   const handle = (line: TranscriptLine): void => {
     if (!line.text.trim()) return;
+    if (isLargeNonUserResponseItem(line.text)) {
+      // The row payload is skipped, but its envelope timestamp still bounds
+      // the conversation's active range.
+      const match = HEAD_TIMESTAMP_RE.exec(line.text.slice(0, 64));
+      if (match) {
+        const timestamp = match[1]!;
+        if (!state.firstAt) state.firstAt = timestamp;
+        if (!state.lastAt || timestamp > state.lastAt) state.lastAt = timestamp;
+      }
+      return;
+    }
     let row: Record<string, unknown>;
     try {
       row = JSON.parse(line.text) as Record<string, unknown>;

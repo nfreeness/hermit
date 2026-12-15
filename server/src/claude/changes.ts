@@ -1,5 +1,12 @@
-import { readFileSync, statSync } from 'node:fs';
+import { closeSync, openSync } from 'node:fs';
 import path from 'node:path';
+import {
+  MAX_INDEX_LINE_BYTES,
+  TranscriptChangedError,
+  preservesSnapshotPrefix,
+  snapshotFd,
+  streamFdLinesSync,
+} from '../transcript/read.js';
 import type {
   TurnChangeFile,
   TurnChangePartial,
@@ -200,6 +207,12 @@ interface TranscriptEdits {
 }
 
 const editCache = new Map<string, { key: string; value: TranscriptEdits }>();
+
+let afterReadHook: ((file: string) => void) | null = null;
+/** Test hook: run after the streamed read and before the final snapshot check. */
+export function __setTranscriptReadHookForTests(hook: ((file: string) => void) | null): void {
+  afterReadHook = hook;
+}
 const EDIT_CACHE_LIMIT = 16;
 
 function rememberEdits(file: string, key: string, value: TranscriptEdits): TranscriptEdits {
@@ -240,59 +253,97 @@ function hunksFromRow(result: Record<string, unknown>): TurnDiffHunk[] {
  * would make browsing a turn feel broken.
  */
 function transcriptEdits(file: string, includeSidechain = false): TranscriptEdits {
-  const stat = statSync(file);
-  const key = `${stat.mtimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
-  const cached = editCache.get(file);
-  if (cached && cached.key === key) {
-    editCache.delete(file);
-    editCache.set(file, cached);
-    return cached.value;
-  }
-  const raw = readFileSync(file, 'utf8');
-  const events: FileEditEvent[] = [];
-  const promptByTurn = new Map<string, string>();
-  for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    let row: Record<string, unknown>;
+  const mode = includeSidechain ? 'side' : 'main';
+  for (let attempt = 0; ; attempt += 1) {
+    let fd = -1;
     try {
-      row = JSON.parse(line) as Record<string, unknown>;
-    } catch {
-      continue;
+      fd = openSync(file, 'r');
+      const beforeBig = snapshotFd(fd);
+      const key = `${beforeBig.mtimeNs}:${beforeBig.ctimeNs}:${beforeBig.size}:${mode}`;
+      const cached = editCache.get(file);
+      if (cached && cached.key === key) {
+        editCache.delete(file);
+        editCache.set(file, cached);
+        return cached.value;
+      }
+      const size = Number(beforeBig.size);
+      if (!Number.isSafeInteger(size) || size < 0) {
+        throw new TranscriptChangedError('transcript size is not representable');
+      }
+      const events: FileEditEvent[] = [];
+      const promptByTurn = new Map<string, string>();
+      const handleLine = (line: string): void => {
+        if (!line.trim()) return;
+        let row: Record<string, unknown>;
+        try {
+          row = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        if (row.type !== 'user') return;
+        // Agent transcripts are sidechain throughout; a main transcript can hold
+        // inline sidechain rows from older CLI versions.
+        if (!includeSidechain && row.isSidechain === true) return;
+        const promptId = typeof row.promptId === 'string' ? row.promptId : null;
+        if (typeof row.uuid === 'string' && promptId) promptByTurn.set(row.uuid, promptId);
+        const result = asObject(row.toolUseResult);
+        if (!result || typeof result.filePath !== 'string' || !result.filePath) return;
+        const message = asObject(row.message);
+        const content = Array.isArray(message?.content) ? message.content : [];
+        let isError = false;
+        for (const block of content) {
+          const entry = asObject(block);
+          if (entry?.type === 'tool_result' && entry.is_error === true) isError = true;
+        }
+        if (isError) return;
+        const hunks = hunksFromRow(result);
+        const counts = patchCounts(hunks);
+        if (result.type === 'create' && typeof result.content === 'string' && hunks.length === 0) {
+          counts.additions = countNewlines(result.content);
+        }
+        const binary = typeof result.content === 'string' && result.content.includes('\0');
+        events.push({
+          promptId,
+          timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+          absolutePath: result.filePath,
+          status: result.type === 'create' ? 'added' : 'modified',
+          additions: counts.additions,
+          deletions: counts.deletions,
+          hunks,
+          ...(binary ? { binary: true as const } : {}),
+        });
+      };
+      const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
+      if (stream.bytesRead !== size) {
+        throw new TranscriptChangedError('transcript ended before the snapshot size');
+      }
+      if (stream.skippedLongLines > 0) {
+        console.warn('[transcript] 跳过长行', {
+          file,
+          scope: 'transcriptEdits',
+          skippedLongLines: stream.skippedLongLines,
+        });
+      }
+      afterReadHook?.(file);
+      if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) {
+        throw new TranscriptChangedError('transcript changed during edit read');
+      }
+      // The key stays the pre-read snapshot: an append during the read did
+      // not change the prefix that produced these events.
+      return rememberEdits(file, key, { events, promptByTurn });
+    } catch (error) {
+      if (attempt === 0 && error instanceof TranscriptChangedError) continue;
+      throw error;
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {
+          /* the descriptor is already gone */
+        }
+      }
     }
-    if (row.type !== 'user') continue;
-    // Agent transcripts are sidechain throughout; a main transcript can hold
-    // inline sidechain rows from older CLI versions.
-    if (!includeSidechain && row.isSidechain === true) continue;
-    const promptId = typeof row.promptId === 'string' ? row.promptId : null;
-    if (typeof row.uuid === 'string' && promptId) promptByTurn.set(row.uuid, promptId);
-    const result = asObject(row.toolUseResult);
-    if (!result || typeof result.filePath !== 'string' || !result.filePath) continue;
-    const message = asObject(row.message);
-    const content = Array.isArray(message?.content) ? message.content : [];
-    let isError = false;
-    for (const block of content) {
-      const entry = asObject(block);
-      if (entry?.type === 'tool_result' && entry.is_error === true) isError = true;
-    }
-    if (isError) continue;
-    const hunks = hunksFromRow(result);
-    const counts = patchCounts(hunks);
-    if (result.type === 'create' && typeof result.content === 'string' && hunks.length === 0) {
-      counts.additions = countNewlines(result.content);
-    }
-    const binary = typeof result.content === 'string' && result.content.includes('\0');
-    events.push({
-      promptId,
-      timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
-      absolutePath: result.filePath,
-      status: result.type === 'create' ? 'added' : 'modified',
-      additions: counts.additions,
-      deletions: counts.deletions,
-      hunks,
-      ...(binary ? { binary: true as const } : {}),
-    });
   }
-  return rememberEdits(file, key, { events, promptByTurn });
 }
 
 function matchesPath(event: FileEditEvent, requested: string, cwd: string | null): boolean {

@@ -31,10 +31,16 @@ export interface ReadModelSession {
   file: string;
   /** `${mtimeMs}:${size}` of the file this record was parsed from. */
   key: string;
+  /** Parser projection version that produced the summary and units. */
+  parserVersion: number;
   summary: SessionSummary;
   substantive: boolean;
   /** Search text, present only while the session's project is visible. */
   units?: SearchUnit[];
+  /** Search text exceeded the per-session or projection caps; the middle was dropped. */
+  unitsTruncated?: boolean;
+  /** Number of search units not retained because of those caps. */
+  unitsDropped?: number;
 }
 
 export interface ReadModelSnapshot {
