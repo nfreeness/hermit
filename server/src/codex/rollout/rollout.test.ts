@@ -735,6 +735,72 @@ test('an assistant message keeps the runtime phase label', () => {
   );
 });
 
+test('an Extension web.search item becomes the live WebSearch tool row', () => {
+  const { id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed({ type: 'AgentMessage', id: 'msg-note', text: '我查一下。', phase: 'commentary' }, T2),
+    completed(
+      {
+        type: 'Extension',
+        id: 'exec-search-1',
+        kind: 'web.search',
+        action: { type: 'search', queries: ['yt-dlp issue'] },
+        query: 'yt-dlp issue',
+        results: [],
+      },
+      T2,
+    ),
+    completed({ type: 'AgentMessage', id: 'msg-answer', text: '已经完成。', phase: 'final_answer' }, T3),
+    taskComplete(),
+  ]);
+
+  const detail = codexRead.transcript.getSession(id);
+  assert.ok(detail);
+  const search = assistantItems(detail.items).find((item) => item.id === 'exec-search-1');
+  assert.ok(search);
+  assert.equal(search.turnId, 'turn-1');
+  assert.deepEqual(search.blocks, [
+    { kind: 'tool', id: 'exec-search-1', name: 'WebSearch', input: { query: 'yt-dlp issue' } },
+  ]);
+  // It stays before the closing answer, matching the live stream's order.
+  assert.deepEqual(
+    assistantItems(detail.items).map((item) => item.id),
+    ['msg-note', 'exec-search-1', 'msg-answer'],
+  );
+});
+
+test('an Extension clock.sleep item becomes the live Sleep tool row', () => {
+  const { id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed(
+      {
+        type: 'Extension',
+        id: 'call-sleep-1',
+        kind: 'clock.sleep',
+        durationMs: 30000,
+      },
+      T2,
+    ),
+    completed({ type: 'AgentMessage', id: 'msg-answer', text: '已经完成。', phase: 'final_answer' }, T3),
+    taskComplete(),
+  ]);
+
+  const detail = codexRead.transcript.getSession(id);
+  assert.ok(detail);
+  const sleep = assistantItems(detail.items).find((item) => item.id === 'call-sleep-1');
+  assert.ok(sleep);
+  assert.equal(sleep.turnId, 'turn-1');
+  assert.deepEqual(sleep.blocks, [{ kind: 'tool', id: 'call-sleep-1', name: 'Sleep', input: { durationMs: 30000 } }]);
+  assert.deepEqual(
+    assistantItems(detail.items).map((item) => item.id),
+    ['call-sleep-1', 'msg-answer'],
+  );
+});
+
 test('two assistant messages in one turn stay two items (response_item shape)', async () => {
   const { id } = writeRollout([
     sessionMeta(),

@@ -349,6 +349,20 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     return clientId;
   };
 
+  const pushWebSearch = (item: Record_, itemId: string, timestamp: string | null, turnId: string | undefined): void => {
+    pushTool(
+      {
+        kind: 'tool',
+        id: itemId,
+        name: 'WebSearch',
+        input: { query: str(item.query) ?? '' },
+      },
+      itemId,
+      timestamp,
+      turnId,
+    );
+  };
+
   const handleItem = (raw: unknown, timestamp: string | null, turnIdFromPayload: string | undefined): void => {
     const item = rec(raw);
     if (!item) return;
@@ -397,18 +411,30 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         pushTool(mcpBlock(item, itemId), itemId, timestamp, turnId);
         return;
       }
-      case 'websearch': {
-        pushTool(
-          {
-            kind: 'tool',
-            id: itemId,
-            name: 'WebSearch',
-            input: { query: str(item.query) ?? '' },
-          },
-          itemId,
-          timestamp,
-          turnId,
-        );
+      case 'websearch':
+        pushWebSearch(item, itemId, timestamp, turnId);
+        return;
+      case 'extension': {
+        // The live app-server reports a web search as a `webSearch` item and a
+        // sleep as a `sleep` item, while `item_completed` persists the same
+        // calls as Extension rows. Without the mapping the transcript misses
+        // the live tool row, and the merge appends it after the closing answer.
+        const extensionKind = String(item.kind ?? '').toLowerCase();
+        if (extensionKind === 'web.search') {
+          pushWebSearch(item, itemId, timestamp, turnId);
+        } else if (extensionKind === 'clock.sleep') {
+          pushTool(
+            {
+              kind: 'tool',
+              id: itemId,
+              name: 'Sleep',
+              input: { durationMs: num(item.durationMs ?? item.duration_ms) ?? 0 },
+            },
+            itemId,
+            timestamp,
+            turnId,
+          );
+        }
         return;
       }
       case 'dynamictoolcall': {
