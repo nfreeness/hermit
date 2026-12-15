@@ -1,8 +1,9 @@
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import type {
   AssistantPhase,
   Block,
   GoalState,
+  ImageRef,
   Item,
   PermissionMode,
   Plan,
@@ -17,6 +18,7 @@ import { isSessionReferenceContext } from '@hermit/protocol/session-reference';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
 import { summarizeSessionTitle } from '../../agent/session-title.js';
 import { projectIdFor } from '../../claude/project-id.js';
+import { saveAttachmentBase64, saveAttachmentBuffer } from '../../state/attachments.js';
 import { codexGoalState } from '../goal-state.js';
 import { readRolloutRows, type RolloutRow } from './io.js';
 import { parentThreadIdOf } from './meta.js';
@@ -32,6 +34,7 @@ import { parentThreadIdOf } from './meta.js';
  */
 
 const MAX_TOOL_RESULT = 20_000;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 
 type Record_ = Record<string, unknown>;
 type AssistantItem = Extract<Item, { kind: 'assistant' }>;
@@ -149,6 +152,14 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
    */
   const editCutTurns = new Set<string>();
   const userIds = new Set<string>();
+  /**
+   * Images recorded on raw `response_item` rows. A file with `item_completed`
+   * folds only the completed UserMessage, whose `local_image` points at a
+   * temporary file that is gone once the run ends; the response_item beside
+   * it embeds the image bytes. Pair them by turn and readable text, since the
+   * two rows do not share an item id.
+   */
+  const pendingResponseImages: { turnId: string | undefined; text: string; images: ImageRef[] }[] = [];
   let currentTurnId: string | undefined;
   let synthetic = 0;
 
@@ -157,6 +168,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     timestamp: string | null,
     turnId: string | undefined,
     clientId: string | undefined,
+    images?: ImageRef[],
   ): void => {
     if (!options.items) return;
     const editTurnId = turnId && !editCutTurns.has(turnId) ? turnId : undefined;
@@ -173,6 +185,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       id,
       text,
       timestamp,
+      ...(images && images.length > 0 ? { images } : {}),
       ...(turnId ? { turnId } : {}),
       ...(editTurnId ? { editTurnId } : {}),
     });
@@ -222,8 +235,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     timestamp: string | null,
     turnId: string | undefined,
     clientId: string | undefined,
+    images?: ImageRef[],
+    hasImage = false,
   ): void => {
-    if (isInjectedUserText(text)) return;
+    if (isInjectedUserText(text) && !hasImage && !(images && images.length > 0)) return;
     stats.userMessages += 1;
     stats.substantive = true;
     stats.turnEnded = false;
@@ -234,7 +249,24 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       stats.lastActivityAt = timestamp;
     }
     if (text.trim()) stats.preview = previewOf(text);
-    pushUser(text, timestamp, turnId, clientId);
+    pushUser(text, timestamp, turnId, clientId, images);
+  };
+
+  const rememberResponseImages = (payload: Record_, turnId: string | undefined): void => {
+    if (!options.items) return;
+    if (str(payload.type) !== 'message' || str(payload.role) !== 'user') return;
+    const parsed = userContentOf(payload.content ?? payload.text, true);
+    if (parsed.images.length === 0) return;
+    pendingResponseImages.push({ turnId, text: parsed.text.trim(), images: parsed.images });
+  };
+
+  /** Take the image bytes parked by the matching response_item message, if any. */
+  const takeResponseImages = (turnId: string | undefined, text: string): ImageRef[] => {
+    const wanted = text.trim();
+    let index = pendingResponseImages.findIndex((entry) => entry.text === wanted && entry.turnId === turnId);
+    if (index === -1) index = pendingResponseImages.findIndex((entry) => entry.text === wanted);
+    if (index === -1) return [];
+    return pendingResponseImages.splice(index, 1)[0]?.images ?? [];
   };
 
   /**
@@ -329,14 +361,16 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
 
     switch (kind) {
       case 'usermessage': {
-        const text = userTextOf(item.content ?? item.message ?? item.text);
-        const goalObjective = goalObjectiveOf(text);
+        const parsed = userContentOf(item.content ?? item.message ?? item.text, options.items);
+        const fallbackImages = takeResponseImages(turnId, parsed.text);
+        const images = parsed.images.length > 0 ? parsed.images : fallbackImages;
+        const goalObjective = goalObjectiveOf(parsed.text);
         if (goalObjective) {
           noteGoalContext(goalObjective, timestamp);
           return;
         }
         const clientId = aliasTurn(turnId, item);
-        noteUser(text, timestamp, turnId, clientId);
+        noteUser(parsed.text, timestamp, turnId, clientId, images, parsed.hasImage || images.length > 0);
         return;
       }
       case 'agentmessage': {
@@ -446,20 +480,22 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     switch (type) {
       case 'message': {
         const role = str(payload.role) ?? '';
-        const text = textOf(payload.content ?? payload.text);
+        const content = payload.content ?? payload.text;
         if (role === 'user') {
           if (seen.has(itemId)) return;
           seen.add(itemId);
+          const { text, images, hasImage } = userContentOf(content, options.items);
           const goalObjective = goalObjectiveOf(text);
           if (goalObjective) {
             noteGoalContext(goalObjective, timestamp);
             return;
           }
           const clientId = aliasTurn(turnId, payload);
-          noteUser(text, timestamp, turnId, clientId);
+          noteUser(text, timestamp, turnId, clientId, images, hasImage);
         } else if (role === 'assistant') {
           if (seen.has(itemId)) return;
           seen.add(itemId);
+          const text = textOf(content);
           noteAssistant(text, timestamp);
           if (text.trim()) {
             pushAssistant({ kind: 'text', text }, itemId, timestamp, turnId, assistantPhaseOf(payload));
@@ -726,6 +762,8 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         const rowTurnId = responseTurnId(payload) ?? currentTurnId;
         if (rowTurnId) currentTurnId = rowTurnId;
         handleResponseItem(payload, timestamp, rowTurnId);
+      } else {
+        rememberResponseImages(payload, responseTurnId(payload) ?? currentTurnId);
       }
     }
   }
@@ -1109,21 +1147,68 @@ function textOf(value: unknown): string {
   return parts.join('\n');
 }
 
+interface UserContent {
+  text: string;
+  images: ImageRef[];
+  hasImage: boolean;
+}
+
+function isImageWrapperTag(text: string): boolean {
+  return /^<\/?image(?:\s[^>]*)?>$/i.test(text);
+}
+
+function imageFromDataUrl(url: string): ImageRef | null {
+  const match = /^data:([^;,]*)(;base64)?,(.*)$/is.exec(url.trim());
+  if (!match?.[2]) return null;
+  return saveAttachmentBase64(match[3], match[1] || undefined);
+}
+
+function imageFromLocalPath(file: string): ImageRef | null {
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) return null;
+    return saveAttachmentBuffer(readFileSync(file)).image ?? null;
+  } catch {
+    return null;
+  }
+}
+
+function imageFromUserPart(part: Record_, materialize: boolean): { hasImage: boolean; image: ImageRef | null } {
+  const type = String(part.type ?? '').toLowerCase();
+  if (type === 'local_image') {
+    if (!materialize) return { hasImage: true, image: null };
+    const file = str(part.path);
+    return { hasImage: true, image: file ? imageFromLocalPath(file) : null };
+  }
+  if (type === 'input_image') {
+    if (!materialize) return { hasImage: true, image: null };
+    const nested = rec(part.image_url);
+    const url = str(part.image_url) ?? (nested ? str(nested.url) : undefined) ?? str(part.url);
+    return { hasImage: true, image: url ? imageFromDataUrl(url) : null };
+  }
+  return { hasImage: false, image: null };
+}
+
 /**
- * A user turn's readable text. Native skill items carry no text of their own,
- * so they are shown as the sigil the user picked; a session-reference context
- * block Hermit attached is not the user's words and stays out of the bubble.
+ * A user turn's readable text and attached images. Native skill items carry no
+ * text of their own, so they are shown as the sigil the user picked; a
+ * session-reference context block Hermit attached is not the user's words and
+ * stays out of the bubble. Codex wraps an image in `<image ...>` text parts
+ * around the `input_image`; the wrappers are only markup, so they leave the
+ * bubble once an image part is present.
  */
-function userTextOf(value: unknown): string {
-  if (typeof value === 'string') return value;
+function userContentOf(value: unknown, materialize: boolean): UserContent {
+  if (typeof value === 'string') return { text: value, images: [], hasImage: false };
   if (!Array.isArray(value)) {
     const one = rec(value);
-    return one ? (str(one.text) ?? '') : '';
+    return { text: one ? (str(one.text) ?? '') : '', images: [], hasImage: false };
   }
-  const parts: string[] = [];
+  const texts: string[] = [];
+  const images: ImageRef[] = [];
+  let hasImage = false;
   for (const raw of value) {
     if (typeof raw === 'string') {
-      parts.push(raw);
+      texts.push(raw);
       continue;
     }
     const part = rec(raw);
@@ -1131,14 +1216,21 @@ function userTextOf(value: unknown): string {
     const type = String(part.type ?? '').toLowerCase();
     if (type === 'skill') {
       const name = str(part.name);
-      if (name) parts.push(`/${name}`);
+      if (name) texts.push(`/${name}`);
+      continue;
+    }
+    const image = imageFromUserPart(part, materialize);
+    if (image.hasImage) {
+      hasImage = true;
+      if (image.image) images.push(image.image);
       continue;
     }
     const text = str(part.text);
     if (!text || isSessionReferenceContext(text)) continue;
-    parts.push(text);
+    texts.push(text);
   }
-  return parts.join('\n');
+  const body = hasImage ? texts.filter((text) => !isImageWrapperTag(text.trim())) : texts;
+  return { text: body.join('\n'), images, hasImage };
 }
 
 function reasoningText(item: Record_): string {
