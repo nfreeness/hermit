@@ -68,6 +68,12 @@ export interface RunView {
   editFromAt?: string;
   /** Started from this window; only this window restores a rejected edit. */
   local?: boolean;
+  /**
+   * This connection started the run and keeps receiving its frames even when
+   * the session is in the background. A reconnect clears it: the new socket
+   * only receives another window's background run through snapshots.
+   */
+  streaming?: boolean;
   costUsd?: number;
   durationMs?: number;
   /**
@@ -143,6 +149,7 @@ function baseRun(input: {
   editFrom?: string;
   editFromAt?: string;
   local?: boolean;
+  streaming?: boolean;
 }): RunView {
   return {
     runId: input.runId,
@@ -164,6 +171,7 @@ function baseRun(input: {
     ...(input.editFrom ? { editFrom: input.editFrom } : {}),
     ...(input.editFromAt ? { editFromAt: input.editFromAt } : {}),
     ...(input.local ? { local: true } : {}),
+    ...(input.streaming ? { streaming: true } : {}),
     backgroundTasks: 0,
     tasks: [],
     paused: false,
@@ -602,10 +610,19 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
     ...(snapshot.turnStartedAt ? { turnStartedAt: Date.parse(snapshot.turnStartedAt) } : {}),
     ...(snapshot.turnActiveMs !== undefined ? { turnActiveMs: snapshot.turnActiveMs } : {}),
   };
-  // A replay of a closed run must not leave a task spinning forever.
-  if (snapshot.status === 'idle') {
-    run = { ...run, tasks: settleRunningTasks(run.tasks, serverNowIso()) };
+  // State kept outside the bounded event log wins over a replay that may have
+  // lost its origin, but an idle run can never still be running tasks.
+  if (snapshot.tasks !== undefined || snapshot.status === 'idle') {
+    const tasks = snapshot.tasks ?? run.tasks;
+    const resolved = snapshot.status === 'idle' ? settleRunningTasks(tasks, serverNowIso()) : tasks;
+    run = { ...run, tasks: resolved, backgroundTasks: runningTaskCount(resolved) };
   }
+  if (snapshot.permissions !== undefined) run = { ...run, permissions: snapshot.permissions };
+  if (snapshot.questions !== undefined) run = { ...run, questions: snapshot.questions };
+  if (snapshot.approvals !== undefined) run = { ...run, approvals: snapshot.approvals };
+  if (snapshot.costUsd !== undefined) run = { ...run, costUsd: snapshot.costUsd };
+  if (snapshot.durationMs !== undefined) run = { ...run, durationMs: snapshot.durationMs };
+  if (snapshot.aborted !== undefined) run = { ...run, aborted: snapshot.aborted };
   const paused = snapshot.paused === true || run.paused;
   return {
     ...run,
@@ -618,6 +635,52 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
     ...(run.turnActiveMs !== undefined && !paused && snapshot.status !== 'idle'
       ? { turnActiveAt: Date.now() }
       : { turnActiveAt: undefined }),
+  };
+}
+
+/**
+ * A snapshot's event log is bounded, so a live run that has been running for
+ * a while may replay only its newest items. Existing client state already
+ * holds the earlier rows: keep its order and prefix, replacing items the
+ * replay carries and appending the ones it does not have yet.
+ */
+function mergeSnapshotItems(existing: Item[], replayed: Item[]): Item[] {
+  if (existing.length === 0) return replayed;
+  if (replayed.length === 0) return existing;
+  const incoming = new Map(replayed.map((item) => [item.id, item]));
+  const merged = existing.map((item) => {
+    const replacement = incoming.get(item.id);
+    if (!replacement) return item;
+    incoming.delete(item.id);
+    return replacement;
+  });
+  for (const item of replayed) {
+    if (incoming.has(item.id)) {
+      merged.push(item);
+      incoming.delete(item.id);
+    }
+  }
+  return merged;
+}
+
+/**
+ * Merge a snapshot into a run this window already knows. The event log is
+ * bounded, so for collections the snapshot does not carry (older servers)
+ * keep the live state we already have instead of letting the replay erase it.
+ */
+function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSnapshot): RunView {
+  const keptTasks = snapshot.status === 'idle' ? settleRunningTasks(existing.tasks, serverNowIso()) : existing.tasks;
+  return {
+    ...existing,
+    ...replayed,
+    items: mergeSnapshotItems(existing.items, replayed.items),
+    ...(existing.local ? { local: true } : {}),
+    ...(existing.streaming ? { streaming: true } : {}),
+    ...(snapshot.tasks === undefined ? { tasks: keptTasks, backgroundTasks: runningTaskCount(keptTasks) } : {}),
+    ...(snapshot.permissions === undefined ? { permissions: existing.permissions } : {}),
+    ...(snapshot.questions === undefined ? { questions: existing.questions } : {}),
+    ...(snapshot.approvals === undefined ? { approvals: existing.approvals } : {}),
+    ...(snapshot.aborted === undefined ? { aborted: existing.aborted } : {}),
   };
 }
 
@@ -658,6 +721,7 @@ type RunsAction =
       epoch: number;
     }
   | { type: 'session-deleted'; sessionId: string }
+  | { type: 'run-snapshot'; runs: RunSnapshot[] }
   | { type: 'drop-run'; runId: string }
   | { type: 'set-time'; runId: string; startedAt: number };
 
@@ -742,6 +806,7 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         // `goal_update` already taught this window. An explicit null is a
         // known clear and must stop the transcript fallback. The snapshot is
         // newer than any read already on the wire, so it bumps the epoch.
+        if (snapshot.sessionId && snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
         if (!snapshot.sessionId || !Object.hasOwn(snapshot, 'goal')) continue;
         goals[snapshot.sessionId] = snapshot.goal ?? null;
         goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
@@ -781,6 +846,7 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         ...(action.editFrom ? { editFrom: action.editFrom } : {}),
         ...(action.editFromAt ? { editFromAt: action.editFromAt } : {}),
         local: true,
+        streaming: true,
       });
       run.items = [
         {
@@ -959,6 +1025,26 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       }
       return state;
     }
+    case 'run-snapshot': {
+      if (action.runs.length === 0) return state;
+      const runs = { ...state.runs };
+      const order = [...state.order];
+      const goals = { ...state.goals };
+      const goalEpoch = { ...state.goalEpoch };
+      const contexts = { ...state.contexts };
+      for (const snapshot of action.runs) {
+        const replayed = replaySnapshot(snapshot);
+        const existing = runs[snapshot.runId];
+        runs[snapshot.runId] = existing ? mergeSnapshotRun(existing, replayed, snapshot) : replayed;
+        if (!existing) order.push(snapshot.runId);
+        if (snapshot.sessionId && snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
+        if (snapshot.sessionId && Object.hasOwn(snapshot, 'goal')) {
+          goals[snapshot.sessionId] = snapshot.goal ?? null;
+          goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
+        }
+      }
+      return { ...state, runs, order, goals, goalEpoch, contexts };
+    }
     case 'session-deleted': {
       const runs = { ...state.runs };
       const order = state.order.filter((id) => {
@@ -1016,6 +1102,8 @@ export function activeRunForSession(state: RunsState, sessionId: string | null):
  */
 interface ActivityRun {
   sessionId: string | null;
+  local?: boolean;
+  streaming?: boolean;
   paused: boolean;
   ended: boolean;
   items: Item[];
@@ -1061,10 +1149,13 @@ function activityTextForRun(run: ActivityRun): string | null {
  * server's `preview`. Derived on the client so no token-level list refresh or
  * protocol message is added.
  */
-export function sessionActivities(state: {
-  readonly order: readonly string[];
-  readonly runs: Readonly<Record<string, ActivityRun>>;
-}): Map<string, string> {
+export function sessionActivities(
+  state: {
+    readonly order: readonly string[];
+    readonly runs: Readonly<Record<string, ActivityRun>>;
+  },
+  include?: (run: ActivityRun) => boolean,
+): Map<string, string> {
   // A session can briefly own two runs (the ended one lingers). The last run
   // in `order` is the one the composer and transcript use.
   const latest = new Map<string, ActivityRun>();
@@ -1075,6 +1166,7 @@ export function sessionActivities(state: {
   const out = new Map<string, string>();
   for (const [sessionId, run] of latest) {
     if (run.ended) continue;
+    if (include && !include(run)) continue;
     const text = activityTextForRun(run);
     if (text) out.set(sessionId, text);
   }

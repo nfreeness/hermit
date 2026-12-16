@@ -41,6 +41,7 @@ let recordedBackendOwnsId = false;
 const runManager = {
   isWorking: () => false,
   isRunning: () => false,
+  sessionActivity: () => null,
   taskSnapshot: () => undefined,
   runStartedAt: () => null,
   refreshTasks: async () => null,

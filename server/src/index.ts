@@ -234,6 +234,7 @@ const runManager = new RunManager(
     broadcast: (message: ServerMsg) => hub?.broadcast(message),
     // A run wrote jsonl rows: reparse those sessions before broadcasting.
     onSessionChanged: (ids: string[]) => notifyReadModel(ids, { reparse: true }),
+    onSessionActivity: (sessionId, activity) => hub?.notifySessionActivity(sessionId, activity),
     onTurnEnd: (sessionId, info) => {
       // A Codex rollout can be written again long after this turn's
       // `task_complete`; remember the turn id so the external tracker does not
@@ -549,6 +550,7 @@ app.use(
     prompts: promptStore,
     broadcast: (message) => hub.broadcast(message),
     notifySessionsChanged: (ids, options) => notifyReadModel(ids, options),
+    sessionsRevision: () => hub.currentRevision(),
     runtime,
     rotateAccessToken,
     revokeDevice,

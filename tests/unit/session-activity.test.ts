@@ -33,6 +33,7 @@ interface TestRun {
   questions: unknown[];
   approvals: unknown[];
   backgroundTasks?: number;
+  streaming?: boolean;
 }
 
 function run(overrides: Partial<TestRun> = {}): TestRun {
@@ -161,4 +162,16 @@ test('activity maps compare by content, not identity', () => {
   assert.equal(sameSessionActivities(new Map([['s1', '读取 A']]), new Map([['s1', '读取 A']])), true);
   assert.equal(sameSessionActivities(new Map([['s1', '读取 A']]), new Map([['s1', '读取 B']])), false);
   assert.equal(sameSessionActivities(new Map(), new Map([['s1', '读取 A']])), false);
+});
+
+test('a scoped connection only trusts items for runs it started itself', () => {
+  const items = [assistant([tool({ file_path: '/tmp/a/Sidebar.tsx' }, { running: true })])];
+  const snapshotRun = run({ items });
+  const localRun = { ...run({ items }), streaming: true };
+  const map = sessionActivities(state([snapshotRun, localRun]), (entry) => entry.streaming === true);
+  // Both share session 's1'; the later local run supplies the step. Without
+  // the predicate, a hello snapshot's stale items would also qualify.
+  assert.equal(map.get('s1'), '读取 Sidebar.tsx');
+  const excluded = sessionActivities(state([run({ items, streaming: false })]), (entry) => entry.streaming === true);
+  assert.equal(excluded.has('s1'), false);
 });

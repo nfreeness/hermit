@@ -10,6 +10,7 @@ Android 与 iOS 都已有可用构建，两端共用 `web/src/mobile.ts` 的桥�
 
 - **共用 Web**（`web/`）：业务界面、状态、样式和手机壳 `MobileShell`。iOS/Android 加载的是 server 下发的同一份 `web/dist`，手机浏览器与原生 App 共用这套布局。
 - **原生壳**（`app/ios`、`app/android`）：只补浏览器做不到的能力，见第 4 节；不复制页面、列表、表单或业务逻辑。
+- **协议兼容**：手机换取的是 server 下发的同一份 Web，Web 更新随 server 生效。独立前端接入 server 时，增量列表（`compact=1` + `POST /api/sessions/changes`）与按会话流（`client_state.viewingOnly` + 处理 `run_snapshot`）是可选协议：不使用时仍拿完整列表与全部帧。
 - **macOS 桌面壳**（`desktop/`）：窗口、托盘、通知、角标与本地 server 生命周期，和手机壳无关。
 - **server**（`server/`）：执行、会话、权限和广播；原生壳不直接跑 Claude。
 

@@ -407,6 +407,18 @@ export function activityLabel(activity: SessionActivity): string | null {
     if (activity.name === 'AskUserQuestion' || activity.name === 'TodoWrite') return null;
     return toolRowLabel(activity.name, activity.input);
   }
+  if (activity.kind === 'waiting') {
+    switch (activity.reason) {
+      case 'user':
+        return t`等待你处理`;
+      case 'background':
+        return t`等待后台任务`;
+      case 'resume':
+        return t`继续处理中`;
+      case 'model':
+        return t`等待模型响应`;
+    }
+  }
   const text = excerpt(activity.text);
   if (!text) return null;
   return activity.kind === 'thinking' ? t`思考：${text}` : t`回复：${text}`;

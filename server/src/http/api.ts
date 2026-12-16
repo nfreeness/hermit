@@ -11,6 +11,8 @@ import type {
   Preferences,
   ServerLogsResponse,
   ServerMsg,
+  SessionActivity,
+  SessionChanges,
   SessionDetail,
   SessionDetailDelta,
   SessionSummary,
@@ -159,6 +161,8 @@ interface ApiDeps {
   broadcast: (message: ServerMsg) => void;
   /** `reparse: false` for app-state/config changes that do not touch a jsonl. */
   notifySessionsChanged: (ids: string[], options?: { reparse?: boolean }) => void;
+  /** Current `sessions_changed` revision, for stale-response protection. */
+  sessionsRevision?: () => number;
   runtime: ServerRuntime;
   /** Test seam: reveal a resolved path instead of asking the host's file manager. */
   revealPath?: (target: string) => Promise<void>;
@@ -285,6 +289,7 @@ function mergeSummary(
   working: boolean,
   held: boolean,
   prompts: PromptStore,
+  liveActivity: SessionActivity | null = null,
 ): SessionSummary {
   const stateContext = state.context
     ? {
@@ -354,6 +359,7 @@ function mergeSummary(
     ...(state.effort !== undefined ? { effort: state.effort } : {}),
     ...(state.preferredEffort !== undefined ? { preferredEffort: state.preferredEffort } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
+    ...(liveActivity ? { activity: liveActivity } : {}),
     context,
   };
 }
@@ -1598,7 +1604,14 @@ export function apiRouter(deps: ApiDeps): Router {
     const detail = origin && !listed ? null : deps.transcript.getSession(id);
     const base = detail?.summary ?? listed ?? origin;
     if (!base) return null;
-    return mergeSummary(base, state, deps.runManager.isWorking(id), deps.runManager.isRunning(id), prompts);
+    return mergeSummary(
+      base,
+      state,
+      deps.runManager.isWorking(id),
+      deps.runManager.isRunning(id),
+      prompts,
+      deps.runManager.sessionActivity(id),
+    );
   };
 
   /**
@@ -1639,13 +1652,23 @@ export function apiRouter(deps: ApiDeps): Router {
     res.status(503).json(status);
   });
 
-  router.get('/sessions', (req, res) => {
-    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+  /**
+   * Sidebar-sized summary: detail-only fields stay on `/sessions/:id`, and a
+   * long preview is clipped to what a row can show. The cached session objects
+   * are shared, so compacting never mutates them.
+   */
+  const compactSummary = (session: SessionSummary): SessionSummary => {
+    const { context: _context, goal: _goal, lastTurnId: _lastTurnId, ...rest } = session;
+    if (rest.preview && rest.preview.length > 80) rest.preview = rest.preview.slice(0, 80);
+    return rest;
+  };
+
+  const mergedSessionList = (projectId: string | null): SessionSummary[] | null => {
     let sessions = deps.transcript.listSessions();
     let matchesProject: ((projectPath: string) => boolean) | undefined;
     if (projectId) {
       const projectPath = deps.transcript.projectPathFromId(projectId);
-      if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+      if (!projectPath) return null;
       sessions = deps.transcript.sessionsForProject(projectPath);
       // Same grouping as sessionsForProject: the root, its merged sources and
       // worktree spellings all belong to one project.
@@ -1661,6 +1684,7 @@ export function apiRouter(deps: ApiDeps): Router {
         deps.runManager.isWorking(session.id),
         deps.runManager.isRunning(session.id),
         prompts,
+        deps.runManager.sessionActivity(session.id),
       ),
     );
     merged.sort((a, b) => {
@@ -1670,8 +1694,61 @@ export function apiRouter(deps: ApiDeps): Router {
       if (a.pinnedAt && b.pinnedAt) return b.pinnedAt.localeCompare(a.pinnedAt);
       return b.updatedAt.localeCompare(a.updatedAt);
     });
+    return merged;
+  };
+
+  const sessionsRevision = () => deps.sessionsRevision?.() ?? 0;
+
+  router.get('/sessions', (req, res) => {
+    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+    // Capture the revision before projection so the header can never name a
+    // later revision than the rows it accompanies.
+    const revision = sessionsRevision();
+    const merged = mergedSessionList(projectId);
+    if (!merged) return sendError(res, 400, 'project_missing', 'bad project id');
+    const compact = req.query.compact === '1';
     res.setHeader('X-Hermit-Index', indexHeader());
-    void sendJson(req, res, merged);
+    res.setHeader('X-Hermit-Sessions-Revision', String(revision));
+    void sendJson(req, res, compact ? merged.map(compactSummary) : merged);
+  });
+
+  /**
+   * Incremental sidebar refresh: the current summary for a bounded set of ids
+   * instead of the whole list. The revision lets the client drop a response
+   * that was overtaken by a newer broadcast.
+   */
+  router.post('/sessions/changes', (req, res) => {
+    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+    if (
+      !Array.isArray(rawIds) ||
+      rawIds.length > 500 ||
+      rawIds.some((id) => typeof id !== 'string' || !id || id.length > 200)
+    ) {
+      return sendError(res, 400, 'request_malformed', 'ids must be an array of at most 500 session ids');
+    }
+    const ids = [...new Set(rawIds as string[])];
+    // Capture before building either the rows or the project list so the whole
+    // payload describes one revision.
+    const revision = sessionsRevision();
+    let sessions: SessionSummary[] = [];
+    let projects = deps.transcript.listProjects();
+    if (ids.length > 0) {
+      const wanted = new Set(ids);
+      const merged = mergedSessionList(null) ?? [];
+      sessions = merged.filter((session) => wanted.has(session.id)).map(compactSummary);
+      projects = deps.transcript.listProjects();
+    }
+    const present = new Set(sessions.map((session) => session.id));
+    const removed = ids.filter((id) => !present.has(id));
+    const payload: SessionChanges = {
+      revision,
+      sessions,
+      removed,
+      projects,
+    };
+    res.setHeader('X-Hermit-Index', indexHeader());
+    res.setHeader('Cache-Control', 'no-store');
+    void sendJson(req, res, payload);
   });
 
   router.get('/sessions/:id', (req, res) => {
@@ -1698,6 +1775,7 @@ export function apiRouter(deps: ApiDeps): Router {
       deps.runManager.isWorking(req.params.id),
       deps.runManager.isRunning(req.params.id),
       prompts,
+      deps.runManager.sessionActivity(req.params.id),
     );
     const live = sessionIsLive(req.params.id, deps.runManager);
     // Reading the parent transcript is only worth it when a running agent task

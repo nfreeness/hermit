@@ -236,7 +236,11 @@ function isClientMessageBody(message: Obj): boolean {
     case 'queue_clear':
       return isSessionRef(message.sessionId) && isOptId(message.runId);
     case 'client_state':
-      return isBool(message.visible) && (message.sessionId === undefined || isSessionRef(message.sessionId));
+      return (
+        isBool(message.visible) &&
+        isOptBool(message.viewingOnly) &&
+        (message.sessionId === undefined || isSessionRef(message.sessionId))
+      );
     case 'ping':
     case 'pong':
       return isOptNum(message.t);

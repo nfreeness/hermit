@@ -75,6 +75,7 @@ app
 - 主要资源：项目、会话、会话分页、附件、文件、Git、能力、偏好、设备、配对、Claude 设置、扩展、费用、订阅用量、远程入口。
 - `/api/health` 在排空期间仍可读，并带 `X-Hermit-Shutting-Down: 1`。
 - `/api/projects` 与 `/api/sessions` 带 `X-Hermit-Index: epoch=<n>;building=<0|1>;phase=<summary|text|idle>;ready=<0|1>`；`/api/index/status` 给进度页。请求只查投影，不解析 transcript。端到端测试在 Playwright `globalSetup` 里用 sandbox token 轮询 `/api/index/status`，不靠 webServer 的无鉴权探测。
+- **列表增量同步**：`GET /api/sessions?compact=1` 返回侧栏摘要（省略 `context`/`goal`/`lastTurnId`，`preview` 截到 80 字），不带 `compact` 仍返回完整摘要；响应头 `X-Hermit-Sessions-Revision` 与广播 revision 同源。`POST /api/sessions/changes` 接收 `{ ids }`（最多 500 个，去重），返回 `{ revision, sessions, removed, projects }`，其中 `removed` 是本次不在列表里的 id，`projects` 是同一修订的侧栏项目列表；响应 `Cache-Control: no-store` 并带 `X-Hermit-Index`。`GET /api/sessions/:id` 始终返回完整详情。列表、增量与详情摘要的 `activity` 在 live Hermit run 期间由服务端 `SessionActivity` 覆盖 transcript 推导值，暂停或等待唤醒的会话也能显示当前步骤。
 - **未落盘的新会话**：CLI 在 init 报出 id，prompt 送达才写 jsonl；客户端切到会话后会立刻自动拉 subagent 列表。活动 run 或 Hermit 的会话起点记录仍拥有该 id 时，`GET /sessions/:id/subagents`（含单个 agent）按"还没有"回答，不报 `session_missing`——落盘前的空窗是正常状态，不是错误。run 被运行时命名 session id 时，Hermit 在 `state.json` 记下后端、目录、首个提示词的标题与开始时间；transcript 还没被读模型列出时，`GET /sessions` 补上这条记录，`GET /sessions/:id` 与置顶/未读等响应使用同一个判定并返回合成摘要加空条目，transcript 进入列表后以同 id 去重并取代记录。删除时以磁盘上是否有 runtime transcript 区分：有文件走运行时原生删除，没有文件才只清 Hermit 的记录与提示词绑定。无 transcript 的残留记录续聊时，支持预置 session id 的 harness 用同 id 开启新会话，其余 harness 清掉记录并拒绝。`/clear` 换 id 后清掉旧 id 的起点字段。
 
 ### WebSocket `/ws`
@@ -82,7 +83,9 @@ app
 - 连接后先收到 `hello` 快照：revision、活跃 run、待处理审批/问题、模型、遥测等。
 - 之后是带序号的增量事件。客户端用快照整体替换，再用 `sessions` / 详情对账。
 - 广播覆盖：run 状态、文本/工具/思考、审批与问题、目标与上下文、`sessions_changed`、`subagents_changed`、`devices_changed`、后台任务快照（含终态历史）。
-- 客户端心跳 ping/pong；断线后重连并重新取快照。
+- **按会话订阅（opt-in）**：`client_state` 可带 `viewingOnly: true`。服务端只把当前查看会话的 run / 会话帧发给该连接（文本与工具增量、目标、上下文、后台任务、子代理事件等），审批与问题卡片仍作为全局决策帧广播；本连接发起的 run 在切换会话后仍继续推送（尚未落盘的 draft 靠预分配的 run id 在首帧前归属本连接，`run_removed` 时清理；interject 只认领服务端实际返回的 run，不认领请求里的 `runId`）。全局帧（`sessions_changed`、`devices_changed` 等）继续广播。切换到有活动 run 的会话时补发一次 `run_snapshot`（只含该会话的 live run；客户端与已有状态按 item id 合并 items 并保留前置 items 与本地标记，快照未携带 `tasks`/`permissions`/`questions`/`approvals`/`aborted`/`context` 时保留已有状态，避免有界事件日志重放把状态清空）；重复上报同一会话不重发。服务端快照始终带起始提示词 `seedItems`，并携带事件日志之外维护的当前 `tasks`、待处理卡片、成本、`aborted` 与最近一次 `context_update`，即使有界事件日志已裁掉最早的事件。不带 `viewingOnly` 的旧客户端收到全部帧，旧服务端忽略该字段。帧范围在 `server/src/ws/session-scope.ts` 按 `ServerMsg['type']` 穷举分类，新增帧类型必须同时决定其范围。
+- **会话活动摘要**：`RunManager` 从 live run 事件流派生轻量 `SessionActivity`（工具、思考、回复，以及 `waiting` 的 `user` / `model` / `background` / `resume`），不推送全量 item/token 流。`Hub` 以全局 `session_activity` 帧广播变化：普通步骤按会话约 1.2 秒节流合并，相同签名去重；进入等待、清空或结束时立即发送，连接关闭时清理定时器。`SessionSummary.activity` 供列表、增量与详情追赶；客户端只对本连接发起的 run 用本地派生活动覆盖（快照或重连带来的其他窗口 run 不算），其余用服务端活动。活动帧不推进列表 revision：客户端按请求开始时的活动时钟记录请求期间到达的帧值，全量/增量合并后用它覆盖响应里的旧活动（包括清空）。
+- 客户端心跳 ping/pong；断线后重连并重新取快照。`hello.revision` 是列表权威：客户端记录已应用的 revision，丢弃过期响应并重试；revision 回退时重置已应用 revision 与本地 overlay。
 - **会话 id 校验**：`run` / `interject` / `side_question` 的 `sessionId` 先查 transcript；查不到但活动 run 仍拥有这个 id（CLI 在 init 报 id、prompt 送达才落盘）或 Hermit 的会话起点记录存在时，用该会话的启动目录继续。都没有才回 `session_missing`，并留一行带消息类型、id 与设备的服务端日志——被拒消息不进 transcript，这行日志是唯一线索。
 
 ### WebSocket `/ws/term`

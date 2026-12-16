@@ -4115,12 +4115,22 @@ export default function App() {
   // texts are unchanged so list memoization is not defeated by a new Map.
   const activityMapRef = useRef<Map<string, string> | null>(null);
   const sessionActivity = useMemo(() => {
-    const next = sessionActivities(runsState);
+    // Only runs this connection started keep streaming when the session moves
+    // to the background. A hello snapshot can carry older items for another
+    // window's run that this scoped socket will not update; letting those
+    // items name the step would permanently mask the server's activity frames
+    // (for example a later wait for user input). Fall through to the server's
+    // lightweight activity for every other run.
+    const next = sessionActivities(runsState, (run) => run.streaming === true);
     // A session Hermit does not run has no live item stream in this window.
     // The server derives its newest step from the transcript tail, and that
     // is the best second line available — not the last message of the turn.
     for (const session of sessionsData.sessions) {
-      if (next.has(session.id) || session.running !== true || session.turnEnded) continue;
+      if (next.has(session.id) || session.turnEnded) continue;
+      // A paused Hermit run has `running=false` but `held=true`; its server
+      // activity is still the current wait (background tasks or wake-up).
+      const live = session.running === true || (session.held === true && session.heldBy === 'hermit');
+      if (!live) continue;
       const activity = session.activity;
       if (!activity) continue;
       const text = activityLabel(activity);
@@ -4847,9 +4857,14 @@ export default function App() {
         return;
       }
       flushBlockDeltas();
+      if (message.type === 'run_snapshot') {
+        dispatch({ type: 'run-snapshot', runs: message.runs });
+        return;
+      }
       if (message.type === 'hello') {
         syncServerClock(message.serverTime, message.timeZone);
         dispatch({ type: 'hello', message });
+        sessionsData.observeServerHello(message.revision);
         if (message.preferences) sessionsData.applyServerPreferences(message.preferences, 'hello');
         // Anything that changed while the socket was down (a phone paired,
         // left, or was revoked) is only known now.
@@ -4964,9 +4979,13 @@ export default function App() {
         if (message.permissionMode !== 'plan') settlePlanExit(message.sessionId);
         return;
       }
+      if (message.type === 'session_activity') {
+        sessionsData.applyServerActivity(message.sessionId, message.activity);
+        return;
+      }
       if (message.type === 'sessions_changed') {
         setSessionsRevision((value) => value + 1);
-        void sessionsData.refreshList();
+        sessionsData.sessionsChanged(message.ids, message.revision);
         const active = activeSessionRef.current;
         // Empty ids mean the server saw an external write it cannot attribute
         // to one session (a terminal CLI): refresh whatever is open. Otherwise
@@ -4986,7 +5005,7 @@ export default function App() {
           setDraftSystemPromptPick(undefined);
           setToast(t`当前会话已被删除`);
         }
-        void sessionsData.refreshList();
+        sessionsData.removeSessionLocal(message.sessionId);
         return;
       }
       if (message.type === 'side_started') {
@@ -5170,7 +5189,7 @@ export default function App() {
           // is loaded in full when the user switches to it anyway.
           const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
           window.setTimeout(() => {
-            void sessionsData.refreshList();
+            sessionsData.sessionsChanged([endedSessionId]);
             if (activeSessionRef.current === endedSessionId) {
               const refresh = answered ? sessionsData.reloadDetail(endedSessionId) : sessionsData.refreshDetail();
               // Once the transcript carries the run's last row, the run has
@@ -5314,9 +5333,12 @@ export default function App() {
     },
     [
       sessionsData.refreshList,
+      sessionsData.sessionsChanged,
       sessionsData.reloadDetail,
       sessionsData.refreshDetail,
       sessionsData.patchSessionLocal,
+      sessionsData.applyServerActivity,
+      sessionsData.removeSessionLocal,
       sessionsData.applyServerPreferences,
       refreshSystemPrompts,
       promptRepairActions,
@@ -5418,10 +5440,11 @@ export default function App() {
         type: 'client_state',
         visible,
         sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
+        viewingOnly: true,
       });
     };
     const onPageHide = () => {
-      socket.send({ type: 'client_state', visible: false, sessionId: null });
+      socket.send({ type: 'client_state', visible: false, sessionId: null, viewingOnly: true });
     };
     let blurTimer: number | undefined;
     const onBlur = () => {

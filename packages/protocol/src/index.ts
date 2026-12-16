@@ -232,7 +232,8 @@ export type ProjectVisibility = 'manual' | 'all';
 export type SessionActivity =
   | { kind: 'tool'; name: string; input: Record<string, string> }
   | { kind: 'thinking'; text: string }
-  | { kind: 'reply'; text: string };
+  | { kind: 'reply'; text: string }
+  | { kind: 'waiting'; reason: 'user' | 'model' | 'background' | 'resume' };
 
 /**
  * 已知的运行时。这是编译期清单，注册表决定当前进程真正驱动哪些运行时；
@@ -1331,6 +1332,25 @@ export interface RunSnapshot {
    * stream with an answer and no question.
    */
   seedItems?: Item[];
+  /**
+   * Live state the manager keeps outside the bounded event log. A long run
+   * evicts old events, so replaying `events` alone can lose a task, pending
+   * card or pause flag; the snapshot carries the current authority so a
+   * catch-up never clears state the client already has.
+   */
+  tasks?: BackgroundTaskInfo[];
+  permissions?: PendingPermission[];
+  questions?: PendingQuestion[];
+  approvals?: ApprovalRequest[];
+  costUsd?: number;
+  durationMs?: number;
+  aborted?: boolean;
+  /**
+   * Last context usage this run learned. `context_update` is session-scoped,
+   * so a window that switches into this run's session after the update needs
+   * it here to catch up.
+   */
+  context?: ContextUsage;
   events: ServerMsg[];
   seq: number;
 }
@@ -1339,6 +1359,19 @@ export interface Telemetry {
   totalCostUsd: number;
   turns: number;
   durationMs: number;
+}
+
+/**
+ * Body of `POST /api/sessions/changes`: the current summaries for the requested
+ * ids and the ids that no longer exist. `revision` matches the listing's
+ * `X-Hermit-Sessions-Revision` header and `sessions_changed.revision`.
+ */
+export interface SessionChanges {
+  revision: number;
+  sessions: SessionSummary[];
+  removed: string[];
+  /** Sidebar project rows at the same revision; keeps new projects visible. */
+  projects: ProjectInfo[];
 }
 
 /* ------------------------------- rest types ------------------------------ */
@@ -2260,6 +2293,14 @@ export type ClientMsg =
        * reading one. Absent from older clients, which only report visibility.
        */
       sessionId?: string | null;
+      /**
+       * Opt into session-scoped streaming frames. The server only forwards
+       * high-frequency run/session updates while this page is viewing that
+       * session (or started the run itself) and catches the page up with a
+       * `run_snapshot` when it starts viewing another live session. Absent
+       * from older clients, which keep receiving every frame.
+       */
+      viewingOnly?: boolean;
     }
   | { type: 'ping'; t?: number }
   | { type: 'pong'; t?: number };
@@ -2291,6 +2332,12 @@ export type ServerMsg =
       timeZone?: string;
     }
   | { type: 'session_started'; runId: string; sessionId: string }
+  /**
+   * Catch-up for a client that opted into session-scoped frames: the live runs
+   * of the session it just started viewing. Replaces the client's view of
+   * those runs, preserving records it started locally.
+   */
+  | { type: 'run_snapshot'; runs: RunSnapshot[] }
   | { type: 'system_prompts_update'; prompts: SystemPromptInfo[] }
   | {
       type: 'user_item';
@@ -2479,6 +2526,16 @@ export type ServerMsg =
       waitKind?: 'input' | 'approval';
     }
   | { type: 'goal_update'; sessionId: string; goal: GoalState | null }
+  | {
+      /**
+       * Lightweight current-step summary of a live run, derived by the server
+       * so background sessions still get a second line without streaming their
+       * items to every window. `null` means the session has no live run.
+       */
+      type: 'session_activity';
+      sessionId: string;
+      activity: SessionActivity | null;
+    }
   | { type: 'context_update'; sessionId: string; usage: ContextUsage }
   | { type: 'side_started'; requestId: string; sessionId: string }
   | { type: 'side_delta'; requestId: string; text: string }

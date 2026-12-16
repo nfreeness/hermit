@@ -159,7 +159,7 @@ function seededRun() {
     seq: 0,
     approvals: new Map(),
     questions: new Map(),
-    permissions: new Set(),
+    permissions: new Map(),
   };
   // The maps are private, but the test's job is the routing contract, and a
   // real run would spawn a CLI process.
@@ -343,7 +343,7 @@ function seedRuns(manager: InstanceType<typeof RunManager>) {
       seq: 0,
       approvals: new Map(),
       questions: new Map(),
-      permissions: new Set(),
+      permissions: new Map(),
     });
   };
   add('a', 'dev_a');
@@ -415,7 +415,7 @@ test('revoking a key stops its run without pausing the shared queue', () => {
     seq: 0,
     approvals: new Map(),
     questions: new Map(),
-    permissions: new Set(),
+    permissions: new Map(),
   });
   const queues = (
     manager as unknown as {
@@ -1967,11 +1967,96 @@ function seedDraftRun(manager: InstanceType<typeof RunManager>, backend: 'claude
     seq: 0,
     approvals: new Map(),
     questions: new Map(),
-    permissions: new Set(),
+    permissions: new Map(),
   };
   (manager as unknown as { runs: Map<string, unknown> }).runs.set('draft-run', entry);
   return entry;
 }
+
+test('an interject starts and reports a preallocated run id for now and queue', async () => {
+  const { manager, starts } = queueReleaseFixture();
+  const now = await manager.interject({
+    clientId: 'prealloc-now',
+    sessionId: null,
+    newRunId: 'run-new-now',
+    cwd: stateDir,
+    text: 'hello',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(now.ok, true);
+  assert.equal(now.runId, 'run-new-now');
+  assert.equal(starts[0]!.runId, 'run-new-now');
+
+  const entry = seedDraftRun(manager, 'claude-code');
+  (entry as { endedAt?: string }).endedAt = new Date().toISOString();
+  const queued = await manager.interject({
+    clientId: 'prealloc-queue',
+    sessionId: null,
+    runId: 'draft-run',
+    newRunId: 'run-new-queue',
+    cwd: stateDir,
+    text: 'queued',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(queued.ok, true);
+  assert.equal(queued.runId, 'run-new-queue');
+  assert.equal(starts[1]!.runId, 'run-new-queue');
+});
+
+test('an interject for an idle session never steers another session run named by runId', async () => {
+  const { manager, starts } = queueReleaseFixture();
+  let steered = false;
+  const other = {
+    handle: {
+      steer: () => {
+        steered = true;
+        return 'bad';
+      },
+      abort: () => {},
+    },
+    runId: 'run-other',
+    sessionId: 'session-other',
+    backend: 'claude-code',
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    turnUuid: 'turn-other',
+    clock: startTurnClock(Date.now()),
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Map(),
+  };
+  const privateState = manager as unknown as {
+    runs: Map<string, unknown>;
+    runBySession: Map<string, string>;
+  };
+  privateState.runs.set('run-other', other);
+  privateState.runBySession.set('session-other', 'run-other');
+
+  const result = await manager.interject({
+    clientId: 'cross-session',
+    sessionId: 'session-a',
+    runId: 'run-other',
+    cwd: stateDir,
+    text: 'hello',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(steered, false);
+  assert.equal(result.ok, true);
+  assert.notEqual(result.runId, 'run-other');
+  assert.equal(starts.length, 1);
+  assert.equal(starts[0]!.sessionId, 'session-a');
+  assert.equal(starts[0]!.runId, result.runId);
+});
 
 test('a draft queue released without a session id keeps the runtime it was queued on', async () => {
   const { manager, starts } = queueReleaseFixture();
@@ -2058,4 +2143,141 @@ test('a queued draft keeps its runtime across a queue reload', async () => {
     }
   ).queues.get('d:draft-run');
   assert.equal(restored?.items.find((entry) => entry.id === 'persisted-draft')?.backend, 'codex');
+});
+
+function activityFixture() {
+  const events: Array<{ sessionId: string; activity: unknown }> = [];
+  const manager = new RunManager(
+    {
+      broadcast: () => {},
+      onSessionChanged: () => {},
+      onSessionActivity: (sessionId: string, activity: unknown) => events.push({ sessionId, activity }),
+    } as never,
+    noHarness,
+    promptStore,
+  );
+  let liveTasks = 0;
+  const entry = {
+    handle: {
+      abort: () => {},
+      interrupt: () => {},
+      steer: () => null,
+      answerPermission: () => true,
+      tasks: { liveCount: () => liveTasks, snapshot: () => [] },
+    },
+    runId: 'run-activity',
+    sessionId: 'session-activity',
+    backend: 'claude-code',
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    turnUuid: 'turn-activity',
+    clock: startTurnClock(Date.now()),
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Map(),
+  };
+  const runs = (manager as unknown as { runs: Map<string, unknown> }).runs;
+  runs.set(entry.runId, entry);
+  (manager as unknown as { runBySession: Map<string, string> }).runBySession.set(entry.sessionId, entry.runId);
+  const emit = (message: unknown) =>
+    (manager as unknown as { emit: (entry: unknown, message: unknown) => void }).emit(entry, message);
+  return {
+    manager,
+    entry,
+    events,
+    emit,
+    setLiveTasks: (count: number) => {
+      liveTasks = count;
+    },
+  };
+}
+
+test('a run publishes its current step, waiting states, and a final clear', () => {
+  const fixture = activityFixture();
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), { kind: 'waiting', reason: 'model' });
+  fixture.emit({
+    type: 'block_started',
+    runId: 'run-activity',
+    itemId: 'item-1',
+    blockId: 'b1',
+    block: { kind: 'tool', id: 'b1', name: 'Read', input: { file_path: '/a' }, running: true },
+  });
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), {
+    kind: 'tool',
+    name: 'Read',
+    input: { file_path: '/a' },
+  });
+  assert.deepEqual(fixture.events.at(-1), {
+    sessionId: 'session-activity',
+    activity: { kind: 'tool', name: 'Read', input: { file_path: '/a' } },
+  });
+
+  fixture.emit({
+    type: 'permission_request',
+    runId: 'run-activity',
+    requestId: 'p1',
+    backend: 'claude-code',
+    toolName: 'Bash',
+    toolUseId: null,
+    input: {},
+  });
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), { kind: 'waiting', reason: 'user' });
+  fixture.manager.answerPermission('p1', true, false);
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), {
+    kind: 'tool',
+    name: 'Read',
+    input: { file_path: '/a' },
+  });
+
+  fixture.emit({
+    type: 'tool_result',
+    runId: 'run-activity',
+    itemId: 'item-1',
+    blockId: 'b1',
+    result: 'ok',
+    isError: false,
+  });
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), { kind: 'waiting', reason: 'model' });
+
+  fixture.setLiveTasks(1);
+  fixture.emit({ type: 'turn_pause', runId: 'run-activity', sessionId: 'session-activity', backgroundTasks: 1 });
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), {
+    kind: 'waiting',
+    reason: 'background',
+  });
+  fixture.setLiveTasks(0);
+  fixture.emit({ type: 'background_tasks', runId: 'run-activity', sessionId: 'session-activity', tasks: [] });
+  assert.deepEqual(fixture.manager.sessionActivity('session-activity'), { kind: 'waiting', reason: 'resume' });
+
+  fixture.emit({ type: 'turn_end', runId: 'run-activity', sessionId: 'session-activity' });
+  assert.equal(fixture.manager.sessionActivity('session-activity'), null);
+  assert.deepEqual(fixture.events.at(-1), { sessionId: 'session-activity', activity: null });
+  fixture.manager.shutdown();
+});
+
+test('adopting a new session id clears the old session activity and announces the new one', () => {
+  const fixture = activityFixture();
+  fixture.emit({
+    type: 'block_started',
+    runId: 'run-activity',
+    itemId: 'item-1',
+    blockId: 'b1',
+    block: { kind: 'tool', id: 'b1', name: 'Read', input: { file_path: '/a' }, running: true },
+  });
+  fixture.emit({ type: 'session_started', runId: 'run-activity', sessionId: 'session-next' });
+  assert.equal(fixture.manager.sessionActivity('session-activity'), null);
+  assert.deepEqual(fixture.manager.sessionActivity('session-next'), {
+    kind: 'tool',
+    name: 'Read',
+    input: { file_path: '/a' },
+  });
+  assert.deepEqual(fixture.events.slice(-2), [
+    { sessionId: 'session-activity', activity: null },
+    { sessionId: 'session-next', activity: { kind: 'tool', name: 'Read', input: { file_path: '/a' } } },
+  ]);
+  fixture.manager.shutdown();
 });

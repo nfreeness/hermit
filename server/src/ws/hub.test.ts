@@ -324,3 +324,385 @@ test('queue_send_now forwards the failure detail', async () => {
   // The client can offer the session-scoped repair action from this frame.
   assert.equal(error?.sessionId, 'live');
 });
+
+function syncHarness(
+  options: { sessionForRun?: (runId: string) => string | null; liveSnapshots?: (sessionId: string) => unknown[] } = {},
+) {
+  const clients = new Map<unknown, Record<string, unknown>>();
+  const runManager = {
+    sessionCwd: () => null,
+    sessionBackend: () => null,
+    isRunning: () => false,
+    isWorking: () => false,
+    snapshots: () => [],
+    liveSnapshots: options.liveSnapshots ?? (() => []),
+    sessionForRun: options.sessionForRun ?? (() => null),
+    pendingApprovals: () => [],
+    pendingQuestions: () => [],
+    allQueues: () => [],
+    start: (input: Record<string, unknown>) => ({ ok: true, runId: input.runId }),
+    interject: (_input: Record<string, unknown>): Record<string, unknown> => ({ ok: true, itemId: 'item-1' }),
+    queueSendNow: async (): Promise<Record<string, unknown>> => ({ ok: true }),
+  };
+  const transcript = {
+    getSession: () => null,
+    knownProjectPaths: () => new Set([projectDir]),
+  };
+  const hub = new Hub(runManager as never, transcript as never, promptStore);
+  (hub as unknown as { clients: Map<unknown, unknown> }).clients = clients as never;
+  let counter = 0;
+  const addClient = () => {
+    const { ws, sent } = fakeSocket();
+    counter += 1;
+    const record = openConnection({
+      kind: 'chat',
+      deviceId: `dev-sync-${counter}`,
+      address: '127.0.0.1',
+      local: true,
+      userAgent: null,
+    });
+    clients.set(ws, { lastSeen: Date.now(), record, viewingOnly: false, ownedRuns: new Set() });
+    const deliver = (message: unknown) =>
+      (hub as unknown as { onMessage: (ws: unknown, message: unknown) => Promise<void> }).onMessage(ws, message);
+    return { ws, sent, deliver, record };
+  };
+  return { hub, addClient, runManager };
+}
+
+test('a viewingOnly client receives only its viewed session and global frames', async () => {
+  const snapshot = {
+    runId: 'run-a',
+    sessionId: 'session-a',
+    cwd: projectDir,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    status: 'running',
+    events: [],
+    seq: 3,
+  };
+  const { hub, addClient } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-a' ? 'session-a' : 'session-b'),
+    liveSnapshots: (sessionId) => (sessionId === 'session-a' ? [snapshot] : []),
+  });
+  const oldClient = addClient();
+  const viewerA = addClient();
+  const viewerB = addClient();
+  await oldClient.deliver({ type: 'client_state', visible: true, sessionId: 'session-a' });
+  await viewerA.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  await viewerA.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  await viewerB.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: true });
+  // Opening a session with a live run catches the page up once.
+  assert.equal(viewerA.sent.filter((message) => message.type === 'run_snapshot').length, 1);
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'run_snapshot'),
+    false,
+  );
+
+  const delta = {
+    type: 'block_delta',
+    runId: 'run-a',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'stream',
+  };
+  hub.broadcast(delta as never);
+  assert.equal(
+    oldClient.sent.some((message) => message.type === 'block_delta'),
+    true,
+  );
+  assert.equal(
+    viewerA.sent.some((message) => message.type === 'block_delta'),
+    true,
+  );
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'block_delta'),
+    false,
+  );
+
+  hub.broadcast({ type: 'goal_update', sessionId: 'session-b', goal: null });
+  assert.equal(
+    viewerA.sent.some((message) => message.type === 'goal_update'),
+    false,
+  );
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'goal_update'),
+    true,
+  );
+
+  hub.broadcast({ type: 'turn_end', runId: 'run-a', sessionId: 'session-a' });
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'turn_end'),
+    true,
+  );
+  assert.equal(
+    oldClient.sent.some((message) => message.type === 'turn_end'),
+    true,
+  );
+
+  // Switching to the session with a live run catches the page up once.
+  await viewerB.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  const snapshots = viewerB.sent.filter((message) => message.type === 'run_snapshot');
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(snapshots[0]!.runs, [snapshot]);
+  assert.equal(viewerA.sent.filter((message) => message.type === 'run_snapshot').length, 1);
+  // Repeating the same state sends no second snapshot.
+  await viewerB.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  assert.equal(viewerB.sent.filter((message) => message.type === 'run_snapshot').length, 1);
+});
+
+test('a draft run streams to the connection that started it before the session exists', async () => {
+  const { hub, addClient, runManager } = syncHarness();
+  const creator = addClient();
+  const bystander = addClient();
+  await creator.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  await bystander.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  runManager.start = (input: Record<string, unknown>) => {
+    hub.broadcast({
+      type: 'user_item',
+      runId: String(input.runId),
+      item: {
+        kind: 'user',
+        id: 'turn-1',
+        turnId: 'turn-1',
+        text: 'hi',
+        timestamp: '2026-01-01T00:00:00.000Z',
+      },
+    } as never);
+    return { ok: true, runId: input.runId };
+  };
+  await creator.deliver({
+    type: 'run',
+    runId: 'run-draft',
+    sessionId: null,
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'default',
+  });
+  assert.equal(
+    creator.sent.some((message) => message.type === 'user_item'),
+    true,
+  );
+  assert.equal(
+    bystander.sent.some((message) => message.type === 'user_item'),
+    false,
+  );
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(creator.ws);
+  assert.equal(record?.ownedRuns.has('run-draft'), true);
+});
+
+test('a rejected interject does not claim another run for the connection', async () => {
+  const { hub, addClient, runManager } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-b' ? 'session-b' : null),
+  });
+  runManager.interject = () => ({ ok: false, error: 'bad steer', code: 'queue_missing' });
+  const viewerA = addClient();
+  const viewerB = addClient();
+  await viewerA.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  await viewerB.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: true });
+  await viewerA.deliver({
+    type: 'interject',
+    clientId: 'client-a',
+    sessionId: null,
+    cwd: projectDir,
+    runId: 'run-b',
+    text: 'more',
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(viewerA.ws);
+  assert.equal(record?.ownedRuns.has('run-b'), false);
+
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-b',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'secret',
+  } as never);
+  assert.equal(
+    viewerA.sent.some((message) => message.type === 'block_delta'),
+    false,
+  );
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'block_delta'),
+    true,
+  );
+});
+
+test('a successful interject claims the run it actually hit, not the requested id', async () => {
+  const { hub, addClient, runManager } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-b' ? 'session-b' : 'session-a'),
+  });
+  runManager.interject = () => ({ ok: true, itemId: 'item-1', runId: 'run-a' });
+  const viewerA = addClient();
+  const viewerB = addClient();
+  await viewerA.deliver({ type: 'client_state', visible: true, sessionId: 'session-a', viewingOnly: true });
+  await viewerB.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: true });
+  await viewerA.deliver({
+    type: 'interject',
+    clientId: 'client-a',
+    sessionId: null,
+    cwd: projectDir,
+    runId: 'run-b',
+    text: 'more',
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(viewerA.ws);
+  assert.equal(record?.ownedRuns.has('run-a'), true);
+  assert.equal(record?.ownedRuns.has('run-b'), false);
+  assert.equal(record?.ownedRuns.size, 1);
+
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-b',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'other',
+  } as never);
+  assert.equal(
+    viewerA.sent.some((message) => message.type === 'block_delta'),
+    false,
+  );
+  assert.equal(
+    viewerB.sent.some((message) => message.type === 'block_delta'),
+    true,
+  );
+
+  await viewerA.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: true });
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-a',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'owned',
+  } as never);
+  assert.equal(
+    viewerA.sent.some((message) => message.type === 'block_delta' && message.text === 'owned'),
+    true,
+  );
+});
+
+test('a draft interject that starts a run streams its first frame to the sender', async () => {
+  const { hub, addClient, runManager } = syncHarness();
+  const creator = addClient();
+  const bystander = addClient();
+  await creator.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  await bystander.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  let startedRunId = '';
+  runManager.interject = (input: Record<string, unknown>) => {
+    startedRunId = String(input.newRunId);
+    hub.broadcast({
+      type: 'user_item',
+      runId: startedRunId,
+      item: {
+        kind: 'user',
+        id: 'turn-draft',
+        turnId: 'turn-draft',
+        text: 'more',
+        timestamp: '2026-01-01T00:00:00.000Z',
+      },
+    } as never);
+    return { ok: true, itemId: 'item-draft', runId: startedRunId };
+  };
+  await creator.deliver({
+    type: 'interject',
+    clientId: 'client-draft',
+    sessionId: null,
+    cwd: projectDir,
+    runId: 'run-old-draft',
+    text: 'more',
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.notEqual(startedRunId, '');
+  assert.equal(
+    creator.sent.some((message) => message.type === 'user_item' && message.runId === startedRunId),
+    true,
+  );
+  assert.equal(
+    bystander.sent.some((message) => message.type === 'user_item'),
+    false,
+  );
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(creator.ws);
+  assert.equal(record?.ownedRuns.has(startedRunId), true);
+  assert.equal(record?.ownedRuns.has('run-old-draft'), false);
+  assert.equal(record?.ownedRuns.size, 1);
+});
+
+test('a queued draft interject keeps its reservation when another item starts first', async () => {
+  const { hub, addClient, runManager } = syncHarness();
+  const creator = addClient();
+  await creator.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  let reserved = '';
+  runManager.interject = (input: Record<string, unknown>) => {
+    reserved = String(input.newRunId);
+    // A queue submission can synchronously dispatch an earlier queued item.
+    return { ok: true, itemId: 'item-2', runId: 'run-earlier' };
+  };
+  await creator.deliver({
+    type: 'interject',
+    clientId: 'client-draft-queue',
+    sessionId: null,
+    cwd: projectDir,
+    runId: 'run-old-draft',
+    text: 'queued',
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(creator.ws);
+  assert.equal(reserved !== '', true);
+  assert.equal(record?.ownedRuns.has(reserved), true);
+  assert.equal(record?.ownedRuns.has('run-earlier'), false);
+});
+
+test('queue send now claims the run it started for the connection', async () => {
+  const { hub, addClient, runManager } = syncHarness();
+  const sender = addClient();
+  await sender.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  runManager.queueSendNow = async () => ({ ok: true, runId: 'run-released' });
+  await sender.deliver({ type: 'queue_send_now', sessionId: null, runId: 'run-old-draft', itemId: 'item-2' });
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(sender.ws);
+  assert.equal(record?.ownedRuns.has('run-released'), true);
+});
+
+test('session activity updates are throttled, deduped, and flush terminal states', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { hub, addClient } = syncHarness();
+  const client = addClient();
+  const frames = () =>
+    client.sent.filter((message) => message.type === 'session_activity' && message.sessionId === 'session-a');
+  hub.notifySessionActivity('session-a', { kind: 'tool', name: 'Bash', input: { command: 'ls' } });
+  assert.equal(frames().length, 1, 'the first activity is sent immediately');
+
+  hub.notifySessionActivity('session-a', { kind: 'reply', text: 'a' });
+  hub.notifySessionActivity('session-a', { kind: 'reply', text: 'b' });
+  assert.equal(frames().length, 1, 'streamed updates wait for the throttle window');
+  t.mock.timers.tick(1_200);
+  assert.equal(frames().length, 2);
+  assert.deepEqual((frames().at(-1) as { activity: unknown }).activity, { kind: 'reply', text: 'b' });
+
+  hub.notifySessionActivity('session-a', { kind: 'reply', text: 'b' });
+  t.mock.timers.tick(1_200);
+  assert.equal(frames().length, 2, 'an unchanged activity is dropped');
+
+  hub.notifySessionActivity('session-a', { kind: 'reply', text: 'c' });
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'user' });
+  assert.equal(frames().length, 3, 'waiting for the user flushes immediately');
+  assert.deepEqual((frames().at(-1) as { activity: unknown }).activity, { kind: 'waiting', reason: 'user' });
+  t.mock.timers.tick(1_200);
+  assert.equal(frames().length, 3, 'the immediate frame cancels the pending stream');
+
+  hub.notifySessionActivity('session-a', null);
+  assert.equal(frames().length, 4);
+  assert.equal((frames().at(-1) as { activity: unknown }).activity, null);
+
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'model' });
+  assert.equal(frames().length, 5, 'a new run after the null starts fresh');
+  const timers = (hub as unknown as { activityTimers: Map<string, unknown> }).activityTimers;
+  hub.close();
+  assert.equal(timers.size, 0, 'closing the hub clears pending activity timers');
+});

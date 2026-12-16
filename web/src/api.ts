@@ -34,6 +34,7 @@ import type {
   Preferences,
   PluginDetailView,
   ProjectInfo,
+  SessionChanges,
   SessionDetail,
   SessionDetailDelta,
   SessionSearchResponse,
@@ -238,6 +239,8 @@ interface CachedResult<T> {
   etag: string | null;
   /** Read-model progress at the moment this body was produced. */
   index: IndexHeader | null;
+  /** Sessions revision this body was produced against, when the server sent it. */
+  revision: number | null;
 }
 
 /**
@@ -274,12 +277,37 @@ async function requestCached<T>(path: string, etag: string | null, signal?: Abor
   if (etag) headers.set('If-None-Match', etag);
   const response = await fetch(path, { headers, signal });
   const index = parseIndexHeader(response.headers.get('x-hermit-index'));
-  if (response.status === 304) return { data: null, etag, index };
+  const revision = parseRevisionHeader(response.headers.get('x-hermit-sessions-revision'));
+  if (response.status === 304) return { data: null, etag, index, revision };
   if (!response.ok) await parseError(response);
   return {
     data: (await response.json()) as T,
     etag: response.headers.get('etag'),
     index,
+    revision,
+  };
+}
+
+function parseRevisionHeader(value: string | null): number | null {
+  if (!value) return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+async function requestWithIndexInit<T>(
+  path: string,
+  init?: RequestInit,
+): Promise<{ data: T; index: IndexHeader | null }> {
+  const token = getToken();
+  const headers = new Headers(init?.headers);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  if (init?.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+  headers.set('X-Hermit-Client', clientId);
+  const response = await fetch(path, { ...init, headers });
+  if (!response.ok) await parseError(response);
+  return {
+    data: (await response.json()) as T,
+    index: parseIndexHeader(response.headers.get('x-hermit-index')),
   };
 }
 
@@ -287,15 +315,7 @@ async function requestWithIndex<T>(
   path: string,
   signal?: AbortSignal,
 ): Promise<{ data: T; index: IndexHeader | null }> {
-  const token = getToken();
-  const headers = new Headers();
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  const response = await fetch(path, { headers, signal });
-  if (!response.ok) await parseError(response);
-  return {
-    data: (await response.json()) as T,
-    index: parseIndexHeader(response.headers.get('x-hermit-index')),
-  };
+  return requestWithIndexInit<T>(path, { signal });
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
@@ -449,10 +469,17 @@ export const api = {
   /** Small enough to always transfer, but usually unchanged: `etag` yields a 304. */
   sessions: (etag: string | null = null, projectId?: string, signal?: AbortSignal) =>
     requestCached<SessionSummary[]>(
-      projectId ? `/api/sessions?projectId=${encodeURIComponent(projectId)}` : '/api/sessions',
+      projectId ? `/api/sessions?projectId=${encodeURIComponent(projectId)}&compact=1` : '/api/sessions?compact=1',
       etag,
       signal,
     ),
+  /** Sidebar summaries for just the ids a broadcast named, with the revision. */
+  sessionChanges: (ids: string[], signal?: AbortSignal) =>
+    requestWithIndexInit<SessionChanges>('/api/sessions/changes', {
+      method: 'POST',
+      body: JSON.stringify({ ids }),
+      signal,
+    }),
   session: (id: string, etag: string | null = null, signal?: AbortSignal) =>
     requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal),
   /**

@@ -10,6 +10,7 @@ import type {
   Item,
   LoweredInput,
   LowerInputRequest,
+  PendingPermission,
   PendingQuestion,
   PermissionMode,
   QueuedMessage,
@@ -17,6 +18,7 @@ import type {
   RunSnapshot,
   ServerErrorCode,
   ServerMsg,
+  SessionActivity,
   TaskOutput,
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
@@ -53,6 +55,13 @@ import {
   supportsFeature,
 } from './registry.js';
 import { localCommandName, lowerComposerInput } from './input.js';
+import {
+  applyStepEvent,
+  createRunStepState,
+  currentStepActivity,
+  sameSessionActivity,
+  type RunStepState,
+} from './run-activity.js';
 
 // Kept on this module because the release policy has always been part of the
 // run manager's public surface; the pure rules live in `mode-policy.ts`.
@@ -79,6 +88,12 @@ interface QueuedPromptMessage extends QueuedMessage {
    * A session id, when there is one, still wins.
    */
   backend?: AgentBackend;
+  /**
+   * Draft only: id preallocated by the connection that submitted this item,
+   * kept until the item starts a run so the originating connection owns the
+   * new run's frames even when the release happens later.
+   */
+  newRunId?: string;
 }
 
 interface StartRunInput {
@@ -131,6 +146,12 @@ interface StartRunInput {
 interface RunManagerCallbacks {
   broadcast: (message: ServerMsg) => void;
   onSessionChanged: (ids: string[]) => void;
+  /**
+   * A live run's lightweight current-step summary changed (`null` when the
+   * run ended). The hub coalesces and broadcasts it to every window so a
+   * background session still shows what it is doing without streaming items.
+   */
+  onSessionActivity?: (sessionId: string, activity: SessionActivity | null) => void;
   /**
    * A turn ended. Runs before the session refresh so a listener that writes
    * application state (the unread mark) is visible to the list the client
@@ -258,6 +279,12 @@ interface InterjectInput {
   /** Draft only, when no RunEntry survives to inherit the binding from. */
   systemPromptId?: string;
   mode: 'now' | 'queue';
+  /**
+   * Draft only: id preallocated by the connection so it owns the run before
+   * the first frame is sent. When the message queues instead of starting now,
+   * the item keeps it and the connection keeps ownership until release.
+   */
+  newRunId?: string;
   /** The key that sent it; a queued message keeps this until it runs. */
   deviceId?: string | null;
 }
@@ -318,7 +345,7 @@ interface RunEntry {
   tasks?: BackgroundTaskInfo[];
   approvals: Map<string, ApprovalRequest>;
   questions: Map<string, PendingQuestion>;
-  permissions: Set<string>;
+  permissions: Map<string, PendingPermission>;
   permissionMode?: PermissionMode;
   /** While in plan, the mode the plan is layered on. */
   planBaseMode?: PermissionMode | null;
@@ -336,6 +363,15 @@ interface RunEntry {
    * open (and keeps the process), yet it is not working: the prompt is free.
    */
   paused: boolean;
+  aborted?: boolean;
+  /** Latest context usage reported by this run; snapshot catch-up for `context_update`. */
+  context?: ContextUsage;
+  /** Small projection of the current turn's newest concrete step. */
+  activityState: RunStepState;
+  /** Session the last published activity belongs to; may change on `/clear`. */
+  activitySessionId?: string;
+  /** Last activity announced to the hub, for dedupe. */
+  publishedActivity?: SessionActivity | null;
   costUsd?: number;
   durationMs?: number;
   error?: string;
@@ -510,7 +546,8 @@ export class RunManager {
         queues.push({
           sessionId: entry.sessionId,
           ...(entry.sessionId ? {} : entry.runId ? { runId: entry.runId } : {}),
-          items: entry.items,
+          // The connection-owned reservation does not survive a restart.
+          items: entry.items.map(({ newRunId: _newRunId, ...item }) => item),
           paused: entry.paused,
         });
       }
@@ -552,7 +589,8 @@ export class RunManager {
       sessionId,
       ...(sessionId ? {} : runId ? { runId } : {}),
       items: entry.items.map(
-        ({ deviceId: _deviceId, prompt: _prompt, parts: _parts, backend: _backend, ...item }) => item,
+        ({ deviceId: _deviceId, prompt: _prompt, parts: _parts, backend: _backend, newRunId: _newRunId, ...item }) =>
+          item,
       ),
       paused: entry.paused,
     };
@@ -579,7 +617,9 @@ export class RunManager {
     if (sessionId) activeId = this.runBySession.get(sessionId);
     if (!activeId && runId) {
       const candidate = this.runs.get(runId);
-      if (candidate && !candidate.endedAt) activeId = runId;
+      // The client-supplied run id is only a fallback for the same session
+      // (or the same draft); it must never steer a run owned by another one.
+      if (candidate && !candidate.endedAt && candidate.sessionId === sessionId) activeId = runId;
     }
     if (!activeId) return null;
     const entry = this.runs.get(activeId);
@@ -781,6 +821,8 @@ export class RunManager {
   }
 
   private startQueued(input: {
+    /** Preallocated when the caller already owns the run before it starts. */
+    runId?: string;
     sessionId: string | null;
     /** Draft only: the runtime the queued turn was headed for. */
     backend?: AgentBackend;
@@ -805,7 +847,7 @@ export class RunManager {
       const image = attachmentById(id);
       if (image) images.push(image);
     }
-    const runId = randomUUID();
+    const runId = input.runId ?? randomUUID();
     const result = this.start({
       runId,
       sessionId: input.sessionId,
@@ -961,6 +1003,7 @@ export class RunManager {
           return { ok: false, error: '正在确认编辑结果，请稍候', code: 'edit_confirming' };
         }
         const started = this.startQueued({
+          ...(input.newRunId ? { runId: input.newRunId } : {}),
           sessionId,
           backend,
           cwd: input.cwd,
@@ -995,13 +1038,14 @@ export class RunManager {
       ...(input.model ? { model: input.model } : {}),
       ...(input.effort !== undefined ? { effort: input.effort } : {}),
       ...(inheritedPrompt ? { prompt: inheritedPrompt } : {}),
+      ...(input.newRunId ? { newRunId: input.newRunId } : {}),
       createdAt: new Date().toISOString(),
       deviceId: input.deviceId ?? null,
     };
     queue.items.push(item);
     this.broadcastQueue(queue);
-    this.dispatchNext(sessionId, input.runId ?? active?.runId);
-    return { ok: true, itemId: item.id };
+    const startedRunId = this.dispatchNext(sessionId, input.runId ?? active?.runId);
+    return { ok: true, itemId: item.id, ...(startedRunId ? { runId: startedRunId } : {}) };
   }
 
   /**
@@ -1327,24 +1371,25 @@ export class RunManager {
     return sessionId ? this.callbacks.readSessionEffort?.(sessionId) : undefined;
   }
 
-  private dispatchNext(sessionId: string | null, runId?: string | null): void {
+  private dispatchNext(sessionId: string | null, runId?: string | null): string | null {
     const key = this.queueKey(sessionId, runId);
-    if (!key) return;
-    if (sessionId && this.hasPendingEditGate(sessionId)) return;
-    if (sessionId && isExternallyHolding(sessionId)) return;
+    if (!key) return null;
+    if (sessionId && this.hasPendingEditGate(sessionId)) return null;
+    if (sessionId && isExternallyHolding(sessionId)) return null;
     // A side question can start after `turn_end` released the session but
     // before this timer runs; starting now would put two Claude processes on
     // the same transcript. The queue stays put and the side-question owner
     // flushes it when that writer is done.
-    if (sessionId && this.callbacks.isSessionBusy?.(sessionId)) return;
+    if (sessionId && this.callbacks.isSessionBusy?.(sessionId)) return null;
     const queue = this.queues.get(key);
-    if (!queue || queue.paused || queue.items.length === 0) return;
-    if (this.activeEntry(sessionId, runId)) return;
+    if (!queue || queue.paused || queue.items.length === 0) return null;
+    if (this.activeEntry(sessionId, runId)) return null;
     const item = queue.items.shift()!;
     this.broadcastQueue(queue);
     const target = item.sessionId ?? sessionId;
     const storedEffort = this.storedEffort(target);
     const result = this.startQueued({
+      ...(item.newRunId ? { runId: item.newRunId } : {}),
       sessionId: target,
       ...(item.backend ? { backend: item.backend } : {}),
       cwd: item.cwd,
@@ -1372,7 +1417,9 @@ export class RunManager {
         detail: result.error,
         ...(target ? { sessionId: target } : {}),
       });
+      return null;
     }
+    return result.runId;
   }
 
   queueEdit(sessionId: string | null, runId: string | null, itemId: string, text: string): boolean {
@@ -1401,7 +1448,7 @@ export class RunManager {
     sessionId: string | null,
     runId: string | null,
     itemId?: string,
-  ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
+  ): Promise<{ ok: true; runId?: string } | { ok: false; error: string; code: ServerErrorCode }> {
     const sid = this.resolveSession(sessionId, runId);
     // Keep the item in the queue: the transcript is still being confirmed.
     if (sid && this.hasPendingEditGate(sid)) {
@@ -1487,12 +1534,13 @@ export class RunManager {
           },
         });
         this.broadcastQueue(queue);
-        return { ok: true };
+        return { ok: true, runId: active.runId };
       }
       queue.items.splice(index, 1);
       const target = item.sessionId ?? sid;
       const storedEffort = this.storedEffort(target);
       const started = this.startQueued({
+        ...(item.newRunId ? { runId: item.newRunId } : {}),
         sessionId: target,
         ...(item.backend ? { backend: item.backend } : {}),
         cwd: item.cwd,
@@ -1515,11 +1563,11 @@ export class RunManager {
         return { ...started, code: started.code ?? 'queue_start_failed' };
       }
       this.broadcastQueue(queue);
-      return { ok: true };
+      return { ok: true, runId: started.runId };
     }
     this.broadcastQueue(queue);
-    this.dispatchNext(sid, runId);
-    return { ok: true };
+    const startedRunId = this.dispatchNext(sid, runId);
+    return { ok: true, ...(startedRunId ? { runId: startedRunId } : {}) };
   }
 
   queueResume(sessionId: string | null, runId: string | null): boolean {
@@ -1860,9 +1908,10 @@ export class RunManager {
       paused: false,
       events: [],
       seq: 0,
+      activityState: createRunStepState(),
       approvals: new Map(),
       questions: new Map(),
-      permissions: new Set(),
+      permissions: new Map(),
       permissionMode: launchMode,
       planBaseMode: launchBase,
       bypassAvailable,
@@ -1935,6 +1984,7 @@ export class RunManager {
       emit: (message) => this.emit(entry, message),
       onSession: (sessionId) => {
         this.adoptSession(entry, sessionId);
+        this.syncSessionActivity(entry);
         this.callbacks.onSessionChanged([sessionId]);
       },
       onProcessExit: () => this.handleProcessExit(entry),
@@ -1957,6 +2007,7 @@ export class RunManager {
         );
       },
       onContext: (sessionId, usage) => {
+        entry.context = usage;
         void setSessionContext(sessionId, usage).catch((error) => {
           console.warn('[state] 保存上下文用量失败', error);
         });
@@ -2059,8 +2110,10 @@ export class RunManager {
         entry.events.splice(0, 1000);
       }
     }
+    applyStepEvent(this.ensureStepState(entry), message);
     this.track(entry, message);
     this.callbacks.broadcast(message);
+    this.syncSessionActivity(entry);
     if (message.type === 'turn_end') {
       markRunEnded(entry.runId);
       const { sessionId, runId } = entry;
@@ -2090,6 +2143,56 @@ export class RunManager {
     if (sameGoalLifecycle(current, recorded)) return;
     this.sessionGoals.set(sessionId, recorded);
     this.emit(entry, { type: 'goal_update', sessionId, goal: recorded });
+  }
+
+  /** Current lightweight activity of a live Hermit run, for list merges. */
+  sessionActivity(sessionId: string): SessionActivity | null {
+    const runId = this.runBySession.get(sessionId);
+    const entry = runId ? this.runs.get(runId) : undefined;
+    if (!entry || entry.endedAt) return null;
+    return this.currentActivity(entry);
+  }
+
+  private ensureStepState(entry: RunEntry): RunStepState {
+    if (!entry.activityState) entry.activityState = createRunStepState();
+    return entry.activityState;
+  }
+
+  private currentActivity(entry: RunEntry): SessionActivity {
+    if (entry.paused) {
+      return {
+        kind: 'waiting',
+        reason: this.liveTaskCount(entry) > 0 ? 'background' : 'resume',
+      };
+    }
+    if (entry.permissions.size > 0 || entry.questions.size > 0 || entry.approvals.size > 0) {
+      return { kind: 'waiting', reason: 'user' };
+    }
+    return currentStepActivity(this.ensureStepState(entry)) ?? { kind: 'waiting', reason: 'model' };
+  }
+
+  /**
+   * Publish the run's lightweight activity only when it actually changed. The
+   * hub coalesces bursts; the manager dedupes so a token stream does not call
+   * the hub on every delta.
+   */
+  private syncSessionActivity(entry: RunEntry): void {
+    const sessionId = entry.sessionId;
+    if (entry.activitySessionId && entry.activitySessionId !== sessionId) {
+      const previous = entry.activitySessionId;
+      const previousActivity = entry.publishedActivity;
+      entry.activitySessionId = undefined;
+      entry.publishedActivity = undefined;
+      if (previousActivity !== null && previousActivity !== undefined) {
+        this.callbacks.onSessionActivity?.(previous, null);
+      }
+    }
+    if (!sessionId) return;
+    const next = entry.endedAt ? null : this.currentActivity(entry);
+    if (entry.activitySessionId === sessionId && sameSessionActivity(entry.publishedActivity, next)) return;
+    entry.activitySessionId = sessionId;
+    entry.publishedActivity = next;
+    this.callbacks.onSessionActivity?.(sessionId, next);
   }
 
   private track(entry: RunEntry, message: ServerMsg): void {
@@ -2160,7 +2263,19 @@ export class RunManager {
         entry.questions.delete(message.requestId);
         break;
       case 'permission_request':
-        entry.permissions.add(message.requestId);
+        entry.permissions.set(message.requestId, {
+          requestId: message.requestId,
+          runId: entry.runId,
+          backend: message.backend ?? entry.backend,
+          toolName: message.toolName,
+          toolUseId: message.toolUseId,
+          input: message.input,
+          ...(message.title ? { title: message.title } : {}),
+          ...(message.description ? { description: message.description } : {}),
+          ...(message.canPersistAllow === false ? { canPersistAllow: false } : {}),
+          ...(message.decisionReason ? { decisionReason: message.decisionReason } : {}),
+          ...(message.persistScope ? { persistScope: message.persistScope } : {}),
+        });
         this.runLog(entry).info('permission_requested', {
           requestId: message.requestId,
           toolName: message.toolName,
@@ -2175,6 +2290,7 @@ export class RunManager {
         settleTurnClock(entry.clock, Date.now());
         message.turnActiveMs = entry.clock.activeMs;
         entry.paused = true;
+        entry.aborted = message.aborted === true;
         break;
       case 'user_item':
         // A message joins the running turn or opens the next one; either way
@@ -2220,6 +2336,7 @@ export class RunManager {
         if (message.durationMs === undefined) message.durationMs = entry.clock.activeMs;
         entry.status = 'idle';
         entry.paused = false;
+        entry.aborted = message.aborted === true;
         entry.endedAt = new Date().toISOString();
         entry.costUsd = message.costUsd;
         entry.durationMs = message.durationMs;
@@ -2585,7 +2702,10 @@ export class RunManager {
     for (const entry of this.runs.values()) {
       if (!entry.permissions.has(requestId)) continue;
       const ok = entry.handle.answerPermission(requestId, allow, remember, message);
-      if (ok) entry.permissions.delete(requestId);
+      if (ok) {
+        entry.permissions.delete(requestId);
+        this.syncSessionActivity(entry);
+      }
       this.runLog(entry).info('permission_answered', {
         requestId,
         allow,
@@ -2607,7 +2727,10 @@ export class RunManager {
     for (const entry of this.runs.values()) {
       if (!entry.questions.has(requestId)) continue;
       const ok = entry.handle.answerQuestion(requestId, answers, annotations);
-      if (ok) entry.questions.delete(requestId);
+      if (ok) {
+        entry.questions.delete(requestId);
+        this.syncSessionActivity(entry);
+      }
       this.runLog(entry).info('question_answered', {
         requestId,
         answered: answers ? Object.keys(answers).length : 0,
@@ -2629,7 +2752,10 @@ export class RunManager {
     for (const entry of this.runs.values()) {
       if (!entry.questions.has(requestId)) continue;
       const ok = entry.handle.rejectQuestion(requestId, kind, answers, annotations);
-      if (ok) entry.questions.delete(requestId);
+      if (ok) {
+        entry.questions.delete(requestId);
+        this.syncSessionActivity(entry);
+      }
       this.runLog(entry).info('question_rejected', {
         requestId,
         kind: kind ?? 'plain',
@@ -2686,6 +2812,7 @@ export class RunManager {
         return { ok: false, error: '这个确认请求已失效', code: 'approval_expired' };
       }
       entry.approvals.delete(approvalId);
+      this.syncSessionActivity(entry);
       this.runLog(entry).info('approval_answered', {
         approvalId,
         approved,
@@ -3087,7 +3214,28 @@ export class RunManager {
   }
 
   snapshots(): RunSnapshot[] {
-    return [...this.runs.values()].map((entry) => ({
+    return [...this.runs.values()].map((entry) => this.snapshotOf(entry));
+  }
+
+  /** The live runs of one session, for a client that just started viewing it. */
+  liveSnapshots(sessionId: string): RunSnapshot[] {
+    return [...this.runs.values()]
+      .filter((entry) => !entry.endedAt && entry.sessionId === sessionId)
+      .map((entry) => this.snapshotOf(entry));
+  }
+
+  private snapshotOf(entry: RunEntry): RunSnapshot {
+    const rawTasks = entry.tasks ?? [];
+    const endedAt = entry.endedAt;
+    const tasks =
+      endedAt && rawTasks.some((task) => task.status === 'running')
+        ? rawTasks.map((task) =>
+            task.status === 'running'
+              ? { ...task, status: 'stopped' as const, endedAt: task.endedAt ?? endedAt }
+              : task,
+          )
+        : rawTasks;
+    return {
       runId: entry.runId,
       sessionId: entry.sessionId,
       cwd: entry.cwd,
@@ -3108,10 +3256,18 @@ export class RunManager {
       ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
       ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
       ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
-      ...(entry.editFrom && entry.seedItem ? { seedItems: [entry.seedItem] } : {}),
+      ...(entry.seedItem ? { seedItems: [entry.seedItem] } : {}),
+      tasks,
+      permissions: [...entry.permissions.values()],
+      questions: [...entry.questions.values()],
+      approvals: [...entry.approvals.values()],
+      ...(entry.costUsd !== undefined ? { costUsd: entry.costUsd } : {}),
+      ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
+      ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
+      ...(entry.context ? { context: entry.context } : {}),
       events: entry.events.slice(),
       seq: entry.seq,
-    }));
+    };
   }
 
   pendingApprovals(): ApprovalRequest[] {

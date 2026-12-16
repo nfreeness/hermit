@@ -8003,6 +8003,7 @@ msgstr "Waiting for you to approve the plan in the external session"
 
 #: src/state/runs.ts
 #: src/utils/processActivity.ts
+#: src/utils/tools.ts
 msgid "等待你处理"
 msgstr "Waiting for you"
 
@@ -8011,6 +8012,7 @@ msgid "等待你的操作"
 msgstr "Waiting for you"
 
 #: src/state/runs.ts
+#: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "Waiting on background tasks"
 
@@ -8033,6 +8035,7 @@ msgstr "Show tips while waiting."
 
 #: src/state/runs.ts
 #: src/utils/processActivity.ts
+#: src/utils/tools.ts
 msgid "等待模型响应"
 msgstr "Waiting for the model"
 
@@ -8217,6 +8220,7 @@ msgid "继续"
 msgstr "Resume"
 
 #: src/state/runs.ts
+#: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "Still working"
 

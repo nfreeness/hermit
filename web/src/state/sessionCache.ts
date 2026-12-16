@@ -44,6 +44,16 @@ let listCached = false;
 let lastWriteAt = 0;
 const pendingWrites = new Map<string, { detail: SessionDetail; etag: string | null }>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingList: CachedList | null = null;
+let listTimer: ReturnType<typeof setTimeout> | null = null;
+let lastListWriteAt = 0;
+/**
+ * List writes go through one chain: a newer snapshot must land after an older
+ * one even when the older worker call is still in flight. Each entry carries
+ * the cache epoch so a token change cancels queued writes from the old scope.
+ */
+let listWriteChain: Promise<void> = Promise.resolve();
+let cacheEpoch = 0;
 /** Transcripts past the per-entry limit; they only grow, so stop retrying. */
 const oversized = new Set<string>();
 
@@ -166,10 +176,57 @@ export async function readCachedList(): Promise<CachedList | null> {
   return cached;
 }
 
-export async function writeCachedList(value: CachedList): Promise<void> {
-  if (await dispatch<boolean>({ op: 'writeList', name: databaseName(), value })) {
-    listCached = true;
+function cancelScheduledList(): void {
+  pendingList = null;
+  if (listTimer !== null) {
+    clearTimeout(listTimer);
+    listTimer = null;
   }
+}
+
+function enqueueListWrite(value: CachedList, epoch: number, name: string): Promise<void> {
+  lastListWriteAt = Date.now();
+  const run = async () => {
+    if (epoch !== cacheEpoch) return;
+    if (await dispatch<boolean>({ op: 'writeList', name, value })) {
+      listCached = true;
+    }
+  };
+  listWriteChain = listWriteChain.then(run, run);
+  return listWriteChain;
+}
+
+export function writeCachedList(value: CachedList): Promise<void> {
+  // An immediate write is the newest state the caller has; anything waiting
+  // in the coalescing slot is older and must not land after it.
+  cancelScheduledList();
+  return enqueueListWrite(value, cacheEpoch, databaseName());
+}
+
+/**
+ * Coalesce sidebar rewrites caused by broadcast deltas: writing the whole list
+ * on every change is megabytes of IndexedDB traffic for a row or two of news.
+ */
+export function scheduleCachedList(value: CachedList): void {
+  pendingList = value;
+  if (Date.now() - lastListWriteAt < WRITE_INTERVAL_MS) {
+    listTimer ??= setTimeout(() => {
+      listTimer = null;
+      void flushScheduledList();
+    }, WRITE_INTERVAL_MS);
+    return;
+  }
+  void flushScheduledList();
+}
+
+async function flushScheduledList(): Promise<void> {
+  if (listTimer !== null) {
+    clearTimeout(listTimer);
+    listTimer = null;
+  }
+  const value = pendingList;
+  pendingList = null;
+  if (value) await enqueueListWrite(value, cacheEpoch, databaseName());
 }
 
 export async function readCachedTranscript(id: string): Promise<CachedTranscript | null> {
@@ -250,9 +307,15 @@ async function flushScheduledTranscripts(): Promise<void> {
 if (typeof window !== 'undefined') {
   // Best effort: writes started on `pagehide` may not land, but a tab going to
   // the background is exactly when a phone stops getting turns.
-  window.addEventListener('pagehide', () => void flushScheduledTranscripts());
+  window.addEventListener('pagehide', () => {
+    void flushScheduledTranscripts();
+    void flushScheduledList();
+  });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'hidden') void flushScheduledTranscripts();
+    if (document.visibilityState === 'hidden') {
+      void flushScheduledTranscripts();
+      void flushScheduledList();
+    }
   });
 }
 
@@ -273,8 +336,15 @@ async function clearSessionCache(): Promise<void> {
     clearTimeout(flushTimer);
     flushTimer = null;
   }
+  cacheEpoch += 1;
+  cancelScheduledList();
   lastWriteAt = 0;
-  await dispatch({ op: 'clearScope', prefix: `${DB_PREFIX}.` });
+  lastListWriteAt = 0;
+  // Old-epoch writes skip themselves; the clear runs after the chain so no
+  // write from the previous token can land after it.
+  const clear = () => dispatch({ op: 'clearScope', prefix: `${DB_PREFIX}.` }).then(() => undefined);
+  listWriteChain = listWriteChain.then(clear, clear);
+  await listWriteChain;
 }
 
 // The database name is derived from the key, so a new key already starts from

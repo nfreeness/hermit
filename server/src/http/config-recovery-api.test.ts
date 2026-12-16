@@ -39,6 +39,7 @@ const deps = {
     isRunning: () => false,
     taskSnapshot: () => undefined,
     runStartedAt: () => null,
+    sessionActivity: () => null,
     refreshTasks: async () => null,
   },
   transcript: {

@@ -1,7 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
-import type { ClientMsg, ImageRef, InterruptedRun, PermissionMode, ServerErrorCode, ServerMsg } from '@hermit/protocol';
+import type {
+  ClientMsg,
+  ImageRef,
+  InterruptedRun,
+  PermissionMode,
+  ServerErrorCode,
+  ServerMsg,
+  SessionActivity,
+} from '@hermit/protocol';
 import { isEffortLevel } from '@hermit/protocol';
 import type { RunManager } from '../agent/run-manager.js';
 import { SideQuestionManager } from '../agent/side-question.js';
@@ -30,8 +39,12 @@ import {
 } from '../state/connections.js';
 import { takeInterruptedRuns } from '../state/run-state.js';
 import { errorMessage } from '../coded-error.js';
+import { scopeOfFrame } from './session-scope.js';
+import { sameSessionActivity } from '../agent/run-activity.js';
 
 const HEARTBEAT_MS = 25_000;
+/** Background-step summaries are coalesced per session instead of per token. */
+const ACTIVITY_THROTTLE_MS = 1_200;
 const CLIENT_TIMEOUT_MS = CONNECTION_TIMEOUT_MS;
 const PERMISSION_MODES = new Set<PermissionMode>([
   'default',
@@ -45,6 +58,10 @@ const PERMISSION_MODES = new Set<PermissionMode>([
 interface ClientState {
   lastSeen: number;
   record: ConnectionRecord;
+  /** This connection asked for session-scoped streaming frames. */
+  viewingOnly: boolean;
+  /** Runs this connection started; they keep streaming even after a switch. */
+  ownedRuns: Set<string>;
 }
 
 export class Hub {
@@ -52,6 +69,9 @@ export class Hub {
   private clients = new Map<WebSocket, ClientState>();
   private heartbeat: NodeJS.Timeout;
   private revision = 0;
+  private activityTimers = new Map<string, NodeJS.Timeout>();
+  private activityPending = new Map<string, SessionActivity | null>();
+  private activitySent = new Map<string, SessionActivity>();
   private runManager: RunManager;
   private interrupted: InterruptedRun[];
   private closed = false;
@@ -76,7 +96,18 @@ export class Hub {
 
   broadcast(message: ServerMsg): void {
     const payload = JSON.stringify(message);
-    for (const client of this.clients.keys()) {
+    const scope = scopeOfFrame(message, (runId) => this.runManager.sessionForRun(runId));
+    for (const [client, state] of this.clients) {
+      if (message.type === 'run_removed') {
+        const runId = (message as { runId?: unknown }).runId;
+        if (typeof runId === 'string') state.ownedRuns?.delete(runId);
+      }
+      if (scope && state.viewingOnly) {
+        const viewing = state.record.viewingSessionId;
+        const inSession = scope.sessionId !== null && viewing === scope.sessionId;
+        const ownsRun = scope.runId !== undefined && state.ownedRuns?.has(scope.runId) === true;
+        if (!inSession && !ownsRun) continue;
+      }
       if (client.readyState === WebSocket.OPEN) {
         try {
           client.send(payload);
@@ -85,6 +116,18 @@ export class Hub {
         }
       }
     }
+  }
+
+  private ownRun(ws: WebSocket, runId: string): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    state.ownedRuns ??= new Set();
+    state.ownedRuns.add(runId);
+  }
+
+  /** Current listing revision, shared with `/api/sessions` responses. */
+  currentRevision(): number {
+    return this.revision;
   }
 
   send(client: WebSocket, message: ServerMsg): void {
@@ -111,6 +154,50 @@ export class Hub {
   }
 
   /**
+   * Publish a live run's lightweight activity. Token-by-token text streams
+   * collapse to at most one frame per throttle window per session; terminal
+   * states (user input, background pause, run end) go out immediately so a
+   * card or cleared spinner never waits behind the timer.
+   */
+  notifySessionActivity(sessionId: string, activity: SessionActivity | null): void {
+    if (this.closed) return;
+    this.activityPending.set(sessionId, activity);
+    const immediate = activity === null || activity.kind === 'waiting' || !this.activitySent.has(sessionId);
+    if (immediate) {
+      this.flushSessionActivity(sessionId);
+      return;
+    }
+    if (this.activityTimers.has(sessionId)) return;
+    const timer = setTimeout(() => {
+      this.activityTimers.delete(sessionId);
+      this.flushSessionActivity(sessionId);
+    }, ACTIVITY_THROTTLE_MS);
+    timer.unref?.();
+    this.activityTimers.set(sessionId, timer);
+  }
+
+  private flushSessionActivity(sessionId: string): void {
+    const timer = this.activityTimers.get(sessionId);
+    if (timer) {
+      clearTimeout(timer);
+      this.activityTimers.delete(sessionId);
+    }
+    if (!this.activityPending.has(sessionId)) return;
+    const activity = this.activityPending.get(sessionId) ?? null;
+    this.activityPending.delete(sessionId);
+    const sent = this.activitySent.get(sessionId);
+    if (activity === null) {
+      if (sent === undefined) return;
+      this.activitySent.delete(sessionId);
+      this.broadcast({ type: 'session_activity', sessionId, activity: null });
+      return;
+    }
+    if (sent && sameSessionActivity(sent, activity)) return;
+    this.activitySent.set(sessionId, activity);
+    this.broadcast({ type: 'session_activity', sessionId, activity });
+  }
+
+  /**
    * The directory a session belongs to: the transcript when it exists, then
    * the live run, then Hermit's own origin record. A run-created session can
    * be addressed before the runtime writes anything the transcript read model
@@ -134,6 +221,10 @@ export class Hub {
   close(): void {
     this.closed = true;
     clearInterval(this.heartbeat);
+    for (const timer of this.activityTimers.values()) clearTimeout(timer);
+    this.activityTimers.clear();
+    this.activityPending.clear();
+    this.activitySent.clear();
     this.sideQuestions.close();
     for (const client of [...this.clients.keys()]) {
       this.dropClient(client);
@@ -155,7 +246,7 @@ export class Hub {
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
       close: () => ws.close(1013, 'too many connections'),
     });
-    this.clients.set(ws, { lastSeen: Date.now(), record });
+    this.clients.set(ws, { lastSeen: Date.now(), record, viewingOnly: false, ownedRuns: new Set() });
 
     const hello: ServerMsg = {
       type: 'hello',
@@ -311,13 +402,23 @@ export class Hub {
       case 'client_state': {
         const state = this.clients.get(ws);
         if (!state) return;
+        const previousViewing = state.record.viewingSessionId;
         setConnectionVisible(state.record, message.visible === true);
+        if (typeof message.viewingOnly === 'boolean') state.viewingOnly = message.viewingOnly;
         // Older clients send visibility only; they must not clear the session
         // another part of this page reported.
         if (typeof message.sessionId === 'string' && message.sessionId.length <= 200) {
           setConnectionViewing(state.record, message.sessionId);
         } else if (message.sessionId === null) {
           setConnectionViewing(state.record, null);
+        }
+        // A client opting into scoped frames skipped the stream while it was
+        // elsewhere (or while hidden); catch it up on the live runs of the
+        // session it just opened.
+        const viewing = state.record.viewingSessionId;
+        if (state.viewingOnly && typeof viewing === 'string' && viewing !== previousViewing) {
+          const runs = this.runManager.liveSnapshots(viewing);
+          if (runs.length > 0) this.send(ws, { type: 'run_snapshot', runs });
         }
         return;
       }
@@ -679,10 +780,17 @@ export class Hub {
           ack({ error: '消息不能为空', code: 'message_required' });
           return;
         }
+        const runId = typeof message.runId === 'string' && message.runId ? message.runId : null;
+        // A draft has no session id to match the viewing filter, so its new run
+        // must be owned before the manager can emit its first frame. The id is
+        // only kept when interject reports it as the run it actually started.
+        const newRunId = sessionId ? null : randomUUID();
+        if (newRunId) this.ownRun(ws, newRunId);
         const result = await this.runManager.interject({
           ...(typeof message.clientId === 'string' && message.clientId ? { clientId: message.clientId } : {}),
           sessionId,
-          ...(typeof message.runId === 'string' && message.runId ? { runId: message.runId } : {}),
+          ...(runId ? { runId } : {}),
+          ...(newRunId ? { newRunId } : {}),
           cwd,
           text: message.text,
           ...(Array.isArray(message.parts) && message.parts.length > 0 ? { parts: message.parts } : {}),
@@ -698,17 +806,36 @@ export class Hub {
           deviceId: this.clients.get(ws)?.record.deviceId ?? null,
         });
         if (!result.ok) {
+          if (newRunId) this.clients.get(ws)?.ownedRuns?.delete(newRunId);
           ack({
             error: result.error,
             code: result.code,
             ...(sessionId ? { sessionId } : {}),
             ...(result.code === 'queue_start_failed' ? { detail: result.error } : {}),
           });
-        } else
+        } else {
+          const queueMode = message.mode === 'queue';
+          const startedOwn = Boolean(newRunId) && result.runId === newRunId;
+          // A queued draft item keeps the preallocated id for its connection
+          // until it eventually starts a run; only a steer into another run
+          // releases the reservation now. A queue submission can dispatch an
+          // earlier item that has its own id, which is not this request's run.
+          if (newRunId && result.runId && result.runId !== newRunId && !queueMode) {
+            this.clients.get(ws)?.ownedRuns?.delete(newRunId);
+          }
+          // Only the run the manager reports is real: the client-supplied
+          // `message.runId` names the target it asked for, which may have been
+          // overridden by the session or have expired; owning it could expose
+          // an unrelated live run.
+          if (result.runId && (!queueMode || !newRunId || startedOwn)) {
+            const runSession = sessionId === null ? null : this.runManager.sessionForRun(result.runId);
+            if (sessionId === null || runSession === sessionId) this.ownRun(ws, result.runId);
+          }
           ack({
             ...(result.itemId ? { itemId: result.itemId } : {}),
             ...(result.runId ? { runId: result.runId } : {}),
           });
+        }
         return;
       }
       case 'queue_edit': {
@@ -737,6 +864,10 @@ export class Hub {
               ? { detail: sent.error }
               : {}),
           });
+        } else if (sent.runId) {
+          const runSession = message.sessionId ? this.runManager.sessionForRun(sent.runId) : null;
+          if (message.sessionId && runSession === message.sessionId) this.ownRun(ws, sent.runId);
+          else if (!message.sessionId) this.ownRun(ws, sent.runId);
         }
         return;
       }
@@ -835,6 +966,11 @@ export class Hub {
       return;
     }
 
+    const clientState = this.clients.get(ws);
+    const alreadyOwned = clientState?.ownedRuns?.has(message.runId) ?? false;
+    // The first run events are broadcast during `start`; the creating
+    // connection must be recognized as their owner before that happens.
+    this.ownRun(ws, message.runId);
     const result = this.runManager.start({
       runId: message.runId,
       sessionId,
@@ -866,9 +1002,11 @@ export class Hub {
       deviceId: this.clients.get(ws)?.record.deviceId ?? null,
     });
     if (!result.ok) {
+      if (!alreadyOwned) clientState?.ownedRuns?.delete(message.runId);
       this.reject(ws, result.error, message.runId, result.code);
       return;
     }
+    this.ownRun(ws, message.runId);
 
     // A brand-new run's cwd may not have been queried before; seed the
     // per-project capabilities so model/command pickers have something.

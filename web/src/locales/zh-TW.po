@@ -8003,6 +8003,7 @@ msgstr "等待你在外部終端確認計劃"
 
 #: src/state/runs.ts
 #: src/utils/processActivity.ts
+#: src/utils/tools.ts
 msgid "等待你处理"
 msgstr "等待你處理"
 
@@ -8011,6 +8012,7 @@ msgid "等待你的操作"
 msgstr "等待你的操作"
 
 #: src/state/runs.ts
+#: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "等待背景任務"
 
@@ -8033,6 +8035,7 @@ msgstr "等待時顯示使用技巧。"
 
 #: src/state/runs.ts
 #: src/utils/processActivity.ts
+#: src/utils/tools.ts
 msgid "等待模型响应"
 msgstr "等待模型回應"
 
@@ -8217,6 +8220,7 @@ msgid "继续"
 msgstr "繼續"
 
 #: src/state/runs.ts
+#: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "繼續處理中"
 

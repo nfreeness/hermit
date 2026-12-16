@@ -164,4 +164,8 @@ test('a server-derived activity reads like the live one', () => {
   assert.equal(activityLabel({ kind: 'thinking', text: '检查协议' }), '思考：检查协议');
   assert.equal(activityLabel({ kind: 'reply', text: '改完了' }), '回复：改完了');
   assert.equal(activityLabel({ kind: 'tool', name: 'TodoWrite', input: {} }), null);
+  assert.equal(activityLabel({ kind: 'waiting', reason: 'user' }), '等待你处理');
+  assert.equal(activityLabel({ kind: 'waiting', reason: 'model' }), '等待模型响应');
+  assert.equal(activityLabel({ kind: 'waiting', reason: 'background' }), '等待后台任务');
+  assert.equal(activityLabel({ kind: 'waiting', reason: 'resume' }), '继续处理中');
 });
