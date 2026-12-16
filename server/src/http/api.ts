@@ -149,6 +149,7 @@ import { openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from 
 import { sendJson } from './send.js';
 import { mutatedItems } from './delta-items.js';
 import { mergeRunStatus, mergeWaitingState } from './summary-status.js';
+import { isClaudeBackgroundOwned } from '../claude/background-jobs.js';
 import { resolvePageQuery, sessionPage } from './session-page.js';
 import { settleStaleTasks, writerStartedAt } from './stale-tasks.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
@@ -336,6 +337,9 @@ function mergeSummary(
   const external = externalSessions().get(summary.id);
   const status = mergeRunStatus(working, held, external, summary.turnEnded === true);
   const waiting = mergeWaitingState(status, external, state.waitingAck);
+  // Only Claude Code has background jobs; other runtimes never carry this
+  // flag, so their summaries are untouched.
+  const backgroundOwned = (summary.backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(summary.id);
   const systemPrompt = prompts.bindingForSummary(summary.id, summary.backend);
   // Hermit's record wins over the transcript: a runtime switch or a plan
   // approval's target only exists here. A session written by another CLI has
@@ -345,6 +349,7 @@ function mergeSummary(
     ...summary,
     ...status,
     ...waiting,
+    ...(backgroundOwned ? { backgroundOwned: true } : {}),
     ...(storedMode
       ? {
           permissionMode: storedMode,

@@ -245,6 +245,7 @@ function stripLiveState(summary: SessionSummary): SessionSummary {
     summary.running === undefined &&
     summary.held === undefined &&
     summary.runningSource === undefined &&
+    summary.backgroundOwned === undefined &&
     summary.activity === undefined &&
     summary.turnEnded === undefined &&
     summary.waitingEpisode === undefined &&
@@ -256,6 +257,7 @@ function stripLiveState(summary: SessionSummary): SessionSummary {
   delete copy.running;
   delete copy.held;
   delete copy.runningSource;
+  delete copy.backgroundOwned;
   delete copy.activity;
   delete copy.turnEnded;
   delete copy.waitingEpisode;

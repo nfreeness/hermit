@@ -2840,6 +2840,10 @@ msgstr "分叉会话"
 msgid "分叉会话失败"
 msgstr "分叉会话失败"
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "分叉继续"
+msgstr "分叉继续"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "分平台托管脚本"
 msgstr "分平台托管脚本"
@@ -8214,6 +8218,10 @@ msgstr "终端通知通道"
 msgid "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 msgstr "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "结束后台任务后可继续，或分叉一份。"
+msgstr "结束后台任务后可继续，或分叉一份。"
+
 #: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
@@ -9163,6 +9171,14 @@ msgstr "这台设备现在有自己的访问令牌："
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
 msgstr "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
+
+#: src/components/BackgroundSessionDock.tsx
+msgid "这是后台会话，不能在这里续聊"
+msgstr "这是后台会话，不能在这里续聊"
+
+#: src/i18n/server-errors.ts
+msgid "这是后台会话，先结束它或分叉一份"
+msgstr "这是后台会话，先结束它或分叉一份"
 
 #: src/i18n/server-errors.ts
 msgid "这是默认提示词，请先更换默认值"

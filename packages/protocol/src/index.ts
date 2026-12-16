@@ -450,6 +450,11 @@ export interface SessionSummary {
    */
   heldBy?: 'hermit' | 'terminal' | 'desktop';
   /**
+   * Live only. A Claude Code background job owns this session; the CLI refuses
+   * a plain resume until the job is stopped, so Hermit shows it read-only.
+   */
+  backgroundOwned?: boolean;
+  /**
    * Live only. The last step of an external turn while it is open. Phones show
    * it on the second line; it is never persisted as transcript history.
    */
@@ -2729,6 +2734,8 @@ export type ServerErrorCode =
   | 'session_title_required'
   | 'session_running'
   | 'session_busy'
+  /** A Claude Code background job owns the session; resume is refused. */
+  | 'session_background_owned'
   /** A side question owns the session; the caller must wait for it. */
   | 'session_side_question_busy'
   | 'edit_confirming'

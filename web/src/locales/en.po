@@ -2840,6 +2840,10 @@ msgstr "Fork session"
 msgid "分叉会话失败"
 msgstr "Couldn't fork session"
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "分叉继续"
+msgstr "Fork to continue"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "分平台托管脚本"
 msgstr "Per-platform managed scripts"
@@ -8214,6 +8218,10 @@ msgstr "Terminal notification channel"
 msgid "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 msgstr "Starting mode for claude in the terminal; a new Hermit conversation uses the UI selection, or auto when nothing was picked."
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "结束后台任务后可继续，或分叉一份。"
+msgstr "Stop the background job to continue, or fork a copy."
+
 #: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
@@ -9163,6 +9171,14 @@ msgstr "This device now has its own access token:"
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
 msgstr "This is the last address seen. It cannot be confirmed now, so scanning may fail."
+
+#: src/components/BackgroundSessionDock.tsx
+msgid "这是后台会话，不能在这里续聊"
+msgstr "This is a background session and can't continue here"
+
+#: src/i18n/server-errors.ts
+msgid "这是后台会话，先结束它或分叉一份"
+msgstr "This is a background session; stop it or fork a copy"
 
 #: src/i18n/server-errors.ts
 msgid "这是默认提示词，请先更换默认值"

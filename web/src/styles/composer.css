@@ -37,6 +37,58 @@
   min-height: calc(140px * var(--ui-scale));
 }
 
+/* A Claude Code background job owns the transcript, so the composer is
+   replaced by an explanation and the runtime's native fork. */
+.background-session-card {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 15px 16px 15px 18px;
+  border-radius: var(--composer-radius);
+  background: var(--chat-input-bg);
+  box-shadow:
+    0 0 0 var(--line-width) var(--border-default),
+    var(--shadow-composer);
+}
+
+.background-session-copy {
+  flex: 1;
+  min-width: 0;
+}
+
+.background-session-title {
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: 1.45;
+  color: var(--text-primary);
+}
+
+.background-session-sub {
+  margin-top: 3px;
+  font-size: var(--text-sm);
+  line-height: 1.5;
+  color: var(--text-secondary);
+}
+
+.background-session-action {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+@media (max-width: 640px), (max-width: 860px) and (pointer: coarse) {
+  .background-session-card {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+    padding: 14px 14px 13px;
+  }
+
+  .background-session-action {
+    width: 100%;
+    height: 36px;
+  }
+}
+
 .composer-box.drag-over {
   box-shadow:
     0 0 0 var(--line-width) var(--text-secondary),

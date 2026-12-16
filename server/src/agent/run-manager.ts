@@ -24,6 +24,7 @@ import type {
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { getCapabilities, setCapabilities } from './capabilities.js';
 import { isExternallyHolding } from '../claude/session-registry.js';
+import { isClaudeBackgroundOwned } from '../claude/background-jobs.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
 import { CodedError } from '../coded-error.js';
@@ -896,6 +897,9 @@ export class RunManager {
       active?.backend ??
       (input.runId ? this.runs.get(input.runId)?.backend : undefined) ??
       (sessionId ? this.backendFor(sessionId) : 'claude-code');
+    if (!active && sessionId && backend === 'claude-code' && isClaudeBackgroundOwned(sessionId)) {
+      return { ok: false, error: '这是后台会话，先结束它或分叉一份', code: 'session_background_owned' };
+    }
     const lowered = this.lowerFor(input.text, input.parts, backend, input.cwd, sessionId);
     if (lowered.unsupported) {
       return { ok: false, error: lowered.unsupported.message, code: lowered.unsupported.code as ServerErrorCode };
@@ -1807,6 +1811,16 @@ export class RunManager {
     // request for this turn, and a draft has nothing stored yet. Resolving here
     // also restores plan's base across a refresh or a server restart.
     const backend = this.callbacks.resolveBackend?.(input.sessionId, input.backend) ?? input.backend ?? 'claude-code';
+    // A Claude Code background job refuses a plain resume for as long as it
+    // owns the session. Refuse before spawning a CLI that would exit with
+    // code 1, so the client keeps the text and shows the real reason.
+    if (input.sessionId && backend === 'claude-code' && isClaudeBackgroundOwned(input.sessionId)) {
+      return {
+        ok: false,
+        error: '这是后台会话，先结束它或分叉一份',
+        code: 'session_background_owned',
+      };
+    }
     // An origin record without a runtime transcript/thread behind it is an
     // empty shell (a run stopped before its first prompt reached the runtime).
     // Resuming it would ask the runtime for a session it never wrote. A harness

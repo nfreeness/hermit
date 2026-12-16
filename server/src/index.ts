@@ -22,6 +22,7 @@ import {
 // list that could drift from the implementations.
 import './claude/backend.js';
 import './codex/backend.js';
+import { refreshClaudeBackgroundOwnedIds } from './claude/background-jobs.js';
 import { RunManager } from './agent/run-manager.js';
 import { SideQuestionManager } from './agent/side-question.js';
 import { buildSessionReferenceContext } from './agent/session-reference.js';
@@ -1006,10 +1007,48 @@ function ensureConfigWatcher(): void {
   }
 }
 
+/**
+ * A background job stopping (or appearing) changes only `jobs/<shortId>/state.json`,
+ * which neither the transcript watcher nor the session registry sees. Poll the
+ * tiny state directory so connected windows drop or get the read-only dock
+ * without a reload.
+ */
+const BACKGROUND_OWNED_POLL_MS = 2_000;
+let backgroundOwnedPoll: NodeJS.Timeout | null = null;
+let backgroundOwnedKey: string | null = null;
+let backgroundOwnedNotifyTimer: NodeJS.Timeout | null = null;
+
+function scheduleBackgroundOwnedNotify(): void {
+  if (backgroundOwnedNotifyTimer) clearTimeout(backgroundOwnedNotifyTimer);
+  backgroundOwnedNotifyTimer = setTimeout(() => {
+    backgroundOwnedNotifyTimer = null;
+    hub.notifySessionsChanged([]);
+  }, 300);
+  backgroundOwnedNotifyTimer.unref?.();
+}
+
+function startBackgroundOwnedWatcher(): void {
+  if (shuttingDown || backgroundOwnedPoll) return;
+  const poll = () => {
+    const key = [...refreshClaudeBackgroundOwnedIds()].sort().join(',');
+    if (backgroundOwnedKey === null) {
+      backgroundOwnedKey = key;
+      return;
+    }
+    if (key === backgroundOwnedKey) return;
+    backgroundOwnedKey = key;
+    scheduleBackgroundOwnedNotify();
+  };
+  poll();
+  backgroundOwnedPoll = setInterval(poll, BACKGROUND_OWNED_POLL_MS);
+  backgroundOwnedPoll.unref?.();
+}
+
 function startWatching(): void {
   ensureConfigWatcher();
   ensureProjectWatcher();
   ensureRegistryWatcher();
+  startBackgroundOwnedWatcher();
   startCodexWatcher();
   // Existing registry rows are classified before the first list snapshot
   // reaches a client; later registry writes re-probe through the notify above.
@@ -1181,6 +1220,8 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (watchRetryTimer) clearTimeout(watchRetryTimer);
   if (registryRetryTimer) clearTimeout(registryRetryTimer);
   if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
+  if (backgroundOwnedNotifyTimer) clearTimeout(backgroundOwnedNotifyTimer);
+  if (backgroundOwnedPoll) clearInterval(backgroundOwnedPoll);
   if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
   externalTracker.shutdown();
   // A flush already reading counts may be about to mark a session; let it

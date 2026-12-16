@@ -42,6 +42,7 @@
 | 后台任务 / 子代理 | SDK `task_*` 事件；后台工作可在回合结束后继续 | 合并 SDK 与 transcript 两份任务来源；右栏查看、逐个停止 | 一致，额外有工作台 |
 | 侧边提问 | `/btw` 是对会话的临时 resume，不落盘 | 底层保留；右栏不再提供新建入口，只有历史 sidechat tab | 有意偏离 |
 | 外部会话 | CLI / 其他客户端可以持有同一份 transcript | 只读识别 `busy` / `held`；真实 CLI 写 `sdk-ts` 时按控制终端识别为交互式 | 差异：只观察，不接管 |
+| 后台会话 | `claude --bg` 创建的任务持有会话，停止前普通 `--resume` 被 CLI 拒绝 | 按 `~/.claude/jobs/<shortId>` 识别仍被后台任务持有的会话；列表与详情标 `backgroundOwned`，输入区改为说明与原生分叉，发送与插话在服务端以 `session_background_owned` 拒绝并保留输入；任务停止后恢复可写 | 一致；提供分叉继续，不自动执行 `claude stop` |
 | 会话文件 | 追加式 DAG，CLI 写入 | 默认只读；解析以 CLI `--resume` 为对照 | 一致 |
 
 运行模型见 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-运行模型)，外部持有与计划折叠见 [CONVERSATION-INTEGRITY.md](CONVERSATION-INTEGRITY.md)。

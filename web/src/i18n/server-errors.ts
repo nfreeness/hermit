@@ -34,6 +34,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   session_title_required: () => t`标题不能为空`,
   session_running: () => t`会话正在运行，先停止再删除`,
   session_busy: () => t`这个会话正在运行，先停止或等它结束`,
+  session_background_owned: () => t`这是后台会话，先结束它或分叉一份`,
   session_side_question_busy: () => t`当前会话有侧边提问正在进行，请稍候`,
   edit_confirming: () => t`正在确认上一次编辑生效，请稍后再试`,
   edit_confirm_failed: () => t`这次编辑没有生效，已恢复原会话`,

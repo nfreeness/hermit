@@ -2840,6 +2840,10 @@ msgstr "分岔工作階段"
 msgid "分叉会话失败"
 msgstr "分岔工作階段失敗"
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "分叉继续"
+msgstr "分岔繼續"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "分平台托管脚本"
 msgstr "依平台區分的受管理指令碼"
@@ -8214,6 +8218,10 @@ msgstr "終端機通知通道"
 msgid "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 msgstr "終端裡 claude 的起始模式；Hermit 新工作階段沿用介面選擇，未選過時從 auto 開始。"
 
+#: src/components/BackgroundSessionDock.tsx
+msgid "结束后台任务后可继续，或分叉一份。"
+msgstr "結束後台任務後可繼續，或分岔一份。"
+
 #: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
@@ -9163,6 +9171,14 @@ msgstr "這台裝置現在有自己的存取權杖："
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
 msgstr "這是上次偵測到的位址，目前無法確認；掃碼可能連線失敗。"
+
+#: src/components/BackgroundSessionDock.tsx
+msgid "这是后台会话，不能在这里续聊"
+msgstr "這是後台工作階段，不能在這裡續聊"
+
+#: src/i18n/server-errors.ts
+msgid "这是后台会话，先结束它或分叉一份"
+msgstr "這是後台工作階段，先結束它或分岔一份"
 
 #: src/i18n/server-errors.ts
 msgid "这是默认提示词，请先更换默认值"

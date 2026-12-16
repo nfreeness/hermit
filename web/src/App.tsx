@@ -252,6 +252,7 @@ import {
 import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
 import { BackgroundTasksDock } from './components/BackgroundTasksDock';
+import { BackgroundSessionDock } from './components/BackgroundSessionDock';
 import { groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
 import { activityLabel } from './utils/tools';
 import { lastOpenQuestionId } from './utils/questions';
@@ -3945,6 +3946,7 @@ export default function App() {
   // `running` on the summary also covers sessions owned by a terminal CLI,
   // a desktop app or another Hermit; only Hermit runs have a live run state.
   // External turns accept messages through the queue.
+  const backgroundOwned = Boolean(activeSessionId && sessionSummary?.backgroundOwned);
   const externalRunningSource = sessionSummary?.runningSource;
   // Any writer that is not Hermit itself. The server names it whenever the
   // summary is `running` or `held` (at worst `external`), so these two flags
@@ -9036,7 +9038,13 @@ export default function App() {
               }}
             />
 
-            {pendingQuestions ? (
+            {backgroundOwned ? (
+              <BackgroundSessionDock
+                onFork={() => {
+                  if (sessionSummary) return forkSession(sessionSummary);
+                }}
+              />
+            ) : pendingQuestions ? (
               <QuestionWizard
                 questions={pendingQuestions}
                 canChat={questionActions.chat}
