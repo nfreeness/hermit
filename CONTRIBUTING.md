@@ -30,7 +30,7 @@ pnpm dev          # server :8788 + Vite :5173 + 桌面窗口
 HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 ```
 
-开发实例使用独立状态目录 `~/.hermit-ai-dev`，不会碰正式数据。需要共用正式数据时，打开「设置 → 通用 → 共用正式环境数据」并重启 dev 服务。
+开发实例使用独立状态目录 `~/.hermit-ai-dev`，不会读写正式数据。需要另指数据目录时显式设置 `HERMIT_DATA_DIR`。
 
 同一状态目录与端口只能有一套 dev 环境。启动时发现残留会拒绝启动；`pnpm dev --takeover` 会先停掉旧的 dev 环境。细节见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)。
 

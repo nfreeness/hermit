@@ -30,10 +30,10 @@ import type {
 import { errorMessage } from '../../coded-error.js';
 
 /**
- * The price cache belongs to the instance, not to user data: a dev instance
- * that shares the production config/state must still refresh its own prices.
- * Keeping it in the shared `DATA_DIR` let an older production build rewrite
- * the file in the v1 shape and silently downgrade the dev instance.
+ * The price cache belongs to the instance, not to user data: each instance
+ * must refresh its own prices. Keeping it in `DATA_DIR` let an older build
+ * pointed at the same data directory rewrite the file in the v1 shape and
+ * silently downgrade the newer instance.
  */
 const PRICING_FILE = path.join(STATE_DIR, 'pricing.json');
 const CACHE_TTL_MS = 12 * 60 * 60 * 1000;

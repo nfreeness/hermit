@@ -101,4 +101,4 @@ HERMIT_HTTPS_ORIGIN=https://<MagicDNS 名>:8443 pnpm dev
 
 8443 代理的是 server 的 8788，而不是 Vite 的 5173：手机拿到的是 `web/dist` 构建产物，`pnpm dev` 的 Vite 热更新只服务桌面窗口。设置 `HERMIT_HTTPS_ORIGIN` 时（`hmdev` alias 会设置）或从 linked worktree 启动时，dev supervisor 会额外启动 `web/build:watch`，改完 `web/src` 后自动重建 `dist`，直接访问 server 端口的页面刷新即可看到；主仓库的 localhost 流程只用 Vite 热更新，不会多跑一个构建进程。watcher 只做 token 生成和 `vite build --watch`，不含类型检查与构建前检查。token 源文件（`web/tokens/*.json`）只在 watcher 启动时生成一次，改 token 后仍需重新启动 dev。`/assets` 下的文件名带哈希，SPA 壳明确 `no-cache`，所以不需要清浏览器缓存。
 
-dev 状态目录是 `~/.hermit-ai-dev`，令牌在 `~/.hermit-ai-dev/token`；需要共用正式数据时见 [OPERATIONS.md](OPERATIONS.md) 的 `HERMIT_DATA_DIR` 与 dev 共用开关。
+dev 状态目录是 `~/.hermit-ai-dev`，令牌在 `~/.hermit-ai-dev/token`；dev 使用独立数据目录，需要另指时见 [OPERATIONS.md](OPERATIONS.md) 的 `HERMIT_DATA_DIR`。

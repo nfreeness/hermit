@@ -18,6 +18,7 @@ const {
   CONFIG_INTENT_FILE,
   CONFIG_FLOOR_FILE,
   MAX_RECOVERY_BACKUPS,
+  MAX_RECOVERY_BACKUP_BYTES,
   ConfigRevisionLimitError,
   ConfigRecoveryPendingError,
   ConfigRecoveryStaleError,
@@ -777,6 +778,33 @@ test('recovery backups are pruned to the newest bounded set', async () => {
   assert.equal(fs.existsSync(oldest), false);
   assert.equal(fs.existsSync(path.join(CONFIG_BACKUPS_DIR, `external-${semanticHash(externalObject)}.json`)), true);
   assert.equal(fs.existsSync(LAST_GOOD_FILE), true);
+});
+
+test('an oversized newer backup evicts every older backup instead of keeping smaller ones', async () => {
+  clean();
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify({ projects: [projectA] }));
+  await initializeConfigRecovery();
+  fs.mkdirSync(CONFIG_BACKUPS_DIR, { recursive: true });
+  const olderSmall = path.join(CONFIG_BACKUPS_DIR, 'external-history-old.json');
+  fs.writeFileSync(olderSmall, '{"old":true}');
+  const olderAge = new Date(Date.now() - 10 * 60_000);
+  fs.utimesSync(olderSmall, olderAge, olderAge);
+
+  const oversized = path.join(CONFIG_BACKUPS_DIR, 'external-history-huge.json');
+  const fd = fs.openSync(oversized, 'w');
+  try {
+    fs.ftruncateSync(fd, MAX_RECOVERY_BACKUP_BYTES + 1);
+  } finally {
+    fs.closeSync(fd);
+  }
+  const middleAge = new Date(Date.now() - 5 * 60_000);
+  fs.utimesSync(oversized, middleAge, middleAge);
+
+  const externalObject = { projects: [projectB] };
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(externalObject));
+  await withFileLock(CONFIG_FILE, () => inspectAndRepairConfigLocked());
+  const kept = fs.readdirSync(CONFIG_BACKUPS_DIR).filter((name) => name.startsWith('external-'));
+  assert.deepEqual(kept, [`external-${semanticHash(externalObject)}.json`]);
 });
 
 test('an interrupted restore/adopt intent never installs the external config as baseline', async () => {

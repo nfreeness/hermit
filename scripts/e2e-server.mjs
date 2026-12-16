@@ -12,9 +12,9 @@ import { codexHomeFor, writeCodexCorpus } from '../tests/e2e/codex-corpus.ts';
  * Playwright starts this instead of reusing `pnpm dev` so the specs can write
  * preferences and projects freely: everything lands in `tmp/e2e-sandbox`
  * (config, state, attachments, token, transcripts) and is wiped on the next
- * run. Without this, a suite pointed at a dev instance that shares production
- * data mutates the developer's real config — and an interrupted run leaves the
- * detail level changed with no user action.
+ * run. Without this, a suite pointed at a packaged instance mutates the
+ * developer's real config — and an interrupted run leaves the detail level
+ * changed with no user action.
  *
  * The transcript corpus is generated (`tests/e2e/corpus.ts`), not read from
  * `~/.claude`: every spec gets the same shapes on every machine, so a clean

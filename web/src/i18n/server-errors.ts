@@ -113,7 +113,6 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   image_empty: () => t`图片为空`,
   image_too_large: () => t`单张图片不能超过 10MB`,
   image_type_unsupported: () => t`只支持 jpeg/png/gif/webp 图片`,
-  dev_only: () => t`仅 dev 实例可用`,
   local_only: () => t`只能在运行 Hermit 的这台机器上操作`,
   devices_unavailable: () => t`设备列表暂时无法加载，请稍后重试`,
   devices_load_failed: () => t`加载设备列表失败`,

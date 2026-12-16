@@ -81,42 +81,13 @@ export const STATE_DIR =
   process.env.HERMIT_STATE_DIR || (OWNER === 'dev' ? path.join(HOME, '.hermit-ai-dev') : PRODUCTION_DATA_DIR);
 
 /**
- * The dev-only "share the production data" switch. It lives in the instance
- * directory, not `config.json`: the config file's location is exactly what the
- * switch decides, so it cannot live inside it.
+ * User data — projects, preferences, per-session state, attachments. It
+ * defaults to the instance state directory; `HERMIT_DATA_DIR` can point it
+ * elsewhere (e.g. an isolated test directory). Instance identity (token,
+ * server.json, processes) and live state (queue/runs) always stay in
+ * `STATE_DIR`.
  */
-const DEV_FILE = path.join(STATE_DIR, 'dev.json');
-
-interface DevSettings {
-  /** Read the production config/state/attachments instead of the dev ones. */
-  shareData: boolean;
-}
-
-export function readDevSettings(): DevSettings {
-  const raw = readJson<{ shareData?: unknown }>(DEV_FILE, {});
-  return { shareData: raw?.shareData === true };
-}
-
-/** Writes the switch; the caller must restart the server for it to apply. */
-export function writeDevSettings(patch: Partial<DevSettings>): DevSettings {
-  const next = readDevSettings();
-  if (typeof patch.shareData === 'boolean') next.shareData = patch.shareData;
-  writeJsonAtomic(DEV_FILE, next);
-  return next;
-}
-
-/**
- * User data — projects, preferences, per-session state, attachments. A dev
- * instance can point this at the production directory so both see the same
- * data. Instance identity (token, server.json, processes) and live state
- * (queue/runs) never move: two servers sharing them would fight over one
- * claim.
- */
-/** The switch value this process booted with; a later write needs a restart. */
-export const DEV_SHARE_DATA_AT_BOOT = OWNER === 'dev' && readDevSettings().shareData;
-/** An explicit `HERMIT_DATA_DIR` outranks the switch, which then does nothing. */
-export const DATA_DIR_OVERRIDDEN = Boolean(process.env.HERMIT_DATA_DIR);
-export const DATA_DIR = process.env.HERMIT_DATA_DIR || (DEV_SHARE_DATA_AT_BOOT ? PRODUCTION_DATA_DIR : STATE_DIR);
+export const DATA_DIR = process.env.HERMIT_DATA_DIR || STATE_DIR;
 
 export const CONFIG_FILE = process.env.HERMIT_CONFIG_FILE || path.join(DATA_DIR, 'config.json');
 export const STATE_FILE = path.join(DATA_DIR, 'state.json');
@@ -411,10 +382,11 @@ function reclaimStaleLock(lockFile: string): boolean {
 /**
  * Serialize a read-modify-write of a shared JSON file across processes.
  *
- * Dev with `shareData` and the packaged app write the same `state.json` /
- * `config.json`; without this, an older snapshot on one side silently drops the
- * other's acknowledgement. The wait is async so a lock held by a another
- * process never blocks this server's event loop.
+ * Different processes (e.g. two instances pointed at one `HERMIT_DATA_DIR`
+ * during testing) may write the same `state.json` / `config.json`; without
+ * this, an older snapshot on one side silently drops the other's
+ * acknowledgement. The wait is async so a lock held by another process never
+ * blocks this server's event loop.
  *
  * A crashed holder leaves a lock behind. A lock whose pid is gone, or an
  * empty lock older than 10s, is removed — after re-reading it under a door,
@@ -431,8 +403,8 @@ export async function withFileLock<T>(
   const retryMs = options.retryMs ?? 10;
   const nonce = randomBytes(8).toString('hex');
   const deadline = Date.now() + timeoutMs;
-  // The shared data directory may not exist yet (dev points at a production
-  // folder before the packaged app ever ran).
+  // The data directory may not exist yet (e.g. an explicit `HERMIT_DATA_DIR`
+  // pointing at a fresh folder).
   mkdirSync(path.dirname(lockFile), { recursive: true, mode: 0o700 });
 
   for (;;) {
@@ -898,15 +870,22 @@ function pruneRecoveryBackupsLocked(keepFile?: string): void {
     if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
     return right.file.localeCompare(left.file);
   });
+  // Evict oldest first: keep a newest-first prefix once the count or byte cap
+  // is hit. The newest backup (preferring the one just written) is always
+  // kept, even when it alone exceeds the byte cap: deleting it to retain older
+  // snapshots would throw away the most relevant recovery point.
+  const protectedFile = keepFile ?? entries[0]?.file;
   let totalBytes = 0;
   let kept = 0;
+  let full = false;
   for (const entry of entries) {
-    if (entry.file === keepFile) {
+    if (entry.file === protectedFile) {
       totalBytes += entry.size;
       kept += 1;
       continue;
     }
-    if (kept >= MAX_RECOVERY_BACKUPS || totalBytes + entry.size > MAX_RECOVERY_BACKUP_BYTES) {
+    if (full || kept >= MAX_RECOVERY_BACKUPS || totalBytes + entry.size > MAX_RECOVERY_BACKUP_BYTES) {
+      full = true;
       try {
         unlinkSync(entry.file);
       } catch {

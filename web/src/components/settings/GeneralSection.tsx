@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import type {
   DisplayPreferences,
   ProjectInfo,
@@ -6,16 +6,14 @@ import type {
   ProjectVisibility,
   TimelineDetail,
 } from '@hermit/protocol';
-import { api, type DevStatus } from '../../api';
 import { Button } from '../ui/Button';
 import { Tip } from '../ui/Tooltip';
 import { ArrowLeftIcon } from '../Icons';
-import { cachedDevStatus, loadDevStatus, rememberDevStatus } from '../../dev-status';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { i18n, type AppLocale } from '../../i18n/core';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { SettingSwitch } from './SettingSwitch';
-import { SettingNavRow, SettingPicker, SettingStaticRow } from './SettingRows';
+import { SettingNavRow, SettingPicker } from './SettingRows';
 import { projectForPath } from '../../utils/projectPaths';
 import { t } from '@lingui/core/macro';
 
@@ -51,41 +49,6 @@ interface Props {
   onUnmergeProject: (from: string) => void;
 }
 
-/**
- * The dev-only data-directory switch. A production server answers 404, which
- * is also how the section decides not to render.
- */
-function useDevStatus(): [DevStatus | null, (shareData: boolean) => void] {
-  // Seeded from the boot-time read: when it already landed, the dev card is
-  // part of the first paint instead of expanding in after the page mounts.
-  const [dev, setDev] = useState<DevStatus | null>(() => cachedDevStatus());
-
-  useEffect(() => {
-    let live = true;
-    void loadDevStatus({ refresh: true }).then((status) => {
-      if (live) setDev(status);
-    });
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  const setShareData = (shareData: boolean) => {
-    const current = dev;
-    if (!current) return;
-    setDev({ ...current, shareData });
-    void api
-      .setDev(shareData)
-      .then((status) => {
-        rememberDevStatus(status);
-        setDev(status);
-      })
-      .catch(() => setDev(current));
-  };
-
-  return [dev, setShareData];
-}
-
 export function GeneralSection({
   display,
   onChange,
@@ -95,7 +58,6 @@ export function GeneralSection({
   projectMerges,
   onUnmergeProject,
 }: Props) {
-  const [dev, setShareData] = useDevStatus();
   const [mergedPane, setMergedPane] = useState(false);
   const { locale, setLocale } = useLocale();
   const projectName = (projectPath: string): string =>
@@ -209,37 +171,6 @@ export function GeneralSection({
           />
         )}
       </div>
-
-      {dev && (
-        <>
-          <h3 className="settings-subhead">{t`开发环境`}</h3>
-          <div className="settings-card">
-            <SettingSwitch
-              checked={dev.shareData}
-              label={t`共用正式环境数据`}
-              description={t`读取 ~/.hermit-ai 中的项目、偏好与附件；令牌、进程和运行状态仍独立。`}
-              onChange={setShareData}
-              disabled={dev.overriddenByEnv}
-            />
-            <SettingStaticRow label={t`当前数据目录`} value={dev.dataDir} mono />{' '}
-            {dev.overriddenByEnv && (
-              <div className="settings-hint">
-                <span>{t`数据目录由 HERMIT_DATA_DIR 指定，此开关不生效。`}</span>
-              </div>
-            )}
-            {!dev.overriddenByEnv && dev.restartRequired && (
-              <div className="settings-hint">
-                <span>{t`已保存，重启 pnpm dev 后生效；重开窗口不算重启。`}</span>
-              </div>
-            )}
-            {dev.applied && (
-              <div className="settings-hint">
-                <span>{t`与正式实例同时运行时，置顶、归档等状态可能互相覆盖。`}</span>
-              </div>
-            )}
-          </div>
-        </>
-      )}
     </div>
   );
 }

@@ -38,7 +38,7 @@
 { "version": 1, "devices": [{ "id": "dev_7f3a2c", "label": "iPhone · Safari", "hash": "<sha256(token) hex>", "createdAt": "...", "lastSeenAt": "..." }] }
 ```
 
-- **不放 `config.json`**：dev 实例可以共用正式配置，但凭据必须各实例独立；`STATE_DIR` 天然分开。
+- **不放 `config.json`**：凭据必须各实例独立，不随 `HERMIT_DATA_DIR` 移动；`STATE_DIR` 天然分开。
 - **只存哈希**：令牌 192 位随机，sha256 足够，不需要慢 KDF；明文只出现在签发响应里。
 - **本机令牌没有远程开关**：非本机来源出示它一律 401，其他设备只能靠配对。
 - **配对设备与主人同权**：能聊天、开终端、改 Claude 设置、读写项目外文件。钥匙管理里只有「撤销自己」对配对设备开放（退出后回到未连接状态）；生成配对码、设备列表、轮换和撤销其他设备仍只接受 `isOwnerRequest`。

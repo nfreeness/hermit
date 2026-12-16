@@ -79,9 +79,9 @@ async function update(
   patch: Partial<SessionState>,
   stillWanted?: () => boolean,
 ): Promise<SessionState> {
-  // The whole read-modify-write is one critical section: a dev instance
-  // sharing `state.json` with the packaged app must not overwrite an
-  // acknowledgement the other side just wrote.
+  // The whole read-modify-write is one critical section: multiple instances
+  // pointed at the same `state.json` must not overwrite an acknowledgement
+  // another side just wrote.
   return withFileLock(STATE_FILE, () => {
     const state = load();
     // A queued write can be overtaken while it waits for the lock. Writing

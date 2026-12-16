@@ -14,7 +14,7 @@
 | `HERMIT_PUBLIC_ORIGINS` | 空 | 额外声明公网 HTTPS 入口（逗号分隔，只接受 https origin）；声明后配对强制扫码 |
 | `HERMIT_TAILSCALE_BIN` | 自动查找 | 指定 `tailscale` 可执行文件路径（桌面壳/launchd 找不到 PATH 时） |
 | `HERMIT_STATE_DIR` | `~/.hermit-ai` | 实例状态目录（token、进程、运行状态、日志） |
-| `HERMIT_DATA_DIR` | `$STATE_DIR` | 用户数据目录（项目、偏好、会话状态、附件）；dev 共用正式数据时使用 |
+| `HERMIT_DATA_DIR` | `$STATE_DIR` | 用户数据目录（项目、偏好、会话状态、附件）；测试时可显式改指 |
 | `HERMIT_CONFIG_FILE` | `$DATA_DIR/config.json` | 项目与偏好文件；可单独指向共享配置 |
 | `HERMIT_OWNER` | 未设置 | 实例归属：`desktop` / `dev` / 未设置（cli） |
 | `HERMIT_BUILD_ID` | 空 | 构建标识，桌面壳用来判断实例版本 |
@@ -48,7 +48,6 @@
 | `prompt-bindings/` | 每个会话创建时固定的提示词元数据（0600） |
 | `prompt-blobs/` | 提示词正文，按 SHA-256 内容寻址（0600） |
 | `state.json` | 置顶、归档、会话模型、上下文快照、已确认的外部等待 episode、会话起点记录（后端、目录、标题种子、开始时间） |
-| `dev.json` | dev 实例的「共用正式环境数据」开关；正式实例忽略 |
 | `attachments/` | 按 sha256 去重的图片 |
 | `models.json` | 按 cwd 缓存的能力 |
 | `inventory.json` | 按运行时与目录缓存的技能/命令清单投影（可丢弃，冷启动先用它再后台刷新） |
@@ -72,7 +71,7 @@
 
 ### dev 与正式实例
 
-开发实例与正式实例默认互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档也各用各的。需要让 dev 直接使用正式环境的数据时，在「设置 → 通用 → 共用正式环境数据」打开开关，然后重启 dev 服务——项目、偏好、置顶/归档和附件会读写 `~/.hermit-ai`，token、进程和运行状态仍留在 `~/.hermit-ai-dev`。显式设置 `HERMIT_DATA_DIR` 时，这个开关不生效。
+开发实例与正式实例互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档、附件也各用各的，dev 不会读写正式数据目录 `~/.hermit-ai`。需要另指数据目录时显式设置 `HERMIT_DATA_DIR`；token、进程和运行状态始终留在 `~/.hermit-ai-dev`。
 
 ### 配置保护与恢复
 

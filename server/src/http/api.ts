@@ -55,12 +55,8 @@ import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
 import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
 import {
-  DATA_DIR,
-  DATA_DIR_OVERRIDDEN,
-  DEV_SHARE_DATA_AT_BOOT,
   HOME,
   PORT,
-  PRODUCTION_DATA_DIR,
   ConfigBackupUnavailableError,
   ConfigRecoveryPendingError,
   applyConfigRecovery,
@@ -79,11 +75,9 @@ import {
   normalizeProjectMerges,
   normalizeShortcuts,
   pruneSessionFromSidebar,
-  readDevSettings,
   removePinnedOrderEntry,
   savePreferences,
   updateConfig,
-  writeDevSettings,
   CLAUDE_PROJECTS_DIR,
 } from '../config.js';
 import type { PreferencesPatch, SidebarCommandError } from '../config.js';
@@ -504,44 +498,6 @@ export function apiRouter(deps: ApiDeps): Router {
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
     });
-  });
-
-  /**
-   * The dev-only data-directory switch. It is read at boot (the directory is
-   * fixed before any cache or index is built), so a change reports
-   * `restartRequired` instead of taking effect live.
-   */
-  const devOnly = (res: Response): boolean => {
-    if (deps.runtime.owner === 'dev') return true;
-    sendError(res, 404, 'dev_only', '仅 dev 实例可用');
-    return false;
-  };
-  const devStatus = () => {
-    const settings = readDevSettings();
-    return {
-      shareData: settings.shareData,
-      // What this process booted with, not a guess from the path: a dev
-      // instance may have been started with STATE_DIR at the production dir.
-      applied: DEV_SHARE_DATA_AT_BOOT,
-      restartRequired: settings.shareData !== DEV_SHARE_DATA_AT_BOOT,
-      overriddenByEnv: DATA_DIR_OVERRIDDEN,
-      dataDir: DATA_DIR,
-      productionDataDir: PRODUCTION_DATA_DIR,
-    };
-  };
-
-  router.get('/dev', (_req, res) => {
-    if (!devOnly(res)) return;
-    res.json(devStatus());
-  });
-
-  router.patch('/dev', (req, res) => {
-    if (!devOnly(res)) return;
-    if (typeof req.body?.shareData !== 'boolean') {
-      return sendError(res, 400, 'request_malformed', 'shareData 必须是布尔值');
-    }
-    writeDevSettings({ shareData: req.body.shareData });
-    res.json(devStatus());
   });
 
   /** How another device can reach this server; the QR code is built client-side. */

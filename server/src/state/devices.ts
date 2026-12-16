@@ -8,9 +8,9 @@ import { audit } from './audit.js';
  * Paired devices. One lock, many keys: every device gets its own bearer token
  * so a lost phone can be revoked without locking the owner out of everything.
  *
- * Deliberately not in `config.json`: a dev instance can share the production
- * config, state and attachments through its `dev.json` switch, but credentials
- * must stay per instance. `STATE_DIR` already separates them.
+ * Deliberately not in `config.json`: credentials belong to the instance, not
+ * the user data, so `STATE_DIR` separates them even when `HERMIT_DATA_DIR`
+ * points elsewhere.
  *
  * Only a sha256 of each token is stored. The token is 192 random bits, so
  * there is nothing to brute-force offline and no need for a slow KDF; the

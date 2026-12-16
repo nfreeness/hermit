@@ -55,7 +55,6 @@ import {
 import { useDevicePrefs } from './prefs/useDevicePrefs';
 import { useLocale } from './i18n/LocaleProvider';
 import { errorText } from './i18n/server-errors';
-import { loadDevStatus } from './dev-status';
 import type { ExportFormat } from './export/session-export';
 import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
 import { Composer, type ChatMode } from './components/Composer';
@@ -1439,12 +1438,6 @@ export default function App() {
     viewChangeRef.current = view;
     setInstantLayout(true);
   }, [view]);
-
-  // Start the dev-status read now, not when settings mounts: the dev card
-  // would otherwise appear (and push its last hint open) after first paint.
-  useEffect(() => {
-    void loadDevStatus();
-  }, []);
 
   // A draft written in another window updates this sidebar's pencil mark. The
   // composer itself stays per-window; it picks the draft up on the next open.

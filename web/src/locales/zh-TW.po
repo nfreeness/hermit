@@ -1651,10 +1651,6 @@ msgstr "與上一項等價。/voice 開關會同時改寫這兩處"
 msgid "与上一项等价的别名。两者同时出现时本项被忽略"
 msgstr "與上一項等價的別名。兩者同時出現時本項被忽略"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "与正式实例同时运行时，置顶、归档等状态可能互相覆盖。"
-msgstr "與正式版同時執行時，置頂、封存等狀態可能會互相覆寫。"
-
 #: src/components/remote/PhonePanel.tsx
 msgid "与电脑上的 Hermit 权限相同。配对或解除其他设备请在电脑上操作。"
 msgstr "權限與電腦上的 Hermit 相同。其他裝置的配對與解除請在電腦上操作。"
@@ -1778,10 +1774,6 @@ msgstr "雲端工作階段可無人值守執行"
 #: src/components/settings/claude-code/schema.ts
 msgid "云会话默认环境"
 msgstr "雲端工作階段預設環境"
-
-#: src/i18n/server-errors.ts
-msgid "仅 dev 实例可用"
-msgstr "僅限 dev 執行個體使用"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "仅 fullscreen 渲染模式生效"
@@ -2509,10 +2501,6 @@ msgstr "無法確認公網入口"
 #: src/components/remote/NetworkPanel.tsx
 msgid "公网入口由 Tailscale Funnel 或反向代理提供；Hermit 不会修改它的配置。"
 msgstr "公網入口由 Tailscale Funnel 或反向代理提供；Hermit 不會修改它的設定。"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "共用正式环境数据"
-msgstr "共用正式環境資料"
 
 #: src/components/settings/SettingsView.tsx
 msgid "关于"
@@ -4345,10 +4333,6 @@ msgstr "已從這則訊息重新生成"
 msgid "已保存"
 msgstr "已儲存"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "已保存，重启 pnpm dev 后生效；重开窗口不算重启。"
-msgstr "已儲存，重新啟動 pnpm dev 後生效；重開視窗不算重新啟動。"
-
 #: src/App.tsx
 msgid "已保留外部修改"
 msgstr "已保留外部修改"
@@ -4744,10 +4728,6 @@ msgstr "建議改用 attribution。"
 msgid "建议的代理数量档位，未设置时默认 medium"
 msgstr "建議的代理數量等級，未設定時預設為 medium。"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "开发环境"
-msgstr "開發環境"
-
 #: src/components/settings/claude-code/values.ts
 msgid "开启"
 msgstr "開啟"
@@ -4866,10 +4846,6 @@ msgstr "目前平台沒有系統通知，只能測試提示音。"
 #: src/components/settings/NotificationsSection.tsx
 msgid "当前平台没有系统通知。"
 msgstr "目前平台沒有系統通知。"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "当前数据目录"
-msgstr "目前資料目錄"
 
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"
@@ -5759,10 +5735,6 @@ msgstr "數字快速鍵目標"
 #: src/components/settings/SettingsView.tsx
 msgid "数据"
 msgstr "資料"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "数据目录由 HERMIT_DATA_DIR 指定，此开关不生效。"
-msgstr "資料目錄由 HERMIT_DATA_DIR 指定，此開關不生效。"
 
 #: src/components/SectionNameDialog.tsx
 msgid "整理会话"
@@ -8729,10 +8701,6 @@ msgstr "讀不到 Tailscale 的 serve 設定"
 #: src/utils/tools.ts
 msgid "读取"
 msgstr "讀取"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "读取 ~/.hermit-ai 中的项目、偏好与附件；令牌、进程和运行状态仍独立。"
-msgstr "讀取 ~/.hermit-ai 中的專案、偏好與附件；權杖、程序和執行狀態仍獨立。"
 
 #: src/components/settings/CodexSection.tsx
 msgid "读取 Codex 配置失败"

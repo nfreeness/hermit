@@ -4,12 +4,12 @@ import { fileURLToPath } from 'node:url';
  * The isolated stack the suite runs against by default.
  *
  * The e2e specs write global preferences (the detail level, appearance,
- * project order, permission mode) and create/remove projects. Pointed at a dev
- * or packaged instance, those writes land in the developer's real
- * `~/.hermit-ai/config.json` — and because dev can share production data, an
- * interrupted run could leave the real transcript stuck at a level nobody
- * picked. Playwright therefore starts its own server with a sandboxed data
- * directory; `HERMIT_URL` still opts into an already-running instance.
+ * project order, permission mode) and create/remove projects. Pointed at a
+ * packaged instance, those writes land in the developer's real
+ * `~/.hermit-ai/config.json` — an interrupted run could leave the real
+ * transcript stuck at a level nobody picked. Playwright therefore starts its
+ * own server with a sandboxed data directory; `HERMIT_URL` still opts into an
+ * already-running instance.
  *
  * The ports deliberately differ from `pnpm dev` (8788/5173) so both can run at
  * the same time and neither can silently adopt the other's process.

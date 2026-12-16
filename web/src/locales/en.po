@@ -1651,10 +1651,6 @@ msgstr "Equivalent to the previous item. The /voice toggle changes both"
 msgid "与上一项等价的别名。两者同时出现时本项被忽略"
 msgstr "Alias for the previous item; ignored when both are present"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "与正式实例同时运行时，置顶、归档等状态可能互相覆盖。"
-msgstr "When run alongside the release build, states like pinning and archiving may overwrite each other."
-
 #: src/components/remote/PhonePanel.tsx
 msgid "与电脑上的 Hermit 权限相同。配对或解除其他设备请在电脑上操作。"
 msgstr "Has the same permissions as Hermit on your computer. Pair or unpair other devices on your computer."
@@ -1778,10 +1774,6 @@ msgstr "Cloud sessions can run unattended"
 #: src/components/settings/claude-code/schema.ts
 msgid "云会话默认环境"
 msgstr "Cloud session default environment"
-
-#: src/i18n/server-errors.ts
-msgid "仅 dev 实例可用"
-msgstr "Only available in dev instances"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "仅 fullscreen 渲染模式生效"
@@ -2509,10 +2501,6 @@ msgstr "Cannot verify the public entry"
 #: src/components/remote/NetworkPanel.tsx
 msgid "公网入口由 Tailscale Funnel 或反向代理提供；Hermit 不会修改它的配置。"
 msgstr "The public entry is provided by Tailscale Funnel or a reverse proxy; Hermit never changes its configuration."
-
-#: src/components/settings/GeneralSection.tsx
-msgid "共用正式环境数据"
-msgstr "Share release data"
 
 #: src/components/settings/SettingsView.tsx
 msgid "关于"
@@ -4345,10 +4333,6 @@ msgstr "Regenerated from this message"
 msgid "已保存"
 msgstr "Saved"
 
-#: src/components/settings/GeneralSection.tsx
-msgid "已保存，重启 pnpm dev 后生效；重开窗口不算重启。"
-msgstr "Saved; restart pnpm dev to apply. Reopening the window does not restart the server."
-
 #: src/App.tsx
 msgid "已保留外部修改"
 msgstr "External changes kept"
@@ -4744,10 +4728,6 @@ msgstr "Use attribution instead."
 msgid "建议的代理数量档位，未设置时默认 medium"
 msgstr "Suggested agent count tier. Defaults to medium when unset."
 
-#: src/components/settings/GeneralSection.tsx
-msgid "开发环境"
-msgstr "Development"
-
 #: src/components/settings/claude-code/values.ts
 msgid "开启"
 msgstr "On"
@@ -4866,10 +4846,6 @@ msgstr "This platform has no system notifications; only the sound can be tested.
 #: src/components/settings/NotificationsSection.tsx
 msgid "当前平台没有系统通知。"
 msgstr "This platform has no system notifications."
-
-#: src/components/settings/GeneralSection.tsx
-msgid "当前数据目录"
-msgstr "Current data directory"
 
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"
@@ -5759,10 +5735,6 @@ msgstr "Number shortcut target"
 #: src/components/settings/SettingsView.tsx
 msgid "数据"
 msgstr "Data"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "数据目录由 HERMIT_DATA_DIR 指定，此开关不生效。"
-msgstr "HERMIT_DATA_DIR sets the data directory; this switch has no effect."
 
 #: src/components/SectionNameDialog.tsx
 msgid "整理会话"
@@ -8729,10 +8701,6 @@ msgstr "Could not read Tailscale's serve configuration"
 #: src/utils/tools.ts
 msgid "读取"
 msgstr "Read"
-
-#: src/components/settings/GeneralSection.tsx
-msgid "读取 ~/.hermit-ai 中的项目、偏好与附件；令牌、进程和运行状态仍独立。"
-msgstr "Reads projects, preferences, and attachments from ~/.hermit-ai; tokens, processes, and run state stay separate."
 
 #: src/components/settings/CodexSection.tsx
 msgid "读取 Codex 配置失败"

@@ -324,20 +324,6 @@ interface ClaudeSettingsWriteResult {
   unverified?: boolean;
 }
 
-/** Mirrors `server/src/http/api.ts` `/api/dev`. */
-export interface DevStatus {
-  /** The persisted switch. */
-  shareData: boolean;
-  /** What this process actually booted with. */
-  applied: boolean;
-  /** The switch changed since boot; restart the dev server to apply it. */
-  restartRequired: boolean;
-  /** `HERMIT_DATA_DIR` is set, so the switch has no effect. */
-  overriddenByEnv: boolean;
-  dataDir: string;
-  productionDataDir: string;
-}
-
 interface MetaInfo {
   tokenRequired: boolean;
   home: string;
@@ -643,13 +629,6 @@ export const api = {
   openProjectInFileManager: (id: string) =>
     request<{ ok: true }>(`/api/projects/${encodeURIComponent(id)}/open`, { method: 'POST' }),
   fs: (dir: string) => request<FsListing>(`/api/fs?path=${encodeURIComponent(dir)}`),
-  /** Dev instances only; a production server answers 404. */
-  dev: () => request<DevStatus>('/api/dev'),
-  setDev: (shareData: boolean) =>
-    request<DevStatus>('/api/dev', {
-      method: 'PATCH',
-      body: JSON.stringify({ shareData }),
-    }),
   preferences: () => request<Preferences>('/api/preferences'),
   recoverConfig: (action: 'restore' | 'adopt' | 'reset', externalHash: string) =>
     request<Preferences>('/api/config/recovery', {

@@ -46,26 +46,6 @@ export function SettingNavRow({
   );
 }
 
-/** Read-only information, such as a data-directory path. */
-export function SettingStaticRow({
-  label,
-  description,
-  value,
-  mono = false,
-}: {
-  label: string;
-  description?: string;
-  value?: string;
-  mono?: boolean;
-}) {
-  return (
-    <div className="settings-row settings-static-row">
-      <RowText label={label} description={description} />
-      {value && <span className={`settings-row-value${mono ? ' mono' : ''}`}>{value}</span>}
-    </div>
-  );
-}
-
 /** A whole-row command, such as "新建提示词". */
 export function SettingActionRow({
   label,

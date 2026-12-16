@@ -34,7 +34,7 @@ pnpm app:ios:sim          # iOS 模拟器构建（无签名）
 
 生产启动与构建见 [OPERATIONS.md](OPERATIONS.md#3-构建与安装)。
 
-开发实例与正式实例默认互不干扰：主仓库的状态在 `~/.hermit-ai-dev`，端口 8788。需要共用正式数据时，在「设置 → 通用 → 共用正式环境数据」打开开关并重启 dev 服务；显式 `HERMIT_DATA_DIR` 会覆盖该开关。
+开发实例与正式实例默认互不干扰：主仓库的状态在 `~/.hermit-ai-dev`，端口 8788。dev 不会读写正式数据目录；需要另指数据目录时显式设置 `HERMIT_DATA_DIR`。
 
 linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写环境变量：状态在 `<worktree>/tmp/dev-state`，端口按 worktree 路径稳定分配（server `8901–8999`，Vite `5201–5299`），桌面窗口用独立 userData，可以和主仓库或其他 worktree 的 dev 同时运行。这类实例会同时启动 `web/build:watch` 重建 `web/dist`，因为直接访问 server 端口的页面（包括手机）读的是构建产物而不是 Vite 页面；watcher 只做 token 生成和 `vite build --watch`，需要完整校验仍跑 `pnpm -C web build`。两个 worktree 撞到同一槽位时，其中一个用 `pnpm dev --slot <1–99>`（或 `HERMIT_DEV_SLOT`）换一套端口；状态目录仍属于该 worktree，同一 worktree 同时只有一套 dev 环境，重启用 `--takeover` 接管。`PORT` / `HERMIT_WEB_PORT` / `HERMIT_STATE_DIR` 显式设置时优先于自动分配。
 

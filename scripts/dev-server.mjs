@@ -15,10 +15,10 @@ import { fileURLToPath } from 'node:url';
 //
 // Dev lives beside the real app, not inside it: the primary checkout uses port
 // 8788 and `~/.hermit-ai-dev`, while a linked worktree gets its own slot, state
-// under that worktree's `tmp/`, and an isolated desktop window. Whether user
-// data (projects, preferences, per-session state, attachments) comes from the
-// production directory is the server's own `dev.json` switch; `dev:fast` reads
-// the same switch, but it has no supervisor, no desktop window and no remote
+// under that worktree's `tmp/`, and an isolated desktop window. User data
+// (projects, preferences, per-session state, attachments) always lives beside
+// that state, never in the production directory; `dev:fast` uses the same
+// state layout, but it has no supervisor, no desktop window and no remote
 // listener.
 
 // `path.resolve` drops the trailing slash `new URL('..')` produces; every cwd
@@ -174,9 +174,8 @@ const env = {
 };
 // Started from a Hermit terminal, the dev run inherits that instance's config
 // and log paths; they would point the dev server at the packaged app's files.
-// Everything else derives from HERMIT_STATE_DIR (including the dev.json
-// shared-data switch). HERMIT_DATA_DIR is the deliberate exception: it still
-// outranks the switch, so an inherited value there would share production data.
+// Everything else derives from HERMIT_STATE_DIR. HERMIT_DATA_DIR is the
+// deliberate exception: it still overrides the data directory.
 delete env.HERMIT_CONFIG_FILE;
 delete env.HERMIT_LOG_FILE;
 

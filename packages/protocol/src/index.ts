@@ -2744,7 +2744,6 @@ export type ServerErrorCode =
   | 'image_empty'
   | 'image_too_large'
   | 'image_type_unsupported'
-  | 'dev_only'
   | 'local_only'
   | 'devices_unavailable'
   | 'devices_load_failed'
