@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -12,10 +12,13 @@ process.env.HERMIT_STATE_DIR = dir;
 process.env.HERMIT_CONFIG_FILE = path.join(dir, 'config.json');
 process.env.HERMIT_LOG_FILE = path.join(dir, 'server.log');
 
-const { applyPreferencesPatch, getPreferences, loadConfig, saveConfig } = await import('./config.js');
+const { applyPreferencesPatch, getPreferences, updateConfig } = await import('./config.js');
 const CONFIG_FILE = path.join(dir, 'config.json');
 
 function reset(extra: Partial<AppConfig> = {}): void {
+  rmSync(path.join(dir, 'config-backups'), { recursive: true, force: true });
+  rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
+  rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   writeFileSync(CONFIG_FILE, JSON.stringify({ projects: [], ...extra }));
 }
 
@@ -57,14 +60,14 @@ test('unknown backends, malformed entries and invalid efforts are dropped', () =
   assert.deepEqual(preferences.pinnedBackends, ['codex']);
 });
 
-test('writing a selection keeps the Claude Code compatibility fields in sync', () => {
+test('writing a selection keeps the Claude Code compatibility fields in sync', async () => {
   reset({ lastModel: 'old', lastEffort: 'low' });
-  const config = loadConfig();
-  applyPreferencesPatch(config, {
-    lastBackend: 'codex',
-    lastSelection: { 'claude-code': { model: 'claude-opus-5-5', effort: 'high' } },
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, {
+      lastBackend: 'codex',
+      lastSelection: { 'claude-code': { model: 'claude-opus-5-5', effort: 'high' } },
+    });
   });
-  saveConfig(config);
   const preferences = getPreferences();
   assert.equal(preferences.lastBackend, 'codex');
   assert.equal(preferences.lastModel, 'claude-opus-5-5');
@@ -74,23 +77,23 @@ test('writing a selection keeps the Claude Code compatibility fields in sync', (
   });
 });
 
-test('a custom effort cannot be spelled in lastEffort but is kept in the selection', () => {
+test('a custom effort cannot be spelled in lastEffort but is kept in the selection', async () => {
   reset({});
-  const config = loadConfig();
-  applyPreferencesPatch(config, {
-    lastSelection: { 'claude-code': { model: 'claude-opus-5-5', effort: 'custom-high' } },
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, {
+      lastSelection: { 'claude-code': { model: 'claude-opus-5-5', effort: 'custom-high' } },
+    });
   });
-  saveConfig(config);
   const preferences = getPreferences();
   assert.equal(preferences.lastSelection?.['claude-code']?.effort, 'custom-high');
   assert.equal(preferences.lastEffort, null);
 });
 
-test('writing the legacy fields updates the stored Claude Code selection', () => {
+test('writing the legacy fields updates the stored Claude Code selection', async () => {
   reset({ lastSelection: { codex: { model: 'gpt-5', effort: 'medium' } } });
-  const config = loadConfig();
-  applyPreferencesPatch(config, { lastModel: 'claude-sonnet-5-5', lastEffort: 'medium' });
-  saveConfig(config);
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, { lastModel: 'claude-sonnet-5-5', lastEffort: 'medium' });
+  });
   const preferences = getPreferences();
   assert.deepEqual(preferences.lastSelection, {
     codex: { model: 'gpt-5', effort: 'medium' },
@@ -98,45 +101,45 @@ test('writing the legacy fields updates the stored Claude Code selection', () =>
   });
 });
 
-test('writing another runtime keeps the legacy fields when Claude Code has no entry', () => {
+test('writing another runtime keeps the legacy fields when Claude Code has no entry', async () => {
   reset({
     lastModel: 'claude-opus-5-5',
     lastEffort: 'high',
     lastSelection: { codex: { model: 'gpt-5', effort: 'medium' } },
   });
-  const config = loadConfig();
-  applyPreferencesPatch(config, { lastSelection: { codex: { model: 'gpt-5.1', effort: 'low' } } });
-  saveConfig(config);
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, { lastSelection: { codex: { model: 'gpt-5.1', effort: 'low' } } });
+  });
   const preferences = getPreferences();
   assert.equal(preferences.lastModel, 'claude-opus-5-5');
   assert.equal(preferences.lastEffort, 'high');
   assert.deepEqual(preferences.lastSelection, { codex: { model: 'gpt-5.1', effort: 'low' } });
 });
 
-test('migration and writes are idempotent', () => {
+test('migration and writes are idempotent', async () => {
   reset({ lastModel: 'claude-opus-5-5', lastEffort: 'high' });
   const first = getPreferences();
   assert.deepEqual(getPreferences(), first);
 
-  const config = loadConfig();
-  applyPreferencesPatch(config, { lastSelection: first.lastSelection, lastBackend: first.lastBackend });
-  saveConfig(config);
-  const afterFirstWrite = getPreferences();
-  const again = loadConfig();
-  applyPreferencesPatch(again, {
-    lastSelection: afterFirstWrite.lastSelection,
-    lastBackend: afterFirstWrite.lastBackend,
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, { lastSelection: first.lastSelection, lastBackend: first.lastBackend });
   });
-  saveConfig(again);
-  const { preferencesRevision: _firstRevision, ...firstStable } = afterFirstWrite;
-  const { preferencesRevision: _secondRevision, ...secondStable } = getPreferences();
+  const afterFirstWrite = getPreferences();
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, {
+      lastSelection: afterFirstWrite.lastSelection,
+      lastBackend: afterFirstWrite.lastBackend,
+    });
+  });
+  const { preferencesRevision: _firstRevision, preferencesEpoch: _firstEpoch, ...firstStable } = afterFirstWrite;
+  const { preferencesRevision: _secondRevision, preferencesEpoch: _secondEpoch, ...secondStable } = getPreferences();
   assert.deepEqual(secondStable, firstStable);
 });
 
-test('pinned backends are capped at two distinct runtimes', () => {
+test('pinned backends are capped at two distinct runtimes', async () => {
   reset({});
-  const config = loadConfig();
-  applyPreferencesPatch(config, { pinnedBackends: ['claude-code', 'codex', 'claude-code'] });
-  saveConfig(config);
+  await updateConfig((config) => {
+    applyPreferencesPatch(config, { pinnedBackends: ['claude-code', 'codex', 'claude-code'] });
+  });
   assert.deepEqual(getPreferences().pinnedBackends, ['claude-code', 'codex']);
 });

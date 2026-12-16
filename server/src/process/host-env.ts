@@ -50,6 +50,96 @@ export function isHostSessionEnv(key: string): boolean {
   return HOST_NAMESPACE_RE.test(key) && !HERMIT_READS.has(key);
 }
 
+/**
+ * Hermit's own launch/configuration variables. Children must not inherit the
+ * paths or secrets these carry; names are enumerated instead of matching the
+ * `HERMIT_` prefix so a user's own `HERMIT_*` variable passes through.
+ */
+export const HERMIT_PRIVATE_ENV = new Set([
+  'HERMIT_ALLOW_MAIN_PUSH',
+  'HERMIT_ALLOWED_ORIGINS',
+  'HERMIT_ALLOWED_SOURCES',
+  'HERMIT_API_PORT',
+  'HERMIT_BUILD_ID',
+  'HERMIT_CONFIG_FILE',
+  'HERMIT_COST_WARM_START_MS',
+  'HERMIT_COST_WATCHDOG_MS',
+  'HERMIT_COST_WORKERS',
+  'HERMIT_DATA_DIR',
+  'HERMIT_DESKTOP_APP_NAME',
+  'HERMIT_DESKTOP_DEV_HOME',
+  'HERMIT_DESKTOP_DEV_PORT',
+  'HERMIT_DESKTOP_HOME',
+  'HERMIT_DESKTOP_PORT',
+  'HERMIT_DESKTOP_URL',
+  'HERMIT_DESKTOP_USER_DATA',
+  'HERMIT_DEV_SLOT',
+  'HERMIT_DEV_TAKEOVER',
+  'HERMIT_DIST_SERIAL',
+  'HERMIT_E2E_API_PORT',
+  'HERMIT_E2E_SANDBOX_DIR',
+  'HERMIT_E2E_TOKEN',
+  'HERMIT_E2E_WEB_PORT',
+  'HERMIT_ELECTRON_PATH',
+  'HERMIT_GATE_DEBUG',
+  'HERMIT_HEAP_SNAPSHOT',
+  'HERMIT_HOME',
+  'HERMIT_HTTPS_ORIGIN',
+  'HERMIT_INFRA_GATE',
+  'HERMIT_KEEP_AWAKE',
+  'HERMIT_LOG_FILE',
+  'HERMIT_LOG_LEVEL',
+  'HERMIT_NO_DESKTOP',
+  'HERMIT_OWNER',
+  'HERMIT_PARSE_WORKER_OLD_GEN_MB',
+  'HERMIT_PARSE_WORKER_YOUNG_GEN_MB',
+  'HERMIT_PUBLIC_ORIGINS',
+  'HERMIT_REMOTE',
+  'HERMIT_REPO',
+  'HERMIT_RUN_DEBUG',
+  'HERMIT_STAGE_DIR',
+  'HERMIT_STATE_DIR',
+  'HERMIT_STRICT_PORT',
+  'HERMIT_TAILSCALE_BIN',
+  'HERMIT_TERMINAL_DISABLED',
+  'HERMIT_TERMINAL_OWNER_GRACE_MS',
+  'HERMIT_TIME_ZONE',
+  'HERMIT_TOKEN',
+  'HERMIT_UPDATE_MOCK',
+  'HERMIT_UPDATE_URL',
+  'HERMIT_URL',
+  'HERMIT_WEB_PORT',
+]);
+
+/**
+ * Environment for child programs (agents, terminals, helper CLIs). Hermit's own
+ * launch knobs never leak into children: a probe or script that reads
+ * `HERMIT_STATE_DIR` must not discover the production data directory. Electron
+ * flags are stripped too, and a host session's namespace is dropped the same
+ * way bootstrap drops it for the server itself.
+ */
+export function childProcessEnv(
+  sourceEnv: NodeJS.ProcessEnv = process.env,
+  overrides?: Record<string, string | undefined>,
+): Record<string, string> {
+  const fromHost = launchWasInsideHostSession();
+  const clean: Record<string, string> = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (typeof value !== 'string') continue;
+    if (HERMIT_PRIVATE_ENV.has(key)) continue;
+    if (key.startsWith('ELECTRON_')) continue;
+    if (fromHost && isHostSessionEnv(key)) continue;
+    clean[key] = value;
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (typeof value === 'string') clean[key] = value;
+      else delete clean[key];
+    }
+  }
+  return clean;
+}
+
 /** True when the server inherited another Claude session's environment. */
 export function launchWasInsideHostSession(): boolean {
   return launchedInsideHost;

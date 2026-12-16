@@ -20,9 +20,43 @@ process.env.HERMIT_TOKEN = 'terminal-test-token';
 // A predictable shell keeps the job-control and prompt behaviour stable.
 process.env.SHELL = '/bin/sh';
 
-const { TerminalManager, MAX_TERMINALS_PER_VIEW } = await import('./manager.js');
+const { TerminalManager, MAX_TERMINALS_PER_VIEW, buildEnv } = await import('./manager.js');
 const { list } = await import('../process/registry.js');
 const { isAlive } = await import('../process/tree.js');
+
+test('a shell environment strips Hermit knobs and host terminal identity', () => {
+  const saved = { ...process.env };
+  try {
+    process.env.HERMIT_STATE_DIR = '/tmp/hermit-state';
+    process.env.HERMIT_TOKEN = 'dummy';
+    process.env.ELECTRON_RUN_AS_NODE = '1';
+    process.env.VSCODE_PID = '1';
+    process.env.TERM_PROGRAM = 'iTerm.app';
+    process.env.TERM_SESSION_ID = 'session';
+    process.env.TERM = 'dumb';
+    process.env.COLORTERM = '';
+    process.env.PATH = '/usr/bin';
+    const env = buildEnv();
+    assert.equal(env.PATH, '/usr/bin');
+    assert.equal(env.TERM, 'xterm-256color');
+    assert.equal(env.COLORTERM, 'truecolor');
+    for (const key of [
+      'HERMIT_STATE_DIR',
+      'HERMIT_TOKEN',
+      'ELECTRON_RUN_AS_NODE',
+      'VSCODE_PID',
+      'TERM_PROGRAM',
+      'TERM_SESSION_ID',
+    ]) {
+      assert.equal(env[key], undefined, `${key} should be gone`);
+    }
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in saved)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+  }
+});
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'hermit-terminal-cwd-'));
 const canPty = process.platform === 'darwin' || process.platform === 'linux';

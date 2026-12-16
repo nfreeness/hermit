@@ -194,6 +194,16 @@ export class ApiError extends Error {
   }
 }
 
+const configRecoveryListeners = new Set<(error: ApiError) => void>();
+
+/** Notified when a write is refused because config recovery is pending. */
+export function onConfigRecoveryRequired(listener: (error: ApiError) => void): () => void {
+  configRecoveryListeners.add(listener);
+  return () => {
+    configRecoveryListeners.delete(listener);
+  };
+}
+
 async function parseError(response: Response): Promise<never> {
   let message = t`请求失败 (${response.status})`;
   let body: Record<string, unknown> | undefined;
@@ -206,7 +216,17 @@ async function parseError(response: Response): Promise<never> {
     /* ignore */
   }
   if (response.status === 401) throw new UnauthorizedError('unauthorized');
-  throw new ApiError(message, response.status, body);
+  const error = new ApiError(message, response.status, body);
+  if (response.status === 409 && body?.code === 'config_recovery_pending') {
+    for (const listener of configRecoveryListeners) {
+      try {
+        listener(error);
+      } catch {
+        // A listener must not mask the request error the caller is about to see.
+      }
+    }
+  }
+  throw error;
 }
 
 /**
@@ -631,6 +651,11 @@ export const api = {
       body: JSON.stringify({ shareData }),
     }),
   preferences: () => request<Preferences>('/api/preferences'),
+  recoverConfig: (action: 'restore' | 'adopt' | 'reset', externalHash: string) =>
+    request<Preferences>('/api/config/recovery', {
+      method: 'POST',
+      body: JSON.stringify({ action, externalHash }),
+    }),
   /** The runtimes this server can drive and whether this machine has each CLI. */
   backends: () => request<{ backends: AgentBackendInfo[] }>('/api/backends'),
   savePreferences: (

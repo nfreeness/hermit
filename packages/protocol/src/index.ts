@@ -1613,6 +1613,20 @@ export interface BackendSelection {
   effort?: string | null;
 }
 
+export interface ConfigRecoveryInfo {
+  detectedAt: string;
+  externalHash: string;
+  adoptable: boolean;
+  reason: 'external_change' | 'unreadable';
+  candidate?: {
+    savedAt: string;
+    projectCount: number;
+    sectionCount: number;
+  };
+  /** Saved external/orphan backup path, when the backup completed. */
+  backupPath?: string;
+}
+
 export interface Preferences {
   defaultModel?: string | null;
   lastModel?: string | null;
@@ -1688,6 +1702,12 @@ export interface Preferences {
   hiddenProjects?: string[];
   /** Manual project grouping; written only through the merge endpoints. */
   projectMerges?: ProjectMerge[];
+  /**
+   * Ephemeral recovery state attached by the server when config.json was
+   * changed outside Hermit or became unreadable. Never persisted in config or
+   * account preferences; it is only present in server snapshots.
+   */
+  configRecovery?: ConfigRecoveryInfo;
 }
 
 /** Bounds a sidebar layout; a human cannot curate anywhere near this many. */
@@ -1943,7 +1963,7 @@ export type DeviceDefaults = Partial<
 >;
 
 /** Everything else in `Preferences` is account-scoped and safe to broadcast. */
-export type AccountPreferences = Omit<Preferences, keyof DeviceDefaults>;
+export type AccountPreferences = Omit<Preferences, keyof DeviceDefaults | 'configRecovery'>;
 
 /**
  * Split a server preference object into the account fields every client
@@ -1955,7 +1975,14 @@ export function splitPreferences(next: Preferences | null): {
   device: DeviceDefaults;
 } {
   if (!next) return { account: null, device: {} };
-  const { appearance, display, notifications, primaryNumberShortcutTarget, ...account } = next;
+  const {
+    appearance,
+    display,
+    notifications,
+    primaryNumberShortcutTarget,
+    configRecovery: _configRecovery,
+    ...account
+  } = next;
   const device: DeviceDefaults = {};
   if (appearance !== undefined) device.appearance = appearance;
   if (display !== undefined) device.display = display;
@@ -2817,7 +2844,12 @@ export type ServerErrorCode =
   | 'system_prompt_blob_missing'
   | 'system_prompt_blob_corrupt'
   | 'system_prompt_binding_write_failed'
-  | 'system_prompt_binding_corrupt';
+  | 'system_prompt_binding_corrupt'
+  | 'config_recovery_pending'
+  | 'config_recovery_stale'
+  | 'config_not_adoptable'
+  | 'config_backup_unavailable'
+  | 'config_revision_limit_reached';
 
 /**
  * The JSON body of a non-2xx HTTP response.

@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
@@ -6,6 +6,7 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  readdirSync,
   renameSync,
   statSync,
   unlinkSync,
@@ -14,6 +15,7 @@ import {
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';
+import { CodedError } from './coded-error.js';
 import {
   AGENT_BACKENDS,
   applyShortcutPatch,
@@ -45,6 +47,7 @@ import type {
   AgentBackend,
   AppearancePreferences,
   BackendSelection,
+  ConfigRecoveryInfo,
   EffortLevel,
   NotificationPreferences,
   NumberShortcutTarget,
@@ -476,23 +479,969 @@ export async function withFileLock<T>(
   }
 }
 
+/* ------------------------- config recovery store ------------------------- */
+
+export const CONFIG_BACKUPS_DIR = path.join(path.dirname(CONFIG_FILE), 'config-backups');
+export const LAST_GOOD_FILE = path.join(CONFIG_BACKUPS_DIR, 'last-good.json');
+export const CONFIG_INTENT_FILE = `${CONFIG_FILE}.intent.json`;
+export const CONFIG_FLOOR_FILE = `${CONFIG_FILE}.revision-floor.json`;
+
+const REVISION_LIMIT = 1_000_000_000;
+const EXTERNAL_REVISION_MAX = 100_000_000;
+const MAX_STORED_REVISION = REVISION_LIMIT - 1;
+const EMPTY_DETECTED_AT = '1970-01-01T00:00:00.000Z';
+export const MAX_RECOVERY_BACKUPS = 20;
+export const MAX_RECOVERY_BACKUP_BYTES = 20 * 1024 * 1024;
+
+export class ConfigRecoveryPendingError extends CodedError {
+  constructor(message = '配置已被外部修改，请先确认恢复') {
+    super('config_recovery_pending', message);
+  }
+}
+
+export class ConfigRecoveryStaleError extends CodedError {
+  constructor(message = '配置状态已变化，请刷新后重试') {
+    super('config_recovery_stale', message);
+  }
+}
+
+export class ConfigNotAdoptableError extends CodedError {
+  constructor(message = '外部配置无法作为配置保留') {
+    super('config_not_adoptable', message);
+  }
+}
+
+export class ConfigBackupUnavailableError extends CodedError {
+  readonly backupDir: string;
+  constructor(message = '无法保存配置备份，配置未修改') {
+    super('config_backup_unavailable', message);
+    this.backupDir = CONFIG_BACKUPS_DIR;
+  }
+}
+
+export class ConfigRevisionLimitError extends CodedError {
+  constructor() {
+    super('config_revision_limit_reached', '配置修订版本已达上限，已拒绝写入');
+  }
+}
+
+export function normalizeStoredRevision(value: unknown): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= MAX_STORED_REVISION) {
+    return value;
+  }
+  if (value !== undefined && value !== null) console.warn('[config] 拒绝非法已存 revision:', value);
+  return 0;
+}
+
+export function normalizeExternalRevision(value: unknown): number {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && value <= EXTERNAL_REVISION_MAX) {
+    return value;
+  }
+  if (value !== undefined && value !== null) console.warn('[config] 忽略非法外部 revision:', value);
+  return 0;
+}
+
+export function incrementRevision(value: number): number {
+  const current = normalizeStoredRevision(value);
+  if (current >= MAX_STORED_REVISION) throw new ConfigRevisionLimitError();
+  return current + 1;
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) out[key] = canonicalValue(record[key]);
+    return out;
+  }
+  return value;
+}
+
+function semanticHash(value: unknown): string {
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalValue(value)))
+    .digest('hex');
+}
+
+function rawTextHash(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function writeTextAtomic(file: string, text: string): void {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  writeFileSync(temp, text, { mode: 0o600 });
+  try {
+    renameSync(temp, file);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+}
+
+interface RawConfigFile {
+  exists: boolean;
+  text: string;
+  valid: boolean;
+  parsed: Record<string, unknown> | null;
+  semanticHash: string | null;
+  rawHash: string | null;
+  mtime: string;
+  readError?: string;
+}
+
+function readRawConfig(): RawConfigFile {
+  const exists = existsSync(CONFIG_FILE);
+  if (!exists) {
+    return { exists: false, text: '', valid: false, parsed: null, semanticHash: null, rawHash: null, mtime: '' };
+  }
+  let mtime = EMPTY_DETECTED_AT;
+  try {
+    mtime = statSync(CONFIG_FILE).mtime.toISOString();
+  } catch {
+    /* keep fallback */
+  }
+  try {
+    const text = readFileSync(CONFIG_FILE, 'utf8');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return {
+        exists: true,
+        text,
+        valid: false,
+        parsed: null,
+        semanticHash: null,
+        rawHash: rawTextHash(text),
+        mtime,
+      };
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return {
+        exists: true,
+        text,
+        valid: false,
+        parsed: null,
+        semanticHash: null,
+        rawHash: rawTextHash(text),
+        mtime,
+      };
+    }
+    const obj = parsed as Record<string, unknown>;
+    return {
+      exists: true,
+      text,
+      valid: true,
+      parsed: obj,
+      semanticHash: semanticHash(obj),
+      rawHash: rawTextHash(text),
+      mtime,
+    };
+  } catch (error) {
+    return {
+      exists: true,
+      text: '',
+      valid: false,
+      parsed: null,
+      semanticHash: null,
+      rawHash: rawTextHash(''),
+      mtime,
+      readError: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+interface LastGood {
+  savedAt: string;
+  hash: string;
+  text: string;
+}
+
+interface LastGoodState {
+  entry: LastGood;
+  parsed: Record<string, unknown>;
+  config: AppConfig;
+}
+
+interface WriteIntent {
+  targetHash: string;
+  previousHash: string;
+  at: string;
+}
+
+function normalizeConfigObject(value: Record<string, unknown>): AppConfig {
+  const config = { ...value } as unknown as AppConfig;
+  if (!Array.isArray(config.projects)) config.projects = [];
+  return config;
+}
+
+function emptyConfig(): AppConfig {
+  return { projects: [] };
+}
+
+function readLastGood(): LastGoodState | null {
+  try {
+    if (!existsSync(LAST_GOOD_FILE)) return null;
+    const raw = JSON.parse(readFileSync(LAST_GOOD_FILE, 'utf8')) as Partial<LastGood>;
+    if (!raw || typeof raw.text !== 'string' || typeof raw.hash !== 'string' || typeof raw.savedAt !== 'string') {
+      return null;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.text);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (semanticHash(obj) !== raw.hash) return null;
+    return {
+      entry: { savedAt: raw.savedAt, hash: raw.hash, text: raw.text },
+      parsed: obj,
+      config: normalizeConfigObject(obj),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function tryWriteLastGood(text: string, hash: string): LastGoodState | null {
+  try {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch {
+      return null;
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+    const obj = parsed as Record<string, unknown>;
+    if (semanticHash(obj) !== hash) return null;
+    const entry: LastGood = { savedAt: new Date().toISOString(), hash, text };
+    writeJsonAtomic(LAST_GOOD_FILE, entry);
+    return { entry, parsed: obj, config: normalizeConfigObject(obj) };
+  } catch (error) {
+    console.error('[config] 写入 last-good 失败', error);
+    return null;
+  }
+}
+
+function readIntent(): WriteIntent | null {
+  try {
+    if (!existsSync(CONFIG_INTENT_FILE)) return null;
+    const raw = JSON.parse(readFileSync(CONFIG_INTENT_FILE, 'utf8')) as Partial<WriteIntent>;
+    if (
+      !raw ||
+      typeof raw.targetHash !== 'string' ||
+      typeof raw.previousHash !== 'string' ||
+      typeof raw.at !== 'string'
+    ) {
+      return null;
+    }
+    return { targetHash: raw.targetHash, previousHash: raw.previousHash, at: raw.at };
+  } catch {
+    return null;
+  }
+}
+
+function sameIntent(left: WriteIntent | null, right: WriteIntent | null): boolean {
+  if (!left || !right) return left === right;
+  return left.targetHash === right.targetHash && left.previousHash === right.previousHash && left.at === right.at;
+}
+
+function readFloorFile(): number {
+  try {
+    if (!existsSync(CONFIG_FLOOR_FILE)) return 0;
+    const raw = JSON.parse(readFileSync(CONFIG_FLOOR_FILE, 'utf8')) as { revision?: unknown };
+    return normalizeStoredRevision(raw?.revision);
+  } catch {
+    return 0;
+  }
+}
+
+let memoryFloor = 0;
+
+function currentFloor(): number {
+  return Math.max(memoryFloor, readFloorFile());
+}
+
+function persistFloorBestEffort(revision: number): void {
+  const target = normalizeStoredRevision(revision);
+  if (target > memoryFloor) memoryFloor = target;
+  if (target <= readFloorFile()) return;
+  try {
+    writeJsonAtomic(CONFIG_FLOOR_FILE, { revision: target });
+    memoryFloor = Math.max(memoryFloor, target);
+  } catch (error) {
+    console.error('[config] 写入 revision-floor 失败', error);
+  }
+}
+
+let lastIssuedRevision = -1;
+let lastIssuedFingerprint: string | null = null;
+
+/** Test hook: forget process-level issuance and floor memory. */
+export function __resetConfigRecoveryForTests(): void {
+  memoryFloor = 0;
+  lastIssuedRevision = -1;
+  lastIssuedFingerprint = null;
+}
+
+export function issuedFloor(): number {
+  return Math.max(currentFloor(), lastIssuedRevision, 0);
+}
+
+export function bumpPreferencesRevision(config: AppConfig): void {
+  config.preferencesRevision = incrementRevision(
+    Math.max(normalizeStoredRevision(config.preferencesRevision), issuedFloor()),
+  );
+}
+
+function externalBackupPath(externalHash: string): string | null {
+  if (externalHash === 'missing') return null;
+  if (externalHash.startsWith('raw:')) {
+    return path.join(CONFIG_BACKUPS_DIR, `external-raw-${externalHash.slice(4)}.json`);
+  }
+  return path.join(CONFIG_BACKUPS_DIR, `external-${externalHash}.json`);
+}
+
+function orphanBackupPath(rawHex: string): string {
+  return path.join(CONFIG_BACKUPS_DIR, `orphan-${rawHex}.json`);
+}
+
+function isRegularFile(file: string): boolean {
+  try {
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function ensureBackupFile(file: string, text: string): boolean {
+  try {
+    if (isRegularFile(file)) return true;
+    mkdirSync(CONFIG_BACKUPS_DIR, { recursive: true, mode: 0o700 });
+    writeTextAtomic(file, text);
+    const saved = isRegularFile(file);
+    if (saved) pruneRecoveryBackupsLocked(file);
+    return saved;
+  } catch (error) {
+    console.error('[config] 写入配置备份失败', file, error);
+    return false;
+  }
+}
+
 /**
- * Read-modify-write `config.json` under the cross-process lock. `loadConfig`
- * stays lock-free for readers; writers must go through this.
+ * Preserve an unreadable config by renaming it into the backup directory.
+ * Renaming needs only directory permissions, not read access to the file, so
+ * a permission error on config.json cannot block restore/reset.
  */
-export async function updateConfig<T>(mutator: (config: AppConfig) => T): Promise<T> {
-  return withFileLock(CONFIG_FILE, () => {
-    const config = loadConfig();
-    const result = mutator(config);
-    saveConfig(config);
+function quarantineUnreadableLocked(raw: RawConfigFile, prefix: string): boolean {
+  if (!raw.exists) return true;
+  if (!raw.readError) return false;
+  try {
+    mkdirSync(CONFIG_BACKUPS_DIR, { recursive: true, mode: 0o700 });
+    const target = path.join(
+      CONFIG_BACKUPS_DIR,
+      `${prefix}-unreadable-${Date.now()}-${randomBytes(4).toString('hex')}.json`,
+    );
+    renameSync(CONFIG_FILE, target);
+    try {
+      chmodSync(target, 0o600);
+    } catch {
+      /* best effort: the backup is still preserved */
+    }
+    const moved = isRegularFile(target);
+    if (moved) pruneRecoveryBackupsLocked(target);
+    return moved;
+  } catch (error) {
+    console.error('[config] 隔离不可读配置失败', error);
+    return false;
+  }
+}
+
+interface BackupEntry {
+  file: string;
+  mtimeMs: number;
+  size: number;
+}
+
+/** Keep the recovery backup directory bounded: newest N files and a byte cap. */
+function pruneRecoveryBackupsLocked(keepFile?: string): void {
+  const entries: BackupEntry[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(CONFIG_BACKUPS_DIR);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name === 'last-good.json') continue;
+    if (!/^(?:external|orphan)-/.test(name)) continue;
+    const file = path.join(CONFIG_BACKUPS_DIR, name);
+    try {
+      const stat = statSync(file);
+      if (!stat.isFile()) continue;
+      entries.push({ file, mtimeMs: stat.mtimeMs, size: stat.size });
+    } catch {
+      /* a concurrent prune removed it */
+    }
+  }
+  entries.sort((left, right) => {
+    if (keepFile && left.file === keepFile) return -1;
+    if (keepFile && right.file === keepFile) return 1;
+    if (right.mtimeMs !== left.mtimeMs) return right.mtimeMs - left.mtimeMs;
+    return right.file.localeCompare(left.file);
+  });
+  let totalBytes = 0;
+  let kept = 0;
+  for (const entry of entries) {
+    if (entry.file === keepFile) {
+      totalBytes += entry.size;
+      kept += 1;
+      continue;
+    }
+    if (kept >= MAX_RECOVERY_BACKUPS || totalBytes + entry.size > MAX_RECOVERY_BACKUP_BYTES) {
+      try {
+        unlinkSync(entry.file);
+      } catch {
+        /* another process already pruned it */
+      }
+      continue;
+    }
+    totalBytes += entry.size;
+    kept += 1;
+  }
+}
+
+function externalHashOf(raw: RawConfigFile): string {
+  if (!raw.exists) return 'missing';
+  if (raw.valid && raw.semanticHash) return raw.semanticHash;
+  return `raw:${raw.rawHash ?? rawTextHash(raw.text)}`;
+}
+
+export interface ConfigReadState {
+  state: 'normal' | 'pending' | 'unreadable';
+  config: AppConfig;
+  trusted: boolean;
+  fingerprint: string;
+  recovery?: ConfigRecoveryInfo;
+  externalHash?: string;
+  detectedAt?: string;
+  adoptable?: boolean;
+  lastGoodHash: string | null;
+  lastGoodRevision: number;
+  externalRevision: number;
+  raw: RawConfigFile;
+  lastGood: LastGoodState | null;
+  backupPath?: string;
+}
+
+function makeNormalState(
+  config: AppConfig,
+  trusted: boolean,
+  configHash: string,
+  raw: RawConfigFile,
+  lastGood: LastGoodState | null,
+): ConfigReadState {
+  return {
+    state: 'normal',
+    config,
+    trusted,
+    fingerprint: JSON.stringify(['normal', configHash]),
+    lastGoodHash: lastGood?.entry.hash ?? null,
+    lastGoodRevision: lastGood ? normalizeStoredRevision(lastGood.parsed.preferencesRevision) : 0,
+    externalRevision: 0,
+    raw,
+    lastGood,
+  };
+}
+
+function makePendingState(raw: RawConfigFile, lastGood: LastGoodState): ConfigReadState {
+  const externalHash = externalHashOf(raw);
+  const detectedAt = raw.exists ? raw.mtime || EMPTY_DETECTED_AT : lastGood.entry.savedAt || EMPTY_DETECTED_AT;
+  const externalRevision = raw.valid && raw.parsed ? normalizeExternalRevision(raw.parsed.preferencesRevision) : 0;
+  const lastGoodRevision = normalizeStoredRevision(lastGood.parsed.preferencesRevision);
+  const projectCount = Array.isArray(lastGood.parsed.projects) ? lastGood.parsed.projects.length : 0;
+  const sectionCount = normalizeSidebarSections(lastGood.parsed.sidebarSections).length;
+  const backup = externalBackupPath(externalHash);
+  const backupPath = backup && isRegularFile(backup) ? backup : undefined;
+  const adoptable = raw.exists && raw.valid && !raw.readError;
+  const reason: ConfigRecoveryInfo['reason'] = raw.readError ? 'unreadable' : 'external_change';
+  const recovery: ConfigRecoveryInfo = {
+    detectedAt,
+    externalHash,
+    adoptable,
+    reason,
+    candidate: { savedAt: lastGood.entry.savedAt, projectCount, sectionCount },
+    ...(backupPath ? { backupPath } : {}),
+  };
+  const fingerprint = JSON.stringify([
+    'pending',
+    reason,
+    lastGood.entry.hash,
+    lastGood.entry.savedAt,
+    externalHash,
+    detectedAt,
+    adoptable,
+    projectCount,
+    sectionCount,
+    backupPath ?? '',
+  ]);
+  return {
+    state: 'pending',
+    config: lastGood.config,
+    trusted: true,
+    fingerprint,
+    recovery,
+    externalHash,
+    detectedAt,
+    adoptable,
+    lastGoodHash: lastGood.entry.hash,
+    lastGoodRevision,
+    externalRevision,
+    raw,
+    lastGood,
+    ...(backupPath ? { backupPath } : {}),
+  };
+}
+
+function makeUnreadableState(raw: RawConfigFile): ConfigReadState {
+  const externalHash = externalHashOf(raw);
+  const detectedAt = raw.exists ? raw.mtime || EMPTY_DETECTED_AT : EMPTY_DETECTED_AT;
+  const orphan = raw.exists && raw.rawHash && !raw.readError ? orphanBackupPath(raw.rawHash) : null;
+  const backupPath = orphan && isRegularFile(orphan) ? orphan : undefined;
+  const recovery: ConfigRecoveryInfo = {
+    detectedAt,
+    externalHash,
+    adoptable: false,
+    reason: 'unreadable',
+    ...(backupPath ? { backupPath } : {}),
+  };
+  const fingerprint = JSON.stringify(['unreadable', externalHash, detectedAt, backupPath ?? '']);
+  return {
+    state: 'unreadable',
+    config: emptyConfig(),
+    trusted: false,
+    fingerprint,
+    recovery,
+    externalHash,
+    detectedAt,
+    adoptable: false,
+    lastGoodHash: null,
+    lastGoodRevision: 0,
+    externalRevision: 0,
+    raw,
+    lastGood: null,
+    ...(backupPath ? { backupPath } : {}),
+  };
+}
+
+function classifyConfig(
+  raw: RawConfigFile,
+  lastGood: LastGoodState | null,
+  intent: WriteIntent | null,
+): ConfigReadState {
+  if (!raw.valid || !raw.parsed || !raw.semanticHash) {
+    if (lastGood) return makePendingState(raw, lastGood);
+    return makeUnreadableState(raw);
+  }
+  const currentHash = raw.semanticHash;
+  const config = normalizeConfigObject(raw.parsed);
+  if (lastGood) {
+    if (currentHash === lastGood.entry.hash) return makeNormalState(config, true, currentHash, raw, lastGood);
+    // With a baseline, only the write's target proves a committed change;
+    // matching `previousHash` is not a trusted state unless it equals last-good
+    // (handled above).
+    if (intent && currentHash === intent.targetHash) {
+      return makeNormalState(config, true, currentHash, raw, lastGood);
+    }
+    return makePendingState(raw, lastGood);
+  }
+  return makeNormalState(config, false, currentHash, raw, null);
+}
+
+export function readConfigState(): ConfigReadState {
+  const raw = readRawConfig();
+  const lastGood = readLastGood();
+  if (raw.valid && raw.semanticHash && (!lastGood || raw.semanticHash === lastGood.entry.hash)) {
+    const config = raw.parsed ? normalizeConfigObject(raw.parsed) : emptyConfig();
+    return makeNormalState(config, Boolean(lastGood), raw.semanticHash, raw, lastGood);
+  }
+  if (!raw.valid || !raw.semanticHash) {
+    return lastGood ? makePendingState(raw, lastGood) : makeUnreadableState(raw);
+  }
+  const intent = readIntent();
+  const fast = classifyConfig(raw, lastGood, intent);
+  if (fast.state !== 'pending') return fast;
+
+  let previousSignature = '';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const intentBefore = readIntent();
+    const configRaw = readRawConfig();
+    const lastGoodNow = readLastGood();
+    const intentAfter = readIntent();
+    if (!sameIntent(intentBefore, intentAfter)) continue;
+    const state = classifyConfig(configRaw, lastGoodNow, intentBefore);
+    if (state.state !== 'pending') return state;
+    const signature = JSON.stringify([
+      configRaw.exists,
+      configRaw.readError ?? '',
+      configRaw.text,
+      lastGoodNow?.entry.text ?? null,
+      intentBefore,
+    ]);
+    if (signature === previousSignature) return state;
+    previousSignature = signature;
+  }
+  const fallbackLastGood = readLastGood();
+  if (fallbackLastGood) {
+    return makeNormalState(fallbackLastGood.config, true, fallbackLastGood.entry.hash, raw, fallbackLastGood);
+  }
+  const fallbackRaw = readRawConfig();
+  if (fallbackRaw.valid && fallbackRaw.parsed && fallbackRaw.semanticHash) {
+    return makeNormalState(
+      normalizeConfigObject(fallbackRaw.parsed),
+      false,
+      fallbackRaw.semanticHash,
+      fallbackRaw,
+      null,
+    );
+  }
+  return makeUnreadableState(fallbackRaw);
+}
+
+function repairIntentLocked(
+  raw: RawConfigFile,
+  lastGood: LastGoodState | null,
+): { intent: WriteIntent | null; lastGood: LastGoodState | null } {
+  const intent = readIntent();
+  if (!intent) return { intent: null, lastGood };
+  const currentHash = raw.valid ? raw.semanticHash : null;
+  const matchesTarget = currentHash !== null && currentHash === intent.targetHash;
+  // A previous state is only trustworthy when there is no baseline yet or it
+  // is the baseline itself; never let an interrupt between intent and config
+  // replace install an external config as last-good.
+  const matchesBaseline = currentHash !== null && (!lastGood || lastGood.entry.hash === currentHash);
+  const acceptedByIntent =
+    currentHash !== null && (matchesTarget || (currentHash === intent.previousHash && matchesBaseline));
+  if (acceptedByIntent && raw.valid) {
+    const nextLastGood =
+      lastGood && lastGood.entry.hash === currentHash ? lastGood : tryWriteLastGood(raw.text, currentHash);
+    if (nextLastGood) {
+      try {
+        unlinkSync(CONFIG_INTENT_FILE);
+      } catch {
+        /* already gone */
+      }
+      return { intent: null, lastGood: nextLastGood };
+    }
+    return { intent, lastGood };
+  }
+  if (currentHash !== null && lastGood && currentHash === lastGood.entry.hash) {
+    try {
+      unlinkSync(CONFIG_INTENT_FILE);
+    } catch {
+      /* already gone */
+    }
+    return { intent: null, lastGood };
+  }
+  if (currentHash !== null) {
+    try {
+      unlinkSync(CONFIG_INTENT_FILE);
+    } catch {
+      /* already gone */
+    }
+    return { intent: null, lastGood };
+  }
+  return { intent, lastGood };
+}
+
+export interface ConfigInspection {
+  state: 'normal' | 'pending' | 'unreadable';
+  config: AppConfig;
+  baselineHash: string;
+}
+
+/**
+ * Authoritative state check and best-effort repair under `CONFIG_FILE.lock`.
+ * Never throws because recovery is pending/unreadable; callers decide whether
+ * to report state or reject a write. Never replaces a damaged config.
+ */
+export function inspectAndRepairConfigLocked(): ConfigInspection {
+  let raw = readRawConfig();
+  let lastGood = readLastGood();
+  ({ lastGood } = repairIntentLocked(raw, lastGood));
+  raw = readRawConfig();
+  const remainingIntent = readIntent();
+  const classified = classifyConfig(raw, lastGood, remainingIntent);
+
+  if (classified.state === 'pending' && lastGood) {
+    const externalHash = externalHashOf(raw);
+    if (raw.exists && !raw.readError) {
+      const backup = externalBackupPath(externalHash);
+      if (backup) ensureBackupFile(backup, raw.text);
+    }
+    const pendingRevision = Math.max(classified.lastGoodRevision, classified.externalRevision, currentFloor());
+    persistFloorBestEffort(Math.max(pendingRevision, Math.max(0, lastIssuedRevision)));
+    return { state: 'pending', config: lastGood.config, baselineHash: lastGood.entry.hash };
+  }
+
+  if (classified.state === 'unreadable') {
+    if (raw.exists && raw.rawHash && !raw.readError) {
+      ensureBackupFile(orphanBackupPath(raw.rawHash), raw.text);
+    }
+    persistFloorBestEffort(Math.max(currentFloor(), Math.max(0, lastIssuedRevision)));
+    return { state: 'unreadable', config: emptyConfig(), baselineHash: '' };
+  }
+
+  if (!raw.valid || !raw.parsed || !raw.semanticHash) {
+    // A concurrent writer changed the file between classification and here.
+    return { state: 'normal', config: emptyConfig(), baselineHash: '' };
+  }
+
+  let config = normalizeConfigObject(raw.parsed);
+  let baselineHash = raw.semanticHash;
+  if (!lastGood) {
+    let text = raw.text;
+    let hash = raw.semanticHash;
+    let canBaseline = true;
+    const rawRevision = raw.parsed.preferencesRevision;
+    const normalizedRevision = normalizeExternalRevision(rawRevision);
+    const revisionNeedsFix = rawRevision !== undefined && normalizedRevision !== rawRevision;
+    if (revisionNeedsFix) {
+      const fixed = { ...raw.parsed, preferencesRevision: normalizedRevision };
+      const fixedText = `${JSON.stringify(fixed, null, 2)}\n`;
+      const fixedHash = semanticHash(fixed);
+      try {
+        writeTextAtomic(CONFIG_FILE, fixedText);
+        text = fixedText;
+        hash = fixedHash;
+        config = normalizeConfigObject(fixed);
+      } catch (error) {
+        console.error('[config] 修正基准 revision 失败', error);
+        canBaseline = false;
+      }
+    }
+    if (canBaseline && text) {
+      const created = tryWriteLastGood(text, hash);
+      if (created) lastGood = created;
+    }
+    baselineHash = hash;
+  }
+  persistFloorBestEffort(Math.max(currentFloor(), Math.max(0, lastIssuedRevision)));
+  return {
+    state: 'normal',
+    config,
+    baselineHash: revisionBaselineHash(raw, config, baselineHash),
+  };
+}
+
+function revisionBaselineHash(raw: RawConfigFile, config: AppConfig, hash: string): string {
+  if (raw.valid && raw.semanticHash === hash) return hash;
+  return hash || semanticHash(config);
+}
+
+function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, previousHash: string): void {
+  config.preferencesRevision = finalRevision;
+  const text = `${JSON.stringify(config, null, 2)}\n`;
+  const parsedForHash = JSON.parse(text) as unknown;
+  const targetHash = semanticHash(parsedForHash);
+  const intent: WriteIntent = { targetHash, previousHash, at: new Date().toISOString() };
+  writeJsonAtomic(CONFIG_INTENT_FILE, intent);
+  try {
+    writeTextAtomic(CONFIG_FILE, text);
+  } catch (error) {
+    try {
+      unlinkSync(CONFIG_INTENT_FILE);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+  persistFloorBestEffort(finalRevision);
+  const lastGood = tryWriteLastGood(text, targetHash);
+  if (lastGood) {
+    try {
+      unlinkSync(CONFIG_INTENT_FILE);
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+/**
+ * Single locked config writer. Refuses to write while recovery is pending or
+ * the config is unreadable; drops the mutation if another writer changed the
+ * file while the async mutator ran.
+ */
+export async function updateConfig<T>(mutator: (config: AppConfig) => T | Promise<T>): Promise<T> {
+  return withFileLock(CONFIG_FILE, async () => {
+    const inspection = inspectAndRepairConfigLocked();
+    if (inspection.state === 'pending') throw new ConfigRecoveryPendingError();
+    if (inspection.state === 'unreadable') {
+      throw new ConfigRecoveryPendingError('配置无法读取，已保留原文件，等待确认恢复');
+    }
+    const config = inspection.config;
+    const beforeMutationHash = semanticHash(config);
+    const result = await mutator(config);
+    if (semanticHash(config) === beforeMutationHash) return result;
+    const current = readRawConfig();
+    if (!current.valid || !current.exists || current.semanticHash !== inspection.baselineHash) {
+      if (current.exists && !current.readError) {
+        const hash = externalHashOf(current);
+        const backup = externalBackupPath(hash);
+        if (backup) ensureBackupFile(backup, current.text);
+      }
+      throw new ConfigRecoveryPendingError();
+    }
+    let finalRevision = normalizeStoredRevision(config.preferencesRevision);
+    const minimumRevision = Math.max(currentFloor(), Math.max(0, lastIssuedRevision));
+    if (finalRevision <= minimumRevision) finalRevision = incrementRevision(minimumRevision);
+    writeCommittedConfigLocked(config, finalRevision, inspection.baselineHash);
     return result;
   });
 }
 
 export function loadConfig(): AppConfig {
-  const config = readJson<AppConfig>(CONFIG_FILE, { projects: [] });
-  if (!Array.isArray(config.projects)) config.projects = [];
-  return config;
+  return readConfigState().config;
+}
+
+export async function assertConfigWritable(): Promise<void> {
+  await withFileLock(CONFIG_FILE, () => {
+    const inspection = inspectAndRepairConfigLocked();
+    if (inspection.state !== 'normal') {
+      throw new ConfigRecoveryPendingError(
+        inspection.state === 'unreadable'
+          ? '配置无法读取，已保留原文件，等待确认恢复'
+          : '配置已被外部修改，请先确认恢复',
+      );
+    }
+  });
+}
+
+/**
+ * Startup initialization after the single-instance check and before serving.
+ * Fresh installs create an empty baseline; corrupt configs without a baseline
+ * keep their bytes and are only backed up as orphans (or refuse startup when
+ * that backup cannot be written).
+ */
+export async function initializeConfigRecovery(): Promise<void> {
+  await withFileLock(CONFIG_FILE, () => {
+    const raw = readRawConfig();
+    const lastGood = readLastGood();
+    if (!raw.exists && !lastGood) {
+      const config = emptyConfig();
+      const text = `${JSON.stringify(config, null, 2)}\n`;
+      try {
+        writeTextAtomic(CONFIG_FILE, text);
+      } catch (error) {
+        throw new Error(`初始化配置失败（${CONFIG_FILE}）：${error instanceof Error ? error.message : String(error)}`);
+      }
+      tryWriteLastGood(text, semanticHash(config));
+      return;
+    }
+    if (raw.exists && !raw.valid && !lastGood) {
+      if (raw.readError) {
+        if (!quarantineUnreadableLocked(raw, 'orphan')) {
+          throw new Error(`config.json 无法读取且无法隔离，已保留原文件：${CONFIG_FILE}`);
+        }
+        return;
+      }
+      if (!raw.rawHash) {
+        throw new Error(`config.json 无法读取且无法备份，已保留原文件：${CONFIG_FILE}`);
+      }
+      const orphan = orphanBackupPath(raw.rawHash);
+      if (!isRegularFile(orphan) && !ensureBackupFile(orphan, raw.text)) {
+        throw new Error(`config.json 已损坏且无法写入备份，已保留原文件：${CONFIG_FILE}`);
+      }
+      return;
+    }
+    inspectAndRepairConfigLocked();
+  });
+}
+
+export async function applyConfigRecovery(
+  action: 'restore' | 'adopt' | 'reset',
+  externalHash: string,
+): Promise<Preferences> {
+  return withFileLock(CONFIG_FILE, () => {
+    inspectAndRepairConfigLocked();
+    const state = readConfigState();
+    if (state.state === 'normal') return getPreferences();
+    if (!state.externalHash || state.externalHash !== externalHash) {
+      throw new ConfigRecoveryStaleError();
+    }
+    const raw = readRawConfig();
+    const lastGood = readLastGood();
+
+    if (action === 'restore') {
+      if (state.state !== 'pending' || !lastGood) {
+        throw new ConfigBackupUnavailableError('没有可恢复的配置备份');
+      }
+      if (state.externalHash !== 'missing') {
+        if (!raw.exists) throw new ConfigBackupUnavailableError();
+        if (raw.readError) {
+          if (!quarantineUnreadableLocked(raw, 'external')) {
+            throw new ConfigBackupUnavailableError('无法隔离不可读的 config.json，配置未修改');
+          }
+        } else {
+          const backup = externalBackupPath(state.externalHash);
+          if (!backup || !ensureBackupFile(backup, raw.text)) throw new ConfigBackupUnavailableError();
+        }
+      }
+      const finalConfig = normalizeConfigObject(lastGood.parsed);
+      const base = Math.max(
+        normalizeStoredRevision(lastGood.parsed.preferencesRevision),
+        normalizeExternalRevision(raw.valid && raw.parsed ? raw.parsed.preferencesRevision : 0),
+        currentFloor(),
+        Math.max(0, lastIssuedRevision),
+      );
+      const finalRevision = incrementRevision(base);
+      writeCommittedConfigLocked(finalConfig, finalRevision, lastGood.entry.hash);
+      return getPreferences();
+    }
+
+    if (action === 'adopt') {
+      if (state.state !== 'pending' || !state.adoptable || !raw.exists || !raw.valid || !raw.parsed || raw.readError) {
+        throw new ConfigNotAdoptableError();
+      }
+      const backup = externalBackupPath(state.externalHash);
+      if (!backup || !ensureBackupFile(backup, raw.text)) throw new ConfigBackupUnavailableError();
+      const finalConfig = normalizeConfigObject(raw.parsed);
+      const base = Math.max(
+        normalizeExternalRevision(raw.parsed.preferencesRevision),
+        normalizeStoredRevision(lastGood?.parsed.preferencesRevision ?? 0),
+        currentFloor(),
+        Math.max(0, lastIssuedRevision),
+      );
+      const finalRevision = incrementRevision(base);
+      writeCommittedConfigLocked(finalConfig, finalRevision, lastGood?.entry.hash ?? 'none');
+      return getPreferences();
+    }
+
+    if (state.state !== 'unreadable') throw new ConfigRecoveryStaleError('当前状态不可重置');
+    if (raw.exists) {
+      if (raw.readError) {
+        if (!quarantineUnreadableLocked(raw, 'orphan')) {
+          throw new ConfigBackupUnavailableError('无法隔离不可读的 config.json，配置未修改');
+        }
+      } else {
+        if (!raw.rawHash) throw new ConfigBackupUnavailableError();
+        const orphan = orphanBackupPath(raw.rawHash);
+        if (!ensureBackupFile(orphan, raw.text)) throw new ConfigBackupUnavailableError();
+      }
+    }
+    const finalConfig = emptyConfig();
+    const finalRevision = incrementRevision(Math.max(currentFloor(), Math.max(0, lastIssuedRevision)));
+    writeCommittedConfigLocked(finalConfig, finalRevision, 'none');
+    return getPreferences();
+  });
 }
 
 function normalizeDefaultSystemPromptIds(value: unknown): Partial<Record<AgentBackend, string>> {
@@ -587,15 +1536,10 @@ function writeClaudeCompat(config: AppConfig, selection: BackendSelection | unde
   config.lastEffort = isEffortLevel(effort) ? effort : null;
 }
 
-export function saveConfig(config: AppConfig): void {
-  writeJsonAtomic(CONFIG_FILE, config);
-}
-
 /** Identifies this server process; a client resets revisions when it changes. */
 const PREFERENCES_EPOCH = randomUUID();
 
-export function getPreferences(): Preferences {
-  const config = loadConfig();
+function buildPreferences(config: AppConfig, revision: number): Preferences {
   const layout = normalizeSidebarLayout({
     projectSessionOrder: config.projectSessionOrder,
     sidebarSections: config.sidebarSections,
@@ -631,12 +1575,41 @@ export function getPreferences(): Preferences {
     projectSessionOrder: layout.projectSessionOrder,
     sidebarSections,
     sidebarBlockOrder,
-    preferencesRevision: config.preferencesRevision ?? 0,
+    preferencesRevision: revision,
     preferencesEpoch: PREFERENCES_EPOCH,
     projectVisibility: normalizeProjectVisibility(config.projectVisibility),
     hiddenProjects: normalizeHiddenProjects(config.hiddenProjects),
     projectMerges: normalizeProjectMerges(config.projectMerges),
   };
+}
+
+export function getPreferences(): Preferences {
+  const state = readConfigState();
+  const floor = currentFloor();
+  let candidate: number;
+  if (state.state === 'pending') {
+    candidate = Math.max(state.lastGoodRevision, state.externalRevision, floor);
+  } else if (state.state === 'unreadable') {
+    candidate = Math.max(floor, Math.max(0, lastIssuedRevision));
+  } else {
+    const revision = state.trusted
+      ? normalizeStoredRevision(state.config.preferencesRevision)
+      : normalizeExternalRevision(state.config.preferencesRevision);
+    candidate = Math.max(revision, floor);
+  }
+  if (candidate > MAX_STORED_REVISION) throw new ConfigRevisionLimitError();
+  let issued = candidate;
+  if (lastIssuedFingerprint !== null && state.fingerprint !== lastIssuedFingerprint && issued <= lastIssuedRevision) {
+    if (lastIssuedRevision >= MAX_STORED_REVISION) throw new ConfigRevisionLimitError();
+    issued = lastIssuedRevision + 1;
+  } else if (issued < lastIssuedRevision) {
+    issued = lastIssuedRevision;
+  }
+  lastIssuedRevision = issued;
+  lastIssuedFingerprint = state.fingerprint;
+  const preferences = buildPreferences(state.config, issued);
+  if (state.recovery) preferences.configRecovery = { ...state.recovery };
+  return preferences;
 }
 
 export interface PreferencesPatch extends Preferences {
@@ -730,7 +1703,7 @@ export function applyPreferencesPatch(config: AppConfig, patch: PreferencesPatch
   // `projectMerges` is deliberately not writable here: a merge needs
   // canonical and chain validation under the same lock, and has its own
   // endpoints. Older clients sending the field must not bypass that.
-  config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+  bumpPreferencesRevision(config);
 }
 
 export async function savePreferences(patch: PreferencesPatch): Promise<Preferences> {
@@ -1064,7 +2037,7 @@ export async function applySidebarCommand(
     config.sidebarSections = sections;
     config.sidebarBlockOrder = blocks;
     config.pinnedOrder = pinned;
-    config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+    bumpPreferencesRevision(config);
     return { error: null, changed: true };
   });
 
@@ -1079,7 +2052,7 @@ export async function removePinnedOrderEntry(sessionId: string): Promise<boolean
     const next = current.filter((id) => id !== sessionId);
     if (next.length === current.length) return false;
     config.pinnedOrder = next;
-    config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+    bumpPreferencesRevision(config);
     return true;
   });
 }
@@ -1116,7 +2089,7 @@ export async function pruneSessionFromSidebar(sessionId: string): Promise<boolea
     config.pinnedOrder = pinned;
     config.projectSessionOrder = projectOrder;
     config.sidebarSections = sections;
-    config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+    bumpPreferencesRevision(config);
     return true;
   });
 }

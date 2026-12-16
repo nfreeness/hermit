@@ -61,7 +61,12 @@ import {
   HOME,
   PORT,
   PRODUCTION_DATA_DIR,
+  ConfigBackupUnavailableError,
+  ConfigRecoveryPendingError,
+  applyConfigRecovery,
   applySidebarCommand,
+  assertConfigWritable,
+  bumpPreferencesRevision,
   getPreferences,
   loadConfig,
   isPermissionMode,
@@ -364,12 +369,34 @@ function mergeSummary(
  * async mutation now takes the cross-process config/state lock, which can
  * reject (timeout, disk error); without this the request would hang forever.
  */
+const RECOVERY_ERROR_CODES = new Set([
+  'config_recovery_pending',
+  'config_recovery_stale',
+  'config_not_adoptable',
+  'config_backup_unavailable',
+  'config_revision_limit_reached',
+]);
+
+function sendConfigError(res: Response, error: CodedError): boolean {
+  if (!RECOVERY_ERROR_CODES.has(error.code)) return false;
+  const extra: Record<string, unknown> = {};
+  if (error instanceof ConfigBackupUnavailableError) extra.backupDir = error.backupDir;
+  sendError(res, 409, error.code, errorMessage(error), extra);
+  return true;
+}
+
+/**
+ * Express 4 does not catch a rejected promise from a route handler. Every
+ * async mutation now takes the cross-process config/state lock, which can
+ * reject (timeout, disk error); without this the request would hang forever.
+ */
 function asyncRoute<P = Record<string, string>>(
   handler: (req: Request<P>, res: Response) => Promise<unknown>,
 ): (req: Request<P>, res: Response) => void {
   return (req, res) => {
     void handler(req, res).catch((error: unknown) => {
       if (res.headersSent) return;
+      if (error instanceof CodedError && sendConfigError(res, error)) return;
       sendError(res, 500, 'internal_error', error instanceof Error ? error.message : '服务器内部错误');
     });
   };
@@ -783,9 +810,32 @@ export function apiRouter(deps: ApiDeps): Router {
     });
   });
 
-  router.get('/preferences', (_req, res) => {
-    res.json(getPreferences());
-  });
+  router.get(
+    '/preferences',
+    asyncRoute(async (_req, res) => {
+      // Pure read: recovery detection/repair runs at startup, on the config
+      // file watcher and before writes. Keeping this path lock-free avoids
+      // contention and read-side file writes.
+      res.json(getPreferences());
+    }),
+  );
+
+  router.post(
+    '/config/recovery',
+    asyncRoute(async (req, res) => {
+      const body = req.body ?? {};
+      const action = body.action;
+      const externalHash = typeof body.externalHash === 'string' ? body.externalHash : '';
+      if (action !== 'restore' && action !== 'adopt' && action !== 'reset') {
+        return sendError(res, 400, 'request_malformed', '恢复操作无效');
+      }
+      if (!externalHash) return sendError(res, 400, 'request_malformed', 'externalHash 必填');
+      const preferences = await applyConfigRecovery(action, externalHash);
+      deps.broadcast({ type: 'preferences_changed', preferences });
+      deps.notifySessionsChanged([], { reparse: false });
+      res.json(preferences);
+    }),
+  );
 
   router.patch(
     '/preferences',
@@ -1070,6 +1120,7 @@ export function apiRouter(deps: ApiDeps): Router {
 
       const moves = command.type === 'move-session-to-section' || command.type === 'move-session-to-project';
       if (moves) {
+        await assertConfigWritable();
         const sessionId = 'sessionId' in command && typeof command.sessionId === 'string' ? command.sessionId : '';
         if (!sessionId) return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
         const session = mergedSession(sessionId);
@@ -1105,7 +1156,15 @@ export function apiRouter(deps: ApiDeps): Router {
             })()
           : undefined;
 
-      const result = await applySidebarCommand(command, { pinnedIds });
+      let result: Awaited<ReturnType<typeof applySidebarCommand>>;
+      try {
+        result = await applySidebarCommand(command, { pinnedIds });
+      } catch (error) {
+        if (error instanceof ConfigRecoveryPendingError && moves) {
+          deps.notifySessionsChanged([command.sessionId], { reparse: false });
+        }
+        throw error;
+      }
       if (!result.ok) {
         // The move already cleared the pin; other windows would otherwise
         // keep showing the session in 置顶 after this command failed.
@@ -1263,7 +1322,7 @@ export function apiRouter(deps: ApiDeps): Router {
           config.projectMerges = nextMerges;
           changed = true;
         }
-        if (changed) config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        if (changed) bumpPreferencesRevision(config);
       });
       deps.notifySessionsChanged([], { reparse: false });
       res.json({
@@ -1311,7 +1370,7 @@ export function apiRouter(deps: ApiDeps): Router {
           });
           changed = true;
         }
-        if (changed) config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        if (changed) bumpPreferencesRevision(config);
       });
       deps.notifySessionsChanged([], { reparse: false });
       res.json({ id: deps.transcript.projectIdFor(target), path: target, name: path.basename(target) || target });
@@ -1375,7 +1434,7 @@ export function apiRouter(deps: ApiDeps): Router {
         // in-flight one and may silently drop the merge. Compare the stored
         // spelling too — a re-merge through another spelling is still a change.
         if (!previous || previous.from !== checked.merge.from || previous.to !== checked.merge.to) {
-          config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+          bumpPreferencesRevision(config);
         }
         return { ok: true as const };
       });
@@ -1402,7 +1461,7 @@ export function apiRouter(deps: ApiDeps): Router {
         config.projectMerges = next;
         // Same contract as merge: a changed preferences snapshot is a new
         // revision, even though the sidebar layout did not move.
-        config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        bumpPreferencesRevision(config);
       });
       const preferences = getPreferences();
       deps.notifySessionsChanged([], { reparse: false });
@@ -1459,7 +1518,7 @@ export function apiRouter(deps: ApiDeps): Router {
         }
         // `hiddenProjects` is part of every preferences snapshot; bumping the
         // revision keeps an older in-flight read from resurrecting it.
-        config.preferencesRevision = (config.preferencesRevision ?? 0) + 1;
+        bumpPreferencesRevision(config);
         return { ok: true as const, unmerged };
       });
       if (!removed.ok) {
@@ -2012,49 +2071,60 @@ export function apiRouter(deps: ApiDeps): Router {
     }
   });
 
-  router.delete('/sessions/:id', async (req, res) => {
-    const sessionId = req.params.id;
-    const force = req.query.force === '1' || req.query.force === 'true';
-    const recordOnly = getSessionState(sessionId).origin === 'run';
-    if (!deps.transcript.getSession(sessionId) && !recordOnly) {
-      return sendError(res, 404, 'session_missing', 'session not found');
-    }
-    if (deps.runManager.isRunning(sessionId)) {
-      if (!force) {
-        return sendError(res, 409, 'session_running', '会话正在运行，先停止再删除');
+  router.delete(
+    '/sessions/:id',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const sessionId = req.params.id;
+      const force = req.query.force === '1' || req.query.force === 'true';
+      const recordOnly = getSessionState(sessionId).origin === 'run';
+      if (!deps.transcript.getSession(sessionId) && !recordOnly) {
+        return sendError(res, 404, 'session_missing', 'session not found');
       }
-      deps.runManager.abortSession(sessionId);
-      const idle = await deps.runManager.waitForIdle(sessionId, 30_000);
-      if (!idle) return sendError(res, 409, 'session_stop_timeout', '停止运行超时，请稍后再试');
-    }
-    // A terminal/desktop CLI owns the transcript until it exits. It has no
-    // force path: deleting under it would leave the process writing to a file
-    // nobody can reach. SDK residue does not block; Hermit is one of them.
-    if (isInteractiveExternalHolding(sessionId)) {
-      return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
-    }
-    try {
-      // Re-read after the run stopped: the runtime may flush its transcript
-      // while winding down. Whether anything exists on disk — not whether it
-      // parses — decides if the runtime still owns a file/thread to delete.
-      const stored = deps.transcript.getSession(sessionId);
-      const runtimeFile = deps.transcript.transcriptFile?.(sessionId) ?? null;
-      // A record-only session has no runtime file to delete; only Hermit's
-      // own state and binding go. With a transcript, the runtime's native
-      // delete removes the transcript and Hermit's record with it.
-      if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts);
-      else await deleteSessionRecord(sessionId, prompts);
-      clearTaskInventory(sessionId);
-      const pruned = await pruneSessionFromSidebar(sessionId);
-      const preferences = getPreferences();
-      deps.broadcast({ type: 'session_deleted', sessionId });
-      deps.notifySessionsChanged([sessionId]);
-      if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
-      res.json({ ok: true, sessionId, preferences });
-    } catch (error) {
-      sendError(res, 400, error instanceof CodedError ? error.code : 'session_delete_failed', errorMessage(error));
-    }
-  });
+      if (deps.runManager.isRunning(sessionId)) {
+        if (!force) {
+          return sendError(res, 409, 'session_running', '会话正在运行，先停止再删除');
+        }
+        deps.runManager.abortSession(sessionId);
+        const idle = await deps.runManager.waitForIdle(sessionId, 30_000);
+        if (!idle) return sendError(res, 409, 'session_stop_timeout', '停止运行超时，请稍后再试');
+      }
+      // A terminal/desktop CLI owns the transcript until it exits. It has no
+      // force path: deleting under it would leave the process writing to a file
+      // nobody can reach. SDK residue does not block; Hermit is one of them.
+      if (isInteractiveExternalHolding(sessionId)) {
+        return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
+      }
+      try {
+        // Re-read after the run stopped: the runtime may flush its transcript
+        // while winding down. Whether anything exists on disk — not whether it
+        // parses — decides if the runtime still owns a file/thread to delete.
+        const stored = deps.transcript.getSession(sessionId);
+        const runtimeFile = deps.transcript.transcriptFile?.(sessionId) ?? null;
+        // A record-only session has no runtime file to delete; only Hermit's
+        // own state and binding go. With a transcript, the runtime's native
+        // delete removes the transcript and Hermit's record with it.
+        if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts);
+        else await deleteSessionRecord(sessionId, prompts);
+        clearTaskInventory(sessionId);
+        // Sidebar cleanup is a config write and therefore a best-effort
+        // follow-up: while config recovery is pending the transcript/record is
+        // still deleted, and the stale order ids are ignored by the UI.
+        let pruned = false;
+        try {
+          pruned = await pruneSessionFromSidebar(sessionId);
+        } catch (error) {
+          if (!(error instanceof ConfigRecoveryPendingError)) throw error;
+        }
+        const preferences = getPreferences();
+        deps.broadcast({ type: 'session_deleted', sessionId });
+        deps.notifySessionsChanged([sessionId]);
+        if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
+        res.json({ ok: true, sessionId, preferences });
+      } catch (error) {
+        sendError(res, 400, error instanceof CodedError ? error.code : 'session_delete_failed', errorMessage(error));
+      }
+    }),
+  );
 
   /**
    * Repair path for a corrupt or unreadable per-session binding. Removing it
@@ -2088,8 +2158,15 @@ export function apiRouter(deps: ApiDeps): Router {
       const pinned = req.body?.pinned !== false;
       await setPinned(req.params.id, pinned);
       // Both directions drop the old rank: a re-pin starts at the top, and a
-      // move that failed after unpinning cannot resurrect a stale slot.
-      const changed = await removePinnedOrderEntry(req.params.id);
+      // move that failed after unpinning cannot resurrect a stale slot. The
+      // pin itself lives in session state; only the rank cleanup touches
+      // config, so config recovery pending must not block pinning.
+      let changed = false;
+      try {
+        changed = await removePinnedOrderEntry(req.params.id);
+      } catch (error) {
+        if (!(error instanceof ConfigRecoveryPendingError)) throw error;
+      }
       const preferences = getPreferences();
       deps.notifySessionsChanged([req.params.id], { reparse: false });
       if (changed) deps.broadcast({ type: 'preferences_changed', preferences });

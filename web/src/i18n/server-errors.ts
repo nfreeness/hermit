@@ -194,6 +194,13 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   system_prompt_blob_corrupt: () => t`会话的提示词文本已损坏`,
   system_prompt_binding_write_failed: () => t`会话提示词绑定写入失败`,
   system_prompt_binding_corrupt: () => t`会话提示词绑定已损坏`,
+  // Config recovery.
+  config_recovery_pending: () => t`配置已被外部修改，请先处理配置恢复`,
+  config_recovery_stale: () => t`配置状态已变化，请刷新后重试`,
+  config_not_adoptable: () => t`当前配置无法作为外部修改保留`,
+  config_backup_unavailable: (detail) =>
+    detail ? t`无法保存配置备份，配置未修改：${detail}` : t`无法保存配置备份，配置未修改`,
+  config_revision_limit_reached: () => t`配置修订版本已达上限，已拒绝写入`,
 };
 
 const terminalErrors: Record<TermErrorCode, Translate> = {

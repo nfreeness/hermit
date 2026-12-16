@@ -67,6 +67,9 @@ const B = '/repo/b';
 const HIDDEN = '/repo/hidden';
 
 function reset(config: Record<string, unknown> = {}, sessions: FakeSession[] = []): void {
+  fs.rmSync(path.join(path.dirname(CONFIG_FILE), 'config-backups'), { recursive: true, force: true });
+  fs.rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
+  fs.rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
   transcriptSessions.length = 0;
   transcriptSessions.push(...sessions);

@@ -17,6 +17,9 @@ test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 /** Start each case from an exact config file instead of leaking the last one. */
 function reset(config: Record<string, unknown> = {}): void {
   fs.mkdirSync(dataDir, { recursive: true });
+  fs.rmSync(path.join(dataDir, 'config-backups'), { recursive: true, force: true });
+  fs.rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
+  fs.rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
 }
 

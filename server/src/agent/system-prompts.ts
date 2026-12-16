@@ -27,7 +27,7 @@ import {
   applyPreferencesPatch,
   getPreferences,
   loadConfig,
-  saveConfig,
+  updateConfig,
   withFileLock,
 } from '../config.js';
 import type { ResolvedPrompt, SessionPromptBinding } from './harness.js';
@@ -309,8 +309,7 @@ export class PromptStore {
   }
 
   async updateDefaults(patch: Partial<Record<AgentBackend, string | null>>): Promise<Preferences> {
-    await withFileLock(CONFIG_FILE, async () => {
-      const config = loadConfig();
+    await updateConfig(async (config) => {
       const next = { ...(config.defaultSystemPromptIds ?? {}) };
       for (const backend of AGENT_BACKENDS) {
         if (!Object.hasOwn(patch, backend)) continue;
@@ -337,7 +336,6 @@ export class PromptStore {
         });
       }
       applyPreferencesPatch(config, { defaultSystemPromptIds: next });
-      saveConfig(config);
     });
     return getPreferences();
   }

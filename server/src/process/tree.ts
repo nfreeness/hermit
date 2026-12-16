@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { childProcessEnv } from './host-env.js';
 
 /**
  * Process-group reaping for the children a run owns.
@@ -63,7 +64,7 @@ function runPs(args: string[]): Promise<string> {
         // Force the C locale so `lstart` is always `Fri Oct 30 10:43:16 2026`
         // (the default locale puts the day before the month), and UTC so the
         // field does not shift by an hour when a run outlives a DST switch.
-        env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+        env: childProcessEnv(process.env, { LC_ALL: 'C', TZ: 'UTC' }),
       },
       (error, stdout) => {
         if (error) reject(error);

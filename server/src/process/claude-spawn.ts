@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { SpawnOptions, SpawnedProcess } from '@anthropic-ai/claude-agent-sdk';
-import { isHostSessionEnv, launchWasInsideHostSession } from './host-env.js';
+import { childProcessEnv, isHostSessionEnv, launchWasInsideHostSession } from './host-env.js';
 import { add, removeById } from './registry.js';
 import { reapGroup } from './tree.js';
 
@@ -65,13 +65,11 @@ function isSdkIdentity(key: string, value: string): boolean {
  */
 export function sanitizeEnv(env: Record<string, string | undefined> | undefined): Record<string, string> {
   const source = env ?? process.env;
-  const fromHost = launchWasInsideHostSession();
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(source)) {
-    if (typeof value !== 'string') continue;
-    if (key.startsWith('ELECTRON_')) continue;
-    if (fromHost && isHostSessionEnv(key) && !isSdkIdentity(key, value)) continue;
-    clean[key] = value;
+  const clean = childProcessEnv(source);
+  if (launchWasInsideHostSession()) {
+    for (const [key, value] of Object.entries(source)) {
+      if (typeof value === 'string' && isHostSessionEnv(key) && isSdkIdentity(key, value)) clean[key] = value;
+    }
   }
   return clean;
 }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyBaselineEnv,
+  childProcessEnv,
   hasHostSession,
   isBaselineEnv,
   isHostSessionEnv,
@@ -177,4 +178,52 @@ test('the launch decision survives the cleanup', () => {
   // A second call on an already-clean env must not flip the decision back.
   stripHostSessionEnv({ PATH: '/usr/bin' });
   assert.equal(launchWasInsideHostSession(), true);
+});
+
+test('child processes never inherit Hermit launch knobs or Electron flags', () => {
+  const source: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin',
+    HERMIT_STATE_DIR: '/Users/someone/.hermit-ai',
+    HERMIT_CONFIG_FILE: '/Users/someone/.hermit-ai/config.json',
+    HERMIT_TOKEN: 'dummy',
+    HERMIT_CUSTOM_USER_VAR: 'keep-me',
+    ELECTRON_RUN_AS_NODE: '1',
+    CLAUDE_BIN: '/opt/claude',
+    CLAUDE_CONFIG_DIR: '/tmp/claude-config',
+    ANTHROPIC_API_KEY: 'dummy',
+  };
+  const clean = childProcessEnv(source);
+  assert.deepEqual(clean, {
+    PATH: '/usr/bin',
+    HERMIT_CUSTOM_USER_VAR: 'keep-me',
+    CLAUDE_BIN: '/opt/claude',
+    CLAUDE_CONFIG_DIR: '/tmp/claude-config',
+    ANTHROPIC_API_KEY: 'dummy',
+  });
+  // The source object is never mutated.
+  assert.equal(source.HERMIT_STATE_DIR, '/Users/someone/.hermit-ai');
+});
+
+test('a host-launched process also drops the host namespace for its children', () => {
+  stripHostSessionEnv({ CLAUDECODE: '1', ANTHROPIC_BASE_URL: 'http://127.0.0.1:1' });
+  const clean = childProcessEnv({
+    PATH: '/usr/bin',
+    CLAUDE_CODE_ENTRYPOINT: 'claude-desktop-3p',
+    ANTHROPIC_BASE_URL: 'http://127.0.0.1:1',
+    CLAUDE_BIN: '/opt/claude',
+    CLAUDE_CONFIG_DIR: '/tmp/claude-config',
+  });
+  assert.deepEqual(clean, {
+    PATH: '/usr/bin',
+    CLAUDE_BIN: '/opt/claude',
+    CLAUDE_CONFIG_DIR: '/tmp/claude-config',
+  });
+});
+
+test('overrides can set and delete child environment keys', () => {
+  const clean = childProcessEnv(
+    { PATH: '/usr/bin', LC_ALL: 'en_US.UTF-8', KEEP: '1' },
+    { LC_ALL: 'C', TZ: 'UTC', KEEP: undefined },
+  );
+  assert.deepEqual(clean, { PATH: '/usr/bin', LC_ALL: 'C', TZ: 'UTC' });
 });

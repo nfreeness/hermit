@@ -157,6 +157,7 @@ let firstPassDone = false;
 const firstPassWaiters: Array<() => void> = [];
 let configWatcher: FSWatcher | null = null;
 let configTimer: NodeJS.Timeout | null = null;
+let onConfigExternalChange: (() => void) | null = null;
 
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -970,6 +971,13 @@ function scheduleConfigRefresh(): void {
     persistDirty = true;
     schedulePersist();
     scheduleBroadcast();
+    if (onConfigExternalChange) {
+      try {
+        onConfigExternalChange();
+      } catch (error) {
+        console.warn('[read-model] config 状态检查失败', error);
+      }
+    }
   }, 250);
   configTimer.unref?.();
 }
@@ -1094,10 +1102,14 @@ function installPersisted(): void {
  * Load the persisted projection and start the background passes. Idempotent.
  * `notify` is how a finished batch reaches WebSocket clients.
  */
-export function startReadModel(options: { notifySessionsChanged: (ids: string[]) => void }): void {
+export function startReadModel(options: {
+  notifySessionsChanged: (ids: string[]) => void;
+  onConfigExternalChange?: () => void;
+}): void {
   if (started) return;
   started = true;
   notifySessions = options.notifySessionsChanged;
+  onConfigExternalChange = options.onConfigExternalChange ?? null;
   installPersisted();
   building = true;
   void schedulePass1();
@@ -1159,6 +1171,7 @@ export async function shutdownReadModel(): Promise<void> {
   persistTimer = null;
   reconcileTimer = null;
   stopConfigWatch();
+  onConfigExternalChange = null;
   for (const retry of retries.values()) {
     if (retry.timer) clearTimeout(retry.timer);
   }

@@ -5,6 +5,7 @@ import { sendError } from './errors.js';
 import type { GitDiff, GitFile, GitStatus } from '@hermit/protocol';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { projectRoot, resolveWithin } from './paths.js';
+import { childProcessEnv } from '../process/host-env.js';
 
 const MAX_DIFF = 1024 * 1024;
 
@@ -19,7 +20,7 @@ function runGit(cwd: string, args: string[], timeout = 15_000): Promise<ExecResu
     execFile(
       'git',
       ['-C', cwd, ...args],
-      { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8' },
+      { maxBuffer: 4 * 1024 * 1024, timeout, encoding: 'utf8', env: childProcessEnv() },
       (error, stdout, stderr) => {
         let code = 0;
         if (error) {

@@ -44,7 +44,7 @@ import type {
   SystemPromptsResponse,
   TurnInfo,
 } from '@hermit/protocol';
-import { api, ApiError, clientId } from './api';
+import { api, ApiError, clientId, onConfigRecoveryRequired } from './api';
 import { resolveDraftBackend, resolveDraftSelection } from './utils/draft-selection';
 import { isDevBuild } from './env';
 import {
@@ -60,6 +60,7 @@ import type { ExportFormat } from './export/session-export';
 import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
 import { Composer, type ChatMode } from './components/Composer';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import { ConfigRecoveryDialog } from './components/ConfigRecoveryDialog';
 import { UpdateReadyDialog } from './components/UpdateReadyDialog';
 import { WhatsNewDialog } from './components/WhatsNewDialog';
 import { FsPicker } from './components/FsPicker';
@@ -2513,6 +2514,90 @@ export default function App() {
   }, [activeProjectPath, activeSessionId]);
 
   const notify = useCallback((message: string) => setToast(message), []);
+
+  const [recoveryDismissed, setRecoveryDismissed] = useState<string | null>(null);
+  const [recoveryBusy, setRecoveryBusy] = useState(false);
+  const [recoveryError, setRecoveryError] = useState<string | null>(null);
+  const recovery = sessionsData.configRecovery;
+  const recoveryKey = recovery ? `${recovery.reason}:${recovery.externalHash}` : null;
+  const hasRecovery = recovery !== null;
+
+  useEffect(() => {
+    if (!hasRecovery) setRecoveryDismissed(null);
+    setRecoveryError(null);
+  }, [recoveryKey, hasRecovery]);
+
+  useEffect(
+    () =>
+      onConfigRecoveryRequired((error) => {
+        setRecoveryDismissed(null);
+        setToast(error.message);
+        void sessionsData.refreshList();
+      }),
+    [sessionsData.refreshList, setToast],
+  );
+
+  const recoverConfigState = useCallback(
+    async (action: 'restore' | 'adopt' | 'reset') => {
+      if (recoveryBusy) return;
+      const current = sessionsData.configRecovery;
+      if (!current) return;
+      setRecoveryBusy(true);
+      setRecoveryError(null);
+      try {
+        const saved = await api.recoverConfig(action, current.externalHash);
+        sessionsData.applyServerPreferences(saved, 'command');
+        setRecoveryDismissed(null);
+        await sessionsData.refreshList();
+        setToast(
+          action === 'restore' ? t`已恢复上一份配置` : action === 'adopt' ? t`已保留外部修改` : t`已重置为空配置`,
+        );
+      } catch (error) {
+        const detail =
+          error instanceof ApiError &&
+          error.body?.code === 'config_backup_unavailable' &&
+          typeof error.body.backupDir === 'string'
+            ? `${error.message}${t`。请让备份目录可写后重试：`}${error.body.backupDir}`
+            : error instanceof Error
+              ? error.message
+              : t`处理配置恢复失败`;
+        setRecoveryError(detail);
+        setToast(detail);
+        try {
+          const fresh = await api.preferences();
+          sessionsData.applyServerPreferences(fresh, 'refresh');
+        } catch {
+          // The original failure stays visible; the next broadcast refreshes.
+        }
+      } finally {
+        setRecoveryBusy(false);
+      }
+    },
+    [
+      recoveryBusy,
+      sessionsData.configRecovery,
+      sessionsData.applyServerPreferences,
+      sessionsData.refreshList,
+      setToast,
+    ],
+  );
+
+  const recheckConfigRecovery = useCallback(async () => {
+    if (recoveryBusy) return;
+    setRecoveryBusy(true);
+    setRecoveryError(null);
+    try {
+      const fresh = await api.preferences();
+      sessionsData.applyServerPreferences(fresh, 'refresh');
+      if (!fresh.configRecovery) setToast(t`配置已恢复`);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : t`重新检查失败`;
+      setRecoveryError(detail);
+      setToast(detail);
+    } finally {
+      setRecoveryBusy(false);
+    }
+  }, [recoveryBusy, sessionsData.applyServerPreferences, setToast]);
 
   // Subagent events arrive in bursts (one per status change, parallel agents at
   // once). A short debounce plus a request sequence keeps only the latest
@@ -8094,6 +8179,18 @@ export default function App() {
     </>
   );
 
+  const recoveryDialogNode = (
+    <ConfigRecoveryDialog
+      open={recovery !== null && recoveryDismissed !== recoveryKey}
+      recovery={recovery}
+      busy={recoveryBusy}
+      error={recoveryError}
+      onClose={() => setRecoveryDismissed(recoveryKey)}
+      onRecover={(action) => void recoverConfigState(action)}
+      onRecheck={() => void recheckConfigRecovery()}
+    />
+  );
+
   // One instance for every branch below: the shortcut is live as soon as the
   // app mounts, so the sheet has to exist in the empty state too — otherwise
   // ⌘/ opens a dialog that is never rendered. The chunk is fetched on the
@@ -8220,6 +8317,7 @@ export default function App() {
         </div>
         {searchPaletteNode}
         {shortcutHelpDialog}
+        {recoveryDialogNode}
         {desktopUpdateDialogs}
       </>
     );
@@ -9240,6 +9338,7 @@ export default function App() {
           {searchPaletteNode}
           {shortcutHelpDialog}
           {confirmDialog}
+          {recoveryDialogNode}
           {toastNode}
           {desktopUpdateDialogs}
         </>
@@ -9312,6 +9411,7 @@ export default function App() {
         {searchPaletteNode}
         {shortcutHelpDialog}
         {confirmDialog}
+        {recoveryDialogNode}
         {toastNode}
         {desktopUpdateDialogs}
       </>
@@ -9476,6 +9576,8 @@ export default function App() {
         {shortcutHelpDialog}
 
         {confirmDialog}
+
+        {recoveryDialogNode}
 
         {toastNode}
 

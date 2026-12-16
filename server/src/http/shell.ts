@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import path from 'node:path';
+import { childProcessEnv } from '../process/host-env.js';
 
 /**
  * Extensions the OS treats as code or an installer. Opening one does not show
@@ -108,7 +109,12 @@ export function needsOpenConfirmation(target: string): boolean {
 
 function spawnDetached(command: string, args: string[], windowsVerbatimArguments = false): Promise<void> {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { detached: true, stdio: 'ignore', windowsVerbatimArguments });
+    const child = spawn(command, args, {
+      detached: true,
+      stdio: 'ignore',
+      windowsVerbatimArguments,
+      env: childProcessEnv(),
+    });
     child.once('error', reject);
     child.once('spawn', () => {
       child.unref();

@@ -87,6 +87,12 @@ test('splitPreferences separates account fields from device defaults', () => {
     projectVisibility: 'all',
     hiddenProjects: ['/hidden'],
     projectMerges: [{ from: '/worktree', to: '/repo' }],
+    configRecovery: {
+      detectedAt: '2026-01-01T00:00:00.000Z',
+      externalHash: 'abc',
+      adoptable: true,
+      reason: 'external_change',
+    },
   };
 
   const { account, device } = splitPreferences(next);
@@ -98,6 +104,12 @@ test('splitPreferences separates account fields from device defaults', () => {
     assert.ok(!(key in account), `account drops ${key}`);
     assert.ok(key in device, `device receives ${key}`);
   }
+  assert.equal('configRecovery' in account, false);
+  assert.equal('configRecovery' in device, false);
+  assert.equal(
+    PREFERENCE_SCOPES.some((entry) => entry.key === 'configRecovery'),
+    false,
+  );
   assert.equal(account.projectVisibility, 'all');
   assert.deepEqual(account.projectMerges, [{ from: '/worktree', to: '/repo' }]);
   assert.equal(account.lastEffort, 'high');

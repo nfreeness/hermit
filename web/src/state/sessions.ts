@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   splitPreferences,
   type AccountPreferences,
+  type ConfigRecoveryInfo,
   type DeviceDefaults,
   type Item,
   type Preferences,
@@ -129,6 +130,11 @@ interface SessionsData {
   detail: SessionDetail | null;
   /** Account-scoped preferences only; device fields live in the prefs store. */
   preferences: AccountPreferences | null;
+  /**
+   * Ephemeral recovery prompt from the server snapshot. Never persisted with
+   * account/device preferences; only the newest accepted snapshot owns it.
+   */
+  configRecovery: ConfigRecoveryInfo | null;
   /** First server snapshot of the device defaults, used only to seed once. */
   deviceDefaults: DeviceDefaults | null;
   loading: boolean;
@@ -231,6 +237,7 @@ export function useSessionsData(
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
   const [detail, setDetail] = useState<SessionDetail | null>(null);
   const [preferences, setPreferences] = useState<AccountPreferences | null>(null);
+  const [configRecovery, setConfigRecovery] = useState<ConfigRecoveryInfo | null>(null);
   const [deviceDefaults, setDeviceDefaults] = useState<DeviceDefaults | null>(null);
   const [loading, setLoading] = useState(true);
   const [cacheChecked, setCacheChecked] = useState(false);
@@ -375,7 +382,7 @@ export function useSessionsData(
     const { account, device } = splitPreferences(next);
     setDeviceDefaults((current) => current ?? device);
     adoptServerDefaults(device);
-    if (!account) return;
+    if (!account && next.configRecovery === undefined) return;
 
     const epoch = typeof next.preferencesEpoch === 'string' ? next.preferencesEpoch : null;
     const revision = typeof next.preferencesRevision === 'number' ? next.preferencesRevision : -1;
@@ -395,7 +402,8 @@ export function useSessionsData(
 
     lastEpochRef.current = epoch;
     lastRevisionRef.current = revision;
-    setPreferences(account);
+    setConfigRecovery(next.configRecovery ?? null);
+    if (account) setPreferences(account);
   }, []);
 
   const applyOptimisticPreferences = useCallback(
@@ -1076,6 +1084,7 @@ export function useSessionsData(
     sessions,
     detail: shownDetail,
     preferences,
+    configRecovery,
     deviceDefaults,
     loading,
     cacheChecked,

@@ -42,6 +42,8 @@
 | 路径 | 内容 |
 | --- | --- |
 | `config.json` | 手动添加的项目、默认/最近模型、偏好 |
+| `config.json.intent.json` / `config.json.revision-floor.json` | 配置提交意图与已发行 revision 下限（防单次提交中断或恢复后修订号回退） |
+| `config-backups/` | 配置基准 `last-good.json`，以及外部修改/损坏原文件备份（`external-*`、`external-raw-*`、`orphan-*`） |
 | `system-prompts.json` | 自定义系统提示词库（0600） |
 | `prompt-bindings/` | 每个会话创建时固定的提示词元数据（0600） |
 | `prompt-blobs/` | 提示词正文，按 SHA-256 内容寻址（0600） |
@@ -71,6 +73,15 @@
 ### dev 与正式实例
 
 开发实例与正式实例默认互不干扰：状态在 `~/.hermit-ai-dev`，端口 8788，项目、偏好、置顶/归档也各用各的。需要让 dev 直接使用正式环境的数据时，在「设置 → 通用 → 共用正式环境数据」打开开关，然后重启 dev 服务——项目、偏好、置顶/归档和附件会读写 `~/.hermit-ai`，token、进程和运行状态仍留在 `~/.hermit-ai-dev`。显式设置 `HERMIT_DATA_DIR` 时，这个开关不生效。
+
+### 配置保护与恢复
+
+- `config.json` 的写入都在 `config.json.lock` 内串行进行：先写提交意图，再原子替换 config，随后更新 `config-backups/last-good.json`；单次中断会按意图修复，不会丢已提交配置。`GET /api/preferences` 是纯读，检测与修复在启动、配置 watcher 与写前锁内完成。
+- 检测到 config 与 `last-good` 不一致（外部修改、旧版本直写、探针误写等）时进入待确认状态：界面提示选择「恢复上一份配置」或「保留外部修改」，写操作返回 409 并保持只读浏览；外部原文件先备份到 `config-backups/external-*.json`，无法写备份时拒绝改动。待确认期间删除会话和置顶/取消置顶仍可用（只改会话状态，侧栏排序清理延后）。
+- config 损坏、不可读或缺失且没有可用基准时不会覆盖原文件：能读则备份为 `config-backups/orphan-*.json`，不可读则原子移入 `config-backups/orphan-unreadable-*.json`，再提示「以空配置继续」（二次确认）；连备份/隔离都写不了则启动失败、原文件保持原样。带可用基准但 config 不可读时，界面提供「重新检查」与「恢复上一份配置」，恢复通过移入 `config-backups/external-unreadable-*.json` 完成，不要求原文件可读。
+- 恢复备份目录有上限：`last-good.json` 保留一份，其余 `external-*`/`orphan-*` 只保留最新 20 份且总量不超过 20 MB，超出按时间清理最旧的。
+- 共用同一个 `config.json` 的 server 必须同版本：升级或切换版本前先停掉旧实例，不要让新旧 server 同时写同一个配置目录。被新实例判为外部修改的配置可以恢复或用「保留外部修改」收编，不会被静默覆盖。
+- 恢复/保留成功后 revision 继续递增，`revision-floor` 防止恢复旧备份后修订号回退；不要手工删除 `config-backups/`、intent 或 floor 文件。
 
 ## 3. 构建与安装
 

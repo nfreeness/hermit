@@ -12,6 +12,7 @@ import { needsOpenConfirmation, openPathInSystem, revealPathInSystem, shouldReve
 import { worktrees } from '../claude/worktree-root.js';
 import { sniffImageType } from '../state/attachments.js';
 import { fileImageRef, fileImageUrl } from './file-image-url.js';
+import { childProcessEnv } from '../process/host-env.js';
 
 const MAX_BYTES = 1024 * 1024;
 
@@ -119,7 +120,7 @@ function suffixCandidates(root: string, value: string): string[] {
       `**/${escapeGlob(value)}`,
       ...SUFFIX_SEARCH_EXCLUDES.flatMap((glob) => ['--glob', glob]),
     ],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 4000 },
+    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 4000, env: childProcessEnv() },
   );
   if (result.status === 0 || result.status === 1) {
     return result.stdout
@@ -274,7 +275,7 @@ function listProjectFiles(root: string): ProjectIndex {
       '--glob',
       '!*.lock',
     ],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 4000 },
+    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 4000, env: childProcessEnv() },
   );
   if (result.status === 0 || result.status === 1) {
     files = result.stdout

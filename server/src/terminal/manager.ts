@@ -2,7 +2,7 @@ import path from 'node:path';
 import * as pty from 'node-pty';
 import type { IPty } from 'node-pty';
 import type { TermErrorCode, TerminalInfo } from '@hermit/protocol';
-import { isHostSessionEnv, launchWasInsideHostSession } from '../process/host-env.js';
+import { childProcessEnv } from '../process/host-env.js';
 import { add, removeById } from '../process/registry.js';
 import { reapGroup, reapProcess } from '../process/tree.js';
 import { createLogger } from '../logging/index.js';
@@ -31,8 +31,6 @@ export interface TerminalOwner {
  */
 export const MAX_TERMINALS_PER_VIEW = 24;
 const MAX_TERMINALS_TOTAL = 64;
-
-const SECRET_ENV = new Set(['HERMIT_TOKEN', 'HERMIT_ALLOWED_ORIGINS', 'HERMIT_STATE_DIR']);
 
 interface TerminalEntry {
   info: TerminalInfo;
@@ -74,18 +72,12 @@ function clampSize(value: unknown, fallback: number): number {
 // iTerm, Kitty, WezTerm, tmux, etc.
 const HOST_ENV_RE = /^(VSCODE_|TERM_PROGRAM|TERM_SESSION_ID|ITERM_|KITTY_|WEZTERM_|TMUX|STY$)/;
 
-function buildEnv(): Record<string, string> {
+export function buildEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   // A shell opened here belongs to the user, not to whatever session started
-  // the server: a `claude` run from it must not inherit that session's auth.
-  const fromHost = launchWasInsideHostSession();
-  for (const [key, value] of Object.entries(process.env)) {
-    if (value === undefined || SECRET_ENV.has(key)) continue;
+  // the server. childProcessEnv also keeps Hermit's own launch directory out.
+  for (const [key, value] of Object.entries(childProcessEnv(process.env))) {
     if (HOST_ENV_RE.test(key)) continue;
-    if (fromHost && isHostSessionEnv(key)) continue;
-    // The desktop app runs the server with these set; an Electron launched
-    // from this shell must start as an app, not as another Node.
-    if (key.startsWith('ELECTRON_')) continue;
     env[key] = value;
   }
   env.TERM = 'xterm-256color';

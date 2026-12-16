@@ -8,10 +8,14 @@ import express from 'express';
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-preferences-route-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
+// A dev/app shell exports HERMIT_CONFIG_FILE to the production file; it outranks
+// HERMIT_STATE_DIR, so without this the tests would write real preferences.
+process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
-const { getPreferences } = await import('../config.js');
+const { getPreferences, initializeConfigRecovery } = await import('../config.js');
+await initializeConfigRecovery();
 // 提示词库的内置项按注册表给；路由测试也要有真实的后端声明。
 await import('../claude/backend.js');
 await import('../codex/backend.js');

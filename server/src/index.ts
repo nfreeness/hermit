@@ -32,6 +32,7 @@ import { warmInventories } from './agent/inventory.js';
 import {
   CLAUDE_CONFIG_DIR,
   CLAUDE_PROJECTS_DIR,
+  CONFIG_FILE,
   DATA_DIR,
   HOST,
   KEEP_AWAKE,
@@ -40,10 +41,16 @@ import {
   STATE_DIR,
   TERMINAL_DISABLED,
   ensureStateDir,
+  getPreferences,
   getToken,
+  initializeConfigRecovery,
+  inspectAndRepairConfigLocked,
   loadConfig,
+  readConfigState,
   savePreferences,
+  withFileLock,
 } from './config.js';
+import { childProcessEnv } from './process/host-env.js';
 import { invalidateSession, readSessionModeInfo } from './claude/store.js';
 import { readPermissionModeAvailability } from './claude/settings.js';
 import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
@@ -186,6 +193,28 @@ setOriginRejectedHandler(() => {
 });
 
 let hub: Hub;
+let watchedConfigSignature: string | null = null;
+
+function configStateSignature(): string {
+  const state = readConfigState();
+  return state.state === 'normal' ? 'normal' : `${state.state}:${state.externalHash ?? ''}`;
+}
+
+async function inspectConfigFromWatch(): Promise<void> {
+  try {
+    await withFileLock(CONFIG_FILE, () => inspectAndRepairConfigLocked(), { timeoutMs: 150, retryMs: 10 });
+  } catch (error) {
+    console.warn('[config] watcher 检查失败', error);
+  }
+  const signature = configStateSignature();
+  if (signature === watchedConfigSignature) return;
+  watchedConfigSignature = signature;
+  try {
+    hub.broadcast({ type: 'preferences_changed', preferences: getPreferences() });
+  } catch (error) {
+    console.warn('[config] 广播配置状态失败', error);
+  }
+}
 // The registry resolves a session's backend from the record Hermit wrote when
 // it started it, then from the indexed transcript. Both answer for sessions
 // Hermit never ran (`~/.claude` and `~/.codex` are read, not owned).
@@ -1036,6 +1065,7 @@ function startKeepAwake(): void {
     caffeinate = spawn('/usr/bin/caffeinate', ['-i', '-s', '-w', String(process.pid)], {
       detached: true,
       stdio: 'ignore',
+      env: childProcessEnv(),
     });
     caffeinate.unref();
   } catch {
@@ -1237,6 +1267,8 @@ server.on('error', (error: NodeJS.ErrnoException) => {
 // before listen: sweeping a live instance's children would kill its runs.
 await assertNoLiveInstance();
 await sweepOrphans();
+await initializeConfigRecovery();
+watchedConfigSignature = configStateSignature();
 
 // Seed the Host/Origin allow-list before the first request can arrive: a phone
 // holding the MagicDNS URL reconnects immediately after a restart, and a
@@ -1262,6 +1294,9 @@ server.listen(PORT, HOST, () => {
   // from the persisted projection while the passes catch up.
   startReadModel({
     notifySessionsChanged: (ids) => hub.notifySessionsChanged(ids),
+    onConfigExternalChange: () => {
+      void inspectConfigFromWatch();
+    },
   });
 
   // The ledger catches up in the background too, but only after the read

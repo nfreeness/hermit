@@ -4,6 +4,7 @@ import path from 'node:path';
 import { CLAUDE_CONFIG_DIR } from '../config.js';
 import { processAlive } from '../process/alive.js';
 import { list as ownProcesses } from '../process/registry.js';
+import { childProcessEnv } from '../process/host-env.js';
 
 /**
  * Where an external writer comes from, for the status label the UI shows.
@@ -155,7 +156,12 @@ function runPs(): Promise<string> {
     execFile(
       'ps',
       ['-A', '-o', 'pid=,tty='],
-      { timeout: 2_000, maxBuffer: 4 * 1024 * 1024, encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' } },
+      {
+        timeout: 2_000,
+        maxBuffer: 4 * 1024 * 1024,
+        encoding: 'utf8',
+        env: childProcessEnv(process.env, { LC_ALL: 'C' }),
+      },
       (error, stdout) => {
         if (error) reject(error);
         else resolve(stdout);

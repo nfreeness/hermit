@@ -11,9 +11,13 @@ import test from 'node:test';
  */
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-prompts-test-'));
 process.env.HERMIT_STATE_DIR = dataDir;
+// A dev/app shell exports HERMIT_CONFIG_FILE to the production file; it outranks
+// HERMIT_STATE_DIR, so without this the tests would write real preferences.
+process.env.HERMIT_CONFIG_FILE = path.join(dataDir, 'config.json');
 
 const { PromptStore, PromptStoreError } = await import('./system-prompts.js');
-const { getPreferences } = await import('../config.js');
+const { getPreferences, initializeConfigRecovery } = await import('../config.js');
+await initializeConfigRecovery();
 // 内置提示词的白名单由注册表派生；这里注册真实的 harness，不 mock 后端名。
 await import('../claude/backend.js');
 await import('../codex/backend.js');

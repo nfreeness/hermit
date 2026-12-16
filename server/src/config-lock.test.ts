@@ -11,7 +11,8 @@ process.env.HERMIT_STATE_DIR = path.join(dataDir, 'state');
 // HERMIT_DATA_DIR, so without this the test would write real preferences.
 process.env.HERMIT_CONFIG_FILE = path.join(dataDir, 'config.json');
 
-const { CONFIG_FILE, loadConfig, withFileLock, updateConfig } = await import('./config.js');
+const { CONFIG_FILE, initializeConfigRecovery, loadConfig, withFileLock, updateConfig } = await import('./config.js');
+await initializeConfigRecovery();
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));

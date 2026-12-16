@@ -3,6 +3,7 @@ import { networkInterfaces } from 'node:os';
 import { promisify } from 'node:util';
 import { PORT } from '../config.js';
 import { unmappedAddress } from './address.js';
+import { childProcessEnv } from '../process/host-env.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -31,7 +32,7 @@ async function runTailscale(
   let lastMissing: NodeJS.ErrnoException | null = null;
   for (const bin of candidates) {
     try {
-      const result = await execFileAsync(bin, args, options);
+      const result = await execFileAsync(bin, args, { ...options, env: childProcessEnv() });
       resolvedBin = bin;
       return result;
     } catch (error) {

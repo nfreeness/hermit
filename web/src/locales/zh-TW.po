@@ -131,6 +131,10 @@ msgstr "。上面的指令會為目前的主機名稱新增一筆。"
 msgid "。仍显示上次数据"
 msgstr "。仍顯示上次資料"
 
+#: src/App.tsx
+msgid "。请让备份目录可写后重试："
+msgstr "。請讓備份目錄可寫後重試："
+
 #: src/components/costs/CostsView.tsx
 msgid "· 时区"
 msgstr "· 時區"
@@ -1002,6 +1006,46 @@ msgstr "Cloud 工作階段使用的環境 ID"
 #: src/components/settings/CodexSection.tsx
 msgid "Codex 暂时不可用"
 msgstr "Codex 暫時無法使用"
+
+#. placeholder {0}: candidate.projectCount
+#. placeholder {1}: candidate.sectionCount
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 在 {detected} 被外部修改。可恢复到 {saved} 的版本（{0} 个项目、{1} 个分区）。"
+msgstr "config.json 在 {detected} 被外部修改。可恢復到 {saved} 的版本（{0} 個專案、{1} 個分區）。"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 已缺失，没有原文件需要备份。"
+msgstr "config.json 已遺失，沒有原檔案需要備份。"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 已缺失。"
+msgstr "config.json 已遺失。"
+
+#. placeholder {0}: candidate.projectCount
+#. placeholder {1}: candidate.sectionCount
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 已缺失。可恢复到 {saved} 的版本（{0} 个项目、{1} 个分区）。"
+msgstr "config.json 已遺失。可恢復到 {saved} 的版本（{0} 個專案、{1} 個分區）。"
+
+#. placeholder {0}: candidate.projectCount
+#. placeholder {1}: candidate.sectionCount
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 无法读取。可恢复到 {saved} 的版本（{0} 个项目、{1} 个分区）。"
+msgstr "config.json 無法讀取。可恢復到 {saved} 的版本（{0} 個專案、{1} 個分區）。"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 无法读取或已丢失，原文件未修改。可修复文件后重新检查，或以空配置继续。"
+msgstr "config.json 無法讀取或已遺失，原檔案未修改。可修復檔案後重新檢查，或以空白設定繼續。"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 被外部修改。"
+msgstr "config.json 被外部修改。"
+
+#. placeholder {0}: candidate.projectCount
+#. placeholder {1}: candidate.sectionCount
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "config.json 被外部修改。可恢复到 {saved} 的版本（{0} 个项目、{1} 个分区）。"
+msgstr "config.json 被外部修改。可恢復到 {saved} 的版本（{0} 個專案、{1} 個分區）。"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "console（按量计费）"
@@ -1876,6 +1920,14 @@ msgstr "以唯讀方式鏡像本機工作階段"
 msgid "以模型 ID 为键保存持久化的 effort"
 msgstr "以模型 ID 為鍵儲存持久化的 effort"
 
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "以空配置继续"
+msgstr "以空白設定繼續"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "以空配置继续？"
+msgstr "以空白設定繼續？"
+
 #: src/components/costs/charts.tsx
 msgid "价格表已更新，正在重算费用…"
 msgstr "價格表已更新，正在重算費用…"
@@ -2158,6 +2210,10 @@ msgstr "保留 Co-Authored-By"
 #: src/components/settings/GeneralSection.tsx
 msgid "保留全部回复"
 msgstr "保留全部回覆"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "保留外部修改"
+msgstr "保留外部修改"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "信任 .mcp.json 中声明的全部服务器"
@@ -2466,6 +2522,7 @@ msgstr "關於"
 msgid "关键词触发 Workflow"
 msgstr "以關鍵字觸發 Workflow"
 
+#: src/components/ConfigRecoveryDialog.tsx
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/shared.tsx
 #: src/components/FsPicker.tsx
@@ -3131,6 +3188,20 @@ msgstr "原始設定 JSON"
 #: src/App.tsx
 msgid "原提示词已被删除，已改用默认提示词"
 msgstr "原提示詞已被刪除，已改用預設提示詞"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "原文件会先移入恢复备份目录；若无法保存原文件，不会继续。"
+msgstr "原檔案會先移入恢復備份目錄；若無法保存原檔案，不會繼續。"
+
+#. placeholder {0}: recovery.backupPath
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "原文件备份位置：{0}"
+msgstr "原檔案備份位置：{0}"
+
+#. placeholder {0}: recovery.backupPath
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "原文件已备份到：{0}"
+msgstr "原檔案已備份到：{0}"
 
 #. placeholder {0}: fallback.source
 #: src/components/NewChatView.tsx
@@ -3851,9 +3922,14 @@ msgstr "在專案檢視與最近活動之間切換"
 msgid "在项目菜单中合并项目。"
 msgstr "在專案選單中合併專案。"
 
+#: src/components/ConfigRecoveryDialog.tsx
 #: src/components/ConfirmDialog.tsx
 msgid "处理中…"
 msgstr "處理中…"
+
+#: src/App.tsx
+msgid "处理配置恢复失败"
+msgstr "處理設定恢復失敗"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "备用模型"
@@ -3931,6 +4007,11 @@ msgstr "外部工作階段正在等待你"
 #: src/App.tsx
 msgid "外部会话正在运行"
 msgstr "外部工作階段正在執行"
+
+#. placeholder {0}: recovery.backupPath
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "外部修改已备份到：{0}"
+msgstr "外部修改已備份到：{0}"
 
 #: src/App.tsx
 msgid "外部终端"
@@ -4268,6 +4349,10 @@ msgstr "已儲存"
 msgid "已保存，重启 pnpm dev 后生效；重开窗口不算重启。"
 msgstr "已儲存，重新啟動 pnpm dev 後生效；重開視窗不算重新啟動。"
 
+#: src/App.tsx
+msgid "已保留外部修改"
+msgstr "已保留外部修改"
+
 #: src/components/process/ActivityRow.tsx
 #: src/utils/process.ts
 #: src/utils/status.ts
@@ -4443,6 +4528,10 @@ msgstr "已廢棄"
 msgid "已开启"
 msgstr "已開啟"
 
+#: src/App.tsx
+msgid "已恢复上一份配置"
+msgstr "已恢復上一份設定"
+
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "已恢复到这个版本"
 msgstr "已還原到此版本"
@@ -4599,6 +4688,10 @@ msgstr "已重新載入 MCP 設定"
 msgid "已重置"
 msgstr "已重設"
 
+#: src/App.tsx
+msgid "已重置为空配置"
+msgstr "已重設為空白設定"
+
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "已隐藏，保持占位符则不修改"
 msgstr "已隱藏，保留佔位符則不修改"
@@ -4726,6 +4819,10 @@ msgstr "封存只從主側邊欄收起，記錄和檔案歷史保留。"
 msgid "归档当前会话，可以在设置里恢复"
 msgstr "封存目前工作階段，可以在設定中還原。"
 
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "当前 config.json 会被替换为空配置，项目、分区和偏好将不再显示。"
+msgstr "目前的 config.json 會被替換為空白設定，專案、分區和偏好將不再顯示。"
+
 #: src/i18n/server-errors.ts
 msgid "当前不在计划模式"
 msgstr "目前不在計畫模式"
@@ -4817,6 +4914,10 @@ msgstr "目前由專案設定控制"
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "目前檢視無法填入輸入框"
+
+#: src/i18n/server-errors.ts
+msgid "当前配置无法作为外部修改保留"
+msgstr "目前設定無法作為外部修改保留"
 
 #: src/components/RightSidebar/ChangesTab.tsx
 msgid "当前项目不是 git 仓库"
@@ -4924,6 +5025,10 @@ msgstr "還原"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "恢复“{0}”的默认快捷键"
 msgstr "還原「{0}」的預設快速鍵"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "恢复上一份配置"
+msgstr "恢復上一份設定"
 
 #: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/SkillDetail.tsx
@@ -5798,6 +5903,14 @@ msgstr "無效的終端機 id"
 #: src/i18n/server-errors.ts
 msgid "无效的运行 id"
 msgstr "無效的執行 id"
+
+#: src/i18n/server-errors.ts
+msgid "无法保存配置备份，配置未修改"
+msgstr "無法儲存設定備份，設定未修改"
+
+#: src/i18n/server-errors.ts
+msgid "无法保存配置备份，配置未修改：{detail}"
+msgstr "無法儲存設定備份，設定未修改：{detail}"
 
 #: src/i18n/server-errors.ts
 msgid "无法修改扩展"
@@ -7846,6 +7959,10 @@ msgstr "移除圖片"
 msgid "稍后"
 msgstr "稍後"
 
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "稍后处理"
+msgstr "稍後處理"
+
 #: src/i18n/server-errors.ts
 msgid "空的请求体"
 msgstr "空的請求主體"
@@ -9324,12 +9441,36 @@ msgid "配对这台设备"
 msgstr "配對這台裝置"
 
 #: src/i18n/server-errors.ts
+msgid "配置修订版本已达上限，已拒绝写入"
+msgstr "設定修訂版本已達上限，已拒絕寫入"
+
+#: src/App.tsx
+msgid "配置已恢复"
+msgstr "設定已恢復"
+
+#: src/i18n/server-errors.ts
+msgid "配置已被外部修改，请先处理配置恢复"
+msgstr "設定已被外部修改，請先處理設定恢復"
+
+#: src/i18n/server-errors.ts
 msgid "配置文件已被外部修改，刷新后再试；这次写入没有覆盖它"
 msgstr "設定檔已被外部修改，重新整理後再試；這次寫入沒有覆蓋它"
 
 #: src/components/settings/CodexSection.tsx
 msgid "配置文件已被外部修改，这次没有写入。刷新后再试。"
 msgstr "設定檔已被外部修改，這次沒有寫入。重新整理後再試。"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "配置文件无法读取"
+msgstr "設定檔無法讀取"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "配置文件被外部修改"
+msgstr "設定檔被外部修改"
+
+#: src/i18n/server-errors.ts
+msgid "配置状态已变化，请刷新后重试"
+msgstr "設定狀態已變化，請重新整理後重試"
 
 #: src/components/settings/CodexSection.tsx
 msgid "配置由 Codex 运行时解析；这里只展示结果。"
@@ -9409,6 +9550,14 @@ msgstr "重新載入失敗"
 #: src/components/terminal/TerminalPane.tsx
 msgid "重新启动"
 msgstr "重新啟動"
+
+#: src/components/ConfigRecoveryDialog.tsx
+msgid "重新检查"
+msgstr "重新檢查"
+
+#: src/App.tsx
+msgid "重新检查失败"
+msgstr "重新檢查失敗"
 
 #: src/components/remote/NetworkPanel.tsx
 msgid "重新检测"
