@@ -78,10 +78,15 @@ jobs:
       fail-fast: false
       matrix:
         # 主平台是 macOS；Ubuntu 覆盖 Linux 与 node-pty 的编译路径。
-        os: [ubuntu-latest, macos-latest]
         # 最低运行时跟随 .node-version（与 Electron 内置 Node 对齐），
-        # 额外在 Ubuntu 上验证当前 Node 26 兼容。
+        # 额外在 Ubuntu 上验证当前 Node 26 兼容。必须用 include 显式列出：
+        # 若同时有 os 列表，include 会合并进已有组合，导致丢失 base 的
+        # `verify (ubuntu-latest)` 必需检查名。
         include:
+          - os: ubuntu-latest
+            node: ''
+          - os: macos-latest
+            node: ''
           - os: ubuntu-latest
             node: '26.15.0'
     steps:
