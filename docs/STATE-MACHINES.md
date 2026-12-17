@@ -39,7 +39,7 @@
 
 - 入队：`interject(mode='queue')`、运行中发送排队、队列编辑/删除。
 - 派出：`dispatchNext()` 只在无活动 run、无编辑门、外部写入者未持有、无侧边提问、队列未暂停时取队首启动。
-- `queueSendNow`：有活动 run 时走 `steer`（消息并入当前回合）；无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
+- `queueSendNow`：有活动 run 时走 `steer`，回合归属按运行时语义：Claude 的 `now` 切开当前请求并开新回合（live 回合 id 与时钟切到新回合）；Codex 的 `turn/steer` 并入当前回合。无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
 - `turn_end` 后由定时器派出；侧边提问结束时 Hub 调 `flushIdleExternalQueues()` 补派。
 
 不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位。

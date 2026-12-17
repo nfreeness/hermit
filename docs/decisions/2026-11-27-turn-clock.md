@@ -2,6 +2,7 @@
 
 Status: accepted (2026-11-27)
 这不是现状依据；当前行为见 docs/CLI-PARITY.md 与 docs/ARCHITECTURE.md。
+2026-12-17 更新：Claude 的 `now` 立即发送会切开当前请求并由 CLI 记为新回合，live 回合 id 与时钟随新回合切换；下方「运行中插入的消息不改变 UI 的回合身份」只适用于并入当前回合的插话（如 Codex 的 `turn/steer`）。
 
 ## 问题
 
