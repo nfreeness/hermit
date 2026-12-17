@@ -52,6 +52,7 @@ import {
   withFileLock,
 } from './config.js';
 import { childProcessEnv } from './process/host-env.js';
+import { guardStdio } from './process/stdio.js';
 import { invalidateSession, readSessionModeInfo } from './claude/store.js';
 import { readPermissionModeAvailability } from './claude/settings.js';
 import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
@@ -1301,8 +1302,15 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
 
 process.on('SIGINT', () => void shutdown('SIGINT'));
 process.on('SIGTERM', () => void shutdown('SIGTERM'));
+// The supervising wrapper is gone when its end of the console pipe closes.
+// Shut down instead of letting EPIPE turn into the uncaughtException loop.
+guardStdio([process.stdout, process.stderr], () => void shutdown('stdio'));
 process.on('uncaughtException', (error) => {
-  console.error('[uncaught]', error);
+  try {
+    console.error('[uncaught]', error);
+  } catch {
+    /* the console may already be gone; shutdown still has to run */
+  }
   // Leaving a zombie listener behind is worse than restarting: the dev
   // supervisor and the desktop shell both treat exit as "start again".
   void shutdown('uncaught', 1);
