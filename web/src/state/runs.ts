@@ -98,20 +98,33 @@ export interface RunView {
   aborted: boolean;
 }
 
-interface RunsState {
+export interface RunsState {
   runs: Record<string, RunView>;
   order: string[];
   telemetry: Telemetry | null;
   models: Record<string, ModelInfo[]>;
   commands: Record<string, SlashCommandInfo[]>;
   goals: Record<string, GoalState | null>;
+  /** Slash goal commands dispatched but not yet confirmed by the server. */
+  goalPending: Record<string, true>;
   /**
-   * How many live goal events this window has applied per session. A goal
-   * restore carries the value it saw when its request started; the reducer
-   * applies it only when no live event landed in between. A key that exists
-   * from an older read is not evidence of a newer value.
+   * After a reconnect or a `goal_state hasGoal:false`, the local goal is not
+   * trusted for display until a fresh detail or an authoritative frame lands.
+   */
+  goalAwaiting: Record<string, true>;
+  /**
+   * How many target-related transitions this window has applied per session.
+   * Goal restores and in-flight fresh details carry the value they saw when
+   * their request started and apply only when it still matches.
    */
   goalEpoch: Record<string, number>;
+  /**
+   * The target transitions that came from live/authoritative frames
+   * (`hello`, `goal_state`, `goal_update`, run-snapshot goals, restores). A
+   * native `goal-restore` checks only this counter: a transcript detail is not
+   * authoritative for a native goal and must not invalidate a read in flight.
+   */
+  goalLiveEpoch: Record<string, number>;
   /** Bumped on every `hello`, so effects can refetch state a reconnect missed. */
   helloSeq: number;
   contexts: Record<string, ContextUsage | null>;
@@ -126,12 +139,34 @@ export const emptyRuns: RunsState = {
   models: {},
   commands: {},
   goals: {},
+  goalPending: {},
+  goalAwaiting: {},
   goalEpoch: {},
+  goalLiveEpoch: {},
   helloSeq: 0,
   contexts: {},
   queues: {},
   interrupted: {},
 };
+
+function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
+  if (!Object.hasOwn(record, key)) return record;
+  const next = { ...record };
+  delete next[key];
+  return next;
+}
+
+/**
+ * The goal the UI may show. Pending and awaiting sessions deliberately show
+ * nothing (never an old condition, clear or summary frame) until the server
+ * confirms a value or a fresh transcript detail overwrites it.
+ */
+export function goalForSession(state: RunsState, sessionId: string | null): GoalState | null {
+  if (!sessionId) return null;
+  if (state.goalPending[sessionId] || state.goalAwaiting[sessionId]) return null;
+  if (!Object.hasOwn(state.goals, sessionId)) return null;
+  return state.goals[sessionId] ?? null;
+}
 
 function baseRun(input: {
   runId: string;
@@ -720,6 +755,19 @@ type RunsAction =
       goal: GoalState | null;
       epoch: number;
     }
+  /**
+   * A fresh transcript detail response. Only a transcript-readable harness
+   * writes a goal here; the request's connection/epoch guard rejects a
+   * response overtaken by a newer target frame.
+   */
+  | {
+      type: 'detail-goal';
+      sessionId: string;
+      goal: GoalState | null;
+      connection: number;
+      epoch: number;
+      transcript: boolean;
+    }
   | { type: 'session-deleted'; sessionId: string }
   | { type: 'run-snapshot'; runs: RunSnapshot[] }
   | { type: 'drop-run'; runId: string }
@@ -800,16 +848,47 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       }
       const goals = { ...state.goals };
       const goalEpoch = { ...state.goalEpoch };
+      const goalLiveEpoch = { ...state.goalLiveEpoch };
+      const goalPending: Record<string, true> = {};
+      const goalAwaiting: Record<string, true> = {};
       const contexts = { ...state.contexts };
+      const helloPending = new Set(action.message.goalPending ?? []);
+      const snapshotInfo = new Map<string, { has: boolean; goal: GoalState | null; pending: boolean }>();
+      const candidates = new Set<string>([
+        ...Object.keys(state.goals),
+        ...Object.keys(state.goalPending),
+        ...Object.keys(state.goalAwaiting),
+        ...helloPending,
+      ]);
       for (const snapshot of action.message.runs) {
-        // Absent goal = the server has no record; keep whatever a live
-        // `goal_update` already taught this window. An explicit null is a
-        // known clear and must stop the transcript fallback. The snapshot is
-        // newer than any read already on the wire, so it bumps the epoch.
-        if (snapshot.sessionId && snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
-        if (!snapshot.sessionId || !Object.hasOwn(snapshot, 'goal')) continue;
-        goals[snapshot.sessionId] = snapshot.goal ?? null;
-        goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
+        if (snapshot.sessionId) {
+          candidates.add(snapshot.sessionId);
+          if (snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
+          if (snapshot.goalPending) {
+            snapshotInfo.set(snapshot.sessionId, { has: false, goal: null, pending: true });
+          } else if (Object.hasOwn(snapshot, 'goal')) {
+            snapshotInfo.set(snapshot.sessionId, {
+              has: true,
+              goal: snapshot.goal ?? null,
+              pending: false,
+            });
+          }
+        }
+      }
+      for (const sessionId of candidates) {
+        const info = snapshotInfo.get(sessionId);
+        if (helloPending.has(sessionId) || info?.pending) {
+          goalPending[sessionId] = true;
+          delete goals[sessionId];
+        } else if (info?.has) {
+          goals[sessionId] = info.goal;
+        } else {
+          // No confirmed source this connection: ignore any pre-reconnect
+          // local value until a fresh detail or authoritative frame lands.
+          goalAwaiting[sessionId] = true;
+        }
+        goalEpoch[sessionId] = (goalEpoch[sessionId] ?? 0) + 1;
+        goalLiveEpoch[sessionId] = (goalLiveEpoch[sessionId] ?? 0) + 1;
       }
       const queues: Record<string, QueueState> = {};
       for (const queue of action.message.queues ?? []) {
@@ -827,7 +906,10 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         telemetry: action.message.telemetry,
         models: { ...state.models, ...action.message.models },
         goals,
+        goalPending,
+        goalAwaiting,
         goalEpoch,
+        goalLiveEpoch,
         helloSeq: state.helloSeq + 1,
         contexts,
         queues,
@@ -865,14 +947,40 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       };
     }
     case 'goal-restore': {
-      // A `goal_update` may have arrived while the read was on the wire; that
-      // live event is newer than the snapshot. The epoch counts exactly those
-      // events, so an old key from an earlier read no longer blocks a newer
-      // restore (the runtime is the authority) while a raced event still wins.
-      if ((state.goalEpoch[action.sessionId] ?? 0) !== action.epoch) return state;
+      // A `goal_update`/`goal_state`/new connection may have arrived while the
+      // read was on the wire; that live frame is newer than the snapshot. A
+      // transcript detail is not authoritative for a native goal, so it bumps
+      // `goalEpoch` without touching `goalLiveEpoch` and cannot discard this
+      // read. A newer restore bumps both for anything older still in flight.
+      if ((state.goalLiveEpoch[action.sessionId] ?? 0) !== action.epoch) return state;
       return {
         ...state,
         goals: { ...state.goals, [action.sessionId]: action.goal },
+        goalPending: omitKey(state.goalPending, action.sessionId),
+        goalAwaiting: omitKey(state.goalAwaiting, action.sessionId),
+        goalEpoch: {
+          ...state.goalEpoch,
+          [action.sessionId]: (state.goalEpoch[action.sessionId] ?? 0) + 1,
+        },
+        goalLiveEpoch: {
+          ...state.goalLiveEpoch,
+          [action.sessionId]: (state.goalLiveEpoch[action.sessionId] ?? 0) + 1,
+        },
+      };
+    }
+    case 'detail-goal': {
+      if (!action.transcript) return state;
+      if (action.connection !== state.helloSeq) return state;
+      if ((state.goalEpoch[action.sessionId] ?? 0) !== action.epoch) return state;
+      if (state.goalPending[action.sessionId]) return state;
+      return {
+        ...state,
+        goals: { ...state.goals, [action.sessionId]: action.goal },
+        goalAwaiting: omitKey(state.goalAwaiting, action.sessionId),
+        goalEpoch: {
+          ...state.goalEpoch,
+          [action.sessionId]: (state.goalEpoch[action.sessionId] ?? 0) + 1,
+        },
       };
     }
     case 'events': {
@@ -890,10 +998,48 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         return {
           ...state,
           goals: { ...state.goals, [message.sessionId]: message.goal },
+          goalPending: omitKey(state.goalPending, message.sessionId),
+          goalAwaiting: omitKey(state.goalAwaiting, message.sessionId),
           goalEpoch: {
             ...state.goalEpoch,
             [message.sessionId]: (state.goalEpoch[message.sessionId] ?? 0) + 1,
           },
+          goalLiveEpoch: {
+            ...state.goalLiveEpoch,
+            [message.sessionId]: (state.goalLiveEpoch[message.sessionId] ?? 0) + 1,
+          },
+        };
+      }
+      if (message.type === 'goal_state') {
+        const sid = message.sessionId;
+        const nextEpoch = (state.goalEpoch[sid] ?? 0) + 1;
+        const nextLiveEpoch = (state.goalLiveEpoch[sid] ?? 0) + 1;
+        if (message.pending) {
+          return {
+            ...state,
+            goals: omitKey(state.goals, sid),
+            goalPending: { ...state.goalPending, [sid]: true },
+            goalAwaiting: omitKey(state.goalAwaiting, sid),
+            goalEpoch: { ...state.goalEpoch, [sid]: nextEpoch },
+            goalLiveEpoch: { ...state.goalLiveEpoch, [sid]: nextLiveEpoch },
+          };
+        }
+        if (message.hasGoal) {
+          return {
+            ...state,
+            goals: { ...state.goals, [sid]: message.goal ?? null },
+            goalPending: omitKey(state.goalPending, sid),
+            goalAwaiting: omitKey(state.goalAwaiting, sid),
+            goalEpoch: { ...state.goalEpoch, [sid]: nextEpoch },
+            goalLiveEpoch: { ...state.goalLiveEpoch, [sid]: nextLiveEpoch },
+          };
+        }
+        return {
+          ...state,
+          goalPending: omitKey(state.goalPending, sid),
+          goalAwaiting: { ...state.goalAwaiting, [sid]: true },
+          goalEpoch: { ...state.goalEpoch, [sid]: nextEpoch },
+          goalLiveEpoch: { ...state.goalLiveEpoch, [sid]: nextLiveEpoch },
         };
       }
       if (message.type === 'context_update') {
@@ -954,13 +1100,14 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
           }
           return true;
         });
-        const goals = { ...state.goals };
-        const goalEpoch = { ...state.goalEpoch };
+        const goals = omitKey(state.goals, message.sessionId);
+        const goalPending = omitKey(state.goalPending, message.sessionId);
+        const goalAwaiting = omitKey(state.goalAwaiting, message.sessionId);
+        const goalEpoch = omitKey(state.goalEpoch, message.sessionId);
+        const goalLiveEpoch = omitKey(state.goalLiveEpoch, message.sessionId);
         const contexts = { ...state.contexts };
-        delete goals[message.sessionId];
-        delete goalEpoch[message.sessionId];
         delete contexts[message.sessionId];
-        return { ...state, runs, order, goals, goalEpoch, contexts };
+        return { ...state, runs, order, goals, goalPending, goalAwaiting, goalEpoch, goalLiveEpoch, contexts };
       }
       if (message.type === 'run_removed') {
         const kept = state.runs[message.runId];
@@ -1030,20 +1177,34 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       const runs = { ...state.runs };
       const order = [...state.order];
       const goals = { ...state.goals };
+      const goalPending = { ...state.goalPending };
+      const goalAwaiting = { ...state.goalAwaiting };
       const goalEpoch = { ...state.goalEpoch };
+      const goalLiveEpoch = { ...state.goalLiveEpoch };
       const contexts = { ...state.contexts };
       for (const snapshot of action.runs) {
         const replayed = replaySnapshot(snapshot);
         const existing = runs[snapshot.runId];
         runs[snapshot.runId] = existing ? mergeSnapshotRun(existing, replayed, snapshot) : replayed;
         if (!existing) order.push(snapshot.runId);
-        if (snapshot.sessionId && snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
-        if (snapshot.sessionId && Object.hasOwn(snapshot, 'goal')) {
-          goals[snapshot.sessionId] = snapshot.goal ?? null;
-          goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
+        const sid = snapshot.sessionId;
+        if (sid && snapshot.context) contexts[sid] = snapshot.context;
+        if (!sid) continue;
+        if (snapshot.goalPending) {
+          delete goals[sid];
+          delete goalAwaiting[sid];
+          goalPending[sid] = true;
+          goalEpoch[sid] = (goalEpoch[sid] ?? 0) + 1;
+          goalLiveEpoch[sid] = (goalLiveEpoch[sid] ?? 0) + 1;
+        } else if (Object.hasOwn(snapshot, 'goal')) {
+          goals[sid] = snapshot.goal ?? null;
+          delete goalPending[sid];
+          delete goalAwaiting[sid];
+          goalEpoch[sid] = (goalEpoch[sid] ?? 0) + 1;
+          goalLiveEpoch[sid] = (goalLiveEpoch[sid] ?? 0) + 1;
         }
       }
-      return { ...state, runs, order, goals, goalEpoch, contexts };
+      return { ...state, runs, order, goals, goalPending, goalAwaiting, goalEpoch, goalLiveEpoch, contexts };
     }
     case 'session-deleted': {
       const runs = { ...state.runs };
@@ -1054,13 +1215,14 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         }
         return true;
       });
-      const goals = { ...state.goals };
-      const goalEpoch = { ...state.goalEpoch };
+      const goals = omitKey(state.goals, action.sessionId);
+      const goalPending = omitKey(state.goalPending, action.sessionId);
+      const goalAwaiting = omitKey(state.goalAwaiting, action.sessionId);
+      const goalEpoch = omitKey(state.goalEpoch, action.sessionId);
+      const goalLiveEpoch = omitKey(state.goalLiveEpoch, action.sessionId);
       const contexts = { ...state.contexts };
-      delete goals[action.sessionId];
-      delete goalEpoch[action.sessionId];
       delete contexts[action.sessionId];
-      return { ...state, runs, order, goals, goalEpoch, contexts };
+      return { ...state, runs, order, goals, goalPending, goalAwaiting, goalEpoch, goalLiveEpoch, contexts };
     }
     case 'drop-run': {
       if (!state.runs[action.runId]) return state;

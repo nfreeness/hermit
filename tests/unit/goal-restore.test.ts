@@ -18,11 +18,35 @@ test('a live event that landed during the read wins over its snapshot', () => {
   assert.deepEqual(runsReducer(live, { type: 'goal-restore', sessionId: 's1', goal, epoch: 1 }).goals.s1, goal);
 });
 
-test('an old key from an earlier read does not block a newer restore', () => {
+test('a transcript detail does not invalidate a goal restore in flight', () => {
+  // The native goal read carries the live epoch it saw at request time. A
+  // fresh transcript detail racing it writes a goal and bumps `goalEpoch`, but
+  // it is not authoritative for a native target: the live counter and the
+  // restore result stay intact.
+  const nativeGoal: GoalState = { condition: '等外部依赖恢复', active: true, paused: true, blocked: true, setAt: 2 };
+  let state = runsReducer(emptyRuns, {
+    type: 'detail-goal',
+    sessionId: 's-detail-race',
+    goal: null,
+    connection: 0,
+    epoch: 0,
+    transcript: true,
+  });
+  assert.equal(state.goals['s-detail-race'], null);
+  assert.equal(state.goalEpoch['s-detail-race'], 1);
+  assert.equal(state.goalLiveEpoch['s-detail-race'], undefined);
+  state = runsReducer(state, { type: 'goal-restore', sessionId: 's-detail-race', goal: nativeGoal, epoch: 0 });
+  assert.deepEqual(state.goals['s-detail-race'], nativeGoal);
+});
+
+test('a restore bumps the epoch so only a newer read replaces it', () => {
   // A stale `goals` entry is not evidence that a live event arrived after this
-  // read; the runtime is the authority for a read no event raced.
+  // read; the runtime is the authority for a read no event raced. A restore
+  // itself is a target transition, so a newer read must carry the new epoch.
   const stale = runsReducer(emptyRuns, { type: 'goal-restore', sessionId: 's2', goal, epoch: 0 });
-  const cleared = runsReducer(stale, { type: 'goal-restore', sessionId: 's2', goal: null, epoch: 0 });
+  assert.equal(stale.goalEpoch.s2, 1);
+  assert.deepEqual(runsReducer(stale, { type: 'goal-restore', sessionId: 's2', goal: null, epoch: 0 }), stale);
+  const cleared = runsReducer(stale, { type: 'goal-restore', sessionId: 's2', goal: null, epoch: 1 });
   assert.equal(cleared.goals.s2, null);
 });
 

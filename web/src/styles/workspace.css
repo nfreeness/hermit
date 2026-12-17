@@ -1854,6 +1854,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+.goal-blocked-icon {
+  color: var(--warning);
+}
+
+.goal-edit-mark {
+  color: var(--accent-cta-bg);
+}
+
 .goal-actions {
   flex: 0 0 auto;
   margin-left: auto;

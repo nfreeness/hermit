@@ -174,15 +174,23 @@ test('a runtime goal maps into Hermit goal state', () => {
     met: true,
   });
 
-  // Paused / blocked / limited keep the condition but start no turns, so the
-  // bar can offer a resume while the queue keeps its ordinary semantics.
-  for (const status of ['paused', 'blocked', 'usageLimited', 'budgetLimited']) {
+  // Paused / limited keep the condition but start no turns, so the bar can
+  // offer a resume while the queue keeps its ordinary semantics. Blocked is a
+  // real runtime state and stays distinguishable from a user pause.
+  for (const status of ['paused', 'usageLimited', 'budgetLimited']) {
     assert.deepEqual(codexGoalState({ objective: '发布 beta', status }), {
       condition: '发布 beta',
       active: true,
       paused: true,
     });
   }
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'blocked', reason: '审批被拒绝' }), {
+    condition: '发布 beta',
+    active: true,
+    paused: true,
+    blocked: true,
+    reason: '审批被拒绝',
+  });
 
   assert.equal(codexGoalState(null), null);
   assert.equal(codexGoalState({ status: 'active' }), null);

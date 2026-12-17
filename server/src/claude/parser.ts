@@ -8,10 +8,12 @@ import {
   readSync,
   statSync,
   type Dirent,
+  type Stats,
 } from 'node:fs';
 import path from 'node:path';
 import { weighValue } from '@hermit/protocol/weigh';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
+import { isGoalClearCommand } from '../agent/goal-control.js';
 import type {
   BackgroundTaskInfo,
   Block,
@@ -391,6 +393,15 @@ function markInterruptedTurn(state: ParseState, byShutdown: boolean): void {
   }
   // The cut itself closes the turn: no stop marker follows an interrupt.
   settleTurnEnded(state, true);
+}
+
+function setGoalState(
+  state: { goal: GoalState | null; goalRevision: number },
+  goal: GoalState | null,
+  line: number,
+): void {
+  state.goal = goal;
+  state.goalRevision = line + 1;
 }
 
 /** `<command-name>/goal</command-name> ... <command-args>x</command-args>` */
@@ -870,6 +881,8 @@ interface ParseState {
   hasAssistantContent: boolean;
   index: number;
   goal: GoalState | null;
+  /** Valid row number (1-based) of the last executed goal assignment; 0 if none. */
+  goalRevision: number;
   contextSnapshot: ContextUsage | null;
   lastUsage: { usage: UsageLike; timestamp: string | null; model: string | null } | null;
   lastCompact: Extract<Item, { kind: 'compact' }> | null;
@@ -973,6 +986,7 @@ function createParseState(
     hasAssistantContent: false,
     index: 0,
     goal: null,
+    goalRevision: 0,
     contextSnapshot: null,
     lastUsage: null,
     lastCompact: null,
@@ -1546,7 +1560,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
     }
     const nextGoal = readGoalStatus(attachment);
     if (nextGoal) {
-      if (nextGoal.cleared) state.goal = null;
+      if (nextGoal.cleared) setGoalState(state, null, entry.line);
       else {
         const value = nextGoal.goal;
         if (value.met && (!state.goal || state.goal.active)) {
@@ -1567,7 +1581,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
             },
           );
         }
-        state.goal = value;
+        setGoalState(state, value, entry.line);
       }
       // The goal row already became a notice (or updated the goal silently);
       // it must not also appear as an internal event.
@@ -1951,7 +1965,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       resetTurnPulse(state, timestamp);
       state.messageCount++;
       if (!state.firstUserText) state.firstUserText = command;
-      if (/^\/goal\s+clear\b/i.test(command)) state.goal = null;
+      if (isGoalClearCommand(command)) setGoalState(state, null, entry.line);
       if (state.collectItems) {
         const id = String(row.uuid ?? `user-${state.index}`);
         const item: Extract<Item, { kind: 'user' }> = {
@@ -2144,7 +2158,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
   }
   const command = parseSlashCommand(joined);
   const text = command ?? joined;
-  if (command && /^\/goal\s+clear\b/i.test(command)) state.goal = null;
+  if (command && isGoalClearCommand(command)) setGoalState(state, null, entry.line);
   if (!hasToolResult && (text || images.length > 0)) {
     const realText = looksLikeInjectedContext(text) && !command ? '' : text;
     if (!realText && images.length === 0) {
@@ -3230,12 +3244,674 @@ export function isPromptRow(row: Record<string, unknown>): boolean {
   return !hasToolResult && hasPrompt;
 }
 
+export interface GoalTranscriptRead {
+  goal: GoalState | null;
+  /** 1-based valid row number of the last executed goal assignment; 0 if none. */
+  revision: number;
+  /** Cache generation; changes when the file/cache is rebuilt, kept on LRU reload. */
+  generation: number;
+  /** `${mtimeMs}:${size}` of the snapshot this answer came from. */
+  version: string;
+}
+
+interface GoalScanState {
+  goal: GoalState | null;
+  goalRevision: number;
+  seenUuids: Set<string>;
+}
+
+/**
+ * Apply the goal-relevant effects of one row without building transcript
+ * items. Mirrors `consumeEntry`'s active-row dedupe, attachment handling and
+ * user `/goal clear` rule so the lightweight cache agrees with a full parse.
+ */
+function consumeGoalEntry(state: GoalScanState, entry: RowEntry, view: ResolvedView): void {
+  const row = entry.row;
+  const type = row.type as string | undefined;
+  const active = isActiveRow(entry, view);
+  if (active && typeof row.uuid === 'string') {
+    if (state.seenUuids.has(row.uuid)) return;
+    state.seenUuids.add(row.uuid);
+  }
+  if (type === 'attachment') {
+    const attachment = row.attachment as Record<string, unknown> | undefined;
+    if (!attachment) return;
+    const nextGoal = readGoalStatus(attachment);
+    if (nextGoal) {
+      if (nextGoal.cleared) setGoalState(state, null, entry.line);
+      else setGoalState(state, nextGoal.goal, entry.line);
+      return;
+    }
+    return;
+  }
+  if (type !== 'user') return;
+  if (!active) return;
+  if (row.isSidechain === true) return;
+  if (row.isMeta === true) return;
+  if (row.isCompactSummary === true) return;
+  const message = row.message as Record<string, unknown> | undefined;
+  if (!message) return;
+  const content = message.content;
+  if (typeof content === 'string') {
+    if (isInterruptMarker(content)) return;
+    const command = parseSlashCommand(content);
+    if (command && isGoalClearCommand(command)) setGoalState(state, null, entry.line);
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  const texts: string[] = [];
+  for (const rawBlock of content) {
+    if (!rawBlock || typeof rawBlock !== 'object') continue;
+    const block = rawBlock as Record<string, unknown>;
+    if (block.type === 'text' && typeof block.text === 'string') texts.push(block.text);
+  }
+  const joined = texts.join('\n').trim();
+  if (isInterruptMarker(joined)) return;
+  const command = parseSlashCommand(joined);
+  if (command && isGoalClearCommand(command)) setGoalState(state, null, entry.line);
+}
+
+interface GoalCacheEntry extends GoalScanState {
+  id: string;
+  file: string;
+  dev: bigint;
+  ino: bigint;
+  size: number;
+  mtimeMs: number;
+  ctimeMs: number;
+  version: string;
+  /** Byte offset after the last complete line processed. */
+  offset: number;
+  /** Last bytes before `offset`, for append prefix verification. */
+  tail: Buffer;
+  /** First bytes of the processed prefix, to catch a rewritten file head. */
+  head: Buffer;
+  /** Unprocessed trailing line bytes `[offset, size)`; empty when at a boundary. */
+  partial: Buffer;
+  /** The trailing partial line already exceeded the parser's line cap. */
+  skipping: boolean;
+  /** First bytes of the partial line, for prefix verification when large. */
+  partialHead: Buffer;
+  rows: number;
+  /** Rolling digest over processed complete line bytes (excluding skipped long lines). */
+  digest: number;
+  graph: ViewGraph;
+  view: ResolvedView;
+  generation: number;
+  weight: number;
+}
+
+const GOAL_CACHE_LIMIT = 16;
+const GOAL_CACHE_BYTES = 16 * 1024 * 1024;
+const GOAL_TAIL_BYTES = 256;
+const GOAL_PARTIAL_HEAD_BYTES = 256;
+const GOAL_DIGEST_SEED = 0x811c9dc5;
+
+interface GoalGenerationInfo {
+  generation: number;
+  evicted?: {
+    file: string;
+    dev: bigint;
+    ino: bigint;
+    rows: number;
+    offset: number;
+    digest: number;
+  };
+}
+
+function hashGoalBytes(hash: number, bytes: Uint8Array): number {
+  let next = hash;
+  for (let index = 0; index < bytes.length; index += 1) {
+    next ^= bytes[index]!;
+    next = Math.imul(next, 0x01000193) >>> 0;
+  }
+  return next;
+}
+
+function hashGoalLine(hash: number, text: string): number {
+  return hashGoalBytes(hash, Buffer.from(`${text}\n`, 'utf8'));
+}
+
+const goalCache = new Map<string, GoalCacheEntry>();
+const goalGenerationInfo = new Map<string, GoalGenerationInfo>();
+let goalGenerationCounter = 0;
+
+/** Test counters for the goal cache path. */
+export const __goalCacheStats = { fullBuilds: 0, increments: 0 };
+
+function bumpGoalGeneration(id: string): number {
+  const generation = ++goalGenerationCounter;
+  goalGenerationInfo.set(id, { generation });
+  return generation;
+}
+
+function goalEntryWeight(entry: {
+  partial: Buffer;
+  seenUuids: Set<string>;
+  graph: ViewGraph;
+  view: ResolvedView;
+}): number {
+  return (
+    entry.partial.length + entry.seenUuids.size * 48 + entry.graph.rows.size * 160 + entry.view.history.size * 64 + 4096
+  );
+}
+
+function evictGoalCacheEntry(id: string, entry: GoalCacheEntry): void {
+  goalCache.delete(id);
+  goalGenerationInfo.set(id, {
+    generation: entry.generation,
+    evicted: {
+      file: entry.file,
+      dev: entry.dev,
+      ino: entry.ino,
+      rows: entry.rows,
+      offset: entry.offset,
+      digest: entry.digest,
+    },
+  });
+}
+
+function trimGoalCache(): void {
+  let total = 0;
+  for (const entry of goalCache.values()) total += entry.weight;
+  while (goalCache.size > GOAL_CACHE_LIMIT || (total > GOAL_CACHE_BYTES && goalCache.size > 1)) {
+    const first = goalCache.entries().next().value as [string, GoalCacheEntry] | undefined;
+    if (!first) break;
+    total -= first[1].weight;
+    evictGoalCacheEntry(first[0], first[1]);
+  }
+}
+
+export function invalidateGoalCache(id: string): void {
+  const existed = goalCache.delete(id) || goalGenerationInfo.has(id);
+  if (existed) bumpGoalGeneration(id);
+}
+
+function readRange(fd: number, start: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buffer = Buffer.allocUnsafe(length);
+  let total = 0;
+  while (total < length) {
+    const read = readSync(fd, buffer, total, length - total, start + total);
+    if (read <= 0) throw new TranscriptChangedError('transcript ended before expected length');
+    total += read;
+  }
+  return buffer;
+}
+
+function findLastNewlineOffset(fd: number, size: number): number {
+  if (size <= 0) return 0;
+  const chunkSize = 64 * 1024;
+  let position = size;
+  while (position > 0) {
+    const length = Math.min(chunkSize, position);
+    const chunk = readRange(fd, position - length, length);
+    const index = chunk.lastIndexOf(0x0a);
+    if (index >= 0) return position - length + index + 1;
+    position -= length;
+  }
+  return 0;
+}
+
+function parseGoalRow(text: string): Record<string, unknown> | null {
+  if (!text.trim()) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function goalReadOf(entry: GoalCacheEntry): GoalTranscriptRead {
+  return {
+    goal: entry.goal,
+    revision: entry.goalRevision,
+    generation: entry.generation,
+    version: entry.version,
+  };
+}
+
+function buildGoalCacheFull(id: string, file: string): GoalCacheEntry | undefined {
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    if (goalCache.delete(id) || goalGenerationInfo.has(id)) {
+      goalGenerationInfo.set(id, { generation: ++goalGenerationCounter });
+    }
+    return undefined;
+  }
+  try {
+    const beforeBig = snapshotFd(fd);
+    const beforeNum = fstatSync(fd);
+    const size = Number(beforeBig.size);
+    if (!Number.isSafeInteger(size) || size < 0) return undefined;
+    const complete = findLastNewlineOffset(fd, size);
+    const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
+    let pass1Rows = 0;
+    const pass1 = streamFdLinesSync({ fd, size: complete, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
+      const row = parseGoalRow(text);
+      if (!row) return;
+      const line = pass1Rows;
+      pass1Rows += 1;
+      appendViewRow(graph, { row, line });
+    });
+    if (pass1.bytesRead !== complete) throw new TranscriptChangedError('transcript shortened during goal first pass');
+    const view = resolveView(graph, { agent: false });
+    const state: GoalScanState = { goal: null, goalRevision: 0, seenUuids: new Set() };
+    let pass2Rows = 0;
+    let digest = GOAL_DIGEST_SEED;
+    let position = 0;
+    const info = goalGenerationInfo.get(id);
+    const evicted = info?.evicted;
+    let prefixDigest: number | null = null;
+    let prefixRows = -1;
+    if (evicted && evicted.offset === 0) {
+      prefixDigest = digest;
+      prefixRows = 0;
+    }
+    const pass2 = streamFdLinesSync(
+      { fd, size: complete, maxLineBytes: MAX_INDEX_LINE_BYTES, tailBytes: GOAL_TAIL_BYTES },
+      (text, lineBytes) => {
+        digest = hashGoalLine(digest, text);
+        position += lineBytes + 1;
+        const row = parseGoalRow(text);
+        if (row) {
+          const line = pass2Rows;
+          pass2Rows += 1;
+          consumeGoalEntry(state, { row, line }, view);
+        }
+        if (evicted && position === evicted.offset) {
+          prefixDigest = digest;
+          prefixRows = pass2Rows;
+        }
+      },
+    );
+    if (pass2.bytesRead !== complete || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
+      throw new TranscriptChangedError('transcript rows changed during goal parse');
+    }
+    if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) {
+      throw new TranscriptChangedError('transcript changed during goal parse');
+    }
+    let partial: Buffer = Buffer.alloc(0);
+    let skipping = false;
+    const tailLength = size - complete;
+    if (tailLength > MAX_INDEX_LINE_BYTES) {
+      skipping = true;
+    } else if (tailLength > 0) {
+      partial = readRange(fd, complete, tailLength);
+    }
+    const partialHead = partial.subarray(0, Math.min(GOAL_PARTIAL_HEAD_BYTES, partial.length));
+    let generation: number;
+    if (
+      info &&
+      evicted &&
+      evicted.file === file &&
+      evicted.dev === beforeBig.dev &&
+      evicted.ino === beforeBig.ino &&
+      evicted.offset <= complete &&
+      evicted.rows === prefixRows &&
+      evicted.digest === prefixDigest
+    ) {
+      generation = info.generation;
+      info.evicted = undefined;
+    } else {
+      generation = ++goalGenerationCounter;
+      goalGenerationInfo.set(id, { generation });
+    }
+    const entry: GoalCacheEntry = {
+      id,
+      file,
+      dev: beforeBig.dev,
+      ino: beforeBig.ino,
+      size,
+      mtimeMs: beforeNum.mtimeMs,
+      ctimeMs: beforeNum.ctimeMs,
+      version: `${beforeNum.mtimeMs}:${size}`,
+      offset: complete,
+      tail: pass2.tail,
+      head: complete > 0 ? readRange(fd, 0, Math.min(GOAL_TAIL_BYTES, complete)) : Buffer.alloc(0),
+      partial,
+      skipping,
+      partialHead,
+      rows: pass2Rows,
+      digest,
+      graph,
+      view,
+      generation,
+      ...state,
+      weight: 0,
+    };
+    entry.weight = goalEntryWeight(entry);
+    __goalCacheStats.fullBuilds += 1;
+    goalCache.delete(id);
+    goalCache.set(id, entry);
+    trimGoalCache();
+    return entry;
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function fullGoalRead(id: string, file: string): GoalTranscriptRead | undefined {
+  const built = buildGoalCacheFull(id, file);
+  return built ? goalReadOf(built) : undefined;
+}
+
+function verifyGoalPrefix(fd: number, entry: GoalCacheEntry): boolean {
+  if (entry.head.length > 0 && entry.offset >= entry.head.length) {
+    const actualHead = readRange(fd, 0, entry.head.length);
+    if (!actualHead.equals(entry.head)) return false;
+  }
+  if (entry.tail.length > 0) {
+    const actual = readRange(fd, entry.offset - entry.tail.length, entry.tail.length);
+    if (!actual.equals(entry.tail)) return false;
+  }
+  if (!entry.skipping && entry.partial.length > 0) {
+    const headLength = Math.min(GOAL_PARTIAL_HEAD_BYTES, entry.partial.length);
+    const actual = readRange(fd, entry.offset, headLength);
+    const expected = entry.partial.subarray(0, headLength);
+    if (!actual.equals(expected)) return false;
+  }
+  return true;
+}
+
+function appendGoalRows(
+  entry: GoalCacheEntry,
+  rows: RowEntry[],
+  completeBytes: number,
+  leftover: Buffer,
+  skipping: boolean,
+): boolean {
+  const graph: ViewGraph = {
+    rows: entry.graph.rows instanceof CompactViewRows ? entry.graph.rows.clone() : new Map(entry.graph.rows),
+    checkpoints: [...entry.graph.checkpoints],
+    boundaries: [...entry.graph.boundaries],
+  };
+  for (const row of rows) {
+    if (isCompactBoundary(row.row)) return false;
+    appendViewRow(graph, row);
+  }
+  const view = resolveView(graph, { agent: false });
+  if (entry.view.cleared !== view.cleared) return false;
+  if (entry.view.leaf !== view.leaf) return false;
+  if (entry.view.leaf && view.leaf && !isAncestor(entry.view.leaf, view.leaf, view.parents)) return false;
+  for (const uuid of entry.view.history) {
+    if (!view.history.has(uuid)) return false;
+  }
+  const appendedUuids = new Set<string>();
+  for (const row of rows) {
+    if (typeof row.row.uuid === 'string') appendedUuids.add(row.row.uuid);
+  }
+  for (const uuid of view.history) {
+    if (!entry.view.history.has(uuid) && !appendedUuids.has(uuid)) return false;
+  }
+  for (const row of entry.graph.rows.values()) {
+    if (row.parent !== null && appendedUuids.has(row.parent)) return false;
+  }
+  const state: GoalScanState = entry;
+  for (const row of rows) consumeGoalEntry(state, row, view);
+  const nextOffset = entry.offset + completeBytes;
+  entry.graph = graph;
+  entry.view = view;
+  entry.offset = nextOffset;
+  entry.partial = leftover;
+  entry.partialHead = leftover.subarray(0, Math.min(GOAL_PARTIAL_HEAD_BYTES, leftover.length));
+  entry.skipping = skipping;
+  return true;
+}
+
+interface GoalAppendOutcome {
+  kind: 'ok' | 'budget';
+  rows: RowEntry[];
+  completeBytes: number;
+  offset: number;
+  partial: Buffer;
+  skipping: boolean;
+  rowCount: number;
+  digest: number;
+}
+
+/**
+ * Stream bytes appended since `entry.size` line by line. The append budget
+ * covers only complete lines actually parsed: an unfinished line (even one
+ * larger than MAX_INCREMENTAL_APPEND_BYTES) is assembled or skipped in chunks
+ * and never forces a full rebuild.
+ */
+function streamGoalAppend(fd: number, entry: GoalCacheEntry, endSize: number): GoalAppendOutcome {
+  let offset = entry.offset;
+  let pending = entry.partial;
+  let skipping = entry.skipping;
+  let nextRows = entry.rows;
+  let digest = entry.digest;
+  const rows: RowEntry[] = [];
+  let parsedCompleteBytes = 0;
+  let position = entry.size;
+  const chunk = Buffer.allocUnsafe(Math.min(256 * 1024, Math.max(1, endSize - entry.size)));
+  while (position < endSize) {
+    const toRead = Math.min(chunk.length, endSize - position);
+    const read = readSync(fd, chunk, 0, toRead, position);
+    if (read <= 0) throw new TranscriptChangedError('transcript ended during goal append');
+    const chunkStart = position;
+    let from = 0;
+    for (;;) {
+      const newline = chunk.indexOf(0x0a, from);
+      if (newline < 0 || newline >= read) break;
+      const lineBytes = chunkStart + newline - offset;
+      if (!skipping && lineBytes <= MAX_INDEX_LINE_BYTES) {
+        const text =
+          pending.length > 0
+            ? Buffer.concat([pending, chunk.subarray(from, newline)]).toString('utf8')
+            : chunk.toString('utf8', from, newline);
+        const completeBytes = lineBytes + 1;
+        if (parsedCompleteBytes + completeBytes > MAX_INCREMENTAL_APPEND_BYTES) {
+          return {
+            kind: 'budget',
+            rows: [],
+            completeBytes: 0,
+            offset: entry.offset,
+            partial: Buffer.alloc(0),
+            skipping: false,
+            rowCount: entry.rows,
+            digest: entry.digest,
+          };
+        }
+        parsedCompleteBytes += completeBytes;
+        digest = hashGoalLine(digest, text);
+        const parsed = parseGoalRow(text);
+        if (parsed) {
+          rows.push({ row: parsed, line: nextRows });
+          nextRows += 1;
+        }
+      }
+      offset = chunkStart + newline + 1;
+      pending = Buffer.alloc(0);
+      skipping = false;
+      from = newline + 1;
+    }
+    if (from < read) {
+      const remaining = read - from;
+      if (!skipping) {
+        if (pending.length + remaining > MAX_INDEX_LINE_BYTES) {
+          skipping = true;
+          pending = Buffer.alloc(0);
+        } else {
+          const segment = Buffer.from(chunk.subarray(from, read));
+          pending = pending.length > 0 ? Buffer.concat([pending, segment]) : segment;
+        }
+      }
+    }
+    position += read;
+  }
+  return {
+    kind: 'ok',
+    rows,
+    completeBytes: offset - entry.offset,
+    offset,
+    partial: skipping ? Buffer.alloc(0) : pending,
+    skipping,
+    rowCount: nextRows,
+    digest,
+  };
+}
+
+/**
+ * A budget rebuild of the same file keeps its prefix identity, so the full
+ * builder can reuse the generation (and a pending command's baseline) after
+ * verifying the same row count and digest prefix. A rewritten file fails that
+ * check and gets a new generation.
+ */
+function preserveGoalGenerationForBudget(id: string, entry: GoalCacheEntry): void {
+  goalGenerationInfo.set(id, {
+    generation: entry.generation,
+    evicted: {
+      file: entry.file,
+      dev: entry.dev,
+      ino: entry.ino,
+      rows: entry.rows,
+      offset: entry.offset,
+      digest: entry.digest,
+    },
+  });
+  goalCache.delete(id);
+}
+
+function refreshGoalEntry(
+  id: string,
+  entry: GoalCacheEntry,
+  stat: Stats,
+  options: { trim?: boolean } = {},
+): GoalTranscriptRead {
+  entry.size = stat.size;
+  entry.mtimeMs = stat.mtimeMs;
+  entry.ctimeMs = stat.ctimeMs;
+  entry.version = `${stat.mtimeMs}:${stat.size}`;
+  entry.weight = goalEntryWeight(entry);
+  goalCache.delete(id);
+  goalCache.set(id, entry);
+  if (options.trim) trimGoalCache();
+  return goalReadOf(entry);
+}
+
+/**
+ * Read the session's goal through a lightweight cache independent from the
+ * detail/transcript caches. Appends consume only bytes after the last complete
+ * line; a partial line waits for its newline, and an overlong line is skipped
+ * with the parser's own cap without forcing repeated full rebuilds.
+ */
+export function readGoalIncremental(id: string, file: string): GoalTranscriptRead | undefined {
+  let stat: Stats;
+  try {
+    stat = statSync(file);
+  } catch {
+    if (goalCache.delete(id) || goalGenerationInfo.has(id)) {
+      goalGenerationInfo.set(id, { generation: ++goalGenerationCounter });
+    }
+    return undefined;
+  }
+  const entry = goalCache.get(id);
+  if (!entry || entry.file !== file) {
+    return fullGoalRead(id, file);
+  }
+  if (
+    stat.size === entry.size &&
+    stat.mtimeMs === entry.mtimeMs &&
+    stat.ctimeMs === entry.ctimeMs &&
+    BigInt(stat.dev) === entry.dev &&
+    BigInt(stat.ino) === entry.ino
+  ) {
+    goalCache.delete(id);
+    goalCache.set(id, entry);
+    return goalReadOf(entry);
+  }
+  if (stat.size < entry.size || stat.size === entry.size) {
+    goalCache.delete(id);
+    goalGenerationInfo.set(id, { generation: ++goalGenerationCounter });
+    return fullGoalRead(id, file);
+  }
+  let fd: number;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    goalCache.delete(id);
+    goalGenerationInfo.set(id, { generation: ++goalGenerationCounter });
+    return undefined;
+  }
+  let fallback = false;
+  let budgetRebuild = false;
+  try {
+    const big = snapshotFd(fd);
+    if (big.dev !== entry.dev || big.ino !== entry.ino) {
+      fallback = true;
+    } else if (!verifyGoalPrefix(fd, entry)) {
+      fallback = true;
+    } else {
+      const outcome = streamGoalAppend(fd, entry, stat.size);
+      if (outcome.kind === 'budget') {
+        budgetRebuild = true;
+      } else {
+        const oldRows = entry.rows;
+        const oldDigest = entry.digest;
+        const nextTail =
+          outcome.completeBytes > 0
+            ? readRange(
+                fd,
+                outcome.offset - Math.min(GOAL_TAIL_BYTES, outcome.offset),
+                Math.min(GOAL_TAIL_BYTES, outcome.offset),
+              )
+            : entry.tail;
+        if (outcome.rows.length === 0) {
+          entry.rows = outcome.rowCount;
+          entry.digest = outcome.digest;
+          entry.offset = outcome.offset;
+          entry.tail = nextTail;
+          entry.partial = outcome.partial;
+          entry.partialHead = outcome.partial.subarray(0, Math.min(GOAL_PARTIAL_HEAD_BYTES, outcome.partial.length));
+          entry.skipping = outcome.skipping;
+          __goalCacheStats.increments += 1;
+          return refreshGoalEntry(id, entry, stat);
+        }
+        entry.rows = outcome.rowCount;
+        entry.digest = outcome.digest;
+        const ok = appendGoalRows(entry, outcome.rows, outcome.completeBytes, outcome.partial, outcome.skipping);
+        if (!ok) {
+          entry.rows = oldRows;
+          entry.digest = oldDigest;
+          fallback = true;
+        } else {
+          entry.tail = nextTail;
+          __goalCacheStats.increments += 1;
+          return refreshGoalEntry(id, entry, stat, { trim: true });
+        }
+      }
+    }
+  } catch {
+    fallback = true;
+  } finally {
+    closeSync(fd);
+  }
+  if (budgetRebuild) {
+    preserveGoalGenerationForBudget(id, entry);
+    return fullGoalRead(id, file);
+  }
+  if (fallback) {
+    goalCache.delete(id);
+    goalGenerationInfo.set(id, { generation: ++goalGenerationCounter });
+    return fullGoalRead(id, file);
+  }
+  return undefined;
+}
+
 export function invalidateSession(id: string): void {
   detailCache.delete(id);
   summaryCache.delete(id);
   for (const [file, entry] of transcriptCache) {
     if (entry.id === id) transcriptCache.delete(file);
   }
+  invalidateGoalCache(id);
 }
 
 /** Test hook: cache identity without exposing the maps themselves. */

@@ -44,6 +44,8 @@ import { desktopPathForFile } from '../desktop';
 import { supportsFeature } from '../utils/backend';
 import { filterPermissionOptions } from '../utils/permissionModes';
 import type { RunActivity } from '../utils/runActivity';
+import { applyGoalEditEvent, planGoalStart, type GoalStartMessage } from '../utils/goalEditing';
+import { composerSendMode } from '../utils/sendMode';
 import {
   ArrowUpIcon,
   CheckIcon,
@@ -296,7 +298,14 @@ export function Composer({
   // and the send button in step with typing without lifting every keystroke to
   // the page, which would re-render the whole workbench.
   const [text, setText] = useState(value);
+  const [goalEditing, setGoalEditing] = useState(false);
   const [editorTextRequest, setEditorTextRequest] = useState(0);
+  useEffect(() => {
+    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'session-change' }).editing);
+  }, [currentSessionId]);
+  useEffect(() => {
+    if (!goal?.active) setGoalEditing((current) => applyGoalEditEvent(current, { type: 'goal-inactive' }).editing);
+  }, [goal?.active]);
   // Only a new request makes `value` authoritative. The page passes its copy
   // of the text on every render, and a render that started before a keystroke
   // can carry an older string; trusting `value` itself would erase that key.
@@ -319,6 +328,7 @@ export function Composer({
   };
   const changeText = (next: string) => {
     setText(next);
+    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'input', text: next }).editing);
     onChange(next);
   };
   const editorRef = useRef<ComposerEditorHandle | null>(null);
@@ -511,8 +521,6 @@ export function Composer({
    * other text. No second input surface, and no goal-only draft state.
    */
   const startGoal = (condition?: string) => {
-    const current = text.trim();
-    const alreadyGoal = /^\/goal(?:\s|$)/.test(current);
     // The menu item unmounts on click and the editor takes a new value in the
     // same commit; focusing after that commit is what keeps the caret here.
     const focusComposer = () => window.setTimeout(() => editorRef.current?.focusEnd(), 0);
@@ -522,34 +530,39 @@ export function Composer({
       editorRef.current?.replaceCommand('goal', rest, commandEntry('goal', commandEntries)?.description);
       focusComposer();
     };
-    if (condition !== undefined) {
+    const startToast = (message: GoalStartMessage) =>
+      message === 'clear_input'
+        ? t`清空输入后编辑目标`
+        : message === 'goal_draft_conflict'
+          ? t`输入框已有目标草稿，请先发送或清空`
+          : t`清空输入后使用命令`;
+    const plan = planGoalStart(text, condition);
+    if (plan.kind === 'toast') {
       // Editing a live goal replaces the condition; a draft already in the box
       // would be overwritten, so it has to be dealt with first. That includes
       // another goal condition the reader is still writing: a second click on
       // the pencil must not silently throw it away.
-      if (current && !alreadyGoal) {
-        onToast(t`清空输入后编辑目标`);
-        focusComposer();
-        return;
-      }
-      const typed = current.replace(/^\/goal\s*/, '').trim();
-      if (typed && typed !== condition.trim()) {
-        onToast(t`输入框已有目标草稿，请先发送或清空`);
-        focusComposer();
-        return;
-      }
-      writeGoal(` ${condition}`);
-    } else if (!current) {
-      writeGoal(' ');
-    } else if (alreadyGoal) {
+      onToast(startToast(plan.message));
       focusComposer();
-    } else if (current.startsWith('/')) {
-      onToast(t`清空输入后使用命令`);
-      focusComposer();
-    } else {
-      // Text already in the box reads as the condition the user was writing.
-      writeGoal(` ${current}`);
+      return;
     }
+    if (plan.kind === 'focus') {
+      focusComposer();
+      return;
+    }
+    // Text already in the box reads as the condition the user was writing; a
+    // live goal edit writes `/goal <condition>` into the same composer.
+    writeGoal(plan.rest);
+    if (plan.editing) {
+      setGoalEditing(applyGoalEditEvent(goalEditing, { type: 'edit-condition' }).editing);
+    }
+  };
+
+  /** Leave goal editing without sending: drop the goal edit draft, keep the goal. */
+  const cancelGoalEdit = () => {
+    const effect = applyGoalEditEvent(goalEditing, { type: 'cancel' });
+    setGoalEditing(effect.editing);
+    if (effect.fill !== undefined) replaceText(effect.fill);
   };
 
   const dismissMention = () => {
@@ -649,6 +662,8 @@ export function Composer({
   const canGoal = supportsFeature(backends, backend, 'goal');
   const hasContent = text.trim().length > 0 || images.length > 0;
   const canSend = !disabled && uploading === 0 && hasContent;
+  const sendMode = composerSendMode({ running, paused, externalBusy: Boolean(externalBusy), goal });
+  const sendNowInLoop = running && sendMode === 'now';
   const inputPlaceholder = externalBusy ? t`${externalBusyLabel ?? t`终端正在运行`}，发送将排队…` : placeholder;
 
   const uploadFiles = async (files: File[]) => {
@@ -685,11 +700,12 @@ export function Composer({
 
   const submit = (mode: 'now' | 'queue' = 'queue') => {
     if (!canSend) return;
+    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'submit' }).editing);
     // A paused run's turn is already over, so there is nothing to queue
     // behind: the message opens the next turn inside the live process, and
     // the background tasks keep running (the CLI's own prompt behavior).
     if (paused) onInterject('now');
-    else if (running && mode === 'now') onInterject('now');
+    else if (running && (mode === 'now' || sendMode === 'now')) onInterject('now');
     else if (running) onInterject('queue');
     else if (externalBusy) onInterject('queue');
     else onSend();
@@ -807,10 +823,12 @@ export function Composer({
         <GoalBar
           goal={goal}
           activity={goalActivity}
+          editing={goalEditing}
           onStop={onStopGoal}
           onContinue={onContinueGoal}
           onClear={onClearGoal}
           onEdit={() => startGoal(goal.condition)}
+          onCancelEdit={cancelGoalEdit}
         />
       )}
 
@@ -1365,12 +1383,12 @@ export function Composer({
                   </button>
                 </Tip>
                 {hasContent && (
-                  <Tip text={t`排队发送（Ctrl+Enter 立即发送）`} side="top">
+                  <Tip text={sendNowInLoop ? t`立即发送（目标循环中）` : t`排队发送（Ctrl+Enter 立即发送）`} side="top">
                     <button
                       className="send-btn"
-                      onClick={() => submit('queue')}
+                      onClick={() => submit(sendNowInLoop ? 'now' : 'queue')}
                       disabled={!canSend}
-                      aria-label={t`排队发送`}
+                      aria-label={sendNowInLoop ? t`立即发送` : t`排队发送`}
                     >
                       {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
                     </button>
@@ -1379,8 +1397,13 @@ export function Composer({
               </>
             )}
             {!running && (
-              <Tip text={t`发送`} side="top">
-                <button className="send-btn" onClick={() => submit()} disabled={!canSend} aria-label={t`发送`}>
+              <Tip text={externalBusy ? t`排队发送` : t`发送`} side="top">
+                <button
+                  className="send-btn"
+                  onClick={() => submit()}
+                  disabled={!canSend}
+                  aria-label={externalBusy ? t`排队发送` : t`发送`}
+                >
                   {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
                 </button>
               </Tip>

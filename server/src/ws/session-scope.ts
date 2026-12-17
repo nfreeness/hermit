@@ -47,6 +47,7 @@ const FRAME_SCOPE: Record<ServerMsg['type'], FrameScopeKind> = {
   run_interrupted: 'global',
   session_attention: 'global',
   goal_update: 'session',
+  goal_state: 'session',
   session_activity: 'global',
   context_update: 'session',
   side_started: 'global',

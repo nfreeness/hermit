@@ -144,17 +144,23 @@ test('a command the runtime cannot execute is reported, not sent as text', () =>
   assert.equal(result.unsupported?.code, 'goal_unsupported');
 });
 
-test('a bare native goal command is refused before it reaches the model', () => {
-  // The runtime's goal setter needs a condition. Without this guard the text
-  // would reach the model as an ordinary prompt while the live echo is hidden,
-  // so the command would look like it was accepted and do nothing.
+test('a bare goal command is refused before it reaches the model or the CLI', () => {
+  // A goal setter needs a condition on both runtimes: native would hand the
+  // command to the model, and the transcript-reading CLI would only print its
+  // current status. This catches the command typed by hand or sent around the UI.
   declare('codex', ['compact', 'goal'], codexInput, 'native');
   assert.equal(lower('codex', '/goal').unsupported?.code, 'goal_condition_missing');
   assert.equal(lower('codex', '/goal   ').unsupported?.code, 'goal_condition_missing');
   assert.equal(lower('codex', '/goal resume').unsupported, undefined);
   assert.equal(lower('codex', '/goal 修复登录').unsupported, undefined);
-  // Claude Code reads `/goal` itself; a bare one is the CLI's to interpret.
-  assert.equal(lower('claude-code', '/goal').unsupported, undefined);
+  assert.equal(lower('claude-code', '/goal').unsupported?.code, 'goal_condition_missing');
+  assert.equal(lower('claude-code', '  /goal  ').unsupported?.code, 'goal_condition_missing');
+  assert.equal(lower('claude-code', '/goal\t\n').unsupported?.code, 'goal_condition_missing');
+  assert.equal(lower('claude-code', '/goal clear').unsupported, undefined);
+  assert.equal(lower('claude-code', '/goal 修复登录').unsupported, undefined);
+  // Ordinary messages that merely mention `/goal` are not the command.
+  assert.equal(lower('claude-code', '请解释 /goal 的用法').unsupported, undefined);
+  assert.equal(lower('claude-code', '/goals 看看').unsupported, undefined);
 });
 
 test('only a real local command is recognized by name', () => {

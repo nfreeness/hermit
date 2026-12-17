@@ -30,6 +30,7 @@ export function codexGoalState(raw: unknown): GoalState | null {
   const updatedAt = asNumber(goal.updatedAt);
   const tokensUsed = asNumber(goal.tokensUsed);
   const timeUsedSeconds = asNumber(goal.timeUsedSeconds);
+  const reason = asString(goal.reason);
   // The bar counts from `setAt` while the goal is moving. Codex's own clock
   // excludes pauses, so anchor it to the last snapshot: `updatedAt` minus the
   // time already used is the instant that clock was last at zero. Falling back
@@ -42,8 +43,13 @@ export function codexGoalState(raw: unknown): GoalState | null {
     condition: objective,
     active: status !== 'complete',
     // paused / blocked / usageLimited / budgetLimited keep the condition but
-    // start no turns; the bar can offer a resume.
-    ...(status !== 'active' && status !== 'complete' ? { paused: true } : {}),
+    // start no turns; blocked stays distinguishable from a user pause.
+    ...(status === 'blocked'
+      ? { paused: true, blocked: true }
+      : status !== 'active' && status !== 'complete'
+        ? { paused: true }
+        : {}),
+    ...(reason ? { reason } : {}),
     ...(status === 'complete' ? { met: true } : {}),
     // Codex reports seconds; Hermit's clock and duration are milliseconds.
     ...(clockStart !== undefined ? { setAt: clockStart * 1000 } : {}),

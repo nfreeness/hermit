@@ -15,7 +15,7 @@ import {
 } from '@hermit/protocol';
 import type { StartRun, RunHandle, RunOptions, BuiltinPromptDeclaration, CapabilitiesPayload } from './harness.js';
 import type { SubagentProvider } from './subagents.js';
-import type { TranscriptSource } from './transcript.js';
+import type { GoalTranscriptSnapshot, TranscriptSource } from './transcript.js';
 import type { SessionPulse } from './turn-pulse.js';
 
 /**
@@ -543,6 +543,9 @@ export const transcripts: TranscriptSource = {
   },
   readGoal(id: string): GoalState | null | undefined {
     return harnessForSession(id)?.transcript.readGoal(id);
+  },
+  readGoalTranscript(id: string): GoalTranscriptSnapshot | undefined {
+    return harnessForSession(id)?.transcript.readGoalTranscript?.(id);
   },
   readSessionPermissionMode(id: string): PermissionMode | null {
     return harnessForSession(id)?.transcript.readSessionPermissionMode(id) ?? null;

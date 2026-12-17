@@ -248,6 +248,17 @@ test('a completed goal is published with the summary', async () => {
       timestamp: T3,
       type: 'response_item',
       payload: {
+        type: 'custom_tool_call',
+        call_id: 'call-goal',
+        name: 'update_goal',
+        namespace: 'goals',
+        input: '{}',
+      },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
         type: 'custom_tool_call_output',
         call_id: 'call-goal',
         output: [
@@ -1757,4 +1768,158 @@ test('only the first user message of a turn carries the edit cut point', () => {
       ['顺便问一下', 'turn-1', undefined],
     ],
   );
+});
+
+function completedGoalResult(objective: string, status = 'complete'): string {
+  return JSON.stringify({
+    goal: {
+      threadId: 'thread-1',
+      objective,
+      status,
+      tokensUsed: 50,
+      timeUsedSeconds: 3,
+      createdAt: 1796608437,
+      updatedAt: 1796608440,
+    },
+  });
+}
+
+test('a function_call_output string JSON from goals.update_goal completes the goal', async () => {
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed(userMessage, T2),
+    completed(agentMessage, T3),
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        call_id: 'call-fn-goal',
+        name: 'update_goal',
+        namespace: 'goals',
+        arguments: '{}',
+      },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call-fn-goal',
+        output: completedGoalResult('完成目标'),
+      },
+    },
+    taskComplete(),
+  ]);
+  const result = await parseCodexForIndex(file, id, false);
+  assert.equal(result?.summary.goal?.condition, '完成目标');
+  assert.equal(result?.summary.goal?.met, true);
+  const detail = readCodexRollout(file, id);
+  const notices = detail?.items.filter((item) => item.kind === 'notice' && item.code === 'goal_met') ?? [];
+  assert.equal(notices.length, 1);
+});
+
+test('unrelated tool output with a goal-shaped JSON is ignored', async () => {
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    completed(userMessage, T2),
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'call-other', name: 'read_file', arguments: '{}' },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: { type: 'function_call_output', call_id: 'call-other', output: completedGoalResult('不该识别') },
+    },
+    // An old array output with no preceding call row is not guessed either.
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'custom_tool_call_output',
+        call_id: 'call-missing',
+        output: [{ type: 'input_text', text: completedGoalResult('无调用行') }],
+      },
+    },
+    taskComplete(),
+  ]);
+  const result = await parseCodexForIndex(file, id, false);
+  assert.equal(result?.summary.goal, undefined);
+  const detail = readCodexRollout(file, id);
+  assert.equal(
+    detail?.items.some((item) => item.kind === 'notice' && item.code === 'goal_met'),
+    false,
+  );
+});
+
+test('a legacy tools.update_goal call name is accepted and duplicate results notify once', async () => {
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed(userMessage, T2),
+    completed(agentMessage, T3),
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: { type: 'function_call', call_id: 'call-legacy', name: 'tools.update_goal', arguments: '{}' },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call-legacy',
+        output: completedGoalResult('旧名目标'),
+      },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call-legacy',
+        output: completedGoalResult('旧名目标'),
+      },
+    },
+    taskComplete(),
+  ]);
+  const result = await parseCodexForIndex(file, id, false);
+  assert.equal(result?.summary.goal?.condition, '旧名目标');
+  const detail = readCodexRollout(file, id);
+  assert.equal(detail?.items.filter((item) => item.kind === 'notice' && item.code === 'goal_met').length, 1);
+});
+
+test('an unknown goal status in tool output is ignored', async () => {
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call',
+        call_id: 'call-bad-status',
+        name: 'update_goal',
+        namespace: 'goals',
+        arguments: '{}',
+      },
+    },
+    {
+      timestamp: T3,
+      type: 'response_item',
+      payload: {
+        type: 'function_call_output',
+        call_id: 'call-bad-status',
+        output: completedGoalResult('无效状态', 'failed'),
+      },
+    },
+  ]);
+  const result = await parseCodexForIndex(file, id, false);
+  assert.equal(result?.summary.goal, undefined);
 });

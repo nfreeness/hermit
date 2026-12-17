@@ -5,6 +5,7 @@ import {
   capabilitiesBackendFor,
   capabilityKey,
   goalControlFor,
+  goalFromTranscript,
   isNativeGoalCommand,
   isNativeGoalControlCommand,
   questionCardActions,
@@ -75,6 +76,22 @@ test('a native goal command is a runtime mutation, not a chat row', () => {
   // Claude Code reads its own `/goal`; its command row is real.
   assert.equal(isNativeGoalCommand([claude, native], 'claude-code', '/goal 发布 0.3'), false);
   assert.equal(isNativeGoalCommand(null, 'codex', '/goal 发布 0.3'), false);
+});
+
+test('a fresh detail writes a goal only for a transcript-readable session runtime', () => {
+  const native = { ...info('codex', ['goal']), goalControl: 'native' as const };
+  assert.equal(goalFromTranscript([claude, native], 'claude-code'), true);
+  assert.equal(goalFromTranscript([claude, native], undefined), true);
+  assert.equal(goalFromTranscript([claude, native], 'codex'), false);
+  // Before `/api/backends` answers, only the Claude Code baseline is known to
+  // be slash-driven; an unknown second runtime must not be treated as slash.
+  // The draft's runtime never decides this, only the session's own backend.
+  assert.equal(goalFromTranscript(null, 'claude-code'), true);
+  assert.equal(goalFromTranscript(null, undefined), true);
+  assert.equal(goalFromTranscript(null, 'codex'), false);
+  assert.equal(goalFromTranscript(undefined, 'codex'), false);
+  // An old server's list without a goalControl declaration keeps slash.
+  assert.equal(goalFromTranscript([claude, codex], 'codex'), true);
 });
 
 test('only a native goal control stays out of the live transcript', () => {

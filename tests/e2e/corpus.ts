@@ -43,6 +43,8 @@ export const SESSION_IDS = {
   toolEnd: 'fa41d7c3-d89b-4b17-914f-18960d9cc586',
   /** Short transcript that never scrolls. */
   short: '6518e441-dab8-4f10-a99e-f6a76370719b',
+  /** An active slash goal, for goal editing and blocked-chip layout checks. */
+  activeGoal: '7a6b5c4d-3e2f-4019-8a7b-6c5d4e3f2a1b',
   /** Long history named by the "long transcripts" smoke assertion. */
   residue: '0f3b1c2a-9d4e-4f60-8a71-2c5d6e7f8091',
   archived: '1a2b3c4d-5e6f-4071-8293-a4b5c6d7e8f9',
@@ -91,6 +93,7 @@ export const TITLES = {
   timeline: '时间线样本',
   noTool: '无工具思考样本',
   short: '短会话样本',
+  activeGoal: '目标进行中样本',
 } as const;
 
 /** The marker `fourth-version` greps for after a run transition. */
@@ -276,13 +279,20 @@ class Session {
     this.parent = uuid;
   }
 
-  goal(condition: string): void {
+  goal(condition: string, met = true): void {
     this.push({
       type: 'attachment',
       uuid: this.uuid('goal'),
       ...(this.parent ? { parentUuid: this.parent } : {}),
       timestamp: this.stamp(),
-      attachment: { type: 'goal_status', condition, met: true, iterations: 3, tokens: 1_800, durationMs: 60_000 },
+      attachment: {
+        type: 'goal_status',
+        condition,
+        met,
+        iterations: met ? 3 : 1,
+        tokens: met ? 1_800 : 600,
+        durationMs: met ? 60_000 : 20_000,
+      },
     });
   }
 
@@ -551,6 +561,15 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
   short.text('这是一条很短的回答。');
   short.endTurn();
   all.push(...short.take());
+
+  // Active slash goal: the server read model itself reports an active goal,
+  // so goal bar editing and blocked layout assertions need no live runtime.
+  const activeGoal = new Session(SESSION_IDS.activeGoal, paths.hermit, Date.UTC(2026, 9, 20, 9, 0));
+  activeGoal.prompt(TITLES.activeGoal);
+  activeGoal.text('先收集当前状态。');
+  activeGoal.goal('所有测试通过', false);
+  activeGoal.endTurn();
+  all.push(...activeGoal.take());
 
   // Long history used by the "every message renders" smoke test.
   const residue = new Session(SESSION_IDS.residue, paths.hermit, Date.UTC(2026, 10, 11, 9, 0));

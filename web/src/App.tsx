@@ -136,6 +136,7 @@ import {
   activeRunForSession,
   editAnchorForSession,
   emptyRuns,
+  goalForSession,
   mergeItems,
   pendingCountsForSessions,
   pendingSessions,
@@ -157,7 +158,7 @@ import {
   isDraftStorageKey,
   saveComposerDraft,
 } from './state/drafts';
-import { useSessionsData, type OlderPageSource } from './state/sessions';
+import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -237,6 +238,7 @@ import {
   capabilityKey,
   forkCutFor,
   goalControlFor,
+  goalFromTranscript,
   isNativeGoalCommand,
   isNativeGoalControlCommand,
   questionCardActions,
@@ -729,7 +731,9 @@ function goalDraftError(text: string, hasImages: boolean): string | null {
   if (sessionReferenceSegments(text).some((segment) => segment.kind === 'reference')) {
     return t`目标条件不能引用其他会话，请改为文字描述`;
   }
-  const condition = text.replace(/^\/goal\s+/, '');
+  const trimmed = text.trim();
+  if (/^\/goal\s*$/i.test(trimmed)) return t`请填写目标条件`;
+  const condition = trimmed.replace(/^\/goal\s+/, '');
   // The control words are far shorter than the limit; no exemption needed.
   if (condition.length > 4000) return t`目标条件最多 4000 个字符`;
   return null;
@@ -1517,7 +1521,11 @@ export default function App() {
    * of its turn instead of where it belongs.
    */
   const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
-  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef);
+  const [runsState, dispatch] = useReducer(runsReducer, emptyRuns);
+  const goalStateRef = useRef(runsState);
+  goalStateRef.current = runsState;
+  const detailGoalRef = useRef<DetailGoalPolicy | null>(null);
+  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef, detailGoalRef);
   // The popstate handler registered below outlives preference updates, so the
   // last-picked fallback must come from a ref that every render refreshes.
   const preferencesSnapshotRef = useRef(sessionsData.preferences);
@@ -1605,7 +1613,6 @@ export default function App() {
   );
   const appearance = useAppearance(sessionsData.deviceDefaults?.appearance);
   useDesktopTitleBar(appearance.appearance, appearance.resolved);
-  const [runsState, dispatch] = useReducer(runsReducer, emptyRuns);
   // Dropping a run releases the rows it pinned to the window; trim now rather
   // than waiting for the next delta, which an idle window may never receive.
   useEffect(() => {
@@ -1678,6 +1685,7 @@ export default function App() {
   const sendRef = useRef<(message: ClientMsg) => boolean>(() => false);
   const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
   const pendingInterjects = useRef(new Map<string, { text: string; images: ImageRef[] }>());
+  const goalClearPendingRef = useRef<{ clientId: string; sessionId: string } | null>(null);
   const forkRef = useRef<(title?: string) => void>(() => {});
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const chatPaneInnerRef = useRef<HTMLDivElement | null>(null);
@@ -3166,6 +3174,29 @@ export default function App() {
    * just-promoted session's summary lands, the draft's pick is still its own.
    */
   const capabilitiesBackend: AgentBackend = capabilitiesBackendFor(sessionSummary, draftBackend);
+  const goalBackendsRef = useRef(backends);
+  goalBackendsRef.current = backends;
+  detailGoalRef.current = {
+    stamp: (sessionId) => ({
+      connection: goalStateRef.current.helloSeq,
+      epoch: goalStateRef.current.goalEpoch[sessionId] ?? 0,
+    }),
+    commit: (sessionId, nextGoal, stamp, backend) => {
+      // The session's own runtime, read from its detail summary, decides at
+      // commit time. A cold start may not have `/api/backends` yet, and the
+      // draft's runtime is not this session's; a native detail must never
+      // write `summary.goal` or bump the epoch a goal-restore is waiting on.
+      if (!goalFromTranscript(goalBackendsRef.current, backend)) return;
+      dispatch({
+        type: 'detail-goal',
+        sessionId,
+        goal: nextGoal,
+        connection: stamp.connection,
+        epoch: stamp.epoch,
+        transcript: true,
+      });
+    },
+  };
 
   const draftRun = draftRunId ? (runsState.runs[draftRunId] ?? null) : null;
   const viewRun = activeSessionId ? runForSession(runsState, activeSessionId) : draftRun;
@@ -3220,12 +3251,7 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [missingAgents]);
 
-  const hasLiveGoal = focusSessionId !== null && Object.hasOwn(runsState.goals, focusSessionId);
-  const goal: GoalState | null = focusSessionId
-    ? hasLiveGoal
-      ? runsState.goals[focusSessionId]
-      : (detail?.summary.goal ?? null)
-    : null;
+  const goal: GoalState | null = goalForSession(runsState, focusSessionId);
 
   // Between promotion and the first transcript read there is no summary yet.
   // Show what the user just wrote instead of a generic "会话" header. A
@@ -4229,11 +4255,25 @@ export default function App() {
   // The epoch tells the reducer whether a live event landed while this read
   // was on the wire. A reconnect bumps `helloSeq`, so a clear this window
   // missed offline is read back instead of staying on screen.
-  const goalEpochRef = useRef<Record<string, number>>({});
-  goalEpochRef.current = runsState.goalEpoch;
+  const goalLiveEpochRef = useRef<Record<string, number>>({});
+  goalLiveEpochRef.current = runsState.goalLiveEpoch;
+  // Every hello starts a new connection generation. Catch up on the open
+  // transcript here, after the render has updated the goal refs, so the fresh
+  // detail request carries the new connection/epoch instead of being dropped.
+  const helloSeqRef = useRef(runsState.helloSeq);
+  useEffect(() => {
+    if (runsState.helloSeq === helloSeqRef.current) return;
+    helloSeqRef.current = runsState.helloSeq;
+    if (!activeSessionRef.current) return;
+    void sessionsData.refreshDetail(undefined, true);
+    // The detail carries the transcript and task records, not the subagent
+    // list. That list refreshes on SDK events, and every one of them was
+    // missed while the socket was down.
+    setSubagentVersion((value) => value + 1);
+  }, [runsState.helloSeq, sessionsData.refreshDetail]);
   useEffect(() => {
     if (!activeSessionId || goalControlFor(backends, capabilitiesBackend) !== 'native') return;
-    const epoch = goalEpochRef.current[activeSessionId] ?? 0;
+    const epoch = goalLiveEpochRef.current[activeSessionId] ?? 0;
     const controller = new AbortController();
     let cancelled = false;
     void api
@@ -4701,7 +4741,8 @@ export default function App() {
       // text unless the rejected item carried images that are already back.
       const sentImages = sent?.images ?? [];
       const canRestore = imagesRef.current.length === 0 || sentImages.length === 0;
-      if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore) {
+      const isGoalClear = sent?.text.trim() === '/goal clear';
+      if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore && !isGoalClear) {
         composerDirtyRef.current = true;
         applyComposerText(sent.text);
         if (sentImages.length > 0 && imagesRef.current.length === 0) setImages(sentImages);
@@ -4876,14 +4917,9 @@ export default function App() {
         // was down; the picker must show the current list.
         void refreshSystemPrompts();
         // Reconnected: catch up on what was written while the socket was down
-        // instead of reloading a transcript that is almost all unchanged.
-        if (activeSessionRef.current) {
-          void sessionsData.refreshDetail();
-          // The detail carries the transcript and task records, not the
-          // subagent list. That list refreshes on SDK events, and every one
-          // of them was missed while the socket was down.
-          setSubagentVersion((value) => value + 1);
-        }
+        // instead of reloading a transcript that is almost all unchanged. The
+        // catch-up runs in the helloSeq effect below so its goal stamp reads
+        // the new connection/epoch after this render commits.
         const interrupted = message.interrupted ?? [];
         if (interrupted.some((entry) => entry.sessionId === activeSessionRef.current)) {
           setToast(t`上次生成因服务端重启中断`);
@@ -4940,6 +4976,9 @@ export default function App() {
       if (message.type === 'queue_ack') {
         const pending = pendingInterjects.current.get(message.clientId);
         pendingInterjects.current.delete(message.clientId);
+        const pendingClear =
+          goalClearPendingRef.current?.clientId === message.clientId ? goalClearPendingRef.current : null;
+        if (pendingClear) goalClearPendingRef.current = null;
         if (message.error) {
           if (pending) {
             composerDirtyRef.current = true;
@@ -4951,6 +4990,13 @@ export default function App() {
             message: errorText(message.code, message.error, message.detail),
             ...(actions ? { actions } : {}),
           });
+          // A goal clear sent into a run that ended (or refused it) falls back
+          // to an idle run without touching the composer draft.
+          if (pendingClear && activeSessionRef.current === pendingClear.sessionId) {
+            window.setTimeout(() => {
+              sendChatRef.current('/goal clear', { preserveInput: true, command: true });
+            }, 0);
+          }
         }
         return;
       }
@@ -7093,11 +7139,53 @@ export default function App() {
     queueCommand('/compact');
   };
 
+  /**
+   * Clear the goal without touching the composer draft. A live run (or another
+   * writer's queue) gets a steer; the server promotes it to `now` only for an
+   * active goal loop and never hard-aborts. A refusal falls back to an idle
+   * run in the `queue_ack` handler.
+   */
+  const clearGoal = () => {
+    const sessionId = activeSessionRef.current;
+    const projectPath = activeProjectRef.current;
+    if (!sessionId) {
+      setToast(t`先打开一个会话`);
+      return;
+    }
+    if (!projectPath) {
+      setToast(t`先选择一个项目`);
+      return;
+    }
+    const current = activeRunForSession(runsState, sessionId);
+    if ((current && !current.ended) || externalBusy) {
+      const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
+      const model = selectedModel ?? undefined;
+      const clientId = uid();
+      const sent = sendRef.current({
+        type: 'interject',
+        clientId,
+        sessionId,
+        cwd: projectPath,
+        text: '/goal clear',
+        permissionMode: effectiveMode,
+        ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
+        ...(model ? { model } : {}),
+        effort: selectedEffort,
+        mode: 'queue',
+      });
+      if (!sent) {
+        setToast(t`连接已断开，正在重连`);
+        return;
+      }
+      goalClearPendingRef.current = { clientId, sessionId };
+      return;
+    }
+    sendChat('/goal clear', { preserveInput: true, command: true });
+  };
+
   const confirmClearGoal = () => {
     setConfirm(null);
-    // The goal state comes back from the CLI (`/goal clear` writes the
-    // cleared sentinel); the mode view follows it instead of guessing.
-    queueCommand('/goal clear');
+    clearGoal();
   };
 
   const jumpToPending = (): boolean => {
@@ -9105,7 +9193,12 @@ export default function App() {
                 goal={goal}
                 onExitPlan={exitPlan}
                 onContinueGoal={() =>
-                  goalControlFor(backends, capabilitiesBackend) === 'native' ? continueNativeGoal() : sendChat(t`继续`)
+                  // Claude has no native resume command: nudge the loop with an
+                  // ordinary message. Its own key keeps UI labels (queue
+                  // continue, tooltips) from changing what gets sent.
+                  goalControlFor(backends, capabilitiesBackend) === 'native'
+                    ? continueNativeGoal()
+                    : sendChat(t`继续完成当前目标`)
                 }
                 onClearGoal={() => setConfirm({ kind: 'clear-goal' })}
                 onStopGoal={stopRun}

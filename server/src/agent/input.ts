@@ -10,7 +10,7 @@ import type {
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { fileMentionSegments } from '@hermit/protocol/file-mention';
-import { harnessForBackend, supportsFeature } from './registry.js';
+import { supportsFeature } from './registry.js';
 
 /**
  * The one place a submitted draft becomes what a runtime receives.
@@ -111,10 +111,12 @@ function unsupportedCommandFor(backend: AgentBackend, text: string): { error: st
   if (!supportsFeature(backend, command.requires)) {
     return { error: command.unsupportedMessage, code: command.unsupportedCode };
   }
-  // A native goal is a runtime mutation, not prompt text: a bare `/goal` would
-  // be handed to the model, because the runtime's own parser needs a condition.
-  // The composer writes one; this catches the command typed by hand.
-  if (command.name === 'goal' && harnessForBackend(backend)?.goalControl === 'native' && text.trim() === '/goal') {
+  // A goal command needs a condition. A bare `/goal` is neither a condition
+  // for a native runtime (it would hand the command to the model) nor a
+  // mutation for a slash runtime (the CLI would merely print the goal status).
+  // The composer writes one; this catches the command typed by hand or sent
+  // around the UI on every dispatch path.
+  if (command.name === 'goal' && /^\/goal\s*$/i.test(text.trim())) {
     return { error: '请填写目标条件', code: 'goal_condition_missing' };
   }
   return null;

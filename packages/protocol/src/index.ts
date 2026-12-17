@@ -148,6 +148,8 @@ export interface GoalState {
   met?: boolean;
   /** The goal's check was judged impossible (the native `failed` row). */
   failed?: boolean;
+  /** The runtime reports the goal as blocked rather than an ordinary pause. */
+  blocked?: boolean;
   reason?: string;
   iterations?: number;
   tokens?: number;
@@ -1310,6 +1312,11 @@ export interface RunSnapshot {
    */
   goal?: GoalState | null;
   /**
+   * A slash goal command was dispatched and its result is not confirmed yet.
+   * The goal field is omitted while this is true.
+   */
+  goalPending?: true;
+  /**
    * The mode and model the run is on now. A change made while the run was live
    * is only broadcast, never recorded as an event, so a reconnecting client
    * would otherwise rebuild the run from the launch values alone.
@@ -2329,6 +2336,11 @@ export type ServerMsg =
       queues?: QueueState[];
       interrupted?: InterruptedRun[];
       /**
+       * Sessions on a transcript-readable runtime whose latest goal command
+       * is still pending, including runs already cleaned up.
+       */
+      goalPending?: string[];
+      /**
        * The app's clock. Every timestamp on the wire is UTC ISO; these two let
        * a client in another zone render the server's days and times instead of
        * its own, and compute "x minutes left" without trusting a local clock.
@@ -2531,6 +2543,20 @@ export type ServerMsg =
       waitKind?: 'input' | 'approval';
     }
   | { type: 'goal_update'; sessionId: string; goal: GoalState | null }
+  | {
+      /**
+       * Authoritative goal state for a session. Three states:
+       * - pending:true, hasGoal:false — a goal command is in flight;
+       * - pending:false, hasGoal:true — `goal` (object or null) is known;
+       * - pending:false, hasGoal:false — no authoritative value yet.
+       * Every hasGoal:true frame is followed by a matching goal_update.
+       */
+      type: 'goal_state';
+      sessionId: string;
+      pending: boolean;
+      hasGoal: boolean;
+      goal?: GoalState | null;
+    }
   | {
       /**
        * Lightweight current-step summary of a live run, derived by the server
@@ -2882,7 +2908,7 @@ export type ServerErrorCode =
   | 'compact_unsupported'
   /** 运行时不声明目标能力。 */
   | 'goal_unsupported'
-  /** 原生目标命令缺少条件：空 `/goal` 不能被当成模型提示词。 */
+  /** 目标命令缺少条件：空 `/goal` 在发送边界被拒绝，不能发给模型或 CLI。 */
   | 'goal_condition_missing'
   /** 原生目标的条件是文字，图片不会被运行时消费。 */
   | 'goal_attachments_unsupported'

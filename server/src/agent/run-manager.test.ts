@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 
 /**
  * A queued message is released into a fresh CLI process, so the mode it starts
@@ -22,6 +22,7 @@ process.env.HERMIT_DATA_DIR = stateDir;
 process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 
 const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
+const { readGoalIncremental } = await import('../claude/parser.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { getSessionState, recordSessionOrigin, setSessionModeState } = await import('../state/app-state.js');
@@ -1760,6 +1761,28 @@ test('a goal interject with images is refused before it steers or queues', async
   assert.equal(steered, 0);
 });
 
+test('an empty slash goal interject is refused before it steers or creates pending', async () => {
+  const { manager, entry } = seededRun();
+  let steered = 0;
+  entry.handle.steer = () => {
+    steered += 1;
+    return 'new-turn';
+  };
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal   ',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.deepEqual(result, { ok: false, error: '请填写目标条件', code: 'goal_condition_missing' });
+  const queues = (manager as unknown as { queues: Map<string, { items: unknown[] }> }).queues;
+  assert.equal(queues.get('s:session-1')?.items.length ?? 0, 0);
+  assert.equal(steered, 0);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+});
+
 test('a goal interject with a session reference is refused before it steers', async () => {
   const { manager, entry } = seededRun();
   let steered = 0;
@@ -2280,4 +2303,424 @@ test('adopting a new session id clears the old session activity and announces th
     { sessionId: 'session-next', activity: { kind: 'tool', name: 'Read', input: { file_path: '/a' } } },
   ]);
   fixture.manager.shutdown();
+});
+
+/* --------------------- slash goal pending and delivery --------------------- */
+
+const activeGoal = { condition: '旧目标', active: true, setAt: 1 };
+
+function goalFixture() {
+  const fixture = seededRun();
+  (fixture.entry as unknown as { backend?: string }).backend = 'claude-code';
+  const callbacks = (
+    fixture.manager as unknown as {
+      callbacks: {
+        readGoalTranscript?: (id: string) => unknown;
+        readGoalSummary?: (id: string) => { goal: unknown; version: string } | undefined;
+        currentGoalVersion?: (id: string) => string | null | undefined;
+      };
+    }
+  ).callbacks;
+  const goals = (fixture.manager as unknown as { sessionGoals: Map<string, unknown> }).sessionGoals;
+  const goalState = { snapshot: undefined as unknown as ReturnType<typeof readSnapshot> };
+  function readSnapshot() {
+    return { goal: activeGoal as unknown, revision: 2, generation: 1, version: 'v1' };
+  }
+  callbacks.readGoalTranscript = () => goalState.snapshot;
+  callbacks.readGoalSummary = () => undefined;
+  callbacks.currentGoalVersion = () => undefined;
+  goalState.snapshot = readSnapshot();
+  goals.set('session-1', activeGoal);
+  return { ...fixture, goalState, goals, callbacks };
+}
+
+test('start calibration announces an authoritative goal found on its first read as paired frames', () => {
+  const id = 'start-calibrate';
+  const file = path.join(stateDir, `${id}.jsonl`);
+  const cwd = '/private/tmp/hermit-start-calibrate';
+  const row = (value: Record<string, unknown>) =>
+    `${JSON.stringify({ cwd, isSidechain: false, isMeta: false, ...value })}\n`;
+  fs.writeFileSync(
+    file,
+    row({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } }) +
+      row({
+        type: 'attachment',
+        uuid: 'g1',
+        parentUuid: 'u1',
+        attachment: { type: 'goal_status', condition: '外部目标', met: false },
+      }),
+  );
+  const snapshot = readGoalIncremental(id, file);
+  assert.equal(snapshot?.goal?.condition, '外部目标');
+  const { manager, broadcasts, goals, callbacks } = goalFixture();
+  callbacks.readGoalTranscript = () => readGoalIncremental(id, file);
+  callbacks.readGoalSummary = () => undefined;
+  callbacks.currentGoalVersion = () => undefined;
+  goals.delete('session-1');
+  broadcasts.length = 0;
+  const calibrate = manager as unknown as {
+    calibrateGoalOnStart: (id: string, backend: string) => void;
+  };
+  calibrate.calibrateGoalOnStart('session-1', 'claude-code');
+  assert.deepEqual(goals.get('session-1'), snapshot?.goal);
+  const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+  assert.notEqual(stateIndex, -1);
+  assert.equal(broadcasts[stateIndex]?.type, 'goal_state');
+  assert.equal(broadcasts[stateIndex]?.pending, false);
+  assert.deepEqual(broadcasts[stateIndex]?.goal, snapshot?.goal);
+  assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
+  assert.deepEqual(broadcasts[stateIndex + 1]?.goal, snapshot?.goal);
+
+  // A transcript with no goal (null vs never cached) stays silent.
+  const emptyFile = path.join(stateDir, `${id}-empty.jsonl`);
+  fs.writeFileSync(emptyFile, row({ type: 'user', uuid: 'u2', message: { role: 'user', content: 'hi' } }));
+  callbacks.readGoalTranscript = () => readGoalIncremental(`${id}-empty`, emptyFile);
+  goals.delete('session-1');
+  broadcasts.length = 0;
+  calibrate.calibrateGoalOnStart('session-1', 'claude-code');
+  assert.equal(goals.get('session-1'), null);
+  assert.equal(broadcasts.length, 0);
+});
+
+test('an accepted slash goal edit becomes pending and confirms on a newer matching row', async () => {
+  const { manager, entry, broadcasts, goalState } = goalFixture();
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal 新目标',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+  assert.equal(
+    broadcasts.some((message) => message.type === 'goal_state' && message.pending === true),
+    true,
+  );
+  assert.deepEqual(manager.snapshots()[0]?.goalPending, true);
+  assert.equal(Object.hasOwn(manager.snapshots()[0] ?? {}, 'goal'), false);
+
+  // An unrelated/old live event during pending must not leak frames.
+  const before = broadcasts.length;
+  (entry as unknown as { handle: { emitGoal?: unknown } }).handle;
+  const onGoal = manager as unknown as { runs: Map<string, {}>; callbacks: { broadcast: (m: unknown) => void } };
+  onGoal.callbacks.broadcast({ type: 'goal_update', sessionId: 'session-1', goal: activeGoal });
+  // Direct callback broadcasts are not the manager's path; use the watcher instead.
+  broadcasts.length = before;
+  goalState.snapshot = { goal: { condition: '旧目标', active: true }, revision: 3, generation: 1, version: 'v2' };
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+  assert.equal(
+    broadcasts.some(
+      (message) => message.type === 'goal_update' || (message.type === 'goal_state' && message.hasGoal === true),
+    ),
+    false,
+  );
+
+  goalState.snapshot = { goal: { condition: '新目标', active: true }, revision: 4, generation: 1, version: 'v3' };
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  const confirmed = broadcasts.filter(
+    (message) => message.type === 'goal_state' && message.hasGoal === true && message.pending === false,
+  );
+  assert.equal(confirmed.length, 1);
+  assert.deepEqual(confirmed[0]?.goal, { condition: '新目标', active: true });
+  const states = broadcasts.map((message) => message.type);
+  const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+  assert.equal(states[stateIndex + 1], 'goal_update');
+  assert.deepEqual(broadcasts[stateIndex + 1]?.goal, confirmed[0]?.goal);
+});
+
+test('a refused steer does not create pending or announce it', async () => {
+  const { manager, entry, broadcasts } = goalFixture();
+  entry.handle.steer = (() => null) as unknown as typeof entry.handle.steer;
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal 新目标',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  assert.equal(
+    broadcasts.some((message) => message.type === 'goal_state'),
+    false,
+  );
+});
+
+test('a native goal command never becomes transcript pending', async () => {
+  declareHarness('codex', ['fork', 'compact', 'goal'], ALL_MODES, 'native');
+  const { manager, entry, broadcasts } = goalFixture();
+  (entry as unknown as { backend?: string }).backend = 'codex';
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '/goal clear',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  assert.equal(
+    broadcasts.some((message) => message.type === 'goal_state' && message.pending === true),
+    false,
+  );
+  assert.deepEqual(manager.viewingGoalFrames('session-1'), []);
+});
+
+test('viewing a pending session with an unchanged old goal only reports pending', () => {
+  const { manager, goalState, broadcasts } = goalFixture();
+  (manager as unknown as { beginPendingGoal: (id: string, dispatch: unknown) => void }).beginPendingGoal('session-1', {
+    sessionId: 'session-1',
+    backend: 'claude-code',
+    command: { kind: 'set', condition: '新目标' },
+    baselineRevision: 2,
+    generation: 1,
+  });
+  assert.equal(goalState.snapshot.revision, 2);
+  assert.equal(
+    broadcasts.some((message) => message.type === 'goal_state' && message.hasGoal === true),
+    false,
+  );
+  const frames = manager.viewingGoalFrames('session-1');
+  assert.deepEqual(frames, [{ type: 'goal_state', sessionId: 'session-1', pending: true, hasGoal: false }]);
+});
+
+test('viewing without authority reports hasGoal:false even with an old cache', () => {
+  const { manager, callbacks } = goalFixture();
+  callbacks.readGoalTranscript = () => undefined;
+  callbacks.readGoalSummary = () => ({ goal: { condition: '旧摘要', active: true }, version: 'old' });
+  callbacks.currentGoalVersion = () => 'new:10';
+  assert.deepEqual(manager.viewingGoalFrames('session-1'), [
+    { type: 'goal_state', sessionId: 'session-1', pending: false, hasGoal: false },
+  ]);
+});
+
+test('an active slash goal keeps user input now while paused goals do not', async () => {
+  const { manager, entry, goals } = goalFixture();
+  const steered: string[] = [];
+  const handle = entry.handle as unknown as { steer: (input: { text: string }) => string };
+  handle.steer = (input) => {
+    steered.push(input.text);
+    return 'steer-turn';
+  };
+  goals.set('session-1', { condition: '旧目标', active: true, setAt: 1 });
+  await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '普通消息',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.deepEqual(steered, ['普通消息']);
+
+  goals.set('session-1', { condition: '旧目标', active: true, paused: true, setAt: 1 });
+  steered.length = 0;
+  await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: '暂停时消息',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.deepEqual(steered, []);
+  const queues = (manager as unknown as { queues: Map<string, { items: { text: string }[] }> }).queues;
+  assert.deepEqual(
+    queues.get('s:session-1')?.items.map((item) => item.text),
+    ['暂停时消息'],
+  );
+});
+
+test('pending goal re-anchors its baseline when the cache generation changes', () => {
+  const { manager, broadcasts, goalState } = goalFixture();
+  (manager as unknown as { beginPendingGoal: (id: string, dispatch: unknown) => void }).beginPendingGoal('session-1', {
+    sessionId: 'session-1',
+    backend: 'claude-code',
+    command: { kind: 'set', condition: '新目标' },
+    baselineRevision: 2,
+    generation: 1,
+  });
+  // Rebuilt cache generation: revision restarts at 1, but the baseline resets
+  // to 0 so a matching new goal with revision 1 confirms instead of waiting.
+  goalState.snapshot = { goal: { condition: '新目标', active: true }, revision: 1, generation: 2, version: 'v2' };
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+  assert.notEqual(stateIndex, -1);
+  assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
+  assert.deepEqual(broadcasts[stateIndex + 1]?.goal, { condition: '新目标', active: true });
+});
+
+test('a rebuilt generation with an old mismatched goal does not confirm pending', () => {
+  const { manager, goalState } = goalFixture();
+  (manager as unknown as { beginPendingGoal: (id: string, dispatch: unknown) => void }).beginPendingGoal('session-1', {
+    sessionId: 'session-1',
+    backend: 'claude-code',
+    command: { kind: 'set', condition: '新目标' },
+    baselineRevision: 2,
+    generation: 1,
+  });
+  goalState.snapshot = { goal: { condition: '旧目标', active: true }, revision: 1, generation: 2, version: 'v2' };
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+});
+
+test('run-end finalization clears pending with the actual value even when mismatched', () => {
+  const { manager, broadcasts, goalState } = goalFixture();
+  (manager as unknown as { beginPendingGoal: (id: string, dispatch: unknown) => void }).beginPendingGoal('session-1', {
+    sessionId: 'session-1',
+    backend: 'claude-code',
+    command: { kind: 'set', condition: '新目标' },
+    baselineRevision: 2,
+    generation: 1,
+  });
+  goalState.snapshot = { goal: { condition: '实际目标', active: true }, revision: 3, generation: 1, version: 'v2' };
+  const finalized = (manager as unknown as { finalizePendingGoal: (id: string) => boolean }).finalizePendingGoal(
+    'session-1',
+  );
+  assert.equal(finalized, true);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+  assert.notEqual(stateIndex, -1);
+  assert.deepEqual(broadcasts[stateIndex]?.goal, { condition: '实际目标', active: true });
+  assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
+  assert.deepEqual(broadcasts[stateIndex + 1]?.goal, { condition: '实际目标', active: true });
+});
+
+test('an old run cleanup leaves the newer run pending alone; its owner still finalizes', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const { manager, broadcasts, entry, goalState } = goalFixture();
+    const oldEntry = entry as unknown as Record<string, unknown>;
+    oldEntry.endedAt = new Date().toISOString();
+    const newEntry = {
+      ...oldEntry,
+      runId: 'run-2',
+      endedAt: undefined,
+      cleanupTimer: undefined,
+      handle: { ...(oldEntry.handle as Record<string, unknown>), runId: 'run-2' },
+    };
+    (oldEntry.handle as Record<string, unknown>).runId = 'run-1';
+    const internals = manager as unknown as {
+      runs: Map<string, unknown>;
+      runBySession: Map<string, string>;
+      beginPendingGoal: (id: string, dispatch: unknown, owner: string) => void;
+      scheduleCleanup: (entry: unknown) => void;
+    };
+    internals.runs.set('run-2', newEntry);
+    internals.runBySession.set('session-1', 'run-2');
+    // The command has not landed on disk yet: the authoritative value is null.
+    goalState.snapshot = { goal: null, revision: 2, generation: 1, version: 'v1' };
+    internals.beginPendingGoal(
+      'session-1',
+      {
+        sessionId: 'session-1',
+        backend: 'claude-code',
+        command: { kind: 'set', condition: '新目标' },
+        baselineRevision: 2,
+        generation: 1,
+      },
+      'run-2',
+    );
+    assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+    broadcasts.length = 0;
+
+    internals.scheduleCleanup(oldEntry);
+    mock.timers.tick(30_000);
+    assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+    assert.equal(
+      broadcasts.some((message) => message.type === 'goal_state' || message.type === 'goal_update'),
+      false,
+    );
+
+    internals.scheduleCleanup(newEntry);
+    mock.timers.tick(30_000);
+    assert.deepEqual(manager.pendingGoalSessionIds(), []);
+    const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+    assert.notEqual(stateIndex, -1);
+    assert.equal(broadcasts[stateIndex]?.goal, null);
+    assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
+    assert.equal(broadcasts[stateIndex + 1]?.goal, null);
+  } finally {
+    mock.timers.reset();
+  }
+});
+
+test('pending stays anchored across large unfinished chunks and a budget rebuild until the sentinel', () => {
+  const id = 'pending-budget';
+  const file = path.join(stateDir, `${id}.jsonl`);
+  const cwd = '/private/tmp/hermit-pending-budget';
+  const row = (value: Record<string, unknown>) =>
+    `${JSON.stringify({ cwd, isSidechain: false, isMeta: false, ...value })}\n`;
+  const attachment = (uuid: string, condition: string) =>
+    row({
+      type: 'attachment',
+      uuid,
+      parentUuid: 'a1',
+      attachment: { type: 'goal_status', condition, met: false },
+    });
+  fs.writeFileSync(
+    file,
+    row({ type: 'user', uuid: 'u1', message: { role: 'user', content: 'hi' } }) +
+      row({
+        type: 'assistant',
+        uuid: 'a1',
+        parentUuid: 'u1',
+        message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'ok' }] },
+      }) +
+      attachment('g1', '新目标'),
+  );
+  const snapshot = readGoalIncremental(id, file);
+  assert.ok(snapshot);
+  assert.equal(snapshot.goal?.condition, '新目标');
+  const { manager, broadcasts, callbacks } = goalFixture();
+  callbacks.readGoalTranscript = () => readGoalIncremental(id, file);
+  callbacks.readGoalSummary = () => undefined;
+  callbacks.currentGoalVersion = () => undefined;
+  (
+    manager as unknown as {
+      beginPendingGoal: (id: string, dispatch: unknown, owner: string) => void;
+    }
+  ).beginPendingGoal(
+    'session-1',
+    {
+      sessionId: 'session-1',
+      backend: 'claude-code',
+      command: { kind: 'set', condition: '新目标' },
+      baselineRevision: snapshot.revision,
+      generation: snapshot.generation,
+    },
+    'run-1',
+  );
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+  broadcasts.length = 0;
+
+  // A >4MB unfinished line appended in one write must not rebuild or confirm.
+  fs.appendFileSync(file, Buffer.alloc(5 * 1024 * 1024, 0x61));
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+  // Closing the huge line exceeds the complete-data budget; the same-file
+  // rebuild keeps the generation, so the old matching goal stays below baseline.
+  fs.appendFileSync(file, '\n');
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), ['session-1']);
+  assert.equal(
+    broadcasts.some(
+      (message) => (message.type === 'goal_state' && message.hasGoal === true) || message.type === 'goal_update',
+    ),
+    false,
+  );
+
+  fs.appendFileSync(file, attachment('g2', '新目标'));
+  manager.refreshGoalsFromWatcher(['session-1']);
+  assert.deepEqual(manager.pendingGoalSessionIds(), []);
+  const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
+  assert.notEqual(stateIndex, -1);
+  assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
 });

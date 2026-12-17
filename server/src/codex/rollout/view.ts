@@ -111,6 +111,9 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
   const turns = new Map<string, TurnInfo>();
   const seen = new Set<string>();
   const callBlocks = new Map<string, ToolBlock>();
+  /** Every tool call's provenance, recorded regardless of item gating. */
+  const callMeta = new Map<string, { name: string; namespace?: string }>();
+  const handledGoalOutputs = new Set<string>();
   /**
    * One rollout item id is one assistant item. The live stream opens an item
    * per runtime item id, so folding several ids into one row (or splitting one
@@ -319,16 +322,40 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
    * result is written to the rollout. This is the only durable record of a
    * completion, so the transcript's completion notice is rebuilt from it.
    */
+  const isGoalUpdateCall = (meta: { name: string; namespace?: string } | undefined): boolean => {
+    if (!meta) return false;
+    if (meta.namespace === 'goals' && meta.name === 'update_goal') return true;
+    // Older rollouts recorded the same tool as `tools.update_goal` without a
+    // namespace; that explicit legacy name stays accepted.
+    return meta.name === 'tools.update_goal';
+  };
+  const GOAL_STATUSES = new Set(['active', 'paused', 'blocked', 'complete']);
   const noteGoalOutput = (payload: Record_, timestamp: string | null): void => {
-    if (String(payload.type ?? '').toLowerCase() !== 'custom_tool_call_output' || !Array.isArray(payload.output)) {
-      return;
+    const type = String(payload.type ?? '').toLowerCase();
+    if (type !== 'function_call_output' && type !== 'custom_tool_call_output') return;
+    const callId = str(payload.call_id) ?? str(payload.callId);
+    if (!callId || handledGoalOutputs.has(callId)) return;
+    if (!isGoalUpdateCall(callMeta.get(callId))) return;
+    handledGoalOutputs.add(callId);
+    const texts: string[] = [];
+    if (typeof payload.output === 'string') {
+      texts.push(payload.output);
+    } else if (Array.isArray(payload.output)) {
+      for (const entry of payload.output) {
+        const text = str(rec(entry)?.text);
+        if (text) texts.push(text);
+      }
     }
-    for (const entry of payload.output) {
-      const text = str(rec(entry)?.text);
-      if (!text || !text.includes('"goal"')) continue;
+    for (const text of texts) {
+      if (!text.includes('"goal"')) continue;
       try {
         const goal = rec(JSON.parse(text) as unknown)?.goal;
-        if (goal) noteGoal(goal, timestamp);
+        const raw = rec(goal);
+        if (!raw) continue;
+        const status = str(raw.status);
+        if (!status || !GOAL_STATUSES.has(status)) continue;
+        noteGoal(raw, timestamp);
+        return;
       } catch {
         /* ordinary tool output, not the goal result */
       }
@@ -560,7 +587,6 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       }
       case 'function_call_output':
       case 'custom_tool_call_output': {
-        noteGoalOutput(payload, timestamp);
         const callId = str(payload.call_id);
         if (!callId) return;
         const output = clip(resultText(payload.output), MAX_TOOL_RESULT);
@@ -774,6 +800,15 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         });
       }
     } else if (type === 'response_item') {
+      const payloadType = String(payload.type ?? '');
+      if (payloadType === 'function_call' || payloadType === 'custom_tool_call') {
+        const callId = str(payload.call_id) ?? str(payload.id);
+        const name = str(payload.name);
+        if (callId && name) {
+          const namespace = str(payload.namespace);
+          callMeta.set(callId, { name, ...(namespace ? { namespace } : {}) });
+        }
+      }
       noteGoalOutput(payload, timestamp);
       // The goal context lives only in raw rows; a newer file reads its
       // conversation from `item_completed`, so it is handled before that gate.

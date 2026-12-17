@@ -3301,6 +3301,10 @@ msgstr "Cancel question"
 msgid "取消提问，不提交任何答案"
 msgstr "Cancel the question without submitting any answers"
 
+#: src/components/InteractionBars.tsx
+msgid "取消编辑"
+msgstr "Cancel editing"
+
 #: src/components/SessionMenu.tsx
 #: src/components/Sidebar.tsx
 msgid "取消置顶"
@@ -7047,6 +7051,10 @@ msgstr "Indexing {0} files…"
 msgid "正在统计…"
 msgstr "Calculating…"
 
+#: src/components/InteractionBars.tsx
+msgid "正在编辑"
+msgstr "Editing"
+
 #: src/utils/processActivity.ts
 msgid "正在编辑文件"
 msgstr "Editing files"
@@ -7740,6 +7748,10 @@ msgstr "The directory doesn't exist, so a session can't be created"
 msgid "目标"
 msgstr "Goal"
 
+#: src/components/InteractionBars.tsx
+msgid "目标受阻"
+msgstr "Goal blocked"
+
 #: src/i18n/server-errors.ts
 msgid "目标已达成"
 msgstr "Goal met"
@@ -7966,6 +7978,10 @@ msgstr "Send now"
 #: src/components/Composer.tsx
 msgid "立即发送（打断当前轮次）"
 msgstr "Send now (interrupts the current turn)"
+
+#: src/components/Composer.tsx
+msgid "立即发送（目标循环中）"
+msgstr "Send now (goal loop active)"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "端口"
@@ -8222,7 +8238,6 @@ msgstr "Starting mode for claude in the terminal; a new Hermit conversation uses
 msgid "结束后台任务后可继续，或分叉一份。"
 msgstr "Stop the background job to continue, or fork a copy."
 
-#: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
 msgstr "Resume"
@@ -8231,6 +8246,10 @@ msgstr "Resume"
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "Still working"
+
+#: src/App.tsx
+msgid "继续完成当前目标"
+msgstr "Continue working toward the current goal"
 
 #: src/components/InteractionBars.tsx
 msgid "继续目标"
@@ -8669,6 +8688,7 @@ msgstr "Run /cd in the bottom terminal. Hermit will file the session under the n
 msgid "请在外部会话中回答；这里只显示问题，不会代替输入。"
 msgstr "Answer in the external session; this view only shows the question and will not submit for you."
 
+#: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "请填写目标条件"
 msgstr "Enter a goal condition"

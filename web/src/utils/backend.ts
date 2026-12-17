@@ -80,6 +80,20 @@ export function goalControlFor(
 }
 
 /**
+ * Whether a session's runtime keeps its goal in the transcript, so a fresh
+ * detail read's `summary.goal` is authoritative. A missing capability list
+ * only vouches for the Claude Code baseline; an unknown second runtime might
+ * be native, so it never gets the slash-command default here.
+ */
+export function goalFromTranscript(
+  backends: readonly AgentBackendInfo[] | null | undefined,
+  backend: AgentBackend | null | undefined,
+): boolean {
+  if (!backends) return backendOf(backend) === 'claude-code';
+  return goalControlFor(backends, backend) === 'slash';
+}
+
+/**
  * A `/goal` the runtime itself consumes. It leaves no transcript row — the
  * driver turns it into a runtime mutation — so it must not seed the session
  * title or be treated as a prompt.

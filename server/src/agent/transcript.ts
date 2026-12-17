@@ -1,4 +1,12 @@
 import type { GoalState, PermissionMode, ProjectInfo, SessionDetail, SessionSummary } from '@hermit/protocol';
+
+/** Authoritative transcript goal read with revision/generation metadata. */
+export interface GoalTranscriptSnapshot {
+  goal: GoalState | null;
+  revision: number;
+  generation: number;
+  version: string;
+}
 import type { SessionPulse } from './turn-pulse.js';
 
 /**
@@ -38,6 +46,11 @@ export interface TranscriptSource {
    * readable yet, as opposed to `null` for "no goal".
    */
   readGoal(id: string): GoalState | null | undefined;
+  /**
+   * Incremental transcript goal read used by the run manager's goal cache.
+   * Present only for harnesses whose goal lives in a readable transcript.
+   */
+  readGoalTranscript?(id: string): GoalTranscriptSnapshot | undefined;
   readSessionPermissionMode(id: string): PermissionMode | null;
   /**
    * 回合边界，供外部回合追踪使用。只有 transcript 会被外部写入者的

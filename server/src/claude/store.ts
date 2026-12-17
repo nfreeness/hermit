@@ -1,6 +1,6 @@
 import { closeSync, openSync } from 'node:fs';
 import type { GoalState, PermissionMode, SessionDetail } from '@hermit/protocol';
-import type { TranscriptSource } from '../agent/transcript.js';
+import type { GoalTranscriptSnapshot, TranscriptSource } from '../agent/transcript.js';
 import { isPermissionMode, loadConfig } from '../config.js';
 import { indexInPool, poolDisabled } from '../costs/worker-pool.js';
 import { readTranscriptPulse } from '../agent/transcript-pulse.js';
@@ -12,6 +12,7 @@ import {
   invalidateSession as invalidateParserSession,
   isPromptRow,
   parseSessionFile,
+  readGoalIncremental,
   type SessionPulse,
 } from './parser.js';
 import { hasSession, listProjects, listSessions, sessionFilePath, sessionsForProject } from '../read-model/model.js';
@@ -175,10 +176,15 @@ export function resolveForkPoint(sessionId: string, atUuid: string): string | un
  * the difference. `undefined` means the transcript is not readable yet.
  */
 function readSessionGoal(id: string): GoalState | null | undefined {
+  return readGoalTranscript(id)?.goal;
+}
+
+/** Incremental goal read with revision and cache generation. */
+export function readGoalTranscript(id: string): GoalTranscriptSnapshot | undefined {
   const file = sessionFilePath(id);
   if (!file) return undefined;
   try {
-    return parseSessionFile(file, id, false).goal;
+    return readGoalIncremental(id, file);
   } catch {
     return undefined;
   }
@@ -299,6 +305,7 @@ export const claudeTranscript: TranscriptSource = {
     return out;
   },
   readGoal: readSessionGoal,
+  readGoalTranscript,
   readSessionPermissionMode: (id): PermissionMode | null => {
     const recorded = readSessionPermissionMode(id);
     return recorded && isPermissionMode(recorded) ? recorded : null;

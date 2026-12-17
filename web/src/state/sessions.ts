@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   splitPreferences,
   type AccountPreferences,
+  type AgentBackend,
   type ConfigRecoveryInfo,
   type DeviceDefaults,
+  type GoalState,
   type Item,
   type Preferences,
   type ProjectInfo,
@@ -206,13 +208,14 @@ interface SessionsData {
    * A session switch uses the memory/disk copy first and revalidates with a
    * delta, so this is only the cold path and the "start over" path.
    */
-  reloadDetail: (id?: string | null) => Promise<SessionDetail | null>;
+  reloadDetail: (id?: string | null, force?: boolean) => Promise<SessionDetail | null>;
   /**
    * Ask the server what was written after the last row on screen and append
    * it. Falls back to a page load when nothing is loaded yet or the transcript
-   * was compacted since.
+   * was compacted since. `force` starts a new request instead of joining one
+   * that may have been stamped before the connection generation changed.
    */
-  refreshDetail: (id?: string | null) => Promise<SessionDetail | null>;
+  refreshDetail: (id?: string | null, force?: boolean) => Promise<SessionDetail | null>;
   /**
    * Fold the finishing run's client-only notices into the open window so
    * dropping the run does not erase them. The server never writes their ids, so
@@ -262,6 +265,27 @@ interface SessionsData {
   setUnauthorized: (value: boolean) => void;
 }
 
+export interface DetailGoalStamp {
+  connection: number;
+  epoch: number;
+}
+
+/** Guards a fresh detail response's summary.goal against raced goal frames. */
+export interface DetailGoalPolicy {
+  stamp: (sessionId: string) => DetailGoalStamp;
+  /**
+   * `backend` is the session's own runtime from the detail summary. The policy
+   * decides from it and the capabilities loaded at commit time whether a
+   * transcript goal may be written, never from the draft's fallback runtime.
+   */
+  commit: (
+    sessionId: string,
+    goal: GoalState | null,
+    stamp: DetailGoalStamp,
+    backend: AgentBackend | undefined,
+  ) => void;
+}
+
 export function useSessionsData(
   activeSessionId: string | null,
   followTail: { current: boolean },
@@ -271,6 +295,7 @@ export function useSessionsData(
    * lacks, so a trimmed live row would resurface at the bottom of its turn.
    */
   liveRowIds?: { current: () => ReadonlySet<string> },
+  goalDetail?: { current: DetailGoalPolicy | null },
 ): SessionsData {
   const [projects, setProjects] = useState<ProjectInfo[]>([]);
   const [sessions, setSessions] = useState<SessionSummary[]>([]);
@@ -924,6 +949,7 @@ export function useSessionsData(
         }
         const seq = ++detailReq.current;
         const controller = beginDetailRequest();
+        const goalStamp = goalDetail?.current?.stamp(target) ?? null;
         setLoadingDetail(true);
         const budget = pageBudget();
         try {
@@ -936,6 +962,9 @@ export function useSessionsData(
           setMissingSessionId(null);
           scheduleCachedTranscript(target, page, null);
           const applied = apply(page);
+          if (goalStamp) {
+            goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
+          }
           setWindowEpoch((epoch) => epoch + 1);
           return applied;
         } catch (error) {
@@ -966,32 +995,33 @@ export function useSessionsData(
         if (reloadRef.current?.promise === run) reloadRef.current = null;
       }
     },
-    [apply, beginDetailRequest, resetOlder],
+    [apply, beginDetailRequest, goalDetail, resetOlder],
   );
 
   const refreshDetail = useCallback(
-    async (id?: string | null) => {
+    async (id?: string | null, force = false) => {
       // A delta sent while the cache read is still running would see an empty
       // window and turn into a page request. Wait for the paint first.
       if (paintRef.current) await paintRef.current;
       const target = id === undefined ? activeRef.current : id;
       const current = detailRef.current;
       if (!target || !current || current.summary.id !== target || current.items.length === 0) {
-        return reloadDetail(target);
+        return reloadDetail(target, force);
       }
       const last = lastServerRow(current.items);
       // A window of only folded notices has no row the server can page from.
-      if (!last) return reloadDetail(target);
+      if (!last) return reloadDetail(target, force);
       const cursor = last.id;
       // Two callers ask at once on a cold start — the switch effect and the
       // first `sessions_changed` — and both would send the same cursor. Share
       // the request instead of paying for it twice.
       const inFlight = deltaRef.current;
-      if (inFlight && inFlight.id === target && inFlight.cursor === cursor) {
+      if (!force && inFlight && inFlight.id === target && inFlight.cursor === cursor) {
         return inFlight.promise;
       }
       const seq = ++detailReq.current;
       const controller = beginDetailRequest();
+      const goalStamp = goalDetail?.current?.stamp(target) ?? null;
       // This delta supersedes (and aborts) any page load still on the wire.
       // The window is already on screen, so the page loader no longer applies;
       // leaving it on would block the short-page fill and read as a stuck load.
@@ -1053,7 +1083,11 @@ export function useSessionsData(
           if (!(next.hasMoreBefore && !next.before)) {
             scheduleCachedTranscript(target, next, null);
           }
-          return apply(next);
+          const applied = apply(next);
+          if (goalStamp) {
+            goalDetail?.current?.commit(target, delta.summary.goal ?? null, goalStamp, delta.summary.backend);
+          }
+          return applied;
         } catch (error) {
           if (
             seq === detailReq.current &&
@@ -1079,7 +1113,7 @@ export function useSessionsData(
       deltaRef.current = { id: target, cursor, promise };
       return promise;
     },
-    [apply, beginDetailRequest, reloadDetail, liveRowIds],
+    [apply, beginDetailRequest, goalDetail, reloadDetail, liveRowIds],
   );
 
   const keepRunNotices = useCallback(
@@ -1191,6 +1225,7 @@ export function useSessionsData(
       resetOlder();
       const seq = ++detailReq.current;
       const controller = beginDetailRequest();
+      const goalStamp = goalDetail?.current?.stamp(target) ?? null;
       setLoadingDetail(true);
       try {
         const result = await api.session(target, null, controller.signal);
@@ -1199,6 +1234,9 @@ export function useSessionsData(
         setMissingSessionId(null);
         scheduleCachedTranscript(target, result.data, result.etag);
         const applied = apply(result.data);
+        if (goalStamp) {
+          goalDetail?.current?.commit(target, result.data.summary.goal ?? null, goalStamp, result.data.summary.backend);
+        }
         setWindowEpoch((epoch) => epoch + 1);
         return applied;
       } catch {
@@ -1207,7 +1245,7 @@ export function useSessionsData(
         if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
       }
     },
-    [apply, beginDetailRequest, resetOlder],
+    [apply, beginDetailRequest, goalDetail, resetOlder],
   );
 
   useEffect(() => {

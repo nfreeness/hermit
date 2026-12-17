@@ -44,6 +44,27 @@
 
 不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位。
 
+## 2.1 slash 目标 pending
+
+仅 transcript 可读 harness（`goalControl !== 'native'`）建立 pending；native 目标永不在 `goalPending` 中。
+
+| 状态 | 字段 |
+| --- | --- |
+| 无缓存 | `sessionGoals` 无条目，必要时只读缓存建立 |
+| 已确认 | `sessionGoals` 值为 `GoalState` 或显式 `null` |
+| pending | `goalPending.get(sessionId)`：`{ token, command, baselineRevision, generation, backend }` |
+
+转移：
+
+- 派发 `/goal <条件>` 或 `/goal clear` 前读取独立 goal 增量缓存取基线 revision（草稿新会话为 0）；steer 接受或新 run 启动成功后建立 pending，广播 `goal_state pending:true` 并立即增量检查；被拒绝/steer 返回 `null` 不建立。start、now 插话、send-now、队列释放共用此流程。空 `/goal` 在 lowering 与发送边界统一拒绝，不建立 pending、不发给模型。
+- 启动校对 transcript 可读会话的缓存：首次发现权威目标（此前无缓存）或与已确认缓存 lifecycle 不同时，成对广播 `goal_state {pending:false, hasGoal:true, goal}` + 同值 `goal_update`；真正无目标或未变化不产生额外帧。
+- pending 期间 watcher/live/transcript 的不匹配结果只更新内部缓存，不发 `goal_update`/`hasGoal:true`；只有与命令一致且 `goalRevision > baselineRevision`（live 按条件匹配）才清除 pending，发布成对 `goal_state hasGoal:true` + 同值 `goal_update`。token 在建立、确认、清除时递增，读取前后都校验。
+- 缓存代次变化（截断、重写、删除重建、重排、显式失效）把基线重置为 0 并立即评估；仅 LRU 驱逐后同一文件、前缀 digest 与行号序列不变时保留代次与基线。
+- 最终收敛例外：启动校正遗留 pending、run `turn_end` 与清理时的权威读取，拿到实际值即解除 pending 并按实际值成对发布一次；`undefined` 保留 pending 并在 `hello`/快照声明。
+- 确认 active 且非 paused/blocked 后立即按序以 `now` steer 释放该 run 已排队项，之后活跃 slash 目标循环的用户输入（普通消息与 `/goal`）由 `goalLoopSteer` 提升为 `now`；paused/blocked 与普通 run 保持调用方模式。`/goal resume` 在 slash 中不是控制命令，继续走普通“继续”。
+
+不变量：任何 `goal_state hasGoal:true` 后紧跟同值 `goal_update`；native 目标不经过 pending 或 transcript 缓存。
+
 ## 3. 权限、提问、计划确认
 
 三张表：`permissions`（permission 请求 id）、`questions`、`approvals`。每张表同时存在于 harness（resolver map）和 `RunManager`（下发给窗口的状态）。

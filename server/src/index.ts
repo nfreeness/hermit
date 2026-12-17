@@ -1,5 +1,5 @@
 import './bootstrap.js';
-import { existsSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createServer } from 'node:http';
 import { networkInterfaces } from 'node:os';
@@ -260,6 +260,21 @@ const runManager = new RunManager(
       }
     },
     readGoal: (sessionId: string) => transcripts.readGoal(sessionId),
+    readGoalTranscript: (sessionId) => transcripts.readGoalTranscript?.(sessionId),
+    readGoalSummary: (sessionId) => {
+      const session = getSnapshot().sessions.get(sessionId);
+      return session ? { goal: session.summary.goal ?? null, version: session.key } : undefined;
+    },
+    currentGoalVersion: (sessionId) => {
+      const file = transcripts.transcriptFile?.(sessionId);
+      if (!file) return null;
+      try {
+        const stat = statSync(file);
+        return `${stat.mtimeMs}:${stat.size}`;
+      } catch {
+        return null;
+      }
+    },
     readSessionModeInfo: (sessionId: string) => readSessionModeInfo(sessionId),
     readModeAvailability: (cwd: string, backend?: AgentBackend) =>
       // Claude settings only speak for Claude Code; another runtime has no
@@ -699,6 +714,7 @@ async function runWatchFlush(ids: string[]): Promise<void> {
   if (eligible.length > 0) {
     await externalTracker.onProjectFlush(eligible, externalSessions());
   }
+  runManager.refreshGoalsFromWatcher(ids);
   // The final jsonl write of an external turn can arrive after the registry
   // went idle; flushing here covers watchers that miss the status change.
   runManager.flushIdleExternalQueues();

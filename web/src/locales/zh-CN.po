@@ -3301,6 +3301,10 @@ msgstr "取消提问"
 msgid "取消提问，不提交任何答案"
 msgstr "取消提问，不提交任何答案"
 
+#: src/components/InteractionBars.tsx
+msgid "取消编辑"
+msgstr "取消编辑"
+
 #: src/components/SessionMenu.tsx
 #: src/components/Sidebar.tsx
 msgid "取消置顶"
@@ -7047,6 +7051,10 @@ msgstr "正在索引 {0} 个文件…"
 msgid "正在统计…"
 msgstr "正在统计…"
 
+#: src/components/InteractionBars.tsx
+msgid "正在编辑"
+msgstr "正在编辑"
+
 #: src/utils/processActivity.ts
 msgid "正在编辑文件"
 msgstr "正在编辑文件"
@@ -7740,6 +7748,10 @@ msgstr "目录不存在，无法新建会话"
 msgid "目标"
 msgstr "目标"
 
+#: src/components/InteractionBars.tsx
+msgid "目标受阻"
+msgstr "目标受阻"
+
 #: src/i18n/server-errors.ts
 msgid "目标已达成"
 msgstr "目标已达成"
@@ -7966,6 +7978,10 @@ msgstr "立即发送"
 #: src/components/Composer.tsx
 msgid "立即发送（打断当前轮次）"
 msgstr "立即发送（打断当前轮次）"
+
+#: src/components/Composer.tsx
+msgid "立即发送（目标循环中）"
+msgstr "立即发送（目标循环中）"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "端口"
@@ -8222,7 +8238,6 @@ msgstr "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，
 msgid "结束后台任务后可继续，或分叉一份。"
 msgstr "结束后台任务后可继续，或分叉一份。"
 
-#: src/App.tsx
 #: src/components/Composer.tsx
 msgid "继续"
 msgstr "继续"
@@ -8231,6 +8246,10 @@ msgstr "继续"
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "继续处理中"
+
+#: src/App.tsx
+msgid "继续完成当前目标"
+msgstr "继续完成当前目标"
 
 #: src/components/InteractionBars.tsx
 msgid "继续目标"
@@ -8669,6 +8688,7 @@ msgstr "请到底部终端执行 /cd；Hermit 会按新目录自动归类会话"
 msgid "请在外部会话中回答；这里只显示问题，不会代替输入。"
 msgstr "请在外部会话中回答；这里只显示问题，不会代替输入。"
 
+#: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "请填写目标条件"
 msgstr "请填写目标条件"

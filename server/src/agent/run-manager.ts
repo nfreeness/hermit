@@ -57,6 +57,13 @@ import {
 } from './registry.js';
 import { localCommandName, lowerComposerInput } from './input.js';
 import {
+  goalMatchesPendingCommand,
+  mergeGoalState,
+  parseSlashGoalCommand,
+  type SlashGoalCommand,
+} from './goal-control.js';
+import type { GoalTranscriptSnapshot } from './transcript.js';
+import {
   applyStepEvent,
   createRunStepState,
   currentStepActivity,
@@ -166,6 +173,15 @@ interface RunManagerCallbacks {
    * after each turn. `undefined` means the transcript is not readable yet.
    */
   readGoal?: (sessionId: string) => GoalState | null | undefined;
+  /**
+   * Authoritative incremental transcript goal read (revision/generation).
+   * Only harnesses whose goal lives in a readable transcript provide it.
+   */
+  readGoalTranscript?: (sessionId: string) => GoalTranscriptSnapshot | undefined;
+  /** Latest read-model summary goal with its file version. */
+  readGoalSummary?: (sessionId: string) => { goal: GoalState | null; version: string } | undefined;
+  /** Current transcript file version `${mtimeMs}:${size}`, or null. */
+  currentGoalVersion?: (sessionId: string) => string | null;
   /**
    * Mode facts recorded in the session transcript. Used as a fallback for
    * sessions that predate Hermit's own mode record; app-state wins when it
@@ -290,6 +306,30 @@ interface InterjectInput {
   deviceId?: string | null;
 }
 
+interface PendingGoalState {
+  token: number;
+  command: SlashGoalCommand;
+  baselineRevision: number;
+  generation: number | null;
+  backend: AgentBackend;
+  /** The run that dispatched the command; only it may finalize this pending. */
+  ownerRunId: string | null;
+}
+
+interface PreparedGoalDispatch {
+  sessionId: string | null;
+  backend: AgentBackend;
+  command: SlashGoalCommand;
+  baselineRevision: number;
+  generation: number | null;
+}
+
+interface AuthoritativeGoalRead {
+  goal: GoalState | null;
+  version?: string;
+  snapshot?: GoalTranscriptSnapshot;
+}
+
 interface QueueEntry {
   sessionId: string | null;
   runId?: string;
@@ -329,6 +369,8 @@ interface RunEntry {
   runtimeTurnId?: string;
   /** One goal-queue drain is in flight for this run; see `flushGoalQueue`. */
   goalFlush?: boolean;
+  /** A draft's goal command waiting for the runtime to assign its session id. */
+  pendingGoalDraft?: SlashGoalCommand;
   /**
    * The UI turn's clock: its start and the working time banked so far. A
    * message sent while the run is working joins this turn; one sent after the
@@ -466,8 +508,15 @@ export class RunManager {
   private callbacks: RunManagerCallbacks;
   private queues = new Map<string, QueueEntry>();
   private queueSaveTimer: NodeJS.Timeout | null = null;
-  /** Last goal reported to clients per session, for transcript reconciliation. */
+  /** Last confirmed/known goal per session (never used for native pending). */
   private sessionGoals = new Map<string, GoalState | null>();
+  /**
+   * Slash goal commands accepted by the runtime whose transcript row has not
+   * confirmed yet. Native harnesses never appear here.
+   */
+  private goalPending = new Map<string, PendingGoalState>();
+  /** Monotonic per-session token; pending create/confirm/clear all bump it. */
+  private goalTokens = new Map<string, number>();
   /**
    * The permission mode each conversation last ran under. A queued message is
    * released into a fresh CLI process, so its launch mode has to be the one in
@@ -689,6 +738,21 @@ export class RunManager {
     }
     entry.sessionId = sessionId;
     entry.handle.sessionId = sessionId;
+    if (entry.pendingGoalDraft && this.usesTranscriptGoal(entry.backend)) {
+      const command = entry.pendingGoalDraft;
+      entry.pendingGoalDraft = undefined;
+      this.beginPendingGoal(
+        sessionId,
+        {
+          sessionId,
+          backend: entry.backend,
+          command,
+          baselineRevision: 0,
+          generation: null,
+        },
+        entry.runId,
+      );
+    }
     // The old id is no longer owned by this run. Dropping only its origin
     // fields keeps the sidebar from holding a ghost row when `/clear` left a
     // control-only (or empty) transcript behind; its transcript, if
@@ -938,10 +1002,12 @@ export class RunManager {
     // itself when the goal is between automatic turns. A paused goal is not a
     // loop: its run is an ordinary one and keeps the queue's semantics.
     const nativeGoalLoop = active ? this.nativeGoalLoopActive(active) : false;
-    const mode = nativeGoalLoop ? ('now' as const) : input.mode;
+    const goalLoopSteer = active ? this.goalLoopSteer(active) : false;
+    const mode = nativeGoalLoop || goalLoopSteer ? ('now' as const) : input.mode;
 
     if (mode === 'now') {
       if (active) {
+        const goalDispatch = this.prepareGoalDispatch(active.sessionId, active.backend, input.text);
         if (input.effort !== undefined) {
           active.preferredEffort = input.effort;
           void active.handle.setEffort?.(input.effort).catch((error) => {
@@ -969,6 +1035,7 @@ export class RunManager {
         if (turnId) {
           const now = Date.now();
           this.runLog(active).info('turn_start', { source: 'steer' });
+          if (goalDispatch) this.commitGoalDispatch(goalDispatch, active);
           // A message sent while the model is working joins the running turn:
           // the CLI keeps its promptId, and so does the live view. Only a run
           // paused on background work starts a turn of its own. A native goal
@@ -1084,26 +1151,355 @@ export class RunManager {
     return this.sessionBackend(sessionId) ?? this.callbacks.resolveBackend?.(sessionId) ?? 'claude-code';
   }
 
-  /** Whether this run is the owner of a live native goal loop right now. */
-  private nativeGoalLoopActive(entry: RunEntry): boolean {
-    if (!entry.sessionId) return false;
-    const goal = this.sessionGoals.get(entry.sessionId);
-    return goal?.active === true && goal.paused !== true && harnessForBackend(entry.backend)?.goalControl === 'native';
+  /** Whether a transcript-readable harness owns this goal (slash runtimes). */
+  private usesTranscriptGoal(backend: AgentBackend): boolean {
+    return harnessForBackend(backend)?.goalControl !== 'native';
   }
 
   /**
-   * Deliver queued messages into a live native goal loop. The loop emits no
-   * `turn_end` between automatic turns, so the normal per-turn queue release
-   * never runs. One drain at a time: two steers that both see a gap would send
-   * overlapping `turn/start`s. A refusal puts the item back and stops this
-   * drain; the next goal update or turn start retries it.
+   * Whether this run is the owner of a live native goal loop right now.
+   * Native only: slash goal loops use `goalLoopSteer` and never adopt native
+   * turn/clock semantics.
+   */
+  private nativeGoalLoopActive(entry: RunEntry): boolean {
+    if (!entry.sessionId) return false;
+    const goal = this.sessionGoals.get(entry.sessionId);
+    return (
+      goal?.active === true &&
+      goal.paused !== true &&
+      goal.blocked !== true &&
+      harnessForBackend(entry.backend)?.goalControl === 'native'
+    );
+  }
+
+  /**
+   * A confirmed, active slash goal loop has no reliable `turn_end` between its
+   * automatic turns: user input steers into the live process so it does not
+   * wait in the queue forever. Ordinary runs and paused/blocked goals keep the
+   * caller's mode.
+   */
+  private goalLoopSteer(entry: RunEntry): boolean {
+    if (!entry.sessionId) return false;
+    if (!this.usesTranscriptGoal(entry.backend)) return false;
+    if (this.goalPending.has(entry.sessionId)) return false;
+    const goal = this.sessionGoals.get(entry.sessionId);
+    return goal?.active === true && goal.paused !== true && goal.blocked !== true;
+  }
+
+  private nextGoalToken(sessionId: string): number {
+    const token = (this.goalTokens.get(sessionId) ?? 0) + 1;
+    this.goalTokens.set(sessionId, token);
+    return token;
+  }
+
+  private readTranscriptGoal(sessionId: string): GoalTranscriptSnapshot | undefined {
+    if (this.callbacks.readGoalTranscript) return this.callbacks.readGoalTranscript(sessionId);
+    if (!this.callbacks.readGoal) return undefined;
+    const goal = this.callbacks.readGoal(sessionId);
+    if (goal === undefined) return undefined;
+    return { goal, revision: 0, generation: 0, version: '' };
+  }
+
+  private currentGoalVersion(sessionId: string): string | null | undefined {
+    if (!this.callbacks.currentGoalVersion) return undefined;
+    try {
+      return this.callbacks.currentGoalVersion(sessionId);
+    } catch {
+      return null;
+    }
+  }
+
+  private readAuthoritativeGoal(sessionId: string): AuthoritativeGoalRead | undefined {
+    const summary = this.callbacks.readGoalSummary?.(sessionId);
+    const current = this.currentGoalVersion(sessionId);
+    // A summary is only authoritative when it describes the current file
+    // version. A missing version source (older embedders/tests) still trusts
+    // the summary; a failed stat (null) must fall through to the transcript.
+    if (summary && (current === undefined || (current !== null && summary.version === current))) {
+      return { goal: summary.goal, version: summary.version };
+    }
+    const snapshot = this.readTranscriptGoal(sessionId);
+    if (!snapshot) return undefined;
+    return {
+      goal: snapshot.goal,
+      version: snapshot.version || current || undefined,
+      snapshot,
+    };
+  }
+
+  /**
+   * Prepare a pending goal command disclosure before the runtime accepts the
+   * dispatch. Reading the transcript builds the independent goal cache and
+   * gives the authoritative baseline revision; summary-only data is never
+   * enough for a baseline.
+   */
+  private prepareGoalDispatch(
+    sessionId: string | null,
+    backend: AgentBackend,
+    text: string,
+  ): PreparedGoalDispatch | null {
+    if (!this.usesTranscriptGoal(backend)) return null;
+    const command = parseSlashGoalCommand(text);
+    if (!command) return null;
+    if (!sessionId) {
+      return { sessionId: null, backend, command, baselineRevision: 0, generation: null };
+    }
+    const snapshot = this.readTranscriptGoal(sessionId);
+    if (!snapshot) {
+      return { sessionId, backend, command, baselineRevision: 0, generation: null };
+    }
+    return {
+      sessionId,
+      backend,
+      command,
+      baselineRevision: snapshot.revision,
+      generation: snapshot.generation,
+    };
+  }
+
+  private beginPendingGoal(sessionId: string, dispatch: PreparedGoalDispatch, ownerRunId: string | null = null): void {
+    const token = this.nextGoalToken(sessionId);
+    this.goalPending.set(sessionId, {
+      token,
+      command: dispatch.command,
+      baselineRevision: dispatch.baselineRevision,
+      generation: dispatch.generation,
+      backend: dispatch.backend,
+      ownerRunId,
+    });
+    this.callbacks.broadcast({ type: 'goal_state', sessionId, pending: true, hasGoal: false });
+    this.checkPendingGoal(sessionId, token);
+  }
+
+  private commitGoalDispatch(dispatch: PreparedGoalDispatch, entry?: RunEntry): void {
+    if (!this.usesTranscriptGoal(dispatch.backend)) return;
+    const sessionId = dispatch.sessionId ?? entry?.sessionId ?? null;
+    if (sessionId) {
+      this.beginPendingGoal(sessionId, { ...dispatch, sessionId }, entry?.runId ?? null);
+      return;
+    }
+    if (entry) entry.pendingGoalDraft = dispatch.command;
+  }
+
+  private clearPendingGoal(sessionId: string, token?: number): void {
+    const pending = this.goalPending.get(sessionId);
+    if (!pending) return;
+    if (token !== undefined && pending.token !== token) return;
+    this.goalPending.delete(sessionId);
+    this.nextGoalToken(sessionId);
+  }
+
+  /** `goal_state hasGoal:true` must be immediately followed by the same `goal_update`. */
+  private broadcastGoalConfirmed(sessionId: string, goal: GoalState | null): void {
+    this.callbacks.broadcast({ type: 'goal_state', sessionId, pending: false, hasGoal: true, goal });
+    this.callbacks.broadcast({ type: 'goal_update', sessionId, goal });
+  }
+
+  private releaseGoalQueue(sessionId: string, goal: GoalState | null): void {
+    if (!goal || goal.active !== true || goal.paused === true || goal.blocked === true) return;
+    let entry = this.activeEntry(sessionId);
+    if (!entry) {
+      // A run that just adopted its session id or is still finishing start()
+      // may not be in `runBySession` yet; it still owns the session's queue.
+      for (const candidate of this.runs.values()) {
+        if (!candidate.endedAt && candidate.sessionId === sessionId) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+    if (!entry) return;
+    // A session adopted during startRun's onSession callback can confirm before
+    // start() stores the returned handle; flush on the next microtask then.
+    if (typeof (entry.handle as { steer?: unknown } | undefined)?.steer !== 'function') {
+      const target = entry;
+      queueMicrotask(() => {
+        const steer = (target.handle as { steer?: unknown } | undefined)?.steer;
+        if (this.runs.get(target.runId) === target && typeof steer === 'function' && target.sessionId === sessionId) {
+          this.flushGoalQueue(sessionId, target);
+        }
+      });
+      return;
+    }
+    this.flushGoalQueue(sessionId, entry);
+  }
+
+  /**
+   * Evaluate a pending slash command against an incremental transcript read.
+   * An undefined read keeps pending. A mismatched value only updates the
+   * internal cache; only a matching change past the baseline confirms.
+   */
+  private checkPendingGoal(
+    sessionId: string,
+    token?: number,
+  ): 'none' | 'stale' | 'undefined' | 'pending' | 'confirmed' {
+    const pending = this.goalPending.get(sessionId);
+    if (!pending) return 'none';
+    if (token !== undefined && (pending.token !== token || this.goalTokens.get(sessionId) !== token)) {
+      return 'stale';
+    }
+    const snapshot = this.readTranscriptGoal(sessionId);
+    if (!snapshot) return 'undefined';
+    const current = this.goalPending.get(sessionId);
+    if (
+      !current ||
+      current.token !== pending.token ||
+      (token !== undefined && this.goalTokens.get(sessionId) !== token)
+    ) {
+      return 'stale';
+    }
+    if (current.generation === null) {
+      current.generation = snapshot.generation;
+    } else if (snapshot.generation !== current.generation) {
+      // A truncation/replacement/reorder rebuilt the cache: re-anchor at 0.
+      current.generation = snapshot.generation;
+      current.baselineRevision = 0;
+    }
+    const merged = mergeGoalState(this.sessionGoals.get(sessionId), snapshot.goal, false);
+    this.sessionGoals.set(sessionId, merged);
+    if (goalMatchesPendingCommand(current.command, snapshot.goal) && snapshot.revision > current.baselineRevision) {
+      const confirmed = mergeGoalState(this.sessionGoals.get(sessionId), snapshot.goal, false);
+      this.sessionGoals.set(sessionId, confirmed);
+      this.clearPendingGoal(sessionId, current.token);
+      this.broadcastGoalConfirmed(sessionId, confirmed);
+      this.releaseGoalQueue(sessionId, confirmed);
+      return 'confirmed';
+    }
+    return 'pending';
+  }
+
+  /**
+   * Final convergence exception: the last authoritative read of a run (or a
+   * legacy pending found at start) clears pending with whatever the actual
+   * value is, matching the command or not. Undefined leaves pending.
+   */
+  private finalizePendingGoal(sessionId: string, ownerRunId?: string): boolean {
+    const pending = this.goalPending.get(sessionId);
+    if (!pending) return false;
+    if (ownerRunId !== undefined && pending.ownerRunId !== ownerRunId) return false;
+    const token = pending.token;
+    const authority = this.readAuthoritativeGoal(sessionId);
+    if (!authority) return false;
+    const current = this.goalPending.get(sessionId);
+    if (!current || current.token !== token) return false;
+    const displayed = mergeGoalState(this.sessionGoals.get(sessionId), authority.goal, false);
+    this.sessionGoals.set(sessionId, displayed);
+    this.clearPendingGoal(sessionId, current.token);
+    this.broadcastGoalConfirmed(sessionId, displayed);
+    this.releaseGoalQueue(sessionId, displayed);
+    return true;
+  }
+
+  /** Start always calibrates a transcript-readable session's goal cache. */
+  private calibrateGoalOnStart(sessionId: string, backend: AgentBackend): void {
+    if (!this.usesTranscriptGoal(backend)) return;
+    const pending = this.goalPending.get(sessionId);
+    if (pending) {
+      // A legacy pending (its owner run is gone or ended) converges on this
+      // start read; a pending owned by a still-live run belongs to that run.
+      const owner = pending.ownerRunId ? this.runs.get(pending.ownerRunId) : undefined;
+      if (!owner || owner.endedAt) this.finalizePendingGoal(sessionId);
+      return;
+    }
+    const authority = this.readAuthoritativeGoal(sessionId);
+    if (!authority) return;
+    const had = this.sessionGoals.has(sessionId);
+    const current = had ? (this.sessionGoals.get(sessionId) ?? null) : undefined;
+    const merged = mergeGoalState(current, authority.goal, false);
+    this.sessionGoals.set(sessionId, merged);
+    // First discovery of an authoritative goal is a real transition from the
+    // "no goal" state and must be announced as the paired confirmation frames;
+    // a truly empty transcript (null vs null) stays silent.
+    if (sameGoalLifecycle(had ? (current ?? null) : null, merged)) return;
+    this.broadcastGoalConfirmed(sessionId, merged);
+  }
+
+  /**
+   * Watcher-driven goal refresh: pending sessions evaluate their command;
+   * sessions with a known/active goal read incrementally and broadcast real
+   * external changes; sessions with no goal and no pending read nothing.
+   */
+  refreshGoalsFromWatcher(ids: string[]): void {
+    for (const sessionId of new Set(ids)) {
+      const backend = this.sessionBackend(sessionId) ?? this.callbacks.resolveBackend?.(sessionId) ?? 'claude-code';
+      if (!this.usesTranscriptGoal(backend)) continue;
+      if (this.goalPending.has(sessionId)) {
+        this.checkPendingGoal(sessionId);
+        continue;
+      }
+      const cached = this.sessionGoals.get(sessionId);
+      if (cached === undefined || cached === null) continue;
+      const snapshot = this.readTranscriptGoal(sessionId);
+      if (!snapshot) continue;
+      if (this.goalPending.has(sessionId)) continue;
+      const current = this.sessionGoals.get(sessionId) ?? null;
+      const merged = mergeGoalState(current, snapshot.goal, false);
+      this.sessionGoals.set(sessionId, merged);
+      if (sameGoalLifecycle(current, merged)) continue;
+      this.broadcastGoalConfirmed(sessionId, merged);
+      this.releaseGoalQueue(sessionId, merged);
+    }
+  }
+
+  /** Sessions whose slash goal command is waiting for its transcript row. */
+  pendingGoalSessionIds(): string[] {
+    return [...this.goalPending.keys()];
+  }
+
+  /**
+   * Frames a connection needs when starting to view a session. Native
+   * harnesses use live events and `thread/goal/get`, so nothing is sent from a
+   * cached session goal there. Transcript-readable sessions verify against the
+   * latest summary/file version before claiming a goal.
+   */
+  viewingGoalFrames(sessionId: string): ServerMsg[] {
+    const backend = this.sessionBackend(sessionId) ?? this.callbacks.resolveBackend?.(sessionId) ?? 'claude-code';
+    if (!this.usesTranscriptGoal(backend)) return [];
+    if (this.goalPending.has(sessionId)) {
+      const result = this.checkPendingGoal(sessionId);
+      if (result === 'confirmed') return [];
+      if (this.goalPending.has(sessionId)) {
+        return [{ type: 'goal_state', sessionId, pending: true, hasGoal: false }];
+      }
+      return [{ type: 'goal_state', sessionId, pending: false, hasGoal: false }];
+    }
+    const summary = this.callbacks.readGoalSummary?.(sessionId);
+    const current = this.currentGoalVersion(sessionId);
+    let authoritative: GoalState | null | undefined;
+    if (summary && (current === undefined || (current !== null && summary.version === current))) {
+      authoritative = summary.goal;
+    } else {
+      const snapshot = this.readTranscriptGoal(sessionId);
+      if (snapshot) authoritative = snapshot.goal;
+    }
+    if (authoritative === undefined) {
+      return [{ type: 'goal_state', sessionId, pending: false, hasGoal: false }];
+    }
+    const had = this.sessionGoals.has(sessionId);
+    const currentValue = had ? (this.sessionGoals.get(sessionId) ?? null) : null;
+    const merged = mergeGoalState(had ? currentValue : undefined, authoritative, false);
+    this.sessionGoals.set(sessionId, merged);
+    return [
+      { type: 'goal_state', sessionId, pending: false, hasGoal: true, goal: merged },
+      { type: 'goal_update', sessionId, goal: merged },
+    ];
+  }
+
+  /**
+   * Deliver queued messages into a live goal loop. Native loops emit no
+   * `turn_end` between automatic turns; a confirmed slash loop has the same
+   * gap. One drain at a time, shared by both paths; native turn/clock adoption
+   * stays gated on `nativeGoalLoopActive` inside the send path.
    */
   private flushGoalQueue(sessionId: string, entry: RunEntry): void {
     if (entry.goalFlush) return;
     entry.goalFlush = true;
     void (async () => {
       try {
-        while (this.runs.get(entry.runId) === entry && this.nativeGoalLoopActive(entry)) {
+        while (
+          this.runs.get(entry.runId) === entry &&
+          (this.nativeGoalLoopActive(entry) || this.goalLoopSteer(entry))
+        ) {
           const key = this.queueKey(sessionId);
           const queue = key ? this.queues.get(key) : null;
           const first = queue?.items[0];
@@ -1199,8 +1595,8 @@ export class RunManager {
    * and either runtime would drop the images and session references without
    * telling anyone. Refuse at every entry that can reach the runtime, including
    * interject and the queue's "send now", which steer without going through the
-   * send path. A bare `/goal` is not this case: a native runtime words its own
-   * missing condition, and a slash runtime never received one.
+   * send path. An empty `/goal` is refused earlier by lowering on the same
+   * dispatch paths (`goal_condition_missing`).
    */
   private goalInputRefusal(
     backend: AgentBackend,
@@ -1490,6 +1886,7 @@ export class RunManager {
           });
         }
         const wasPaused = active.paused;
+        const goalDispatch = this.prepareGoalDispatch(active.sessionId, active.backend, item.text);
         // Take the item out first so a second window cannot steer the same
         // text while this request is in flight (the queue is shared). The
         // await below decides whether it stays out; a refusal puts the same
@@ -1518,6 +1915,7 @@ export class RunManager {
         }
         const now = Date.now();
         this.runLog(active).info('turn_start', { source: 'queued-now' });
+        if (goalDispatch) this.commitGoalDispatch(goalDispatch, active);
         // A paused run has finished its reply, so this message opens the
         // next turn; a working run keeps the turn it is on. A goal loop's
         // automatic turns are separate turns, so their ids are adopted.
@@ -1954,14 +2352,13 @@ export class RunManager {
     // left running belongs to the process this run replaces.
     settleTaskInventory(input.sessionId);
 
-    // A goal may have been set by an earlier writer. Seed it now so a client
-    // that reconnects before this run's first turn settles (or produces a
-    // goal event) still gets the goal in `hello`, instead of falling into the
-    // transcript fallback with no live value.
-    if (input.sessionId && !this.sessionGoals.has(input.sessionId)) {
-      const recorded = this.callbacks.readGoal?.(input.sessionId);
-      if (recorded !== undefined) this.sessionGoals.set(input.sessionId, recorded);
+    // Start always calibrates a transcript-readable session's cached goal so
+    // stale values from an earlier writer are corrected before the run can
+    // reuse them. A legacy pending converges on this authoritative read.
+    if (input.sessionId) {
+      this.calibrateGoalOnStart(input.sessionId, backend);
     }
+    const preparedGoal = this.prepareGoalDispatch(input.sessionId, backend, input.text);
 
     // The turn id the harness will stamp on this prompt's user message.
     const turnUuid = entry.turnUuid;
@@ -2028,18 +2425,37 @@ export class RunManager {
         this.emit(entry, { type: 'context_update', sessionId, usage });
       },
       onGoal: (sessionId, goal) => {
-        this.sessionGoals.set(sessionId, goal);
-        this.emit(entry, { type: 'goal_update', sessionId, goal });
-        // A message sent while the goal was still being set was queued: the
-        // manager did not know the run would become a loop yet. A goal loop
-        // emits no `turn_end` for its automatic turns, so the queue would wait
-        // until the goal ends. Deliver the head of it into the live loop now;
-        // a refused steer puts it back and the later goal updates retry.
-        if (!goal?.active || goal.paused === true) return;
+        if (!this.usesTranscriptGoal(entry.backend)) {
+          this.sessionGoals.set(sessionId, goal);
+          this.emit(entry, { type: 'goal_update', sessionId, goal });
+          if (!goal?.active || goal.paused === true || goal.blocked === true) return;
+          this.flushGoalQueue(sessionId, entry);
+          return;
+        }
+        const pending = this.goalPending.get(sessionId);
+        if (pending) {
+          // A live goal event from an older run must not confirm the pending
+          // command the current run owns.
+          if (pending.ownerRunId !== entry.runId) return;
+          const merged = mergeGoalState(this.sessionGoals.get(sessionId), goal, true);
+          this.sessionGoals.set(sessionId, merged);
+          if (!goalMatchesPendingCommand(pending.command, goal)) return;
+          const current = this.goalPending.get(sessionId);
+          if (!current || current.token !== pending.token) return;
+          this.clearPendingGoal(sessionId, current.token);
+          this.broadcastGoalConfirmed(sessionId, merged);
+          this.releaseGoalQueue(sessionId, merged);
+          return;
+        }
+        const merged = mergeGoalState(this.sessionGoals.get(sessionId), goal, true);
+        this.sessionGoals.set(sessionId, merged);
+        this.emit(entry, { type: 'goal_update', sessionId, goal: merged });
+        if (!merged?.active || merged.paused === true || merged.blocked === true) return;
         this.flushGoalQueue(sessionId, entry);
       },
     });
     entry.handle = handle;
+    if (preparedGoal) this.commitGoalDispatch(preparedGoal, entry);
     this.runLog(entry).info('run_spawned', { backend: entry.backend });
 
     if (input.sessionId) {
@@ -2151,12 +2567,13 @@ export class RunManager {
   private reconcileGoal(entry: RunEntry): void {
     const sessionId = entry.sessionId;
     if (!sessionId) return;
-    const recorded = this.callbacks.readGoal?.(sessionId);
-    if (recorded === undefined) return;
-    const current = this.sessionGoals.get(sessionId) ?? null;
-    if (sameGoalLifecycle(current, recorded)) return;
-    this.sessionGoals.set(sessionId, recorded);
-    this.emit(entry, { type: 'goal_update', sessionId, goal: recorded });
+    if (!this.usesTranscriptGoal(entry.backend)) return;
+    const pending = this.goalPending.get(sessionId);
+    if (pending) {
+      if (pending.ownerRunId === entry.runId) this.finalizePendingGoal(sessionId, entry.runId);
+      return;
+    }
+    this.calibrateGoalOnStart(sessionId, entry.backend);
   }
 
   /** Current lightweight activity of a live Hermit run, for list merges. */
@@ -2694,6 +3111,7 @@ export class RunManager {
         return;
       }
       this.forgetRunSessions(entry.runId);
+      if (entry.sessionId) this.finalizePendingGoal(entry.sessionId, entry.runId);
       this.forgetTaskOwner(entry.runId);
       this.clearSessionRefresh(entry);
       this.runs.delete(entry.runId);
@@ -3249,6 +3667,9 @@ export class RunManager {
               : task,
           )
         : rawTasks;
+    const pendingGoal =
+      this.usesTranscriptGoal(entry.backend) &&
+      (entry.sessionId ? this.goalPending.has(entry.sessionId) : Boolean(entry.pendingGoalDraft));
     return {
       runId: entry.runId,
       sessionId: entry.sessionId,
@@ -3258,12 +3679,13 @@ export class RunManager {
       turnActiveMs: activeMsAt(entry.clock, Date.now()),
       status: entry.status,
       ...(entry.paused ? { paused: true } : {}),
-      // Absent when this process has never learned the goal; `null` is a
-      // known cleared goal, which must stop the client falling back to a
-      // transcript row that predates the clear.
-      ...(entry.sessionId && this.sessionGoals.has(entry.sessionId)
-        ? { goal: this.sessionGoals.get(entry.sessionId) ?? null }
-        : {}),
+      // Pending hides the old goal entirely; otherwise absent means unknown
+      // and `null` is a known cleared goal.
+      ...(pendingGoal
+        ? { goalPending: true as const }
+        : entry.sessionId && this.sessionGoals.has(entry.sessionId)
+          ? { goal: this.sessionGoals.get(entry.sessionId) ?? null }
+          : {}),
       ...(entry.permissionMode ? { permissionMode: entry.permissionMode } : {}),
       ...(entry.planBaseMode !== undefined ? { planBaseMode: entry.planBaseMode } : {}),
       ...(entry.model ? { model: entry.model } : {}),

@@ -248,6 +248,7 @@ export class Hub {
     });
     this.clients.set(ws, { lastSeen: Date.now(), record, viewingOnly: false, ownedRuns: new Set() });
 
+    const pendingGoals = this.runManager.pendingGoalSessionIds();
     const hello: ServerMsg = {
       type: 'hello',
       tokenRequired: true,
@@ -259,6 +260,7 @@ export class Hub {
       models: allModelCaches(),
       preferences: getPreferences(),
       queues: this.runManager.allQueues(),
+      ...(pendingGoals.length > 0 ? { goalPending: pendingGoals } : {}),
       interrupted: this.interrupted,
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
@@ -419,6 +421,8 @@ export class Hub {
         if (state.viewingOnly && typeof viewing === 'string' && viewing !== previousViewing) {
           const runs = this.runManager.liveSnapshots(viewing);
           if (runs.length > 0) this.send(ws, { type: 'run_snapshot', runs });
+          const goalFrames = this.runManager.viewingGoalFrames?.(viewing) ?? [];
+          for (const frame of goalFrames) this.send(ws, frame);
         }
         return;
       }

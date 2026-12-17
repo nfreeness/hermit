@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import type { GoalState } from '@hermit/protocol';
-import { PauseIcon, PlayIcon, SquarePenIcon, TargetIcon, TrashIcon } from './Icons';
+import { PauseIcon, PlayIcon, SquarePenIcon, TargetIcon, TrashIcon, XIcon } from './Icons';
 import { Tip } from './ui/Tooltip';
 import { formatDuration as formatElapsed } from '../utils/duration';
 import { serverNowMs } from '../state/serverClock';
 import { activityIsWork, type RunActivity } from '../utils/runActivity';
+import { goalBarView } from '../utils/goalBar';
 import { t } from '@lingui/core/macro';
 
 /**
@@ -57,34 +58,48 @@ function useElapsed(setAt: number | undefined, active: boolean, usedMs: number |
 export function GoalBar({
   goal,
   activity,
+  editing = false,
   onStop,
   onContinue,
   onClear,
   onEdit,
+  onCancelEdit,
 }: {
   goal: GoalState;
   activity: RunActivity;
+  editing?: boolean;
   onStop: () => void;
   onContinue: () => void;
   onClear: () => void;
   onEdit: () => void;
+  onCancelEdit?: () => void;
 }) {
   const working = activityIsWork(activity);
-  const external = activity === 'external';
+  const view = goalBarView({ goal, activity, editing, canCancelEdit: Boolean(onCancelEdit) });
+  const blocked = view.blocked;
   const title =
-    activity === 'generating'
-      ? t`目标运行中`
-      : activity === 'waiting-background'
-        ? t`后台任务运行中`
-        : activity === 'external'
-          ? t`在别处运行中`
-          : t`已暂停`;
+    view.titleKey === 'blocked'
+      ? t`目标受阻`
+      : view.titleKey === 'generating'
+        ? t`目标运行中`
+        : view.titleKey === 'waiting-background'
+          ? t`后台任务运行中`
+          : view.titleKey === 'external'
+            ? t`在别处运行中`
+            : t`已暂停`;
   const elapsed = useElapsed(goal.setAt, working, goal.durationMs);
   return (
     // `goal-paused` marks the resting state for tests and future styling; the
     // chip itself stays neutral.
-    <div className={`interaction-bar goal-bar ${activity === 'idle' ? 'goal-paused' : ''}`}>
-      <TargetIcon size={14} strokeWidth={2} className="interaction-icon" />
+    <div className={view.className}>
+      <span
+        className={view.icon.className}
+        {...(blocked && view.icon.role === 'img'
+          ? { role: 'img', 'aria-label': t`目标受阻` }
+          : { 'aria-hidden': true })}
+      >
+        <TargetIcon size={14} strokeWidth={2} />
+      </span>
       <span className="interaction-title">{title}</span>
       {/* The clock sits against the condition, not at the far edge: the eye
           reads it as part of the goal, and the actions keep the free width.
@@ -104,37 +119,47 @@ export function GoalBar({
           </span>
         )}
       </span>
+      {view.showEditMark ? <span className="goal-meta goal-edit-mark">{t`正在编辑`}</span> : null}
       {/* A process that is not this one owns the session: every action here
           would write to a conversation this window cannot drive. Observation
-          only, until that writer lets go. */}
-      {!external && (
-        <span className="goal-actions">
+          only, until that writer lets go. Cancelling a local edit writes
+          nothing and stays available. */}
+      <span className="goal-actions">
+        {view.showCancel ? (
+          <Tip text={t`取消编辑`} side="top">
+            <button className="interaction-btn" onClick={onCancelEdit} aria-label={t`取消编辑`}>
+              <XIcon size={14} strokeWidth={2} />
+            </button>
+          </Tip>
+        ) : view.showEdit ? (
           <Tip text={t`编辑目标`} side="top">
             <button className="interaction-btn" onClick={onEdit} aria-label={t`编辑目标`}>
               <SquarePenIcon size={14} strokeWidth={2} />
             </button>
           </Tip>
-          {activity === 'generating' && (
-            <Tip text={t`暂停目标`} side="top">
-              <button className="interaction-btn" onClick={onStop} aria-label={t`暂停目标`}>
-                <PauseIcon size={14} strokeWidth={2} />
-              </button>
-            </Tip>
-          )}
-          {(activity === 'idle' || activity === 'waiting-background') && (
-            <Tip text={t`继续目标`} side="top">
-              <button className="interaction-btn continue" onClick={onContinue} aria-label={t`继续目标`}>
-                <PlayIcon size={14} strokeWidth={2.5} />
-              </button>
-            </Tip>
-          )}
+        ) : null}
+        {view.showStop ? (
+          <Tip text={t`暂停目标`} side="top">
+            <button className="interaction-btn" onClick={onStop} aria-label={t`暂停目标`}>
+              <PauseIcon size={14} strokeWidth={2} />
+            </button>
+          </Tip>
+        ) : null}
+        {view.showContinue ? (
+          <Tip text={t`继续目标`} side="top">
+            <button className="interaction-btn continue" onClick={onContinue} aria-label={t`继续目标`}>
+              <PlayIcon size={14} strokeWidth={2.5} />
+            </button>
+          </Tip>
+        ) : null}
+        {view.showClear ? (
           <Tip text={t`清除目标`} side="top">
             <button className="interaction-btn danger" onClick={onClear} aria-label={t`清除目标`}>
               <TrashIcon size={14} strokeWidth={2} />
             </button>
           </Tip>
-        </span>
-      )}
+        ) : null}
+      </span>
     </div>
   );
 }
