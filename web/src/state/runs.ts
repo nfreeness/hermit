@@ -19,7 +19,7 @@ import type {
   Telemetry,
 } from '@hermit/protocol';
 import { settleRunningTasks, runningTaskCount } from '../utils/tasks.ts';
-import { awaitsModelResponse, latestStep } from '../utils/tools.ts';
+import { awaitsModelResponse, latestStep, waitingActivityLabel } from '../utils/tools.ts';
 import { backendOf, capabilityKey } from '../utils/backend.ts';
 import { serverNowIso } from './serverClock.ts';
 import { isLocalRow } from './transcriptPage';
@@ -1290,7 +1290,7 @@ function activityTextForRun(run: ActivityRun): string | null {
     // With no live task left, the run is waiting for the CLI to answer a
     // settled notification — its wake-up turn can be preceded by real work
     // (auto-compaction on a large transcript takes minutes).
-    text = (run.backgroundTasks ?? 0) > 0 ? t`等待后台任务` : t`继续处理中`;
+    text = waitingActivityLabel(run.backgroundTasks);
   } else if (run.permissions.length > 0 || run.questions.length > 0 || run.approvals.length > 0) {
     // Still running by status, but the next move is the reader's.
     text = t`等待你处理`;

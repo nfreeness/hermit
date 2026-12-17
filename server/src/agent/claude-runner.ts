@@ -859,6 +859,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // prompt turn (`promptId` changes, the old turn gets no duration), so the
     // live turn must move with it.
     steerOpensTurn: true,
+    // The activity clock is the one the live turn shows: paused on background
+    // work and resumed on the first model frame after a wake-up.
+    workedTime: 'hermit',
     steer: ({ text, images, uuid }) => {
       if (hardAborted || ended) return null;
       if (!input.push(buildUserMessage(text, images, sessionId, uuid, 'now'))) {

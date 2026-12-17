@@ -31,6 +31,7 @@ const SESSION_CANCEL = 'turn-fixture-0004';
 const SESSION_MANUAL = 'turn-fixture-0005';
 const SESSION_STRETCH = 'turn-fixture-0006';
 const SESSION_INFLATED = 'turn-fixture-0007';
+const SESSION_NOTIFY = 'turn-fixture-0008';
 
 function row(session: string, value: Record<string, unknown>): string {
   return JSON.stringify({
@@ -289,6 +290,40 @@ test('a native duration longer than the turn itself is not activity', () => {
   assert.equal(parsed.turns.length, 1);
   assert.equal(parsed.turns[0].durationMs, 10_000, 'only the foreground stretch is kept');
   assert.equal(parsed.turns[0].source, 'native');
+});
+
+test('a wake-up task notification with a new promptId stays in the original turn', () => {
+  // The CLI writes the wake-up row with a new promptId, but it is injected
+  // context, not a new user prompt: the UI turn keeps its original id so the
+  // live clock and the transcript continue the same turn.
+  const notification = '<task-notification>\n<task-id>t1</task-id>\n<status>completed</status>\n</task-notification>';
+  const notified = write(SESSION_NOTIFY, [
+    user(SESSION_NOTIFY, 'u1', T1, 'start', '2026-01-01T10:00:00.000Z', 'root-8'),
+    assistant(SESSION_NOTIFY, 'a1', 'msg_1', 'started a task', '2026-01-01T10:00:05.000Z', 'u1'),
+    row(SESSION_NOTIFY, {
+      type: 'user',
+      uuid: 'n1',
+      promptId: 'wake-prompt',
+      parentUuid: 'a1',
+      timestamp: '2026-01-01T10:05:00.000Z',
+      origin: { kind: 'task-notification' },
+      promptSource: 'system',
+      queueTranscriptOnly: true,
+      message: { role: 'user', content: notification },
+    }),
+    assistant(SESSION_NOTIFY, 'a2', 'msg_2', 'task finished', '2026-01-01T10:05:05.000Z', 'n1'),
+  ]);
+
+  const parsed = parseSessionFile(notified, SESSION_NOTIFY, true);
+  assert.equal(parsed.turns.length, 1, 'the wake-up must not open a second turn');
+  assert.equal(parsed.turns[0]?.id, 'u1');
+  assert.ok(!parsed.items.some((item) => item.kind === 'user' && item.text.includes('task-notification')));
+  const followUp = parsed.items.find(
+    (item) =>
+      item.kind === 'assistant' && item.blocks.some((block) => block.kind === 'text' && block.text === 'task finished'),
+  );
+  assert.ok(followUp, 'the wake-up answer is in the transcript');
+  assert.equal(followUp.kind === 'assistant' ? followUp.turnId : null, 'u1');
 });
 
 test('a stop marker cancels the turn instead of becoming a prompt', () => {

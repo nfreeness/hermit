@@ -38,7 +38,7 @@
 | Slash 命令 / 技能 | CLI 解析并执行；技能可能触发 CLI 自己的标题生成 | Composer 的命令面板与扩展页读同一份服务端清单，面板只列当前会话项目能执行的命令与技能（另加 Hermit 本机动作）；按原文发送，未知 `/xxx` 原样当文本、不报错；只有第一项技能交给 CLI 解析，其余 `/name` 保持文本；技能开头补标题。本机动作是否可用由能力位决定，不支持的发送被同一道检查拦下 | 一致 |
 | 文件 / 目录引用 | `@` 补全文件与目录；文件在 25k token 内内联内容，目录只给列表 | Composer 补全项目内文件与目录（空格分词 + 每段前缀匹配，Tab / 行尾箭头进入目录，面包屑回上级），插入 `@相对路径`；内容与目录列表交给 CLI 展开 | 一致；补全范围限于当前会话的项目 |
 | 计划模式 | CLI 计划模式与批准；批准菜单按会话是否用过 bypass 给目标 | 计划卡、批准卡；批准目标由服务端按 bypass 事实与设置禁用项计算，经 SDK 会话级 setMode 应用 | 一致；空计划只提供手动批准 |
-| 队列 / 插话 | CLI 的 steer / 排队；运行中排队或并入当前回合的消息并回当前回合，立即发送（`now`）切开当前请求、新消息成为新回合（新 `promptId`，旧回合不写 duration），上一回合结束后再发才开新回合 | 运行中 Enter 排队、`Ctrl+Enter` / `Cmd+Enter` 立即发送；暂停后插话开新回合；立即发送按运行时语义处理：Claude 切开当前回合并把 live 回合 id 与时钟移到新回合，Codex 的 `turn/steer` 并入当前回合；队列可编辑、暂停 | 一致 |
+| 队列 / 插话 | CLI 的 steer / 排队；运行中排队或并入当前回合的消息并回当前回合，立即发送（`now`）切开当前请求、新消息成为新回合（新 `promptId`，旧回合不写 duration），上一回合结束后再发才开新回合 | 运行中 Enter 排队、`Ctrl+Enter` / `Cmd+Enter` 立即发送；暂停后插话开新回合；立即发送按运行时语义处理：Claude 切开当前回合并把 live 回合 id 与时钟移到新回合（切前先结算并记录旧回合时长），Codex 的 `turn/steer` 并入当前回合；队列可编辑、暂停 | 一致 |
 | 后台任务 / 子代理 | SDK `task_*` 事件；后台工作可在回合结束后继续 | 合并 SDK 与 transcript 两份任务来源；右栏查看、逐个停止 | 一致，额外有工作台 |
 | 侧边提问 | `/btw` 是对会话的临时 resume，不落盘 | 底层保留；右栏不再提供新建入口，只有历史 sidechat tab | 有意偏离 |
 | 外部会话 | CLI / 其他客户端可以持有同一份 transcript | 只读识别 `busy` / `held`；真实 CLI 写 `sdk-ts` 时按控制终端识别为交互式 | 差异：只观察，不接管 |
@@ -47,13 +47,15 @@
 
 运行模型见 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-运行模型)，外部持有与计划折叠见 [CONVERSATION-INTEGRITY.md](CONVERSATION-INTEGRITY.md)。
 
-回合的起点与用时按 CLI 的口径：一个 run 可以包含多个回合，起点由服务端在回合开启时记录并随运行状态下发，不借用 run 的启动时间；拿不到起点时顶部不显示时长。用时是模型活动时长，与 `turn_duration` 一致——等后台任务时冻结，恢复后继续累计；完成时优先用 CLI 的原生时长，同一回合在 transcript 里分多段时相加，缺省用本回合的活动累计。唤醒行的原生时长可能含等待、甚至跨回合，累计超过该回合自身墙钟跨度时不采信。外部 CLI 没有 Hermit run，继续按 transcript 的回合起点计时。理由见 [决策](decisions/2026-11-27-turn-clock.md)。
+回合的展示契约跨运行时统一：同一套回合状态（工作中 / 等待中 / 已完成 / 已取消 / 已中断 / 失败）与同一个标题行；时长事实按运行时提供，不把某个运行时的墙钟算法强加给另一个。一个 run 可以包含多个回合，起点由服务端在回合开启时记录并随运行状态下发，不借用 run 的启动时间；拿不到起点时顶部不显示时长。Claude 的用时是 Hermit 活动时钟：暂停等后台任务时冻结；唤醒（任务通知）不恢复计时，首个模型流帧 `message_start`（或非 synthetic `assistant`）到来才恢复并上报 `assistant_started`，首帧前的唤醒准备与重试等待不计，首帧后活动段保持打开到再次暂停或结束，期间的重试计入。唤醒不切 UI 回合（带新 `promptId` 的 `<task-notification>` 行仍归原回合）；切回合（暂停后插话、`now` 立即发送、原生目标循环自动回合）前先结算并记录旧回合。Hermit 在 `turn_end` 或切回合时把最终 `workedMs` 记录到 Hermit 状态目录的 `turn-durations.json`（Claude 声明 `workedTime: 'hermit'`，Codex 声明 `workedTime: 'native'` 不写记录）；读侧 `getSession` 在解析缓存外按 `turn.id` 叠加记录，优先级 Hermit 记录 > 原生 `turn_duration` > 行跨度，返回新对象且不改 `TurnInfo.source` 枚举。这是有意的口径偏离：CLI 的 turn 墙钟/原生 `turn_duration` 会把唤醒等待与首帧前重试算进去，且不跨暂停合并；记录优先保证 live 与刷新/重启后的同一回合给出同一个数。外部 CLI / Desktop 会话和没有记录的旧会话仍按原生 `turn_duration`（同回合多段相加、超墙钟跨度不采信）优先、再回退 span。理由见 [决策](decisions/2026-11-27-turn-clock.md) 与 [决策](decisions/2026-12-17-turn-timing.md)。
+
+暂停中的回合标题行显示「等待后台任务」或「继续处理中」加冻结的已工作时长（`paused && aborted` 显示已取消/已中断加冻结时长），不再显示「已完成」或「工作中」；收到首个模型帧后从冻结值转回「工作中」续算，`run.aborted` 不压制后续输出。
 
 会话的权限模式由 Hermit 的 `app-state` 保存，作为服务端启动下一次运行、计算计划批准目标和刷新后恢复 UI 的唯一权威；transcript 里的 `permission-mode` / prompt 字段只在会话还没有 Hermit 记录时兜底。计划批准使用 SDK 的会话级 `setMode`，不写用户或项目 settings。CLI 的 `manual` 是 `default` 的别名，Hermit 内部仍用 `default`。
 
 **已知缺口**：外部 CLI 在已有会话里切换模式后，Hermit 不会实时把该变更对账回 `app-state`；在用户于 Hermit 再次切换之前，下一次 Hermit 运行会沿用自己保存的模式。外部 CLI 独占运行期间的模式显示也以 transcript 的最新解析为准，但不会覆盖已保存的选择。
 
-**已知缺口**：CLI 近期会话几乎不写 `turn_duration`。这类回合在运行结束、运行状态被清理后，digest 回退为 transcript 的回合跨度，等后台任务的时间会被算进去；运行中的状态行与 `turn_end` 仍按活动累计。刷新页面同样回到跨度口径。
+**已知缺口 / 退化路径**：CLI 近期会话经常不写 `turn_duration`。Hermit 驱动的 Claude 回合因为记录了 Hermit 的最终 `workedMs`，刷新/重启后仍与实时一致；但 Hermit 状态目录丢失、升级前没有记录的旧会话，或外部 CLI / Desktop 会话在无 `turn_duration` 时，digest 仍回退为 transcript 的回合跨度，等后台任务的时间会被算进去；这是接受的降级。Hermit 状态目录只写 `turn-durations.json`，不改写 `~/.claude` transcript。
 
 ## 3. 扩展、配置与观测
 
@@ -83,6 +85,7 @@ Codex 是第二个运行时，走 `codex app-server` 的 JSON-RPC，不解析 `c
 | 输入 / 技能 | `turn/start` / `turn/steer` 的 `input` 数组接受 `{ type: 'skill', name, path }`、`text`、`localImage`；没有 `@` 内联内容和会话引用 hook | 由 `Harness.input` 声明：`/` 沿用面板语法，技能可出现在任意位置、一条消息可带多个；命中的名字下发成结构化 skill item 并从文本里移除符号，未知名字保持文本。`$name` 是原生效别名，只对清单里的技能生效，`$HOME`、`$5` 等保持文本。`@path` 只传路径、不内联内容。会话引用以 `## Referenced sessions` 开头的上下文块并入用户文本，读回气泡时过滤，技能 item 还原成 `/name` | 一致 |
 | 读侧 | `~/.codex/sessions` 的 rollout JSONL；`session_index.jsonl` 记录 thread 名称 | 扫描、索引、搜索、未读与 Claude 同一份投影；原生名称覆盖首条提示词派生的标题；`.jsonl.zst` 与 `archived_sessions/` 里的 rollout 和未压缩文件一样扫描、索引与读取，超出读取窗口时同样保留头尾并标截断；详情读取同步解压，上限 64 MiB | 部分差异：解压后超过 64 MiB 的归档只能索引，详情不可打开 |
 | 外部回合 | `task_complete` 是 transcript 里的回合边界，运行时没有进程注册表 | 与 Claude 共用同一套 `ExternalTurnTracker`：按后端读 pulse，外部回合结束标未读并通知；等待与审批状态不追踪，所以没有「等待用户回复」的通知 | 部分差异：只跟踪回合结束 |
+| 回合计时 | 运行时在回合结束时上报 `duration_ms`（rollout 的 `task_complete` / `turn_aborted`）；`turn/steer` 并入当前回合；没有 Claude 式暂停 run 等后台任务再唤醒的回合 | 完成时长直接透传运行时 `duration_ms`（中止回合有原生值也照常转发），缺省回退 transcript 回合跨度；`steerOpensTurn: false` 合并插话；`workedTime: 'native'` 不写 Hermit 回合记录，也不被 Hermit 活动时钟覆盖。界面与 Claude 共用同一套回合状态和标题行契约 | 一致 |
 | 权限 | `approvalPolicy` 与 `sandbox` 是两个独立开关；没有分类器，也没有单独的「只免编辑审批」开关 | 只声明 `default` / `acceptEdits` / `plan` / `bypassPermissions` / `dontAsk` 五种。映射：`default` = `on-request` + `workspace-write`；`acceptEdits` = `never` + `workspace-write`（近似「编辑免问」，实际连命令审批一起关闭，只保留工作区沙箱）；`plan` = `on-request` + `read-only` + 计划协作模式；`bypassPermissions` = `never` + `danger-full-access`；`dontAsk` = `on-request` + `workspace-write`，运行时的请求一律转为拒绝，不弹卡。不提供 `auto`；旧版本存过 `auto` 的会话在启动时把它当作未记录，按默认或当次请求落到支持的模式，不因此报错，只有客户端显式请求不支持的模式才报 `permission_mode_unknown` | 部分差异：`acceptEdits` / `dontAsk` 是近似语义，没有 `auto` |
 | 计划模式 | `turn/start.collaborationMode` 的 `plan`，配只读沙箱；模式对 thread 有粘性，所以每回合都要显式声明目标模式。批准由客户端完成：`thread/prepareApprovedPlan { threadId, markdown }` 把已批准的计划转成下一回合的提示词 | 进入运行时的 plan 协作模式并显示计划内容；没有 Claude 的 `ExitPlanMode` 审批卡，也不伪造。声明 `planHandoff`：计划模式空闲时，若本回合有运行时的计划快照，就显示「计划待实施」卡（只认计划快照，不把助手散文当计划），批准后由客户端调用 `POST /api/sessions/:id/plan-approval`，服务端用 `thread/prepareApprovedPlan` 取回提示词，客户端再退出计划模式并把它作为普通 run 发送；发给运行时的 markdown 是运行时的计划原文，不重新编号（标题只用于展示，不算步骤）。服务端不自动切模式，也不声明 `planApproval`。离开计划就是切回目标模式，下一回合显式声明 | 部分差异：有计划内容与客户端批准卡，无 ExitPlanMode 卡 |
 | 推理档 | `reasoning_effort`；模型目录会列出自己接受的档位，可能有闭集外的名字（`none` / `minimal` / `ultra`） | 档位由模型的 `efforts` 声明决定，目录里有的档位都出现在选择器里，字符串按 token 规则原样发送，`max` 不再映射为 `xhigh`；旧客户端仍读 `supportedEffortLevels` / `supportsEffort`。Claude Code 的 SDK 边界仍只收 `low` / `medium` / `high` / `xhigh` / `max`，别的运行时的词汇不会混进去 | 一致 |

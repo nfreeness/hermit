@@ -34,6 +34,7 @@ import { attachmentById } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
 import { recordTaskInventory, settleTaskInventory } from '../state/task-inventory.js';
 import { recordTurn } from '../state/telemetry.js';
+import { recordTurnDuration } from '../state/turn-durations.js';
 import type { CapabilitiesPayload, ResolvedPrompt, RunHandle, SessionPromptBinding, StartRun } from './harness.js';
 import {
   buildPlanApprovalOptions,
@@ -1512,6 +1513,21 @@ export class RunManager {
   }
 
   /**
+   * Close the current activity segment and, when Hermit's activity clock owns
+   * this runtime, persist the turn's final worked time. Called at every turn
+   * boundary before the new turn (or the end) is announced, so a reader
+   * refreshed by that notification already sees the stored value.
+   */
+  private settleAndRecordTurn(entry: RunEntry, now: number, overrideMs?: number): number {
+    settleTurnClock(entry.clock, now);
+    const workedMs = overrideMs ?? entry.clock.activeMs;
+    if (entry.sessionId && entry.turnUuid && entry.handle.workedTime === 'hermit') {
+      recordTurnDuration(entry.sessionId, entry.turnUuid, workedMs);
+    }
+    return workedMs;
+  }
+
+  /**
    * Move the run's UI turn to the turn a steer landed in. A native goal loop
    * starts turns by itself; each one is a separate turn in the transcript, so
    * the live view adopts its runtime id (and restarts the clock) instead of
@@ -1525,11 +1541,13 @@ export class RunManager {
     // old turn id here would make the live clock span both turns while the
     // transcript splits them.
     if (wasPaused || entry.handle.steerOpensTurn === true) {
+      this.settleAndRecordTurn(entry, now);
       entry.turnUuid = turnId;
       beginTurnClock(entry.clock, now);
       return;
     }
     if (this.nativeGoalLoopActive(entry) && turnId !== entry.runtimeTurnId) {
+      this.settleAndRecordTurn(entry, now);
       entry.runtimeTurnId = turnId;
       entry.turnUuid = turnId;
       beginTurnClock(entry.clock, now);
@@ -2744,7 +2762,9 @@ export class RunManager {
         const nativeLoop = this.nativeGoalLoopActive(entry);
         if (nativeLoop && message.turnId && message.turnId !== entry.runtimeTurnId) {
           // A new automatic goal turn: give it its own UI turn and clock so
-          // the live view matches the transcript's turn boundaries.
+          // the live view matches the transcript's turn boundaries. Settle and
+          // record the turn being left before its id is gone.
+          this.settleAndRecordTurn(entry, now);
           entry.runtimeTurnId = message.turnId;
           entry.turnUuid = message.turnId;
           beginTurnClock(entry.clock, now);
@@ -2764,11 +2784,12 @@ export class RunManager {
         break;
       }
       case 'turn_end': {
-        settleTurnClock(entry.clock, Date.now());
+        const now = Date.now();
+        const workedMs = this.settleAndRecordTurn(entry, now, message.durationMs);
         // The CLI's own duration is per activity stretch, not wall clock. A
         // run that paused on background work gets the turn's banked activity
         // instead, so the finished line matches the live clock.
-        if (message.durationMs === undefined) message.durationMs = entry.clock.activeMs;
+        if (message.durationMs === undefined) message.durationMs = workedMs;
         entry.status = 'idle';
         entry.paused = false;
         entry.aborted = message.aborted === true;

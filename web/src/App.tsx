@@ -255,7 +255,7 @@ import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
 import { BackgroundTasksDock } from './components/BackgroundTasksDock';
 import { BackgroundSessionDock } from './components/BackgroundSessionDock';
-import { groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
+import { frozenTurnForRun, groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
 import { activityLabel } from './utils/tools';
 import { lastOpenQuestionId } from './utils/questions';
 import { useSocket } from './ws';
@@ -3608,10 +3608,9 @@ export default function App() {
         startedAt: known?.startedAt ?? liveStartedAt,
         endedAt: viewRun.ended ? (known?.endedAt ?? serverNowIso()) : (known?.endedAt ?? null),
         ...(known?.durationMs !== undefined ? { durationMs: known.durationMs } : {}),
-        // A paused turn shows its finished digest, not a live clock, so its
-        // banked activity is what the line reports. Waiting on background
-        // work is not working time.
-        ...(viewRun.paused && viewRun.turnActiveMs !== undefined ? { durationMs: viewRun.turnActiveMs } : {}),
+        // A paused turn has no finished duration: TurnView renders its frozen
+        // waiting/cancelled state from the run's banked `turnActiveMs` instead
+        // of faking a completed digest here.
         ...(viewRun.ended && viewRun.durationMs !== undefined ? { durationMs: viewRun.durationMs } : {}),
         ...(known?.aborted || ((viewRun.ended || viewRun.paused) && viewRun.aborted) ? { aborted: true } : {}),
         ...(known?.shutdown ? { shutdown: true } : {}),
@@ -4008,7 +4007,11 @@ export default function App() {
     () => (externalWaiting ? lastOpenQuestionId(items) : null),
     [externalWaiting, items],
   );
-  const turnLive = working || externalHeld;
+  // A paused run is still the live turn: its header shows the waiting (or
+  // cancelled/interrupted) state with the frozen activity, and resumes from
+  // that value when the first model frame arrives.
+  const frozen = useMemo(() => frozenTurnForRun(viewRun), [viewRun]);
+  const turnLive = running || externalHeld;
   // `sdk-ts` only says the Agent SDK started the writer; Hermit is one such
   // app among many, so anything we cannot name stays a generic external session.
   const externalLabel =
@@ -4028,7 +4031,7 @@ export default function App() {
   // so the transcript would show nothing while the model is thinking. Give
   // that gap its own status line; once rows arrive the turn owns it.
   const lastRenderedEntry = renderEntries[renderEntries.length - 1];
-  const showRunningIndicator = (working || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
+  const showRunningIndicator = (running || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
   const runningStartedAt = viewRun
     ? liveTurnStartedAt(viewRun.turnStartedAt)
     : (detail?.turns?.[detail.turns.length - 1]?.startedAt ?? null);
@@ -8966,7 +8969,7 @@ export default function App() {
                         timeline={timeline}
                         foldedReplies={displayPreferences.foldedReplies}
                         active={isLiveTurn}
-                        streaming={isLiveTurn && !externalOwner}
+                        streaming={working && !externalOwner}
                         activeSource={externalHeld ? externalSourceName : undefined}
                         externalWaiting={externalWaiting}
                         externalBusy={externalBusy}
@@ -8974,6 +8977,7 @@ export default function App() {
                         durationMs={turn?.durationMs}
                         turnActiveMs={isLiveTurn ? viewRun?.turnActiveMs : undefined}
                         turnActiveAt={isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined}
+                        frozen={isLiveTurn ? frozen : undefined}
                         aborted={turn?.aborted}
                         shutdown={turn?.shutdown}
                         messageId={entry.id}
@@ -9025,6 +9029,7 @@ export default function App() {
                     startedAt={runningStartedAt}
                     turnActiveMs={viewRun?.turnActiveMs}
                     turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
+                    frozen={frozen}
                     active
                     streaming={working}
                     activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}

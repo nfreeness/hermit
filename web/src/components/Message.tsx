@@ -21,7 +21,6 @@ import { Tip } from './ui/Tooltip';
 import { TipGroup, TipItem } from './ui/TooltipGroup';
 import { awaitsModelResponse, toolRowLabel } from '../utils/tools';
 import { processKindOfActivity, type TurnActivity } from '../utils/activity';
-import { formatDuration } from '../utils/duration';
 import { formatMessageTime } from '../utils/time';
 import { useServerClock } from '../state/serverClock';
 import {
@@ -40,8 +39,9 @@ import {
   toolRowKey,
   useTurnViewStore,
 } from '../state/turnView';
-import { sameTurnParts } from '../utils/turns';
+import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn } from '../utils/turns';
 import {
+  processGroupLive,
   summarizeProcess,
   type ExternalLiveState,
   type ProcessEntry,
@@ -374,24 +374,6 @@ export const MessageItem = memo(function MessageItem({
     </div>
   );
 });
-
-function workedDuration(items: Extract<Item, { kind: 'assistant' }>[], durationMs?: number, startedAt?: string | null) {
-  if (typeof durationMs === 'number' && durationMs > 0) return durationMs;
-  const stamps = items
-    .map((item) => (item.timestamp ? Date.parse(item.timestamp) : Number.NaN))
-    .filter((value) => Number.isFinite(value));
-  if (stamps.length === 0) return 0;
-  const end = Math.max(...stamps);
-  const start = startedAt ? Date.parse(startedAt) : Math.min(...stamps);
-  if (!Number.isFinite(start) || end <= start) return 0;
-  return end - start;
-}
-
-/** Sub-second work reads as `1s`, never as a blank label. */
-function formatWorked(ms: number): string {
-  if (!Number.isFinite(ms) || ms <= 0) return '';
-  return formatDuration(Math.max(1000, ms));
-}
 
 type FocusPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };
 
@@ -1094,6 +1076,7 @@ function TurnViewImpl({
   startedAt,
   turnActiveMs,
   turnActiveAt,
+  frozen,
   active = false,
   streaming = false,
   timeline = 'standard',
@@ -1132,6 +1115,12 @@ function TurnViewImpl({
   turnActiveMs?: number;
   /** When the open segment resumed; absent while the run waits on tasks. */
   turnActiveAt?: number;
+  /**
+   * A paused live run: its waiting label (or cancelled/interrupted state) and
+   * the frozen activity banked at the pause. Takes over the header before the
+   * working state; ignored once the turn ends.
+   */
+  frozen?: FrozenTurn;
   /** The run is streaming right now (this is the last turn). */
   active?: boolean;
   /**
@@ -1205,7 +1194,12 @@ function TurnViewImpl({
   /** The next user message after this turn; locks an answered wrap-up. */
   followUpText?: string | null;
 } & MessagePreviewHandlers) {
-  useLocale();
+  // The locale provider activates the catalog in an effect after its context
+  // update, so the first render with the new locale still reads the old
+  // catalog. Subscribing to Lingui's context repaints this turn once activation
+  // lands, and the status header (computed fresh each render) follows the new
+  // language without waiting for an unrelated props or server update.
+  useLingui();
   useServerClock();
   const items = useMemo(() => parts.flatMap((part) => (part.kind === 'items' ? part.items : [])), [parts]);
   const nodes = useMemo(
@@ -1384,7 +1378,7 @@ function TurnViewImpl({
           .filter((value) => Number.isFinite(value)),
       );
   const startNumber = Number.isFinite(startedMs) ? startedMs : null;
-  const workedMs = workedDuration(items, durationMs, startedAt);
+  const header = turnHeaderStatus({ active, frozen, aborted, shutdown, durationMs, items, startedAt });
   // A live stream reports the gap directly. A terminal's transcript only holds
   // finished rows, so its summary's `busy` flag is what makes the same gap
   // readable there: the turn is being worked on and no call is in flight.
@@ -1392,6 +1386,9 @@ function TurnViewImpl({
     () => (streaming || externalBusy) && awaitsModelResponse(items),
     [streaming, externalBusy, items],
   );
+  // A paused run's turn stays open (header, fold control) but the model is
+  // not working: process groups read as settled while `frozen` is set.
+  const modelWorking = active && !frozen;
   // An external writer's live phase. Its transcript only holds finished rows,
   // so `busy` plus "no call in flight" is what makes the gap readable.
   const externalReplying = active && externalBusy && !externalWaiting && awaitingModel;
@@ -1399,20 +1396,9 @@ function TurnViewImpl({
     active && externalWaiting ? 'waiting' : externalReplying ? 'replying' : undefined;
   // The top row is the turn's clock and fold control, not a phase readout: it
   // switches once, when the turn ends. The phase stays in the group header and
-  // in the session list, so a step change never rewrites this line.
-  const runningLabel = t`工作中`;
-  const workedLabel = formatWorked(workedMs);
-  const digestText = aborted
-    ? workedLabel
-      ? t`已取消 ${workedLabel}`
-      : t`已取消`
-    : shutdown
-      ? workedLabel
-        ? t`已中断 ${workedLabel}`
-        : t`已中断`
-      : workedLabel
-        ? t`已完成 ${workedLabel}`
-        : t`已完成`;
+  // in the session list, so a step change never rewrites this line. A paused
+  // live turn shows its waiting/cancelled state and frozen time instead.
+  const digestText = header.kind === 'digest' ? header.text : '';
   // A shutdown turn with no process rows still needs its completion line; the
   // finish is the only visible fact it has. Every other turn earns its digest
   // by having something to fold or a live activity to show; a plain reply,
@@ -1503,10 +1489,16 @@ function TurnViewImpl({
         // while the call was pending — the transcript's result folds into the
         // same row, so no later item replaces it. Only the turn the session is
         // working on shows live state.
-        const hasRunning = active && group.nodes.some((node) => node.kind === 'tool' && node.block.running);
+        const hasRunning = modelWorking && group.nodes.some((node) => node.kind === 'tool' && node.block.running);
         // The turn's tail owns the live header even between two calls; a running
-        // call elsewhere in the turn keeps its own group live.
-        const live = active && (hasRunning || index === lastVisibleGroupIndex);
+        // call elsewhere in the turn keeps its own group live. A paused turn
+        // keeps its outline and fold control but not a live process summary.
+        const live = processGroupLive({
+          active,
+          frozen: Boolean(frozen),
+          hasRunning,
+          isTail: index === lastVisibleGroupIndex,
+        });
         // Standard opens only the live group while the turn runs: a group the
         // turn has moved past folds as the next one starts, so a long turn
         // stays one open body high. Detailed opens them all; concise none.
@@ -1516,7 +1508,7 @@ function TurnViewImpl({
           <TurnSegment
             key={group.key}
             choiceKey={group.key}
-            holdRows={active && policy.liveGroupBodiesOnly}
+            holdRows={modelWorking && policy.liveGroupBodiesOnly}
             nodes={group.nodes}
             live={live}
             animate={streaming || externalReplying}
@@ -1582,6 +1574,8 @@ function TurnViewImpl({
     },
     [
       active,
+      frozen,
+      modelWorking,
       lastVisibleGroupIndex,
       streaming,
       externalReplying,
@@ -1646,16 +1640,31 @@ function TurnViewImpl({
                       <QuestionIcon size={13} className="focus-waiting" />
                     </span>
                   )}
-                  <span className="turn-running-label" role="status" aria-live="polite">
-                    {runningLabel}
-                  </span>
-                  <Elapsed
-                    active
-                    startMs={startNumber}
-                    activeMs={turnActiveMs}
-                    activeAt={turnActiveAt}
-                    fallbackMs={0}
-                  />
+                  {header.kind === 'frozen-waiting' ? (
+                    <>
+                      <span className="turn-running-label" role="status" aria-live="polite">
+                        {header.label}
+                      </span>
+                      {header.workedText && <span className="message-worked">{header.workedText}</span>}
+                    </>
+                  ) : header.kind === 'frozen-cancelled' ? (
+                    <span className="turn-running-label" role="status" aria-live="polite">
+                      {header.text}
+                    </span>
+                  ) : (
+                    <>
+                      <span className="turn-running-label" role="status" aria-live="polite">
+                        {header.kind === 'working' ? header.label : ''}
+                      </span>
+                      <Elapsed
+                        active
+                        startMs={startNumber}
+                        activeMs={turnActiveMs}
+                        activeAt={turnActiveAt}
+                        fallbackMs={0}
+                      />
+                    </>
+                  )}
                   {activeSource && <span className="turn-running-source">{t`由 ${activeSource} 发起`}</span>}
                   {canToggle && (
                     <span className="turn-running-caret" aria-hidden>

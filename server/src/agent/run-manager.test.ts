@@ -26,6 +26,7 @@ const { readGoalIncremental } = await import('../claude/parser.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { getSessionState, recordSessionOrigin, setSessionModeState } = await import('../state/app-state.js');
+const { readTurnDurations } = await import('../state/turn-durations.js');
 const { STATE_FILE, withFileLock } = await import('../config.js');
 const { registerHarness } = await import('./registry.js');
 const promptStore = new PromptStore();
@@ -116,7 +117,7 @@ test('a restored queue without effort falls back to the session values', () => {
  * callers that really mean "end this run" (queue replacement, session delete,
  * shutdown) may use the hard path.
  */
-function seededRun() {
+function seededRun(options: { onSessionChanged?: (ids: string[]) => void } = {}) {
   const calls: string[] = [];
   const broadcasts: Array<Record<string, unknown>> = [];
   const handle = {
@@ -128,6 +129,7 @@ function seededRun() {
     // The default fixture stands in for Claude Code: a `now` steer cuts the
     // running request and the CLI records it as a new prompt turn.
     steerOpensTurn: true,
+    workedTime: 'hermit' as const,
     tasks: {
       snapshot: () => [],
       refresh: async () => [],
@@ -144,7 +146,7 @@ function seededRun() {
     {
       broadcast: (message: Record<string, unknown>) => broadcasts.push(message),
       notifySessionsChanged: () => {},
-      onSessionChanged: () => {},
+      onSessionChanged: options.onSessionChanged ?? (() => {}),
     } as never,
     noHarness,
     promptStore,
@@ -1132,6 +1134,203 @@ test('a pause banks the turn clock and turn_end reports the banked activity', ()
   assert.equal((entry as { durationMs?: number }).durationMs, (end as { durationMs?: number }).durationMs);
 });
 
+test('turn_end records Hermit worked time before a reader is notified', () => {
+  const sessionId = 'record-end-session';
+  const seen: Array<number | undefined> = [];
+  const { manager, entry } = seededRun({
+    onSessionChanged: (ids) => {
+      if (!ids.includes(sessionId)) return;
+      seen.push(readTurnDurations(sessionId)['turn-1']);
+    },
+  });
+  const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+  entry.sessionId = sessionId;
+  entry.turnUuid = 'turn-1';
+  entry.clock = startTurnClock(Date.now() - 5_000);
+
+  const end = { type: 'turn_end', runId: 'run-1' };
+  track(entry, end);
+
+  const durationMs = (end as { durationMs?: number }).durationMs;
+  assert.ok(durationMs !== undefined && durationMs >= 5_000);
+  assert.deepEqual(seen, [durationMs], 'the record is already stored when onSessionChanged fires');
+  assert.equal(readTurnDurations(sessionId)['turn-1'], durationMs);
+});
+
+test('turn_end records a runner-provided duration verbatim when native time is used', () => {
+  const { manager, entry } = seededRun();
+  const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+  entry.sessionId = 'record-native-duration-session';
+  entry.turnUuid = 'turn-native';
+  entry.clock = startTurnClock(Date.now() - 5_000);
+
+  const end = { type: 'turn_end', runId: 'run-1', durationMs: 1_234 };
+  track(entry, end);
+
+  assert.equal((end as { durationMs?: number }).durationMs, 1_234);
+  assert.equal(readTurnDurations('record-native-duration-session')['turn-native'], 1_234);
+});
+
+test('a now steer records the old turn before starting the new clock', async () => {
+  const sessionId = 'record-steer-session';
+  const { manager, entry } = seededRun();
+  entry.sessionId = sessionId;
+  entry.turnUuid = 'turn-old';
+  entry.clock = startTurnClock(Date.now() - 5_000);
+
+  const result = await manager.interject({
+    clientId: 'msg-record-1',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'next',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(entry.turnUuid, 'new-turn');
+  const recorded = readTurnDurations(sessionId);
+  assert.ok((recorded['turn-old'] ?? 0) >= 5_000, 'the cut turn keeps its settled worked time');
+  assert.equal(recorded['new-turn'], undefined, 'the new turn is not recorded until it settles');
+});
+
+test('a message into a paused run records the paused turn at its frozen value', async () => {
+  const sessionId = 'record-paused-steer-session';
+  const { manager, entry } = seededRun();
+  entry.sessionId = sessionId;
+  entry.turnUuid = 'turn-paused';
+  entry.paused = true;
+  entry.clock = { turnStartedAt: new Date(Date.now() - 10_000).toISOString(), activeMs: 4_000, activeSince: null };
+
+  const result = await manager.interject({
+    clientId: 'msg-record-2',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'next',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(readTurnDurations(sessionId)['turn-paused'], 4_000);
+  assert.equal(entry.turnUuid, 'new-turn');
+  assert.equal(entry.clock.activeMs, 0);
+});
+
+test('an automatic native goal turn records the old turn before moving the clock', () => {
+  declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES, 'native', true);
+  try {
+    const { manager, entry, goals } = goalFixture();
+    const sessionId = 'record-goal-session';
+    entry.sessionId = sessionId;
+    goals.set(sessionId, { condition: '目标', active: true });
+    entry.turnUuid = 'turn-goal-1';
+    (entry as unknown as { runtimeTurnId?: string }).runtimeTurnId = 'turn-goal-1';
+    entry.clock = startTurnClock(Date.now() - 4_000);
+    const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+
+    const started = {
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'item-goal-2',
+      timestamp: null,
+      turnId: 'turn-goal-2',
+    };
+    track(entry, started);
+
+    assert.equal(entry.turnUuid, 'turn-goal-2');
+    assert.equal((started as { turnActiveMs?: number }).turnActiveMs, 0, 'the new turn starts from zero');
+    const recorded = readTurnDurations(sessionId);
+    assert.ok((recorded['turn-goal-1'] ?? 0) >= 4_000, 'the previous automatic turn is recorded');
+    assert.equal(recorded['turn-goal-2'], undefined);
+  } finally {
+    declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES, undefined, true);
+  }
+});
+
+test('a wake-up does not resume the clock until the first model frame arrives', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const sessionId = 'record-wake-session';
+  const { manager, entry } = seededRun();
+  entry.sessionId = sessionId;
+  entry.turnUuid = 'turn-wake';
+  entry.clock = startTurnClock(Date.now());
+  const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+
+  t.mock.timers.tick(5_000);
+  const pause = { type: 'turn_pause', runId: 'run-1', sessionId: 'session-1', backgroundTasks: 1 };
+  track(entry, pause);
+  assert.equal((pause as { turnActiveMs?: number }).turnActiveMs, 5_000);
+
+  // Wake-up was queued (task notification, CLI preparing/retrying); no model
+  // frame yet, so this stretch is not working time.
+  t.mock.timers.tick(10_000);
+  const wake = { type: 'assistant_started', runId: 'run-1', itemId: 'item-wake', timestamp: null };
+  track(entry, wake);
+  assert.equal((wake as { turnActiveMs?: number }).turnActiveMs, 5_000, 'the frozen bank does not grow while waiting');
+
+  // Once the first frame is in, the segment stays open through retries until
+  // the turn pauses again or ends.
+  t.mock.timers.tick(3_000);
+  const end = { type: 'turn_end', runId: 'run-1' };
+  track(entry, end);
+  assert.equal((end as { durationMs?: number }).durationMs, 8_000);
+  assert.equal(readTurnDurations(sessionId)['turn-wake'], 8_000);
+});
+
+test('a native-time runtime keeps its own duration and writes no Hermit record', () => {
+  const sessionId = 'record-codex-session';
+  const { manager, entry } = codexActive();
+  (entry as unknown as { sessionId: string }).sessionId = sessionId;
+  entry.turnUuid = 'turn-codex';
+  entry.clock = startTurnClock(Date.now() - 5_000);
+  const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+
+  const end = { type: 'turn_end', runId: 'run-1', durationMs: 2_345 };
+  track(entry, end);
+
+  assert.equal((end as { durationMs?: number }).durationMs, 2_345, 'the runtime duration is not replaced');
+  assert.deepEqual(readTurnDurations(sessionId), {});
+});
+
+test('a failed duration write does not escape turn_end', () => {
+  const file = path.join(stateDir, 'turn-durations.json');
+  const backup = fs.existsSync(file) ? fs.readFileSync(file) : null;
+  fs.rmSync(file, { recursive: true, force: true });
+  fs.mkdirSync(file);
+  try {
+    const sessionId = 'record-readonly-session';
+    const { manager, entry } = seededRun();
+    entry.sessionId = sessionId;
+    entry.turnUuid = 'turn-readonly';
+    entry.clock = startTurnClock(Date.now() - 2_000);
+    const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+    const end = { type: 'turn_end', runId: 'run-1' };
+    assert.doesNotThrow(() => track(entry, end));
+    assert.ok((end as { durationMs?: number }).durationMs! >= 2_000);
+    assert.deepEqual(readTurnDurations(sessionId), {});
+  } finally {
+    fs.rmSync(file, { recursive: true, force: true });
+    if (backup) fs.writeFileSync(file, backup);
+  }
+});
+
+test('prototype-named session and turn ids do not interrupt turn_end', () => {
+  for (const key of ['toString', 'constructor', 'valueOf', 'hasOwnProperty']) {
+    const { manager, entry } = seededRun();
+    entry.sessionId = key;
+    entry.turnUuid = key;
+    entry.clock = startTurnClock(Date.now() - 2_000);
+    const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
+    const end = { type: 'turn_end', runId: 'run-1' };
+    assert.doesNotThrow(() => track(entry, end), `turn_end with prototype key ${key}`);
+    assert.ok((end as { durationMs?: number }).durationMs! >= 2_000, `duration for key ${key}`);
+    assert.deepEqual(readTurnDurations(key), {});
+  }
+});
+
 type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
 
 function boundaryManager(backend: 'claude-code' | 'codex') {
@@ -1716,7 +1915,11 @@ function codexActive() {
           paused: boolean;
           turnUuid: string;
           clock: { turnStartedAt: string; activeMs: number; activeSince: number | null };
-          handle: { steer: (input: unknown) => string | null | Promise<string | null>; steerOpensTurn?: boolean };
+          handle: {
+            steer: (input: unknown) => string | null | Promise<string | null>;
+            steerOpensTurn?: boolean;
+            workedTime?: 'hermit' | 'native';
+          };
         }
       >;
     }
@@ -1724,6 +1927,8 @@ function codexActive() {
   entry.backend = 'codex';
   // Codex's turn/steer folds the message into the running turn.
   entry.handle.steerOpensTurn = false;
+  // Codex reports its own turn duration; Hermit records nothing for it.
+  entry.handle.workedTime = 'native';
   return { ...fixture, entry };
 }
 

@@ -182,3 +182,10 @@ for (const runtime of AGENT_BACKENDS) {
     }
   });
 }
+
+test('codex keeps the native duration reported by the runtime', () => {
+  const turn = FIXTURES.codex.turns.find((candidate) => candidate.id === FIXTURES.codex.clientTurnId);
+  assert.ok(turn);
+  assert.equal(turn.durationMs, 2_000);
+  assert.equal(turn.source, 'native');
+});

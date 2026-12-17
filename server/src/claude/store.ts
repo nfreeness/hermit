@@ -20,6 +20,7 @@ import { getSnapshot } from '../read-model/model.js';
 import { backendOfSession } from '../agent/registry.js';
 import { projectIdFor, projectPathFromId } from './project-id.js';
 import { CLAUDE_READ_MODEL } from './read-model-profile.js';
+import { readTurnDurations } from '../state/turn-durations.js';
 
 /**
  * The public transcript surface. Parsing lives in `parser.ts`, the projection
@@ -50,10 +51,25 @@ export function getSession(id: string): SessionDetail | null {
     // session is a null result, not a 400 or an unhandled rejection.
     return null;
   }
+  // Hermit's recorded worked time is the live clock's final value. Overlay it
+  // here, outside the parser cache: the transcript file has not changed, so
+  // the cached turn objects stay untouched and a record written after the
+  // last parse is still visible on the next read. For a Hermit-driven Claude
+  // turn the record beats both the CLI's `turn_duration` and the row span; a
+  // turn without a record (external or older sessions) keeps what the parser
+  // derived.
+  const recorded = readTurnDurations(id);
+  const turns =
+    Object.keys(recorded).length > 0
+      ? parsed.turns.map((turn) => {
+          const workedMs = Object.hasOwn(recorded, turn.id) ? recorded[turn.id] : undefined;
+          return workedMs === undefined ? turn : { ...turn, durationMs: workedMs };
+        })
+      : parsed.turns;
   return {
     summary: parsed.summary,
     items: parsed.items,
-    turns: parsed.turns,
+    turns,
     ...(parsed.branches.length > 0 ? { branches: parsed.branches } : {}),
     ...(parsed.tasks ? { tasks: parsed.tasks } : {}),
     ...(parsed.historyTruncated ? { historyTruncated: true } : {}),

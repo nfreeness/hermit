@@ -1,6 +1,135 @@
 import type { Item } from '@hermit/protocol';
+import { t } from '@lingui/core/macro';
+import { formatDuration } from './duration.ts';
+import { waitingActivityLabel } from './tools.ts';
 
 type AssistantItem = Extract<Item, { kind: 'assistant' }>;
+
+type StampedItem = { timestamp?: string | null };
+
+/**
+ * Working time shown for a finished turn: an explicit duration (native
+ * `turn_duration`, a Hermit record, or the run's final value) wins; without
+ * one the turn falls back to the span between its rows.
+ */
+export function workedDuration(items: readonly StampedItem[], durationMs?: number, startedAt?: string | null): number {
+  if (typeof durationMs === 'number' && durationMs > 0) return durationMs;
+  const stamps = items
+    .map((item) => (item.timestamp ? Date.parse(item.timestamp) : Number.NaN))
+    .filter((value) => Number.isFinite(value));
+  if (stamps.length === 0) return 0;
+  const end = Math.max(...stamps);
+  const start = startedAt ? Date.parse(startedAt) : Math.min(...stamps);
+  if (!Number.isFinite(start) || end <= start) return 0;
+  return end - start;
+}
+
+/** Sub-second work reads as `1s`, never as a blank label. */
+export function formatWorked(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '';
+  return formatDuration(Math.max(1000, ms));
+}
+
+/**
+ * The paused state of a live turn. `workedMs` is the run's banked activity at
+ * the pause, never derived from transcript timestamps: while waiting, the
+ * turn has no finished digest to fall back to.
+ */
+export interface FrozenTurn {
+  /**
+   * Live background tasks at the pause, or none; `turnHeaderStatus` turns it
+   * into the localized waiting label at render time, so a locale switch
+   * repaints the header instead of keeping the label from the pause.
+   */
+  backgroundTasks?: number;
+  /** Working time the turn had banked when it paused. */
+  workedMs: number;
+  /** The pause came from a stop; show cancelled/interrupted, not the wait label. */
+  aborted: boolean;
+}
+
+export interface FrozenTurnSource {
+  paused: boolean;
+  ended: boolean;
+  aborted: boolean;
+  backgroundTasks?: number;
+  turnActiveMs?: number;
+}
+
+/** Build TurnView's frozen input for a paused, still-open Hermit run. */
+export function frozenTurnForRun(run: FrozenTurnSource | null | undefined): FrozenTurn | undefined {
+  if (!run || run.ended || !run.paused) return undefined;
+  return {
+    backgroundTasks: run.backgroundTasks,
+    workedMs: run.turnActiveMs ?? 0,
+    aborted: run.aborted === true,
+  };
+}
+
+export interface TurnHeaderInput {
+  /** The turn is live (working or paused); false means it has ended. */
+  active: boolean;
+  frozen?: FrozenTurn;
+  aborted?: boolean;
+  shutdown?: boolean;
+  durationMs?: number;
+  items: readonly StampedItem[];
+  startedAt?: string | null;
+}
+
+export type TurnHeaderStatus =
+  | { kind: 'working'; label: string }
+  | { kind: 'frozen-waiting'; label: string; workedMs: number; workedLabel: string; workedText: string }
+  | { kind: 'frozen-cancelled'; text: string; workedMs: number }
+  | { kind: 'digest'; text: string; workedMs: number };
+
+function finishedText(aborted: boolean, shutdown: boolean, workedMs: number): string {
+  const workedLabel = formatWorked(workedMs);
+  return aborted
+    ? workedLabel
+      ? t`已取消 ${workedLabel}`
+      : t`已取消`
+    : shutdown
+      ? workedLabel
+        ? t`已中断 ${workedLabel}`
+        : t`已中断`
+      : workedLabel
+        ? t`已完成 ${workedLabel}`
+        : t`已完成`;
+}
+
+/**
+ * One header line for every turn state, in priority order: an ended turn
+ * always wins (paused input is ignored), then a paused live turn (waiting or
+ * cancelled with its frozen value), then working. A paused turn never reads
+ * as completed or working; a wake-up drops `frozen` and returns to working
+ * from the same banked value.
+ */
+export function turnHeaderStatus(input: TurnHeaderInput): TurnHeaderStatus {
+  const { active, frozen, aborted = false, shutdown = false, durationMs, items, startedAt } = input;
+  if (!active) {
+    const workedMs = workedDuration(items, durationMs, startedAt);
+    return { kind: 'digest', text: finishedText(aborted, shutdown, workedMs), workedMs };
+  }
+  if (frozen) {
+    if (frozen.aborted) {
+      return {
+        kind: 'frozen-cancelled',
+        text: finishedText(true, shutdown, frozen.workedMs),
+        workedMs: frozen.workedMs,
+      };
+    }
+    const workedLabel = formatWorked(frozen.workedMs);
+    return {
+      kind: 'frozen-waiting',
+      label: waitingActivityLabel(frozen.backgroundTasks),
+      workedMs: frozen.workedMs,
+      workedLabel,
+      workedText: workedLabel ? t`已工作 ${workedLabel}` : '',
+    };
+  }
+  return { kind: 'working', label: t`工作中` };
+}
 
 type TurnPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };
 

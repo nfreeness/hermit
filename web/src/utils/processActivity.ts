@@ -215,6 +215,23 @@ function closedTitle(ranked: readonly { activity: ProcessActivity; count: number
 }
 
 /**
+ * Whether a process group renders as live (its running summary, automatic
+ * open and held rows). The turn staying open is not enough: a paused run keeps
+ * its header and fold control, but the model is not working, so its groups
+ * read as settled. External writers held on a prompt have no frozen input and
+ * stay on their own `externalState` branch.
+ */
+export function processGroupLive(args: {
+  active: boolean;
+  frozen: boolean;
+  hasRunning: boolean;
+  isTail: boolean;
+}): boolean {
+  if (!args.active || args.frozen) return false;
+  return args.hasRunning || args.isTail;
+}
+
+/**
  * The header of one run of process rows. A live group names what is happening
  * now (and, at the levels that ask for it, the exact target); a closed group
  * names the kinds of work it did, in the past tense and without counts.

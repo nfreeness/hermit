@@ -1678,6 +1678,9 @@ export function startCodexRun(options: RunOptions): RunHandle {
     // turn id); only a goal loop's gap starts a turn, which the manager
     // already adopts.
     steerOpensTurn: false,
+    // The runtime reports each turn's `duration_ms`; Hermit does not keep a
+    // second activity clock for Codex and records no Hermit duration.
+    workedTime: 'native',
     steer,
     setPermissionMode: async (next) => {
       const nextPolicy = policyForMode(next);

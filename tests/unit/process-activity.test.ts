@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { summarizeProcess, type ProcessEntry } from '../../web/src/utils/processActivity.ts';
+import { processGroupLive, summarizeProcess, type ProcessEntry } from '../../web/src/utils/processActivity.ts';
 import { toolCategory } from '../../web/src/utils/tools.ts';
 
 const bash = (description: string, running = false): ProcessEntry => ({
@@ -276,4 +276,24 @@ test('a Hermit run keeps the waiting-for-the-model wording', () => {
 test('the external live state does not affect a closed group', () => {
   const summary = summarizeProcess([bash('跑测试')], false, false, true, 'replying');
   assert.equal(summary.title, '执行了命令');
+});
+
+test('a paused turn keeps its process group settled, never “正在思考”', () => {
+  const thinkingOnly: ProcessEntry[] = [{ kind: 'thinking', text: '先看调用方' }];
+  const pausedTail = processGroupLive({ active: true, frozen: true, hasRunning: false, isTail: true });
+  assert.equal(pausedTail, false);
+  const pausedSummary = summarizeProcess(thinkingOnly, pausedTail, true);
+  assert.equal(pausedSummary.activity, 'thinking');
+  assert.equal(pausedSummary.icon, 'group');
+  assert.equal(pausedSummary.title, '已完成分析');
+  assert.ok(!pausedSummary.title.includes('正在思考'));
+
+  const pausedRunning = processGroupLive({ active: true, frozen: true, hasRunning: true, isTail: true });
+  assert.equal(pausedRunning, false);
+  assert.equal(summarizeProcess([bash('跑测试', true)], pausedRunning, true).title, '执行了命令');
+
+  // Working turns and external held turns (no frozen input) stay live.
+  assert.equal(processGroupLive({ active: true, frozen: false, hasRunning: false, isTail: true }), true);
+  assert.equal(processGroupLive({ active: true, frozen: false, hasRunning: false, isTail: false }), false);
+  assert.equal(summarizeProcess(thinkingOnly, true, true).title, '正在思考');
 });

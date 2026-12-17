@@ -3,6 +3,15 @@
 // on the zh-CN source strings: tagged templates interpolate their values and
 // descriptor messages return the source text. Browser and production builds
 // still go through @lingui/babel-plugin-lingui-macro via Vite.
+//
+// A test that simulates a catalog switch may set `globalThis.__linguiTestTranslate`
+// to a `(message) => string` hook; unset (the default), every label stays on
+// the source text.
+function translate(message) {
+  const hook = globalThis.__linguiTestTranslate;
+  return typeof hook === 'function' ? hook(message) : message;
+}
+
 export function t(strings, ...values) {
   if (strings && typeof strings === 'object' && Array.isArray(strings.raw)) {
     let out = '';
@@ -10,10 +19,10 @@ export function t(strings, ...values) {
       out += strings[index];
       if (index < values.length) out += String(values[index] ?? '');
     }
-    return out;
+    return translate(out);
   }
-  if (typeof strings === 'string') return strings;
-  return strings?.message ?? '';
+  if (typeof strings === 'string') return translate(strings);
+  return translate(strings?.message ?? '');
 }
 
 export const msg = t;

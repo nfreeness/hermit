@@ -4254,7 +4254,7 @@ msgstr "展开所有分组"
 msgid "展开辅助侧栏"
 msgstr "展开辅助侧栏"
 
-#: src/components/Message.tsx
+#: src/utils/turns.ts
 msgid "工作中"
 msgstr "工作中"
 
@@ -4308,7 +4308,7 @@ msgstr "工具输出上限"
 msgid "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
 msgstr "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
 
-#: src/components/Message.tsx
+#: src/utils/turns.ts
 msgid "已中断"
 msgstr "已中断"
 
@@ -4316,7 +4316,7 @@ msgstr "已中断"
 msgid "已中断 · 结果未知"
 msgstr "已中断 · 结果未知"
 
-#: src/components/Message.tsx
+#: src/utils/turns.ts
 msgid "已中断 {workedLabel}"
 msgstr "已中断 {workedLabel}"
 
@@ -4400,12 +4400,12 @@ msgstr "已卸载"
 
 #: src/App.tsx
 #: src/components/extensions/shared.tsx
-#: src/components/Message.tsx
 #: src/components/QuestionReview.tsx
+#: src/utils/turns.ts
 msgid "已取消"
 msgstr "已取消"
 
-#: src/components/Message.tsx
+#: src/utils/turns.ts
 msgid "已取消 {workedLabel}"
 msgstr "已取消 {workedLabel}"
 
@@ -4487,12 +4487,12 @@ msgstr "已失效"
 msgid "已存在"
 msgstr "已存在"
 
-#: src/components/Message.tsx
 #: src/utils/status.ts
+#: src/utils/turns.ts
 msgid "已完成"
 msgstr "已完成"
 
-#: src/components/Message.tsx
+#: src/utils/turns.ts
 msgid "已完成 {workedLabel}"
 msgstr "已完成 {workedLabel}"
 
@@ -4511,6 +4511,10 @@ msgstr "已导出 Markdown"
 #: src/App.tsx
 msgid "已将项目合并到“{targetName}”"
 msgstr "已将项目合并到“{targetName}”"
+
+#: src/utils/turns.ts
+msgid "已工作 {workedLabel}"
+msgstr "已工作 {workedLabel}"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "已废弃"
@@ -8035,7 +8039,6 @@ msgstr "等待你处理"
 msgid "等待你的操作"
 msgstr "等待你的操作"
 
-#: src/state/runs.ts
 #: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "等待后台任务"
@@ -8246,7 +8249,6 @@ msgstr "结束后台任务后可继续，或分叉一份。"
 msgid "继续"
 msgstr "继续"
 
-#: src/state/runs.ts
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "继续处理中"

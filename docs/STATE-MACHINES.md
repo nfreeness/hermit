@@ -33,13 +33,26 @@
 
 模型：`RunLifecycle.tla`、`PendingSnapshot.tla`。
 
+### 1.1 回合时钟与用时记录
+
+`TurnClock`（`agent/turn-clock.ts`）是 UI 回合的活动时钟：`turnStartedAt`、已结算的 `activeMs` 与当前活动段起点 `activeSince`。`RunEntry.clock` 属于当前 UI 回合（`turnUuid`，Claude 下等于用户消息 uuid / `TurnInfo.id`）。
+
+- 开始/切换回合：`beginTurnClock` 重置起点与累计（`start()` 起始回合、`adoptSteerTurn` 的暂停后插话或 Claude `now` 立即发送、原生目标循环的自动回合）。切回合前先 `settleAndRecordTurn` 结算旧时钟并记录旧回合，再换 id 开新时钟。
+- 暂停：`turn_pause` 结算活动段（`activeMs` 增加、`activeSince = null`）并置 `paused`；此时不记录最终值，回合仍可能被唤醒续算。
+- 恢复：`user_item` 或 `assistant_started` 调 `resumeTurnClock`；唤醒义务（`wake.enter`）与 task-notification 不恢复，唤醒后到首个模型帧（`message_start` 或非 synthetic `assistant` → `assistant_started`）之间的等待不计入；首帧之后活动段保持打开，直到下一次暂停或 `turn_end`（含期间的重试）。
+- 结束/切回合记录：`settleAndRecordTurn(entry, now, overrideMs?)` 结算时钟；仅 `RunHandle.workedTime === 'hermit'`（Claude）时把最终值写入 `turn-durations.json`（按 `sessionId → turnUuid → workedMs`）：`turn_end` 用 `message.durationMs ?? clock.activeMs`，切回合点用结算后的 `clock.activeMs`。写入发生在 `onSessionChanged` / 广播之前；`workedTime === 'native'`（Codex）不写记录，继续透传运行时 `duration_ms`。写失败静默忽略，只读目录不抛。
+- 布局与清理：每会话保留最近 200 个回合、全局最多 500 个会话、180 天过期（按会话最近更新时间），写入时清理；旧值与过期会话在读取时也忽略。
+- 读侧叠加：`claude/store.ts` 的 `getSession` 在 `parseSessionFile` 缓存外按 `turn.id` 叠加记录，返回新 turn 对象、不改缓存对象与 `TurnInfo.source` 枚举；优先级 Hermit 记录 > 原生 `turn_duration` > 行时间戳跨度。无记录（外部会话、旧会话）保持原生 > 跨度；记录文件损坏、缺失或写失败退化到原生/跨度。
+- 唤醒不切 UI 回合：带新 `promptId` 的 `<task-notification>` 行是注入上下文，parser 不 `enterUserTurn`，仍归原回合（`turnId` 不变）。
+- Web 显示契约：回合标题行状态优先级 `ended`（已完成/已取消/已中断/失败，时长用 `workedDuration`：显式 durationMs > 行跨度）> `paused`（`paused && aborted` 显示已取消/已中断 + 冻结 `turnActiveMs`；`paused && !aborted` 显示 `等待后台任务`/`继续处理中` + `已工作` 冻结时长；两者都不走 `workedDuration` 回退）> `working`（`工作中` + 活动时钟跳动）。暂停期间 `turnLive` 仍为真，沿用现有折叠控件；`turnsById` 不再为暂停伪造已完成 `durationMs`。收到 `assistant_started` 后 `paused` 清除，转回 `工作中` 并从冻结值续算，旧 `run.aborted` 不压制后续模型输出。
+
 ## 2. 队列
 
 每个会话（或草稿 runId）一条 `QueueEntry`：`items[]` + `paused`。
 
 - 入队：`interject(mode='queue')`、运行中发送排队、队列编辑/删除。
 - 派出：`dispatchNext()` 只在无活动 run、无编辑门、外部写入者未持有、无侧边提问、队列未暂停时取队首启动。
-- `queueSendNow`：有活动 run 时走 `steer`，回合归属按运行时语义：Claude 的 `now` 切开当前请求并开新回合（live 回合 id 与时钟切到新回合）；Codex 的 `turn/steer` 并入当前回合。无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
+- `queueSendNow`：有活动 run 时走 `steer`，回合归属按运行时语义：Claude 的 `now` 切开当前请求并开新回合（live 回合 id 与时钟切到新回合，切前先结算并记录旧回合的 `workedMs`）；Codex 的 `turn/steer` 并入当前回合。无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
 - `turn_end` 后由定时器派出；侧边提问结束时 Hub 调 `flushIdleExternalQueues()` 补派。
 
 不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位。
@@ -109,7 +122,7 @@
 - 流：SDK `query` 的 `for await` 驱动；`turn_end` 只发一次。
 - 软停 `interrupt()`：发中断并等 CLI 结果；`INTERRUPT_TIMEOUT_MS` 后 `hardAbort`。
 - 硬停 `abort()`：关闭输入和进程；后台任务随进程消失。
-- 暂停：回复结束但还有后台任务 → `turn_pause`；任务清空后进入唤醒义务。
+- 暂停：回复结束但还有后台任务 → `turn_pause`，活动时钟冻结；任务清空后进入唤醒义务（`task_notification` / `wake.enter` 只登记义务，不恢复时钟）。首个 `message_start` 或非 synthetic `assistant` 帧才 `beginTurn` 并 `assistant_started` 恢复活动段；之后到再次 pause 或 `turn_end` 的时长（含期间的重试）计入。`waitedOnBackground` 的 `turn_end` 不带原生 `durationMs`，由 `RunManager` 用活动累计并在结束时记录。
 - `WakeObligation`：`owed` / 等待锚点 / `progress`；`WAKE_HARD_LIMIT_MS` 内没有唤醒回合就按失败收尾。
 - 后台任务簿：run 结束后若有活任务，`taskOwners` 保留 entry 作为 inventory keeper，直到任务结束或清理上限。
 

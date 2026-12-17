@@ -401,6 +401,15 @@ export function latestStep(items: Item[]): string | null {
   return null;
 }
 
+/**
+ * What a paused run is waiting on: live background tasks, or the wake-up turn
+ * the CLI owes after their notification settled. Shared by the session list's
+ * live step and the paused turn's header so both use the same words.
+ */
+export function waitingActivityLabel(backgroundTasks: number | undefined): string {
+  return (backgroundTasks ?? 0) > 0 ? t`等待后台任务` : t`继续处理中`;
+}
+
 /** The second-line label for a step the server derived from a transcript. */
 export function activityLabel(activity: SessionActivity): string | null {
   if (activity.kind === 'tool') {

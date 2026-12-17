@@ -205,6 +205,16 @@ export interface RunHandle {
    * `turn/steer`); the manager then keeps the current turn id and clock.
    */
   steerOpensTurn?: boolean;
+  /**
+   * Which clock owns this run's finished worked time. `'hermit'` means the
+   * manager's activity clock is authoritative (it pauses on background work,
+   * and a wake-up resumes on the first model frame), so the settled value is
+   * recorded per UI turn and outranks the transcript's own duration/span.
+   * `'native'` means the runtime reports its own turn duration (Codex's
+   * `duration_ms`); the manager lets that pass through and records nothing.
+   * Absent behaves like `'native'`.
+   */
+  workedTime?: 'hermit' | 'native';
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   setModel: (model?: string) => Promise<void>;
   /**

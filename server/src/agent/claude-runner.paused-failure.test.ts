@@ -239,6 +239,39 @@ test('the short settle timer reports the failure when a task disappears without 
   assert.equal(end.error, '任务被丢弃前的失败');
 });
 
+test('a paused run resumes on the first model frame, not on the task notification', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+  await flush();
+
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_pause'));
+  assert.ok(!record.emitted.some((msg) => msg.type === 'assistant_started'));
+
+  // The background task settles and queues a wake-up turn; the CLI has not
+  // produced a model frame yet (preparing/retrying), so the run stays paused.
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+  await flush();
+  t.mock.timers.tick(10_000);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'assistant_started'));
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+
+  // The first model stream frame resumes the turn under the same UI turn.
+  pushFrames([{ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-wake' } } }]);
+  await flush();
+  const started = record.emitted.find((msg) => msg.type === 'assistant_started');
+  assert.ok(started);
+  assert.equal(started.turnId, 'turn-1', 'the wake-up continues the same UI turn');
+
+  // Time after the first frame (including retries before the result) stays in
+  // the open activity segment; the runner leaves the clock to the manager.
+  pushFrames([successResult({ duration_ms: 11_000, num_turns: 1 })]);
+  await flush();
+  const end = await record.turnEnd;
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_end'));
+  assert.ok(!('durationMs' in end), 'a turn that waited on background work reports no native duration');
+});
+
 test('a stopped task notification settles the pause instead of owing a wake-up turn', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const { emitted, turnEnd } = run(

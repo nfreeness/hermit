@@ -56,6 +56,7 @@
 | `processes.json` | server 启动的 run 与终端进程面包屑 |
 | `update-state.json` | 上次展示过更新内容的版本基线 |
 | `telemetry.json` | 费用/耗时/用量汇总 |
+| `turn-durations.json` | Hermit 驱动的 Claude 回合最终 workedMs（按会话与回合；每会话最近 200 回合、全局 500 会话、180 天过期；可丢弃，丢失后退化到 transcript 原生时长或跨度） |
 | `pricing.json` | 用户覆盖的模型价格 |
 | `costs/ledger.sqlite` | 费用事实与 rollup（可丢弃重建；WAL 模式，`-wal` / `-shm` 同目录） |
 | `read-model.json` | 会话列表与搜索投影（可丢弃重建；旧的 `search-index.json` 不再读写） |

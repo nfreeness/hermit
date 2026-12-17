@@ -106,6 +106,7 @@ const { startCodexRun } = await import('./runner.js');
 interface RunEvent {
   type: string;
   aborted?: boolean;
+  durationMs?: number;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -145,13 +146,14 @@ test('a hard abort waits for the runtime turn before releasing the slot', async 
 
   fake.sink?.onNotification?.('turn/completed', {
     threadId: 'thread-1',
-    turn: { id: 'turn-1', status: 'interrupted' },
+    turn: { id: 'turn-1', status: 'interrupted', duration_ms: 9_876 },
   });
   await sleep(50);
 
   const ends = events.filter((event) => event.type === 'turn_end');
   assert.equal(ends.length, 1);
   assert.equal(ends[0]?.aborted, true);
+  assert.equal(ends[0]?.durationMs, 9_876, 'an interrupted turn still forwards the runtime duration');
   assert.equal(fake.endTurns, 1);
   assert.equal(fake.claimed, false);
   assert.equal(fake.closed, false);
