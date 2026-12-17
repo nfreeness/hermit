@@ -2,7 +2,7 @@
 
 ## 1. 环境
 
-- Node.js 22.19+（Node 24 / 26 已验证）
+- Node.js 24.24+（与 Electron 内置 Node 对齐；Node 26.13+ 已验证）
 - pnpm
 - Claude Code CLI 已安装并登录（终端里 `claude` 能直接用）
 - macOS / Linux；Windows 的 PTY 支持未验证

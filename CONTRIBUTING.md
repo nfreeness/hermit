@@ -17,7 +17,7 @@ Hermit 是 Claude Code 的任务工作台。浏览器、桌面壳和手机 App �
 
 ## 环境
 
-- Node.js 22.19+（仓库根目录的 `.node-version` 是 CI 使用的版本）
+- Node.js 24.24+（仓库根目录的 `.node-version` 是 CI 使用的版本，与 Electron 内置 Node 对齐；CI 另跑 Node 26 兼容任务）
 - pnpm 10（`packageManager` 字段固定了版本，Corepack 会自动选择）
 - 已安装并登录 Claude Code CLI，终端里 `claude` 能直接运行
 - macOS 或 Linux；Windows 的 PTY 支持尚未验证
