@@ -136,3 +136,17 @@ test('without a default row the remembered level stays unvalidated', () => {
   const preferences: Preferences = { lastSelection: { codex: { model: null, effort: 'low' } } };
   assert.deepEqual(resolveDraftSelection(preferences, 'codex', explicitOnly), { model: null, effort: null });
 });
+
+test('a remembered bare model id keeps the offered window variant', () => {
+  const windowed: ModelInfo[] = [
+    { value: 'default', displayName: 'Default' },
+    { value: 'vendor/model[1m]', displayName: 'model', efforts: [{ id: 'high' }] },
+  ];
+  const preferences: Preferences = {
+    lastSelection: { 'claude-code': { model: 'vendor/model', effort: 'high' } },
+  };
+  assert.deepEqual(resolveDraftSelection(preferences, 'claude-code', windowed), {
+    model: 'vendor/model[1m]',
+    effort: 'high',
+  });
+});

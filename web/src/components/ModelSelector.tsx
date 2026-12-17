@@ -17,6 +17,7 @@ import {
   modelDefaultEffort,
 } from '../utils/effort';
 import { modelSubtitle } from '../utils/model-description';
+import { findModel } from '../utils/model-match';
 import { builtinPromptChoices } from '../utils/prompts';
 import { backendName, backendOf } from '../utils/backend';
 import { visibleBackendTabs } from '../utils/backend-tabs';
@@ -201,13 +202,10 @@ export function ModelSelector({
     return () => cancelAnimationFrame(frame);
   }, [open, view]);
 
-  const selected = models.find((model) => model.value === value);
+  const selected = findModel(models, value);
+  const nonDefaultModels = models.filter((model) => !isDefaultModelEntry(model));
   const effectiveModel = effective
-    ? models.find(
-        (model) =>
-          !isDefaultModelEntry(model) &&
-          (model.value === effective || model.resolvedModel === effective || model.displayName === effective),
-      )
+    ? (findModel(nonDefaultModels, effective) ?? nonDefaultModels.find((model) => model.displayName === effective))
     : undefined;
   // Claude Code's `default` entry says the same thing as Hermit's no-override
   // row. Show it once, with the CLI's own wording, so a stock subscription
@@ -314,7 +312,7 @@ export function ModelSelector({
     onChange(next);
     // The panel stays open; the footer must switch now. A level the new model
     // does not declare snaps to its own default, then to no override.
-    const info = next === DEFAULT_MODEL_VALUE ? defaultEntry : models.find((model) => model.value === next);
+    const info = next === DEFAULT_MODEL_VALUE ? defaultEntry : findModel(models, next);
     const control = effortControl(info ?? null);
     const reported =
       control.kind === 'single' ||

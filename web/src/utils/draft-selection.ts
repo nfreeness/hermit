@@ -1,5 +1,6 @@
 import type { AgentBackend, ModelInfo, Preferences } from '@hermit/protocol';
 import { effortControl, isDefaultModelEntry, modelDefaultEffort } from './effort.js';
+import { findModel } from './model-match.js';
 
 interface BackendAvailability {
   backend: AgentBackend;
@@ -24,8 +25,7 @@ export function resolveDraftBackend(
 
 /** The first model still offered, or none when the remembered one disappeared. */
 function validModel(candidate: string | null | undefined, models: readonly ModelInfo[]): string | null {
-  if (candidate && models.some((model) => model.value === candidate)) return candidate;
-  return null;
+  return findModel(models, candidate)?.value ?? null;
 }
 
 /**
@@ -51,7 +51,7 @@ export function resolveDraftSelection(
   // No explicit model means the runtime's own default, whose catalog row
   // declares the levels the picker shows. Validate the remembered level
   // against that row instead of treating the absent model as unreported.
-  const modelInfo = model ? models.find((info) => info.value === model) : models.find(isDefaultModelEntry);
+  const modelInfo = model ? findModel(models, model) : models.find(isDefaultModelEntry);
   const preferred = selection?.effort ?? null;
   const { kind, levels } = effortControl(modelInfo ?? null);
   const reported = kind === 'single' || kind === 'segments' || kind === 'slider' || kind === 'select';
