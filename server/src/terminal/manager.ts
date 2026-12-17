@@ -72,6 +72,14 @@ function clampSize(value: unknown, fallback: number): number {
 // iTerm, Kitty, WezTerm, tmux, etc.
 const HOST_ENV_RE = /^(VSCODE_|TERM_PROGRAM|TERM_SESSION_ID|ITERM_|KITTY_|WEZTERM_|TMUX|STY$)/;
 
+// A packaged app launched from Finder inherits launchd's bare environment,
+// which has no locale. Under the C locale tools treat UTF-8 as single bytes:
+// pagers escape CJK bytes and wrap mid-character, and line editors misplace
+// the cursor. Keep a UTF-8 locale chosen by the user; otherwise give the shell
+// one so CJK output and input stay intact.
+const FALLBACK_LOCALE = 'en_US.UTF-8';
+const UTF8_LOCALE_RE = /utf-?8/i;
+
 export function buildEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   // A shell opened here belongs to the user, not to whatever session started
@@ -79,6 +87,13 @@ export function buildEnv(): Record<string, string> {
   for (const [key, value] of Object.entries(childProcessEnv(process.env))) {
     if (HOST_ENV_RE.test(key)) continue;
     env[key] = value;
+  }
+  // POSIX locale precedence: LC_ALL > LC_CTYPE > LANG.
+  const locale = env.LC_ALL || env.LC_CTYPE || env.LANG || '';
+  if (!UTF8_LOCALE_RE.test(locale)) {
+    delete env.LC_ALL;
+    delete env.LC_CTYPE;
+    env.LANG = FALLBACK_LOCALE;
   }
   env.TERM = 'xterm-256color';
   env.COLORTERM = 'truecolor';

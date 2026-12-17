@@ -92,6 +92,7 @@ app
 ### WebSocket `/ws/term`
 
 - 独立通道，消息是终端创建/attach/输入/resize/detach/terminate 与输出/退出。
+- shell 的 locale 始终是 UTF-8：沿用启动环境里已有的 UTF-8 locale（`LC_ALL` > `LC_CTYPE` > `LANG`），缺失或不是 UTF-8（如从 Finder 启动时 launchd 不给 `LANG`）时回退 `en_US.UTF-8`，避免分页器等程序在 C locale 下把中文按字节拆开或转义成乱码。
 - **终端归创建它的窗口所有**：owner 是 `(deviceId, viewId)`，`viewId` 由页面放在 `sessionStorage` 并随 `/ws/term?view=` 传入。`hello`、`terminal_list`、`terminal_created` / `terminal_removed` / `terminal_exit` 只发给同 owner 的连接，其他窗口既看不到也 attach 不了。
 - 关闭 tab 即 `terminal_terminate`，shell 立即回收；每个面板（底部 / 右侧工作台）独立，关掉某面板最后一个 tab 只收起该面板，再次打开按用户的开面板动作新建一个终端。手机没有底部终端，只在工作台里开终端。socket 断开时该 view 有短暂重连宽限（`HERMIT_TERMINAL_OWNER_GRACE_MS`，默认 30s），刷新可在宽限内 attach 回原 PTY，宽限到期回收该 view 的全部终端。
 - **tab 按会话、按面板保存**：每个会话有自己的终端 tab（标题、cwd、顺序、所属面板），底部与右侧各自记录当前 tab。列表只存在本窗口的 `sessionStorage`：刷新保留；新窗口、应用重启不恢复面板开关与 tab，和面板本身一样。`?focus=1` 的新窗口清掉克隆的 `sessionStorage`，只显示对话，并生成新的 viewId，因此不会和源窗口共享终端 owner。应用重启后 PTY 随 server 退出，不靠本地记录重建。切换会话不杀 shell：原会话的 PTY 继续在后台运行，切回时重新 attach 并回放环形缓冲。工具列表的终端卡和 `⌃\`` 在工作台打开 tab，`⌘J` 和终端行「…」菜单始终是底部面板。

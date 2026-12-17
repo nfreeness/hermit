@@ -58,6 +58,42 @@ test('a shell environment strips Hermit knobs and host terminal identity', () =>
   }
 });
 
+test('a shell environment falls back to a UTF-8 locale when none is set', () => {
+  const saved = { ...process.env };
+  try {
+    delete process.env.LANG;
+    delete process.env.LC_ALL;
+    delete process.env.LC_CTYPE;
+    assert.equal(buildEnv().LANG, 'en_US.UTF-8');
+
+    // A non-UTF-8 locale (the C locale from launchd) is replaced.
+    process.env.LANG = 'C';
+    assert.equal(buildEnv().LANG, 'en_US.UTF-8');
+
+    // A UTF-8 locale from the launching shell is kept as chosen.
+    process.env.LANG = 'zh_CN.UTF-8';
+    assert.equal(buildEnv().LANG, 'zh_CN.UTF-8');
+
+    // LC_CTYPE overrides LANG, so a non-UTF-8 LC_CTYPE must be cleared too.
+    process.env.LC_CTYPE = 'C';
+    const replaced = buildEnv();
+    assert.equal(replaced.LANG, 'en_US.UTF-8');
+    assert.equal(replaced.LC_CTYPE, undefined);
+
+    // LC_ALL wins over both; a UTF-8 LC_ALL keeps the inherited values intact.
+    process.env.LC_ALL = 'en_SG.UTF-8';
+    process.env.LANG = 'C';
+    const kept = buildEnv();
+    assert.equal(kept.LC_ALL, 'en_SG.UTF-8');
+    assert.equal(kept.LANG, 'C');
+  } finally {
+    for (const key of Object.keys(process.env)) {
+      if (!(key in saved)) delete process.env[key];
+    }
+    Object.assign(process.env, saved);
+  }
+});
+
 const workDir = mkdtempSync(path.join(tmpdir(), 'hermit-terminal-cwd-'));
 const canPty = process.platform === 'darwin' || process.platform === 'linux';
 
