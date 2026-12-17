@@ -68,7 +68,7 @@ jobs:
           fi
 
   verify:
-    name: verify (${{ matrix.os }})
+    name: verify (${{ matrix.os }}${{ matrix.node && format(' · node {0}', matrix.node) || '' }})
     needs: scope
     # 单 spec 调试不需要重复跑 verify；定时任务只跑 main-full 与 flake-watch。
     if: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.spec) }}
@@ -78,7 +78,17 @@ jobs:
       fail-fast: false
       matrix:
         # 主平台是 macOS；Ubuntu 覆盖 Linux 与 node-pty 的编译路径。
-        os: [ubuntu-latest, macos-latest]
+        # 最低运行时跟随 .node-version（与 Electron 内置 Node 对齐），
+        # 额外在 Ubuntu 上验证当前 Node 26 兼容。必须用 include 显式列出：
+        # 若同时有 os 列表，include 会合并进已有组合，导致丢失 base 的
+        # `verify (ubuntu-latest)` 必需检查名。
+        include:
+          - os: ubuntu-latest
+            node: ''
+          - os: macos-latest
+            node: ''
+          - os: ubuntu-latest
+            node: '26.15.0'
     steps:
       - uses: actions/checkout@v7
 
@@ -87,8 +97,15 @@ jobs:
           run_install: false
 
       - uses: actions/setup-node@v7
+        if: ${{ !matrix.node }}
         with:
           node-version-file: .node-version
+          cache: pnpm
+
+      - uses: actions/setup-node@v7
+        if: ${{ matrix.node }}
+        with:
+          node-version: ${{ matrix.node }}
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile

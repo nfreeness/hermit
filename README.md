@@ -49,7 +49,7 @@ pnpm dev            # server :8788 + Vite :5173 + 桌面窗口
 
 **3 · 新建会话，选运行时。** 选 Claude Code 或 Codex，开始第一轮。每个运行时的权限、计划、编译、slash 命令按它自己的语义工作。
 
-环境：Node.js 22.19+（Node 24 / 26 已验证）、pnpm、至少一个已接入的运行时（Claude Code CLI 或 Codex），并在终端里能直接使用。生产构建用 `pnpm start`（默认 http://localhost:8787，令牌在 `~/.hermit-ai/token`）。
+环境：Node.js 24.24+（与 Electron 内置 Node 对齐；Node 26.13+ 已验证）、pnpm、至少一个已接入的运行时（Claude Code CLI 或 Codex），并在终端里能直接使用。生产构建用 `pnpm start`（默认 http://localhost:8787，令牌在 `~/.hermit-ai/token`）。
 
 原生手机壳：`pnpm app:android:install`（Android）、`pnpm app:ios`（iOS）；它们加载 server 的 Web UI，只补扫码、令牌、返回、系统栏等浏览器做不了的部分。实现与桥契约见 [手机 App](docs/MOBILE-APP.md)。
 

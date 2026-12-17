@@ -16,8 +16,8 @@ updates:
         update-types:
           - minor
           - patch
-    # @types/node 的 major 跟随 Node 运行时主版本；最低支持 Node 22.19，
-    # 升到 26 会允许使用 Node 22 不存在的 API。等提升最低版本再放开。
+    # @types/node 的 major 跟随 Node 运行时主版本；最低支持 Node 24.24，
+    # 升到 26 会允许使用 Node 24 不存在的 API。等最低版本升到 26 再放开。
     ignore:
       - dependency-name: "@types/node"
         update-types:
