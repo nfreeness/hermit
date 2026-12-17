@@ -1036,17 +1036,15 @@ export class RunManager {
           const now = Date.now();
           this.runLog(active).info('turn_start', { source: 'steer' });
           if (goalDispatch) this.commitGoalDispatch(goalDispatch, active);
-          // A message sent while the model is working joins the running turn:
-          // the CLI keeps its promptId, and so does the live view. Only a run
-          // paused on background work starts a turn of its own. A native goal
-          // loop is the other exception: the turn the steer landed in is a
-          // transcript turn of its own.
+          // Whether this opens a turn of its own is the runtime's call: a
+          // paused run starts one, and so does a steer that cuts the running
+          // request (Claude's `now`); a runtime that folds the message into
+          // the current turn keeps its turn id and open activity segment.
           this.adoptSteerTurn(active, turnId, wasPaused, now);
           // The transcript row for this message carries the uuid we minted, so
           // the live bubble and the row it becomes are the same item. The clock
-          // is read at this instant, not from the bank: a steer into a working
-          // turn leaves its activity segment open, and sending only the bank
-          // would make the client restart the timer at zero. A native goal
+          // is read after the adopt so a new turn starts at zero while a
+          // folded steer still carries its open segment. A native goal
           // condition has no row but is still the prompt the user sent, so it
           // keeps its bubble; only goal controls are not echoed.
           if (!this.isNativeGoalControlCommand(active.backend, input.text)) {
@@ -1521,7 +1519,12 @@ export class RunManager {
    * into the turn already on screen keeps that turn.
    */
   private adoptSteerTurn(entry: RunEntry, turnId: string, wasPaused: boolean, now: number): void {
-    if (wasPaused) {
+    // A paused run starts a new turn, and so does a runtime whose steer cuts
+    // the running request into its own turn (Claude Code's `now` prompt: the
+    // CLI changes `promptId` and gives the new turn no duration). Keeping the
+    // old turn id here would make the live clock span both turns while the
+    // transcript splits them.
+    if (wasPaused || entry.handle.steerOpensTurn === true) {
       entry.turnUuid = turnId;
       beginTurnClock(entry.clock, now);
       return;
@@ -1916,16 +1919,17 @@ export class RunManager {
         const now = Date.now();
         this.runLog(active).info('turn_start', { source: 'queued-now' });
         if (goalDispatch) this.commitGoalDispatch(goalDispatch, active);
-        // A paused run has finished its reply, so this message opens the
-        // next turn; a working run keeps the turn it is on. A goal loop's
-        // automatic turns are separate turns, so their ids are adopted.
+        // Whether this opens a turn of its own is the runtime's call: a
+        // paused run starts one, and so does a steer that cuts the running
+        // request (Claude's `now`); a runtime that folds the message into
+        // the current turn keeps its turn id and open activity segment.
         this.adoptSteerTurn(active, turnId, wasPaused, now);
         this.emit(active, {
           type: 'user_item',
           runId: active.runId,
           turnStartedAt: active.clock.turnStartedAt,
-          // Read at this instant: a steer into a working turn keeps its
-          // activity segment open, so the bank alone would lose the segment.
+          // Read after the adopt: a new turn starts at zero, a folded steer
+          // still carries its open segment.
           turnActiveMs: activeMsAt(active.clock, now),
           item: {
             kind: 'user',

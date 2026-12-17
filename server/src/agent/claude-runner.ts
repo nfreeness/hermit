@@ -855,6 +855,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     forceClose,
     interrupt,
     tasks: taskSource,
+    // A `now` prompt cuts the running request and the CLI records it as a new
+    // prompt turn (`promptId` changes, the old turn gets no duration), so the
+    // live turn must move with it.
+    steerOpensTurn: true,
     steer: ({ text, images, uuid }) => {
       if (hardAborted || ended) return null;
       if (!input.push(buildUserMessage(text, images, sessionId, uuid, 'now'))) {

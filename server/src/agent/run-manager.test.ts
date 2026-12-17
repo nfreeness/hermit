@@ -125,6 +125,9 @@ function seededRun() {
     abort: () => calls.push('abort'),
     interrupt: () => calls.push('interrupt'),
     steer: () => 'new-turn',
+    // The default fixture stands in for Claude Code: a `now` steer cuts the
+    // running request and the CLI records it as a new prompt turn.
+    steerOpensTurn: true,
     tasks: {
       snapshot: () => [],
       refresh: async () => [],
@@ -1045,7 +1048,7 @@ test('a message after a paused turn opens a new turn with its own clock', async 
   assert.equal(userItem?.turnActiveMs, 0);
 });
 
-test('a message while the turn is working keeps its turn and clock', async () => {
+test('a Claude now steer cuts the working turn into a new turn with its own clock', async () => {
   const { manager, broadcasts, entry } = seededRun();
   entry.clock = startTurnClock(Date.now() - 5_000);
   const previous = entry.clock.turnStartedAt;
@@ -1061,17 +1064,40 @@ test('a message while the turn is working keeps its turn and clock', async () =>
   });
 
   assert.equal(result.ok, true);
-  assert.equal(entry.turnUuid, 'turn-1', 'the CLI keeps the running turn');
+  assert.equal(entry.turnUuid, 'new-turn', 'the CLI records a new prompt turn');
+  assert.notEqual(entry.clock.turnStartedAt, previous, 'the new turn starts now');
+  const userItem = broadcasts.find((message) => message.type === 'user_item');
+  assert.ok(userItem);
+  assert.equal((userItem.item as { turnId?: string }).turnId, 'new-turn');
+  assert.equal(userItem?.turnStartedAt, entry.clock.turnStartedAt);
+  assert.equal(userItem?.turnActiveMs, 0, 'the new turn does not inherit the previous segment');
+});
+
+test('a Codex steer while the turn is working keeps its turn and clock', async () => {
+  const { manager, broadcasts, entry } = codexActive();
+  entry.handle.steerOpensTurn = false;
+  entry.clock = startTurnClock(Date.now() - 5_000);
+  const previous = entry.clock.turnStartedAt;
+
+  const result = await manager.interject({
+    clientId: 'msg-2',
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: 'also check the tests',
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+
+  assert.equal(result.ok, true);
+  assert.equal(entry.turnUuid, 'turn-1', 'turn/steer folds into the running turn');
   assert.equal(entry.clock.turnStartedAt, previous);
   const userItem = broadcasts.find((message) => message.type === 'user_item');
   assert.ok(userItem);
   assert.equal((userItem.item as { turnId?: string }).turnId, 'turn-1');
   // The segment is still open, so the value sent with the message must include
   // it; the bank alone would make the client restart its clock at zero.
-  assert.ok(
-    (userItem?.turnActiveMs as number) >= 5_000,
-    'a steer into a working turn carries the open segment, not the empty bank',
-  );
+  assert.ok((userItem?.turnActiveMs as number) >= 5_000, 'a folded steer carries the open segment, not the empty bank');
 });
 
 test('a pause banks the turn clock and turn_end reports the banked activity', () => {
@@ -1688,12 +1714,16 @@ function codexActive() {
         {
           backend?: string;
           paused: boolean;
-          handle: { steer: (input: unknown) => string | null | Promise<string | null> };
+          turnUuid: string;
+          clock: { turnStartedAt: string; activeMs: number; activeSince: number | null };
+          handle: { steer: (input: unknown) => string | null | Promise<string | null>; steerOpensTurn?: boolean };
         }
       >;
     }
   ).runs.get('run-1')!;
   entry.backend = 'codex';
+  // Codex's turn/steer folds the message into the running turn.
+  entry.handle.steerOpensTurn = false;
   return { ...fixture, entry };
 }
 

@@ -1674,6 +1674,10 @@ export function startCodexRun(options: RunOptions): RunHandle {
     editApplied: () => editApplied,
     interrupt,
     tasks: taskSource,
+    // `turn/steer` injects into the running turn (the runtime keeps the same
+    // turn id); only a goal loop's gap starts a turn, which the manager
+    // already adopts.
+    steerOpensTurn: false,
     steer,
     setPermissionMode: async (next) => {
       const nextPolicy = policyForMode(next);

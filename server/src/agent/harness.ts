@@ -182,14 +182,15 @@ export interface RunHandle {
    */
   tasks?: BackgroundTaskSource;
   /**
-   * Send a message while a turn is running: the in-flight request is cut and
-   * this message opens a new turn of its own in the same process, so the
-   * handle moves its turn id before the next assistant event.
+   * Send a message while a turn is running. Returns the turn id the message
+   * landed in, or null once the stream is closed or the runtime refused the
+   * steer. A promise lets a harness that answers over the wire finish
+   * delivering before the manager shows the message and acks the client; a
+   * synchronous harness returns its id.
    *
-   * Returns the turn id the message landed in, or null once the stream is
-   * closed or the runtime refused the steer. A promise lets a harness that
-   * answers over the wire finish delivering before the manager shows the
-   * message and acks the client; a synchronous harness returns its id.
+   * Whether the message starts a turn of its own or joins the running one is
+   * the runtime's own semantics; `steerOpensTurn` declares it so the manager
+   * moves its turn id and clock to match what the transcript will record.
    */
   steer: (input: {
     text: string;
@@ -197,6 +198,13 @@ export interface RunHandle {
     uuid: string;
     parts?: InputPart[];
   }) => string | null | Promise<string | null>;
+  /**
+   * True when `steer` cuts the running request and opens a new turn in the
+   * transcript (Claude Code's priority `now` prompt). False or absent when
+   * the runtime folds the message into the running turn (Codex's
+   * `turn/steer`); the manager then keeps the current turn id and clock.
+   */
+  steerOpensTurn?: boolean;
   setPermissionMode: (mode: PermissionMode) => Promise<void>;
   setModel: (model?: string) => Promise<void>;
   /**
