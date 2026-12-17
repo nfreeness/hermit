@@ -51,9 +51,11 @@ function useElapsed(setAt: number | undefined, active: boolean, usedMs: number |
  * The four activity states are deliberately not collapsed into a boolean: a
  * turn generating, a run waiting on background tasks, an idle session, and a
  * session owned by another process need different words and different
- * controls. The external state is read-only — another writer owns the
- * session, so nothing here may write to it (continued sending, goal edits and
- * clears included).
+ * controls. A waiting-background run keeps the goal active and wakes a new
+ * turn on its own, so it offers neither stop nor continue; only an idle
+ * session is paused and resumable. The external state is read-only — another
+ * writer owns the session, so nothing here may write to it (continued sending,
+ * goal edits and clears included).
  */
 export function GoalBar({
   goal,

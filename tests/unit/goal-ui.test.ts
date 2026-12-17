@@ -122,6 +122,22 @@ test('an ordinary paused goal stays distinct from a blocked one', () => {
   assert.equal(paused.icon.ariaHidden, true);
   assert.equal(paused.icon.role, undefined);
   assert.equal(paused.icon.ariaLabelKey, undefined);
+  assert.equal(paused.showContinue, true);
+});
+
+test('a goal waiting on background work has no continue control', () => {
+  const waiting = goalBarView({
+    goal,
+    activity: 'waiting-background',
+    editing: false,
+    canCancelEdit: true,
+  });
+  assert.equal(waiting.titleKey, 'waiting-background');
+  assert.doesNotMatch(waiting.className, /\bgoal-paused\b/);
+  assert.equal(waiting.showStop, false);
+  assert.equal(waiting.showContinue, false);
+  assert.equal(waiting.showEdit, true);
+  assert.equal(waiting.showClear, true);
 });
 
 test('editing state shows cancel instead of edit and keeps the goal controls', () => {

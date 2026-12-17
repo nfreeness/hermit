@@ -65,7 +65,10 @@ export function goalBarView(input: {
     showCancel,
     showEdit: !showCancel && !external,
     showStop: !external && activity === 'generating',
-    showContinue: !external && (activity === 'idle' || activity === 'waiting-background'),
+    // A run waiting on background tasks is still active: the runtime wakes a
+    // new turn when the work settles, so offering "continue" there suggests a
+    // pause that does not exist and nudges the user into an extra turn.
+    showContinue: !external && activity === 'idle',
     showClear: !external,
     showEditMark: editing,
   };
