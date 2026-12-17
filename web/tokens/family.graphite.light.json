@@ -139,14 +139,6 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.30)"
   },
-  "perm-auto-selected-text": {
-    "$type": "color",
-    "$value": "#0169cc"
-  },
-  "perm-bypass-selected-text": {
-    "$type": "color",
-    "$value": "#e25507"
-  },
   "scrollbar-thumb": {
     "$type": "color",
     "$value": "#ededed"

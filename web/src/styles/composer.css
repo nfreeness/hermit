@@ -322,14 +322,6 @@
   }
 }
 
-.permission-tone-auto {
-  color: var(--perm-auto-selected-text);
-}
-
-.permission-tone-bypass {
-  color: var(--perm-bypass-selected-text);
-}
-
 .permission-popover {
   width: 278px;
 }

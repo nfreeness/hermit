@@ -75,14 +75,6 @@
     "$type": "color",
     "$value": "rgba(20, 20, 19, 0.45)"
   },
-  "perm-auto-selected-text": {
-    "$type": "color",
-    "$value": "#1b67b2"
-  },
-  "perm-bypass-selected-text": {
-    "$type": "color",
-    "$value": "#d97757"
-  },
   "search-highlight-active-bg": {
     "$type": "color",
     "$value": "#d97757"

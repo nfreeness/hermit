@@ -151,14 +151,6 @@
     "$type": "color",
     "$value": "rgba(0, 0, 0, 0.5)"
   },
-  "perm-auto-selected-text": {
-    "$type": "color",
-    "$value": "#417cdd"
-  },
-  "perm-bypass-selected-text": {
-    "$type": "color",
-    "$value": "#ea6b17"
-  },
   "preview-graphite-accent": {
     "$type": "color",
     "$value": "#0d0d0d"

@@ -84,6 +84,7 @@ import {
   Search,
   Settings,
   Shield,
+  ShieldExclamationPoint,
   SlidersHorizontal,
   Sparkles,
   Split,
@@ -206,6 +207,7 @@ export const InfoIcon = wrap(Info);
 export const FolderPlusIcon = wrap(FolderPlus);
 export const FoldersIcon = wrap(Folders);
 export const ShieldIcon = wrap(Shield);
+export const ShieldExclamationPointIcon = wrap(ShieldExclamationPoint);
 export const BellIcon = wrap(Bell);
 export const KeyboardIcon = wrap(Keyboard);
 export const SquarePenIcon = wrap(SquarePen);

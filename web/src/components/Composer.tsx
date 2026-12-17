@@ -63,10 +63,10 @@ import {
   PaperclipIcon,
   PencilIcon,
   PlusIcon,
+  ShieldExclamationPointIcon,
   SparkIcon,
   TargetIcon,
   TerminalIcon,
-  WarningIcon,
   XIcon,
 } from './Icons';
 import { t } from '@lingui/core/macro';
@@ -89,7 +89,6 @@ function buildPermissionOptions(): {
   label: string;
   hint: string;
   icon: ReactNode;
-  tone?: 'auto' | 'bypass';
   dividerBefore?: boolean;
 }[] {
   return [
@@ -98,13 +97,12 @@ function buildPermissionOptions(): {
       label: t`自动`,
       hint: t`由 Claude 判断是否放行`,
       icon: <SparkIcon size={14} />,
-      tone: 'auto',
     },
     { value: 'default', label: t`手动`, hint: t`危险操作前询问`, icon: <HandIcon size={14} /> },
     {
       value: 'acceptEdits',
       label: t`自动接受编辑`,
-      hint: t`自动接受文件编辑，其他操作仍可能询问`,
+      hint: t`文件编辑不再询问`,
       icon: <CodeXmlIcon size={14} />,
     },
     {
@@ -118,8 +116,7 @@ function buildPermissionOptions(): {
       value: 'bypassPermissions',
       label: t`全部放行`,
       hint: t`不再询问任何操作`,
-      icon: <WarningIcon size={14} />,
-      tone: 'bypass',
+      icon: <ShieldExclamationPointIcon size={14} />,
     },
   ];
 }
@@ -1300,9 +1297,7 @@ export function Composer({
               <div className="composer-menu permission-menu" ref={permissionRef}>
                 <Tip text={t`更改权限`} side="top">
                   <button
-                    className={`composer-pill permission-chip ${
-                      permissionOpen ? 'active' : ''
-                    } ${permission?.tone ? `permission-tone-${permission.tone}` : ''}`}
+                    className={`composer-pill permission-chip ${permissionOpen ? 'active' : ''}`}
                     onClick={() => setPermissionOpen((open) => !open)}
                     /* The label is hidden in narrow bars; keep the button named. */
                     aria-label={permission?.label ?? t`权限`}

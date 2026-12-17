@@ -5803,6 +5803,10 @@ msgstr "檔案無法解析（{0}）。請修復後用原始 JSON 儲存。"
 msgid "文件检查点"
 msgstr "檔案檢查點"
 
+#: src/components/Composer.tsx
+msgid "文件编辑不再询问"
+msgstr "檔案編輯不再詢問"
+
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "文件超过 1 MB，只显示前 1 MB"
 msgstr "檔案超過 1 MB，只顯示前 1 MB"
@@ -8411,10 +8415,6 @@ msgstr "自動啟用專案 MCP"
 #: src/components/RightSidebar/ChangesTab.tsx
 msgid "自动换行"
 msgstr "自動換行"
-
-#: src/components/Composer.tsx
-msgid "自动接受文件编辑，其他操作仍可能询问"
-msgstr "自動接受檔案編輯，其他操作仍可能詢問"
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts

@@ -5803,6 +5803,10 @@ msgstr "The file cannot be parsed ({0}). Fix it and save via raw JSON."
 msgid "文件检查点"
 msgstr "File checkpoints"
 
+#: src/components/Composer.tsx
+msgid "文件编辑不再询问"
+msgstr "File edits are not asked"
+
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "文件超过 1 MB，只显示前 1 MB"
 msgstr "File is over 1 MB. Only the first 1 MB is shown."
@@ -8411,10 +8415,6 @@ msgstr "Auto-enable project MCP servers"
 #: src/components/RightSidebar/ChangesTab.tsx
 msgid "自动换行"
 msgstr "Word wrap"
-
-#: src/components/Composer.tsx
-msgid "自动接受文件编辑，其他操作仍可能询问"
-msgstr "Automatically accept file edits; other actions may still ask"
 
 #: src/components/Composer.tsx
 #: src/components/settings/claude-code/schema.ts
