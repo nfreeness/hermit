@@ -36,6 +36,16 @@ import {
   loginShellPath,
 } from './paths.js';
 import { createTray, refreshTray } from './tray.js';
+import {
+  STARTUP_CACHE_VERSION,
+  readStartupCache,
+  sanitizeAppearance,
+  skeletonDataUrl,
+  windowLoadOnCreate,
+  writeStartupCache,
+  type StartupCache,
+} from './startupCache.js';
+import { DeferredLoads } from './startupFlow.js';
 import { countText, setDesktopLocale, tr } from './locale.js';
 import {
   MIN_WINDOW_HEIGHT,
@@ -75,6 +85,10 @@ import {
  * and its terminal belong to that window alone. The renderer decides those;
  * main only has to keep windows alive and route native entry points.
  */
+
+/** Module evaluation is close enough to process launch for startup timing. */
+const shellStartedAt = Date.now();
+let serverReadyAt: number | null = null;
 
 const DEV_URL = process.env.HERMIT_DESKTOP_URL ?? '';
 const isDev = DEV_URL !== '';
@@ -135,9 +149,21 @@ let tray: Electron.Tray | null = null;
 let serverReady = false;
 /** `second-instance` / `activate` arrived before the server was ready. */
 let pendingShow = false;
+/** Theme-only cache read before the first window paints; never holds secrets. */
+let startupCache: StartupCache | null = null;
+/** Windows created before the server was ready, waiting for their real URL. */
+const deferredLoads = new DeferredLoads();
+/** Windows the user closed or hid since they were last shown. */
+const hiddenWindows = new Set<number>();
+/** Bounded retry timers for deferred loads that failed once. */
+const deferredRetryTimers = new Map<number, NodeJS.Timeout>();
+/** Commands waiting for a deferred window to finish loading. */
+const pendingWindowCommands = new Map<number, DesktopCommand[]>();
 /** Menu clicks that arrived before the primary window could be created. */
 const pendingCommands: DesktopCommand[] = [];
 let pendingNewWindows = 0;
+/** The tray asked for connection settings while the server was still starting. */
+let pendingConnectionSettings = false;
 
 /**
  * Application updates belong to the main process: it owns the quit handshake,
@@ -175,6 +201,10 @@ interface WindowState {
 
 function stateFile(): string {
   return path.join(app.getPath('userData'), 'window.json');
+}
+
+function startupCacheFile(): string {
+  return path.join(app.getPath('userData'), 'startup-cache.json');
 }
 
 function loadWindowState(): WindowState {
@@ -272,11 +302,23 @@ function primaryBounds(): Rect {
 function showWindow(): void {
   if (!serverReady) {
     pendingShow = true;
+    if (alive(primaryWindow) && deferredLoads.has(primaryWindow.id)) {
+      deferredLoads.requestShow(primaryWindow.id);
+      hiddenWindows.delete(primaryWindow.id);
+    }
     return;
   }
   const target = focusedWindow() ?? (alive(primaryWindow) ? primaryWindow : null);
   if (target) {
     if (target.isMinimized()) target.restore();
+    if (deferredLoads.has(target.id)) {
+      deferredLoads.requestShow(target.id);
+      hiddenWindows.delete(target.id);
+      void loadDeferredWindow(target, { show: true, reason: 'show' }).then(() => {
+        if (alive(target)) target.focus();
+      });
+      return;
+    }
     target.show();
     target.focus();
     return;
@@ -300,6 +342,8 @@ interface CreateWindowOptions {
   focused?: boolean;
   primary?: boolean;
   show?: boolean;
+  /** Created while the server is still starting; the real URL loads later. */
+  deferLoad?: boolean;
 }
 
 async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserWindow> {
@@ -358,12 +402,49 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
   // Register before load: `ready-to-show` can fire as soon as the page paints.
   if (options.show) {
     win.once('ready-to-show', () => {
-      if (!win.isDestroyed()) win.show();
+      logShell('window-ready-to-show', win, {
+        sinceStartMs: Date.now() - shellStartedAt,
+        skeleton: deferredLoads.has(win.id),
+      });
+      // The user may close the window while the skeleton is still showing;
+      // the real page finishing later must not pop it back up.
+      if (!win.isDestroyed() && !hiddenWindows.has(win.id)) win.show();
     });
+  }
+
+  const loadPlan = windowLoadOnCreate({ serverReady, showOnStart: options.show === true });
+  logShell('window-created', win, {
+    sinceStartMs: Date.now() - shellStartedAt,
+    loadPlan,
+    show: options.show === true,
+  });
+  if (options.deferLoad || loadPlan !== 'load') {
+    deferredLoads.add(win.id, {
+      sessionId: options.sessionId ?? null,
+      fresh: options.fresh === true,
+      focused: options.focused === true,
+      createdVisible: options.show === true,
+    });
+    // A visible first window paints a cached skeleton at once; a hidden one
+    // (login item) stays unloaded until the user first shows it.
+    if (options.show && loadPlan === 'skeleton') {
+      try {
+        await win.loadURL(skeletonDataUrl(startupCache));
+        logShell('skeleton-loaded', win, { sinceStartMs: Date.now() - shellStartedAt });
+      } catch (error) {
+        console.warn('[hermit] 启动骨架加载失败', error);
+      }
+    }
+    return win;
   }
 
   try {
     await loadWindow(win, await windowUrl(options.sessionId ?? null, options.fresh === true, options.focused === true));
+    logShell('window-loaded', win, {
+      sinceStartMs: Date.now() - shellStartedAt,
+      deferred: false,
+      ...(serverReadyAt === null ? {} : { serverReadyMs: serverReadyAt - shellStartedAt }),
+    });
   } catch (error) {
     // Keep the tray alive: the supervisor can still bring the page back.
     pageLoadFailed.add(win);
@@ -413,7 +494,19 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
     saveWindowState(win);
     if (quitting) return;
     event.preventDefault();
+    hiddenWindows.add(win.id);
+    deferredLoads.markHiddenByUser(win.id);
     win.hide();
+  });
+
+  win.on('hide', () => {
+    hiddenWindows.add(win.id);
+    deferredLoads.markHiddenByUser(win.id);
+  });
+
+  win.on('show', () => {
+    hiddenWindows.delete(win.id);
+    deferredLoads.markShown(win.id);
   });
 
   win.on('focus', () => {
@@ -436,7 +529,16 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
     unresponsiveDialogs.delete(win.id);
     rendererMemory.delete(win.id);
     memoryLoggedAt.delete(win.id);
+    memoryPeriodicAt.delete(win.id);
     heapReadPending.delete(win.id);
+    deferredLoads.remove(win.id);
+    hiddenWindows.delete(win.id);
+    pendingWindowCommands.delete(win.id);
+    const retryTimer = deferredRetryTimers.get(win.id);
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      deferredRetryTimers.delete(win.id);
+    }
   });
 
   // A load that fails while the server is down leaves a blank window. The
@@ -450,7 +552,8 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   });
 
   const rememberTarget = (_event: Electron.Event, url: string): void => {
-    windowTargets.set(win.id, url);
+    // The startup skeleton is a data URL; recovery must never reload it.
+    if (!url.startsWith('data:')) windowTargets.set(win.id, url);
   };
   win.webContents.on('did-navigate', rememberTarget);
   win.webContents.on('did-navigate-in-page', rememberTarget);
@@ -477,6 +580,137 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   win.webContents.on('responsive', () => {
     logShell('renderer-responsive', win);
   });
+}
+
+type DeferredLoadReason = 'server-ready' | 'show' | 'command' | 'settings' | 'retry' | 'recovery';
+
+/**
+ * Load the real page for a window created before the server was ready.
+ *
+ * Never runs against a server that is not listening: a load against a dead
+ * URL leaves an error page that the server-ready pass would not revisit. On
+ * failure the pending record is restored and a bounded retry is scheduled.
+ */
+async function loadDeferredWindow(
+  win: BrowserWindow,
+  options: { show: boolean; reason: DeferredLoadReason },
+): Promise<boolean> {
+  if (!alive(win)) return false;
+  if (!serverReady) {
+    if (options.show) {
+      deferredLoads.requestShow(win.id);
+      hiddenWindows.delete(win.id);
+    }
+    return false;
+  }
+  if (!deferredLoads.has(win.id)) {
+    if (options.show) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) {
+        win.show();
+        win.focus();
+      }
+    }
+    return true;
+  }
+  const plan = deferredLoads.begin(win.id, { show: options.show });
+  if (!plan) {
+    // Another load is already in flight; an explicit show just brings the
+    // window (skeleton or blank) in front while it finishes.
+    if (options.show && alive(win)) {
+      if (win.isMinimized()) win.restore();
+      if (!win.isVisible()) win.show();
+      win.focus();
+    }
+    return false;
+  }
+  let loaded = false;
+  try {
+    loaded = await loadWindow(win, await windowUrl(plan.sessionId, plan.fresh, plan.focused));
+  } catch (error) {
+    // Keep the tray alive: the supervisor can still bring the page back.
+    pageLoadFailed.add(win);
+    console.warn('[hermit] 初始页面加载失败', error);
+  }
+  logShell('window-loaded', win, {
+    sinceStartMs: Date.now() - shellStartedAt,
+    deferred: true,
+    loaded,
+    shown: plan.show,
+    reason: options.reason,
+    ...(serverReadyAt === null ? {} : { serverReadyMs: serverReadyAt - shellStartedAt }),
+  });
+  if (!loaded) {
+    const retry = deferredLoads.fail(win.id);
+    logShell('window-load-retry', win, {
+      reason: options.reason,
+      attempts: retry.attempts,
+      retryMs: retry.retryDelayMs ?? -1,
+    });
+    if (retry.retryDelayMs !== null) scheduleDeferredRetry(win, retry.retryDelayMs);
+    return false;
+  }
+  deferredLoads.complete(win.id);
+  const retryTimer = deferredRetryTimers.get(win.id);
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    deferredRetryTimers.delete(win.id);
+  }
+  if (plan.show && alive(win) && !win.isVisible() && !hiddenWindows.has(win.id)) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+  flushWindowCommands(win);
+  if (win === primaryWindow && pendingConnectionSettings) {
+    pendingConnectionSettings = false;
+    await openConnectionSettingsFor(win);
+  }
+  return true;
+}
+
+/**
+ * Drive a pending window again after the server came back. A window that
+ * never tried its real load, or one the user hid, stays pending; a window
+ * whose load failed gets a fresh retry budget even if its bounded retries
+ * already ran out while the server was down, so it does not stay on the error
+ * page forever.
+ */
+async function recoverDeferredWindow(win: BrowserWindow): Promise<boolean> {
+  const plan = deferredLoads.planRecovery(win.id, { loadFailed: pageLoadFailed.has(win) });
+  if (!plan) return false;
+  const retryTimer = deferredRetryTimers.get(win.id);
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    deferredRetryTimers.delete(win.id);
+  }
+  return loadDeferredWindow(win, { show: plan.show, reason: 'recovery' });
+}
+
+function scheduleDeferredRetry(win: BrowserWindow, delayMs: number): void {
+  const existing = deferredRetryTimers.get(win.id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    deferredRetryTimers.delete(win.id);
+    if (!alive(win) || !serverReady || !deferredLoads.has(win.id)) return;
+    const entry = deferredLoads.get(win.id);
+    void loadDeferredWindow(win, { show: entry?.showRequested === true, reason: 'retry' });
+  }, delayMs);
+  deferredRetryTimers.set(win.id, timer);
+}
+
+function queueWindowCommand(win: BrowserWindow, command: DesktopCommand): void {
+  const queue = pendingWindowCommands.get(win.id) ?? [];
+  if (queue.length >= 20) queue.shift();
+  queue.push(command);
+  pendingWindowCommands.set(win.id, queue);
+}
+
+function flushWindowCommands(win: BrowserWindow): void {
+  const queue = pendingWindowCommands.get(win.id);
+  if (!queue || queue.length === 0) return;
+  pendingWindowCommands.delete(win.id);
+  for (const command of queue) sendWhenReady(win, 'hermit:command', command);
 }
 
 /**
@@ -547,6 +781,9 @@ async function recoverCrashedRenderer(win: BrowserWindow, reason: string, exitCo
   const target = windowTargets.get(win.id) ?? win.webContents.getURL();
   if (quitting || !shouldReloadAfterCrash(reason)) return;
   logShell('renderer-gone', win, { reason, exitCode, url: loggedUrl(target), ...memoryFields(win) });
+  // A window still waiting for the server reloads through the normal startup
+  // path once the server is ready; reloading the skeleton URL would be wrong.
+  if (deferredLoads.has(win.id)) return;
 
   const guard = crashGuardFor(win.id);
   if (guard.record(Date.now())) {
@@ -609,7 +846,7 @@ async function askAboutUnresponsive(win: BrowserWindow): Promise<void> {
  * One line per native-shell event in `logs/desktop.log`. macOS writes its own
  * crash report, but nothing there says which window and URL were lost.
  */
-function logShell(event: string, win: BrowserWindow, fields: Record<string, string | number> = {}): void {
+function logShell(event: string, win: BrowserWindow, fields: Record<string, string | number | boolean> = {}): void {
   const details = Object.entries(fields).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
   const line = `${new Date().toISOString()} ${event} window=${win.id} ${details.join(' ')}`.trimEnd();
   console.warn(`[hermit] ${line}`);
@@ -631,6 +868,15 @@ interface RendererMemorySample {
 const rendererMemory = new Map<number, RendererMemorySample>();
 /** Last `renderer-memory` line per window; the cooldown between them. */
 const memoryLoggedAt = new Map<number, number>();
+/** Last soak-periodic sample per window (`HERMIT_MEMORY_SOAK=1`). */
+const memoryPeriodicAt = new Map<number, number>();
+
+/** Sample cadence; the soak runner may shorten it for short verification runs. */
+function memorySampleIntervalMs(): number {
+  const raw = Number(process.env.HERMIT_MEMORY_SAMPLE_INTERVAL_MS);
+  if (Number.isFinite(raw) && raw >= 1_000) return Math.round(raw);
+  return MEMORY_SAMPLE_INTERVAL_MS;
+}
 /** Windows that already wrote the opt-in heap snapshot. */
 const heapSnapshotted = new Set<number>();
 
@@ -689,18 +935,33 @@ async function sampleWindowMemory(win: BrowserWindow, metrics: ReturnType<typeof
   if (!alive(win) || win.webContents.isDestroyed()) return;
   try {
     const pid = win.webContents.getOSProcessId();
+    if (pid <= 0) return;
     const metric = metrics.find((entry) => entry.pid === pid);
     if (!metric) return;
     const at = Date.now();
     const heapMb = await rendererHeapMb(win);
     const workingSetKb = metric.memory.workingSetSize;
     rendererMemory.set(win.id, { workingSetKb, ...(heapMb !== undefined ? { heapMb } : {}), at });
-    if (!memoryLogDue(workingSetKb, at, memoryLoggedAt.get(win.id) ?? null)) return;
-    memoryLoggedAt.set(win.id, at);
+    // Trouble-zone lines keep the 10-minute cooldown. A soak run
+    // (`HERMIT_MEMORY_SOAK=1`) also writes one periodic line per sample so
+    // the memory gate has a real series to check for drift; those lines are
+    // marked `periodic=true` and do not count toward the cooldown.
+    const troubleDue = memoryLogDue(workingSetKb, at, memoryLoggedAt.get(win.id) ?? null);
+    const lastPeriodic = memoryPeriodicAt.get(win.id) ?? null;
+    const periodicDue =
+      process.env.HERMIT_MEMORY_SOAK === '1' &&
+      (lastPeriodic === null || at - lastPeriodic >= memorySampleIntervalMs());
+    if (!troubleDue && !periodicDue) return;
+    if (troubleDue) memoryLoggedAt.set(win.id, at);
+    if (periodicDue) memoryPeriodicAt.set(win.id, at);
+    const periodic = !troubleDue;
     logShell('renderer-memory', win, {
+      // The renderer's own pid: the memory figure belongs to that process.
+      pid,
       workingSetMb: Math.round(workingSetKb / 1024),
       peakWorkingSetMb: Math.round(metric.memory.peakWorkingSetSize / 1024),
       ...(heapMb !== undefined ? { heapMb } : {}),
+      ...(periodic ? { periodic: true } : {}),
     });
     // A heap read that timed out means the page is hung; the snapshot would
     // wait on the same renderer and hold the pass open. Skip it and try on the
@@ -745,6 +1006,13 @@ async function reloadAfterRecovery(): Promise<void> {
   for (const win of [...pageLoadFailed]) {
     if (!alive(win)) {
       pageLoadFailed.delete(win);
+      continue;
+    }
+    // A window still waiting for its first real load, or one the user hid,
+    // stays pending. A deferred window whose load failed (even after its
+    // retries ran out) is driven again now that the server is back.
+    if (deferredLoads.has(win.id)) {
+      await recoverDeferredWindow(win);
       continue;
     }
     const target = windowTargets.get(win.id) ?? win.webContents.getURL();
@@ -1078,16 +1346,33 @@ function sendWhenReady(win: BrowserWindow, channel: PendingChannel, payload: str
 
 function sendCommand(command: DesktopCommand): void {
   const target = focusedWindow() ?? (alive(primaryWindow) ? primaryWindow : null);
+  if (!serverReady) {
+    // The server is still starting: queue the command and the show intent.
+    // Touching a deferred window here would load an unreachable URL and leave
+    // it on an error page the server-ready pass would not revisit.
+    pendingShow = true;
+    if (pendingCommands.length < 20) pendingCommands.push(command);
+    if (target && deferredLoads.has(target.id)) {
+      deferredLoads.requestShow(target.id);
+      hiddenWindows.delete(target.id);
+    }
+    return;
+  }
   if (target) {
+    if (deferredLoads.has(target.id)) {
+      deferredLoads.requestShow(target.id);
+      hiddenWindows.delete(target.id);
+      void loadDeferredWindow(target, { show: true, reason: 'command' }).then((loaded) => {
+        if (!alive(target)) return;
+        if (loaded) sendWhenReady(target, 'hermit:command', command);
+        else queueWindowCommand(target, command);
+      });
+      return;
+    }
     if (target.isMinimized()) target.restore();
     target.show();
     target.focus();
     sendWhenReady(target, 'hermit:command', command);
-    return;
-  }
-  if (!serverReady) {
-    pendingShow = true;
-    if (pendingCommands.length < 20) pendingCommands.push(command);
     return;
   }
   void createWindow({ primary: true, show: true }).then((win) => {
@@ -1286,19 +1571,26 @@ function validNotification(value: unknown): NotifyPayload | null {
 }
 
 function focusFromNotification(sessionId?: string): void {
+  const reveal = (win: BrowserWindow): void => {
+    if (win.isMinimized()) win.restore();
+    if (deferredLoads.has(win.id)) {
+      deferredLoads.requestShow(win.id);
+      hiddenWindows.delete(win.id);
+      void loadDeferredWindow(win, { show: true, reason: 'show' });
+      return;
+    }
+    win.show();
+    win.focus();
+  };
   const target = sessionId ? windowShowingSession(sessionId) : null;
   if (target) {
-    if (target.isMinimized()) target.restore();
-    target.show();
-    target.focus();
+    reveal(target);
     if (sessionId) sendWhenReady(target, 'hermit:open-session', sessionId);
     return;
   }
   const fallback = focusedWindow() ?? (alive(primaryWindow) ? primaryWindow : null);
   if (fallback) {
-    if (fallback.isMinimized()) fallback.restore();
-    fallback.show();
-    fallback.focus();
+    reveal(fallback);
     if (sessionId) sendWhenReady(fallback, 'hermit:open-session', sessionId);
     return;
   }
@@ -1665,6 +1957,14 @@ function setupRendererBridge(): void {
   // Chromium pauses timers for a hidden window. That is the right default, but
   // a running turn would then arrive as one burst when the window returns;
   // the renderer turns throttling off only while its model is generating.
+  ipcMain.on('hermit:report-appearance', (event, raw: unknown) => {
+    if (!trustedSender(event)) return;
+    const appearance = sanitizeAppearance(raw);
+    if (!appearance) return;
+    startupCache = { version: STARTUP_CACHE_VERSION, appearance };
+    writeStartupCache(startupCacheFile(), startupCache);
+  });
+
   ipcMain.on('hermit:background-busy', (event, raw: unknown) => {
     if (!trustedSender(event)) return;
     const win = BrowserWindow.fromWebContents(event.sender);
@@ -1805,6 +2105,10 @@ async function restartServer(): Promise<void> {
     // Every window gets a fresh token and keeps its own path; a reload that
     // went through `appUrl()` would reset a secondary window to `/`.
     for (const win of windowList()) {
+      if (deferredLoads.has(win.id)) {
+        await recoverDeferredWindow(win);
+        continue;
+      }
       const target = windowTargets.get(win.id) ?? win.webContents.getURL();
       await loadWindow(win, await freshUrl(target));
     }
@@ -1829,15 +2133,27 @@ async function openConnectionSettingsFor(win: BrowserWindow): Promise<void> {
 
 async function openConnectionSettings(): Promise<void> {
   const win = focusedWindow() ?? (alive(primaryWindow) ? primaryWindow : null);
+  if (!serverReady) {
+    pendingShow = true;
+    pendingConnectionSettings = true;
+    if (win && deferredLoads.has(win.id)) {
+      deferredLoads.requestShow(win.id);
+      hiddenWindows.delete(win.id);
+    }
+    return;
+  }
   if (win) {
     if (win.isMinimized()) win.restore();
+    if (deferredLoads.has(win.id)) {
+      deferredLoads.requestShow(win.id);
+      hiddenWindows.delete(win.id);
+      if (!(await loadDeferredWindow(win, { show: true, reason: 'settings' }))) return;
+      await openConnectionSettingsFor(win);
+      return;
+    }
     win.show();
     win.focus();
     await openConnectionSettingsFor(win);
-    return;
-  }
-  if (!serverReady) {
-    pendingShow = true;
     return;
   }
   const created = await createWindow({ primary: true, show: true });
@@ -1921,7 +2237,7 @@ if (!gotLock) {
 
     // Watch renderer growth for the whole app life; the first pass runs after
     // a minute, so a window that is still booting is not sampled mid-load.
-    setInterval(() => void sampleRendererMemory(), MEMORY_SAMPLE_INTERVAL_MS);
+    setInterval(() => void sampleRendererMemory(), memorySampleIntervalMs());
 
     powerMonitor.on('resume', () => updater?.noteActivity());
     powerMonitor.on('unlock-screen', () => updater?.noteActivity());
@@ -1931,6 +2247,16 @@ if (!gotLock) {
       // denying it made copy buttons fall back to execCommand or fail outright.
       callback(permission === 'notifications' || permission === 'clipboard-sanitized-write');
     });
+
+    // Read the theme-only cache before the first window paints. Window geometry
+    // keeps its own `window.json` file; neither cache stores a token.
+    startupCache = readStartupCache(startupCacheFile());
+    const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin;
+    const showOnStart = !openedAtLogin || pendingShow;
+    // Create the window in parallel with the server start: a visible window
+    // paints the cached skeleton immediately; a login-item window stays blank
+    // and unloaded until the user first shows it.
+    const primaryPromise = createWindow({ primary: true, show: showOnStart, deferLoad: true });
 
     try {
       const mode = await server.start();
@@ -1959,16 +2285,50 @@ if (!gotLock) {
     }
 
     serverReady = true;
+    serverReadyAt = Date.now();
     // After the server is up: the install path drains it, and a check should
     // never compete with the first window's boot.
     setupUpdater();
-    const openedAtLogin = app.getLoginItemSettings().wasOpenedAtLogin;
-    const showOnStart = !openedAtLogin || pendingShow;
-    pendingShow = false;
-    const primary = await createWindow({ primary: true, show: showOnStart });
+    const primary = await primaryPromise;
+    logShell('server-ready', primary, { sinceStartMs: serverReadyAt - shellStartedAt });
+    if (pendingShow) {
+      pendingShow = false;
+      if (deferredLoads.has(primary.id)) {
+        deferredLoads.requestShow(primary.id);
+        hiddenWindows.delete(primary.id);
+      } else if (alive(primary)) {
+        primary.show();
+        primary.focus();
+      }
+    }
+    let primaryLoaded = true;
+    if (deferredLoads.has(primary.id)) {
+      const action = deferredLoads.planServerReady(primary.id);
+      if (action === 'stay-pending') {
+        // A hidden login-item window stays unloaded until the user first
+        // shows it; loading the full app here would defeat the whole point.
+        primaryLoaded = false;
+        logShell('window-load-deferred', primary, { sinceStartMs: Date.now() - shellStartedAt });
+      } else {
+        primaryLoaded = await loadDeferredWindow(primary, {
+          show: action === 'load-and-show',
+          reason: 'server-ready',
+        });
+      }
+    }
     // Menu clicks that landed while the server was starting must not vanish.
-    for (const command of pendingCommands.splice(0)) {
-      sendWhenReady(primary, 'hermit:command', command);
+    const queuedCommands = pendingCommands.splice(0);
+    if (queuedCommands.length > 0) {
+      for (const command of queuedCommands) {
+        if (primaryLoaded) sendWhenReady(primary, 'hermit:command', command);
+        // The load failed and a retry is already scheduled; the command is
+        // flushed by loadDeferredWindow when the retry succeeds.
+        else queueWindowCommand(primary, command);
+      }
+    }
+    if (pendingConnectionSettings && primaryLoaded) {
+      pendingConnectionSettings = false;
+      await openConnectionSettingsFor(primary);
     }
     for (let index = 0; index < pendingNewWindows; index += 1) newWindow();
     pendingNewWindows = 0;

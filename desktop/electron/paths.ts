@@ -28,7 +28,9 @@ export const DEV_HOME = process.env.HERMIT_DESKTOP_DEV_HOME || path.join(os.home
 export const DEV_PORT = Number(process.env.HERMIT_DESKTOP_DEV_PORT) || 8788;
 
 export function stageServerDir(): string {
-  return path.join(process.resourcesPath, 'stage', 'server');
+  // The override lets isolated acceptance/soak runs launch the unpackaged
+  // shell against a staged server without packaging the app.
+  return process.env.HERMIT_DESKTOP_STAGE_DIR || path.join(process.resourcesPath, 'stage', 'server');
 }
 
 const FALLBACK_PATH = [

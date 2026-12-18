@@ -13,6 +13,7 @@
  *   server/src/index.ts        ../../web/dist
  *   server/src/http/api.ts     ../../package.json
  *   server/src/claude/*.ts     ./settings-probe.worker.mjs
+ *   server/src/read-model/*.ts ./store-worker.mjs
  */
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
@@ -103,7 +104,10 @@ if (skipWebBuild) {
     console.error(`[stage:${targetArch}] --skip-web-build 但缺少 ${built}`);
     process.exit(1);
   }
-  log('跳过 web 构建（复用现有 web/dist）');
+  // 复用 web/dist 时仍必须校验 @hermit/export 的构建期资源：缺失或与源不一致就失败，
+  // 不能静默打包上一轮留下的旧 CSS / 旧 locale 模块。
+  run(process.execPath, [path.join(repoRoot, 'packages', 'export', 'scripts', 'build-assets.mjs'), '--check']);
+  log('跳过 web 构建（复用现有 web/dist，已校验 @hermit/export 资源）');
 } else {
   log('构建 web');
   run('pnpm', ['-C', 'web', 'build']);
@@ -216,6 +220,10 @@ const indexerWorker = path.join(stageServer, 'src', 'costs', 'indexer-worker.mjs
 if (!existsSync(indexerWorker)) {
   throw new Error(`缺少 ${indexerWorker}`);
 }
+const storeWorker = path.join(stageServer, 'src', 'read-model', 'store-worker.mjs');
+if (!existsSync(storeWorker)) {
+  throw new Error(`缺少 ${storeWorker}`);
+}
 
 const claudeBinary = findClaudeBinary(stageServer);
 if (claudeBinary) {
@@ -242,12 +250,25 @@ for (const needle of [os.homedir(), repoRoot]) {
   if (leaked) throw new Error(`stage 仍包含构建机路径 ${needle}：\n${leaked}`);
 }
 
+const exportPackage = path.join(stageServer, 'node_modules', '@hermit', 'export');
+const exportResources = [
+  ['@hermit/export 源码', path.join(exportPackage, 'src', 'index.ts')],
+  ['@hermit/export 生成样式模块', path.join(exportPackage, 'src', 'generated', 'styles.ts')],
+  ['@hermit/export 生成 locale 模块', path.join(exportPackage, 'src', 'generated', 'locales.ts')],
+  ['@hermit/export 生成文案描述符', path.join(exportPackage, 'src', 'generated', 'copy.ts')],
+  ['@hermit/export zh-CN.po', path.join(exportPackage, 'locales', 'zh-CN.po')],
+  ['@hermit/export en.po', path.join(exportPackage, 'locales', 'en.po')],
+  ['@hermit/export zh-TW.po', path.join(exportPackage, 'locales', 'zh-TW.po')],
+];
+
 const checks = [
   ['server/src/index.ts', path.join(stageServer, 'src', 'index.ts')],
+  ...exportResources,
   ['esbuild 平台包', esbuildBinary],
   ['settings-probe.worker.mjs', worker],
   ['costs/parse-worker.mjs', parseWorker],
   ['costs/indexer-worker.mjs', indexerWorker],
+  ['read-model/store-worker.mjs', storeWorker],
   ['scripts/fix-node-pty.mjs', path.join(stageServer, 'scripts', 'fix-node-pty.mjs')],
   ['tsx package', path.join(stageServer, 'node_modules', 'tsx', 'package.json')],
   ['@hermit/protocol 源码', path.join(stageServer, 'node_modules', '@hermit', 'protocol', 'src', 'index.ts')],
@@ -287,11 +308,15 @@ if (existsSync(tsxPackage) && targetArch === process.arch) {
 }
 
 // A workspace dependency must be copied, not left as a symlink into the repo.
-const protocol = path.join(stageServer, 'node_modules', '@hermit', 'protocol');
-if (existsSync(protocol)) {
-  const real = realpathSync(protocol);
-  if (!real.startsWith(stageServer + path.sep)) {
-    problems.push(`@hermit/protocol 指向仓库（${real}），部署物不可移植`);
+for (const [name, dir] of [
+  ['@hermit/protocol', path.join(stageServer, 'node_modules', '@hermit', 'protocol')],
+  ['@hermit/export', exportPackage],
+]) {
+  if (existsSync(dir)) {
+    const real = realpathSync(dir);
+    if (!real.startsWith(stageServer + path.sep)) {
+      problems.push(`${name} 指向仓库（${real}），部署物不可移植`);
+    }
   }
 }
 
@@ -310,6 +335,28 @@ if (spawnHelpers.length === 0) problems.push(`未找到 node-pty spawn-helper（
 for (const helper of spawnHelpers) {
   chmodSync(helper, 0o755);
   if (!executable(helper)) problems.push(`spawn-helper 不可执行：${helper}`);
+}
+
+// Staged export smoke: the deployed package must render through its compiled
+// catalogs and generated stylesheet without the repository.
+if (existsSync(exportPackage) && targetArch === process.arch && problems.length === 0) {
+  try {
+    const smoke = `import { renderSessionExport } from '@hermit/export';
+import { EXPORT_COMPONENT_CSS, EXPORT_TOKEN_CSS } from '@hermit/export/css';
+const detail = { summary: { id: 'smoke', projectId: 'p', projectPath: '/tmp', title: 'Smoke', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z', messageCount: 1, model: null, permissionMode: null, costUsd: null, size: 0 }, items: [{ kind: 'user', id: 'u1', timestamp: null, text: 'hello' }] };
+const en = renderSessionExport(detail, 'markdown', { locale: 'en', origin: 'https://example.test', themeFamily: 'graphite', theme: 'light', uiFontSize: 14, codeFontSize: 12 });
+const zh = renderSessionExport(detail, 'markdown', { locale: 'zh-CN', origin: 'https://example.test', themeFamily: 'graphite', theme: 'light', uiFontSize: 14, codeFontSize: 12 });
+if (!en.includes('**User**') || !zh.includes('**用户**')) throw new Error('locale render mismatch');
+if (!EXPORT_TOKEN_CSS.includes('--surface:') || !EXPORT_COMPONENT_CSS.includes('--bg:')) throw new Error('stylesheet missing tokens');
+console.log('export-smoke-ok');`;
+    const output = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', smoke], {
+      encoding: 'utf8',
+      cwd: stageServer,
+    }).trim();
+    if (!output.includes('export-smoke-ok')) problems.push(`staged export smoke 输出异常：${output}`);
+  } catch (error) {
+    problems.push(`staged export smoke 失败：${error?.message ?? error}`);
+  }
 }
 
 // A package can exist with the right name but the wrong binary inside; ask the
