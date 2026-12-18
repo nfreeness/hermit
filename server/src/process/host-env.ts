@@ -56,6 +56,11 @@ export function isHostSessionEnv(key: string): boolean {
  * `HERMIT_` prefix so a user's own `HERMIT_*` variable passes through.
  */
 export const HERMIT_PRIVATE_ENV = new Set([
+  // Hermit's listen address/port. A task or script that reads `PORT` must
+  // never mistake the server's own port for its own service (or kill the
+  // process listening on it).
+  'HOST',
+  'PORT',
   'HERMIT_ALLOW_MAIN_PUSH',
   'HERMIT_ALLOWED_ORIGINS',
   'HERMIT_ALLOWED_SOURCES',

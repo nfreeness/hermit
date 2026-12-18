@@ -55,6 +55,8 @@
 | `CLAUDE_BIN` | SDK 自带 | 指定 `claude` 可执行文件：绝对路径或 PATH 中的命令名；相对路径不接受 |
 | `CODEX_BIN` | PATH 中的 `codex` | 指定 codex 可执行文件：绝对路径或 PATH 中的命令名；相对路径不接受 |
 
+`PORT` 与 `HOST` 只用于 server 自身监听，不会传给任务、终端、agent 子进程和辅助命令，避免子进程误把 Hermit 的端口当成自己的服务端口。
+
 桌面壳相关变量（`HERMIT_DESKTOP_*`、`HERMIT_NO_DESKTOP`）见 [DESKTOP-REMOTE.md](DESKTOP-REMOTE.md)；e2e 专用变量（`HERMIT_E2E_*`、`HERMIT_URL`、`HERMIT_E2E_TOKEN`）见 [DEVELOPMENT.md](DEVELOPMENT.md#3-测试)。
 
 ## 2. 数据位置

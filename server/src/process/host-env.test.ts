@@ -183,6 +183,8 @@ test('the launch decision survives the cleanup', () => {
 test('child processes never inherit Hermit launch knobs or Electron flags', () => {
   const source: NodeJS.ProcessEnv = {
     PATH: '/usr/bin',
+    PORT: '8787',
+    HOST: '::',
     HERMIT_STATE_DIR: '/Users/someone/.hermit-ai',
     HERMIT_CONFIG_FILE: '/Users/someone/.hermit-ai/config.json',
     HERMIT_TOKEN: 'dummy',
@@ -202,6 +204,11 @@ test('child processes never inherit Hermit launch knobs or Electron flags', () =
   });
   // The source object is never mutated.
   assert.equal(source.HERMIT_STATE_DIR, '/Users/someone/.hermit-ai');
+});
+
+test("a task never sees Hermit's own listen address or port", () => {
+  const clean = childProcessEnv({ PATH: '/usr/bin', PORT: '8787', HOST: '::' });
+  assert.deepEqual(clean, { PATH: '/usr/bin' });
 });
 
 test('a host-launched process also drops the host namespace for its children', () => {
