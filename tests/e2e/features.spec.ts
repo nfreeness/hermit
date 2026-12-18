@@ -1930,23 +1930,25 @@ test('narrow desktop auto-collapses panels', async ({ page }) => {
   await expect(page.locator('.app-shell')).not.toHaveClass(/sidebar-floating/);
   expect((await page.locator('.chat-pane').boundingBox())?.width).toBe(pinnedChat?.width);
 
-  // Full-page destinations have no docked conversation column, so the rail's
-  // conversation entry previews the sidebar there. Navigating to the
-  // conversation ends that preview instead of leaving the sheet covering it.
+  // The rail's conversation entry is a navigation button, not a panel
+  // gesture: hovering it on a full-page destination does not preview the
+  // sidebar, and clicking it opens the conversation with the sidebar still
+  // collapsed.
   await page.locator('.app-rail button[aria-label="扩展"]').click();
   await expect(page.locator('.extensions-view')).toBeVisible();
   await page.locator('.app-rail button[aria-label="会话"]').hover();
-  await expect(page.locator('.app-shell')).toHaveClass(/sidebar-floating/);
-  await expect(page.locator('.app-card > .sidebar')).toHaveCSS('position', 'absolute');
+  await page.waitForTimeout(250);
+  await expect(page.locator('.app-shell')).not.toHaveClass(/sidebar-floating/);
+  await expect(page.locator('.app-card > .sidebar')).toHaveCount(0);
   await page.locator('.app-rail button[aria-label="会话"]').click();
   await expect(page.locator('.app-shell')).not.toHaveClass(/sidebar-floating/);
   await expect(page.locator('.app-card > .sidebar')).toHaveCSS('width', '0px');
   await expect(page.locator('.workspace-header button[aria-label="展开主侧栏"]')).toBeVisible();
 });
 
-// The rail preview is inset and shadowed, but its contents must land exactly
-// where the docked column puts them: docking only squares the edges, drops the
-// shadow and reveals the divider, without the sidebar's text shifting.
+// The title bar preview is inset and shadowed, but its contents must land
+// exactly where the docked column puts them: docking only squares the edges,
+// drops the shadow and reveals the divider, without the sidebar's text shifting.
 test('the conversation preview keeps the docked column content in place', async ({ page }) => {
   await page.setViewportSize({ width: 1100, height: 900 });
   await openApp(page);
@@ -1988,11 +1990,19 @@ test('the conversation preview keeps the docked column content in place', async 
     };
   };
 
-  await page.locator('.app-rail button[aria-label="扩展"]').click();
-  await expect(page.locator('.extensions-view')).toBeVisible();
-  await expect(page.locator('.app-card > .sidebar')).toHaveCount(0);
+  await expect(page.locator('.app-card > .sidebar')).toHaveCSS('position', 'static');
+  const docked = await page.evaluate(anchors);
+  const dockedEdge = await page.locator('.app-card > .sidebar').evaluate(edge);
+  expect(dockedEdge.left).toBe(0);
+  expect(dockedEdge.top).toBe(0);
+  expect(dockedEdge.radius).toBe('0px');
+  expect(dockedEdge.shadow).toBe('none');
 
-  await page.locator('.app-rail button[aria-label="会话"]').hover();
+  // In the narrow band the title bar's toggle can only pin a floating sheet, so
+  // hovering it previews the sidebar over the conversation.
+  await page.setViewportSize({ width: 720, height: 900 });
+  await expect(page.locator('.app-shell')).toHaveClass(/sidebar-collapsed/);
+  await page.locator('.workspace-header button[aria-label="展开主侧栏"]').hover();
   await expect(page.locator('.app-shell')).toHaveClass(/sidebar-floating/);
   await expect(page.locator('.app-card > .sidebar')).toHaveCSS('position', 'absolute');
   // Let the enter animation settle before measuring.
@@ -2004,16 +2014,6 @@ test('the conversation preview keeps the docked column content in place', async 
   expect(floatingEdge.top).toBe(4);
   expect(floatingEdge.radius).not.toBe('0px');
   expect(floatingEdge.shadow).not.toBe('none');
-
-  await page.locator('.app-rail button[aria-label="会话"]').click();
-  await expect(page.locator('.extensions-view')).toHaveCount(0);
-  await expect(page.locator('.app-card > .sidebar')).toHaveCSS('position', 'static');
-  const docked = await page.evaluate(anchors);
-  const dockedEdge = await page.locator('.app-card > .sidebar').evaluate(edge);
-  expect(dockedEdge.left).toBe(0);
-  expect(dockedEdge.top).toBe(0);
-  expect(dockedEdge.radius).toBe('0px');
-  expect(dockedEdge.shadow).toBe('none');
 
   expect(preview).toEqual(docked);
 });
