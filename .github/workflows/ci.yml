@@ -13,14 +13,20 @@ on:
         description: 同时跑 flake-watch（已知易 flaky 文件 + 隔离区，各 3 次）
         type: boolean
         default: false
+      soak:
+        description: 在自托管 macOS runner 上跑 8h soak（含桌面壳，GitHub-hosted 单 job 上限 6h）
+        type: boolean
+        default: false
       scope:
         description: 调试用，强制按某一类改动跑；正常门禁留 auto
         type: choice
         options: [auto, docs, server, web, desktop, full]
         default: auto
-  # 每天对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。
+  # 每天对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送；
+  # 每月 1 号另跑一次 8h soak（由 soak job 的 schedule 条件挑选）。
   schedule:
     - cron: '0 18 * * *'
+    - cron: '0 3 1 * *'
 
 permissions:
   contents: read
@@ -45,6 +51,7 @@ jobs:
       run_server_tests: ${{ steps.scope.outputs.run_server_tests }}
       run_web_build: ${{ steps.scope.outputs.run_web_build }}
       run_e2e: ${{ steps.scope.outputs.run_e2e }}
+      run_perf: ${{ steps.scope.outputs.run_perf }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -137,6 +144,11 @@ jobs:
       - if: needs.scope.outputs.run_web_build == 'true'
         run: pnpm -C web run build
 
+      # 发布构建必须剥离观察器标记；与 pnpm verify 末尾检查一致，PR 也阻断。
+      - name: 发布构建剥离检查
+        if: needs.scope.outputs.run_web_build == 'true'
+        run: pnpm perf:check-release
+
   # The suite generates its own corpus (`tests/e2e/corpus.ts`) and points
   # CLAUDE_CONFIG_DIR at the sandbox, so it does not read the developer's real
   # transcripts. It encodes macOS interaction semantics (modifier labels,
@@ -162,7 +174,7 @@ jobs:
           cache: pnpm
 
       - name: 安装依赖与浏览器
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_perf == 'true' || needs.scope.outputs.run_e2e == 'true' }}
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install chromium
@@ -182,7 +194,47 @@ jobs:
       # 必需检查的 context 必须始终有结果；跳过时也要让 job 成功。
       - name: 无需 e2e
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e != 'true' }}
-        run: echo "本次改动不涉及运行时，跳过 e2e。"
+        run: echo "本次改动不需要 e2e，跳过。"
+
+      # 渲染器泄漏门禁与账本预算检查都直接阻断 CI。
+      # 账本度量服务端指标，纯 server 改动也要跑（run_perf）；渲染器只在
+      # 需要 web/runtime 构建时跑（run_web_build）。
+      - name: 性能观察构建
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
+        run: pnpm perf:build
+
+      - name: 渲染器泄漏门禁
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_web_build == 'true' }}
+        run: pnpm perf:renderer --mode ci --enforce --out tmp/perf-renderer-ci.json
+
+      - name: 性能账本预算检查
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
+        run: pnpm perf:ledger --check --mode ci --out tmp/perf-ledger-ci.json
+
+      - name: 服务负载与导出预算检查
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
+        run: pnpm perf:workload --check --mode ci --out tmp/perf-workload-ci.json
+
+      - name: 移动弱网与 WebView 预算
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
+        run: pnpm perf:mobile --check --mode ci --out tmp/perf-mobile-ci.json
+
+      - name: 多窗口 fanout 与队列预算
+        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
+        run: pnpm perf:multi-window --check --mode ci --out tmp/perf-multi-window-ci.json
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-observe
+          path: |
+            tmp/perf-renderer-ci.json
+            tmp/perf-ledger-ci.json
+            tmp/perf-workload-ci.json
+            tmp/perf-mobile-ci.json
+            tmp/perf-multi-window-ci.json
+          if-no-files-found: ignore
+          retention-days: 14
 
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
@@ -234,6 +286,108 @@ jobs:
 
       - run: pnpm exec playwright install chromium
       - run: pnpm test:e2e --grep-invert @quarantine
+
+      - name: 性能观察构建
+        run: pnpm perf:build
+
+      - name: 渲染器泄漏门禁
+        run: pnpm perf:renderer --mode nightly --enforce --out tmp/perf-renderer-nightly.json
+
+      - name: 性能账本预算检查
+        run: pnpm perf:ledger --check --mode nightly --out tmp/perf-ledger-nightly.json
+
+      - name: 服务负载与导出预算检查（nightly）
+        run: pnpm perf:workload --check --mode nightly --out tmp/perf-workload-nightly.json
+
+      - name: 移动弱网与 WebView 预算（nightly）
+        run: pnpm perf:mobile --check --mode nightly --out tmp/perf-mobile-nightly.json
+
+      - name: 多窗口 fanout 与队列预算（nightly）
+        run: pnpm perf:multi-window --check --mode nightly --out tmp/perf-multi-window-nightly.json
+
+      # 8h 全量 soak 只能在自托管 runner 上显式触发；每日用短时 smoke 兜住
+      # 绝对预算与报告结构，漂移预算由 soak 作业与单测覆盖。
+      - name: soak 门禁短时冒烟
+        run: pnpm perf:soak:smoke
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-observe
+          path: |
+            tmp/perf-renderer-nightly.json
+            tmp/perf-ledger-nightly.json
+            tmp/perf-workload-nightly.json
+            tmp/perf-mobile-nightly.json
+            tmp/perf-multi-window-nightly.json
+            tmp/perf-soak-smoke.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # 8h soak：GitHub-hosted runner 单 job 上限 6h，因此在自托管 macOS runner
+  # 上通过 workflow_dispatch 的 soak 开关或每月 1 号定时触发；短时验证用
+  # perf:soak:smoke。桌面壳与账本 soak 并行运行 8h，结束后对 desktop.log 跑
+  # 启动与 renderer 内存门禁（soak 档含漂移预算）。
+  soak:
+    name: soak (8h)
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.soak) || (github.event_name == 'schedule' && github.event.schedule == '0 3 1 * *') }}
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 540
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec playwright install chromium
+
+      - name: 安装 Electron 二进制
+        run: node desktop/node_modules/electron/install.js
+
+      - name: 构建桌面壳、stage 与观察构建
+        run: |
+          pnpm build
+          pnpm -C desktop build:main
+          pnpm -C desktop stage --skip-web-build
+          pnpm perf:build
+
+      - name: 8h soak（账本 + 桌面壳 + 预算 + 时长门槛）
+        run: |
+          mkdir -p tmp
+          : > tmp/perf-desktop-soak-run.log
+          soak_status=0
+          desktop_status=0
+          pnpm perf:desktop-run --mode soak --out tmp/perf-desktop-soak.json > tmp/perf-desktop-soak-run.log 2>&1 &
+          desktop_pid=$!
+          pnpm perf:soak || soak_status=$?
+          wait "$desktop_pid" || desktop_status=$?
+          if [ "$soak_status" -ne 0 ] || [ "$desktop_status" -ne 0 ]; then
+            echo "soak 失败：perf:soak exit=$soak_status，perf:desktop-run exit=$desktop_status"
+          fi
+          if [ "$soak_status" -ne 0 ]; then exit "$soak_status"; fi
+          exit "$desktop_status"
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-soak
+          path: |
+            tmp/perf-soak.json
+            tmp/perf-desktop-soak.json
+            tmp/perf-desktop-soak.log
+            tmp/perf-desktop-soak.stderr.log
+            tmp/perf-desktop-soak-run.log
+            tmp/perf-desktop-startup-soak.json
+            tmp/perf-desktop-memory-soak.json
+          if-no-files-found: ignore
+          retention-days: 30
 
   # Non-blocking detector: run the files that have flaked before several times
   # with retries off, so one failure is visible instead of being absorbed.

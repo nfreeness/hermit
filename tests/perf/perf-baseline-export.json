@@ -1,0 +1,1172 @@
+{
+  "kind": "workload",
+  "createdAt": "2026-12-17T22:25:37.352Z",
+  "durationMs": 44119,
+  "git": {
+    "commit": "41d2c5b540cb1e884bd119c278865bf8e55e528b",
+    "dirty": true
+  },
+  "provenance": {
+    "commit": "d24ebe152d70352da5be7e23d0f98cb75da6de3e",
+    "dirty": false
+  },
+  "protocol": {
+    "trials": 5,
+    "aggregation": "timing/rss=min, disk/idle=median, throughput=max, anomalies=max",
+    "fullTrial": 5
+  },
+  "server": {
+    "label": "reference",
+    "dir": "tmp/perf-ab-real-builds/branch/stage/server",
+    "commit": "d24ebe152d70352da5be7e23d0f98cb75da6de3e",
+    "dirty": false,
+    "runtimeCommit": "41d2c5b540cb1e884bd119c278865bf8e55e528b"
+  },
+  "environment": {
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": 10,
+    "totalMemBytes": 25769803776
+  },
+  "ok": true,
+  "exportAvailable": true,
+  "metrics": {
+    "workload.listMs": 2.95,
+    "workload.readyRssBytes": 495796224,
+    "workload.detailFirstMs": 348.01,
+    "workload.detailDistinctMedianMs": 344.73,
+    "workload.detailDistinctMaxMs": 376.36,
+    "workload.detailHotMedianMs": 1.04,
+    "workload.detailHotMaxMs": 1.26,
+    "workload.exportPrepareMs": 41.23,
+    "workload.exportFirstByteMs": 55.67,
+    "workload.exportTotalMs": 71.64,
+    "workload.exportMBps": 27,
+    "workload.exportBytes": 1934062,
+    "workload.exportChunks": 122,
+    "workload.exportRepeatPrepareMs": 1.99,
+    "workload.exportRepeatFirstByteMs": 55.7,
+    "workload.exportRepeatMs": 66.07,
+    "workload.exportRepeatMBps": 29.27,
+    "workload.exportRepeatBytes": 1934062,
+    "workload.loadRssBytes": 746242048,
+    "workload.idleRssBytes": 429539328,
+    "workload.stateBytes": 20566972,
+    "workload.readModelBytes": 6418432,
+    "workload.costsBytes": 9633992
+  },
+  "summary": {
+    "workload.listMs": {
+      "min": 2.95,
+      "max": 4.3,
+      "avg": 3.3,
+      "count": 5
+    },
+    "workload.readyRssBytes": {
+      "min": 495796224,
+      "max": 510623744,
+      "avg": 503883366.4,
+      "count": 5
+    },
+    "workload.detailFirstMs": {
+      "min": 348.01,
+      "max": 459.74,
+      "avg": 373.59,
+      "count": 5
+    },
+    "workload.detailDistinctMedianMs": {
+      "min": 344.73,
+      "max": 373.43,
+      "avg": 356.43,
+      "count": 5
+    },
+    "workload.detailDistinctMaxMs": {
+      "min": 376.36,
+      "max": 410.39,
+      "avg": 385.69,
+      "count": 5
+    },
+    "workload.detailHotMedianMs": {
+      "min": 1.04,
+      "max": 1.59,
+      "avg": 1.34,
+      "count": 5
+    },
+    "workload.detailHotMaxMs": {
+      "min": 1.26,
+      "max": 7.61,
+      "avg": 2.97,
+      "count": 5
+    },
+    "workload.exportPrepareMs": {
+      "min": 41.23,
+      "max": 50.95,
+      "avg": 45.19,
+      "count": 5
+    },
+    "workload.exportFirstByteMs": {
+      "min": 55.67,
+      "max": 77.37,
+      "avg": 65.48,
+      "count": 5
+    },
+    "workload.exportTotalMs": {
+      "min": 71.64,
+      "max": 96.29,
+      "avg": 83.81,
+      "count": 5
+    },
+    "workload.exportMBps": {
+      "min": 20.09,
+      "max": 27,
+      "avg": 23.3,
+      "count": 5
+    },
+    "workload.exportBytes": {
+      "min": 1934062,
+      "max": 1934062,
+      "avg": 1934062,
+      "count": 5
+    },
+    "workload.exportChunks": {
+      "min": 122,
+      "max": 122,
+      "avg": 122,
+      "count": 5
+    },
+    "workload.exportRepeatPrepareMs": {
+      "min": 1.99,
+      "max": 2.68,
+      "avg": 2.38,
+      "count": 5
+    },
+    "workload.exportRepeatFirstByteMs": {
+      "min": 55.7,
+      "max": 74.31,
+      "avg": 66.08,
+      "count": 5
+    },
+    "workload.exportRepeatMs": {
+      "min": 66.07,
+      "max": 113.29,
+      "avg": 86.83,
+      "count": 5
+    },
+    "workload.exportRepeatMBps": {
+      "min": 17.07,
+      "max": 29.27,
+      "avg": 22.96,
+      "count": 5
+    },
+    "workload.exportRepeatBytes": {
+      "min": 1934062,
+      "max": 1934062,
+      "avg": 1934062,
+      "count": 5
+    },
+    "workload.loadRssBytes": {
+      "min": 746242048,
+      "max": 809238528,
+      "avg": 782473625.6,
+      "count": 5
+    },
+    "workload.idleRssBytes": {
+      "min": 429539328,
+      "max": 429539328,
+      "avg": 429539328,
+      "count": 1
+    },
+    "workload.stateBytes": {
+      "min": 20566972,
+      "max": 20566972,
+      "avg": 20566972,
+      "count": 1
+    },
+    "workload.readModelBytes": {
+      "min": 6418432,
+      "max": 6418432,
+      "avg": 6418432,
+      "count": 1
+    },
+    "workload.costsBytes": {
+      "min": 9633992,
+      "max": 9633992,
+      "avg": 9633992,
+      "count": 1
+    }
+  },
+  "trials": [
+    {
+      "index": 0,
+      "full": false,
+      "exportAvailable": true,
+      "metrics": {
+        "workload.listMs": 4.3,
+        "workload.readyRssBytes": 503529472,
+        "workload.detailFirstMs": 459.74,
+        "workload.detailDistinctMedianMs": 347.31,
+        "workload.detailDistinctMaxMs": 376.36,
+        "workload.detailHotMedianMs": 1.2,
+        "workload.detailHotMaxMs": 1.54,
+        "workload.exportPrepareMs": 41.23,
+        "workload.exportFirstByteMs": 64.73,
+        "workload.exportTotalMs": 88.33,
+        "workload.exportMBps": 21.89,
+        "workload.exportBytes": 1934062,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 2.32,
+        "workload.exportRepeatFirstByteMs": 70.01,
+        "workload.exportRepeatMs": 113.29,
+        "workload.exportRepeatMBps": 17.07,
+        "workload.exportRepeatBytes": 1934062,
+        "workload.loadRssBytes": 770424832
+      },
+      "errors": []
+    },
+    {
+      "index": 1,
+      "full": false,
+      "exportAvailable": true,
+      "metrics": {
+        "workload.listMs": 3.19,
+        "workload.readyRssBytes": 509853696,
+        "workload.detailFirstMs": 348.01,
+        "workload.detailDistinctMedianMs": 344.73,
+        "workload.detailDistinctMaxMs": 378.78,
+        "workload.detailHotMedianMs": 1.56,
+        "workload.detailHotMaxMs": 7.61,
+        "workload.exportPrepareMs": 43.33,
+        "workload.exportFirstByteMs": 55.67,
+        "workload.exportTotalMs": 71.64,
+        "workload.exportMBps": 27,
+        "workload.exportBytes": 1934062,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 1.99,
+        "workload.exportRepeatFirstByteMs": 55.7,
+        "workload.exportRepeatMs": 66.07,
+        "workload.exportRepeatMBps": 29.27,
+        "workload.exportRepeatBytes": 1934062,
+        "workload.loadRssBytes": 779976704
+      },
+      "errors": []
+    },
+    {
+      "index": 2,
+      "full": false,
+      "exportAvailable": true,
+      "metrics": {
+        "workload.listMs": 2.95,
+        "workload.readyRssBytes": 499613696,
+        "workload.detailFirstMs": 353.24,
+        "workload.detailDistinctMedianMs": 373.43,
+        "workload.detailDistinctMaxMs": 380.7,
+        "workload.detailHotMedianMs": 1.3,
+        "workload.detailHotMaxMs": 1.64,
+        "workload.exportPrepareMs": 45.64,
+        "workload.exportFirstByteMs": 63.93,
+        "workload.exportTotalMs": 80.46,
+        "workload.exportMBps": 24.04,
+        "workload.exportBytes": 1934062,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 2.68,
+        "workload.exportRepeatFirstByteMs": 64.64,
+        "workload.exportRepeatMs": 81.65,
+        "workload.exportRepeatMBps": 23.69,
+        "workload.exportRepeatBytes": 1934062,
+        "workload.loadRssBytes": 806486016
+      },
+      "errors": []
+    },
+    {
+      "index": 3,
+      "full": false,
+      "exportAvailable": true,
+      "metrics": {
+        "workload.listMs": 2.97,
+        "workload.readyRssBytes": 510623744,
+        "workload.detailFirstMs": 350.43,
+        "workload.detailDistinctMedianMs": 365.87,
+        "workload.detailDistinctMaxMs": 410.39,
+        "workload.detailHotMedianMs": 1.59,
+        "workload.detailHotMaxMs": 2.79,
+        "workload.exportPrepareMs": 50.95,
+        "workload.exportFirstByteMs": 77.37,
+        "workload.exportTotalMs": 96.29,
+        "workload.exportMBps": 20.09,
+        "workload.exportBytes": 1934062,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 2.42,
+        "workload.exportRepeatFirstByteMs": 74.31,
+        "workload.exportRepeatMs": 90.06,
+        "workload.exportRepeatMBps": 21.47,
+        "workload.exportRepeatBytes": 1934062,
+        "workload.loadRssBytes": 809238528
+      },
+      "errors": []
+    },
+    {
+      "index": 4,
+      "full": true,
+      "exportAvailable": true,
+      "metrics": {
+        "workload.listMs": 3.06,
+        "workload.readyRssBytes": 495796224,
+        "workload.detailFirstMs": 356.55,
+        "workload.detailDistinctMedianMs": 350.81,
+        "workload.detailDistinctMaxMs": 382.24,
+        "workload.detailHotMedianMs": 1.04,
+        "workload.detailHotMaxMs": 1.26,
+        "workload.exportPrepareMs": 44.79,
+        "workload.exportFirstByteMs": 65.7,
+        "workload.exportTotalMs": 82.31,
+        "workload.exportMBps": 23.5,
+        "workload.exportBytes": 1934062,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 2.48,
+        "workload.exportRepeatFirstByteMs": 65.72,
+        "workload.exportRepeatMs": 83.06,
+        "workload.exportRepeatMBps": 23.29,
+        "workload.exportRepeatBytes": 1934062,
+        "workload.loadRssBytes": 746242048,
+        "workload.idleRssBytes": 429539328,
+        "workload.stateBytes": 20566972,
+        "workload.readModelBytes": 6418432,
+        "workload.costsBytes": 9633992
+      },
+      "errors": []
+    }
+  ],
+  "errors": [],
+  "diagnostics": {
+    "interactiveWorkers": {
+      "disabled": false,
+      "configuredWorkers": 4,
+      "workers": 0,
+      "active": 0,
+      "queued": 0,
+      "maxQueue": 64,
+      "maxQueued": 256,
+      "jobs": {
+        "count": 14,
+        "totalMs": 307.8,
+        "maxMs": 80.9,
+        "canceled": 0,
+        "failures": 0,
+        "peakHeapUsedMB": 46.6,
+        "peakRssMB": 711.7,
+        "cacheEntries": 0,
+        "cacheBytes": 0,
+        "compactEntries": 0,
+        "compactBytes": 0,
+        "oversizedCompact": 0
+      },
+      "workerHeapMB": [],
+      "streamsActive": 0,
+      "streamsQueued": 0,
+      "maxStreams": 2,
+      "streamHighWaterBytes": 16374,
+      "streamBytesTotal": 3908852,
+      "streamCount": 12,
+      "liveRuns": {
+        "runs": 0,
+        "items": 0,
+        "bytes": 0
+      }
+    },
+    "readModelStore": {
+      "schemaVersion": 1,
+      "projectionVersion": 11,
+      "mode": "sqlite",
+      "available": true,
+      "loading": false,
+      "fallback": false,
+      "fallbackReason": null,
+      "queued": {
+        "sessions": 0,
+        "ignored": 0,
+        "paths": false,
+        "touch": false,
+        "persistRunning": false
+      },
+      "dbBytes": 6385664,
+      "walBytes": 0,
+      "shmBytes": 32768,
+      "totalBytes": 6418432,
+      "cacheSizeKib": -2048,
+      "cacheBytes": 2097152,
+      "mmapSizeBytes": 1048576,
+      "walAutocheckpointPages": 256,
+      "journalMode": "wal",
+      "pageCount": 1559,
+      "pageSize": 4096,
+      "freelistCount": 0,
+      "writes": 1,
+      "writeBytes": 1955499,
+      "checkpoints": 2,
+      "checkpointTruncates": 2,
+      "vacuumPagesFreed": 0
+    },
+    "readModel": {
+      "ready": true,
+      "building": false,
+      "textBuilding": false,
+      "indexed": 21,
+      "total": 21,
+      "textIndexed": 21,
+      "textTotal": 21,
+      "pending": 0,
+      "degraded": false,
+      "builtAt": "2026-12-17T22:25:27.301Z"
+    },
+    "disk": {
+      "readModelBytes": 0,
+      "readModelVersion": null,
+      "readModelWrites": 1,
+      "readModelWriteBytes": 1955499,
+      "costs": {
+        "dbBytes": 5353472,
+        "walBytes": 4247752,
+        "shmBytes": 32768,
+        "readerCacheKib": 16384,
+        "writerCacheKib": 262144,
+        "mmapSizeBytes": 2147483648
+      },
+      "sqlite": {
+        "cacheSizeKib": -2000,
+        "pageCount": 1320,
+        "pageSize": 4096,
+        "freelistCount": 9
+      }
+    },
+    "memory": {
+      "rssBytes": 429539328,
+      "heapTotalBytes": 44957696,
+      "heapUsedBytes": 42485768,
+      "externalBytes": 13106237,
+      "arrayBuffersBytes": 5773032
+    },
+    "maxRssBytes": 746274816
+  },
+  "raw": [
+    {
+      "trial": 0,
+      "phase": "ready",
+      "at": 1797546297557,
+      "rssBytes": 503529472,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 0,
+      "phase": "detail-first",
+      "at": 1797546299090,
+      "timesMs": [
+        459.74,
+        376.36,
+        331.74,
+        362.89,
+        2.16
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "detail-hot",
+      "at": 1797546299096,
+      "timesMs": [
+        1.54,
+        1.51,
+        1.2,
+        1.03,
+        0.95
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "export",
+      "at": 1797546299341,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 88.33379199999945,
+        "firstByteMs": 64.73362499999985,
+        "bytes": 1934062,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 113.28791600000022,
+        "firstByteMs": 70.00791600000048,
+        "bytes": 1934062,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 0,
+      "phase": "load",
+      "at": 1797546299475,
+      "rssBytes": 770424832
+    },
+    {
+      "trial": 0,
+      "phase": "pool-helpers",
+      "at": 1797546299478,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 4,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 14,
+          "totalMs": 347.2,
+          "maxMs": 110.9,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 47.7,
+          "peakRssMB": 734.7,
+          "cacheEntries": 6,
+          "cacheBytes": 7781576,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          37.6,
+          47.7,
+          36.8,
+          41.8
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 16374,
+        "streamBytesTotal": 3908849,
+        "streamCount": 12,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "ready",
+      "at": 1797546304131,
+      "rssBytes": 509853696,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "detail-first",
+      "at": 1797546305550,
+      "timesMs": [
+        348.01,
+        378.78,
+        332.89,
+        356.58,
+        2.13
+      ]
+    },
+    {
+      "trial": 1,
+      "phase": "detail-hot",
+      "at": 1797546305564,
+      "timesMs": [
+        1.56,
+        1.18,
+        1.18,
+        7.61,
+        2.38
+      ]
+    },
+    {
+      "trial": 1,
+      "phase": "export",
+      "at": 1797546305747,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 71.64083299999947,
+        "firstByteMs": 55.665499999999156,
+        "bytes": 1934062,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 66.06637499999852,
+        "firstByteMs": 55.698457999998936,
+        "bytes": 1934062,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "load",
+      "at": 1797546305876,
+      "rssBytes": 779976704
+    },
+    {
+      "trial": 1,
+      "phase": "pool-helpers",
+      "at": 1797546305878,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 4,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 14,
+          "totalMs": 288.8,
+          "maxMs": 69.7,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 43.8,
+          "peakRssMB": 743.8,
+          "cacheEntries": 6,
+          "cacheBytes": 7781576,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          37.6,
+          43.8,
+          38,
+          41.4
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 16374,
+        "streamBytesTotal": 3908852,
+        "streamCount": 12,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "phase": "ready",
+      "at": 1797546310387,
+      "rssBytes": 499613696,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 2,
+      "phase": "detail-first",
+      "at": 1797546311870,
+      "timesMs": [
+        353.24,
+        379.66,
+        380.7,
+        367.21,
+        1.96
+      ]
+    },
+    {
+      "trial": 2,
+      "phase": "detail-hot",
+      "at": 1797546311877,
+      "timesMs": [
+        1.35,
+        1.2,
+        1.64,
+        1.3,
+        1.05
+      ]
+    },
+    {
+      "trial": 2,
+      "phase": "export",
+      "at": 1797546312087,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 80.4630410000027,
+        "firstByteMs": 63.930208000001585,
+        "bytes": 1934062,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 81.65287499999977,
+        "firstByteMs": 64.63541700000133,
+        "bytes": 1934062,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 2,
+      "phase": "load",
+      "at": 1797546312220,
+      "rssBytes": 806486016
+    },
+    {
+      "trial": 2,
+      "phase": "pool-helpers",
+      "at": 1797546312222,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 4,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 14,
+          "totalMs": 304.6,
+          "maxMs": 79.3,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 45.8,
+          "peakRssMB": 769.1,
+          "cacheEntries": 6,
+          "cacheBytes": 7781576,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          38.4,
+          45.8,
+          38.9,
+          41.3
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 16374,
+        "streamBytesTotal": 3908850,
+        "streamCount": 12,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "phase": "ready",
+      "at": 1797546316602,
+      "rssBytes": 510623744,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 3,
+      "phase": "detail-first",
+      "at": 1797546318100,
+      "timesMs": [
+        350.43,
+        383.6,
+        348.13,
+        410.39,
+        4.79
+      ]
+    },
+    {
+      "trial": 3,
+      "phase": "detail-hot",
+      "at": 1797546318109,
+      "timesMs": [
+        2.79,
+        2.07,
+        1.52,
+        1.32,
+        1.59
+      ]
+    },
+    {
+      "trial": 3,
+      "phase": "export",
+      "at": 1797546318349,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 96.2879580000008,
+        "firstByteMs": 77.3727919999983,
+        "bytes": 1934062,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 90.06495799999902,
+        "firstByteMs": 74.31474999999773,
+        "bytes": 1934062,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 3,
+      "phase": "load",
+      "at": 1797546318481,
+      "rssBytes": 809238528
+    },
+    {
+      "trial": 3,
+      "phase": "pool-helpers",
+      "at": 1797546318483,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 4,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 14,
+          "totalMs": 352.3,
+          "maxMs": 94.4,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 47.4,
+          "peakRssMB": 771.8,
+          "cacheEntries": 6,
+          "cacheBytes": 7781576,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          38.4,
+          47.4,
+          36.8,
+          41.8
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 16374,
+        "streamBytesTotal": 3908845,
+        "streamCount": 12,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "phase": "ready",
+      "at": 1797546322845,
+      "rssBytes": 495796224,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 4,
+      "phase": "detail-first",
+      "at": 1797546324287,
+      "timesMs": [
+        356.55,
+        382.24,
+        335.79,
+        365.84,
+        1.8
+      ]
+    },
+    {
+      "trial": 4,
+      "phase": "detail-hot",
+      "at": 1797546324292,
+      "timesMs": [
+        1.26,
+        1.04,
+        0.98,
+        1.02,
+        1.05
+      ]
+    },
+    {
+      "trial": 4,
+      "phase": "export",
+      "at": 1797546324505,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 82.31216700000004,
+        "firstByteMs": 65.69608299999891,
+        "bytes": 1934062,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 83.05537499999991,
+        "firstByteMs": 65.72200000000157,
+        "bytes": 1934062,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 4,
+      "phase": "load",
+      "at": 1797546324636,
+      "rssBytes": 746242048
+    },
+    {
+      "trial": 4,
+      "phase": "idle",
+      "at": 1797546336865,
+      "rssBytes": 429539328,
+      "settledMs": 12093
+    },
+    {
+      "trial": 4,
+      "phase": "disk",
+      "at": 1797546336869,
+      "disk": {
+        "stateBytes": 20566972,
+        "readModelBytes": 6418432,
+        "costsBytes": 9633992,
+        "readModelFiles": [
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:6385664"
+        ],
+        "files": [
+          "config-backups/last-good.json:944",
+          "config.json:738",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:4247752",
+          "costs/ledger.sqlite:5353472",
+          "inventory.json:6312",
+          "logs/server.jsonl:367",
+          "models.json:98370",
+          "pricing.json:4407011",
+          "processes.json:350",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:6385664",
+          "server.json:202",
+          "state.json:254"
+        ]
+      }
+    },
+    {
+      "trial": 4,
+      "phase": "pool-helpers",
+      "at": 1797546336869,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 4,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 256,
+        "jobs": {
+          "count": 14,
+          "totalMs": 307.8,
+          "maxMs": 80.9,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 46.6,
+          "peakRssMB": 711.7,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 16374,
+        "streamBytesTotal": 3908852,
+        "streamCount": 12,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    }
+  ]
+}

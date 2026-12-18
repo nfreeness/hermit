@@ -1,0 +1,563 @@
+{
+  "kind": "renderer-leak-gate",
+  "createdAt": "2026-12-17T13:19:51.703Z",
+  "environment": {
+    "commit": "6fae46af7054582b7ca895288c0c609d59b1f6b1",
+    "dirty": false,
+    "platform": "darwin",
+    "arch": "arm64",
+    "release": "node",
+    "node": "v24.24.0",
+    "chromium": "159.0.8154.6",
+    "viewport": "1440x900",
+    "corpus": "tests/e2e/corpus.ts",
+    "warmupMs": 1500,
+    "samples": 10,
+    "intervalMs": 1000
+  },
+  "budget": {
+    "staleContextsCeiling": 2,
+    "staleContextsGrowth": 0,
+    "staleSessionsCeiling": 1,
+    "staleSessionsGrowth": 1,
+    "staleDetailCeiling": 8,
+    "staleDetailGrowth": 2,
+    "listenerGrowth": 8,
+    "timerGrowth": 2,
+    "heapGrowthBytes": 16777216
+  },
+  "sessionRows": 2,
+  "churnIds": [
+    "2b3c4d5e-6f70-4182-93a4-b5c6d7e8f901",
+    "3c4d5e6f-7081-4293-a4b5-c6d7e8f90123"
+  ],
+  "samples": [
+    {
+      "index": 0,
+      "at": 1797513576762,
+      "generation": 20,
+      "snapshots": {
+        "alive": 2,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 1
+        },
+        "staleAlive": 0,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 0
+        },
+        "oldestAliveGeneration": 14
+      },
+      "lastTag": "__hermitPerfSnapshot_82_context_20",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 452,
+      "listeners": {
+        "active": 428,
+        "added": 481,
+        "removed": 53
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 50
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 1,
+      "at": 1797513578432,
+      "generation": 30,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 14
+      },
+      "lastTag": "__hermitPerfSnapshot_95_context_30",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 475,
+      "listeners": {
+        "active": 433,
+        "added": 498,
+        "removed": 65
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 57
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 2,
+      "at": 1797513580077,
+      "generation": 51,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 28
+      },
+      "lastTag": "__hermitPerfSnapshot_124_context_51",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 475,
+      "listeners": {
+        "active": 433,
+        "added": 515,
+        "removed": 82
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 69
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 3,
+      "at": 1797513581724,
+      "generation": 61,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 44
+      },
+      "lastTag": "__hermitPerfSnapshot_137_context_61",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 495,
+      "listeners": {
+        "active": 433,
+        "added": 533,
+        "removed": 100
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 76
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 4,
+      "at": 1797513583394,
+      "generation": 82,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 59
+      },
+      "lastTag": "__hermitPerfSnapshot_166_context_82",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 495,
+      "listeners": {
+        "active": 433,
+        "added": 551,
+        "removed": 118
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 89
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 5,
+      "at": 1797513585059,
+      "generation": 92,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 75
+      },
+      "lastTag": "__hermitPerfSnapshot_179_context_92",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 515,
+      "listeners": {
+        "active": 433,
+        "added": 569,
+        "removed": 136
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 96
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 6,
+      "at": 1797513586714,
+      "generation": 113,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 90
+      },
+      "lastTag": "__hermitPerfSnapshot_208_context_113",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 515,
+      "listeners": {
+        "active": 433,
+        "added": 587,
+        "removed": 154
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 109
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 7,
+      "at": 1797513588362,
+      "generation": 123,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 106
+      },
+      "lastTag": "__hermitPerfSnapshot_221_context_123",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 535,
+      "listeners": {
+        "active": 433,
+        "added": 605,
+        "removed": 172
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 116
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 8,
+      "at": 1797513590020,
+      "generation": 144,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 121
+      },
+      "lastTag": "__hermitPerfSnapshot_250_context_144",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 535,
+      "listeners": {
+        "active": 433,
+        "added": 623,
+        "removed": 190
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 129
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    },
+    {
+      "index": 9,
+      "at": 1797513591702,
+      "generation": 154,
+      "snapshots": {
+        "alive": 3,
+        "aliveByKind": {
+          "context": 0,
+          "sessions": 1,
+          "detail": 2
+        },
+        "staleAlive": 1,
+        "staleAliveByKind": {
+          "context": 0,
+          "sessions": 0,
+          "detail": 1
+        },
+        "oldestAliveGeneration": 137
+      },
+      "lastTag": "__hermitPerfSnapshot_263_context_154",
+      "heap": {
+        "usedBytes": 13400000,
+        "totalBytes": 15200000,
+        "limitBytes": 3760000000
+      },
+      "domNodes": 555,
+      "listeners": {
+        "active": 433,
+        "added": 641,
+        "removed": 208
+      },
+      "timers": {
+        "timeouts": 2,
+        "intervals": 3,
+        "animationFrames": 0,
+        "added": 136
+      },
+      "longTasks": {
+        "count": 2,
+        "totalMs": 163,
+        "maxMs": 91
+      }
+    }
+  ],
+  "violations": [],
+  "pageErrors": [],
+  "durationMs": 16652,
+  "budgets": {
+    "mode": "nightly",
+    "file": "/Users/kks/Projects/Hermit/.claude/worktrees/w0-baseline/tests/perf/perf-budgets.json",
+    "checked": [
+      {
+        "tier": "nightly",
+        "metric": "staleContextsMax",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "staleSessionsMax",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "staleDetailsMax",
+        "actual": 1,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "aliveMax",
+        "actual": 3,
+        "allowed": 64,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "heapUsedMax",
+        "actual": 13400000,
+        "allowed": 33554432,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "heapDriftBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "domMax",
+        "actual": 555,
+        "allowed": 2000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "listenersMax",
+        "actual": 433,
+        "allowed": 800,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "listenersDrift",
+        "actual": 5,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "timersMax",
+        "actual": 5,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "timersDrift",
+        "actual": 0,
+        "allowed": 2,
+        "kind": "absolute"
+      },
+      {
+        "tier": "nightly",
+        "metric": "longTasksMax",
+        "actual": 2,
+        "allowed": 16,
+        "kind": "absolute"
+      }
+    ],
+    "failures": [],
+    "missing": [],
+    "pass": true
+  },
+  "pass": true
+}

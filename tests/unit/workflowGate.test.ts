@@ -283,6 +283,37 @@ test('the generic host does not treat an unstated result as success', () => {
   assert.match(parsed.message, /verify-infra enforce/);
 });
 
+test('a verified runtime edit still warns when no perf gate ran', () => {
+  const output = runStop(
+    [
+      user('change the resolver'),
+      toolCall('Edit', { file_path: path.join(repo, 'server/src/claude/view.ts') }, 't1'),
+      toolCall('Bash', { command: 'pnpm verify' }, 't2'),
+      toolResult('t2'),
+    ],
+    'off',
+  );
+  const parsed = JSON.parse(output);
+  assert.equal(parsed.decision, undefined);
+  assert.match(parsed.systemMessage, /\[perf-gate\]/);
+  assert.match(parsed.systemMessage, /pnpm perf:gate/);
+});
+
+test('a successful perf gate command satisfies the perf warning', () => {
+  const output = runStop(
+    [
+      user('change the resolver'),
+      toolCall('Edit', { file_path: path.join(repo, 'server/src/claude/view.ts') }, 't1'),
+      toolCall('Bash', { command: 'pnpm verify' }, 't2'),
+      toolResult('t2'),
+      toolCall('Bash', { command: 'pnpm perf:gate' }, 't3'),
+      toolResult('t3'),
+    ],
+    'off',
+  );
+  assert.equal(output, '');
+});
+
 test('the generic host checks commit messages before a command runs', () => {
   const bad = runGeneric({ event: 'before_command', cwd: gitRoot, command: 'git commit -m "bad message"' }, 'observe');
   assert.equal(JSON.parse(bad).action, 'block');
