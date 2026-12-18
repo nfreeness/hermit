@@ -1,8 +1,14 @@
 import { existsSync } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentBackend, ProjectInfo, SessionSummary } from '@hermit/protocol';
-import { loadConfig, normalizeHiddenProjects, normalizeProjectVisibility } from '../config.js';
-import type { AppConfig } from '../config.js';
+import {
+  getConfigCommitRevision,
+  loadConfig,
+  normalizeHiddenProjects,
+  normalizeProjectVisibility,
+  type AppConfig,
+} from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
 import { findTranscriptFile } from '../agent/registry.js';
 import { canonicalPath, directoryExists } from '../claude/fsutil.js';
@@ -18,6 +24,24 @@ import { resolveVisibleProjects } from '../claude/project-visibility.js';
  * or not) so archived conversations and the full `/api/sessions` list survive a
  * restart without re-parsing. `units` is only kept for projects the current
  * config makes visible — the same privacy rule the old search index had.
+ *
+ * W2.1 source versions and caches:
+ * - `transcriptVersion`: transcript summary/membership changes; lazily builds
+ *   the `updatedAt`-ordered base id list only when a full list asks for it.
+ * - `projectionRevision`: projection membership/summary changes for project
+ *   statistics (invalidated with `layoutVersion`).
+ * - `configRevision + discoveryRevision + worktreeEpoch`: layout version for
+ *   the cached project grouping/visibility/display-path mapping. Cached
+ *   `knownProjectPaths()` reads it without stat or canonical re-resolution
+ *   while the cache is fresh; `exists`/`missingPaths` are computed fresh per
+ *   response. The version advances on config/discovery/data invalidation, not
+ *   on every layout build, so one backend's build never invalidates another
+ *   scope's cached layout. A TTL rebuild that changes this scope's path
+ *   grouping still drops that scope's statistics cache, since the version
+ *   alone does not change on a TTL expiry.
+ *
+ * The full app-state memory store and write queue are W3; this module only
+ * owns projection/layout caches.
  *
  * This module never imports `claude/store.ts`: the parser feeds the snapshot,
  * the store queries it, and the dependency runs one way.
@@ -54,60 +78,260 @@ export interface ReadModelSnapshot {
   builtAt: string | null;
 }
 
-function emptySnapshot(): ReadModelSnapshot {
-  return { sessions: new Map(), discoveredPaths: new Set(), builtAt: null };
-}
+/* ------------------------------ source versions --------------------------- */
 
-let snapshot: ReadModelSnapshot = emptySnapshot();
+let transcriptVersion = 1;
+let projectionRevision = 1;
+let discoveryRevision = 1;
+let layoutConfigRevision = 1;
+let worktreeEpoch = 0;
+let lastSeenConfigCommit = getConfigCommitRevision();
+let lastConfigSignature = '';
 
-export function getSnapshot(): ReadModelSnapshot {
-  return snapshot;
-}
-
-export function replaceSnapshot(next: ReadModelSnapshot): void {
-  snapshot = next;
-}
-
-export function resetSnapshot(): void {
-  snapshot = emptySnapshot();
-}
-
-/** Sessions that are conversations; command-only transcripts are excluded. */
-function conversationSessions(backend?: AgentBackend): ReadModelSession[] {
-  const out: ReadModelSession[] = [];
-  for (const session of snapshot.sessions.values()) {
-    if (backend && session.backend !== backend) continue;
-    if (session.summary.messageCount > 0 && session.substantive) out.push(session);
+function syncConfigCommit(): void {
+  const commit = getConfigCommitRevision();
+  if (commit !== lastSeenConfigCommit) {
+    lastSeenConfigCommit = commit;
+    layoutConfigRevision += 1;
   }
-  return out;
+}
+
+export function getWorktreeEpoch(): number {
+  return worktreeEpoch;
+}
+
+/** `configRevision + discoveryRevision + worktreeEpoch` as one invalidation key. */
+export function getLayoutVersion(): string {
+  syncConfigCommit();
+  return `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
+}
+
+/* ------------------------------- snapshot -------------------------------- */
+
+interface PathStat {
+  members: Map<string, string>;
+  latestAt: string | null;
+}
+
+type PathIndexOf = Map<string, Map<string, PathStat>>;
+
+/** `*` aggregates every backend; a backend id scopes one harness's view. */
+const pathIndexes: PathIndexOf = new Map();
+
+function isConversationRecord(record: ReadModelSession): boolean {
+  return record.summary.messageCount > 0 && record.substantive;
+}
+
+function recomputeLatest(stat: PathStat): void {
+  let latest: string | null = null;
+  for (const at of stat.members.values()) {
+    if (!latest || at > latest) latest = at;
+  }
+  stat.latestAt = latest;
+}
+
+function addToPathIndex(scope: string, id: string, projectPath: string, updatedAt: string): boolean {
+  let paths = pathIndexes.get(scope);
+  if (!paths) {
+    paths = new Map();
+    pathIndexes.set(scope, paths);
+  }
+  let stat = paths.get(projectPath);
+  const addedPath = !stat;
+  if (!stat) {
+    stat = { members: new Map(), latestAt: null };
+    paths.set(projectPath, stat);
+  }
+  stat.members.set(id, updatedAt);
+  if (!stat.latestAt || updatedAt > stat.latestAt) stat.latestAt = updatedAt;
+  return addedPath;
+}
+
+function removeFromPathIndex(scope: string, id: string, projectPath: string): boolean {
+  const paths = pathIndexes.get(scope);
+  const stat = paths?.get(projectPath);
+  if (!paths || !stat) return false;
+  const removedAt = stat.members.get(id);
+  if (!stat.members.delete(id)) return false;
+  if (stat.members.size === 0) {
+    paths.delete(projectPath);
+    return true;
+  }
+  if (removedAt !== undefined && stat.latestAt === removedAt) recomputeLatest(stat);
+  return false;
+}
+
+/* ------------------------------ layout cache ------------------------------- */
+
+const DEFAULT_LAYOUT_TTL_MS = 30_000;
+const LAYOUT_CACHE_BUDGET_BYTES = 1_000_000;
+const BASE_ORDER_CACHE_BUDGET_BYTES = 4_000_000;
+
+let layoutTtlMs = DEFAULT_LAYOUT_TTL_MS;
+let layoutCacheBudgetBytes = LAYOUT_CACHE_BUDGET_BYTES;
+let baseOrderCacheBudgetBytes = BASE_ORDER_CACHE_BUDGET_BYTES;
+
+interface LayoutEntry {
+  key: string;
+  id: string;
+  path: string;
+  name: string;
+  paths?: string[];
+  mergedSources?: string[];
+  mergedSourceCount?: number;
+}
+
+interface LayoutState {
+  scope: string;
+  version: string;
+  configSignature: string;
+  builtAt: number;
+  entries: LayoutEntry[];
+  knownPaths: Set<string>;
+  /** Raw project path → canonical group key for this scope. */
+  pathGroup: Map<string, string>;
+  bytes: number;
+}
+
+interface GroupStat {
+  count: number;
+  latestAt: string | null;
+}
+
+interface GroupStatsCache {
+  layoutVersion: string;
+  projectionRevision: number;
+  stats: Map<string, GroupStat>;
+}
+
+interface BaseOrderCache {
+  version: number;
+  ids: string[];
+  bytes: number;
+}
+
+const layoutByScope = new Map<string, LayoutState>();
+const groupStatsByScope = new Map<string, GroupStatsCache>();
+const baseOrderByScope = new Map<string, BaseOrderCache>();
+
+let layoutBuilds = 0;
+let baseOrderBuilds = 0;
+let statsRebuilds = 0;
+let statsIncrementalUpdates = 0;
+
+function configSignatureOf(config: AppConfig): string {
+  return JSON.stringify([
+    config.projects.map((project) => [project.path, project.name]),
+    normalizeHiddenProjects(config.hiddenProjects),
+    config.projectMerges ?? [],
+    normalizeProjectVisibility(config.projectVisibility),
+    config.preferencesRevision ?? 0,
+  ]);
+}
+
+function layoutBytes(layout: Omit<LayoutState, 'bytes'>): number {
+  let bytes = 256 + layout.knownPaths.size * 48;
+  for (const [raw, group] of layout.pathGroup) bytes += raw.length * 2 + group.length * 2 + 64;
+  for (const entry of layout.entries) {
+    bytes += 200 + entry.path.length * 2 + entry.name.length * 2;
+    for (const value of entry.paths ?? []) bytes += value.length * 2 + 16;
+    for (const value of entry.mergedSources ?? []) bytes += value.length * 2 + 16;
+  }
+  return bytes;
+}
+
+function trimLayoutCache(): void {
+  let total = 0;
+  for (const layout of layoutByScope.values()) total += layout.bytes;
+  while (total > layoutCacheBudgetBytes && layoutByScope.size > 1) {
+    const oldest = layoutByScope.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = layoutByScope.get(oldest)!;
+    layoutByScope.delete(oldest);
+    groupStatsByScope.delete(oldest);
+    total -= removed.bytes;
+  }
+}
+
+function touchLayout(scope: string, layout: LayoutState): void {
+  layoutByScope.delete(scope);
+  layoutByScope.set(scope, layout);
+}
+
+function invalidateLayoutCaches(): void {
+  layoutByScope.clear();
+  groupStatsByScope.clear();
 }
 
 /**
- * The sidebar list: every conversation, most recently prompted first. Like
- * the reference harnesses, creation time is only the summary's fallback and
- * never wins over a later human prompt.
- *
- * One projection holds every backend's conversations, so a caller that speaks
- * for one backend filters here rather than re-deriving its own list.
+ * Re-read the config signature outside the authorization hot path. Called by
+ * visibility refreshes (metadata notifications, config watcher); a changed
+ * config file bumps the layout config revision without rebuilding on
+ * unchanged pin/unread/state notifications.
  */
-export function listSessions(backend?: AgentBackend): SessionSummary[] {
-  const sessions = conversationSessions(backend).map((session) => session.summary);
-  sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  return sessions;
+export function refreshLayoutConfig(): void {
+  syncConfigCommit();
+  const config = loadConfig();
+  const signature = configSignatureOf(config);
+  if (signature !== lastConfigSignature) {
+    lastConfigSignature = signature;
+    layoutConfigRevision += 1;
+  }
 }
 
 /**
- * The projects the sidebar shows. Claimed/hidden/visibility are recomputed
- * from the config on every call, so `POST /projects` and a removed project
- * take effect immediately; the snapshot only supplies the discovered paths.
- *
- * Canonical matching is unchanged from the transcript-backed version: a
- * symlinked path and its target are one project, the display spelling is the
- * one the user or the transcript used, and a hidden spelling cannot come back
- * under another spelling.
+ * Drop the cached layout/statistics. Config edits bump `configRevision`;
+ * Pass 1 and reconcile re-resolve candidate worktrees and advance
+ * `worktreeEpoch` before the next build.
  */
-export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBackend): ProjectInfo[] {
-  const sessions = conversationSessions(backend);
+export function invalidateLayout(reason: 'config' | 'worktree' | 'pass1' = 'config'): void {
+  syncConfigCommit();
+  if (reason === 'config') {
+    layoutConfigRevision += 1;
+  } else {
+    worktreeEpoch += 1;
+    worktrees.clear();
+  }
+  invalidateLayoutCaches();
+}
+
+function freshWorktreeCandidates(rawPaths: Iterable<string>, config: AppConfig): void {
+  const candidates = new Set<string>();
+  for (const project of config.projects) candidates.add(project.path);
+  for (const value of normalizeHiddenProjects(config.hiddenProjects)) candidates.add(value);
+  for (const merge of config.projectMerges ?? []) {
+    candidates.add(merge.from);
+    candidates.add(merge.to);
+  }
+  for (const value of rawPaths) candidates.add(value);
+  for (const raw of candidates) {
+    // Refresh the worktree resolver with what is on disk now.
+    worktrees.rootOfFresh(raw);
+  }
+}
+
+function samePathGroup(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [key, value] of a) {
+    if (b.get(key) !== value) return false;
+  }
+  return true;
+}
+
+function buildLayout(scope: string, config: AppConfig): LayoutState {
+  const configSignature = configSignatureOf(config);
+  lastConfigSignature = configSignature;
+  syncConfigCommit();
+  // Lock the version before probing: a build only reads the current epoch.
+  // Advancing it here would invalidate every other scope's cached layout on
+  // each alternating call and turn the authorization hot path into a rebuild.
+  const version = getLayoutVersion();
+
+  const pathStats = pathIndexes.get(scope) ?? new Map<string, PathStat>();
+  const discoveredRawPaths = [...pathStats.entries()]
+    .sort((a, b) => (b[1].latestAt ?? '').localeCompare(a[1].latestAt ?? ''))
+    .map(([rawPath]) => rawPath);
+  freshWorktreeCandidates(discoveredRawPaths, config);
 
   const canonicalCache = new Map<string, string>();
   const canonical = (target: string): string => {
@@ -159,23 +383,20 @@ export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBa
     addSpelling(spellingsByCanonical, canonicalPathValue, project.path);
     addSpelling(spellingsByGroup, groupOf(canonicalPathValue), project.path);
   }
-  for (const session of sessions) {
-    const canonicalPathValue = canonical(session.summary.projectPath);
+  for (const rawPath of discoveredRawPaths) {
+    const canonicalPathValue = canonical(rawPath);
     const key = groupOf(canonicalPathValue);
     if (!discoveredByCanonical.has(key)) {
       // A merge target or worktree displays the group root, not whichever
       // source session happened to be scanned first; other spellings keep
       // their original form.
       const root = worktrees.rootOfCanonical(canonicalPathValue);
-      discoveredByCanonical.set(
-        key,
-        groups.spellingOfCanonical(key) ?? (root === canonicalPathValue ? session.summary.projectPath : root),
-      );
+      discoveredByCanonical.set(key, groups.spellingOfCanonical(key) ?? (root === canonicalPathValue ? rawPath : root));
     }
     // Keep every spelling, not just the first: a client matches sessions by
     // raw `projectPath`, and symlink/worktree spellings must all resolve here.
-    addSpelling(spellingsByCanonical, canonicalPathValue, session.summary.projectPath);
-    addSpelling(spellingsByGroup, key, session.summary.projectPath);
+    addSpelling(spellingsByCanonical, canonicalPathValue, rawPath);
+    addSpelling(spellingsByGroup, key, rawPath);
   }
 
   const hidden = new Set<string>();
@@ -202,18 +423,8 @@ export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBa
   }
   for (const source of groups.sourceCanonicals) visible.delete(source);
 
-  const byCanonical = new Map<string, ProjectInfo>();
-  // A project can carry several spellings once it has merged sources or a
-  // symlinked history. Stat each spelling once per build; `knownProjectPaths()`
-  // runs on every file/git/WS authorization check, so this loop is hot.
-  const existsCache = new Map<string, boolean>();
-  const exists = (value: string): boolean => {
-    const cached = existsCache.get(value);
-    if (cached !== undefined) return cached;
-    const next = directoryExists(value);
-    existsCache.set(value, next);
-    return next;
-  };
+  const entries: LayoutEntry[] = [];
+  const knownPaths = new Set<string>();
   for (const key of visible) {
     const claimed = claimedByCanonical.get(key);
     // A worktree claim never becomes the project's display spelling or name;
@@ -237,12 +448,6 @@ export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBa
       if (mergedSpelling) addPath(mergedSpelling);
       for (const spelling of spellingsByCanonical.get(member) ?? []) addPath(spelling);
     }
-    // `exists` already tells a single-spelling project's state. Only a
-    // multi-spelling project (merged source, symlink history, or worktree)
-    // needs the per-spelling check, and that is the case the client uses to
-    // decide whether a draft may keep its real cwd. A deleted worktree is
-    // listed here too: it is no longer a directory a new chat can start in.
-    const missingPaths = paths.length > 1 ? paths.filter((value) => !exists(value)) : [];
     const mergedSources: string[] = [];
     const addSource = (value: string): void => {
       if (!mergedSources.includes(value)) mergedSources.push(value);
@@ -253,30 +458,404 @@ export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBa
       if (mergedSpelling) addSource(mergedSpelling);
       for (const spelling of spellingsByCanonical.get(member) ?? []) addSource(spelling);
     }
-    byCanonical.set(key, {
+    const entry: LayoutEntry = {
+      key,
       id: projectIdFor(displayPath),
       path: displayPath,
       name: (claimed && !claimed.secondary ? claimed.project.name : '') || path.basename(displayPath) || displayPath,
       ...(paths.length > 1 ? { paths } : {}),
       ...(mergedSources.length > 0 ? { mergedSources, mergedSourceCount: sources.length } : {}),
-      ...(missingPaths.length > 0 ? { missingPaths } : {}),
-      sessionCount: 0,
-      lastActiveAt: null,
-      exists: exists(displayPath),
-    });
+    };
+    entries.push(entry);
+    for (const value of paths) knownPaths.add(value);
   }
 
-  for (const session of sessions) {
-    const project = byCanonical.get(groupOf(canonical(session.summary.projectPath)));
-    if (!project) continue;
-    project.sessionCount++;
-    const sessionAt = session.summary.updatedAt;
-    if (!project.lastActiveAt || sessionAt > project.lastActiveAt) {
-      project.lastActiveAt = sessionAt;
+  const pathGroup = new Map<string, string>();
+  for (const rawPath of discoveredRawPaths) {
+    const canonicalPathValue = canonical(rawPath);
+    pathGroup.set(rawPath, groupOf(canonicalPathValue));
+  }
+
+  const layout: LayoutState = {
+    scope,
+    version,
+    configSignature,
+    builtAt: Date.now(),
+    entries,
+    knownPaths,
+    pathGroup,
+    bytes: 0,
+  };
+  layout.bytes = layoutBytes(layout);
+  const previous = layoutByScope.get(scope);
+  layoutByScope.set(scope, layout);
+  // A TTL rebuild keeps the version string, so a changed worktree grouping
+  // must drop this scope's statistics instead of leaving the old pathGroup.
+  if (!previous || !samePathGroup(previous.pathGroup, layout.pathGroup)) {
+    groupStatsByScope.delete(scope);
+  }
+  trimLayoutCache();
+  layoutBuilds += 1;
+  return layout;
+}
+
+function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: AppConfig } = {}): LayoutState {
+  syncConfigCommit();
+  const now = Date.now();
+  if (options.checkConfig) {
+    const config = options.config ?? loadConfig();
+    const signature = configSignatureOf(config);
+    if (signature !== lastConfigSignature) {
+      lastConfigSignature = signature;
+      layoutConfigRevision += 1;
+    }
+    const cached = layoutByScope.get(scope);
+    const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
+    if (
+      cached &&
+      cached.version === version &&
+      cached.configSignature === signature &&
+      layoutTtlMs > 0 &&
+      now - cached.builtAt <= layoutTtlMs
+    ) {
+      touchLayout(scope, cached);
+      return cached;
+    }
+    return buildLayout(scope, config);
+  }
+  const cached = layoutByScope.get(scope);
+  const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
+  if (cached && cached.version === version && layoutTtlMs > 0 && now - cached.builtAt <= layoutTtlMs) {
+    touchLayout(scope, cached);
+    return cached;
+  }
+  return buildLayout(scope, loadConfig());
+}
+
+function statsForLayout(layout: LayoutState): Map<string, GroupStat> {
+  const cached = groupStatsByScope.get(layout.scope);
+  if (cached && cached.layoutVersion === layout.version) return cached.stats;
+  const stats = new Map<string, GroupStat>();
+  const paths = pathIndexes.get(layout.scope);
+  if (paths) {
+    for (const [rawPath, pathStat] of paths) {
+      const group = layout.pathGroup.get(rawPath);
+      if (!group) continue;
+      let current = stats.get(group);
+      if (!current) {
+        current = { count: 0, latestAt: null };
+        stats.set(group, current);
+      }
+      current.count += pathStat.members.size;
+      if (pathStat.latestAt && (!current.latestAt || pathStat.latestAt > current.latestAt)) {
+        current.latestAt = pathStat.latestAt;
+      }
+    }
+  }
+  groupStatsByScope.set(layout.scope, {
+    layoutVersion: layout.version,
+    projectionRevision,
+    stats,
+  });
+  statsRebuilds += 1;
+  return stats;
+}
+
+function recomputeGroupLatest(scope: string, layout: LayoutState, group: string, stat: GroupStat): void {
+  const paths = pathIndexes.get(scope);
+  let latest: string | null = null;
+  if (paths) {
+    for (const [rawPath, pathStat] of paths) {
+      if (layout.pathGroup.get(rawPath) !== group) continue;
+      if (pathStat.latestAt && (!latest || pathStat.latestAt > latest)) latest = pathStat.latestAt;
+    }
+  }
+  stat.latestAt = latest;
+}
+
+function updateGroupStatsIncremental(
+  oldRecord: ReadModelSession | undefined,
+  nextRecord: ReadModelSession | undefined,
+): void {
+  const oldConv = oldRecord !== undefined && isConversationRecord(oldRecord);
+  const nextConv = nextRecord !== undefined && isConversationRecord(nextRecord);
+  if (!oldConv && !nextConv) return;
+  const scopes = new Set<string>(['*']);
+  if (oldRecord) scopes.add(oldRecord.backend);
+  if (nextRecord) scopes.add(nextRecord.backend);
+  let updated = false;
+  for (const scope of scopes) {
+    const layout = layoutByScope.get(scope);
+    const cache = groupStatsByScope.get(scope);
+    if (!layout || !cache || cache.layoutVersion !== layout.version) continue;
+    const oldInScope = oldRecord !== undefined && oldConv && (scope === '*' || oldRecord.backend === scope);
+    const nextInScope = nextRecord !== undefined && nextConv && (scope === '*' || nextRecord.backend === scope);
+    if (oldInScope && oldRecord) {
+      const group = layout.pathGroup.get(oldRecord.summary.projectPath);
+      if (group) {
+        const current = cache.stats.get(group);
+        if (current) {
+          current.count -= 1;
+          if (current.count <= 0) cache.stats.delete(group);
+          else if (current.latestAt === oldRecord.summary.updatedAt) {
+            recomputeGroupLatest(scope, layout, group, current);
+          }
+        }
+      }
+    }
+    if (nextInScope && nextRecord) {
+      const group = layout.pathGroup.get(nextRecord.summary.projectPath);
+      if (group) {
+        let current = cache.stats.get(group);
+        if (!current) {
+          current = { count: 0, latestAt: null };
+          cache.stats.set(group, current);
+        }
+        current.count += 1;
+        if (!current.latestAt || nextRecord.summary.updatedAt > current.latestAt) {
+          current.latestAt = nextRecord.summary.updatedAt;
+        }
+      }
+    }
+    cache.projectionRevision = projectionRevision;
+    updated = true;
+  }
+  if (updated) statsIncrementalUpdates += 1;
+}
+
+/* -------------------------- tracked session index ------------------------- */
+
+function summaryKey(summary: SessionSummary): string {
+  return JSON.stringify(summary);
+}
+
+function onSessionRecordChange(
+  id: string,
+  oldRecord: ReadModelSession | undefined,
+  nextRecord: ReadModelSession | undefined,
+): void {
+  if (oldRecord === nextRecord) return;
+  const oldConv = oldRecord !== undefined && isConversationRecord(oldRecord);
+  const nextConv = nextRecord !== undefined && isConversationRecord(nextRecord);
+
+  // Update per-scope path indexes and notice discovery changes.
+  let discoveryChanged = false;
+  const scopes = new Set<string>(['*']);
+  if (oldRecord) scopes.add(oldRecord.backend);
+  if (nextRecord) scopes.add(nextRecord.backend);
+  for (const scope of scopes) {
+    const oldIn = oldRecord !== undefined && oldConv && (scope === '*' || oldRecord.backend === scope);
+    const nextIn = nextRecord !== undefined && nextConv && (scope === '*' || nextRecord.backend === scope);
+    if (
+      oldIn &&
+      nextIn &&
+      oldRecord &&
+      nextRecord &&
+      oldRecord.summary.projectPath === nextRecord.summary.projectPath
+    ) {
+      if (oldRecord.summary.updatedAt === nextRecord.summary.updatedAt) continue;
+      const stat = pathIndexes.get(scope)?.get(oldRecord.summary.projectPath);
+      if (stat) {
+        stat.members.set(id, nextRecord.summary.updatedAt);
+        if (!stat.latestAt || nextRecord.summary.updatedAt > stat.latestAt) {
+          stat.latestAt = nextRecord.summary.updatedAt;
+        } else if (stat.latestAt === oldRecord.summary.updatedAt) {
+          recomputeLatest(stat);
+        }
+      }
+      continue;
+    }
+    if (oldIn && oldRecord) {
+      const lostPath = removeFromPathIndex(scope, id, oldRecord.summary.projectPath);
+      if (lostPath) discoveryChanged = true;
+    }
+    if (nextIn && nextRecord) {
+      const addedPath = addToPathIndex(scope, id, nextRecord.summary.projectPath, nextRecord.summary.updatedAt);
+      if (addedPath) discoveryChanged = true;
+    }
+  }
+  if (discoveryChanged) discoveryRevision += 1;
+
+  // Revisions: conversation membership or summary changes advance the
+  // transcript/projection version; file/parser/units-only changes do not
+  // invalidate the ordered base list or project statistics.
+  const membershipChanged = oldConv !== nextConv;
+  const backendChanged = oldRecord?.backend !== nextRecord?.backend;
+  let summaryChanged = false;
+  if (oldRecord && nextRecord) {
+    if (oldRecord.summary !== nextRecord.summary) {
+      summaryChanged = summaryKey(oldRecord.summary) !== summaryKey(nextRecord.summary);
+    }
+  } else if (oldRecord || nextRecord) {
+    summaryChanged = true;
+  }
+  const transcriptChanged = membershipChanged || (oldConv && nextConv && (backendChanged || summaryChanged));
+  if (transcriptChanged) {
+    transcriptVersion += 1;
+    projectionRevision += 1;
+  }
+
+  if (oldRecord || nextRecord) {
+    updateGroupStatsIncremental(oldRecord, nextRecord);
+  }
+}
+
+class TrackedSessions extends Map<string, ReadModelSession> {
+  private tracking = true;
+
+  constructor(entries?: Iterable<readonly [string, ReadModelSession]>) {
+    super();
+    if (entries) {
+      for (const [id, record] of entries) super.set(id, record);
     }
   }
 
-  return [...byCanonical.values()].sort((a, b) => {
+  startTracking(): void {
+    this.tracking = true;
+  }
+
+  override set(id: string, record: ReadModelSession): this {
+    const oldRecord = super.get(id);
+    super.set(id, record);
+    if (this.tracking) onSessionRecordChange(id, oldRecord, record);
+    return this;
+  }
+
+  override delete(id: string): boolean {
+    const oldRecord = super.get(id);
+    const removed = super.delete(id);
+    if (removed && this.tracking) onSessionRecordChange(id, oldRecord, undefined);
+    return removed;
+  }
+
+  override clear(): void {
+    const hadRecords = super.size > 0;
+    super.clear();
+    if (this.tracking && hadRecords) {
+      pathIndexes.clear();
+      discoveryRevision += 1;
+      projectionRevision += 1;
+      transcriptVersion += 1;
+      invalidateLayoutCaches();
+    }
+  }
+}
+
+function wrapSessions(sessions: Map<string, ReadModelSession> | TrackedSessions): TrackedSessions {
+  if (sessions instanceof TrackedSessions) return sessions;
+  return new TrackedSessions(sessions.entries());
+}
+
+function rebuildIndexesFromSessions(): void {
+  pathIndexes.clear();
+  for (const [id, record] of snapshot.sessions) {
+    if (!isConversationRecord(record)) continue;
+    addToPathIndex('*', id, record.summary.projectPath, record.summary.updatedAt);
+    addToPathIndex(record.backend, id, record.summary.projectPath, record.summary.updatedAt);
+  }
+}
+
+function emptySnapshot(): ReadModelSnapshot {
+  return { sessions: new TrackedSessions(), discoveredPaths: new Set(), builtAt: null };
+}
+
+let snapshot: ReadModelSnapshot = emptySnapshot();
+
+export function getSnapshot(): ReadModelSnapshot {
+  return snapshot;
+}
+
+export function replaceSnapshot(next: ReadModelSnapshot): void {
+  const tracked = wrapSessions(next.sessions);
+  tracked.startTracking();
+  snapshot = {
+    sessions: tracked,
+    discoveredPaths: next.discoveredPaths,
+    builtAt: next.builtAt,
+  };
+  rebuildIndexesFromSessions();
+  transcriptVersion += 1;
+  projectionRevision += 1;
+  discoveryRevision += 1;
+  invalidateLayoutCaches();
+  baseOrderByScope.clear();
+}
+
+export function resetSnapshot(): void {
+  snapshot = emptySnapshot();
+  pathIndexes.clear();
+  transcriptVersion += 1;
+  projectionRevision += 1;
+  discoveryRevision += 1;
+  baseOrderByScope.clear();
+  invalidateLayoutCaches();
+  (snapshot.sessions as TrackedSessions).startTracking();
+}
+
+/* ------------------------------- queries --------------------------------- */
+
+function baseOrder(backend?: AgentBackend): string[] {
+  const scope = backend ?? '*';
+  const cached = baseOrderByScope.get(scope);
+  if (cached && cached.version === transcriptVersion) {
+    baseOrderByScope.delete(scope);
+    baseOrderByScope.set(scope, cached);
+    return cached.ids;
+  }
+  const records: ReadModelSession[] = [];
+  for (const record of snapshot.sessions.values()) {
+    if (!isConversationRecord(record)) continue;
+    if (backend && record.backend !== backend) continue;
+    records.push(record);
+  }
+  records.sort((a, b) => b.summary.updatedAt.localeCompare(a.summary.updatedAt));
+  const ids = records.map((record) => record.id);
+  let bytes = 0;
+  for (const id of ids) bytes += id.length + 8;
+  baseOrderBuilds += 1;
+  baseOrderByScope.set(scope, { version: transcriptVersion, ids, bytes });
+  let total = 0;
+  for (const entry of baseOrderByScope.values()) total += entry.bytes;
+  while (total > baseOrderCacheBudgetBytes && baseOrderByScope.size > 1) {
+    const oldest = baseOrderByScope.keys().next().value;
+    if (oldest === undefined) break;
+    const removed = baseOrderByScope.get(oldest)!;
+    baseOrderByScope.delete(oldest);
+    total -= removed.bytes;
+  }
+  return ids;
+}
+
+/**
+ * The sidebar list: every conversation, most recently prompted first. Like
+ * the reference harnesses, creation time is only the summary's fallback and
+ * never wins over a later human prompt.
+ *
+ * One projection holds every backend's conversations, so a caller that speaks
+ * for one backend filters here rather than re-deriving its own list.
+ */
+export function listSessions(backend?: AgentBackend): SessionSummary[] {
+  const out: SessionSummary[] = [];
+  for (const id of baseOrder(backend)) {
+    const record = snapshot.sessions.get(id);
+    if (record) out.push(record.summary);
+  }
+  return out;
+}
+
+/**
+ * One listed conversation's summary by id, without walking the list. Used by
+ * `/sessions/changes`, state-write routes and detail gating.
+ */
+export function listedSessionSummary(id: string, backend?: AgentBackend): SessionSummary | null {
+  const record = snapshot.sessions.get(id);
+  if (!record || !isConversationRecord(record)) return null;
+  if (backend && record.backend !== backend) return null;
+  return record.summary;
+}
+
+function sortProjects(projects: ProjectInfo[]): ProjectInfo[] {
+  return projects.sort((a, b) => {
     const at = a.lastActiveAt ?? '';
     const bt = b.lastActiveAt ?? '';
     if (at !== bt) return bt.localeCompare(at);
@@ -284,17 +863,128 @@ export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBa
   });
 }
 
+function projectInfosSync(layout: LayoutState, stats: Map<string, GroupStat>): ProjectInfo[] {
+  const needsAllPaths = layout.entries.some((entry) => (entry.paths?.length ?? 0) > 1);
+  const existsMemo = new Map<string, boolean>();
+  const exists = (target: string): boolean => {
+    let value = existsMemo.get(target);
+    if (value === undefined) {
+      value = directoryExists(target);
+      existsMemo.set(target, value);
+    }
+    return value;
+  };
+  const out = layout.entries.map((entry): ProjectInfo => {
+    const paths = entry.paths;
+    const missingPaths = needsAllPaths && paths && paths.length > 1 ? paths.filter((value) => !exists(value)) : [];
+    const stat = stats.get(entry.key);
+    return {
+      id: entry.id,
+      path: entry.path,
+      name: entry.name,
+      ...(paths && paths.length > 1 ? { paths } : {}),
+      ...(entry.mergedSources
+        ? {
+            mergedSources: entry.mergedSources,
+            mergedSourceCount: entry.mergedSourceCount ?? entry.mergedSources.length,
+          }
+        : {}),
+      ...(missingPaths.length > 0 ? { missingPaths } : {}),
+      sessionCount: stat?.count ?? 0,
+      lastActiveAt: stat?.latestAt ?? null,
+      exists: exists(entry.path),
+    };
+  });
+  return sortProjects(out);
+}
+
+/**
+ * The projects the sidebar shows. Claimed/hidden/visibility are recomputed
+ * from the config whenever the layout version changes, so `POST /projects` and
+ * a removed project take effect immediately; statistics come from the
+ * incremental projection index, and `exists`/`missingPaths` are statted fresh
+ * for each call (nothing about directory existence is cached across requests).
+ */
+export function listProjects(config: AppConfig = loadConfig(), backend?: AgentBackend): ProjectInfo[] {
+  const scope = backend ?? '*';
+  const layout = ensureLayout(scope, { checkConfig: true, config });
+  const stats = statsForLayout(layout);
+  return projectInfosSync(layout, stats);
+}
+
+/**
+ * HTTP response path: same layout and statistics caches, but directory
+ * existence checks are asynchronous and only used for this response.
+ */
+export async function listProjectsAsync(
+  config: AppConfig = loadConfig(),
+  backend?: AgentBackend,
+): Promise<ProjectInfo[]> {
+  const scope = backend ?? '*';
+  const layout = ensureLayout(scope, { checkConfig: true, config });
+  const stats = statsForLayout(layout);
+  const needsAllPaths = layout.entries.some((entry) => (entry.paths?.length ?? 0) > 1);
+  const existsMemo = new Map<string, Promise<boolean>>();
+  const exists = (target: string): Promise<boolean> => {
+    let value = existsMemo.get(target);
+    if (!value) {
+      value = statAsync(target)
+        .then((info) => info.isDirectory())
+        .catch(() => false);
+      existsMemo.set(target, value);
+    }
+    return value;
+  };
+  const out: ProjectInfo[] = await Promise.all(
+    layout.entries.map(async (entry): Promise<ProjectInfo> => {
+      const paths = entry.paths;
+      const missingPaths: string[] = [];
+      if (needsAllPaths && paths && paths.length > 1) {
+        const flags = await Promise.all(paths.map((value) => exists(value)));
+        for (let index = 0; index < paths.length; index += 1) {
+          if (!flags[index]) missingPaths.push(paths[index]!);
+        }
+      }
+      const existsDisplay = await exists(entry.path);
+      const stat = stats.get(entry.key);
+      return {
+        id: entry.id,
+        path: entry.path,
+        name: entry.name,
+        ...(paths && paths.length > 1 ? { paths } : {}),
+        ...(entry.mergedSources
+          ? {
+              mergedSources: entry.mergedSources,
+              mergedSourceCount: entry.mergedSourceCount ?? entry.mergedSources.length,
+            }
+          : {}),
+        ...(missingPaths.length > 0 ? { missingPaths } : {}),
+        sessionCount: stat?.count ?? 0,
+        lastActiveAt: stat?.latestAt ?? null,
+        exists: existsDisplay,
+      };
+    }),
+  );
+  return sortProjects(out);
+}
+
 /**
  * Every folder spelling the current project list covers: roots and merged
  * sources. This is the execution authorization set — a session whose cwd was
  * merged into a visible project must still be able to run there.
+ *
+ * Served from the cached layout without stat or canonical re-resolution while
+ * its version and TTL are current; every scope (`*` and each backend) keeps its
+ * own entry under the same version, so alternating scope calls share the cache
+ * instead of rebuilding each other. A config commit, discovery change,
+ * invalidation or TTL expiry rebuilds synchronously on the next read.
  */
 export function knownProjectPaths(): Set<string> {
-  const out = new Set<string>();
-  for (const project of listProjects()) {
-    for (const projectPath of project.paths ?? [project.path]) out.add(projectPath);
-  }
-  return out;
+  return new Set(ensureLayout('*', { checkConfig: false }).knownPaths);
+}
+
+export function knownProjectPathsForBackend(backend: AgentBackend): Set<string> {
+  return new Set(ensureLayout(backend, { checkConfig: false }).knownPaths);
 }
 
 /** Sessions across a project group: the root and its merged sources. */
@@ -344,4 +1034,69 @@ export function hasSession(id: string): boolean {
 /** Snapshot records, for the thin search query. */
 export function searchableSessions(): Iterable<ReadModelSession> {
   return snapshot.sessions.values();
+}
+
+/* ------------------------------- test/bench -------------------------------- */
+
+export function projectionCacheStats(): {
+  layout: { entries: number; bytes: number; budgetBytes: number };
+  baseOrder: { entries: number; bytes: number; budgetBytes: number };
+  stats: { entries: number; incrementalUpdates: number };
+  builds: { layout: number; baseOrder: number; stats: number };
+  versions: {
+    transcript: number;
+    projection: number;
+    discovery: number;
+    layoutConfig: number;
+    worktreeEpoch: number;
+    layout: string;
+  };
+} {
+  let layoutBytes = 0;
+  for (const layout of layoutByScope.values()) layoutBytes += layout.bytes;
+  let baseBytes = 0;
+  for (const entry of baseOrderByScope.values()) baseBytes += entry.bytes;
+  let statsEntries = 0;
+  for (const cache of groupStatsByScope.values()) statsEntries += cache.stats.size;
+  return {
+    layout: { entries: layoutByScope.size, bytes: layoutBytes, budgetBytes: layoutCacheBudgetBytes },
+    baseOrder: { entries: baseOrderByScope.size, bytes: baseBytes, budgetBytes: baseOrderCacheBudgetBytes },
+    stats: { entries: statsEntries, incrementalUpdates: statsIncrementalUpdates },
+    builds: { layout: layoutBuilds, baseOrder: baseOrderBuilds, stats: statsRebuilds },
+    versions: {
+      transcript: transcriptVersion,
+      projection: projectionRevision,
+      discovery: discoveryRevision,
+      layoutConfig: layoutConfigRevision,
+      worktreeEpoch,
+      layout: getLayoutVersion(),
+    },
+  };
+}
+
+/**
+ * Test hook: override layout cache TTL in milliseconds (null restores the
+ * default; 0 expires every cached layout on the next read; Infinity keeps it
+ * until a version invalidation).
+ */
+export function __setLayoutTtlForTests(ms: number | null): void {
+  layoutTtlMs = ms ?? DEFAULT_LAYOUT_TTL_MS;
+}
+
+/**
+ * Test hook: override cache budgets (null restores defaults) so eviction can
+ * be exercised without allocating multi-megabyte entries.
+ */
+export function __setProjectionCacheBudgetsForTests(
+  budgets: { layoutBytes?: number; baseOrderBytes?: number } | null,
+): void {
+  layoutCacheBudgetBytes = budgets?.layoutBytes ?? LAYOUT_CACHE_BUDGET_BYTES;
+  baseOrderCacheBudgetBytes = budgets?.baseOrderBytes ?? BASE_ORDER_CACHE_BUDGET_BYTES;
+}
+
+export function __resetProjectionCountersForTests(): void {
+  layoutBuilds = 0;
+  baseOrderBuilds = 0;
+  statsRebuilds = 0;
+  statsIncrementalUpdates = 0;
 }

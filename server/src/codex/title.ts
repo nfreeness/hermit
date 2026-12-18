@@ -282,8 +282,9 @@ function waitForCompletion(
       clearTimeout(timer);
       resolve({ turn, timedOut });
     };
+    // Not unref'd: this timer is what settles the awaited timeout promise,
+    // so it must keep the loop alive if nothing else does.
     const timer = setTimeout(() => finish(null, true), timeoutMs);
-    timer.unref?.();
     void completion.then((turn) => finish(turn, false));
   });
 }

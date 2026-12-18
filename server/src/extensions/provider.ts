@@ -47,6 +47,12 @@ export interface ExtensionListContext {
    * mount, TTL and tab switches never set it.
    */
   modules?: readonly string[];
+  /**
+   * Source snapshot/version for cache keying (for example settings file mtimes
+   * or an inventory revision). A changed version is a cache miss even inside
+   * the TTL.
+   */
+  version?: string;
 }
 
 /** What a successful write reports back, so the caller can broadcast it. */

@@ -14,6 +14,7 @@ import {
 } from '../claude/extensions.js';
 import { CLAUDE_CONFIG_DIR, HOME } from '../config.js';
 import { cachedExtensionList } from '../extensions/cache.js';
+import { claudeExtensionVersion } from './extension-version.js';
 import {
   overviewProjectionContext,
   readExtensionProjection,
@@ -93,14 +94,26 @@ export const claudeExtensionProvider: ExtensionProvider = {
     // The overview is machine-wide: its key follows the canonical projects the
     // scan walks, not every merge alias the current session set happens to
     // contain, and it does not change with the conversation's cwd.
-    const scope = overviewProjectionContext(
-      context,
-      listProjects().map((project) => project.path),
-    );
-    return cachedExtensionList<ClaudeExtensionsSnapshot>('claude-code', scope, () => loadSnapshot(scope), {
-      // A cold start paints the last container while this scan refreshes it.
-      seed: () => readExtensionProjection<ClaudeExtensionsSnapshot>('claude-code', scope, claudeExtensionFingerprint()),
+    const projectPaths = listProjects().map((project) => project.path);
+    const scope = overviewProjectionContext(context, projectPaths);
+    // A changed settings/plugin/skill source misses the cache even inside its
+    // TTL, so an edit made outside Hermit shows up on the next read.
+    const version = claudeExtensionVersion({
+      configDir: CLAUDE_CONFIG_DIR,
+      home: HOME,
+      projects: scope.overview === true || !context.cwd ? projectPaths : [...projectPaths, context.cwd],
     });
+    const cacheContext: ExtensionListContext = { ...scope, version };
+    return cachedExtensionList<ClaudeExtensionsSnapshot>(
+      'claude-code',
+      cacheContext,
+      () => loadSnapshot(cacheContext),
+      {
+        // A cold start paints the last container while this scan refreshes it.
+        seed: () =>
+          readExtensionProjection<ClaudeExtensionsSnapshot>('claude-code', cacheContext, claudeExtensionFingerprint()),
+      },
+    );
   },
 
   toggle(request: ExtensionToggleRequest): Promise<ExtensionWriteOutcome> {

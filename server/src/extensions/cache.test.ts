@@ -267,3 +267,52 @@ test('a persisted seed paints first and the scan replaces it behind the answer',
   assert.equal(counts.reads, 2);
   assert.equal(seedReads, 1);
 });
+
+test('a changed source version is a miss even inside the TTL', async () => {
+  const { store } = makeStore();
+  let reads = 0;
+  const load = async () => {
+    reads += 1;
+    return { version: reads };
+  };
+  const key = (version: string) => ({
+    backend: 'claude-code' as const,
+    cwd: '/repo',
+    overview: false,
+    cwds: '',
+    version,
+  });
+  await store.read(key('v1'), false, load);
+  assert.deepEqual(await store.read(key('v1'), false, load), { version: 1 });
+  const changed = await store.read(key('v2'), false, load);
+  assert.deepEqual(changed, { version: 2 });
+  assert.equal(reads, 2);
+});
+
+test('the store evicts by entry count and byte budget and reports stats', async () => {
+  let now = 1_000;
+  const store = new ExtensionCacheStore(EXTENSION_CACHE_TTL_MS, () => now, 2, 10_000);
+  let reads = 0;
+  const load = async () => ({ value: `answer-${++reads}`, pad: 'x'.repeat(50) });
+  for (const cwd of ['/a', '/b', '/c']) {
+    await store.read({ backend: 'claude-code', cwd, overview: false, cwds: '' }, false, load);
+  }
+  const stats = store.statsSnapshot();
+  assert.equal(stats.entries, 2);
+  assert.equal(stats.evictions, 1);
+  assert.ok(stats.bytes > 0 && stats.bytes <= stats.maxBytes);
+  assert.equal(reads, 3);
+
+  // A tiny byte budget refuses to cache an oversized answer.
+  const tiny = new ExtensionCacheStore(EXTENSION_CACHE_TTL_MS, () => now, 10, 16);
+  let tinyReads = 0;
+  const bigLoad = async () => {
+    tinyReads += 1;
+    return { value: 'x'.repeat(100) };
+  };
+  await tiny.read({ backend: 'claude-code', cwd: '/big', overview: false, cwds: '' }, false, bigLoad);
+  await tiny.read({ backend: 'claude-code', cwd: '/big', overview: false, cwds: '' }, false, bigLoad);
+  assert.equal(tinyReads, 2);
+  assert.equal(tiny.statsSnapshot().entries, 0);
+  now += 1;
+});

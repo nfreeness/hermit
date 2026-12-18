@@ -1,10 +1,16 @@
 import { closeSync, openSync } from 'node:fs';
 import type { GoalState, PermissionMode, SessionDetail } from '@hermit/protocol';
-import type { GoalTranscriptSnapshot, TranscriptSource } from '../agent/transcript.js';
+import type { GoalTranscriptSnapshot, SessionModeInfo, TranscriptSource } from '../agent/transcript.js';
 import { isPermissionMode, loadConfig } from '../config.js';
-import { indexInPool, poolDisabled } from '../costs/worker-pool.js';
+import { indexInPool } from '../costs/worker-pool.js';
 import { readTranscriptPulse } from '../agent/transcript-pulse.js';
-import { MAX_INDEX_LINE_BYTES, preservesSnapshotPrefix, snapshotFd, streamFdLinesSync } from '../transcript/read.js';
+import {
+  MAX_INDEX_LINE_BYTES,
+  parseValidTranscriptRow,
+  preservesSnapshotPrefix,
+  snapshotFd,
+  streamFdLinesSync,
+} from '../transcript/read.js';
 import { resolveView, type ViewGraph } from './view.js';
 import { CompactViewRows } from './view-rows.js';
 import {
@@ -15,7 +21,16 @@ import {
   readGoalIncremental,
   type SessionPulse,
 } from './parser.js';
-import { hasSession, listProjects, listSessions, sessionFilePath, sessionsForProject } from '../read-model/model.js';
+import {
+  hasSession,
+  knownProjectPathsForBackend,
+  listedSessionSummary,
+  listProjects,
+  listProjectsAsync,
+  listSessions,
+  sessionFilePath,
+  sessionsForProject,
+} from '../read-model/model.js';
 import { getSnapshot } from '../read-model/model.js';
 import { backendOfSession } from '../agent/registry.js';
 import { projectIdFor, projectPathFromId } from './project-id.js';
@@ -94,8 +109,8 @@ export function __setForkPointHookForTests(hook: ((file: string) => void) | null
   forkPointHook = hook;
 }
 
-export function resolveForkPoint(sessionId: string, atUuid: string): string | undefined {
-  const file = sessionFilePath(sessionId);
+export function resolveForkPoint(sessionId: string, atUuid: string, fileOverride?: string): string | undefined {
+  const file = fileOverride ?? sessionFilePath(sessionId);
   if (!file) return undefined;
   let fd: number;
   try {
@@ -107,14 +122,7 @@ export function resolveForkPoint(sessionId: string, atUuid: string): string | un
     const beforeBig = snapshotFd(fd);
     const size = Number(beforeBig.size);
     if (!Number.isSafeInteger(size) || size < 0) return undefined;
-    const skipEmptyOrInvalid = (text: string): Record<string, unknown> | null => {
-      if (!text.trim()) return null;
-      try {
-        return JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        return null;
-      }
-    };
+    const skipEmptyOrInvalid = parseValidTranscriptRow;
     const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
     let pass1Rows = 0;
     const pass1 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
@@ -192,7 +200,10 @@ export function resolveForkPoint(sessionId: string, atUuid: string): string | un
  * the difference. `undefined` means the transcript is not readable yet.
  */
 function readSessionGoal(id: string): GoalState | null | undefined {
-  return readGoalTranscript(id)?.goal;
+  // Memory projection only: the exact worker metadata job refreshes misses.
+  const summary = listedSessionSummary(id, 'claude-code') ?? getSnapshot().sessions.get(id)?.summary;
+  if (!summary) return undefined;
+  return summary.goal ?? null;
 }
 
 /** Incremental goal read with revision and cache generation. */
@@ -212,19 +223,8 @@ export function readGoalTranscript(id: string): GoalTranscriptSnapshot | undefin
  * server restart, where no in-memory mode is left to inherit.
  */
 function readSessionPermissionMode(id: string): string | null {
-  const file = sessionFilePath(id);
-  if (!file) return null;
-  try {
-    return parseSessionFile(file, id, false).summary.permissionMode;
-  } catch {
-    return null;
-  }
-}
-
-interface SessionModeInfo {
-  mode: PermissionMode | null;
-  planBaseMode: PermissionMode | null;
-  bypassAvailable: boolean;
+  const summary = listedSessionSummary(id, 'claude-code') ?? getSnapshot().sessions.get(id)?.summary;
+  return summary?.permissionMode ?? null;
 }
 
 /**
@@ -232,29 +232,26 @@ interface SessionModeInfo {
  * recorded yet. The summary records the plan base at the time plan was entered
  * and whether the conversation has ever used bypass; both survive later rows
  * that only mention `plan`.
+ *
+ * Reached only through `TranscriptSource.readSessionModeInfo`; the registry
+ * spy counts the port call and the backend guard still refuses a foreign id.
  */
-export function readSessionModeInfo(id: string): SessionModeInfo | null {
-  // This parser only understands Claude Code's jsonl. An id that belongs to
-  // another runtime (a Codex rollout) is not a missing session: parsing it as
-  // Claude Code would read the whole file for nothing and could invent a mode
-  // from an unrelated row shape. The harness's own read side answers instead.
-  const backend = getSnapshot().sessions.get(id)?.backend ?? backendOfSession(id);
+function readClaudeSessionModeInfo(id: string): SessionModeInfo | null {
+  // Memory projection only; an unlisted/missing session returns null and the
+  // async projection refresh (worker metadata job) fills the cache.
+  const entry = getSnapshot().sessions.get(id);
+  const backend = entry?.backend ?? backendOfSession(id);
   if (backend !== 'claude-code') return null;
-  const file = sessionFilePath(id);
-  if (!file) return null;
-  try {
-    const summary = parseSessionFile(file, id, false).summary;
-    return {
-      mode:
-        typeof summary.permissionMode === 'string' && isPermissionMode(summary.permissionMode)
-          ? summary.permissionMode
-          : null,
-      planBaseMode: summary.planBaseMode ?? null,
-      bypassAvailable: summary.bypassAvailable === true,
-    };
-  } catch {
-    return null;
-  }
+  const summary = entry?.summary ?? listedSessionSummary(id, 'claude-code');
+  if (!summary) return null;
+  return {
+    mode:
+      typeof summary.permissionMode === 'string' && isPermissionMode(summary.permissionMode)
+        ? summary.permissionMode
+        : null,
+    planBaseMode: summary.planBaseMode ?? null,
+    bypassAvailable: summary.bypassAvailable === true,
+  };
 }
 
 /**
@@ -271,12 +268,9 @@ export async function readSessionMessageCount(id: string): Promise<number | null
     const result = await indexInPool({ file, sessionId: id, collectText: false });
     return result && !('ignored' in result) ? result.summary.messageCount : null;
   } catch {
-    if (!poolDisabled()) return null;
-    try {
-      return parseSessionFile(file, id, false).summary.messageCount;
-    } catch {
-      return null;
-    }
+    // No main-thread parse fallback: the caller retries while the pool is
+    // temporarily unavailable.
+    return null;
   }
 }
 
@@ -306,23 +300,20 @@ export function invalidateSession(id: string): void {
  */
 export const claudeTranscript: TranscriptSource = {
   listSessions: () => listSessions('claude-code'),
+  listedSummary: (id) => listedSessionSummary(id, 'claude-code'),
   getSession,
   hasSession,
   transcriptFile: sessionFilePath,
   listProjects: () => listProjects(loadConfig(), 'claude-code'),
+  listProjectsAsync: () => listProjectsAsync(loadConfig(), 'claude-code'),
   sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'claude-code'),
   projectIdFor,
   projectPathFromId,
-  knownProjectPaths: () => {
-    const out = new Set<string>();
-    for (const project of listProjects(loadConfig(), 'claude-code')) {
-      for (const projectPath of project.paths ?? [project.path]) out.add(projectPath);
-    }
-    return out;
-  },
-  readGoal: readSessionGoal,
+  knownProjectPaths: () => knownProjectPathsForBackend('claude-code'),
+  readGoal: async (id) => readSessionGoal(id),
   readGoalTranscript,
-  readSessionPermissionMode: (id): PermissionMode | null => {
+  readSessionModeInfo: readClaudeSessionModeInfo,
+  readSessionPermissionMode: async (id): Promise<PermissionMode | null> => {
     const recorded = readSessionPermissionMode(id);
     return recorded && isPermissionMode(recorded) ? recorded : null;
   },

@@ -16,9 +16,13 @@ process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const projectDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-index');
 fs.mkdirSync(projectDir, { recursive: true });
 
-const { parseForIndex, parseSessionFile, __cachedSummaryKeyForTests, __transcriptWeightForTests } = await import(
-  './parser.js'
-);
+const {
+  configureParserCache,
+  parseForIndex,
+  parseSessionFile,
+  __cachedSummaryKeyForTests,
+  __transcriptWeightForTests,
+} = await import('./parser.js');
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -66,7 +70,9 @@ test('parseForIndex returns summary and text without touching either cache', () 
   assert.equal(__cachedSummaryKeyForTests('index-1'), null);
   assert.equal(__transcriptWeightForTests(file), null);
 
-  // The hooks are live: the cached path does populate them.
+  // The hooks are live: the cached path does populate them once a budget is
+  // configured (main-thread caches default to zero).
+  configureParserCache({ bytes: 128 * 1024 * 1024, transcriptEntries: 8, detailEntries: 8, summaryEntries: 64 });
   parseSessionFile(file, 'index-1');
   assert.notEqual(__cachedSummaryKeyForTests('index-1'), null);
   assert.notEqual(__transcriptWeightForTests(file), null);

@@ -50,7 +50,10 @@ function declareHarness(
   owned: string,
   projectPath: string,
   hasDetail: boolean,
+  extras: { listed?: string[]; files?: string[] } = {},
 ): void {
+  const listedIds = new Set([...(hasDetail ? [owned] : []), ...(extras.listed ?? [])]);
+  const fileIds = new Set(extras.files ?? []);
   registerHarness({
     backend,
     features,
@@ -60,6 +63,8 @@ function declareHarness(
       throw new Error('this test does not run a harness');
     },
     transcript: {
+      listSessions: () => (hasDetail ? [summary(owned, backend, projectPath)] : []),
+      listedSummary: (id: string) => (listedIds.has(id) ? summary(id, backend, projectPath) : null),
       getSession: (id: string) =>
         hasDetail && id === owned
           ? {
@@ -77,15 +82,18 @@ function declareHarness(
     } as never,
     scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
     rootReadable: () => true,
-    hasSession: (id: string) => id === owned,
-    transcriptFile: () => null,
+    hasSession: (id: string) => id === owned || listedIds.has(id) || fileIds.has(id),
+    transcriptFile: (id: string) => (fileIds.has(id) ? `${projectPath}/${id}.jsonl` : null),
   } as never);
 }
 
 // Claude 只验证能力检查放行；会话文件不存在，动作随后以「会话不存在」失败。
 declareHarness('claude-code', ['rename', 'delete', 'fork'], 'claude-session', '/work/claude', false);
 // Codex 的摘要可以从读侧拿到，改名/删除/分叉会真正走到注入的请求函数。
-declareHarness('codex', ['rename', 'delete', 'fork'], 'codex-session', '/work/codex', true);
+declareHarness('codex', ['rename', 'delete', 'fork'], 'codex-session', '/work/codex', true, {
+  listed: ['codex-listed-only'],
+  files: ['codex-file-only'],
+});
 
 function isUnsupported(error: unknown): boolean {
   return error instanceof CodedError && error.code === 'session_backend_unsupported';
@@ -162,6 +170,51 @@ test('只删除还没有运行时文件的起点记录', async () => {
   });
   await deleteSessionRecord('record-only', prompts);
   assert.deepEqual(getSessionState('record-only'), {});
+});
+
+test('池模式合成摘要不会让 record-only 删除发出原生 thread/delete', async () => {
+  await recordSessionOrigin('record-only-pool', {
+    backend: 'codex',
+    projectPath: '/work/codex',
+    titleSeed: '旧标题',
+    startedAt: '2026-01-02T00:00:00.000Z',
+  });
+  const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+  const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+    calls.push(request);
+  };
+  await deleteSessionRecord('record-only-pool', prompts, {
+    resolveSummary: async (id) => summary(id, 'codex', '/work/codex'),
+    codexRequest,
+  });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(getSessionState('record-only-pool'), {});
+});
+
+test('仍有实际转录文件或 listed 投影时，record-only 删除仍转交原生删除', async () => {
+  for (const [id, kind] of [
+    ['codex-file-only', 'file'],
+    ['codex-listed-only', 'listed'],
+  ] as const) {
+    await recordSessionOrigin(id, {
+      backend: 'codex',
+      projectPath: '/work/codex',
+      titleSeed: '旧标题',
+      startedAt: '2026-01-02T00:00:00.000Z',
+    });
+    const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+    const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+      calls.push(request);
+    };
+    await deleteSessionRecord(id, prompts, {
+      resolveSummary: async (sessionId) => summary(sessionId, 'codex', '/work/codex'),
+      codexRequest,
+    });
+    assert.equal(calls.length, 1, kind);
+    assert.equal(calls[0]!.method, 'thread/delete', kind);
+    assert.deepEqual(calls[0]!.params, { threadId: id }, kind);
+    assert.deepEqual(getSessionState(id), {}, kind);
+  }
 });
 
 test('Codex 分叉走 thread/fork，并按 Claude 语义写标题', async () => {

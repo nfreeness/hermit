@@ -15,13 +15,21 @@ import { DatabaseSync } from 'node:sqlite';
 import { STATE_DIR } from '../../config.js';
 import { prepared } from './statements.js';
 
-// v4 gives `session_hour` its token columns, so a single day can draw a token
-// trend by hour; v3 made the window index covering. The ledger is a cache, so
-// an older ledger is backed up and rebuilt rather than migrated in place.
-export const SCHEMA_VERSION = 4;
+// v5 makes the event window index cover `source` too, so the recent-window
+// query reads only the index; v4 gave `session_hour` its token columns; v3
+// made the window index covering. The ledger is a cache, so an older ledger is
+// backed up and rebuilt rather than migrated in place.
+export const SCHEMA_VERSION = 5;
 
 const COSTS_DIR = path.join(STATE_DIR, 'costs');
 export const DB_PATH = path.join(COSTS_DIR, 'ledger.sqlite');
+
+/** Bounded SQLite page cache / mmap / WAL settings for the cost ledger. */
+export const COST_WRITER_CACHE_KIB = 262144;
+export const COST_READER_CACHE_KIB = 16384;
+export const COST_MMAP_SIZE_BYTES = 2147483648;
+export const COST_WAL_AUTOCHECKPOINT_PAGES = 1000;
+export const COST_JOURNAL_SIZE_LIMIT_BYTES = 67108864;
 
 const DDL = `
 CREATE TABLE files (
@@ -214,9 +222,9 @@ CREATE TABLE session_events (
   PRIMARY KEY (source, event_id)
 ) STRICT, WITHOUT ROWID;
 
--- Covers the window query (source/conversation/time/cost) so a large recent
--- event set does not need one primary-key lookup per row.
-CREATE INDEX session_events_at ON session_events (at_ms, conversation_id, cost_usd);
+-- Covers the window query (time/source/conversation/cost) so a large recent
+-- event set reads only the index without one table lookup per row.
+CREATE INDEX session_events_at ON session_events (at_ms, source, conversation_id, cost_usd);
 CREATE INDEX session_events_conversation ON session_events (source, conversation_id);
 
 CREATE TABLE meta (
@@ -255,8 +263,8 @@ function configure(db: DatabaseSync, readOnly: boolean): void {
   // larger than the page cache, every insert waits for a leaf read; mapping the
   // file lets the OS page cache serve those reads without a second copy.
   if (readOnly) {
-    db.exec(`PRAGMA cache_size = -16384`);
-    db.exec(`PRAGMA mmap_size = 2147483648`);
+    db.exec(`PRAGMA cache_size = -${COST_READER_CACHE_KIB}`);
+    db.exec(`PRAGMA mmap_size = ${COST_MMAP_SIZE_BYTES}`);
     return;
   }
   db.exec(`PRAGMA journal_mode = WAL`);
@@ -264,10 +272,10 @@ function configure(db: DatabaseSync, readOnly: boolean): void {
   // 256MB keeps the inner levels and a good share of leaves resident; 512MB
   // improved a 20GB cold build by ~5% and cost ~180MB RSS, so it is not worth
   // the default.
-  db.exec(`PRAGMA cache_size = -262144`);
-  db.exec(`PRAGMA mmap_size = 2147483648`);
-  db.exec(`PRAGMA wal_autocheckpoint = 1000`);
-  db.exec(`PRAGMA journal_size_limit = 67108864`);
+  db.exec(`PRAGMA cache_size = -${COST_WRITER_CACHE_KIB}`);
+  db.exec(`PRAGMA mmap_size = ${COST_MMAP_SIZE_BYTES}`);
+  db.exec(`PRAGMA wal_autocheckpoint = ${COST_WAL_AUTOCHECKPOINT_PAGES}`);
+  db.exec(`PRAGMA journal_size_limit = ${COST_JOURNAL_SIZE_LIMIT_BYTES}`);
 }
 
 export function ensureCostsDir(): void {

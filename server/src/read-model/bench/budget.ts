@@ -28,6 +28,13 @@ export interface ReadModelBenchMeasurements {
   warmBuildMs?: number;
   warmPeakRssMB?: number;
   warmIndexJobs?: number;
+  /** SQLite projection footprint and write accounting from the cold pass. */
+  storeDbBytes?: number;
+  storeWalBytes?: number;
+  storeShmBytes?: number;
+  storeBytes?: number;
+  storeWriteBytes?: number;
+  storeWriteBytesPerHour?: number;
 }
 
 export interface ReadModelBenchBudget {

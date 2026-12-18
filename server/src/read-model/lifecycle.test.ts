@@ -43,7 +43,11 @@ const {
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
 const { sessionsRootReadable } = await import('../claude/parser.js');
-const { READ_MODEL_FILE, buildPersisted, loadPersisted, savePersisted } = await import('./persist.js');
+const { READ_MODEL_FILE, buildPersisted, savePersisted } = await import('./persist.js');
+const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
+const removeStoreFiles = () => {
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
+};
 
 test.after(async () => {
   await shutdownReadModel();
@@ -122,6 +126,7 @@ async function freshCorpus(): Promise<void> {
   await shutdownReadModel();
   __resetReadModelForTests();
   fs.rmSync(READ_MODEL_FILE, { force: true });
+  removeStoreFiles();
   fs.rmSync(projectsDir, { recursive: true, force: true });
   fs.mkdirSync(projectsDir, { recursive: true });
 }
@@ -152,7 +157,7 @@ test('reconcile broadcasts and persists a deletion without a dirty file', async 
   // The deletion scheduled a persist even though `dirty` was empty; shutdown
   // flushes the debounced write so the next start cannot resurrect the row.
   await shutdownReadModel();
-  const loaded = loadPersisted();
+  const loaded = loadStoredReadModelSync();
   assert.ok(loaded);
   assert.equal(loaded.sessions.has('gone'), false);
 });
@@ -269,7 +274,7 @@ test('installPersisted keeps metadata but drops text for a hidden project', asyn
   assert.equal(getSnapshot().sessions.get('hidden')?.units, undefined);
 
   await shutdownReadModel();
-  const loaded = loadPersisted();
+  const loaded = loadStoredReadModelSync();
   assert.ok(loaded);
   assert.equal(loaded.sessions.has('hidden'), true);
   assert.equal(loaded.units.has('hidden'), false);
@@ -347,7 +352,7 @@ test('installPersisted keeps sessions when the projects root is missing', async 
   assert.equal(getSnapshot().sessions.has('kept'), true);
 
   await shutdownReadModel();
-  const loaded = loadPersisted();
+  const loaded = loadStoredReadModelSync();
   assert.ok(loaded);
   assert.equal(loaded.sessions.has('kept'), true);
 });
@@ -434,7 +439,7 @@ test('installPersisted keeps sessions inside an unreadable project directory', a
     await waitReady();
     assert.equal(getSnapshot().sessions.has('locked'), true);
     await shutdownReadModel();
-    assert.equal(loadPersisted()?.sessions.has('locked'), true);
+    assert.equal(loadStoredReadModelSync()?.sessions.has('locked'), true);
   } finally {
     fs.chmodSync(dir, 0o755);
   }

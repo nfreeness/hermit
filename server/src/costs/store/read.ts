@@ -6,6 +6,7 @@
  * same `summarizeAggregates` the in-memory reference implementation uses.
  */
 import path from 'node:path';
+import { performance } from 'node:perf_hooks';
 import type { CostPeriodKind, CostSessionSort, CostSortOrder, CostSummary } from '@hermit/protocol';
 import { listProjects } from '../../read-model/model.js';
 import { canonicalPath } from '../../claude/fsutil.js';
@@ -29,6 +30,42 @@ import { countIndexedFiles } from './write.js';
 
 const WINDOW_MS = 5 * 3_600_000;
 const WINDOW_QUERY_MS = 70 * 3_600_000;
+/** Query bounds: page size, day span and the recent event window. */
+export const COST_SUMMARY_LIMIT_MAX = 500;
+export const COST_QUERY_DAY_SPAN_MAX = 7_300;
+export const COST_QUERY_WINDOW_MAX_MS = WINDOW_QUERY_MS;
+
+export interface CostQueryStats {
+  queries: number;
+  totalMs: number;
+  maxMs: number;
+  lastMs: number;
+  lastWindowRows: number;
+  maxWindowRows: number;
+}
+
+const queryStats: CostQueryStats = {
+  queries: 0,
+  totalMs: 0,
+  maxMs: 0,
+  lastMs: 0,
+  lastWindowRows: 0,
+  maxWindowRows: 0,
+};
+
+/** Aggregate query timings and recent-window row counts for diagnostics/perf. */
+export function costQueryStats(): CostQueryStats {
+  return { ...queryStats };
+}
+
+export function __resetCostQueryStatsForTests(): void {
+  queryStats.queries = 0;
+  queryStats.totalMs = 0;
+  queryStats.maxMs = 0;
+  queryStats.lastMs = 0;
+  queryStats.lastWindowRows = 0;
+  queryStats.maxWindowRows = 0;
+}
 
 interface StoreQuery {
   kind: CostPeriodKind;
@@ -382,6 +419,24 @@ function allowedKeys(
 }
 
 export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummary {
+  const started = performance.now();
+  let windowRowCount = 0;
+  try {
+    return readCostSummaryInner(db, query, (count) => {
+      windowRowCount = count;
+    });
+  } finally {
+    const ms = performance.now() - started;
+    queryStats.queries += 1;
+    queryStats.totalMs += ms;
+    queryStats.maxMs = Math.max(queryStats.maxMs, ms);
+    queryStats.lastMs = ms;
+    queryStats.lastWindowRows = windowRowCount;
+    queryStats.maxWindowRows = Math.max(queryStats.maxWindowRows, windowRowCount);
+  }
+}
+
+function readCostSummaryInner(db: DatabaseSync, query: StoreQuery, onWindowRows: (count: number) => void): CostSummary {
   const { config, groups, canMergeGroup } = costSummaryContext();
   const zone = rawZone(query);
   const now = new Date();
@@ -414,7 +469,7 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
     startDay = bounds.startDay;
     endDay = bounds.endDay;
   }
-  if (daysBetween(startDay, endDay) > 7_300) startDay = addDays(endDay, -7_300);
+  if (daysBetween(startDay, endDay) > COST_QUERY_DAY_SPAN_MAX) startDay = addDays(endDay, -COST_QUERY_DAY_SPAN_MAX);
   const period = makePeriod(query.kind, startDay, endDay, zone.timeZone);
   const periodStartMs = Date.parse(period.startAt);
   const periodEndMs = Date.parse(period.endAt);
@@ -465,6 +520,7 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
           )
           .all(windowLower, windowUpper) as unknown as WindowDbRow[])
       : [];
+  onWindowRows(windowRows.length);
   const windowEvents = windowRows
     .filter((row) => allowed === null || allowed.has(conversationKey(row.source, row.conversation_id)))
     .map((row) => ({ at: row.at_ms, cost: row.cost_usd }));
@@ -484,7 +540,7 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
     sessionOrder: query.sessionOrder,
   });
 
-  const limit = Math.min(500, Math.max(1, Math.trunc(query.limit ?? 200)));
+  const limit = Math.min(COST_SUMMARY_LIMIT_MAX, Math.max(1, Math.trunc(query.limit ?? 200)));
   const offset = Math.max(0, Math.trunc(query.offset ?? 0));
   const sessionsSlice = summary.sessions.slice(offset, offset + limit);
   return { ...summary, sessions: sessionsSlice, coverage: query.coverage };

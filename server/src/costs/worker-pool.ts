@@ -1,22 +1,27 @@
 /**
- * A small worker pool for parsing transcripts.
+ * Background worker lanes for transcript parsing.
  *
- * Two kinds of job share one pool and one concurrency budget:
+ * Two isolated lanes share this module, each with its own workers, bounded
+ * queue, concurrency quota and failure budget:
  *
- * - `cost` scans a file for usage/cost rows through its source adapter
- *   (`costs/sources/<source>/`). If a worker cannot run it, the main thread
- *   takes over: the cost page has a budget and a slow answer beats an error.
- * - `index` parses a file for the read model (`claude/parser.ts`). It must
- *   never fall back to the main thread — that is exactly the "parse the corpus
- *   in the request path" behaviour the read model removes — so a worker
- *   failure rejects and the caller backs off.
+ * - `index` is the read-model background lane (`claude/parser.ts`). Jobs are
+ *   routed by sessionId to a stable slot, so one session always sees the same
+ *   worker affinity. It must never fall back to the main thread — that is
+ *   exactly the "parse the corpus in the request path" behaviour the read
+ *   model removes — so a worker failure rejects and the caller backs off.
+ * - `cost` is the usage/cost scan lane (`costs/sources/<source>/`). If a
+ *   worker cannot run a job, the main thread takes over: the cost page has a
+ *   budget and a slow answer beats an error.
+ *
+ * Interactive detail parsing has its own pool (`transcript/interactive-pool`),
+ * so a large background index pass cannot occupy the interactive lane.
  *
  * Workers are created lazily on the first job, only as many as there is work
  * for, and never keep the process alive (`unref`). Each worker has a V8 old
  * generation resource limit as a backstop: a single file that exceeds it
  * (content OOM) only rejects that job — it does not count as an
- * infrastructure failure, does not disable the pool and is never retried on
- * the main thread. The worker is replaced and the pool keeps serving.
+ * infrastructure failure, does not disable the lane and is never retried on
+ * the main thread. The worker is replaced and the lane keeps serving.
  */
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
@@ -58,8 +63,11 @@ type PoolJob = CostJob | IndexJob;
 interface QueueEntry {
   id: number;
   job: PoolJob;
+  /** Affinity slot for index jobs; 0 for the cost lane. */
+  slot: number;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
+  cancelError?: Error;
 }
 
 interface WorkerJobStats {
@@ -85,11 +93,53 @@ export interface PoolJobPerformance {
   peakRssMB: number;
   peakMaxRssMB: number;
   contentLimitFailures: number;
+  canceled: number;
+  queueRejected: number;
 }
 
 export interface PoolStats {
   index: PoolJobPerformance;
   cost: PoolJobPerformance;
+}
+
+export interface WorkerLaneStats {
+  kind: JobKind;
+  configuredWorkers: number;
+  workers: number;
+  active: number;
+  queued: number;
+  maxQueue: number;
+  disabled: boolean;
+}
+
+/** A background job was canceled (caller disconnected or no longer wants it). */
+export class WorkerJobCanceledError extends Error {
+  readonly code = 'ERR_WORKER_JOB_CANCELED';
+  constructor(message = 'background worker job canceled') {
+    super(message);
+    this.name = 'WorkerJobCanceledError';
+  }
+}
+
+/** The lane's bounded queue is full; callers should back off instead of piling up. */
+export class WorkerQueueFullError extends Error {
+  readonly code = 'ERR_WORKER_QUEUE_FULL';
+  constructor(kind: JobKind) {
+    super(`${kind} worker queue is full`);
+    this.name = 'WorkerQueueFullError';
+  }
+}
+
+export interface BackgroundJobInfo {
+  kind: JobKind;
+  sessionId?: string;
+  source?: string;
+  file?: string;
+}
+
+function positiveInt(raw: string | undefined, fallback: number): number {
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
 }
 
 const MAX_WORKERS = 8;
@@ -101,6 +151,20 @@ const SIZE = Math.max(
     Number.isFinite(configured) && configured > 0 ? configured : (os.availableParallelism?.() ?? os.cpus().length ?? 4),
   ),
 );
+/** Read-model lane keeps the historical pool quota. */
+const INDEX_LANE_SIZE = Math.max(1, Math.min(MAX_WORKERS, positiveInt(process.env.HERMIT_INDEX_WORKERS, SIZE)));
+/**
+ * Cost scans are small and user-facing. Give them a small dedicated quota so
+ * they never queue behind a large read-model pass, without letting them take
+ * over the machine.
+ */
+const COST_LANE_SIZE = Math.max(
+  1,
+  Math.min(MAX_WORKERS, positiveInt(process.env.HERMIT_COST_LANE_WORKERS, Math.min(2, SIZE))),
+);
+const DEFAULT_QUEUE_LIMIT = positiveInt(process.env.HERMIT_WORKER_QUEUE_LIMIT, 256);
+const INDEX_QUEUE_LIMIT = positiveInt(process.env.HERMIT_INDEX_QUEUE_LIMIT, DEFAULT_QUEUE_LIMIT);
+const COST_QUEUE_LIMIT = positiveInt(process.env.HERMIT_COST_QUEUE_LIMIT, Math.min(64, DEFAULT_QUEUE_LIMIT));
 /** Backstop only: the streaming parser stays far below this on normal files. */
 const DEFAULT_MAX_OLD_GENERATION_MB = 384;
 function oldGenerationLimitMb(): number {
@@ -126,16 +190,9 @@ const MAX_STARTUP_FAILURES = 3;
 const MAX_RUNTIME_FAILURES = 20;
 const CONTENT_LIMIT_CODE = 'ERR_PARSE_CONTENT_LIMIT';
 
-let pool: Worker[] = [];
-/** A worker takes whichever job is waiting; cost scans go first. */
-const idle: Worker[] = [];
-const queues: Record<JobKind, QueueEntry[]> = { cost: [], index: [] };
-const active = new Map<Worker, QueueEntry>();
-const ready = new WeakSet<Worker>();
 let nextId = 1;
-let disabled = false;
-let startupFailures = 0;
-let runtimeFailures = 0;
+const ready = new WeakSet<Worker>();
+const workerMeta = new WeakMap<Worker, { lane: WorkerLane; slot: number }>();
 
 function emptyPerformance(): PoolJobPerformance {
   return {
@@ -146,74 +203,23 @@ function emptyPerformance(): PoolJobPerformance {
     peakRssMB: 0,
     peakMaxRssMB: 0,
     contentLimitFailures: 0,
+    canceled: 0,
+    queueRejected: 0,
   };
-}
-const stats: Record<JobKind, PoolJobPerformance> = {
-  index: emptyPerformance(),
-  cost: emptyPerformance(),
-};
-
-function recordJobStats(kind: JobKind, jobStats: WorkerJobStats): void {
-  const bucket = stats[kind];
-  bucket.count += 1;
-  bucket.totalMs += jobStats.ms;
-  bucket.maxMs = Math.max(bucket.maxMs, jobStats.ms);
-  bucket.peakHeapUsedMB = Math.max(bucket.peakHeapUsedMB, jobStats.heapUsedMB);
-  bucket.peakRssMB = Math.max(bucket.peakRssMB, jobStats.rssMB);
-  bucket.peakMaxRssMB = Math.max(bucket.peakMaxRssMB, jobStats.maxRssMB);
 }
 
 function workerModule(): URL {
   return new URL('./parse-worker.mjs', import.meta.url);
 }
 
-/** Cost scans are small and user-facing; never make them wait for a text pass. */
-function nextEntry(): QueueEntry | undefined {
-  return queues.cost.shift() ?? queues.index.shift();
-}
-
-function release(worker: Worker): void {
-  if (disabled) return;
-  const entry = nextEntry();
-  if (entry) {
-    dispatch(worker, entry);
-    return;
+/** Stable session -> worker slot mapping (FNV-1a), so same-session jobs agree. */
+function sessionSlot(sessionId: string, size: number): number {
+  let hash = 2166136261;
+  for (let index = 0; index < sessionId.length; index += 1) {
+    hash ^= sessionId.charCodeAt(index);
+    hash = Math.imul(hash, 16777619);
   }
-  // Parked workers must not keep `hermit` (or a test) alive.
-  worker.unref();
-  idle.push(worker);
-}
-
-function dispatch(worker: Worker, entry: QueueEntry): void {
-  // A ref'd worker keeps the loop alive while its parse is in flight, so a
-  // caller awaiting one result cannot exit with the job unsettled.
-  worker.ref();
-  active.set(worker, entry);
-  const job = entry.job;
-  if (job.kind === 'cost') {
-    worker.postMessage({ id: entry.id, kind: 'cost', source: job.source, file: job.file, options: job.options });
-    return;
-  }
-  worker.postMessage({
-    id: entry.id,
-    kind: 'index',
-    file: job.file,
-    sessionId: job.sessionId,
-    collectText: job.collectText,
-    // 解析器由运行时声明决定；漏传会让非 jsonl 文件按 Claude 解析。
-    profile: job.profile,
-  });
-}
-
-/** Cost jobs may finish on the main thread; index jobs never may. */
-function fallbackOnMain(entry: QueueEntry): void {
-  if (entry.job.kind === 'cost') {
-    const source = sourceById(entry.job.source);
-    const result = source ? source.parseFile(entry.job.file, entry.job.options) : Promise.resolve(null);
-    void result.then(entry.resolve, entry.reject);
-    return;
-  }
-  entry.reject(new Error('index worker unavailable'));
+  return (hash >>> 0) % size;
 }
 
 /** Mark an error raised by a worker hitting its memory/resource limit. */
@@ -234,20 +240,33 @@ export function isContentLimitError(error: unknown): boolean {
   return error instanceof Error && (error as NodeJS.ErrnoException).code === CONTENT_LIMIT_CODE;
 }
 
+/** True when a job was rejected because the lane queue was full. */
+export function isQueueFullError(error: unknown): boolean {
+  return error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_WORKER_QUEUE_FULL';
+}
+
+/** True when a job was canceled while queued or running. */
+export function isCanceledError(error: unknown): boolean {
+  return error instanceof Error && (error as NodeJS.ErrnoException).code === 'ERR_WORKER_JOB_CANCELED';
+}
+
 /**
  * Turn a worker's posted error message into the same classified error the
  * `drop` path produces. A content-limit message must not look like an
  * infrastructure failure: the job is rejected as a content limit, counted,
  * logged, and the worker stays usable.
  */
-function workerJobError(kind: JobKind, message: string, context: { sessionId?: string; source?: string } = {}): Error {
+function workerJobError(
+  lane: WorkerLane,
+  message: string,
+  context: { sessionId?: string; source?: string } = {},
+): Error {
   const rawError = new Error(message);
   const contentError = contentLimitError(rawError);
   if (!contentError) return rawError;
-  const bucket = stats[kind];
-  bucket.contentLimitFailures += 1;
+  lane.stats.contentLimitFailures += 1;
   logger.warn('parse_job_content_limit', {
-    kind,
+    kind: lane.kind,
     sessionId: context.sessionId,
     source: context.source,
     error: message,
@@ -257,85 +276,390 @@ function workerJobError(kind: JobKind, message: string, context: { sessionId?: s
 
 /** Test hook: exercise the posted-worker-error classification path. */
 export function __workerJobErrorForTests(kind: 'cost' | 'index', message: string): Error {
-  return workerJobError(kind, message);
+  const lane = kind === 'index' ? indexLane : costLane;
+  return workerJobError(lane, message);
 }
 
-/**
- * Stop using workers for the rest of the process. Cost jobs queued behind the
- * failure move to the main thread; index jobs reject so the read model backs
- * off instead of parsing the corpus on the main thread.
- */
-function disable(error: Error): void {
-  if (disabled) return;
-  disabled = true;
-  const workers = pool;
-  pool = [];
-  idle.length = 0;
-  for (const [worker, entry] of active) {
-    active.delete(worker);
-    entry.reject(error);
-  }
-  for (const kind of ['cost', 'index'] as const) {
-    for (const entry of queues[kind].splice(0)) fallbackOnMain(entry);
-  }
-  for (const worker of workers) void worker.terminate();
-}
-
-function replaceWorker(): boolean {
-  const replacement = spawn();
-  if (!replacement) return false;
-  pool.push(replacement);
-  release(replacement);
-  return true;
-}
-
-function drop(worker: Worker, rawError: Error): void {
-  const pooled = pool.includes(worker);
-  const contentError = contentLimitError(rawError);
-  const entry = active.get(worker);
-  const wasReady = ready.has(worker);
-  ready.delete(worker);
-  active.delete(worker);
-  const idleIndex = idle.indexOf(worker);
-  if (idleIndex >= 0) idle.splice(idleIndex, 1);
-  pool = pool.filter((item) => item !== worker);
-  if (entry) {
-    if (contentError) {
-      const bucket = stats[entry.job.kind];
-      bucket.contentLimitFailures += 1;
-      logger.warn('parse_job_content_limit', {
-        kind: entry.job.kind,
-        sessionId: entry.job.kind === 'index' ? entry.job.sessionId : undefined,
-        source: entry.job.kind === 'cost' ? entry.job.source : undefined,
-        error: rawError.message,
-      });
-      entry.reject(contentError);
-    } else {
-      entry.reject(rawError);
-    }
-  }
-  if (disabled || !pooled) return;
-  if (contentError) {
-    // A content OOM is a property of the file, not of the pool: replace the
-    // worker without counting an infrastructure failure or disabling the pool.
-    if (!replaceWorker()) disable(rawError);
+/** Cost jobs may finish on the main thread; index jobs never may. */
+function fallbackOnMain(entry: QueueEntry): void {
+  if (entry.job.kind === 'cost') {
+    const source = sourceById(entry.job.source);
+    const result = source ? source.parseFile(entry.job.file, entry.job.options) : Promise.resolve(null);
+    void result.then(entry.resolve, entry.reject);
     return;
   }
-  if (wasReady) {
-    runtimeFailures += 1;
-    if (runtimeFailures > MAX_RUNTIME_FAILURES) {
-      disable(rawError);
+  entry.reject(new Error('index worker unavailable'));
+}
+
+class WorkerLane {
+  readonly kind: JobKind;
+  readonly size: number;
+  readonly maxQueue: number;
+  readonly affinity: boolean;
+  readonly stats: PoolJobPerformance = emptyPerformance();
+  readonly active = new Map<Worker, QueueEntry>();
+  workers: Worker[] = [];
+  idle: Worker[] = [];
+  /** Affinity lanes keep one worker per slot and one queue per slot. */
+  readonly slots = new Map<number, Worker>();
+  readonly queues: QueueEntry[][];
+  queuedCount = 0;
+  disabled = false;
+  startupFailures = 0;
+  runtimeFailures = 0;
+
+  constructor(kind: JobKind, size: number, maxQueue: number, affinity: boolean) {
+    this.kind = kind;
+    this.size = size;
+    this.maxQueue = maxQueue;
+    this.affinity = affinity;
+    this.queues = Array.from({ length: affinity ? size : 1 }, () => []);
+  }
+
+  slotFor(job: PoolJob): number {
+    if (!this.affinity || job.kind !== 'index') return 0;
+    return sessionSlot(job.sessionId, this.size);
+  }
+
+  submit<T>(job: PoolJob): Promise<T> {
+    if (this.disabled) {
+      if (job.kind === 'cost') {
+        const source = sourceById(job.source);
+        return (source ? source.parseFile(job.file, job.options) : Promise.resolve(null)) as Promise<T>;
+      }
+      return Promise.reject(new Error('index worker unavailable'));
+    }
+    const slot = this.slotFor(job);
+    return new Promise<T>((resolve, reject) => {
+      const entry: QueueEntry = {
+        id: nextId,
+        job,
+        slot,
+        resolve: resolve as (value: unknown) => void,
+        reject,
+      };
+      nextId += 1;
+
+      if (this.affinity) {
+        const worker = this.slots.get(slot);
+        if (worker) {
+          if (this.idle.includes(worker)) {
+            this.idle.splice(this.idle.indexOf(worker), 1);
+            this.dispatch(worker, entry);
+          } else {
+            this.enqueue(entry);
+          }
+          return;
+        }
+        if (this.workers.length < this.size) {
+          const spawned = this.spawn(slot);
+          if (!spawned) {
+            this.disable(new Error('cannot start a parse worker'));
+            fallbackOnMain(entry);
+            return;
+          }
+          this.dispatch(spawned, entry);
+          return;
+        }
+        // Every slot has a worker but this slot's worker was just dropped; it
+        // is about to be replaced. Queue until the replacement releases.
+        this.enqueue(entry);
+        return;
+      }
+
+      const parked = this.idle.pop();
+      if (parked) {
+        this.dispatch(parked, entry);
+        return;
+      }
+      if (this.workers.length < this.size) {
+        const spawned = this.spawn();
+        if (!spawned) {
+          this.disable(new Error('cannot start a parse worker'));
+          fallbackOnMain(entry);
+          return;
+        }
+        this.dispatch(spawned, entry);
+        return;
+      }
+      this.enqueue(entry);
+    });
+  }
+
+  private enqueue(entry: QueueEntry): void {
+    if (this.queuedCount >= this.maxQueue) {
+      this.stats.queueRejected += 1;
+      entry.reject(new WorkerQueueFullError(this.kind));
       return;
     }
-  } else {
-    startupFailures += 1;
-    if (startupFailures > MAX_STARTUP_FAILURES) {
-      disable(rawError);
+    this.queues[entry.slot]!.push(entry);
+    this.queuedCount += 1;
+  }
+
+  private dispatch(worker: Worker, entry: QueueEntry): void {
+    // A ref'd worker keeps the loop alive while its parse is in flight, so a
+    // caller awaiting one result cannot exit with the job unsettled.
+    worker.ref();
+    this.active.set(worker, entry);
+    const job = entry.job;
+    if (job.kind === 'cost') {
+      worker.postMessage({ id: entry.id, kind: 'cost', source: job.source, file: job.file, options: job.options });
       return;
+    }
+    worker.postMessage({
+      id: entry.id,
+      kind: 'index',
+      file: job.file,
+      sessionId: job.sessionId,
+      collectText: job.collectText,
+      // 解析器由运行时声明决定；漏传会让非 jsonl 文件按 Claude 解析。
+      profile: job.profile,
+    });
+  }
+
+  release(worker: Worker): void {
+    if (this.disabled) return;
+    const slot = workerMeta.get(worker)?.slot ?? 0;
+    const queue = this.queues[slot]!;
+    const entry = queue.shift();
+    if (entry) {
+      this.queuedCount -= 1;
+      this.dispatch(worker, entry);
+      return;
+    }
+    // Parked workers must not keep `hermit` (or a test) alive.
+    worker.unref();
+    if (!this.idle.includes(worker)) this.idle.push(worker);
+  }
+
+  private spawn(slot = 0): Worker | null {
+    try {
+      const worker = new Worker(workerModule(), {
+        resourceLimits: parseWorkerResourceLimits(),
+      });
+      workerMeta.set(worker, { lane: this, slot });
+      if (this.affinity) this.slots.set(slot, worker);
+      this.workers.push(worker);
+      worker.on('message', (message: WorkerMessage) => this.onMessage(worker, message));
+      worker.on('error', (error) => this.drop(worker, error));
+      // A worker that exits without an `error` event (killed, OOM) still has to
+      // leave the lane, or later jobs are posted to a dead thread.
+      worker.on('exit', (code) => this.drop(worker, new Error(`parse worker exited with ${code}`)));
+      // Attaching the message listener refs the port, so unref afterwards: a
+      // parked worker must not keep `hermit` alive after the server shuts down.
+      worker.unref();
+      return worker;
+    } catch {
+      return null;
     }
   }
-  if (!replaceWorker()) disable(rawError);
+
+  private onMessage(worker: Worker, message: WorkerMessage): void {
+    if (message.ready) {
+      // Every spawned worker is already either dispatched or parked by its
+      // caller; readiness only tells `drop` whether the module ever loaded.
+      ready.add(worker);
+      return;
+    }
+    const entry = this.active.get(worker);
+    if (!entry || entry.id !== message.id) return;
+    if (entry.cancelError) {
+      this.drop(worker, entry.cancelError);
+      return;
+    }
+    this.active.delete(worker);
+    const jobStats = message.stats;
+    if (jobStats) {
+      this.recordJobStats(jobStats);
+      if (entry.job.kind === 'index') {
+        logger.debug('read_model_index_job', {
+          sessionId: entry.job.sessionId,
+          ms: jobStats.ms,
+          heapUsedMB: jobStats.heapUsedMB,
+          rssMB: jobStats.rssMB,
+          maxRssMB: jobStats.maxRssMB,
+          error: message.error ?? null,
+        });
+      }
+    }
+    if (message.error) {
+      const context = entry.job.kind === 'index' ? { sessionId: entry.job.sessionId } : { source: entry.job.source };
+      entry.reject(workerJobError(this, message.error, context));
+    } else {
+      entry.resolve(message.data ?? null);
+    }
+    this.release(worker);
+  }
+
+  recordJobStats(jobStats: WorkerJobStats): void {
+    this.stats.count += 1;
+    this.stats.totalMs += jobStats.ms;
+    this.stats.maxMs = Math.max(this.stats.maxMs, jobStats.ms);
+    this.stats.peakHeapUsedMB = Math.max(this.stats.peakHeapUsedMB, jobStats.heapUsedMB);
+    this.stats.peakRssMB = Math.max(this.stats.peakRssMB, jobStats.rssMB);
+    this.stats.peakMaxRssMB = Math.max(this.stats.peakMaxRssMB, jobStats.maxRssMB);
+  }
+
+  private replace(slot: number): boolean {
+    const replacement = this.spawn(this.affinity ? slot : 0);
+    if (!replacement) return false;
+    this.release(replacement);
+    return true;
+  }
+
+  drop(worker: Worker, rawError: Error): void {
+    if (!this.workers.includes(worker)) return;
+    const slot = workerMeta.get(worker)?.slot ?? 0;
+    const entry = this.active.get(worker);
+    const wasReady = ready.has(worker);
+    ready.delete(worker);
+    this.active.delete(worker);
+    const idleIndex = this.idle.indexOf(worker);
+    if (idleIndex >= 0) this.idle.splice(idleIndex, 1);
+    this.workers = this.workers.filter((item) => item !== worker);
+    if (this.affinity && this.slots.get(slot) === worker) this.slots.delete(slot);
+
+    const cancelError = entry?.cancelError;
+    let contentError: Error | null = null;
+    if (entry) {
+      if (cancelError) {
+        this.stats.canceled += 1;
+        entry.reject(cancelError);
+      } else {
+        contentError = contentLimitError(rawError);
+        if (contentError) {
+          this.stats.contentLimitFailures += 1;
+          logger.warn('parse_job_content_limit', {
+            kind: this.kind,
+            sessionId: entry.job.kind === 'index' ? entry.job.sessionId : undefined,
+            source: entry.job.kind === 'cost' ? entry.job.source : undefined,
+            error: rawError.message,
+          });
+          entry.reject(contentError);
+        } else {
+          entry.reject(rawError);
+        }
+      }
+    }
+    if (cancelError) void worker.terminate();
+    if (this.disabled) return;
+    if (cancelError) {
+      if (!this.replace(slot)) this.disable(rawError);
+      return;
+    }
+    if (contentError) {
+      // A content OOM is a property of the file, not of the pool: replace the
+      // worker without counting an infrastructure failure or disabling the lane.
+      if (!this.replace(slot)) this.disable(rawError);
+      return;
+    }
+    if (wasReady) {
+      this.runtimeFailures += 1;
+      if (this.runtimeFailures > MAX_RUNTIME_FAILURES) {
+        this.disable(rawError);
+        return;
+      }
+    } else {
+      this.startupFailures += 1;
+      if (this.startupFailures > MAX_STARTUP_FAILURES) {
+        this.disable(rawError);
+        return;
+      }
+    }
+    if (!this.replace(slot)) this.disable(rawError);
+  }
+
+  /**
+   * Stop using workers in this lane for the rest of the process. Cost jobs
+   * queued behind the failure move to the main thread; index jobs reject so
+   * the read model backs off instead of parsing the corpus on the main thread.
+   */
+  disable(error: Error): void {
+    if (this.disabled) return;
+    this.disabled = true;
+    const workers = this.workers;
+    this.workers = [];
+    this.idle.length = 0;
+    this.slots.clear();
+    for (const [worker, entry] of this.active) {
+      this.active.delete(worker);
+      entry.reject(entry.cancelError ?? error);
+    }
+    for (const queue of this.queues) {
+      for (const entry of queue.splice(0)) {
+        this.queuedCount -= 1;
+        fallbackOnMain(entry);
+      }
+    }
+    this.queuedCount = 0;
+    for (const worker of workers) void worker.terminate();
+  }
+
+  cancel(match: (info: BackgroundJobInfo) => boolean): number {
+    let canceled = 0;
+    const error = new WorkerJobCanceledError();
+    for (const queue of this.queues) {
+      for (let index = queue.length - 1; index >= 0; index -= 1) {
+        const entry = queue[index]!;
+        if (!match(jobInfo(entry.job))) continue;
+        queue.splice(index, 1);
+        this.queuedCount -= 1;
+        this.stats.canceled += 1;
+        entry.reject(error);
+        canceled += 1;
+      }
+    }
+    for (const [worker, entry] of this.active) {
+      if (entry.cancelError || !match(jobInfo(entry.job))) continue;
+      entry.cancelError = error;
+      canceled += 1;
+      // Terminating triggers `exit` -> `drop`, which rejects the job with the
+      // cancel error and replaces the worker without counting a failure.
+      void worker.terminate();
+    }
+    return canceled;
+  }
+
+  async trimIdle(): Promise<void> {
+    const workers = this.idle.splice(0);
+    if (workers.length === 0) return;
+    const trimmed = new Set(workers);
+    this.workers = this.workers.filter((worker) => !trimmed.has(worker));
+    for (const [slot, worker] of this.slots) {
+      if (trimmed.has(worker)) this.slots.delete(slot);
+    }
+    await Promise.all(workers.map((worker) => worker.terminate()));
+  }
+
+  async shutdown(): Promise<void> {
+    const workers = this.workers;
+    const error = new Error('scan pool shut down');
+    this.disabled = true;
+    this.workers = [];
+    this.idle.length = 0;
+    this.slots.clear();
+    for (const queue of this.queues) {
+      for (const entry of queue.splice(0)) {
+        this.queuedCount -= 1;
+        entry.reject(entry.cancelError ?? error);
+      }
+    }
+    this.queuedCount = 0;
+    for (const [worker, entry] of this.active) {
+      this.active.delete(worker);
+      entry.reject(entry.cancelError ?? error);
+    }
+    await Promise.all(workers.map((worker) => worker.terminate()));
+  }
 }
+
+function jobInfo(job: PoolJob): BackgroundJobInfo {
+  if (job.kind === 'index') return { kind: 'index', sessionId: job.sessionId, file: job.file };
+  return { kind: 'cost', source: job.source, file: job.file.path };
+}
+
+const indexLane = new WorkerLane('index', INDEX_LANE_SIZE, INDEX_QUEUE_LIMIT, true);
+const costLane = new WorkerLane('cost', COST_LANE_SIZE, COST_QUEUE_LIMIT, false);
 
 /** V8 heap bounds for every parsing thread, including the costs indexer. */
 export function parseWorkerResourceLimits(): { maxOldGenerationSizeMb: number; maxYoungGenerationSizeMb: number } {
@@ -345,99 +669,12 @@ export function parseWorkerResourceLimits(): { maxOldGenerationSizeMb: number; m
   };
 }
 
-function spawn(): Worker | null {
-  try {
-    const worker = new Worker(workerModule(), {
-      resourceLimits: parseWorkerResourceLimits(),
-    });
-    worker.on('message', (message: WorkerMessage) => {
-      if (message.ready) {
-        // Every spawned worker is already either dispatched or parked by its
-        // caller; readiness only tells `drop` whether the module ever loaded.
-        ready.add(worker);
-        return;
-      }
-      const entry = active.get(worker);
-      if (!entry || entry.id !== message.id) return;
-      active.delete(worker);
-      const jobStats = message.stats;
-      if (jobStats) {
-        recordJobStats(entry.job.kind, jobStats);
-        if (entry.job.kind === 'index') {
-          logger.debug('read_model_index_job', {
-            sessionId: entry.job.sessionId,
-            ms: jobStats.ms,
-            heapUsedMB: jobStats.heapUsedMB,
-            rssMB: jobStats.rssMB,
-            maxRssMB: jobStats.maxRssMB,
-            error: message.error ?? null,
-          });
-        }
-      }
-      if (message.error) {
-        const context = entry.job.kind === 'index' ? { sessionId: entry.job.sessionId } : { source: entry.job.source };
-        entry.reject(workerJobError(entry.job.kind, message.error, context));
-      } else {
-        entry.resolve(message.data ?? null);
-      }
-      release(worker);
-    });
-    worker.on('error', (error) => drop(worker, error));
-    // A worker that exits without an `error` event (killed, OOM) still has to
-    // leave the pool, or later jobs are posted to a dead thread.
-    worker.on('exit', (code) => drop(worker, new Error(`parse worker exited with ${code}`)));
-    // Attaching the message listener refs the port, so unref afterwards: a
-    // parked worker must not keep `hermit` alive after the server shuts down.
-    worker.unref();
-    return worker;
-  } catch {
-    return null;
-  }
-}
-
-function submit<T>(job: PoolJob): Promise<T> {
-  if (disabled) {
-    if (job.kind === 'cost') {
-      const source = sourceById(job.source);
-      return (source ? source.parseFile(job.file, job.options) : Promise.resolve(null)) as Promise<T>;
-    }
-    return Promise.reject(new Error('index worker unavailable'));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const entry: QueueEntry = {
-      id: nextId,
-      job,
-      resolve: resolve as (value: unknown) => void,
-      reject,
-    };
-    nextId += 1;
-    const parked = idle.pop();
-    if (parked) {
-      dispatch(parked, entry);
-      return;
-    }
-    if (pool.length < SIZE) {
-      // Grow on demand: a one-file corpus should not start eight threads.
-      const spawned = spawn();
-      if (!spawned) {
-        disable(new Error('cannot start a parse worker'));
-        fallbackOnMain(entry);
-        return;
-      }
-      pool.push(spawned);
-      dispatch(spawned, entry);
-      return;
-    }
-    queues[job.kind].push(entry);
-  });
-}
-
 export function scanInPool(source: string, file: SourceFileRef, options?: ParseOptions): Promise<SourceBatch | null> {
-  return submit<SourceBatch | null>({ kind: 'cost', source, file, options }).catch((error: unknown) => {
+  return costLane.submit<SourceBatch | null>({ kind: 'cost', source, file, options }).catch((error: unknown) => {
     // A worker that died mid-file must not fail the whole cost page; parse
-    // this one on the main thread instead. A content OOM must never do that:
-    // moving the same peak to the main thread is what kills the process.
-    if (isContentLimitError(error)) throw error;
+    // this one on the main thread instead. Content OOM, cancellation and queue
+    // backpressure must never move work to the main thread.
+    if (isContentLimitError(error) || isQueueFullError(error) || isCanceledError(error)) throw error;
     return sourceById(source)?.parseFile(file, options) ?? Promise.resolve(null);
   });
 }
@@ -456,53 +693,72 @@ export function indexInPool(job: {
   // A legacy caller that only knows the file format still gets the baseline
   // declaration rather than a mis-routed parser.
   const profile = job.profile ?? LEGACY_INDEX_PROFILE;
-  return submit<IndexParseOutcome | null>({ kind: 'index', ...job, profile });
+  return indexLane.submit<IndexParseOutcome | null>({ kind: 'index', ...job, profile });
 }
 
-/** The pool's concurrency budget, for callers that want to pace submissions. */
+/**
+ * Cancel queued and in-flight background jobs matching `match`. Queued jobs
+ * reject immediately; in-flight jobs terminate their worker and are replaced,
+ * without counting as an infrastructure failure. Returns how many jobs were
+ * matched. Interactive jobs live in their own pool and are not affected.
+ */
+export function cancelBackgroundJobs(match: (info: BackgroundJobInfo) => boolean): number {
+  return indexLane.cancel(match) + costLane.cancel(match);
+}
+
+/** Cancel every queued or running read-model job for one session. */
+export function cancelIndexSession(sessionId: string): number {
+  return indexLane.cancel((info) => info.kind === 'index' && info.sessionId === sessionId);
+}
+
+/** The read-model lane's concurrency budget, for callers that pace submissions. */
 export function poolSize(): number {
-  return SIZE;
+  return INDEX_LANE_SIZE;
 }
 
-/** True once the pool gave up; callers can report a degraded state. */
+/** True once the read-model lane gave up; callers can report a degraded state. */
 export function poolDisabled(): boolean {
-  return disabled;
+  return indexLane.disabled;
 }
 
 /** Aggregate per-job worker timings and memory high-water marks. */
 export function poolStats(): PoolStats {
   return {
-    index: { ...stats.index },
-    cost: { ...stats.cost },
+    index: { ...indexLane.stats },
+    cost: { ...costLane.stats },
+  };
+}
+
+/** Lane occupancy and quota snapshot for diagnostics/perf ledgers. */
+export function poolLaneStats(): { index: WorkerLaneStats; cost: WorkerLaneStats } {
+  return {
+    index: laneStats(indexLane),
+    cost: laneStats(costLane),
+  };
+}
+
+function laneStats(lane: WorkerLane): WorkerLaneStats {
+  return {
+    kind: lane.kind,
+    configuredWorkers: lane.size,
+    workers: lane.workers.length,
+    active: lane.active.size,
+    queued: lane.queuedCount,
+    maxQueue: lane.maxQueue,
+    disabled: lane.disabled,
   };
 }
 
 /**
- * Terminate parked workers without disabling the pool. Used after a bulk pass
- * so idle threads do not keep their heaps alive while another indexer runs;
- * later jobs spawn fresh workers on demand.
+ * Terminate parked workers without disabling either lane. Used after a bulk
+ * pass so idle threads do not keep their heaps alive while another indexer
+ * runs; later jobs spawn fresh workers on demand.
  */
 export async function trimIdleScanPool(): Promise<void> {
-  const workers = idle.splice(0);
-  if (workers.length === 0) return;
-  const trimmed = new Set(workers);
-  pool = pool.filter((worker) => !trimmed.has(worker));
-  await Promise.all(workers.map((worker) => worker.terminate()));
+  await Promise.all([indexLane.trimIdle(), costLane.trimIdle()]);
 }
 
 /** Stops every worker; later cost scans parse on the main thread. */
 export async function shutdownScanPool(): Promise<void> {
-  const workers = pool;
-  const error = new Error('scan pool shut down');
-  disabled = true;
-  pool = [];
-  idle.length = 0;
-  for (const kind of ['cost', 'index'] as const) {
-    for (const entry of queues[kind].splice(0)) entry.reject(error);
-  }
-  for (const [worker, entry] of active) {
-    active.delete(worker);
-    entry.reject(error);
-  }
-  await Promise.all(workers.map((worker) => worker.terminate()));
+  await Promise.all([indexLane.shutdown(), costLane.shutdown()]);
 }
