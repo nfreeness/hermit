@@ -1,5 +1,3 @@
-import { t } from '@lingui/core/macro';
-
 const pad = (value: number): string => String(value).padStart(2, '0');
 
 /** Local wall-clock time used in the exported document header and message stamps. */
@@ -20,23 +18,23 @@ export function formatCompactStamp(date: Date): string {
 }
 
 /** Strip characters that filesystems reject, and keep the name short enough to read. */
-export function safeExportName(value: string): string {
+export function safeExportName(value: string, fallback: string): string {
   const cleaned = value
     .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
-  // Slice by code point so an emoji is not cut into a lone surrogate.
-  const shortened = Array.from(cleaned || t`会话`)
+  const shortened = Array.from(cleaned || fallback)
     .slice(0, 80)
     .join('');
-  return shortened.replace(/[. ]+$/, '') || t`会话`;
+  return shortened.replace(/[. ]+$/, '') || fallback;
 }
 
-/** Markdown links use the page origin; the attachment token is deliberately left out. */
-export function absoluteAssetUrl(url: string): string {
+/** Markdown links use the request/page origin; the attachment token is deliberately left out. */
+export function absoluteAssetUrl(url: string, origin: string): string {
   if (!url || /^(data:|blob:|https?:)/i.test(url)) return url;
+  if (!origin) return url;
   try {
-    return new URL(url, window.location.origin).href;
+    return new URL(url, origin).href;
   } catch {
     return url;
   }
@@ -45,7 +43,6 @@ export function absoluteAssetUrl(url: string): string {
 /**
  * A truncated assistant answer often ends inside an open code fence. Left as
  * is, that fence would swallow every following message in the Markdown file.
- * Track the fence state and append the matching marker when it is still open.
  */
 export function closeUnclosedFence(text: string): string {
   let open: { char: string; length: number } | null = null;
@@ -61,4 +58,11 @@ export function closeUnclosedFence(text: string): string {
   }
   if (!open) return text;
   return `${text.replace(/\n+$/, '')}\n${open.char.repeat(open.length)}`;
+}
+
+/** Extract the content-addressed attachment id from an attachment URL. */
+export function attachmentIdFromUrl(url: string): string | null {
+  if (!url) return null;
+  const match = /\/attachments\/([a-f0-9]{64})(?:[/?#]|$)/.exec(url);
+  return match ? match[1] : null;
 }

@@ -50,11 +50,6 @@ msgstr " 共用。"
 msgid " 开发版使用 Electron 身份，系统通知权限独立于正式版。"
 msgstr " 開發版使用 Electron 身分，系統通知權限獨立於正式版。"
 
-#. placeholder {0}: action.action
-#: src/export/session-export.ts
-msgid "- `{0}`（Hermit 不支持）"
-msgstr "- `{0}`（Hermit 不支援）"
-
 #: src/utils/processActivity.ts
 msgid "，"
 msgstr "，"
@@ -100,12 +95,6 @@ msgstr "：會帶上目前工作階段的上下文，不會寫入工作階段記
 #: src/components/settings/claude-code/schema.ts
 msgid "! 命令后继续回复"
 msgstr "! 指令後繼續回覆"
-
-#. placeholder {0}: image.name || t`图片`
-#. placeholder {1}: absoluteAssetUrl(image.url)
-#: src/export/session-export.ts
-msgid "![{0}]({1})"
-msgstr "![{0}]({1})"
 
 #: src/components/process/TaskOutput.tsx
 msgid "……较早的输出已丢弃……"
@@ -165,11 +154,6 @@ msgstr "（圖片）"
 msgid "（已关闭）"
 msgstr "（已關閉）"
 
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
-msgid "（无内容）"
-msgstr "（無內容）"
-
 #: src/components/MessageNav.tsx
 msgid "（无文本）"
 msgstr "（無文字）"
@@ -183,14 +167,8 @@ msgid "（未提供目标条件）"
 msgstr "（未提供目標條件）"
 
 #: src/components/message/blocks.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "（空）"
 msgstr "（空）"
-
-#: src/export/session-export.ts
-msgid "（运行中）"
-msgstr "（執行中）"
 
 #: src/components/ShortcutHelpDialog.tsx
 msgid "（部分已改绑）"
@@ -453,7 +431,6 @@ msgstr "{0}新增於 {1}"
 
 #. placeholder {0}: (item.durationMs / 1000).toFixed(1)
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "{0}秒"
 msgstr "{0} 秒"
 
@@ -612,57 +589,6 @@ msgstr "{when} 重置"
 msgid "@ 文件建议命令"
 msgstr "@ 檔案建議指令"
 
-#. placeholder {0}: item.rejected ? t`已取消提问` : item.skipped ? t`已跳过` : entry.notes ? t`未选择选项` : t`未回答`
-#: src/export/session-export.ts
-msgid "**A:** {0}"
-msgstr "**A：** {0}"
-
-#. placeholder {0}: entry.notes
-#: src/export/session-export.ts
-msgid "**备注:** {0}"
-msgstr "**備註：** {0}"
-
-#. placeholder {0}: closeUnclosedFence(item.text)
-#: src/export/session-export.ts
-msgid "**对话回顾**\n"
-"\n"
-"{0}"
-msgstr "**對話回顧**\n"
-"\n"
-"{0}"
-
-#: src/export/session-export.ts
-msgid "**小结**"
-msgstr "**小結**"
-
-#. placeholder {0}: time ? ` · ${time}` : ''
-#: src/export/session-export.ts
-msgid "**用户**{0}"
-msgstr "**使用者**{0}"
-
-#. placeholder {0}: item.plan.scope ? ` · ${item.plan.scope}` : ''
-#: src/export/session-export.ts
-msgid "**计划**{0}"
-msgstr "**計畫**{0}"
-
-#. placeholder {0}: fence(prettyJson(block.input), 'json')
-#: src/export/session-export.ts
-msgid "**输入**\n"
-"\n"
-"{0}"
-msgstr "**輸入**\n"
-"\n"
-"{0}"
-
-#. placeholder {0}: fence(block.result || t`（空）`, block.isError ? 'text' : '')
-#: src/export/session-export.ts
-msgid "**输出**\n"
-"\n"
-"{0}"
-msgstr "**輸出**\n"
-"\n"
-"{0}"
-
 #: src/components/ContextRing.tsx
 msgid "/context 快照"
 msgstr "/context 快照"
@@ -675,48 +601,9 @@ msgstr "/model 選單"
 msgid "/rename 更新终端标题"
 msgstr "/rename 更新終端機標題"
 
-#. placeholder {0}: summary.title || t`未命名会话`
-#: src/export/session-export.ts
-msgid "# {0}"
-msgstr "# {0}"
-
-#: src/export/session-export.ts
-msgid "> **上下文已压缩**（{meta}）"
-msgstr "> **上下文已壓縮**（{meta}）"
-
-#. placeholder {0}: summary.id
-#: src/export/session-export.ts
-msgid "> 会话：{0}"
-msgstr "> 工作階段：{0}"
-
-#. placeholder {0}: formatExportTime(new Date().toISOString())
-#: src/export/session-export.ts
-msgid "> 导出：Hermit · {0}"
-msgstr "> 匯出：Hermit · {0}"
-
-#. placeholder {0}: formatExportTime(summary.createdAt) || t`未知`
-#. placeholder {1}: formatExportTime(summary.updatedAt) || t`未知`
-#: src/export/session-export.ts
-msgid "> 时间：{0} — {1}"
-msgstr "> 時間：{0} — {1}"
-
-#. placeholder {0}: summary.model || t`未知`
-#: src/export/session-export.ts
-msgid "> 模型：{0}"
-msgstr "> 模型：{0}"
-
-#. placeholder {0}: summary.projectPath
-#: src/export/session-export.ts
-msgid "> 项目：{0}"
-msgstr "> 專案：{0}"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "~/.claude/settings.json，对所有项目生效"
 msgstr "~/.claude/settings.json，對所有專案生效"
-
-#: src/export/session-export.ts
-msgid "💭 思考"
-msgstr "💭 思考"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "0 表示桌面端会话不受 cleanupPeriodDays 清理"
@@ -1065,6 +952,7 @@ msgstr "diff 中不再著色"
 
 #: src/components/message/changes.tsx
 #: src/components/RightSidebar/ChangesTab.tsx
+#: src/utils/turnChanges.ts
 msgid "diff 过大，已截断"
 msgstr "diff 過大，已截斷"
 
@@ -1473,7 +1361,6 @@ msgid "上下文将满时自动 compact"
 msgstr "上下文即將滿時自動壓縮"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "上下文已压缩"
 msgstr "上下文已壓縮"
 
@@ -1507,6 +1394,7 @@ msgid "上次尝试"
 msgstr "上次嘗試"
 
 #: src/App.tsx
+#: src/utils/transcriptNotice.ts
 msgid "上次生成因服务端重启中断"
 msgstr "上次生成因伺服器重新啟動而中斷"
 
@@ -1604,6 +1492,10 @@ msgid "不挂载全新的 /proc，容器内运行沙盒命令时需要"
 msgstr "不掛載全新的 /proc，在容器內執行沙箱指令時需要"
 
 #: src/i18n/server-errors.ts
+msgid "不支持的导出格式"
+msgstr "不支援的匯出格式"
+
+#: src/i18n/server-errors.ts
 msgid "不是 git 仓库"
 msgstr "不是 Git 儲存庫"
 
@@ -1693,7 +1585,6 @@ msgid "中性黑白"
 msgstr "中性黑白"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "中间内容未保留"
 msgstr "中間內容未保留"
 
@@ -1763,7 +1654,7 @@ msgstr "二進位檔案，暫不支援預覽"
 msgid "二进制文件，暂不显示内容"
 msgstr "二進位檔案，暫不顯示內容"
 
-#: src/components/message/changes.tsx
+#: src/utils/turnChanges.ts
 msgid "二进制文件只显示统计"
 msgstr "二進位檔案只顯示統計"
 
@@ -1971,14 +1862,8 @@ msgstr "會解除這台裝置的配對，權杖立即失效。電腦和其他裝
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/ShortcutHelpDialog.tsx
 #: src/components/Sidebar.tsx
-#: src/export/format.ts
-#: src/export/session-export.ts
 msgid "会话"
 msgstr "工作階段"
-
-#: src/export/SessionExportDocument.tsx
-msgid "会话："
-msgstr "工作階段："
 
 #: src/i18n/server-errors.ts
 msgid "会话不存在"
@@ -1991,6 +1876,10 @@ msgstr "工作階段不存在或已刪除"
 #: src/components/settings/claude-code/schema.ts
 msgid "会话保留天数"
 msgstr "工作階段保留天數"
+
+#: src/i18n/server-errors.ts
+msgid "会话内容正在写入，请重试"
+msgstr "工作階段內容正在寫入，請重試"
 
 #: src/components/ModelSelector.tsx
 msgid "会话创建时未记录提示词，后续按内置默认运行"
@@ -2044,10 +1933,6 @@ msgid "会话数"
 msgstr "工作階段"
 
 #: src/App.tsx
-msgid "会话暂时无法加载"
-msgstr "暫時無法載入工作階段"
-
-#: src/App.tsx
 msgid "会话暂时无法加载，请稍后重试"
 msgstr "暫時無法載入工作階段，請稍後重試。"
 
@@ -2066,6 +1951,26 @@ msgstr "工作階段的提示詞文字已損毀"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "会话被分叉或移动后，子代理的对话记录不会跟着复制。这里只能显示它的启动记录和结束状态。"
 msgstr "工作階段被分岔或移動後，子代理的對話記錄不會跟著複製。這裡只能顯示它的啟動記錄和結束狀態。"
+
+#: src/i18n/server-errors.ts
+msgid "会话读取失败"
+msgstr "讀取工作階段失敗"
+
+#: src/i18n/server-errors.ts
+msgid "会话读取失败，请稍后重试"
+msgstr "讀取工作階段失敗，請稍後重試"
+
+#: src/i18n/server-errors.ts
+msgid "会话读取已取消"
+msgstr "讀取工作階段已取消"
+
+#: src/i18n/server-errors.ts
+msgid "会话读取排队已满，请稍后重试"
+msgstr "讀取工作階段佇列已滿，請稍後重試"
+
+#: src/i18n/server-errors.ts
+msgid "会话读取暂时不可用，请稍后重试"
+msgstr "讀取工作階段暫時無法使用，請稍後重試"
 
 #: src/components/settings/CodexSection.tsx
 msgid "会话默认使用的模型"
@@ -3717,10 +3622,6 @@ msgstr "團隊共用的市集來源"
 msgid "固定"
 msgstr "釘選"
 
-#: src/export/session-export.ts
-msgid "图片"
-msgstr "圖片"
-
 #. placeholder {0}: index + 1
 #: src/components/Composer.tsx
 #: src/components/Message.tsx
@@ -4031,7 +3932,6 @@ msgstr "天"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/ActivityRow.tsx
-#: src/export/SessionExportDocument.tsx
 #: src/utils/process.ts
 #: src/utils/status.ts
 msgid "失败"
@@ -4039,7 +3939,6 @@ msgstr "失敗"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/ActivityRow.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "失败，退出码 {exitCode}"
 msgstr "失敗，結束代碼 {exitCode}"
 
@@ -4184,7 +4083,6 @@ msgid "对话"
 msgstr "對話"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "对话回顾"
 msgstr "對話回顧"
 
@@ -4192,13 +4090,14 @@ msgstr "對話回顧"
 msgid "导出"
 msgstr "匯出"
 
-#: src/export/SessionExportDocument.tsx
-msgid "导出：Hermit ·"
-msgstr "匯出：Hermit ·"
-
 #: src/App.tsx
+#: src/i18n/server-errors.ts
 msgid "导出失败"
 msgstr "匯出失敗"
+
+#: src/export/session-export.ts
+msgid "导出文件过大，当前浏览器无法流式保存到磁盘，请使用桌面应用或支持文件流式保存的浏览器"
+msgstr "匯出檔案過大，目前瀏覽器無法串流儲存到磁碟，請使用桌面應用或支援串流儲存檔案的瀏覽器"
 
 #. placeholder {0}: source.name
 #: src/components/MergeProjectDialog.tsx
@@ -4216,7 +4115,6 @@ msgid "将删除会话“{0}”及其子代理记录。此操作无法恢复。"
 msgstr "將刪除工作階段「{0}」及其子代理記錄。此操作無法復原。"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 #: src/utils/tools.ts
 msgid "小结"
 msgstr "摘要"
@@ -4296,17 +4194,12 @@ msgid "工具使用"
 msgstr "工具使用"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "工具图片"
 msgstr "工具圖片"
 
 #: src/components/settings/CodexSection.tsx
 msgid "工具输出上限"
 msgstr "工具輸出上限"
-
-#: src/export/session-export.ts
-msgid "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
-msgstr "工具輸出可能已截斷。圖片連結不含存取權杖，需在 Hermit 中查看原圖。"
 
 #: src/utils/turns.ts
 msgid "已中断"
@@ -4410,8 +4303,6 @@ msgid "已取消 {workedLabel}"
 msgstr "已取消 {workedLabel}"
 
 #: src/components/process/QuestionRow.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 #: src/utils/questionReply.ts
 msgid "已取消提问"
 msgstr "已取消提問"
@@ -4638,8 +4529,6 @@ msgstr "已呼叫工具"
 
 #: src/components/process/QuestionRow.tsx
 #: src/components/QuestionReview.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 #: src/utils/questionReply.ts
 msgid "已跳过"
 msgstr "已略過"
@@ -4980,7 +4869,6 @@ msgid "忽略的违规记录"
 msgstr "忽略的違規記錄"
 
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "思考"
 msgstr "思考"
 
@@ -5073,8 +4961,6 @@ msgid "手动"
 msgstr "手動"
 
 #: src/components/message/blocks.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "手动压缩"
 msgstr "手動壓縮"
 
@@ -5676,7 +5562,6 @@ msgstr "支援 fast mode 的模型會以更快速度輸出。"
 #: src/components/message/blocks.tsx
 #: src/components/remote/ReachabilityStrip.tsx
 #: src/components/ui/CodeBlock.tsx
-#: src/export/session-export.ts
 msgid "收起"
 msgstr "收起"
 
@@ -6037,10 +5922,6 @@ msgstr "舊版反向開關，僅 true 生效。建議改用上一個選項。"
 msgid "时区"
 msgstr "時區"
 
-#: src/export/SessionExportDocument.tsx
-msgid "时间："
-msgstr "時間："
-
 #: src/components/settings/claude-code/schema.ts
 msgid "时间格式"
 msgstr "時間格式"
@@ -6085,7 +5966,6 @@ msgstr "顯示思考摘要"
 
 #: src/components/message/blocks.tsx
 #: src/components/SearchPalette.tsx
-#: src/export/session-export.ts
 msgid "显示更多"
 msgstr "顯示更多"
 
@@ -6335,7 +6215,7 @@ msgstr "更新失敗，點擊重試。"
 msgid "更新文件校验失败，请重试。"
 msgstr "更新檔案校驗失敗，請重試。"
 
-#: src/App.tsx
+#: src/utils/transcriptNotice.ts
 msgid "更早的消息已被运行时在压缩时删除，无法显示"
 msgstr "更早的訊息已被執行階段在壓縮時刪除，無法顯示"
 
@@ -6418,8 +6298,6 @@ msgstr "未啟動"
 #: src/components/costs/tables.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/Sidebar.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "未命名会话"
 msgstr "未命名工作階段"
 
@@ -6429,8 +6307,6 @@ msgid "未命名提示词"
 msgstr "未命名提示詞"
 
 #: src/components/QuestionReview.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 #: src/utils/questionReply.ts
 msgid "未回答"
 msgstr "未回答"
@@ -6492,8 +6368,6 @@ msgstr "未登入"
 
 #: src/components/ContextRing.tsx
 #: src/components/extensions/McpPage.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "未知"
 msgstr "未知"
 
@@ -6587,8 +6461,6 @@ msgstr "未選擇也能直接進入下一題"
 
 #: src/components/process/QuestionRow.tsx
 #: src/components/QuestionReview.tsx
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "未选择选项"
 msgstr "未選擇選項"
 
@@ -6659,7 +6531,7 @@ msgstr "本輪"
 msgid "本轮失败"
 msgstr "本輪失敗"
 
-#: src/components/message/changes.tsx
+#: src/utils/turnChanges.ts
 msgid "本轮被中断，列表可能不完整"
 msgstr "本輪被中斷，清單可能不完整"
 
@@ -6860,10 +6732,6 @@ msgstr "模型"
 #: src/components/settings/claude-code/schema.ts
 msgid "模型 ID 映射"
 msgstr "模型 ID 對應"
-
-#: src/export/SessionExportDocument.tsx
-msgid "模型："
-msgstr "模型："
 
 #: src/components/extensions/shared.tsx
 msgid "模型不会自动调用，只在你输入 /名称时使用"
@@ -7683,10 +7551,6 @@ msgstr "由 {activeSource} 發起"
 msgid "由 Claude 判断是否放行"
 msgstr "由 Claude 判斷是否放行"
 
-#: src/export/SessionExportDocument.tsx
-msgid "由 Hermit 导出。工具输出可能已截断。图片优先内联，未能读取的附件会保留服务器地址。"
-msgstr "由 Hermit 匯出。工具輸出可能已截斷。圖片會優先內嵌，無法讀取的附件會保留伺服器位址。"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "由本机命令输出主机名的 SSH 条目（Claude Desktop 使用）"
 msgstr "由本機命令輸出主機名稱的 SSH 項目（Claude Desktop 使用）"
@@ -8030,6 +7894,7 @@ msgid "等待你在外部终端确认计划"
 msgstr "等待你在外部終端確認計劃"
 
 #: src/state/runs.ts
+#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待你处理"
@@ -8039,6 +7904,7 @@ msgstr "等待你處理"
 msgid "等待你的操作"
 msgstr "等待你的操作"
 
+#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "等待背景任務"
@@ -8061,6 +7927,7 @@ msgid "等待时展示使用技巧"
 msgstr "等待時顯示使用技巧。"
 
 #: src/state/runs.ts
+#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待模型响应"
@@ -8249,6 +8116,7 @@ msgstr "結束後台任務後可繼續，或分岔一份。"
 msgid "继续"
 msgstr "繼續"
 
+#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "繼續處理中"
@@ -8392,8 +8260,6 @@ msgstr "自動"
 
 #: src/components/message/blocks.tsx
 #: src/components/settings/claude-code/schema.ts
-#: src/export/session-export.ts
-#: src/export/SessionExportDocument.tsx
 msgid "自动压缩"
 msgstr "自動壓縮"
 
@@ -8523,7 +8389,6 @@ msgstr "觸發壓縮的 Token 視窗（100000–1000000），留空則依模型�
 #: src/components/ApprovalCards.tsx
 #: src/components/Composer.tsx
 #: src/components/message/blocks.tsx
-#: src/export/SessionExportDocument.tsx
 #: src/utils/tools.ts
 msgid "计划"
 msgstr "計畫"
@@ -8744,10 +8609,6 @@ msgstr "讀取 Codex 設定失敗"
 msgid "读取原始记录…"
 msgstr "讀取原始記錄…"
 
-#: src/export/session-export.ts
-msgid "读取图片失败"
-msgstr "讀取圖片失敗"
-
 #: src/components/process/TaskOutput.tsx
 msgid "读取输出…"
 msgstr "讀取輸出…"
@@ -8868,7 +8729,6 @@ msgstr "輔助側邊欄終端機"
 #: src/components/message/blocks.tsx
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/ShortcutHelpDialog.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "输入"
 msgstr "輸入"
 
@@ -8906,7 +8766,6 @@ msgstr "輸入自訂回答"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/TaskOutput.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "输出"
 msgstr "輸出"
 
@@ -8951,6 +8810,10 @@ msgstr "執行中 ·"
 #: src/App.tsx
 msgid "运行中的会话需要先停止，请再确认一次"
 msgstr "執行中的工作階段需要先停止，請再確認一次"
+
+#: src/i18n/server-errors.ts
+msgid "运行占用的资源超过上限，已停止"
+msgstr "執行佔用的資源超過上限，已停止"
 
 #: src/utils/tools.ts
 msgid "运行命令"
@@ -9321,7 +9184,6 @@ msgstr "結束代碼 {0}"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/ActivityRow.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "退出码 {exitCode}"
 msgstr "結束代碼 {exitCode}"
 
@@ -9412,6 +9274,10 @@ msgstr "通知已開啟。Claude 請求權限或提問時，會這樣提醒。"
 #: src/components/SearchPalette.tsx
 msgid "部分会话索引失败，结果可能不完整"
 msgstr "部分工作階段索引失敗，結果可能不完整。"
+
+#: src/App.tsx
+msgid "部分内容尚未写入，仅导出已落盘内容"
+msgstr "部分內容尚未寫入，僅匯出已落盤內容"
 
 #: src/components/costs/charts.tsx
 msgid "部分文件尚未索引"
@@ -9675,7 +9541,6 @@ msgid "队列启动失败：{detail}"
 msgstr "佇列啟動失敗：{detail}"
 
 #: src/components/Message.tsx
-#: src/export/SessionExportDocument.tsx
 msgid "附加图片"
 msgstr "附加圖片"
 
@@ -9790,10 +9655,6 @@ msgstr "專案"
 #: src/components/settings/claude-code/schema.ts
 msgid "项目 .mcp.json 的启用策略与插件宿主开关。"
 msgstr "專案 .mcp.json 的啟用策略與外掛宿主開關。"
-
-#: src/export/SessionExportDocument.tsx
-msgid "项目："
-msgstr "專案："
 
 #: src/i18n/server-errors.ts
 msgid "项目不在 Hermit 的项目列表中"

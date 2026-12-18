@@ -16,7 +16,9 @@ fs.mkdirSync(process.env.HERMIT_STATE_DIR, { recursive: true });
 
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
-const { recordSessionOrigin, getSessionState, setPinned } = await import('../state/app-state.js');
+const { recordSessionOrigin, getSessionState, setPinned, __resetAppStateForTests } = await import(
+  '../state/app-state.js'
+);
 const { projectIdFor } = await import('../claude/project-id.js');
 const {
   CONFIG_FILE,
@@ -101,6 +103,7 @@ async function reset(config: Record<string, unknown> = { projects: [projectA] })
   removePath(CONFIG_INTENT_FILE);
   removePath(CONFIG_FLOOR_FILE);
   removePath(STATE_FILE);
+  __resetAppStateForTests();
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
   await initializeConfigRecovery();
   broadcasts.length = 0;
@@ -289,6 +292,7 @@ test('an unreadable config without a baseline can only be reset through the API'
   removePath(CONFIG_INTENT_FILE);
   removePath(CONFIG_FLOOR_FILE);
   removePath(STATE_FILE);
+  __resetAppStateForTests();
   broadcasts.length = 0;
   notifications.length = 0;
 

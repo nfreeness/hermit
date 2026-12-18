@@ -22,7 +22,9 @@ fs.mkdirSync(process.env.HERMIT_DATA_DIR, { recursive: true });
 
 const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
-const { recordSessionOrigin, getSessionState, setPinned } = await import('../state/app-state.js');
+const { recordSessionOrigin, getSessionState, setPinned, __resetAppStateForTests } = await import(
+  '../state/app-state.js'
+);
 const { projectIdFor } = await import('../claude/project-id.js');
 const { CONFIG_FILE, STATE_FILE } = await import('../config.js');
 const promptStore = new PromptStore();
@@ -126,6 +128,7 @@ function reset(): void {
   transcriptDetails.clear();
   recordedBackendOwnsId = false;
   fs.rmSync(STATE_FILE, { force: true });
+  __resetAppStateForTests();
 }
 
 async function call(url: string, method = 'GET'): Promise<{ status: number; body: Record<string, unknown> }> {

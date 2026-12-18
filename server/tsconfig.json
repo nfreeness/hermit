@@ -10,7 +10,8 @@
     "noUnusedParameters": true,
     "resolveJsonModule": true,
     "noEmit": true,
+    "jsx": "react-jsx",
     "types": ["node"]
   },
-  "include": ["src", "scripts", "../packages/protocol/src"]
+  "include": ["src", "scripts", "../packages/protocol/src", "../packages/export/src"]
 }

@@ -222,7 +222,76 @@ test('an empty transcript has no page and no cursor', () => {
 test('a query without pagination parameters stays a full read', () => {
   // A missing limit must stay null: substituting the default here would turn
   // every full-transcript request into a 160-row page.
-  assert.deepEqual(resolvePageQuery({}), { before: null, limit: null, maxBytes: null });
+  assert.deepEqual(resolvePageQuery({}), { before: null, around: null, limit: null, maxBytes: null });
+});
+
+test('around returns the page containing the target and keeps walkable cursors', () => {
+  const items = Array.from({ length: 30 }, (_, index) => ({
+    kind: index % 3 === 0 ? ('user' as const) : ('assistant' as const),
+    id: `item-${index}`,
+    timestamp: null,
+    text: `row ${index}`,
+    blocks: [],
+    turnId: `t-${index}`,
+  })) as unknown as Item[];
+  const page = sessionPage(items, { around: 'item-15', limit: 10 });
+  assert.equal(page.reset, false);
+  assert.ok(page.items.some((item) => item.id === 'item-15'));
+  assert.equal(page.hasMoreBefore, true);
+  assert.ok(page.before);
+  // A target that is gone resets like a stale cursor.
+  const missing = sessionPage(items, { around: 'gone', limit: 10 });
+  assert.equal(missing.reset, true);
+  assert.deepEqual(missing.items, []);
+  assert.equal(resolvePageQuery({ around: 'item-15' }).around, 'item-15');
+  assert.equal(resolvePageQuery({ around: '' }).around, null);
+});
+
+test('around keeps the target inside the window under maxBytes (early, late and oversized target)', () => {
+  const items = Array.from({ length: 30 }, (_, index) => sized(`item-${index}`, 'assistant', 50 * 1024));
+  const bytesOf = (pageItems: Item[]) => pageItems.reduce((sum, item) => sum + wireBytes(item), 0);
+
+  // Target near the start: the old oldest-side trim would drop it.
+  const early = sessionPage(items, { around: 'item-2', limit: 20, maxBytes: 120 * 1024 });
+  assert.equal(early.reset, false);
+  assert.ok(early.items.some((item) => item.id === 'item-2'));
+  assert.ok(bytesOf(early.items) <= 120 * 1024);
+  assert.equal(early.before, early.items[0]?.id);
+  assert.equal(early.hasMoreBefore, true);
+
+  // Target near the end: trimming the newer tail away would drop it.
+  const late = sessionPage(items, { around: 'item-28', limit: 20, maxBytes: 70 * 1024 });
+  assert.equal(late.reset, false);
+  assert.deepEqual(
+    late.items.map((item) => item.id),
+    ['item-28'],
+  );
+  assert.equal(late.before, 'item-28');
+  assert.equal(late.hasMoreBefore, true);
+
+  // The target alone exceeds the budget: it is still returned like the single-row minimum.
+  const mixed: Item[] = [
+    sized('before-0', 'assistant', 1024),
+    sized('before-1', 'assistant', 1024),
+    sized('huge-target', 'assistant', 200 * 1024),
+    sized('after-0', 'assistant', 1024),
+    sized('after-1', 'assistant', 1024),
+  ];
+  const huge = sessionPage(mixed, { around: 'huge-target', limit: 10, maxBytes: 32 * 1024 });
+  assert.equal(huge.reset, false);
+  assert.deepEqual(
+    huge.items.map((item) => item.id),
+    ['huge-target'],
+  );
+  assert.ok(bytesOf(huge.items) > 32 * 1024);
+  assert.equal(huge.before, 'huge-target');
+  assert.equal(huge.hasMoreBefore, true);
+
+  // The cursor before the anchored page still walks older rows cleanly.
+  const beforePage = sessionPage(items, { before: early.before, limit: 20, maxBytes: 120 * 1024 });
+  assert.equal(beforePage.reset, false);
+  assert.ok(beforePage.items.length > 0);
+  assert.ok(beforePage.items.every((item) => Number(item.id.split('-')[1]) < 2));
 });
 
 test('a non-numeric limit is ignored, an empty one keeps the old clamp', () => {

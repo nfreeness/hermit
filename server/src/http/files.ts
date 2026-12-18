@@ -1,8 +1,17 @@
 import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
+import { readdir, realpath, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { Router, type Response } from 'express';
 import { sendError } from './errors.js';
+import { requestSignal } from './request-signal.js';
+import {
+  CommandCanceledError,
+  CommandQueueFullError,
+  fileSearchCommandRunner,
+  isCommandCanceled,
+  isCommandQueueFull,
+} from '../process/command-runner.js';
 import type { FileContent, FileEntry, FileListing, FileSearchResult } from '@hermit/protocol';
 import { matchPathQuery, parsePathListing } from '@hermit/protocol/search';
 import type { TranscriptSource } from '../agent/transcript.js';
@@ -166,6 +175,88 @@ function resolveBySuffix(root: string, requested: string): string | 'ambiguous' 
   return only ?? null;
 }
 
+async function suffixCandidatesAsync(root: string, value: string, signal?: AbortSignal): Promise<string[]> {
+  try {
+    const result = await fileSearchCommandRunner.run(
+      'rg',
+      [
+        '--files',
+        '--hidden',
+        '--no-ignore',
+        '--glob',
+        `**/${escapeGlob(value)}`,
+        ...SUFFIX_SEARCH_EXCLUDES.flatMap((glob) => ['--glob', glob]),
+      ],
+      { cwd: root, maxBuffer: 20 * 1024 * 1024, timeoutMs: 4000, signal },
+    );
+    if (!result.timedOut && (result.code === 0 || result.code === 1)) {
+      return result.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+    }
+  } catch (error) {
+    if (isCommandCanceled(error) || isCommandQueueFull(error)) throw error;
+  }
+  const files = await walkFilesAsync(root, signal);
+  return files.filter((file) => file === value || file.endsWith(`/${value}`));
+}
+
+async function resolveBySuffixAsync(
+  root: string,
+  requested: string,
+  signal?: AbortSignal,
+): Promise<string | 'ambiguous' | null> {
+  const value = requested.trim().replace(/^\.\//, '');
+  if (!value || path.isAbsolute(value) || value.startsWith('~') || value.startsWith('..')) return null;
+  if (!RELATIVE_FILE_SUFFIX.test(value)) return null;
+  const roots = [root];
+  const main = worktrees.rootOf(root);
+  let rootReal = root;
+  try {
+    rootReal = await realpath(root);
+  } catch {
+    /* keep the original spelling when the root vanished */
+  }
+  if (main !== rootReal && !roots.includes(main)) roots.push(main);
+  const matches = new Set<string>();
+  for (const base of roots) {
+    for (const file of await suffixCandidatesAsync(base, value, signal)) {
+      if (file.startsWith('.claude/')) continue;
+      try {
+        const target = await realpath(path.resolve(base, file));
+        if (!isBlockedPath(target)) matches.add(target);
+      } catch {
+        // The file disappeared between the listing and the lookup.
+      }
+    }
+  }
+  if (matches.size === 0) return null;
+  if (matches.size > 1) return 'ambiguous';
+  const [only] = matches;
+  return only ?? null;
+}
+
+/** Async counterpart of `resolveFileTarget` used by HTTP routes. */
+export async function resolveFileTargetAsync(
+  root: string,
+  requested: string,
+  signal?: AbortSignal,
+): Promise<{ target: string } | { error: FileTargetError }> {
+  const target = resolveFileRequest(root, requested);
+  if (target) {
+    if (isBlockedPath(target)) return { error: FILE_FORBIDDEN };
+    return { target };
+  }
+  const suffix = await resolveBySuffixAsync(root, requested, signal);
+  if (suffix === null) return { error: FILE_MISSING };
+  if (suffix === 'ambiguous') {
+    return { error: { status: 409, code: 'file_ambiguous', message: '有多个同名文件，请用完整路径' } };
+  }
+  if (isBlockedPath(suffix)) return { error: FILE_FORBIDDEN };
+  return { target: suffix };
+}
+
 /**
  * Resolve a reader-supplied path for preview, open, reveal or copy. Every file
  * route shares this so existence and the blocked-root policy are judged once,
@@ -203,11 +294,129 @@ interface ProjectIndex {
   files: string[];
   /** Every directory that contains a listed file, derived from the file list. */
   dirs: string[];
+  /** The underlying walk hit SEARCH_LIMIT and may be incomplete. */
+  truncated?: boolean;
 }
 
-const searchCache = new Map<string, { at: number; index: ProjectIndex }>();
+interface SearchCacheEntry {
+  at: number;
+  snapshot: string;
+  index: ProjectIndex;
+  bytes: number;
+}
+
+const searchCache = new Map<string, SearchCacheEntry>();
 const SEARCH_CACHE_MS = 30_000;
+const SEARCH_CACHE_MAX_ENTRIES = 20;
+const SEARCH_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 const SEARCH_LIMIT = 5000;
+const searchCacheStatsData = { hits: 0, misses: 0, evictions: 0 };
+
+export interface FileSearchCacheStats {
+  entries: number;
+  bytes: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+  runner: ReturnType<typeof fileSearchCommandRunner.statsSnapshot>;
+}
+
+export function fileSearchCacheStats(): FileSearchCacheStats {
+  return {
+    ...searchCacheStatsData,
+    entries: searchCache.size,
+    bytes: [...searchCache.values()].reduce((sum, entry) => sum + entry.bytes, 0),
+    runner: fileSearchCommandRunner.statsSnapshot(),
+  };
+}
+
+/** Drop the project file index for one root, or all roots. */
+export function invalidateFileSearchCache(root?: string): void {
+  if (!root) {
+    searchCache.clear();
+    return;
+  }
+  searchCache.delete(path.resolve(root));
+}
+
+function statPartSync(file: string): string {
+  try {
+    const info = statSync(file);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+function snapshotSync(root: string): string {
+  const gitDir = path.join(root, '.git');
+  return [statPartSync(path.join(gitDir, 'HEAD')), statPartSync(path.join(gitDir, 'index')), statPartSync(root)].join(
+    '|',
+  );
+}
+
+async function statPartAsync(file: string): Promise<string> {
+  try {
+    const info = await stat(file);
+    return `${info.mtimeMs}:${info.size}`;
+  } catch {
+    return '-';
+  }
+}
+
+async function snapshotAsync(root: string): Promise<string> {
+  const gitDir = path.join(root, '.git');
+  const parts = await Promise.all([
+    statPartAsync(path.join(gitDir, 'HEAD')),
+    statPartAsync(path.join(gitDir, 'index')),
+    statPartAsync(root),
+  ]);
+  return parts.join('|');
+}
+
+function indexBytes(index: ProjectIndex): number {
+  let bytes = 64;
+  for (const file of index.files) bytes += Buffer.byteLength(file) + 16;
+  for (const dir of index.dirs) bytes += Buffer.byteLength(dir) + 16;
+  return bytes;
+}
+
+function cacheGet(key: string, snapshot: string): ProjectIndex | null {
+  const cached = searchCache.get(key);
+  if (!cached) {
+    searchCacheStatsData.misses += 1;
+    return null;
+  }
+  if (Date.now() - cached.at >= SEARCH_CACHE_MS || cached.snapshot !== snapshot) {
+    searchCache.delete(key);
+    searchCacheStatsData.misses += 1;
+    return null;
+  }
+  searchCacheStatsData.hits += 1;
+  // Touch for LRU order.
+  searchCache.delete(key);
+  searchCache.set(key, cached);
+  return cached.index;
+}
+
+function cacheStore(key: string, snapshot: string, index: ProjectIndex): void {
+  const bytes = indexBytes(index);
+  searchCache.delete(key);
+  if (bytes > SEARCH_CACHE_MAX_BYTES) return;
+  searchCache.set(key, { at: Date.now(), snapshot, index, bytes });
+  while (searchCache.size > SEARCH_CACHE_MAX_ENTRIES || totalCacheBytes() > SEARCH_CACHE_MAX_BYTES) {
+    const first = searchCache.keys().next().value;
+    if (first === undefined) break;
+    searchCache.delete(first);
+    searchCacheStatsData.evictions += 1;
+  }
+}
+
+function totalCacheBytes(): number {
+  let total = 0;
+  for (const entry of searchCache.values()) total += entry.bytes;
+  return total;
+}
 
 function walkFiles(root: string): string[] {
   const files: string[] = [];
@@ -217,6 +426,35 @@ function walkFiles(root: string): string[] {
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') && entry.name !== '.env') {
+        if (entry.isDirectory()) continue;
+      }
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (IGNORED_DIRS.has(entry.name)) continue;
+        stack.push(full);
+      } else if (entry.isFile()) {
+        files.push(path.relative(root, full));
+        if (files.length >= SEARCH_LIMIT) break;
+      }
+    }
+  }
+  return files;
+}
+
+async function walkFilesAsync(root: string, signal?: AbortSignal): Promise<string[]> {
+  const files: string[] = [];
+  const stack = [root];
+  while (stack.length > 0 && files.length < SEARCH_LIMIT) {
+    if (signal?.aborted) throw new CommandCanceledError();
+    const dir = stack.pop()!;
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
@@ -252,31 +490,36 @@ function collectDirs(files: readonly string[]): string[] {
   return [...dirs];
 }
 
+const RG_LIST_ARGS = [
+  '--files',
+  '--hidden',
+  '--glob',
+  '!.git/**',
+  '--glob',
+  '!node_modules/**',
+  '--glob',
+  '!.next/**',
+  '--glob',
+  '!dist/**',
+  '--glob',
+  '!build/**',
+  '--glob',
+  '!*.lock',
+];
+
 function listProjectFiles(root: string): ProjectIndex {
   const key = path.resolve(root);
-  const cached = searchCache.get(key);
-  if (cached && Date.now() - cached.at < SEARCH_CACHE_MS) return cached.index;
+  const snapshot = snapshotSync(key);
+  const cached = cacheGet(key, snapshot);
+  if (cached) return cached;
   let files: string[] | null = null;
-  const result = spawnSync(
-    'rg',
-    [
-      '--files',
-      '--hidden',
-      '--glob',
-      '!.git/**',
-      '--glob',
-      '!node_modules/**',
-      '--glob',
-      '!.next/**',
-      '--glob',
-      '!dist/**',
-      '--glob',
-      '!build/**',
-      '--glob',
-      '!*.lock',
-    ],
-    { cwd: root, encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 4000, env: childProcessEnv() },
-  );
+  const result = spawnSync('rg', RG_LIST_ARGS, {
+    cwd: root,
+    encoding: 'utf8',
+    maxBuffer: 20 * 1024 * 1024,
+    timeout: 4000,
+    env: childProcessEnv(),
+  });
   if (result.status === 0 || result.status === 1) {
     files = result.stdout
       .split('\n')
@@ -284,14 +527,40 @@ function listProjectFiles(root: string): ProjectIndex {
       .filter(Boolean);
   }
   if (!files) files = walkFiles(root);
+  const truncated = files.length >= SEARCH_LIMIT;
   files = files.slice(0, SEARCH_LIMIT);
-  const index = { files, dirs: collectDirs(files) };
-  searchCache.set(key, { at: Date.now(), index });
-  while (searchCache.size > 20) {
-    const first = searchCache.keys().next().value;
-    if (first === undefined) break;
-    searchCache.delete(first);
+  const index = { files, dirs: collectDirs(files), ...(truncated ? { truncated: true } : {}) };
+  cacheStore(key, snapshot, index);
+  return index;
+}
+
+async function listProjectFilesAsync(root: string, signal?: AbortSignal): Promise<ProjectIndex> {
+  const key = path.resolve(root);
+  const snapshot = await snapshotAsync(key);
+  const cached = cacheGet(key, snapshot);
+  if (cached) return cached;
+  let files: string[] | null = null;
+  try {
+    const result = await fileSearchCommandRunner.run('rg', RG_LIST_ARGS, {
+      cwd: root,
+      maxBuffer: 20 * 1024 * 1024,
+      timeoutMs: 4000,
+      signal,
+    });
+    if (!result.timedOut && (result.code === 0 || result.code === 1)) {
+      files = result.stdout
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean);
+    }
+  } catch (error) {
+    if (isCommandCanceled(error) || isCommandQueueFull(error)) throw error;
   }
+  if (!files) files = await walkFilesAsync(root, signal);
+  const truncated = files.length >= SEARCH_LIMIT;
+  files = files.slice(0, SEARCH_LIMIT);
+  const index = { files, dirs: collectDirs(files), ...(truncated ? { truncated: true } : {}) };
+  cacheStore(key, snapshot, index);
   return index;
 }
 
@@ -305,8 +574,8 @@ function listProjectFiles(root: string): ProjectIndex {
  * Ties go to the shallower path, which keeps an empty query reading like the
  * project tree.
  */
-export function searchFiles(root: string, rawQuery: string, limit: number): FileSearchResult {
-  const { files, dirs } = listProjectFiles(root);
+function searchIndex(index: ProjectIndex, rawQuery: string, limit: number): FileSearchResult {
+  const { files, dirs } = index;
   const listing = parsePathListing(rawQuery);
   if (listing !== null) {
     const prefix = listing ? `${listing}/` : '';
@@ -327,7 +596,7 @@ export function searchFiles(root: string, rawQuery: string, limit: number): File
         const dir = path.dirname(entryPath);
         return { path: entryPath, name: path.basename(entryPath), dir: dir === '.' ? '' : dir, kind };
       }),
-      truncated: entries.length > page.length,
+      truncated: entries.length > page.length || index.truncated === true,
     };
   }
   const scored: { path: string; kind: 'file' | 'dir'; score: number }[] = [];
@@ -356,63 +625,97 @@ export function searchFiles(root: string, rawQuery: string, limit: number): File
         kind,
       };
     }),
-    truncated: scored.length > selected.length,
+    truncated: scored.length > selected.length || index.truncated === true,
   };
+}
+
+export function searchFiles(root: string, rawQuery: string, limit: number): FileSearchResult {
+  return searchIndex(listProjectFiles(root), rawQuery, limit);
+}
+
+/** Async file search for HTTP routes; `rg` runs through the bounded runner. */
+export async function searchFilesAsync(
+  root: string,
+  rawQuery: string,
+  limit: number,
+  signal?: AbortSignal,
+): Promise<FileSearchResult> {
+  return searchIndex(await listProjectFilesAsync(root, signal), rawQuery, limit);
+}
+
+function sendFileCommandError(res: Response, error: unknown): boolean {
+  if (isCommandCanceled(error)) {
+    if (!res.headersSent) res.status(499).end();
+    return true;
+  }
+  if (error instanceof CommandQueueFullError) {
+    if (!res.headersSent) res.status(503).json({ error: '文件搜索繁忙，请稍后重试', code: 'file_search_busy' });
+    return true;
+  }
+  return false;
 }
 
 export function filesRouter(transcript: TranscriptSource): Router {
   const router = Router();
   const knownProjects = () => transcript.knownProjectPaths();
 
-  router.get('/files/search', (req, res) => {
+  router.get('/files/search', async (req, res) => {
     const root = projectRoot(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const query = typeof req.query.q === 'string' ? req.query.q : '';
     const limitRaw = Number(req.query.limit);
     const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? limitRaw : 50;
-    res.json(searchFiles(root, query, limit));
+    try {
+      res.json(await searchFilesAsync(root, query, limit, requestSignal(req, res)));
+    } catch (error) {
+      if (sendFileCommandError(res, error)) return;
+      console.warn('[files] 文件操作失败:', error);
+      return sendError(res, 500, 'internal_error', '文件操作失败');
+    }
   });
 
-  router.get('/files', (req, res) => {
+  router.get('/files', async (req, res) => {
     const root = projectRoot(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '.';
     const target = resolveWithin(root, requested);
     if (!target) return sendError(res, 403, 'file_outside_project', '路径超出项目范围');
 
-    let stat;
+    let info;
     try {
-      stat = statSync(target);
+      info = await stat(target);
     } catch {
       return sendError(res, 404, 'dir_missing', '目录不存在');
     }
-    if (!stat.isDirectory()) return sendError(res, 400, 'not_directory', '不是目录');
+    if (!info.isDirectory()) return sendError(res, 400, 'not_directory', '不是目录');
 
     let dirents;
     try {
-      dirents = readdirSync(target, { withFileTypes: true });
+      dirents = await readdir(target, { withFileTypes: true });
     } catch {
       return sendError(res, 403, 'dir_unreadable', '没有权限读取该目录');
     }
 
-    const entries: FileEntry[] = [];
-    for (const dirent of dirents) {
-      if (dirent.name === '.git') continue;
-      const entryPath = path.join(target, dirent.name);
-      let size: number | undefined;
-      try {
-        const entryStat = statSync(entryPath);
-        size = entryStat.isFile() ? entryStat.size : undefined;
-      } catch {
-        /* broken symlink */
-      }
-      entries.push({
-        name: dirent.name,
-        path: path.relative(root, entryPath) || '.',
-        type: dirent.isDirectory() ? 'dir' : dirent.isSymbolicLink() ? 'symlink' : 'file',
-        ...(size !== undefined ? { size } : {}),
-      });
-    }
+    const entries = await Promise.all(
+      dirents
+        .filter((dirent) => dirent.name !== '.git')
+        .map(async (dirent): Promise<FileEntry> => {
+          const entryPath = path.join(target, dirent.name);
+          let size: number | undefined;
+          try {
+            const entryStat = await stat(entryPath);
+            size = entryStat.isFile() ? entryStat.size : undefined;
+          } catch {
+            /* broken symlink */
+          }
+          return {
+            name: dirent.name,
+            path: path.relative(root, entryPath) || '.',
+            type: dirent.isDirectory() ? 'dir' : dirent.isSymbolicLink() ? 'symlink' : 'file',
+            ...(size !== undefined ? { size } : {}),
+          };
+        }),
+    );
     entries.sort((a, b) => {
       const aDir = a.type === 'dir' ? 0 : 1;
       const bDir = b.type === 'dir' ? 0 : 1;
@@ -428,7 +731,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
     res.json(listing);
   });
 
-  router.get('/files/read', (req, res) => {
+  router.get('/files/read', async (req, res) => {
     const root = projectRoot(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '';
@@ -437,7 +740,14 @@ export function filesRouter(transcript: TranscriptSource): Router {
     // A reference may name the project, the home directory or any absolute
     // path on this host. The blocked-root policy still keeps OS, credential
     // and browser-profile files out of reach.
-    const resolved = resolveFileTarget(root, requested);
+    let resolved;
+    try {
+      resolved = await resolveFileTargetAsync(root, requested, requestSignal(req, res));
+    } catch (error) {
+      if (sendFileCommandError(res, error)) return;
+      console.warn('[files] 文件操作失败:', error);
+      return sendError(res, 500, 'internal_error', '文件操作失败');
+    }
     if ('error' in resolved) {
       return sendError(res, resolved.error.status, resolved.error.code, resolved.error.message);
     }
@@ -532,27 +842,34 @@ export function filesRouter(transcript: TranscriptSource): Router {
     const requested = typeof req.body?.path === 'string' ? req.body.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
 
-    const resolved = resolveFileTarget(root, requested);
+    let resolved;
+    try {
+      resolved = await resolveFileTargetAsync(root, requested, requestSignal(req, res));
+    } catch (error) {
+      if (sendFileCommandError(res, error)) return;
+      console.warn('[files] 文件操作失败:', error);
+      return sendError(res, 500, 'internal_error', '文件操作失败');
+    }
     if ('error' in resolved) {
       return sendError(res, resolved.error.status, resolved.error.code, resolved.error.message);
     }
     const target = resolved.target;
-    let stat;
+    let info;
     try {
-      stat = statSync(target);
+      info = await stat(target);
     } catch (error) {
       return sendFileFailure(res, error);
     }
     // Only files and folders are candidates; a FIFO, socket or device would
     // either block the opener or hand raw device access to an application.
-    if (!stat.isFile() && !stat.isDirectory()) return sendError(res, 400, 'not_file', '不是文件');
+    if (!info.isFile() && !info.isDirectory()) return sendError(res, 400, 'not_file', '不是文件');
     // Model output can carry a script or installer path; opening it would run
     // it. Reveal those in the file manager instead of launching them.
-    const reveal = shouldRevealInsteadOfOpen(target, stat);
+    const reveal = shouldRevealInsteadOfOpen(target, info);
     // HTML and SVG can carry script; the first call reports that a second,
     // confirmed call is required instead of opening it. A directory or a file
     // that will only be revealed has nothing to execute.
-    if (!reveal && !stat.isDirectory() && needsOpenConfirmation(target) && req.body?.confirmed !== true) {
+    if (!reveal && !info.isDirectory() && needsOpenConfirmation(target) && req.body?.confirmed !== true) {
       return res.json({ ok: true, needsConfirmation: 'web_document' });
     }
     try {
@@ -569,12 +886,19 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * the same one preview and open use, so a worktree-relative reference copies
    * the file it would actually open.
    */
-  router.get('/files/resolve', (req, res) => {
+  router.get('/files/resolve', async (req, res) => {
     const root = projectRoot(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
-    const resolved = resolveFileTarget(root, requested);
+    let resolved;
+    try {
+      resolved = await resolveFileTargetAsync(root, requested, requestSignal(req, res));
+    } catch (error) {
+      if (sendFileCommandError(res, error)) return;
+      console.warn('[files] 文件操作失败:', error);
+      return sendError(res, 500, 'internal_error', '文件操作失败');
+    }
     if ('error' in resolved) {
       return sendError(res, resolved.error.status, resolved.error.code, resolved.error.message);
     }
@@ -591,7 +915,14 @@ export function filesRouter(transcript: TranscriptSource): Router {
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.body?.path === 'string' ? req.body.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
-    const resolved = resolveFileTarget(root, requested);
+    let resolved;
+    try {
+      resolved = await resolveFileTargetAsync(root, requested, requestSignal(req, res));
+    } catch (error) {
+      if (sendFileCommandError(res, error)) return;
+      console.warn('[files] 文件操作失败:', error);
+      return sendError(res, 500, 'internal_error', '文件操作失败');
+    }
     if ('error' in resolved) {
       return sendError(res, resolved.error.status, resolved.error.code, resolved.error.message);
     }
