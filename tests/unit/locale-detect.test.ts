@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { detectLocale } from '../../web/src/i18n/core.ts';
 
-type GlobalWithBrowser = typeof globalThis & { window?: unknown; navigator?: unknown };
+type GlobalWithBrowser = { window?: unknown; navigator?: unknown };
 
-const globals = globalThis as GlobalWithBrowser;
+const globals = globalThis as unknown as GlobalWithBrowser;
 
 function detect(languages: string[]): string {
-  const priorWindow = globals.window;
+  const priorWindow = Object.getOwnPropertyDescriptor(globals, 'window');
   const priorNavigator = Object.getOwnPropertyDescriptor(globals, 'navigator');
-  globals.window = {};
+  Object.defineProperty(globals, 'window', { value: {}, configurable: true, writable: true });
   Object.defineProperty(globals, 'navigator', {
     value: { languages, language: languages[0] ?? '' },
     configurable: true,
@@ -17,7 +17,8 @@ function detect(languages: string[]): string {
   try {
     return detectLocale();
   } finally {
-    globals.window = priorWindow;
+    if (priorWindow) Object.defineProperty(globals, 'window', priorWindow);
+    else delete globals.window;
     if (priorNavigator) Object.defineProperty(globals, 'navigator', priorNavigator);
     else delete globals.navigator;
   }
