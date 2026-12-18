@@ -1509,19 +1509,17 @@ export default function App() {
     window.history.back();
   }, [isMobile, mobileSurfaceOpen, enterMobileSurface]);
 
-  // Hovering the conversation entry previews the sidebar only where that is
-  // useful: on the full-page destinations, which have no sidebar column, and
-  // in the narrow chat band where the title bar button also floats it. In a
-  // docked chat view the rail entry is the current destination, not a panel
-  // gesture.
+  // Hovering the title bar button previews the sidebar in the narrow chat
+  // band, where that button only floats it. The rail's conversation entry does
+  // not peek: it is a navigation button, not a panel gesture.
   const sidebarPeekAllowed = !isMobile && (view !== 'chat' || (!leftColumnOpen && !leftPinned));
 
-  const onRailPeekEnter = useCallback(() => {
+  const onTitlePeekEnter = useCallback(() => {
     if (!sidebarPeekAllowed) return;
     schedulePeek(true);
   }, [sidebarPeekAllowed, schedulePeek]);
 
-  const onRailPeekLeave = useCallback(() => {
+  const onTitlePeekLeave = useCallback(() => {
     if (!sidebarPeekAllowed) return;
     schedulePeek(false);
   }, [sidebarPeekAllowed, schedulePeek]);
@@ -9286,11 +9284,6 @@ export default function App() {
           icon: <MessageIcon size={18} />,
           active: view === 'chat',
           onClick: openChat,
-          // On the full-page destinations the conversation sidebar is not
-          // docked anywhere, so hovering this entry previews it. In the chat
-          // view the same button is the current destination, not a panel
-          // gesture; there the title bar's expand button owns the preview.
-          ...(view !== 'chat' ? { onPeekEnter: onRailPeekEnter, onPeekLeave: onRailPeekLeave } : {}),
         },
         {
           id: 'extensions',
@@ -10339,8 +10332,8 @@ export default function App() {
               // In the narrow band the click can only pin a floating sheet, so
               // hovering the same button previews it first. A wide-window click
               // docks the column and gets no hover preview.
-              onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onRailPeekEnter : undefined}
-              onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onRailPeekLeave : undefined}
+              onSidebarPeekEnter={!isMobile && leftAutoCollapsed ? onTitlePeekEnter : undefined}
+              onSidebarPeekLeave={!isMobile && leftAutoCollapsed ? onTitlePeekLeave : undefined}
               onToggleRight={toggleRight}
               onNewChat={view === 'settings' || layout.rightMaximized ? undefined : startNewChat}
               onFind={view === 'settings' || layout.rightMaximized ? undefined : openFind}

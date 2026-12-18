@@ -8,10 +8,6 @@ interface RailItem {
   icon: ReactNode;
   active?: boolean;
   onClick: () => void;
-  /** Hover intent for destinations that own a secondary panel. Only a fine
-      pointer can peek; touch keeps its click/drawer gesture. */
-  onPeekEnter?: () => void;
-  onPeekLeave?: () => void;
   /** Start the destination's chunk before the click lands. */
   onPreload?: () => void;
   /** Small attention dot, e.g. an update is available or ready. */
@@ -38,13 +34,7 @@ function RailButton({ item }: { item: RailItem }) {
         onClick={item.onClick}
         onFocus={() => item.onPreload?.()}
         onPointerEnter={(event) => {
-          if (event.pointerType === 'mouse') {
-            item.onPreload?.();
-            item.onPeekEnter?.();
-          }
-        }}
-        onPointerLeave={(event) => {
-          if (event.pointerType === 'mouse') item.onPeekLeave?.();
+          if (event.pointerType === 'mouse') item.onPreload?.();
         }}
       >
         {progress !== null && (

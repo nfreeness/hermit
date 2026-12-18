@@ -306,7 +306,7 @@ interface Props {
   renameRequest?: number;
   open: boolean;
   onClose: () => void;
-  /** Hover intent for the rail peek; only set while the peek sheet is open. */
+  /** Hover intent for the title bar peek; only set while the peek sheet is open. */
   onPointerEnter?: () => void;
   onPointerLeave?: () => void;
   /** Phone root page: a large title instead of the wordmark, long-press opens
