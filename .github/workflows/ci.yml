@@ -164,11 +164,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # 不需要 e2e 时连 Node/pnpm 一起跳过：安装步骤不跑就没有 pnpm 缓存目录，
+      # setup-node 的 post 保存缓存会因路径不存在而把整个 job 判失败。
       - uses: pnpm/action-setup@v6
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         with:
           run_install: false
 
       - uses: actions/setup-node@v7
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         with:
           node-version-file: .node-version
           cache: pnpm
