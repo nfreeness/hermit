@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientMsg, ServerMsg } from '@hermit/protocol';
 import { createWsTicket, getToken, refreshDesktopToken, setToken, UnauthorizedError } from './api';
 import { isMobileApp, openMobileConnect } from './mobile';
+import { TicketGate } from './wsTicket';
 
 const PING_MS = 25_000;
 const DEAD_MS = 50_000;
@@ -19,6 +20,8 @@ type SocketStatus = 'connecting' | 'open' | 'reconnecting' | 'unauthorized';
 export const CLOSE_TOKEN_ROTATED = 4001;
 /** This device's own key was revoked: the token is dead, a code is needed. */
 export const CLOSE_DEVICE_REVOKED = 4002;
+/** The server dropped a slow outbound queue; retryable, resync on reconnect. */
+export const CLOSE_OUTBOUND_OVERFLOW = 4003;
 
 /**
  * A rejected WebSocket upgrade is an HTTP 401 the browser hides behind close
@@ -81,6 +84,18 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
     let retry = 0;
     let retryTimer: number | undefined;
     let openedOnce = false;
+    /**
+     * Ticket single flight with a deadline: a request hung on a half-open TCP
+     * connection is aborted after the timeout and can be superseded from a
+     * resume event once it is stale, so reconnects never lock up.
+     */
+    const ticketGate = new TicketGate({
+      onTimeout: () => {
+        if (disposed || revoked) return;
+        setStatus(openedOnce ? 'reconnecting' : 'connecting');
+        schedule();
+      },
+    });
     /** A health probe started when the page came back to the foreground. */
     let probeTimer: number | undefined;
     /** When the current handshake started; lets a resume replace a stuck one. */
@@ -100,7 +115,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       }
     };
 
-    const connect = async () => {
+    const connect = async (force = false) => {
       if (disposed || revoked) return;
       const existing = socketRef.current;
       // Single flight: an async 1006 probe or a resume can race the retry
@@ -108,13 +123,23 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       if (existing && (existing.readyState === WebSocket.OPEN || existing.readyState === WebSocket.CONNECTING)) {
         return;
       }
+      // The ticket fetch is also single flight: `pageshow` fires on the first
+      // load while the ticket is still in flight, and without this guard a
+      // weak link mints a ticket per resume event. `force` supersedes a
+      // pending request that is stale or that the caller knows is dead.
+      const request = ticketGate.begin(force);
+      if (!request) return;
+      const generation = request.generation;
       clearProbe();
       connectStartedAt = Date.now();
       setStatus(openedOnce ? 'reconnecting' : 'connecting');
       let ticket: string;
       try {
-        ticket = await createWsTicket();
+        ticket = await createWsTicket(request.signal);
       } catch (error) {
+        const current = ticketGate.isCurrent(generation);
+        ticketGate.settle(generation);
+        if (!current) return;
         if (disposed || revoked) return;
         if (error instanceof UnauthorizedError) {
           // The key is the problem; a ticket request cannot fix it.
@@ -128,6 +153,8 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         schedule();
         return;
       }
+      ticketGate.settle(generation);
+      if (!ticketGate.isCurrent(generation)) return;
       if (disposed || revoked) return;
       // A resume probe or another retry may have opened a socket while the
       // ticket was in flight.
@@ -204,6 +231,13 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
           setStatus('unauthorized');
           if (isMobileApp()) openMobileConnect();
           else location.replace('/pair');
+          return;
+        }
+        if (event.code === CLOSE_OUTBOUND_OVERFLOW) {
+          // Slow outbound queue; the reconnect handshake restores the live run
+          // through `run_resync` instead of replaying a stale event tail.
+          setStatus('reconnecting');
+          schedule();
           return;
         }
         if (event.code === 1006) {
@@ -304,7 +338,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       } catch {
         /* ignore */
       }
-      void connect();
+      void connect(true);
     };
 
     /**
@@ -323,7 +357,9 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
           retryTimer = undefined;
         }
         retry = 0;
-        void connect();
+        // A ticket request stuck on a dead connection must not block this
+        // resume: once it is stale, abort it and mint a fresh one.
+        void connect(ticketGate.isStale());
         return;
       }
       // Let a close already in flight deliver its frame: 4001/4002 carry the
@@ -372,6 +408,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
     return () => {
       disposed = true;
       connectRef.current = null;
+      ticketGate.reset();
       clearPing();
       clearProbe();
       document.removeEventListener('visibilitychange', onPageResume);

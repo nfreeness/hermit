@@ -9,6 +9,7 @@ import { I18nProvider } from '@lingui/react';
 import { flushSync } from 'react-dom';
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import { ClientStoreProvider } from './state/clientStoreProvider';
 import { PairPage } from './PairPage';
 import { setToken } from './api';
 import { desktopBridge, isDesktopShell, isMacDesktopShell, isWindowsDesktopShell } from './desktop';
@@ -22,10 +23,13 @@ import {
 } from './mobile';
 import { installVisualViewportMetrics } from './utils/viewport';
 import './focus-modality';
+import { installPerfObserver } from './perf/observe';
 import './styles/index.css';
 
 // Keep the shell sized to the visible area while a phone keyboard is open.
 installVisualViewportMetrics();
+
+if (__HERMIT_PERF_OBSERVE__) installPerfObserver();
 
 // The window has no title bar in the desktop shell: `desktop-shell` turns the
 // header strip into the drag region, `desktop-mac` reserves the traffic lights.
@@ -76,7 +80,15 @@ async function start() {
   flushSync(() =>
     root.render(
       <I18nProvider i18n={i18n}>
-        <LocaleProvider>{pairing ? <PairPage /> : <App />}</LocaleProvider>
+        <LocaleProvider>
+          {pairing ? (
+            <PairPage />
+          ) : (
+            <ClientStoreProvider>
+              <App />
+            </ClientStoreProvider>
+          )}
+        </LocaleProvider>
       </I18nProvider>,
     ),
   );

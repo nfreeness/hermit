@@ -1,11 +1,9 @@
 import {
-  Fragment,
   lazy,
   useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
-  useReducer,
   useRef,
   useState,
   type ComponentProps,
@@ -41,8 +39,16 @@ import type {
   ShortcutPatch,
   SidebarCommand,
   SubagentInfo,
+  BackgroundTaskInfo,
   SystemPromptsResponse,
   TurnInfo,
+} from '@hermit/protocol';
+import {
+  RUN_RESYNC_TIMEOUT_MS,
+  applyRunResyncFrame,
+  emptyRunResyncAssembly,
+  isRunResyncServerFrame,
+  type RunResyncAssembly,
 } from '@hermit/protocol';
 import { api, ApiError, clientId, onConfigRecoveryRequired } from './api';
 import { resolveDraftBackend, resolveDraftSelection } from './utils/draft-selection';
@@ -53,6 +59,7 @@ import {
   setPrimaryNumberShortcutTarget,
 } from './prefs/store';
 import { useDevicePrefs } from './prefs/useDevicePrefs';
+import { observeRenderSnapshot } from './perf/observe';
 import { useLocale } from './i18n/LocaleProvider';
 import { errorText } from './i18n/server-errors';
 import type { ExportFormat } from './export/session-export';
@@ -123,6 +130,7 @@ import { Toast, type ToastContent } from './components/ui/Toast';
 import { ScrollArea } from './components/ui/ScrollArea';
 import { Tip } from './components/ui/Tooltip';
 import { MOBILE_QUERY, TOUCH_QUERY, useMediaQuery } from './utils/media';
+import { transcriptNoticeText, type TranscriptNoticeKey } from './utils/transcriptNotice';
 import {
   builtinPromptChoices,
   builtinPromptId,
@@ -135,20 +143,37 @@ import { consumeOverlayBack, dismissPhoneOverlays } from './utils/overlayBack';
 import {
   activeRunForSession,
   editAnchorForSession,
-  emptyRuns,
   goalForSession,
-  mergeItems,
   pendingCountsForSessions,
   pendingSessions,
   queueKey,
   runForSession,
-  runItemsForSession,
-  runsReducer,
-  sameSessionActivities,
-  sessionActivities,
   totalPending,
-  trimFromEdit,
 } from './state/runs';
+import { useClientStores } from './state/clientStoreProvider';
+import {
+  useRunsMetaIndex,
+  useRunsSlice,
+  useSessionEntity,
+  useSessionLiveRows,
+  useViewRowItem,
+  useViewRowItems,
+} from './state/clientStoreHooks';
+import {
+  groupRowTurns,
+  lastOpenQuestionDesc,
+  mergeViewRows,
+  resolveViewRowItem,
+  rowRenderKey,
+  trimDescFromEdit,
+  viewRowQuestionTools,
+  type RowDesc,
+  type RowRenderEntry,
+  type RowTurnEntry,
+  type ViewRow,
+} from './state/rowDesc';
+import { VIRTUAL_OVERSCAN, VIRTUALIZE_AFTER_ROWS } from './state/memoryBudget';
+import { KeyedRowMetrics, type KeyedAnchor } from './utils/virtualRows';
 import { isLocalRow, lastServerRow } from './state/transcriptPage';
 import {
   clearComposerDraft,
@@ -255,9 +280,8 @@ import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
 import { BackgroundTasksDock } from './components/BackgroundTasksDock';
 import { BackgroundSessionDock } from './components/BackgroundSessionDock';
-import { frozenTurnForRun, groupTurns, liveTurnStartedAt, rowKey, type RenderEntry } from './utils/turns';
-import { activityLabel } from './utils/tools';
-import { lastOpenQuestionId } from './utils/questions';
+import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
+import { isOpenQuestion } from './utils/questions';
 import { useSocket } from './ws';
 import {
   ArrowDownIcon,
@@ -351,7 +375,170 @@ function readActiveFrom(kind: 'local' | 'session'): { projectPath: string | null
 }
 /** A run before its first assistant row: the status line has no timeline. */
 const EMPTY_TURN_PARTS: Parameters<typeof TurnView>[0]['parts'] = [];
+
+interface TranscriptRowShared {
+  questionTools: ReadonlySet<string>;
+  sessionId: string | null;
+  backends: readonly AgentBackendInfo[] | null;
+  backend: AgentBackend | null;
+  revealedMessage: string | null;
+  onPreviewImage: (sources: string[], index: number, name?: string) => void;
+  onPreviewFile: (path: string) => void;
+  onEditResend: (item: Extract<Item, { kind: 'user' }>, text: string, images: ImageRef[]) => void;
+  onUsePrompt: (text: string) => void;
+  onOpenSession: (id: string) => void;
+}
+
+/** One standalone transcript row; subscribes only to the item it renders. */
+function TranscriptSingleRow({
+  row,
+  rowKey,
+  shared,
+  followUpText,
+  pendingQuestionId,
+  cancelled,
+}: {
+  row: ViewRow;
+  rowKey: string;
+  shared: TranscriptRowShared;
+  followUpText: string | null;
+  pendingQuestionId: string | null;
+  cancelled: boolean;
+}) {
+  const item = useViewRowItem(row, shared.questionTools);
+  if (!item) {
+    return (
+      <div
+        className="message-anchor"
+        data-item-id={row.desc.id}
+        data-message-id={row.desc.id}
+        data-transcript-row={rowKey}
+      />
+    );
+  }
+  return (
+    <div className="message-anchor" data-item-id={item.id} data-message-id={item.id} data-transcript-row={rowKey}>
+      <MessageItem
+        item={item}
+        revealed={shared.revealedMessage === item.id}
+        onPreviewImage={shared.onPreviewImage}
+        onPreviewFile={shared.onPreviewFile}
+        onEditResend={shared.onEditResend}
+        onUsePrompt={shared.onUsePrompt}
+        onOpenSession={shared.onOpenSession}
+        backends={shared.backends}
+        backend={shared.backend}
+        followUpText={followUpText}
+        pendingQuestionId={pendingQuestionId}
+      />
+      {cancelled && <div className="turn-cancelled">{t`已取消`}</div>}
+    </div>
+  );
+}
+
+/** A tight group of internal bookkeeping rows; one row for virtualization. */
+function TranscriptInternalGroup({
+  rows,
+  rowKey,
+  shared,
+}: {
+  rows: readonly ViewRow[];
+  rowKey: string;
+  shared: TranscriptRowShared;
+}) {
+  const items = useViewRowItems(rows, shared.questionTools);
+  return (
+    <div className="internal-group" data-transcript-row={rowKey}>
+      {items.map((item, index) => {
+        if (!item) return null;
+        return (
+          <div
+            className="message-anchor"
+            key={`${rows[index]?.key ?? item.id}:${item.id}`}
+            data-item-id={item.id}
+            data-message-id={item.id}
+          >
+            <MessageItem
+              item={item}
+              sessionId={shared.sessionId}
+              revealed={shared.revealedMessage === item.id}
+              onPreviewImage={shared.onPreviewImage}
+              onPreviewFile={shared.onPreviewFile}
+              onUsePrompt={shared.onUsePrompt}
+              onOpenSession={shared.onOpenSession}
+              backends={shared.backends}
+              backend={shared.backend}
+            />
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+type TurnViewDataProps = Omit<Parameters<typeof TurnView>[0], 'parts' | 'activities' | 'rowKey'>;
+
+/** One assistant turn; resolves only its own rows and its own activities. */
+function TranscriptTurnRow({
+  entry,
+  rowKey,
+  shared,
+  subagents,
+  sessionTasks,
+  turnProps,
+}: {
+  entry: RowTurnEntry;
+  rowKey: string;
+  shared: TranscriptRowShared;
+  subagents: SubagentInfo[];
+  sessionTasks: BackgroundTaskInfo[];
+  turnProps: TurnViewDataProps;
+}) {
+  const flatRows = useMemo(
+    () => entry.parts.flatMap((part) => (part.kind === 'items' ? part.rows : [part.row])),
+    [entry.parts],
+  );
+  const resolved = useViewRowItems(flatRows, shared.questionTools);
+  const parts = useMemo(() => {
+    const out: Parameters<typeof TurnView>[0]['parts'] = [];
+    let offset = 0;
+    for (const part of entry.parts) {
+      if (part.kind === 'items') {
+        const items: Extract<Item, { kind: 'assistant' }>[] = [];
+        for (let i = 0; i < part.rows.length; i += 1) {
+          const item = resolved[offset];
+          offset += 1;
+          if (item?.kind === 'assistant') items.push(item);
+        }
+        if (items.length > 0) out.push({ kind: 'items', items });
+      } else {
+        const item = resolved[offset];
+        offset += 1;
+        if (item) out.push({ kind: 'divider', item });
+      }
+    }
+    return out;
+  }, [entry.parts, resolved]);
+  const items = useMemo(() => resolved.filter((item): item is Item => item !== undefined), [resolved]);
+  const activities = useMemo(
+    () => buildSessionActivities(items, subagents, sessionTasks),
+    [items, subagents, sessionTasks],
+  );
+  return <TurnView {...turnProps} parts={parts} activities={activities} rowKey={rowKey} />;
+}
 const EMPTY_TURNS: TurnInfo[] = [];
+const EMPTY_ROWS: readonly RowDesc[] = [];
+
+type TranscriptContentRow =
+  | { kind: 'entry'; key: string; entry: RowRenderEntry; index: number }
+  | { kind: 'internal'; key: string; rows: ViewRow[] };
+
+type TranscriptRenderRow =
+  | TranscriptContentRow
+  | { kind: 'historyNotice'; key: 'notice:history' }
+  | { kind: 'interruptNotice'; key: 'notice:interrupt' }
+  | { kind: 'running'; key: 'running' }
+  | { kind: 'meta'; key: 'meta' };
 /** A session that has no side conversation yet. */
 const EMPTY_SIDE_CHAT: SideChatState = { messages: [], pending: false, activeRequestId: null };
 
@@ -737,86 +924,6 @@ function goalDraftError(text: string, hasImages: boolean): string | null {
   // The control words are far shorter than the limit; no exemption needed.
   if (condition.length > 4000) return t`目标条件最多 4000 个字符`;
   return null;
-}
-
-const ACTIVITY_DWELL_MS = 650;
-
-/**
- * Slow the list's live step down enough to read. The first text for a session
- * shows immediately; a replacement waits until the current text has been
- * visible for `dwellMs`, and only the newest replacement in that window
- * survives. Clearing is immediate — a finished run must not leave its last
- * label under a stopped spinner.
- */
-function useDwelledActivity(
-  source: ReadonlyMap<string, string>,
-  dwellMs: number = ACTIVITY_DWELL_MS,
-): ReadonlyMap<string, string> {
-  const [shown, setShown] = useState<ReadonlyMap<string, string>>(source);
-  const shownRef = useRef(shown);
-  const sourceRef = useRef(source);
-  const sinceRef = useRef(new Map<string, number>());
-  const timersRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
-  sourceRef.current = source;
-
-  const commit = useCallback((id: string) => {
-    const target = sourceRef.current.get(id);
-    if (target === shownRef.current.get(id)) return;
-    const next = new Map(shownRef.current);
-    if (target === undefined) next.delete(id);
-    else next.set(id, target);
-    shownRef.current = next;
-    sinceRef.current.set(id, Date.now());
-    setShown(next);
-  }, []);
-
-  useEffect(() => {
-    const now = Date.now();
-    const timers = timersRef.current;
-    for (const [id, text] of source) {
-      if (shownRef.current.get(id) === text) {
-        const timer = timers.get(id);
-        if (timer) {
-          clearTimeout(timer);
-          timers.delete(id);
-        }
-        continue;
-      }
-      if (!shownRef.current.has(id)) {
-        commit(id);
-        continue;
-      }
-      if (timers.has(id)) continue;
-      const visibleFor = now - (sinceRef.current.get(id) ?? now);
-      const timer = setTimeout(
-        () => {
-          timers.delete(id);
-          commit(id);
-        },
-        Math.max(0, dwellMs - visibleFor),
-      );
-      timers.set(id, timer);
-    }
-    for (const id of [...shownRef.current.keys()]) {
-      if (source.has(id)) continue;
-      const timer = timers.get(id);
-      if (timer) {
-        clearTimeout(timer);
-        timers.delete(id);
-      }
-      commit(id);
-    }
-  }, [source, dwellMs, commit]);
-
-  useEffect(() => {
-    const timers = timersRef.current;
-    return () => {
-      for (const timer of timers.values()) clearTimeout(timer);
-      timers.clear();
-    };
-  }, []);
-
-  return shown;
 }
 
 export default function App() {
@@ -1521,27 +1628,66 @@ export default function App() {
    * of its turn instead of where it belongs.
    */
   const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
-  const [runsState, dispatch] = useReducer(runsReducer, emptyRuns);
-  const goalStateRef = useRef(runsState);
-  goalStateRef.current = runsState;
   const detailGoalRef = useRef<DetailGoalPolicy | null>(null);
   const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef, detailGoalRef);
+  const {
+    projects,
+    sessions,
+    detail: sessionDetail,
+    structure: transcriptStructure,
+    preferences,
+    configRecovery,
+    deviceDefaults,
+    loading,
+    cacheChecked,
+    indexBuilding,
+    loadingDetail,
+    loadingOlder,
+    pendingOlder,
+    windowEpoch,
+    unauthorized,
+    missingSessionId,
+    refreshList,
+    sessionsChanged,
+    observeServerHello,
+    reloadDetail,
+    refreshDetail,
+    keepRunNotices,
+    trimWindow,
+    loadOlder,
+    consumeOlder,
+    discardOlder,
+    loadFull,
+    updateSessionLocal,
+    patchSessionLocal,
+    applyServerActivity,
+    removeSessionLocal,
+    applyServerPreferences,
+    applyOptimisticPreferences,
+    beginSidebarOp,
+    endSidebarOp,
+    clearMissing,
+    setUnauthorized,
+  } = sessionsData;
+  if (__HERMIT_PERF_OBSERVE__) observeRenderSnapshot(sessionsData);
+  const clientStores = useClientStores();
+  const sessionStore = clientStores.sessions;
   // The popstate handler registered below outlives preference updates, so the
   // last-picked fallback must come from a ref that every render refreshes.
-  const preferencesSnapshotRef = useRef(sessionsData.preferences);
-  preferencesSnapshotRef.current = sessionsData.preferences;
+  const preferencesSnapshotRef = useRef(preferences);
+  preferencesSnapshotRef.current = preferences;
   // The active cwd is the real execution directory; this is the merged project
   // it belongs to. Only highlighting and new-chat targeting use the group.
   const activeProjectGroupPath = useMemo(
-    () => projectForPath(sessionsData.projects, activeProjectPath)?.path ?? activeProjectPath,
-    [sessionsData.projects, activeProjectPath],
+    () => projectForPath(projects, activeProjectPath)?.path ?? activeProjectPath,
+    [projects, activeProjectPath],
   );
   // The list changes often; the acknowledgement callbacks below must not be
   // re-created (and their effects re-run) on every refresh.
-  const sessionsSnapshotRef = useRef(sessionsData.sessions);
-  sessionsSnapshotRef.current = sessionsData.sessions;
-  const projectsSnapshotRef = useRef(sessionsData.projects);
-  projectsSnapshotRef.current = sessionsData.projects;
+  const sessionsSnapshotRef = useRef(sessions);
+  sessionsSnapshotRef.current = sessions;
+  const projectsSnapshotRef = useRef(projects);
+  projectsSnapshotRef.current = projects;
   const clearingRead = useRef(new Set<string>());
   // A manual "mark unread" on the conversation already on screen must survive
   // the list refresh it triggers. Switching away and back clears it, because
@@ -1556,33 +1702,43 @@ export default function App() {
   // prompt is always attempted.
   const waitingAckAttemptedRef = useRef(new Map<string, string>());
   const waitingAckingRef = useRef(new Set<string>());
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  /** Fresh entity for actions and writes; the structure snapshot may lag row-local fields. */
+  const findSession = useCallback(
+    (id: string | null): SessionSummary | null => {
+      if (!id) return null;
+      return sessionStore.get(id) ?? sessionsRef.current.find((session) => session.id === id) ?? null;
+    },
+    [sessionStore],
+  );
   const markSessionRead = useCallback(
     async (id: string) => {
       if (clearingRead.current.has(id)) return;
-      const summary = sessionsSnapshotRef.current.find((session) => session.id === id);
+      const summary = findSession(id);
       // A conversation the list already knows is read needs no round trip; one
       // it does not know yet (cold start, deep link) still must be acknowledged,
       // so an absent summary is not a reason to skip.
       if (summary && !summary.unreadAt) return;
       clearingRead.current.add(id);
-      if (summary) sessionsData.updateSessionLocal({ ...summary, unreadAt: undefined });
+      if (summary) updateSessionLocal({ ...summary, unreadAt: undefined });
       try {
         // Send the mark we are clearing: a newer turn can land while this
         // request is in flight, and an unconditional clear would swallow it.
         const result = await api.setSessionUnread(id, false, summary?.unreadAt);
-        sessionsData.updateSessionLocal(result.session);
+        updateSessionLocal(result.session);
       } catch {
         // Undo the optimistic removal: the next list refresh may be a 304 that
         // keeps the locally edited copy, and the dot would never come back.
-        if (summary) sessionsData.updateSessionLocal(summary);
+        if (summary) updateSessionLocal(summary);
         // Re-sync the list cache too; the 304 write-back may already hold the
         // optimistic copy.
-        void sessionsData.refreshList();
+        void refreshList();
       } finally {
         clearingRead.current.delete(id);
       }
     },
-    [sessionsData.updateSessionLocal, sessionsData.refreshList],
+    [updateSessionLocal, refreshList, findSession],
   );
 
   /**
@@ -1598,7 +1754,7 @@ export default function App() {
       waitingAckAttemptedRef.current.set(id, episode);
       try {
         const result = await api.ackSessionWaiting(id, episode);
-        sessionsData.updateSessionLocal(result.session);
+        updateSessionLocal(result.session);
       } catch {
         // A transient failure must not silence the reminder; leave the episode
         // unattempted so regaining focus can try again.
@@ -1609,14 +1765,65 @@ export default function App() {
         waitingAckingRef.current.delete(id);
       }
     },
-    [sessionsData.updateSessionLocal],
+    [updateSessionLocal],
   );
-  const appearance = useAppearance(sessionsData.deviceDefaults?.appearance);
+  const appearance = useAppearance(deviceDefaults?.appearance);
   useDesktopTitleBar(appearance.appearance, appearance.resolved);
+  const dispatch = clientStores.runs.dispatch;
+  const runsMetaIndex = useRunsMetaIndex();
+  const runsModels = useRunsSlice('models');
+  const runsCommands = useRunsSlice('commands');
+  const runsGoals = useRunsSlice('goals');
+  const runsGoalPending = useRunsSlice('goalPending');
+  const runsGoalAwaiting = useRunsSlice('goalAwaiting');
+  const runsGoalEpoch = useRunsSlice('goalEpoch');
+  const runsGoalLiveEpoch = useRunsSlice('goalLiveEpoch');
+  const runsHelloSeq = useRunsSlice('helloSeq');
+  const runsContexts = useRunsSlice('contexts');
+  const runsQueues = useRunsSlice('queues');
+  const runsInterrupted = useRunsSlice('interrupted');
+  // Each slice above has its own version; a goals/queues/models update does
+  // not notify a run-item consumer and vice versa. Run metadata is cached by
+  // the run index version and never carries item arrays, so a streamed token
+  // does not rebuild this snapshot.
+  const runsState = useMemo(
+    () => ({
+      runs: runsMetaIndex.metas,
+      order: runsMetaIndex.order,
+      telemetry: null,
+      models: runsModels,
+      commands: runsCommands,
+      goals: runsGoals,
+      goalPending: runsGoalPending,
+      goalAwaiting: runsGoalAwaiting,
+      goalEpoch: runsGoalEpoch,
+      goalLiveEpoch: runsGoalLiveEpoch,
+      helloSeq: runsHelloSeq,
+      contexts: runsContexts,
+      queues: runsQueues,
+      interrupted: runsInterrupted,
+    }),
+    [
+      runsMetaIndex,
+      runsModels,
+      runsCommands,
+      runsGoals,
+      runsGoalPending,
+      runsGoalAwaiting,
+      runsGoalEpoch,
+      runsGoalLiveEpoch,
+      runsHelloSeq,
+      runsContexts,
+      runsQueues,
+      runsInterrupted,
+    ],
+  );
+  const goalStateRef = useRef(runsState);
+  goalStateRef.current = runsState;
   // Dropping a run releases the rows it pinned to the window; trim now rather
   // than waiting for the next delta, which an idle window may never receive.
   useEffect(() => {
-    sessionsData.trimWindow();
+    trimWindow();
     // `trimWindow` reads the run state through `liveRowIdsRef`; the state itself
     // changing is the only signal that a run was released.
   }, [runsState]);
@@ -1664,8 +1871,6 @@ export default function App() {
   // device store through this ref so the current device's choices apply.
   const devicePrefsRef = useRef(devicePrefs);
   devicePrefsRef.current = devicePrefs;
-  const sessionsRef = useRef(sessionsData.sessions);
-  sessionsRef.current = sessionsData.sessions;
   const invisibleIdsRef = useRef<Set<string>>(new Set());
   const sessionTitleRef = useRef('');
   const draftRef = useRef<{ runId: string; cwd: string } | null>(null);
@@ -1696,7 +1901,7 @@ export default function App() {
    * list so a merged live row cannot leave a stale counter behind.
    */
   const newSinceRef = useRef<TailAnchor | null>(null);
-  const itemsRef = useRef<Item[]>([]);
+  const itemsRef = useRef<Array<{ id: string; kind: string; turnId?: string; messageId?: string }>>([]);
   // Set while a session switch is in flight: intermediate scroll events must
   // not clear "stick to bottom" before the new transcript finishes loading.
   const pendingBottomRef = useRef(false);
@@ -1737,6 +1942,12 @@ export default function App() {
    * offset changes on screen, not in the scroll content.
    */
   const olderAnchorRef = useRef<OlderAnchor | null>(null);
+  const virtualMetricsRef = useRef<KeyedRowMetrics | null>(null);
+  if (!virtualMetricsRef.current) virtualMetricsRef.current = new KeyedRowMetrics();
+  const virtualActiveRef = useRef(false);
+  const virtualListTopRef = useRef(0);
+  const virtualOlderAnchorRef = useRef<{ sessionId: string; epoch: number; anchor: KeyedAnchor } | null>(null);
+  const listRef = useRef<HTMLDivElement | null>(null);
   // Settling is over once no layout change has arrived for this long, with a
   // hard release for pages that keep resizing (a stream below the viewport).
   const olderReleaseTimerRef = useRef<number | null>(null);
@@ -1746,14 +1957,16 @@ export default function App() {
   /** A live run keeps growing below the viewport; height alone proves nothing. */
   const streamingRef = useRef(false);
   /** The transcript state an anchor is captured against. */
-  const sessionDetailRef = useRef(sessionsData.detail);
-  sessionDetailRef.current = sessionsData.detail;
+  const sessionDetailRef = useRef(sessionDetail);
+  sessionDetailRef.current = sessionDetail;
+  const transcriptStructureRef = useRef(transcriptStructure);
+  transcriptStructureRef.current = transcriptStructure;
   /** Source of the page waiting to be consumed, readable from stable callbacks. */
   const pendingOlderSourceRef = useRef<OlderPageSource | null>(null);
-  pendingOlderSourceRef.current = sessionsData.pendingOlder?.source ?? null;
+  pendingOlderSourceRef.current = pendingOlder?.source ?? null;
   /** The loaded window an anchor belongs to; a wholesale replacement invalidates it. */
-  const windowEpochRef = useRef(sessionsData.windowEpoch);
-  windowEpochRef.current = sessionsData.windowEpoch;
+  const windowEpochRef = useRef(windowEpoch);
+  windowEpochRef.current = windowEpoch;
   const olderAnchorEpochRef = useRef(-1);
   /** The last automatic fill attempt; keyed so a failed one is not retried in a loop. */
   const autoOlderKeyRef = useRef<string | null>(null);
@@ -1898,6 +2111,7 @@ export default function App() {
 
   const releaseOlderAnchor = useCallback(() => {
     olderAnchorRef.current = null;
+    virtualOlderAnchorRef.current = null;
     if (olderReleaseTimerRef.current !== null) {
       window.clearTimeout(olderReleaseTimerRef.current);
       olderReleaseTimerRef.current = null;
@@ -1945,8 +2159,19 @@ export default function App() {
     const view = captureAnchor(element);
     const viewRow = view ? findAnchor(element, view.id) : null;
     const inner = timelineRowsAtTop(element);
-    const items = sessionDetailRef.current?.items ?? [];
-    const edgeItem = items[0];
+    const list = element.querySelector<HTMLElement>('.message-list');
+    if (list) {
+      virtualListTopRef.current =
+        list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+    }
+    if (virtualActiveRef.current) {
+      const anchor = virtualMetricsRef.current!.anchorAt(element.scrollTop - virtualListTopRef.current);
+      virtualOlderAnchorRef.current = anchor ? { sessionId, epoch: windowEpochRef.current, anchor } : null;
+    } else {
+      virtualOlderAnchorRef.current = null;
+    }
+    const rows = transcriptStructureRef.current?.rows ?? [];
+    const edgeItem = rows[0];
     let edgeKey = edgeItem ? `i:${edgeItem.id}` : null;
     let edgeRow = edgeKey ? findAnchor(element, edgeKey) : null;
     if (!edgeRow) {
@@ -1956,7 +2181,7 @@ export default function App() {
       edgeKey = first?.id ?? null;
       edgeRow = first?.row ?? null;
     }
-    const userItem = items.find((item) => item.kind === 'user');
+    const userItem = rows.find((row) => row.kind === 'user');
     const userKey = userItem ? `i:${userItem.id}` : null;
     const userRow = userKey ? findAnchor(element, userKey) : null;
     // The anchor starts from where the reader is now; a scroll event that has
@@ -2021,6 +2246,37 @@ export default function App() {
       scrollHeight: element.scrollHeight,
       clientHeight: element.clientHeight,
     };
+    const virtual = virtualOlderAnchorRef.current;
+    if (
+      virtualActiveRef.current &&
+      virtual &&
+      virtual.sessionId === anchor.sessionId &&
+      virtual.epoch === olderAnchorEpochRef.current
+    ) {
+      const list = element.querySelector<HTMLElement>('.message-list');
+      if (list) {
+        virtualListTopRef.current =
+          list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+      }
+      const floor = Math.max(0, geometry.scrollHeight - geometry.clientHeight);
+      const acknowledged = Math.min(ackTopRef.current, floor);
+      if (Math.abs(geometry.scrollTop - acknowledged) > 0.5) {
+        virtual.anchor = {
+          key: virtual.anchor.key,
+          offset: virtual.anchor.offset - (geometry.scrollTop - acknowledged),
+        };
+      }
+      const targetLocal = virtualMetricsRef.current!.scrollTopForAnchor(virtual.anchor);
+      if (targetLocal !== null) {
+        const target = targetLocal + virtualListTopRef.current;
+        if (Math.abs(target - element.scrollTop) > 1) writeViewport(element, target);
+        rememberedTopRef.current = element.scrollTop;
+        ackTopRef.current = element.scrollTop;
+        lastScrollTopRef.current = element.scrollTop;
+        keepOlderAnchor();
+        return;
+      }
+    }
     // The correction is absolute: it restores the captured position plus the
     // content growth above it. When the reader has moved since our last write,
     // advance the captured position by that movement first, or the correction
@@ -2063,7 +2319,7 @@ export default function App() {
       const element = scrollRef.current;
       const id = activeSessionRef.current;
       if (!element || !id) {
-        sessionsData.discardOlder();
+        discardOlder();
         releaseOlderAnchor();
         return;
       }
@@ -2078,20 +2334,13 @@ export default function App() {
         if (anchor) armOlderAnchor(anchor);
         else releaseOlderAnchor();
       }
-      if (!sessionsData.consumeOlder(id)) {
+      if (!consumeOlder(id)) {
         releaseOlderAnchor();
         return;
       }
       if (stickRef.current) pinToBottom(element);
     },
-    [
-      armOlderAnchor,
-      captureOlderAnchor,
-      pinToBottom,
-      releaseOlderAnchor,
-      sessionsData.consumeOlder,
-      sessionsData.discardOlder,
-    ],
+    [armOlderAnchor, captureOlderAnchor, pinToBottom, releaseOlderAnchor, consumeOlder, discardOlder],
   );
 
   /**
@@ -2127,9 +2376,9 @@ export default function App() {
     const source = pendingOlderSourceRef.current;
     if (source === 'auto') commitOlder(true);
     else if (source === 'reader') {
-      sessionsData.discardOlder();
+      discardOlder();
     }
-  }, [cancelDestination, commitOlder, releaseOlderAnchor, sessionsData.discardOlder]);
+  }, [cancelDestination, commitOlder, releaseOlderAnchor, discardOlder]);
 
   /**
    * Remember where the reader is, as a row anchor rather than a pixel offset.
@@ -2241,12 +2490,12 @@ export default function App() {
     (source: OlderPageSource = 'reader') => {
       const element = scrollRef.current;
       if (!element) return;
-      const view = sessionsData.detail;
+      const view = sessionDetailRef.current;
       if (!view || view.summary.id !== activeSessionRef.current || !view.hasMoreBefore) return;
-      if (sessionsData.loadingOlder || sessionsData.pendingOlder) return;
-      void sessionsData.loadOlder(source);
+      if (loadingOlder || pendingOlder) return;
+      void loadOlder(source);
     },
-    [sessionsData.detail, sessionsData.loadOlder, sessionsData.loadingOlder, sessionsData.pendingOlder],
+    [sessionDetail, loadOlder, loadingOlder, pendingOlder],
   );
 
   activeSessionRef.current = activeSessionId;
@@ -2285,7 +2534,7 @@ export default function App() {
     if (next.permissionMode !== undefined && merged.permissionMode !== permissionMode) {
       void api
         .savePreferences({ lastPermissionMode: merged.permissionMode })
-        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .then((saved) => applyServerPreferences(saved))
         .catch(() => {
           /* remembering is best effort */
         });
@@ -2412,15 +2661,15 @@ export default function App() {
           missingRetryRef.current.timer = null;
           if (activeSessionRef.current !== id) return;
           void (async () => {
-            await sessionsData.refreshList();
+            await refreshList();
             if (activeSessionRef.current !== id) return;
-            void sessionsData.reloadDetail(id);
+            void reloadDetail(id);
           })();
         }, delay),
       };
       return true;
     },
-    [sessionsData.refreshList, sessionsData.reloadDetail],
+    [refreshList, reloadDetail],
   );
 
   /**
@@ -2456,10 +2705,10 @@ export default function App() {
       setActiveSessionId(sessionId);
       // The transcript may not be on disk yet; this request is retried by
       // `missingRetryRef` while the run is alive.
-      void sessionsData.refreshList();
-      void sessionsData.reloadDetail(sessionId);
+      void refreshList();
+      void reloadDetail(sessionId);
     },
-    [sessionsData.refreshList, sessionsData.reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
+    [refreshList, reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
   );
 
   // Keep the per-conversation draft in sync with what this window typed. Text
@@ -2520,7 +2769,7 @@ export default function App() {
   const [recoveryDismissed, setRecoveryDismissed] = useState<string | null>(null);
   const [recoveryBusy, setRecoveryBusy] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
-  const recovery = sessionsData.configRecovery;
+  const recovery = configRecovery;
   const recoveryKey = recovery ? `${recovery.reason}:${recovery.externalHash}` : null;
   const hasRecovery = recovery !== null;
 
@@ -2534,23 +2783,23 @@ export default function App() {
       onConfigRecoveryRequired((error) => {
         setRecoveryDismissed(null);
         setToast(error.message);
-        void sessionsData.refreshList();
+        void refreshList();
       }),
-    [sessionsData.refreshList, setToast],
+    [refreshList, setToast],
   );
 
   const recoverConfigState = useCallback(
     async (action: 'restore' | 'adopt' | 'reset') => {
       if (recoveryBusy) return;
-      const current = sessionsData.configRecovery;
+      const current = configRecovery;
       if (!current) return;
       setRecoveryBusy(true);
       setRecoveryError(null);
       try {
         const saved = await api.recoverConfig(action, current.externalHash);
-        sessionsData.applyServerPreferences(saved, 'command');
+        applyServerPreferences(saved, 'command');
         setRecoveryDismissed(null);
-        await sessionsData.refreshList();
+        await refreshList();
         setToast(
           action === 'restore' ? t`已恢复上一份配置` : action === 'adopt' ? t`已保留外部修改` : t`已重置为空配置`,
         );
@@ -2567,7 +2816,7 @@ export default function App() {
         setToast(detail);
         try {
           const fresh = await api.preferences();
-          sessionsData.applyServerPreferences(fresh, 'refresh');
+          applyServerPreferences(fresh, 'refresh');
         } catch {
           // The original failure stays visible; the next broadcast refreshes.
         }
@@ -2575,13 +2824,7 @@ export default function App() {
         setRecoveryBusy(false);
       }
     },
-    [
-      recoveryBusy,
-      sessionsData.configRecovery,
-      sessionsData.applyServerPreferences,
-      sessionsData.refreshList,
-      setToast,
-    ],
+    [recoveryBusy, configRecovery, applyServerPreferences, refreshList, setToast],
   );
 
   const recheckConfigRecovery = useCallback(async () => {
@@ -2590,7 +2833,7 @@ export default function App() {
     setRecoveryError(null);
     try {
       const fresh = await api.preferences();
-      sessionsData.applyServerPreferences(fresh, 'refresh');
+      applyServerPreferences(fresh, 'refresh');
       if (!fresh.configRecovery) setToast(t`配置已恢复`);
     } catch (error) {
       const detail = error instanceof Error ? error.message : t`重新检查失败`;
@@ -2599,7 +2842,7 @@ export default function App() {
     } finally {
       setRecoveryBusy(false);
     }
-  }, [recoveryBusy, sessionsData.applyServerPreferences, setToast]);
+  }, [recoveryBusy, applyServerPreferences, setToast]);
 
   // Subagent events arrive in bursts (one per status change, parallel agents at
   // once). A short debounce plus a request sequence keeps only the latest
@@ -2618,14 +2861,16 @@ export default function App() {
       return;
     }
     setSubagentsLoading(true);
+    const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void api
-        .subagents(sessionId)
+        .subagents(sessionId, controller.signal)
         .then((list) => {
           if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
           setSubagents(list);
         })
         .catch((error: unknown) => {
+          if (controller.signal.aborted) return;
           if (seq !== subagentFetchSeq.current || activeSessionRef.current !== sessionId) return;
           notify(error instanceof Error ? error.message : t`加载子代理失败`);
         })
@@ -2635,7 +2880,10 @@ export default function App() {
           }
         });
     }, 150);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
   }, [activeSessionId, subagentVersion, notify]);
 
   const notificationPreferences = devicePrefs.values.notifications ?? DEFAULT_NOTIFICATIONS;
@@ -2653,7 +2901,7 @@ export default function App() {
    * partial scan may simply not have reached the remembered project yet, and
    * treating that as "deleted" would move the draft and overwrite the memory.
    */
-  const listReady = !sessionsData.loading && !sessionsData.indexBuilding;
+  const listReady = !loading && !indexBuilding;
   const listReadyRef = useRef(listReady);
   listReadyRef.current = listReady;
   const restoredDraftTarget = useCallback(
@@ -2678,39 +2926,39 @@ export default function App() {
       void api
         .unmergeProject(from)
         .then((saved) => {
-          sessionsData.applyServerPreferences(saved);
-          void sessionsData.refreshList();
+          applyServerPreferences(saved);
+          void refreshList();
           setToast(t`已取消项目合并`);
         })
         .catch((error: unknown) => {
           setToast(error instanceof Error ? error.message : t`取消合并失败`);
         });
     },
-    [sessionsData.applyServerPreferences, sessionsData.refreshList],
+    [applyServerPreferences, refreshList],
   );
-  const projectVisibility = sessionsData.preferences?.projectVisibility ?? 'manual';
+  const projectVisibility = preferences?.projectVisibility ?? 'manual';
   const saveProjectVisibility = useCallback(
     (value: ProjectVisibility) => {
-      const current = sessionsData.preferences;
+      const current = preferences;
       // Optimistic: the sidebar re-reads its list from the server broadcast,
       // which the preferences write triggers.
-      if (current) sessionsData.applyServerPreferences({ ...current, projectVisibility: value });
+      if (current) applyServerPreferences({ ...current, projectVisibility: value });
       void api
         .savePreferences({ projectVisibility: value })
-        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .then((saved) => applyServerPreferences(saved))
         .catch((error: unknown) => {
-          if (current) sessionsData.applyServerPreferences(current);
+          if (current) applyServerPreferences(current);
           setToast(error instanceof Error ? error.message : t`保存项目显示设置失败`);
         });
     },
-    [sessionsData.preferences, sessionsData.applyServerPreferences, setToast],
+    [preferences, applyServerPreferences, setToast],
   );
-  const projectOrder = sessionsData.preferences?.projectOrder ?? [];
-  const pinnedOrder = sessionsData.preferences?.pinnedOrder ?? [];
-  const sessionSortMode = sessionsData.preferences?.sessionSortMode ?? 'updated';
-  const projectSessionOrder = sessionsData.preferences?.projectSessionOrder ?? {};
-  const sidebarSections = sessionsData.preferences?.sidebarSections ?? [];
-  const sidebarBlockOrder = sessionsData.preferences?.sidebarBlockOrder ?? [];
+  const projectOrder = preferences?.projectOrder ?? [];
+  const pinnedOrder = preferences?.pinnedOrder ?? [];
+  const sessionSortMode = preferences?.sessionSortMode ?? 'updated';
+  const projectSessionOrder = preferences?.projectSessionOrder ?? {};
+  const sidebarSections = preferences?.sidebarSections ?? [];
+  const sidebarBlockOrder = preferences?.sidebarBlockOrder ?? [];
   const sidebarEditSeqRef = useRef(0);
   const sidebarUndoRef = useRef<{ seq: number; command: SidebarCommand } | null>(null);
   /** Toast that carries the current undo action, if any. */
@@ -2737,35 +2985,32 @@ export default function App() {
       sidebarEditSeqRef.current += 1;
       const seq = sidebarEditSeqRef.current;
       clearSidebarUndo();
-      sessionsData.beginSidebarOp();
-      if (optimistic) sessionsData.applyOptimisticPreferences(optimistic);
+      beginSidebarOp();
+      if (optimistic) applyOptimisticPreferences(optimistic);
       try {
         const saved = await api.sidebarCommand(command);
         // A newer edit already owns the local state; applying this snapshot
         // would flash its optimistic change away until the newer response.
-        if (seq === sidebarEditSeqRef.current) sessionsData.applyServerPreferences(saved, 'command');
+        if (seq === sidebarEditSeqRef.current) applyServerPreferences(saved, 'command');
         return { ok: true, seq };
       } catch (error) {
         // The optimistic step may have touched local session summaries (moves
         // clear `pinnedAt`); the preferences snapshot alone cannot undo that.
-        const [fresh] = await Promise.all([
-          api.preferences().catch(() => null),
-          sessionsData.refreshList().catch(() => null),
-        ]);
-        if (fresh && seq === sidebarEditSeqRef.current) sessionsData.applyServerPreferences(fresh, 'command');
+        const [fresh] = await Promise.all([api.preferences().catch(() => null), refreshList().catch(() => null)]);
+        if (fresh && seq === sidebarEditSeqRef.current) applyServerPreferences(fresh, 'command');
         setToast(error instanceof Error ? error.message : t`保存侧栏设置失败`);
         return { ok: false, seq };
       } finally {
-        sessionsData.endSidebarOp();
+        endSidebarOp();
       }
     },
     [
       clearSidebarUndo,
-      sessionsData.applyOptimisticPreferences,
-      sessionsData.applyServerPreferences,
-      sessionsData.beginSidebarOp,
-      sessionsData.endSidebarOp,
-      sessionsData.refreshList,
+      applyOptimisticPreferences,
+      applyServerPreferences,
+      beginSidebarOp,
+      endSidebarOp,
+      refreshList,
       setToast,
     ],
   );
@@ -2774,30 +3019,23 @@ export default function App() {
     (order: string[]) => {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
-      const current = sessionsData.preferences;
+      const current = preferences;
       // The sidebar only renders visible projects. Writing its list verbatim
       // would drop the rank of a merged-away source, so merge the visible
       // order into the saved slots instead.
       const saved = mergeProjectOrder(current?.projectOrder ?? [], order);
-      if (current)
-        sessionsData.applyOptimisticPreferences((value) => (value ? { ...value, projectOrder: saved } : value));
+      if (current) applyOptimisticPreferences((value) => (value ? { ...value, projectOrder: saved } : value));
       void api
         .savePreferences({ projectOrder: saved })
-        .then((savedPreferences) => sessionsData.applyServerPreferences(savedPreferences))
+        .then((savedPreferences) => applyServerPreferences(savedPreferences))
         .catch((error: unknown) => setToast(error instanceof Error ? error.message : t`保存项目排序失败`));
     },
-    [
-      clearSidebarUndo,
-      sessionsData.preferences,
-      sessionsData.applyOptimisticPreferences,
-      sessionsData.applyServerPreferences,
-      setToast,
-    ],
+    [clearSidebarUndo, preferences, applyOptimisticPreferences, applyServerPreferences, setToast],
   );
 
   const reorderProjectSessions = useCallback(
     async (path: string, order: string[], options: { undo?: boolean } = {}) => {
-      const current = sessionsData.preferences;
+      const current = preferences;
       const previousMode: SessionSortMode = current?.sessionSortMode ?? 'updated';
       const map = current?.projectSessionOrder;
       const hadKey = map ? Object.hasOwn(map, path) : false;
@@ -2850,7 +3088,7 @@ export default function App() {
         ],
       });
     },
-    [runSidebarCommand, sessionsData.preferences, setToast],
+    [runSidebarCommand, preferences, setToast],
   );
 
   const saveSessionSortMode = useCallback(
@@ -2919,7 +3157,7 @@ export default function App() {
 
   const moveSessionToSection = useCallback(
     async (session: SessionSummary, sectionId: string, order?: string[]) => {
-      sessionsData.updateSessionLocal({ ...session, pinnedAt: undefined });
+      updateSessionLocal({ ...session, pinnedAt: undefined });
       const { ok } = await runSidebarCommand(
         { type: 'move-session-to-section', sessionId: session.id, sectionId },
         (value) =>
@@ -2941,12 +3179,12 @@ export default function App() {
       // server merge keeps rows the submitting client did not render.
       if (ok && order) await reorderSectionSessions(sectionId, order);
     },
-    [reorderSectionSessions, runSidebarCommand, sessionsData.updateSessionLocal],
+    [reorderSectionSessions, runSidebarCommand, updateSessionLocal],
   );
 
   const moveSessionToProject = useCallback(
     async (session: SessionSummary, order?: string[], projectPath?: string) => {
-      sessionsData.updateSessionLocal({ ...session, pinnedAt: undefined });
+      updateSessionLocal({ ...session, pinnedAt: undefined });
       const { ok } = await runSidebarCommand({ type: 'move-session-to-project', sessionId: session.id }, (value) =>
         value
           ? {
@@ -2963,7 +3201,7 @@ export default function App() {
         await reorderProjectSessions(projectPath, order, { undo: false });
       }
     },
-    [reorderProjectSessions, runSidebarCommand, sessionsData.updateSessionLocal],
+    [reorderProjectSessions, runSidebarCommand, updateSessionLocal],
   );
 
   /**
@@ -2975,26 +3213,26 @@ export default function App() {
     async (session: SessionSummary, order: string[]) => {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
-      sessionsData.beginSidebarOp();
+      beginSidebarOp();
       try {
         const result = await api.pinSession(session.id, true);
-        sessionsData.updateSessionLocal(result.session);
-        sessionsData.applyServerPreferences(result.preferences, 'command');
+        updateSessionLocal(result.session);
+        applyServerPreferences(result.preferences, 'command');
       } catch (error) {
         setToast(error instanceof Error ? error.message : String(error));
         return;
       } finally {
-        sessionsData.endSidebarOp();
+        endSidebarOp();
       }
       await reorderPinnedOrder(order);
     },
     [
       clearSidebarUndo,
       reorderPinnedOrder,
-      sessionsData.applyServerPreferences,
-      sessionsData.beginSidebarOp,
-      sessionsData.endSidebarOp,
-      sessionsData.updateSessionLocal,
+      applyServerPreferences,
+      beginSidebarOp,
+      endSidebarOp,
+      updateSessionLocal,
       setToast,
     ],
   );
@@ -3021,12 +3259,12 @@ export default function App() {
       // same way. Other backends keep their own key.
       void api
         .savePreferences({ defaultSystemPromptIdsPatch: { [backend]: id } })
-        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .then((saved) => applyServerPreferences(saved))
         .catch((error: unknown) => {
           setToast(error instanceof Error ? error.message : t`保存默认提示词失败`);
         });
     },
-    [sessionsData.applyServerPreferences, setToast],
+    [applyServerPreferences, setToast],
   );
 
   const saveShortcut = useCallback(
@@ -3038,20 +3276,20 @@ export default function App() {
       setShortcutOverrides(applyShortcutPatch(current, patch));
       void api
         .savePreferences({ shortcutsPatch: patch })
-        .then((saved) => sessionsData.applyServerPreferences(saved))
+        .then((saved) => applyServerPreferences(saved))
         .catch((error: unknown) => {
-          setShortcutOverrides(sessionsData.preferences?.shortcuts);
+          setShortcutOverrides(preferences?.shortcuts);
           setToast(error instanceof Error ? error.message : t`保存快捷键失败`);
         });
     },
-    [sessionsData.preferences?.shortcuts, sessionsData.applyServerPreferences],
+    [preferences?.shortcuts, applyServerPreferences],
   );
 
   // Preferences are the single source: initial load and another device's edit
   // both land here, so every client shares one shortcut table.
   useEffect(() => {
-    setShortcutOverrides(sessionsData.preferences?.shortcuts);
-  }, [sessionsData.preferences?.shortcuts]);
+    setShortcutOverrides(preferences?.shortcuts);
+  }, [preferences?.shortcuts]);
 
   // Seeded from the account once, then owned by this device.
   const primaryNumberTarget: NumberShortcutTarget =
@@ -3124,8 +3362,8 @@ export default function App() {
    */
   const sidebarSessionOrder = useMemo(() => {
     const sections = buildSidebarSections({
-      projects: sessionsData.projects,
-      sessions: sessionsData.sessions,
+      projects: projects,
+      sessions: sessionsRef.current,
       projectOrder,
       pinnedOrder,
       sessionSortMode,
@@ -3138,8 +3376,8 @@ export default function App() {
       return block.projects.flatMap((section) => section.sessions);
     });
   }, [
-    sessionsData.projects,
-    sessionsData.sessions,
+    projects,
+    sessions,
     projectOrder,
     pinnedOrder,
     sessionSortMode,
@@ -3159,13 +3397,13 @@ export default function App() {
     });
   }, []);
 
+  const activeSessionEntity = useSessionEntity(activeSessionId);
   const sessionSummary = useMemo(() => {
     if (!activeSessionId) return null;
-    const fromList = sessionsData.sessions.find((session) => session.id === activeSessionId);
-    if (fromList) return fromList;
-    if (sessionsData.detail?.summary.id === activeSessionId) return sessionsData.detail.summary;
+    if (activeSessionEntity) return activeSessionEntity;
+    if (sessionDetailRef.current?.summary.id === activeSessionId) return sessionDetailRef.current.summary;
     return null;
-  }, [activeSessionId, sessionsData.sessions, sessionsData.detail]);
+  }, [activeSessionId, activeSessionEntity, sessionDetail]);
   sessionTitleRef.current = sessionSummary?.title ?? '';
 
   /**
@@ -3201,8 +3439,24 @@ export default function App() {
   const draftRun = draftRunId ? (runsState.runs[draftRunId] ?? null) : null;
   const viewRun = activeSessionId ? runForSession(runsState, activeSessionId) : draftRun;
   const focusSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
-  const cwd = activeProjectPath ?? sessionsData.detail?.summary.projectPath ?? null;
-  const detail = activeSessionId ? sessionsData.detail : null;
+  const cwd = activeProjectPath ?? sessionDetail?.summary.projectPath ?? null;
+  const detail = activeSessionId ? sessionDetail : null;
+  const detailRows = transcriptStructure?.rows ?? EMPTY_ROWS;
+  /**
+   * A live edit-and-resend run owns the tail of the conversation: the old
+   * branch after the edited row is hidden until the transcript follows the new
+   * branch. `editAnchor` is set for as long as that run (or a later run in the
+   * same session) is known to this window.
+   */
+  const editAnchor = useMemo(() => editAnchorForSession(runsState, activeSessionId), [runsState, activeSessionId]);
+  const runLiveRows = useSessionLiveRows(activeSessionId, viewRun?.runId ?? null, null);
+  const anchorLiveRows = useSessionLiveRows(activeSessionId, viewRun?.runId ?? null, editAnchor);
+  const baseRows = useMemo(
+    () => (editAnchor ? trimDescFromEdit(detailRows, editAnchor.editFrom, editAnchor.editFromAt) : detailRows),
+    [detailRows, editAnchor],
+  );
+  const editTrimmed = editAnchor !== null && baseRows.length !== detailRows.length;
+  const liveRows = editAnchor && editTrimmed ? anchorLiveRows : runLiveRows;
   // Which session the transcript on screen belongs to. `activeSessionRef` moves
   // as soon as the reader picks a conversation; the scroller keeps the old
   // rows until the new detail lands.
@@ -3211,22 +3465,27 @@ export default function App() {
   // turn_end fold. Once its transcript is open, fold the client-only notices
   // and release it, so the server dropping its snapshot cannot erase them.
   useEffect(() => {
-    if (!detail || detail.summary.id !== activeSessionId) return;
-    const transcript = new Set(detail.items.map((item) => item.id));
+    if (!sessionDetailRef.current || sessionDetailRef.current.summary.id !== activeSessionId) return;
+    const transcript = new Set((transcriptStructureRef.current?.rows ?? []).map((row) => row.id));
     for (const runId of runsState.order) {
-      const run = runsState.runs[runId];
-      if (!run || run.sessionId !== activeSessionId || !run.ended || run.error) continue;
+      const runMeta = runsState.runs[runId];
+      if (!runMeta || runMeta.sessionId !== activeSessionId || !runMeta.ended || runMeta.error) continue;
+      const run = clientStores.runs.getRun(runId);
+      if (!run) continue;
       if (!run.items.some((item) => isLocalRow(item))) continue;
       const last = lastServerRow(run.items);
       if (!last || !transcript.has(last.id)) continue;
-      sessionsData.keepRunNotices(activeSessionId, run.items);
+      keepRunNotices(activeSessionId, run.items);
       dispatch({ type: 'drop-run', runId });
     }
-  }, [activeSessionId, detail, runsState, sessionsData.keepRunNotices]);
+  }, [activeSessionId, detail, runsState, keepRunNotices, clientStores, dispatch]);
   // The run knows what the CLI reported live; the transcript knows what an
   // earlier read (or another app) recorded. Keep both: a finished task must
   // survive `turn_end`, and a stale terminal row must not hide a resumed run.
-  const sessionTasks = useMemo(() => mergeTasks(viewRun?.tasks, detail?.tasks), [viewRun?.tasks, detail?.tasks]);
+  const sessionTasks = useMemo(
+    () => mergeTasks(viewRun?.tasks, sessionDetailRef.current?.tasks),
+    [viewRun?.tasks, detail?.tasks],
+  );
   // The detail read says tasks came from a previous process because the
   // runtime could not be asked. A live run in this window is fresher than that
   // read, so its presence already clears the warning.
@@ -3260,13 +3519,15 @@ export default function App() {
     if (!activeSessionId || sessionSummary?.title) return null;
     // A native goal command is an optimistic bubble with no transcript row;
     // titling the session `/goal …` would survive only until the reload.
-    const first = viewRun?.items.find(
-      (item) =>
-        item.kind === 'user' && item.text.trim() && !isNativeGoalCommand(backends, capabilitiesBackend, item.text),
+    const first = runLiveRows.find(
+      (ref) =>
+        ref.desc.kind === 'user' &&
+        (ref.desc.text ?? '').trim() &&
+        !isNativeGoalCommand(backends, capabilitiesBackend, ref.desc.text ?? ''),
     );
-    if (first?.kind === 'user') return draftSessionTitle(first.text) || null;
+    if (first?.desc.text) return draftSessionTitle(first.desc.text) || null;
     return goal?.condition ? draftSessionTitle(goal.condition) || null : null;
-  }, [activeSessionId, sessionSummary?.title, viewRun, goal?.condition, backends, capabilitiesBackend]);
+  }, [activeSessionId, sessionSummary?.title, runLiveRows, goal?.condition, backends, capabilitiesBackend]);
 
   // Claude Code stores the permission mode on the session, so switching
   // conversations must show that conversation's mode rather than the one just
@@ -3279,7 +3540,7 @@ export default function App() {
   useLayoutEffect(() => {
     // The server remembers the last pick; a session that recorded no mode of
     // its own resolves to it, exactly as the CLI falls back to the settings.
-    const lastPicked = resolveLastPicked(sessionsData.preferences);
+    const lastPicked = resolveLastPicked(preferences);
     if (!activeSessionId) {
       // Until preferences arrive a fresh chat still falls back to `auto` rather
       // than inheriting the mode of the conversation we just left. A runtime
@@ -3293,8 +3554,8 @@ export default function App() {
       return;
     }
     const summary =
-      (sessionsData.detail?.summary.id === activeSessionId ? sessionsData.detail.summary : null) ??
-      sessionsData.sessions.find((session) => session.id === activeSessionId) ??
+      (sessionDetailRef.current?.summary.id === activeSessionId ? sessionDetailRef.current.summary : null) ??
+      findSession(activeSessionId) ??
       null;
     const live = activeRunForSession(runsState, activeSessionId);
     const recorded =
@@ -3325,9 +3586,9 @@ export default function App() {
   }, [
     activeSessionId,
     activeProjectPath,
-    sessionsData.preferences,
-    sessionsData.sessions,
-    sessionsData.detail,
+    preferences,
+    sessions,
+    sessionDetail,
     runsState,
     backends,
     draftBackend,
@@ -3375,7 +3636,7 @@ export default function App() {
   // conversation. A value the runtime no longer offers is not sent: the model
   // falls back to the account default, the effort to the model's declared
   // default, then to no explicit choice.
-  const remembered = resolveDraftSelection(sessionsData.preferences, capabilitiesBackend, models);
+  const remembered = resolveDraftSelection(preferences, capabilitiesBackend, models);
   const rememberedModel = remembered.model;
   const rememberedEffort = remembered.effort;
   const selectedModel = activeSessionId
@@ -3423,14 +3684,14 @@ export default function App() {
   // so that runtime's builtin is the only safe fallback.
   const defaultSystemPromptFor = useCallback(
     (backend: AgentBackend): string => {
-      const configured = sessionsData.preferences?.defaultSystemPromptIds?.[backend];
+      const configured = preferences?.defaultSystemPromptIds?.[backend];
       if (!configured) return builtinPromptId(backends, backend);
       if (builtinPromptChoices(backends, backend).some((choice) => choice.id === configured)) return configured;
       return systemPrompts?.prompts.some((prompt) => prompt.id === configured)
         ? configured
         : builtinPromptId(backends, backend);
     },
-    [backends, sessionsData.preferences, systemPrompts],
+    [backends, preferences, systemPrompts],
   );
 
   // Only an explicit pick is stored; otherwise the draft follows the account
@@ -3448,7 +3709,7 @@ export default function App() {
       ? draftSystemPromptPick
       : undefined;
   const defaultDraftSystemPromptId =
-    sessionsData.preferences && systemPrompts && backends ? defaultSystemPromptFor(draftBackend) : undefined;
+    preferences && systemPrompts && backends ? defaultSystemPromptFor(draftBackend) : undefined;
   const draftSystemPromptId = draftPromptPick ?? defaultDraftSystemPromptId;
 
   // A corrupted library cannot offer the configured user prompt, so the
@@ -3457,13 +3718,13 @@ export default function App() {
   const corruptPromptWarningShownRef = useRef(false);
   useEffect(() => {
     if (corruptPromptWarningShownRef.current) return;
-    if (activeSessionId || !sessionsData.preferences || !systemPrompts) return;
-    const configured = sessionsData.preferences.defaultSystemPromptIds?.['claude-code'];
+    if (activeSessionId || !preferences || !systemPrompts) return;
+    const configured = preferences.defaultSystemPromptIds?.['claude-code'];
     if (configured && !isBuiltinPromptId(backends, configured) && systemPrompts.corrupt) {
       corruptPromptWarningShownRef.current = true;
       setToast(t`提示词库已损坏，新会话已改用内置默认提示词`);
     }
-  }, [activeSessionId, backends, sessionsData.preferences, systemPrompts, setToast]);
+  }, [activeSessionId, backends, preferences, systemPrompts, setToast]);
 
   const selectedSystemPrompt: SessionPromptSummary | undefined = activeSessionId
     ? sessionSummary?.systemPrompt
@@ -3520,70 +3781,46 @@ export default function App() {
     });
   }, [activeSessionId, sessionEffortOverrides, sessionSummary?.preferredEffort]);
 
-  /**
-   * A live edit-and-resend run owns the tail of the conversation: the old
-   * branch after the edited row is hidden until the transcript follows the new
-   * branch. `editAnchor` is set for as long as that run (or a later run in the
-   * same session) is known to this window.
-   */
-  const editAnchor = useMemo(() => editAnchorForSession(runsState, activeSessionId), [runsState, activeSessionId]);
-
-  const items: Item[] = useMemo(() => {
-    const detailItems = detail?.items ?? [];
-    // A native goal condition has no transcript row, but it is still the
-    // prompt that opened the run's turn: the merge leads that turn with it
-    // instead of appending it below the output it started. Only the run's
-    // first prompt qualifies; a condition steered into a running turn is a
-    // mid-turn change and stays where it was sent.
-    const leadUserIds = (live: Item[]) => {
-      const opening = live[0];
+  // Descriptor-level merge: a native goal condition has no transcript row, but
+  // it is still the prompt that opened the run's turn: the merge leads that
+  // turn with it instead of appending it below the output it started. Only the
+  // run's first prompt qualifies; a condition steered into a running turn is a
+  // mid-turn change and stays where it was sent.
+  const mergedRows = useMemo(() => {
+    const leadUserIds = (live: typeof liveRows) => {
+      const opening = live[0]?.desc;
       if (opening?.kind !== 'user') return undefined;
       if (goalControlFor(backends, capabilitiesBackend) !== 'native') return undefined;
-      return isNativeGoalCommand(backends, capabilitiesBackend, opening.text) &&
-        !isNativeGoalControlCommand(backends, capabilitiesBackend, opening.text)
+      const text = opening.text ?? '';
+      return isNativeGoalCommand(backends, capabilitiesBackend, text) &&
+        !isNativeGoalControlCommand(backends, capabilitiesBackend, text)
         ? new Set([opening.id])
         : undefined;
     };
-    let merged: Item[];
-    if (!editAnchor)
-      merged = mergeItems(detailItems, viewRun?.items ?? [], { leadUserIds: leadUserIds(viewRun?.items ?? []) });
-    else {
-      const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
-      const trimmed = base !== detailItems;
-      const live = trimmed
-        ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
-        : (viewRun?.items ?? []);
-      // Same text, different row: during an anchor only the id distinguishes
-      // the replacement prompt from the one it replaced.
-      merged = mergeItems(base, live, { userDedupe: 'id', leadUserIds: leadUserIds(live) });
-    }
-    // A native goal *control* (`resume`/`clear`) is a runtime mutation with no
-    // transcript row and no message of its own, so it stays out of the live
-    // view. A condition is the prompt that started the goal: hide only its
-    // session title, never the bubble the run echoes.
-    if (goalControlFor(backends, capabilitiesBackend) !== 'native') return merged;
-    return merged.filter(
-      (item) => !(item.kind === 'user' && isNativeGoalControlCommand(backends, capabilitiesBackend, item.text)),
-    );
-  }, [detail, viewRun, editAnchor, runsState, activeSessionId, backends, capabilitiesBackend]);
+    if (!editAnchor) return mergeViewRows(detailRows, liveRows, { leadUserIds: leadUserIds(liveRows) });
+    // Same text, different row: during an anchor only the id distinguishes
+    // the replacement prompt from the one it replaced.
+    return mergeViewRows(baseRows, liveRows, { userDedupe: 'id', leadUserIds: leadUserIds(liveRows) });
+  }, [detailRows, baseRows, liveRows, editAnchor, backends, capabilitiesBackend]);
 
-  // The rows `items` still merges live must not be trimmed: `mergeItems` appends
+  // A native goal *control* (`resume`/`clear`) is a runtime mutation with no
+  // transcript row and no message of its own, so it stays out of the live
+  // view. A condition is the prompt that started the goal: hide only its
+  // session title, never the bubble the run echoes.
+  const rows = useMemo(() => {
+    if (goalControlFor(backends, capabilitiesBackend) !== 'native') return mergedRows;
+    return mergedRows.filter(
+      (row) =>
+        !(row.desc.kind === 'user' && isNativeGoalControlCommand(backends, capabilitiesBackend, row.desc.text ?? '')),
+    );
+  }, [mergedRows, backends, capabilitiesBackend]);
+
+  const questionTools = useMemo(() => viewRowQuestionTools(mergedRows), [mergedRows]);
+
+  // The rows `items` still merges live must not be trimmed: the merge appends
   // what the window lacks, so a cut live row would move to the end of its turn.
-  // Built on demand — a set per streamed event would cost more than the trim.
-  liveRowIdsRef.current = () => {
-    const detailItems = detail?.items ?? [];
-    let live: Item[];
-    if (!editAnchor) {
-      live = viewRun?.items ?? [];
-    } else {
-      const base = trimFromEdit(detailItems, editAnchor.editFrom, editAnchor.editFromAt);
-      live =
-        base !== detailItems
-          ? runItemsForSession(runsState, activeSessionId, editAnchor.runId, editAnchor.editFrom)
-          : (viewRun?.items ?? []);
-    }
-    return new Set(live.map((item) => item.id));
-  };
+  const liveIds = useMemo(() => new Set(liveRows.map((ref) => ref.desc.id)), [liveRows]);
+  liveRowIdsRef.current = () => liveIds;
 
   /**
    * Turn metadata by id. The transcript is authoritative once it has the row;
@@ -3592,10 +3829,15 @@ export default function App() {
    */
   const turnsById = useMemo(() => {
     const map = new Map<string, TurnInfo>();
-    for (const turn of detail?.turns ?? []) map.set(turn.id, turn);
-    const liveId = viewRun
-      ? [...viewRun.items].reverse().find((item) => item.kind === 'user' && item.turnId)?.turnId
-      : undefined;
+    for (const turn of sessionDetailRef.current?.turns ?? []) map.set(turn.id, turn);
+    let liveId: string | undefined;
+    for (let index = runLiveRows.length - 1; index >= 0; index -= 1) {
+      const desc = runLiveRows[index]?.desc;
+      if (desc?.kind === 'user' && desc.turnId) {
+        liveId = desc.turnId;
+        break;
+      }
+    }
     if (viewRun && liveId) {
       const known = map.get(liveId);
       // The turn's own start, never the run's: a message sent after the last
@@ -3619,7 +3861,7 @@ export default function App() {
       });
     }
     return map;
-  }, [detail, viewRun]);
+  }, [detail, viewRun, runLiveRows]);
   useLayoutEffect(() => {
     // A conversation the reader has already been in returns to where they
     // left it; one opened for the first time starts at its newest row. The
@@ -3668,11 +3910,23 @@ export default function App() {
   // Internal events are transcript bookkeeping, not conversation. They are
   // always delivered (the toggle is instant) and filtered out of the timeline
   // unless the reader asks for them.
-  const visibleItems = useMemo(
-    () => (displayPreferences.showInternalEvents ? items : items.filter((item) => item.kind !== 'internal')),
-    [items, displayPreferences.showInternalEvents],
+  const visibleRows = useMemo(
+    () => (displayPreferences.showInternalEvents ? rows : rows.filter((row) => row.desc.kind !== 'internal')),
+    [rows, displayPreferences.showInternalEvents],
   );
-  itemsRef.current = visibleItems;
+  // Tail/new-content bookkeeping only reads row identity, kind, turn and
+  // message ids; mapping descriptors keeps it independent of item content.
+  const contentRows = useMemo(
+    () =>
+      visibleRows.map((row) => ({
+        id: row.desc.id,
+        kind: row.desc.kind,
+        ...(row.desc.turnId ? { turnId: row.desc.turnId } : {}),
+        ...(row.desc.messageId ? { messageId: row.desc.messageId } : {}),
+      })),
+    [visibleRows],
+  );
+  itemsRef.current = contentRows;
   // Derive the new-row count from the anchor and the current list. A live row
   // becoming its transcript copy changes ids; an incrementing counter would
   // keep counting from a row that no longer exists. Restored sessions start
@@ -3683,17 +3937,9 @@ export default function App() {
       setNewContentCount(0);
       return;
     }
-    if (!newSinceRef.current) newSinceRef.current = tailAnchorOf(visibleItems);
-    setNewContentCount(countNewContent(visibleItems, newSinceRef.current));
-  }, [visibleItems]);
-
-  // Tool calls that own a subagent or a background task render as a status row
-  // in the timeline. Both lists are already loaded for the right panel, so the
-  // chat and the panel always describe the same object.
-  const activities = useMemo(
-    () => buildSessionActivities(visibleItems, subagents, sessionTasks),
-    [visibleItems, subagents, sessionTasks],
-  );
+    if (!newSinceRef.current) newSinceRef.current = tailAnchorOf(contentRows);
+    setNewContentCount(countNewContent(contentRows, newSinceRef.current));
+  }, [contentRows]);
 
   const openTurnReview = useCallback(
     (turnId: string, filePath?: string, agentId?: string) => {
@@ -3738,7 +3984,7 @@ export default function App() {
     [openRight, rightVisible],
   );
 
-  const renderEntries = useMemo(() => groupTurns(visibleItems, turnsById), [visibleItems, turnsById]);
+  const renderEntries = useMemo(() => groupRowTurns(visibleRows, turnsById), [visibleRows, turnsById]);
 
   // The user's next prompt tells a wrap-up card whether its question was
   // answered (and which option was chosen).
@@ -3748,13 +3994,13 @@ export default function App() {
     for (let index = renderEntries.length - 1; index >= 0; index -= 1) {
       if (next !== null) map.set(index, next);
       const entry = renderEntries[index];
-      if (entry?.kind === 'single' && entry.item.kind === 'user') next = entry.item.text;
+      if (entry?.kind === 'single' && entry.row.desc.kind === 'user') next = entry.row.desc.text ?? '';
     }
     return map;
   }, [renderEntries]);
 
   // A cancelled turn normally renders its own annotation inside TurnView. A
-  // turn stopped before any assistant row has no TurnView (groupTurns only
+  // turn stopped before any assistant row has no TurnView (groupRowTurns only
   // opens a turn once process exists), so annotate its last prompt row instead
   // and keep the stop visible.
   const cancelledPromptIds = useMemo(() => {
@@ -3762,9 +4008,10 @@ export default function App() {
       renderEntries.flatMap((entry) => (entry.kind === 'turn' && entry.turnId ? [entry.turnId] : [])),
     );
     const lastPrompt = new Map<string, string>();
-    for (const item of visibleItems) {
-      if (item.kind === 'user' && item.turnId && turnsById.get(item.turnId)?.aborted === true) {
-        lastPrompt.set(item.turnId, item.id);
+    for (const row of visibleRows) {
+      const desc = row.desc;
+      if (desc.kind === 'user' && desc.turnId && turnsById.get(desc.turnId)?.aborted === true) {
+        lastPrompt.set(desc.turnId, desc.id);
       }
     }
     const ids = new Set<string>();
@@ -3772,49 +4019,107 @@ export default function App() {
       if (!turnEntryIds.has(turnId)) ids.add(itemId);
     }
     return ids;
-  }, [renderEntries, visibleItems, turnsById]);
+  }, [renderEntries, visibleRows, turnsById]);
 
   // Bookkeeping rows between turns form one tight log instead of inheriting
   // the conversation's 17px gap between every pair.
   const renderRows = useMemo(() => {
-    type Row =
-      | { kind: 'entry'; key: string; entry: RenderEntry; index: number }
-      | { kind: 'internal'; key: string; items: Extract<Item, { kind: 'internal' }>[] };
     // A turn's key must survive an older page prepending rows to it; see
-    // `rowKey`. Duplicate turn ids fall back to the entry id.
+    // `rowRenderKey`. Duplicate turn ids fall back to the entry id.
     const turnCounts = new Map<string, number>();
     for (const entry of renderEntries) {
       if (entry.kind === 'turn' && entry.turnId) {
         turnCounts.set(entry.turnId, (turnCounts.get(entry.turnId) ?? 0) + 1);
       }
     }
-    const rows: Row[] = [];
+    const out: TranscriptContentRow[] = [];
     renderEntries.forEach((entry, index) => {
-      if (entry.kind === 'single' && entry.item.kind === 'internal') {
-        const last = rows[rows.length - 1];
+      if (entry.kind === 'single' && entry.row.desc.kind === 'internal') {
+        const last = out[out.length - 1];
         if (last?.kind === 'internal') {
-          last.items.push(entry.item);
+          last.rows.push(entry.row);
           return;
         }
-        rows.push({ kind: 'internal', key: entry.item.id, items: [entry.item] });
+        out.push({ kind: 'internal', key: entry.row.key, rows: [entry.row] });
         return;
       }
-      rows.push({
+      out.push({
         kind: 'entry',
-        key: rowKey(entry, turnCounts),
+        key: rowRenderKey(entry, turnCounts),
         entry,
         index,
       });
     });
-    return rows;
+    return out;
   }, [renderEntries]);
+
+  /** Row key of every transcript/run item id and turn id, for jumps and reveals. */
+  const rowKeyByItemId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of renderRows) {
+      if (row.kind === 'internal') {
+        for (const viewRow of row.rows) map.set(viewRow.desc.id, row.key);
+        continue;
+      }
+      const entry = row.entry;
+      if (entry.kind === 'single') {
+        map.set(entry.row.desc.id, row.key);
+        map.set(entry.row.key, row.key);
+        if (entry.row.detailId) map.set(entry.row.detailId, row.key);
+        if (entry.row.liveItemId) map.set(entry.row.liveItemId, row.key);
+        continue;
+      }
+      for (const part of entry.parts) {
+        const partRows = part.kind === 'items' ? part.rows : [part.row];
+        for (const viewRow of partRows) {
+          map.set(viewRow.desc.id, row.key);
+          map.set(viewRow.key, row.key);
+          if (viewRow.detailId) map.set(viewRow.detailId, row.key);
+          if (viewRow.liveItemId) map.set(viewRow.liveItemId, row.key);
+          if (viewRow.desc.messageId) map.set(viewRow.desc.messageId, row.key);
+        }
+      }
+    }
+    return map;
+  }, [renderRows]);
+
+  const turnKeyByTurnId = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const row of renderRows) {
+      if (row.kind !== 'entry' || row.entry.kind !== 'turn') continue;
+      const turnId = row.entry.turnId;
+      if (turnId && !map.has(turnId)) map.set(turnId, row.key);
+    }
+    return map;
+  }, [renderRows]);
+
+  // Plan handoff reads only the latest turn's plan rows: descriptors locate
+  // the candidates and the row subscription resolves their current content.
+  const latestTurnId = useMemo(() => {
+    for (let index = rows.length - 1; index >= 0; index -= 1) {
+      const turnId = rows[index]?.desc.turnId;
+      if (turnId) return turnId;
+    }
+    return null;
+  }, [rows]);
+  const planCandidateRows = useMemo(
+    () => rows.filter((row) => row.desc.kind === 'plan' && (latestTurnId === null || row.desc.turnId === latestTurnId)),
+    [rows, latestTurnId],
+  );
+  const planCandidateItems = useViewRowItems(planCandidateRows, questionTools);
+  const planHandoffTextOfSession = useMemo(() => {
+    const items = planCandidateItems.filter((item): item is Item => item !== undefined);
+    return items.length > 0 ? planHandoffText(items) : null;
+  }, [planCandidateItems]);
 
   const jumpToItem = useCallback(
     (itemId: string) => {
       const root = scrollRef.current;
       if (!root) return;
-      const item = items.find((entry) => entry.id === itemId);
-      if (!item) return;
+      const row = rows.find(
+        (candidate) => candidate.desc.id === itemId || candidate.detailId === itemId || candidate.liveItemId === itemId,
+      );
+      if (!row) return;
       // A rail click is the reader leaving the tail. The jump owns the
       // viewport until it settles: the stream must not pin the transcript back
       // underneath it, and a pending session landing must not either.
@@ -3827,7 +4132,7 @@ export default function App() {
       // A page fetched for the old reading position is stale, and its anchor
       // must not fight the jump corrections.
       releaseOlderAnchor();
-      sessionsData.discardOlder();
+      discardOlder();
       // A fill dropped by the jump must be allowed to start again once the
       // destination is reached and the window still lacks a buffer.
       autoOlderKeyRef.current = null;
@@ -3838,7 +4143,7 @@ export default function App() {
       // folds it), but a tick can name a row the loaded window no longer
       // renders (filtered internal rows, an edit window). The turn's own row is
       // the guaranteed fallback, so a tick always has somewhere to land.
-      const turnId = 'turnId' in item ? item.turnId : undefined;
+      const turnId = row.desc.turnId ?? undefined;
       const turnSelector = turnId ? `[data-turn-id="${CSS.escape(turnId)}"]` : null;
       const align = (behavior: ScrollBehavior): boolean => {
         let node = root.querySelector<HTMLElement>(selector);
@@ -3847,7 +4152,24 @@ export default function App() {
           node = root.querySelector<HTMLElement>(turnSelector);
           fellBack = node !== null;
         }
-        if (!node) return false;
+        if (!node) {
+          // Virtualized row not mounted yet: place it by measured/estimated
+          // offset; once it mounts the next pass corrects to the exact item.
+          if (!virtualActiveRef.current) return false;
+          const key = rowKeyByItemId.get(itemId) ?? (turnId ? turnKeyByTurnId.get(turnId) : undefined);
+          if (!key) return false;
+          const metrics = virtualMetricsRef.current!;
+          const offset = metrics.offsetOfKey(key);
+          if (offset === null) return false;
+          const list = listRef.current ?? root.querySelector<HTMLElement>('.message-list');
+          if (!list) return false;
+          virtualListTopRef.current =
+            list.getBoundingClientRect().top - root.getBoundingClientRect().top + root.scrollTop;
+          const target = virtualListTopRef.current + Math.max(0, offset - NAV_JUMP_TOP_OFFSET_PX);
+          if (behavior === 'smooth') writeViewport(root, target, 'smooth');
+          else if (Math.abs(target - root.scrollTop) > 1) writeViewport(root, target);
+          return true;
+        }
         // Park the prompt just below the viewport top instead of centring it:
         // the rail's "current" line is 40px down, so centring made every jump
         // highlight the previous question. A folded turn lands on its header.
@@ -3950,13 +4272,15 @@ export default function App() {
       });
     },
     [
-      items,
+      rows,
+      rowKeyByItemId,
+      turnKeyByTurnId,
       beginDestination,
       cancelDestination,
       endDestination,
       ownsDestination,
       releaseOlderAnchor,
-      sessionsData.discardOlder,
+      discardOlder,
       writeViewport,
     ],
   );
@@ -4003,15 +4327,35 @@ export default function App() {
   // counts: an older unanswered call (interrupted before its result landed)
   // must not borrow the current wait. TurnView further limits it to the live
   // turn; standalone rows limit it to the last rendered entry.
-  const pendingQuestionId = useMemo(
-    () => (externalWaiting ? lastOpenQuestionId(items) : null),
-    [externalWaiting, items],
+  const pendingQuestionRow = useMemo(
+    () => (externalWaiting ? lastOpenQuestionDesc(visibleRows) : null),
+    [externalWaiting, visibleRows],
   );
+  const pendingQuestionItem = useViewRowItem(pendingQuestionRow, questionTools);
+  const pendingQuestionId =
+    pendingQuestionItem?.kind === 'question' && isOpenQuestion(pendingQuestionItem) ? pendingQuestionItem.id : null;
   // A paused run is still the live turn: its header shows the waiting (or
   // cancelled/interrupted) state with the frozen activity, and resumes from
   // that value when the first model frame arrives.
   const frozen = useMemo(() => frozenTurnForRun(viewRun), [viewRun]);
   const turnLive = running || externalHeld;
+  // The rendered row of the turn in progress, and the turns the reader
+  // stopped. Find uses them to give unmounted turn rows the same fold default
+  // the mounted transcript uses.
+  const liveRowKey = useMemo(() => {
+    if (!turnLive) return null;
+    const lastIndex = renderEntries.length - 1;
+    if (lastIndex < 0) return null;
+    for (const row of renderRows) {
+      if (row.kind === 'entry' && row.index === lastIndex && row.entry.kind === 'turn') return row.key;
+    }
+    return null;
+  }, [turnLive, renderEntries, renderRows]);
+  const abortedTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const turn of turnsById.values()) if (turn.aborted) ids.add(turn.id);
+    return ids;
+  }, [turnsById]);
   // `sdk-ts` only says the Agent SDK started the writer; Hermit is one such
   // app among many, so anything we cannot name stays a generic external session.
   const externalLabel =
@@ -4032,6 +4376,256 @@ export default function App() {
   // that gap its own status line; once rows arrive the turn owns it.
   const lastRenderedEntry = renderEntries[renderEntries.length - 1];
   const showRunningIndicator = (running || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
+
+  const [virtualViewport, setVirtualViewport] = useState({ top: 0, height: 0 });
+  const [virtualTick, setVirtualTick] = useState(0);
+  const [pinnedSelection, setPinnedSelection] = useState<{ startKey: string; endKey: string } | null>(null);
+
+  const transcriptRows = useMemo<TranscriptRenderRow[]>(() => {
+    const out: TranscriptRenderRow[] = [];
+    // Read the meta through the ref: closing over the render's `detail` would
+    // keep every memoized child's old render scope (and its meta) alive.
+    const meta = sessionDetailRef.current;
+    if (!meta?.hasMoreBefore && meta?.historyTruncated) {
+      out.push({ kind: 'historyNotice', key: 'notice:history' });
+    }
+    if (activeSessionId && runsState.interrupted[activeSessionId]) {
+      out.push({ kind: 'interruptNotice', key: 'notice:interrupt' });
+    }
+    for (const row of renderRows) out.push(row);
+    if (showRunningIndicator) out.push({ kind: 'running', key: 'running' });
+    if (viewRun?.ended && !viewRun.aborted && viewRun.error) out.push({ kind: 'meta', key: 'meta' });
+    return out;
+  }, [detail, activeSessionId, runsState.interrupted, renderRows, showRunningIndicator, viewRun]);
+
+  // Client notices are rendered rows outside the view rows; find indexes them
+  // from the same list so mounted and unmounted counts agree.
+  const noticeRowKeys = useMemo(
+    () =>
+      transcriptRows.flatMap((row): TranscriptNoticeKey[] =>
+        row.kind === 'historyNotice' || row.kind === 'interruptNotice' ? [row.key] : [],
+      ),
+    [transcriptRows],
+  );
+
+  const virtualActive = transcriptRows.length > VIRTUALIZE_AFTER_ROWS;
+  virtualActiveRef.current = virtualActive;
+  const metrics = virtualMetricsRef.current!;
+  const listKeys = useMemo(() => transcriptRows.map((row) => row.key), [transcriptRows]);
+  metrics.setKeys(listKeys);
+
+  let pinnedRange: { start: number; end: number } | null = null;
+  if (pinnedSelection) {
+    const startIndex = metrics.indexOfKey(pinnedSelection.startKey);
+    const endIndex = metrics.indexOfKey(pinnedSelection.endKey);
+    if (startIndex >= 0 && endIndex >= 0) {
+      pinnedRange = { start: Math.min(startIndex, endIndex), end: Math.max(startIndex, endIndex) + 1 };
+    }
+  }
+  const virtualRange = virtualActive
+    ? metrics.range(virtualViewport.top, virtualViewport.height, VIRTUAL_OVERSCAN)
+    : null;
+  // Keep the viewport slice and a selected range as separate rendered blocks.
+  // Merging them into one slice would mount every row between a selection and
+  // a far-away viewport, defeating the window cap while the reader copies.
+  const virtualSegments: Array<{ start: number; end: number }> = [];
+  if (virtualRange) {
+    virtualSegments.push({ start: virtualRange.start, end: virtualRange.end });
+    if (pinnedRange) {
+      const start = Math.max(0, pinnedRange.start);
+      const end = Math.min(transcriptRows.length, pinnedRange.end);
+      if (end > start) virtualSegments.push({ start, end });
+    }
+    virtualSegments.sort((a, b) => a.start - b.start);
+    const merged: Array<{ start: number; end: number }> = [];
+    for (const segment of virtualSegments) {
+      const last = merged[merged.length - 1];
+      if (last && segment.start <= last.end) last.end = Math.max(last.end, segment.end);
+      else merged.push({ ...segment });
+    }
+    virtualSegments.splice(0, virtualSegments.length, ...merged);
+  } else if (transcriptRows.length > 0) {
+    virtualSegments.push({ start: 0, end: transcriptRows.length });
+  }
+  const segmentSignature = virtualSegments.map((segment) => `${segment.start}:${segment.end}`).join(',');
+  type TranscriptRenderItem =
+    | { kind: 'spacer'; key: string; height: number }
+    | { kind: 'row'; key: string; row: TranscriptRenderRow };
+  const renderItems: TranscriptRenderItem[] = [];
+  if (virtualActive) {
+    const gap = metrics.rowGap;
+    virtualSegments.forEach((segment, segmentIndex) => {
+      if (segmentIndex === 0) {
+        if (segment.start > 0) {
+          const height = Math.max(0, metrics.offsetOfIndex(segment.start) - gap);
+          renderItems.push({ kind: 'spacer', key: 'spacer:before', height });
+        }
+      } else {
+        const previousEnd = virtualSegments[segmentIndex - 1]!.end;
+        const height = Math.max(0, metrics.offsetOfIndex(segment.start) - metrics.offsetOfIndex(previousEnd) - gap);
+        renderItems.push({ kind: 'spacer', key: `spacer:${previousEnd}:${segment.start}`, height });
+      }
+      for (let index = segment.start; index < segment.end; index += 1) {
+        const row = transcriptRows[index];
+        if (row) renderItems.push({ kind: 'row', key: `row:${row.key}`, row });
+      }
+      if (segmentIndex === virtualSegments.length - 1 && segment.end < transcriptRows.length) {
+        const height = Math.max(0, metrics.totalHeight - metrics.offsetOfIndex(segment.end));
+        renderItems.push({ kind: 'spacer', key: 'spacer:after', height });
+      }
+    });
+  } else {
+    for (const row of transcriptRows) renderItems.push({ kind: 'row', key: `row:${row.key}`, row });
+  }
+
+  const syncVirtualViewport = useCallback(() => {
+    const element = scrollRef.current;
+    const list = listRef.current ?? element?.querySelector<HTMLElement>('.message-list') ?? null;
+    if (!element || !list) {
+      setVirtualViewport((prev) => (prev.top === 0 && prev.height === 0 ? prev : { top: 0, height: 0 }));
+      return;
+    }
+    const listTop = list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+    virtualListTopRef.current = listTop;
+    const top = Math.max(0, element.scrollTop - listTop);
+    const height = element.clientHeight;
+    setVirtualViewport((prev) =>
+      Math.abs(prev.top - top) < 0.5 && Math.abs(prev.height - height) < 0.5 ? prev : { top, height },
+    );
+  }, []);
+
+  const navRowTop = useCallback((rowKey: string): number | null => {
+    const offset = virtualMetricsRef.current!.offsetOfKey(rowKey);
+    if (offset === null) return null;
+    const list = listRef.current;
+    if (!list) return null;
+    return list.getBoundingClientRect().top + offset;
+  }, []);
+
+  const revealFindRow = useCallback(
+    (rowKey: string) => {
+      if (!virtualActiveRef.current) return;
+      const element = scrollRef.current;
+      if (!element) return;
+      const offset = virtualMetricsRef.current!.offsetOfKey(rowKey);
+      if (offset === null) return;
+      const list = listRef.current ?? element.querySelector<HTMLElement>('.message-list');
+      if (!list) return;
+      const listTop = list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+      virtualListTopRef.current = listTop;
+      const viewportHeight = element.clientHeight || window.innerHeight;
+      const targetLocal = Math.max(0, offset - Math.min(120, viewportHeight * 0.3));
+      const target = listTop + targetLocal;
+      if (Math.abs(target - element.scrollTop) > 1) {
+        writeViewport(element, target);
+        syncVirtualViewport();
+      }
+    },
+    [writeViewport, syncVirtualViewport],
+  );
+
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (list) {
+      const gap = Number.parseFloat(getComputedStyle(list).rowGap);
+      if (Number.isFinite(gap) && metrics.setGap(gap)) setVirtualTick((value) => value + 1);
+    }
+    syncVirtualViewport();
+  }, [
+    virtualActive,
+    listKeys,
+    activeSessionId,
+    loading,
+    loadingDetail,
+    mobileChatOpen,
+    transcriptVisible,
+    syncVirtualViewport,
+    metrics,
+  ]);
+
+  useLayoutEffect(() => {
+    if (!virtualActive) return;
+    const list = listRef.current;
+    if (!list) return;
+    const scroller = scrollRef.current;
+    const listTop =
+      list.getBoundingClientRect().top - (scroller?.getBoundingClientRect().top ?? 0) + (scroller?.scrollTop ?? 0);
+    virtualListTopRef.current = listTop;
+    const holdable =
+      scroller &&
+      !stickRef.current &&
+      !olderAnchorRef.current &&
+      !destinationRef.current &&
+      !restoreRef.current &&
+      !pendingBottomRef.current;
+    const anchor = holdable ? metrics.anchorAt(scroller.scrollTop - listTop) : null;
+    let changed = false;
+    for (const child of Array.from(list.children)) {
+      const element = child as HTMLElement;
+      const key = element.dataset.transcriptRow;
+      if (!key) continue;
+      if (metrics.measure(key, element.getBoundingClientRect().height)) changed = true;
+    }
+    if (!changed) return;
+    if (holdable && anchor && scroller) {
+      const targetLocal = metrics.scrollTopForAnchor(anchor);
+      if (targetLocal !== null) {
+        const target = targetLocal + listTop;
+        if (Math.abs(target - scroller.scrollTop) > 0.5) writeViewport(scroller, target);
+      }
+    }
+    setVirtualTick((value) => value + 1);
+    if (olderAnchorRef.current) compensateOlderAnchor();
+  }, [
+    virtualActive,
+    listKeys,
+    segmentSignature,
+    virtualTick,
+    virtualViewport.top,
+    virtualViewport.height,
+    activeSessionId,
+    loading,
+    loadingDetail,
+    mobileChatOpen,
+    transcriptVisible,
+    metrics,
+    writeViewport,
+    compensateOlderAnchor,
+  ]);
+
+  useEffect(() => {
+    const onSelection = () => {
+      const selection = window.getSelection();
+      const list = listRef.current;
+      if (!selection || selection.isCollapsed || selection.rangeCount === 0 || !list) {
+        setPinnedSelection((prev) => (prev ? null : prev));
+        return;
+      }
+      const keyOf = (node: Node | null): string | null => {
+        if (!node) return null;
+        const element = node.nodeType === 1 ? (node as Element) : node.parentElement;
+        const row = element?.closest<HTMLElement>('[data-transcript-row]');
+        if (!row || !list.contains(row)) return null;
+        return row.dataset.transcriptRow ?? null;
+      };
+      const startKey = keyOf(selection.anchorNode);
+      const endKey = keyOf(selection.focusNode);
+      if (!startKey || !endKey) {
+        setPinnedSelection((prev) => (prev ? null : prev));
+        return;
+      }
+      setPinnedSelection((prev) =>
+        prev && prev.startKey === startKey && prev.endKey === endKey ? prev : { startKey, endKey },
+      );
+    };
+    document.addEventListener('selectionchange', onSelection);
+    return () => document.removeEventListener('selectionchange', onSelection);
+  }, []);
+
+  useEffect(() => {
+    setPinnedSelection(null);
+  }, [activeSessionId, virtualActive]);
+
   const runningStartedAt = viewRun
     ? liveTurnStartedAt(viewRun.turnStartedAt)
     : (detail?.turns?.[detail.turns.length - 1]?.startedAt ?? null);
@@ -4041,9 +4635,9 @@ export default function App() {
     () =>
       pendingCountsForSessions(
         runsState,
-        sessionsData.sessions.map((session) => session.id),
+        sessionsRef.current.map((session) => session.id),
       ),
-    [runsState, sessionsData.sessions],
+    [runsState, sessions],
   );
 
   const queueSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
@@ -4063,14 +4657,14 @@ export default function App() {
   // run paused on background tasks is idle in the list, as in the CLI.
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const session of sessionsData.sessions) {
+    for (const session of sessionsRef.current) {
       if (session.running) ids.add(session.id);
     }
     for (const run of Object.values(runsState.runs)) {
       if (!run.ended && !run.paused && run.sessionId) ids.add(run.sessionId);
     }
     return ids;
-  }, [sessionsData.sessions, runsState.runs]);
+  }, [sessions, runsState.runs]);
 
   /**
    * The desktop shell throttles hidden windows by default. That turns a
@@ -4100,13 +4694,13 @@ export default function App() {
   const activitySections = useMemo(
     () =>
       buildActivitySections({
-        projects: sessionsData.projects,
-        sessions: sessionsData.sessions,
+        projects: projects,
+        sessions: sessionsRef.current,
         runningSessionIds,
         nowMs: serverNowMs(),
         timeZone: serverTimeZone(),
       }),
-    [sessionsData.projects, sessionsData.sessions, runningSessionIds],
+    [projects, sessions, runningSessionIds],
   );
 
   /**
@@ -4141,46 +4735,10 @@ export default function App() {
     return ids;
   }, [runningSessionIds, runsState.runs]);
 
-  // What each running session is doing, for the phone list's second line. The
-  // map is rebuilt from run state on every event; keep its identity when the
-  // texts are unchanged so list memoization is not defeated by a new Map.
-  const activityMapRef = useRef<Map<string, string> | null>(null);
-  const sessionActivity = useMemo(() => {
-    // Only runs this connection started keep streaming when the session moves
-    // to the background. A hello snapshot can carry older items for another
-    // window's run that this scoped socket will not update; letting those
-    // items name the step would permanently mask the server's activity frames
-    // (for example a later wait for user input). Fall through to the server's
-    // lightweight activity for every other run.
-    const next = sessionActivities(runsState, (run) => run.streaming === true);
-    // A session Hermit does not run has no live item stream in this window.
-    // The server derives its newest step from the transcript tail, and that
-    // is the best second line available — not the last message of the turn.
-    for (const session of sessionsData.sessions) {
-      if (next.has(session.id) || session.turnEnded) continue;
-      // A paused Hermit run has `running=false` but `held=true`; its server
-      // activity is still the current wait (background tasks or wake-up).
-      const live = session.running === true || (session.held === true && session.heldBy === 'hermit');
-      if (!live) continue;
-      const activity = session.activity;
-      if (!activity) continue;
-      const text = activityLabel(activity);
-      if (text) next.set(session.id, text);
-    }
-    const previous = activityMapRef.current;
-    if (previous && sameSessionActivities(previous, next)) return previous;
-    activityMapRef.current = next;
-    return next;
-  }, [runsState, sessionsData.sessions]);
-  // Steps that flash past would make the row unreadable; the dwell buffer
-  // keeps each one visible long enough to be seen, and drops the ones that
-  // only lasted a moment.
-  const displayedActivity = useDwelledActivity(sessionActivity);
-
   const projectName = useMemo(() => {
-    const project = projectForPath(sessionsData.projects, cwd);
+    const project = projectForPath(projects, cwd);
     return project?.name || baseName(cwd);
-  }, [sessionsData.projects, cwd]);
+  }, [projects, cwd]);
 
   // Which runtimes this machine can start, and whether each CLI is installed.
   // The picker only appears when there is a choice, so a single-runtime install
@@ -4237,16 +4795,16 @@ export default function App() {
   // and an explicit pick in this window always wins.
   useEffect(() => {
     if (draftBackendSeededRef.current || draftBackendPickedRef.current) return;
-    if (!sessionsData.preferences || !backends || backends.length === 0) return;
+    if (!preferences || !backends || backends.length === 0) return;
     if (activeSessionRef.current) return;
     draftBackendSeededRef.current = true;
-    const next = resolveDraftBackend(sessionsData.preferences, backends);
+    const next = resolveDraftBackend(preferences, backends);
     if (next === draftBackend) return;
     setDraftBackend(next);
     setDraftModel(undefined);
     setDraftEffort(undefined);
     setDraftSystemPromptPick(undefined);
-  }, [backends, draftBackend, sessionsData.preferences]);
+  }, [backends, draftBackend, preferences]);
 
   // A runtime goal outlives its run but not the window that watched its
   // events: the transcript only records the snapshots the runtime wrote into
@@ -4268,12 +4826,12 @@ export default function App() {
     if (runsState.helloSeq === helloSeqRef.current) return;
     helloSeqRef.current = runsState.helloSeq;
     if (!activeSessionRef.current) return;
-    void sessionsData.refreshDetail(undefined, true);
+    void refreshDetail(undefined, true);
     // The detail carries the transcript and task records, not the subagent
     // list. That list refreshes on SDK events, and every one of them was
     // missed while the socket was down.
     setSubagentVersion((value) => value + 1);
-  }, [runsState.helloSeq, sessionsData.refreshDetail]);
+  }, [runsState.helloSeq, refreshDetail]);
   useEffect(() => {
     if (!activeSessionId || goalControlFor(backends, capabilitiesBackend) !== 'native') return;
     const epoch = goalLiveEpochRef.current[activeSessionId] ?? 0;
@@ -4331,14 +4889,14 @@ export default function App() {
   useEffect(() => {
     // A partial scan omits rows it has not reached yet; treating those as gone
     // would rewrite the draft to another project before the user acts.
-    if (sessionsData.loading || sessionsData.indexBuilding) return;
+    if (loading || indexBuilding) return;
     // A project whose folder is gone can still be browsed for its history,
     // but it must not become the default for a new conversation.
     if (!activeProjectPath) {
       // With no conversation on screen the draft belongs where the last draft
       // started; a fresh window must not inherit whichever project sorts first.
       const remembered = activeSessionId ? null : loadNewChatProjectPath();
-      const target = resolveNewChatTarget(sessionsData.projects, remembered);
+      const target = resolveNewChatTarget(projects, remembered);
       if (!target.path) {
         setNewChatFallback(null);
         return;
@@ -4352,11 +4910,11 @@ export default function App() {
       }
       return;
     }
-    const project = projectForPath(sessionsData.projects, activeProjectPath);
+    const project = projectForPath(projects, activeProjectPath);
     if (!project) {
       // The remembered project disappeared from the list; move the draft to a
       // surviving one instead of opening it in a directory nothing describes.
-      const target = resolveNewChatTarget(sessionsData.projects, activeProjectPath);
+      const target = resolveNewChatTarget(projects, activeProjectPath);
       if (target.path === activeProjectPath) return;
       setActiveProjectPath(target.path || null);
       if (!activeSessionId) {
@@ -4375,16 +4933,16 @@ export default function App() {
       project.exists === false ||
       (activeProjectPath !== project.path && project.missingPaths?.includes(activeProjectPath));
     if (!unusable) return;
-    const target = resolveNewChatTarget(sessionsData.projects, activeProjectPath);
+    const target = resolveNewChatTarget(projects, activeProjectPath);
     if (target.path !== activeProjectPath) {
       setActiveProjectPath(target.path || null);
       setNewChatFallback(target.path ? (target.fallback ?? null) : null);
       if (target.path) saveNewChatProjectPath(target.path);
     }
-  }, [sessionsData.loading, sessionsData.indexBuilding, sessionsData.projects, activeProjectPath, activeSessionId]);
+  }, [loading, indexBuilding, projects, activeProjectPath, activeSessionId]);
 
   useEffect(() => {
-    const summary = detail?.summary;
+    const summary = sessionDetailRef.current?.summary;
     if (!summary) return;
     // A detail that arrives after the reader left its conversation must not
     // drag the current draft (or the next one) back to that cwd.
@@ -4395,20 +4953,20 @@ export default function App() {
   }, [detail?.summary.id, detail?.summary.permissionMode]);
 
   useEffect(() => {
-    const missing = sessionsData.missingSessionId;
+    const missing = missingSessionId;
     if (!missing) return;
     if (activeSessionRef.current !== missing) {
-      sessionsData.clearMissing();
+      clearMissing();
       return;
     }
     // A fresh session's jsonl is materialized lazily, after init. A 404 while
     // that run is alive is a write race, not a deleted session.
     const live = Object.values(runsRef.current.runs).some((run) => !run.ended && run.sessionId === missing);
     if (retryMissingDetail(missing, live)) {
-      sessionsData.clearMissing();
+      clearMissing();
       return;
     }
-    const known = sessionsData.sessions.some((session) => session.id === missing);
+    const known = sessionsRef.current.some((session) => session.id === missing);
     if (!known) {
       activeSessionRef.current = null;
       setActiveSessionId(null);
@@ -4417,19 +4975,19 @@ export default function App() {
     } else {
       setToast(t`会话暂时无法加载，请稍后重试`);
     }
-    sessionsData.clearMissing();
-  }, [sessionsData.missingSessionId, sessionsData.sessions, retryMissingDetail]);
+    clearMissing();
+  }, [missingSessionId, sessions, retryMissingDetail]);
 
   // Stop retrying once the transcript on screen is the session we were waiting
   // for, or after the user moved to another conversation.
   useEffect(() => {
     const retry = missingRetryRef.current;
     if (!retry.id) return;
-    const loaded = sessionsData.detail?.summary.id === retry.id;
+    const loaded = sessionDetailRef.current?.summary.id === retry.id;
     if (!loaded && retry.id === activeSessionId) return;
     if (retry.timer) window.clearTimeout(retry.timer);
     missingRetryRef.current = { id: '', attempt: 0, timer: null };
-  }, [activeSessionId, sessionsData.detail?.summary.id]);
+  }, [activeSessionId, sessionDetail?.summary.id]);
 
   useEffect(
     () => () => {
@@ -4447,17 +5005,17 @@ export default function App() {
   const invisibleIds = useMemo(
     () =>
       invisibleSessionIds(
-        sessionsData.sessions.map((session) => session.id),
+        sessionsRef.current.map((session) => session.id),
         sidebarSessionOrder.map((session) => session.id),
       ),
-    [sessionsData.sessions, sidebarSessionOrder],
+    [sessions, sidebarSessionOrder],
   );
   invisibleIdsRef.current = invisibleIds;
 
   // The server owns the mark; every window and device derives the same set.
   const unreadSessionIds = useMemo(
-    () => new Set(sessionsData.sessions.filter((session) => session.unreadAt).map((session) => session.id)),
-    [sessionsData.sessions],
+    () => new Set(sessionsRef.current.filter((session) => session.unreadAt).map((session) => session.id)),
+    [sessions],
   );
 
   // Attention = conversations waiting for an answer + conversations that
@@ -4466,14 +5024,14 @@ export default function App() {
   const attentionIds = useMemo(
     () =>
       attentionSessionIds({
-        sessions: sessionsData.sessions,
+        sessions: sessionsRef.current,
         unread: [...unreadSessionIds],
         pendingCounts,
         queuedCounts,
         running: runningSessionIds,
         invisible: invisibleIds,
       }),
-    [sessionsData.sessions, unreadSessionIds, pendingCounts, queuedCounts, runningSessionIds, invisibleIds],
+    [sessions, unreadSessionIds, pendingCounts, queuedCounts, runningSessionIds, invisibleIds],
   );
   const attentionCount = attentionIds.length;
 
@@ -4487,10 +5045,10 @@ export default function App() {
     // then would erase marks the user has not seen yet. A partial read-model
     // list is just as misleading: a session can be present before its project
     // is, so the sidebar drops it and it would look removed.
-    if (sessionsData.loading || sessionsData.indexBuilding) return;
-    if (sessionsData.projects.length === 0) return;
+    if (loading || indexBuilding) return;
+    if (projects.length === 0) return;
     if (invisibleIds.size === 0) return;
-    for (const session of sessionsData.sessions) {
+    for (const session of sessionsRef.current) {
       if (!session.unreadAt || !invisibleIds.has(session.id)) continue;
       const key = `${session.id}:${session.unreadAt}`;
       if (clearingInvisible.current.has(key)) continue;
@@ -4500,13 +5058,7 @@ export default function App() {
         () => clearingInvisible.current.delete(key),
       );
     }
-  }, [
-    invisibleIds,
-    sessionsData.sessions,
-    sessionsData.loading,
-    sessionsData.indexBuilding,
-    sessionsData.projects.length,
-  ]);
+  }, [invisibleIds, sessions, loading, indexBuilding, projects.length]);
 
   useEffect(() => {
     const title = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : viewRun ? t`新会话` : '');
@@ -4560,7 +5112,7 @@ export default function App() {
    * only refs, so a memoized handler keeps working from an older render.
    */
   const notificationContext = (sessionId: string | null) => {
-    const known = sessionId ? sessionsRef.current.find((session) => session.id === sessionId) : null;
+    const known = findSession(sessionId);
     const title = known?.title || (sessionId ? 'Hermit' : sessionTitleRef.current) || 'Hermit';
     const prefs = devicePrefsRef.current.values.notifications;
     const { hidden, away } = notificationGate({
@@ -4732,7 +5284,7 @@ export default function App() {
    */
   const restoreRejectedRun = useCallback(
     (runId: string, message: string, actions?: ToastContent['actions']) => {
-      const run = runsRef.current.runs[runId];
+      const run = clientStores.runs.getRun(runId);
       const sent = run?.items.find((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user');
       // The error can arrive after the user switched conversations; never paste
       // the rejected text into a different one.
@@ -4756,20 +5308,20 @@ export default function App() {
       }
       setToast({ message, ...(actions ? { actions } : {}) });
     },
-    [applyComposerText],
+    [applyComposerText, clientStores],
   );
 
   const repairPromptBinding = useCallback(
     async (sessionId: string) => {
       try {
         await api.clearSessionPromptBinding(sessionId);
-        await sessionsData.refreshList();
+        await refreshList();
         setToast(t`已清除损坏的提示词绑定，可以重新发送`);
       } catch (error) {
         setToast(error instanceof Error ? error.message : String(error));
       }
     },
-    [sessionsData.refreshList, setToast],
+    [refreshList, setToast],
   );
 
   const promptRepairActions = useCallback(
@@ -4870,6 +5422,43 @@ export default function App() {
     };
   }, [flushBlockDeltas]);
 
+  // Chunked full-state replacement for live runs after a slow-connection
+  // drop or reconnect. Assemblies are keyed by the client-minted resync id;
+  // the run mapping avoids requesting the same run twice.
+  const resyncAssemblies = useRef(new Map<string, { state: RunResyncAssembly; timer: number | null }>());
+  const resyncByRun = useRef(new Map<string, string>());
+  const serverSupportsResync = useRef(false);
+
+  const clearResync = useCallback((resyncId: string) => {
+    const entry = resyncAssemblies.current.get(resyncId);
+    if (!entry) return;
+    if (entry.timer !== null) window.clearTimeout(entry.timer);
+    resyncAssemblies.current.delete(resyncId);
+    const runId = entry.state.runId;
+    if (runId && resyncByRun.current.get(runId) === resyncId) resyncByRun.current.delete(runId);
+  }, []);
+
+  const requestRunResync = useCallback((runId: string) => {
+    if (!serverSupportsResync.current) return;
+    if (resyncByRun.current.has(runId)) return;
+    const resyncId = uid();
+    resyncByRun.current.set(runId, resyncId);
+    if (!sendRef.current({ type: 'run_resync', runId, resyncId })) {
+      resyncByRun.current.delete(runId);
+      return;
+    }
+    const state: RunResyncAssembly = { ...emptyRunResyncAssembly(), resyncId, runId };
+    const timer = window.setTimeout(() => {
+      const entry = resyncAssemblies.current.get(resyncId);
+      if (!entry) return;
+      entry.timer = null;
+      resyncAssemblies.current.delete(resyncId);
+      if (resyncByRun.current.get(runId) === resyncId) resyncByRun.current.delete(runId);
+      sendRef.current({ type: 'run_resync_cancel', resyncId });
+    }, RUN_RESYNC_TIMEOUT_MS + 1_000);
+    resyncAssemblies.current.set(resyncId, { state, timer });
+  }, []);
+
   /**
    * Wake the approval waiting on `exit_plan`. The server answers a success
    * with `session_mode` and a failure with a session-scoped error; either one
@@ -4903,19 +5492,53 @@ export default function App() {
         return;
       }
       flushBlockDeltas();
+      if (isRunResyncServerFrame(message)) {
+        const entry = resyncAssemblies.current.get(message.resyncId);
+        if (!entry) return;
+        const result = applyRunResyncFrame(entry.state, message);
+        if (!result.ok) {
+          const runId = result.state.runId ?? entry.state.runId;
+          clearResync(message.resyncId);
+          if (runId && resyncByRun.current.get(runId) === message.resyncId) resyncByRun.current.delete(runId);
+          if (message.type !== 'run_resync_error') {
+            sendRef.current({ type: 'run_resync_cancel', resyncId: message.resyncId });
+            console.warn('[ws] run resync rejected', result.code);
+          }
+          return;
+        }
+        if (result.state.status === 'committed' && result.payload) {
+          const runId = result.payload.run.runId;
+          clearResync(message.resyncId);
+          resyncByRun.current.delete(runId);
+          dispatch({ type: 'run-resync', payload: result.payload });
+          return;
+        }
+        entry.state = result.state;
+        return;
+      }
       if (message.type === 'run_snapshot') {
         dispatch({ type: 'run-snapshot', runs: message.runs });
+        if (serverSupportsResync.current) {
+          for (const run of message.runs) {
+            if (run.status !== 'idle') requestRunResync(run.runId);
+          }
+        }
         return;
       }
       if (message.type === 'hello') {
+        // A new socket starts with no resync in flight on the server; discard
+        // assemblies from the previous connection before requesting fresh ones.
+        for (const id of [...resyncAssemblies.current.keys()]) clearResync(id);
+        resyncByRun.current.clear();
+        serverSupportsResync.current = Array.isArray(message.capabilities) && message.capabilities.includes('resync');
         syncServerClock(message.serverTime, message.timeZone);
         dispatch({ type: 'hello', message });
-        sessionsData.observeServerHello(message.revision);
-        if (message.preferences) sessionsData.applyServerPreferences(message.preferences, 'hello');
+        observeServerHello(message.revision);
+        if (message.preferences) applyServerPreferences(message.preferences, 'hello');
         // Anything that changed while the socket was down (a phone paired,
         // left, or was revoked) is only known now.
         setDevicesRevision((value) => value + 1);
-        void sessionsData.refreshList();
+        void refreshList({ revision: message.revision });
         // Another window may have edited the prompt library while the socket
         // was down; the picker must show the current list.
         void refreshSystemPrompts();
@@ -4923,6 +5546,16 @@ export default function App() {
         // instead of reloading a transcript that is almost all unchanged. The
         // catch-up runs in the helloSeq effect below so its goal stamp reads
         // the new connection/epoch after this render commits.
+        if (serverSupportsResync.current) {
+          const activeSession = activeSessionRef.current;
+          for (const run of message.runs) {
+            if (run.status === 'idle') continue;
+            const local = runsRef.current.runs[run.runId]?.local === true;
+            if (local || (activeSession !== null && run.sessionId === activeSession)) {
+              requestRunResync(run.runId);
+            }
+          }
+        }
         const interrupted = message.interrupted ?? [];
         if (interrupted.some((entry) => entry.sessionId === activeSessionRef.current)) {
           setToast(t`上次生成因服务端重启中断`);
@@ -4930,7 +5563,7 @@ export default function App() {
         return;
       }
       if (message.type === 'preferences_changed') {
-        sessionsData.applyServerPreferences(message.preferences, 'external');
+        applyServerPreferences(message.preferences, 'external');
         return;
       }
       if (message.type === 'system_prompts_update') {
@@ -5021,7 +5654,7 @@ export default function App() {
       if (message.type === 'session_mode') {
         // The server owns the mode; patch the cached summary before the run
         // reducer so the composer effect never falls back to a stale value.
-        sessionsData.patchSessionLocal(message.sessionId, {
+        patchSessionLocal(message.sessionId, {
           permissionMode: message.permissionMode,
           planBaseMode: message.planBaseMode ?? null,
         });
@@ -5031,18 +5664,18 @@ export default function App() {
         return;
       }
       if (message.type === 'session_activity') {
-        sessionsData.applyServerActivity(message.sessionId, message.activity);
+        applyServerActivity(message.sessionId, message.activity);
         return;
       }
       if (message.type === 'sessions_changed') {
         setSessionsRevision((value) => value + 1);
-        sessionsData.sessionsChanged(message.ids, message.revision);
+        sessionsChanged(message.ids, message.revision);
         const active = activeSessionRef.current;
         // Empty ids mean the server saw an external write it cannot attribute
         // to one session (a terminal CLI): refresh whatever is open. Otherwise
         // only the listed sessions changed, and only the open one is displayed.
         if (active && (message.ids.length === 0 || message.ids.includes(active))) {
-          void sessionsData.refreshDetail(active);
+          void refreshDetail(active);
         }
         return;
       }
@@ -5056,7 +5689,7 @@ export default function App() {
           setDraftSystemPromptPick(undefined);
           setToast(t`当前会话已被删除`);
         }
-        sessionsData.removeSessionLocal(message.sessionId);
+        removeSessionLocal(message.sessionId);
         return;
       }
       if (message.type === 'side_started') {
@@ -5134,7 +5767,7 @@ export default function App() {
         // it into a notification. Invisible sessions are dropped outright.
         const sessionId = message.sessionId;
         if (invisibleIdsRef.current.has(sessionId)) return;
-        const known = sessionsRef.current.find((session) => session.id === sessionId);
+        const known = findSession(sessionId);
         const title = known?.title || 'Hermit';
         const prefs = devicePrefsRef.current.values.notifications;
         const { hidden, away } = notificationGate({
@@ -5227,7 +5860,7 @@ export default function App() {
             // refreshed before promoting.
             const promotedCwd = draft.cwd;
             void (async () => {
-              await sessionsData.refreshList();
+              await refreshList();
               if (activeSessionRef.current) return;
               promoteDraftSession(endedSessionId, promotedCwd);
             })();
@@ -5240,16 +5873,16 @@ export default function App() {
           // is loaded in full when the user switches to it anyway.
           const answered = message.runId ? answeredQuestionRunsRef.current.delete(message.runId) : false;
           window.setTimeout(() => {
-            sessionsData.sessionsChanged([endedSessionId]);
+            sessionsChanged([endedSessionId]);
             if (activeSessionRef.current === endedSessionId) {
-              const refresh = answered ? sessionsData.reloadDetail(endedSessionId) : sessionsData.refreshDetail();
+              const refresh = answered ? reloadDetail(endedSessionId) : refreshDetail();
               // Once the transcript carries the run's last row, the run has
               // nothing left to render; dropping it releases the turn's items
               // instead of keeping every turn of a long-lived window in memory.
               void refresh.then((next) => {
                 const runId = message.runId;
                 if (!runId || !next) return;
-                const run = runsRef.current.runs[runId];
+                const run = clientStores.runs.getRun(runId);
                 if (!run) return;
                 // A failed turn's reason lives only on the run (`TurnMeta`):
                 // the transcript has no error field. Keep the run; it is
@@ -5259,7 +5892,8 @@ export default function App() {
                 // row), so the gate is the last row the transcript writes.
                 const last = lastServerRow(run.items);
                 if (!last) return;
-                if (next.items.some((item) => item.id === last.id)) {
+                const nextRows = clientStores.transcript.getStructure()?.rows ?? [];
+                if (nextRows.some((row) => row.id === last.id)) {
                   // The transcript now carries this run's last row, so its turn
                   // ids are final: if the live turn is still missing, a harness
                   // failed to alias its runtime id and the turn rendered twice
@@ -5272,13 +5906,13 @@ export default function App() {
                       break;
                     }
                   }
-                  if (isDevBuild && liveTurnId && !next.items.some((item) => item.turnId === liveTurnId)) {
+                  if (isDevBuild && liveTurnId && !nextRows.some((row) => row.turnId === liveTurnId)) {
                     console.warn(`[turn-identity] ${endedSessionId} transcript is missing the live turn ${liveTurnId}`);
                   }
                   // Client-only notices have ids the server never writes; fold
                   // them into the window before the run that carries them goes
                   // away.
-                  sessionsData.keepRunNotices(endedSessionId, run.items);
+                  keepRunNotices(endedSessionId, run.items);
                   dispatch({ type: 'drop-run', runId });
                 }
               });
@@ -5383,17 +6017,19 @@ export default function App() {
       dispatch({ type: 'event', message });
     },
     [
-      sessionsData.refreshList,
-      sessionsData.sessionsChanged,
-      sessionsData.reloadDetail,
-      sessionsData.refreshDetail,
-      sessionsData.patchSessionLocal,
-      sessionsData.applyServerActivity,
-      sessionsData.removeSessionLocal,
-      sessionsData.applyServerPreferences,
+      refreshList,
+      sessionsChanged,
+      reloadDetail,
+      refreshDetail,
+      patchSessionLocal,
+      applyServerActivity,
+      removeSessionLocal,
+      applyServerPreferences,
       refreshSystemPrompts,
       promptRepairActions,
       flushBlockDeltas,
+      clearResync,
+      requestRunResync,
       settlePlanExit,
       capabilitiesBackend,
       applyComposerText,
@@ -5402,7 +6038,7 @@ export default function App() {
 
   // 4001 means the server rotated its token: stop retrying and ask for the new
   // one, instead of reconnecting forever with a token that will never work.
-  const socket = useSocket(handleServerMessage, () => sessionsData.setUnauthorized(true));
+  const socket = useSocket(handleServerMessage, () => setUnauthorized(true));
   sendRef.current = socket.send;
 
   // `/api/backends` may fail while the server is still starting, and the first
@@ -5492,10 +6128,17 @@ export default function App() {
         visible,
         sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
         viewingOnly: true,
+        capabilities: ['resync'],
       });
     };
     const onPageHide = () => {
-      socket.send({ type: 'client_state', visible: false, sessionId: null, viewingOnly: true });
+      socket.send({
+        type: 'client_state',
+        visible: false,
+        sessionId: null,
+        viewingOnly: true,
+        capabilities: ['resync'],
+      });
     };
     let blurTimer: number | undefined;
     const onBlur = () => {
@@ -5532,7 +6175,7 @@ export default function App() {
       // The transcript on screen belonging to this session is enough: a
       // background refresh (`loadingDetail`) must not keep the switch pin
       // alive, or it would override the reader's scroll for the whole run.
-      const settled = !activeSessionId || detail?.summary.id === activeSessionId;
+      const settled = !activeSessionId || sessionDetailRef.current?.summary.id === activeSessionId;
       if (settled) {
         pendingBottomRef.current = false;
         stickRef.current = true;
@@ -5541,7 +6184,8 @@ export default function App() {
     }
     if (stickRef.current) pinToBottom(element);
   }, [
-    items,
+    rows,
+    virtualTick,
     running,
     activeSessionId,
     viewRun?.runId,
@@ -5558,10 +6202,26 @@ export default function App() {
     const saved = restoreRef.current;
     const element = scrollRef.current;
     if (!saved || !element) return;
-    if (activeSessionId && detail?.summary.id !== activeSessionId) return;
-    if (items.length === 0) return;
+    if (activeSessionId && sessionDetailRef.current?.summary.id !== activeSessionId) return;
+    if (rows.length === 0) return;
     let frame = 0;
     let pass = 0;
+    const virtualTargetFor = (): number | null => {
+      if (!virtualActiveRef.current) return null;
+      const metrics = virtualMetricsRef.current!;
+      const kind = saved.anchorId.slice(0, 1);
+      const raw = saved.anchorId.slice(2);
+      const key =
+        kind === 't' ? turnKeyByTurnId.get(raw) : kind === 'i' || kind === 'm' ? rowKeyByItemId.get(raw) : undefined;
+      if (!key) return null;
+      const offset = metrics.offsetOfKey(key);
+      if (offset === null) return null;
+      const list = listRef.current ?? element.querySelector<HTMLElement>('.message-list');
+      if (!list) return null;
+      const listTop = list.getBoundingClientRect().top - element.getBoundingClientRect().top + element.scrollTop;
+      virtualListTopRef.current = listTop;
+      return Math.max(0, listTop + offset - saved.anchorOffset);
+    };
     const apply = () => {
       // Prefer the body row under the top edge: a turn container reports its
       // digest, which stays put while the body the reader sees moves.
@@ -5574,6 +6234,20 @@ export default function App() {
         // The row is back at its remembered offset; a layout change from here
         // on is measured against where the scrollport landed.
         rememberedTopRef.current = element.scrollTop;
+      } else if (virtualTargetFor() !== null) {
+        const target = virtualTargetFor()!;
+        if (Math.abs(target - element.scrollTop) > 1) writeViewport(element, target);
+        rememberedTopRef.current = element.scrollTop;
+        lastScrollTopRef.current = element.scrollTop;
+        ackTopRef.current = element.scrollTop;
+        pass += 1;
+        if (pass < 6 && restoreRef.current === saved) {
+          frame = requestAnimationFrame(apply);
+        } else if (restoreRef.current === saved) {
+          restoreRef.current = null;
+          if (nearOlderEdge(viewportMetrics(element))) requestOlder();
+        }
+        return;
       } else if (pass < 5) {
         // Rows can mount a frame after the detail lands; give the anchor room
         // to appear before deciding it is gone.
@@ -5617,7 +6291,9 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [
     activeSessionId,
-    items,
+    rows,
+    rowKeyByItemId,
+    turnKeyByTurnId,
     detail?.summary.id,
     requestOlder,
     mobileChatOpen,
@@ -5634,13 +6310,13 @@ export default function App() {
   // resize observer below and re-arm the same anchor.
   useLayoutEffect(() => {
     compensateOlderAnchor();
-  }, [items, compensateOlderAnchor]);
+  }, [rows, windowEpoch, virtualTick, compensateOlderAnchor]);
 
   // A window replaced wholesale (tail reload, full load, branch switch) has
   // nothing in common with the anchor captured from the old one.
   useEffect(() => {
     releaseOlderAnchor();
-  }, [sessionsData.windowEpoch, releaseOlderAnchor]);
+  }, [windowEpoch, releaseOlderAnchor]);
 
   /**
    * Apply a fetched page as soon as the scroller is free to take it.
@@ -5651,7 +6327,7 @@ export default function App() {
    * prepend during wheel or inertia does not move what the reader is reading.
    */
   useEffect(() => {
-    const pending = sessionsData.pendingOlder;
+    const pending = pendingOlder;
     if (!pending) return;
     let timer: number | null = null;
     const attempt = (): boolean => {
@@ -5659,7 +6335,7 @@ export default function App() {
       // page belongs to a window that no longer exists, and the retry loop
       // below would otherwise keep polling it until the session changes.
       if (activeSessionRef.current && !sessionDetailRef.current) {
-        sessionsData.discardOlder();
+        discardOlder();
         releaseOlderAnchor();
         return true;
       }
@@ -5671,7 +6347,7 @@ export default function App() {
       if (destinationRef.current) return false;
       const scroller = scrollRef.current;
       if (!scroller) {
-        sessionsData.discardOlder();
+        discardOlder();
         releaseOlderAnchor();
         return true;
       }
@@ -5688,7 +6364,7 @@ export default function App() {
         // The reader came back to the newest row; the page they asked for
         // while higher up is no longer wanted. A short-page fill is still
         // applied: it is what makes the window scrollable in the first place.
-        sessionsData.discardOlder();
+        discardOlder();
         releaseOlderAnchor();
         return true;
       }
@@ -5706,7 +6382,7 @@ export default function App() {
     return () => {
       if (timer !== null) window.clearInterval(timer);
     };
-  }, [sessionsData.pendingOlder, sessionsData.discardOlder, commitOlder, releaseOlderAnchor]);
+  }, [pendingOlder, discardOlder, commitOlder, releaseOlderAnchor]);
 
   // A short page (or a tall window) leaves nothing to scroll, so the scroll
   // handler above can never ask for the rows above it. Keep filling until the
@@ -5718,17 +6394,17 @@ export default function App() {
     // bottom. Wait for layout to settle, then re-check every guard.
     const timer = window.setTimeout(() => {
       const element = scrollRef.current;
-      if (!element || !activeSessionId || items.length === 0) return;
-      if (detail?.summary.id !== activeSessionId || !detail.hasMoreBefore) return;
+      if (!element || !activeSessionId || rows.length === 0) return;
+      if (sessionDetailRef.current?.summary.id !== activeSessionId || !sessionDetailRef.current.hasMoreBefore) return;
       // The transcript is not on screen yet; an empty measurement here says
       // nothing about whether the loaded page is short.
-      if (sessionsData.loading) return;
-      if (sessionsData.loadingDetail) return;
-      if (sessionsData.loadingOlder || restoreRef.current || pendingBottomRef.current) return;
+      if (loading) return;
+      if (loadingDetail) return;
+      if (loadingOlder || restoreRef.current || pendingBottomRef.current) return;
       if (element.scrollHeight > element.clientHeight + 240) return;
       // Keyed so a failed request is not retried in a tight loop; a new page or
       // a refreshed cursor starts a new attempt.
-      const key = `${activeSessionId}:${detail.before ?? ''}:${items.length}`;
+      const key = `${activeSessionId}:${sessionDetailRef.current.before ?? ''}:${rows.length}`;
       if (autoOlderKeyRef.current === key) return;
       autoOlderKeyRef.current = key;
       requestOlder('auto');
@@ -5736,13 +6412,13 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     activeSessionId,
-    items.length,
+    rows.length,
     detail?.summary.id,
     detail?.hasMoreBefore,
     detail?.before,
-    sessionsData.loading,
-    sessionsData.loadingDetail,
-    sessionsData.loadingOlder,
+    loading,
+    loadingDetail,
+    loadingOlder,
     requestOlder,
     mobileChatOpen,
   ]);
@@ -5756,10 +6432,11 @@ export default function App() {
    * soon as the buffer is deep enough or the transcript reaches its start.
    */
   useEffect(() => {
-    if (!activeSessionId || !detail || detail.summary.id !== activeSessionId) return;
-    if (!detail.hasMoreBefore || items.length === 0) return;
-    if (sessionsData.loading || sessionsData.loadingDetail) return;
-    if (sessionsData.loadingOlder || sessionsData.pendingOlder) return;
+    if (!activeSessionId || !sessionDetailRef.current || sessionDetailRef.current.summary.id !== activeSessionId)
+      return;
+    if (!sessionDetailRef.current.hasMoreBefore || rows.length === 0) return;
+    if (loading || loadingDetail) return;
+    if (loadingOlder || pendingOlder) return;
     if (restoreRef.current || pendingBottomRef.current) return;
     if (touchActiveRef.current || scrollbarDragRef.current) return;
     // A reader still following the tail has no history to fill ahead of them;
@@ -5774,27 +6451,22 @@ export default function App() {
     if (!nearOlderEdge(metrics)) return;
     // Keyed so a failed request is not retried in a loop; a new page or cursor
     // starts a new attempt, and a reader gesture asks directly.
-    const key = `${activeSessionId}:${detail.before ?? ''}:${items.length}`;
+    const key = `${activeSessionId}:${sessionDetailRef.current.before ?? ''}:${rows.length}`;
     if (olderFillKeyRef.current === key) return;
     olderFillKeyRef.current = key;
     requestOlder();
   }, [
     activeSessionId,
-    items.length,
+    rows.length,
     detail?.summary.id,
     detail?.hasMoreBefore,
     detail?.before,
-    sessionsData.loading,
-    sessionsData.loadingDetail,
-    sessionsData.loadingOlder,
-    sessionsData.pendingOlder,
+    loading,
+    loadingDetail,
+    loadingOlder,
+    pendingOlder,
     requestOlder,
   ]);
-
-  useEffect(() => {
-    if (!socket.connected) return;
-    void sessionsData.refreshList();
-  }, [socket.connected]);
 
   // On a phone the keyboard shrinks the shell rather than overlaying it (see
   // utils/viewport.ts). A transcript that was pinned to the bottom has to stay
@@ -5859,6 +6531,7 @@ export default function App() {
       // Content arriving and size changes (a phone keyboard) can settle the
       // fade state without a scroll event.
       syncFades();
+      syncVirtualViewport();
     });
     observer.observe(list);
     observer.observe(element);
@@ -5866,14 +6539,15 @@ export default function App() {
   }, [
     activeSessionId,
     viewRun?.runId,
-    items.length === 0,
-    // The first render can show the loading hint while cached items are
-    // already non-empty, so `items.length === 0` alone does not change when
+    rows.length === 0,
+    // The first render can show the loading hint while cached rows are
+    // already non-empty, so `rows.length === 0` alone does not change when
     // `.message-list` finally mounts. Re-run once loading settles.
-    sessionsData.loading,
+    loading,
     pinToBottom,
     compensateOlderAnchor,
     holdReadingPosition,
+    syncVirtualViewport,
     mobileChatOpen,
     transcriptVisible,
   ]);
@@ -5992,7 +6666,7 @@ export default function App() {
     if (id === activeSessionRef.current && viewRef.current === 'chat' && (!isMobile || mobileChatOpen)) {
       return;
     }
-    const known = sessionsRef.current.find((session) => session.id === id);
+    const known = findSession(id);
     if (known) {
       selectSession(known);
       return;
@@ -6028,21 +6702,33 @@ export default function App() {
     desktopBridge?.reportSession(activeSessionId, view);
   }, [activeSessionId, view]);
 
-  /** Briefly mark the row a search result opened. */
+  /** Briefly mark the row a search result opened; retries until a virtual row mounts. */
   const flashItem = useCallback((itemId: string) => {
-    const node =
-      document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(itemId)}"]`) ??
-      document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(itemId)}"]`);
-    if (!node) return;
-    if (flashTimerRef.current) window.clearTimeout(flashTimerRef.current);
-    node.classList.remove('search-flash');
-    // Restart the animation when the same row is opened twice.
-    void node.offsetWidth;
-    node.classList.add('search-flash');
-    flashTimerRef.current = window.setTimeout(() => {
-      node.classList.remove('search-flash');
+    if (flashTimerRef.current) {
+      window.clearTimeout(flashTimerRef.current);
       flashTimerRef.current = null;
-    }, 1_700);
+    }
+    let tries = 0;
+    const attempt = () => {
+      const node =
+        document.querySelector<HTMLElement>(`[data-item-id="${CSS.escape(itemId)}"]`) ??
+        document.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(itemId)}"]`);
+      if (!node) {
+        if (tries >= 30) return;
+        tries += 1;
+        flashTimerRef.current = window.setTimeout(attempt, 50);
+        return;
+      }
+      node.classList.remove('search-flash');
+      // Restart the animation when the same row is opened twice.
+      void node.offsetWidth;
+      node.classList.add('search-flash');
+      flashTimerRef.current = window.setTimeout(() => {
+        node.classList.remove('search-flash');
+        flashTimerRef.current = null;
+      }, 1_700);
+    };
+    attempt();
   }, []);
 
   useEffect(
@@ -6081,13 +6767,16 @@ export default function App() {
     window.history.back();
   }, []);
 
+  const hasRowItem = (itemId: string) =>
+    rows.some((row) => row.desc.id === itemId || row.detailId === itemId || row.liveItemId === itemId);
+
   const openSearchHit = (sessionId: string, itemId: string | null) => {
     const navigate = () => {
       // The fast path only exists while the transcript is mounted. From
       // settings/costs the chat pane (and scrollRef) is gone, so the normal
       // open path must switch back to the chat view first.
       const sameSession = transcriptVisible && sessionId === activeSessionRef.current;
-      if (itemId && sameSession && items.some((item) => item.id === itemId)) {
+      if (itemId && sameSession && hasRowItem(itemId)) {
         jumpToItem(itemId);
         flashItem(itemId);
         return;
@@ -6116,14 +6805,18 @@ export default function App() {
     if (!pending) return;
     if (!transcriptVisible) return;
     if (activeSessionId !== pending.sessionId) return;
-    if (sessionsData.detail?.summary.id !== pending.sessionId) return;
-    if (!items.some((item) => item.id === pending.itemId)) {
+    if (sessionDetailRef.current?.summary.id !== pending.sessionId) return;
+    if (
+      !rows.some(
+        (row) => row.desc.id === pending.itemId || row.detailId === pending.itemId || row.liveItemId === pending.itemId,
+      )
+    ) {
       // The hit lives above the loaded page. A jump is an explicit request for
       // one exact row, so load the whole transcript rather than paging up one
       // screen at a time; scrolling never takes this path.
-      if (sessionsData.detail.hasMoreBefore && searchJumpFullRef.current !== pending.itemId) {
+      if (sessionDetailRef.current.hasMoreBefore && searchJumpFullRef.current !== pending.itemId) {
         searchJumpFullRef.current = pending.itemId;
-        void sessionsData.loadFull(pending.sessionId);
+        void loadFull(pending.sessionId);
       }
       return;
     }
@@ -6137,7 +6830,7 @@ export default function App() {
       flashItem(pending.itemId);
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [activeSessionId, items, sessionsData.detail, jumpToItem, flashItem, transcriptVisible]);
+  }, [activeSessionId, rows, sessionDetail, jumpToItem, flashItem, transcriptVisible]);
 
   // The find bar belongs to one conversation; carrying its query and
   // highlights into another one would be wrong.
@@ -6195,12 +6888,12 @@ export default function App() {
     if (document.visibilityState === 'hidden') return;
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
     if (manualUnreadRef.current.has(activeSessionId)) return;
-    const summary = sessionsData.sessions.find((session) => session.id === activeSessionId);
+    const summary = findSession(activeSessionId);
     if (!summary?.unreadAt) return;
     if (readAttemptedRef.current.get(activeSessionId) === summary.unreadAt) return;
     readAttemptedRef.current.set(activeSessionId, summary.unreadAt);
     void markSessionRead(activeSessionId);
-  }, [activeSessionId, transcriptVisible, sessionsData.sessions, markSessionRead]);
+  }, [activeSessionId, transcriptVisible, sessions, markSessionRead]);
 
   // Coming back to the window is reading the conversation that was already
   // open; without this the badge would survive until the user switched away.
@@ -6231,13 +6924,13 @@ export default function App() {
     if (!transcriptVisible || !activeSessionId) return;
     if (document.visibilityState === 'hidden') return;
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
-    const summary = sessionsData.sessions.find((session) => session.id === activeSessionId);
+    const summary = findSession(activeSessionId);
     if (!summary?.waitingEpisode || summary.waitingAcked) return;
     if (waitingAckAttemptedRef.current.get(activeSessionId) === summary.waitingEpisode) {
       return;
     }
     void acknowledgeExternalWaiting(activeSessionId, summary.waitingEpisode);
-  }, [activeSessionId, transcriptVisible, sessionsData.sessions, acknowledgeExternalWaiting]);
+  }, [activeSessionId, transcriptVisible, sessions, acknowledgeExternalWaiting]);
 
   // Coming back to the window reads the waiting prompt that was already open.
   // This is separate from the unread listener: a manual "mark unread" is the
@@ -6247,7 +6940,7 @@ export default function App() {
       if (!transcriptVisibleRef.current || document.visibilityState === 'hidden') return;
       const id = activeSessionRef.current;
       if (!id) return;
-      const summary = sessionsSnapshotRef.current.find((session) => session.id === id);
+      const summary = findSession(id);
       if (!summary?.waitingEpisode || summary.waitingAcked) return;
       if (waitingAckAttemptedRef.current.get(id) === summary.waitingEpisode) return;
       void acknowledgeExternalWaiting(id, summary.waitingEpisode);
@@ -6284,9 +6977,9 @@ export default function App() {
     // A new draft starts from the account's remembered runtime; one already
     // open keeps what the user picked in it. The model and effort are read
     // from account memory while they stay undefined.
-    const memoryReady = Boolean(sessionsData.preferences) && Boolean(backends && backends.length > 0);
+    const memoryReady = Boolean(preferences) && Boolean(backends && backends.length > 0);
     const nextBackend =
-      !wasDraft && memoryReady && backends ? resolveDraftBackend(sessionsData.preferences, backends) : draftBackend;
+      !wasDraft && memoryReady && backends ? resolveDraftBackend(preferences, backends) : draftBackend;
     if (!wasDraft) {
       setDraftBackend(nextBackend);
       setDraftModel(undefined);
@@ -6369,7 +7062,7 @@ export default function App() {
       });
       return;
     }
-    const known = sessionsRef.current.find((session) => session.id === state.sessionId);
+    const known = findSession(state.sessionId);
     if (known) {
       applySession(known);
       return;
@@ -6533,7 +7226,7 @@ export default function App() {
         return;
       }
       if (isMobile) setMobileChatOpen(true);
-      const session = sessionsRef.current.find((item) => item.id === id);
+      const session = findSession(id);
       if (session) {
         applySession(session);
         if (!isMobile) reconcileNavigation('chat', { sessionId: id });
@@ -6627,7 +7320,7 @@ export default function App() {
     try {
       const project = await api.addProject(projectPath);
       setPickerOpen(false);
-      await sessionsData.refreshList();
+      await refreshList();
       newChat(project.path);
     } catch (error) {
       setToast(error instanceof Error ? error.message : String(error));
@@ -6655,7 +7348,7 @@ export default function App() {
   const renameProject = async (project: ProjectInfo, name: string) => {
     try {
       await api.renameProject(project.id, name);
-      await sessionsData.refreshList();
+      await refreshList();
     } catch (error) {
       setToast(error instanceof Error ? error.message : String(error));
     }
@@ -6674,10 +7367,10 @@ export default function App() {
     clearSidebarUndo();
     try {
       const result = await api.pinSession(session.id, !session.pinnedAt);
-      sessionsData.updateSessionLocal(result.session);
+      updateSessionLocal(result.session);
       // The server owns the rank cleanup in both directions; applying its
       // snapshot keeps this window and every other one on the same table.
-      sessionsData.applyServerPreferences(result.preferences, 'command');
+      applyServerPreferences(result.preferences, 'command');
     } catch (error) {
       setToast(error instanceof Error ? error.message : String(error));
     }
@@ -6690,7 +7383,7 @@ export default function App() {
     else manualUnreadRef.current.delete(session.id);
     try {
       const result = await api.setSessionUnread(session.id, unread);
-      sessionsData.updateSessionLocal(result.session);
+      updateSessionLocal(result.session);
     } catch (error) {
       if (unread) manualUnreadRef.current.delete(session.id);
       setToast(error instanceof Error ? error.message : String(error));
@@ -6819,7 +7512,7 @@ export default function App() {
     async (session: SessionSummary, archived: boolean): Promise<void> => {
       try {
         const result = await api.archiveSession(session.id, archived);
-        sessionsData.updateSessionLocal(result.session);
+        updateSessionLocal(result.session);
         if (archived) {
           setToast({
             // The verbs stay in the sentence: this is a status line, not a dialog.
@@ -6854,19 +7547,19 @@ export default function App() {
         setToast(error instanceof Error ? error.message : String(error));
       }
     },
-    [openArchivedSettings, sessionsData.updateSessionLocal, setToast],
+    [openArchivedSettings, updateSessionLocal, setToast],
   );
 
   const toggleArchive = (session: SessionSummary) => void setSessionArchived(session, !session.archivedAt);
 
   const renameSession = async (session: SessionSummary, title: string) => {
     const previous = session.title;
-    sessionsData.updateSessionLocal({ ...session, title });
+    updateSessionLocal({ ...session, title });
     try {
       const result = await api.renameSession(session.id, title);
-      sessionsData.updateSessionLocal({ ...session, title: result.title });
+      updateSessionLocal({ ...session, title: result.title });
     } catch (error) {
-      sessionsData.updateSessionLocal({ ...session, title: previous });
+      updateSessionLocal({ ...session, title: previous });
       setToast(error instanceof Error ? error.message : String(error));
     }
   };
@@ -6973,7 +7666,7 @@ export default function App() {
           ...(options.title ? { title: options.title } : {}),
           ...(options.upToMessageId ? { upToMessageId: options.upToMessageId } : {}),
         });
-        await sessionsData.refreshList();
+        await refreshList();
         // Switching to the fork clears the composer, and the draft write is
         // debounced: keep the last keystrokes before they are canceled.
         persistComposerDraft();
@@ -7002,7 +7695,7 @@ export default function App() {
         });
       }
     },
-    [promptRepairActions, sessionsData.refreshList, persistComposerDraft],
+    [promptRepairActions, refreshList, persistComposerDraft],
   );
 
   const forkSession = (session: SessionSummary, title?: string) => runFork(session.id, title ? { title } : {});
@@ -7027,7 +7720,7 @@ export default function App() {
   forkRef.current = (title) => {
     const id = activeSessionRef.current;
     if (!id) return;
-    const session = sessionsData.sessions.find((entry) => entry.id === id) ?? sessionsData.detail?.summary;
+    const session = findSession(id) ?? sessionDetailRef.current?.summary;
     if (session) void forkSession(session, title);
   };
 
@@ -7040,8 +7733,8 @@ export default function App() {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
       const result = await api.deleteSession(target.id, force);
-      sessionsData.removeSessionLocal(target.id);
-      sessionsData.applyServerPreferences(result.preferences, 'command');
+      removeSessionLocal(target.id);
+      applyServerPreferences(result.preferences, 'command');
       clearComposerDraft(target.id);
       syncDraftPresence(target.id);
       for (const terminalId of forgetSessionTabs(target.id)) {
@@ -7055,7 +7748,7 @@ export default function App() {
       }
       setConfirm(null);
       setToast({ message: t`会话已删除`, icon: <TrashIcon size={15} /> });
-      void sessionsData.refreshList();
+      void refreshList();
     } catch (error) {
       if (error instanceof ApiError && error.status === 409) {
         setToast(t`运行中的会话需要先停止，请再确认一次`);
@@ -7090,7 +7783,7 @@ export default function App() {
         setDraftSystemPromptPick(undefined);
       }
       setConfirm(null);
-      await sessionsData.refreshList();
+      await refreshList();
     } catch (error) {
       setToast(error instanceof Error ? error.message : String(error));
     } finally {
@@ -7195,13 +7888,13 @@ export default function App() {
     const ids = pendingSessions(runsState);
     if (ids.length === 0) return false;
     const targetId = ids.find((id) => id !== activeSessionRef.current) ?? ids[0];
-    const session = sessionsData.sessions.find((item) => item.id === targetId);
+    const session = findSession(targetId);
     if (session) {
       selectSession(session);
       return true;
     }
-    void sessionsData.refreshList().then(async () => {
-      const next = sessionsData.sessions.find((item) => item.id === targetId);
+    void refreshList().then(async () => {
+      const next = findSession(targetId);
       if (next) selectSession(next);
       else setToast(t`待处理会话尚未出现在列表中，稍后再试`);
     });
@@ -7366,15 +8059,15 @@ export default function App() {
 
   /** Pin the runtimes the header keeps at hand; the account holds at most two. */
   const togglePinnedBackend = (backend: AgentBackend) => {
-    const current = sessionsData.preferences;
+    const current = preferences;
     if (!current) return;
     const pinnedBackends = pinnedAfterToggle(current.pinnedBackends, backend);
-    sessionsData.applyServerPreferences({ ...current, pinnedBackends });
+    applyServerPreferences({ ...current, pinnedBackends });
     api
       .savePreferences({ pinnedBackends })
-      .then((saved) => sessionsData.applyServerPreferences(saved))
+      .then((saved) => applyServerPreferences(saved))
       .catch((error) => {
-        sessionsData.applyServerPreferences(current);
+        applyServerPreferences(current);
         setToast(error instanceof Error ? error.message : String(error));
       });
   };
@@ -7392,11 +8085,11 @@ export default function App() {
         }
       }
       if (sessionSummary) {
-        sessionsData.updateSessionLocal({ ...sessionSummary, preferredModel: model });
+        updateSessionLocal({ ...sessionSummary, preferredModel: model });
       }
       try {
         const result = await api.setSessionModel(targetSession, model);
-        sessionsData.updateSessionLocal(result.session);
+        updateSessionLocal(result.session);
       } catch (error) {
         setToast(error instanceof Error ? error.message : String(error));
       }
@@ -7423,14 +8116,14 @@ export default function App() {
       sendRef.current({ type: 'set_effort', runId: viewRun.runId, effort });
     }
     if (sessionSummary) {
-      sessionsData.updateSessionLocal({ ...sessionSummary, preferredEffort: effort });
+      updateSessionLocal({ ...sessionSummary, preferredEffort: effort });
     }
     try {
       const result = await api.setSessionEffort(targetSession, effort);
       if (effortRequestSeq.current[targetSession] !== requestSeq) return;
       // The response is the server's truth: another window may have won the
       // race, so drop the optimistic value instead of pinning ours.
-      sessionsData.updateSessionLocal(result.session);
+      updateSessionLocal(result.session);
       setSessionEffortOverrides((current) => {
         if (!current[targetSession]) return current;
         const next = { ...current };
@@ -7440,7 +8133,7 @@ export default function App() {
     } catch (error) {
       if (effortRequestSeq.current[targetSession] !== requestSeq) return;
       // The optimistic summary edit is visible too; undo it with the override.
-      if (previousSummary) sessionsData.updateSessionLocal(previousSummary);
+      if (previousSummary) updateSessionLocal(previousSummary);
       setSessionEffortOverrides((current) => {
         if (!current[targetSession]) return current;
         const next = { ...current };
@@ -7640,28 +8333,58 @@ export default function App() {
 
   /**
    * The open conversation already has live items; a session in the background
-   * is read from its jsonl. Either way the exporter only needs summary + items.
+   * is read from its persisted transcript by the server. A fully loaded live
+   * transcript renders locally in a worker; otherwise prepare decides whether
+   * the persisted snapshot has caught up and streams the download.
    */
   const exportConversation = async (session: SessionSummary, format: ExportFormat) => {
     if (exportInFlightRef.current) return;
     exportInFlightRef.current = true;
     setToast(format === 'markdown' ? t`正在导出 Markdown…` : t`正在导出 HTML…`);
     try {
-      const { exportSession } = await import('./export/session-export');
       const summary = sessionSummary;
       // The live transcript is only trustworthy once its detail belongs to
       // this session; a just-clicked session may still be showing the last
       // one. A live run with rows is enough for a session not yet flushed.
-      // `items` is a page, not the transcript: only export what is on screen
-      // when it is the whole conversation. Otherwise read the full detail.
+      // The loaded window is a page, not the transcript: only export what is
+      // on screen when it is the whole conversation. Otherwise use the server
+      // export.
       const useLive =
         session.id === activeSessionId &&
         summary !== null &&
-        !detail?.hasMoreBefore &&
-        (detail?.summary.id === session.id || (viewRun?.sessionId === session.id && items.length > 0));
-      const exported = useLive && summary ? { summary, items } : (await api.session(session.id)).data;
-      if (!exported) throw new Error(t`会话暂时无法加载`);
-      await exportSession(exported, format);
+        !sessionDetailRef.current?.hasMoreBefore &&
+        (sessionDetailRef.current?.summary.id === session.id || (viewRun?.sessionId === session.id && rows.length > 0));
+      let saved = true;
+      if (useLive && summary) {
+        const { exportSession } = await import('./export/session-export');
+        const { transcript, runs } = clientStores;
+        const liveItems: Item[] = [];
+        for (const row of rows) {
+          const detailItem = row.detailId ? transcript.getItem(row.detailId) : undefined;
+          const liveItem = row.liveRunId && row.liveItemId ? runs.getItem(row.liveRunId, row.liveItemId) : undefined;
+          const item = resolveViewRowItem(row, detailItem, liveItem, questionTools);
+          if (item) liveItems.push(item);
+        }
+        saved = await exportSession({ summary, items: liveItems }, format);
+      } else {
+        const { downloadExportStream, prepareServerExport } = await import('./export/session-export');
+        let gapNotified = false;
+        const prepared = await prepareServerExport(session.id, format, {
+          onGap: () => {
+            if (gapNotified) return;
+            gapNotified = true;
+            setToast(t`部分内容尚未写入，仅导出已落盘内容`);
+          },
+        });
+        saved = await downloadExportStream(
+          prepared.streamUrl,
+          prepared.filename ?? (format === 'markdown' ? 'session.md' : 'session.html'),
+        );
+      }
+      if (!saved) {
+        setToast(null);
+        return;
+      }
       setToast(format === 'markdown' ? t`已导出 Markdown` : t`已导出 HTML`);
     } catch (error) {
       setToast(error instanceof Error ? error.message : t`导出失败`);
@@ -7683,6 +8406,19 @@ export default function App() {
     }
     setFilePreview({ cwd: base, path });
   }, []);
+
+  const rowShared: TranscriptRowShared = {
+    questionTools,
+    sessionId: activeSessionId,
+    backends,
+    backend: composerBackend,
+    revealedMessage,
+    onPreviewImage: previewImages,
+    onPreviewFile: previewFile,
+    onEditResend: editResend,
+    onUsePrompt: usePrompt,
+    onOpenSession: openSessionLink,
+  };
 
   /**
    * Hand a file reference to the host's default application. Only useful when
@@ -7907,12 +8643,12 @@ export default function App() {
       stopFollowing();
       beginDestination('find');
       releaseOlderAnchor();
-      sessionsData.discardOlder();
+      discardOlder();
       // A fill dropped with the page must be allowed to start over.
       autoOlderKeyRef.current = null;
       olderFillKeyRef.current = null;
     },
-    [beginDestination, endDestination, releaseOlderAnchor, sessionsData.discardOlder, stopFollowing],
+    [beginDestination, endDestination, releaseOlderAnchor, discardOlder, stopFollowing],
   );
 
   useAppShortcut('find-in-conversation', (event) => {
@@ -7930,7 +8666,7 @@ export default function App() {
   useAppShortcut('archive-session', (event) => {
     if (terminalOwnsKey(event)) return false;
     if (view !== 'chat' || !activeSessionId) return false;
-    const session = sessionsData.sessions.find((item) => item.id === activeSessionId);
+    const session = findSession(activeSessionId);
     if (!session) return false;
     void setSessionArchived(session, true);
   });
@@ -7938,7 +8674,7 @@ export default function App() {
   /** The conversation the current view is showing, if there is one. */
   const findActiveSession = (): SessionSummary | null => {
     if (view !== 'chat' || !activeSessionId) return null;
-    return sessionsData.sessions.find((item) => item.id === activeSessionId) ?? null;
+    return findSession(activeSessionId);
   };
 
   useAppShortcut('rename-session', (event) => {
@@ -8278,11 +9014,11 @@ export default function App() {
       />
       <MergeProjectDialog
         source={mergeSource}
-        projects={sessionsData.projects}
+        projects={projects}
         onClose={() => setMergeSource(null)}
         onMerged={(_sourcePath, targetName) => {
           notify(t`已将项目合并到“${targetName}”`);
-          void sessionsData.refreshList();
+          void refreshList();
         }}
       />
     </>
@@ -8319,12 +9055,12 @@ export default function App() {
     />
   ) : null;
 
-  if (sessionsData.unauthorized) {
+  if (unauthorized) {
     return (
       <TokenGate
         onSubmit={() => {
-          sessionsData.setUnauthorized(false);
-          void sessionsData.refreshList();
+          setUnauthorized(false);
+          void refreshList();
           socket.reconnect();
         }}
       />
@@ -8334,8 +9070,8 @@ export default function App() {
   const searchPaletteNode = (
     <SearchPalette
       open={searchOpen}
-      sessions={sessionsData.sessions}
-      projects={sessionsData.projects}
+      sessions={sessions}
+      projects={projects}
       onClose={closeSearch}
       onOpen={openSearchHit}
       phone={isMobile}
@@ -8371,22 +9107,22 @@ export default function App() {
         shortcutPlatform={shortcutState.platform}
         primaryNumberTarget={primaryNumberTarget}
         onPrimaryNumberTarget={saveNumberShortcutTarget}
-        cwd={activeProjectPath ?? sessionsData.detail?.summary.projectPath ?? null}
+        cwd={activeProjectPath ?? sessionDetail?.summary.projectPath ?? null}
         settingsRevision={settingsRevision}
         webUpdateAvailable={webUpdateBuild !== null}
         tab={settingsTab}
         onTabChange={setSettingsTab}
         systemPrompts={systemPrompts}
         backends={backends}
-        defaultSystemPromptIds={sessionsData.preferences?.defaultSystemPromptIds ?? {}}
+        defaultSystemPromptIds={preferences?.defaultSystemPromptIds ?? {}}
         onDefaultSystemPromptChange={saveDefaultSystemPrompt}
         onRefreshSystemPrompts={() => void refreshSystemPrompts()}
         onToast={notify}
-        sessions={sessionsData.sessions}
-        projects={sessionsData.projects}
-        projectMerges={sessionsData.preferences?.projectMerges ?? []}
+        sessions={sessions}
+        projects={projects}
+        projectMerges={preferences?.projectMerges ?? []}
         onUnmergeProject={unmergeProject}
-        sessionsLoading={sessionsData.loading}
+        sessionsLoading={loading}
         onOpenSession={selectSession}
         onRestoreSession={(session) => void setSessionArchived(session, false)}
         onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
@@ -8399,12 +9135,7 @@ export default function App() {
     </LazyBoundary>
   );
 
-  if (
-    view === 'chat' &&
-    !sessionsData.loading &&
-    sessionsData.projects.length === 0 &&
-    sessionsData.sessions.length === 0
-  ) {
+  if (view === 'chat' && !loading && projects.length === 0 && sessions.length === 0) {
     return (
       <>
         <div className="app-empty hm-scroll-center">
@@ -8440,12 +9171,12 @@ export default function App() {
   const mobileHeaderTitle = headerTitle || (activeSessionId ? t`会话` : t`新会话`);
   // The new-chat page replaces the conversation column, so the title bar has
   // no pane boundary to draw there.
-  const newChatPage = !activeSessionId && items.length === 0;
+  const newChatPage = !activeSessionId && rows.length === 0;
   const shellSidebarOpen = isMobile ? true : leftColumnOpen;
   const sidebarNode = (
     <Sidebar
-      projects={sessionsData.projects}
-      sessions={sessionsData.sessions}
+      projects={projects}
+      sessions={sessions}
       backends={backends}
       projectOrder={projectOrder}
       pinnedOrder={pinnedOrder}
@@ -8460,7 +9191,6 @@ export default function App() {
       activitySections={activitySections}
       sessionShortcutHints={sessionShortcutHints}
       sessionShortcutModifier={sessionNumberHintState.modifier}
-      sessionActivity={displayedActivity}
       draftSessionIds={draftSessionIds}
       // On a phone the list is its own page: the last conversation stays
       // applied underneath but has no composer on screen, so its pencil must
@@ -8493,7 +9223,7 @@ export default function App() {
         startNewChat();
       }}
       onAddProject={() => void addProjectFromSystem()}
-      newChatActive={newChatPage && !sessionsData.loading}
+      newChatActive={newChatPage && !loading}
       onRemoveProject={(project) => setConfirm({ kind: 'remove-project', project })}
       onRenameProject={(project, name) => void renameProject(project, name)}
       onOpenProject={(project) => void openProjectInFileManager(project)}
@@ -8654,7 +9384,6 @@ export default function App() {
    * while the session is idle in plan mode with text to approve. The plan
    * itself is already in the transcript; this only opens the next step.
    */
-  const planHandoffTextOfSession = planHandoffText(items);
   const pendingApprovalCards = Boolean(
     viewRun && (viewRun.approvals.length > 0 || viewRun.questions.length > 0 || viewRun.permissions.length > 0),
   );
@@ -8678,7 +9407,7 @@ export default function App() {
       : null;
   const planHandoffCard = planHandoffState?.sessionId === activeSessionId ? planHandoffState : null;
 
-  const draftMode = !activeSessionId && items.length === 0 && !sessionsData.loading;
+  const draftMode = !activeSessionId && rows.length === 0 && !loading;
   // The macro does not pass values for named ICU plural arguments here, so the
   // count label picks its own singular message instead of a plural form.
   const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
@@ -8804,6 +9533,7 @@ export default function App() {
               lastScrollTopRef.current = metrics.top;
               setScrolledFromTop(metrics.top > 2);
               setMoreBelow(distanceFromBottom(metrics) > 2);
+              syncVirtualViewport();
 
               // `movedByReader` compares against where our own writes left the
               // scroller: a shrink clamps onto the new floor (equal), content
@@ -8843,22 +9573,6 @@ export default function App() {
                 stopFollowing();
               }
 
-              // Fetch the page above before the reader reaches the loaded
-              // window's first row. A reader still following the tail is not
-              // reading history: opening a short page must not prefetch behind
-              // them. The ref guards inside `loadOlder` already keep one request
-              // in flight, so the scroll a prepend causes can safely ask for the
-              // next page.
-              if (
-                !pendingBottomRef.current &&
-                !restoreRef.current &&
-                !stickRef.current &&
-                metrics.floor > 240 &&
-                nearOlderEdge(metrics)
-              ) {
-                requestOlder();
-              }
-
               if (pendingBottomRef.current || restoreRef.current) return;
 
               // A destination owns the viewport until it settles. Outside one, a
@@ -8875,22 +9589,41 @@ export default function App() {
               });
               if (!next && stickRef.current) stopFollowing();
               else if (next && !stickRef.current) followBottomIntent();
+
+              // Fetch the page above before the reader reaches the loaded
+              // window's first row. This runs after follow state is updated so
+              // a single jump from the bottom to the top (Home key, scrollbar
+              // drag, programmatic scroll) both detaches and asks for history
+              // instead of dropping the request with the stale follow flag.
+              // A reader still following the tail is not reading history:
+              // opening a short page must not prefetch behind them. The ref
+              // guards inside `loadOlder` already keep one request in flight,
+              // so the scroll a prepend causes can safely ask for the next page.
+              if (
+                !pendingBottomRef.current &&
+                !restoreRef.current &&
+                !stickRef.current &&
+                metrics.floor > 240 &&
+                nearOlderEdge(metrics)
+              ) {
+                requestOlder();
+              }
             }}
           >
-            {sessionsData.loading ? null : sessionsData.loadingDetail && items.length === 0 ? (
+            {loading ? null : loadingDetail && rows.length === 0 ? (
               <div className="center-hint">
                 <LoaderCircleIcon size={14} className="focus-spinner" />
                 <span>{t`加载会话…`}</span>
               </div>
-            ) : items.length === 0 && !activeSessionId ? (
+            ) : rows.length === 0 && !activeSessionId ? (
               <NewChatView
-                projects={sessionsData.projects}
+                projects={projects}
                 projectPath={activeProjectPath ?? cwd}
                 fallback={newChatFallback}
                 onSelectProject={newChat}
                 onAddProject={() => void addProjectFromSystem()}
               />
-            ) : items.length === 0 ? (
+            ) : rows.length === 0 ? (
               <div className="welcome chat-welcome">
                 <LogoMark className="welcome-icon" />
                 <h1>{cwd ? t`在 ${projectName || baseName(cwd)} 开始` : t`选择项目`}</h1>
@@ -8902,56 +9635,78 @@ export default function App() {
               </div>
             ) : (
               <div
-                className="message-list"
+                className={`message-list${virtualActive ? ' virtualized' : ''}`}
+                ref={listRef}
                 // Older pages arrive on their own as the reader scrolls up; these
                 // two flags are the only observable state of that background load.
                 data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
-                data-loading-older={sessionsData.loadingOlder ? 'true' : 'false'}
+                data-loading-older={loadingOlder ? 'true' : 'false'}
               >
-                {/* The list starts here and cannot go further back: say so instead
-                of letting the first row look like the start of the session. */}
-                {!detail?.hasMoreBefore && detail?.historyTruncated && (
-                  <div className="notice notice-info">
-                    <span>{t`更早的消息已被运行时在压缩时删除，无法显示`}</span>
-                  </div>
-                )}
-                {activeSessionId && runsState.interrupted[activeSessionId] && (
-                  <div className="notice notice-warning">
-                    <span>{t`上次生成因服务端重启中断`}</span>
-                  </div>
-                )}
-                {renderRows.map((row) => {
+                {renderItems.map((item) => {
+                  if (item.kind === 'spacer') {
+                    return (
+                      <div
+                        key={item.key}
+                        className="transcript-spacer"
+                        aria-hidden="true"
+                        style={{ height: item.height }}
+                      />
+                    );
+                  }
+                  const row = item.row;
+                  if (row.kind === 'historyNotice') {
+                    return (
+                      <div className="notice notice-info" key={row.key} data-transcript-row={row.key}>
+                        <span>{transcriptNoticeText(row.key)}</span>
+                      </div>
+                    );
+                  }
+                  if (row.kind === 'interruptNotice') {
+                    return (
+                      <div className="notice notice-warning" key={row.key} data-transcript-row={row.key}>
+                        <span>{transcriptNoticeText(row.key)}</span>
+                      </div>
+                    );
+                  }
+                  if (row.kind === 'running') {
+                    return (
+                      <TurnView
+                        key={row.key}
+                        rowKey={row.key}
+                        parts={EMPTY_TURN_PARTS}
+                        startedAt={runningStartedAt}
+                        turnActiveMs={viewRun?.turnActiveMs}
+                        turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
+                        active
+                        streaming={working}
+                        activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
+                        externalBusy={externalBusy}
+                        externalWaiting={externalWaiting}
+                        pendingQuestionId={pendingQuestionId}
+                      />
+                    );
+                  }
+                  if (row.kind === 'meta') {
+                    return (
+                      <TurnMeta
+                        key={row.key}
+                        rowKey={row.key}
+                        aborted={viewRun?.aborted}
+                        error={viewRun?.error}
+                        code={viewRun?.errorCode}
+                        detail={viewRun?.errorDetail}
+                      />
+                    );
+                  }
                   if (row.kind === 'internal') {
                     return (
-                      <div className="internal-group" key={row.key}>
-                        {row.items.map((item) => (
-                          <div
-                            className="message-anchor"
-                            key={item.id}
-                            data-item-id={item.id}
-                            data-message-id={item.id}
-                          >
-                            <MessageItem
-                              item={item}
-                              sessionId={activeSessionId}
-                              revealed={revealedMessage === item.id}
-                              onPreviewImage={previewImages}
-                              onPreviewFile={previewFile}
-                              onEditResend={editResend}
-                              onUsePrompt={usePrompt}
-                              onOpenSession={openSessionLink}
-                              backends={backends}
-                              backend={composerBackend}
-                            />
-                          </div>
-                        ))}
-                      </div>
+                      <TranscriptInternalGroup key={row.key} rows={row.rows} rowKey={row.key} shared={rowShared} />
                     );
                   }
                   const entry = row.entry;
                   const entryIndex = row.index;
                   // The turn in progress is always the last rendered group; live
-                  // items merge into on-disk rows, so comparing item ids is not
+                  // rows merge into on-disk rows, so comparing item ids is not
                   // reliable while streaming.
                   const isCurrentTurn = entryIndex === renderEntries.length - 1;
                   // Only the turn the session is still working on bypasses the
@@ -8961,91 +9716,66 @@ export default function App() {
                   const isLiveTurn = isCurrentTurn && turnLive;
                   if (entry.kind === 'turn') {
                     const turn = entry.turnId ? turnsById.get(entry.turnId) : undefined;
+                    const turnProps: TurnViewDataProps = {
+                      startedAt: entry.startedAt,
+                      timeline,
+                      foldedReplies: displayPreferences.foldedReplies,
+                      active: isLiveTurn,
+                      streaming: working && !externalOwner,
+                      activeSource: externalHeld ? externalSourceName : undefined,
+                      externalWaiting,
+                      externalBusy,
+                      pendingQuestionId: isLiveTurn ? pendingQuestionId : null,
+                      durationMs: turn?.durationMs,
+                      turnActiveMs: isLiveTurn ? viewRun?.turnActiveMs : undefined,
+                      turnActiveAt: isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined,
+                      frozen: isLiveTurn ? frozen : undefined,
+                      aborted: turn?.aborted,
+                      shutdown: turn?.shutdown,
+                      messageId: entry.id,
+                      turnId: entry.turnId,
+                      changes: turn?.changes,
+                      onOpenTurnReview: openTurnReview,
+                      onPreviewTurnDiff: previewTurnDiff,
+                      revealed: revealedMessage === entry.id,
+                      onOpenActivity: openActivity,
+                      sessionId: activeSessionId,
+                      forkCut: forkCutFor(backends, capabilitiesBackend),
+                      onFork: forkFromMessage,
+                      onManualToggle: detachFromBottom,
+                      onViewportWrite: acknowledgeViewport,
+                      onPreviewImage: previewImages,
+                      onPreviewFile: previewFile,
+                      onUsePrompt: usePrompt,
+                      onOpenSession: openSessionLink,
+                      followUpText: followUpByEntry.get(entryIndex) ?? null,
+                    };
                     return (
-                      <TurnView
+                      <TranscriptTurnRow
                         key={row.key}
-                        parts={entry.parts}
-                        startedAt={entry.startedAt}
-                        timeline={timeline}
-                        foldedReplies={displayPreferences.foldedReplies}
-                        active={isLiveTurn}
-                        streaming={working && !externalOwner}
-                        activeSource={externalHeld ? externalSourceName : undefined}
-                        externalWaiting={externalWaiting}
-                        externalBusy={externalBusy}
-                        pendingQuestionId={isLiveTurn ? pendingQuestionId : null}
-                        durationMs={turn?.durationMs}
-                        turnActiveMs={isLiveTurn ? viewRun?.turnActiveMs : undefined}
-                        turnActiveAt={isLiveTurn && !paused ? viewRun?.turnActiveAt : undefined}
-                        frozen={isLiveTurn ? frozen : undefined}
-                        aborted={turn?.aborted}
-                        shutdown={turn?.shutdown}
-                        messageId={entry.id}
-                        turnId={entry.turnId}
-                        changes={turn?.changes}
-                        onOpenTurnReview={openTurnReview}
-                        onPreviewTurnDiff={previewTurnDiff}
-                        revealed={revealedMessage === entry.id}
-                        activities={activities}
-                        onOpenActivity={openActivity}
-                        sessionId={activeSessionId}
-                        forkCut={forkCutFor(backends, capabilitiesBackend)}
-                        onFork={forkFromMessage}
-                        onManualToggle={detachFromBottom}
-                        onViewportWrite={acknowledgeViewport}
-                        onPreviewImage={previewImages}
-                        onPreviewFile={previewFile}
-                        onUsePrompt={usePrompt}
-                        onOpenSession={openSessionLink}
-                        followUpText={followUpByEntry.get(entryIndex) ?? null}
+                        entry={entry}
+                        rowKey={row.key}
+                        shared={rowShared}
+                        subagents={subagents}
+                        sessionTasks={sessionTasks}
+                        turnProps={turnProps}
                       />
                     );
                   }
-                  const cancelledHere = entry.item.kind === 'user' && cancelledPromptIds.has(entry.item.id);
+                  const single = entry.row;
+                  const cancelledHere = single.desc.kind === 'user' && cancelledPromptIds.has(single.desc.id);
                   return (
-                    <Fragment key={entry.item.id}>
-                      <div className="message-anchor" data-item-id={entry.item.id} data-message-id={entry.item.id}>
-                        <MessageItem
-                          item={entry.item}
-                          revealed={revealedMessage === entry.item.id}
-                          onPreviewImage={previewImages}
-                          onPreviewFile={previewFile}
-                          onEditResend={editResend}
-                          onUsePrompt={usePrompt}
-                          onOpenSession={openSessionLink}
-                          backends={backends}
-                          backend={composerBackend}
-                          followUpText={followUpByEntry.get(entryIndex) ?? null}
-                          pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
-                        />
-                      </div>
-                      {cancelledHere && <div className="turn-cancelled">{t`已取消`}</div>}
-                    </Fragment>
+                    <TranscriptSingleRow
+                      key={row.key}
+                      row={single}
+                      rowKey={row.key}
+                      shared={rowShared}
+                      followUpText={followUpByEntry.get(entryIndex) ?? null}
+                      pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
+                      cancelled={cancelledHere}
+                    />
                   );
                 })}
-                {showRunningIndicator && (
-                  <TurnView
-                    parts={EMPTY_TURN_PARTS}
-                    startedAt={runningStartedAt}
-                    turnActiveMs={viewRun?.turnActiveMs}
-                    turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
-                    frozen={frozen}
-                    active
-                    streaming={working}
-                    activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
-                    externalBusy={externalBusy}
-                    externalWaiting={externalWaiting}
-                    pendingQuestionId={pendingQuestionId}
-                  />
-                )}
-                {viewRun?.ended && (
-                  <TurnMeta
-                    aborted={viewRun.aborted}
-                    error={viewRun.error}
-                    code={viewRun.errorCode}
-                    detail={viewRun.errorDetail}
-                  />
-                )}
               </div>
             )}
           </ScrollArea>
@@ -9053,7 +9783,7 @@ export default function App() {
           {/* On a slow link an older page takes seconds; without this chip the
           top of the transcript looks stuck rather than busy. It sits outside
           the scroll content, so showing it never changes the list's height. */}
-          {sessionsData.loadingOlder && detail?.hasMoreBefore && (
+          {loadingOlder && detail?.hasMoreBefore && (
             <div className="older-loading" role="status" aria-live="polite">
               <LoaderCircleIcon size={14} className="focus-spinner" />
               <span>{t`正在加载更早的消息…`}</span>
@@ -9063,15 +9793,25 @@ export default function App() {
           {findOpen && activeSessionId && (
             <FindBar
               sessionId={activeSessionId}
-              items={items}
+              rows={visibleRows}
+              rowKeyOf={rowKeyByItemId}
+              noticeRows={noticeRowKeys}
+              questionTools={questionTools}
+              timeline={timeline}
+              foldedReplies={displayPreferences.foldedReplies}
+              liveRowKey={liveRowKey}
+              abortedTurnIds={abortedTurnIds}
               scrollRef={scrollRef}
               focusRequest={findFocusRequest}
               onClose={closeFind}
               onNavigate={handleFindNavigate}
+              onRevealRow={revealFindRow}
             />
           )}
 
-          {items.length > 0 && <MessageNav items={items} onJump={jumpToItem} />}
+          {visibleRows.length > 0 && (
+            <MessageNav rows={visibleRows} questionTools={questionTools} onJump={jumpToItem} rowTop={navRowTop} />
+          )}
 
           {/* Everything below the transcript: the jump-to-bottom pill is anchored
           to this dock, so it rises with the composer instead of covering it. */}
@@ -9083,7 +9823,7 @@ export default function App() {
             </span>
             {/* Geometry, not a remembered flag: there is content below the
             viewport to scroll to. Collapsing the transcript removes it. */}
-            {moreBelow && items.length > 0 && (
+            {moreBelow && rows.length > 0 && (
               <Tip text={t`回到底部`}>
                 <button
                   className={`scroll-bottom${newContentCount > 0 ? ' has-count' : ''}`}
@@ -9161,7 +9901,7 @@ export default function App() {
                 running={working}
                 paused={paused}
                 goalActivity={goalBarActivity}
-                disabled={!cwd || !socket.connected || !sessionsData.projects.length}
+                disabled={!cwd || !socket.connected || !projects.length}
                 externalBusy={externalBusy}
                 externalBusyLabel={externalLabel}
                 chatMode={chatMode}
@@ -9182,7 +9922,7 @@ export default function App() {
                 backends={backends}
                 draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
                 onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
-                pinnedBackends={sessionsData.preferences?.pinnedBackends ?? []}
+                pinnedBackends={preferences?.pinnedBackends ?? []}
                 onTogglePinnedBackend={togglePinnedBackend}
                 created={Boolean(activeSessionId || draftRunId)}
                 prompts={systemPrompts?.prompts ?? []}
@@ -9210,7 +9950,7 @@ export default function App() {
                 onToast={notify}
                 placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
                 cwd={cwd}
-                sessions={sessionsData.sessions}
+                sessions={sessions}
                 currentSessionId={activeSessionId}
                 queue={queue}
                 onEditQueue={editQueueItem}
@@ -9223,10 +9963,7 @@ export default function App() {
             )}
           </div>
 
-          <BootSplash
-            active={sessionsData.loading && sessionsData.cacheChecked}
-            building={sessionsData.indexBuilding}
-          />
+          <BootSplash active={loading && cacheChecked} building={indexBuilding} />
         </div>
       </ProseLinkProvider>
     </CommandCatalogProvider>
@@ -9371,7 +10108,7 @@ export default function App() {
               backend={capabilitiesBackend}
               cwd={cwd}
               revision={settingsRevision}
-              projects={sessionsData.projects}
+              projects={projects}
               backends={backends}
               onToast={notify}
               phone
@@ -9383,8 +10120,8 @@ export default function App() {
         <div className="mobile-root-page">
           <LazyBoundary fallback={<MobileCostsPageSkeleton />}>
             <MobileCostsView
-              projects={sessionsData.projects}
-              sessions={sessionsData.sessions}
+              projects={projects}
+              sessions={sessions}
               revision={sessionsRevision}
               onOpenSession={selectSession}
               onToast={notify}
@@ -9407,7 +10144,12 @@ export default function App() {
     };
 
     return (
-      <TerminalEngineProvider sessionKey={activeSessionId ?? DRAFT_SESSION_KEY} cwd={cwd} onToast={notify}>
+      <TerminalEngineProvider
+        sessionKey={activeSessionId ?? DRAFT_SESSION_KEY}
+        cwd={cwd}
+        onToast={notify}
+        terminalSocketEnabled={mobileRightOpen}
+      >
         <>
           <MobileShell
             tab={mobileTab}
@@ -9501,8 +10243,8 @@ export default function App() {
             view === 'costs' ? (
               <LazyBoundary fallback={<CostsPageSkeleton />}>
                 <CostsView
-                  projects={sessionsData.projects}
-                  sessions={sessionsData.sessions}
+                  projects={projects}
+                  sessions={sessions}
                   revision={sessionsRevision}
                   onOpenSession={selectSession}
                   onToast={notify}
@@ -9520,7 +10262,7 @@ export default function App() {
                   backend={capabilitiesBackend}
                   cwd={cwd}
                   revision={settingsRevision}
-                  projects={sessionsData.projects}
+                  projects={projects}
                   backends={backends}
                   onToast={notify}
                 />

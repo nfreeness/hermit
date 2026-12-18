@@ -424,13 +424,15 @@ function AgentTranscript({
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     setDetailLoading(true);
     void api
-      .subagent(sessionId, agent.agentId)
+      .subagent(sessionId, agent.agentId, controller.signal)
       .then((value) => {
         if (!cancelled) setDetail(value);
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
         if (!cancelled) onToast(error instanceof Error ? error.message : t`加载子代理详情失败`);
       })
       .finally(() => {
@@ -438,6 +440,7 @@ function AgentTranscript({
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [sessionId, agent.agentId, version, onToast]);
 

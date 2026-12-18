@@ -14,6 +14,27 @@ export function applyUpdatedItems(items: Item[], updated: Item[] | undefined): I
   return items.map((item) => revised.get(item.id) ?? item);
 }
 
+/**
+ * Apply a delta's rows: existing ids are replaced in place (transcript row
+ * identities), new ids are appended in order. Pure reference used to verify the
+ * entity store's incremental delta matches the array merge.
+ */
+export function mergeDeltaItems(base: Item[], incoming: Item[]): Item[] {
+  if (incoming.length === 0) return base;
+  const revised = new Map(incoming.map((item) => [item.id, item]));
+  const used = new Set<string>();
+  const merged = base.map((item) => {
+    const replacement = revised.get(item.id);
+    if (!replacement) return item;
+    used.add(item.id);
+    return replacement;
+  });
+  for (const item of incoming) {
+    if (!used.has(item.id)) merged.push(item);
+  }
+  return merged;
+}
+
 interface OlderPageMerge {
   detail: SessionDetail;
   /** The page contributed rows in front of the window. */

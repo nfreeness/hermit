@@ -35,6 +35,8 @@ import type {
   PluginDetailView,
   ProjectInfo,
   SessionChanges,
+  ExportPrepareResponse,
+  ExportFormat,
   SessionDetail,
   SessionDetailDelta,
   SessionSearchResponse,
@@ -490,6 +492,31 @@ export const api = {
   sessionGoal: (id: string, signal?: AbortSignal) =>
     request<{ goal: GoalState | null; native: boolean }>(`/api/sessions/${encodeURIComponent(id)}/goal`, { signal }),
   /**
+   * Server-side export prepare: reports whether the persisted transcript is
+   * missing live items from the active run and returns the stream URL.
+   */
+  prepareSessionExport: (
+    id: string,
+    query: {
+      format: ExportFormat;
+      locale?: string;
+      themeFamily?: string;
+      theme?: string;
+      uiFontSize?: number;
+      codeFontSize?: number;
+    },
+  ) => {
+    const params = new URLSearchParams({ format: query.format });
+    if (query.locale) params.set('locale', query.locale);
+    if (query.themeFamily) params.set('themeFamily', query.themeFamily);
+    if (query.theme) params.set('theme', query.theme);
+    if (query.uiFontSize !== undefined) params.set('uiFontSize', String(query.uiFontSize));
+    if (query.codeFontSize !== undefined) params.set('codeFontSize', String(query.codeFontSize));
+    return request<ExportPrepareResponse>(
+      `/api/sessions/${encodeURIComponent(id)}/export/prepare?${params.toString()}`,
+    );
+  },
+  /**
    * A window of the transcript: the tail when `before` is null, otherwise the
    * page in front of that cursor. Opening a conversation asks for this, not
    * the whole file.
@@ -560,15 +587,18 @@ export const api = {
   /** Desktop shell only: select the session's transcript file in the file manager. */
   revealSessionFile: (id: string) =>
     request<{ ok: true }>(`/api/sessions/${encodeURIComponent(id)}/reveal`, { method: 'POST' }),
-  subagents: (id: string) => request<SubagentInfo[]>(`/api/sessions/${encodeURIComponent(id)}/subagents`),
+  subagents: (id: string, signal?: AbortSignal) =>
+    request<SubagentInfo[]>(`/api/sessions/${encodeURIComponent(id)}/subagents`, { signal }),
   turnDiff: (id: string, turnId: string, filePath: string, agentId?: string) =>
     request<TurnFileDiff>(
       `/api/sessions/${encodeURIComponent(id)}/turn-diff?turnId=${encodeURIComponent(turnId)}&path=${encodeURIComponent(filePath)}${
         agentId ? `&agentId=${encodeURIComponent(agentId)}` : ''
       }`,
     ),
-  subagent: (id: string, agentId: string) =>
-    request<SubagentDetail>(`/api/sessions/${encodeURIComponent(id)}/subagents/${encodeURIComponent(agentId)}`),
+  subagent: (id: string, agentId: string, signal?: AbortSignal) =>
+    request<SubagentDetail>(`/api/sessions/${encodeURIComponent(id)}/subagents/${encodeURIComponent(agentId)}`, {
+      signal,
+    }),
   taskOutput: (id: string, taskId: string) =>
     request<TaskOutput>(`/api/sessions/${encodeURIComponent(id)}/tasks/${encodeURIComponent(taskId)}/output`),
   /** The raw JSON behind one bookkeeping row, read when it is disclosed. */
@@ -903,7 +933,7 @@ export function imageUrl(image: ImageRef): string {
  * Trade the stored key for a one-shot ticket the WebSocket handshake can
  * carry. The long-lived key never appears in a socket URL.
  */
-export async function createWsTicket(): Promise<string> {
-  const result = await request<{ ticket: string }>('/api/ws-ticket', { method: 'POST' });
+export async function createWsTicket(signal?: AbortSignal): Promise<string> {
+  const result = await request<{ ticket: string }>('/api/ws-ticket', { method: 'POST', signal });
   return result.ticket;
 }

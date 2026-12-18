@@ -87,6 +87,8 @@ interface ProviderProps {
   sessionKey: string;
   cwd: string | null;
   onToast: (message: string) => void;
+  /** The phone shell connects only when its workbench can actually show one. */
+  terminalSocketEnabled?: boolean;
   children: ReactNode;
 }
 
@@ -98,7 +100,13 @@ interface ProviderProps {
  * must never be mounted twice. The engine therefore sits above both surfaces
  * and only the engine talks to `/ws/term`; `TerminalPane` is a view over it.
  */
-export function TerminalEngineProvider({ sessionKey, cwd, onToast, children }: ProviderProps) {
+export function TerminalEngineProvider({
+  sessionKey,
+  cwd,
+  onToast,
+  terminalSocketEnabled = true,
+  children,
+}: ProviderProps) {
   const keyRef = useRef(sessionKey);
   const cwdRef = useRef(cwd);
   const toastRef = useRef(onToast);
@@ -149,7 +157,7 @@ export function TerminalEngineProvider({ sessionKey, cwd, onToast, children }: P
 
   const { connected, status, send } = useTerminalSocket((message) => {
     handleMessage(message);
-  });
+  }, terminalSocketEnabled);
 
   const createTerminal = useCallback(
     (id: string, key: string, panel: TerminalPanel, terminalCwd: string, title: string) => {

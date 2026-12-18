@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import type { CSSProperties } from 'react';
 import type { Item } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
+import type { ViewRow } from '../state/rowDesc';
+import { useViewRowItems } from '../state/clientStoreHooks';
 
 /**
  * Where a clicked tick parks its prompt: the prompt's top edge sits this far
@@ -28,9 +30,12 @@ const MIN_ENTRIES = 2;
 
 interface Entry {
   id: string;
+  /** Virtualizer key of the user row, for geometry when it is unmounted. */
+  rowKey: string;
   index: number;
   question: string;
-  answer: string;
+  /** Assistant rows between this prompt and the next one. */
+  answerRows: ViewRow[];
 }
 
 function textOf(item: Item): string {
@@ -46,27 +51,39 @@ function textOf(item: Item): string {
   return '';
 }
 
-function buildEntries(items: Item[]): Entry[] {
+function buildEntries(rows: readonly ViewRow[]): Entry[] {
   const out: Entry[] = [];
-  items.forEach((item, index) => {
-    if (item.kind !== 'user') return;
-    let answer = '';
-    for (let cursor = index + 1; cursor < items.length; cursor += 1) {
-      const next = items[cursor];
-      if (next.kind === 'user') break;
-      if (next.kind === 'assistant') {
-        const text = textOf(next);
-        if (text) answer = text;
-      }
+  rows.forEach((row, index) => {
+    if (row.desc.kind !== 'user') return;
+    const answerRows: ViewRow[] = [];
+    for (let cursor = index + 1; cursor < rows.length; cursor += 1) {
+      const next = rows[cursor];
+      if (!next) continue;
+      if (next.desc.kind === 'user') break;
+      if (next.desc.kind === 'assistant') answerRows.push(next);
     }
     out.push({
-      id: item.id,
+      id: row.desc.id,
+      rowKey: row.key,
       index,
-      question: item.text.trim() || (item.images?.length ? t`[图片]` : ''),
-      answer,
+      question: (row.desc.text ?? '').trim() || (row.desc.hasImages ? t`[图片]` : ''),
+      answerRows,
     });
   });
   return out;
+}
+
+/** Resolves the preview answer on hover, reading only the rows involved. */
+function NavPreview({ entry, questionTools }: { entry: Entry; questionTools: ReadonlySet<string> }) {
+  const items = useViewRowItems(entry.answerRows, questionTools);
+  let answer = '';
+  for (const item of items) {
+    if (item?.kind !== 'assistant') continue;
+    const text = textOf(item);
+    if (text) answer = text;
+  }
+  if (!answer) return null;
+  return <div className="preview-answer">{answer}</div>;
 }
 
 /**
@@ -103,7 +120,18 @@ function lastIndexAtOrBelow(
  * Rail on the left edge of the transcript: one tick per user
  * message, hover for a question/answer preview, click to jump.
  */
-export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: string) => void }) {
+export function MessageNav({
+  rows,
+  questionTools,
+  onJump,
+  rowTop,
+}: {
+  rows: readonly ViewRow[];
+  questionTools: ReadonlySet<string>;
+  onJump: (itemId: string) => void;
+  /** Viewport top of a row key when the row is unmounted (virtualized). */
+  rowTop?: (rowKey: string) => number | null;
+}) {
   const [hover, setHover] = useState<{ entry: Entry; top: number; left: number } | null>(null);
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [currentId, setCurrentId] = useState<string | null>(null);
@@ -122,8 +150,9 @@ export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: 
   const rootRef = useRef<HTMLDivElement | null>(null);
   const pendingTimerRef = useRef<number | null>(null);
 
-  const allEntries = useMemo(() => buildEntries(items), [items]);
+  const allEntries = useMemo(() => buildEntries(rows), [rows]);
   const entryIds = useMemo(() => allEntries.map((entry) => entry.id), [allEntries]);
+  const entryRowKeys = useMemo(() => allEntries.map((entry) => entry.rowKey), [allEntries]);
   const entryIndexById = useMemo(() => {
     const map = new Map<string, number>();
     allEntries.forEach((entry, index) => {
@@ -172,7 +201,7 @@ export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: 
       observer.disconnect();
       mutations.disconnect();
     };
-  }, [items.length]);
+  }, [rows.length]);
 
   useEffect(() => {
     const root = rootRef.current;
@@ -182,14 +211,14 @@ export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: 
     const update = () => {
       frame = 0;
       const container = scroller.getBoundingClientRect();
-      // Off-screen rows stay in the DOM (`content-visibility` only skips their
-      // layout), so every tick has an anchor. A null top means the row is gone.
       const topCache = new Map<number, number | null>();
       const topAt = (index: number) => {
         const cached = topCache.get(index);
         if (cached !== undefined) return cached;
-        const node = scroller.querySelector(`[data-item-id="${CSS.escape(entryIds[index])}"]`);
-        const top = node ? node.getBoundingClientRect().top : null;
+        const id = entryIds[index];
+        const node = id ? scroller.querySelector(`[data-item-id="${CSS.escape(id)}"]`) : null;
+        const key = entryRowKeys[index];
+        const top = node ? node.getBoundingClientRect().top : key && rowTop ? rowTop(key) : null;
         topCache.set(index, top);
         return top;
       };
@@ -233,7 +262,7 @@ export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: 
       scroller.removeEventListener('scroll', schedule);
       window.removeEventListener('resize', schedule);
     };
-  }, [entryIds]);
+  }, [entryIds, entryRowKeys, rowTop]);
 
   // Geometry caught up with the click: the optimistic highlight is done.
   useEffect(() => {
@@ -362,7 +391,7 @@ export function MessageNav({ items, onJump }: { items: Item[]; onJump: (itemId: 
       {hover && (
         <div className="message-nav-preview" style={{ top: hover.top, left: hover.left }}>
           <div className="preview-question">{hover.entry.question || t`（无文本）`}</div>
-          {hover.entry.answer && <div className="preview-answer">{hover.entry.answer}</div>}
+          <NavPreview entry={hover.entry} questionTools={questionTools} />
         </div>
       )}
     </div>

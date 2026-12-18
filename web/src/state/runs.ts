@@ -18,6 +18,7 @@ import type {
   SlashCommandInfo,
   Telemetry,
 } from '@hermit/protocol';
+import { computeRunItemEffect, type RunItemEffect, type RunItemLookup, type RunResyncPayload } from '@hermit/protocol';
 import { settleRunningTasks, runningTaskCount } from '../utils/tasks.ts';
 import { awaitsModelResponse, latestStep, waitingActivityLabel } from '../utils/tools.ts';
 import { backendOf, capabilityKey } from '../utils/backend.ts';
@@ -98,6 +99,15 @@ export interface RunView {
   aborted: boolean;
 }
 
+/** Run metadata without its item array (meta-only consumers). */
+export type RunMetaView = Omit<RunView, 'items'>;
+
+/** The minimal run index shape shared by RunsState and meta-only state. */
+export interface RunsMetaLike {
+  readonly order: readonly string[];
+  readonly runs: Readonly<Record<string, RunMetaView>>;
+}
+
 export interface RunsState {
   runs: Record<string, RunView>;
   order: string[];
@@ -161,7 +171,10 @@ function omitKey<T>(record: Record<string, T>, key: string): Record<string, T> {
  * nothing (never an old condition, clear or summary frame) until the server
  * confirms a value or a fresh transcript detail overwrites it.
  */
-export function goalForSession(state: RunsState, sessionId: string | null): GoalState | null {
+export function goalForSession(
+  state: Pick<RunsState, 'goals' | 'goalPending' | 'goalAwaiting'>,
+  sessionId: string | null,
+): GoalState | null {
   if (!sessionId) return null;
   if (state.goalPending[sessionId] || state.goalAwaiting[sessionId]) return null;
   if (!Object.hasOwn(state.goals, sessionId)) return null;
@@ -233,34 +246,6 @@ function settleBlocks(run: RunView): RunView {
   };
 }
 
-function blockIndex(blockId: string): { itemId: string; index: number } | null {
-  const split = blockId.lastIndexOf(':');
-  if (split < 0) return null;
-  const index = Number(blockId.slice(split + 1));
-  if (!Number.isInteger(index) || index < 0) return null;
-  return { itemId: blockId.slice(0, split), index };
-}
-
-function updateBlock(items: Item[], blockId: string, update: (block: Block) => Block): Item[] {
-  const parsed = blockIndex(blockId);
-  if (!parsed) return items;
-  // Streaming blocks live on the newest assistant item. Walk back from the tail
-  // instead of copying every item on every delta; the map form made each token
-  // allocate the whole run array.
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i];
-    if (!item || item.kind !== 'assistant' || item.id !== parsed.itemId) continue;
-    const blocks = item.blocks.slice();
-    const existing = blocks[parsed.index];
-    if (!existing) return items;
-    blocks[parsed.index] = update(existing);
-    const next = items.slice();
-    next[i] = { ...item, blocks };
-    return next;
-  }
-  return items;
-}
-
 function addNotice(run: RunView, text: string, level: 'info' | 'success' | 'warning' | 'error'): RunView {
   return {
     ...run,
@@ -310,6 +295,41 @@ export function appendLocalNotice(run: RunView, notice: LocalNotice): RunView {
   };
 }
 
+function runItemLookup(run: RunView): RunItemLookup {
+  return {
+    hasItem: (id) => run.items.some((item) => item.id === id),
+    indexOfItem: (id) => {
+      for (let i = run.items.length - 1; i >= 0; i -= 1) {
+        if (run.items[i]!.id === id) return i;
+      }
+      return -1;
+    },
+    itemAt: (index) => run.items[index],
+    pendingQuestion: (requestId) => {
+      const pending = run.questions.find((item) => item.requestId === requestId);
+      return pending ? { questions: pending.questions, toolUseId: pending.toolUseId } : undefined;
+    },
+    nowIso: () => serverNowIso(),
+  };
+}
+
+/** Apply a shared item effect to the immutable item list; null when unchanged. */
+function applyItemEffect(run: RunView, effect: RunItemEffect): Item[] | null {
+  switch (effect.kind) {
+    case 'append':
+      return [...run.items, effect.item];
+    case 'replace': {
+      const items = run.items.slice();
+      items[effect.index] = effect.item;
+      return items;
+    }
+    case 'question-resolve':
+      return effect.item ? [...run.items, effect.item] : null;
+    default:
+      return null;
+  }
+}
+
 function applyRunEvent(run: RunView, message: ServerMsg): RunView {
   switch (message.type) {
     case 'user_item': {
@@ -318,17 +338,20 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // this window sent is already on screen, but this echo is the first
       // event that carries the turn's origin — keep its clock fields instead
       // of dropping the whole event with the duplicate row.
-      const known = run.items.some((item) => item.id === message.item.id);
+      const effect = computeRunItemEffect(runItemLookup(run), message);
       const next: RunView = {
         ...run,
         paused: false,
         ...(message.turnStartedAt ? { turnStartedAt: Date.parse(message.turnStartedAt) } : {}),
         ...(message.turnActiveMs !== undefined ? { turnActiveMs: message.turnActiveMs, turnActiveAt: Date.now() } : {}),
       };
-      return known ? next : { ...next, items: [...run.items, message.item] };
+      const items = applyItemEffect(run, effect);
+      return items ? { ...next, items } : next;
     }
     case 'assistant_started': {
-      if (run.items.some((item) => item.id === message.itemId)) return run;
+      const effect = computeRunItemEffect(runItemLookup(run), message);
+      const items = applyItemEffect(run, effect);
+      if (!items) return run;
       return {
         ...run,
         // The CLI woke the session: background work it was waiting on has a
@@ -337,72 +360,16 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
         paused: false,
         ...(message.turnActiveMs !== undefined ? { turnActiveMs: message.turnActiveMs, turnActiveAt: Date.now() } : {}),
         backgroundTasks: runningTaskCount(run.tasks),
-        items: [
-          ...run.items,
-          {
-            kind: 'assistant',
-            id: message.itemId,
-            timestamp: message.timestamp,
-            blocks: [],
-            messageId: message.itemId,
-            ...(message.turnId ? { turnId: message.turnId } : {}),
-            ...(message.phase ? { phase: message.phase } : {}),
-          },
-        ],
+        items,
       };
     }
-    case 'block_started': {
-      return {
-        ...run,
-        items: run.items.map((item) => {
-          if (item.kind !== 'assistant' || item.id !== message.itemId) return item;
-          const parsed = blockIndex(message.blockId);
-          const index = parsed?.index ?? item.blocks.length;
-          const blocks = item.blocks.slice();
-          while (blocks.length < index) blocks.push({ kind: 'text', text: '' });
-          if (blocks[index]) return item;
-          blocks[index] = message.block;
-          return { ...item, blocks };
-        }),
-      };
-    }
-    case 'block_delta': {
-      return {
-        ...run,
-        items: updateBlock(run.items, message.blockId, (block) => {
-          if (block.kind === 'text' && message.channel === 'text') {
-            return { ...block, text: block.text + message.text };
-          }
-          if (block.kind === 'thinking' && message.channel === 'thinking') {
-            return { ...block, text: block.text + message.text };
-          }
-          return block;
-        }),
-      };
-    }
-    case 'tool_input': {
-      return {
-        ...run,
-        items: updateBlock(run.items, message.blockId, (block) =>
-          block.kind === 'tool' ? { ...block, input: message.input } : block,
-        ),
-      };
-    }
+    case 'block_started':
+    case 'block_delta':
+    case 'tool_input':
     case 'tool_result': {
-      return {
-        ...run,
-        items: updateBlock(run.items, message.blockId, (block) =>
-          block.kind === 'tool'
-            ? {
-                ...block,
-                result: message.result,
-                isError: message.isError,
-                running: false,
-                ...(message.images ? { images: message.images } : {}),
-              }
-            : block,
-        ),
-      };
+      const effect = computeRunItemEffect(runItemLookup(run), message);
+      const items = applyItemEffect(run, effect);
+      return items ? { ...run, items } : run;
     }
     case 'permission_request': {
       if (run.permissions.some((item) => item.requestId === message.requestId)) return run;
@@ -450,28 +417,12 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       };
     }
     case 'question_resolved': {
-      const pending = run.questions.find((item) => item.requestId === message.requestId);
+      const effect = computeRunItemEffect(runItemLookup(run), message);
       const questions = run.questions.filter((item) => item.requestId !== message.requestId);
-      if (!pending) return { ...run, questions };
-      const answers = message.answers && Object.keys(message.answers).length > 0 ? message.answers : undefined;
-      const annotations =
-        message.annotations && Object.keys(message.annotations).length > 0 ? message.annotations : undefined;
-      const item: Extract<Item, { kind: 'question' }> = {
-        kind: 'question',
-        id: `question-live-${message.requestId}`,
-        timestamp: serverNowIso(),
-        questions: pending.questions,
-        ...(answers ? { answers } : {}),
-        ...(annotations ? { annotations } : {}),
-        ...(pending.toolUseId ? { toolUseId: pending.toolUseId } : {}),
-        ...(message.rejected ? { rejected: true } : !answers && !annotations ? { skipped: true } : {}),
-      };
-      if (run.items.some((existing) => existing.id === item.id)) {
-        return { ...run, questions };
-      }
+      const items = applyItemEffect(run, effect);
       // The transcript writes the answer back onto the question row in place;
       // a delta refresh cannot deliver that mutation, so keep the card here.
-      return { ...run, questions, items: [...run.items, item] };
+      return items ? { ...run, questions, items } : { ...run, questions };
     }
     case 'approval_request': {
       const known = new Set(run.approvals.map((item) => item.id));
@@ -490,8 +441,9 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       };
     }
     case 'notice': {
-      if (run.items.some((item) => item.id === message.item.id)) return run;
-      return { ...run, items: [...run.items, message.item] };
+      const effect = computeRunItemEffect(runItemLookup(run), message);
+      const items = applyItemEffect(run, effect);
+      return items ? { ...run, items } : run;
     }
     case 'local_output': {
       return addNotice(run, message.output, 'info');
@@ -719,7 +671,59 @@ function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSna
   };
 }
 
-type RunsAction =
+/**
+ * Build a run from a complete resync payload. Unlike `replaySnapshot` this
+ * replaces items wholesale: the payload is the materialized state at one
+ * boundary, not a bounded event log merged with stale rows. Only client-local
+ * flags (`local`, `streaming`) survive from the previous view.
+ */
+function runFromResync(payload: RunResyncPayload, existing: RunView | undefined): RunView {
+  const snapshot = payload.run;
+  const startedAt = Date.parse(snapshot.startedAt);
+  const paused = snapshot.paused === true;
+  const base = baseRun({
+    runId: snapshot.runId,
+    sessionId: snapshot.sessionId,
+    cwd: snapshot.cwd,
+    startedAt: Number.isFinite(startedAt) ? startedAt : Date.now(),
+    status: snapshot.status,
+    ...(snapshot.editFrom ? { editFrom: snapshot.editFrom } : {}),
+    ...(snapshot.editFromAt ? { editFromAt: snapshot.editFromAt } : {}),
+    ...(existing?.local ? { local: true } : {}),
+    ...(existing?.streaming ? { streaming: true } : {}),
+  });
+  const tasks =
+    snapshot.status === 'idle' ? settleRunningTasks(snapshot.tasks ?? [], serverNowIso()) : (snapshot.tasks ?? []);
+  const turnStartedAt = snapshot.turnStartedAt ? Date.parse(snapshot.turnStartedAt) : undefined;
+  return {
+    ...base,
+    ...(turnStartedAt !== undefined && Number.isFinite(turnStartedAt) ? { turnStartedAt } : {}),
+    ...(snapshot.turnActiveMs !== undefined ? { turnActiveMs: snapshot.turnActiveMs } : {}),
+    ...(snapshot.turnActiveMs !== undefined && !paused && snapshot.status !== 'idle'
+      ? { turnActiveAt: Date.now() }
+      : {}),
+    ...(snapshot.permissionMode ? { permissionMode: snapshot.permissionMode } : {}),
+    ...(snapshot.planBaseMode !== undefined ? { planBaseMode: snapshot.planBaseMode } : {}),
+    ...(snapshot.model ? { model: snapshot.model } : {}),
+    ...(snapshot.effort !== undefined ? { effort: snapshot.effort } : {}),
+    items: payload.items,
+    permissions: snapshot.permissions ?? [],
+    questions: snapshot.questions ?? [],
+    approvals: snapshot.approvals ?? [],
+    tasks,
+    backgroundTasks: runningTaskCount(tasks),
+    paused,
+    ended: snapshot.status === 'idle',
+    aborted: snapshot.aborted === true,
+    ...(snapshot.costUsd !== undefined ? { costUsd: snapshot.costUsd } : {}),
+    ...(snapshot.durationMs !== undefined ? { durationMs: snapshot.durationMs } : {}),
+    ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
+    ...(snapshot.errorCode !== undefined ? { errorCode: snapshot.errorCode } : {}),
+    ...(snapshot.errorDetail !== undefined ? { errorDetail: snapshot.errorDetail } : {}),
+  };
+}
+
+export type RunsAction =
   | { type: 'hello'; message: Extract<ServerMsg, { type: 'hello' }> }
   | { type: 'event'; message: ServerMsg }
   /**
@@ -770,6 +774,7 @@ type RunsAction =
     }
   | { type: 'session-deleted'; sessionId: string }
   | { type: 'run-snapshot'; runs: RunSnapshot[] }
+  | { type: 'run-resync'; payload: RunResyncPayload }
   | { type: 'drop-run'; runId: string }
   | { type: 'set-time'; runId: string; startedAt: number };
 
@@ -1206,6 +1211,22 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       }
       return { ...state, runs, order, goals, goalPending, goalAwaiting, goalEpoch, goalLiveEpoch, contexts };
     }
+    case 'run-resync': {
+      const snapshot = action.payload.run;
+      const existing = state.runs[snapshot.runId];
+      const run = runFromResync(action.payload, existing);
+      const runs = { ...state.runs, [snapshot.runId]: run };
+      const order = existing ? state.order : [...state.order, snapshot.runId];
+      const goals = { ...state.goals };
+      const goalEpoch = { ...state.goalEpoch };
+      const contexts = { ...state.contexts };
+      if (snapshot.sessionId && snapshot.context) contexts[snapshot.sessionId] = snapshot.context;
+      if (snapshot.sessionId && Object.hasOwn(snapshot, 'goal')) {
+        goals[snapshot.sessionId] = snapshot.goal ?? null;
+        goalEpoch[snapshot.sessionId] = (goalEpoch[snapshot.sessionId] ?? 0) + 1;
+      }
+      return { ...state, runs, order, goals, goalEpoch, contexts };
+    }
     case 'session-deleted': {
       const runs = { ...state.runs };
       const order = state.order.filter((id) => {
@@ -1244,7 +1265,7 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
 }
 
 /** Latest run for a session (there can only be one active, but idle runs linger). */
-export function runForSession(state: RunsState, sessionId: string | null): RunView | null {
+export function runForSession(state: RunsMetaLike, sessionId: string | null): RunMetaView | null {
   if (!sessionId) return null;
   for (let i = state.order.length - 1; i >= 0; i--) {
     const run = state.runs[state.order[i]];
@@ -1253,7 +1274,7 @@ export function runForSession(state: RunsState, sessionId: string | null): RunVi
   return null;
 }
 
-export function activeRunForSession(state: RunsState, sessionId: string | null): RunView | null {
+export function activeRunForSession(state: RunsMetaLike, sessionId: string | null): RunMetaView | null {
   const run = runForSession(state, sessionId);
   return run && !run.ended ? run : null;
 }
@@ -1346,13 +1367,13 @@ export function sameSessionActivities(a: ReadonlyMap<string, string>, b: Readonl
 }
 
 function pendingForSession(
-  state: RunsState,
+  state: RunsMetaLike,
   sessionId: string,
 ): {
   approvals: ApprovalRequest[];
   questions: PendingQuestion[];
   permissions: PendingPermission[];
-  run: RunView | null;
+  run: RunMetaView | null;
 } {
   const run = activeRunForSession(state, sessionId);
   if (!run) {
@@ -1366,12 +1387,12 @@ function pendingForSession(
   };
 }
 
-function pendingCount(state: RunsState, sessionId: string): number {
+function pendingCount(state: RunsMetaLike, sessionId: string): number {
   const pending = pendingForSession(state, sessionId);
   return pending.approvals.length + pending.questions.length + pending.permissions.length;
 }
 
-export function totalPending(state: RunsState): number {
+export function totalPending(state: RunsMetaLike): number {
   let total = 0;
   for (const run of Object.values(state.runs)) {
     if (run.ended) continue;
@@ -1380,7 +1401,7 @@ export function totalPending(state: RunsState): number {
   return total;
 }
 
-export function pendingCountsForSessions(state: RunsState, sessionIds: string[]): Record<string, number> {
+export function pendingCountsForSessions(state: RunsMetaLike, sessionIds: string[]): Record<string, number> {
   const counts: Record<string, number> = {};
   for (const id of sessionIds) counts[id] = pendingCount(state, id);
   for (const run of Object.values(state.runs)) {
@@ -1391,7 +1412,7 @@ export function pendingCountsForSessions(state: RunsState, sessionIds: string[])
   return counts;
 }
 
-export function pendingSessions(state: RunsState): string[] {
+export function pendingSessions(state: RunsMetaLike): string[] {
   const sessions = new Set<string>();
   for (const run of Object.values(state.runs)) {
     if (run.ended || !run.sessionId) continue;
@@ -1443,7 +1464,7 @@ function itemSignature(item: Item): string | null {
   return null;
 }
 
-function mergeAssistantItem(
+export function mergeAssistantItem(
   detail: Extract<Item, { kind: 'assistant' }>,
   live: Extract<Item, { kind: 'assistant' }>,
   questionTools: Set<string>,
@@ -1675,7 +1696,7 @@ export function mergeItems(
   return merged;
 }
 
-interface EditAnchor {
+export interface EditAnchor {
   runId: string;
   editFrom: string;
   editFromAt?: string;
@@ -1687,7 +1708,7 @@ interface EditAnchor {
  * new branch the anchor's row is gone from `detail`, so trimming is a no-op
  * and the anchor only keeps live-run merging scoped to the right runs.
  */
-export function editAnchorForSession(state: RunsState, sessionId: string | null): EditAnchor | null {
+export function editAnchorForSession(state: RunsMetaLike, sessionId: string | null): EditAnchor | null {
   if (!sessionId) return null;
   for (let i = state.order.length - 1; i >= 0; i -= 1) {
     const run = state.runs[state.order[i]];

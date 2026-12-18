@@ -777,6 +777,12 @@ img.brand-mark {
   margin: 0;
 }
 
+/* The project list is virtualized inside the project group; the group already
+   owns the top inset, so the inner list does not add its own. */
+.project-sessions .sidebar-session-list {
+  padding: 0;
+}
+
 .project-sessions .session-row {
   padding-left: calc(1.0714 * var(--text-md) + 16px);
 }

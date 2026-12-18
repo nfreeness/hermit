@@ -1087,6 +1087,7 @@ function TurnViewImpl({
   pendingQuestionId = null,
   messageId,
   turnId,
+  rowKey,
   changes,
   onOpenTurnReview,
   onPreviewTurnDiff,
@@ -1153,6 +1154,8 @@ function TurnViewImpl({
   messageId?: string;
   /** Stable identity of the turn, unlike `messageId` which follows its first row. */
   turnId?: string | null;
+  /** Virtualizer row key written to the root for measurement and anchoring. */
+  rowKey?: string;
   /** Files this turn edited, folded from its tool results. */
   changes?: TurnChanges;
   /** Open the review panel at this turn, file and (optional) subagent. */
@@ -1619,6 +1622,7 @@ function TurnViewImpl({
       className={`focus-group${revealed ? ' revealed' : ''}${active ? ' live' : ''}`}
       data-message-id={messageId}
       data-turn-id={turnId ?? undefined}
+      data-transcript-row={rowKey}
     >
       <div className="message message-assistant">
         {showControl && (
@@ -1780,11 +1784,13 @@ export function TurnMeta({
   error,
   code,
   detail,
+  rowKey,
 }: {
   aborted?: boolean;
   error?: string | null;
   code?: ServerErrorCode;
   detail?: string;
+  rowKey?: string;
 }) {
   // Subscribe: the failure line translates at render time, so it must repaint
   // when the language changes.
@@ -1795,7 +1801,7 @@ export function TurnMeta({
   if (aborted || !error) return null;
   const text = errorText(code, error, detail);
   return (
-    <div className="turn-meta error">
+    <div className="turn-meta error" data-transcript-row={rowKey}>
       {t`本轮失败`}
       <Tip text={text} side="top" wide>
         <span className="turn-error">{text}</span>

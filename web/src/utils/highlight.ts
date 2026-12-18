@@ -1,11 +1,6 @@
 import type { createLowlight } from 'lowlight';
-import {
-  HIGHLIGHT_CHARS,
-  HIGHLIGHT_ENTRIES,
-  HIGHLIGHT_MAX_CHARS,
-  evictWeighted,
-  totalWeight,
-} from '../state/memoryBudget';
+import { HIGHLIGHT_CHARS, HIGHLIGHT_ENTRIES, HIGHLIGHT_MAX_CHARS } from '../state/memoryBudget';
+import { WeightedCache } from './weightedCache';
 
 /** The lowlight instance type, taken from its factory so no separate type import is needed. */
 type Highlighter = ReturnType<typeof createLowlight>;
@@ -156,31 +151,35 @@ function compute(instance: Highlighter, text: string, lang: string): CodeToken[]
  * characters it holds, not only by how many files fit; one huge diff is not
  * worth pinning a whole generation of smaller results out of the cache.
  */
-const cache = new Map<string, CodeToken[][] | null>();
-/** Source characters per key, the weight the budget evicts by. */
-const cacheChars = new Map<string, number>();
+const cache = new WeightedCache<CodeToken[][] | null>({
+  entries: HIGHLIGHT_ENTRIES,
+  weight: HIGHLIGHT_CHARS,
+});
+
+function cacheKey(text: string, lang: string): string {
+  return `${lang}\u0000${text}`;
+}
 
 function cached(text: string, lang: string): { hit: true; tokens: CodeToken[][] | null } | { hit: false } {
-  const key = `${lang}\u0000${text}`;
-  if (!cache.has(key)) return { hit: false };
-  return { hit: true, tokens: cache.get(key) ?? null };
+  const value = cache.get(cacheKey(text, lang));
+  if (value === undefined) return { hit: false };
+  return { hit: true, tokens: value };
 }
 
 function remember(text: string, lang: string, tokens: CodeToken[][] | null): CodeToken[][] | null {
   if (text.length > HIGHLIGHT_MAX_CHARS) return tokens;
-  const key = `${lang}\u0000${text}`;
-  cache.delete(key);
-  cache.set(key, tokens);
-  cacheChars.set(key, text.length);
-  const victims = evictWeighted(cache.keys(), cacheChars, totalWeight(cacheChars), {
-    entries: HIGHLIGHT_ENTRIES,
-    weight: HIGHLIGHT_CHARS,
-  });
-  for (const victim of victims) {
-    cache.delete(victim);
-    cacheChars.delete(victim);
-  }
+  cache.set(cacheKey(text, lang), tokens, text.length);
   return tokens;
+}
+
+/** Cache counters for tests and diagnostics; hit/miss are cumulative. */
+export function highlightCacheStats() {
+  return cache.stats();
+}
+
+/** Drop cached highlight results (locale/theme switches in tests). */
+export function clearHighlightCache(): void {
+  cache.clear();
 }
 
 /**

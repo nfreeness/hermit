@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   splitPreferences,
   type AccountPreferences,
@@ -18,17 +18,19 @@ import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from 
 import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
+import { useClientStores } from './clientStoreProvider';
 import { MEMORY_ROWS, MEMORY_SESSIONS, WINDOW_ROWS, evictWeighted, totalWeight } from './memoryBudget';
-import { applyUpdatedItems, foldLocalNotices, lastServerRow, mergeOlderPage, trimTailWindow } from './transcriptPage';
+import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
+import type { TranscriptMeta, TranscriptStructure } from './transcriptStore';
+import { foldLocalNotices, mergeOlderPage, trimTailWindow } from './transcriptPage';
 import {
-  applyServerDeltaList,
   applyServerFullList,
   isStaleRevision,
   nextAppliedRevision,
   pruneConfirmedOverlays,
-  type LocalOverlay,
-  type ActivityOverrides,
+  resolveServerDelta,
 } from './sessionListSync';
+import { sameActivityValue } from './sessionStore';
 import {
   deleteCachedTranscript,
   hasCachedList,
@@ -39,46 +41,6 @@ import {
   scheduleCachedTranscript,
   writeCachedList,
 } from './sessionCache';
-
-/**
- * Apply a delta to the loaded window.
- *
- * Item ids are transcript row identities, so an id the window already holds is
- * the same row, revised — a tool result folded into its tool block, a pending
- * tool that started running. Replacing it is what lets another client's turn
- * update without reloading the page; everything else is appended.
- */
-function sameActivityValue(a: SessionSummary['activity'] | undefined, b: SessionActivity | null): boolean {
-  const next = b ?? undefined;
-  if (a === next) return true;
-  if (!a || !next || a.kind !== next.kind) return false;
-  if (a.kind === 'waiting' && next.kind === 'waiting') return a.reason === next.reason;
-  if (a.kind === 'thinking' && next.kind === 'thinking') return a.text === next.text;
-  if (a.kind === 'reply' && next.kind === 'reply') return a.text === next.text;
-  if (a.kind === 'tool' && next.kind === 'tool') {
-    if (a.name !== next.name) return false;
-    const aKeys = Object.keys(a.input);
-    const bKeys = Object.keys(next.input);
-    return aKeys.length === bKeys.length && aKeys.every((key) => a.input[key] === next.input[key]);
-  }
-  return false;
-}
-
-function mergeDeltaItems(base: Item[], incoming: Item[]): Item[] {
-  if (incoming.length === 0) return base;
-  const revised = new Map(incoming.map((item) => [item.id, item]));
-  const used = new Set<string>();
-  const merged = base.map((item) => {
-    const replacement = revised.get(item.id);
-    if (!replacement) return item;
-    used.add(item.id);
-    return replacement;
-  });
-  for (const item of incoming) {
-    if (!used.has(item.id)) merged.push(item);
-  }
-  return merged;
-}
 
 /**
  * One page, turn-aligned by the server. A page is sized so the client rarely
@@ -136,6 +98,14 @@ function pageBudget(): { limit: number; maxBytes: number } {
  * cannot afford, and the conversation on screen is never evicted.
  */
 type ListResult = { projects: ProjectInfo[]; sessions: SessionSummary[] } | null;
+/**
+ * A caller may name the server revision it already knows (the WebSocket
+ * `hello` does). Joining an in-flight request then needs a follow-up only if
+ * that response turns out to predate the revision.
+ */
+export interface ListRefreshOptions {
+  revision?: number;
+}
 
 type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
 
@@ -146,10 +116,32 @@ type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
  */
 export type OlderPageSource = 'reader' | 'auto';
 
+/** Metadata half of a transcript window (no item array). */
+function metaOfDetail(detail: SessionDetail): TranscriptMeta {
+  const { items: _items, ...meta } = detail;
+  return meta;
+}
+
+const memoryStructures = new WeakMap<SessionDetail, TranscriptStructure>();
+function structureOfDetail(detail: SessionDetail): TranscriptStructure {
+  const cached = memoryStructures.get(detail);
+  if (cached) return cached;
+  const rows: RowDesc[] = detail.items.map(descFromItem);
+  const structure: TranscriptStructure = { version: 0, rows: Object.freeze(rows) };
+  memoryStructures.set(detail, structure);
+  return structure;
+}
+
 interface SessionsData {
   projects: ProjectInfo[];
   sessions: SessionSummary[];
-  detail: SessionDetail | null;
+  /**
+   * Transcript window metadata: summary, turns, tasks, branches and paging
+   * cursors. Never the item array; rows are read per item from the store.
+   */
+  detail: TranscriptMeta | null;
+  /** Structural row descriptors for the loaded window (order + merge fields). */
+  structure: TranscriptStructure | null;
   /** Account-scoped preferences only; device fields live in the prefs store. */
   preferences: AccountPreferences | null;
   /**
@@ -189,7 +181,9 @@ interface SessionsData {
   windowEpoch: number;
   unauthorized: boolean;
   missingSessionId: string | null;
-  refreshList: () => Promise<{ projects: ProjectInfo[]; sessions: SessionSummary[] } | null>;
+  refreshList: (
+    options?: ListRefreshOptions,
+  ) => Promise<{ projects: ProjectInfo[]; sessions: SessionSummary[] } | null>;
   /**
    * Apply a `sessions_changed` broadcast. Named ids are fetched incrementally
    * and coalesced; an empty id list still means "refresh everything". The
@@ -208,14 +202,14 @@ interface SessionsData {
    * A session switch uses the memory/disk copy first and revalidates with a
    * delta, so this is only the cold path and the "start over" path.
    */
-  reloadDetail: (id?: string | null, force?: boolean) => Promise<SessionDetail | null>;
+  reloadDetail: (id?: string | null, force?: boolean) => Promise<TranscriptMeta | null>;
   /**
    * Ask the server what was written after the last row on screen and append
    * it. Falls back to a page load when nothing is loaded yet or the transcript
    * was compacted since. `force` starts a new request instead of joining one
    * that may have been stamped before the connection generation changed.
    */
-  refreshDetail: (id?: string | null, force?: boolean) => Promise<SessionDetail | null>;
+  refreshDetail: (id?: string | null, force?: boolean) => Promise<TranscriptMeta | null>;
   /**
    * Fold the finishing run's client-only notices into the open window so
    * dropping the run does not erase them. The server never writes their ids, so
@@ -245,7 +239,7 @@ interface SessionsData {
    * Replace the loaded window with the whole transcript. Only a jump to a row
    * outside the window needs it; scrolling never does.
    */
-  loadFull: (id?: string | null) => Promise<SessionDetail | null>;
+  loadFull: (id?: string | null) => Promise<TranscriptMeta | null>;
   updateSessionLocal: (session: SessionSummary) => void;
   patchSessionLocal: (sessionId: string, patch: Partial<SessionSummary>) => void;
   /**
@@ -297,9 +291,33 @@ export function useSessionsData(
   liveRowIds?: { current: () => ReadonlySet<string> },
   goalDetail?: { current: DetailGoalPolicy | null },
 ): SessionsData {
-  const [projects, setProjects] = useState<ProjectInfo[]>([]);
-  const [sessions, setSessions] = useState<SessionSummary[]>([]);
-  const [detail, setDetail] = useState<SessionDetail | null>(null);
+  // The Provider owns one store set per window; nothing here is module-global.
+  const stores = useClientStores();
+  const store = stores.sessions;
+  const transcript = stores.transcript;
+  // Structural consumers read the structure snapshot: membership/order and
+  // grouping/attention fields only. A row-local update (preview, activity,
+  // messageCount) notifies the row's own entity subscription instead of
+  // materializing the whole list here.
+  const subscribeStructure = useCallback((listener: () => void) => store.subscribeStructure(listener), [store]);
+  const getStructureSnapshot = useCallback(() => store.getStructureSnapshot(), [store]);
+  const subscribeProjects = useCallback((listener: () => void) => store.subscribeProjects(listener), [store]);
+  const getProjects = useCallback(() => store.getProjects(), [store]);
+  const subscribeMeta = useCallback((listener: () => void) => transcript.subscribeMeta(listener), [transcript]);
+  const getMetaSnapshot = useCallback(() => transcript.getMeta(), [transcript]);
+  const subscribeTranscriptStructure = useCallback(
+    (listener: () => void) => transcript.subscribeStructure(listener),
+    [transcript],
+  );
+  const getTranscriptStructureSnapshot = useCallback(() => transcript.getStructure(), [transcript]);
+  const projects = useSyncExternalStore(subscribeProjects, getProjects, getProjects);
+  const sessions = useSyncExternalStore(subscribeStructure, getStructureSnapshot, getStructureSnapshot);
+  const detail = useSyncExternalStore(subscribeMeta, getMetaSnapshot, getMetaSnapshot);
+  const structureSnapshot = useSyncExternalStore(
+    subscribeTranscriptStructure,
+    getTranscriptStructureSnapshot,
+    getTranscriptStructureSnapshot,
+  );
   const [preferences, setPreferences] = useState<AccountPreferences | null>(null);
   const [configRecovery, setConfigRecovery] = useState<ConfigRecoveryInfo | null>(null);
   const [deviceDefaults, setDeviceDefaults] = useState<DeviceDefaults | null>(null);
@@ -314,36 +332,23 @@ export function useSessionsData(
   const [missingSessionId, setMissingSessionId] = useState<string | null>(null);
   const activeRef = useRef<string | null>(activeSessionId);
   activeRef.current = activeSessionId;
-  const sessionsRef = useRef<SessionSummary[]>(sessions);
-  sessionsRef.current = sessions;
-  const commitSessions = useCallback((updater: (current: SessionSummary[]) => SessionSummary[]) => {
-    const current = sessionsRef.current;
-    const next = updater(current);
-    if (next === current) return current;
-    sessionsRef.current = next;
-    setSessions(next);
-    return next;
-  }, []);
-  const projectsRef = useRef<ProjectInfo[]>(projects);
-  projectsRef.current = projects;
+  const commitSessions = useCallback(
+    (updater: (current: SessionSummary[]) => SessionSummary[]) => {
+      const current = store.getListSnapshot();
+      const next = updater(current);
+      if (next === current) return current;
+      store.replaceAll(next);
+      return next;
+    },
+    [store],
+  );
+  const setProjects = useCallback(
+    (next: ProjectInfo[]) => {
+      store.setProjects(next);
+    },
+    [store],
+  );
   const indexBuildingRef = useRef(false);
-  /**
-   * Activity frames are global and do not advance the listing revision.
-   * Stamp each frame on a local clock so a list response that was already
-   * on the wire cannot replace a newer step (or resurrect a cleared one).
-   */
-  const activityClockRef = useRef(0);
-  const activityUpdatesRef = useRef(new Map<string, { at: number; value: SessionActivity | null }>());
-
-  const activityOverridesSince = useCallback((requestClock: number): ActivityOverrides | undefined => {
-    let overrides: Map<string, SessionActivity | null> | undefined;
-    for (const [sessionId, update] of activityUpdatesRef.current) {
-      if (update.at <= requestClock) continue;
-      overrides ??= new Map();
-      overrides.set(sessionId, update.value);
-    }
-    return overrides;
-  }, []);
 
   /**
    * Parsed transcripts, least recently used first. The active session's copy
@@ -374,23 +379,41 @@ export function useSessionsData(
   }, []);
 
   /**
-   * The transcript on screen. A switch reads the memory copy during render, so
-   * the first frame after a click already shows the conversation instead of
-   * the previous one or an empty pane.
+   * The transcript metadata on screen. A switch reads the memory copy during
+   * render, so the first frame after a click already shows the conversation
+   * instead of the previous one or an empty pane.
    */
   const shownDetail = useMemo(() => {
     if (!activeSessionId) return null;
     if (detail?.summary.id === activeSessionId) return detail;
-    return memoryRef.current.get(activeSessionId) ?? null;
+    const remembered = memoryRef.current.get(activeSessionId);
+    return remembered ? metaOfDetail(remembered) : null;
   }, [activeSessionId, detail]);
-  const detailRef = useRef<SessionDetail | null>(shownDetail);
+  const shownStructure = useMemo(() => {
+    if (!activeSessionId) return null;
+    if (detail?.summary.id === activeSessionId && structureSnapshot) return structureSnapshot;
+    const remembered = memoryRef.current.get(activeSessionId);
+    return remembered ? structureOfDetail(remembered) : null;
+  }, [activeSessionId, detail, structureSnapshot]);
+  const detailRef = useRef<TranscriptMeta | null>(shownDetail);
   detailRef.current = shownDetail;
+
+  /** Full detail for a structural operation (prepend, trim, notice fold). */
+  const materializeCurrent = useCallback((): SessionDetail | null => {
+    const meta = detailRef.current;
+    if (!meta) return null;
+    const stored = transcript.getMeta();
+    if (stored && stored.summary.id === meta.summary.id) {
+      return transcript.getDetail() ?? null;
+    }
+    return memoryRef.current.get(meta.summary.id) ?? null;
+  }, [transcript]);
 
   const detailReq = useRef(0);
   /** The cache read for the session being opened; revalidation waits for it. */
   const paintRef = useRef<Promise<void> | null>(null);
   /** The delta request currently on the wire, so a duplicate caller joins it. */
-  const deltaRef = useRef<{ id: string; cursor: string; promise: Promise<SessionDetail | null> } | null>(null);
+  const deltaRef = useRef<{ id: string; cursor: string; promise: Promise<TranscriptMeta | null> } | null>(null);
   const olderReq = useRef(0);
   const olderInFlight = useRef(false);
   /**
@@ -406,16 +429,6 @@ export function useSessionsData(
   } | null>(null);
   /** A failed page request waits this out instead of retrying on every scroll. */
   const olderRetryAt = useRef(0);
-  /** Validators for conditional GETs; a 304 means the copy on screen is current. */
-  const listEtag = useRef<string | null>(null);
-  /** Highest listing revision whose server state has been applied. */
-  const appliedRevisionRef = useRef(-1);
-  /** Listing revision last observed from broadcasts or hello, for diagnostics. */
-  const observedRevisionRef = useRef(-1);
-  const lastHelloRevisionRef = useRef<number | null>(null);
-  /** Local optimistic writes, keyed by session id; see `sessionListSync.ts`. */
-  const localEpochRef = useRef(0);
-  const localOverlaysRef = useRef(new Map<string, LocalOverlay>());
   /**
    * The list request on the wire. A broadcast or reconnect while it runs joins
    * it instead of sending the same ~134 KB gzipped body a second time; on a
@@ -428,22 +441,23 @@ export function useSessionsData(
    * after it settles; the ETag usually turns that into a bodyless 304.
    */
   const listDirty = useRef(false);
+  /** A joiner whose need cannot be settled by comparing revisions. */
+  const listDirtyForce = useRef(false);
+  /** The highest revision a joiner asked to observe. */
+  const listDirtyRevision = useRef<number | null>(null);
+  /** The revision carried by the response that just settled, if any. */
+  const listCompletedRevision = useRef<number | null>(null);
   const refreshListRef = useRef<() => Promise<ListResult>>(async () => null);
-  /** Ids named by broadcasts while waiting to be fetched as one delta. */
-  const pendingChangeIds = useRef(new Set<string>());
-  const deltaTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   /** The delta request on the wire; list refreshes wait for it to settle. */
   const listDeltaRef = useRef<Promise<void> | null>(null);
   const flushChangesRef = useRef<() => void>(() => {});
-  /** A server without the incremental endpoint: every broadcast uses the full list. */
-  const changesUnsupportedRef = useRef(false);
   /**
    * The tail-page reload on the wire. Scrolling up before the cache cursor is
    * known and a `sessions_changed` broadcast both join it rather than restart
    * it; restarting would abort the only request that can give the window a
    * cursor.
    */
-  const reloadRef = useRef<{ id: string; promise: Promise<SessionDetail | null> } | null>(null);
+  const reloadRef = useRef<{ id: string; promise: Promise<TranscriptMeta | null> } | null>(null);
   /** Aborts the transcript request a newer one supersedes. */
   const detailAbort = useRef<AbortController | null>(null);
   /** Aborts the older-page request when the window is replaced. */
@@ -533,166 +547,181 @@ export function useSessionsData(
     if (deferred) applyServerPreferences(deferred, 'command');
   }, [applyServerPreferences]);
 
-  const refreshList = useCallback(async (): Promise<ListResult> => {
-    // Every broadcast, reconnect and settings change asks for the list. On a
-    // slow link the answer is the largest body the app fetches, so a second
-    // caller waits for the one on the wire instead of paying for it twice.
-    const inFlight = listRef.current;
-    if (inFlight) {
-      listDirty.current = true;
-      return inFlight;
-    }
-    const run = (async (): Promise<ListResult> => {
-      try {
-        // A delta already on the wire settles first, so the full response can
-        // never overwrite a newer incremental update.
-        const pendingDelta = listDeltaRef.current;
-        if (pendingDelta) {
-          try {
-            await pendingDelta;
-          } catch {
-            /* the delta reports its own failure */
+  const refreshList = useCallback(
+    async (options?: ListRefreshOptions): Promise<ListResult> => {
+      // Every broadcast, reconnect and settings change asks for the list. On a
+      // slow link the answer is the largest body the app fetches, so a second
+      // caller waits for the one on the wire instead of paying for it twice.
+      const inFlight = listRef.current;
+      if (inFlight) {
+        const revision = options?.revision;
+        if (typeof revision === 'number' && Number.isFinite(revision)) {
+          listDirtyRevision.current = Math.max(listDirtyRevision.current ?? revision, revision);
+        } else {
+          listDirtyForce.current = true;
+        }
+        listDirty.current = true;
+        return inFlight;
+      }
+      const run = (async (): Promise<ListResult> => {
+        listCompletedRevision.current = null;
+        try {
+          // A delta already on the wire settles first, so the full response can
+          // never overwrite a newer incremental update.
+          const pendingDelta = listDeltaRef.current;
+          if (pendingDelta) {
+            try {
+              await pendingDelta;
+            } catch {
+              /* the delta reports its own failure */
+            }
           }
-        }
-        const requestEpoch = localEpochRef.current;
-        const requestActivityClock = activityClockRef.current;
-        const [nextProjects, result, nextPreferences] = await Promise.all([
-          api.projectsWithIndex(),
-          api.sessions(listEtag.current),
-          api.preferences(),
-        ]);
-        if (isStaleRevision(result.revision, appliedRevisionRef.current)) {
-          // A newer snapshot already landed while this request was in flight;
-          // drop this one and retry once with a fresh ETag instead of rolling
-          // the sidebar back.
-          listEtag.current = null;
-          listDirty.current = true;
-          applyServerPreferences(nextPreferences, 'refresh');
-          setUnauthorized(false);
-          return { projects: projectsRef.current, sessions: sessionsRef.current };
-        }
-        if (typeof result.revision === 'number') {
-          observedRevisionRef.current = Math.max(observedRevisionRef.current, result.revision);
-        }
-        // Either response can be the partial one; a project list that has not
-        // caught up would filter out sessions the session list already has.
-        const partial = result.index?.building === true || nextProjects.index?.building === true;
-        indexBuildingRef.current = partial;
-        setIndexBuilding(partial);
-        const incomingProjects = nextProjects.data;
-        const incomingSessions = result.data;
-        const activityOverrides = activityOverridesSince(requestActivityClock);
+          const requestEpoch = store.localEpoch;
+          const requestActivityClock = store.activityClock;
+          const [nextProjects, result, nextPreferences] = await Promise.all([
+            api.projectsWithIndex(),
+            api.sessions(store.etag),
+            api.preferences(),
+          ]);
+          if (typeof result.revision === 'number') {
+            listCompletedRevision.current = result.revision;
+          }
+          if (isStaleRevision(result.revision, store.appliedRevision)) {
+            // A newer snapshot already landed while this request was in flight;
+            // drop this one and retry once with a fresh ETag instead of rolling
+            // the sidebar back.
+            store.etag = null;
+            listDirty.current = true;
+            listDirtyForce.current = true;
+            applyServerPreferences(nextPreferences, 'refresh');
+            setUnauthorized(false);
+            return { projects: store.getProjects(), sessions: store.getListSnapshot() };
+          }
+          if (typeof result.revision === 'number') {
+            store.observedRevision = Math.max(store.observedRevision, result.revision);
+          }
+          // Either response can be the partial one; a project list that has not
+          // caught up would filter out sessions the session list already has.
+          const partial = result.index?.building === true || nextProjects.index?.building === true;
+          indexBuildingRef.current = partial;
+          setIndexBuilding(partial);
+          const incomingProjects = nextProjects.data;
+          const incomingSessions = result.data;
+          const activityOverrides = store.activityOverridesSince(requestActivityClock);
 
-        if (partial) {
-          // Both lists are partial during Pass 1. Merging only sessions would
-          // let the partial project list filter out rows the scan has not
-          // reached yet (`buildSidebarSections` drops unknown project paths).
-          const mergedProjects = mergePartialProjects(projectsRef.current, incomingProjects);
-          setProjects(mergedProjects);
-          let mergedSessions = sessionsRef.current;
+          if (partial) {
+            // Both lists are partial during Pass 1. Merging only sessions would
+            // let the partial project list filter out rows the scan has not
+            // reached yet (`buildSidebarSections` drops unknown project paths).
+            const mergedProjects = mergePartialProjects(store.getProjects(), incomingProjects);
+            setProjects(mergedProjects);
+            let mergedSessions = store.getListSnapshot();
+            if (incomingSessions) {
+              const merged = applyServerFullList({
+                current: store.getListSnapshot(),
+                incoming: incomingSessions,
+                overlays: store.overlays,
+                requestEpoch,
+                partial: true,
+                ...(activityOverrides ? { activityOverrides } : {}),
+              });
+              store.overlays = merged.overlays;
+              mergedSessions = commitSessions(() => merged.sessions);
+            }
+            if (result.etag) store.etag = result.etag;
+            store.appliedRevision = nextAppliedRevision(store.appliedRevision, result.revision);
+            // Never cache a partial list: it would paint as complete on the next
+            // reload and hide conversations until the scan finishes.
+            if (mergedProjects.length > 0 || mergedSessions.length > 0) setLoading(false);
+            applyServerPreferences(nextPreferences, 'refresh');
+            setUnauthorized(false);
+            return { projects: mergedProjects, sessions: mergedSessions };
+          }
+
+          setProjects(incomingProjects);
+          store.etag = result.etag;
+          let nextSessions = store.getListSnapshot();
           if (incomingSessions) {
             const merged = applyServerFullList({
-              current: sessionsRef.current,
+              current: store.getListSnapshot(),
               incoming: incomingSessions,
-              overlays: localOverlaysRef.current,
+              overlays: store.overlays,
               requestEpoch,
-              partial: true,
+              partial: false,
               ...(activityOverrides ? { activityOverrides } : {}),
             });
-            localOverlaysRef.current = merged.overlays;
-            mergedSessions = commitSessions(() => merged.sessions);
+            store.overlays = merged.overlays;
+            nextSessions = commitSessions(() => merged.sessions);
+          } else {
+            store.overlays = pruneConfirmedOverlays(store.overlays, requestEpoch);
           }
-          if (result.etag) listEtag.current = result.etag;
-          appliedRevisionRef.current = nextAppliedRevision(appliedRevisionRef.current, result.revision);
-          // Never cache a partial list: it would paint as complete on the next
-          // reload and hide conversations until the scan finishes.
-          if (mergedProjects.length > 0 || mergedSessions.length > 0) setLoading(false);
+          store.appliedRevision = nextAppliedRevision(store.appliedRevision, result.revision);
+          // A 304 keeps the list already in state; replacing it with an equal
+          // array would still re-render every sidebar row.
+          if (incomingSessions) {
+            void writeCachedList({
+              projects: incomingProjects,
+              sessions: nextSessions,
+              etag: result.etag,
+            });
+          } else if (!hasCachedList() && nextSessions.length > 0) {
+            // Unchanged since our ETag, but the browser evicted the copy we
+            // painted from; write it back so the next reload can still open
+            // instantly.
+            void writeCachedList({
+              projects: incomingProjects,
+              sessions: nextSessions,
+              etag: result.etag,
+            });
+          }
+          setLoading(false);
           applyServerPreferences(nextPreferences, 'refresh');
           setUnauthorized(false);
-          return { projects: mergedProjects, sessions: mergedSessions };
-        }
-
-        setProjects(incomingProjects);
-        listEtag.current = result.etag;
-        let nextSessions = sessionsRef.current;
-        if (incomingSessions) {
-          const merged = applyServerFullList({
-            current: sessionsRef.current,
-            incoming: incomingSessions,
-            overlays: localOverlaysRef.current,
-            requestEpoch,
-            partial: false,
-            ...(activityOverrides ? { activityOverrides } : {}),
-          });
-          localOverlaysRef.current = merged.overlays;
-          nextSessions = commitSessions(() => merged.sessions);
-        } else {
-          localOverlaysRef.current = pruneConfirmedOverlays(localOverlaysRef.current, requestEpoch);
-        }
-        appliedRevisionRef.current = nextAppliedRevision(appliedRevisionRef.current, result.revision);
-        // A 304 keeps the list already in state; replacing it with an equal
-        // array would still re-render every sidebar row.
-        if (incomingSessions) {
-          void writeCachedList({
+          return {
             projects: incomingProjects,
             sessions: nextSessions,
-            etag: result.etag,
-          });
-        } else if (!hasCachedList() && nextSessions.length > 0) {
-          // Unchanged since our ETag, but the browser evicted the copy we
-          // painted from; write it back so the next reload can still open
-          // instantly.
-          void writeCachedList({
-            projects: incomingProjects,
-            sessions: nextSessions,
-            etag: result.etag,
-          });
+          };
+        } catch (error) {
+          if (error instanceof UnauthorizedError) setUnauthorized(true);
+          // A failed refresh must not leave the app on the loading screen forever;
+          // the next broadcast or reconnect retries.
+          setLoading(false);
+          return null;
         }
-        setLoading(false);
-        applyServerPreferences(nextPreferences, 'refresh');
-        setUnauthorized(false);
-        return {
-          projects: incomingProjects,
-          sessions: nextSessions,
-        };
-      } catch (error) {
-        if (error instanceof UnauthorizedError) setUnauthorized(true);
-        // A failed refresh must not leave the app on the loading screen forever;
-        // the next broadcast or reconnect retries.
-        setLoading(false);
-        return null;
+      })();
+      listRef.current = run;
+      try {
+        return await run;
+      } finally {
+        if (listRef.current === run) listRef.current = null;
+        if (listDirty.current) {
+          const completed = listCompletedRevision.current;
+          const needed = listDirtyRevision.current;
+          const satisfied = !listDirtyForce.current && completed !== null && needed !== null && completed >= needed;
+          listDirty.current = false;
+          listDirtyForce.current = false;
+          listDirtyRevision.current = null;
+          // Re-check after the joiners have been answered: their change may have
+          // landed while the request they joined was already in flight. A joiner
+          // that only needed a revision already covered by the response is done.
+          if (!satisfied) void refreshListRef.current();
+        } else if (store.pendingChangeIds.size > 0) {
+          flushChangesRef.current();
+        }
       }
-    })();
-    listRef.current = run;
-    try {
-      return await run;
-    } finally {
-      if (listRef.current === run) listRef.current = null;
-      if (listDirty.current) {
-        listDirty.current = false;
-        // Re-check after the joiners have been answered: their change may have
-        // landed while the request they joined was already in flight.
-        void refreshListRef.current();
-      } else if (pendingChangeIds.current.size > 0) {
-        flushChangesRef.current();
-      }
-    }
-  }, [commitSessions, activityOverridesSince]);
+    },
+    [commitSessions, setProjects, store],
+  );
   useEffect(() => {
     refreshListRef.current = refreshList;
   }, [refreshList]);
 
-  const scheduleDeltaFlush = useCallback((delay = 120) => {
-    if (deltaTimer.current !== null) {
-      if (delay > 0) return;
-      clearTimeout(deltaTimer.current);
-      deltaTimer.current = null;
-    }
-    deltaTimer.current = setTimeout(() => {
-      deltaTimer.current = null;
-      flushChangesRef.current();
-    }, delay);
-  }, []);
+  const scheduleDeltaFlush = useCallback(
+    (delay = 120) => {
+      store.scheduleDeltaFlush(delay, () => flushChangesRef.current());
+    },
+    [store],
+  );
 
   const flushSessionChanges = useCallback(async (): Promise<void> => {
     if (listDeltaRef.current) return;
@@ -700,28 +729,28 @@ export function useSessionsData(
       scheduleDeltaFlush(120);
       return;
     }
-    if (pendingChangeIds.current.size === 0) return;
-    if (changesUnsupportedRef.current) {
-      pendingChangeIds.current.clear();
+    if (store.pendingChangeIds.size === 0) return;
+    if (store.changesUnsupported) {
+      store.pendingChangeIds.clear();
       void refreshListRef.current();
       return;
     }
-    if (indexBuildingRef.current || (sessionsRef.current.length === 0 && projectsRef.current.length === 0)) {
+    if (indexBuildingRef.current || (store.getListSnapshot().length === 0 && store.getProjects().length === 0)) {
       // A partial index can omit a session that still exists; the full refresh
       // merges instead of treating an absent id as deleted.
-      pendingChangeIds.current.clear();
+      store.pendingChangeIds.clear();
       void refreshListRef.current();
       return;
     }
-    const ids = [...pendingChangeIds.current];
-    pendingChangeIds.current.clear();
+    const ids = [...store.pendingChangeIds];
+    store.pendingChangeIds.clear();
     if (ids.length > 400) {
       void refreshListRef.current();
       return;
     }
     let fallback = false;
-    const requestEpoch = localEpochRef.current;
-    const requestActivityClock = activityClockRef.current;
+    const requestEpoch = store.localEpoch;
+    const requestActivityClock = store.activityClock;
     const run = (async () => {
       try {
         const result = await api.sessionChanges(ids);
@@ -733,49 +762,50 @@ export function useSessionsData(
         }
         const payload = result.data;
         const responseRevision = typeof payload.revision === 'number' ? payload.revision : null;
-        if (isStaleRevision(responseRevision, appliedRevisionRef.current)) {
+        if (isStaleRevision(responseRevision, store.appliedRevision)) {
           // Another response at a newer revision already changed the list;
           // refetch these ids against the current server instead of applying
           // an older snapshot over newer state.
-          for (const id of ids) pendingChangeIds.current.add(id);
+          for (const id of ids) store.pendingChangeIds.add(id);
           return;
         }
         if (responseRevision !== null) {
-          observedRevisionRef.current = Math.max(observedRevisionRef.current, responseRevision);
+          store.observedRevision = Math.max(store.observedRevision, responseRevision);
         }
-        const incomingProjects = Array.isArray(payload.projects) ? payload.projects : projectsRef.current;
-        const activityOverrides = activityOverridesSince(requestActivityClock);
-        const merged = applyServerDeltaList({
-          current: sessionsRef.current,
+        const incomingProjects = Array.isArray(payload.projects) ? payload.projects : store.getProjects();
+        const activityOverrides = store.activityOverridesSince(requestActivityClock);
+        const plan = resolveServerDelta({
           sessions: payload.sessions,
           removed: payload.removed,
-          overlays: localOverlaysRef.current,
+          overlays: store.overlays,
           requestEpoch,
           ...(activityOverrides ? { activityOverrides } : {}),
         });
-        localOverlaysRef.current = merged.overlays;
-        const next = commitSessions(() => merged.sessions);
-        appliedRevisionRef.current = nextAppliedRevision(appliedRevisionRef.current, responseRevision);
-        projectsRef.current = incomingProjects;
+        store.overlays = plan.overlays;
+        store.applyDelta(plan);
+        store.appliedRevision = nextAppliedRevision(store.appliedRevision, responseRevision);
         setProjects(incomingProjects);
         indexBuildingRef.current = false;
         setIndexBuilding(false);
         // The in-memory list no longer matches the last full body the ETag was
         // computed from; a later conditional full GET must not trust it.
-        listEtag.current = null;
+        store.etag = null;
         setLoading(false);
         setUnauthorized(false);
-        scheduleCachedList({ projects: incomingProjects, sessions: next, etag: null });
+        // Materialize the full list only when the coalesced cache write runs.
+        scheduleCachedList(() =>
+          store.isDisposed ? null : { projects: store.getProjects(), sessions: store.getListSnapshot(), etag: null },
+        );
       } catch (error) {
         if (error instanceof UnauthorizedError) {
           setUnauthorized(true);
-          pendingChangeIds.current.clear();
+          store.pendingChangeIds.clear();
           return;
         }
         if (error instanceof ApiError && (error.status === 404 || error.status === 405)) {
           // Older server without the incremental route: stop sending it and
           // keep the sidebar current through full refreshes.
-          changesUnsupportedRef.current = true;
+          store.changesUnsupported = true;
         }
         fallback = true;
       }
@@ -786,15 +816,15 @@ export function useSessionsData(
     } finally {
       if (listDeltaRef.current === run) listDeltaRef.current = null;
       if (fallback) {
-        pendingChangeIds.current.clear();
+        store.pendingChangeIds.clear();
         // A full refresh already waiting on this delta will fetch after it
         // settles; otherwise start one now so the named changes are not lost.
         if (!listRef.current) void refreshListRef.current();
-      } else if (pendingChangeIds.current.size > 0) {
+      } else if (store.pendingChangeIds.size > 0) {
         scheduleDeltaFlush(0);
       }
     }
-  }, [commitSessions, scheduleDeltaFlush, activityOverridesSince]);
+  }, [scheduleDeltaFlush, setProjects, store]);
 
   useEffect(() => {
     flushChangesRef.current = () => {
@@ -805,17 +835,17 @@ export function useSessionsData(
   const sessionsChanged = useCallback(
     (ids: string[], revision?: number) => {
       if (typeof revision === 'number') {
-        observedRevisionRef.current = Math.max(observedRevisionRef.current, revision);
+        store.observedRevision = Math.max(store.observedRevision, revision);
       }
-      if (ids.length === 0 || changesUnsupportedRef.current) {
+      if (ids.length === 0 || store.changesUnsupported) {
         void refreshListRef.current();
         return;
       }
       for (const id of ids) {
-        if (typeof id === 'string' && id && id.length <= 200) pendingChangeIds.current.add(id);
+        if (typeof id === 'string' && id && id.length <= 200) store.pendingChangeIds.add(id);
       }
-      if (pendingChangeIds.current.size > 400) {
-        pendingChangeIds.current.clear();
+      if (store.pendingChangeIds.size > 400) {
+        store.pendingChangeIds.clear();
         void refreshListRef.current();
         return;
       }
@@ -824,36 +854,37 @@ export function useSessionsData(
     [scheduleDeltaFlush],
   );
 
-  const observeServerHello = useCallback((revision: number) => {
-    const previous = lastHelloRevisionRef.current;
-    lastHelloRevisionRef.current = revision;
-    if (typeof previous === 'number' && revision < previous) {
-      // A fresh server process reset its revision counter. Drop what belonged
-      // to the previous epoch; the hello-triggered full refresh rebuilds it.
-      appliedRevisionRef.current = -1;
-      observedRevisionRef.current = revision;
-      localOverlaysRef.current.clear();
-      activityUpdatesRef.current.clear();
-      pendingChangeIds.current.clear();
-      if (deltaTimer.current !== null) {
-        clearTimeout(deltaTimer.current);
-        deltaTimer.current = null;
+  const observeServerHello = useCallback(
+    (revision: number) => {
+      const previous = store.lastHelloRevision;
+      store.lastHelloRevision = revision;
+      if (typeof previous === 'number' && revision < previous) {
+        // A fresh server process reset its revision counter. Drop what belonged
+        // to the previous epoch; the hello-triggered full refresh rebuilds it.
+        store.appliedRevision = -1;
+        store.observedRevision = revision;
+        store.overlays.clear();
+        store.activityUpdates.clear();
+        store.pendingChangeIds.clear();
+        store.clearDeltaFlush();
+        store.etag = null;
+        return;
       }
-      listEtag.current = null;
-      return;
-    }
-    observedRevisionRef.current = Math.max(observedRevisionRef.current, revision);
-  }, []);
+      store.observedRevision = Math.max(store.observedRevision, revision);
+    },
+    [store],
+  );
 
   /** Commit a transcript for the active session. */
   const apply = useCallback(
-    (next: SessionDetail) => {
+    (next: SessionDetail): TranscriptMeta => {
       remember(next);
-      detailRef.current = next;
-      if (activeRef.current === next.summary.id) setDetail(next);
-      return next;
+      transcript.replace(next);
+      const applied = transcript.getMeta() ?? metaOfDetail(next);
+      detailRef.current = applied;
+      return applied;
     },
-    [remember],
+    [remember, transcript],
   );
 
   /**
@@ -885,7 +916,7 @@ export function useSessionsData(
       if (target !== pending.id) return false;
       pendingOlderRef.current = null;
       setPendingOlder(null);
-      const current = detailRef.current;
+      const current = materializeCurrent();
       if (!current || current.summary.id !== pending.id || activeRef.current !== pending.id) {
         setLoadingOlder(false);
         return false;
@@ -904,7 +935,7 @@ export function useSessionsData(
       setLoadingOlder(false);
       return merged.prepended;
     },
-    [apply],
+    [apply, materializeCurrent],
   );
 
   const discardOlder = useCallback(
@@ -928,7 +959,7 @@ export function useSessionsData(
    * overlaps the old window, so the overlap check cannot tell the two apart.
    */
   const reloadDetail = useCallback(
-    async (id?: string | null, force = false): Promise<SessionDetail | null> => {
+    async (id?: string | null, force = false): Promise<TranscriptMeta | null> => {
       const target = id === undefined ? activeRef.current : id;
       // A tail reload already on the wire is the one that will give the window
       // its cursor. A scroll or a broadcast that asks again joins it instead of
@@ -937,13 +968,13 @@ export function useSessionsData(
         const inFlight = reloadRef.current;
         if (inFlight && inFlight.id === target) return inFlight.promise;
       }
-      const run = (async (): Promise<SessionDetail | null> => {
+      const run = (async (): Promise<TranscriptMeta | null> => {
         // A page in flight was computed against the old window; prepending it to
         // the new one would leave a hole where the two no longer meet.
         resetOlder();
         if (!target) {
           detailReq.current += 1;
-          setDetail(null);
+          transcript.replace(null);
           setLoadingDetail(false);
           return null;
         }
@@ -975,7 +1006,7 @@ export function useSessionsData(
             error.status === 404
           ) {
             detailReq.current += 1;
-            setDetail(null);
+            transcript.replace(null);
             setMissingSessionId(target);
             // The bump above makes the finally skip its cleanup, but the page
             // loader is this request's; leaving it on would read as "loading"
@@ -1005,10 +1036,12 @@ export function useSessionsData(
       if (paintRef.current) await paintRef.current;
       const target = id === undefined ? activeRef.current : id;
       const current = detailRef.current;
-      if (!target || !current || current.summary.id !== target || current.items.length === 0) {
+      const storedMeta = transcript.getMeta();
+      const structure = storedMeta?.summary.id === target ? transcript.getStructure() : null;
+      if (!target || !current || current.summary.id !== target || !structure || structure.rows.length === 0) {
         return reloadDetail(target, force);
       }
-      const last = lastServerRow(current.items);
+      const last = lastServerDesc(structure.rows);
       // A window of only folded notices has no row the server can page from.
       if (!last) return reloadDetail(target, force);
       const cursor = last.id;
@@ -1026,7 +1059,7 @@ export function useSessionsData(
       // The window is already on screen, so the page loader no longer applies;
       // leaving it on would block the short-page fill and read as a stuck load.
       setLoadingDetail(false);
-      const promise = (async () => {
+      const promise = (async (): Promise<TranscriptMeta | null> => {
         try {
           const delta = await api.sessionDelta(target, cursor, controller.signal);
           if (seq !== detailReq.current || activeRef.current !== target) return null;
@@ -1044,10 +1077,17 @@ export function useSessionsData(
           // keeps it, so only a switch pays for the reload. A window cached
           // before the summary carried `lastTurnId` falls back to its own last
           // user row, so an upgrade does not keep the old branch on screen.
-          const baseLastTurn =
-            typeof base.summary.lastTurnId === 'string'
-              ? base.summary.lastTurnId
-              : [...base.items].reverse().find((item) => item.kind === 'user')?.id;
+          const baseRows = transcript.getStructure()?.rows ?? structure.rows;
+          let baseLastTurn = typeof base.summary.lastTurnId === 'string' ? base.summary.lastTurnId : undefined;
+          if (baseLastTurn === undefined) {
+            for (let i = baseRows.length - 1; i >= 0; i -= 1) {
+              const row = baseRows[i];
+              if (row?.kind === 'user') {
+                baseLastTurn = row.id;
+                break;
+              }
+            }
+          }
           if (
             delta.turns &&
             typeof baseLastTurn === 'string' &&
@@ -1058,36 +1098,43 @@ export function useSessionsData(
             void deleteCachedTranscript(target);
             return reloadDetail(target, true);
           }
-          const merged: SessionDetail = {
-            ...base,
+          // Rows rewritten in place (the open turn's plan card) keep their
+          // id, so they replace instead of being appended. The store applies
+          // the delta copy-on-write per item; a reader following the tail also
+          // gets the same window cap as `trimTailWindow`.
+          const shouldTrim = target === activeRef.current && followTail.current;
+          transcript.applyDelta({
             summary: delta.summary,
-            // Rows rewritten in place (the open turn's plan card) keep their
-            // id, so they replace instead of being appended.
-            items: applyUpdatedItems(mergeDeltaItems(base.items, delta.items), delta.updatedItems),
+            items: delta.items,
+            ...(delta.updatedItems ? { updatedItems: delta.updatedItems } : {}),
             ...(delta.turns ? { turns: delta.turns } : {}),
             ...(delta.tasks !== undefined ? { tasks: delta.tasks } : {}),
             ...(delta.tasksStale !== undefined ? { tasksStale: delta.tasksStale } : {}),
             ...(delta.branches !== undefined ? { branches: delta.branches } : {}),
-          };
-          // A reader following the tail is not looking at the oldest rows;
-          // dropping them keeps a window open for days from accumulating every
-          // turn it ever showed. A reader scrolled up keeps what they loaded.
-          const next =
-            target === activeRef.current && followTail.current
-              ? trimTailWindow(merged, WINDOW_ROWS, liveRowIds?.current())
-              : merged;
+            ...(shouldTrim ? { trim: { maxRows: WINDOW_ROWS, pinned: liveRowIds?.current() } } : {}),
+          });
+          const next = transcript.getMeta() ?? base;
+          detailRef.current = next;
           setMissingSessionId(null);
           // A copy whose start cursor is unknown (the tail chunk painted before
           // the whole cache read) must not be written back: it would lose the
-          // cursor and strand the older rows.
+          // cursor and strand the older rows. The cache write materializes the
+          // full detail only when its coalesced flush runs, never per delta.
           if (!(next.hasMoreBefore && !next.before)) {
-            scheduleCachedTranscript(target, next, null);
+            scheduleCachedTranscript(
+              target,
+              () => {
+                const stored = transcript.getMeta();
+                if (!stored || stored.summary.id !== target) return null;
+                return transcript.getDetail();
+              },
+              null,
+            );
           }
-          const applied = apply(next);
           if (goalStamp) {
             goalDetail?.current?.commit(target, delta.summary.goal ?? null, goalStamp, delta.summary.backend);
           }
-          return applied;
+          return next;
         } catch (error) {
           if (
             seq === detailReq.current &&
@@ -1096,7 +1143,8 @@ export function useSessionsData(
             error.status === 404
           ) {
             detailReq.current += 1;
-            setDetail(null);
+            transcript.replace(null);
+            detailRef.current = null;
             setMissingSessionId(target);
             // The bump above makes the finally skip its cleanup, but the page
             // loader is this request's; leaving it on would read as "loading"
@@ -1113,33 +1161,43 @@ export function useSessionsData(
       deltaRef.current = { id: target, cursor, promise };
       return promise;
     },
-    [apply, beginDetailRequest, goalDetail, reloadDetail, liveRowIds],
+    [apply, beginDetailRequest, goalDetail, reloadDetail, liveRowIds, transcript],
   );
 
   const keepRunNotices = useCallback(
     (sessionId: string, runItems: Item[]) => {
-      const current = detailRef.current;
+      const current = materializeCurrent();
       if (!current || current.summary.id !== sessionId) return;
       const items = foldLocalNotices(current.items, runItems);
       if (items === current.items) return;
       const next = apply({ ...current, items });
       // Same rule as a delta: a window without a start cursor is not written back.
-      if (!(next.hasMoreBefore && !next.before)) scheduleCachedTranscript(sessionId, next, null);
+      if (!(next.hasMoreBefore && !next.before)) {
+        scheduleCachedTranscript(
+          sessionId,
+          () => {
+            const stored = transcript.getMeta();
+            if (!stored || stored.summary.id !== sessionId) return null;
+            return transcript.getDetail();
+          },
+          null,
+        );
+      }
     },
-    [apply],
+    [apply, materializeCurrent, transcript],
   );
 
   const trimWindow = useCallback(() => {
     if (!followTail.current) return;
-    const current = detailRef.current;
+    const current = materializeCurrent();
     if (!current || current.items.length <= WINDOW_ROWS) return;
     const next = trimTailWindow(current, WINDOW_ROWS, liveRowIds?.current());
     if (next === current) return;
     const applied = apply(next);
     if (!(applied.hasMoreBefore && !applied.before)) {
-      scheduleCachedTranscript(applied.summary.id, applied, null);
+      scheduleCachedTranscript(applied.summary.id, next, null);
     }
-  }, [apply, followTail, liveRowIds]);
+  }, [apply, followTail, liveRowIds, materializeCurrent]);
 
   const loadOlder = useCallback(
     async (source: OlderPageSource = 'reader') => {
@@ -1189,7 +1247,15 @@ export function useSessionsData(
           // back through rows the reader already has.
           const current = detailRef.current;
           if (current && current.summary.id === target && !page.hasMoreBefore && current.hasMoreBefore) {
-            apply({ ...current, hasMoreBefore: false, before: current.before ?? null });
+            transcript.updateMeta({ hasMoreBefore: false, before: current.before ?? null });
+            const updated = transcript.getMeta() ?? {
+              ...current,
+              hasMoreBefore: false,
+              before: current.before ?? null,
+            };
+            detailRef.current = updated;
+            const cached = memoryRef.current.get(target);
+            if (cached) remember({ ...cached, hasMoreBefore: false, before: cached.before ?? null });
           }
           return;
         }
@@ -1213,7 +1279,7 @@ export function useSessionsData(
         }
       }
     },
-    [apply, reloadDetail],
+    [reloadDetail, remember, transcript],
   );
 
   const loadFull = useCallback(
@@ -1277,7 +1343,7 @@ export function useSessionsData(
       if (cached && !revalidating) {
         setProjects(cached.projects);
         commitSessions(() => cached.sessions);
-        listEtag.current = cached.etag;
+        store.etag = cached.etag;
         setLoading(false);
       }
       revalidate();
@@ -1299,7 +1365,8 @@ export function useSessionsData(
     deltaRef.current = null;
     if (!activeSessionId) {
       detailReq.current += 1;
-      setDetail(null);
+      transcript.replace(null);
+      detailRef.current = null;
       setLoadingDetail(false);
       return;
     }
@@ -1308,11 +1375,12 @@ export function useSessionsData(
     // loading flag and starts the revalidation below.
     const remembered = memoryRef.current.get(id);
     if (remembered) {
-      detailRef.current = remembered;
-      setDetail(remembered);
+      detailRef.current = metaOfDetail(remembered);
+      transcript.replace(remembered);
       setLoadingDetail(false);
     } else {
-      setDetail(null);
+      transcript.replace(null);
+      detailRef.current = null;
       setLoadingDetail(true);
     }
     let cancelled = false;
@@ -1330,8 +1398,8 @@ export function useSessionsData(
           () => cancelled || activeRef.current !== id || detailReq.current !== seq || windowVersion.current !== version,
           (painted) => {
             remember(painted.detail);
-            detailRef.current = painted.detail;
-            setDetail(painted.detail);
+            detailRef.current = metaOfDetail(painted.detail);
+            transcript.replace(painted.detail);
             setMissingSessionId(null);
           },
           waitForDeviceDisplay,
@@ -1355,29 +1423,32 @@ export function useSessionsData(
       // returns `reset` when the cached copy no longer connects, which is the
       // one case that needs a fresh page.
       const current = detailRef.current;
-      if (current?.summary.id === id && current.items.length > 0) void refreshDetail(id);
+      const rows = transcript.getStructure()?.rows;
+      if (current?.summary.id === id && rows && rows.length > 0) void refreshDetail(id);
       else void reloadDetail(id);
     })();
     return () => {
       cancelled = true;
+      // A delta updates the store without materializing or remembering the
+      // full detail; stash the leaving session once so switching back is
+      // instant and shows the latest rows.
+      const stored = transcript.getMeta();
+      if (stored && stored.summary.id === id) {
+        const full = transcript.getDetail();
+        if (full) remember(full);
+      }
     };
-  }, [activeSessionId, refreshDetail, reloadDetail, remember, resetOlder]);
+  }, [activeSessionId, refreshDetail, reloadDetail, remember, resetOlder, transcript]);
 
   const updateSessionLocal = useCallback(
     (session: SessionSummary) => {
-      const epoch = ++localEpochRef.current;
-      const inList = sessionsRef.current.some((item) => item.id === session.id);
-      if (inList) localOverlaysRef.current.set(session.id, { kind: 'replace', epoch, session });
-      commitSessions((current) => {
-        const index = current.findIndex((item) => item.id === session.id);
-        // Replace-only: a locally updated session must not reappear in another
-        // sidebar group before the next server refresh.
-        if (index < 0) return current;
-        const next = current.slice();
-        next[index] = session;
-        return next;
-      });
-      listEtag.current = null;
+      const epoch = store.beginLocalEpoch();
+      const inList = store.has(session.id);
+      if (inList) store.overlays.set(session.id, { kind: 'replace', epoch, session });
+      // Replace-only: a locally updated session must not reappear in another
+      // sidebar group before the next server refresh.
+      store.updateLocal(session);
+      store.etag = null;
       const cached = memoryRef.current.get(session.id);
       if (cached) {
         // Replace, don't spread: the server returns a complete summary, and a
@@ -1395,70 +1466,55 @@ export function useSessionsData(
         };
         const next = { ...cached, summary };
         remember(next);
-        setDetail((current) => (current?.summary.id === session.id ? next : current));
+        if (transcript.getMeta()?.summary.id === session.id) {
+          transcript.updateSummary(summary);
+          detailRef.current = transcript.getMeta() ?? detailRef.current;
+        }
       }
     },
-    [remember, commitSessions],
+    [remember, store, transcript],
   );
 
   const patchSessionLocal = useCallback(
     (sessionId: string, patch: Partial<SessionSummary>) => {
-      const epoch = ++localEpochRef.current;
-      const inList = sessionsRef.current.some((item) => item.id === sessionId);
+      const epoch = store.beginLocalEpoch();
+      const inList = store.has(sessionId);
       if (inList) {
-        const existing = localOverlaysRef.current.get(sessionId);
+        const existing = store.overlays.get(sessionId);
         if (existing?.kind === 'replace') {
-          localOverlaysRef.current.set(sessionId, {
+          store.overlays.set(sessionId, {
             kind: 'replace',
             epoch,
             session: { ...existing.session, ...patch },
           });
         } else if (existing?.kind === 'patch') {
-          localOverlaysRef.current.set(sessionId, {
+          store.overlays.set(sessionId, {
             kind: 'patch',
             epoch,
             patch: { ...existing.patch, ...patch },
           });
         } else if (existing?.kind !== 'remove') {
-          localOverlaysRef.current.set(sessionId, { kind: 'patch', epoch, patch });
+          store.overlays.set(sessionId, { kind: 'patch', epoch, patch });
         }
       }
-      commitSessions((current) => {
-        const index = current.findIndex((item) => item.id === sessionId);
-        if (index < 0) return current;
-        const next = current.slice();
-        next[index] = { ...current[index], ...patch };
-        return next;
-      });
-      listEtag.current = null;
+      store.patchLocal(sessionId, patch);
+      store.etag = null;
       const cached = memoryRef.current.get(sessionId);
       if (!cached) return;
-      const next = { ...cached, summary: { ...cached.summary, ...patch } };
+      const summary: SessionSummary = { ...cached.summary, ...patch };
+      const next = { ...cached, summary };
       remember(next);
-      setDetail((current) => (current?.summary.id === sessionId ? next : current));
+      if (transcript.getMeta()?.summary.id === sessionId) {
+        transcript.updateSummary(summary);
+        detailRef.current = transcript.getMeta() ?? detailRef.current;
+      }
     },
-    [remember, commitSessions],
+    [remember, store, transcript],
   );
 
   const applyServerActivity = useCallback(
     (sessionId: string, activity: SessionActivity | null) => {
-      const at = ++activityClockRef.current;
-      activityUpdatesRef.current.set(sessionId, { at, value: activity });
-      const current = sessionsRef.current.find((item) => item.id === sessionId);
-      if (current && !sameActivityValue(current.activity, activity)) {
-        commitSessions((rows) => {
-          const index = rows.findIndex((item) => item.id === sessionId);
-          if (index < 0 || sameActivityValue(rows[index].activity, activity)) return rows;
-          const next = rows.slice();
-          if (activity === null) {
-            const { activity: _removed, ...rest } = rows[index];
-            next[index] = rest;
-          } else {
-            next[index] = { ...rows[index], activity };
-          }
-          return next;
-        });
-      }
+      store.applyServerActivity(sessionId, activity);
       const cached = memoryRef.current.get(sessionId);
       if (!cached || sameActivityValue(cached.summary.activity, activity)) return;
       const summary: SessionSummary =
@@ -1467,33 +1523,58 @@ export function useSessionsData(
           : { ...cached.summary, activity };
       const next = { ...cached, summary };
       remember(next);
-      setDetail((active) => (active?.summary.id === sessionId ? next : active));
+      if (transcript.getMeta()?.summary.id === sessionId) {
+        transcript.updateSummary(summary);
+        detailRef.current = transcript.getMeta() ?? detailRef.current;
+      }
     },
-    [commitSessions, remember],
+    [remember, store, transcript],
   );
 
   const removeSessionLocal = useCallback(
     (id: string) => {
-      activityUpdatesRef.current.delete(id);
-      const epoch = ++localEpochRef.current;
-      localOverlaysRef.current.set(id, { kind: 'remove', epoch });
-      const next = commitSessions((current) => current.filter((item) => item.id !== id));
-      listEtag.current = null;
+      store.activityUpdates.delete(id);
+      const epoch = store.beginLocalEpoch();
+      store.overlays.set(id, { kind: 'remove', epoch });
+      store.removeLocal(id);
+      const next = store.getListSnapshot();
+      store.etag = null;
       memoryRef.current.delete(id);
       memoryRows.current.delete(id);
-      setDetail((current) => (current?.summary.id === id ? null : current));
-      scheduleCachedList({ projects: projectsRef.current, sessions: next, etag: null });
+      if (transcript.getMeta()?.summary.id === id) transcript.replace(null);
+      scheduleCachedList({ projects: store.getProjects(), sessions: next, etag: null });
       void deleteCachedTranscript(id);
     },
-    [commitSessions],
+    [store, transcript],
   );
 
   const clearMissing = useCallback(() => setMissingSessionId(null), []);
+
+  // Window teardown: abort in-flight requests and clear the coalescing timer.
+  // The Provider disposes the stores themselves (subscriptions, indexes).
+  useEffect(
+    () => () => {
+      store.clearDeltaFlush();
+      detailAbort.current?.abort();
+      olderAbort.current?.abort();
+      detailAbort.current = null;
+      olderAbort.current = null;
+      reloadRef.current = null;
+      deltaRef.current = null;
+      listRef.current = null;
+      listDeltaRef.current = null;
+      paintRef.current = null;
+      pendingOlderRef.current = null;
+      flushChangesRef.current = () => {};
+    },
+    [store],
+  );
 
   return {
     projects,
     sessions,
     detail: shownDetail,
+    structure: shownStructure,
     preferences,
     configRecovery,
     deviceDefaults,
