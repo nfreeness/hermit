@@ -49,7 +49,7 @@ pnpm dev            # server :8788 + Vite :5173 + desktop window
 
 **3 · Create a session and pick a runtime.** Choose Claude Code or Codex and start the first turn. Permissions, plan mode, compaction, and slash commands follow that runtime's own semantics.
 
-Requirements: Node.js 22.19+ (Node 24 and 26 verified), pnpm, and at least one supported runtime (Claude Code CLI or Codex) that works in a terminal. For a production build, use `pnpm start` (defaults to http://localhost:8787; the token is in `~/.hermit-ai/token`).
+Requirements: Node.js 24.24+ (aligned with Electron's bundled Node; Node 26.13+ verified), pnpm, and at least one supported runtime (Claude Code CLI or Codex) that works in a terminal. For a production build, use `pnpm start` (defaults to http://localhost:8787; the token is in `~/.hermit-ai/token`).
 
 Native mobile shells: `pnpm app:android:install` (Android) and `pnpm app:ios` (iOS). They load the server's web UI and only add capabilities the browser cannot provide, such as QR pairing, tokens, back navigation, and system bars. See [Mobile app](docs/MOBILE-APP.md).
 

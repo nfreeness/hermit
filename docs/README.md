@@ -16,6 +16,7 @@ README 只放介绍、功能、快速开始和架构摘要；实现细节与规�
 | 改 iOS/Android 原生壳（桥、配对、系统栏） | [MOBILE-APP.md](MOBILE-APP.md) |
 | 部署、配置、找数据文件、发版、排错 | [OPERATIONS.md](OPERATIONS.md) |
 | 跑测试、调试、提交前检查 | [DEVELOPMENT.md](DEVELOPMENT.md) |
+| 看性能观察、泄漏门禁、账本与预算 | [PERF.md](PERF.md) |
 | 验证改动、留验收证据 | [VERIFY.md](VERIFY.md) |
 | 改样式或主题 | [CSS-ARCHITECTURE.md](CSS-ARCHITECTURE.md) |
 | 改用户文案、统一术语、做多语言前的用语检查 | [COPY.md](COPY.md) |

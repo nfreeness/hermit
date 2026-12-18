@@ -350,7 +350,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 
 ## 11. 多语言实现
 
-运行时用 Lingui v5，源语言是 zh-CN，消息 ID 就是中文原文；当前目录为 `web/src/locales/{zh-CN,en,zh-TW}.po`。
+运行时用 Lingui v5，源语言是 zh-CN，消息 ID 就是中文原文；当前目录为 `web/src/locales/{zh-CN,en,zh-TW}.po`。导出文案另有自己的事实源 `packages/export/locales/{zh-CN,en,zh-TW}.po`，由 `packages/export/lingui.config.ts` 管理；构建期编译成无宏的纯数据模块，server 与 web 显式按 locale 加载，不依赖 Vite 宏转换、全局 Lingui 或 i18n 单例。
 
 - 组件里用 `t` 宏（`@lingui/core/macro`）。目录由 `pnpm -C web exec lingui extract` 更新，构建时由 Vite 插件编译。
 - 语言偏好是**设备级**，存在设备 store（`web/src/prefs/store.ts`，键 `hermit.prefs.v1`，旧键 `hermit.locale.v1` 首次读取时迁移），首次访问按系统语言匹配 en / zh-CN / zh-TW；切换后在原地生效，不重载页面，保留当前视图状态。同设备其他窗口通过 store 订阅跟随。
@@ -384,6 +384,13 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 
 服务端错误：`code`、`web/src/i18n/server-errors.ts` 和三份 catalog 一起改；有动态内容时用 `detail` 传，不要拼进固定译文。
 
+导出文案（`packages/export/src/copy.ts` 的 `msg` 宏与 `packages/export/locales/*.po`）：
+
+1. 改 `packages/export/src/copy.ts` 的 zh-CN 源文案。
+2. 跑 `pnpm -C packages/export extract:clean`（`lingui extract --clean`），补齐 `packages/export/locales/{zh-CN,en,zh-TW}.po` 的 msgstr。
+3. 跑 `pnpm -C packages/export build:assets` 重新生成 `src/generated/{copy,locales,styles}.ts`；`pnpm -C web check:i18n`、`pnpm -C packages/export check:i18n`、`pnpm build` 与桌面 `--skip-web-build` 都会跑 `build-assets --check`：它比对 `copy.ts` 宏产出的 id/message 集合与三份 `.po` 的 msgid 集合（缺失/多余/obsolete/空译文即失败），并校验编译 catalog 的 id 覆盖，生成物过期也失败。
+4. 导出包不经过 Vite 宏转换：运行时只用生成的描述符与 catalog 数据；缺失 catalog id 时回退 zh-CN 源文案，绝不输出 hash。三语测试在 server 测试里直接跑。
+
 原生壳：`desktop/electron/locale.ts`、iOS `.lproj`、Android `values-*` 三处一起改。原生文案跟随系统语言，不跟随 Web 的语言设置。
 
 ## 13. 新增语言
@@ -393,6 +400,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 | 位置 | 改什么 |
 |---|---|
 | `web/lingui.config.ts` | `locales` 加语言码。 |
+| `packages/export/lingui.config.ts`、`packages/export/locales/` | 导出包自有的 `locales` 与 catalog；同时补 `packages/export/src/i18n.ts` 的 `LOCALE_MESSAGES` 生成来源（`build-assets`）与三语测试。 |
 | `web/src/i18n/index.ts` | import 新 catalog，加进 `i18n.load`。 |
 | `web/src/i18n/core.ts` | `LOCALES`、`isLocale`、`detectLocale` 的系统语言匹配和兜底。 |
 | `web/src/components/settings/GeneralSection.tsx` | `LOCALE_LABELS`；语言名用该语言自己的写法。 |
@@ -406,7 +414,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 1. 在 `lingui.config.ts` 加语言码后跑 `lingui extract`，会生成一份空 catalog；逐条翻译，保留占位符和 ICU 结构，不要复制 en.po 的译文。
 2. 在 PO 头写正确的 `Plural-Forms`；需要复数时用 ICU plural。日期、数字、金额继续走 `Intl` 和 `getLocale()`，不新增手写格式。
 3. 原生壳按系统语言匹配：iOS 用 `.lproj`，Android 用 BCP47 资源目录；桌面同步 `normalize`。
-4. 验证：`pnpm -C web check:i18n`、`pnpm build`；dev 切语言看长文案、复数、日期、终端和费用页；iOS / Android 切系统语言各看一遍连接页。
+4. 验证：`pnpm -C web check:i18n`（同时校验 web 与 `@hermit/export` 两份 catalog，并比对导出包 `copy.ts` 与三份 `.po`）、`pnpm build`；dev 切语言看长文案、复数、日期、终端和费用页；iOS / Android 切系统语言各看一遍连接页；导出三语由 `pnpm -C server test` 里的导出测试覆盖。
 5. 不做 zh-CN 到新语言的机械转换；术语按目标语言独立确定，并补进 §5 的表。
 
 新增后的 catalog 会自动进入 `check:i18n` 的校验，不需要再改脚本。
