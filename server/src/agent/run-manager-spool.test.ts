@@ -28,6 +28,10 @@ function seeded(options: { spool?: Record<string, unknown>; sessionId?: string |
   const broadcasts: Array<Record<string, unknown>> = [];
   const sessionId = options.sessionId === undefined ? 'session-spool' : options.sessionId;
   const runId = options.runId ?? 'run-spool';
+  // Each manager owns its own spool dir: shutdown terminates the worker
+  // asynchronously, and a late close from the previous test must not unlink a
+  // recycled run id's freshly written spool file.
+  const caseStateDir = fs.mkdtempSync(path.join(stateDir, 'case-'));
   const handle = {
     runId,
     sessionId,
@@ -54,7 +58,7 @@ function seeded(options: { spool?: Record<string, unknown>; sessionId?: string |
     undefined,
     {
       spool: {
-        stateDir,
+        stateDir: caseStateDir,
         limits: {
           memoryLimitBytes: 512,
           runLimitBytes: 64 * 1024,
@@ -71,7 +75,7 @@ function seeded(options: { spool?: Record<string, unknown>; sessionId?: string |
     runId,
     sessionId,
     backend: 'claude-code',
-    cwd: stateDir,
+    cwd: caseStateDir,
     startedAt: new Date().toISOString(),
     turnUuid: 'turn-1',
     clock: startTurnClock(Date.now()),
@@ -139,7 +143,7 @@ function collectResync(manager: InstanceType<typeof RunManager>, runId: string, 
       if (!next.ok || !next.payload) rejectPayload(new Error(next.ok ? 'missing payload' : next.code));
       else resolvePayload(next.payload);
     },
-    onError: (frame) => rejectPayload(new Error(frame.code)),
+    onError: (frame) => rejectPayload(new Error(frame.message ? `${frame.code}: ${frame.message}` : frame.code)),
   });
   return { error, done };
 }
