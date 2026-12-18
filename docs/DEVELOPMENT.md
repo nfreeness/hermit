@@ -64,7 +64,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 ## 3. 测试
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。每日 `main-full` 额外跑 `pnpm deadcode`（目前只报告、不阻塞）、`perf:mobile --check --mode nightly`、`perf:multi-window --check --mode nightly` 与 `perf:soak:smoke`；PR 的 `e2e` job 在 `run_perf` 时除渲染/账本门禁外也跑 workload、mobile 与 multi-window 的 CI 检查，失败直接阻断（不自动重试）。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。每日 `main-full` 额外跑 `pnpm deadcode`（目前只报告、不阻塞）；PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（不自动重试）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）

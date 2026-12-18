@@ -174,7 +174,7 @@ jobs:
           cache: pnpm
 
       - name: 安装依赖与浏览器
-        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_perf == 'true' || needs.scope.outputs.run_e2e == 'true' }}
+        if: ${{ (github.event_name == 'workflow_dispatch' && inputs.spec) || needs.scope.outputs.run_e2e == 'true' }}
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install chromium
@@ -196,46 +196,6 @@ jobs:
         if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_e2e != 'true' }}
         run: echo "本次改动不需要 e2e，跳过。"
 
-      # 渲染器泄漏门禁与账本预算检查都直接阻断 CI。
-      # 账本度量服务端指标，纯 server 改动也要跑（run_perf）；渲染器只在
-      # 需要 web/runtime 构建时跑（run_web_build）。
-      - name: 性能观察构建
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
-        run: pnpm perf:build
-
-      - name: 渲染器泄漏门禁
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_web_build == 'true' }}
-        run: pnpm perf:renderer --mode ci --enforce --out tmp/perf-renderer-ci.json
-
-      - name: 性能账本预算检查
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
-        run: pnpm perf:ledger --check --mode ci --out tmp/perf-ledger-ci.json
-
-      - name: 服务负载与导出预算检查
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
-        run: pnpm perf:workload --check --mode ci --out tmp/perf-workload-ci.json
-
-      - name: 移动弱网与 WebView 预算
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
-        run: pnpm perf:mobile --check --mode ci --out tmp/perf-mobile-ci.json
-
-      - name: 多窗口 fanout 与队列预算
-        if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.spec) && needs.scope.outputs.run_perf == 'true' }}
-        run: pnpm perf:multi-window --check --mode ci --out tmp/perf-multi-window-ci.json
-
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: perf-observe
-          path: |
-            tmp/perf-renderer-ci.json
-            tmp/perf-ledger-ci.json
-            tmp/perf-workload-ci.json
-            tmp/perf-mobile-ci.json
-            tmp/perf-multi-window-ci.json
-          if-no-files-found: ignore
-          retention-days: 14
-
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
       - if: always()
@@ -246,8 +206,118 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # 每天对 main 跑一次全量。正常合并走门禁，分支已按改动范围验证过；这里
-  # 兜住分层漏检、绕过门禁的直接推送和长期 flake。
+  # 性能采样门禁依赖固定硬件：冻结基线在固定机器采集，共享 GitHub 托管
+  # runner 的 CPU/负载抖动会让延迟、内存与首屏请求统计误报。整套门禁放在
+  # 自托管 macOS runner：同仓库 PR 与分支门禁用 ci 档，每日定时用 nightly
+  # 档；fork PR 不触发，避免把不可信代码放到自托管 runner。
+  perf-gate:
+    name: perf-gate
+    needs: scope
+    if: >-
+      ${{
+        always() &&
+        !cancelled() &&
+        (
+          (github.event_name == 'schedule' && github.event.schedule == '0 18 * * *') ||
+          (github.event_name == 'workflow_dispatch' &&
+            !inputs.spec && !inputs.soak && needs.scope.outputs.run_perf == 'true') ||
+          (github.event_name == 'pull_request' &&
+            github.event.pull_request.head.repo.full_name == github.repository &&
+            needs.scope.outputs.run_perf == 'true')
+        )
+      }}
+    runs-on: [self-hosted, macOS]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+        with:
+          run_install: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: pnpm
+
+      - name: 安装依赖与浏览器
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm exec playwright install chromium
+
+      - name: 性能观察构建
+        run: pnpm perf:build
+
+      # 渲染器泄漏门禁只在需要 web/runtime 构建时跑；面向 server 的 PR
+      # 仍跑账本、workload/export、mobile 与 multi-window 门禁。
+      - name: 渲染器泄漏门禁（CI）
+        if: ${{ github.event_name != 'schedule' && needs.scope.outputs.run_web_build == 'true' }}
+        run: pnpm perf:renderer --mode ci --enforce --out tmp/perf-renderer-ci.json
+
+      - name: 渲染器泄漏门禁（nightly）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:renderer --mode nightly --enforce --out tmp/perf-renderer-nightly.json
+
+      - name: 性能账本预算检查（CI）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm perf:ledger --check --mode ci --out tmp/perf-ledger-ci.json
+
+      - name: 性能账本预算检查（nightly）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:ledger --check --mode nightly --out tmp/perf-ledger-nightly.json
+
+      - name: 服务负载与导出预算检查（CI）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm perf:workload --check --mode ci --out tmp/perf-workload-ci.json
+
+      - name: 服务负载与导出预算检查（nightly）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:workload --check --mode nightly --out tmp/perf-workload-nightly.json
+
+      - name: 移动弱网与 WebView 预算（CI）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm perf:mobile --check --mode ci --out tmp/perf-mobile-ci.json
+
+      - name: 移动弱网与 WebView 预算（nightly）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:mobile --check --mode nightly --out tmp/perf-mobile-nightly.json
+
+      - name: 多窗口 fanout 与队列预算（CI）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm perf:multi-window --check --mode ci --out tmp/perf-multi-window-ci.json
+
+      - name: 多窗口 fanout 与队列预算（nightly）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:multi-window --check --mode nightly --out tmp/perf-multi-window-nightly.json
+
+      # 8h 全量 soak 只能在自托管 runner 上显式触发；每日在固定硬件上用
+      # 短时 smoke 兜住绝对预算与报告结构，漂移预算由 soak 作业与单测覆盖。
+      - name: soak 门禁短时冒烟
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:soak:smoke
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: perf-observe
+          path: |
+            tmp/perf-renderer-ci.json
+            tmp/perf-renderer-nightly.json
+            tmp/perf-ledger-ci.json
+            tmp/perf-ledger-nightly.json
+            tmp/perf-workload-ci.json
+            tmp/perf-workload-nightly.json
+            tmp/perf-mobile-ci.json
+            tmp/perf-mobile-nightly.json
+            tmp/perf-multi-window-ci.json
+            tmp/perf-multi-window-nightly.json
+            tmp/perf-soak-smoke.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # 每天对 main 跑一次全量功能与静态检查。正常合并走门禁，分支已按改动
+  # 范围验证过；这里兜住分层漏检、绕过门禁的直接推送和长期 flake。性能
+  # 门禁 nightly 由自托管 perf-gate 定时跑。
   main-full:
     name: main-full
     if: ${{ github.event_name == 'schedule' }}
@@ -286,43 +356,6 @@ jobs:
 
       - run: pnpm exec playwright install chromium
       - run: pnpm test:e2e --grep-invert @quarantine
-
-      - name: 性能观察构建
-        run: pnpm perf:build
-
-      - name: 渲染器泄漏门禁
-        run: pnpm perf:renderer --mode nightly --enforce --out tmp/perf-renderer-nightly.json
-
-      - name: 性能账本预算检查
-        run: pnpm perf:ledger --check --mode nightly --out tmp/perf-ledger-nightly.json
-
-      - name: 服务负载与导出预算检查（nightly）
-        run: pnpm perf:workload --check --mode nightly --out tmp/perf-workload-nightly.json
-
-      - name: 移动弱网与 WebView 预算（nightly）
-        run: pnpm perf:mobile --check --mode nightly --out tmp/perf-mobile-nightly.json
-
-      - name: 多窗口 fanout 与队列预算（nightly）
-        run: pnpm perf:multi-window --check --mode nightly --out tmp/perf-multi-window-nightly.json
-
-      # 8h 全量 soak 只能在自托管 runner 上显式触发；每日用短时 smoke 兜住
-      # 绝对预算与报告结构，漂移预算由 soak 作业与单测覆盖。
-      - name: soak 门禁短时冒烟
-        run: pnpm perf:soak:smoke
-
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: perf-observe
-          path: |
-            tmp/perf-renderer-nightly.json
-            tmp/perf-ledger-nightly.json
-            tmp/perf-workload-nightly.json
-            tmp/perf-mobile-nightly.json
-            tmp/perf-multi-window-nightly.json
-            tmp/perf-soak-smoke.json
-          if-no-files-found: ignore
-          retention-days: 14
 
   # 8h soak：GitHub-hosted runner 单 job 上限 6h，因此在自托管 macOS runner
   # 上通过 workflow_dispatch 的 soak 开关或每月 1 号定时触发；短时验证用
