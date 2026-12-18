@@ -353,7 +353,7 @@ CLI 接受 `manual` 作为 `default` 的别名；Hermit 内部值仍用 `default
 运行时用 Lingui v5，源语言是 zh-CN，消息 ID 就是中文原文；当前目录为 `web/src/locales/{zh-CN,en,zh-TW}.po`。导出文案另有自己的事实源 `packages/export/locales/{zh-CN,en,zh-TW}.po`，由 `packages/export/lingui.config.ts` 管理；构建期编译成无宏的纯数据模块，server 与 web 显式按 locale 加载，不依赖 Vite 宏转换、全局 Lingui 或 i18n 单例。
 
 - 组件里用 `t` 宏（`@lingui/core/macro`）。目录由 `pnpm -C web exec lingui extract` 更新，构建时由 Vite 插件编译。
-- 语言偏好是**设备级**，存在设备 store（`web/src/prefs/store.ts`，键 `hermit.prefs.v1`，旧键 `hermit.locale.v1` 首次读取时迁移），首次访问按系统语言匹配 en / zh-CN / zh-TW；切换后在原地生效，不重载页面，保留当前视图状态。同设备其他窗口通过 store 订阅跟随。
+- 语言偏好是**设备级**，存在设备 store（`web/src/prefs/store.ts`，键 `hermit.prefs.v1`，旧键 `hermit.locale.v1` 首次读取时迁移），首次访问按系统语言匹配：中文系统区分 zh-CN / zh-TW（zh-Hant、zh-TW、zh-HK 为繁体），其他语言一律 en；切换后在原地生效，不重载页面，保留当前视图状态。同设备其他窗口通过 store 订阅跟随。
 - `applyLocale(locale, { persist: false })` 只做 `i18n.activate` 和更新 `<html lang>`；`setLocale` 先写设备 store。界面立即更新靠两条订阅：`LocaleProvider` 订阅设备 store（同设备其他窗口改语言也会跟随），模块级标签表（快捷键、设置分组、工具分类等）用 `i18n.on('change')` 触发，用 `let` 保存并在同一个事件里用 `buildX()` 重建。新增模块级翻译常量时照此办理，不要留一次性求值的 `const`。
 - `React.memo` 组件如果自己渲染 `t` 文案，必须调用 `useLocale()` 订阅语言变化，否则切语言后不重渲染。
 - 日期、时间、相对时间、数字、金额一律走 `Intl` 并传 `getLocale()`，不要写死 `zh-CN`。

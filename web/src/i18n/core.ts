@@ -9,9 +9,9 @@ function isLocale(value: unknown): value is AppLocale {
 }
 
 /**
- * The interface follows the device by default: English for English systems,
- * Taiwanese Chinese for zh-TW / zh-Hant / zh-HK, and Simplified Chinese for
- * everything else. A stored choice wins on later visits.
+ * The interface follows the device by default: Chinese systems get Simplified
+ * Chinese, or Taiwanese Chinese for zh-TW / zh-Hant / zh-HK; every other
+ * system gets English. A stored choice wins on later visits.
  */
 export function detectLocale(): AppLocale {
   // Unit tests and server-rendered export helpers have no window; keep the
@@ -24,14 +24,16 @@ export function detectLocale(): AppLocale {
     typeof navigator === 'undefined' ? [] : navigator.languages?.length ? navigator.languages : [navigator.language];
   for (const tag of tags) {
     const lower = tag.toLowerCase();
-    if (lower === 'en' || lower.startsWith('en-')) return 'en';
+    if (!lower) continue;
     if (lower === 'zh' || lower.startsWith('zh-')) {
       // Script wins over region: zh-Hans-HK and zh-Hans-TW are Simplified.
       if (lower.includes('hans')) return 'zh-CN';
       return lower.includes('hant') || lower.includes('tw') || lower.includes('hk') ? 'zh-TW' : 'zh-CN';
     }
+    // The first non-Chinese preference decides: every other language is English.
+    return 'en';
   }
-  return 'zh-CN';
+  return 'en';
 }
 
 export function getLocale(): AppLocale {
