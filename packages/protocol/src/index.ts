@@ -1,6 +1,16 @@
 // Shared wire types between server and web.
 
 import type { SearchRange } from './search.js';
+import type {
+  ClientCapability,
+  RunResyncCancelMsg,
+  RunResyncChunkMsg,
+  RunResyncCommitMsg,
+  RunResyncErrorMsg,
+  RunResyncRequestMsg,
+  RunResyncStartMsg,
+  ServerCapability,
+} from './run-resync.js';
 
 export type PermissionMode = 'default' | 'acceptEdits' | 'plan' | 'bypassPermissions' | 'dontAsk' | 'auto';
 
@@ -719,6 +729,13 @@ export type Item =
       editTurnId?: string;
       /** The UI turn id this item belongs to (see `TurnInfo.id`). */
       turnId?: string;
+      /**
+       * Live-only prompt: the runtime consumes it as a control (a native goal
+       * condition or `/compact`) and never writes a transcript row, so the
+       * live view shows the user's words but the persisted transcript has no
+       * counterpart.
+       */
+      local?: true;
     }
   | {
       kind: 'assistant';
@@ -895,6 +912,22 @@ export interface Branch {
  * stays in the transcript, so the view only appends. Only a cursor that no
  * longer exists (a rewind, a branch switch) comes back as `reset`.
  */
+export type ExportFormat = 'markdown' | 'html';
+
+/**
+ * Result of preparing a server-side export. The server has already compared
+ * the active Hermit run's materialized live items with the persisted
+ * transcript snapshot; the client decides whether to download now or wait for
+ * the transcript to catch up.
+ */
+export interface ExportPrepareResponse {
+  liveGap: boolean;
+  liveItems: number;
+  transcriptVersion: string | null;
+  streamUrl: string;
+  filename?: string;
+}
+
 export interface SessionDetailDelta {
   summary: SessionSummary;
   /** The cursor this delta continues; null when reset. */
@@ -1363,6 +1396,10 @@ export interface RunSnapshot {
    * it here to catch up.
    */
   context?: ContextUsage;
+  /** A settled run's failure, carried so a resync replacement keeps it. */
+  error?: string;
+  errorCode?: ServerErrorCode;
+  errorDetail?: string;
   events: ServerMsg[];
   seq: number;
 }
@@ -2313,7 +2350,14 @@ export type ClientMsg =
        * from older clients, which keep receiving every frame.
        */
       viewingOnly?: boolean;
+      /**
+       * Protocol capabilities this client understands. Older clients omit the
+       * field; the server then keeps the legacy disconnect-only overflow path.
+       */
+      capabilities?: ClientCapability[];
     }
+  | RunResyncRequestMsg
+  | RunResyncCancelMsg
   | { type: 'ping'; t?: number }
   | { type: 'pong'; t?: number };
 
@@ -2347,7 +2391,13 @@ export type ServerMsg =
        */
       serverTime?: string;
       timeZone?: string;
+      /** Protocol capabilities the server supports (new clients negotiate resync). */
+      capabilities?: ServerCapability[];
     }
+  | RunResyncStartMsg
+  | RunResyncChunkMsg
+  | RunResyncCommitMsg
+  | RunResyncErrorMsg
   | { type: 'session_started'; runId: string; sessionId: string }
   /**
    * Catch-up for a client that opted into session-scoped frames: the live runs
@@ -2757,6 +2807,14 @@ export type ServerErrorCode =
   | 'project_merge_target_unknown'
   | 'project_merged'
   | 'session_missing'
+  | 'transcript_pool_unavailable'
+  | 'transcript_pool_busy'
+  | 'transcript_job_canceled'
+  | 'transcript_job_failed'
+  | 'transcript_changed'
+  | 'transcript_read_failed'
+  | 'export_format_invalid'
+  | 'export_failed'
   | 'session_title_required'
   | 'session_running'
   | 'session_busy'
@@ -2784,6 +2842,8 @@ export type ServerErrorCode =
   | 'sidebar_limit'
   | 'run_not_active'
   | 'run_exists'
+  /** The run was stopped because its spool hit the hard resource ceiling. */
+  | 'run_resource_limit'
   | 'run_id_invalid'
   | 'queue_missing'
   | 'queue_start_failed'
@@ -3096,6 +3156,7 @@ export type {
 
 /* ----------------------------- extensions -------------------------------- */
 
+export * from './run-resync.js';
 export { EXTENSION_MODULE_ORDER } from './extensions.js';
 export { MCP_REDACTED_VALUE } from './extensions.js';
 export type {

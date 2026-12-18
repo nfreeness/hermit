@@ -141,9 +141,86 @@ export function applyServerFullList(args: {
 }
 
 /**
- * Apply an incremental change set. Rows named by the server supersede older
+ * Incremental resolution of an incremental change set, without materializing
+ * the current list: only the ids named by the server (plus newer local
+ * overlays for them) are returned. Rows named by the server supersede older
  * local overlays; newer local overlays win, so an older delta response cannot
  * roll back a write that happened while it was in flight.
+ */
+export interface ServerDeltaPlan {
+  /** Final rows to publish for the named sessions (overlay + activity applied). */
+  upserts: SessionSummary[];
+  /** Ids to delete; an id can appear here and in `upserts` (delete then set). */
+  removed: string[];
+  overlays: Map<string, LocalOverlay>;
+}
+
+export function resolveServerDelta(args: {
+  sessions: SessionSummary[];
+  removed: string[];
+  overlays: OverlayMap;
+  requestEpoch: number;
+  activityOverrides?: ActivityOverrides;
+}): ServerDeltaPlan {
+  const { sessions, removed, overlays, requestEpoch, activityOverrides } = args;
+  const nextOverlays = new Map(overlays);
+  const removeIds: string[] = [];
+  const removeSet = new Set<string>();
+  const upsertMap = new Map<string, SessionSummary>();
+
+  for (const id of removed) {
+    const overlay = nextOverlays.get(id);
+    if (overlay && overlay.epoch > requestEpoch) {
+      if (overlay.kind === 'remove') {
+        upsertMap.delete(id);
+        if (!removeSet.has(id)) {
+          removeSet.add(id);
+          removeIds.push(id);
+        }
+        continue;
+      }
+      // A newer local write keeps the row visible until a later request
+      // observes the server state that started after it.
+      continue;
+    }
+    upsertMap.delete(id);
+    if (!removeSet.has(id)) {
+      removeSet.add(id);
+      removeIds.push(id);
+    }
+    nextOverlays.delete(id);
+  }
+
+  for (const incoming of sessions) {
+    const overlay = nextOverlays.get(incoming.id);
+    if (overlay && overlay.epoch > requestEpoch) {
+      if (overlay.kind === 'remove') {
+        upsertMap.delete(incoming.id);
+        if (!removeSet.has(incoming.id)) {
+          removeSet.add(incoming.id);
+          removeIds.push(incoming.id);
+        }
+        continue;
+      }
+      const applied = overlay.kind === 'replace' ? overlay.session : { ...incoming, ...overlay.patch };
+      upsertMap.set(incoming.id, applied);
+      continue;
+    }
+    if (overlay) nextOverlays.delete(incoming.id);
+    upsertMap.set(incoming.id, incoming);
+  }
+
+  return {
+    upserts: [...upsertMap.values()].map((row) => applyActivityOverride(row, activityOverrides)),
+    removed: removeIds,
+    overlays: nextOverlays,
+  };
+}
+
+/**
+ * Apply an incremental change set to a full list (pure reference path and
+ * baseline). The entity store uses `resolveServerDelta` + `applyDelta` instead
+ * so a one-row delta never copies or sorts the whole list.
  */
 export function applyServerDeltaList(args: {
   current: SessionSummary[];
@@ -154,41 +231,12 @@ export function applyServerDeltaList(args: {
   activityOverrides?: ActivityOverrides;
 }): { sessions: SessionSummary[]; overlays: Map<string, LocalOverlay> } {
   const { current, sessions, removed, overlays, requestEpoch, activityOverrides } = args;
+  const plan = resolveServerDelta({ sessions, removed, overlays, requestEpoch, activityOverrides });
   const map = new Map(current.map((session) => [session.id, session]));
-  const nextOverlays = new Map(overlays);
-
-  for (const id of removed) {
-    const overlay = nextOverlays.get(id);
-    if (overlay && overlay.epoch > requestEpoch) {
-      if (overlay.kind === 'remove') {
-        map.delete(id);
-        continue;
-      }
-      // A newer local write keeps the row visible until a later request
-      // observes the server state that started after it.
-      continue;
-    }
-    map.delete(id);
-    nextOverlays.delete(id);
-  }
-
-  for (const incoming of sessions) {
-    const overlay = nextOverlays.get(incoming.id);
-    if (overlay && overlay.epoch > requestEpoch) {
-      if (overlay.kind === 'remove') {
-        map.delete(incoming.id);
-        continue;
-      }
-      const applied = overlay.kind === 'replace' ? overlay.session : { ...incoming, ...overlay.patch };
-      map.set(incoming.id, applied);
-      continue;
-    }
-    if (overlay) nextOverlays.delete(incoming.id);
-    map.set(incoming.id, incoming);
-  }
-
+  for (const id of plan.removed) map.delete(id);
+  for (const row of plan.upserts) map.set(row.id, row);
   return {
     sessions: [...map.values()].map((row) => applyActivityOverride(row, activityOverrides)).sort(compareSessions),
-    overlays: nextOverlays,
+    overlays: plan.overlays,
   };
 }

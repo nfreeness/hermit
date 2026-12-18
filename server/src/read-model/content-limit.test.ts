@@ -17,7 +17,9 @@ process.env.HOME = path.join(root, 'home');
 process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.HERMIT_CONFIG_FILE = configFile;
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
-process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '16';
+// 24MB keeps headroom for the worker's module compilation under parallel test
+// load; the 15MB single-line transcript still exceeds the limit.
+process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '24';
 fs.mkdirSync(projectsDir, { recursive: true });
 fs.mkdirSync(projectPath, { recursive: true });
 fs.mkdirSync(path.join(root, 'state'), { recursive: true });
@@ -84,7 +86,7 @@ async function waitFor(predicate: () => boolean, timeoutMs = 15_000): Promise<vo
 test('an oversized file is abandoned without disabling the pool', async () => {
   await shutdownReadModel();
   __resetReadModelForTests();
-  writeTranscript('too-big', 'x'.repeat(8 * 1024 * 1024));
+  writeTranscript('too-big', 'x'.repeat(15 * 1024 * 1024));
   writeTranscript('normal', 'normal searchable words');
   startReadModel({ notifySessionsChanged: () => {} });
 
@@ -127,7 +129,7 @@ test('an existing session that grows past the limit is not retried by reconcile'
   const stableKey = getSnapshot().sessions.get('grow')?.key;
   assert.ok(stableKey);
 
-  writeTranscript('grow', 'x'.repeat(8 * 1024 * 1024));
+  writeTranscript('grow', 'x'.repeat(15 * 1024 * 1024));
   const stat = fs.statSync(file);
   const limitedKey = `${stat.mtimeMs}:${stat.size}`;
   const failuresBefore = poolStats().index.contentLimitFailures;

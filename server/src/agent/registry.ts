@@ -15,7 +15,7 @@ import {
 } from '@hermit/protocol';
 import type { StartRun, RunHandle, RunOptions, BuiltinPromptDeclaration, CapabilitiesPayload } from './harness.js';
 import type { SubagentProvider } from './subagents.js';
-import type { GoalTranscriptSnapshot, TranscriptSource } from './transcript.js';
+import type { GoalTranscriptSnapshot, SessionModeInfo, TranscriptSource } from './transcript.js';
 import type { SessionPulse } from './turn-pulse.js';
 
 /**
@@ -468,6 +468,22 @@ export function startRunFor(options: RunOptions): RunHandle {
 
 /* --------------------------- composite transcript -------------------------- */
 
+type TranscriptPortSpy = (method: string, args: readonly unknown[]) => void;
+let transcriptPortSpy: TranscriptPortSpy | null = null;
+
+/**
+ * Test-only parser spy hook for calls through the composite registry port:
+ * HTTP native actions, the WebSocket hub and server callbacks that do not go
+ * through an injected API dependency. Production leaves this null.
+ */
+export function __setTranscriptPortSpyForTests(spy: TranscriptPortSpy | null): void {
+  transcriptPortSpy = spy;
+}
+
+function spyTranscriptPort(method: string, args: readonly unknown[]): void {
+  transcriptPortSpy?.(method, args);
+}
+
 function mergeProjects(all: ProjectInfo[]): ProjectInfo[] {
   // Two backends can describe the same directories. A project is the folder,
   // not the backend: counts add up, the newest activity wins, and a project is
@@ -502,28 +518,61 @@ function mergeProjects(all: ProjectInfo[]): ProjectInfo[] {
  */
 export const transcripts: TranscriptSource = {
   listSessions(): SessionSummary[] {
+    spyTranscriptPort('listSessions', []);
     const sessions: SessionSummary[] = [];
     for (const harness of harnesses.values()) sessions.push(...harness.transcript.listSessions());
     sessions.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
     return sessions;
   },
+  listedSummary(id: string): SessionSummary | null {
+    spyTranscriptPort('listedSummary', [id]);
+    for (const harness of harnesses.values()) {
+      const listed = harness.transcript.listedSummary;
+      if (!listed) continue;
+      const summary = listed(id);
+      if (summary) return summary;
+    }
+    for (const harness of harnesses.values()) {
+      if (harness.transcript.listedSummary) continue;
+      const summary = harness.transcript.listSessions().find((session) => session.id === id);
+      if (summary) return summary;
+    }
+    return null;
+  },
   getSession(id: string): SessionDetail | null {
+    spyTranscriptPort('getSession', [id]);
     return harnessForSession(id)?.transcript.getSession(id) ?? null;
   },
   hasSession(id: string): boolean {
+    spyTranscriptPort('hasSession', [id]);
     const harness = harnessForSession(id);
     return harness ? harness.hasSession(id) : false;
   },
   transcriptFile(id: string): string | null {
+    spyTranscriptPort('transcriptFile', [id]);
     return findTranscriptFile(id);
   },
   listProjects(): ProjectInfo[] {
+    spyTranscriptPort('listProjects', []);
     return mergeProjects(allHarnesses().flatMap((harness) => harness.transcript.listProjects()));
   },
+  async listProjectsAsync(): Promise<ProjectInfo[]> {
+    spyTranscriptPort('listProjectsAsync', []);
+    const lists = await Promise.all(
+      allHarnesses().map((harness) =>
+        harness.transcript.listProjectsAsync
+          ? harness.transcript.listProjectsAsync()
+          : Promise.resolve(harness.transcript.listProjects()),
+      ),
+    );
+    return mergeProjects(lists.flat());
+  },
   sessionsForProject(projectPath: string): SessionSummary[] {
+    spyTranscriptPort('sessionsForProject', [projectPath]);
     return allHarnesses().flatMap((harness) => harness.transcript.sessionsForProject(projectPath));
   },
   projectIdFor(projectPath: string): string {
+    spyTranscriptPort('projectIdFor', [projectPath]);
     // Project ids encode the directory, not the backend, so any harness's
     // implementation answers for all of them.
     const harness = allHarnesses()[0];
@@ -531,26 +580,36 @@ export const transcripts: TranscriptSource = {
     return harness.transcript.projectIdFor(projectPath);
   },
   projectPathFromId(id: string): string | null {
+    spyTranscriptPort('projectPathFromId', [id]);
     const harness = allHarnesses()[0];
     return harness ? harness.transcript.projectPathFromId(id) : null;
   },
   knownProjectPaths(): Set<string> {
+    spyTranscriptPort('knownProjectPaths', []);
     const out = new Set<string>();
     for (const harness of harnesses.values()) {
       for (const projectPath of harness.transcript.knownProjectPaths()) out.add(projectPath);
     }
     return out;
   },
-  readGoal(id: string): GoalState | null | undefined {
+  async readGoal(id: string): Promise<GoalState | null | undefined> {
+    spyTranscriptPort('readGoal', [id]);
     return harnessForSession(id)?.transcript.readGoal(id);
   },
   readGoalTranscript(id: string): GoalTranscriptSnapshot | undefined {
+    spyTranscriptPort('readGoalTranscript', [id]);
     return harnessForSession(id)?.transcript.readGoalTranscript?.(id);
   },
-  readSessionPermissionMode(id: string): PermissionMode | null {
-    return harnessForSession(id)?.transcript.readSessionPermissionMode(id) ?? null;
+  async readSessionPermissionMode(id: string): Promise<PermissionMode | null> {
+    spyTranscriptPort('readSessionPermissionMode', [id]);
+    return (await harnessForSession(id)?.transcript.readSessionPermissionMode(id)) ?? null;
+  },
+  readSessionModeInfo(id: string): SessionModeInfo | null {
+    spyTranscriptPort('readSessionModeInfo', [id]);
+    return harnessForSession(id)?.transcript.readSessionModeInfo(id) ?? null;
   },
   readPulse(id: string): Promise<SessionPulse | null> {
+    spyTranscriptPort('readPulse', [id]);
     return readPulseForSession(id);
   },
 };

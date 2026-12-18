@@ -20,6 +20,25 @@ export const HIGHLIGHT_CHARS = 4_000_000;
 /** A single file above this size is not worth caching. */
 export const HIGHLIGHT_MAX_CHARS = 256_000;
 
+/** Parsed Markdown subtrees kept across rows and virtualized remounts. */
+export const MARKDOWN_ENTRIES = 64;
+/** Source characters kept across parsed Markdown subtrees. */
+export const MARKDOWN_CHARS = 2_000_000;
+/** A single Markdown chunk above this size is parsed fresh each time. */
+export const MARKDOWN_MAX_CHARS = 512_000;
+
+/** Raw patches kept parsed for previews and diffs. */
+export const DIFF_PARSE_ENTRIES = 32;
+/** Patch source characters kept parsed. */
+export const DIFF_PARSE_CHARS = 2_000_000;
+/** A single patch above this size is parsed fresh each time. */
+export const DIFF_PARSE_MAX_CHARS = 512_000;
+
+/** Rows outside the viewport rendered on each side by list virtualization. */
+export const VIRTUAL_OVERSCAN = 6;
+/** Longest list kept mounted in full before the virtual window engages. */
+export const VIRTUALIZE_AFTER_ROWS = 80;
+
 /**
  * Rows the open transcript keeps loaded. A reader at the tail is not looking at
  * the oldest rows, so they can be dropped and paged again on the way up; a

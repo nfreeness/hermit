@@ -2,7 +2,15 @@ import { existsSync } from 'node:fs';
 import type { SessionDetail, SessionSummary } from '@hermit/protocol';
 import { loadConfig } from '../../config.js';
 import { projectIdFor, projectPathFromId } from '../../claude/project-id.js';
-import { getSnapshot, listProjects, listSessions, sessionsForProject } from '../../read-model/model.js';
+import {
+  getSnapshot,
+  knownProjectPathsForBackend,
+  listedSessionSummary,
+  listProjects,
+  listProjectsAsync,
+  listSessions,
+  sessionsForProject,
+} from '../../read-model/model.js';
 import type { TranscriptSource } from '../../agent/transcript.js';
 import { readTranscriptPulse } from '../../agent/transcript-pulse.js';
 import type { CodexReadSide } from '../read.js';
@@ -31,6 +39,10 @@ function withNativeName(summary: SessionSummary): SessionSummary {
  */
 const transcript: TranscriptSource = {
   listSessions: () => listSessions('codex').map(withNativeName),
+  listedSummary: (id) => {
+    const summary = listedSessionSummary(id, 'codex');
+    return summary ? withNativeName(summary) : null;
+  },
 
   getSession(id: string): SessionDetail | null {
     const snapshotFile = getSnapshot().sessions.get(id)?.file;
@@ -49,24 +61,22 @@ const transcript: TranscriptSource = {
   hasSession: (id) => codexTranscriptFile(id) !== null,
   transcriptFile: codexTranscriptFile,
   listProjects: () => listProjects(loadConfig(), 'codex'),
+  listProjectsAsync: () => listProjectsAsync(loadConfig(), 'codex'),
   sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'codex').map(withNativeName),
   projectIdFor,
   projectPathFromId,
-  knownProjectPaths: () => {
-    const out = new Set<string>();
-    for (const project of listProjects(loadConfig(), 'codex')) {
-      for (const projectPath of project.paths ?? [project.path]) out.add(projectPath);
-    }
-    return out;
-  },
+  knownProjectPaths: () => knownProjectPathsForBackend('codex'),
   // The rollout only carries the goal snapshots the runtime wrote into the
   // conversation (`thread_goal_updated`, the `tools.update_goal` result); a
   // clear is runtime-only and leaves no row. Treating the last row as the goal
   // would turn a cleared goal back on, so live reconciliation keeps reading
   // the runtime through `thread/goal/get`. The summary still publishes a
   // completed goal for the transcript's completion notice.
-  readGoal: () => undefined,
-  readSessionPermissionMode: () => null,
+  // Let the registry spy count the read; a runtime without a transcript mode
+  // record answers null instead of borrowing the Claude parser.
+  readSessionModeInfo: () => null,
+  readGoal: async () => undefined,
+  readSessionPermissionMode: async () => null,
   readPulse: async (id: string) => {
     const snapshotFile = getSnapshot().sessions.get(id)?.file;
     const file = snapshotFile && existsSync(snapshotFile) ? snapshotFile : codexTranscriptFile(id);

@@ -4,7 +4,8 @@
     ".": {
       "entry": ["scripts/*.mjs", "tests/**/*.test.ts"],
       "project": ["scripts/**/*.mjs", "tests/**/*.{ts,tsx}"],
-      "ignore": ["tests/fixtures/**"]
+      "ignore": ["tests/fixtures/**"],
+      "ignoreDependencies": ["ws", "@types/react", "@types/react-dom"]
     },
     "server": {
       "entry": ["src/costs/indexer-worker.mjs", "src/costs/parse-worker.mjs", "src/claude/settings-probe.worker.mjs"],
@@ -21,9 +22,14 @@
     },
     "packages/protocol": {
       "project": ["src/**/*.ts"]
+    },
+    "packages/export": {
+      "entry": ["src/copy.ts"],
+      "project": ["src/**/*.{ts,tsx}", "scripts/*.mjs"],
+      "ignoreDependencies": ["style-dictionary"]
     }
   },
   "vite": false,
   "ignoreExportsUsedInFile": true,
-  "ignoreBinaries": ["lingui", "file", "dist", "xcodegen", "rg"]
+  "ignoreBinaries": ["lingui", "file", "dist", "xcodegen", "rg", "tsx"]
 }

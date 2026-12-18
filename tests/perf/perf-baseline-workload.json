@@ -1,0 +1,462 @@
+{
+  "kind": "workload",
+  "createdAt": "2026-12-17T22:24:52.992Z",
+  "durationMs": 28873,
+  "git": {
+    "commit": "41d2c5b540cb1e884bd119c278865bf8e55e528b",
+    "dirty": true
+  },
+  "provenance": {
+    "commit": "8605bd479ea4b52d7cec8cc992918ec50e9729fa",
+    "dirty": false
+  },
+  "protocol": {
+    "trials": 5,
+    "aggregation": "timing/rss=min, disk/idle=median, throughput=max, anomalies=max",
+    "fullTrial": 5
+  },
+  "server": {
+    "label": "main",
+    "dir": "tmp/perf-ab-real-builds/main/stage/server",
+    "commit": "8605bd479ea4b52d7cec8cc992918ec50e9729fa",
+    "dirty": false,
+    "runtimeCommit": "41d2c5b540cb1e884bd119c278865bf8e55e528b"
+  },
+  "environment": {
+    "node": "v24.24.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpus": 10,
+    "totalMemBytes": 25769803776
+  },
+  "ok": true,
+  "exportAvailable": false,
+  "metrics": {
+    "workload.listMs": 3.11,
+    "workload.readyRssBytes": 530219008,
+    "workload.detailFirstMs": 7.72,
+    "workload.detailDistinctMedianMs": 5.3,
+    "workload.detailDistinctMaxMs": 24.1,
+    "workload.detailHotMedianMs": 0.56,
+    "workload.detailHotMaxMs": 0.64,
+    "workload.loadRssBytes": 535216128,
+    "workload.idleRssBytes": 375226368,
+    "workload.stateBytes": 17252541,
+    "workload.readModelBytes": 2140306,
+    "workload.costsBytes": 10597688
+  },
+  "summary": {
+    "workload.listMs": {
+      "min": 3.11,
+      "max": 4.48,
+      "avg": 3.57,
+      "count": 5
+    },
+    "workload.readyRssBytes": {
+      "min": 530219008,
+      "max": 560594944,
+      "avg": 543303270.4,
+      "count": 5
+    },
+    "workload.detailFirstMs": {
+      "min": 7.72,
+      "max": 10.11,
+      "avg": 8.86,
+      "count": 5
+    },
+    "workload.detailDistinctMedianMs": {
+      "min": 5.3,
+      "max": 6.61,
+      "avg": 5.99,
+      "count": 5
+    },
+    "workload.detailDistinctMaxMs": {
+      "min": 24.1,
+      "max": 32.13,
+      "avg": 28.16,
+      "count": 5
+    },
+    "workload.detailHotMedianMs": {
+      "min": 0.56,
+      "max": 1.07,
+      "avg": 0.78,
+      "count": 5
+    },
+    "workload.detailHotMaxMs": {
+      "min": 0.64,
+      "max": 2.43,
+      "avg": 1.49,
+      "count": 5
+    },
+    "workload.loadRssBytes": {
+      "min": 535216128,
+      "max": 556302336,
+      "avg": 544404275.2,
+      "count": 5
+    },
+    "workload.idleRssBytes": {
+      "min": 375226368,
+      "max": 375226368,
+      "avg": 375226368,
+      "count": 1
+    },
+    "workload.stateBytes": {
+      "min": 17252541,
+      "max": 17252541,
+      "avg": 17252541,
+      "count": 1
+    },
+    "workload.readModelBytes": {
+      "min": 2140306,
+      "max": 2140306,
+      "avg": 2140306,
+      "count": 1
+    },
+    "workload.costsBytes": {
+      "min": 10597688,
+      "max": 10597688,
+      "avg": 10597688,
+      "count": 1
+    }
+  },
+  "trials": [
+    {
+      "index": 0,
+      "full": false,
+      "exportAvailable": false,
+      "metrics": {
+        "workload.listMs": 4.48,
+        "workload.readyRssBytes": 530432000,
+        "workload.detailFirstMs": 10.11,
+        "workload.detailDistinctMedianMs": 5.42,
+        "workload.detailDistinctMaxMs": 27.14,
+        "workload.detailHotMedianMs": 0.81,
+        "workload.detailHotMaxMs": 1.05,
+        "workload.loadRssBytes": 535281664
+      },
+      "errors": []
+    },
+    {
+      "index": 1,
+      "full": false,
+      "exportAvailable": false,
+      "metrics": {
+        "workload.listMs": 3.12,
+        "workload.readyRssBytes": 534855680,
+        "workload.detailFirstMs": 8.28,
+        "workload.detailDistinctMedianMs": 5.3,
+        "workload.detailDistinctMaxMs": 25.79,
+        "workload.detailHotMedianMs": 0.75,
+        "workload.detailHotMaxMs": 2.35,
+        "workload.loadRssBytes": 539721728
+      },
+      "errors": []
+    },
+    {
+      "index": 2,
+      "full": false,
+      "exportAvailable": false,
+      "metrics": {
+        "workload.listMs": 3.87,
+        "workload.readyRssBytes": 560414720,
+        "workload.detailFirstMs": 8.89,
+        "workload.detailDistinctMedianMs": 6.47,
+        "workload.detailDistinctMaxMs": 31.65,
+        "workload.detailHotMedianMs": 0.7,
+        "workload.detailHotMaxMs": 0.96,
+        "workload.loadRssBytes": 556302336
+      },
+      "errors": []
+    },
+    {
+      "index": 3,
+      "full": false,
+      "exportAvailable": false,
+      "metrics": {
+        "workload.listMs": 3.11,
+        "workload.readyRssBytes": 560594944,
+        "workload.detailFirstMs": 9.29,
+        "workload.detailDistinctMedianMs": 6.61,
+        "workload.detailDistinctMaxMs": 32.13,
+        "workload.detailHotMedianMs": 0.56,
+        "workload.detailHotMaxMs": 0.64,
+        "workload.loadRssBytes": 555499520
+      },
+      "errors": []
+    },
+    {
+      "index": 4,
+      "full": true,
+      "exportAvailable": false,
+      "metrics": {
+        "workload.listMs": 3.28,
+        "workload.readyRssBytes": 530219008,
+        "workload.detailFirstMs": 7.72,
+        "workload.detailDistinctMedianMs": 6.13,
+        "workload.detailDistinctMaxMs": 24.1,
+        "workload.detailHotMedianMs": 1.07,
+        "workload.detailHotMaxMs": 2.43,
+        "workload.loadRssBytes": 535216128,
+        "workload.idleRssBytes": 375226368,
+        "workload.stateBytes": 17252541,
+        "workload.readModelBytes": 2140306,
+        "workload.costsBytes": 10597688
+      },
+      "errors": []
+    }
+  ],
+  "errors": [],
+  "diagnostics": null,
+  "raw": [
+    {
+      "trial": 0,
+      "phase": "ready",
+      "at": 1797546268386,
+      "rssBytes": 530432000,
+      "diagnostics": null
+    },
+    {
+      "trial": 0,
+      "phase": "detail-first",
+      "at": 1797546268435,
+      "timesMs": [
+        10.11,
+        27.14,
+        1.85,
+        8.98,
+        1.67
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "detail-hot",
+      "at": 1797546268440,
+      "timesMs": [
+        0.81,
+        1.05,
+        0.7,
+        0.83,
+        0.73
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "export-unavailable",
+      "at": 1797546268440,
+      "status": 404
+    },
+    {
+      "trial": 0,
+      "phase": "load",
+      "at": 1797546268575,
+      "rssBytes": 535281664
+    },
+    {
+      "trial": 1,
+      "phase": "ready",
+      "at": 1797546272820,
+      "rssBytes": 534855680,
+      "diagnostics": null
+    },
+    {
+      "trial": 1,
+      "phase": "detail-first",
+      "at": 1797546272866,
+      "timesMs": [
+        8.28,
+        25.79,
+        1.67,
+        8.89,
+        1.71
+      ]
+    },
+    {
+      "trial": 1,
+      "phase": "detail-hot",
+      "at": 1797546272873,
+      "timesMs": [
+        2.34,
+        2.35,
+        0.75,
+        0.58,
+        0.65
+      ]
+    },
+    {
+      "trial": 1,
+      "phase": "export-unavailable",
+      "at": 1797546272874,
+      "status": 404
+    },
+    {
+      "trial": 1,
+      "phase": "load",
+      "at": 1797546273006,
+      "rssBytes": 539721728
+    },
+    {
+      "trial": 2,
+      "phase": "ready",
+      "at": 1797546277278,
+      "rssBytes": 560414720,
+      "diagnostics": null
+    },
+    {
+      "trial": 2,
+      "phase": "detail-first",
+      "at": 1797546277332,
+      "timesMs": [
+        8.89,
+        31.65,
+        4.35,
+        8.59,
+        1.21
+      ]
+    },
+    {
+      "trial": 2,
+      "phase": "detail-hot",
+      "at": 1797546277336,
+      "timesMs": [
+        0.96,
+        0.71,
+        0.7,
+        0.51,
+        0.57
+      ]
+    },
+    {
+      "trial": 2,
+      "phase": "export-unavailable",
+      "at": 1797546277336,
+      "status": 404
+    },
+    {
+      "trial": 2,
+      "phase": "load",
+      "at": 1797546277468,
+      "rssBytes": 556302336
+    },
+    {
+      "trial": 3,
+      "phase": "ready",
+      "at": 1797546281763,
+      "rssBytes": 560594944,
+      "diagnostics": null
+    },
+    {
+      "trial": 3,
+      "phase": "detail-first",
+      "at": 1797546281819,
+      "timesMs": [
+        9.29,
+        32.13,
+        4.55,
+        8.67,
+        1.24
+      ]
+    },
+    {
+      "trial": 3,
+      "phase": "detail-hot",
+      "at": 1797546281822,
+      "timesMs": [
+        0.61,
+        0.44,
+        0.56,
+        0.53,
+        0.64
+      ]
+    },
+    {
+      "trial": 3,
+      "phase": "export-unavailable",
+      "at": 1797546281822,
+      "status": 404
+    },
+    {
+      "trial": 3,
+      "phase": "load",
+      "at": 1797546281956,
+      "rssBytes": 555499520
+    },
+    {
+      "trial": 4,
+      "phase": "ready",
+      "at": 1797546286171,
+      "rssBytes": 530219008,
+      "diagnostics": null
+    },
+    {
+      "trial": 4,
+      "phase": "detail-first",
+      "at": 1797546286217,
+      "timesMs": [
+        7.72,
+        24.1,
+        2.81,
+        9.46,
+        1.7
+      ]
+    },
+    {
+      "trial": 4,
+      "phase": "detail-hot",
+      "at": 1797546286223,
+      "timesMs": [
+        2.43,
+        1.39,
+        1.07,
+        0.65,
+        0.58
+      ]
+    },
+    {
+      "trial": 4,
+      "phase": "export-unavailable",
+      "at": 1797546286223,
+      "status": 404
+    },
+    {
+      "trial": 4,
+      "phase": "load",
+      "at": 1797546286358,
+      "rssBytes": 535216128
+    },
+    {
+      "trial": 4,
+      "phase": "idle",
+      "at": 1797546292538,
+      "rssBytes": 375226368,
+      "settledMs": 6041
+    },
+    {
+      "trial": 4,
+      "phase": "disk",
+      "at": 1797546292541,
+      "disk": {
+        "stateBytes": 17252541,
+        "readModelBytes": 2140306,
+        "costsBytes": 10597688,
+        "readModelFiles": [
+          "read-model.json:2140306"
+        ],
+        "files": [
+          "config-backups/last-good.json:944",
+          "config.json:738",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:5145912",
+          "costs/ledger.sqlite:5419008",
+          "inventory.json:6312",
+          "logs/server.jsonl:366",
+          "models.json:98370",
+          "pricing.json:4407011",
+          "processes.json:350",
+          "read-model.json:2140306",
+          "server.json:202",
+          "state.json:254"
+        ]
+      }
+    }
+  ]
+}

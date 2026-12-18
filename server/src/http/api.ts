@@ -24,6 +24,7 @@ import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
 import { sendError } from './errors.js';
+import { waitForDrain } from './backpressure.js';
 import { SERVER_LOG_FILE, isServerLogLevel, normalizeLogLimit, readLogs } from '../logging/index.js';
 import { CodedError, errorMessage } from '../coded-error.js';
 import type { RunManager } from '../agent/run-manager.js';
@@ -41,7 +42,6 @@ import { hasInventorySource, readInventory } from '../agent/inventory.js';
 import { canonicalPath } from '../claude/fsutil.js';
 import { createProjectResolver, validateProjectMerge } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
-import { canonicalModel } from '../claude/parser.js';
 import { externalSessions, externalSessionsFresh, isInteractiveExternalHolding } from '../claude/session-registry.js';
 import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
 import {
@@ -50,6 +50,7 @@ import {
   forkSessionAction,
   preparePlanApprovalAction,
   renameSessionAction,
+  type SessionActionDeps,
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
@@ -94,11 +95,22 @@ import {
   setSessionEffort,
   setSessionModel,
   setUnread,
+  sessionStatesSnapshot,
   setWaitingAck,
 } from '../state/app-state.js';
 import { readAttachment, saveAttachmentBuffer } from '../state/attachments.js';
+import { sessionExportFilename } from '@hermit/export/meta';
+import {
+  finalizePrepareExport,
+  parseExportQuery,
+  prepareSessionExport,
+  requestOrigin,
+  streamSessionExport,
+  transcriptVersionForSummary,
+  writeExportChunk,
+} from './session-export.js';
 import { extensionIconRef, readExtensionIcon } from '../extensions/icons.js';
-import { clearTaskInventory, markStaleTasks, mergeTaskLists, readTaskInventory } from '../state/task-inventory.js';
+import { clearTaskInventory, markStaleTasks, readTaskInventory } from '../state/task-inventory.js';
 import { deviceConnections, onlineDevices, visibleDevices } from '../state/connections.js';
 import {
   LEGACY_DEVICE_ID,
@@ -147,12 +159,34 @@ import { probeTailscale, type TailscalePeer } from '../remote/probe.js';
 import { registeredProjectPath, resolveUserPath } from './paths.js';
 import { openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from './shell.js';
 import { sendJson } from './send.js';
+import {
+  recordSessionsChangesBuildEnd,
+  recordSessionsChangesBuildStart,
+  recordSessionsChangesCoalesced,
+  recordSessionsChangesProjectsCall,
+  recordSessionsChangesRequest,
+  sessionsChangesFlightKey,
+} from './sessions-changes-stats.js';
 import { mutatedItems } from './delta-items.js';
-import { mergeRunStatus, mergeWaitingState } from './summary-status.js';
 import { isClaudeBackgroundOwned } from '../claude/background-jobs.js';
 import { resolvePageQuery, sessionPage } from './session-page.js';
 import { settleStaleTasks, writerStartedAt } from './stale-tasks.js';
+import {
+  mergeSummaryFromSnapshot,
+  sessionTaskViewFromSnapshot,
+  snapshotOwnerStartedAt,
+  type TranscriptDynamicSnapshot,
+} from '../transcript/detail-merge.js';
+import { detailEtagFor } from '../transcript/detail-etag.js';
+import {
+  InteractiveCanceledError,
+  InteractiveJobError,
+  InteractivePoolUnavailableError,
+  InteractiveQueueFullError,
+  type InteractivePool,
+} from '../transcript/interactive-pool.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
+import type { ServerPerfSnapshot } from '../observability/perf.js';
 
 interface ApiDeps {
   runManager: RunManager;
@@ -167,6 +201,8 @@ interface ApiDeps {
   runtime: ServerRuntime;
   /** Test seam: reveal a resolved path instead of asking the host's file manager. */
   revealPath?: (target: string) => Promise<void>;
+  /** Test seam for the native session actions' runtime requests. */
+  sessionActionDeps?: SessionActionDeps;
   /** Replace the access token and drop every session the old one authorized. */
   /** `presented` is the token the request authenticated with, if any. */
   rotateAccessToken: (presented: string | null) => Promise<{ token: string }>;
@@ -177,6 +213,15 @@ interface ApiDeps {
    * six-digit code is enough is decided at that moment, not from a stale cache.
    */
   refreshPublicMode: () => Promise<unknown>;
+  /** Closed W0 observation: present only when `HERMIT_PERF_OBSERVE=1`. */
+  perfSnapshot?: () => ServerPerfSnapshot;
+  /**
+   * Interactive transcript worker pool. Production wires it; tests without it
+   * keep the synchronous fake-transcript path. When present, detail reads
+   * never parse on the main thread and pool failure is an explicit retryable
+   * error, never a main-thread fallback.
+   */
+  interactivePool?: InteractivePool;
 }
 
 function peerOf(address: string | null, peers: TailscalePeer[]): TailscalePeer | null {
@@ -278,10 +323,88 @@ function sessionTaskView(
 ): { tasks?: BackgroundTaskInfo[]; tasksStale: boolean } {
   const live = runManager.taskSnapshot(id);
   const stored = readTaskInventory(id);
-  const observed = mergeTaskLists(live ?? undefined, stored?.tasks);
-  const merged = mergeTaskLists(observed, transcriptTasks);
-  const stale = !runManager.isRunning(id) && (stored?.tasks.some((task) => task.status === 'running') ?? false);
-  return { ...(merged ? { tasks: stale ? markStaleTasks(merged) : merged } : {}), tasksStale: stale };
+  const snapshot: TranscriptDynamicSnapshot = {
+    state: {},
+    external: null,
+    run: {
+      isWorking: runManager.isWorking(id),
+      isRunning: runManager.isRunning(id),
+      runStartedAt: runManager.runStartedAt(id),
+      sessionActivity: runManager.sessionActivity(id),
+      taskSnapshot: live,
+    },
+    promptBinding: null,
+    liveActivity: null,
+    taskInventory: stored ?? null,
+    projectionListed: true,
+    originSummary: null,
+    live: runManager.isRunning(id),
+    ownerStartedAt: runManager.runStartedAt(id),
+    recordedBackend: null,
+  };
+  return sessionTaskViewFromSnapshot(transcriptTasks, snapshot);
+}
+
+/**
+ * Capture every dynamic fact a detail response overlays on the transcript.
+ * Called on the main thread at request start and handed to the interactive
+ * worker as a serializable snapshot, so the worker computes the final merge
+ * with the same pure functions the list routes use.
+ */
+function captureDynamicSnapshot(
+  id: string,
+  runManager: RunManager,
+  prompts: PromptStore,
+  listed: boolean,
+  options: {
+    state?: ReturnType<typeof getSessionState>;
+    working?: boolean;
+    held?: boolean;
+    liveActivity?: SessionActivity | null;
+    backendHint?: AgentBackend | null;
+  } = {},
+): TranscriptDynamicSnapshot {
+  const state = options.state ?? getSessionState(id);
+  const ext = externalSessions().get(id) ?? null;
+  const external = ext
+    ? {
+        alive: ext.alive,
+        busy: ext.busy,
+        held: ext.held,
+        source: ext.source,
+        pid: ext.pid,
+        statusUpdatedAt: ext.statusUpdatedAt,
+        waitingFor: ext.waitingFor,
+        startedAt: ext.startedAt,
+      }
+    : null;
+  const working = options.working ?? runManager.isWorking(id);
+  const held = options.held ?? runManager.isRunning(id);
+  const runStartedAt = runManager.runStartedAt(id);
+  const sessionActivity = runManager.sessionActivity(id);
+  const backend = options.backendHint ?? state.backend ?? backendOfSession(id) ?? null;
+  const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+  const binding = prompts.bindingForSummary(id, state.backend) ?? null;
+  return {
+    state,
+    external,
+    run: {
+      isWorking: working,
+      isRunning: held,
+      runStartedAt,
+      sessionActivity,
+      taskSnapshot: runManager.taskSnapshot(id),
+    },
+    promptBinding: binding,
+    liveActivity: options.liveActivity ?? sessionActivity,
+    taskInventory: readTaskInventory(id) ?? null,
+    projectionListed: listed,
+    originSummary: origin,
+    live: held || external?.alive === true,
+    ownerStartedAt: snapshotOwnerStartedAt(runStartedAt, external),
+    recordedBackend: state.backend ?? null,
+    backgroundOwned: (backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(id),
+  };
 }
 
 function mergeSummary(
@@ -292,81 +415,40 @@ function mergeSummary(
   prompts: PromptStore,
   liveActivity: SessionActivity | null = null,
 ): SessionSummary {
-  const stateContext = state.context
+  const externalRow = externalSessions().get(summary.id) ?? null;
+  const external = externalRow
     ? {
-        ...state.context,
-        source: state.context.source ?? ('sdk' as const),
-        // Only an explicit timestamp may order the two snapshots. Falling back
-        // to `state.updatedAt` stamped a live SDK window with an unrelated
-        // clock and let it beat a newer transcript estimate.
-        ...(state.context.contextAt ? { contextAt: state.context.contextAt } : {}),
+        alive: externalRow.alive,
+        busy: externalRow.busy,
+        held: externalRow.held,
+        source: externalRow.source,
+        pid: externalRow.pid,
+        statusUpdatedAt: externalRow.statusUpdatedAt,
+        waitingFor: externalRow.waitingFor,
+        startedAt: externalRow.startedAt,
       }
     : null;
-  const summaryContext = summary.context ?? null;
-  const stateAt = stateContext?.contextAt ? Date.parse(stateContext.contextAt) : 0;
-  const summaryAt = summaryContext?.contextAt ? Date.parse(summaryContext.contextAt) : 0;
-  let context = stateContext && (!summaryContext || stateAt >= summaryAt) ? stateContext : summaryContext;
-  // The SDK knows the real window; the transcript only has the token count of
-  // the newest response. Keep the fresher count but adopt the reported window
-  // (and auto-compact limits) when both describe the same model.
-  if (
-    context &&
-    stateContext &&
-    context !== stateContext &&
-    context.source === 'transcript' &&
-    canonicalModel(stateContext.model) !== '' &&
-    canonicalModel(stateContext.model) === canonicalModel(context.model)
-  ) {
-    context = {
-      ...context,
-      maxTokens: stateContext.maxTokens,
-      percentage: Math.min(100, Math.round((context.usedTokens / stateContext.maxTokens) * 1000) / 10),
-      ...(stateContext.autoCompactThreshold !== undefined
-        ? { autoCompactThreshold: stateContext.autoCompactThreshold }
-        : {}),
-      ...(stateContext.isAutoCompactEnabled !== undefined
-        ? { isAutoCompactEnabled: stateContext.isAutoCompactEnabled }
-        : {}),
-    };
-  }
-  // `running` and `held` differ on purpose: a CLI waiting on a permission or
-  // question prompt is not generating, but its turn is still open and the
-  // reader's view of it must not fold until the CLI is actually done.
-  // One registry read for both fields: the reminder has to describe the same
-  // row the status came from.
-  const external = externalSessions().get(summary.id);
-  const status = mergeRunStatus(working, held, external, summary.turnEnded === true);
-  const waiting = mergeWaitingState(status, external, state.waitingAck);
-  // Only Claude Code has background jobs; other runtimes never carry this
-  // flag, so their summaries are untouched.
-  const backgroundOwned = (summary.backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(summary.id);
-  const systemPrompt = prompts.bindingForSummary(summary.id, summary.backend);
-  // Hermit's record wins over the transcript: a runtime switch or a plan
-  // approval's target only exists here. A session written by another CLI has
-  // no record, so the transcript's observation still shows through.
-  const storedMode = isPermissionMode(state.permissionMode) ? state.permissionMode : null;
-  return {
-    ...summary,
-    ...status,
-    ...waiting,
-    ...(backgroundOwned ? { backgroundOwned: true } : {}),
-    ...(storedMode
-      ? {
-          permissionMode: storedMode,
-          planBaseMode: state.planBaseMode ?? null,
-          ...(state.bypassAvailable !== undefined ? { bypassAvailable: state.bypassAvailable } : {}),
-        }
-      : {}),
-    ...(state.pinnedAt ? { pinnedAt: state.pinnedAt } : {}),
-    ...(state.archivedAt ? { archivedAt: state.archivedAt } : {}),
-    ...(state.unreadAt ? { unreadAt: state.unreadAt } : {}),
-    preferredModel: state.model ?? null,
-    ...(state.effort !== undefined ? { effort: state.effort } : {}),
-    ...(state.preferredEffort !== undefined ? { preferredEffort: state.preferredEffort } : {}),
-    ...(systemPrompt ? { systemPrompt } : {}),
-    ...(liveActivity ? { activity: liveActivity } : {}),
-    context,
+  const snapshot: TranscriptDynamicSnapshot = {
+    state,
+    external,
+    run: {
+      isWorking: working,
+      isRunning: held,
+      runStartedAt: null,
+      sessionActivity: null,
+      taskSnapshot: null,
+    },
+    promptBinding: prompts.bindingForSummary(summary.id, summary.backend) ?? null,
+    liveActivity,
+    taskInventory: null,
+    projectionListed: true,
+    originSummary: null,
+    live: held || external?.alive === true,
+    ownerStartedAt: null,
+    recordedBackend: state.backend ?? null,
+    backgroundOwned: (summary.backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(summary.id),
   };
+  return mergeSummaryFromSnapshot(summary, snapshot, snapshot.backgroundOwned === true);
 }
 
 /**
@@ -390,6 +472,51 @@ function sendConfigError(res: Response, error: CodedError): boolean {
   return true;
 }
 
+/** Map interactive-pool failures to their explicit retryable HTTP contracts. */
+function sendInteractiveError(res: Response, error: unknown): boolean {
+  if (error instanceof InteractivePoolUnavailableError || error instanceof InteractiveQueueFullError) {
+    sendError(res, 503, error.code, 'transcript worker temporarily unavailable');
+    return true;
+  }
+  if (error instanceof InteractiveCanceledError) {
+    // Client cancellation (view switch, navigation, closed tab) is a normal
+    // interruption, not a server failure: use the same 499 empty-body abort
+    // contract as the file/git routes and never log it as a 5xx error.
+    if (error.reason === 'session' && !res.headersSent && !res.writableEnded && !res.destroyed) {
+      // A server-side cancel (for example session switch or delete) can reach
+      // a still-connected caller; give it a parseable non-5xx response instead
+      // of an empty 499 it cannot translate.
+      sendError(res, 409, 'transcript_job_canceled', 'transcript job canceled');
+      return true;
+    }
+    if (!res.headersSent && !res.writableEnded && !res.destroyed) res.status(499).end();
+    else if (!res.destroyed) res.destroy();
+    return true;
+  }
+  if (error instanceof InteractiveJobError) {
+    const changed = error.code === 'transcript_changed';
+    sendError(res, changed ? 409 : 502, changed ? 'transcript_changed' : 'transcript_job_failed', error.message);
+    return true;
+  }
+  return false;
+}
+
+function bindAbort(req: Request, res: Response): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const onAbort = (): void => {
+    if (!res.writableEnded) controller.abort();
+  };
+  req.on('aborted', onAbort);
+  res.on('close', onAbort);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      req.off('aborted', onAbort);
+      res.off('close', onAbort);
+    },
+  };
+}
+
 /**
  * Express 4 does not catch a rejected promise from a route handler. Every
  * async mutation now takes the cross-process config/state lock, which can
@@ -400,8 +527,9 @@ function asyncRoute<P = Record<string, string>>(
 ): (req: Request<P>, res: Response) => void {
   return (req, res) => {
     void handler(req, res).catch((error: unknown) => {
-      if (res.headersSent) return;
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
       if (error instanceof CodedError && sendConfigError(res, error)) return;
+      if (sendInteractiveError(res, error)) return;
       sendError(res, 500, 'internal_error', error instanceof Error ? error.message : '服务器内部错误');
     });
   };
@@ -474,6 +602,12 @@ export function apiRouter(deps: ApiDeps): Router {
     const payload: ServerLogsResponse = { entries, limit };
     res.json(payload);
   });
+
+  if (deps.perfSnapshot) {
+    router.get('/diagnostics/perf', (_req, res) => {
+      res.json(deps.perfSnapshot!());
+    });
+  }
 
   /**
    * The token gate runs before any key exists. It needs one bit — whether this
@@ -1090,7 +1224,7 @@ export function apiRouter(deps: ApiDeps): Router {
         await assertConfigWritable();
         const sessionId = 'sessionId' in command && typeof command.sessionId === 'string' ? command.sessionId : '';
         if (!sessionId) return sendError(res, 400, 'request_malformed', '侧栏排序请求无效');
-        const session = mergedSession(sessionId);
+        const session = await mergedSessionAsync(sessionId, req, res);
         if (!session) return sendError(res, 404, 'session_missing', 'session not found');
         if (getSessionState(sessionId).archivedAt) {
           return sendError(res, 409, 'session_archived', '归档会话不能移入分区');
@@ -1231,12 +1365,18 @@ export function apiRouter(deps: ApiDeps): Router {
     res.json({ ticket: issueWsTicket(identity) });
   });
 
-  router.get('/projects', (_req, res) => {
-    // The header is what tells a client the list is still partial, without a
-    // race against a separate status request.
-    res.setHeader('X-Hermit-Index', indexHeader());
-    res.json(deps.transcript.listProjects());
-  });
+  router.get(
+    '/projects',
+    asyncRoute(async (_req, res) => {
+      // The header is what tells a client the list is still partial, without a
+      // race against a separate status request.
+      res.setHeader('X-Hermit-Index', indexHeader());
+      const projects = deps.transcript.listProjectsAsync
+        ? await deps.transcript.listProjectsAsync()
+        : deps.transcript.listProjects();
+      res.json(projects);
+    }),
+  );
 
   router.post(
     '/projects',
@@ -1600,7 +1740,9 @@ export function apiRouter(deps: ApiDeps): Router {
    * transcript summary on their own.
    */
   const listedTranscript = (id: string): SessionSummary | null =>
-    deps.transcript.listSessions().find((session) => session.id === id) ?? null;
+    deps.transcript.listedSummary
+      ? deps.transcript.listedSummary(id)
+      : (deps.transcript.listSessions().find((session) => session.id === id) ?? null);
 
   const mergedSession = (id: string): SessionSummary | null => {
     const state = getSessionState(id);
@@ -1617,6 +1759,74 @@ export function apiRouter(deps: ApiDeps): Router {
       prompts,
       deps.runManager.sessionActivity(id),
     );
+  };
+
+  /**
+   * Three-tier summary resolution for state writes when the interactive pool
+   * is active: origin-not-listed uses the origin record without parsing;
+   * projection hits reuse the listed summary; only remaining misses ask the
+   * worker for summary-only metadata (no item parse). The response reuses the
+   * live dynamic snapshot captured after the mutation.
+   */
+  const mergedSessionAsync = async (id: string, req?: Request, res?: Response): Promise<SessionSummary | null> => {
+    const pool = deps.interactivePool;
+    if (!pool) return mergedSession(id);
+    const state = getSessionState(id);
+    const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+    const listed = listedTranscript(id);
+    let base: SessionSummary | null = origin && !listed ? origin : listed;
+    if (!base) {
+      const file = deps.transcript.transcriptFile?.(id) ?? null;
+      if (!file) return null;
+      const backend = state.backend ?? backendOfSession(id) ?? 'claude-code';
+      const abort = req && res ? bindAbort(req, res) : null;
+      try {
+        const meta = await pool.meta({
+          sessionId: id,
+          file,
+          backend,
+          ...(abort ? { signal: abort.signal } : {}),
+        });
+        base = meta?.summary ?? null;
+      } finally {
+        abort?.cleanup();
+      }
+    }
+    if (!base) return null;
+    const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed !== null, { state });
+    return mergeSummaryFromSnapshot(base, snapshot, snapshot.backgroundOwned === true);
+  };
+
+  /** Pool-mode session action deps: summary/fork lookups stay in the worker. */
+  const actionDepsFor = (req: Request, res: Response): SessionActionDeps | undefined => {
+    const pool = deps.interactivePool;
+    const base = deps.sessionActionDeps;
+    if (!pool) return base;
+    return {
+      ...base,
+      resolveSummary: async (sessionId) => {
+        const listed = listedTranscript(sessionId);
+        if (listed) return listed;
+        return await mergedSessionAsync(sessionId, req, res);
+      },
+      resolveForkPoint: async (sessionId, backend, upToMessageId) => {
+        const file = deps.transcript.transcriptFile?.(sessionId) ?? null;
+        const abort = bindAbort(req, res);
+        try {
+          const result = await pool.forkPoint({
+            sessionId,
+            file,
+            backend,
+            upToMessageId,
+            signal: abort.signal,
+          });
+          if (!result) return null;
+          return result.forkPoint ?? result.turnId ?? null;
+        } finally {
+          abort.cleanup();
+        }
+      },
+    };
   };
 
   /**
@@ -1703,6 +1913,8 @@ export function apiRouter(deps: ApiDeps): Router {
   };
 
   const sessionsRevision = () => deps.sessionsRevision?.() ?? 0;
+  /** In-flight `/sessions/changes` builds, keyed by revision + sorted ids. */
+  const sessionsChangesInFlight = new Map<string, Promise<SessionChanges>>();
 
   router.get('/sessions', (req, res) => {
     const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
@@ -1722,38 +1934,432 @@ export function apiRouter(deps: ApiDeps): Router {
    * instead of the whole list. The revision lets the client drop a response
    * that was overtaken by a newer broadcast.
    */
-  router.post('/sessions/changes', (req, res) => {
-    const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
-    if (
-      !Array.isArray(rawIds) ||
-      rawIds.length > 500 ||
-      rawIds.some((id) => typeof id !== 'string' || !id || id.length > 200)
-    ) {
-      return sendError(res, 400, 'request_malformed', 'ids must be an array of at most 500 session ids');
+  router.post(
+    '/sessions/changes',
+    asyncRoute(async (req, res) => {
+      const rawIds = (req.body as { ids?: unknown } | undefined)?.ids;
+      if (
+        !Array.isArray(rawIds) ||
+        rawIds.length > 500 ||
+        rawIds.some((id) => typeof id !== 'string' || !id || id.length > 200)
+      ) {
+        return sendError(res, 400, 'request_malformed', 'ids must be an array of at most 500 session ids');
+      }
+      recordSessionsChangesRequest();
+      const ids = [...new Set(rawIds as string[])];
+      // Capture before building either the rows or the project list so the whole
+      // payload describes one revision.
+      const revision = sessionsRevision();
+      const flightKey = sessionsChangesFlightKey(revision, ids);
+      let flight = sessionsChangesInFlight.get(flightKey);
+      if (flight) {
+        recordSessionsChangesCoalesced();
+      } else {
+        recordSessionsChangesBuildStart();
+        flight = (async (): Promise<SessionChanges> => {
+          let sessions: SessionSummary[] = [];
+          if (ids.length > 0) {
+            const { states, originIds } = sessionStatesSnapshot();
+            const merged: SessionSummary[] = [];
+            for (const id of ids) {
+              const listed = listedTranscript(id);
+              if (listed) {
+                merged.push(
+                  mergeSummary(
+                    listed,
+                    states[id] ?? {},
+                    deps.runManager.isWorking(id),
+                    deps.runManager.isRunning(id),
+                    prompts,
+                    deps.runManager.sessionActivity(id),
+                  ),
+                );
+                continue;
+              }
+              if (!originIds.has(id)) continue;
+              const state = states[id];
+              const origin = state ? sessionOriginSummary(id, state) : null;
+              if (!origin) continue;
+              merged.push(
+                mergeSummary(
+                  origin,
+                  state ?? {},
+                  deps.runManager.isWorking(id),
+                  deps.runManager.isRunning(id),
+                  prompts,
+                  deps.runManager.sessionActivity(id),
+                ),
+              );
+            }
+            merged.sort((a, b) => {
+              const ap = a.pinnedAt ? 1 : 0;
+              const bp = b.pinnedAt ? 1 : 0;
+              if (ap !== bp) return bp - ap;
+              if (a.pinnedAt && b.pinnedAt) return b.pinnedAt.localeCompare(a.pinnedAt);
+              return b.updatedAt.localeCompare(a.updatedAt);
+            });
+            sessions = merged.map(compactSummary);
+          }
+          let projects: SessionChanges['projects'];
+          if (deps.transcript.listProjectsAsync) {
+            recordSessionsChangesProjectsCall();
+            projects = await deps.transcript.listProjectsAsync();
+          } else {
+            projects = deps.transcript.listProjects();
+          }
+          const present = new Set(sessions.map((session) => session.id));
+          const removed = ids.filter((id) => !present.has(id));
+          return {
+            revision,
+            sessions,
+            removed,
+            projects,
+          };
+        })();
+        sessionsChangesInFlight.set(flightKey, flight);
+        void flight
+          .finally(() => {
+            if (sessionsChangesInFlight.get(flightKey) === flight) sessionsChangesInFlight.delete(flightKey);
+            recordSessionsChangesBuildEnd();
+          })
+          .catch(() => undefined);
+      }
+      const payload = await flight;
+      res.setHeader('X-Hermit-Index', indexHeader());
+      res.setHeader('Cache-Control', 'no-store');
+      void sendJson(req, res, payload);
+    }),
+  );
+
+  /**
+   * Export prepare: compares the active Hermit run's materialized live items
+   * with the persisted transcript snapshot and returns the download
+   * coordinates. In pool mode the worker returns only lightweight persisted
+   * identities; the main thread performs no transcript parse. Tests without a
+   * pool keep the legacy synchronous handler below.
+   */
+  router.get('/sessions/:id/export/prepare', (req, res) => {
+    const query = parseExportQuery(req.query as Record<string, unknown>);
+    if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
+    const pool = deps.interactivePool;
+    if (!pool) {
+      const prepared = prepareSessionExport(
+        { transcript: deps.transcript, runManager: deps.runManager },
+        req.params.id,
+        query,
+      );
+      if (!prepared) return sendError(res, 404, 'session_missing', 'session not found');
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(prepared);
+      return;
     }
-    const ids = [...new Set(rawIds as string[])];
-    // Capture before building either the rows or the project list so the whole
-    // payload describes one revision.
-    const revision = sessionsRevision();
-    let sessions: SessionSummary[] = [];
-    let projects = deps.transcript.listProjects();
-    if (ids.length > 0) {
-      const wanted = new Set(ids);
-      const merged = mergedSessionList(null) ?? [];
-      sessions = merged.filter((session) => wanted.has(session.id)).map(compactSummary);
-      projects = deps.transcript.listProjects();
+    const id = req.params.id;
+    const abort = bindAbort(req, res);
+    void (async () => {
+      try {
+        const file = deps.transcript.transcriptFile?.(id) ?? null;
+        if (!file) {
+          abort.cleanup();
+          return sendError(res, 404, 'session_missing', 'session not found');
+        }
+        const backend = getSessionState(id).backend ?? backendOfSession(id) ?? 'claude-code';
+        let snapshot: Awaited<ReturnType<typeof pool.exportPrepare>> = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            snapshot = await pool.exportPrepare({ sessionId: id, file, backend, signal: abort.signal });
+            break;
+          } catch (error) {
+            if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt === 0) {
+              continue;
+            }
+            throw error;
+          }
+        }
+        abort.cleanup();
+        if (!snapshot) return sendError(res, 404, 'session_missing', 'session not found');
+        if (res.headersSent || res.writableEnded) return;
+        const transcriptVersion = transcriptVersionForSummary(
+          deps.transcript,
+          id,
+          snapshot.summary,
+          snapshot.itemCount,
+        );
+        const prepared = finalizePrepareExport({ runManager: deps.runManager }, id, query, {
+          transcriptVersion,
+          filename: sessionExportFilename({ summary: snapshot.summary }, query.format, query.locale),
+          identity: {
+            itemIds: snapshot.itemIds,
+            messageIds: snapshot.messageIds,
+            toolUseIds: snapshot.toolUseIds,
+          },
+        });
+        res.setHeader('Cache-Control', 'no-store');
+        res.json(prepared);
+      } catch (error) {
+        abort.cleanup();
+        if (res.headersSent || res.writableEnded) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+      }
+    })();
+  });
+
+  router.get('/sessions/:id/export/stream', (req, res) => {
+    const query = parseExportQuery(req.query as Record<string, unknown>);
+    if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
+    const pool = deps.interactivePool;
+    if (!pool) {
+      const abort = new AbortController();
+      const onAbort = (): void => {
+        if (!abort.signal.aborted) abort.abort();
+      };
+      req.on('aborted', onAbort);
+      res.on('close', onAbort);
+      void streamSessionExport(
+        res,
+        { transcript: deps.transcript, runManager: deps.runManager },
+        req.params.id,
+        query,
+        {
+          origin: requestOrigin(req),
+          signal: abort.signal,
+        },
+      ).finally(() => {
+        req.off('aborted', onAbort);
+        res.off('close', onAbort);
+      });
+      return;
     }
-    const present = new Set(sessions.map((session) => session.id));
-    const removed = ids.filter((id) => !present.has(id));
-    const payload: SessionChanges = {
-      revision,
-      sessions,
-      removed,
-      projects,
+    const id = req.params.id;
+    const abort = bindAbort(req, res);
+    void (async () => {
+      try {
+        const file = deps.transcript.transcriptFile?.(id) ?? null;
+        if (!file) {
+          abort.cleanup();
+          return sendError(res, 404, 'session_missing', 'session not found');
+        }
+        const backend = getSessionState(id).backend ?? backendOfSession(id) ?? 'claude-code';
+        const options = {
+          format: query.format,
+          locale: query.locale,
+          themeFamily: query.themeFamily,
+          theme: query.theme,
+          uiFontSize: query.uiFontSize,
+          codeFontSize: query.codeFontSize,
+          origin: requestOrigin(req),
+          exportedAt: new Date().toISOString(),
+        };
+        let result: unknown;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            result = await pool.exportStream(
+              { sessionId: id, file, backend, options, signal: abort.signal },
+              {
+                onMeta: async (meta) => {
+                  if (res.headersSent || res.writableEnded || res.destroyed) return null;
+                  res.status(200);
+                  res.setHeader(
+                    'Content-Type',
+                    meta.contentType ??
+                      (query.format === 'markdown' ? 'text/markdown; charset=utf-8' : 'text/html; charset=utf-8'),
+                  );
+                  res.setHeader(
+                    'Content-Disposition',
+                    `attachment; filename*=UTF-8''${encodeURIComponent(
+                      meta.filename ?? (query.format === 'markdown' ? 'session.md' : 'session.html'),
+                    )}`,
+                  );
+                  res.setHeader('Cache-Control', 'no-store');
+                  res.setHeader('X-Content-Type-Options', 'nosniff');
+                  return { gzip: false };
+                },
+                onChunk: (chunk) => writeExportChunk(res, chunk, abort.signal),
+              },
+            );
+            break;
+          } catch (error) {
+            if (
+              !res.headersSent &&
+              error instanceof InteractiveJobError &&
+              error.code === 'transcript_changed' &&
+              attempt === 0
+            ) {
+              continue;
+            }
+            throw error;
+          }
+        }
+        abort.cleanup();
+        if (result === null && !res.headersSent) return sendError(res, 404, 'session_missing', 'session not found');
+        if (!res.headersSent) return sendError(res, 404, 'session_missing', 'session not found');
+        if (!res.writableEnded && !res.destroyed) res.end();
+      } catch (error) {
+        abort.cleanup();
+        if (res.headersSent) {
+          if (!res.writableEnded && !res.destroyed) res.destroy();
+          return;
+        }
+        if (res.writableEnded) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+      }
+    })();
+  });
+
+  /**
+   * Production detail path: the request-start dynamic snapshot and query go to
+   * the interactive worker, which parses/merges/paginates and returns only the
+   * final summary plus the requested slice. The main thread performs no
+   * transcript parse and no second merge. Tests without a pool keep the legacy
+   * synchronous handler below.
+   */
+  router.get('/sessions/:id', (req, res, next) => {
+    const pool = deps.interactivePool;
+    if (!pool) return next();
+    const id = req.params.id;
+    const abort = new AbortController();
+    const onAbort = (): void => {
+      if (!res.writableEnded) abort.abort();
     };
-    res.setHeader('X-Hermit-Index', indexHeader());
-    res.setHeader('Cache-Control', 'no-store');
-    void sendJson(req, res, payload);
+    req.on('aborted', onAbort);
+    res.on('close', onAbort);
+    const cleanup = (): void => {
+      req.off('aborted', onAbort);
+      res.off('close', onAbort);
+    };
+    void (async () => {
+      const state = getSessionState(id);
+      const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+      const listed = listedTranscript(id) !== null;
+      const file = deps.transcript.transcriptFile?.(id) ?? null;
+      const originNotListed = origin !== null && !listed;
+      if (!originNotListed && !file) {
+        cleanup();
+        return sendError(res, 404, 'session_missing', 'session not found');
+      }
+      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state });
+      const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
+      const query = {
+        after: typeof req.query.after === 'string' && req.query.after ? req.query.after : null,
+        before: typeof req.query.before === 'string' ? req.query.before : null,
+        around: typeof req.query.around === 'string' ? req.query.around : null,
+        limit: typeof req.query.limit === 'string' ? req.query.limit : null,
+        maxBytes: typeof req.query.maxBytes === 'string' ? req.query.maxBytes : null,
+      };
+      const pageQuery = resolvePageQuery(query as Record<string, unknown>);
+      const fullLegacy =
+        !query.after &&
+        pageQuery.before === null &&
+        pageQuery.around === null &&
+        pageQuery.limit === null &&
+        pageQuery.maxBytes === null;
+      const input = {
+        sessionId: id,
+        file: originNotListed ? null : file,
+        backend,
+        snapshot,
+        query,
+        emptyBase: originNotListed ? { summary: origin, items: [], turns: [] } : undefined,
+        includeSubagents: !originNotListed && backend === 'claude-code',
+        signal: abort.signal,
+      };
+      try {
+        if (fullLegacy) {
+          // Revalidate from the pre-parse fingerprint so an unchanged client
+          // gets a 304 without dispatching a worker parse or serialization.
+          const etag = detailEtagFor(input);
+          res.setHeader('ETag', etag);
+          res.vary('Accept-Encoding');
+          if (req.fresh) {
+            cleanup();
+            res.status(304).end();
+            return;
+          }
+          res.removeHeader('ETag');
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              // A transcript_changed retry must not reuse the stale ETag from
+              // the failed attempt; the worker also recomputes the final ETag
+              // from the parsed snapshot and reports it in stream_meta.
+              const attemptEtag = attempt === 0 ? etag : detailEtagFor(input);
+              await pool.detailStream(
+                { ...input, etag: attemptEtag },
+                {
+                  onMeta: async (meta) => {
+                    if (res.headersSent || res.writableEnded || res.destroyed) return null;
+                    res.setHeader('ETag', meta.etag || attemptEtag);
+                    res.vary('Accept-Encoding');
+                    if (req.fresh) {
+                      res.status(304).end();
+                      return null;
+                    }
+                    const acceptsGzip = /\bgzip\b/.test(String(req.headers['accept-encoding'] ?? ''));
+                    const gzip = acceptsGzip;
+                    if (gzip) res.setHeader('Content-Encoding', 'gzip');
+                    res.status(200).type('json');
+                    return { gzip };
+                  },
+                  onChunk: async (chunk) => {
+                    if (res.destroyed || abort.signal.aborted) {
+                      throw new InteractiveCanceledError();
+                    }
+                    if (res.write(chunk)) return;
+                    try {
+                      await waitForDrain(res, abort.signal);
+                    } catch {
+                      throw new InteractiveCanceledError();
+                    }
+                  },
+                },
+              );
+              cleanup();
+              if (!res.writableEnded && !res.destroyed) res.end();
+              return;
+            } catch (error) {
+              if (
+                !res.headersSent &&
+                error instanceof InteractiveJobError &&
+                error.code === 'transcript_changed' &&
+                attempt === 0
+              ) {
+                continue;
+              }
+              throw error;
+            }
+          }
+          return;
+        }
+        let response: unknown = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          try {
+            response = await pool.detail(input);
+            break;
+          } catch (error) {
+            if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt === 0) continue;
+            throw error;
+          }
+        }
+        cleanup();
+        if (res.headersSent || res.writableEnded) return;
+        if (!response) return sendError(res, 404, 'session_missing', 'session not found');
+        await sendJson(req, res, response);
+      } catch (error) {
+        cleanup();
+        if (res.headersSent) {
+          if (!res.writableEnded && !res.destroyed) res.destroy();
+          return;
+        }
+        if (res.writableEnded) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(
+          res,
+          500,
+          'transcript_read_failed',
+          error instanceof Error ? error.message : 'transcript read failed',
+        );
+      }
+    })();
   });
 
   router.get('/sessions/:id', (req, res) => {
@@ -1916,6 +2522,26 @@ export function apiRouter(deps: ApiDeps): Router {
       if (!Number.isInteger(line) || line < 0) {
         return sendError(res, 400, 'request_malformed', 'line must be a non-negative integer');
       }
+      const pool = deps.interactivePool;
+      if (pool) {
+        const abort = bindAbort(req, res);
+        try {
+          const result = await pool.line({ sessionId: req.params.id, file, line, signal: abort.signal });
+          if (!result) return sendError(res, 404, 'row_missing', 'row not found');
+          res.json({ raw: result.raw });
+        } catch (error) {
+          if (sendInteractiveError(res, error)) return;
+          return sendError(
+            res,
+            502,
+            'transcript_job_failed',
+            error instanceof Error ? error.message : 'line read failed',
+          );
+        } finally {
+          abort.cleanup();
+        }
+        return;
+      }
       const row = await readTranscriptRow(file, line);
       if (!row) return sendError(res, 404, 'row_missing', 'row not found');
       let raw: string;
@@ -1932,13 +2558,14 @@ export function apiRouter(deps: ApiDeps): Router {
     const upToMessageId = typeof req.body?.upToMessageId === 'string' ? req.body.upToMessageId : undefined;
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
     try {
-      const result = await forkSessionAction(req.params.id, { upToMessageId, title }, prompts);
+      const result = await forkSessionAction(req.params.id, { upToMessageId, title }, prompts, actionDepsFor(req, res));
       deps.notifySessionsChanged([req.params.id, result.sessionId]);
       res.json(result);
     } catch (error) {
       if (error instanceof PromptStoreError) {
         return sendError(res, 409, error.code, error.message);
       }
+      if (sendInteractiveError(res, error)) return;
       sendError(
         res,
         error instanceof CodedError ? 400 : 500,
@@ -1958,9 +2585,10 @@ export function apiRouter(deps: ApiDeps): Router {
     const markdown = typeof req.body?.markdown === 'string' ? req.body.markdown.trim() : '';
     if (!markdown) return sendError(res, 400, 'request_malformed', '计划内容不能为空');
     try {
-      const result = await preparePlanApprovalAction(req.params.id, markdown);
+      const result = await preparePlanApprovalAction(req.params.id, markdown, actionDepsFor(req, res));
       res.json(result);
     } catch (error) {
+      if (sendInteractiveError(res, error)) return;
       sendError(
         res,
         error instanceof CodedError ? 400 : 500,
@@ -2006,7 +2634,41 @@ export function apiRouter(deps: ApiDeps): Router {
    * source; the working tree may have moved on since. `path` is matched
    * against the turn's own edits, so the route never reads an arbitrary file.
    */
-  router.get('/sessions/:id/turn-diff', (req, res) => {
+  router.get('/sessions/:id/turn-diff', (req, res, next) => {
+    const pool = deps.interactivePool;
+    const id = req.params.id;
+    const file = deps.transcript.transcriptFile?.(id) ?? null;
+    if (!pool || !file) return next();
+    const turnId = typeof req.query.turnId === 'string' ? req.query.turnId : '';
+    const filePath = typeof req.query.path === 'string' ? req.query.path : '';
+    const agentId = typeof req.query.agentId === 'string' ? req.query.agentId : null;
+    if (!turnId || !filePath || filePath.length > 1024 || filePath.includes('\0')) {
+      return sendError(res, 400, 'request_malformed', 'turnId and path are required');
+    }
+    void (async () => {
+      const abort = bindAbort(req, res);
+      try {
+        const diff = await pool.turnDiff({
+          sessionId: id,
+          file,
+          turnId,
+          filePath,
+          ownedAgentId: agentId,
+          signal: abort.signal,
+        });
+        if (!diff) return sendError(res, 404, 'diff_missing', 'no diff for this turn and file');
+        res.json(diff);
+      } catch (error) {
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 502, 'transcript_job_failed', error instanceof Error ? error.message : 'diff read failed');
+      } finally {
+        abort.cleanup();
+      }
+    })();
+  });
+
+  router.get('/sessions/:id/turn-diff', (req, res, next) => {
+    void next;
     const detail = deps.transcript.getSession(req.params.id);
     if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
     const turnId = typeof req.query.turnId === 'string' ? req.query.turnId : '';
@@ -2035,7 +2697,35 @@ export function apiRouter(deps: ApiDeps): Router {
     liveAgentIds: deps.runManager.liveAgentIds(id),
   });
 
-  router.get('/sessions/:id/subagents', (req, res) => {
+  router.get('/sessions/:id/subagents', (req, res, next) => {
+    const pool = deps.interactivePool;
+    const id = req.params.id;
+    const file = deps.transcript.transcriptFile?.(id) ?? null;
+    const backend = getSessionState(id).backend ?? backendOfSession(id);
+    if (!pool || !file || backend !== 'claude-code') return next();
+    if (!sessionKnown(id)) {
+      return sendError(res, 404, 'session_missing', 'session not found');
+    }
+    const context = subagentContext(id);
+    const abort = bindAbort(req, res);
+    void pool
+      .subagents({
+        sessionId: id,
+        file,
+        ownerStartedAt: context.ownerStartedAt,
+        liveAgentIds: [...context.liveAgentIds],
+        signal: abort.signal,
+      })
+      .then((agents) => res.json(agents))
+      .catch((error) => {
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 502, 'transcript_job_failed', error instanceof Error ? error.message : 'subagent read failed');
+      })
+      .finally(() => abort.cleanup());
+  });
+
+  router.get('/sessions/:id/subagents', (req, res, next) => {
+    void next;
     if (!sessionKnown(req.params.id)) {
       return sendError(res, 404, 'session_missing', 'session not found');
     }
@@ -2043,7 +2733,39 @@ export function apiRouter(deps: ApiDeps): Router {
     res.json(provider ? provider.list(req.params.id, subagentContext(req.params.id)) : []);
   });
 
-  router.get('/sessions/:id/subagents/:agentId', (req, res) => {
+  router.get('/sessions/:id/subagents/:agentId', (req, res, next) => {
+    const pool = deps.interactivePool;
+    const id = req.params.id;
+    const file = deps.transcript.transcriptFile?.(id) ?? null;
+    const backend = getSessionState(id).backend ?? backendOfSession(id);
+    if (!pool || !file || backend !== 'claude-code') return next();
+    if (!sessionKnown(id)) {
+      return sendError(res, 404, 'session_missing', 'session not found');
+    }
+    const context = subagentContext(id);
+    const abort = bindAbort(req, res);
+    void pool
+      .subagent({
+        sessionId: id,
+        file,
+        agentId: req.params.agentId,
+        ownerStartedAt: context.ownerStartedAt,
+        liveAgentIds: [...context.liveAgentIds],
+        signal: abort.signal,
+      })
+      .then((detail) => {
+        if (!detail) return sendError(res, 404, 'subagent_missing', 'subagent not found');
+        res.json(detail);
+      })
+      .catch((error) => {
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 502, 'transcript_job_failed', error instanceof Error ? error.message : 'subagent read failed');
+      })
+      .finally(() => abort.cleanup());
+  });
+
+  router.get('/sessions/:id/subagents/:agentId', (req, res, next) => {
+    void next;
     if (!sessionKnown(req.params.id)) {
       return sendError(res, 404, 'session_missing', 'session not found');
     }
@@ -2097,7 +2819,7 @@ export function apiRouter(deps: ApiDeps): Router {
     const title = typeof req.body?.title === 'string' ? req.body.title : '';
     if (!title.trim()) return sendError(res, 400, 'session_title_required', '标题不能为空');
     try {
-      const result = await renameSessionAction(req.params.id, title);
+      const result = await renameSessionAction(req.params.id, title, actionDepsFor(req, res));
       deps.notifySessionsChanged([req.params.id]);
       res.json({
         ok: true,
@@ -2106,6 +2828,7 @@ export function apiRouter(deps: ApiDeps): Router {
         title: title.trim(),
       });
     } catch (error) {
+      if (sendInteractiveError(res, error)) return;
       sendError(res, 400, error instanceof CodedError ? error.code : 'session_rename_failed', errorMessage(error));
     }
   });
@@ -2116,7 +2839,12 @@ export function apiRouter(deps: ApiDeps): Router {
       const sessionId = req.params.id;
       const force = req.query.force === '1' || req.query.force === 'true';
       const recordOnly = getSessionState(sessionId).origin === 'run';
-      if (!deps.transcript.getSession(sessionId) && !recordOnly) {
+      const poolMode = deps.interactivePool !== undefined;
+      if (
+        poolMode
+          ? !deps.transcript.hasSession(sessionId) && !recordOnly
+          : !deps.transcript.getSession(sessionId) && !recordOnly
+      ) {
         return sendError(res, 404, 'session_missing', 'session not found');
       }
       if (deps.runManager.isRunning(sessionId)) {
@@ -2133,18 +2861,21 @@ export function apiRouter(deps: ApiDeps): Router {
       if (isInteractiveExternalHolding(sessionId)) {
         return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
       }
+      deps.interactivePool?.cancelSession(sessionId);
       try {
+        const actionDeps = actionDepsFor(req, res);
         // Re-read after the run stopped: the runtime may flush its transcript
         // while winding down. Whether anything exists on disk — not whether it
         // parses — decides if the runtime still owns a file/thread to delete.
-        const stored = deps.transcript.getSession(sessionId);
+        const stored = poolMode ? null : deps.transcript.getSession(sessionId);
         const runtimeFile = deps.transcript.transcriptFile?.(sessionId) ?? null;
         // A record-only session has no runtime file to delete; only Hermit's
         // own state and binding go. With a transcript, the runtime's native
         // delete removes the transcript and Hermit's record with it.
-        if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts);
-        else await deleteSessionRecord(sessionId, prompts);
+        if (stored || runtimeFile) await deleteSessionAction(sessionId, prompts, actionDeps);
+        else await deleteSessionRecord(sessionId, prompts, actionDeps);
         clearTaskInventory(sessionId);
+        deps.runManager.releaseLiveRun?.(sessionId);
         // Sidebar cleanup is a config write and therefore a best-effort
         // follow-up: while config recovery is pending the transcript/record is
         // still deleted, and the stale order ids are ignored by the UI.
@@ -2160,6 +2891,7 @@ export function apiRouter(deps: ApiDeps): Router {
         if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
         res.json({ ok: true, sessionId, preferences });
       } catch (error) {
+        if (sendInteractiveError(res, error)) return;
         sendError(res, 400, error instanceof CodedError ? error.code : 'session_delete_failed', errorMessage(error));
       }
     }),
@@ -2193,7 +2925,8 @@ export function apiRouter(deps: ApiDeps): Router {
   router.post(
     '/sessions/:id/pin',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      if (!(await mergedSessionAsync(req.params.id, req, res)))
+        return sendError(res, 404, 'session_missing', 'session not found');
       const pinned = req.body?.pinned !== false;
       await setPinned(req.params.id, pinned);
       // Both directions drop the old rank: a re-pin starts at the top, and a
@@ -2209,7 +2942,7 @@ export function apiRouter(deps: ApiDeps): Router {
       const preferences = getPreferences();
       deps.notifySessionsChanged([req.params.id], { reparse: false });
       if (changed) deps.broadcast({ type: 'preferences_changed', preferences });
-      res.json({ ok: true, session: mergedSession(req.params.id), preferences });
+      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res), preferences });
     }),
   );
 
@@ -2217,7 +2950,7 @@ export function apiRouter(deps: ApiDeps): Router {
     '/sessions/:id/unread',
     asyncRoute<{ id: string }>(async (req, res) => {
       const id = req.params.id;
-      const session = mergedSession(id);
+      const session = await mergedSessionAsync(id, req, res);
       if (!session) return sendError(res, 404, 'session_missing', 'session not found');
       const unread = req.body?.unread !== false;
       // `at` is the mark the client is acknowledging. Only clear when it still
@@ -2229,7 +2962,7 @@ export function apiRouter(deps: ApiDeps): Router {
         if (await clearUnreadIfMatches(id, at)) {
           deps.notifySessionsChanged([id], { reparse: false });
         }
-        return res.json({ ok: true, session: mergedSession(id) });
+        return res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
       }
       // Already in the requested state: no write, no broadcast. Opening a
       // conversation that was read must not wake every other window.
@@ -2238,7 +2971,7 @@ export function apiRouter(deps: ApiDeps): Router {
       }
       await setUnread(id, unread);
       deps.notifySessionsChanged([id], { reparse: false });
-      res.json({ ok: true, session: mergedSession(id) });
+      res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
     }),
   );
 
@@ -2246,7 +2979,7 @@ export function apiRouter(deps: ApiDeps): Router {
     '/sessions/:id/waiting-ack',
     asyncRoute<{ id: string }>(async (req, res) => {
       const id = req.params.id;
-      if (!mergedSession(id)) return sendError(res, 404, 'session_missing', 'session not found');
+      if (!(await mergedSessionAsync(id, req, res))) return sendError(res, 404, 'session_missing', 'session not found');
       const episode = typeof req.body?.episode === 'string' ? req.body.episode : '';
       if (!episode || episode.length > 256) {
         return sendError(res, 400, 'waiting_episode_invalid', 'episode 无效');
@@ -2260,36 +2993,38 @@ export function apiRouter(deps: ApiDeps): Router {
         await setWaitingAck(id, episode);
         deps.notifySessionsChanged([id], { reparse: false });
       }
-      res.json({ ok: true, session: mergedSession(id) });
+      res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
     }),
   );
 
   router.post(
     '/sessions/:id/archive',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      if (!(await mergedSessionAsync(req.params.id, req, res)))
+        return sendError(res, 404, 'session_missing', 'session not found');
       const archived = req.body?.archived !== false;
       await setArchived(req.params.id, archived);
       deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: mergedSession(req.params.id) });
+      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
     }),
   );
 
   router.post(
     '/sessions/:id/model',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!mergedSession(req.params.id)) return sendError(res, 404, 'session_missing', 'session not found');
+      if (!(await mergedSessionAsync(req.params.id, req, res)))
+        return sendError(res, 404, 'session_missing', 'session not found');
       const model = typeof req.body?.model === 'string' && req.body.model ? req.body.model : null;
       await setSessionModel(req.params.id, model);
       deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: mergedSession(req.params.id) });
+      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
     }),
   );
 
   router.post(
     '/sessions/:id/effort',
     asyncRoute<{ id: string }>(async (req, res) => {
-      const session = mergedSession(req.params.id);
+      const session = await mergedSessionAsync(req.params.id, req, res);
       if (!session) return sendError(res, 404, 'session_missing', 'session not found');
       const raw = req.body?.effort;
       // Each runtime has its own vocabulary: Claude Code's five, Codex's
@@ -2301,7 +3036,7 @@ export function apiRouter(deps: ApiDeps): Router {
       }
       await setSessionEffort(req.params.id, raw);
       deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: mergedSession(req.params.id) });
+      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
     }),
   );
 

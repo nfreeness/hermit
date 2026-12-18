@@ -30,6 +30,11 @@ interface SessionPageOptions {
   before?: string | null;
   limit?: number | null;
   /**
+   * Search jump target. Returns the page containing this row instead of the
+   * newest page; the cursor fields still walk older/newer from that window.
+   */
+  around?: string | null;
+  /**
    * Cap on the JSON payload of `items`, in UTF-8 bytes. `undefined` and `null`
    * both disable it — only an explicit positive number turns it on, so a client
    * that does not know about the budget keeps the row-count behaviour.
@@ -51,7 +56,25 @@ interface SessionPage {
 interface PageQuery {
   before: string | null;
   limit: number | null;
+  around: string | null;
   maxBytes: number | null;
+}
+
+/** Row metadata pagination needs, without requiring the full item array. */
+export interface PageSource {
+  length: number;
+  idAt(index: number): string;
+  kindAt(index: number): Item['kind'] | undefined;
+  bytesAt(index: number): number;
+  slice(start: number, end: number): Item[];
+}
+
+export interface PageWindow {
+  start: number;
+  end: number;
+  reset: boolean;
+  hasMoreBefore: boolean;
+  before: string | null;
 }
 
 /**
@@ -60,16 +83,16 @@ interface PageQuery {
  * The client hides those by default, so counting them as page content can
  * hand back a page that renders as blank.
  */
-function isVisible(item: Item | undefined): boolean {
-  return item !== undefined && item.kind !== 'internal';
+function isVisibleKind(kind: Item['kind'] | undefined): boolean {
+  return kind !== undefined && kind !== 'internal';
 }
 
-function pageStart(items: Item[], end: number, limit: number): number {
+function pageStart(source: PageSource, end: number, limit: number): number {
   let start = end;
   let visible = 0;
   while (start > 0 && visible < limit) {
     start -= 1;
-    if (isVisible(items[start])) visible += 1;
+    if (isVisibleKind(source.kindAt(start))) visible += 1;
   }
   // A transcript with no conversation row at all keeps the row-count rule.
   if (visible === 0) start = Math.max(0, end - limit);
@@ -80,9 +103,9 @@ function pageStart(items: Item[], end: number, limit: number): number {
     let seen = 0;
     while (index > 0 && seen <= PAGE_ALIGN_BACK) {
       index -= 1;
-      if (!isVisible(items[index])) continue;
+      if (!isVisibleKind(source.kindAt(index))) continue;
       seen += 1;
-      if (items[index]!.kind === 'user') {
+      if (source.kindAt(index) === 'user') {
         start = index;
         break;
       }
@@ -119,6 +142,8 @@ function clampMaxBytes(raw: number): number {
 export function resolvePageQuery(query: Record<string, unknown>): PageQuery {
   const rawBefore = query.before;
   const before = typeof rawBefore === 'string' && rawBefore.length > 0 ? rawBefore : null;
+  const rawAround = query.around;
+  const around = typeof rawAround === 'string' && rawAround.length > 0 ? rawAround : null;
 
   let limit: number | null = null;
   const rawLimit = query.limit;
@@ -134,7 +159,7 @@ export function resolvePageQuery(query: Record<string, unknown>): PageQuery {
     if (Number.isFinite(value) && value > 0) maxBytes = clampMaxBytes(value);
   }
 
-  return { before, limit, maxBytes };
+  return { before, limit, around, maxBytes };
 }
 
 /**
@@ -142,7 +167,7 @@ export function resolvePageQuery(query: Record<string, unknown>): PageQuery {
  * memory (UTF-16 strings) and can differ from the payload by ~50% on Chinese
  * text; the budget exists to bound transfer, so measure transfer.
  */
-function itemBytes(item: Item): number {
+export function itemWireBytes(item: Item): number {
   return Buffer.byteLength(JSON.stringify(item));
 }
 
@@ -151,11 +176,16 @@ function itemBytes(item: Item): number {
  * Keeps at least one row, however large: the cursor must advance, and a page
  * with no rows cannot be walked upwards.
  */
-function trimToBudget(items: Item[], start: number, end: number, maxBytes: number): { start: number; bytes: number } {
+function trimToBudget(
+  source: PageSource,
+  start: number,
+  end: number,
+  maxBytes: number,
+): { start: number; bytes: number } {
   let bytes = 0;
   let next = end;
   while (next > start) {
-    const size = itemBytes(items[next - 1]!);
+    const size = source.bytesAt(next - 1);
     if (next < end && bytes + size > maxBytes) break;
     bytes += size;
     next -= 1;
@@ -165,24 +195,101 @@ function trimToBudget(items: Item[], start: number, end: number, maxBytes: numbe
   // the budget: a page with no rows cannot be walked upwards.
   let hasVisible = false;
   for (let index = next; index < end; index += 1) {
-    if (isVisible(items[index])) {
+    if (isVisibleKind(source.kindAt(index))) {
       hasVisible = true;
       break;
     }
   }
   if (!hasVisible) {
     let index = next;
-    while (index > 0 && !isVisible(items[index - 1])) index -= 1;
+    while (index > 0 && !isVisibleKind(source.kindAt(index - 1))) index -= 1;
     if (index > 0) {
       next = index - 1;
       // The forced row and the bookkeeping run above it are part of the page,
       // so weigh the window again: reporting only the trimmed tail would let
       // `alignWithinBudget` extend a page far past `maxBytes`.
       bytes = 0;
-      for (let row = next; row < end; row += 1) bytes += itemBytes(items[row]!);
+      for (let row = next; row < end; row += 1) bytes += source.bytesAt(row);
     }
   }
   return { start: next, bytes };
+}
+
+/**
+ * Budget a window around a search target. The oldest-side trim can drop the
+ * target when the newer rows before `end` already exhaust the budget, so this
+ * anchors on `aroundIndex`: the target is always kept (even when it alone
+ * exceeds the budget, like the single-row minimum), then adjacent rows are
+ * added while they fit, preferring newer rows within `end`. The visible-row
+ * rule still applies when the target itself is bookkeeping.
+ */
+function trimAroundToBudget(
+  source: PageSource,
+  start: number,
+  end: number,
+  aroundIndex: number,
+  maxBytes: number,
+): { start: number; end: number; bytes: number } {
+  let left = aroundIndex;
+  let right = aroundIndex + 1;
+  let bytes = source.bytesAt(aroundIndex);
+  let canLeft = left > start;
+  let canRight = right < end;
+  while (canLeft || canRight) {
+    let progressed = false;
+    if (canRight) {
+      if (right < end) {
+        const size = source.bytesAt(right);
+        if (bytes + size <= maxBytes) {
+          bytes += size;
+          right += 1;
+          progressed = true;
+        } else {
+          canRight = false;
+        }
+      } else {
+        canRight = false;
+      }
+    }
+    if (canLeft) {
+      if (left > start) {
+        const size = source.bytesAt(left - 1);
+        if (bytes + size <= maxBytes) {
+          bytes += size;
+          left -= 1;
+          progressed = true;
+        } else {
+          canLeft = false;
+        }
+      } else {
+        canLeft = false;
+      }
+    }
+    if (!progressed) break;
+  }
+  let hasVisible = false;
+  for (let index = left; index < right; index += 1) {
+    if (isVisibleKind(source.kindAt(index))) {
+      hasVisible = true;
+      break;
+    }
+  }
+  if (!hasVisible) {
+    let rightCandidate = right;
+    while (rightCandidate < end && !isVisibleKind(source.kindAt(rightCandidate))) rightCandidate += 1;
+    if (rightCandidate >= end) rightCandidate = -1;
+    let leftCandidate = left - 1;
+    while (leftCandidate >= start && !isVisibleKind(source.kindAt(leftCandidate))) leftCandidate -= 1;
+    if (leftCandidate < start) leftCandidate = -1;
+    if (rightCandidate >= 0 && (leftCandidate < 0 || rightCandidate - aroundIndex <= aroundIndex - leftCandidate)) {
+      right = rightCandidate + 1;
+    } else if (leftCandidate >= 0) {
+      left = leftCandidate;
+    }
+  }
+  let total = 0;
+  for (let index = left; index < right; index += 1) total += source.bytesAt(index);
+  return { start: left, end: right, bytes: total };
 }
 
 /**
@@ -191,30 +298,60 @@ function trimToBudget(items: Item[], start: number, end: number, maxBytes: numbe
  * client merges by item id and the cursor is an arbitrary row id, so nothing
  * depends on the page boundary being a turn boundary.
  */
-function alignWithinBudget(items: Item[], start: number, maxBytes: number, bytes: number): number {
+function alignWithinBudget(source: PageSource, start: number, maxBytes: number, bytes: number): number {
   if (start <= 0) return start;
   const floor = Math.max(0, start - PAGE_ALIGN_BACK);
   for (let index = start; index >= floor; index -= 1) {
-    if (items[index]?.kind !== 'user') continue;
+    if (source.kindAt(index) !== 'user') continue;
     let extended = bytes;
-    for (let row = index; row < start; row += 1) extended += itemBytes(items[row]!);
+    for (let row = index; row < start; row += 1) extended += source.bytesAt(row);
     return extended <= maxBytes ? index : start;
   }
   return start;
 }
 
-/**
- * The page that ends just before `before` (or at the newest row when it is
- * absent). `end` is exclusive.
- */
-export function sessionPage(items: Item[], options: SessionPageOptions = {}): SessionPage {
+function arraySource(items: Item[]): PageSource {
+  return {
+    length: items.length,
+    idAt: (index) => items[index]?.id ?? '',
+    kindAt: (index) => items[index]?.kind,
+    bytesAt: (index) => itemWireBytes(items[index]!),
+    slice: (start, end) => items.slice(start, end),
+  };
+}
+
+/** Resolve the page window over an index-based source (items or metadata). */
+export function resolvePageWindow(source: PageSource, options: SessionPageOptions = {}): PageWindow {
   const limit = clampLimit(options.limit);
   const before = options.before ?? null;
-  let end = items.length;
+  const around = options.around ?? null;
+  let end = source.length;
+  let aroundIndex = -1;
+  if (around) {
+    aroundIndex = -1;
+    for (let i = 0; i < source.length; i += 1) {
+      if (source.idAt(i) === around) {
+        aroundIndex = i;
+        break;
+      }
+    }
+    if (aroundIndex < 0) {
+      return { start: 0, end: 0, reset: true, hasMoreBefore: false, before: null };
+    }
+    // Put the target near the middle of the window: extend past it by half a
+    // page, then let the normal prompt alignment choose the start.
+    end = Math.min(source.length, aroundIndex + 1 + Math.floor(limit / 2));
+  }
   if (before) {
-    const index = items.findIndex((item) => item.id === before);
+    let index = -1;
+    for (let i = 0; i < source.length; i += 1) {
+      if (source.idAt(i) === before) {
+        index = i;
+        break;
+      }
+    }
     if (index < 0) {
-      return { items: [], hasMoreBefore: false, before: null, reset: true };
+      return { start: 0, end: 0, reset: true, hasMoreBefore: false, before: null };
     }
     end = index;
   }
@@ -222,16 +359,39 @@ export function sessionPage(items: Item[], options: SessionPageOptions = {}): Se
     typeof options.maxBytes === 'number' && Number.isFinite(options.maxBytes) && options.maxBytes > 0
       ? options.maxBytes
       : null;
-  let start = pageStart(items, end, limit);
+  let start = pageStart(source, end, limit);
+  if (aroundIndex >= 0 && start > aroundIndex) start = aroundIndex;
   if (maxBytes !== null) {
-    const trimmed = trimToBudget(items, start, end, maxBytes);
-    start = alignWithinBudget(items, trimmed.start, maxBytes, trimmed.bytes);
+    const trimmed = trimToBudget(source, start, end, maxBytes);
+    if (aroundIndex >= 0 && trimmed.start > aroundIndex) {
+      const anchored = trimAroundToBudget(source, start, end, aroundIndex, maxBytes);
+      start = alignWithinBudget(source, anchored.start, maxBytes, anchored.bytes);
+      end = anchored.end;
+    } else {
+      start = alignWithinBudget(source, trimmed.start, maxBytes, trimmed.bytes);
+    }
   }
-  const page = items.slice(start, end);
   return {
-    items: page,
+    start,
+    end,
+    reset: false,
     hasMoreBefore: start > 0,
-    before: page[0]?.id ?? null,
+    before: start < end ? source.idAt(start) : null,
+  };
+}
+
+/**
+ * The page that ends just before `before` (or at the newest row when it is
+ * absent). `end` is exclusive.
+ */
+export function sessionPage(items: Item[], options: SessionPageOptions = {}): SessionPage {
+  const source = arraySource(items);
+  const window = resolvePageWindow(source, options);
+  if (window.reset) return { items: [], hasMoreBefore: false, before: null, reset: true };
+  return {
+    items: source.slice(window.start, window.end),
+    hasMoreBefore: window.hasMoreBefore,
+    before: window.before,
     reset: false,
   };
 }

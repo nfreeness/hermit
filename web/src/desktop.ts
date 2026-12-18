@@ -150,6 +150,8 @@ interface HermitDesktopBridge {
   ready(): void;
   /** Optional: older packaged shells do not know this channel. */
   setLocale?(locale: string): void;
+  /** Optional: theme-only startup skeleton hint (never contains tokens). */
+  reportAppearance?(appearance: { mode: string; family: string; resolved: 'light' | 'dark' }): void;
   /**
    * Optional: keep a hidden window running at full speed while a turn streams.
    * Older shells ignore the channel and keep Chromium's default throttling.

@@ -1,6 +1,9 @@
+import { createHash } from 'node:crypto';
+import { mkdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import path from 'node:path';
 import type { AgentBackend, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { summarizeSessionTitle } from '../agent/session-title.js';
-import { STATE_FILE, readJson, withFileLock, writeJsonAtomic } from '../config.js';
+import { STATE_FILE, withFileLock, writeJsonAtomic } from '../config.js';
 
 export interface SessionState {
   pinnedAt?: string;
@@ -56,41 +59,387 @@ interface AppState {
   sessions: Record<string, SessionState>;
 }
 
-function load(): AppState {
-  const state = readJson<AppState>(STATE_FILE, { sessions: {} });
-  if (!state.sessions || typeof state.sessions !== 'object') state.sessions = {};
-  return state;
+interface CommittedStore {
+  sessions: Record<string, SessionState>;
+  originIds: Set<string>;
 }
 
-function save(state: AppState): void {
-  writeJsonAtomic(STATE_FILE, state);
+interface DiskState {
+  sessions: Record<string, SessionState>;
+  hash: string | null;
+  valid: boolean;
+  missing: boolean;
+}
+
+function hashText(text: string): string {
+  return createHash('sha256').update(text).digest('hex');
+}
+
+function buildStore(sessions: Record<string, SessionState>): CommittedStore {
+  const originIds = new Set<string>();
+  for (const [id, state] of Object.entries(sessions)) {
+    if (state.origin === 'run') originIds.add(id);
+  }
+  return { sessions, originIds };
+}
+
+function normalizeSessions(raw: unknown): Record<string, SessionState> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const out: Record<string, SessionState> = {};
+  for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (value && typeof value === 'object' && !Array.isArray(value)) out[id] = value as SessionState;
+  }
+  return out;
+}
+
+function readDisk(): DiskState {
+  let raw: string;
+  try {
+    raw = readFileSync(STATE_FILE, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { sessions: {}, hash: null, valid: true, missing: true };
+    return { sessions: {}, hash: null, valid: false, missing: false };
+  }
+  const hash = hashText(raw);
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { sessions: {}, hash, valid: false, missing: false };
+    }
+    const sessions = normalizeSessions((parsed as { sessions?: unknown }).sessions);
+    return { sessions, hash, valid: true, missing: false };
+  } catch {
+    return { sessions: {}, hash, valid: false, missing: false };
+  }
+}
+
+function cloneSessions(sessions: Record<string, SessionState>): Record<string, SessionState> {
+  const out: Record<string, SessionState> = {};
+  for (const [id, entry] of Object.entries(sessions)) out[id] = { ...entry };
+  return out;
+}
+
+/**
+ * Monotonic version of the committed app-state snapshot this process knows.
+ * Local writes and externally observed changes both advance it; caches and
+ * diagnostics use it as a stable invalidation signal.
+ */
+let stateVersion = 0;
+
+/** Committed in-memory read cache. Reads only ever look here. */
+let store: CommittedStore | null = null;
+/** Content hash of the last state file this process wrote or observed. */
+let lastFileHash: string | null = null;
+
+const stats = {
+  batches: 0,
+  writes: 0,
+  mutations: 0,
+  externalSyncs: 0,
+  echoesIgnored: 0,
+};
+
+export function getStateVersion(): number {
+  return stateVersion;
+}
+
+export interface AppStateStats {
+  version: number;
+  sessions: number;
+  originIds: number;
+  queued: number;
+  batches: number;
+  writes: number;
+  mutations: number;
+  externalSyncs: number;
+  echoesIgnored: number;
+}
+
+/** Aggregate counters for diagnostics/perf snapshots; never exposes session data. */
+export function appStateStats(): AppStateStats {
+  const current = ensureStore();
+  return {
+    version: stateVersion,
+    sessions: Object.keys(current.sessions).length,
+    originIds: current.originIds.size,
+    queued: queue.length + (draining ? 1 : 0),
+    ...stats,
+  };
+}
+
+function ensureStore(): CommittedStore {
+  if (!store) {
+    const disk = readDisk();
+    store = buildStore(disk.sessions);
+    lastFileHash = disk.hash;
+    ensureWatcher();
+  }
+  return store;
+}
+
+/**
+ * One disk read for the request-time overlay: committed state rows plus the
+ * origin id set, so callers never scan every state entry to find run-originated
+ * rows. The returned objects are read-only snapshots owned by the store.
+ */
+export function sessionStatesSnapshot(): { states: Record<string, SessionState>; originIds: Set<string> } {
+  const current = ensureStore();
+  return { states: current.sessions, originIds: current.originIds };
 }
 
 export function getSessionState(sessionId: string): SessionState {
-  return load().sessions[sessionId] ?? {};
+  return ensureStore().sessions[sessionId] ?? {};
 }
 
 export function allSessionStates(): Record<string, SessionState> {
-  return load().sessions;
+  return ensureStore().sessions;
 }
+
+/* ------------------------------ write queue ------------------------------ */
+
+interface MutationOutcome<T> {
+  result: T;
+  changed: boolean;
+}
+
+interface MutationItem {
+  kind: 'mutation';
+  apply: (sessions: Record<string, SessionState>) => MutationOutcome<unknown>;
+  resolve: (value: unknown) => void;
+  reject: (error: unknown) => void;
+}
+
+interface SyncItem {
+  kind: 'sync';
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
+interface FlushItem {
+  kind: 'flush';
+  resolve: () => void;
+}
+
+type QueueItem = MutationItem | SyncItem | FlushItem;
+
+const queue: QueueItem[] = [];
+let draining = false;
+let drainScheduled = false;
+
+function scheduleDrain(): void {
+  if (draining || drainScheduled) return;
+  drainScheduled = true;
+  setImmediate(() => {
+    drainScheduled = false;
+    void drain();
+  });
+}
+
+function enqueueMutation<T>(apply: (sessions: Record<string, SessionState>) => MutationOutcome<T>): Promise<T> {
+  ensureStore();
+  return new Promise<T>((resolve, reject) => {
+    queue.push({
+      kind: 'mutation',
+      apply: apply as (sessions: Record<string, SessionState>) => MutationOutcome<unknown>,
+      resolve: resolve as (value: unknown) => void,
+      reject,
+    });
+    scheduleDrain();
+  });
+}
+
+function enqueueSync(): Promise<void> {
+  ensureStore();
+  return new Promise<void>((resolve, reject) => {
+    queue.push({ kind: 'sync', resolve, reject });
+    scheduleDrain();
+  });
+}
+
+async function drain(): Promise<void> {
+  if (draining) return;
+  draining = true;
+  try {
+    while (queue.length > 0) {
+      const head = queue[0]!;
+      if (head.kind === 'mutation') {
+        const batch: MutationItem[] = [];
+        while (queue.length > 0 && queue[0]!.kind === 'mutation') {
+          batch.push(queue.shift() as MutationItem);
+        }
+        await processBatch(batch);
+        continue;
+      }
+      queue.shift();
+      if (head.kind === 'sync') {
+        try {
+          await syncFromDisk();
+          head.resolve();
+        } catch (error) {
+          head.reject(error);
+        }
+      } else {
+        head.resolve();
+      }
+    }
+  } finally {
+    draining = false;
+    if (queue.length > 0) scheduleDrain();
+  }
+}
+
+/**
+ * Apply one arrived batch inside the cross-process lock.
+ *
+ * The disk is re-read under the lock, every mutation in arrival order sees the
+ * patches of the ones before it, and the whole batch is written once with an
+ * atomic temp+rename. If the write fails nothing is committed: disk, store and
+ * version stay at the previous state and every caller gets the error.
+ */
+async function processBatch(batch: MutationItem[]): Promise<void> {
+  const outcomes: Array<{ ok: boolean; value?: unknown; error?: unknown }> = new Array(batch.length);
+  let commitError: unknown = null;
+  try {
+    await withFileLock(STATE_FILE, () => {
+      const disk = readDisk();
+      const sessions = cloneSessions(disk.sessions);
+      let changed = false;
+      for (let index = 0; index < batch.length; index += 1) {
+        const item = batch[index]!;
+        try {
+          const outcome = item.apply(sessions);
+          outcomes[index] = { ok: true, value: outcome.result };
+          if (outcome.changed) changed = true;
+        } catch (error) {
+          outcomes[index] = { ok: false, error };
+        }
+      }
+      stats.batches += 1;
+      stats.mutations += batch.length;
+      if (changed) {
+        const state: AppState = { sessions };
+        const text = `${JSON.stringify(state, null, 2)}\n`;
+        writeJsonAtomic(STATE_FILE, state);
+        store = buildStore(sessions);
+        lastFileHash = hashText(text);
+        stateVersion += 1;
+        stats.writes += 1;
+        return;
+      }
+      // No mutation wanted a write. A concurrent external write may still
+      // have landed before our lock; reflect it without touching the disk.
+      if (disk.valid && disk.hash !== lastFileHash) {
+        store = buildStore(sessions);
+        lastFileHash = disk.hash;
+        stateVersion += 1;
+        stats.externalSyncs += 1;
+      }
+    });
+  } catch (error) {
+    commitError = error;
+  }
+  for (let index = 0; index < batch.length; index += 1) {
+    const item = batch[index]!;
+    if (commitError !== null) {
+      item.reject(commitError);
+      continue;
+    }
+    const outcome = outcomes[index];
+    if (outcome?.ok) item.resolve(outcome.value);
+    else item.reject(outcome?.error ?? new Error('app-state mutation failed'));
+  }
+}
+
+/* --------------------------- external watcher ---------------------------- */
+
+let watcher: FSWatcher | null = null;
+let syncTimer: NodeJS.Timeout | null = null;
+
+function scheduleExternalSync(): void {
+  if (syncTimer) return;
+  syncTimer = setTimeout(() => {
+    syncTimer = null;
+    void enqueueSync().catch(() => {
+      /* a transient read/lock failure keeps the previous committed store */
+    });
+  }, 20);
+  syncTimer.unref?.();
+}
+
+function ensureWatcher(): void {
+  if (watcher) return;
+  try {
+    const dir = path.dirname(STATE_FILE);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const base = path.basename(STATE_FILE);
+    const instance = watch(dir, { persistent: false }, (_event, filename) => {
+      if (filename && String(filename) !== base) return;
+      scheduleExternalSync();
+    });
+    instance.unref?.();
+    instance.on('error', () => {
+      if (watcher === instance) watcher = null;
+      try {
+        instance.close();
+      } catch {
+        /* ignore */
+      }
+    });
+    watcher = instance;
+  } catch {
+    watcher = null;
+  }
+}
+
+/**
+ * Serialized external-change processing: enters the same queue as local writes,
+ * takes the same file lock, reads the complete atomic file and compares its
+ * content identity with the last write/observation. Our own write echo is
+ * ignored; a newer external state replaces the store; a stale event that
+ * arrives after a newer write reads the newer file and cannot roll it back.
+ */
+async function syncFromDisk(): Promise<void> {
+  await withFileLock(STATE_FILE, () => {
+    const disk = readDisk();
+    if (!disk.valid) return;
+    if (disk.missing) {
+      if (lastFileHash !== null) {
+        store = buildStore({});
+        lastFileHash = null;
+        stateVersion += 1;
+        stats.externalSyncs += 1;
+      }
+      return;
+    }
+    if (disk.hash === lastFileHash) {
+      stats.echoesIgnored += 1;
+      return;
+    }
+    store = buildStore(disk.sessions);
+    lastFileHash = disk.hash;
+    stateVersion += 1;
+    stats.externalSyncs += 1;
+  });
+}
+
+/* ------------------------------- mutations ------------------------------- */
 
 async function update(
   sessionId: string,
   patch: Partial<SessionState>,
   stillWanted?: () => boolean,
 ): Promise<SessionState> {
-  // The whole read-modify-write is one critical section: multiple instances
-  // pointed at the same `state.json` must not overwrite an acknowledgement
-  // another side just wrote.
-  return withFileLock(STATE_FILE, () => {
-    const state = load();
+  return enqueueMutation<SessionState>((sessions) => {
     // A queued write can be overtaken while it waits for the lock. Writing
     // its stale value then would silently revert the newer one, so the
     // caller decides inside the same critical section whether it still wants
     // this write.
-    if (stillWanted && !stillWanted()) return { ...(state.sessions[sessionId] ?? {}) };
+    if (stillWanted && !stillWanted()) {
+      return { result: { ...(sessions[sessionId] ?? {}) }, changed: false };
+    }
     const next: SessionState = {
-      ...(state.sessions[sessionId] ?? {}),
+      ...(sessions[sessionId] ?? {}),
       ...patch,
       updatedAt: new Date().toISOString(),
     };
@@ -98,9 +447,8 @@ async function update(
     if (patch.archivedAt === undefined && 'archivedAt' in patch) delete next.archivedAt;
     if (patch.unreadAt === undefined && 'unreadAt' in patch) delete next.unreadAt;
     if (patch.waitingAck === undefined && 'waitingAck' in patch) delete next.waitingAck;
-    state.sessions[sessionId] = next;
-    save(state);
-    return next;
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
   });
 }
 
@@ -136,48 +484,44 @@ export async function setWaitingAck(sessionId: string, episode: string | null): 
  * Returns whether the stored mark was the expected one.
  */
 export async function clearUnreadIfMatches(sessionId: string, at: string): Promise<boolean> {
-  return withFileLock(STATE_FILE, () => {
-    const state = load();
-    const entry = state.sessions[sessionId];
-    if (!entry?.unreadAt || entry.unreadAt !== at) return false;
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    if (!entry?.unreadAt || entry.unreadAt !== at) return { result: false, changed: false };
     delete entry.unreadAt;
     entry.updatedAt = new Date().toISOString();
-    save(state);
-    return true;
+    return { result: true, changed: true };
   });
 }
 
 /** Clear many marks in one read/write; removing a project touches every row. */
 export async function clearUnreadForSessions(sessionIds: readonly string[]): Promise<void> {
   if (sessionIds.length === 0) return;
-  await withFileLock(STATE_FILE, () => {
-    const state = load();
+  await enqueueMutation<void>((sessions) => {
     let changed = false;
     for (const sessionId of sessionIds) {
-      const entry = state.sessions[sessionId];
+      const entry = sessions[sessionId];
       if (!entry?.unreadAt) continue;
       delete entry.unreadAt;
       entry.updatedAt = new Date().toISOString();
       changed = true;
     }
-    if (changed) save(state);
+    return { result: undefined, changed };
   });
 }
 
 /** Clear waiting acknowledgements for conversations that left the sidebar. */
 export async function clearWaitingAckForSessions(sessionIds: readonly string[]): Promise<void> {
   if (sessionIds.length === 0) return;
-  await withFileLock(STATE_FILE, () => {
-    const state = load();
+  await enqueueMutation<void>((sessions) => {
     let changed = false;
     for (const sessionId of sessionIds) {
-      const entry = state.sessions[sessionId];
+      const entry = sessions[sessionId];
       if (!entry?.waitingAck) continue;
       delete entry.waitingAck;
       entry.updatedAt = new Date().toISOString();
       changed = true;
     }
-    if (changed) save(state);
+    return { result: undefined, changed };
   });
 }
 
@@ -217,9 +561,8 @@ export async function recordSessionOrigin(
   },
 ): Promise<SessionState> {
   const titleSeed = summarizeSessionTitle(input.titleSeed);
-  return withFileLock(STATE_FILE, () => {
-    const state = load();
-    const current = state.sessions[sessionId] ?? {};
+  return enqueueMutation<SessionState>((sessions) => {
+    const current = sessions[sessionId] ?? {};
     const next: SessionState = {
       ...current,
       origin: 'run',
@@ -229,9 +572,8 @@ export async function recordSessionOrigin(
       createdAt: input.replaceTitle ? input.startedAt : (current.createdAt ?? input.startedAt),
       updatedAt: new Date().toISOString(),
     };
-    state.sessions[sessionId] = next;
-    save(state);
-    return next;
+    sessions[sessionId] = next;
+    return { result: next, changed: true };
   });
 }
 
@@ -243,21 +585,19 @@ export async function recordSessionOrigin(
  * removed.
  */
 export async function clearSessionOrigin(sessionId: string): Promise<boolean> {
-  return withFileLock(STATE_FILE, () => {
-    const state = load();
-    const current = state.sessions[sessionId];
-    if (!current || current.origin !== 'run') return false;
+  return enqueueMutation<boolean>((sessions) => {
+    const current = sessions[sessionId];
+    if (!current || current.origin !== 'run') return { result: false, changed: false };
     delete current.origin;
     delete current.projectPath;
     delete current.titleSeed;
     delete current.createdAt;
     if (Object.keys(current).every((key) => key === 'updatedAt')) {
-      delete state.sessions[sessionId];
+      delete sessions[sessionId];
     } else {
       current.updatedAt = new Date().toISOString();
     }
-    save(state);
-    return true;
+    return { result: true, changed: true };
   });
 }
 
@@ -305,10 +645,38 @@ export async function setSessionContext(sessionId: string, context: ContextUsage
 }
 
 export async function deleteSessionState(sessionId: string): Promise<void> {
-  await withFileLock(STATE_FILE, () => {
-    const state = load();
-    if (!state.sessions[sessionId]) return;
-    delete state.sessions[sessionId];
-    save(state);
+  await enqueueMutation<void>((sessions) => {
+    if (!sessions[sessionId]) return { result: undefined, changed: false };
+    delete sessions[sessionId];
+    return { result: undefined, changed: true };
   });
+}
+
+/* ------------------------------- test hooks ------------------------------ */
+
+/** Drop the committed store after a test removes `state.json` directly. */
+export function __resetAppStateForTests(): void {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  store = null;
+  lastFileHash = null;
+}
+
+/** Wait until every queued mutation/sync before this call has settled. */
+export function __flushStateQueueForTests(): Promise<void> {
+  return new Promise<void>((resolve) => {
+    queue.push({ kind: 'flush', resolve });
+    scheduleDrain();
+  });
+}
+
+/** Deterministically process one external-change pass through the serial queue. */
+export function __syncExternalStateForTests(): Promise<void> {
+  if (syncTimer) {
+    clearTimeout(syncTimer);
+    syncTimer = null;
+  }
+  return enqueueSync();
 }

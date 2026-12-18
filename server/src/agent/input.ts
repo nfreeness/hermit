@@ -99,6 +99,17 @@ export function localCommandName(text: string): string | null {
 }
 
 /**
+ * Whether a message is the runtime's native `/compact` command. The command
+ * word has to end there: `/compact继续` or `/compact。` is ordinary prompt text
+ * the runtime sends to the model and writes to the transcript. Shared by the
+ * run boundary and the driver so the live-only echo and the actual send agree
+ * on one boundary.
+ */
+export function isCompactCommand(text: string): boolean {
+  return /^\/compact(?:\s|$)/.test(text.trim());
+}
+
+/**
  * A command the runtime cannot execute, reported before anything reaches the
  * model. Shared by the run manager's boundary and the lowering result so a
  * queued or steered message is refused on the same rule as a direct send.

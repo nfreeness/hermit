@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Catalog guard for the web interface.
+ * Catalog guard shared by the web UI and the export package.
  *
  * Lingui falls back to the Chinese source when a translation is missing, so a
  * half-translated catalog looks fine in development and only shows up as
@@ -8,24 +8,35 @@
  * needs a translation in each shipped locale, the English catalog must not
  * carry CJK text, and obsolete entries must be cleaned up after a copy change.
  *
- * It validates the catalogs; it cannot know about a new `t` macro that was
- * never extracted. Run `pnpm -C web exec lingui extract` before this check
- * (see docs/COPY.md §12).
+ * Usage:
+ *   node scripts/check-i18n.mjs [--catalog-dir <dir>] [--name <label>]
+ *
+ * `--catalog-dir` defaults to `src/locales` next to this script's package; the
+ * export package passes its own `locales` directory.
  */
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { formatter } from '@lingui/format-po';
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CATALOG_DIR = path.join(root, 'src/locales');
+const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+const args = process.argv.slice(2);
+function argValue(flag) {
+  const index = args.indexOf(flag);
+  return index >= 0 ? args[index + 1] : undefined;
+}
+const packageRoot = argValue('--root') ? path.resolve(argValue('--root')) : path.resolve(scriptDir, '..');
+const catalogDir = argValue('--catalog-dir')
+  ? path.resolve(process.cwd(), argValue('--catalog-dir'))
+  : path.join(packageRoot, 'src/locales');
+const name = argValue('--name') ?? 'web';
 const SOURCE_LOCALE = 'zh-CN';
 const LOCALES = ['zh-CN', 'en', 'zh-TW'];
 /** Han characters, including the extension blocks a translation can borrow. */
 const CJK = /[㐀-鿿豈-﫿]/u;
 
 function readCatalog(locale) {
-  const file = path.join(CATALOG_DIR, `${locale}.po`);
+  const file = path.join(catalogDir, `${locale}.po`);
   const text = fs.readFileSync(file, 'utf8');
   const catalog = formatter({ lineNumbers: false, origins: true }).parse(text, `${locale}.po`);
   return Object.values(catalog).filter((entry) => entry.message);
@@ -46,7 +57,7 @@ const errors = [];
 for (const locale of LOCALES) {
   const obsolete = catalogs[locale].filter((entry) => entry.obsolete);
   if (obsolete.length > 0) {
-    errors.push(`${locale}: ${obsolete.length} obsolete message(s); run \`pnpm -C web exec lingui extract --clean\``);
+    errors.push(`${locale}: ${obsolete.length} obsolete message(s); run \`lingui extract --clean\``);
   }
 }
 
@@ -81,10 +92,10 @@ for (const locale of LOCALES) {
 }
 
 if (errors.length > 0) {
-  console.error('i18n check failed:\n');
+  console.error(`i18n check failed (${name}):\n`);
   for (const error of errors) console.error(`  - ${error}`);
   console.error('\nSee docs/COPY.md §12 for the copy-change workflow.');
   process.exit(1);
 }
 
-console.log(`i18n check passed: ${source.length} messages in ${LOCALES.join(', ')}`);
+console.log(`i18n check passed (${name}): ${source.length} messages in ${LOCALES.join(', ')}`);

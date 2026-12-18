@@ -1215,8 +1215,8 @@ test('the transcript source lists only codex sessions and reads a detail from th
   assert.equal(detail.items.length > 0, true);
   // The rollout has no goal row; undefined means "not recorded here", so a
   // refresh keeps the runtime's own goal instead of wiping it.
-  assert.equal(codexRead.transcript.readGoal(id), undefined);
-  assert.equal(codexRead.transcript.readSessionPermissionMode(id), null);
+  assert.equal(await codexRead.transcript.readGoal(id), undefined);
+  assert.equal(await codexRead.transcript.readSessionPermissionMode(id), null);
 });
 
 test('a user turn with a native skill reads back as the picked sigil, without the reference block', async () => {

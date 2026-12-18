@@ -12,20 +12,27 @@ import type {
   SessionActivity,
 } from '@hermit/protocol';
 import { isEffortLevel } from '@hermit/protocol';
+import {
+  CLOSE_OUTBOUND_OVERFLOW,
+  RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
+  type RunResyncErrorCode,
+} from '@hermit/protocol';
+import type { RunResyncSink } from '../agent/run-spool.js';
 import type { RunManager } from '../agent/run-manager.js';
 import { SideQuestionManager } from '../agent/side-question.js';
 import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { backendOfSession, effortAllowedForBackend, permissionModesFor, supportsFeature } from '../agent/registry.js';
 import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
-import { externalOwner, isExternallyHolding } from '../claude/session-registry.js';
+import { externalOwner, externalSessionsFresh, isExternallyHolding } from '../claude/session-registry.js';
+import type { InteractivePool } from '../transcript/interactive-pool.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
-import { parseClientMessage } from './parse-client-message.js';
+import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message.js';
 import { registeredProjectPath } from '../http/paths.js';
 import {
   CONNECTION_TIMEOUT_MS,
@@ -41,6 +48,7 @@ import { takeInterruptedRuns } from '../state/run-state.js';
 import { errorMessage } from '../coded-error.js';
 import { scopeOfFrame } from './session-scope.js';
 import { sameSessionActivity } from '../agent/run-activity.js';
+import { DEFAULT_WS_OUTBOUND_LIMITS, WsOutboundQueue, type WsOutboundLimits } from './outbound.js';
 
 const HEARTBEAT_MS = 25_000;
 /** Background-step summaries are coalesced per session instead of per token. */
@@ -62,19 +70,51 @@ interface ClientState {
   viewingOnly: boolean;
   /** Runs this connection started; they keep streaming even after a switch. */
   ownedRuns: Set<string>;
+  /** Capabilities the client declared in `client_state`. */
+  capabilities?: Set<string>;
+  outbound?: WsOutboundQueue;
+  resyncs?: Map<string, ActiveClientResync>;
+  /** Broadcast frames held while a run resync is in flight on this connection. */
+  pendingBroadcast?: PendingBroadcast[];
+  pendingBytes?: number;
 }
 
+interface ActiveClientResync {
+  resyncId: string;
+  runId: string;
+  sessionId: string | null;
+}
+
+interface PendingBroadcast {
+  message: ServerMsg;
+  payload: string;
+  heldBy: Set<string>;
+}
+
+/** Session-level frames that can race a resync snapshot and must wait for it. */
+const RESYNC_SESSION_FRAMES = new Set<ServerMsg['type']>([
+  'goal_update',
+  'context_update',
+  'session_mode',
+  'session_deleted',
+  'run_interrupted',
+]);
+
 export class Hub {
-  private wss = new WebSocketServer({ noServer: true });
+  private wss: WebSocketServer;
   private clients = new Map<WebSocket, ClientState>();
   private heartbeat: NodeJS.Timeout;
   private revision = 0;
+  private broadcastCount = 0;
+  private broadcastFrameCount = 0;
+  private broadcastBytes = 0;
   private activityTimers = new Map<string, NodeJS.Timeout>();
   private activityPending = new Map<string, SessionActivity | null>();
   private activitySent = new Map<string, SessionActivity>();
   private runManager: RunManager;
   private interrupted: InterruptedRun[];
   private closed = false;
+  private readonly outboundLimits: WsOutboundLimits;
 
   constructor(
     runManager: RunManager,
@@ -83,8 +123,12 @@ export class Hub {
     // Shared with `RunManager` through its `isSessionBusy` callback: the two
     // managers must agree on whether a side question owns a session.
     private sideQuestions: SideQuestionManager = new SideQuestionManager(),
+    private interactivePool?: InteractivePool,
+    options: { outbound?: Partial<WsOutboundLimits>; maxPayload?: number } = {},
   ) {
     this.runManager = runManager;
+    this.outboundLimits = { ...DEFAULT_WS_OUTBOUND_LIMITS, ...options.outbound };
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: options.maxPayload ?? WS_MAX_PAYLOAD_BYTES });
     this.interrupted = takeInterruptedRuns().map((run) => ({
       sessionId: run.sessionId,
       reason: 'server_restart' as const,
@@ -94,9 +138,214 @@ export class Hub {
     this.heartbeat.unref?.();
   }
 
+  private outboundFor(ws: WebSocket, state: ClientState): WsOutboundQueue {
+    if (!state.outbound) {
+      state.outbound = new WsOutboundQueue(
+        {
+          isOpen: () => ws.readyState === WebSocket.OPEN,
+          send: (payload, callback) => {
+            if (ws.send.length < 2) {
+              try {
+                ws.send(payload);
+                callback();
+              } catch (error) {
+                callback(error instanceof Error ? error : new Error(String(error)));
+              }
+              return;
+            }
+            try {
+              ws.send(payload, (error?: Error) => callback(error));
+            } catch (error) {
+              callback(error instanceof Error ? error : new Error(String(error)));
+            }
+          },
+          closeSlow: (reason) => this.closeSlow(ws, state, reason),
+        },
+        this.outboundLimits,
+      );
+    }
+    return state.outbound;
+  }
+
+  private enqueueMessage(ws: WebSocket, message: ServerMsg, onSent?: () => void): void {
+    const state = this.clients.get(ws);
+    if (!state || ws.readyState !== WebSocket.OPEN) return;
+    const outbound = this.outboundFor(ws, state);
+    if (outbound.isClosed) return;
+    outbound.enqueue(message, JSON.stringify(message), onSent);
+  }
+
+  /**
+   * A slow connection crossed the outbound hard limit. Capable clients get a
+   * retryable application close and rebuild with `run_resync` on reconnect;
+   * older clients are simply disconnected as before.
+   */
+  private closeSlow(ws: WebSocket, state: ClientState, reason: 'bytes' | 'frames'): void {
+    this.cancelClientResyncs(state);
+    state.outbound?.close();
+    const supportsResync = state.capabilities?.has('resync') === true;
+    const code = supportsResync ? CLOSE_OUTBOUND_OVERFLOW : 1013;
+    const text = reason === 'frames' ? 'outbound frame limit' : 'outbound byte limit';
+    this.dropClient(ws);
+    try {
+      ws.close(code, text);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  private cancelClientResyncs(state: ClientState): void {
+    const resyncs = state.resyncs;
+    if (resyncs && resyncs.size > 0) {
+      const ids = [...resyncs.keys()];
+      resyncs.clear();
+      state.pendingBroadcast = [];
+      state.pendingBytes = 0;
+      for (const id of ids) this.runManager.cancelRunResync(id);
+    }
+    state.pendingBroadcast = [];
+    state.pendingBytes = 0;
+  }
+
+  private resyncHoldIds(
+    state: ClientState,
+    message: ServerMsg,
+    runId: string | undefined,
+    sessionId: string | null,
+  ): Set<string> {
+    const held = new Set<string>();
+    if (!state.resyncs || state.resyncs.size === 0) return held;
+    for (const resync of state.resyncs.values()) {
+      if (runId !== undefined && resync.runId === runId) {
+        held.add(resync.resyncId);
+      } else if (
+        runId === undefined &&
+        RESYNC_SESSION_FRAMES.has(message.type) &&
+        sessionId !== null &&
+        resync.sessionId === sessionId
+      ) {
+        held.add(resync.resyncId);
+      }
+    }
+    return held;
+  }
+
+  private bufferBroadcast(
+    ws: WebSocket,
+    state: ClientState,
+    message: ServerMsg,
+    payload: string,
+    heldBy: Set<string>,
+  ): void {
+    if (!state.pendingBroadcast) state.pendingBroadcast = [];
+    const pending = state.pendingBroadcast;
+    const bytes = Buffer.byteLength(payload);
+    const nextBytes = (state.pendingBytes ?? 0) + bytes;
+    if (nextBytes > this.outboundLimits.hardLimitBytes || pending.length + 1 > this.outboundLimits.maxFrames) {
+      this.closeSlow(ws, state, 'bytes');
+      return;
+    }
+    pending.push({ message, payload, heldBy });
+    state.pendingBytes = nextBytes;
+    this.flushBroadcast(ws, state);
+  }
+
+  private flushBroadcast(ws: WebSocket, state: ClientState): void {
+    const pending = state.pendingBroadcast;
+    if (!pending || pending.length === 0) return;
+    const outbound = state.outbound ?? this.outboundFor(ws, state);
+    while (pending.length > 0 && pending[0].heldBy.size === 0) {
+      const entry = pending.shift()!;
+      state.pendingBytes = Math.max(0, (state.pendingBytes ?? 0) - Buffer.byteLength(entry.payload));
+      outbound.enqueue(entry.message, entry.payload);
+    }
+  }
+
+  private finishResync(ws: WebSocket, state: ClientState, resyncId: string): void {
+    if (!state.resyncs?.delete(resyncId)) return;
+    this.releaseResyncHold(ws, state, resyncId);
+  }
+
+  private releaseResyncHold(ws: WebSocket, state: ClientState, resyncId: string): void {
+    const pending = state.pendingBroadcast;
+    if (!pending) return;
+    for (const entry of pending) entry.heldBy.delete(resyncId);
+    this.flushBroadcast(ws, state);
+  }
+
+  private sendResyncError(ws: WebSocket, resyncId: string, runId: string, code: RunResyncErrorCode): void {
+    this.enqueueMessage(ws, { type: 'run_resync_error', resyncId, runId, code });
+  }
+
+  private handleRunResync(ws: WebSocket, message: Extract<ClientMsg, { type: 'run_resync' }>): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    const runId = typeof message.runId === 'string' ? message.runId : '';
+    const resyncId = typeof message.resyncId === 'string' && message.resyncId ? message.resyncId : randomUUID();
+    if (!runId || runId.length > 200 || resyncId.length > 200) {
+      this.sendResyncError(ws, resyncId.slice(0, 200), runId.slice(0, 200), 'resync_invalid_payload');
+      return;
+    }
+    state.resyncs ??= new Map();
+    if (state.resyncs.size >= RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION) {
+      this.sendResyncError(ws, resyncId, runId, 'resync_busy');
+      return;
+    }
+    // One resync per run per connection: a new request supersedes the old one.
+    for (const existing of [...state.resyncs.values()]) {
+      if (existing.runId !== runId) continue;
+      state.resyncs.delete(existing.resyncId);
+      this.runManager.cancelRunResync(existing.resyncId);
+      this.releaseResyncHold(ws, state, existing.resyncId);
+    }
+    state.resyncs.set(resyncId, {
+      resyncId,
+      runId,
+      sessionId: this.runManager.sessionForRun(runId),
+    });
+    const active = (id: string): boolean => this.clients.get(ws) === state && state.resyncs?.get(id) !== undefined;
+    const sink: RunResyncSink = {
+      onStart: (frame) => {
+        if (!active(frame.resyncId)) return;
+        this.enqueueMessage(ws, frame, () => this.runManager.ackRunResync(frame.resyncId, -1));
+      },
+      onChunk: (frame) => {
+        if (!active(frame.resyncId)) return;
+        this.enqueueMessage(ws, frame, () => this.runManager.ackRunResync(frame.resyncId, frame.index));
+      },
+      onCommit: (frame) => {
+        if (!active(frame.resyncId)) return;
+        this.enqueueMessage(ws, frame);
+        this.finishResync(ws, state, frame.resyncId);
+      },
+      onError: (frame) => {
+        if (!active(frame.resyncId)) return;
+        this.enqueueMessage(ws, frame);
+        this.finishResync(ws, state, frame.resyncId);
+      },
+    };
+    const error = this.runManager.startRunResync(runId, resyncId, sink, { flowControl: true });
+    if (error) {
+      state.resyncs.delete(resyncId);
+      this.sendResyncError(ws, resyncId, runId, error);
+      this.releaseResyncHold(ws, state, resyncId);
+    }
+  }
+
   broadcast(message: ServerMsg): void {
     const payload = JSON.stringify(message);
+    const payloadBytes = Buffer.byteLength(payload);
+    this.broadcastCount += 1;
     const scope = scopeOfFrame(message, (runId) => this.runManager.sessionForRun(runId));
+    const record = message as { runId?: unknown; sessionId?: unknown };
+    const messageRunId =
+      typeof record.runId === 'string' && record.runId
+        ? record.runId
+        : scope?.runId !== undefined
+          ? scope.runId
+          : undefined;
+    const messageSessionId =
+      scope?.sessionId ?? (typeof record.sessionId === 'string' && record.sessionId ? record.sessionId : null);
     for (const [client, state] of this.clients) {
       if (message.type === 'run_removed') {
         const runId = (message as { runId?: unknown }).runId;
@@ -108,13 +357,19 @@ export class Hub {
         const ownsRun = scope.runId !== undefined && state.ownedRuns?.has(scope.runId) === true;
         if (!inSession && !ownsRun) continue;
       }
-      if (client.readyState === WebSocket.OPEN) {
-        try {
-          client.send(payload);
-        } catch {
-          /* ignore broken socket */
-        }
+      if (client.readyState !== WebSocket.OPEN) continue;
+      const outbound = this.outboundFor(client, state);
+      if (outbound.isClosed) continue;
+      const heldBy = this.resyncHoldIds(state, message, messageRunId, messageSessionId);
+      if (heldBy.size > 0 || (state.pendingBroadcast && state.pendingBroadcast.length > 0)) {
+        this.bufferBroadcast(client, state, message, payload, heldBy);
+        this.broadcastFrameCount += 1;
+        this.broadcastBytes += payloadBytes;
+        continue;
       }
+      outbound.enqueue(message, payload);
+      this.broadcastFrameCount += 1;
+      this.broadcastBytes += payloadBytes;
     }
   }
 
@@ -130,13 +385,67 @@ export class Hub {
     return this.revision;
   }
 
-  send(client: WebSocket, message: ServerMsg): void {
-    if (client.readyState !== WebSocket.OPEN) return;
-    try {
-      client.send(JSON.stringify(message));
-    } catch {
-      /* ignore broken socket */
+  /** Aggregate connection/queue counters for the closed W0 perf endpoint. */
+  stats(): {
+    clients: number;
+    viewingOnlyClients: number;
+    pendingActivity: number;
+    broadcasts: number;
+    broadcastFrames: number;
+    broadcastBytes: number;
+    bufferedAmountBytes: number;
+    maxBufferedAmountBytes: number;
+    outboundQueuedBytes: number;
+    outboundQueuedFrames: number;
+    outboundMaxQueuedBytes: number;
+    outboundMaxQueuedFrames: number;
+    outboundCoalescedFrames: number;
+    resyncActive: number;
+  } {
+    let viewingOnlyClients = 0;
+    let bufferedAmountBytes = 0;
+    let maxBufferedAmountBytes = 0;
+    let outboundQueuedBytes = 0;
+    let outboundQueuedFrames = 0;
+    let outboundMaxQueuedBytes = 0;
+    let outboundMaxQueuedFrames = 0;
+    let outboundCoalescedFrames = 0;
+    let resyncActive = 0;
+    for (const [client, state] of this.clients) {
+      if (state.viewingOnly) viewingOnlyClients += 1;
+      const amount = typeof client.bufferedAmount === 'number' ? client.bufferedAmount : 0;
+      bufferedAmountBytes += amount;
+      if (amount > maxBufferedAmountBytes) maxBufferedAmountBytes = amount;
+      const outbound = state.outbound?.stats();
+      if (outbound) {
+        outboundQueuedBytes += outbound.queuedBytes;
+        outboundQueuedFrames += outbound.queuedFrames;
+        if (outbound.maxQueuedBytes > outboundMaxQueuedBytes) outboundMaxQueuedBytes = outbound.maxQueuedBytes;
+        if (outbound.maxQueuedFrames > outboundMaxQueuedFrames) outboundMaxQueuedFrames = outbound.maxQueuedFrames;
+        outboundCoalescedFrames += outbound.coalescedFrames;
+      }
+      resyncActive += state.resyncs?.size ?? 0;
     }
+    return {
+      clients: this.clients.size,
+      viewingOnlyClients,
+      pendingActivity: this.activityPending.size + this.activityTimers.size,
+      broadcasts: this.broadcastCount,
+      broadcastFrames: this.broadcastFrameCount,
+      broadcastBytes: this.broadcastBytes,
+      bufferedAmountBytes,
+      maxBufferedAmountBytes,
+      outboundQueuedBytes,
+      outboundQueuedFrames,
+      outboundMaxQueuedBytes,
+      outboundMaxQueuedFrames,
+      outboundCoalescedFrames,
+      resyncActive,
+    };
+  }
+
+  send(client: WebSocket, message: ServerMsg): void {
+    this.enqueueMessage(client, message);
   }
 
   notifySessionsChanged(ids: string[]): void {
@@ -204,8 +513,10 @@ export class Hub {
    * lists.
    */
   private sessionDirectory(sessionId: string): string | null {
+    // Memory projection only: never parse a transcript to resolve a directory.
     return (
-      this.transcript.getSession(sessionId)?.summary.projectPath ??
+      this.transcript.listedSummary?.(sessionId)?.projectPath ??
+      this.transcript.listSessions?.().find((session) => session.id === sessionId)?.projectPath ??
       this.runManager.sessionCwd(sessionId) ??
       getSessionState(sessionId).projectPath ??
       null
@@ -264,6 +575,7 @@ export class Hub {
       interrupted: this.interrupted,
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
+      capabilities: ['resync'],
     };
     this.send(ws, hello);
 
@@ -321,11 +633,28 @@ export class Hub {
     touchConnection(state.record);
   }
 
+  private hasOtherViewer(sessionId: string): boolean {
+    for (const state of this.clients.values()) {
+      if (state.record.viewingSessionId === sessionId) return true;
+    }
+    return false;
+  }
+
+  private cancelViewingIfAlone(sessionId: string | null): void {
+    if (!sessionId) return;
+    if (this.hasOtherViewer(sessionId)) return;
+    this.interactivePool?.cancelSession(sessionId);
+  }
+
   private dropClient(ws: WebSocket): void {
     const state = this.clients.get(ws);
     if (!state) return;
+    const viewingSessionId = state.record.viewingSessionId;
+    this.cancelClientResyncs(state);
+    state.outbound?.close();
     this.clients.delete(ws);
     closeConnection(state.record);
+    this.cancelViewingIfAlone(viewingSessionId);
   }
 
   private tick(): void {
@@ -396,6 +725,17 @@ export class Hub {
     const state = this.clients.get(ws);
     if (state && !isLiveConnection(state.record)) return;
     switch (message.type) {
+      case 'run_resync':
+        this.handleRunResync(ws, message);
+        return;
+      case 'run_resync_cancel': {
+        const resyncId = typeof message.resyncId === 'string' ? message.resyncId : '';
+        if (!resyncId) return;
+        const state = this.clients.get(ws);
+        if (!state?.resyncs?.has(resyncId)) return;
+        this.runManager.cancelRunResync(resyncId);
+        return;
+      }
       case 'ping':
         this.send(ws, { type: 'pong', t: message.t });
         return;
@@ -407,6 +747,14 @@ export class Hub {
         const previousViewing = state.record.viewingSessionId;
         setConnectionVisible(state.record, message.visible === true);
         if (typeof message.viewingOnly === 'boolean') state.viewingOnly = message.viewingOnly;
+        if (Array.isArray(message.capabilities)) {
+          // The wire parser already whitelists capabilities; keep the direct
+          // handler defensive so only capabilities this server implements
+          // enter the negotiated set.
+          state.capabilities = new Set<string>(
+            message.capabilities.filter((capability) => typeof capability === 'string' && capability === 'resync'),
+          );
+        }
         // Older clients send visibility only; they must not clear the session
         // another part of this page reported.
         if (typeof message.sessionId === 'string' && message.sessionId.length <= 200) {
@@ -418,6 +766,9 @@ export class Hub {
         // elsewhere (or while hidden); catch it up on the live runs of the
         // session it just opened.
         const viewing = state.record.viewingSessionId;
+        if (previousViewing && previousViewing !== viewing) {
+          this.cancelViewingIfAlone(previousViewing);
+        }
         if (state.viewingOnly && typeof viewing === 'string' && viewing !== previousViewing) {
           const runs = this.runManager.liveSnapshots(viewing);
           if (runs.length > 0) this.send(ws, { type: 'run_snapshot', runs });
@@ -427,7 +778,12 @@ export class Hub {
         return;
       }
       case 'run':
-        this.startRun(ws, message);
+        void this.startRun(ws, message).catch((error: unknown) => {
+          this.fail(ws, errorMessage(error), {
+            runId: message.runId,
+            ...(typeof message.sessionId === 'string' ? { sessionId: message.sessionId } : {}),
+          });
+        });
         return;
       case 'permission_answer': {
         const ok = this.runManager.answerPermission(
@@ -888,7 +1244,7 @@ export class Hub {
     }
   }
 
-  private startRun(ws: WebSocket, message: Extract<ClientMsg, { type: 'run' }>): void {
+  private async startRun(ws: WebSocket, message: Extract<ClientMsg, { type: 'run' }>): Promise<void> {
     if (typeof message.runId !== 'string' || !message.runId || message.runId.length > 120) {
       this.fail(ws, '无效的运行 id', { code: 'run_id_invalid' });
       return;
@@ -908,7 +1264,7 @@ export class Hub {
     // A session owns its directory: resuming runs where the transcript was
     // written, whatever cwd this client happens to be showing. A draft has no
     // transcript yet, so it names its project here.
-    const cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
+    let cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
     if (!cwd) {
       this.reject(
         ws,
@@ -925,7 +1281,7 @@ export class Hub {
     // A runtime that has no such mode must not silently run with different
     // semantics: the composer only offers a backend's own modes, and a stale
     // client that still sends another is told so.
-    const backend = sessionId
+    let backend = sessionId
       ? (this.runManager.sessionBackend(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code')
       : (message.backend ?? 'claude-code');
     if (!permissionModesFor(backend).includes(message.permissionMode)) {
@@ -972,41 +1328,94 @@ export class Hub {
 
     const clientState = this.clients.get(ws);
     const alreadyOwned = clientState?.ownedRuns?.has(message.runId) ?? false;
+    // On a projection miss, await the worker metadata job before the run's
+    // permission/mode decision. A live path avoids the worker entirely.
+    if (sessionId && typeof this.runManager.ensureSessionMeta === 'function') {
+      await this.runManager.ensureSessionMeta(sessionId);
+    }
+    // Re-validate every decision that the metadata await may have raced:
+    // connection state, session directory, backend/permission modes and an
+    // external holder that appeared while metadata refreshed.
+    const liveState = this.clients.get(ws);
+    if (!liveState || !isLiveConnection(liveState.record)) return;
+    if (sessionId) {
+      const freshPath = this.sessionDirectory(sessionId);
+      if (!freshPath) {
+        this.logMissingSession(ws, 'run', sessionId);
+        this.reject(ws, '会话不存在', message.runId, 'session_missing');
+        return;
+      }
+      const freshCwd = registeredProjectPath(freshPath, () => this.transcript.knownProjectPaths());
+      if (!freshCwd) {
+        this.reject(ws, '会话所属项目不在列表中', message.runId, 'session_project_missing');
+        return;
+      }
+      cwd = freshCwd;
+      const freshBackend = this.runManager.sessionBackend(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code';
+      if (!permissionModesFor(freshBackend).includes(message.permissionMode)) {
+        this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown');
+        return;
+      }
+      backend = freshBackend;
+      externalSessionsFresh();
+      if (isExternallyHolding(sessionId)) {
+        const source = externalOwner(sessionId)?.source;
+        const where = source === 'desktop' ? 'Claude Desktop' : source === 'terminal' ? '终端' : '别处';
+        this.reject(ws, `该会话正在${where}运行，请先在那里结束或退出`, message.runId, 'session_busy');
+        return;
+      }
+    } else {
+      const freshCwd = registeredProjectPath(message.cwd, () => this.transcript.knownProjectPaths());
+      if (!freshCwd) {
+        this.reject(ws, '请选择一个已添加的项目', message.runId, 'project_required');
+        return;
+      }
+      cwd = freshCwd;
+    }
     // The first run events are broadcast during `start`; the creating
     // connection must be recognized as their owner before that happens.
     this.ownRun(ws, message.runId);
-    const result = this.runManager.start({
-      runId: message.runId,
-      sessionId,
-      ...(message.backend === 'codex' || message.backend === 'claude-code' ? { backend: message.backend } : {}),
-      cwd,
-      text,
-      ...(Array.isArray(message.parts) && message.parts.length > 0 ? { parts: message.parts } : {}),
-      permissionMode: message.permissionMode,
-      ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
-      images,
-      ...(typeof message.uuid === 'string' && message.uuid ? { turnUuid: message.uuid } : {}),
-      ...(model ? { model } : {}),
-      ...(message.effort !== undefined ? { effort: message.effort } : {}),
-      ...(typeof message.systemPromptId === 'string' && message.systemPromptId
-        ? { systemPromptId: message.systemPromptId }
-        : {}),
-      ...(typeof message.resumeSessionAt === 'string' && message.resumeSessionAt
-        ? { resumeSessionAt: message.resumeSessionAt }
-        : {}),
-      ...(typeof message.editFrom === 'string' &&
-      message.editFrom &&
-      typeof message.resumeSessionAt === 'string' &&
-      message.resumeSessionAt
-        ? {
-            editFrom: message.editFrom,
-            ...(typeof message.editFromAt === 'string' && message.editFromAt ? { editFromAt: message.editFromAt } : {}),
-          }
-        : {}),
-      deviceId: this.clients.get(ws)?.record.deviceId ?? null,
-    });
+    let result: ReturnType<RunManager['start']>;
+    try {
+      result = this.runManager.start({
+        runId: message.runId,
+        sessionId,
+        ...(message.backend === 'codex' || message.backend === 'claude-code' ? { backend: message.backend } : {}),
+        cwd,
+        text,
+        ...(Array.isArray(message.parts) && message.parts.length > 0 ? { parts: message.parts } : {}),
+        permissionMode: message.permissionMode,
+        ...(message.planBaseMode !== undefined ? { planBaseMode: message.planBaseMode } : {}),
+        images,
+        ...(typeof message.uuid === 'string' && message.uuid ? { turnUuid: message.uuid } : {}),
+        ...(model ? { model } : {}),
+        ...(message.effort !== undefined ? { effort: message.effort } : {}),
+        ...(typeof message.systemPromptId === 'string' && message.systemPromptId
+          ? { systemPromptId: message.systemPromptId }
+          : {}),
+        ...(typeof message.resumeSessionAt === 'string' && message.resumeSessionAt
+          ? { resumeSessionAt: message.resumeSessionAt }
+          : {}),
+        ...(typeof message.editFrom === 'string' &&
+        message.editFrom &&
+        typeof message.resumeSessionAt === 'string' &&
+        message.resumeSessionAt
+          ? {
+              editFrom: message.editFrom,
+              ...(typeof message.editFromAt === 'string' && message.editFromAt
+                ? { editFromAt: message.editFromAt }
+                : {}),
+            }
+          : {}),
+        deviceId: this.clients.get(ws)?.record.deviceId ?? null,
+      });
+    } catch (error) {
+      if (!alreadyOwned) this.clients.get(ws)?.ownedRuns?.delete(message.runId);
+      this.reject(ws, errorMessage(error), message.runId);
+      return;
+    }
     if (!result.ok) {
-      if (!alreadyOwned) clientState?.ownedRuns?.delete(message.runId);
+      if (!alreadyOwned) this.clients.get(ws)?.ownedRuns?.delete(message.runId);
       this.reject(ws, result.error, message.runId, result.code);
       return;
     }

@@ -30,8 +30,13 @@ async function openApp(page: Page) {
 
 async function expandProjects(page: Page) {
   await expect(page.locator('.project-row').first()).toBeVisible();
-  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
-  while ((await collapsed.count()) > 0) await collapsed.first().click();
+  // The phone sidebar is an accordion: only one project stays open. Open the
+  // one that actually holds conversations (the empty fixture projects exist
+  // only for the empty-state spec).
+  const group = page.locator('.project-group:has(.project-count)').first();
+  const toggle = group.locator('.project-toggle');
+  if ((await toggle.getAttribute('aria-expanded')) !== 'true') await toggle.click();
+  await expect(toggle).toHaveAttribute('aria-expanded', 'true');
   await expect(page.locator('.project-sessions .session-row').first()).toBeVisible();
 }
 

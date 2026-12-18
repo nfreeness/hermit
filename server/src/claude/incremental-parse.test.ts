@@ -17,6 +17,8 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.CLAUDE_CONFIG_DIR = configDir;
 
 const { parseSessionFile, __transcriptWeightForTests } = await import('./store.js');
+const { configureParserCache } = await import('./parser.js');
+configureParserCache({ bytes: 128 * 1024 * 1024, transcriptEntries: 8, detailEntries: 8, summaryEntries: 400 });
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 

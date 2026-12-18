@@ -184,8 +184,10 @@ function largestClaudeFile(claudeConfigDir: string): { file: string; size: numbe
 
 async function runColdChild(resultPath: string, timeoutMs: number): Promise<void> {
   const started = performance.now();
-  const { startReadModel, shutdownReadModel, readModelStatus } = await import('../src/read-model/index.js');
+  const { startReadModel, shutdownReadModel, readModelStatus, readModelStoreDiagnostics, loadedReadModelVersion } =
+    await import('../src/read-model/index.js');
   const { getSnapshot } = await import('../src/read-model/model.js');
+  const { readModelWriteStats } = await import('../src/read-model/persist.js');
   const { poolStats, shutdownScanPool } = await import('../src/costs/worker-pool.js');
   await import('../src/claude/backend.js');
   await import('../src/codex/backend.js');
@@ -224,6 +226,26 @@ async function runColdChild(resultPath: string, timeoutMs: number): Promise<void
   }
   const usage = process.resourceUsage();
   const workerStats = poolStats();
+  const storeRuntime = readModelStoreDiagnostics();
+  const loadedVersion = loadedReadModelVersion();
+  // Capture before shutdown; maxRSS is the process-lifetime high-water mark.
+  await shutdownReadModel();
+  await shutdownScanPool();
+  const stateDir = process.env.HERMIT_STATE_DIR ?? '';
+  const dbFile = path.join(stateDir, 'read-model.sqlite');
+  const legacyFile = path.join(stateDir, 'read-model.json');
+  const bytesOf = (file: string): number => {
+    try {
+      return statSync(file).size;
+    } catch {
+      return 0;
+    }
+  };
+  const dbBytes = bytesOf(dbFile);
+  const walBytes = bytesOf(`${dbFile}-wal`);
+  const shmBytes = bytesOf(`${dbFile}-shm`);
+  const legacyJsonBytes = bytesOf(legacyFile);
+  const writeStats = readModelWriteStats();
   const result = {
     ms: Math.round(performance.now() - started),
     pass1Ms,
@@ -243,10 +265,28 @@ async function runColdChild(resultPath: string, timeoutMs: number): Promise<void
     workerStats,
     node: process.version,
     electron: process.versions.electron ?? null,
+    loadedVersion,
+    store: {
+      mode: storeRuntime.mode,
+      fallback: storeRuntime.fallback,
+      fallbackReason: storeRuntime.fallbackReason,
+      dbBytes,
+      walBytes,
+      shmBytes,
+      totalBytes: dbBytes + walBytes + shmBytes,
+      legacyJsonBytes,
+      writes: writeStats.writes,
+      writeBytes: writeStats.bytes,
+      storeWrites: storeRuntime.stats?.writes ?? null,
+      storeWriteBytes: storeRuntime.stats?.writeBytes ?? null,
+      cacheSizeKib: storeRuntime.stats?.cacheSizeKib ?? null,
+      mmapSizeBytes: storeRuntime.stats?.mmapSizeBytes ?? null,
+      walAutocheckpointPages: storeRuntime.stats?.walAutocheckpointPages ?? null,
+      checkpoints: storeRuntime.stats?.checkpoints ?? null,
+      checkpointTruncates: storeRuntime.stats?.checkpointTruncates ?? null,
+      freelistCount: storeRuntime.stats?.freelistCount ?? null,
+    },
   };
-  // Capture before shutdown; maxRSS is the process-lifetime high-water mark.
-  await shutdownReadModel();
-  await shutdownScanPool();
   writeFileSync(resultPath, JSON.stringify(result));
 }
 
@@ -292,6 +332,16 @@ interface Report {
   failures: { metric: string; actual: number; budget: number }[];
   wallRegression: WallRegression[];
   persistedFileBytes: number | null;
+  persistedStore: {
+    dbBytes: number;
+    walBytes: number;
+    shmBytes: number;
+    totalBytes: number;
+    legacyJsonBytes: number;
+    writes: number;
+    writeBytes: number;
+    writeBytesPerHour: number;
+  } | null;
   checks: { textIndexed: boolean; textSessions: boolean; contentLimit: boolean; warmIndex: boolean };
   single: { collectFalse: ChildResult; collectTrue: ChildResult } | null;
   cold: ChildResult | null;
@@ -383,6 +433,24 @@ async function benchmark(): Promise<Report> {
       measurements.pass2Ms = typeof cold.pass2Ms === 'number' ? cold.pass2Ms : undefined;
       measurements.peakRssMB = coldMaxRssMB;
       measurements.textIndexed = typeof cold.textIndexed === 'number' ? cold.textIndexed : 0;
+      const coldStore = cold.store as
+        | {
+            dbBytes?: number;
+            walBytes?: number;
+            shmBytes?: number;
+            totalBytes?: number;
+            writeBytes?: number;
+          }
+        | undefined;
+      if (coldStore) {
+        measurements.storeDbBytes = coldStore.dbBytes ?? 0;
+        measurements.storeWalBytes = coldStore.walBytes ?? 0;
+        measurements.storeShmBytes = coldStore.shmBytes ?? 0;
+        measurements.storeBytes = coldStore.totalBytes ?? 0;
+        measurements.storeWriteBytes = coldStore.writeBytes ?? 0;
+        measurements.storeWriteBytesPerHour =
+          cold.ms > 0 ? Math.round(((coldStore.writeBytes ?? 0) * 3_600_000) / cold.ms) : 0;
+      }
 
       // Reopen the projection the cold pass just wrote. A live corpus can
       // append to an active transcript between runs; the first warm pass then
@@ -500,9 +568,46 @@ async function benchmark(): Promise<Report> {
       checks,
       single,
       cold,
-      persistedFileBytes: existsSync(path.join(stateDir, 'read-model.json'))
-        ? statSync(path.join(stateDir, 'read-model.json')).size
-        : null,
+      persistedFileBytes: (() => {
+        const db = existsSync(path.join(stateDir, 'read-model.sqlite'))
+          ? statSync(path.join(stateDir, 'read-model.sqlite')).size
+          : 0;
+        const wal = existsSync(path.join(stateDir, 'read-model.sqlite-wal'))
+          ? statSync(path.join(stateDir, 'read-model.sqlite-wal')).size
+          : 0;
+        const shm = existsSync(path.join(stateDir, 'read-model.sqlite-shm'))
+          ? statSync(path.join(stateDir, 'read-model.sqlite-shm')).size
+          : 0;
+        if (db + wal + shm > 0) return db + wal + shm;
+        return existsSync(path.join(stateDir, 'read-model.json'))
+          ? statSync(path.join(stateDir, 'read-model.json')).size
+          : null;
+      })(),
+      persistedStore: (() => {
+        const coldStore = cold?.store as
+          | {
+              dbBytes?: number;
+              walBytes?: number;
+              shmBytes?: number;
+              totalBytes?: number;
+              legacyJsonBytes?: number;
+              writes?: number;
+              writeBytes?: number;
+            }
+          | undefined;
+        if (!coldStore) return null;
+        const writeBytes = coldStore.writeBytes ?? 0;
+        return {
+          dbBytes: coldStore.dbBytes ?? 0,
+          walBytes: coldStore.walBytes ?? 0,
+          shmBytes: coldStore.shmBytes ?? 0,
+          totalBytes: coldStore.totalBytes ?? 0,
+          legacyJsonBytes: coldStore.legacyJsonBytes ?? 0,
+          writes: coldStore.writes ?? 0,
+          writeBytes,
+          writeBytesPerHour: cold && cold.ms > 0 ? Math.round((writeBytes * 3_600_000) / cold.ms) : 0,
+        };
+      })(),
       ok,
       ...(fixture ? { fixture } : {}),
     };
@@ -546,6 +651,12 @@ function printReport(report: Report): void {
   }
   if (report.persistedFileBytes !== null) {
     console.log(`persisted read-model: ${formatBytes(report.persistedFileBytes)}`);
+  }
+  if (report.persistedStore) {
+    const s = report.persistedStore;
+    console.log(
+      `store: db ${formatBytes(s.dbBytes)}, wal ${formatBytes(s.walBytes)}, shm ${formatBytes(s.shmBytes)}, total ${formatBytes(s.totalBytes)}; writes ${s.writes}, write bytes ${formatBytes(s.writeBytes)} (${formatBytes(s.writeBytesPerHour)}/h)`,
+    );
   }
   if (report.cold) {
     console.log(

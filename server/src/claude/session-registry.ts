@@ -5,6 +5,7 @@ import { CLAUDE_CONFIG_DIR } from '../config.js';
 import { processAlive } from '../process/alive.js';
 import { list as ownProcesses } from '../process/registry.js';
 import { childProcessEnv } from '../process/host-env.js';
+import { bumpRuntimeVersion } from '../state/runtime-version.js';
 
 /**
  * Where an external writer comes from, for the status label the UI shows.
@@ -278,6 +279,7 @@ export function externalSessions(): Map<string, ExternalSession> {
     if (!existing || outranks(candidate, existing)) rows.set(candidate.sessionId, candidate);
   }
   cached = { at: now, rows };
+  bumpRuntimeVersion();
   return rows;
 }
 
@@ -341,7 +343,10 @@ async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
         changed = true;
       }
     }
-    if (changed) cached = null;
+    if (changed) {
+      cached = null;
+      bumpRuntimeVersion();
+    }
     return changed;
   } catch {
     // `ps` missing, timed out or unparsable: keep the previous conclusions.

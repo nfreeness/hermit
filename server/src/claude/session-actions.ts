@@ -25,10 +25,18 @@ interface SessionMutationResult {
 }
 
 /** 会话操作的注入点；生产路径省略，测试传入假的 app-server 请求。 */
-interface SessionActionDeps {
+export interface SessionActionDeps {
   codexRequest?: CodexOneShotRunner;
   /** 需要在同一个 app-server 进程里连续发多条请求的操作（计划批准）。 */
   codexSequence?: CodexSequenceRunner;
+  /** Pool-mode summary resolution; avoids a main-thread transcript parse. */
+  resolveSummary?: (sessionId: string) => Promise<SessionSummary | null> | SessionSummary | null;
+  /** Pool-mode fork target resolution (Claude message uuid or Codex native turn id). */
+  resolveForkPoint?: (
+    sessionId: string,
+    backend: AgentBackend,
+    upToMessageId: string,
+  ) => Promise<string | null> | string | null;
 }
 
 /**
@@ -50,14 +58,20 @@ function requireNativeSession(
   return backend;
 }
 
-function resolveSession(
+async function resolveSummary(sessionId: string, deps: SessionActionDeps): Promise<SessionSummary | null> {
+  if (deps.resolveSummary) return await deps.resolveSummary(sessionId);
+  return transcripts.getSession(sessionId)?.summary ?? null;
+}
+
+async function resolveSession(
   sessionId: string,
   feature: Extract<BackendFeature, 'rename' | 'delete' | 'fork'>,
-): { summary: SessionSummary; backend: AgentBackend } {
+  deps: SessionActionDeps,
+): Promise<{ summary: SessionSummary; backend: AgentBackend }> {
   const backend = requireNativeSession(sessionId, feature);
-  const detail = transcripts.getSession(sessionId);
-  if (!detail) throw new Error('会话不存在');
-  return { summary: detail.summary, backend };
+  const summary = await resolveSummary(sessionId, deps);
+  if (!summary) throw new Error('会话不存在');
+  return { summary, backend };
 }
 
 /** Claude Code native rename: appends a `custom-title` row to the jsonl. */
@@ -66,7 +80,7 @@ export async function renameSessionAction(
   title: string,
   deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
-  const { summary, backend } = resolveSession(sessionId, 'rename');
+  const { summary, backend } = await resolveSession(sessionId, 'rename', deps);
   const trimmed = title.trim().slice(0, 200);
   if (!trimmed) throw new Error('标题不能为空');
   // The watcher sees this write too; it is a title row, not a new message.
@@ -114,26 +128,37 @@ export async function forkSessionAction(
   prompts: PromptStore,
   deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
-  const { summary, backend } = resolveSession(sessionId, 'fork');
+  const { summary, backend } = await resolveSession(sessionId, 'fork', deps);
   // Read the source metadata strictly before creating anything: a corrupt
   // binding must fail the request, while a missing one just means no copy.
   const sourceBinding = prompts.bindingForCopy(sessionId);
   // The UI forks at a reply, but the turn may end on a tool result row. Move
   // the cut to the turn's last chain entry so the fork never ends mid-tool.
-  const forkPoint =
-    options.upToMessageId && backend !== 'codex' ? resolveForkPoint(sessionId, options.upToMessageId) : undefined;
-  if (options.upToMessageId && backend !== 'codex' && !forkPoint) {
-    throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+  let forkPoint: string | undefined;
+  let codexTurnId: string | undefined;
+  if (options.upToMessageId) {
+    if (backend === 'codex') {
+      const resolved = deps.resolveForkPoint
+        ? await deps.resolveForkPoint(sessionId, backend, options.upToMessageId)
+        : resolveCodexTurnForMessage(sessionId, options.upToMessageId);
+      codexTurnId = resolved ?? undefined;
+      if (!codexTurnId) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+    } else {
+      const resolved = deps.resolveForkPoint
+        ? await deps.resolveForkPoint(sessionId, backend, options.upToMessageId)
+        : resolveForkPoint(sessionId, options.upToMessageId);
+      forkPoint = resolved ?? undefined;
+      if (!forkPoint) throw new Error('这条回复已不在当前对话分支上，无法从这里分叉');
+    }
   }
   // The SDK's default is an " (fork)" suffix; the sidebar reads better with
   // the marker up front, and fork-of-a-fork keeps exactly one marker.
   const title = options.title?.trim() || defaultForkTitle(summary.title);
   let newSessionId: string;
   if (backend === 'codex') {
-    const turnId = options.upToMessageId ? resolveCodexTurnForMessage(sessionId, options.upToMessageId) : undefined;
     newSessionId = await forkCodexThread(
       sessionId,
-      { ...(turnId ? { lastTurnId: turnId } : {}), ...(title ? { name: title } : {}) },
+      { ...(codexTurnId ? { lastTurnId: codexTurnId } : {}), ...(title ? { name: title } : {}) },
       summary.projectPath,
       deps.codexRequest ?? runCodexOneShot,
     );
@@ -205,12 +230,12 @@ export async function preparePlanApprovalAction(
   if (backend !== 'codex') {
     throw new CodedError('session_backend_unsupported', '这个会话的运行时不支持该操作');
   }
-  const detail = transcripts.getSession(sessionId);
-  if (!detail) throw new Error('会话不存在');
+  const summary = await resolveSummary(sessionId, deps);
+  if (!summary) throw new Error('会话不存在');
   const prompt = await prepareCodexApprovedPlan(
     sessionId,
     markdown,
-    detail.summary.projectPath,
+    summary.projectPath,
     deps.codexSequence ?? runCodexSequence,
   );
   return { ok: true, prompt };
@@ -231,10 +256,10 @@ export async function deleteSessionAction(
   deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
   const backend = requireNativeSession(sessionId, 'delete');
-  const detail = transcripts.getSession(sessionId);
+  const summary = await resolveSummary(sessionId, deps);
   // A corrupt or half-written transcript still has a file/thread to remove;
   // Hermit's origin record knows the directory the runtime wrote it under.
-  const projectPath = detail?.summary.projectPath ?? getSessionState(sessionId).projectPath;
+  const projectPath = summary?.projectPath ?? getSessionState(sessionId).projectPath;
   if (!projectPath) throw new Error('会话不存在');
   if (backend === 'codex') {
     await deleteCodexThread(sessionId, projectPath, deps.codexRequest ?? runCodexOneShot);
@@ -259,9 +284,21 @@ export async function deleteSessionAction(
  * prompt binding are cleared. If the runtime wrote its transcript in the
  * meantime, hand it to the native delete instead of leaving the file behind.
  */
-export async function deleteSessionRecord(sessionId: string, prompts: PromptStore): Promise<void> {
-  if (transcripts.getSession(sessionId) || transcripts.transcriptFile?.(sessionId)) {
-    await deleteSessionAction(sessionId, prompts);
+export async function deleteSessionRecord(
+  sessionId: string,
+  prompts: PromptStore,
+  deps: SessionActionDeps = {},
+): Promise<void> {
+  // Pool-mode `resolveSummary` can synthesize an origin summary for a session
+  // that has no transcript yet; existence must come from the real transcript
+  // file or the listed projection, never from that synthetic summary.
+  const hasTranscript = Boolean(
+    transcripts.transcriptFile?.(sessionId) ||
+      transcripts.listedSummary?.(sessionId) ||
+      (!deps.resolveSummary && transcripts.getSession(sessionId)),
+  );
+  if (hasTranscript) {
+    await deleteSessionAction(sessionId, prompts, deps);
     return;
   }
   await deleteSessionState(sessionId);

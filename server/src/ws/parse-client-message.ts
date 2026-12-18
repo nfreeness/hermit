@@ -18,10 +18,49 @@ type Obj = Record<string, unknown>;
 /** Ids reach logs, files and map keys; they are short by construction. */
 const ID_MAX = 512;
 const PATH_MAX = 4096;
-const TEXT_MAX = 10 * 1024 * 1024;
+/** Shared UTF-16 code-unit budget for a message's free-text fields. */
+export const CLIENT_TEXT_MAX = 10 * 1024 * 1024;
 const IMAGES_MAX = 64;
 const IMAGE_URL_MAX = 1024;
 const ANSWERS_MAX = 64;
+const CAPABILITIES_MAX = 16;
+/**
+ * WebSocket frames above this are rejected by `ws` before JSON parsing.
+ * Worst-case JSON escaping of a single code unit (control chars or lone
+ * surrogates) is 6 ASCII bytes, so the shared free-text budget (including the
+ * 64 KiB allowance for keys/answers) needs `(CLIENT_TEXT_MAX + 64 KiB) * 6`
+ * bytes. Small fields (ids, paths, image URLs) have their own independent
+ * caps and stay well inside the remaining 4 MiB even when every code unit is
+ * escaped, so a legal maximum-size text frame is never cut off by `ws` with
+ * 1009.
+ */
+export const WS_MAX_PAYLOAD_BYTES = CLIENT_TEXT_MAX * 6 + 4 * 1024 * 1024;
+const CLIENT_CAPABILITIES: ReadonlySet<string> = new Set(['resync']);
+
+interface ValidateContext {
+  textUsed: number;
+}
+
+function createValidateContext(): ValidateContext {
+  return { textUsed: 0 };
+}
+
+/**
+ * Shared free-text budget: one maximum-size payload plus 64 KiB for keys and
+ * answers. Ids, paths and image URLs are bounded per field and do not consume
+ * this budget, so a legitimate large text plus maximum metadata still parses.
+ */
+const FREE_TEXT_BUDGET = CLIENT_TEXT_MAX + 64 * 1024;
+
+/** Charge `length` UTF-16 code units against the shared free-text budget. */
+function consumeText(ctx: ValidateContext, length: number): boolean {
+  ctx.textUsed += length;
+  return ctx.textUsed <= FREE_TEXT_BUDGET;
+}
+
+function sharesTextBudget(max: number): boolean {
+  return max >= CLIENT_TEXT_MAX;
+}
 
 const PERMISSION_MODES: readonly PermissionMode[] = [
   'default',
@@ -36,8 +75,13 @@ function isObj(value: unknown): value is Obj {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isStr(value: unknown, max: number): value is string {
-  return typeof value === 'string' && value.length > 0 && value.length <= max;
+function isStr(ctx: ValidateContext, value: unknown, max: number): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length > 0 &&
+    value.length <= max &&
+    (!sharesTextBudget(max) || consumeText(ctx, value.length))
+  );
 }
 
 /**
@@ -46,18 +90,18 @@ function isStr(value: unknown, max: number): value is string {
  * means "the home directory" — dropping those frames here would look like a
  * hung send.
  */
-function isText(value: unknown, max: number): value is string {
-  return typeof value === 'string' && value.length <= max;
+function isText(ctx: ValidateContext, value: unknown, max: number): value is string {
+  return typeof value === 'string' && value.length <= max && (!sharesTextBudget(max) || consumeText(ctx, value.length));
 }
 
-function isOptStr(value: unknown, max: number): boolean {
+function isOptStr(ctx: ValidateContext, value: unknown, max: number): boolean {
   // An absent optional field and an explicitly empty one both mean "not set";
   // an approval note, a title, or a model choice can legitimately be blank.
-  return value === undefined || isText(value, max);
+  return value === undefined || isText(ctx, value, max);
 }
 
-function isNullableStr(value: unknown, max: number): value is string | null {
-  return value === null || isStr(value, max);
+function isNullableStr(ctx: ValidateContext, value: unknown, max: number): value is string | null {
+  return value === null || isStr(ctx, value, max);
 }
 
 function isBool(value: unknown): value is boolean {
@@ -76,12 +120,12 @@ function isOptNum(value: unknown): boolean {
   return value === undefined || isNum(value);
 }
 
-function isId(value: unknown): value is string {
-  return isStr(value, ID_MAX);
+function isId(ctx: ValidateContext, value: unknown): value is string {
+  return isStr(ctx, value, ID_MAX);
 }
 
-function isOptId(value: unknown): boolean {
-  return value === undefined || isId(value);
+function isOptId(ctx: ValidateContext, value: unknown): boolean {
+  return value === undefined || isId(ctx, value);
 }
 
 function isPermissionMode(value: unknown): value is PermissionMode {
@@ -92,154 +136,170 @@ function isEffort(value: unknown): value is string | null {
   return value === null || isEffortLevel(value);
 }
 
-function isImages(value: unknown): value is string[] {
-  return Array.isArray(value) && value.length <= IMAGES_MAX && value.every((entry) => isStr(entry, IMAGE_URL_MAX));
+function isImages(ctx: ValidateContext, value: unknown): value is string[] {
+  return Array.isArray(value) && value.length <= IMAGES_MAX && value.every((entry) => isStr(ctx, entry, IMAGE_URL_MAX));
 }
 
-function isOptImages(value: unknown): boolean {
-  return value === undefined || isImages(value);
+function isOptImages(ctx: ValidateContext, value: unknown): boolean {
+  return value === undefined || isImages(ctx, value);
 }
 
-function isAnswers(value: unknown, nullable: boolean): boolean {
+function isAnswers(ctx: ValidateContext, value: unknown, nullable: boolean): boolean {
   if (value === null) return nullable;
   if (!isObj(value)) return false;
   const entries = Object.entries(value);
   if (entries.length > ANSWERS_MAX) return false;
   return entries.every(
-    ([key, answer]) => isText(key, TEXT_MAX) && typeof answer === 'string' && answer.length <= TEXT_MAX,
+    ([key, answer]) =>
+      isText(ctx, key, CLIENT_TEXT_MAX) &&
+      typeof answer === 'string' &&
+      answer.length <= CLIENT_TEXT_MAX &&
+      consumeText(ctx, answer.length),
   );
 }
 
-function isAnnotations(value: unknown): boolean {
+function isAnnotations(ctx: ValidateContext, value: unknown): boolean {
   if (value === undefined) return true;
   if (!isObj(value)) return false;
   const entries = Object.entries(value);
   if (entries.length > ANSWERS_MAX) return false;
   return entries.every(([key, annotation]) => {
-    if (!isText(key, TEXT_MAX) || !isObj(annotation)) return false;
+    if (!isText(ctx, key, CLIENT_TEXT_MAX) || !isObj(annotation)) return false;
     return (
-      (annotation.preview === undefined ||
-        (typeof annotation.preview === 'string' && annotation.preview.length <= TEXT_MAX)) &&
-      (annotation.notes === undefined || (typeof annotation.notes === 'string' && annotation.notes.length <= TEXT_MAX))
+      (annotation.preview === undefined || isText(ctx, annotation.preview, CLIENT_TEXT_MAX)) &&
+      (annotation.notes === undefined || isText(ctx, annotation.notes, CLIENT_TEXT_MAX))
     );
   });
 }
 
-function isSessionRef(value: unknown): value is string | null {
-  return isNullableStr(value, ID_MAX);
+function isSessionRef(ctx: ValidateContext, value: unknown): value is string | null {
+  return isNullableStr(ctx, value, ID_MAX);
 }
 
-function isClientMessageBody(message: Obj): boolean {
+function isClientCapabilities(value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > CAPABILITIES_MAX) return false;
+  return value.every((entry) => typeof entry === 'string' && CLIENT_CAPABILITIES.has(entry));
+}
+
+function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
   switch (message.type) {
     case 'run':
       return (
-        isId(message.runId) &&
-        isSessionRef(message.sessionId) &&
-        isText(message.cwd, PATH_MAX) &&
-        isText(message.text, TEXT_MAX) &&
-        isOptStr(message.uuid, ID_MAX) &&
+        isId(ctx, message.runId) &&
+        isSessionRef(ctx, message.sessionId) &&
+        isText(ctx, message.cwd, PATH_MAX) &&
+        isText(ctx, message.text, CLIENT_TEXT_MAX) &&
+        isOptStr(ctx, message.uuid, ID_MAX) &&
         isPermissionMode(message.permissionMode) &&
         (message.planBaseMode === undefined ||
           message.planBaseMode === null ||
           isPermissionMode(message.planBaseMode)) &&
-        isOptImages(message.images) &&
-        isOptStr(message.model, ID_MAX) &&
+        isOptImages(ctx, message.images) &&
+        isOptStr(ctx, message.model, ID_MAX) &&
         (message.effort === undefined || isEffort(message.effort)) &&
-        isOptStr(message.systemPromptId, ID_MAX) &&
-        isOptStr(message.resumeSessionAt, ID_MAX) &&
-        isOptStr(message.editFrom, ID_MAX) &&
-        isOptStr(message.editFromAt, ID_MAX)
+        isOptStr(ctx, message.systemPromptId, ID_MAX) &&
+        isOptStr(ctx, message.resumeSessionAt, ID_MAX) &&
+        isOptStr(ctx, message.editFrom, ID_MAX) &&
+        isOptStr(ctx, message.editFromAt, ID_MAX)
       );
     case 'side_question':
       return (
-        isId(message.requestId) &&
-        isId(message.sessionId) &&
-        isText(message.cwd, PATH_MAX) &&
-        isText(message.text, TEXT_MAX)
+        isId(ctx, message.requestId) &&
+        isId(ctx, message.sessionId) &&
+        isText(ctx, message.cwd, PATH_MAX) &&
+        isText(ctx, message.text, CLIENT_TEXT_MAX)
       );
     case 'permission_answer':
       return (
-        isId(message.requestId) &&
+        isId(ctx, message.requestId) &&
         isBool(message.allow) &&
         isOptBool(message.remember) &&
-        isOptStr(message.message, TEXT_MAX)
+        isOptStr(ctx, message.message, CLIENT_TEXT_MAX)
       );
     case 'question_answer':
-      return isId(message.requestId) && isAnswers(message.answers, true) && isAnnotations(message.annotations);
+      return (
+        isId(ctx, message.requestId) && isAnswers(ctx, message.answers, true) && isAnnotations(ctx, message.annotations)
+      );
     case 'question_reject':
       return (
-        isId(message.requestId) &&
+        isId(ctx, message.requestId) &&
         (message.kind === undefined || message.kind === 'chat') &&
-        (message.answers === undefined || isAnswers(message.answers, true)) &&
-        isAnnotations(message.annotations)
+        (message.answers === undefined || isAnswers(ctx, message.answers, true)) &&
+        isAnnotations(ctx, message.annotations)
       );
     case 'approval_answer':
       return (
-        isId(message.approvalId) &&
+        isId(ctx, message.approvalId) &&
         isBool(message.approved) &&
-        isOptStr(message.message, TEXT_MAX) &&
-        isOptStr(message.optionId, ID_MAX)
+        isOptStr(ctx, message.message, CLIENT_TEXT_MAX) &&
+        isOptStr(ctx, message.optionId, ID_MAX)
       );
     case 'set_permission_mode':
-      return isId(message.runId) && isPermissionMode(message.permissionMode);
+      return isId(ctx, message.runId) && isPermissionMode(message.permissionMode);
     case 'set_session_mode':
-      return isId(message.sessionId) && isPermissionMode(message.permissionMode);
+      return isId(ctx, message.sessionId) && isPermissionMode(message.permissionMode);
     case 'exit_plan':
       return (
-        (message.sessionId === undefined || isId(message.sessionId)) &&
-        (message.runId === undefined || isId(message.runId)) &&
+        (message.sessionId === undefined || isId(ctx, message.sessionId)) &&
+        (message.runId === undefined || isId(ctx, message.runId)) &&
         (message.sessionId !== undefined || message.runId !== undefined)
       );
     case 'set_model':
-      return isId(message.runId) && isStr(message.model, ID_MAX);
+      return isId(ctx, message.runId) && isStr(ctx, message.model, ID_MAX);
     case 'set_effort':
-      return isId(message.runId) && message.effort !== undefined && isEffort(message.effort);
+      return isId(ctx, message.runId) && message.effort !== undefined && isEffort(message.effort);
     case 'refresh_capabilities':
-      return isOptId(message.runId) && isText(message.cwd, PATH_MAX);
+      return isOptId(ctx, message.runId) && isText(ctx, message.cwd, PATH_MAX);
     case 'abort':
-      return isId(message.runId) && isOptBool(message.hard);
+      return isId(ctx, message.runId) && isOptBool(message.hard);
     case 'stop_task':
-      return isId(message.runId) && isId(message.taskId);
+      return isId(ctx, message.runId) && isId(ctx, message.taskId);
     case 'interject':
       return (
-        isId(message.clientId) &&
-        isSessionRef(message.sessionId) &&
-        isOptId(message.runId) &&
-        isText(message.cwd, PATH_MAX) &&
-        isText(message.text, TEXT_MAX) &&
-        isOptImages(message.images) &&
+        isId(ctx, message.clientId) &&
+        isSessionRef(ctx, message.sessionId) &&
+        isOptId(ctx, message.runId) &&
+        isText(ctx, message.cwd, PATH_MAX) &&
+        isText(ctx, message.text, CLIENT_TEXT_MAX) &&
+        isOptImages(ctx, message.images) &&
         isPermissionMode(message.permissionMode) &&
         (message.planBaseMode === undefined ||
           message.planBaseMode === null ||
           isPermissionMode(message.planBaseMode)) &&
-        isOptStr(message.model, ID_MAX) &&
+        isOptStr(ctx, message.model, ID_MAX) &&
         (message.effort === undefined || isEffort(message.effort)) &&
-        isOptStr(message.systemPromptId, ID_MAX) &&
+        isOptStr(ctx, message.systemPromptId, ID_MAX) &&
         (message.mode === 'now' || message.mode === 'queue')
       );
     case 'queue_edit':
       return (
-        isSessionRef(message.sessionId) &&
-        isOptId(message.runId) &&
-        isId(message.itemId) &&
-        isText(message.text, TEXT_MAX)
+        isSessionRef(ctx, message.sessionId) &&
+        isOptId(ctx, message.runId) &&
+        isId(ctx, message.itemId) &&
+        isText(ctx, message.text, CLIENT_TEXT_MAX)
       );
     case 'queue_remove':
-      return isSessionRef(message.sessionId) && isOptId(message.runId) && isId(message.itemId);
+      return isSessionRef(ctx, message.sessionId) && isOptId(ctx, message.runId) && isId(ctx, message.itemId);
     case 'queue_send_now':
       return (
-        isSessionRef(message.sessionId) &&
-        isOptId(message.runId) &&
-        (message.itemId === undefined || isId(message.itemId))
+        isSessionRef(ctx, message.sessionId) &&
+        isOptId(ctx, message.runId) &&
+        (message.itemId === undefined || isId(ctx, message.itemId))
       );
     case 'queue_resume':
     case 'queue_clear':
-      return isSessionRef(message.sessionId) && isOptId(message.runId);
+      return isSessionRef(ctx, message.sessionId) && isOptId(ctx, message.runId);
+    case 'run_resync':
+      return isId(ctx, message.runId) && isOptId(ctx, message.resyncId);
+    case 'run_resync_cancel':
+      return isId(ctx, message.resyncId);
     case 'client_state':
       return (
         isBool(message.visible) &&
         isOptBool(message.viewingOnly) &&
-        (message.sessionId === undefined || isSessionRef(message.sessionId))
+        (message.sessionId === undefined || isSessionRef(ctx, message.sessionId)) &&
+        isClientCapabilities(message.capabilities)
       );
     case 'ping':
     case 'pong':
@@ -249,25 +309,25 @@ function isClientMessageBody(message: Obj): boolean {
   }
 }
 
-function isTerminalMessageBody(message: Obj): boolean {
+function isTerminalMessageBody(message: Obj, ctx: ValidateContext): boolean {
   switch (message.type) {
     case 'terminal_create':
       return (
-        isId(message.terminalId) &&
-        isText(message.cwd, PATH_MAX) &&
+        isId(ctx, message.terminalId) &&
+        isText(ctx, message.cwd, PATH_MAX) &&
         isNum(message.cols) &&
         isNum(message.rows) &&
-        isOptStr(message.title, ID_MAX)
+        isOptStr(ctx, message.title, ID_MAX)
       );
     case 'terminal_attach':
     case 'terminal_detach':
     case 'terminal_terminate':
-      return isId(message.terminalId);
+      return isId(ctx, message.terminalId);
     case 'terminal_input':
-      return isId(message.terminalId) && isStr(message.data, TEXT_MAX);
+      return isId(ctx, message.terminalId) && isStr(ctx, message.data, CLIENT_TEXT_MAX);
     case 'terminal_resize':
     case 'terminal_restart':
-      return isId(message.terminalId) && isNum(message.cols) && isNum(message.rows);
+      return isId(ctx, message.terminalId) && isNum(message.cols) && isNum(message.rows);
     case 'terminal_list':
       return true;
     case 'client_state':
@@ -280,7 +340,7 @@ function isTerminalMessageBody(message: Obj): boolean {
   }
 }
 
-function parse(raw: string, accepts: (message: Obj) => boolean): Obj | null {
+function parse(raw: string, accepts: (message: Obj, ctx: ValidateContext) => boolean): Obj | null {
   let value: unknown;
   try {
     value = JSON.parse(raw);
@@ -288,7 +348,7 @@ function parse(raw: string, accepts: (message: Obj) => boolean): Obj | null {
     return null;
   }
   if (!isObj(value) || typeof value.type !== 'string') return null;
-  return accepts(value) ? value : null;
+  return accepts(value, createValidateContext()) ? value : null;
 }
 
 export function parseClientMessage(raw: string): ClientMsg | null {

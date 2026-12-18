@@ -6,8 +6,8 @@ import { childProcessEnv } from '../process/host-env.js';
 import { add, removeById } from '../process/registry.js';
 import { reapGroup, reapProcess } from '../process/tree.js';
 import { createLogger } from '../logging/index.js';
+import { OutputRing, TERMINAL_RING_BYTES, type OutputRingStats } from './output-ring.js';
 
-const BUFFER_LIMIT = 256 * 1024;
 const IDLE_KILL_MS = 30 * 60 * 1000;
 const TERM_GRACE_MS = 1500;
 const EXIT_GRACE_MS = 500;
@@ -35,13 +35,24 @@ const MAX_TERMINALS_TOTAL = 64;
 interface TerminalEntry {
   info: TerminalInfo;
   term: IPty;
-  buffer: string;
+  ring: OutputRing;
   owner: TerminalOwner;
   idleTimer?: NodeJS.Timeout;
   /** Registry id; removing by pid could delete a successor's record. */
   regId: string;
   /** Epoch ms at spawn, used to reject a recycled pgid during reaping. */
   startedAt: number;
+  /** PTY reads paused by gateway backpressure. */
+  paused: boolean;
+}
+
+export interface TerminalManagerStats {
+  terminals: number;
+  running: number;
+  paused: number;
+  ringBytes: number;
+  ringLimitPerTerminal: number;
+  rings: OutputRingStats[];
 }
 
 export interface TrackedTerminal {
@@ -126,6 +137,45 @@ export class TerminalManager {
     return entry !== undefined && sameOwner(entry.owner, owner);
   }
 
+  /** Aggregate ring/pause diagnostics for perf snapshots; no session data. */
+  stats(): TerminalManagerStats {
+    const entries = [...this.terminals.values()];
+    return {
+      terminals: entries.length,
+      running: entries.filter((entry) => entry.info.running).length,
+      paused: entries.filter((entry) => entry.paused).length,
+      ringBytes: entries.reduce((sum, entry) => sum + entry.ring.byteLength, 0),
+      ringLimitPerTerminal: TERMINAL_RING_BYTES,
+      rings: entries.map((entry) => entry.ring.stats()),
+    };
+  }
+
+  /** Pause PTY reads for one terminal (gateway outbound backpressure). */
+  pauseOutput(terminalId: string): boolean {
+    const entry = this.terminals.get(terminalId);
+    if (!entry || entry.paused) return false;
+    entry.paused = true;
+    try {
+      entry.term.pause();
+    } catch {
+      /* a PTY that already exited has nothing to pause */
+    }
+    return true;
+  }
+
+  /** Resume PTY reads after backpressure cleared. */
+  resumeOutput(terminalId: string): boolean {
+    const entry = this.terminals.get(terminalId);
+    if (!entry || !entry.paused) return false;
+    entry.paused = false;
+    try {
+      entry.term.resume();
+    } catch {
+      /* a PTY that already exited has nothing to resume */
+    }
+    return true;
+  }
+
   create(input: {
     terminalId: string;
     cwd: string;
@@ -202,11 +252,12 @@ export class TerminalManager {
     const entry: TerminalEntry = {
       info,
       term,
-      buffer: '',
+      ring: new OutputRing(TERMINAL_RING_BYTES),
       owner,
       idleTimer: undefined,
       regId,
       startedAt,
+      paused: false,
     };
     this.terminals.set(input.terminalId, entry);
     add({
@@ -223,10 +274,7 @@ export class TerminalManager {
     term.onData((data) => {
       const current = this.terminals.get(input.terminalId);
       if (!current || current.term !== term) return;
-      current.buffer += data;
-      if (current.buffer.length > BUFFER_LIMIT) {
-        current.buffer = current.buffer.slice(-BUFFER_LIMIT);
-      }
+      current.ring.append(data);
       this.events.onData(input.terminalId, data);
     });
 
@@ -262,7 +310,7 @@ export class TerminalManager {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = undefined;
     }
-    return { info: entry.info, data: entry.buffer };
+    return { info: entry.info, data: entry.ring.toString() };
   }
 
   detach(terminalId: string, owner: TerminalOwner): boolean {

@@ -42,9 +42,9 @@ const WRITE_INTERVAL_MS = 30_000;
 const cachedTranscripts = new Set<string>();
 let listCached = false;
 let lastWriteAt = 0;
-const pendingWrites = new Map<string, { detail: SessionDetail; etag: string | null }>();
+const pendingWrites = new Map<string, { detail: SessionDetail | (() => SessionDetail | null); etag: string | null }>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
-let pendingList: CachedList | null = null;
+let pendingList: CachedList | (() => CachedList | null) | null = null;
 let listTimer: ReturnType<typeof setTimeout> | null = null;
 let lastListWriteAt = 0;
 /**
@@ -206,8 +206,12 @@ export function writeCachedList(value: CachedList): Promise<void> {
 /**
  * Coalesce sidebar rewrites caused by broadcast deltas: writing the whole list
  * on every change is megabytes of IndexedDB traffic for a row or two of news.
+ * A thunk lets the delta path stay O(1) and materialize the full list only
+ * when the coalesced write actually runs. The thunk may return `null` to drop
+ * the write when its source store was disposed before the flush; otherwise a
+ * cleared store would overwrite the cache with an empty list.
  */
-export function scheduleCachedList(value: CachedList): void {
+export function scheduleCachedList(value: CachedList | (() => CachedList | null)): void {
   pendingList = value;
   if (Date.now() - lastListWriteAt < WRITE_INTERVAL_MS) {
     listTimer ??= setTimeout(() => {
@@ -216,7 +220,9 @@ export function scheduleCachedList(value: CachedList): void {
     }, WRITE_INTERVAL_MS);
     return;
   }
-  void flushScheduledList();
+  queueMicrotask(() => {
+    void flushScheduledList();
+  });
 }
 
 async function flushScheduledList(): Promise<void> {
@@ -224,9 +230,12 @@ async function flushScheduledList(): Promise<void> {
     clearTimeout(listTimer);
     listTimer = null;
   }
-  const value = pendingList;
+  const pending = pendingList;
   pendingList = null;
-  if (value) await enqueueListWrite(value, cacheEpoch, databaseName());
+  if (!pending) return;
+  const value = typeof pending === 'function' ? pending() : pending;
+  if (!value) return;
+  await enqueueListWrite(value, cacheEpoch, databaseName());
 }
 
 export async function readCachedTranscript(id: string): Promise<CachedTranscript | null> {
@@ -277,7 +286,11 @@ export function hasCachedList(): boolean {
  * turn. The first caller writes immediately, later ones collapse into one
  * write per `WRITE_INTERVAL_MS`; a hidden tab or an unload flushes what is left.
  */
-export function scheduleCachedTranscript(id: string, detail: SessionDetail, etag: string | null): void {
+export function scheduleCachedTranscript(
+  id: string,
+  detail: SessionDetail | (() => SessionDetail | null),
+  etag: string | null,
+): void {
   pendingWrites.set(id, { detail, etag });
   if (Date.now() - lastWriteAt < WRITE_INTERVAL_MS) {
     // Trailing write: the last delta must land even if no further turn comes.
@@ -300,7 +313,9 @@ async function flushScheduledTranscripts(): Promise<void> {
   pendingWrites.clear();
   lastWriteAt = Date.now();
   for (const [id, value] of batch) {
-    await writeCachedTranscript(id, value.detail, value.etag);
+    const detail = typeof value.detail === 'function' ? value.detail() : value.detail;
+    if (!detail) continue;
+    await writeCachedTranscript(id, detail, value.etag);
   }
 }
 

@@ -308,8 +308,27 @@ function aggregateTranscript(file: string): Aggregate {
   }
 }
 
+let parentFileResolver: ((sessionId: string) => string | null) | null = null;
+
+/**
+ * Worker-side override: a transcript job knows the exact parent file from the
+ * read-model projection, while the worker process has no snapshot of its own.
+ * Passthrough on the main thread. The resolver must answer synchronously.
+ *
+ * Caches below are keyed by the resolved file path and validated against the
+ * file's snapshot (mtime/ctime/size), so swapping the resolver for another job
+ * does not invalidate entries and repeated worker requests hit them.
+ */
+export function setSubagentParentFileResolver(resolver: ((sessionId: string) => string | null) | null): void {
+  parentFileResolver = resolver;
+}
+
+function parentTranscriptFile(sessionId: string): string | null {
+  return parentFileResolver ? parentFileResolver(sessionId) : sessionFilePath(sessionId);
+}
+
 function subagentsDir(sessionId: string): string | null {
-  const transcript = sessionFilePath(sessionId);
+  const transcript = parentTranscriptFile(sessionId);
   if (!transcript) return null;
   return path.join(path.dirname(transcript), sessionId, 'subagents');
 }
@@ -773,7 +792,7 @@ function parentScan(sessionId: string): ParentScan {
     },
     launches: [],
   });
-  const file = sessionFilePath(sessionId);
+  const file = parentTranscriptFile(sessionId);
   if (!file) return empty();
   try {
     statSync(file);

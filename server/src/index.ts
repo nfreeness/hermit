@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import compression from 'compression';
 import express from 'express';
-import type { AgentBackend, ServerMsg } from '@hermit/protocol';
+import type { ServerMsg } from '@hermit/protocol';
 import {
   backendOfSession,
   harnessForBackend,
@@ -25,8 +25,8 @@ import './codex/backend.js';
 import { refreshClaudeBackgroundOwnedIds } from './claude/background-jobs.js';
 import { RunManager } from './agent/run-manager.js';
 import { SideQuestionManager } from './agent/side-question.js';
-import { buildSessionReferenceContext } from './agent/session-reference.js';
-import { sessionOriginSummary } from './agent/session-records.js';
+import { transcriptRunCallbacks } from './agent/run-callbacks.js';
+import { setExactSessionMetaLoader } from './agent/session-meta.js';
 import { PromptStore } from './agent/system-prompts.js';
 import { markCapabilitiesStale, warmAllCapabilities } from './agent/capabilities.js';
 import { warmInventories } from './agent/inventory.js';
@@ -44,6 +44,7 @@ import {
   ensureStateDir,
   getPreferences,
   getToken,
+  isPermissionMode,
   initializeConfigRecovery,
   inspectAndRepairConfigLocked,
   loadConfig,
@@ -53,8 +54,6 @@ import {
 } from './config.js';
 import { childProcessEnv } from './process/host-env.js';
 import { guardStdio } from './process/stdio.js';
-import { invalidateSession, readSessionModeInfo } from './claude/store.js';
-import { readPermissionModeAvailability } from './claude/settings.js';
 import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './claude/session-registry.js';
 import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
@@ -82,6 +81,8 @@ import {
 } from './read-model/index.js';
 import { classifyAppend } from './read-model/freshness.js';
 import { getSnapshot } from './read-model/model.js';
+import { createPerfObserver } from './observability/perf.js';
+import { getInteractivePool } from './transcript/interactive-pool.js';
 import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
@@ -231,6 +232,33 @@ const promptStore = new PromptStore();
 // A side question is a second writer for the same session. Both managers get
 // the same instance so RunManager's start/dispatch guard sees it.
 const sideQuestions = new SideQuestionManager();
+// Exact session metadata reads go through the interactive worker metadata job
+// (summary-only parse, no items); the main thread never parses a transcript.
+setExactSessionMetaLoader(async (sessionId) => {
+  const state = getSessionState(sessionId);
+  const file = transcripts.transcriptFile?.(sessionId) ?? null;
+  const backend = state.backend ?? backendOfSession(sessionId) ?? 'claude-code';
+  if (!file) {
+    return { listed: false, cwd: state.projectPath ?? null, modeInfo: null, goal: undefined };
+  }
+  try {
+    const meta = await getInteractivePool().meta({ sessionId, file, backend });
+    if (!meta) return null;
+    const summary = meta.summary;
+    return {
+      listed: false,
+      cwd: summary.projectPath ?? state.projectPath ?? null,
+      modeInfo: {
+        mode: isPermissionMode(summary.permissionMode) ? summary.permissionMode : null,
+        planBaseMode: summary.planBaseMode ?? null,
+        bypassAvailable: summary.bypassAvailable === true,
+      },
+      goal: summary.goal === undefined ? null : summary.goal,
+    };
+  } catch {
+    return null;
+  }
+});
 const runManager = new RunManager(
   {
     broadcast: (message: ServerMsg) => hub?.broadcast(message),
@@ -260,7 +288,7 @@ const runManager = new RunManager(
         console.error('[unread] 标记失败', error);
       }
     },
-    readGoal: (sessionId: string) => transcripts.readGoal(sessionId),
+    ...transcriptRunCallbacks(getInteractivePool()),
     readGoalTranscript: (sessionId) => transcripts.readGoalTranscript?.(sessionId),
     readGoalSummary: (sessionId) => {
       const session = getSnapshot().sessions.get(sessionId);
@@ -276,48 +304,10 @@ const runManager = new RunManager(
         return null;
       }
     },
-    readSessionModeInfo: (sessionId: string) => readSessionModeInfo(sessionId),
-    readModeAvailability: (cwd: string, backend?: AgentBackend) =>
-      // Claude settings only speak for Claude Code; another runtime has no
-      // project-level switch that could disable a mode.
-      backend && backend !== 'claude-code'
-        ? { autoDisabled: false, bypassDisabled: false }
-        : readPermissionModeAvailability(cwd),
-    readSessionCwd: (sessionId: string) =>
-      transcripts.getSession(sessionId)?.summary.projectPath ?? getSessionState(sessionId).projectPath ?? null,
-    // Whether the runtime has anything a resume can find. The composite source
-    // checks the recorded backend's files, not just the presence of an id.
-    hasRuntimeSession: (sessionId: string) => transcripts.hasSession(sessionId),
-    // A prompt that names other conversations gets a bounded snapshot of each
-    // one through the SDK's UserPromptSubmit hook; the user's text stays as typed.
-    // A run-created session whose transcript is not listed yet still resolves
-    // from its origin record, matching what the sidebar shows.
-    referenceContext: async (text, sessionId) =>
-      buildSessionReferenceContext(text, sessionId, (id) => {
-        const detail = transcripts.getSession(id);
-        if (detail) return detail;
-        const state = getSessionState(id);
-        const summary = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
-        return summary ? { summary, items: [], turns: [] } : null;
-      }),
-    // Edit-and-resend: the CLI exit stamp must be on disk before the session
-    // is released. Drop the parser copy so this read sees the new branch.
-    verifyEditCheckpoint: (sessionId, turnUuid) => {
-      invalidateSession(sessionId);
-      const detail = transcripts.getSession(sessionId);
-      return detail?.items.some((item) => item.kind === 'user' && item.id === turnUuid) ?? false;
-    },
     readSessionEffort: (sessionId: string) => {
       const state = getSessionState(sessionId);
       return state.preferredEffort !== undefined ? state.preferredEffort : state.effort;
     },
-    // A session's backend is fixed when it is created. An existing session
-    // keeps the one Hermit recorded or its transcript proves; a draft takes
-    // what the client picked and falls back to Claude Code.
-    resolveBackend: (sessionId, requested) =>
-      (sessionId ? (getSessionState(sessionId).backend ?? backendOfSession(sessionId)) : null) ??
-      requested ??
-      'claude-code',
     onSessionBackend: (sessionId, backend) => {
       if (getSessionState(sessionId).backend === backend) return;
       void setSessionBackend(sessionId, backend).catch((error) => {
@@ -401,7 +391,9 @@ const runManager = new RunManager(
   startRunFor,
   promptStore,
 );
-hub = new Hub(runManager, transcripts, promptStore, sideQuestions);
+hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
+const terminal = new TerminalGateway();
+const perfObserver = process.env.HERMIT_PERF_OBSERVE === '1' ? createPerfObserver({ runManager, hub, terminal }) : null;
 /**
  * External turns are tracked from the transcript and the CLI registry, not
  * from Hermit's event stream. It only starts after the hub exists, because a
@@ -440,7 +432,6 @@ onDevicesChanged(() => {
   }, 150);
   devicesBroadcastTimer.unref();
 });
-const terminal = new TerminalGateway();
 
 /**
  * Revoke everything the **owner** key authorized. Order matters: the token is
@@ -572,6 +563,8 @@ app.use(
     rotateAccessToken,
     revokeDevice,
     refreshPublicMode: () => refreshPublicMode(PORT),
+    interactivePool: getInteractivePool(),
+    ...(perfObserver ? { perfSnapshot: () => perfObserver.snapshot() } : {}),
   }),
 );
 
@@ -1274,6 +1267,11 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   }
 
   await Promise.allSettled([abort, terminalClose, readModelClose, costsClose]);
+  try {
+    runManager.shutdown();
+  } catch {
+    /* ignore */
+  }
   // Every run has settled (aborted) by now; close the resident Codex
   // connections before the process sweep, so a crash-looking exit is not
   // mistaken for an unexpected one.
@@ -1365,6 +1363,10 @@ server.listen(PORT, HOST, () => {
       void inspectConfigFromWatch();
     },
   });
+
+  // Keep one interactive worker warm so the first session detail read does not
+  // pay the isolate startup (transpile + parser module graph) on the UI path.
+  getInteractivePool().prewarm(1);
 
   // The ledger catches up in the background too, but only after the read
   // model's first pass and its parked workers are gone: both indexers running

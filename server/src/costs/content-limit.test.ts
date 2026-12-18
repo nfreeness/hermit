@@ -14,7 +14,9 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-cost-content-limit-')
 process.env.HOME = path.join(root, 'home');
 process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
-process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '16';
+// 24MB keeps headroom for the worker's module compilation under parallel test
+// load; the 60k-row transcript still exceeds the limit and is skipped.
+process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '24';
 process.env.HERMIT_COST_WATCHDOG_MS = '100';
 const projectsDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-cost-limit');
 fs.mkdirSync(projectsDir, { recursive: true });

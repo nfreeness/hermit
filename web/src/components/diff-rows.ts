@@ -1,4 +1,6 @@
 import type { TurnDiffHunk } from '@hermit/protocol';
+import { DIFF_PARSE_CHARS, DIFF_PARSE_ENTRIES, DIFF_PARSE_MAX_CHARS } from '../state/memoryBudget';
+import { WeightedCache } from '../utils/weightedCache';
 
 /** One numbered line of a unified diff. */
 interface DiffLine {
@@ -28,8 +30,19 @@ function drawn(text: string): string {
   return text.endsWith('\r') ? text.slice(0, -1) : text;
 }
 
+/**
+ * Row arrays are derived from an item's immutable hunks. Keying by the array
+ * reference means an unchanged item version hits across remounts and
+ * re-renders, while a new item version (a new array) misses once; the WeakMap
+ * lets old versions be collected with their item.
+ */
+const rowsByHunks = new WeakMap<readonly TurnDiffHunk[], DiffRow[]>();
+const splitByRows = new WeakMap<readonly DiffRow[], SplitRow[]>();
+
 /** Unified hunks with both line-number columns; hunks are separated by a gap. */
 export function diffRows(hunks: TurnDiffHunk[]): DiffRow[] {
+  const cached = rowsByHunks.get(hunks);
+  if (cached) return cached;
   const rows: DiffRow[] = [];
   for (const hunk of hunks) {
     if (rows.length > 0) rows.push({ kind: 'gap' });
@@ -51,6 +64,7 @@ export function diffRows(hunks: TurnDiffHunk[]): DiffRow[] {
       }
     }
   }
+  rowsByHunks.set(hunks, rows);
   return rows;
 }
 
@@ -60,6 +74,8 @@ export function diffRows(hunks: TurnDiffHunk[]): DiffRow[] {
  * sides. The shorter run leaves empty cells on its side.
  */
 export function splitRows(rows: DiffRow[]): SplitRow[] {
+  const cached = splitByRows.get(rows);
+  if (cached) return cached;
   const paired: SplitRow[] = [];
   let deleted: SplitCell[] = [];
   let added: SplitCell[] = [];
@@ -89,6 +105,7 @@ export function splitRows(rows: DiffRow[]): SplitRow[] {
     }
   }
   flush();
+  splitByRows.set(rows, paired);
   return paired;
 }
 
@@ -98,7 +115,14 @@ const HUNK_HEADER = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/;
  * Read the hunks of a raw `git diff` for one file. File headers and a
  * truncation marker are skipped; the parser stops at the last complete hunk.
  */
+const patchCache = new WeightedCache<TurnDiffHunk[]>({
+  entries: DIFF_PARSE_ENTRIES,
+  weight: DIFF_PARSE_CHARS,
+});
+
 export function parsePatch(diff: string): TurnDiffHunk[] {
+  const cached = patchCache.get(diff);
+  if (cached) return cached;
   const hunks: TurnDiffHunk[] = [];
   let hunk: TurnDiffHunk | null = null;
   let oldLeft = 0;
@@ -135,6 +159,7 @@ export function parsePatch(diff: string): TurnDiffHunk[] {
     };
     hunks.push(hunk);
   }
+  if (diff.length <= DIFF_PARSE_MAX_CHARS) patchCache.set(diff, hunks, diff.length);
   return hunks;
 }
 
@@ -154,4 +179,9 @@ export function patchStats(hunks: TurnDiffHunk[]): { additions: number; deletion
     }
   }
   return { additions, deletions };
+}
+
+/** Patch parse cache counters for tests and diagnostics. */
+export function diffCacheStats() {
+  return patchCache.stats();
 }

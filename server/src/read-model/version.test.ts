@@ -34,6 +34,10 @@ await import('../claude/backend.js');
 await import('../codex/backend.js');
 const { getSnapshot } = await import('./model.js');
 const { READ_MODEL_FILE, buildPersisted, savePersisted } = await import('./persist.js');
+const { READ_MODEL_DB_FILE } = await import('./store.js');
+const removeStoreFiles = () => {
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
+};
 
 test.after(async () => {
   await shutdownReadModel();
@@ -212,6 +216,7 @@ async function freshCorpus(): Promise<void> {
   await shutdownReadModel();
   __resetReadModelForTests();
   fs.rmSync(READ_MODEL_FILE, { force: true });
+  removeStoreFiles();
   fs.rmSync(projectsDir, { recursive: true, force: true });
   fs.mkdirSync(projectsDir, { recursive: true });
   fs.rmSync(process.env.CODEX_HOME as string, { recursive: true, force: true });

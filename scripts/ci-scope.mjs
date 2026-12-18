@@ -90,6 +90,7 @@ function flags({
       run_server_tests: true,
       run_web_build: true,
       run_e2e: true,
+      run_perf: true,
     };
   }
 
@@ -117,6 +118,9 @@ function flags({
     run_server_tests: !docsOnly && (server || runtime),
     run_web_build: !docsOnly && (web || runtime),
     run_e2e: !docsOnly && (web || runtime),
+    // 观察构建与账本覆盖服务端指标，纯 server 改动也要跑；渲染器仍在
+    // run_web_build 为真时执行（见 .github/workflows/ci.yml）。
+    run_perf: !docsOnly && (web || server || runtime),
   };
 }
 

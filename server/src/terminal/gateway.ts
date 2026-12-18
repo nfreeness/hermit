@@ -13,18 +13,58 @@ import {
   touchConnection,
   type ConnectionRecord,
 } from '../state/connections.js';
-import { TerminalManager, type TerminalOwner, type TrackedTerminal } from './manager.js';
-import { parseTermClientMessage } from '../ws/parse-client-message.js';
+import { TerminalManager, type TerminalManagerStats, type TerminalOwner, type TrackedTerminal } from './manager.js';
+import { DEFAULT_TERMINAL_OUTBOUND_LIMITS, OutboundQueue, type OutboundLimits } from './outbound-queue.js';
+import { parseTermClientMessage, WS_MAX_PAYLOAD_BYTES } from '../ws/parse-client-message.js';
 
 const HEARTBEAT_MS = 25_000;
 const CLIENT_TIMEOUT_MS = 70_000;
 const ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const MAX_INPUT = 64 * 1024;
 
+function positiveEnv(name: string, fallback: number): number {
+  const value = Number(process.env[name]);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : fallback;
+}
+
+function defaultOutboundLimits(): OutboundLimits {
+  const highWaterBytes = positiveEnv('HERMIT_TERM_QUEUE_HIGH_BYTES', DEFAULT_TERMINAL_OUTBOUND_LIMITS.highWaterBytes);
+  const lowWaterBytes = Math.min(
+    highWaterBytes,
+    positiveEnv('HERMIT_TERM_QUEUE_LOW_BYTES', DEFAULT_TERMINAL_OUTBOUND_LIMITS.lowWaterBytes),
+  );
+  const hardLimitBytes = Math.max(
+    highWaterBytes,
+    positiveEnv('HERMIT_TERM_QUEUE_HARD_BYTES', DEFAULT_TERMINAL_OUTBOUND_LIMITS.hardLimitBytes),
+  );
+  return { highWaterBytes, lowWaterBytes, hardLimitBytes };
+}
+
 interface ClientState {
   lastSeen: number;
   record: ConnectionRecord;
   owner: TerminalOwner;
+  outbound: OutboundQueue;
+}
+
+export interface TerminalGatewayStats {
+  clients: number;
+  attached: number;
+  pausedTerminals: number;
+  hardDisconnects: number;
+  pauses: number;
+  resumes: number;
+  sendErrors: number;
+  outbound: {
+    queuedBytes: number;
+    queuedFrames: number;
+    maxQueuedBytes: number;
+    maxQueuedFrames: number;
+    highWaterBytes: number;
+    lowWaterBytes: number;
+    hardLimitBytes: number;
+  };
+  manager: TerminalManagerStats;
 }
 
 interface ViewTimer {
@@ -38,7 +78,7 @@ function ownerKey(owner: TerminalOwner): string {
 }
 
 export class TerminalGateway {
-  private wss = new WebSocketServer({ noServer: true });
+  private wss: WebSocketServer;
   private clients = new Map<WebSocket, ClientState>();
   private attached = new Map<WebSocket, Set<string>>();
   private manager: TerminalManager;
@@ -47,9 +87,20 @@ export class TerminalGateway {
   /** One timer per window, armed when its last socket goes away. */
   private viewTimers = new Map<string, ViewTimer>();
   private ownerGraceMs: number;
+  private readonly outboundLimits: OutboundLimits;
+  /** Terminal id -> connections whose queue is above the high-water mark. */
+  private terminalPauses = new Map<string, Set<WebSocket>>();
+  private counters = { hardDisconnects: 0, pauses: 0, resumes: 0, sendErrors: 0 };
 
-  constructor(options: { ownerGraceMs?: number } = {}) {
+  constructor(
+    options: {
+      ownerGraceMs?: number;
+      outboundLimits?: Partial<OutboundLimits>;
+    } = {},
+  ) {
     this.ownerGraceMs = options.ownerGraceMs ?? TERMINAL_OWNER_GRACE_MS;
+    this.outboundLimits = { ...defaultOutboundLimits(), ...options.outboundLimits };
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
     this.manager = new TerminalManager({
       onData: (terminalId, data) => this.broadcastData(terminalId, data),
       onExit: (terminalId, exitCode, signal, owner) => {
@@ -111,6 +162,59 @@ export class TerminalGateway {
     return this.manager.processes();
   }
 
+  stats(): TerminalGatewayStats {
+    let queuedBytes = 0;
+    let queuedFrames = 0;
+    let maxQueuedBytes = 0;
+    let maxQueuedFrames = 0;
+    for (const state of this.clients.values()) {
+      const stats = state.outbound.stats();
+      queuedBytes += stats.queuedBytes;
+      queuedFrames += stats.queuedFrames;
+      maxQueuedBytes = Math.max(maxQueuedBytes, stats.queuedBytes);
+      maxQueuedFrames = Math.max(maxQueuedFrames, stats.queuedFrames);
+    }
+    return {
+      clients: this.clients.size,
+      attached: [...this.attached.values()].reduce((sum, ids) => sum + ids.size, 0),
+      pausedTerminals: this.terminalPauses.size,
+      hardDisconnects: this.counters.hardDisconnects,
+      pauses: this.counters.pauses,
+      resumes: this.counters.resumes,
+      sendErrors: this.counters.sendErrors,
+      outbound: {
+        queuedBytes,
+        queuedFrames,
+        maxQueuedBytes,
+        maxQueuedFrames,
+        ...this.outboundLimits,
+      },
+      manager: this.manager.stats(),
+    };
+  }
+
+  private pauseTerminalForClient(ws: WebSocket, terminalId: string): void {
+    let owners = this.terminalPauses.get(terminalId);
+    if (!owners) {
+      owners = new Set();
+      this.terminalPauses.set(terminalId, owners);
+    }
+    if (owners.has(ws)) return;
+    owners.add(ws);
+    this.counters.pauses += 1;
+    if (owners.size === 1) this.manager.pauseOutput(terminalId);
+  }
+
+  private resumeTerminalForClient(ws: WebSocket, terminalId: string): void {
+    const owners = this.terminalPauses.get(terminalId);
+    if (!owners || !owners.delete(ws)) return;
+    this.counters.resumes += 1;
+    if (owners.size === 0) {
+      this.terminalPauses.delete(terminalId);
+      this.manager.resumeOutput(terminalId);
+    }
+  }
+
   async close(): Promise<void> {
     this.closing = true;
     clearInterval(this.heartbeat);
@@ -130,26 +234,20 @@ export class TerminalGateway {
   }
 
   private send(ws: WebSocket, message: TermServerMsg): void {
-    if (ws.readyState !== WebSocket.OPEN) return;
-    try {
-      ws.send(JSON.stringify(message));
-    } catch {
-      /* ignore */
-    }
+    const state = this.clients.get(ws);
+    if (!state) return;
+    state.outbound.enqueue(JSON.stringify(message));
   }
 
   /** Terminal events belong to one window; another window never sees them. */
   private sendToView(owner: TerminalOwner, message: TermServerMsg): void {
     const key = ownerKey(owner);
     const payload = JSON.stringify(message);
-    for (const [client, state] of this.clients) {
+    const terminalId =
+      'terminalId' in message && typeof message.terminalId === 'string' ? message.terminalId : undefined;
+    for (const state of this.clients.values()) {
       if (ownerKey(state.owner) !== key) continue;
-      if (client.readyState !== WebSocket.OPEN) continue;
-      try {
-        client.send(payload);
-      } catch {
-        /* ignore */
-      }
+      state.outbound.enqueue(payload, terminalId);
     }
   }
 
@@ -219,12 +317,9 @@ export class TerminalGateway {
     const payload = JSON.stringify({ type: 'terminal_data', terminalId, data } satisfies TermServerMsg);
     for (const [client, ids] of this.attached) {
       if (!ids.has(terminalId)) continue;
-      if (client.readyState !== WebSocket.OPEN) continue;
-      try {
-        client.send(payload);
-      } catch {
-        /* ignore */
-      }
+      const state = this.clients.get(client);
+      if (!state) continue;
+      state.outbound.enqueue(payload, terminalId);
     }
   }
 
@@ -238,7 +333,39 @@ export class TerminalGateway {
       close: () => ws.close(1013, 'too many connections'),
     });
     const owner = this.viewOf(req, record);
-    this.clients.set(ws, { lastSeen: Date.now(), record, owner });
+    const outbound = new OutboundQueue(
+      {
+        isOpen: () => ws.readyState === WebSocket.OPEN,
+        send: (payload, callback) => {
+          try {
+            ws.send(payload, (error) => callback(error ?? undefined));
+          } catch (error) {
+            callback(error instanceof Error ? error : new Error(String(error)));
+          }
+        },
+        closeSlow: () => {
+          this.dropClient(ws);
+          try {
+            ws.close(1013, 'terminal slow consumer');
+          } catch {
+            /* ignore */
+          }
+        },
+      },
+      this.outboundLimits,
+      {
+        onPause: (terminalId) => this.pauseTerminalForClient(ws, terminalId),
+        onResume: (terminalId) => this.resumeTerminalForClient(ws, terminalId),
+        onHardLimit: () => {
+          this.counters.hardDisconnects += 1;
+        },
+        onSendError: () => {
+          this.counters.sendErrors += 1;
+          this.dropClient(ws);
+        },
+      },
+    );
+    this.clients.set(ws, { lastSeen: Date.now(), record, owner, outbound });
     this.attached.set(ws, new Set());
     // A refresh reconnects with the same view id; its shells must survive.
     this.cancelViewTermination(owner);
@@ -269,6 +396,7 @@ export class TerminalGateway {
     const state = this.clients.get(ws);
     // close and error can both fire; only the first one owns the teardown.
     if (!state) return;
+    state.outbound.close();
     this.attached.delete(ws);
     this.clients.delete(ws);
     closeConnection(state.record);

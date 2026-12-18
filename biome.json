@@ -6,7 +6,17 @@
     "useIgnoreFile": true
   },
   "files": {
-    "includes": ["**", "!**/*.css", "!**/*.html", "!**/*.md", "!**/*.yml", "!**/*.yaml", "!app/**"]
+    "includes": [
+      "**",
+      "!**/*.css",
+      "!**/*.html",
+      "!**/*.md",
+      "!**/*.yml",
+      "!**/*.yaml",
+      "!app/**",
+      "!packages/export/src/generated/**",
+      "!tests/perf/perf-baseline-*.json"
+    ]
   },
   "formatter": {
     "enabled": true,

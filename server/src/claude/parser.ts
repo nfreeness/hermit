@@ -11,6 +11,7 @@ import {
   type Stats,
 } from 'node:fs';
 import path from 'node:path';
+import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { weighValue } from '@hermit/protocol/weigh';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
 import { isGoalClearCommand } from '../agent/goal-control.js';
@@ -51,10 +52,12 @@ import {
   STREAM_THRESHOLD_BYTES,
   TranscriptChangedError,
   noteSkippedLongLines,
+  parseValidTranscriptRow,
   preservesSnapshotPrefix,
   sameFdSnapshot,
   snapshotFd,
   streamFdLinesSync,
+  streamFdLinesAsync,
   type FdSnapshot,
 } from '../transcript/read.js';
 
@@ -94,6 +97,8 @@ interface ParsedSession {
 
 interface CacheEntry<T> {
   key: string;
+  /** File this view belongs to; mirrors the transcript entry's lifetime. */
+  file?: string;
   value: T;
   /** Parsed-object bytes, for the caches that share the transcript budget. */
   weight?: number;
@@ -101,12 +106,13 @@ interface CacheEntry<T> {
 
 const detailCache = new Map<string, CacheEntry<ParsedSession>>();
 const summaryCache = new Map<string, CacheEntry<{ summary: SessionSummary; substantive: boolean; pulse: TurnPulse }>>();
-const DETAIL_CACHE_LIMIT = 8;
-const SUMMARY_CACHE_LIMIT = 400;
+// Main-thread caches are zero by default: the interactive worker pool owns the
+// detail cache budget and configures each worker with its share explicitly.
+let DETAIL_CACHE_LIMIT = 0;
+let SUMMARY_CACHE_LIMIT = 0;
 
 import {
   activityForBlock,
-  canonicalModel,
   contentToText,
   contextFromRow,
   contextFromUsage,
@@ -120,8 +126,6 @@ import {
   truncate,
   type UsageLike,
 } from './parser-context.js';
-
-export { canonicalModel };
 
 // The patterns are anchored to the start of the result: a `cat` of another
 // transcript, or any output that happens to contain this boilerplate, must not
@@ -2448,6 +2452,8 @@ interface TranscriptCacheEntry {
    */
   weight: number;
   mtimeMs: number;
+  /** Recency stamp shared with the compact cache for LRU eviction. */
+  usedAt: number;
   /** Byte position just past the last consumed newline. */
   offset: number;
   /** Whether `offset` sits on a line boundary, so appending can resume there. */
@@ -2459,29 +2465,286 @@ interface TranscriptCacheEntry {
   graph: ViewGraph;
   /** The resolved view the cached items were built with. */
   view: ResolvedView;
+  /** Sparse valid-line checkpoints recorded while scanning. */
+  checkpoints: LineCheckpoint[];
+}
+
+interface LineCheckpoint {
+  line: number;
+  offset: number;
+}
+
+interface CompactItemRef {
+  id: string;
+  kind: Item['kind'];
+  line: number;
+  turnId: string | null;
+  /** Assistant API message id (also on a question carved out of that message), kept for live-gap identity alignment. */
+  messageId?: string;
+  /** AskUserQuestion tool-use id, kept for live-gap identity alignment. */
+  toolUseId?: string;
+  /** UTF-8 length of JSON.stringify(item), matching sessionPage's itemBytes. */
+  jsonBytes: number;
+  chunk: number;
+  offset: number;
+  length: number;
+}
+
+/**
+ * Over-budget cached form: everything detail/pagination needs to answer from
+ * metadata plus item slices compressed by byte range, without retaining the
+ * full parsed object graph.
+ */
+export interface CompactTranscriptEntry {
+  file: string;
+  id: string;
+  includeSidechain: boolean;
+  size: number;
+  mtimeMs: number;
+  snapshot: FdSnapshot;
+  weight: number;
+  usedAt: number;
+  oversized: boolean;
+  summary: SessionSummary;
+  turns: TurnInfo[];
+  branches: Branch[];
+  pulse: TurnPulse;
+  tasks?: BackgroundTaskInfo[];
+  historyTruncated: boolean;
+  substantive: boolean;
+  goal: GoalState | null;
+  itemRefs: CompactItemRef[];
+  chunks: Buffer[];
+  graph: ViewGraph;
+  view: ResolvedView;
+  toolTurns: Map<string, string>;
+  checkpoints: LineCheckpoint[];
+  /** Incremental/transform facts retained from the parser state. */
+  incremental: {
+    consumedRows: number;
+    offset: number;
+    endsWithNewline: boolean;
+    meta: Partial<ParseState>;
+  };
 }
 
 const transcriptCache = new Map<string, TranscriptCacheEntry>();
-const TRANSCRIPT_CACHE_LIMIT = 8;
+const compactCache = new Map<string, CompactTranscriptEntry>();
+let TRANSCRIPT_CACHE_LIMIT = 0;
 /** Parsed objects only; measured by `weighTranscript`, not by source bytes. */
-const TRANSCRIPT_CACHE_BYTES = 128 * 1024 * 1024;
+let TRANSCRIPT_CACHE_BYTES = 0;
+/** Additional budget reserved for at most one oversized compact entry. */
+let OVERSIZED_COMPACT_BYTES = 0;
+let COMPACT_HARD_MAX_BYTES = 64 * 1024 * 1024;
+const COMPACT_CHUNK_BYTES = 256 * 1024;
 const TAIL_BYTES = 256;
+let cacheClock = 0;
+
+function nextCacheClock(): number {
+  cacheClock += 1;
+  return cacheClock;
+}
+
+/**
+ * Reconfigure the parse cache budget. The interactive worker calls this once
+ * with its share of the shared detail cache budget, so a pool of N workers
+ * never holds N × the main-thread budget. Full and compact entries share the
+ * same byte budget, entry limit and LRU clock.
+ */
+export function configureParserCache(options: {
+  bytes?: number;
+  transcriptEntries?: number;
+  detailEntries?: number;
+  summaryEntries?: number;
+  compactHardMaxBytes?: number;
+  oversizedCompactBytes?: number;
+}): void {
+  if (typeof options.bytes === 'number' && Number.isFinite(options.bytes) && options.bytes >= 0) {
+    TRANSCRIPT_CACHE_BYTES = Math.max(0, Math.trunc(options.bytes));
+  }
+  if (typeof options.transcriptEntries === 'number' && options.transcriptEntries >= 0) {
+    TRANSCRIPT_CACHE_LIMIT = Math.max(0, Math.trunc(options.transcriptEntries));
+  }
+  if (typeof options.detailEntries === 'number' && options.detailEntries >= 0) {
+    DETAIL_CACHE_LIMIT = Math.max(0, Math.trunc(options.detailEntries));
+  }
+  if (typeof options.summaryEntries === 'number' && options.summaryEntries >= 0) {
+    SUMMARY_CACHE_LIMIT = Math.max(0, Math.trunc(options.summaryEntries));
+  }
+  if (typeof options.compactHardMaxBytes === 'number' && options.compactHardMaxBytes >= 0) {
+    COMPACT_HARD_MAX_BYTES = Math.max(0, Math.trunc(options.compactHardMaxBytes));
+  }
+  if (typeof options.oversizedCompactBytes === 'number' && options.oversizedCompactBytes >= 0) {
+    OVERSIZED_COMPACT_BYTES = Math.max(0, Math.trunc(options.oversizedCompactBytes));
+  }
+  trimTranscriptCache();
+}
+
+function compactWeightOf(entry: CompactTranscriptEntry): number {
+  let total = weighValue(entry.summary) + weighValue(entry.turns) + weighValue(entry.branches);
+  total += weighValue(entry.pulse);
+  if (entry.tasks) total += weighValue(entry.tasks);
+  if (entry.goal) total += weighValue(entry.goal);
+  for (const chunk of entry.chunks) total += chunk.length;
+  total += entry.itemRefs.length * 64;
+  for (const ref of entry.itemRefs) total += ref.id.length * 2 + (ref.turnId?.length ?? 0) * 2;
+  total += entry.graph.rows.size * 64 + entry.view.parents.size * 96;
+  total += (entry.graph.checkpoints.length + entry.graph.boundaries.length) * 48;
+  total += entry.checkpoints.length * 24;
+  for (const key of entry.toolTurns.keys()) total += 48 + key.length * 2;
+  total += weighValue(entry.incremental.meta);
+  return total;
+}
+
+function dropDetailForFile(file: string): void {
+  for (const [id, entry] of detailCache) {
+    if (entry.file === file) detailCache.delete(id);
+  }
+}
+
+function dropTranscriptFile(file: string): void {
+  const removed = transcriptCache.get(file);
+  if (removed) {
+    transcriptCache.delete(file);
+    dropDetailForFile(file);
+  }
+}
+
+function dropCompactFile(file: string): void {
+  compactCache.delete(file);
+}
+
+function cacheEntries(): {
+  kind: 'full' | 'compact';
+  file: string;
+  usedAt: number;
+  weight: number;
+  oversized: boolean;
+}[] {
+  const entries: { kind: 'full' | 'compact'; file: string; usedAt: number; weight: number; oversized: boolean }[] = [];
+  for (const [file, entry] of transcriptCache) {
+    entries.push({ kind: 'full', file, usedAt: entry.usedAt, weight: entry.weight, oversized: false });
+  }
+  for (const [file, entry] of compactCache) {
+    entries.push({ kind: 'compact', file, usedAt: entry.usedAt, weight: entry.weight, oversized: entry.oversized });
+  }
+  return entries;
+}
+
+function removeCacheEntry(entry: { kind: 'full' | 'compact'; file: string }): void {
+  if (entry.kind === 'full') dropTranscriptFile(entry.file);
+  else dropCompactFile(entry.file);
+}
 
 function trimTranscriptCache(): void {
-  while (transcriptCache.size > TRANSCRIPT_CACHE_LIMIT) {
-    const first = transcriptCache.keys().next().value;
-    if (first === undefined) break;
-    transcriptCache.delete(first);
+  if (TRANSCRIPT_CACHE_LIMIT === 0 || TRANSCRIPT_CACHE_BYTES === 0) {
+    for (const file of [...transcriptCache.keys()]) dropTranscriptFile(file);
+    compactCache.clear();
+    return;
   }
-  let total = 0;
-  for (const entry of transcriptCache.values()) total += entry.weight;
-  while (total > TRANSCRIPT_CACHE_BYTES && transcriptCache.size > 1) {
-    const first = transcriptCache.keys().next().value;
-    if (first === undefined) break;
-    const removed = transcriptCache.get(first);
-    transcriptCache.delete(first);
-    total -= removed?.weight ?? 0;
+  const limitEvict = (): void => {
+    for (;;) {
+      const all = cacheEntries();
+      if (all.length <= TRANSCRIPT_CACHE_LIMIT) return;
+      // An oversized compact entry is kept only while another candidate can
+      // go; the total budget below decides if it can stay on its own.
+      const protectedEntry = all.find((entry) => entry.kind === 'compact' && entry.oversized);
+      const candidates = all.filter((entry) => entry !== protectedEntry).sort((a, b) => a.usedAt - b.usedAt);
+      if (candidates.length === 0) {
+        if (protectedEntry) removeCacheEntry(protectedEntry);
+        return;
+      }
+      removeCacheEntry(candidates[0]!);
+    }
+  };
+  const budgetEvict = (): void => {
+    for (;;) {
+      const all = cacheEntries();
+      let normalBytes = 0;
+      let oversizedBytes = 0;
+      let oversizedEntry: (typeof all)[number] | undefined;
+      for (const entry of all) {
+        if (entry.kind === 'compact' && entry.oversized) {
+          oversizedBytes += entry.weight;
+          oversizedEntry = entry;
+        } else normalBytes += entry.weight;
+      }
+      const totalCap = TRANSCRIPT_CACHE_BYTES + (oversizedEntry ? OVERSIZED_COMPACT_BYTES : 0);
+      if (normalBytes <= TRANSCRIPT_CACHE_BYTES && normalBytes + oversizedBytes <= totalCap) return;
+      const candidates = all
+        .filter((entry) => !(entry.kind === 'compact' && entry.oversized))
+        .sort((a, b) => a.usedAt - b.usedAt);
+      if (candidates.length > 0) {
+        removeCacheEntry(candidates[0]!);
+        continue;
+      }
+      if (oversizedEntry) removeCacheEntry(oversizedEntry);
+      else return;
+    }
+  };
+  limitEvict();
+  budgetEvict();
+}
+
+/** Drop every cached parse; used when an idle worker releases its memory. */
+export function clearParserCache(): void {
+  transcriptCache.clear();
+  compactCache.clear();
+  summaryCache.clear();
+  detailCache.clear();
+}
+
+/** Aggregate main-thread parser cache weights for the W0 ledger. */
+export function parserCacheStats(): {
+  transcript: { entries: number; bytes: number; limitEntries: number; limitBytes: number };
+  compact: {
+    entries: number;
+    bytes: number;
+    oversized: number;
+    limitEntries: number;
+    hardMaxBytes: number;
+    limitBytes: number;
+    oversizedAllowanceBytes: number;
+  };
+  detail: { entries: number; bytes: number; limitEntries: number };
+  summary: { entries: number; limitEntries: number };
+} {
+  let transcriptBytes = 0;
+  for (const entry of transcriptCache.values()) transcriptBytes += entry.weight;
+  let compactBytes = 0;
+  let oversized = 0;
+  for (const entry of compactCache.values()) {
+    compactBytes += entry.weight;
+    if (entry.oversized) oversized += 1;
   }
+  let detailBytes = 0;
+  for (const entry of detailCache.values()) detailBytes += entry.weight ?? 0;
+  return {
+    transcript: {
+      entries: transcriptCache.size,
+      bytes: transcriptBytes,
+      limitEntries: TRANSCRIPT_CACHE_LIMIT,
+      limitBytes: TRANSCRIPT_CACHE_BYTES,
+    },
+    compact: {
+      entries: compactCache.size,
+      bytes: compactBytes,
+      oversized,
+      limitEntries: TRANSCRIPT_CACHE_LIMIT,
+      hardMaxBytes: COMPACT_HARD_MAX_BYTES,
+      limitBytes: TRANSCRIPT_CACHE_BYTES,
+      oversizedAllowanceBytes: OVERSIZED_COMPACT_BYTES,
+    },
+    detail: {
+      entries: detailCache.size,
+      bytes: detailBytes,
+      limitEntries: DETAIL_CACHE_LIMIT,
+    },
+    summary: {
+      entries: summaryCache.size,
+      limitEntries: SUMMARY_CACHE_LIMIT,
+    },
+  };
 }
 
 /**
@@ -2494,12 +2757,14 @@ export function __transcriptWeightForTests(file: string): number | null {
 }
 
 function rememberParsed(
+  file: string,
   id: string,
   cacheKey: string,
   parsed: ParsedSession,
   collectItems: boolean,
   weight: number,
 ): void {
+  summaryCache.delete(id);
   summaryCache.set(id, {
     key: cacheKey,
     value: { summary: parsed.summary, substantive: parsed.substantive, pulse: parsed.pulse },
@@ -2510,29 +2775,23 @@ function rememberParsed(
     summaryCache.delete(first);
   }
   if (!collectItems) return;
-  // A detail entry holds the same items array the transcript entry does, so
-  // evicting the transcript frees nothing while this still points at it. It
-  // therefore carries the same weight and lives under the same byte budget.
-  detailCache.set(id, { key: cacheKey, value: parsed, weight });
-  let total = 0;
-  for (const entry of detailCache.values()) total += entry.weight ?? 0;
+  // Detail entries are views over transcript entries; evicting the transcript
+  // entry removes its detail view, so the shared bytes are counted once.
+  const transcript = transcriptCache.get(file);
+  if (!transcript || transcript.state.items !== parsed.items) {
+    detailCache.delete(id);
+    return;
+  }
+  detailCache.delete(id);
+  detailCache.set(id, { key: cacheKey, file, value: parsed, weight });
   while (detailCache.size > DETAIL_CACHE_LIMIT) {
     const first = detailCache.keys().next().value;
     if (first === undefined) break;
-    const removed = detailCache.get(first);
     detailCache.delete(first);
-    total -= removed?.weight ?? 0;
-  }
-  while (total > TRANSCRIPT_CACHE_BYTES && detailCache.size > 1) {
-    const first = detailCache.keys().next().value;
-    if (first === undefined) break;
-    const removed = detailCache.get(first);
-    detailCache.delete(first);
-    total -= removed?.weight ?? 0;
   }
 }
 
-function weighTranscript(state: ParseState, view: ResolvedView, graphRows: number): number {
+export function weighTranscript(state: ParseState, view: ResolvedView, graphRows: number): number {
   let total = 0;
   for (const item of state.items) total += weighValue(item);
   for (const turn of state.turns) total += weighValue(turn);
@@ -2544,6 +2803,16 @@ function weighTranscript(state: ParseState, view: ResolvedView, graphRows: numbe
   total += state.assistantMessageIds.size * 48;
   total += state.toolBlocks.size * 64;
   total += state.questionItems.size * 64;
+  // Incremental scan state: seen rows, dedupe state, task records, turn edit
+  // accumulators and the recap history retained alongside items.
+  total += state.seenUuids.size * 40;
+  total += state.internalValues.size * 64;
+  total += state.tasks.size * 192;
+  total += state.taskOutputs.size * 64;
+  total += state.taskResumedAt.size * 64;
+  total += state.taskExpiry.size * 32;
+  total += state.turnChanges.size * 96;
+  total += state.recaps.length * 64;
   return total;
 }
 
@@ -2558,9 +2827,15 @@ function rememberTranscript(
   consumedRows: number,
   endsWithNewline: boolean,
   tailBuffer?: Buffer,
+  checkpoints: LineCheckpoint[] = [],
 ): number {
-  const weight = weighTranscript(state, view, graph.rows.size);
-  transcriptCache.delete(file);
+  const weight = weighTranscript(state, view, graph.rows.size) + checkpoints.length * 24;
+  dropTranscriptFile(file);
+  dropCompactFile(file);
+  if (TRANSCRIPT_CACHE_LIMIT <= 0 || TRANSCRIPT_CACHE_BYTES <= 0 || weight > TRANSCRIPT_CACHE_BYTES) {
+    trimTranscriptCache();
+    return weight;
+  }
   transcriptCache.set(file, {
     file,
     id,
@@ -2568,6 +2843,7 @@ function rememberTranscript(
     size: stat.size,
     weight,
     mtimeMs: stat.mtimeMs,
+    usedAt: nextCacheClock(),
     offset: stat.size,
     endsWithNewline,
     tail: tailBuffer ?? readTail(file, stat.size),
@@ -2575,9 +2851,310 @@ function rememberTranscript(
     consumedRows,
     graph,
     view,
+    checkpoints,
   });
   trimTranscriptCache();
   return weight;
+}
+
+/** Build the over-budget compact index from a freshly parsed session. */
+export function buildCompactEntry(input: {
+  file: string;
+  id: string;
+  includeSidechain: boolean;
+  stat: { size: number; mtimeMs: number };
+  snapshot: FdSnapshot;
+  parsed: ParsedSession;
+  state: ParseState;
+  graph: ViewGraph;
+  view: ResolvedView;
+  checkpoints: LineCheckpoint[];
+  parsedOffset: number;
+  endsWithNewline: boolean;
+  consumedRows: number;
+}): CompactTranscriptEntry {
+  const chunks: Buffer[] = [];
+  const itemRefs: CompactItemRef[] = [];
+  let rawParts: Buffer[] = [];
+  let rawBytes = 0;
+  const sealChunk = (): void => {
+    if (rawParts.length === 0) return;
+    chunks.push(deflateRawSync(Buffer.concat(rawParts)));
+    rawParts = [];
+    rawBytes = 0;
+  };
+  for (let i = 0; i < input.parsed.items.length; i += 1) {
+    const item = input.parsed.items[i]!;
+    const json = JSON.stringify(item);
+    const bytes = Buffer.byteLength(json, 'utf8');
+    if (rawBytes > 0 && rawBytes + bytes > COMPACT_CHUNK_BYTES) sealChunk();
+    const chunk = chunks.length;
+    const offset = rawBytes;
+    const part = Buffer.from(json, 'utf8');
+    rawParts.push(part);
+    rawBytes += bytes;
+    itemRefs.push({
+      id: item.id,
+      kind: item.kind,
+      line: i,
+      turnId: typeof (item as { turnId?: unknown }).turnId === 'string' ? (item as { turnId: string }).turnId : null,
+      ...((item.kind === 'assistant' || item.kind === 'question') && item.messageId
+        ? { messageId: item.messageId }
+        : {}),
+      ...(item.kind === 'question' && item.toolUseId ? { toolUseId: item.toolUseId } : {}),
+      jsonBytes: bytes,
+      chunk,
+      offset,
+      length: bytes,
+    });
+    if (rawBytes >= COMPACT_CHUNK_BYTES) sealChunk();
+  }
+  sealChunk();
+  const toolTurns = new Map<string, string>();
+  for (const item of input.parsed.items) {
+    if (item.kind !== 'assistant' || !item.turnId) continue;
+    for (const block of item.blocks) {
+      if (block.kind === 'tool') toolTurns.set(block.id, item.turnId);
+    }
+  }
+  const stateMeta: Partial<ParseState> = {
+    title: input.state.title,
+    firstUserText: input.state.firstUserText,
+    cwd: input.state.cwd,
+    model: input.state.model,
+    permissionMode: input.state.permissionMode,
+    planBaseMode: input.state.planBaseMode,
+    bypassAvailable: input.state.bypassAvailable,
+    costUsd: input.state.costUsd,
+    createdAt: input.state.createdAt,
+    lastPromptAt: input.state.lastPromptAt,
+    messageCount: input.state.messageCount,
+    hasRealUserContent: input.state.hasRealUserContent,
+    hasAssistantContent: input.state.hasAssistantContent,
+    index: input.state.index,
+    goal: input.state.goal,
+    contextSnapshot: input.state.contextSnapshot,
+    lastUsage: input.state.lastUsage,
+    lastCompact: input.state.lastCompact,
+    pendingCompact: null,
+    pendingCompactSummary: null,
+    recaps: input.state.recaps,
+    plan: input.state.plan,
+    planItem: null,
+    planItemTurnId: input.state.planItemTurnId,
+    pulse: input.state.pulse,
+    lastActivity: input.state.lastActivity,
+    internalValues: input.state.internalValues,
+    turnChanges: input.state.turnChanges,
+    turnOpaque: input.state.turnOpaque,
+    tasks: input.state.tasks,
+  };
+  const entry: CompactTranscriptEntry = {
+    file: input.file,
+    id: input.id,
+    includeSidechain: input.includeSidechain,
+    size: input.stat.size,
+    mtimeMs: input.stat.mtimeMs,
+    snapshot: input.snapshot,
+    weight: 0,
+    usedAt: nextCacheClock(),
+    oversized: false,
+    summary: input.parsed.summary,
+    turns: input.parsed.turns,
+    branches: input.parsed.branches,
+    pulse: input.parsed.pulse,
+    ...(input.parsed.tasks ? { tasks: input.parsed.tasks } : {}),
+    historyTruncated: input.parsed.historyTruncated === true,
+    substantive: input.parsed.substantive,
+    goal: input.parsed.summary.goal ?? null,
+    itemRefs,
+    chunks,
+    graph: input.graph,
+    view: input.view,
+    toolTurns,
+    checkpoints: input.checkpoints,
+    incremental: {
+      consumedRows: input.consumedRows,
+      offset: input.parsedOffset,
+      endsWithNewline: input.endsWithNewline,
+      meta: stateMeta,
+    },
+  };
+  entry.weight = compactWeightOf(entry);
+  return entry;
+}
+
+/** Cache (or refresh) a compact index under the same budget as full entries. */
+function rememberCompact(entry: CompactTranscriptEntry): CompactTranscriptEntry {
+  dropTranscriptFile(entry.file);
+  dropCompactFile(entry.file);
+  const oversized = entry.weight > TRANSCRIPT_CACHE_BYTES;
+  const canStoreOversized =
+    oversized && OVERSIZED_COMPACT_BYTES > 0 && entry.weight <= TRANSCRIPT_CACHE_BYTES + OVERSIZED_COMPACT_BYTES;
+  if (
+    TRANSCRIPT_CACHE_LIMIT <= 0 ||
+    TRANSCRIPT_CACHE_BYTES <= 0 ||
+    entry.weight > COMPACT_HARD_MAX_BYTES ||
+    (oversized && !canStoreOversized)
+  ) {
+    trimTranscriptCache();
+    return entry;
+  }
+  entry.oversized = oversized;
+  if (entry.oversized) {
+    // At most one oversized compact entry may exist; replace any previous one.
+    for (const [file, existing] of compactCache) {
+      if (existing.oversized) compactCache.delete(file);
+    }
+  }
+  entry.usedAt = nextCacheClock();
+  compactCache.set(entry.file, entry);
+  trimTranscriptCache();
+  return entry;
+}
+
+function statSnapshot(file: string): FdSnapshot | null {
+  try {
+    const info = statSync(file, { bigint: true });
+    return {
+      dev: info.dev,
+      ino: info.ino,
+      nlink: info.nlink,
+      size: info.size,
+      mtimeNs: info.mtimeNs,
+      ctimeNs: info.ctimeNs,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function compactSnapshotCurrent(entry: CompactTranscriptEntry): boolean {
+  const current = statSnapshot(entry.file);
+  return current !== null && sameFdSnapshot(entry.snapshot, current);
+}
+
+/** Return a cached compact entry whose snapshot still matches, else drop it. */
+function findCachedCompact(file: string, includeSidechain: boolean): CompactTranscriptEntry | null {
+  const entry = compactCache.get(file);
+  if (!entry) return null;
+  if (entry.includeSidechain !== includeSidechain) return null;
+  if (!compactSnapshotCurrent(entry)) {
+    dropCompactFile(file);
+    return null;
+  }
+  entry.usedAt = nextCacheClock();
+  return entry;
+}
+
+export function __compactEntryForTests(file: string): CompactTranscriptEntry | null {
+  return compactCache.get(file) ?? null;
+}
+
+export function __compactWeightForTests(file: string): number | null {
+  return compactCache.get(file)?.weight ?? null;
+}
+
+export function compactItemCount(entry: CompactTranscriptEntry): number {
+  return entry.itemRefs.length;
+}
+
+export function compactItemRef(entry: CompactTranscriptEntry, index: number): CompactItemRef | null {
+  return entry.itemRefs[index] ?? null;
+}
+
+export function compactIndexOfId(entry: CompactTranscriptEntry, id: string): number {
+  for (let i = 0; i < entry.itemRefs.length; i += 1) {
+    if (entry.itemRefs[i]!.id === id) return i;
+  }
+  return -1;
+}
+
+/**
+ * Materialize item slices by byte range inside a worker. The file snapshot is
+ * verified before inflating; any change throws `TranscriptChangedError` so the
+ * caller retries and rebuilds instead of serving stale items.
+ */
+/**
+ * Materialize compact items while inflating each compressed chunk at most once
+ * for the materializer's lifetime. A detail request/window reuses one
+ * materializer across page trimming and slice materialization.
+ */
+export interface CompactItemMaterializer {
+  itemAt(index: number): Item;
+  range(start?: number, end?: number): Item[];
+  inflatedChunkCount(): number;
+}
+
+export function createCompactItemMaterializer(entry: CompactTranscriptEntry): CompactItemMaterializer {
+  const inflated = new Map<number, Buffer>();
+  let snapshotVerified = false;
+  const verify = (): void => {
+    if (snapshotVerified) return;
+    if (!compactSnapshotCurrent(entry)) {
+      throw new TranscriptChangedError('compact index file snapshot changed');
+    }
+    snapshotVerified = true;
+  };
+  const bufferFor = (chunk: number): Buffer => {
+    let raw = inflated.get(chunk);
+    if (raw) return raw;
+    const compressed = entry.chunks[chunk];
+    if (!compressed) throw new TranscriptChangedError('compact index chunk missing');
+    raw = inflateRawSync(compressed);
+    inflated.set(chunk, raw);
+    return raw;
+  };
+  const itemAt = (index: number): Item => {
+    verify();
+    if (!Number.isInteger(index) || index < 0 || index >= entry.itemRefs.length) {
+      throw new TranscriptChangedError('compact index range invalid');
+    }
+    const ref = entry.itemRefs[index]!;
+    const raw = bufferFor(ref.chunk);
+    if (ref.offset + ref.length > raw.length) {
+      throw new TranscriptChangedError('compact index range invalid');
+    }
+    return JSON.parse(raw.toString('utf8', ref.offset, ref.offset + ref.length)) as Item;
+  };
+  const range = (start = 0, end = entry.itemRefs.length): Item[] => {
+    verify();
+    const from = Math.max(0, Math.min(entry.itemRefs.length, Math.trunc(start)));
+    const to = Math.max(from, Math.min(entry.itemRefs.length, Math.trunc(end)));
+    if (from >= to) return [];
+    const items: Item[] = [];
+    for (let i = from; i < to; i += 1) {
+      const ref = entry.itemRefs[i]!;
+      const raw = bufferFor(ref.chunk);
+      if (ref.offset + ref.length > raw.length) {
+        throw new TranscriptChangedError('compact index range invalid');
+      }
+      items.push(JSON.parse(raw.toString('utf8', ref.offset, ref.offset + ref.length)) as Item);
+    }
+    return items;
+  };
+  return { itemAt, range, inflatedChunkCount: () => inflated.size };
+}
+
+export function materializeCompactItems(entry: CompactTranscriptEntry, start = 0, end = entry.itemRefs.length): Item[] {
+  return createCompactItemMaterializer(entry).range(start, end);
+}
+
+export function materializeCompactAll(entry: CompactTranscriptEntry): ParsedSession {
+  return {
+    summary: entry.summary,
+    items: materializeCompactItems(entry),
+    turns: entry.turns,
+    branches: entry.branches,
+    pulse: entry.pulse,
+    ...(entry.tasks ? { tasks: entry.tasks } : {}),
+    ...(entry.historyTruncated ? { historyTruncated: true } : {}),
+    substantive: entry.substantive,
+  };
+}
+
+function compactAsParsed(entry: CompactTranscriptEntry): ParseResult {
+  return { ...materializeCompactAll(entry), goal: entry.goal };
 }
 
 function readTail(file: string, end: number): Buffer {
@@ -2663,15 +3240,17 @@ function tryIncrementalParse(
   const consumedBytes = Buffer.byteLength(complete, 'utf8');
 
   const rows: RowEntry[] = [];
+  const appendedCheckpoints: LineCheckpoint[] = [];
   let line = cached.consumedRows;
+  let bytePos = cached.offset;
   for (const rawLine of complete.split('\n')) {
-    if (!rawLine.trim()) continue;
-    try {
-      rows.push({ row: JSON.parse(rawLine) as Record<string, unknown>, line });
-      line += 1;
-    } catch {
-      // A half-written line stays for the next append.
-    }
+    const lineStart = bytePos;
+    bytePos += Buffer.byteLength(rawLine, 'utf8') + 1;
+    const row = parseValidTranscriptRow(rawLine);
+    if (!row) continue;
+    if (line % 64 === 0) appendedCheckpoints.push({ line, offset: lineStart });
+    rows.push({ row, line });
+    line += 1;
   }
   if (rows.length === 0) return null;
   // A compaction can rewrite branch semantics (and its seam walks backwards
@@ -2727,6 +3306,14 @@ function tryIncrementalParse(
   const questionItemsBefore = state.questionItems.size;
   const parentsBefore = cached.view.parents.size;
   const graphRowsBefore = cached.graph.rows.size;
+  const seenBefore = state.seenUuids.size;
+  const internalBefore = state.internalValues.size;
+  const tasksBefore = state.tasks.size;
+  const taskOutputsBefore = state.taskOutputs.size;
+  const taskResumedBefore = state.taskResumedAt.size;
+  const taskExpiryBefore = state.taskExpiry.size;
+  const turnChangesBefore = state.turnChanges.size;
+  const recapsBefore = state.recaps.length;
   const addedItems: Item[] = [];
   const addedTurns: TurnInfo[] = [];
   const pending = new Map<object, number>();
@@ -2739,7 +3326,7 @@ function tryIncrementalParse(
     for (let i = turnsBefore; i < state.turns.length; i += 1) addedTurns.push(state.turns[i]);
     parsed = finishParse(state, stat, file, id, view);
   } catch {
-    transcriptCache.delete(file);
+    dropTranscriptFile(file);
     return null;
   } finally {
     state.pendingWeights = null;
@@ -2774,22 +3361,39 @@ function tryIncrementalParse(
   weight += (state.assistantMessageIds.size - messageIdsBefore) * 48;
   weight += (state.toolBlocks.size - toolBlocksBefore) * 64;
   weight += (state.questionItems.size - questionItemsBefore) * 64;
+  weight += (state.seenUuids.size - seenBefore) * 40;
+  weight += (state.internalValues.size - internalBefore) * 64;
+  weight += (state.tasks.size - tasksBefore) * 192;
+  weight += (state.taskOutputs.size - taskOutputsBefore) * 64;
+  weight += (state.taskResumedAt.size - taskResumedBefore) * 64;
+  weight += (state.taskExpiry.size - taskExpiryBefore) * 32;
+  weight += (state.turnChanges.size - turnChangesBefore) * 96;
+  weight += (state.recaps.length - recapsBefore) * 64;
+  const checkpoints = cached.checkpoints.concat(appendedCheckpoints);
+  weight += appendedCheckpoints.length * 24;
 
   const nextOffset = cached.offset + consumedBytes;
-  transcriptCache.delete(file);
-  transcriptCache.set(file, {
-    ...cached,
-    size: stat.size,
-    weight,
-    mtimeMs: stat.mtimeMs,
-    offset: nextOffset,
-    endsWithNewline: true,
-    tail: readTail(file, nextOffset),
-    state,
-    consumedRows: line,
-    graph,
-    view,
-  });
+  dropTranscriptFile(file);
+  // Only keep the incrementally updated full entry when it still fits the
+  // budget; an over-budget transcript falls back to a fresh compact rebuild.
+  if (TRANSCRIPT_CACHE_LIMIT > 0 && TRANSCRIPT_CACHE_BYTES > 0 && weight <= TRANSCRIPT_CACHE_BYTES) {
+    dropCompactFile(file);
+    transcriptCache.set(file, {
+      ...cached,
+      size: stat.size,
+      weight,
+      mtimeMs: stat.mtimeMs,
+      usedAt: nextCacheClock(),
+      offset: nextOffset,
+      endsWithNewline: true,
+      tail: readTail(file, nextOffset),
+      state,
+      consumedRows: line,
+      graph,
+      view,
+      checkpoints,
+    });
+  }
   trimTranscriptCache();
   return { parsed, weight };
 }
@@ -2813,6 +3417,8 @@ function parseSessionFileOnce(file: string, id: string, collectItems: boolean, i
   if (collectItems && detail && detail.key === cacheKey) {
     detailCache.delete(id);
     detailCache.set(id, detail);
+    const transcript = transcriptCache.get(file);
+    if (transcript) transcript.usedAt = nextCacheClock();
     return { ...detail.value, goal: detail.value.summary.goal ?? null };
   }
   const summaryCached = summaryCache.get(id);
@@ -2830,13 +3436,28 @@ function parseSessionFileOnce(file: string, id: string, collectItems: boolean, i
       substantive: cached.substantive,
     };
   }
+  const compact = findCachedCompact(file, includeSidechain);
+  if (compact) {
+    if (!collectItems) {
+      return {
+        summary: compact.summary,
+        items: [],
+        turns: [],
+        branches: [],
+        pulse: compact.pulse,
+        goal: compact.goal,
+        substantive: compact.substantive,
+      };
+    }
+    return compactAsParsed(compact);
+  }
 
   // The transcript was read before and the file only grew: consume the new
   // rows instead of re-parsing (and re-sending) the whole conversation.
   if (collectItems) {
     const incremental = tryIncrementalParse(file, id, stat, includeSidechain);
     if (incremental) {
-      rememberParsed(id, cacheKey, incremental.parsed, true, incremental.weight);
+      rememberParsed(file, id, cacheKey, incremental.parsed, true, incremental.weight);
       return { ...incremental.parsed, goal: incremental.parsed.summary.goal ?? null };
     }
   }
@@ -2844,8 +3465,324 @@ function parseSessionFileOnce(file: string, id: string, collectItems: boolean, i
   const { parsed, weight } = parseFresh(file, id, stat, collectItems, includeSidechain, true, 'appended-line', {
     prefixSnapshot: true,
   });
-  rememberParsed(id, cacheKey, parsed, collectItems, weight);
+  rememberParsed(file, id, cacheKey, parsed, collectItems, weight);
   return { ...parsed, goal: parsed.summary.goal ?? null };
+}
+
+/** Thrown when an interactive parse observes cancellation at a quota boundary. */
+export class CooperativeParseCanceledError extends Error {
+  constructor(message = 'parse canceled') {
+    super(message);
+    this.name = 'CooperativeParseCanceledError';
+  }
+}
+
+export interface CooperativeParseControl {
+  /** Return true when the job was superseded/canceled; checked at chunk boundaries. */
+  isCanceled?: () => boolean;
+  /** Custom yield between chunks (default setImmediate in the worker). */
+  yieldNow?: () => Promise<void>;
+  /** Bytes read per chunk before yielding. */
+  chunkBytes?: number;
+  /** Called with parse progress for accounting/diagnostics. */
+  onProgress?: (bytesRead: number) => void;
+}
+
+function throwIfCanceled(control: CooperativeParseControl | undefined): void {
+  if (control?.isCanceled?.()) throw new CooperativeParseCanceledError();
+}
+
+export type CooperativeDetailResult =
+  | { kind: 'full'; parsed: ParseResult; weight: number }
+  | { kind: 'compact'; compact: CompactTranscriptEntry };
+
+/**
+ * Cooperative async counterpart of {@link parseSessionFile}: uses the same
+ * caches and incremental rules, but a cold read streams both passes in bounded
+ * chunks and yields to the event loop between chunks, honoring cancellation at
+ * each boundary. Detail jobs use `loadCooperativeDetail` so an over-budget
+ * transcript can stay as a compact index without materializing every item.
+ */
+export async function parseSessionFileCooperative(
+  file: string,
+  id: string,
+  collectItems = true,
+  includeSidechain = false,
+  control: CooperativeParseControl = {},
+): Promise<ParseResult> {
+  throwIfCanceled(control);
+  try {
+    const result = await loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+    if (result.kind === 'full') return result.parsed;
+    throwIfCanceled(control);
+    return compactAsParsed(result.compact);
+  } catch (error) {
+    if (!(error instanceof TranscriptChangedError)) throw error;
+    throwIfCanceled(control);
+    const result = await loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+    if (result.kind === 'full') return result.parsed;
+    return compactAsParsed(result.compact);
+  }
+}
+
+/**
+ * Load a detail source: either a cached/fresh full parse or a compact index.
+ * Compact indexes are verified against the file snapshot on every load; a
+ * mismatch drops the entry and rebuilds from the file in the worker.
+ */
+export async function loadCooperativeDetail(
+  file: string,
+  id: string,
+  includeSidechain = false,
+  control: CooperativeParseControl = {},
+  collectItems = true,
+): Promise<CooperativeDetailResult> {
+  throwIfCanceled(control);
+  try {
+    return await loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+  } catch (error) {
+    if (!(error instanceof TranscriptChangedError)) throw error;
+    throwIfCanceled(control);
+    return loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+  }
+}
+
+async function loadCooperativeDetailOnce(
+  file: string,
+  id: string,
+  collectItems: boolean,
+  includeSidechain: boolean,
+  control: CooperativeParseControl,
+): Promise<CooperativeDetailResult> {
+  const stat = statSync(file);
+  const cacheKey = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
+  if (!collectItems) {
+    const compact = findCachedCompact(file, includeSidechain);
+    if (compact) {
+      return {
+        kind: 'full',
+        weight: compact.weight,
+        parsed: {
+          summary: compact.summary,
+          items: [],
+          turns: [],
+          branches: [],
+          pulse: compact.pulse,
+          goal: compact.goal,
+          substantive: compact.substantive,
+        },
+      };
+    }
+    const summaryCached = summaryCache.get(id);
+    if (summaryCached && summaryCached.key === cacheKey) {
+      summaryCache.delete(id);
+      summaryCache.set(id, summaryCached);
+      const cached = summaryCached.value;
+      return {
+        kind: 'full',
+        weight: 0,
+        parsed: {
+          summary: cached.summary,
+          items: [],
+          turns: [],
+          branches: [],
+          pulse: cached.pulse,
+          goal: cached.summary.goal ?? null,
+          substantive: cached.substantive,
+        },
+      };
+    }
+    throwIfCanceled(control);
+    const fresh = await parseFreshCooperativeStreamed(file, id, false, includeSidechain, control);
+    throwIfCanceled(control);
+    rememberParsed(file, id, cacheKey, fresh.parsed, false, fresh.weight);
+    return { kind: 'full', weight: fresh.weight, parsed: { ...fresh.parsed, goal: fresh.parsed.summary.goal ?? null } };
+  }
+  const detail = detailCache.get(id);
+  if (detail && detail.key === cacheKey) {
+    detailCache.delete(id);
+    detailCache.set(id, detail);
+    const transcript = transcriptCache.get(file);
+    if (transcript) transcript.usedAt = nextCacheClock();
+    return {
+      kind: 'full',
+      weight: detail.weight ?? 0,
+      parsed: { ...detail.value, goal: detail.value.summary.goal ?? null },
+    };
+  }
+  const compact = findCachedCompact(file, includeSidechain);
+  if (compact) return { kind: 'compact', compact };
+  const incremental = tryIncrementalParse(file, id, stat, includeSidechain);
+  if (incremental) {
+    throwIfCanceled(control);
+    rememberParsed(file, id, cacheKey, incremental.parsed, true, incremental.weight);
+    return {
+      kind: 'full',
+      weight: incremental.weight,
+      parsed: { ...incremental.parsed, goal: incremental.parsed.summary.goal ?? null },
+    };
+  }
+  throwIfCanceled(control);
+  const fresh = await parseFreshCooperativeStreamed(file, id, true, includeSidechain, control);
+  throwIfCanceled(control);
+  const overBudget =
+    fresh.weight > TRANSCRIPT_CACHE_BYTES || TRANSCRIPT_CACHE_BYTES <= 0 || TRANSCRIPT_CACHE_LIMIT <= 0;
+  if (!overBudget) {
+    rememberTranscript(
+      file,
+      id,
+      fresh.parsedStat,
+      includeSidechain,
+      fresh.state,
+      fresh.graph,
+      fresh.view,
+      fresh.consumedRows,
+      fresh.endsWithNewline,
+      fresh.tail,
+      fresh.checkpoints,
+    );
+    rememberParsed(file, id, cacheKey, fresh.parsed, true, fresh.weight);
+    return {
+      kind: 'full',
+      weight: fresh.weight,
+      parsed: { ...fresh.parsed, goal: fresh.parsed.summary.goal ?? null },
+    };
+  }
+  if (TRANSCRIPT_CACHE_BYTES > 0 && TRANSCRIPT_CACHE_LIMIT > 0) {
+    const compactEntry = buildCompactEntry({
+      file,
+      id,
+      includeSidechain,
+      stat: fresh.parsedStat,
+      snapshot: fresh.snapshot,
+      parsed: fresh.parsed,
+      state: fresh.state,
+      graph: fresh.graph,
+      view: fresh.view,
+      checkpoints: fresh.checkpoints,
+      parsedOffset: fresh.parsedStat.size,
+      endsWithNewline: fresh.endsWithNewline,
+      consumedRows: fresh.consumedRows,
+    });
+    rememberCompact(compactEntry);
+    rememberParsed(file, id, cacheKey, fresh.parsed, true, fresh.weight);
+    return { kind: 'compact', compact: compactEntry };
+  }
+  rememberParsed(file, id, cacheKey, fresh.parsed, true, fresh.weight);
+  return {
+    kind: 'full',
+    weight: fresh.weight,
+    parsed: { ...fresh.parsed, goal: fresh.parsed.summary.goal ?? null },
+  };
+}
+
+interface CooperativeFreshResult {
+  parsed: ParsedSession;
+  weight: number;
+  state: ParseState;
+  graph: ViewGraph;
+  view: ResolvedView;
+  snapshot: FdSnapshot;
+  parsedStat: { size: number; mtimeMs: number };
+  consumedRows: number;
+  endsWithNewline: boolean;
+  tail: Buffer;
+  checkpoints: LineCheckpoint[];
+}
+
+async function parseFreshCooperativeStreamed(
+  file: string,
+  id: string,
+  collectItems: boolean,
+  includeSidechain: boolean,
+  control: CooperativeParseControl,
+): Promise<CooperativeFreshResult> {
+  const fd = openSync(file, 'r');
+  try {
+    const beforeBig = snapshotFd(fd);
+    const beforeNum = fstatSync(fd);
+    const size = Number(beforeBig.size);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new TranscriptChangedError('transcript size is not representable');
+    }
+    const checkCancel = (): void => throwIfCanceled(control);
+    const skipEmptyOrInvalid = parseValidTranscriptRow;
+    const streamOptions = {
+      fd,
+      size,
+      maxLineBytes: MAX_INDEX_LINE_BYTES,
+      checkCancel,
+      // Pause at each chunk boundary so sibling jobs on this worker advance
+      // and so a superseded job observes cancellation promptly.
+      chunkBytes: control.chunkBytes ?? 128 * 1024,
+      yieldNow: control.yieldNow,
+      onProgress: control.onProgress,
+    };
+    const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
+    let pass1Rows = 0;
+    const pass1 = await streamFdLinesAsync(streamOptions, (text) => {
+      const row = skipEmptyOrInvalid(text);
+      if (!row) return;
+      const line = pass1Rows;
+      pass1Rows += 1;
+      appendViewRow(graph, { row, line });
+    });
+    if (pass1.bytesRead !== size) throw new TranscriptChangedError('transcript shortened during first pass');
+    betweenPassHook?.(file);
+    checkCancel();
+    if (!preservesSnapshotPrefix(beforeBig, snapshotFd(fd))) {
+      throw new TranscriptChangedError('transcript changed between passes');
+    }
+    const view = resolveView(graph, { agent: includeSidechain });
+    const state = createParseState(collectItems, includeSidechain, false, false);
+    let pass2Rows = 0;
+    const checkpoints: LineCheckpoint[] = [];
+    const pass2 = await streamFdLinesAsync(
+      { ...streamOptions, tailBytes: TAIL_BYTES },
+      (text, _lineBytes, lineStart) => {
+        const row = skipEmptyOrInvalid(text);
+        if (!row) return;
+        const line = pass2Rows;
+        pass2Rows += 1;
+        if (collectItems && line % 64 === 0) checkpoints.push({ line, offset: lineStart });
+        consumeEntry(state, { row, line }, view);
+      },
+    );
+    if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
+      throw new TranscriptChangedError('transcript rows changed between passes');
+    }
+    checkCancel();
+    const afterBig = snapshotFd(fd);
+    if (!preservesSnapshotPrefix(beforeBig, afterBig)) {
+      throw new TranscriptChangedError('transcript changed during parse');
+    }
+    const parsedStat = { size, mtimeMs: beforeNum.mtimeMs };
+    if (pass1.skippedLongLines > 0) {
+      noteSkippedLongLines(pass1.skippedLongLines);
+      console.warn('[transcript] 跳过长行', {
+        file,
+        scope: 'sessionDetail',
+        skippedLongLines: pass1.skippedLongLines,
+      });
+    }
+    const parsed = finishParse(state, parsedStat, file, id, view, 'appended-line');
+    const weight = collectItems ? weighTranscript(state, view, graph.rows.size) + checkpoints.length * 24 : 0;
+    return {
+      parsed,
+      weight,
+      state,
+      graph,
+      view,
+      snapshot: beforeBig,
+      parsedStat,
+      consumedRows: pass1Rows,
+      endsWithNewline: pass2.endsWithNewline,
+      tail: pass2.tail,
+      checkpoints,
+    };
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -2911,13 +3848,15 @@ function parseFresh(
   // current leaf, and only its ancestors (plus rows appended after it) belong
   // to what the CLI shows now.
   const rows: RowEntry[] = [];
+  const checkpoints: LineCheckpoint[] = [];
+  let bytePos = 0;
   for (const line of raw.split('\n')) {
-    if (!line.trim()) continue;
-    try {
-      rows.push({ row: JSON.parse(line) as Record<string, unknown>, line: rows.length });
-    } catch {
-      // Skip a half-written line.
-    }
+    const lineStart = bytePos;
+    bytePos += Buffer.byteLength(line, 'utf8') + 1;
+    const row = parseValidTranscriptRow(line);
+    if (!row) continue;
+    if (rows.length % 64 === 0) checkpoints.push({ line: rows.length, offset: lineStart });
+    rows.push({ row, line: rows.length });
   }
 
   const graph = buildViewGraph(rows);
@@ -2936,7 +3875,19 @@ function parseFresh(
 
   const weight =
     remember && collectItems
-      ? rememberTranscript(file, id, parsedStat, includeSidechain, state, graph, view, rows.length, raw.endsWith('\n'))
+      ? rememberTranscript(
+          file,
+          id,
+          parsedStat,
+          includeSidechain,
+          state,
+          graph,
+          view,
+          rows.length,
+          raw.endsWith('\n'),
+          undefined,
+          checkpoints,
+        )
       : 0;
   return { parsed, weight, ...unitFields(state) };
 }
@@ -2994,14 +3945,7 @@ function parseFreshStreamed(
       if (prefixSnapshot) return preservesSnapshotPrefix(beforeBig, after);
       return true;
     };
-    const skipEmptyOrInvalid = (text: string): Record<string, unknown> | null => {
-      if (!text.trim()) return null;
-      try {
-        return JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        return null;
-      }
-    };
+    const skipEmptyOrInvalid = parseValidTranscriptRow;
     const graph: ViewGraph = { rows: new CompactViewRows(), checkpoints: [], boundaries: [] };
     let pass1Rows = 0;
     const pass1 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, (text) => {
@@ -3019,13 +3963,18 @@ function parseFreshStreamed(
     const view = resolveView(graph, { agent: includeSidechain });
     const state = createParseState(collectItems, includeSidechain, unitsOnly, indexOnly);
     let pass2Rows = 0;
-    const pass2 = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES, tailBytes: TAIL_BYTES }, (text) => {
-      const row = skipEmptyOrInvalid(text);
-      if (!row) return;
-      const line = pass2Rows;
-      pass2Rows += 1;
-      consumeEntry(state, { row, line }, view);
-    });
+    const checkpoints: LineCheckpoint[] = [];
+    const pass2 = streamFdLinesSync(
+      { fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES, tailBytes: TAIL_BYTES },
+      (text, _lineBytes, lineStart) => {
+        const row = skipEmptyOrInvalid(text);
+        if (!row) return;
+        const line = pass2Rows;
+        pass2Rows += 1;
+        if (collectItems && line % 64 === 0) checkpoints.push({ line, offset: lineStart });
+        consumeEntry(state, { row, line }, view);
+      },
+    );
     if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
       throw new TranscriptChangedError('transcript rows changed between passes');
     }
@@ -3057,6 +4006,7 @@ function parseFreshStreamed(
             pass1Rows,
             pass2.endsWithNewline,
             pass2.tail,
+            checkpoints,
           )
         : 0;
     return {
@@ -3425,6 +4375,28 @@ function trimGoalCache(): void {
 export function invalidateGoalCache(id: string): void {
   const existed = goalCache.delete(id) || goalGenerationInfo.has(id);
   if (existed) bumpGoalGeneration(id);
+}
+
+/**
+ * Drop cached goal views on idle memory reclaim. Generation identity and the
+ * verified prefix summary are kept, so an unchanged transcript rebuilds the
+ * same generation while a rewritten one still gets a new one.
+ */
+export function clearGoalCache(): void {
+  for (const [id, entry] of goalCache) {
+    goalGenerationInfo.set(id, {
+      generation: entry.generation,
+      evicted: {
+        file: entry.file,
+        dev: entry.dev,
+        ino: entry.ino,
+        rows: entry.rows,
+        offset: entry.offset,
+        digest: entry.digest,
+      },
+    });
+  }
+  goalCache.clear();
 }
 
 function readRange(fd: number, start: number, length: number): Buffer {
@@ -3909,7 +4881,10 @@ export function invalidateSession(id: string): void {
   detailCache.delete(id);
   summaryCache.delete(id);
   for (const [file, entry] of transcriptCache) {
-    if (entry.id === id) transcriptCache.delete(file);
+    if (entry.id === id) dropTranscriptFile(file);
+  }
+  for (const [file, entry] of compactCache) {
+    if (entry.id === id) dropCompactFile(file);
   }
   invalidateGoalCache(id);
 }

@@ -15,7 +15,9 @@ process.env.HOME = path.join(root, 'home');
 process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.HERMIT_CONFIG_FILE = path.join(root, 'config.json');
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
-process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '16';
+// 24MB keeps headroom for the worker's module compilation under parallel test
+// load; the oversized transcript and 60k-row cost file still exceed the limit.
+process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '24';
 const projectsDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-limit');
 fs.mkdirSync(projectsDir, { recursive: true });
 
@@ -54,7 +56,7 @@ function writeTranscript(id: string, text: string): string {
 }
 
 test('a content OOM rejects only its job and the pool keeps serving', async () => {
-  const big = writeTranscript('big', 'x'.repeat(8 * 1024 * 1024));
+  const big = writeTranscript('big', 'x'.repeat(15 * 1024 * 1024));
   const small = writeTranscript('small', 'hello');
 
   const failure = await indexInPool({ file: big, sessionId: 'big', collectText: true }).then(

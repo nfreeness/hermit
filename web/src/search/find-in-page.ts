@@ -28,6 +28,15 @@ export interface FindMatch {
   key: string;
   /** Nearest transcript row, used by the caller for a readable label. */
   itemId: string | null;
+  /** Virtualizer row key of the rendered row, for matching index hits. */
+  rowKey: string | null;
+  /** Occurrence ordinal within the row (rendered document order). */
+  ordinal: number;
+  /** Block element index across the scanned root, for stable keys. */
+  blockIndex: number;
+  /** Offset and length inside the block's joined text. */
+  at: number;
+  length: number;
 }
 
 /**
@@ -62,6 +71,16 @@ const SKIP_ANCESTOR = [
   '.turn-segment-head',
   '.todo-head',
   '.todo-check',
+  // Card titles and counts are chrome; the plan scope stays counted because
+  // the data path indexes it as content.
+  '.plan-title',
+  '.plan-count',
+  '.wrapup-head',
+  // Footnote labels, reference markers and back-links are chrome; the note
+  // body stays counted (including any heading inside a footnote definition).
+  '.footnotes > h2',
+  'sup',
+  '.footnote-backref',
   '.message-worked',
   '.turn-status',
 ].join(',');
@@ -80,7 +99,7 @@ export function collectFindMatches(root: HTMLElement, rawQuery: string): FindMat
   const needle = query.toLowerCase();
   const matches: FindMatch[] = [];
   /** Block element → its accepted text runs, in document order. */
-  const blocks = new Map<Element, { node: Text; text: string; itemId: string | null }[]>();
+  const blocks = new Map<Element, { node: Text; text: string; itemId: string | null; rowKey: string | null }[]>();
 
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
@@ -104,11 +123,13 @@ export function collectFindMatches(root: HTMLElement, rawQuery: string): FindMat
       parent?.closest<HTMLElement>('[data-item-id]')?.dataset.itemId ??
       parent?.closest<HTMLElement>('[data-message-id]')?.dataset.messageId ??
       null;
+    const rowKey = parent?.closest<HTMLElement>('[data-transcript-row]')?.dataset.transcriptRow ?? null;
     const runs = blocks.get(block);
-    if (runs) runs.push({ node, text, itemId });
-    else blocks.set(block, [{ node, text, itemId }]);
+    if (runs) runs.push({ node, text, itemId, rowKey });
+    else blocks.set(block, [{ node, text, itemId, rowKey }]);
   }
 
+  const rowOrdinals = new Map<string, number>();
   let blockIndex = 0;
   for (const runs of blocks.values()) {
     const text = runs.map((run) => run.text).join('');
@@ -128,7 +149,19 @@ export function collectFindMatches(root: HTMLElement, rawQuery: string): FindMat
         offset = runEnd;
       }
       const itemId = runs.find((run) => run.itemId)?.itemId ?? null;
-      matches.push({ segments, key: `${blockIndex}:${at}:${itemId ?? ''}`, itemId });
+      const rowKey = runs.find((run) => run.rowKey)?.rowKey ?? null;
+      const ordinal = rowKey ? (rowOrdinals.get(rowKey) ?? 0) : 0;
+      if (rowKey) rowOrdinals.set(rowKey, ordinal + 1);
+      matches.push({
+        segments,
+        key: `${blockIndex}:${at}:${itemId ?? ''}`,
+        itemId,
+        rowKey,
+        ordinal,
+        blockIndex,
+        at,
+        length: needle.length,
+      });
       if (matches.length >= MAX_FIND_MATCHES) return matches;
       at = haystack.indexOf(needle, at + Math.max(1, needle.length));
     }

@@ -37,6 +37,7 @@ import {
 import { EngineMark } from './EngineMark';
 import { ProjectMenu } from './ProjectMenu';
 import { Collapse } from './ui/Collapse';
+import { VirtualList } from './ui/VirtualList';
 import { SectionMenu } from './SectionMenu';
 import { SectionNameDialog } from './SectionNameDialog';
 import { SessionMenu, type MoveTarget } from './SessionMenu';
@@ -64,6 +65,8 @@ import { MobileRootHeader } from './mobile/MobileShell';
 import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
+import { activityLabel as sessionActivityText } from '../utils/tools';
+import { useSessionEntity, useSessionRunActivity } from '../state/clientStoreHooks';
 import { browserLocalStorage, browserSessionStorage, writeJson } from '../state/viewStorage';
 import { t } from '@lingui/core/macro';
 import {
@@ -78,6 +81,65 @@ import {
 } from './sidebar/persistence';
 
 type SessionContainer = { kind: 'project'; id: string } | { kind: 'section'; id: string };
+
+const ACTIVITY_DWELL_MS = 650;
+
+/**
+ * Slow one row's live step down enough to read. The first text shows
+ * immediately; a replacement waits until the current text has been visible for
+ * `dwellMs`, and clearing is immediate so a finished run never leaves its last
+ * label under a stopped spinner.
+ */
+function useDwelledActivityValue(value: string | null, dwellMs = ACTIVITY_DWELL_MS): string | null {
+  const [shown, setShown] = useState<string | null>(value);
+  const shownRef = useRef<string | null>(shown);
+  const valueRef = useRef(value);
+  const sinceRef = useRef(Date.now());
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  valueRef.current = value;
+
+  useEffect(() => {
+    if (value === shownRef.current) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      return;
+    }
+    if (value === null || shownRef.current === null) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      shownRef.current = value;
+      sinceRef.current = Date.now();
+      setShown(value);
+      return;
+    }
+    if (timerRef.current !== null) return;
+    const visibleFor = Date.now() - sinceRef.current;
+    timerRef.current = setTimeout(
+      () => {
+        timerRef.current = null;
+        const next = valueRef.current;
+        if (next === shownRef.current) return;
+        shownRef.current = next;
+        sinceRef.current = Date.now();
+        setShown(next);
+      },
+      Math.max(0, dwellMs - visibleFor),
+    );
+  }, [value, dwellMs]);
+
+  useEffect(
+    () => () => {
+      if (timerRef.current !== null) clearTimeout(timerRef.current);
+    },
+    [],
+  );
+
+  return shown;
+}
 
 /** A container a conversation row can be dropped into. */
 export type SidebarSessionTarget = SessionContainer | { kind: 'pinned' };
@@ -232,8 +294,6 @@ interface Props {
   sessionShortcutHints: ReadonlyMap<string, string>;
   /** The modifier that reveals those labels; null when the row is unbound. */
   sessionShortcutModifier: ShortcutModifierKey | null;
-  /** Live step text per running session; the phone row shows it above `preview`. */
-  sessionActivity?: ReadonlyMap<string, string>;
   draftSessionIds: Set<string>;
   /** The conversation whose composer is on screen; its pencil would duplicate
       the input the user is already looking at. Null shows every draft mark. */
@@ -291,6 +351,30 @@ interface Props {
   onExportHtml: (session: SessionSummary) => void;
 }
 
+/**
+ * One session row. The list builds sections from the structure snapshot; each
+ * row subscribes to its own session entity, so a row-local update (streamed
+ * preview, activity, message count) re-renders only this row.
+ */
+function SidebarRowHost({
+  session,
+  options,
+  render,
+}: {
+  session: SessionSummary;
+  options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer };
+  render: (
+    session: SessionSummary,
+    options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer },
+    runActivity?: string | null,
+  ) => ReactNode;
+}) {
+  const live = useSessionEntity(session.id) ?? session;
+  const rawActivity = useSessionRunActivity(session.id);
+  const runActivity = useDwelledActivityValue(rawActivity);
+  return <>{render(live, options, runActivity)}</>;
+}
+
 export function Sidebar({
   projects,
   sessions,
@@ -310,7 +394,6 @@ export function Sidebar({
   activitySections,
   sessionShortcutHints,
   sessionShortcutModifier,
-  sessionActivity,
   draftSessionIds,
   draftHiddenSessionId = null,
   queuedCounts,
@@ -355,6 +438,10 @@ export function Sidebar({
   onExportMarkdown,
   onExportHtml,
 }: Props) {
+  // Read through a ref inside callbacks so a mount-time effect cleanup does
+  // not keep the first render's session list reachable.
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
   const searchShortcut = useShortcutLabel('search-conversations');
   const activityShortcut = useShortcutLabel('toggle-activity-view');
   const [expanded, setExpanded] = useState<Set<string>>(() =>
@@ -453,7 +540,7 @@ export function Sidebar({
     () =>
       buildSidebarSections({
         projects,
-        sessions,
+        sessions: sessionsRef.current,
         projectOrder,
         pinnedOrder,
         sessionSortMode,
@@ -1224,7 +1311,7 @@ export function Sidebar({
   useEffect(() => {
     if (renameRequest <= handledRenameRequest.current) return;
     handledRenameRequest.current = renameRequest;
-    const session = sessions.find((item) => item.id === activeSessionId);
+    const session = sessionsRef.current.find((item) => item.id === activeSessionId);
     if (!session) return;
     setMenu(null);
     setRenameId(session.id);
@@ -1370,9 +1457,10 @@ export function Sidebar({
       </Tip>
     );
 
-  const sessionRow = (
+  const renderSessionRow = (
     session: SessionSummary,
     options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer },
+    rowActivity?: string | null,
   ) => {
     const running = runningSessionIds.has(session.id) || session.running === true;
     const pending = pendingCounts[session.id] ?? 0;
@@ -1428,7 +1516,13 @@ export function Sidebar({
     // A Hermit run's live step wins over the transcript preview (which the
     // server deliberately does not refresh on every token). Paused runs carry
     // their own label even though they have no spinner.
-    const subText = sessionActivity?.get(session.id) ?? preview;
+    const runActivity = rowActivity ?? undefined;
+    const externalLive =
+      !runActivity &&
+      !session.turnEnded &&
+      (session.running === true || (session.held === true && session.heldBy === 'hermit'));
+    const externalActivity = externalLive && session.activity ? sessionActivityText(session.activity) : null;
+    const subText = runActivity ?? externalActivity ?? preview;
     const engineMark = <SessionEngineMark backend={session.backend} running={running} />;
     const draftMark = hasDraft ? (
       <PencilLineIcon size={12} className="session-draft-icon" role="img" aria-label={t`有未发送草稿`} />
@@ -1680,6 +1774,11 @@ export function Sidebar({
     );
   };
 
+  const sessionRow = (
+    session: SessionSummary,
+    options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer },
+  ) => <SidebarRowHost key={session.id} session={session} options={options} render={renderSessionRow} />;
+
   const projectRow = (section: (typeof sections.projects)[number]) => {
     const { project, sessions: list } = section;
     // 空项目也能展开，列表里给出“暂无会话”提示。
@@ -1847,11 +1946,19 @@ export function Sidebar({
         <Collapse fade open={isOpen}>
           <div className="project-sessions">
             {list.length === 0 && <div className="session-empty">{t`暂无会话`}</div>}
-            {visible.map((session) =>
-              sessionRow(session, {
-                container: { kind: 'project', id: project.path },
-              }),
-            )}
+            <VirtualList
+              className="sidebar-session-list"
+              scrollerRef={scrollRef}
+              items={visible}
+              itemKey={(session) => session.id}
+              estimateHeight={32}
+              gap={1}
+              renderItem={(session) =>
+                sessionRow(session, {
+                  container: { kind: 'project', id: project.path },
+                })
+              }
+            />
             {compact && (
               <button
                 className="session-show-all"
@@ -1915,9 +2022,15 @@ export function Sidebar({
           open ? null : hiddenAttentionOf(list),
         )}
         <Collapse fade open={open}>
-          <div className="sidebar-session-list">
-            {list.map((session) => sessionRow(session, { container: { kind: 'section', id: section.id } }))}
-          </div>
+          <VirtualList
+            className="sidebar-session-list"
+            scrollerRef={scrollRef}
+            items={list}
+            itemKey={(session) => session.id}
+            estimateHeight={32}
+            gap={1}
+            renderItem={(session) => sessionRow(session, { container: { kind: 'section', id: section.id } })}
+          />
         </Collapse>
       </section>
     );
@@ -2004,9 +2117,15 @@ export function Sidebar({
           sectionsOpen.pinned ? null : hiddenAttentionOf(orderedPinned),
         )}
         <Collapse fade open={sectionsOpen.pinned}>
-          <div className="sidebar-session-list">
-            {orderedPinned.map((session) => sessionRow(session, { pinned: true }))}
-          </div>
+          <VirtualList
+            className="sidebar-session-list"
+            scrollerRef={scrollRef}
+            items={orderedPinned}
+            itemKey={(session) => session.id}
+            estimateHeight={32}
+            gap={1}
+            renderItem={(session) => sessionRow(session, { pinned: true })}
+          />
         </Collapse>
       </section>
     );
@@ -2358,9 +2477,15 @@ export function Sidebar({
                       activityOpen[section.bucket] ? null : hiddenAttentionOf(section.sessions),
                     )}
                     <Collapse fade open={activityOpen[section.bucket]}>
-                      <div className="sidebar-session-list">
-                        {section.sessions.map((session) => sessionRow(session, { activity: true }))}
-                      </div>
+                      <VirtualList
+                        className="sidebar-session-list"
+                        scrollerRef={scrollRef}
+                        items={section.sessions}
+                        itemKey={(session) => session.id}
+                        estimateHeight={32}
+                        gap={1}
+                        renderItem={(session) => sessionRow(session, { activity: true })}
+                      />
                     </Collapse>
                   </section>
                 ),

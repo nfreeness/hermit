@@ -112,7 +112,11 @@ test('only the compact command becomes thread/compact/start', () => {
   // Claude accepts trailing instructions; the runtime method has no parameter
   // for them, but the command is still the compact command.
   assert.equal(isCompactCommand('/compact 保留公开接口'), true);
+  assert.equal(isCompactCommand('/compact\n保留公开接口'), true);
   // A message that merely starts with the word is not the command.
+  for (const text of ['/compact继续', '/compact。', '/compact,', '/compact!', '/compact(', '/compact/foo']) {
+    assert.equal(isCompactCommand(text), false, text);
+  }
   assert.equal(isCompactCommand('/compaction'), false);
   assert.equal(isCompactCommand('please /compact'), false);
   assert.equal(isCompactCommand(''), false);

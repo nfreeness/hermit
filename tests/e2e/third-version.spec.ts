@@ -147,6 +147,11 @@ test('compact summary stays collapsed and is not a user bubble', async ({ page, 
   // The compact boundary is at the start of the file; the first page only has
   // the newest rows.
   await loadWholeTranscript(page);
+  // Standard keeps a finished turn folded to its digest; open it to reach the
+  // compact boundary inside.
+  const digest = page.locator('.turn-digest').first();
+  await digest.click();
+  await expect(digest).toHaveAttribute('aria-expanded', 'true');
 
   const compactItem = page.locator('.compact-item');
   await expect(compactItem).toBeVisible();

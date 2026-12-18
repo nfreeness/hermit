@@ -3,18 +3,19 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "node tokens/build.mjs && vite",
+    "dev": "node ../packages/export/scripts/build-assets.mjs && node tokens/build.mjs && vite",
     "tokens": "node tokens/build.mjs",
     "check:shape": "node scripts/check-shape.mjs",
     "check:scrollbar": "node scripts/check-scrollbar.mjs",
     "check:cursor": "node scripts/check-cursor.mjs",
-    "check:i18n": "node scripts/check-i18n.mjs",
-    "build": "node tokens/build.mjs && node scripts/check-shape.mjs && node scripts/check-scrollbar.mjs && node scripts/check-cursor.mjs && node scripts/check-i18n.mjs && tsc --noEmit && vite build",
+    "check:i18n": "node scripts/check-i18n.mjs && node scripts/check-i18n.mjs --catalog-dir ../packages/export/locales --name @hermit/export && node ../packages/export/scripts/build-assets.mjs --check",
+    "build": "node ../packages/export/scripts/build-assets.mjs && node ../packages/export/scripts/build-assets.mjs --check && node tokens/build.mjs && node scripts/check-shape.mjs && node scripts/check-scrollbar.mjs && node scripts/check-cursor.mjs && node scripts/check-i18n.mjs && node scripts/check-i18n.mjs --catalog-dir ../packages/export/locales --name @hermit/export && tsc --noEmit && vite build",
     "build:watch": "node tokens/build.mjs && vite build --watch --clearScreen false",
     "preview": "vite preview"
   },
   "dependencies": {
     "@floating-ui/react-dom": "^2.1.9",
+    "@hermit/export": "workspace:*",
     "@hermit/protocol": "workspace:*",
     "@lexical/react": "^0.49.0",
     "@lingui/core": "^6.12.0",
@@ -31,7 +32,9 @@
     "react-dom": "^19.0.0",
     "react-markdown": "^10.1.0",
     "rehype-highlight": "^7.0.2",
-    "remark-gfm": "^4.0.0"
+    "remark-gfm": "^4.0.0",
+    "remark-parse": "^11.0.0",
+    "unified": "^11.0.5"
   },
   "devDependencies": {
     "@lingui/cli": "^6.12.0",

@@ -50,7 +50,7 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 export const READ_MODEL_VERSION = 11;
 export const READ_MODEL_FILE = path.join(STATE_DIR, 'read-model.json');
 
-interface PersistedSession {
+export interface PersistedSession {
   key: string;
   file: string;
   backend: AgentBackend;
@@ -61,7 +61,7 @@ interface PersistedSession {
   unitsDropped?: number;
 }
 
-interface PersistedReadModel {
+export interface PersistedReadModel {
   version: number;
   builtAt: string;
   discoveredPaths: string[];
@@ -79,9 +79,10 @@ export interface PersistedIgnored {
 }
 
 /** Old projections whose shape can still seed the list while rewriting. */
-const STALE_LOADABLE_VERSIONS = new Set([7, 9, 10]);
+export const STALE_LOADABLE_VERSIONS = new Set([7, 9, 10]);
 
-interface LoadedReadModel {
+export interface LoadedReadModel {
+  version: number;
   sessions: Map<string, ReadModelSession>;
   discoveredPaths: Set<string>;
   builtAt: string | null;
@@ -89,7 +90,21 @@ interface LoadedReadModel {
   ignored: Map<string, PersistedIgnored>;
 }
 
-function isUnit(value: unknown): value is SearchUnit {
+let writeCount = 0;
+let writtenBytes = 0;
+
+/** Actual bytes accepted by the read-model writer (same-size rewrites count). */
+export function readModelWriteStats(): { writes: number; bytes: number } {
+  return { writes: writeCount, bytes: writtenBytes };
+}
+
+/** Add one accepted persistence write (SQLite batches or legacy JSON saves). */
+export function recordReadModelWrite(writes: number, bytes: number): void {
+  writeCount += Math.max(0, writes);
+  writtenBytes += Math.max(0, bytes);
+}
+
+export function isUnit(value: unknown): value is SearchUnit {
   if (!value || typeof value !== 'object') return false;
   const unit = value as Partial<SearchUnit>;
   return (
@@ -102,7 +117,7 @@ function isUnit(value: unknown): value is SearchUnit {
   );
 }
 
-function isSummary(value: unknown): value is SessionSummary {
+export function isSummary(value: unknown): value is SessionSummary {
   if (!value || typeof value !== 'object') return false;
   const summary = value as Partial<SessionSummary>;
   return (
@@ -117,11 +132,11 @@ function isSummary(value: unknown): value is SessionSummary {
   );
 }
 
-function isParserVersion(value: unknown): value is number {
+export function isParserVersion(value: unknown): value is number {
   return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
-function isPersistedIgnored(value: unknown): value is PersistedIgnored {
+export function isPersistedIgnored(value: unknown): value is PersistedIgnored {
   if (!value || typeof value !== 'object') return false;
   const record = value as Partial<PersistedIgnored>;
   return (
@@ -132,7 +147,7 @@ function isPersistedIgnored(value: unknown): value is PersistedIgnored {
   );
 }
 
-function isPersistedSession(value: unknown, requireParserVersion: boolean): value is PersistedSession {
+export function isPersistedSession(value: unknown, requireParserVersion: boolean): value is PersistedSession {
   if (!value || typeof value !== 'object') return false;
   const session = value as Partial<PersistedSession>;
   return (
@@ -151,79 +166,96 @@ function isPersistedSession(value: unknown, requireParserVersion: boolean): valu
 }
 
 /**
- * Read the persisted projection. Any structural problem discards the whole
- * file: it is a cache, and a partial load would make the list disagree with
- * itself.
+ * Parse a legacy JSON projection payload. Shared by the legacy fallback path
+ * and the store worker's one-time SQLite import. Any structural problem
+ * discards the whole file: it is a cache, and a partial load would make the
+ * list disagree with itself.
  */
+export function parsePersistedPayload(payload: unknown): LoadedReadModel | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const record = payload as Partial<PersistedReadModel>;
+  const version = record.version;
+  if (typeof version !== 'number') return null;
+  const current = version === READ_MODEL_VERSION;
+  if (!current && !STALE_LOADABLE_VERSIONS.has(version)) return null;
+  if (!record.sessions || typeof record.sessions !== 'object') return null;
+  if (!record.units || typeof record.units !== 'object') return null;
+
+  const sessions = new Map<string, ReadModelSession>();
+  for (const [id, value] of Object.entries(record.sessions)) {
+    if (!isPersistedSession(value, current)) continue;
+    sessions.set(id, {
+      id,
+      backend: value.backend,
+      file: value.file,
+      key: value.key,
+      parserVersion: current ? value.parserVersion : 0,
+      summary: value.summary,
+      substantive: value.substantive,
+      ...(current && value.unitsTruncated === true ? { unitsTruncated: true } : {}),
+      ...(current && typeof value.unitsDropped === 'number' && value.unitsDropped > 0
+        ? { unitsDropped: value.unitsDropped }
+        : {}),
+    });
+  }
+
+  const units = new Map<string, SearchUnit[]>();
+  for (const [id, list] of Object.entries(record.units)) {
+    if (!sessions.has(id) || !Array.isArray(list)) continue;
+    if (!list.every(isUnit)) continue;
+    units.set(id, list);
+  }
+  for (const [id, session] of sessions) {
+    if (units.has(id)) continue;
+    delete session.unitsTruncated;
+    delete session.unitsDropped;
+  }
+
+  const discoveredPaths = new Set<string>();
+  if (Array.isArray(record.discoveredPaths)) {
+    for (const candidate of record.discoveredPaths) {
+      if (typeof candidate === 'string' && candidate) discoveredPaths.add(candidate);
+    }
+  }
+
+  const ignored = new Map<string, PersistedIgnored>();
+  if (current && record.ignored && typeof record.ignored === 'object' && !Array.isArray(record.ignored)) {
+    for (const [id, value] of Object.entries(record.ignored)) {
+      if (sessions.has(id) || !isPersistedIgnored(value)) continue;
+      ignored.set(id, {
+        key: value.key,
+        file: value.file,
+        backend: value.backend,
+        parserVersion: value.parserVersion,
+      });
+    }
+  }
+
+  return {
+    version,
+    sessions,
+    discoveredPaths,
+    builtAt: typeof record.builtAt === 'string' ? record.builtAt : null,
+    units,
+    ignored,
+  };
+}
+
+export function parsePersistedText(text: string): LoadedReadModel | null {
+  try {
+    return parsePersistedPayload(JSON.parse(text));
+  } catch {
+    // A corrupt cache is only a cache; the first pass rebuilds it.
+    return null;
+  }
+}
+
+/** Read the legacy JSON projection from disk (fallback/test/import path). */
 export function loadPersisted(): LoadedReadModel | null {
   if (!existsSync(READ_MODEL_FILE)) return null;
   try {
-    const payload = JSON.parse(readFileSync(READ_MODEL_FILE, 'utf8')) as Partial<PersistedReadModel>;
-    const version = payload.version;
-    const current = version === READ_MODEL_VERSION;
-    if (!current && (typeof version !== 'number' || !STALE_LOADABLE_VERSIONS.has(version))) return null;
-    if (!payload.sessions || typeof payload.sessions !== 'object') return null;
-    if (!payload.units || typeof payload.units !== 'object') return null;
-
-    const sessions = new Map<string, ReadModelSession>();
-    for (const [id, value] of Object.entries(payload.sessions)) {
-      if (!isPersistedSession(value, current)) continue;
-      sessions.set(id, {
-        id,
-        backend: value.backend,
-        file: value.file,
-        key: value.key,
-        parserVersion: current ? value.parserVersion : 0,
-        summary: value.summary,
-        substantive: value.substantive,
-        ...(current && value.unitsTruncated === true ? { unitsTruncated: true } : {}),
-        ...(current && typeof value.unitsDropped === 'number' && value.unitsDropped > 0
-          ? { unitsDropped: value.unitsDropped }
-          : {}),
-      });
-    }
-
-    const units = new Map<string, SearchUnit[]>();
-    for (const [id, list] of Object.entries(payload.units)) {
-      if (!sessions.has(id) || !Array.isArray(list)) continue;
-      if (!list.every(isUnit)) continue;
-      units.set(id, list);
-    }
-    for (const [id, session] of sessions) {
-      if (units.has(id)) continue;
-      delete session.unitsTruncated;
-      delete session.unitsDropped;
-    }
-
-    const discoveredPaths = new Set<string>();
-    if (Array.isArray(payload.discoveredPaths)) {
-      for (const candidate of payload.discoveredPaths) {
-        if (typeof candidate === 'string' && candidate) discoveredPaths.add(candidate);
-      }
-    }
-
-    const ignored = new Map<string, PersistedIgnored>();
-    if (current && payload.ignored && typeof payload.ignored === 'object' && !Array.isArray(payload.ignored)) {
-      for (const [id, value] of Object.entries(payload.ignored)) {
-        if (sessions.has(id) || !isPersistedIgnored(value)) continue;
-        ignored.set(id, {
-          key: value.key,
-          file: value.file,
-          backend: value.backend,
-          parserVersion: value.parserVersion,
-        });
-      }
-    }
-
-    return {
-      sessions,
-      discoveredPaths,
-      builtAt: typeof payload.builtAt === 'string' ? payload.builtAt : null,
-      units,
-      ignored,
-    };
+    return parsePersistedText(readFileSync(READ_MODEL_FILE, 'utf8'));
   } catch {
-    // A corrupt cache is only a cache; the first pass rebuilds it.
     return null;
   }
 }
@@ -344,6 +376,7 @@ export async function savePersisted(payload: PersistedReadModel): Promise<boolea
     const text = await serializePersisted(payload);
     await writeFile(temp, text, { mode: 0o600 });
     await rename(temp, READ_MODEL_FILE);
+    recordReadModelWrite(1, Buffer.byteLength(text));
     return true;
   } catch (error) {
     try {

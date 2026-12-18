@@ -113,3 +113,19 @@ test('the projection drops old scopes and superseded fingerprints', () => {
     cleanup();
   }
 });
+
+test('a changed source version is not painted from the projection', () => {
+  const { file, cleanup } = tempFile();
+  try {
+    const context = { ...overview(null, ['/repo']), version: 'v1' };
+    writeExtensionProjection('claude-code', context, 'fingerprint', snapshot('v1-scan'), { file });
+    assert.equal(readExtensionProjection('claude-code', context, 'fingerprint', { file })?.generatedAt, 'v1-scan');
+
+    const changed = { ...context, version: 'v2' };
+    assert.equal(readExtensionProjection('claude-code', changed, 'fingerprint', { file }), null);
+    writeExtensionProjection('claude-code', changed, 'fingerprint', snapshot('v2-scan'), { file });
+    assert.equal(readExtensionProjection('claude-code', changed, 'fingerprint', { file })?.generatedAt, 'v2-scan');
+  } finally {
+    cleanup();
+  }
+});

@@ -2949,9 +2949,17 @@ button.model-picker-prompt:hover {
    inside the animation that is a 30–50ms frame per turn. The transcript is paged
    (about eight turns), so laying every turn out once at load is cheaper than
    re-measuring during motion. */
-.message-list > .message-anchor {
+.message-list:not(.virtualized) > .message-anchor {
   content-visibility: auto;
   contain-intrinsic-size: auto 96px;
+}
+
+/* Virtualized transcripts unmount rows outside the viewport window and reserve
+   their measured/estimated height with plain spacers that are not selectable. */
+.message-list > .transcript-spacer {
+  flex: none;
+  pointer-events: none;
+  user-select: none;
 }
 
 /* Inline edit of an earlier prompt: the box replaces the bubble in place and

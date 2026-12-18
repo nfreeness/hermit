@@ -96,7 +96,19 @@ function rootFromLayout(canonical: string): string | null {
   return isGitCheckout(root) ? canonicalPath(root) : null;
 }
 
+/** Test/bench counter: cache misses in worktree resolution. */
+let resolveCalls = 0;
+
+export function worktreeProbeStats(): { resolveCalls: number } {
+  return { resolveCalls };
+}
+
+export function resetWorktreeProbeStatsForTests(): void {
+  resolveCalls = 0;
+}
+
 function resolveCanonical(canonical: string): string {
+  resolveCalls += 1;
   // An existing directory is judged only by its git metadata: a plain
   // `.claude/worktrees` child is not a worktree.
   if (existsSync(canonical)) {
@@ -137,8 +149,3 @@ const shared = createWorktreeResolver();
 
 /** Shared resolver for the hot project-list and cost paths. */
 export const worktrees = shared;
-
-/** Called by a full read-model rebuild; incremental updates resolve lazily. */
-export function clearWorktreeCache(): void {
-  shared.clear();
-}

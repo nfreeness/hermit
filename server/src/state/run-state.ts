@@ -1,4 +1,5 @@
 import { RUNS_FILE, readJson, writeJsonAtomic } from '../config.js';
+import { bumpRuntimeVersion } from './runtime-version.js';
 
 /**
  * A tiny crash breadcrumb: runs that were live when the process died. The
@@ -27,12 +28,16 @@ export function markRunStarted(runId: string, sessionId: string, cwd: string): v
   if (value.runs.some((run) => run.runId === runId)) return;
   value.runs.push({ runId, sessionId, cwd, startedAt: new Date().toISOString() });
   save(value);
+  bumpRuntimeVersion();
 }
 
 export function markRunEnded(runId: string): void {
   const value = load();
   const next = value.runs.filter((run) => run.runId !== runId);
-  if (next.length !== value.runs.length) save({ runs: next });
+  if (next.length !== value.runs.length) {
+    save({ runs: next });
+    bumpRuntimeVersion();
+  }
 }
 
 /** Returns interrupted runs once, then clears the crumb file. */
@@ -40,5 +45,6 @@ export function takeInterruptedRuns(): { runId: string; sessionId: string; cwd: 
   const value = load();
   if (value.runs.length === 0) return [];
   save({ runs: [] });
+  bumpRuntimeVersion();
   return value.runs;
 }

@@ -870,6 +870,88 @@ test('one upward gesture fills the history without a second one', async ({ page 
     .toBe(true);
 });
 
+test('a single jump to the top without a wheel loads history to the first marker', async ({ page }) => {
+  let releaseOlder!: () => void;
+  const olderGate = new Promise<void>((resolve) => {
+    releaseOlder = resolve;
+  });
+  let holdNextOlder = true;
+  const olderPages: { before: string | null; ids: string[]; hasMoreBefore: boolean }[] = [];
+  await page.route('**/api/sessions/**', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname !== `/api/sessions/${LONG_SESSION}` || route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    if (url.searchParams.has('before') && holdNextOlder) {
+      holdNextOlder = false;
+      await olderGate;
+    }
+    const response = await route.fetch();
+    if (url.searchParams.has('before')) {
+      try {
+        const body = (await response.json()) as { items?: { id?: unknown }[]; hasMoreBefore?: unknown };
+        olderPages.push({
+          before: url.searchParams.get('before'),
+          ids: Array.isArray(body.items)
+            ? body.items.flatMap((item) => (typeof item.id === 'string' ? [item.id] : []))
+            : [],
+          hasMoreBefore: body.hasMoreBefore === true,
+        });
+      } catch {
+        /* non-detail response; leave it to the app */
+      }
+    }
+    await route.fulfill({ response });
+  });
+
+  await openLongSession(page);
+  await skipWithoutOlderPages(page);
+  const firstBefore = await firstItemId(page);
+
+  // No wheel intent: a bare scroll jump from the followed tail to the top must
+  // detach the follow state and still request the older page.
+  await page.locator('.messages').evaluate((node) => {
+    (node as HTMLElement).scrollTop = 0;
+  });
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true', { timeout: 10_000 });
+  releaseOlder();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
+  expect(olderPages.length).toBeGreaterThan(0);
+  expect(await firstItemId(page)).not.toBe(firstBefore);
+
+  // Keep jumping to the top until the history is exhausted (first marker).
+  for (let round = 0; round < 12; round += 1) {
+    const more = await page.locator('.message-list').getAttribute('data-has-more-before');
+    if (more !== 'true') break;
+    const pagesBefore = olderPages.length;
+    await page.locator('.messages').evaluate((node) => {
+      (node as HTMLElement).scrollTop = 0;
+    });
+    await expect
+      .poll(
+        async () =>
+          (await page.locator('.message-list').getAttribute('data-has-more-before')) === 'false' ||
+          olderPages.length > pagesBefore,
+        {
+          timeout: 20_000,
+        },
+      )
+      .toBe(true);
+    await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
+  }
+  await expect(page.locator('.message-list')).toHaveAttribute('data-has-more-before', 'false');
+  const loadedIds = olderPages.flatMap((entry) => entry.ids);
+  expect(loadedIds.length).toBeGreaterThan(0);
+  expect(new Set(loadedIds).size).toBe(loadedIds.length);
+  expect(olderPages.every((entry) => entry.ids.length > 0)).toBe(true);
+
+  // Virtualization keeps the mounted transcript bounded and duplicate-free.
+  const mountedIds = await itemIds(page);
+  expect(new Set(mountedIds).size).toBe(mountedIds.length);
+  expect(mountedIds.length).toBeLessThan(500);
+});
+
 test.describe('phone transcript', () => {
   test.use({ hasTouch: true, isMobile: true });
 

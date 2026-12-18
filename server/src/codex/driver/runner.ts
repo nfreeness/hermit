@@ -17,6 +17,7 @@ import { CodedError, errorMessage } from '../../coded-error.js';
 import { asArray, asObject, asString } from '../../json-guards.js';
 import { createLogger } from '../../logging/index.js';
 import { readAttachment } from '../../state/attachments.js';
+import { isCompactCommand } from '../../agent/input.js';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from '../../agent/harness.js';
 import type { BackgroundTaskSource } from '../../agent/task-source.js';
 import {
@@ -65,13 +66,10 @@ const GOAL_STATUS_TIMEOUT_MS = 5_000;
  * `/compact` is the runtime's compaction command, but app-server has a method
  * for it (`thread/compact/start`), not a slash command the model reads. The
  * extra words Claude accepts after the command have no parameter here and are
- * dropped.
+ * dropped. The boundary is shared with the run manager so the live-only echo
+ * matches what the driver actually sends.
  */
-const COMPACT_COMMAND = /^\/compact(?:\s|$)/;
-
-export function isCompactCommand(text: string): boolean {
-  return COMPACT_COMMAND.test(text.trim());
-}
+export { isCompactCommand };
 
 /**
  * `/goal` is Hermit's command for the runtime's native goal. app-server has

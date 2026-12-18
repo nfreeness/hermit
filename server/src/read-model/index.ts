@@ -1,7 +1,8 @@
 import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { AgentBackend, IndexStatus } from '@hermit/protocol';
-import { CONFIG_FILE } from '../config.js';
+import { CONFIG_FILE, noteExternalConfigChange } from '../config.js';
 import {
   anyRootReadable,
   backendOfSession,
@@ -11,12 +12,21 @@ import {
   scanTranscripts,
   type ScannedTranscript,
 } from '../agent/registry.js';
-import { clearWorktreeCache } from '../claude/worktree-root.js';
 import { indexInPool, isContentLimitError, poolSize, poolDisabled } from '../costs/worker-pool.js';
 import { __resetSkippedLongLinesForTests, noteSkippedLongLines, skippedLongLinesCount } from '../transcript/read.js';
 import { buildPersisted, loadPersisted, savePersisted, type PersistedIgnored } from './persist.js';
+import { ReadModelStoreClient, type StoreLoadStartInfo, type StoreLoadSummary } from './store-client.js';
+import { READ_MODEL_DB_FILE, READ_MODEL_LEGACY_FILE, type StoreLoadBatch, type StoreWriteBatch } from './store.js';
 import { forgetAppendCursor, noteParsedSize } from './freshness.js';
-import { getSnapshot, knownProjectPaths, replaceSnapshot, resetSnapshot, type ReadModelSession } from './model.js';
+import {
+  getSnapshot,
+  invalidateLayout,
+  knownProjectPaths,
+  refreshLayoutConfig,
+  replaceSnapshot,
+  resetSnapshot,
+  type ReadModelSession,
+} from './model.js';
 import {
   MAX_PROJECTION_UNIT_CHARS,
   MAX_PROJECTION_UNITS,
@@ -37,11 +47,27 @@ import type { SearchUnit } from '../search/session-search.js';
  * the main thread — a worker failure backs off instead.
  */
 
+/**
+ * Read-model parse concurrency. The pool itself may grow to eight workers for
+ * cost scans, but a cold read-model pass keeps summary and text data in the
+ * main thread at the same time; cap the default at half the available CPUs
+ * (at most four), matching the cost indexer's own parse pool. An explicit
+ * HERMIT_COST_WORKERS is respected so operators can still opt into more.
+ */
+function indexWorkers(): number {
+  const explicit = Number(process.env.HERMIT_COST_WORKERS);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.max(1, poolSize());
+  const parallel = os.availableParallelism?.() ?? 4;
+  return Math.max(1, Math.min(poolSize(), 4, Math.floor(parallel / 2)));
+}
+
 const PASS1_BATCH_BROADCAST_MS = 300;
 const DIRTY_DEBOUNCE_MS = 200;
 const RECONCILE_MS = 60_000;
 const PERSIST_DEBOUNCE_MS = 8_000;
 const MAX_RETRY_ATTEMPTS = 6;
+/** Consecutive failed SQLite batches before falling back to legacy JSON. */
+const MAX_STORE_WRITE_FAILURES = 3;
 /** First backoff step; the test hook lowers it to exercise real timers. */
 let retryBaseMs = 500;
 
@@ -57,6 +83,7 @@ let degraded = false;
 /** Files abandoned because their content exceeded the worker limit. */
 let contentLimitSkips = 0;
 let builtAt: string | null = null;
+let loadedPersistedVersion: number | null = null;
 let epoch = 0;
 /** Shared cap for search units across the whole projection. */
 let projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };
@@ -150,7 +177,25 @@ let dirtyTimer: NodeJS.Timeout | null = null;
 let broadcastTimer: NodeJS.Timeout | null = null;
 let persistTimer: NodeJS.Timeout | null = null;
 let reconcileTimer: NodeJS.Timeout | null = null;
-let persistDirty = false;
+/** Fine-grained pending state for incremental SQLite writes. */
+const dirtySessionIds = new Set<string>();
+const dirtyIgnoredIds = new Set<string>();
+let dirtyPaths = false;
+let dirtyTouch = false;
+let persistRunning: Promise<void> | null = null;
+let persistAgain = false;
+let persistDrain = false;
+/** SQLite store mode; forced JSON is the documented emergency fallback. */
+const forcedJsonStore = process.env.HERMIT_READ_MODEL_STORE === 'json';
+let storeMode: 'sqlite' | 'json' = forcedJsonStore ? 'json' : 'sqlite';
+let storeClient: ReadModelStoreClient | null = null;
+let storeReady = false;
+let storeFallback = false;
+let storeFallbackReason: string | null = null;
+let storeWriteFailures = 0;
+let loading = false;
+let loadingBoot: Promise<void> | null = null;
+let bootCanceled = false;
 let pass1Promise: Promise<void> | null = null;
 let textPassPromise: Promise<void> | null = null;
 let firstPassDone = false;
@@ -161,6 +206,32 @@ let onConfigExternalChange: (() => void) | null = null;
 
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
+}
+
+function markSessionDirty(id: string): void {
+  dirtySessionIds.add(id);
+}
+
+function markIgnoredDirty(id: string): void {
+  dirtyIgnoredIds.add(id);
+}
+
+function markPathsDirty(): void {
+  dirtyPaths = true;
+}
+
+function touchPersist(): void {
+  dirtyTouch = true;
+}
+
+function hasPendingPersist(): boolean {
+  return dirtySessionIds.size > 0 || dirtyIgnoredIds.size > 0 || dirtyPaths || dirtyTouch;
+}
+
+function collectDiscoveredPaths(): string[] {
+  const paths = new Set(getSnapshot().discoveredPaths);
+  for (const session of getSnapshot().sessions.values()) paths.add(session.summary.projectPath);
+  return [...paths];
 }
 
 function fileKey(mtimeMs: number, size: number): string {
@@ -187,12 +258,12 @@ function rememberIgnored(id: string, record: PersistedIgnored): void {
     return;
   }
   ignored.set(id, record);
-  persistDirty = true;
+  markIgnoredDirty(id);
 }
 
 function forgetIgnored(id: string): boolean {
   if (!ignored.delete(id)) return false;
-  persistDirty = true;
+  markIgnoredDirty(id);
   return true;
 }
 
@@ -271,7 +342,12 @@ export function readModelStatus(): IndexStatus {
     textTotal,
     pending: dirty.size + retries.size + pendingText.size,
     degraded:
-      degraded || poolDisabled() || contentLimitSkips > 0 || skippedLongLinesCount() > 0 || anyTruncatedSession(),
+      degraded ||
+      storeFallback ||
+      poolDisabled() ||
+      contentLimitSkips > 0 ||
+      skippedLongLinesCount() > 0 ||
+      anyTruncatedSession(),
     builtAt,
   };
 }
@@ -314,7 +390,7 @@ function scheduleBroadcast(immediate = false): void {
 /* ------------------------------ persistence ------------------------------ */
 
 function schedulePersist(): void {
-  if (!persistDirty || persistTimer) return;
+  if (!hasPendingPersist() || persistTimer) return;
   persistTimer = setTimeout(() => {
     persistTimer = null;
     void persistNow();
@@ -322,22 +398,209 @@ function schedulePersist(): void {
   persistTimer.unref?.();
 }
 
+function canPersistNow(): boolean {
+  return !building && !textBuilding && !loading;
+}
+
+function restoreDirty(
+  sessionIds: readonly string[],
+  ignoredIds: readonly string[],
+  paths: boolean,
+  touch: boolean,
+): void {
+  for (const id of sessionIds) dirtySessionIds.add(id);
+  for (const id of ignoredIds) dirtyIgnoredIds.add(id);
+  if (paths) dirtyPaths = true;
+  if (touch) dirtyTouch = true;
+}
+
+async function persistLegacyJsonOnce(): Promise<boolean> {
+  const sessionIds = [...dirtySessionIds];
+  dirtySessionIds.clear();
+  const ignoredIds = [...dirtyIgnoredIds];
+  dirtyIgnoredIds.clear();
+  const paths = dirtyPaths;
+  dirtyPaths = false;
+  const touch = dirtyTouch;
+  dirtyTouch = false;
+  if (sessionIds.length === 0 && ignoredIds.length === 0 && !paths && !touch) return true;
+  const payload = buildPersisted(getSnapshot(), ignored);
+  const ok = await savePersisted(payload);
+  if (ok) {
+    builtAt = payload.builtAt;
+    return true;
+  }
+  restoreDirty(sessionIds, ignoredIds, paths, touch);
+  schedulePersist();
+  return false;
+}
+
+function storeErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Primary SQLite result codes a retry cannot fix: permissions, out of memory,
+ * readonly, I/O error, corruption, disk full, cannot open, not a database.
+ * `node:sqlite` exposes the primary code in the low byte of its numeric
+ * `errcode` (extended codes keep the same low byte) and its message carries
+ * no `SQLITE_` prefix, so structured fields are checked first.
+ */
+const FATAL_SQLITE_PRIMARY_CODES = new Set([3, 7, 8, 10, 11, 13, 14, 26]);
+const FATAL_SQLITE_MESSAGE =
+  /SQLITE_(CORRUPT|NOTADB|FULL|IOERR|READONLY|PERM|CANTOPEN|NOMEM)|database disk image is malformed|file is not a database|disk is full|attempt to write a readonly database|unable to open database|out of memory/i;
+
+function isFatalSqliteCode(value: unknown): boolean {
+  if (typeof value === 'number' && Number.isFinite(value)) return FATAL_SQLITE_PRIMARY_CODES.has(value & 0xff);
+  if (typeof value === 'string' && /^\d+$/.test(value)) {
+    return FATAL_SQLITE_PRIMARY_CODES.has(Number(value) & 0xff);
+  }
+  return false;
+}
+
+/** SQLite errors a retry cannot fix: corruption, disk full, I/O, permissions. */
+export function isNonRetryableStoreError(error: unknown): boolean {
+  if (typeof error === 'object' && error !== null) {
+    const record = error as { errcode?: unknown; code?: unknown };
+    if (isFatalSqliteCode(record.errcode)) return true;
+    if (
+      typeof record.code === 'string' &&
+      /^SQLITE_(CORRUPT|NOTADB|FULL|IOERR|READONLY|PERM|CANTOPEN|NOMEM)/i.test(record.code)
+    ) {
+      return true;
+    }
+  }
+  return FATAL_SQLITE_MESSAGE.test(storeErrorMessage(error));
+}
+
+async function persistSqliteOnce(client: ReadModelStoreClient): Promise<boolean> {
+  const sessionIds = [...dirtySessionIds];
+  dirtySessionIds.clear();
+  const ignoredIds = [...dirtyIgnoredIds];
+  dirtyIgnoredIds.clear();
+  const paths = dirtyPaths;
+  dirtyPaths = false;
+  const touch = dirtyTouch;
+  dirtyTouch = false;
+  if (sessionIds.length === 0 && ignoredIds.length === 0 && !paths && !touch) return true;
+  const builtAtValue = new Date().toISOString();
+  const snap = getSnapshot();
+  // Capture only the dirty rows: a commit never serializes the whole corpus.
+  // Anything marked dirty again while this batch is in flight stays queued.
+  const batch: StoreWriteBatch = {
+    sessions: sessionIds.map((id) => ({ id, record: snap.sessions.get(id) ?? null })),
+    ignored: ignoredIds.map((id) => ({ id, record: ignored.get(id) ?? null })),
+    ...(paths || sessionIds.length > 0 ? { discoveredPaths: collectDiscoveredPaths() } : {}),
+    builtAt: builtAtValue,
+  };
+  try {
+    await client.writeBatch(batch);
+    storeWriteFailures = 0;
+    builtAt = builtAtValue;
+    return true;
+  } catch (error) {
+    restoreDirty(sessionIds, ignoredIds, paths, touch);
+    if (!client.isAvailable()) {
+      console.warn('[read-model] SQLite 存储不可用，回退到旧 JSON 投影', error);
+      await fallbackToLegacyJson('worker-exited', error);
+      return persistLegacyJsonOnce();
+    }
+    storeWriteFailures += 1;
+    const fatal = isNonRetryableStoreError(error);
+    if (fatal || storeWriteFailures >= MAX_STORE_WRITE_FAILURES) {
+      console.warn('[read-model] SQLite 写入持续失败，回退到旧 JSON 投影', {
+        code: fatal ? 'write-fatal' : 'write-failed',
+        failures: storeWriteFailures,
+        message: storeErrorMessage(error),
+      });
+      await fallbackToLegacyJson(fatal ? 'write-fatal' : 'write-failed', error);
+      return persistLegacyJsonOnce();
+    }
+    console.warn('[read-model] 写入 SQLite 投影失败，保留脏数据等待重试', {
+      attempt: storeWriteFailures,
+      maxAttempts: MAX_STORE_WRITE_FAILURES,
+      message: storeErrorMessage(error),
+    });
+    schedulePersist();
+    return false;
+  }
+}
+
+async function persistOnce(): Promise<boolean> {
+  if (!hasPendingPersist()) return true;
+  const client = storeClient;
+  if (storeMode === 'sqlite') {
+    if (storeReady && client && client.isAvailable()) {
+      return persistSqliteOnce(client);
+    }
+    // Never write legacy JSON while still reporting sqlite: every actual
+    // fallback path must publish its reason, degraded status and write budget.
+    const reason = storeReady ? 'worker-exited' : 'store-not-ready';
+    const error = new Error(storeReady ? 'read-model store worker is unavailable' : 'read-model store is not ready');
+    console.warn('[read-model] SQLite 存储不可用，回退到旧 JSON 投影', error);
+    await fallbackToLegacyJson(reason, error);
+    return persistLegacyJsonOnce();
+  }
+  return persistLegacyJsonOnce();
+}
+
 async function persistNow(): Promise<void> {
-  if (!persistDirty) return;
-  // A build in progress would persist a half projection; wait for it.
-  if (building || textBuilding) {
+  if (persistRunning) {
+    persistAgain = true;
+    await persistRunning;
+    if (persistDrain && hasPendingPersist() && canPersistNow()) await persistNow();
+    return;
+  }
+  if (!canPersistNow()) {
     schedulePersist();
     return;
   }
-  persistDirty = false;
-  const payload = buildPersisted(getSnapshot(), ignored);
-  const ok = await savePersisted(payload);
-  if (ok) builtAt = payload.builtAt;
-  else {
-    // A transient disk failure must not wait for the next unrelated change.
-    persistDirty = true;
-    schedulePersist();
+  if (!hasPendingPersist()) return;
+  const running = (async () => {
+    for (;;) {
+      persistAgain = false;
+      const ok = await persistOnce();
+      if (!ok) break;
+      if (!persistAgain && !(persistDrain && hasPendingPersist())) break;
+      if (!canPersistNow()) {
+        schedulePersist();
+        break;
+      }
+    }
+  })();
+  persistRunning = running;
+  try {
+    await running;
+  } finally {
+    persistRunning = null;
   }
+  // Changes that landed while the batch was committing are re-queued through
+  // the normal debounce; shutdown drains them explicitly.
+  if (hasPendingPersist() && !persistTimer && !persistDrain) schedulePersist();
+}
+
+async function fallbackToLegacyJson(code: string, error: unknown): Promise<void> {
+  if (storeMode === 'json') return;
+  const client = storeClient;
+  storeClient = null;
+  storeReady = false;
+  storeMode = 'json';
+  storeFallback = true;
+  storeFallbackReason = code;
+  storeWriteFailures = 0;
+  if (client) {
+    try {
+      // Close/checkpoint the single writer cleanly before the JSON fallback
+      // takes over; a stuck worker is terminated by close()'s own timeout.
+      await client.close();
+    } catch {
+      client.dispose();
+    }
+  }
+  console.warn('[read-model] 已切换到旧 JSON 投影回退', {
+    code,
+    message: storeErrorMessage(error),
+  });
 }
 
 /* -------------------------------- helpers -------------------------------- */
@@ -358,7 +621,7 @@ function removeSession(id: string): boolean {
   if (existing.units) removeProjectionUnits(existing.units);
   getSnapshot().sessions.delete(id);
   changedIds.add(id);
-  persistDirty = true;
+  markSessionDirty(id);
   return true;
 }
 
@@ -429,6 +692,7 @@ function scanVisiblePaths(): Set<string> {
  * sessions still need it. Called after every batch and after a config change.
  */
 function refreshVisibility(): boolean {
+  refreshLayoutConfig();
   const visible = knownProjectPaths();
   const rootReadable = anyRootReadable();
   let changed = false;
@@ -440,12 +704,12 @@ function refreshVisibility(): boolean {
       delete session.unitsDropped;
       pendingText.delete(id);
       changed = true;
-      persistDirty = true;
+      markSessionDirty(id);
     } else if (!session.units && (session.unitsTruncated || session.unitsDropped !== undefined)) {
       delete session.unitsTruncated;
       delete session.unitsDropped;
       changed = true;
-      persistDirty = true;
+      markSessionDirty(id);
     }
     if (
       rootReadable &&
@@ -495,7 +759,7 @@ async function indexFile(
     // detail reads do not keep hitting the old path.
     if (existing.file !== entry.file) {
       existing.file = entry.file;
-      persistDirty = true;
+      markSessionDirty(existing.id);
     }
     // Unchanged bytes and parser version: only a missing text body can still
     // need work. A stale parser version falls through and reparses once.
@@ -634,8 +898,9 @@ async function indexFile(
   if (next.units) addProjectionUnits(next.units);
   getSnapshot().sessions.set(entry.id, next);
   getSnapshot().discoveredPaths.add(result.summary.projectPath);
+  markPathsDirty();
   if (units) pendingText.delete(entry.id);
-  persistDirty = true;
+  markSessionDirty(entry.id);
   const changed =
     !previous ||
     previous.key !== parsedKey ||
@@ -659,7 +924,7 @@ async function flushDirty(): Promise<void> {
     // Reconcile can change the snapshot without queueing a parse; do not drop
     // its broadcast or persistence just because there is no dirty file.
     if (changedIds.size > 0) scheduleBroadcast();
-    if (persistDirty) schedulePersist();
+    if (hasPendingPersist()) schedulePersist();
     return;
   }
   const entries = [...dirty];
@@ -667,7 +932,7 @@ async function flushDirty(): Promise<void> {
   const visible = scanVisiblePaths();
   const unreadable = makeUnreadableDirsSource();
   let next = 0;
-  const workers = Math.max(1, poolSize());
+  const workers = indexWorkers();
   const work = async (): Promise<void> => {
     for (;;) {
       const index = next;
@@ -731,7 +996,7 @@ function startTextPass(): Promise<void> {
     // the same unreadable-dir snapshot instead of rescanning per file.
     const unreadable = makeUnreadableDirsSource();
     let next = 0;
-    const workers = Math.max(1, poolSize());
+    const workers = indexWorkers();
     const work = async (): Promise<void> => {
       for (;;) {
         const index = next;
@@ -791,7 +1056,7 @@ async function runPass1(): Promise<void> {
   building = true;
   // A full pass re-parses every session; worktree relationships may have
   // changed while the previous projection was live.
-  clearWorktreeCache();
+  invalidateLayout('pass1');
   try {
     // A missing or unreadable root is not an empty corpus: serving an empty
     // list because the disk is unavailable would look like data loss. Each
@@ -813,7 +1078,7 @@ async function runPass1(): Promise<void> {
     const preexisting = new Set(getSnapshot().sessions.keys());
     const ignoredBefore = new Set(ignored.keys());
     let next = 0;
-    const workers = Math.max(1, poolSize());
+    const workers = indexWorkers();
 
     const work = async (): Promise<void> => {
       for (;;) {
@@ -883,7 +1148,7 @@ async function reconcile(): Promise<void> {
   // Worktrees move and are repaired outside Hermit; a periodic pass is the
   // cheap point to forget cached relationships instead of serving a stale main
   // checkout until the next full rebuild.
-  clearWorktreeCache();
+  invalidateLayout('worktree');
   if (building) return;
   const scan = scanTranscripts();
   if (!scan.readable) return;
@@ -956,7 +1221,7 @@ async function reconcile(): Promise<void> {
     // adding a dirty entry; flush those side effects here instead of waiting
     // for a later flush that may never come.
     if (changedIds.size > 0) scheduleBroadcast();
-    if (persistDirty) schedulePersist();
+    if (hasPendingPersist()) schedulePersist();
   }
 }
 
@@ -967,8 +1232,9 @@ function scheduleConfigRefresh(): void {
   if (configTimer) return;
   configTimer = setTimeout(() => {
     configTimer = null;
+    noteExternalConfigChange();
     refreshVisibility();
-    persistDirty = true;
+    touchPersist();
     schedulePersist();
     scheduleBroadcast();
     if (onConfigExternalChange) {
@@ -1009,15 +1275,59 @@ function stopConfigWatch(): void {
   configWatcher = null;
 }
 
-function installPersisted(): void {
+/** Version of the projection accepted from disk at boot (null when rebuilt fresh). */
+export function loadedReadModelVersion(): number | null {
+  return loadedPersistedVersion;
+}
+
+/** Store state for the performance observer; never includes filesystem paths. */
+export function readModelStoreDiagnostics(): {
+  mode: 'sqlite' | 'json';
+  available: boolean;
+  loading: boolean;
+  fallback: boolean;
+  fallbackReason: string | null;
+  queued: {
+    sessions: number;
+    ignored: number;
+    paths: boolean;
+    touch: boolean;
+    persistRunning: boolean;
+  };
+  stats: ReturnType<ReadModelStoreClient['statsSnapshot']>;
+} {
+  const client = storeClient;
+  return {
+    mode: storeMode,
+    available: client?.isAvailable() ?? false,
+    loading,
+    fallback: storeFallback,
+    fallbackReason: storeFallbackReason,
+    queued: {
+      sessions: dirtySessionIds.size,
+      ignored: dirtyIgnoredIds.size,
+      paths: dirtyPaths,
+      touch: dirtyTouch,
+      persistRunning: persistRunning !== null,
+    },
+    stats: client?.statsSnapshot() ?? null,
+  };
+}
+
+function installLegacyPersisted(): void {
   const loaded = loadPersisted();
-  if (!loaded) return;
+  if (!loaded) {
+    loadedPersistedVersion = null;
+    return;
+  }
+  loadedPersistedVersion = loaded.version;
   const snapshot = {
     sessions: loaded.sessions,
     discoveredPaths: loaded.discoveredPaths,
     builtAt: loaded.builtAt,
   };
   replaceSnapshot(snapshot);
+  const loadedSessions = getSnapshot().sessions;
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   // A projection can outlive a move or deletion. Drop rows whose file is gone,
@@ -1031,7 +1341,7 @@ function installPersisted(): void {
   {
     const scan = scanTranscripts();
     const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
-    for (const [id, session] of snapshot.sessions) {
+    for (const [id, session] of loadedSessions) {
       if (existsSync(session.file)) continue;
       // `existsSync` is false under an unreadable project directory too; that
       // is an outage, not evidence the session was deleted.
@@ -1041,15 +1351,15 @@ function installPersisted(): void {
       if (entry) {
         session.file = entry.file;
       } else {
-        snapshot.sessions.delete(id);
+        loadedSessions.delete(id);
         loaded.units.delete(id);
       }
       repaired = true;
     }
   }
-  if (repaired) persistDirty = true;
+  if (repaired) dirtyTouch = true;
   for (const [id, record] of loaded.ignored) {
-    if (snapshot.sessions.has(id)) continue;
+    if (loadedSessions.has(id)) continue;
     ignored.set(id, record);
   }
   // The persisted text is only trusted for projects the *current* config
@@ -1057,11 +1367,11 @@ function installPersisted(): void {
   const visible = knownProjectPaths();
   let truncatedLoaded = 0;
   for (const [id, units] of loaded.units) {
-    const session = snapshot.sessions.get(id);
+    const session = loadedSessions.get(id);
     if (!session || !visible.has(session.summary.projectPath)) {
       // The config changed while this copy sat on disk; do not serve text the
       // sidebar no longer shows, and rewrite the file without it.
-      persistDirty = true;
+      dirtyTouch = true;
       continue;
     }
     const availableChars = Math.max(0, projectionUnitBudget.chars - projectionUnitChars);
@@ -1080,15 +1390,15 @@ function installPersisted(): void {
     else delete session.unitsDropped;
     addProjectionUnits(fitted.units);
     if (fitted.units !== units || fitted.truncated !== priorTruncated || fitted.dropped !== priorDropped) {
-      persistDirty = true;
+      dirtyTouch = true;
     }
   }
-  for (const session of snapshot.sessions.values()) {
+  for (const session of loadedSessions.values()) {
     if (session.units) continue;
     if (session.unitsTruncated || session.unitsDropped !== undefined) {
       delete session.unitsTruncated;
       delete session.unitsDropped;
-      persistDirty = true;
+      dirtyTouch = true;
     }
   }
   if (truncatedLoaded > 0) {
@@ -1096,6 +1406,259 @@ function installPersisted(): void {
   }
   ready = true;
   builtAt = loaded.builtAt;
+}
+
+/**
+ * Load the persisted projection and start the background passes. Idempotent.
+ * `notify` is how a finished batch reaches WebSocket clients.
+ */
+async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void> {
+  if (bootCanceled) return;
+  const snapshot = getSnapshot();
+  const loadedSessions = snapshot.sessions;
+  // A projection can outlive a move or deletion. Drop rows whose file is gone,
+  // and repoint the ones that still exist under another cwd, before serving
+  // them: a stale `file` makes every detail read fail.
+  const scan = scanTranscripts();
+  const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
+  let processed = 0;
+  for (const id of [...loadedSessions.keys()]) {
+    if (bootCanceled) return;
+    const session = loadedSessions.get(id);
+    if (!session) continue;
+    if (!existsSync(session.file)) {
+      if (!scan.readableBackends.has(session.backend)) continue;
+      if (inUnreadableDir(session.file, scan.unreadableDirs)) continue;
+      const entry = byId.get(id);
+      if (entry) {
+        if (session.file !== entry.file) {
+          session.file = entry.file;
+          markSessionDirty(id);
+        }
+      } else {
+        loadedSessions.delete(id);
+        markSessionDirty(id);
+      }
+    }
+    processed += 1;
+    if (processed % 64 === 0) {
+      await yieldToLoop();
+      if (bootCanceled) return;
+    }
+  }
+  for (const [id, record] of loaded.ignored) {
+    if (loadedSessions.has(id)) continue;
+    ignored.set(id, record);
+  }
+  // The persisted text is only trusted for projects the *current* config
+  // still shows; a removed or hidden project must not keep searchable text.
+  const visible = knownProjectPaths();
+  let truncatedLoaded = 0;
+  processed = 0;
+  for (const session of loadedSessions.values()) {
+    if (bootCanceled) return;
+    const units = session.units;
+    if (!units) {
+      if (session.unitsTruncated || session.unitsDropped !== undefined) {
+        delete session.unitsTruncated;
+        delete session.unitsDropped;
+        markSessionDirty(session.id);
+      }
+      continue;
+    }
+    if (!visible.has(session.summary.projectPath)) {
+      session.units = undefined;
+      delete session.unitsTruncated;
+      delete session.unitsDropped;
+      markSessionDirty(session.id);
+      continue;
+    }
+    const availableChars = Math.max(0, projectionUnitBudget.chars - projectionUnitChars);
+    const availableUnits = Math.max(0, projectionUnitBudget.units - projectionUnitCount);
+    const priorTruncated = session.unitsTruncated === true;
+    const priorDropped = session.unitsDropped ?? 0;
+    const fitted = fitUnits(units, priorTruncated, priorDropped, availableChars, availableUnits);
+    session.units = fitted.units;
+    if (fitted.truncated) {
+      session.unitsTruncated = true;
+      truncatedLoaded += 1;
+    } else {
+      delete session.unitsTruncated;
+    }
+    if (fitted.dropped > 0) session.unitsDropped = fitted.dropped;
+    else delete session.unitsDropped;
+    addProjectionUnits(fitted.units);
+    if (fitted.units !== units || fitted.truncated !== priorTruncated || fitted.dropped !== priorDropped) {
+      markSessionDirty(session.id);
+    }
+    processed += 1;
+    if (processed % 64 === 0) {
+      await yieldToLoop();
+      if (bootCanceled) return;
+    }
+  }
+  if (truncatedLoaded > 0) {
+    console.warn('[read-model] 已加载的会话搜索文本被截断', { sessions: truncatedLoaded });
+  }
+  if (hasPendingPersist()) schedulePersist();
+}
+
+function resetLoadedProjectionState(): void {
+  resetSnapshot();
+  projectionUnitChars = 0;
+  projectionUnitCount = 0;
+  ignored.clear();
+  loadedPersistedVersion = null;
+  builtAt = null;
+  ready = false;
+}
+
+async function bootSqliteStore(): Promise<void> {
+  const client = storeClient;
+  if (!client) throw new Error('read-model store client is not initialized');
+  let appliedAny = false;
+  let startInfo: StoreLoadStartInfo | null = null;
+  const droppedUnitSessions: string[] = [];
+  let outcome;
+  try {
+    outcome = await client.load({
+      batchSize:
+        Number(process.env.HERMIT_READ_MODEL_LOAD_BATCH) > 0
+          ? Math.floor(Number(process.env.HERMIT_READ_MODEL_LOAD_BATCH))
+          : 64,
+      isCanceled: () => bootCanceled,
+      onStart(info) {
+        startInfo = info;
+        loadedPersistedVersion = info.version;
+      },
+      onBatch(batch: StoreLoadBatch) {
+        if (bootCanceled) return;
+        if (!appliedAny) {
+          replaceSnapshot({
+            sessions: new Map(),
+            discoveredPaths: new Set(),
+            builtAt: startInfo?.builtAt ?? null,
+          });
+          projectionUnitChars = 0;
+          projectionUnitCount = 0;
+          appliedAny = true;
+        }
+        const snapshot = getSnapshot();
+        for (const session of batch.sessions) snapshot.sessions.set(session.id, session);
+        for (const [id, units] of batch.units) {
+          const session = snapshot.sessions.get(id);
+          if (session) session.units = units;
+        }
+        if (batch.droppedUnitSessions) droppedUnitSessions.push(...batch.droppedUnitSessions);
+      },
+    });
+  } catch (error) {
+    if (appliedAny) {
+      resetSnapshot();
+      projectionUnitChars = 0;
+      projectionUnitCount = 0;
+    }
+    loadedPersistedVersion = null;
+    loading = false;
+    throw error;
+  }
+  if (outcome.canceled || bootCanceled) {
+    if (appliedAny) resetLoadedProjectionState();
+    loading = false;
+    building = false;
+    return;
+  }
+  const loaded = outcome.result;
+  loading = false;
+  storeReady = true;
+  loadedPersistedVersion = loaded.version;
+  if (loaded.source === 'imported') {
+    console.warn('[read-model] 旧 JSON 投影已导入 SQLite', {
+      version: loaded.importedVersion ?? loaded.version,
+      writes: loaded.writes,
+    });
+  }
+  if (loaded.backupFiles.length > 0) {
+    console.warn('[read-model] 损坏或不兼容的旧投影已隔离备份并重建', {
+      source: loaded.source,
+      backups: loaded.backupFiles.length,
+    });
+  }
+  if (loaded.droppedSessions > 0 || loaded.droppedUnits > 0) {
+    console.warn('[read-model] 加载时跳过无效投影行', {
+      droppedSessions: loaded.droppedSessions,
+      droppedUnits: loaded.droppedUnits,
+    });
+  }
+  if (loaded.version !== null && !appliedAny) {
+    replaceSnapshot({ sessions: new Map(), discoveredPaths: new Set(), builtAt: loaded.builtAt });
+    projectionUnitChars = 0;
+    projectionUnitCount = 0;
+    appliedAny = true;
+  }
+  if (appliedAny) {
+    const snapshot = getSnapshot();
+    snapshot.discoveredPaths.clear();
+    for (const projectPath of loaded.discoveredPaths) snapshot.discoveredPaths.add(projectPath);
+    snapshot.builtAt = loaded.builtAt;
+    for (const [id, record] of loaded.ignored) {
+      if (!snapshot.sessions.has(id)) ignored.set(id, record);
+    }
+    for (const id of droppedUnitSessions) {
+      if (snapshot.sessions.has(id)) markSessionDirty(id);
+    }
+    await finalizeLoadedProjection(loaded);
+    if (bootCanceled) {
+      resetLoadedProjectionState();
+      loading = false;
+      building = false;
+      return;
+    }
+    builtAt = loaded.builtAt;
+    if (loaded.version !== null) ready = true;
+  } else {
+    builtAt = null;
+    loadedPersistedVersion = null;
+  }
+  if (!started || bootCanceled) return;
+  building = true;
+  void schedulePass1();
+}
+
+function startSqliteBoot(): void {
+  ready = false;
+  loadedPersistedVersion = null;
+  building = true;
+  loading = true;
+  bootCanceled = false;
+  storeWriteFailures = 0;
+  const client = new ReadModelStoreClient({
+    dbFile: READ_MODEL_DB_FILE,
+    legacyFile: READ_MODEL_LEGACY_FILE,
+  });
+  storeClient = client;
+  const boot = (async () => {
+    try {
+      await bootSqliteStore();
+    } catch (error) {
+      if (bootCanceled || !started) {
+        loading = false;
+        return;
+      }
+      console.warn('[read-model] SQLite 投影加载失败，回退旧 JSON', error);
+      loading = false;
+      resetLoadedProjectionState();
+      await fallbackToLegacyJson('boot-failed', error);
+      installLegacyPersisted();
+      if (bootCanceled || !started) return;
+      building = true;
+      void schedulePass1();
+    }
+  })();
+  loadingBoot = boot;
+  void boot.finally(() => {
+    if (loadingBoot === boot) loadingBoot = null;
+  });
 }
 
 /**
@@ -1110,12 +1673,16 @@ export function startReadModel(options: {
   started = true;
   notifySessions = options.notifySessionsChanged;
   onConfigExternalChange = options.onConfigExternalChange ?? null;
-  installPersisted();
-  building = true;
-  void schedulePass1();
   startConfigWatch();
   reconcileTimer = setInterval(() => void reconcile(), RECONCILE_MS);
   reconcileTimer.unref?.();
+  if (forcedJsonStore) {
+    installLegacyPersisted();
+    building = true;
+    void schedulePass1();
+    return;
+  }
+  startSqliteBoot();
 }
 
 /**
@@ -1153,9 +1720,12 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   // Metadata-only changes never touch the transcript, so nothing enters the
   // dirty queue; still name the ids in the broadcast or clients cannot know
   // which session changed.
-  for (const id of ids) changedIds.add(id);
+  for (const id of ids) {
+    changedIds.add(id);
+    if (getSnapshot().sessions.has(id)) markSessionDirty(id);
+  }
   refreshVisibility();
-  persistDirty = true;
+  touchPersist();
   schedulePersist();
   scheduleBroadcast();
 }
@@ -1176,9 +1746,30 @@ export async function shutdownReadModel(): Promise<void> {
     if (retry.timer) clearTimeout(retry.timer);
   }
   retries.clear();
+  bootCanceled = true;
+  if (loading) storeClient?.cancelLoad();
+  const boot = loadingBoot;
+  loadingBoot = null;
+  if (boot) await boot.catch(() => undefined);
   await Promise.allSettled([pass1Promise ?? Promise.resolve(), textPassPromise ?? Promise.resolve()]);
-  // The 8s debounce may still hold the last change; write it before exit.
-  if (persistDirty) await persistNow();
+  // Wait for an in-flight batch before deciding what is still dirty; a commit
+  // that finished while pass 1 was unwinding must not be dropped.
+  if (persistRunning) await persistRunning.catch(() => undefined);
+  // The 8s debounce may still hold the last change; flush it before closing.
+  if (hasPendingPersist() && canPersistNow()) {
+    persistDrain = true;
+    try {
+      await persistNow();
+    } finally {
+      persistDrain = false;
+    }
+  }
+  const client = storeClient;
+  storeClient = null;
+  storeReady = false;
+  if (client) await client.close();
+  loading = false;
+  bootCanceled = false;
   started = false;
 }
 
@@ -1218,6 +1809,7 @@ export function __resetReadModelForTests(): void {
   contentLimitSkips = 0;
   __resetSkippedLongLinesForTests();
   builtAt = null;
+  loadedPersistedVersion = null;
   firstPassDone = false;
   epoch = 0;
   dirty.clear();
@@ -1229,7 +1821,23 @@ export function __resetReadModelForTests(): void {
     if (retry.timer) clearTimeout(retry.timer);
   }
   retries.clear();
-  persistDirty = false;
+  dirtySessionIds.clear();
+  dirtyIgnoredIds.clear();
+  dirtyPaths = false;
+  dirtyTouch = false;
+  persistRunning = null;
+  persistAgain = false;
+  persistDrain = false;
+  storeClient?.dispose();
+  storeClient = null;
+  storeReady = false;
+  storeFallback = false;
+  storeFallbackReason = null;
+  storeWriteFailures = 0;
+  storeMode = forcedJsonStore ? 'json' : 'sqlite';
+  loading = false;
+  loadingBoot = null;
+  bootCanceled = false;
   retryBaseMs = 500;
 }
 
@@ -1262,4 +1870,20 @@ export function __abandonedForTests(id: string): string | undefined {
 /** Test hook: lower the backoff so real timers run quickly. */
 export function __setRetryBaseForTests(ms: number): void {
   retryBaseMs = ms;
+}
+
+/** Test hook: flush the pending incremental write without waiting for the debounce. */
+export function __flushReadModelPersistForTests(): Promise<void> {
+  return persistNow();
+}
+
+/** Test hook: exercise the runtime legacy fallback without crashing the worker. */
+export function __simulateStoreUnavailableForTests(reason = 'worker-unavailable'): Promise<void> {
+  if (storeMode !== 'sqlite') return Promise.resolve();
+  return fallbackToLegacyJson(reason, new Error('simulated store failure'));
+}
+
+/** Test hook: kill the store worker to exercise crash recovery and fallback. */
+export async function __terminateStoreWorkerForTests(): Promise<void> {
+  await storeClient?.terminateWorkerForTests();
 }

@@ -219,6 +219,25 @@ function analyzeChanges({ edits, commands, cwd }) {
     if (lastCssVerify < lastCssEdit && !missing.includes('web')) missing.push('web-css');
   }
 
+  // 性能门禁不放进 pnpm verify（太重），但改了运行时敏感路径时提醒在干净
+  // 提交上跑一遍；只提醒，不阻断。
+  const perfEdits = codeEdits.filter((edit) => isPerfSensitive(edit.path));
+  let perfWarning = null;
+  if (perfEdits.length) {
+    const lastPerfEdit = Math.max(...perfEdits.map((edit) => edit.index));
+    const lastPerfVerify = Math.max(
+      -1,
+      ...commands
+        .filter((command) => command.ok && isPerfVerification(command.command))
+        .map((command) => command.index),
+    );
+    if (lastPerfVerify < lastPerfEdit) {
+      perfWarning =
+        '[perf-gate] 本轮修改了 web、server、协议或桌面壳代码，尚未看到成功的性能门禁命令。' +
+        '提交后在干净 checkout 上运行 `pnpm perf:gate`（或按改动范围跑对应 `pnpm perf:*`），CI 也会在 PR 上跑同一组门禁。';
+    }
+  }
+
   const reasons = [];
   if (missing.length) {
     const labels = [...new Set(missing.map(pkgLabel))];
@@ -235,9 +254,10 @@ function analyzeChanges({ edits, commands, cwd }) {
   if (infra?.block) reasons.push(infra.block);
 
   if (reasons.length) {
-    return { block: [...reasons, infra?.warning].filter(Boolean).join('') };
+    return { block: [...reasons, infra?.warning, perfWarning].filter(Boolean).join('') };
   }
-  if (infra?.warning) return { warning: infra.warning };
+  const warnings = [infra?.warning, perfWarning].filter(Boolean);
+  if (warnings.length) return { warning: warnings.join(' ') };
   return null;
 }
 
@@ -418,6 +438,16 @@ function isCssVerification(command) {
     /\bpnpm\s+(run\s+)?test:e2e\b/.test(c) ||
     /\bplaywright\s+test\b/.test(c)
   );
+}
+
+function isPerfSensitive(p) {
+  const s = String(p).replace(/\\/g, '/');
+  return /(^|\/)(web|server|desktop)\//.test(s) || /(^|\/)packages\/protocol\//.test(s);
+}
+
+function isPerfVerification(command) {
+  const c = normalize(command);
+  return /\bpnpm\s+(run\s+)?perf:(build|gate|renderer|ledger|workload|mobile|multi-window|desktop-run)\b/.test(c);
 }
 
 function pkgLabel(pkg) {

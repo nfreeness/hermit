@@ -10,30 +10,8 @@ import { diffRows } from '../diff-rows';
 import { ArrowUpRightIcon, ChevronDown, ChevronUpIcon, FileDiffIcon } from '../Icons';
 import { MOBILE_QUERY, isPhoneLayout } from '../../utils/media';
 import { Tip } from '../ui/Tooltip';
+import { turnChangesFileCount, turnChangesNote } from '../../utils/turnChanges';
 import { t } from '@lingui/core/macro';
-
-// Tool-routed edits are marked opaque by the transcript, but the card is a
-// file summary: naming the tools that may be missing made it read as an error
-// instead of a footnote. Other partial reasons still show.
-function partialNote(partial: NonNullable<TurnChanges['partial']>): string {
-  return partial
-    .map((item) => {
-      switch (item) {
-        case 'opaque-tool':
-          return null;
-        case 'interrupted':
-          return t`本轮被中断，列表可能不完整`;
-        case 'binary':
-          return t`二进制文件只显示统计`;
-        case 'diff-too-large':
-          return t`diff 过大，已截断`;
-        default:
-          return null;
-      }
-    })
-    .filter((note): note is string => note !== null)
-    .join(' · ');
-}
 
 /** Read-only diff shown above the card when a file row is selected. */
 function PreviewDiff({ diff }: { diff: TurnFileDiff }) {
@@ -279,10 +257,7 @@ export function TurnChangesCard({
   const hidden = files.length - shown.length;
   // A file can be touched by both the main agent and a subagent; the header
   // counts distinct paths, matching the list the panel shows.
-  const total = new Set([
-    ...files.map((file) => file.path),
-    ...subagents.flatMap((sub) => sub.files.map((file) => file.path)),
-  ]).size;
+  const total = turnChangesFileCount(changes);
   const additions = changes.additions + subagents.reduce((sum, sub) => sum + sub.additions, 0);
   const deletions = changes.deletions + subagents.reduce((sum, sub) => sum + sub.deletions, 0);
   if (total === 0) return null;
@@ -299,7 +274,7 @@ export function TurnChangesCard({
     if (files.length > 0) open(files[0]!.path);
     else open(undefined, subagents[0]!.agentId);
   };
-  const note = changes.partial ? partialNote(changes.partial) : '';
+  const note = turnChangesNote(changes);
   const preview =
     previewPath && previewBox
       ? createPortal(

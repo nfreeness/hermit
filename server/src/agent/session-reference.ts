@@ -66,6 +66,11 @@ interface ReferenceSnapshot {
  * @param read - exact session read; null means the session no longer exists.
  * @returns prompt-ready context, or null when the message references nothing usable.
  */
+function renderReferenceEntries(entries: ReferenceSnapshot[]): string {
+  const payload = escapeTagSafe(JSON.stringify(entries, null, 1));
+  return `${PROMPT_HEADER}${payload}${PROMPT_FOOTER}`;
+}
+
 export function buildSessionReferenceContext(
   text: string,
   selfSessionId: string | null,
@@ -89,8 +94,41 @@ export function buildSessionReferenceContext(
     if (detail === null) return { sessionId: reference.sessionId, label: reference.label, unavailable: 'missing' };
     return snapshot(detail, reference);
   });
-  const payload = escapeTagSafe(JSON.stringify(entries, null, 1));
-  return `${PROMPT_HEADER}${payload}${PROMPT_FOOTER}`;
+  return renderReferenceEntries(entries);
+}
+
+/** Async variant for worker-backed exact reads (pool mode). */
+export async function buildSessionReferenceContextAsync(
+  text: string,
+  selfSessionId: string | null,
+  read: (sessionId: string) => Promise<SessionDetail | null>,
+): Promise<string | null> {
+  const references = parseSessionReferences(text);
+  if (references.length === 0) return null;
+  const entries: ReferenceSnapshot[] = [];
+  for (let index = 0; index < references.length; index += 1) {
+    const reference = references[index]!;
+    if (index >= MAX_SESSION_REFERENCES) {
+      entries.push({ sessionId: reference.sessionId, label: reference.label, unavailable: 'too-many' });
+      continue;
+    }
+    if (reference.sessionId === selfSessionId) {
+      entries.push({ sessionId: reference.sessionId, label: reference.label, unavailable: 'self' });
+      continue;
+    }
+    let detail: SessionDetail | null = null;
+    try {
+      detail = await read(reference.sessionId);
+    } catch {
+      // A transcript that cannot be parsed is unavailable, not a failed turn.
+    }
+    if (detail === null) {
+      entries.push({ sessionId: reference.sessionId, label: reference.label, unavailable: 'missing' });
+      continue;
+    }
+    entries.push(snapshot(detail, reference));
+  }
+  return renderReferenceEntries(entries);
 }
 
 /** Project one session's visible conversation, excluding tools and reasoning. */

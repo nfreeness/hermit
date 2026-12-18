@@ -30,7 +30,10 @@ const { __reconcileForTests, __resetReadModelForTests, readModelStatus, shutdown
 await import('../claude/backend.js');
 await import('../codex/backend.js');
 const { getSnapshot } = await import('./model.js');
-const { READ_MODEL_FILE, loadPersisted } = await import('./persist.js');
+const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
+const removeStoreFiles = () => {
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
+};
 const { poolStats } = await import('../costs/worker-pool.js');
 
 test.after(async () => {
@@ -85,7 +88,7 @@ async function waitReady(): Promise<void> {
 async function freshCorpus(): Promise<void> {
   await shutdownReadModel();
   __resetReadModelForTests();
-  fs.rmSync(READ_MODEL_FILE, { force: true });
+  removeStoreFiles();
   fs.rmSync(projectsDir, { recursive: true, force: true });
   fs.mkdirSync(projectsDir, { recursive: true });
   fs.rmSync(codexHome, { recursive: true, force: true });
@@ -100,7 +103,7 @@ async function primeIgnored(id: string): Promise<{ jobs: number }> {
   await waitFor(() => poolStats().index.count === before + 1);
   assert.equal(getSnapshot().sessions.has(id), false);
   await shutdownReadModel();
-  const loaded = loadPersisted();
+  const loaded = loadStoredReadModelSync();
   assert.ok(loaded);
   assert.equal(loaded.ignored.has(id), true);
   return { jobs: poolStats().index.count };
@@ -114,7 +117,7 @@ test('restart skips an unchanged ignored transcript', async () => {
   const { jobs } = await primeIgnored('cmd');
   assert.equal(getSnapshot().sessions.has('cmd'), false);
 
-  const loaded = loadPersisted();
+  const loaded = loadStoredReadModelSync();
   assert.ok(loaded);
   assert.deepEqual(loaded.ignored.get('cmd'), {
     key: `${stat.mtimeMs}:${stat.size}`,
@@ -129,7 +132,7 @@ test('restart skips an unchanged ignored transcript', async () => {
   assert.equal(poolStats().index.count, jobs);
   assert.equal(getSnapshot().sessions.has('cmd'), false);
   await shutdownReadModel();
-  assert.equal(loadPersisted()?.ignored.has('cmd'), true);
+  assert.equal(loadStoredReadModelSync()?.ignored.has('cmd'), true);
 });
 
 test('changed bytes and parser version invalidate the persisted conclusion', async () => {
@@ -158,21 +161,20 @@ test('changed bytes and parser version invalidate the persisted conclusion', asy
   await waitFor(() => poolStats().index.count === beforeChange + 1);
   await shutdownReadModel();
   const changedStat = fs.statSync(file);
-  assert.equal(loadPersisted()?.ignored.get('cmd')?.key, `${changedStat.mtimeMs}:${changedStat.size}`);
+  assert.equal(loadStoredReadModelSync()?.ignored.get('cmd')?.key, `${changedStat.mtimeMs}:${changedStat.size}`);
 
   // A parser-version bump invalidates only the records written by the old version.
-  const raw = JSON.parse(fs.readFileSync(READ_MODEL_FILE, 'utf8')) as {
-    ignored: Record<string, { parserVersion: number }>;
-  };
-  raw.ignored.cmd!.parserVersion = 0;
-  fs.writeFileSync(READ_MODEL_FILE, JSON.stringify(raw));
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(READ_MODEL_DB_FILE);
+  db.prepare('UPDATE ignored SET parser_version = 0 WHERE id = ?').run('cmd');
+  db.close();
   __resetReadModelForTests();
   const beforeVersion = poolStats().index.count;
   startReadModel({ notifySessionsChanged: () => {} });
   await waitReady();
   await waitFor(() => poolStats().index.count === beforeVersion + 1);
   await shutdownReadModel();
-  assert.equal(loadPersisted()?.ignored.get('cmd')?.parserVersion, 2);
+  assert.equal(loadStoredReadModelSync()?.ignored.get('cmd')?.parserVersion, 2);
 });
 
 test('deleting an ignored transcript removes its persisted conclusion', async () => {
@@ -187,7 +189,7 @@ test('deleting an ignored transcript removes its persisted conclusion', async ()
   fs.rmSync(file);
   await __reconcileForTests();
   await shutdownReadModel();
-  assert.equal(loadPersisted()?.ignored.has('cmd'), false);
+  assert.equal(loadStoredReadModelSync()?.ignored.has('cmd'), false);
   assert.equal(getSnapshot().sessions.has('cmd'), false);
 });
 
@@ -211,7 +213,7 @@ test('a legacy Codex rollout without session metadata is persisted as ignored', 
   const stat = fs.statSync(file);
 
   await primeIgnored(id);
-  assert.deepEqual(loadPersisted()?.ignored.get(id), {
+  assert.deepEqual(loadStoredReadModelSync()?.ignored.get(id), {
     key: `${stat.mtimeMs}:${stat.size}`,
     file,
     backend: 'codex',

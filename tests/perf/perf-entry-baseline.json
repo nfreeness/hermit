@@ -1,0 +1,163 @@
+{
+  "version": 1,
+  "description": "Web entry payload baseline; growth checked by scripts/perf-entry-bytes.mjs --check",
+  "tolerance": {
+    "relative": 0.05,
+    "absoluteBytes": 4096
+  },
+  "metrics": {
+    "entryJsRaw": 1358991,
+    "entryJsGzip": 441452,
+    "preloadJsRaw": 315753,
+    "preloadJsGzip": 102221,
+    "initialJsRaw": 1674744,
+    "initialJsGzip": 543673,
+    "entryCssRaw": 332907,
+    "entryCssGzip": 53655,
+    "initialTotalRaw": 2007651,
+    "initialTotalGzip": 597328,
+    "largestAssetRaw": 1358991,
+    "largestAssetGzip": 441452,
+    "assetCount": 33
+  },
+  "files": {
+    "entryJs": [
+      {
+        "name": "index-CPDfdDsQ.js",
+        "raw": 1358991,
+        "gzip": 441452
+      }
+    ],
+    "preloadJs": [
+      {
+        "name": "rolldown-runtime-XKyaHtl9.js",
+        "raw": 726,
+        "gzip": 429
+      },
+      {
+        "name": "wrench-DjfCulmI.js",
+        "raw": 22181,
+        "gzip": 8377
+      },
+      {
+        "name": "react-dom-dPOiuA7t.js",
+        "raw": 7475,
+        "gzip": 2771
+      },
+      {
+        "name": "core-CDRDRspH.js",
+        "raw": 5349,
+        "gzip": 2020
+      },
+      {
+        "name": "Icons-vkmtmcKN.js",
+        "raw": 22970,
+        "gzip": 7456
+      },
+      {
+        "name": "Button-Dtj-0Drf.js",
+        "raw": 5232,
+        "gzip": 2174
+      },
+      {
+        "name": "Select-f_f9LUrk.js",
+        "raw": 31958,
+        "gzip": 12287
+      },
+      {
+        "name": "api-BpyMFtjm.js",
+        "raw": 22463,
+        "gzip": 6566
+      },
+      {
+        "name": "default-DMI-Tsal.js",
+        "raw": 50,
+        "gzip": 59
+      },
+      {
+        "name": "lib-wcAuk7R6.js",
+        "raw": 2829,
+        "gzip": 1130
+      },
+      {
+        "name": "session-reference-DYQPZEv8.js",
+        "raw": 154699,
+        "gzip": 45830
+      },
+      {
+        "name": "clipboard-DsHhz-3u.js",
+        "raw": 448,
+        "gzip": 288
+      },
+      {
+        "name": "Dialog-q72XAp58.js",
+        "raw": 2314,
+        "gzip": 1108
+      },
+      {
+        "name": "MobileShell-CEYFOdoP.js",
+        "raw": 35728,
+        "gzip": 11013
+      },
+      {
+        "name": "viewStorage-DrSfCrt6.js",
+        "raw": 520,
+        "gzip": 271
+      },
+      {
+        "name": "Skeleton-1BZTrNVI.js",
+        "raw": 811,
+        "gzip": 442
+      }
+    ],
+    "entryCss": [
+      {
+        "name": "index-CB6S8uZd.css",
+        "raw": 332907,
+        "gzip": 53655
+      }
+    ],
+    "largestAssets": [
+      {
+        "name": "index-CPDfdDsQ.js",
+        "raw": 1358991,
+        "gzip": 441452
+      },
+      {
+        "name": "exportWorker-q-6-gLx7.js",
+        "raw": 1174801,
+        "gzip": 308247
+      },
+      {
+        "name": "session-export-BRy8r29x.js",
+        "raw": 805003,
+        "gzip": 196883
+      },
+      {
+        "name": "TerminalPane-DNb8JWHB.js",
+        "raw": 339860,
+        "gzip": 85379
+      },
+      {
+        "name": "index-CB6S8uZd.css",
+        "raw": 332907,
+        "gzip": 53655
+      },
+      {
+        "name": "lowlight--nFToPZh.js",
+        "raw": 162378,
+        "gzip": 51029
+      },
+      {
+        "name": "session-reference-DYQPZEv8.js",
+        "raw": 154699,
+        "gzip": 45830
+      },
+      {
+        "name": "SettingsView-DCpdsmsa.js",
+        "raw": 98269,
+        "gzip": 26763
+      }
+    ]
+  }
+}

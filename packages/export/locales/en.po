@@ -1,0 +1,224 @@
+msgid ""
+msgstr ""
+"POT-Creation-Date: 2026-12-17 08:12+0800\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=utf-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"X-Generator: @lingui/cli\n"
+"Language: en\n"
+
+#: src/copy.ts
+msgid "（无内容）"
+msgstr "(no content)"
+
+#: src/copy.ts
+msgid "（空）"
+msgstr "(empty)"
+
+#: src/copy.ts
+msgid "（运行中）"
+msgstr " (running)"
+
+#: src/copy.ts
+msgid "{seconds}秒"
+msgstr "{seconds}s"
+
+#: src/copy.ts
+msgid "Hermit 不支持"
+msgstr "Not supported by Hermit"
+
+#: src/copy.ts
+msgid "上下文已压缩"
+msgstr "Context compacted"
+
+#: src/copy.ts
+msgid "中间内容未保留"
+msgstr "Middle part not kept"
+
+#: src/copy.ts
+msgid "会话"
+msgstr "Session"
+
+#: src/copy.ts
+msgid "会话："
+msgstr "Session: "
+
+#: src/copy.ts
+msgid "写入"
+msgstr "Write"
+
+#: src/copy.ts
+msgid "图片"
+msgstr "Image"
+
+#: src/copy.ts
+msgid "备注"
+msgstr "Notes"
+
+#: src/copy.ts
+msgid "失败"
+msgstr "Failed"
+
+#: src/copy.ts
+msgid "失败，退出码 {exitCode}"
+msgstr "Failed, exit code {exitCode}"
+
+#: src/copy.ts
+msgid "子代理"
+msgstr "Subagent"
+
+#: src/copy.ts
+msgid "对话回顾"
+msgstr "Conversation recap"
+
+#: src/copy.ts
+msgid "导出：Hermit ·"
+msgstr "Exported: Hermit ·"
+
+#: src/copy.ts
+msgid "小结"
+msgstr "Summary"
+
+#: src/copy.ts
+msgid "工具图片"
+msgstr "Tool image"
+
+#: src/copy.ts
+msgid "工具输出可能已截断。图片链接不含访问令牌，需在 Hermit 中查看原图。"
+msgstr "Tool output may be truncated. Image links don't include an access token; view the original in Hermit."
+
+#: src/copy.ts
+msgid "已取消提问"
+msgstr "Question canceled"
+
+#: src/copy.ts
+msgid "已跳过"
+msgstr "Skipped"
+
+#: src/copy.ts
+msgid "思考"
+msgstr "Thought"
+
+#: src/copy.ts
+msgid "手动压缩"
+msgstr "Manual compaction"
+
+#: src/copy.ts
+msgid "技能"
+msgstr "Skills"
+
+#: src/copy.ts
+msgid "搜索"
+msgstr "Search"
+
+#: src/copy.ts
+msgid "收起"
+msgstr "Collapse"
+
+#: src/copy.ts
+msgid "时间："
+msgstr "Time: "
+
+#: src/copy.ts
+msgid "显示更多"
+msgstr "Show more"
+
+#: src/copy.ts
+msgid "未命名会话"
+msgstr "Untitled session"
+
+#: src/copy.ts
+msgid "未回答"
+msgstr "Unanswered"
+
+#: src/copy.ts
+msgid "未知"
+msgstr "Unknown"
+
+#: src/copy.ts
+msgid "未选择选项"
+msgstr "No option selected"
+
+#: src/copy.ts
+msgid "查找"
+msgstr "Find"
+
+#: src/copy.ts
+msgid "模型："
+msgstr "Model: "
+
+#: src/copy.ts
+msgid "用户"
+msgstr "User"
+
+#: src/copy.ts
+msgid "由 Hermit 导出。工具输出可能已截断。图片优先内联，未能读取的附件会保留服务器地址。"
+msgstr "Exported by Hermit. Tool output may be truncated. Images are inlined when possible; attachments that couldn't be read keep their server address."
+
+#: src/copy.ts
+msgid "等待子代理"
+msgstr "Waiting on subagent"
+
+#: src/copy.ts
+msgid "编辑"
+msgstr "Edit"
+
+#: src/copy.ts
+msgid "编辑笔记本"
+msgstr "Edit notebook"
+
+#: src/copy.ts
+msgid "联网搜索"
+msgstr "Web search"
+
+#: src/copy.ts
+msgid "自动压缩"
+msgstr "Auto compaction"
+
+#: src/copy.ts
+msgid "获取"
+msgstr "Fetch"
+
+#: src/copy.ts
+msgid "计划"
+msgstr "Plan"
+
+#: src/copy.ts
+msgid "读取"
+msgstr "Read"
+
+#: src/copy.ts
+msgid "读取图片失败"
+msgstr "Couldn't read image"
+
+#: src/copy.ts
+msgid "输入"
+msgstr "Input"
+
+#: src/copy.ts
+msgid "输出"
+msgstr "Output"
+
+#: src/copy.ts
+msgid "运行"
+msgstr "Run"
+
+#: src/copy.ts
+msgid "运行命令"
+msgstr "Run command"
+
+#: src/copy.ts
+msgid "退出码"
+msgstr "Exit code"
+
+#: src/copy.ts
+msgid "退出码 {exitCode}"
+msgstr "Exit code {exitCode}"
+
+#: src/copy.ts
+msgid "附加图片"
+msgstr "Attached image"
+
+#: src/copy.ts
+msgid "项目："
+msgstr "Project: "

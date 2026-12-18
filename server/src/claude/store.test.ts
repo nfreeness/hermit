@@ -13,7 +13,7 @@ process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 const projectDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-count');
 fs.mkdirSync(projectDir, { recursive: true });
 
-const { readSessionMessageCount, readSessionModeInfo, resolveForkPoint } = await import('./store.js');
+const { readSessionMessageCount, resolveForkPoint, claudeTranscript } = await import('./store.js');
 // Transcript files resolve through the harness registry, as at server boot.
 await import('./backend.js');
 const { replaceSnapshot, resetSnapshot } = await import('../read-model/model.js');
@@ -305,12 +305,12 @@ test('a session without a transcript has no count', async () => {
   assert.equal(await readSessionMessageCount('missing-count'), null);
 });
 
-test('a disabled pool falls back to a main-thread summary parse', async () => {
-  // Once the pool gives up for the rest of the process, counts must still be
-  // available; otherwise unread marks would never appear again. Keep this last:
-  // shutting the pool down is permanent.
+test('a disabled pool does not fall back to a main-thread summary parse', async () => {
+  // Main-thread parsing is gone: a pool that gave up returns no count and the
+  // caller retries when it is available again. Keep this last: shutting the
+  // pool down is permanent.
   await shutdownScanPool();
-  assert.equal(await readSessionMessageCount('count-1'), 2);
+  assert.equal(await readSessionMessageCount('count-1'), null);
 });
 
 test('mode facts are read only from a Claude-owned session, never another runtime', () => {
@@ -351,9 +351,9 @@ test('mode facts are read only from a Claude-owned session, never another runtim
   });
 
   replaceSnapshot(snapshot('codex'));
-  assert.equal(readSessionModeInfo(id), null);
+  assert.equal(claudeTranscript.readSessionModeInfo(id), null);
 
   replaceSnapshot(snapshot('claude-code'));
-  assert.equal(readSessionModeInfo(id)?.mode, 'acceptEdits');
+  assert.equal(claudeTranscript.readSessionModeInfo(id)?.mode, 'acceptEdits');
   resetSnapshot();
 });

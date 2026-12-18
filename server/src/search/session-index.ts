@@ -1,8 +1,24 @@
 import type { SessionSearchResponse } from '@hermit/protocol';
+import { performance } from 'node:perf_hooks';
 import { allSessionStates } from '../state/app-state.js';
 import { knownProjectPaths, searchableSessions } from '../read-model/model.js';
 import { readModelStatus } from '../read-model/index.js';
 import { searchDocs, type SearchDoc } from './session-search.js';
+
+export interface SessionSearchStats {
+  queries: number;
+  totalMs: number;
+  maxMs: number;
+  lastMs: number;
+  lastDocs: number;
+  lastGroups: number;
+}
+
+const stats: SessionSearchStats = { queries: 0, totalMs: 0, maxMs: 0, lastMs: 0, lastDocs: 0, lastGroups: 0 };
+
+export function sessionSearchStats(): SessionSearchStats {
+  return { ...stats };
+}
 
 /**
  * The search query. The index itself is the read model's `units`; this module
@@ -18,6 +34,7 @@ export function searchSessions(
   offset = 0,
   _options: { refresh?: boolean } = {},
 ): SessionSearchResponse {
+  const started = performance.now();
   const configured = knownProjectPaths();
   const states = allSessionStates();
   const docs: SearchDoc[] = [];
@@ -65,5 +82,12 @@ export function searchSessions(
     }
   }
 
+  const ms = performance.now() - started;
+  stats.queries += 1;
+  stats.totalMs += ms;
+  stats.maxMs = Math.max(stats.maxMs, ms);
+  stats.lastMs = ms;
+  stats.lastDocs = docs.length;
+  stats.lastGroups = result.groups.length;
   return result;
 }

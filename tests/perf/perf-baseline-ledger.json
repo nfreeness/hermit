@@ -1,0 +1,7212 @@
+{
+  "kind": "perf-ledger",
+  "version": 1,
+  "createdAt": "2026-12-18T01:17:12.052Z",
+  "startedAt": "2026-12-18T01:17:00.558Z",
+  "durationMs": 11492,
+  "environment": {
+    "commit": "49d97de0147f73b19ed9a164e6968320f416e71a",
+    "dirty": false,
+    "platform": "darwin",
+    "arch": "arm64",
+    "node": "v24.24.0",
+    "chromium": "159.0.8154.6",
+    "viewport": "1440x900",
+    "corpus": "tests/e2e/corpus.ts",
+    "observe": true,
+    "mode": "ci",
+    "soakSmoke": false,
+    "samples": 10,
+    "intervalMs": 1000,
+    "warmupMs": 2000
+  },
+  "soak": {
+    "targetHours": 8,
+    "elapsedHours": 0.003192222222222222,
+    "completed": false,
+    "smoke": false,
+    "samples": 10,
+    "intervalMs": 1000,
+    "driftChecked": true
+  },
+  "setup": {
+    "indexStatus": {
+      "ready": true,
+      "building": false,
+      "textBuilding": false,
+      "indexed": 20,
+      "total": 20,
+      "textIndexed": 20,
+      "textTotal": 20,
+      "pending": 0,
+      "degraded": false,
+      "builtAt": null
+    },
+    "observerReady": true,
+    "sessionRows": 2,
+    "activeSession": true,
+    "initialDiskBytes": 6450680,
+    "finalDiskBytes": 6450680,
+    "diskDeltaBytes": 0,
+    "readModelWrites": 0,
+    "readModelWriteBytes": 0,
+    "readModelStoreWrites": 0,
+    "readModelStoreWriteBytes": 0,
+    "readModelWriteBytesPerHour": 0,
+    "readModelStoreWriteBytesPerHour": 0
+  },
+  "summary": {
+    "client.heapUsedBytes": {
+      "first": 10735784,
+      "last": 10745464,
+      "min": 10734444,
+      "max": 10745464,
+      "median": 10734580,
+      "drift": 9680
+    },
+    "client.heapTotalBytes": {
+      "first": 11780096,
+      "last": 11780096,
+      "min": 11780096,
+      "max": 11780096,
+      "median": 11780096,
+      "drift": 0
+    },
+    "client.rssBytes": {
+      "first": 208125952,
+      "last": 208191488,
+      "min": 208125952,
+      "max": 208191488,
+      "median": 208158720,
+      "drift": 65536
+    },
+    "client.snapshotHeapUsedBytes": {
+      "first": 12712581,
+      "last": 12719521,
+      "min": 12708489,
+      "max": 12719521,
+      "median": 12708617,
+      "drift": 6940
+    },
+    "client.domNodes": {
+      "first": 503,
+      "last": 503,
+      "min": 503,
+      "max": 503,
+      "median": 503,
+      "drift": 0
+    },
+    "client.documents": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "client.listeners": {
+      "first": 428,
+      "last": 428,
+      "min": 428,
+      "max": 428,
+      "median": 428,
+      "drift": 0
+    },
+    "client.timers": {
+      "first": 4,
+      "last": 4,
+      "min": 4,
+      "max": 4,
+      "median": 4,
+      "drift": 0
+    },
+    "client.staleContexts": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "client.staleSessions": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "client.staleDetails": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "client.longTasks": {
+      "first": 5,
+      "last": 5,
+      "min": 5,
+      "max": 5,
+      "median": 5,
+      "drift": 0
+    },
+    "server.rssBytes": {
+      "first": 403062784,
+      "last": 417972224,
+      "min": 403062784,
+      "max": 428785664,
+      "median": 418840576,
+      "drift": 14909440
+    },
+    "server.heapTotalBytes": {
+      "first": 45744128,
+      "last": 45744128,
+      "min": 45744128,
+      "max": 45744128,
+      "median": 45744128,
+      "drift": 0
+    },
+    "server.heapUsedBytes": {
+      "first": 43786024,
+      "last": 43592248,
+      "min": 43253560,
+      "max": 43989656,
+      "median": 43595984,
+      "drift": -193776
+    },
+    "server.externalBytes": {
+      "first": 14227591,
+      "last": 14555051,
+      "min": 14227591,
+      "max": 14555051,
+      "median": 14423983,
+      "drift": 327460
+    },
+    "server.arrayBuffersBytes": {
+      "first": 6821897,
+      "last": 7149357,
+      "min": 6821897,
+      "max": 7149357,
+      "median": 7018289,
+      "drift": 327460
+    },
+    "server.maxRssBytes": {
+      "first": 533708800,
+      "last": 533708800,
+      "min": 533708800,
+      "max": 533708800,
+      "median": 533708800,
+      "drift": 0
+    },
+    "server.eventLoopMeanMs": {
+      "first": 21.68786488888889,
+      "last": 21.328103849056607,
+      "min": 21.115111849056607,
+      "max": 21.875160615384615,
+      "median": 21.58270745098039,
+      "drift": -0.35976103983228214
+    },
+    "server.eventLoopP95Ms": {
+      "first": 25.509887,
+      "last": 22.446079,
+      "min": 22.200319,
+      "max": 25.509887,
+      "median": 23.052287,
+      "drift": -3.063807999999998
+    },
+    "server.eventLoopP99Ms": {
+      "first": 27.820031,
+      "last": 23.642111,
+      "min": 22.347775,
+      "max": 28.344319,
+      "median": 24.543231,
+      "drift": -4.17792
+    },
+    "server.eventLoopMaxMs": {
+      "first": 27.820031,
+      "last": 23.986175,
+      "min": 22.511615,
+      "max": 28.557311,
+      "median": 26.034175,
+      "drift": -3.833856000000001
+    },
+    "server.workerIndexPeakHeapBytes": {
+      "first": 23697817.6,
+      "last": 23697817.6,
+      "min": 23697817.6,
+      "max": 23697817.6,
+      "median": 23697817.6,
+      "drift": 0
+    },
+    "server.workerCostPeakHeapBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.workerIndexConfiguredWorkers": {
+      "first": 3,
+      "last": 3,
+      "min": 3,
+      "max": 3,
+      "median": 3,
+      "drift": 0
+    },
+    "server.workerIndexActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.workerIndexQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.workerIndexMaxQueue": {
+      "first": 256,
+      "last": 256,
+      "min": 256,
+      "max": 256,
+      "median": 256,
+      "drift": 0
+    },
+    "server.workerCostConfiguredWorkers": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.workerCostActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.workerCostQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.workerCostMaxQueue": {
+      "first": 64,
+      "last": 64,
+      "min": 64,
+      "max": 64,
+      "median": 64,
+      "drift": 0
+    },
+    "server.costQueriesQueries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.costQueryMaxMs": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.costQueryMaxWindowRows": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.appStateQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.appStateBatches": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.appStateWrites": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.appStateExternalSyncs": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.appStateEchoesIgnored": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionSearchQueries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionSearchMaxMs": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchHits": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchMisses": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchEvictions": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchRunnerActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchRunnerQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.fileSearchRunnerMaxQueue": {
+      "first": 32,
+      "last": 32,
+      "min": 32,
+      "max": 32,
+      "median": 32,
+      "drift": 0
+    },
+    "server.gitCacheEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitCacheBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitCacheHits": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitCacheMisses": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitCacheEvictions": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitCacheInflight": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitRunnerActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitRunnerQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.gitRunnerMaxQueue": {
+      "first": 32,
+      "last": 32,
+      "min": 32,
+      "max": 32,
+      "median": 32,
+      "drift": 0
+    },
+    "server.extensionCacheEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.extensionCacheBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.extensionCacheInflight": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.extensionCacheMaxEntries": {
+      "first": 64,
+      "last": 64,
+      "min": 64,
+      "max": 64,
+      "median": 64,
+      "drift": 0
+    },
+    "server.extensionCacheMaxBytes": {
+      "first": 4194304,
+      "last": 4194304,
+      "min": 4194304,
+      "max": 4194304,
+      "median": 4194304,
+      "drift": 0
+    },
+    "server.terminalClients": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.terminalAttached": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalPausedTerminals": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalHardDisconnects": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalOutboundQueuedBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalOutboundMaxQueuedBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalOutboundHighWaterBytes": {
+      "first": 1048576,
+      "last": 1048576,
+      "min": 1048576,
+      "max": 1048576,
+      "median": 1048576,
+      "drift": 0
+    },
+    "server.terminalOutboundLowWaterBytes": {
+      "first": 262144,
+      "last": 262144,
+      "min": 262144,
+      "max": 262144,
+      "median": 262144,
+      "drift": 0
+    },
+    "server.terminalOutboundHardLimitBytes": {
+      "first": 4194304,
+      "last": 4194304,
+      "min": 4194304,
+      "max": 4194304,
+      "median": 4194304,
+      "drift": 0
+    },
+    "server.terminalManagerTerminals": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalManagerPaused": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalManagerRingBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.terminalManagerRingLimitPerTerminal": {
+      "first": 262144,
+      "last": 262144,
+      "min": 262144,
+      "max": 262144,
+      "median": 262144,
+      "drift": 0
+    },
+    "server.interactiveWorkers": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.interactiveWorkersActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersMaxQueued": {
+      "first": 128,
+      "last": 128,
+      "min": 128,
+      "max": 128,
+      "median": 128,
+      "drift": 0
+    },
+    "server.interactiveWorkersJobs": {
+      "first": 3,
+      "last": 3,
+      "min": 3,
+      "max": 3,
+      "median": 3,
+      "drift": 0
+    },
+    "server.interactiveWorkersMaxMs": {
+      "first": 8.1,
+      "last": 8.1,
+      "min": 8.1,
+      "max": 8.1,
+      "median": 8.1,
+      "drift": 0
+    },
+    "server.interactiveWorkersCanceled": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersFailures": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersCacheBytes": {
+      "first": 2810,
+      "last": 2810,
+      "min": 2810,
+      "max": 2810,
+      "median": 2810,
+      "drift": 0
+    },
+    "server.interactiveWorkersCompactEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersCompactBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersOversizedCompact": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersPeakHeapBytes": {
+      "first": 20342374.4,
+      "last": 20342374.4,
+      "min": 20342374.4,
+      "max": 20342374.4,
+      "median": 20342374.4,
+      "drift": 0
+    },
+    "server.interactiveStreamsActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveStreamsQueued": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveStreamsMaxStreams": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.interactiveStreamHighWaterBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveStreamBytesTotal": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveStreamCount": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersSpawns": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.interactiveWorkersSpawnFailures": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersSpawnBackoffs": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersCrashBackoffs": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersSpawnMsMax": {
+      "first": 589.903458,
+      "last": 589.903458,
+      "min": 589.903458,
+      "max": 589.903458,
+      "median": 589.903458,
+      "drift": 0
+    },
+    "server.interactiveWorkersColdRequests": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersHotRequests": {
+      "first": 3,
+      "last": 3,
+      "min": 3,
+      "max": 3,
+      "median": 3,
+      "drift": 0
+    },
+    "server.interactiveWorkersRequestWaitMsMax": {
+      "first": 0.13595900000018446,
+      "last": 0.13595900000018446,
+      "min": 0.13595900000018446,
+      "max": 0.13595900000018446,
+      "median": 0.13595900000018446,
+      "drift": 0
+    },
+    "server.interactiveWorkersTimeouts": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersStartupTimeouts": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersQueueTimeouts": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.interactiveWorkersRestarts": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.liveRuns": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.liveRunItems": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.liveRunBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sqliteCacheSizeKib": {
+      "first": -2000,
+      "last": -2000,
+      "min": -2000,
+      "max": -2000,
+      "median": -2000,
+      "drift": 0
+    },
+    "server.sqliteCacheBytes": {
+      "first": 2048000,
+      "last": 2048000,
+      "min": 2048000,
+      "max": 2048000,
+      "median": 2048000,
+      "drift": 0
+    },
+    "server.sqlitePageCount": {
+      "first": 465,
+      "last": 471,
+      "min": 465,
+      "max": 471,
+      "median": 468,
+      "drift": 6
+    },
+    "server.sqliteFreelistCount": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheTranscriptEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheTranscriptBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheCompactEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheCompactBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheCompactOversized": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheDetailEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheDetailBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.cacheSummaryEntries": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.projectionLayoutEntries": {
+      "first": 3,
+      "last": 3,
+      "min": 3,
+      "max": 3,
+      "median": 3,
+      "drift": 0
+    },
+    "server.projectionLayoutBytes": {
+      "first": 6304,
+      "last": 6304,
+      "min": 6304,
+      "max": 6304,
+      "median": 6304,
+      "drift": 0
+    },
+    "server.projectionBaseOrderEntries": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.projectionBaseOrderBytes": {
+      "first": 880,
+      "last": 880,
+      "min": 880,
+      "max": 880,
+      "median": 880,
+      "drift": 0
+    },
+    "server.projectionStatsEntries": {
+      "first": 4,
+      "last": 4,
+      "min": 4,
+      "max": 4,
+      "median": 4,
+      "drift": 0
+    },
+    "server.projectionLayoutBuilds": {
+      "first": 4,
+      "last": 4,
+      "min": 4,
+      "max": 4,
+      "median": 4,
+      "drift": 0
+    },
+    "server.projectionBaseOrderBuilds": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.projectionStatsRebuilds": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.diskReadModelBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.diskReadModelWriteBytes": {
+      "first": 243744,
+      "last": 243744,
+      "min": 243744,
+      "max": 243744,
+      "median": 243744,
+      "drift": 0
+    },
+    "server.readModelStoreDbBytes": {
+      "first": 393216,
+      "last": 393216,
+      "min": 393216,
+      "max": 393216,
+      "median": 393216,
+      "drift": 0
+    },
+    "server.readModelStoreWalBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreShmBytes": {
+      "first": 32768,
+      "last": 32768,
+      "min": 32768,
+      "max": 32768,
+      "median": 32768,
+      "drift": 0
+    },
+    "server.readModelStoreBytes": {
+      "first": 425984,
+      "last": 425984,
+      "min": 425984,
+      "max": 425984,
+      "median": 425984,
+      "drift": 0
+    },
+    "server.readModelStoreCacheBytes": {
+      "first": 2097152,
+      "last": 2097152,
+      "min": 2097152,
+      "max": 2097152,
+      "median": 2097152,
+      "drift": 0
+    },
+    "server.readModelStoreMmapBytes": {
+      "first": 1048576,
+      "last": 1048576,
+      "min": 1048576,
+      "max": 1048576,
+      "median": 1048576,
+      "drift": 0
+    },
+    "server.readModelStoreFreelistCount": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreWrites": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.readModelStoreWriteBytes": {
+      "first": 243744,
+      "last": 243744,
+      "min": 243744,
+      "max": 243744,
+      "median": 243744,
+      "drift": 0
+    },
+    "server.readModelStoreCheckpoints": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.readModelStoreCheckpointTruncates": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.readModelStoreLoading": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreFallback": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreQueuedSessions": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreQueuedIgnored": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreQueuedPaths": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreQueuedTouch": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStorePersistRunning": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.diskCostsDbBytes": {
+      "first": 1867776,
+      "last": 1867776,
+      "min": 1867776,
+      "max": 1867776,
+      "median": 1867776,
+      "drift": 0
+    },
+    "server.diskCostsWalBytes": {
+      "first": 4124152,
+      "last": 4124152,
+      "min": 4124152,
+      "max": 4124152,
+      "median": 4124152,
+      "drift": 0
+    },
+    "server.diskCostsShmBytes": {
+      "first": 32768,
+      "last": 32768,
+      "min": 32768,
+      "max": 32768,
+      "median": 32768,
+      "drift": 0
+    },
+    "server.diskCostsReaderCacheKib": {
+      "first": 16384,
+      "last": 16384,
+      "min": 16384,
+      "max": 16384,
+      "median": 16384,
+      "drift": 0
+    },
+    "server.diskCostsWriterCacheKib": {
+      "first": 262144,
+      "last": 262144,
+      "min": 262144,
+      "max": 262144,
+      "median": 262144,
+      "drift": 0
+    },
+    "server.diskCostsMmapBytes": {
+      "first": 2147483648,
+      "last": 2147483648,
+      "min": 2147483648,
+      "max": 2147483648,
+      "median": 2147483648,
+      "drift": 0
+    },
+    "server.diskCostsBytes": {
+      "first": 6024696,
+      "last": 6024696,
+      "min": 6024696,
+      "max": 6024696,
+      "median": 6024696,
+      "drift": 0
+    },
+    "server.openRuns": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.drainableRuns": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.activeTasks": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsClients": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.wsViewingOnlyClients": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.wsPendingActivity": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsBroadcasts": {
+      "first": 3,
+      "last": 3,
+      "min": 3,
+      "max": 3,
+      "median": 3,
+      "drift": 0
+    },
+    "server.wsBroadcastFrames": {
+      "first": 1,
+      "last": 1,
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "drift": 0
+    },
+    "server.wsBroadcastBytes": {
+      "first": 49,
+      "last": 49,
+      "min": 49,
+      "max": 49,
+      "median": 49,
+      "drift": 0
+    },
+    "server.wsBufferedBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsMaxBufferedBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsOutboundQueuedBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsOutboundQueuedFrames": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsOutboundMaxQueuedBytes": {
+      "first": 6138,
+      "last": 6138,
+      "min": 6138,
+      "max": 6138,
+      "median": 6138,
+      "drift": 0
+    },
+    "server.wsOutboundMaxQueuedFrames": {
+      "first": 2,
+      "last": 2,
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "drift": 0
+    },
+    "server.wsOutboundCoalescedFrames": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.wsResyncActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesRequests": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesBuilds": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesCoalesced": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesProjectsCalls": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesInFlight": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.sessionsChangesMaxInFlight": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolRuns": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolPendingBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolGlobalBytes": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolCompactions": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolHardTerminations": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolWriteFailures": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.runSpoolResyncActive": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "diskTotalBytes": {
+      "first": 6450680,
+      "last": 6450680,
+      "min": 6450680,
+      "max": 6450680,
+      "median": 6450680,
+      "drift": 0
+    },
+    "server.readModelWriteBytesPerHour": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreWriteBytesPerHour": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    },
+    "server.readModelStoreWritesPerHour": {
+      "first": 0,
+      "last": 0,
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "drift": 0
+    }
+  },
+  "samples": [
+    {
+      "index": 0,
+      "at": "2026-12-18T01:17:01.717Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556621709,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12712581,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208125952,
+        "metrics": {
+          "jsHeapUsedBytes": 10735784,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.49981
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:01.562Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 20,
+          "memory": {
+            "rssBytes": 403062784,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43786024,
+            "externalBytes": 14227591,
+            "arrayBuffersBytes": 6821897
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 20.119552,
+          "mean": 21.68786488888889,
+          "p50": 21.233663,
+          "p95": 25.509887,
+          "p99": 27.820031,
+          "max": 27.820031,
+          "count": 45
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 4,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 41,
+              "totalMs": 249.39999999999995,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 465,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 1,
+      "at": "2026-12-18T01:17:02.862Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556622854,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708521,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208125952,
+        "metrics": {
+          "jsHeapUsedBytes": 10734516,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.526119
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:02.720Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 22,
+          "memory": {
+            "rssBytes": 418627584,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43253560,
+            "externalBytes": 14292623,
+            "arrayBuffersBytes": 6886929
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.90656,
+          "mean": 21.23730488888889,
+          "p50": 21.135359,
+          "p95": 22.200319,
+          "p99": 22.347775,
+          "max": 22.511615,
+          "count": 54
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 5,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 42,
+              "totalMs": 250.19999999999996,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 466,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 2,
+      "at": "2026-12-18T01:17:04.010Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556624004,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708585,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734580,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.546635
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:03.877Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 23,
+          "memory": {
+            "rssBytes": 418742272,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43358608,
+            "externalBytes": 14292695,
+            "arrayBuffersBytes": 6887001
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 20.086784,
+          "mean": 21.875160615384615,
+          "p50": 21.233663,
+          "p95": 24.821759,
+          "p99": 26.853375,
+          "max": 27.148287,
+          "count": 52
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 6,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 43,
+              "totalMs": 251.09999999999997,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 468,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 3,
+      "at": "2026-12-18T01:17:05.163Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556625143,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708585,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734580,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.567353
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:05.013Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 24,
+          "memory": {
+            "rssBytes": 418840576,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43478680,
+            "externalBytes": 14358303,
+            "arrayBuffersBytes": 6952609
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.431424,
+          "mean": 21.58270745098039,
+          "p50": 21.577727,
+          "p95": 23.003135,
+          "p99": 24.543231,
+          "max": 26.099711,
+          "count": 51
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 7,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 44,
+              "totalMs": 251.99999999999997,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 468,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 4,
+      "at": "2026-12-18T01:17:06.302Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556626296,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708617,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734580,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.586853
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:06.168Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 25,
+          "memory": {
+            "rssBytes": 422232064,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43595984,
+            "externalBytes": 14358375,
+            "arrayBuffersBytes": 6952681
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.464192,
+          "mean": 21.60941403773585,
+          "p50": 21.266431,
+          "p95": 24.002559,
+          "p99": 24.461311,
+          "max": 25.608191,
+          "count": 53
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 8,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 45,
+              "totalMs": 252.69999999999996,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 468,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 5,
+      "at": "2026-12-18T01:17:07.452Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556627446,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708489,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734444,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.615449
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:07.307Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 26,
+          "memory": {
+            "rssBytes": 425934848,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43705680,
+            "externalBytes": 14423983,
+            "arrayBuffersBytes": 7018289
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 20.185088,
+          "mean": 21.61553723076923,
+          "p50": 21.282815,
+          "p95": 23.052287,
+          "p99": 24.772607,
+          "max": 26.034175,
+          "count": 52
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 9,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 46,
+              "totalMs": 253.69999999999996,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 468,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 6,
+      "at": "2026-12-18T01:17:08.595Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556628586,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708569,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734564,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.637043
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:08.455Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 27,
+          "memory": {
+            "rssBytes": 428720128,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43868760,
+            "externalBytes": 14424133,
+            "arrayBuffersBytes": 7018439
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.49696,
+          "mean": 21.35874953846154,
+          "p50": 21.217279,
+          "p95": 22.609919,
+          "p99": 22.937599,
+          "max": 24.657919,
+          "count": 52
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 10,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 47,
+              "totalMs": 254.39999999999995,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 468,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 7,
+      "at": "2026-12-18T01:17:09.735Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556629729,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12708665,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208158720,
+        "metrics": {
+          "jsHeapUsedBytes": 10734660,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.658104
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:09.598Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 28,
+          "memory": {
+            "rssBytes": 428785664,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43989656,
+            "externalBytes": 14489741,
+            "arrayBuffersBytes": 7084047
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.644416,
+          "mean": 21.53739815384615,
+          "p50": 21.086207,
+          "p95": 23.625727,
+          "p99": 28.344319,
+          "max": 28.557311,
+          "count": 52
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 11,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 48,
+              "totalMs": 255.49999999999994,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 470,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 8,
+      "at": "2026-12-18T01:17:10.882Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556630867,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12710157,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208175104,
+        "metrics": {
+          "jsHeapUsedBytes": 10735368,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.67816
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:10.739Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 30,
+          "memory": {
+            "rssBytes": 417906688,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43478536,
+            "externalBytes": 14489443,
+            "arrayBuffersBytes": 7083749
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 19.857408,
+          "mean": 21.115111849056607,
+          "p50": 21.069823,
+          "p95": 22.396927,
+          "p99": 23.003135,
+          "max": 23.592959,
+          "count": 53
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 12,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 49,
+              "totalMs": 256.79999999999995,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 470,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    },
+    {
+      "index": 9,
+      "at": "2026-12-18T01:17:12.050Z",
+      "workload": {
+        "appendedTranscriptRow": true
+      },
+      "client": {
+        "snapshot": {
+          "at": 1797556632017,
+          "generation": 0,
+          "snapshots": {
+            "alive": 0,
+            "aliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "staleAlive": 0,
+            "staleAliveByKind": {
+              "context": 0,
+              "sessions": 0,
+              "detail": 0
+            },
+            "oldestAliveGeneration": null
+          },
+          "lastTag": null,
+          "heap": {
+            "usedBytes": 12719521,
+            "totalBytes": 13807425,
+            "limitBytes": 3858759680
+          },
+          "domNodes": 503,
+          "listeners": {
+            "active": 428,
+            "added": 445,
+            "removed": 17
+          },
+          "timers": {
+            "timeouts": 1,
+            "intervals": 3,
+            "animationFrames": 0,
+            "added": 28
+          },
+          "longTasks": {
+            "count": 5,
+            "totalMs": 1067,
+            "maxMs": 361
+          }
+        },
+        "rssBytes": 208191488,
+        "metrics": {
+          "jsHeapUsedBytes": 10745464,
+          "jsHeapTotalBytes": 11780096,
+          "nodes": 593,
+          "documents": 1,
+          "layoutCount": 17,
+          "recalcStyleCount": 33,
+          "taskDurationSeconds": 1.70142
+        }
+      },
+      "server": {
+        "at": "2026-12-18T01:17:11.885Z",
+        "observe": true,
+        "process": {
+          "pid": 1907,
+          "uptimeSeconds": 31,
+          "memory": {
+            "rssBytes": 417972224,
+            "heapTotalBytes": 45744128,
+            "heapUsedBytes": 43592248,
+            "externalBytes": 14555051,
+            "arrayBuffersBytes": 7149357
+          },
+          "maxRssBytes": 533708800
+        },
+        "eventLoopDelayMs": {
+          "min": 20.217856,
+          "mean": 21.328103849056607,
+          "p50": 21.102591,
+          "p95": 22.446079,
+          "p99": 23.642111,
+          "max": 23.986175,
+          "count": 53
+        },
+        "readModel": {
+          "ready": true,
+          "building": false,
+          "textBuilding": false,
+          "indexed": 20,
+          "total": 20,
+          "textIndexed": 20,
+          "textTotal": 20,
+          "pending": 0,
+          "degraded": false,
+          "builtAt": "2026-12-18T01:16:51.252Z"
+        },
+        "caches": {
+          "transcript": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0,
+            "limitBytes": 0
+          },
+          "compact": {
+            "entries": 0,
+            "bytes": 0,
+            "oversized": 0,
+            "limitEntries": 0,
+            "hardMaxBytes": 67108864,
+            "limitBytes": 0,
+            "oversizedAllowanceBytes": 0
+          },
+          "detail": {
+            "entries": 0,
+            "bytes": 0,
+            "limitEntries": 0
+          },
+          "summary": {
+            "entries": 0,
+            "limitEntries": 0
+          }
+        },
+        "projection": {
+          "layout": {
+            "entries": 3,
+            "bytes": 6304,
+            "budgetBytes": 1000000
+          },
+          "baseOrder": {
+            "entries": 2,
+            "bytes": 880,
+            "budgetBytes": 4000000
+          },
+          "stats": {
+            "entries": 4,
+            "incrementalUpdates": 0
+          },
+          "builds": {
+            "layout": 4,
+            "baseOrder": 2,
+            "stats": 2
+          },
+          "versions": {
+            "transcript": 40,
+            "projection": 40,
+            "discovery": 6,
+            "layoutConfig": 1,
+            "worktreeEpoch": 1,
+            "layout": "1:6:1"
+          },
+          "runtimeVersion": 13,
+          "stateVersion": 0
+        },
+        "workers": {
+          "size": 3,
+          "disabled": false,
+          "stats": {
+            "index": {
+              "count": 50,
+              "totalMs": 257.69999999999993,
+              "maxMs": 54.2,
+              "peakHeapUsedMB": 22.6,
+              "peakRssMB": 508.9,
+              "peakMaxRssMB": 509,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            },
+            "cost": {
+              "count": 0,
+              "totalMs": 0,
+              "maxMs": 0,
+              "peakHeapUsedMB": 0,
+              "peakRssMB": 0,
+              "peakMaxRssMB": 0,
+              "contentLimitFailures": 0,
+              "canceled": 0,
+              "queueRejected": 0
+            }
+          },
+          "lanes": {
+            "index": {
+              "kind": "index",
+              "configuredWorkers": 3,
+              "workers": 1,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 256,
+              "disabled": false
+            },
+            "cost": {
+              "kind": "cost",
+              "configuredWorkers": 2,
+              "workers": 0,
+              "active": 0,
+              "queued": 0,
+              "maxQueue": 64,
+              "disabled": false
+            }
+          }
+        },
+        "costQueries": {
+          "queries": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "lastMs": 0,
+          "lastWindowRows": 0,
+          "maxWindowRows": 0
+        },
+        "appState": {
+          "version": 0,
+          "sessions": 3,
+          "originIds": 0,
+          "queued": 0,
+          "batches": 0,
+          "writes": 0,
+          "mutations": 0,
+          "externalSyncs": 0,
+          "echoesIgnored": 0
+        },
+        "search": {
+          "sessions": {
+            "queries": 0,
+            "totalMs": 0,
+            "maxMs": 0,
+            "lastMs": 0,
+            "lastDocs": 0,
+            "lastGroups": 0
+          },
+          "files": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "git": {
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "runner": {
+              "concurrency": 2,
+              "maxQueue": 32,
+              "active": 0,
+              "queued": 0,
+              "runs": 0,
+              "completed": 0,
+              "canceled": 0,
+              "timedOut": 0,
+              "queueRejected": 0
+            }
+          },
+          "extensions": {
+            "entries": 0,
+            "bytes": 0,
+            "inflight": 0,
+            "hits": 0,
+            "misses": 0,
+            "evictions": 0,
+            "maxEntries": 64,
+            "maxBytes": 4194304
+          }
+        },
+        "terminal": {
+          "clients": 1,
+          "attached": 0,
+          "pausedTerminals": 0,
+          "hardDisconnects": 0,
+          "pauses": 0,
+          "resumes": 0,
+          "sendErrors": 0,
+          "outbound": {
+            "queuedBytes": 0,
+            "queuedFrames": 0,
+            "maxQueuedBytes": 0,
+            "maxQueuedFrames": 0,
+            "highWaterBytes": 1048576,
+            "lowWaterBytes": 262144,
+            "hardLimitBytes": 4194304
+          },
+          "manager": {
+            "terminals": 0,
+            "running": 0,
+            "paused": 0,
+            "ringBytes": 0,
+            "ringLimitPerTerminal": 262144,
+            "rings": []
+          }
+        },
+        "interactiveWorkers": {
+          "disabled": false,
+          "configuredWorkers": 2,
+          "workers": 1,
+          "active": 0,
+          "queued": 0,
+          "maxQueue": 64,
+          "maxQueued": 128,
+          "jobs": {
+            "count": 3,
+            "totalMs": 9.399999999999999,
+            "maxMs": 8.1,
+            "canceled": 0,
+            "failures": 0,
+            "peakHeapUsedMB": 19.4,
+            "peakRssMB": 505,
+            "cacheEntries": 1,
+            "cacheBytes": 2810,
+            "compactEntries": 0,
+            "compactBytes": 0,
+            "oversizedCompact": 0
+          },
+          "workerHeapMB": [
+            19.4
+          ],
+          "streamsActive": 0,
+          "streamsQueued": 0,
+          "maxStreams": 2,
+          "streamHighWaterBytes": 0,
+          "streamBytesTotal": 0,
+          "streamCount": 0,
+          "workerSpawns": 1,
+          "workerSpawnFailures": 0,
+          "workerSpawnBackoffs": 0,
+          "workerCrashBackoffs": 0,
+          "workerSpawnMsLast": 589.903458,
+          "workerSpawnMsMax": 589.903458,
+          "workerSpawnMsTotal": 589.903458,
+          "workerColdRequests": 0,
+          "workerHotRequests": 3,
+          "workerRequestWaitMsTotal": 0.22771000000011554,
+          "workerRequestWaitMsMax": 0.13595900000018446,
+          "workerTimeouts": 0,
+          "workerStartupTimeouts": 0,
+          "workerQueueTimeouts": 0,
+          "workerRestarts": 0,
+          "liveRuns": {
+            "runs": 0,
+            "items": 0,
+            "bytes": 0
+          }
+        },
+        "queues": {
+          "runs": {
+            "open": 0,
+            "drainable": 0,
+            "activeTasks": 0
+          },
+          "hub": {
+            "clients": 1,
+            "viewingOnlyClients": 1,
+            "pendingActivity": 0,
+            "broadcasts": 3,
+            "broadcastFrames": 1,
+            "broadcastBytes": 49,
+            "bufferedAmountBytes": 0,
+            "maxBufferedAmountBytes": 0,
+            "outboundQueuedBytes": 0,
+            "outboundQueuedFrames": 0,
+            "outboundMaxQueuedBytes": 6138,
+            "outboundMaxQueuedFrames": 2,
+            "outboundCoalescedFrames": 0,
+            "resyncActive": 0
+          },
+          "runSpool": {
+            "runs": 0,
+            "spoolBytes": 0,
+            "pendingBytes": 0,
+            "globalBytes": 0,
+            "limitPerRunBytes": 33554432,
+            "globalLimitBytes": 134217728,
+            "softWatermarkBytes": 16777216,
+            "memoryLimitBytes": 8388608,
+            "compactions": 0,
+            "hardTerminations": 0,
+            "writeFailures": 0,
+            "resyncActive": 0,
+            "resyncStarted": 0,
+            "resyncCompleted": 0,
+            "resyncFailed": 0
+          }
+        },
+        "sessionsChanges": {
+          "requests": 0,
+          "builds": 0,
+          "coalesced": 0,
+          "projectsCalls": 0,
+          "inFlight": 0,
+          "maxInFlight": 0
+        },
+        "readModelStore": {
+          "schemaVersion": 2,
+          "projectionVersion": 11,
+          "mode": "sqlite",
+          "available": true,
+          "loading": false,
+          "fallback": false,
+          "fallbackReason": null,
+          "queued": {
+            "sessions": 0,
+            "ignored": 0,
+            "paths": false,
+            "touch": false,
+            "persistRunning": false
+          },
+          "dbBytes": 393216,
+          "walBytes": 0,
+          "shmBytes": 32768,
+          "totalBytes": 425984,
+          "cacheSizeKib": -2048,
+          "cacheBytes": 2097152,
+          "mmapSizeBytes": 1048576,
+          "walAutocheckpointPages": 256,
+          "journalMode": "wal",
+          "pageCount": 96,
+          "pageSize": 4096,
+          "freelistCount": 0,
+          "writes": 1,
+          "writeBytes": 243744,
+          "checkpoints": 2,
+          "checkpointTruncates": 2,
+          "vacuumPagesFreed": 0
+        },
+        "disk": {
+          "readModelBytes": 0,
+          "readModelVersion": null,
+          "readModelWrites": 1,
+          "readModelWriteBytes": 243744,
+          "costs": {
+            "dbBytes": 1867776,
+            "walBytes": 4124152,
+            "shmBytes": 32768,
+            "readerCacheKib": 16384,
+            "writerCacheKib": 262144,
+            "mmapSizeBytes": 2147483648
+          },
+          "sqlite": {
+            "cacheSizeKib": -2000,
+            "pageCount": 471,
+            "pageSize": 4096,
+            "freelistCount": 0
+          }
+        }
+      },
+      "diskStateBytes": 6450680,
+      "diskByteDelta": 0
+    }
+  ],
+  "pageErrors": [],
+  "checks": {
+    "observerReady": true,
+    "clientRssMeasured": true,
+    "pageErrorsClean": true,
+    "soakDurationSatisfied": true
+  },
+  "budgets": {
+    "mode": "ci",
+    "file": "/Users/runner/work/hermit/hermit/tests/perf/perf-budgets.json",
+    "checked": [
+      {
+        "tier": "ci",
+        "metric": "client.heapUsedBytes",
+        "actual": 10745464,
+        "allowed": 16122096,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.heapTotalBytes",
+        "actual": 11780096,
+        "allowed": 17276928,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.rssBytes",
+        "actual": 208191488,
+        "allowed": 292012032,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.snapshotHeapUsedBytes",
+        "actual": 12719521,
+        "allowed": 19081351.5,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.domNodes",
+        "actual": 503,
+        "allowed": 542.4,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.documents",
+        "actual": 1,
+        "allowed": 1.2,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.listeners",
+        "actual": 428,
+        "allowed": 508.79999999999995,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.timers",
+        "actual": 4,
+        "allowed": 6,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.rssBytes",
+        "actual": 428785664,
+        "allowed": 736911360,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.heapTotalBytes",
+        "actual": 45744128,
+        "allowed": 68222976,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.heapUsedBytes",
+        "actual": 43989656,
+        "allowed": 131624064,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.externalBytes",
+        "actual": 14555051,
+        "allowed": 56124040,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.arrayBuffersBytes",
+        "actual": 7149357,
+        "allowed": 26501264,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.maxRssBytes",
+        "actual": 533708800,
+        "allowed": 827351040,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.eventLoopP99Ms",
+        "actual": 28.344319,
+        "allowed": 43.810814,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.eventLoopMaxMs",
+        "actual": 28.557311,
+        "allowed": 66.699261,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerIndexPeakHeapBytes",
+        "actual": 23697817.6,
+        "allowed": 41943040,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sqliteCacheBytes",
+        "actual": 2048000,
+        "allowed": 3072000,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.projectionLayoutEntries",
+        "actual": 3,
+        "allowed": 4.5,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.projectionLayoutBytes",
+        "actual": 6304,
+        "allowed": 9444,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.projectionBaseOrderEntries",
+        "actual": 2,
+        "allowed": 3,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.projectionBaseOrderBytes",
+        "actual": 880,
+        "allowed": 1320,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.projectionStatsEntries",
+        "actual": 4,
+        "allowed": 3,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsDbBytes",
+        "actual": 1867776,
+        "allowed": 3053568,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsWalBytes",
+        "actual": 4124152,
+        "allowed": 6606468,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsShmBytes",
+        "actual": 32768,
+        "allowed": 49152,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsBytes",
+        "actual": 6024696,
+        "allowed": 9709188,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "diskTotalBytes",
+        "actual": 6450680,
+        "allowed": 10440324,
+        "kind": "relative"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersMaxMs",
+        "actual": 8.1,
+        "allowed": 60000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersCanceled",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersFailures",
+        "actual": 0,
+        "allowed": 1000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersCompactEntries",
+        "actual": 0,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersCompactBytes",
+        "actual": 0,
+        "allowed": 134217728,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersOversizedCompact",
+        "actual": 0,
+        "allowed": 1,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamsActive",
+        "actual": 0,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamsQueued",
+        "actual": 0,
+        "allowed": 128,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamsMaxStreams",
+        "actual": 2,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamHighWaterBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamBytesTotal",
+        "actual": 0,
+        "allowed": 1073741824,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveStreamCount",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.cacheCompactEntries",
+        "actual": 0,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.cacheCompactBytes",
+        "actual": 0,
+        "allowed": 134217728,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.cacheCompactOversized",
+        "actual": 0,
+        "allowed": 1,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkers",
+        "actual": 1,
+        "allowed": 4,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersActive",
+        "actual": 0,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersQueued",
+        "actual": 0,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersMaxQueued",
+        "actual": 128,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersCacheBytes",
+        "actual": 2810,
+        "allowed": 134217728,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersPeakHeapBytes",
+        "actual": 20342374.4,
+        "allowed": 268435456,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreBytes",
+        "actual": 425984,
+        "allowed": 402653184,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreWalBytes",
+        "actual": 0,
+        "allowed": 201326592,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreShmBytes",
+        "actual": 32768,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreCacheBytes",
+        "actual": 2097152,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreMmapBytes",
+        "actual": 1048576,
+        "allowed": 8388608,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreQueuedSessions",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreQueuedIgnored",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreQueuedPaths",
+        "actual": 0,
+        "allowed": 1,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreQueuedTouch",
+        "actual": 0,
+        "allowed": 1,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStorePersistRunning",
+        "actual": 0,
+        "allowed": 1,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreLoading",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreFallback",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelWriteBytesPerHour",
+        "actual": 0,
+        "allowed": 536870912,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreWriteBytesPerHour",
+        "actual": 0,
+        "allowed": 536870912,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.readModelStoreWritesPerHour",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.liveRuns",
+        "actual": 0,
+        "allowed": 4,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.liveRunItems",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.liveRunBytes",
+        "actual": 0,
+        "allowed": 67108864,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalManagerRingLimitPerTerminal",
+        "actual": 262144,
+        "allowed": 262144,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalManagerRingBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalOutboundHighWaterBytes",
+        "actual": 1048576,
+        "allowed": 1048576,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalOutboundLowWaterBytes",
+        "actual": 262144,
+        "allowed": 262144,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalOutboundHardLimitBytes",
+        "actual": 4194304,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalOutboundQueuedBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalOutboundMaxQueuedBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalPausedTerminals",
+        "actual": 0,
+        "allowed": 64,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalHardDisconnects",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.terminalManagerPaused",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerIndexConfiguredWorkers",
+        "actual": 3,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerCostConfiguredWorkers",
+        "actual": 2,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerIndexActive",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerCostActive",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerIndexQueued",
+        "actual": 0,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerCostQueued",
+        "actual": 0,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerIndexMaxQueue",
+        "actual": 256,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.workerCostMaxQueue",
+        "actual": 64,
+        "allowed": 256,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.appStateQueued",
+        "actual": 0,
+        "allowed": 1000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sessionSearchMaxMs",
+        "actual": 0,
+        "allowed": 5000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.fileSearchEntries",
+        "actual": 0,
+        "allowed": 20,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.fileSearchBytes",
+        "actual": 0,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.gitCacheEntries",
+        "actual": 0,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.gitCacheBytes",
+        "actual": 0,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.extensionCacheEntries",
+        "actual": 0,
+        "allowed": 64,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.extensionCacheBytes",
+        "actual": 0,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.extensionCacheMaxEntries",
+        "actual": 64,
+        "allowed": 64,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.extensionCacheMaxBytes",
+        "actual": 4194304,
+        "allowed": 4194304,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.fileSearchRunnerActive",
+        "actual": 0,
+        "allowed": 2,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.fileSearchRunnerQueued",
+        "actual": 0,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.fileSearchRunnerMaxQueue",
+        "actual": 32,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.gitRunnerActive",
+        "actual": 0,
+        "allowed": 2,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.gitRunnerQueued",
+        "actual": 0,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.gitRunnerMaxQueue",
+        "actual": 32,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsReaderCacheKib",
+        "actual": 16384,
+        "allowed": 16384,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsWriterCacheKib",
+        "actual": 262144,
+        "allowed": 262144,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskCostsMmapBytes",
+        "actual": 2147483648,
+        "allowed": 2147483648,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.costQueryMaxMs",
+        "actual": 0,
+        "allowed": 5000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "client.staleContexts",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.costQueryMaxWindowRows",
+        "actual": 0,
+        "allowed": 500000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsOutboundQueuedBytes",
+        "actual": 0,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsOutboundQueuedFrames",
+        "actual": 0,
+        "allowed": 65536,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsOutboundMaxQueuedBytes",
+        "actual": 6138,
+        "allowed": 16777216,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsOutboundMaxQueuedFrames",
+        "actual": 2,
+        "allowed": 65536,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsOutboundCoalescedFrames",
+        "actual": 0,
+        "allowed": 100000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsResyncActive",
+        "actual": 0,
+        "allowed": 4,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsBroadcasts",
+        "actual": 3,
+        "allowed": 100000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsBroadcastFrames",
+        "actual": 1,
+        "allowed": 1000000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.wsBroadcastBytes",
+        "actual": 49,
+        "allowed": 1073741824,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sessionsChangesBuilds",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sessionsChangesProjectsCalls",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sessionsChangesInFlight",
+        "actual": 0,
+        "allowed": 16,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.sessionsChangesMaxInFlight",
+        "actual": 0,
+        "allowed": 32,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolRuns",
+        "actual": 0,
+        "allowed": 8,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolBytes",
+        "actual": 0,
+        "allowed": 268435456,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolPendingBytes",
+        "actual": 0,
+        "allowed": 134217728,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolGlobalBytes",
+        "actual": 0,
+        "allowed": 268435456,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolCompactions",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolHardTerminations",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolWriteFailures",
+        "actual": 0,
+        "allowed": 0,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.runSpoolResyncActive",
+        "actual": 0,
+        "allowed": 4,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersSpawns",
+        "actual": 1,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersSpawnFailures",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersSpawnBackoffs",
+        "actual": 0,
+        "allowed": 100000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersSpawnMsMax",
+        "actual": 589.903458,
+        "allowed": 5000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersColdRequests",
+        "actual": 0,
+        "allowed": 10000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersHotRequests",
+        "actual": 3,
+        "allowed": 100000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersRequestWaitMsMax",
+        "actual": 0.13595900000018446,
+        "allowed": 60000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersTimeouts",
+        "actual": 0,
+        "allowed": 1000,
+        "kind": "absolute"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.interactiveWorkersRestarts",
+        "actual": 0,
+        "allowed": 1000,
+        "kind": "absolute"
+      }
+    ],
+    "failures": [
+      {
+        "tier": "ci",
+        "metric": "server.projectionStatsEntries",
+        "actual": 4,
+        "allowed": 3,
+        "kind": "relative",
+        "baseline": 2,
+        "factor": 1.5
+      }
+    ],
+    "missing": [
+      {
+        "tier": "ci",
+        "metric": "server.cacheTranscriptBytes",
+        "kind": "relative",
+        "reason": "missingOrZeroBaseline"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.cacheDetailBytes",
+        "kind": "relative",
+        "reason": "missingOrZeroBaseline"
+      },
+      {
+        "tier": "ci",
+        "metric": "server.diskReadModelBytes",
+        "kind": "relative",
+        "reason": "missingOrZeroBaseline"
+      }
+    ],
+    "pass": false,
+    "driftSkipped": false
+  },
+  "pass": false
+}

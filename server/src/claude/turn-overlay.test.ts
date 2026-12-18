@@ -20,6 +20,10 @@ process.env.HERMIT_DATA_DIR = process.env.HERMIT_STATE_DIR;
 process.env.CLAUDE_CONFIG_DIR = configDir;
 
 const { getSession, parseSessionFile, sessionFilePath } = await import('./store.js');
+const { configureParserCache } = await import('./parser.js');
+// Main-thread parser caches have zero quota by default (the interactive worker
+// owns the detail budget); this test's premise is a warmed parse cache.
+configureParserCache({ bytes: 128 * 1024 * 1024, transcriptEntries: 8, detailEntries: 8, summaryEntries: 16 });
 const { recordTurnDuration, readTurnDurations } = await import('../state/turn-durations.js');
 await import('./backend.js');
 

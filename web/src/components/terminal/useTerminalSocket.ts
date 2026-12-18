@@ -241,7 +241,7 @@ export function sendTermMessage(message: TermClientMsg): boolean {
   return false;
 }
 
-export function useTerminalSocket(onMessage: (message: TermServerMsg) => void) {
+export function useTerminalSocket(onMessage: (message: TermServerMsg) => void, enabled = true) {
   const [state, setState] = useState<TerminalSocketStatus>(status);
   const handlerRef = useRef(onMessage);
   handlerRef.current = onMessage;
@@ -252,12 +252,18 @@ export function useTerminalSocket(onMessage: (message: TermServerMsg) => void) {
     listeners.add(listener);
     statusListeners.add(onStatus);
     setState(status);
-    void connect();
     return () => {
       listeners.delete(listener);
       statusListeners.delete(onStatus);
     };
   }, []);
+
+  // A surface that has never shown a terminal (the phone shell before its
+  // workbench opens) does not need a second WebSocket on the first screen.
+  // Once connected the socket stays for the window's lifetime, like desktop.
+  useEffect(() => {
+    if (enabled) void connect();
+  }, [enabled]);
 
   useEffect(() => {
     const report = () => reportPageVisibility(socket);

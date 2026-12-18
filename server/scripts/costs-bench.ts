@@ -466,6 +466,7 @@ interface Report {
   factor: number;
   corpus: string;
   state: string;
+  codexHome: string | null;
   generated: FixtureSummary | null;
   files: number;
   sessions: number;
@@ -499,6 +500,14 @@ async function benchmark(): Promise<Report> {
   const keep = flag('keep');
   const ownsCorpus = tier !== 'real' && !outArg;
   const ownsState = !stateArg;
+  // Synthetic tiers are a reproducible measurement: keep the machine's own
+  // Codex history out of the corpus unless the real tier asks for it.
+  const previousCodexHome = process.env.CODEX_HOME;
+  const codexHome = tier === 'real' ? null : mkdtempSync(path.join(os.tmpdir(), 'hermit-cost-codex-'));
+  if (codexHome) {
+    process.env.CODEX_HOME = codexHome;
+    console.error(`codex home: ${codexHome} (isolated empty directory)`);
+  }
 
   if (stateArg && existsSync(path.join(stateDir, 'costs', 'ledger.sqlite'))) {
     console.warn('warning: --state already has a ledger; coldBuildMs is a restart, not a cold build');
@@ -648,6 +657,7 @@ async function benchmark(): Promise<Report> {
       factor,
       corpus: corpusDir,
       state: stateDir,
+      codexHome,
       generated,
       files: status.files.total,
       sessions: all.totalSessions,
@@ -659,9 +669,12 @@ async function benchmark(): Promise<Report> {
     };
   } finally {
     await costs.shutdownCosts().catch(() => undefined);
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
     if (!keep) {
       if (ownsCorpus) rmSync(corpusDir, { recursive: true, force: true });
       if (ownsState) rmSync(stateDir, { recursive: true, force: true });
+      if (codexHome) rmSync(codexHome, { recursive: true, force: true });
     }
   }
 }

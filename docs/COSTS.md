@@ -52,15 +52,16 @@
 - `prefix_hash` 是带版本标记的摘要：已消费前缀的头部 4 KiB 加紧邻 checkpoint 的尾部 4 KiB，不哈希整个前缀，但能同时发现文件被替换和断点附近被改写。续读前还要复核摘要，而不是只看长度。
 - 压缩 transcript（`.jsonl.zst` / `.gz`）解压后无法按字节定位，变化即整读，`consumedBytes` 记为 0，下一次仍从头读；它不参与字节续读。续读一个未压缩文件时，适配器可以只读头部 64 KiB 与 checkpoint 前 1 MiB 的尾部来恢复会话元数据、当前模型、累计总量与断点前尚未配对的用量行，避免为了一次追加重扫整个前缀；中间窗口都不含模型时才退回整段前缀。
 - `file_events` / `file_cost_states` 是该文件当前快照，全量重解析时先删后插；`event_winners` / `cost_state_winners` 保存全局去重后的胜者，胜者迁移时旧会话与新会话都会标脏。
-- `session_day` / `session_day_model` / `session_day_tool` / `session_hour` / `session_events` 是物化 rollup，按 `(source, conversationId)` 重建；`dirty_sessions` 用「原因集合 + 版本」记录待重算，避免同一会话并发写入时丢通知。`session_events` 的 `at_ms` 索引同时包含会话与金额，5 小时窗口查询只扫索引，不按事件回表。
+- `session_day` / `session_day_model` / `session_day_tool` / `session_hour` / `session_events` 是物化 rollup，按 `(source, conversationId)` 重建；`dirty_sessions` 用「原因集合 + 版本」记录待重算，避免同一会话并发写入时丢通知。`session_events` 的覆盖索引 `(at_ms, source, conversation_id, cost_usd)` 同时包含会话与金额，最近窗口查询只扫索引，不按事件回表。
 - `session_hour` 除金额外还存每小时的 input / output / cache read / cache write：只有单日周期在 `CostDayPoint.hourlyTokens` 里返回它，多日周期不带这 24 组桶，免得长周期响应被它撑大。它与日级 token 同一规则，cost-state 桶不计 token，只计金额。
-- 写连接使用 256MB 页缓存与 2GB mmap（只读连接也 mmap）。事件与胜者行按随机 B-tree 叶插入；账本工作集超过页缓存后，每次插入都要等叶页读取，mmap 让这些读走 OS 页缓存而不在 SQLite 里再拷一份。冷建库的墙钟主要由这部分随机写决定，解析由并行 worker 承担并与之重叠。
+- 写连接使用 256MB 页缓存、只读连接使用 16MB 页缓存，两者都启用 2GB mmap 与 WAL（自动 checkpoint 1000 页，journal 上限 64MB）。事件与胜者行按随机 B-tree 叶插入；账本工作集超过页缓存后，每次插入都要等叶页读取，mmap 让这些读走 OS 页缓存而不在 SQLite 里再拷一份。冷建库的墙钟主要由这部分随机写决定，解析由并行 worker 承担并与之重叠。
+- 查询预算：`limit` 最大 500，按天聚合最多跨 7300 天，最近事件窗口最多 70 小时；`costQueryStats()` 记录查询次数、耗时与窗口扫描行数，接入 `/api/diagnostics/perf` 的 `costQueries` 与 perf 账本。
 - 追加批次在满足条件时走快速 rollup：全部是未覆盖的新事件、没有新 cost-state、没有覆盖范围或会话元数据变化，且该会话没有待重算、价格与 rollup 版本都是当前值。此时只把新增事件并入涉及的日/模型/工具/小时行。任一条件不满足就退回整会话重建，包括：价格重算、pending dirty、重复 id、cost-state 到达；子代理事件落在父会话 cost-state 覆盖范围内；以及新事件所属模型在 cost-state 里是零成本或价表无法定价（全量会按成本状态清零或 blended 计价，快速路径不能只按价表算）。
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
 - 发现不完整时（目录读失败）不删除任何事实；完整发现时，除发现结果里标记为保留的会话外，把缺失文件当作删除处理。
 - 文件监听可能丢事件（网络盘、编辑器保存、`fs.watch` 自身）。索引器每 30 秒做一次静默发现：只比较元数据，不改变对外状态；发现变化才进入正常同步。`HERMIT_COST_WATCHDOG_MS` 可缩短间隔，测试用。
 - 索引器在 server 启动后等读模型的首次摘要与正文 pass 完成、并回收空闲解析 worker 后立即拉起（`scheduleCostsWarmStart(0)`；单独调用 `scheduleCostsWarmStart()` 默认延迟 5 秒，`HERMIT_COST_WARM_START_MS` 可调），不等费用页请求；transcript 变化也会在索引器未运行时把它拉起。这样两套解析池不会在启动时叠加峰值。启动后先跑一次发现，再按 mtime 从新到旧解析，最近的会话先出现在页面上；App 启动前积压的变更在后台消化，打开费用页只是读快照。
-- 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。普通请求（包括冷启动后的第一个请求）只读当前快照，不等索引完成；只有 `force: true` 会等待一次同步。
+- 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存（当前 `SCHEMA_VERSION=5`，升级覆盖索引时备份旧库）；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。普通请求（包括冷启动后的第一个请求）只读当前快照，不等索引完成；只有 `force: true` 会等待一次同步。
 
 ### 覆盖状态与分页
 
@@ -181,7 +182,7 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 合成语料与预算门槛在 `server/src/costs/bench/`。命令行入口：
 
 - `pnpm -C server costs:fixture --out /tmp/hermit-corpus --size 1GB` 生成确定性语料；输出目录必须为空，只写 `projects/` 与 `fixture.json`。`--seed`、`--now`、`--active` 固定随机源、时钟与活跃文件大小；目标超过 2GB 时按真实 transcript 的字节密度（约 14KB/事件）填充工具输出与文本，避免小行把 10GB 变成上千万事件的失真压力。
-- `pnpm -C server costs:bench --tier smoke` 用 32MB 合成语料，秒级完成。
+- `pnpm -C server costs:bench --tier smoke` 用 32MB 合成语料，秒级完成；合成档自动把 `CODEX_HOME` 指向临时空目录（不索引本机 Codex 历史，`real` 档保持原语义）。
 - `--tier real` 读本机 `~/.claude/projects`，只读、不测追加。`--state` 复用账本（此时冷建库变成重启），`--keep` 保留临时语料与账本，`--json` 输出机器可读报告。
 - `--tier large --size 10GB`、`--tier huge --size 50GB` 用于本地夜间；`--timeout` 放宽大语料冷建库，`--budget-factor` 只用于临时放宽本机抖动。
 

@@ -15,6 +15,7 @@ import {
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';
+import { SerialTaskQueue } from './process/serial-queue.js';
 import { CodedError } from './coded-error.js';
 import {
   AGENT_BACKENDS,
@@ -294,8 +295,17 @@ export function writeJsonAtomic(file: string, value: unknown): void {
   // shared `~/.hermit-ai/config.json`, and that directory may not exist yet.
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
-  renameSync(temp, file);
+  try {
+    writeFileSync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    renameSync(temp, file);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
 }
 
 export function readJson<T>(file: string, fallback: T): T {
@@ -543,8 +553,8 @@ function rawTextHash(text: string): string {
 function writeTextAtomic(file: string, text: string): void {
   mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
-  writeFileSync(temp, text, { mode: 0o600 });
   try {
+    writeFileSync(temp, text, { mode: 0o600 });
     renameSync(temp, file);
   } catch (error) {
     try {
@@ -1199,6 +1209,7 @@ export function inspectAndRepairConfigLocked(): ConfigInspection {
       const fixedHash = semanticHash(fixed);
       try {
         writeTextAtomic(CONFIG_FILE, fixedText);
+        noteConfigCommit();
         text = fixedText;
         hash = fixedHash;
         config = normalizeConfigObject(fixed);
@@ -1226,6 +1237,27 @@ function revisionBaselineHash(raw: RawConfigFile, config: AppConfig, hash: strin
   return hash || semanticHash(config);
 }
 
+/**
+ * Monotonic in-process config commit counter. Read-model layout caches use it
+ * as an in-memory invalidation signal without touching the config file; direct
+ * file edits are also caught by the model's signature check or the watcher's
+ * `noteExternalConfigChange()`.
+ */
+let configCommitRevision = 0;
+
+export function getConfigCommitRevision(): number {
+  return configCommitRevision;
+}
+
+export function noteConfigCommit(): void {
+  configCommitRevision += 1;
+}
+
+/** Record an external config file change detected by a watcher. */
+export function noteExternalConfigChange(): void {
+  configCommitRevision += 1;
+}
+
 function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, previousHash: string): void {
   config.preferencesRevision = finalRevision;
   const text = `${JSON.stringify(config, null, 2)}\n`;
@@ -1245,6 +1277,7 @@ function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, pr
   }
   persistFloorBestEffort(finalRevision);
   const lastGood = tryWriteLastGood(text, targetHash);
+  noteConfigCommit();
   if (lastGood) {
     try {
       unlinkSync(CONFIG_INTENT_FILE);
@@ -1254,37 +1287,43 @@ function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, pr
   }
 }
 
+const configWriteQueue = new SerialTaskQueue();
+
 /**
  * Single locked config writer. Refuses to write while recovery is pending or
  * the config is unreadable; drops the mutation if another writer changed the
- * file while the async mutator ran.
+ * file while the async mutator ran. In-process callers are additionally
+ * serialized by the same FIFO queue used for app-state writes, so concurrent
+ * preference requests do not spin on the cross-process lock.
  */
 export async function updateConfig<T>(mutator: (config: AppConfig) => T | Promise<T>): Promise<T> {
-  return withFileLock(CONFIG_FILE, async () => {
-    const inspection = inspectAndRepairConfigLocked();
-    if (inspection.state === 'pending') throw new ConfigRecoveryPendingError();
-    if (inspection.state === 'unreadable') {
-      throw new ConfigRecoveryPendingError('配置无法读取，已保留原文件，等待确认恢复');
-    }
-    const config = inspection.config;
-    const beforeMutationHash = semanticHash(config);
-    const result = await mutator(config);
-    if (semanticHash(config) === beforeMutationHash) return result;
-    const current = readRawConfig();
-    if (!current.valid || !current.exists || current.semanticHash !== inspection.baselineHash) {
-      if (current.exists && !current.readError) {
-        const hash = externalHashOf(current);
-        const backup = externalBackupPath(hash);
-        if (backup) ensureBackupFile(backup, current.text);
+  return configWriteQueue.run(() =>
+    withFileLock(CONFIG_FILE, async () => {
+      const inspection = inspectAndRepairConfigLocked();
+      if (inspection.state === 'pending') throw new ConfigRecoveryPendingError();
+      if (inspection.state === 'unreadable') {
+        throw new ConfigRecoveryPendingError('配置无法读取，已保留原文件，等待确认恢复');
       }
-      throw new ConfigRecoveryPendingError();
-    }
-    let finalRevision = normalizeStoredRevision(config.preferencesRevision);
-    const minimumRevision = Math.max(currentFloor(), Math.max(0, lastIssuedRevision));
-    if (finalRevision <= minimumRevision) finalRevision = incrementRevision(minimumRevision);
-    writeCommittedConfigLocked(config, finalRevision, inspection.baselineHash);
-    return result;
-  });
+      const config = inspection.config;
+      const beforeMutationHash = semanticHash(config);
+      const result = await mutator(config);
+      if (semanticHash(config) === beforeMutationHash) return result;
+      const current = readRawConfig();
+      if (!current.valid || !current.exists || current.semanticHash !== inspection.baselineHash) {
+        if (current.exists && !current.readError) {
+          const hash = externalHashOf(current);
+          const backup = externalBackupPath(hash);
+          if (backup) ensureBackupFile(backup, current.text);
+        }
+        throw new ConfigRecoveryPendingError();
+      }
+      let finalRevision = normalizeStoredRevision(config.preferencesRevision);
+      const minimumRevision = Math.max(currentFloor(), Math.max(0, lastIssuedRevision));
+      if (finalRevision <= minimumRevision) finalRevision = incrementRevision(minimumRevision);
+      writeCommittedConfigLocked(config, finalRevision, inspection.baselineHash);
+      return result;
+    }),
+  );
 }
 
 export function loadConfig(): AppConfig {
@@ -1319,6 +1358,7 @@ export async function initializeConfigRecovery(): Promise<void> {
       const text = `${JSON.stringify(config, null, 2)}\n`;
       try {
         writeTextAtomic(CONFIG_FILE, text);
+        noteConfigCommit();
       } catch (error) {
         throw new Error(`初始化配置失败（${CONFIG_FILE}）：${error instanceof Error ? error.message : String(error)}`);
       }

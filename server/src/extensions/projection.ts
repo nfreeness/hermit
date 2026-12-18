@@ -7,7 +7,8 @@ import type { ExtensionListContext } from './provider.js';
  *
  * A cold start paints the previous container before the runtime or the file
  * scan answers; the refresh runs behind it. Entries carry the runtime's
- * identity fingerprint, so a changed binary/home/config is never painted as
+ * identity fingerprint and the source version they were scanned from, so a
+ * changed binary/home/config or an edited source file is never painted as
  * current. The projection is disposable: a read or write failure only costs
  * first-paint speed.
  *
@@ -24,6 +25,8 @@ export const MAX_PROJECTION_ENTRIES = 8;
 
 interface PersistedEntry {
   fingerprint: string;
+  /** Source version the scan was taken from; a changed version is not painted. */
+  version?: string;
   /** Write order for eviction; older files lack it and sort first. */
   savedAt?: number;
   snapshot: ExtensionsSnapshot;
@@ -71,10 +74,17 @@ function readFile(file: string): PersistedFile | null {
   return raw as PersistedFile;
 }
 
-function readEntry(file: string, backend: AgentBackend, key: string, fingerprint: string): ExtensionsSnapshot | null {
+function readEntry(
+  file: string,
+  backend: AgentBackend,
+  key: string,
+  fingerprint: string,
+  version?: string,
+): ExtensionsSnapshot | null {
   const parsed = readFile(file);
   const entry = parsed?.entries[key];
   if (!entry || entry.fingerprint !== fingerprint || !isSnapshot(entry.snapshot, backend)) return null;
+  if (version !== undefined && entry.version !== version) return null;
   return entry.snapshot;
 }
 
@@ -85,7 +95,13 @@ export function readExtensionProjection<T extends ExtensionsSnapshot>(
   fingerprint: string,
   options?: ExtensionProjectionOptions,
 ): T | null {
-  return readEntry(options?.file ?? EXTENSIONS_FILE, backend, projectionKey(backend, context), fingerprint) as T | null;
+  return readEntry(
+    options?.file ?? EXTENSIONS_FILE,
+    backend,
+    projectionKey(backend, context),
+    fingerprint,
+    context.version,
+  ) as T | null;
 }
 
 /** A changed config root or home replaces that runtime's older projections. */
@@ -114,7 +130,12 @@ export function writeExtensionProjection(
   const filePath = options?.file ?? EXTENSIONS_FILE;
   const key = projectionKey(backend, context);
   const parsed = readFile(filePath) ?? { version: PROJECTION_VERSION, entries: {} };
-  parsed.entries[key] = { fingerprint, savedAt: Date.now(), snapshot };
+  parsed.entries[key] = {
+    fingerprint,
+    ...(context.version !== undefined ? { version: context.version } : {}),
+    savedAt: Date.now(),
+    snapshot,
+  };
   prune(parsed, backend, fingerprint);
   try {
     writeJsonAtomic(filePath, parsed satisfies PersistedFile);

@@ -1,0 +1,93 @@
+import { createHash } from 'node:crypto';
+import { readdirSync, statSync } from 'node:fs';
+import path from 'node:path';
+import type { DetailQueryInput, ParsedDetailBase } from './detail-pipeline.js';
+import type { TranscriptDynamicSnapshot } from './detail-merge.js';
+
+/**
+ * Cheap conditional-request fingerprint for a full detail response.
+ *
+ * The full body can be large; hashing its serialized JSON only to answer a
+ * revalidation would cost a whole extra serialization pass (or a worker parse)
+ * before a 304. The response is a pure function of the request input, the
+ * dynamic snapshot, the parent transcript file and (when requested) the
+ * session's subagent files, so the file versions plus that input fingerprint
+ * identify it. Any change to those inputs changes the ETag.
+ */
+export interface DetailEtagInput {
+  sessionId: string;
+  file: string | null;
+  backend?: string | null;
+  query?: DetailQueryInput;
+  snapshot?: TranscriptDynamicSnapshot;
+  emptyBase?: ParsedDetailBase | null;
+  includeSubagents?: boolean;
+}
+
+/** File/directory evidence captured at one point in time. */
+export interface DetailEtagSnapshot {
+  fileVersion: string;
+  subagentsVersion: string;
+}
+
+function fileVersion(file: string): string {
+  try {
+    const stat = statSync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
+function directoryVersion(dir: string): string {
+  let names: string[];
+  try {
+    names = readdirSync(dir).sort();
+  } catch {
+    return '';
+  }
+  const parts: string[] = [];
+  for (const name of names) {
+    let version = 'missing';
+    try {
+      const stat = statSync(path.join(dir, name), { bigint: true });
+      version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    } catch {
+      /* vanished between readdir and stat; still a distinct fingerprint */
+    }
+    parts.push(`${name}=${version}`);
+  }
+  return parts.join('|');
+}
+
+/** Capture the live evidence that a detail response must be built from. */
+export function captureDetailEtagSnapshot(input: DetailEtagInput): DetailEtagSnapshot {
+  const file = input.file;
+  return {
+    fileVersion: file ? fileVersion(file) : '',
+    subagentsVersion:
+      input.includeSubagents === true && file
+        ? directoryVersion(path.join(path.dirname(file), input.sessionId, 'subagents'))
+        : '',
+  };
+}
+
+/** Compute an ETag bound to a previously captured evidence snapshot. */
+export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailEtagSnapshot): string {
+  const fingerprint = JSON.stringify([
+    input.sessionId,
+    input.file ?? null,
+    snapshot.fileVersion,
+    input.backend ?? null,
+    input.query ?? null,
+    input.snapshot ?? null,
+    input.emptyBase ?? null,
+    input.includeSubagents === true,
+    snapshot.subagentsVersion,
+  ]);
+  return `W/"${createHash('sha1').update(fingerprint).digest('base64url')}"`;
+}
+
+export function detailEtagFor(input: DetailEtagInput): string {
+  return detailEtagFromSnapshot(input, captureDetailEtagSnapshot(input));
+}

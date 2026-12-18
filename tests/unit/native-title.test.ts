@@ -6,8 +6,8 @@ import * as ts from 'typescript';
 
 const WEB_SRC = new URL('../../web/src/', import.meta.url).pathname;
 
-/** The self-contained export document has no React runtime to carry a `Tip`. */
-const ALLOWED = new Set(['export/SessionExportDocument.tsx']);
+/** The self-contained export document moved to @hermit/export; web has no exception. */
+const ALLOWED = new Set<string>();
 
 /** Controls that spread `...rest` onto their DOM element, so `title` reaches it. */
 const PASSTHROUGH_COMPONENTS = new Set(['Button', 'Input', 'Textarea']);

@@ -1,5 +1,5 @@
 import { createContext, isValidElement, memo, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import type { ComponentProps, ReactNode } from 'react';
+import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import ReactMarkdown, { type Components, type Options, defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SESSION_REFERENCE_SCHEME } from '@hermit/protocol/session-reference';
@@ -12,6 +12,8 @@ import { Tip } from './ui/Tooltip';
 import { t } from '@lingui/core/macro';
 import { useOptionalLocale } from '../i18n/LocaleProvider';
 import { splitMarkdownChunks, streamingRenderInterval } from '../utils/markdownStream';
+import { MARKDOWN_CHARS, MARKDOWN_ENTRIES, MARKDOWN_MAX_CHARS } from '../state/memoryBudget';
+import { WeightedCache } from '../utils/weightedCache';
 
 /**
  * Open a path Claude Code linked from prose (`config.ts:311`). The default is
@@ -192,16 +194,6 @@ function loadHighlightPlugins(): Promise<void> {
   return highlightLoading;
 }
 
-/**
- * The HTML export renders markdown with `renderToStaticMarkup`, which runs no
- * effects. Awaiting the shared load there keeps an export taken before any
- * transcript rendered from silently dropping highlighting.
- */
-export function ensureHighlightPlugins(): Promise<RehypePlugins> {
-  if (highlightPlugins) return Promise.resolve(highlightPlugins);
-  return loadHighlightPlugins().then(() => highlightPlugins ?? []);
-}
-
 function useHighlightPlugins(): RehypePlugins | undefined {
   const [plugins, setPlugins] = useState<RehypePlugins | undefined>(highlightPlugins ?? undefined);
   useEffect(() => {
@@ -288,6 +280,30 @@ function useStreamingText(text: string, streaming: boolean): string {
 }
 
 /**
+ * Parsed Markdown elements, bounded by source characters. Keying by the full
+ * render context means an item version change (new text) misses once, while a
+ * remount, a fold toggle, or a virtualized row returning to the viewport hits
+ * without re-parsing. Handler identities and locale are part of the key so a
+ * changed callback or language never reuses a tree that captured the old one.
+ */
+const parsedMarkdown = new WeightedCache<ReactElement>({
+  entries: MARKDOWN_ENTRIES,
+  weight: MARKDOWN_CHARS,
+});
+const contextIds = new WeakMap<object, number>();
+let nextContextId = 1;
+function contextId(value: object | undefined): number {
+  if (!value) return 0;
+  let id = contextIds.get(value);
+  if (id === undefined) {
+    id = nextContextId;
+    nextContextId += 1;
+    contextIds.set(value, id);
+  }
+  return id;
+}
+
+/**
  * One parsed chunk. A chunk that is no longer growing gets the same props on
  * every later delta, so memo keeps its parse out of the streaming work.
  */
@@ -296,16 +312,21 @@ const MarkdownBody = memo(function MarkdownBody({
   components,
   remarkPlugins,
   rehypePlugins,
+  cacheContext,
 }: {
   text: string;
   components: Components;
   remarkPlugins: RemarkPlugins;
   rehypePlugins: RehypePlugins | undefined;
+  cacheContext: string;
 }) {
   // The transcript re-renders on a language switch; the static HTML export
   // renders outside the provider and has no switch to follow.
-  useOptionalLocale();
-  return (
+  const locale = useOptionalLocale()?.locale ?? 'default';
+  const key = `${locale}\u0000${cacheContext}\u0000${text}`;
+  const cached = parsedMarkdown.get(key);
+  if (cached) return cached;
+  const element = (
     <ReactMarkdown
       remarkPlugins={remarkPlugins}
       rehypePlugins={rehypePlugins}
@@ -315,6 +336,8 @@ const MarkdownBody = memo(function MarkdownBody({
       {text}
     </ReactMarkdown>
   );
+  if (text.length <= MARKDOWN_MAX_CHARS) parsedMarkdown.set(key, element, text.length);
+  return element;
 });
 
 /**
@@ -350,7 +373,14 @@ export const Markdown = memo(function Markdown({
         // A `/session/<id>` path also looks like an absolute file path, so the
         // conversation destinations are classified before file links.
         const session = sessionHrefTarget(href);
-        if (session?.kind === 'anchor') return <>{children}</>;
+        if (session?.kind === 'anchor') {
+          // A footnote back-link is inert chrome (the anchor is dropped above);
+          // the marker keeps find's text walk from counting the arrow.
+          if ((props as Record<string, unknown>)['data-footnote-backref'] !== undefined) {
+            return <span className="footnote-backref">{children}</span>;
+          }
+          return <>{children}</>;
+        }
         if (session?.kind === 'mention') {
           const label = nodeText(children).trim().replace(/^@/u, '') || session.sessionId;
           return (
@@ -427,6 +457,15 @@ export const Markdown = memo(function Markdown({
   );
   const shown = useStreamingText(text, streaming);
   const chunks = useMemo(() => splitMarkdownChunks(shown), [shown]);
+  // Stable across remounts as long as the handlers and plugin set are the
+  // same; object identities of the memoized components/plugins are per mount.
+  const cacheContext = [
+    copyBlocks ? 'copy' : 'plain',
+    onFileLink ? contextId(onFileLink) : 0,
+    onFileMenu ? contextId(onFileMenu) : 0,
+    onSessionLink ? contextId(onSessionLink) : 0,
+    rehypePlugins ? 'highlight' : 'nohighlight',
+  ].join(':');
   return (
     <div className="markdown">
       {chunks.map((chunk) => (
@@ -436,6 +475,7 @@ export const Markdown = memo(function Markdown({
           components={components}
           remarkPlugins={remarkPlugins}
           rehypePlugins={rehypePlugins}
+          cacheContext={cacheContext}
         />
       ))}
     </div>

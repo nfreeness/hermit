@@ -32,7 +32,10 @@ const {
 } = await import('./index.js');
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
-const { READ_MODEL_FILE, loadPersisted } = await import('./persist.js');
+const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
+const removeStoreFiles = () => {
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
+};
 const { searchSessions } = await import('../search/session-index.js');
 
 test.after(async () => {
@@ -87,7 +90,7 @@ async function waitReady(): Promise<void> {
 async function freshCorpus(): Promise<void> {
   await shutdownReadModel();
   __resetReadModelForTests();
-  fs.rmSync(READ_MODEL_FILE, { force: true });
+  removeStoreFiles();
   fs.rmSync(projectsDir, { recursive: true, force: true });
   fs.mkdirSync(projectsDir, { recursive: true });
 }
@@ -121,7 +124,7 @@ test('truncation survives a restart, degrades status, labels search, and clears 
   assert.equal(searchSessions('middleword').groups.length, 0);
 
   await shutdownReadModel();
-  const persisted = loadPersisted();
+  const persisted = loadStoredReadModelSync();
   assert.ok(persisted);
   assert.equal(persisted.sessions.get('trunc-1')?.unitsTruncated, true);
   assert.equal(persisted.sessions.get('trunc-1')?.unitsDropped, 1);
@@ -132,6 +135,7 @@ test('truncation survives a restart, degrades status, labels search, and clears 
   __resetReadModelForTests();
   __setProjectionUnitBudgetForTests({ chars: 1000, units: 3 });
   startReadModel({ notifySessionsChanged: () => {} });
+  await waitFor(() => Boolean(getSnapshot().sessions.get('trunc-1')?.units));
   const loadedSync = getSnapshot().sessions.get('trunc-1');
   assert.ok(loadedSync?.units);
   assert.equal(loadedSync.unitsTruncated, true);
@@ -147,6 +151,7 @@ test('truncation survives a restart, degrades status, labels search, and clears 
   __resetReadModelForTests();
   __setProjectionUnitBudgetForTests({ chars: 1000, units: 1 });
   startReadModel({ notifySessionsChanged: () => {} });
+  await waitFor(() => getSnapshot().sessions.get('trunc-1')?.units?.length === 1);
   const tight = getSnapshot().sessions.get('trunc-1');
   assert.ok(tight?.units);
   assert.equal(tight.units.length, 1);
@@ -166,7 +171,7 @@ test('truncation survives a restart, degrades status, labels search, and clears 
   assert.equal(hidden?.unitsDropped, undefined);
   assert.equal(readModelStatus().degraded, false);
   await shutdownReadModel();
-  const afterHide = loadPersisted();
+  const afterHide = loadStoredReadModelSync();
   assert.ok(afterHide);
   assert.equal(afterHide.units.has('trunc-1'), false);
   assert.equal(afterHide.sessions.get('trunc-1')?.unitsTruncated, undefined);

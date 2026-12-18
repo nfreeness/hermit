@@ -11,6 +11,11 @@ const apiPort = process.env.HERMIT_API_PORT || '8787';
 const api = `127.0.0.1:${apiPort}`;
 
 export default defineConfig({
+  define: {
+    // Only the perf gate builds enable the renderer observer; release builds
+    // fold it to `false` so the instrumentation and global are dropped.
+    __HERMIT_PERF_OBSERVE__: JSON.stringify(process.env.HERMIT_PERF_OBSERVE === '1'),
+  },
   plugins: [react(), lingui({ macroTransform: true })],
   server: {
     host: true,

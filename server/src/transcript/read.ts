@@ -1,6 +1,7 @@
-import { createReadStream, fstatSync, readFileSync, readSync, statSync } from 'node:fs';
+import { createReadStream, fstatSync, read as fsRead, readFileSync, readSync, statSync } from 'node:fs';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream';
+import { promisify } from 'node:util';
 import { createGunzip, createZstdDecompress, gunzipSync, zstdDecompressSync } from 'node:zlib';
 import { prefixDigest } from './checkpoint.js';
 import { transcriptFormat, type TranscriptFormat } from './format.js';
@@ -9,6 +10,22 @@ export type { TranscriptFormat } from './format.js';
 
 /** A single transcript line larger than this is skipped instead of buffered. */
 export const MAX_INDEX_LINE_BYTES = 16 * 1024 * 1024;
+
+/**
+ * The valid-row predicate shared by the parser, sparse line index and fork
+ * point scan: non-empty, JSON.parse succeeds and yields a truthy value. Arrays
+ * and scalars are truthy JSON values and therefore count; callers that need
+ * object fields check the shape when they read them.
+ */
+export function parseValidTranscriptRow(text: string): Record<string, unknown> | null {
+  if (!text.trim()) return null;
+  try {
+    const value: unknown = JSON.parse(text);
+    return value ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
 
 let skippedLongLinesSeen = 0;
 
@@ -130,7 +147,7 @@ export interface SyncLineStreamResult {
  */
 export function streamFdLinesSync(
   options: SyncLineStreamOptions,
-  onLine: (text: string, lineBytes: number) => void,
+  onLine: (text: string, lineBytes: number, lineStart: number) => void,
 ): SyncLineStreamResult {
   const start = Math.max(0, Math.trunc(options.start ?? 0));
   const size = Math.trunc(options.size);
@@ -140,6 +157,7 @@ export function streamFdLinesSync(
   const chunkSize = 256 * 1024;
   const chunk = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(1, size - start)));
   let position = start;
+  let lineStart = start;
   let lastByte = -1;
   let lineBuffer = Buffer.alloc(0);
   let lineLength = 0;
@@ -170,6 +188,7 @@ export function streamFdLinesSync(
   };
 
   while (position < size) {
+    const chunkStart = position;
     const toRead = Math.min(chunk.length, size - position);
     const read = readSync(options.fd, chunk, 0, toRead, position);
     if (read <= 0) throw new TranscriptChangedError('transcript ended before the snapshot size');
@@ -189,7 +208,7 @@ export function streamFdLinesSync(
           skippedLongLines += 1;
           skippedLongBytes += segmentLength;
         } else {
-          onLine(chunk.toString('utf8', from, newline), segmentLength);
+          onLine(chunk.toString('utf8', from, newline), segmentLength, lineStart);
         }
       } else {
         const total = lineLength + segmentLength;
@@ -203,10 +222,11 @@ export function streamFdLinesSync(
           lineLength = total;
           const text = lineBuffer.toString('utf8', 0, lineLength);
           lineLength = 0;
-          onLine(text, total);
+          onLine(text, total, lineStart);
         }
       }
       from = newline + 1;
+      lineStart = chunkStart + newline + 1;
     }
     if (from < read) {
       const remaining = read - from;
@@ -229,7 +249,161 @@ export function streamFdLinesSync(
     const text = lineBuffer.toString('utf8', 0, lineLength);
     const lineBytes = lineLength;
     lineLength = 0;
-    onLine(text, lineBytes);
+    onLine(text, lineBytes, lineStart);
+  }
+  return {
+    bytesRead,
+    skippedLongLines,
+    skippedLongBytes,
+    endsWithNewline: size > start && lastByte === 0x0a,
+    tail,
+  };
+}
+
+export interface AsyncLineStreamOptions extends SyncLineStreamOptions {
+  /** Bytes read per turn before yielding to the worker event loop. */
+  chunkBytes?: number;
+  /** Called at every chunk boundary; throw to cancel the scan. */
+  checkCancel?: () => void;
+  /** Yield between chunks (default: setImmediate). */
+  yieldNow?: () => Promise<void>;
+  /** Called with bytes read so far after each yielded chunk. */
+  onProgress?: (bytesRead: number) => void;
+}
+
+const readAsync = promisify(fsRead);
+
+function defaultYieldNow(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Cooperative async equivalent of {@link streamFdLinesSync}: identical line
+ * splitting, long-line skipping and tail capture, but each chunk is read
+ * asynchronously and the coroutine yields between chunks so other jobs on the
+ * same worker can run and cancellation takes effect at a chunk boundary.
+ */
+export async function streamFdLinesAsync(
+  options: AsyncLineStreamOptions,
+  onLine: (text: string, lineBytes: number, lineStart: number) => void,
+): Promise<SyncLineStreamResult> {
+  const start = Math.max(0, Math.trunc(options.start ?? 0));
+  const size = Math.trunc(options.size);
+  const maxLineBytes = Math.max(1, Math.trunc(options.maxLineBytes ?? MAX_INDEX_LINE_BYTES));
+  const tailBytes = Math.max(0, Math.trunc(options.tailBytes ?? 0));
+  if (!Number.isFinite(size) || size < start) throw new TranscriptChangedError('invalid snapshot size');
+  const chunkSize = Math.max(4096, Math.trunc(options.chunkBytes ?? 64 * 1024));
+  const chunk = Buffer.allocUnsafe(Math.min(chunkSize, Math.max(1, size - start)));
+  const yieldNow = options.yieldNow ?? defaultYieldNow;
+  let position = start;
+  let lineStart = start;
+  let lastByte = -1;
+  let lineBuffer = Buffer.alloc(0);
+  let lineLength = 0;
+  let skipping = false;
+  let skippedLongLines = 0;
+  let skippedLongBytes = 0;
+  let tail = Buffer.alloc(0);
+  let bytesRead = 0;
+  let linesSinceCheck = 0;
+  const checkCancel = (): void => {
+    if (!options.checkCancel) return;
+    options.checkCancel();
+  };
+
+  const appendTail = (buffer: Buffer, offset: number, length: number): void => {
+    if (tailBytes <= 0 || length <= 0) return;
+    if (length >= tailBytes) {
+      tail = Buffer.from(buffer.subarray(offset + length - tailBytes, offset + length));
+    } else {
+      const combined = Buffer.allocUnsafe(tail.length + length);
+      tail.copy(combined, 0);
+      buffer.copy(combined, tail.length, offset, offset + length);
+      tail = combined.length > tailBytes ? Buffer.from(combined.subarray(combined.length - tailBytes)) : combined;
+    }
+  };
+
+  const ensureLineBuffer = (total: number): void => {
+    if (lineBuffer.length >= total) return;
+    const nextLength = Math.min(maxLineBytes, Math.max(total, Math.max(64 * 1024, lineBuffer.length * 2)));
+    const next = Buffer.allocUnsafe(nextLength);
+    if (lineLength > 0) lineBuffer.copy(next, 0, 0, lineLength);
+    lineBuffer = next;
+  };
+
+  while (position < size) {
+    checkCancel();
+    const chunkStart = position;
+    const toRead = Math.min(chunk.length, size - position);
+    const result = await readAsync(options.fd, chunk, 0, toRead, position);
+    const read = result.bytesRead;
+    if (read <= 0) throw new TranscriptChangedError('transcript ended before the snapshot size');
+    bytesRead += read;
+    lastByte = chunk[read - 1]!;
+    appendTail(chunk, 0, read);
+    let from = 0;
+    for (;;) {
+      const newline = chunk.indexOf(0x0a, from);
+      if (newline < 0 || newline >= read) break;
+      const segmentLength = newline - from;
+      if (skipping) {
+        skippedLongBytes += segmentLength;
+        skipping = false;
+      } else if (lineLength === 0) {
+        if (segmentLength > maxLineBytes) {
+          skippedLongLines += 1;
+          skippedLongBytes += segmentLength;
+        } else {
+          onLine(chunk.toString('utf8', from, newline), segmentLength, lineStart);
+        }
+      } else {
+        const total = lineLength + segmentLength;
+        if (total > maxLineBytes) {
+          skippedLongLines += 1;
+          skippedLongBytes += total;
+          lineLength = 0;
+        } else {
+          ensureLineBuffer(total);
+          chunk.copy(lineBuffer, lineLength, from, newline);
+          lineLength = total;
+          const text = lineBuffer.toString('utf8', 0, lineLength);
+          lineLength = 0;
+          onLine(text, total, lineStart);
+        }
+      }
+      linesSinceCheck += 1;
+      if (linesSinceCheck >= 256) {
+        linesSinceCheck = 0;
+        checkCancel();
+      }
+      from = newline + 1;
+      lineStart = chunkStart + newline + 1;
+    }
+    if (from < read) {
+      const remaining = read - from;
+      if (skipping) {
+        skippedLongBytes += remaining;
+      } else if (lineLength + remaining > maxLineBytes) {
+        skippedLongLines += 1;
+        skippedLongBytes += lineLength + remaining;
+        lineLength = 0;
+        skipping = true;
+      } else if (remaining > 0) {
+        ensureLineBuffer(lineLength + remaining);
+        chunk.copy(lineBuffer, lineLength, from, read);
+        lineLength += remaining;
+      }
+    }
+    position += read;
+    options.onProgress?.(bytesRead);
+    await yieldNow();
+  }
+  checkCancel();
+  if (!skipping && lineLength > 0) {
+    const text = lineBuffer.toString('utf8', 0, lineLength);
+    const lineBytes = lineLength;
+    lineLength = 0;
+    onLine(text, lineBytes, lineStart);
   }
   return {
     bytesRead,

@@ -45,8 +45,9 @@ function harness(backend: 'claude-code' | 'codex', owned: string, calls: string[
       projectIdFor: (path: string) => path,
       projectPathFromId: () => null,
       knownProjectPaths: () => new Set<string>(),
-      readGoal: () => null,
-      readSessionPermissionMode: () => null,
+      readGoal: async () => null,
+      readSessionPermissionMode: async () => null,
+      readSessionModeInfo: () => null,
       readPulse: async (id: string) => {
         calls.push(`${backend}:${id}`);
         return pulse(id);

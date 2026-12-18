@@ -207,3 +207,17 @@ Web 设置里的语言、外观、详细程度、通知和数字键目标都是*
 
 - iOS 真机完整配对流程；iOS 17–18.3 的 `<input type=file>`（依赖 iOS 18.4+ 的 `runOpenPanelWith`）。
 - 真实二维码识别、Android 13+ 主题图标切换、Android 应用内下载保存、iOS 文件选择器与边缘返回的真实触摸。
+
+## 9. 弱网与 WebView 预算
+
+浏览器可自动化的弱网/长列表/断网恢复预算由 `pnpm perf:mobile --check --mode ci` 覆盖（脚本 `scripts/perf-mobile.mjs`，隔离沙箱 + Playwright Chromium 390x844、`isMobile`、`hasTouch`、`reducedMotion: reduce`，经本机代理施加 CDP 慢 3G：延迟 200ms、下行 60KB/s、上行 20KB/s）：
+
+- 首屏：加载时间、传输字节、请求数、重复 API 请求、`/api/sessions` 与 `/api/sessions/changes` 次数、WebSocket 数；预算要求重复请求 0、列表 1 次、增量 0 次、WebSocket 1 个（首屏不额外建 `/ws/term` 或重复 `/api/ws-ticket`）。
+- 长会话（`tests/e2e/corpus.ts` 的 `scroll` 分页会话）：DOM 节点上界 3500、JS 堆上界 160 MiB、无横向溢出。
+- 断网再恢复：校验 `online` 事件后自动重连并补收帧、壳层保持可见，恢复时间上界 12s。
+
+真机/模拟器 WebView 的进程内存与 OOM 不在 Playwright 可采集范围，需手动测量（本阶段未在真机复测，以下为可复现步骤）：
+
+- **Android（adb）**：安装并启动 App，用 `adb shell dumpsys meminfo <package>`（或 `adb shell am dumpheap` 配合 DevTools）查看 WebView renderer 的 PSS；长会话滚动、断网重连时重复采样；`adb logcat -s chromium HermitWeb` 查看 `page scale`、renderer 崩溃与重建日志。`onRenderProcessGone` 自动重建逻辑见第 7 节。
+- **iOS（Xcode Instruments）**：用 Instruments 的 Allocations / VM Tracker 附加到 App 的 `WebContent` 进程，打开分页长会话并滚动，记录峰值内存；用网络链接调节器（Network Link Conditioner）模拟弱网/断网后恢复，确认页面重连。
+- 原生壳的启动画面、键盘 inset、安全区与桥行为仍按第 8 节在真机/模拟器验证；自动化弱网门禁只覆盖 Web 层（`MobileShell` 与共用 `web/`），不替代真机 WebView 测量。

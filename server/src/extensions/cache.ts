@@ -15,10 +15,15 @@ import type { ExtensionListContext } from './provider.js';
  * the caller returns the last container at once and the scan refreshes behind
  * it. Values are shared as-is; every caller treats them as read-only. Writes go
  * through `invalidateExtensionCache`, and a manual refresh bypasses the cache
- * without clearing it for everyone else.
+ * without clearing it for everyone else. The cache is bounded by entry count
+ * and approximate value bytes. A caller-supplied `version` (the provider's
+ * source fingerprint) is part of the key, so an external file change misses
+ * the entry inside its TTL.
  */
 
 export const EXTENSION_CACHE_TTL_MS = 30_000;
+export const EXTENSION_CACHE_MAX_ENTRIES = 64;
+export const EXTENSION_CACHE_MAX_BYTES = 4 * 1024 * 1024;
 
 interface CacheKey {
   backend: AgentBackend;
@@ -29,12 +34,15 @@ interface CacheKey {
    * different scan, so it gets its own key instead of serving the old groups.
    */
   cwds: string;
+  /** Source snapshot/version; a changed value misses the cache. */
+  version?: string;
 }
 
 interface CacheEntry {
   key: CacheKey;
   value: unknown;
   expiresAt: number;
+  bytes: number;
 }
 
 interface InflightEntry {
@@ -55,12 +63,34 @@ function directoriesOf(context: ExtensionListContext): string {
 }
 
 function keyId(key: CacheKey): string {
-  return [key.backend, key.overview ? 'overview' : 'plain', key.cwd ?? '', key.cwds].join('\u0000');
+  return [key.backend, key.overview ? 'overview' : 'plain', key.cwd ?? '', key.cwds, key.version ?? ''].join('\u0000');
+}
+
+function valueBytes(value: unknown): number {
+  try {
+    const text = JSON.stringify(value);
+    return text === undefined ? 0 : Buffer.byteLength(text);
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+export interface ExtensionCacheStats {
+  entries: number;
+  bytes: number;
+  inflight: number;
+  hits: number;
+  misses: number;
+  evictions: number;
+  maxEntries: number;
+  maxBytes: number;
 }
 
 export class ExtensionCacheStore {
   private readonly entries = new Map<string, CacheEntry>();
   private readonly inflight = new Map<string, InflightEntry>();
+  private readonly counters = { hits: 0, misses: 0, evictions: 0 };
+  private bytes = 0;
   /**
    * Bumped by every invalidation. A read that started before a write would
    * otherwise store its pre-write answer after the write has already cleared
@@ -71,13 +101,58 @@ export class ExtensionCacheStore {
   constructor(
     private readonly ttlMs: number = EXTENSION_CACHE_TTL_MS,
     private readonly now: () => number = () => Date.now(),
+    private readonly maxEntries: number = EXTENSION_CACHE_MAX_ENTRIES,
+    private readonly maxBytes: number = EXTENSION_CACHE_MAX_BYTES,
   ) {}
+
+  statsSnapshot(): ExtensionCacheStats {
+    return {
+      entries: this.entries.size,
+      bytes: this.bytes,
+      inflight: this.inflight.size,
+      ...this.counters,
+      maxEntries: this.maxEntries,
+      maxBytes: this.maxBytes,
+    };
+  }
+
+  private store(id: string, key: CacheKey, value: unknown, expiresAt: number): void {
+    const bytes = valueBytes(value);
+    if (!Number.isFinite(bytes) || bytes > this.maxBytes) {
+      this.delete(id);
+      return;
+    }
+    this.delete(id);
+    this.entries.set(id, { key, value, expiresAt, bytes });
+    this.bytes += bytes;
+    while (this.entries.size > this.maxEntries || this.bytes > this.maxBytes) {
+      const first = this.entries.keys().next().value;
+      if (first === undefined) break;
+      this.delete(first);
+      this.counters.evictions += 1;
+    }
+  }
+
+  private delete(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry) return;
+    this.bytes -= entry.bytes;
+    this.entries.delete(id);
+  }
 
   read<T>(key: CacheKey, force: boolean, load: () => Promise<T>, options?: ExtensionCacheOptions<T>): Promise<T> {
     const id = keyId(key);
     if (!force) {
       const hit = this.entries.get(id);
-      if (hit && hit.expiresAt > this.now()) return Promise.resolve(hit.value as T);
+      if (hit && hit.expiresAt > this.now()) {
+        this.counters.hits += 1;
+        // Touch for LRU eviction order.
+        this.entries.delete(id);
+        this.entries.set(id, hit);
+        return Promise.resolve(hit.value as T);
+      }
+      if (hit) this.delete(id);
+      this.counters.misses += 1;
     }
     // One read per key at a time: a page that re-renders and a second client
     // asking the same question must not scan twice. A forced read joins the
@@ -98,7 +173,7 @@ export class ExtensionCacheStore {
       // Paint the persisted container now and refresh behind it. The scan is
       // deferred so the first response is not held behind a filesystem walk;
       // a second caller that arrives meanwhile joins the in-flight read.
-      this.entries.set(id, { key, value: seed, expiresAt: this.now() + this.ttlMs });
+      this.store(id, key, seed, this.now() + this.ttlMs);
       setImmediate(() => {
         if (this.inflight.has(id)) return;
         void this.start(key, id, load).catch(() => {
@@ -122,7 +197,7 @@ export class ExtensionCacheStore {
     promise = source
       .then((value) => {
         // Errors are not cached: the next request scans again.
-        if (this.epoch === epoch) this.entries.set(id, { key, value, expiresAt: this.now() + this.ttlMs });
+        if (this.epoch === epoch) this.store(id, key, value, this.now() + this.ttlMs);
         return value;
       })
       .then(
@@ -144,11 +219,12 @@ export class ExtensionCacheStore {
     this.epoch += 1;
     if (backend === undefined) {
       this.entries.clear();
+      this.bytes = 0;
       this.inflight.clear();
       return;
     }
-    for (const [id, entry] of this.entries) {
-      if (entry.key.backend === backend) this.entries.delete(id);
+    for (const [id, entry] of [...this.entries]) {
+      if (entry.key.backend === backend) this.delete(id);
     }
     for (const [id, pending] of this.inflight) {
       if (pending.key.backend === backend) this.inflight.delete(id);
@@ -175,6 +251,7 @@ export function cachedExtensionList<T extends ExtensionsSnapshot>(
       cwd: context.cwd,
       overview: context.overview === true,
       cwds: directoriesOf(context),
+      version: context.version ?? '',
     },
     context.force === true,
     load,
@@ -184,4 +261,9 @@ export function cachedExtensionList<T extends ExtensionsSnapshot>(
 
 export function invalidateExtensionCache(backend?: AgentBackend): void {
   store.invalidate(backend);
+}
+
+/** Cache occupancy and counters for diagnostics/perf snapshots. */
+export function extensionCacheStats(): ExtensionCacheStats {
+  return store.statsSnapshot();
 }

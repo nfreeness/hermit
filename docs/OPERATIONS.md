@@ -26,7 +26,30 @@
 | `HERMIT_API_PORT` | `8787` | Vite 开发代理指向的 server 端口（仅 Web 开发/测试） |
 | `HERMIT_WEB_PORT` | `5173` | Vite 监听端口（dev 脚本使用） |
 | `HERMIT_TIME_ZONE` | 系统时区 | 费用分组、日期边界的 IANA 时区 |
-| `HERMIT_COST_WORKERS` | CPU 并行度（上限 8） | 解析 worker 数；未设置时费用索引器按可用并行度的一半（上限 4）另建池，显式设置则两个池都遵守 |
+| `HERMIT_COST_WORKERS` | 未设置 | 解析 worker 池大小（上限 8）。未设置时读模型 Pass1/Pass2/增量默认按可用并行度的一半（上限 4）并发，费用索引器按同样规则（上限 4）另建池；显式设置时池大小与读模型并发都按该值（上限 8），两个池都遵守 |
+| `HERMIT_INDEX_WORKERS` | 未设置（同解析池大小，上限 8） | 后台 `index` 车道的 worker 数；按 `sessionId` 稳定路由到固定 slot，独立于 `cost` 车道与交互池 |
+| `HERMIT_COST_LANE_WORKERS` | 未设置（`min(2, 解析池大小)`，上限 8） | 后台 `cost` 车道的 worker 数；池不可用时回退主线程 |
+| `HERMIT_WORKER_QUEUE_LIMIT` | `256` | 后台 worker 车道级总排队上限（整条车道的等待任务计数上限，不按 slot 分摊）；队列满返回 `ERR_WORKER_QUEUE_FULL` |
+| `HERMIT_INDEX_QUEUE_LIMIT` | 未设置（同 `HERMIT_WORKER_QUEUE_LIMIT`） | 仅覆盖 `index` 车道的排队上限 |
+| `HERMIT_COST_QUEUE_LIMIT` | 未设置（`min(64, HERMIT_WORKER_QUEUE_LIMIT)`） | 仅覆盖 `cost` 车道的排队上限 |
+| `HERMIT_TERM_QUEUE_HIGH_BYTES` | `1048576`（1 MiB） | `/ws/term` 每连接 outbound 队列高水位；达到时暂停该连接相关 PTY 读取 |
+| `HERMIT_TERM_QUEUE_LOW_BYTES` | `262144`（256 KiB） | 队列回落到低水位时恢复 PTY 读取 |
+| `HERMIT_TERM_QUEUE_HARD_BYTES` | `4194304`（4 MiB） | outbound 队列硬上限；超过时以 1013 断开慢连接，不静默丢弃字节 |
+| `HERMIT_COMMAND_CONCURRENCY` | `2`（1–8） | `git` 与文件搜索异步子进程并发上限；超出排队，不阻塞主线程 |
+| `HERMIT_COMMAND_QUEUE_LIMIT` | `32` | 每个命令队列（git、文件搜索）的排队上限；满时返回 503 忙错误 |
+| `HERMIT_INTERACTIVE_WORKERS` | 未设置（`2`） | 交互详情 transcript worker 数量（1–4），与读模型/费用池隔离；按会话 id 稳定路由以保持缓存亲和 |
+| `HERMIT_INTERACTIVE_IDLE_MS` | `30000` | 交互 worker 空闲回收第一阶段毫秒数：到时清空解析/导出缓存与 goal 视图（保留 goal generation），全局按最近使用保留最多 `HERMIT_INTERACTIVE_KEEP_WARM` 个热空闲 worker；其余或到 `RETIRE_MS` 后终止，下次请求按需重建 |
+| `HERMIT_INTERACTIVE_RETIRE_MS` | `600000` | 空闲回收第二阶段：空闲 worker 最迟在 `max(IDLE_MS, RETIRE_MS)` 后终止并释放线程 |
+| `HERMIT_INTERACTIVE_KEEP_WARM` | `1` | 第一阶段清缓存后保留的热空闲 worker 数量（全局 LRU；`0` 表示到 `IDLE_MS` 即全部终止） |
+| `HERMIT_INTERACTIVE_POOL_DISABLED` | 未设置 | 设为 `1` 禁用交互详情 worker 池：详情/行/子代理/动作等池模式路由返回可重试 503（`transcript_pool_unavailable`），不会回主线程解析转录 |
+| `HERMIT_INTERACTIVE_STREAMS` | `2` | 旧式无 `limit` 全量 GET 的流式序列化并发上限；超出排队，断开连接取消对应 worker job |
+| `HERMIT_EXPORT_CACHE_BYTES` | `67108864`（64 MiB） | 交互 worker 导出 chunk 缓存预算（最多 4 条）；预算同时计入已驻留缓存与全部在途 capture，接受分块时按预算提前驱逐旧 LRU 条目并如实统计 `exportCacheResidentPeak`，当前捕获超限只放弃该捕获但仍继续流式发送，取消/失败释放捕获（`0` 关闭缓存） |
+| `DETAIL_CACHE_BYTES` | `134217728`（128 MiB） | 交互 worker 解析缓存全局总预算：先预留 `min(64 MiB, floor(total/2))` 给 worker 0 的单条 oversized compact 例外，余下按配置 worker 数均分正常份额，份额之和加预留不超过总预算；每个 worker 的完整 `ParsedSession` 与紧凑索引共用正常份额（按 items/graph/rows/增量状态/checkpoint 统一权重计费，超份额只存紧凑索引，其余 LRU 驱逐；未获额度或超限而不入缓存的紧凑索引不计入 `oversizedCompact`，该统计只计当前保留的 oversized compact 条目，worker 空闲回收销毁后清零）；主线程解析缓存默认为 0，不再保留第二份额度 |
+| `HERMIT_INTERACTIVE_CACHE_SHARE_BYTES` | 未设置（由池派生） | 仅由交互池启动 worker 时写入的内部覆盖：该 worker 的解析缓存正常份额（默认由 `DETAIL_CACHE_BYTES` 与 worker 数按上述公式派生） |
+| `HERMIT_INTERACTIVE_CACHE_OVERSIZED_BYTES` | 未设置（池派生） | 仅由交互池启动 worker 时写入的内部覆盖：该 worker 的 oversized compact 预留额度（仅 worker 0 得 `min(64 MiB, floor(total/2))`，其余 0） |
+| `HERMIT_SUBAGENT_CHANGE_CACHE_BYTES` | `2097152`（2 MiB） | 子代理回合改动的小结果缓存预算（按子转录文件快照作 key，最多 64 条；独立于父解析缓存，`0` 关闭） |
+| `HERMIT_READ_MODEL_STORE` | 未设置（SQLite） | 设为 `json` 时强制使用旧版 `read-model.json`，不创建 SQLite 存储；用于 SQLite 存储（`node:sqlite`）不可用时的应急回退，恢复默认后下次启动会导入较新的 JSON |
+| `HERMIT_READ_MODEL_LOAD_BATCH` | 未设置（64） | 读模型冷启动从 SQLite 分块加载时每块的会话数，仅用于测试或诊断调参 |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Claude Code 配置目录 |
 | `CODEX_HOME` | `~/.codex` | Codex 会话与配置根目录 |
 | `CLAUDE_BIN` | SDK 自带 | 指定 `claude` 可执行文件：绝对路径或 PATH 中的命令名；相对路径不接受 |
@@ -52,6 +75,7 @@
 | `models.json` | 按 cwd 缓存的能力 |
 | `inventory.json` | 按运行时与目录缓存的技能/命令清单投影（可丢弃，冷启动先用它再后台刷新） |
 | `queue.json` / `runs.json` | 排队消息与活跃 run 的恢复记录 |
+| `run-spool/` | 活跃 run 超过内存上限后的 append-only 溢写（目录 0700、文件 0600）；run 结束/取消/会话删除/关闭时删除（worker 故障时由主线程兜底并随恢复扫描清理），启动时清理孤立或不完整尾部文件；非用户数据，停服后可安全删除 |
 | `server.json` | 当前实例的 pid、端口、归属与构建标识 |
 | `processes.json` | server 启动的 run 与终端进程面包屑 |
 | `update-state.json` | 上次展示过更新内容的版本基线 |
@@ -59,7 +83,8 @@
 | `turn-durations.json` | Hermit 驱动的 Claude 回合最终 workedMs（按会话与回合；每会话最近 200 回合、全局 500 会话、180 天过期；可丢弃，丢失后退化到 transcript 原生时长或跨度） |
 | `pricing.json` | 用户覆盖的模型价格 |
 | `costs/ledger.sqlite` | 费用事实与 rollup（可丢弃重建；WAL 模式，`-wal` / `-shm` 同目录） |
-| `read-model.json` | 会话列表与搜索投影（可丢弃重建；旧的 `search-index.json` 不再读写） |
+| `read-model.sqlite`（含 `-wal` / `-shm`） | 读模型会话列表与搜索投影（0600，目录 0700；WAL 模式，可丢弃重建）；损坏或结构版本不兼容时隔离为 `read-model.sqlite.bak-<stamp>*` 并重建，只保留最近 3 组备份 |
+| `read-model.json` | 旧版 v11 JSON 投影：首次以 SQLite 启动时由存储 worker 无损导入（保留每个会话的 `parserVersion` 与条目，不重新解析转录）后删除；仅在 `HERMIT_READ_MODEL_STORE=json` 或运行时回退时写入 |
 | `settings-backups/` | Claude 设置写入前备份 |
 | `logs/server.log` | 桌面壳启动的 server 进程输出（人类可读） |
 | `logs/server.jsonl` | 结构化日志（JSON lines，0600）；轮转见「日志」 |
@@ -67,6 +92,22 @@
 | `token` | 本机令牌（0600） |
 | `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
 | `audit.log` / `audit.log.1` | 安全事件流水（0600） |
+
+### 读模型持久化与备份
+
+- 默认存储是 `read-model.sqlite`，由单独的存储 worker 作为唯一写者以 WAL 模式打开；文件权限 0600、状态目录 0700（`-wal` / `-shm` 与主库同权限）。主库是派生的投影，不是用户数据源：删除它（连同同目录同名 `-wal` / `-shm`）后会在下次启动或后台对账中从转录重建，不会丢失对话。
+- 一致性备份：停止 server 后主库已做截断 checkpoint，复制 `read-model.sqlite` 即可单独恢复；若必须在线备份，须把 `read-model.sqlite`、`read-model.sqlite-wal`、`read-model.sqlite-shm` 作为同一组一起复制（只复制主库会丢失尚未 checkpoint 的已提交写入），恢复也按同一组放回。空闲时会自动做 `wal_checkpoint(TRUNCATE)`，写入后 WAL 会自动收缩，不会无限增长。
+- 版本与迁移：`READ_MODEL_VERSION=11` 仍表示旧版 JSON 的形状与校验规则，也保存在 SQLite 的 `meta.read_model_version`；SQLite 自身结构版本是独立的 `PRAGMA user_version`（`STORE_SCHEMA_VERSION=2`）。每个后端的解析语义版本 `PARSER_VERSION` 随每条会话/忽略记录保存，升级后只重算不匹配的会话。旧 v7/v9/v10 JSON 仍按既有规则以陈旧条目加载。
+- 损坏或未知结构版本：启动时把主库及同组 `-wal` / `-shm` 改名隔离为 `.bak-<stamp>*`，新建空库并按后台流程重建，主线程不阻塞；隔离备份只保留最新 3 组。旧 `read-model.json` 损坏时同样隔离为 `.bak-<stamp>`，有效的 SQLite 库保留不动。若旧 JSON 比库内投影更新（例如运行时回退后写入），下次 SQLite 启动会整份替换导入。
+- 回退：SQLite 启动打开/加载失败，或运行中存储 worker 退出、写入持续失败时，运行时切到旧版 JSON 持久化，并同步更新诊断：`/api/diagnostics/perf` 的 `readModelStore.mode="json"`、`fallback=true`、`fallbackReason` 非空，`readModelStatus().degraded=true`，性能快照的 `server.readModelStoreFallback` 预算指标变为 1。`fallbackReason` 取值：`boot-failed`（启动打开/加载失败）、`worker-exited`（存储 worker 退出或运行请求时已不可用）、`store-not-ready`（SQLite 尚未就绪时仍触发持久化的异常路径）、`write-fatal`（写入返回 `SQLITE_CORRUPT`/`NOTADB`/`FULL`/`IOERR`/`READONLY`/`PERM`/`CANTOPEN`/`NOMEM` 等不可重试错误）、`write-failed`（其他写入错误连续 3 个批次失败）。单次可重试写入失败不切回退：脏会话/忽略项/路径放回队列，等待下一次 debounce 重试。切换前会把未提交的脏项写入旧 JSON，不丢数据；下次启动 SQLite 会比较旧 JSON 与库内投影的更新时间，较新时整份导入并删除它。需要长期强制 JSON 时设置 `HERMIT_READ_MODEL_STORE=json`，此时不会创建或修改 SQLite 库，也不计为降级/回退。
+- 清理：`.bak-*` 备份超出最近 3 组会自动删除；可以手动停止 server 后删除 `read-model.sqlite*`（含遗留 `.bak-*`）强制彻底重建，但不要删除 `config-backups/`、`state.json` 或运行时转录。
+
+### 运行态 spool、连接队列与恢复
+
+- **run spool 上限**：每 run 内存上限 8 MiB（超过后溢写到 `run-spool/`），每 run spool 上限 32 MiB，全局 spool 上限 128 MiB（均含异步写队列待写字节；待写字节按与 `JSON.stringify` 一致的迭代式 JSON UTF-8 字节估算（多字节与转义按最坏膨胀计入，任意深嵌套不误算，Invalid Date 按 `null` 计 4 字节），单条估算上限 64 MiB；快照 open-ack 与 append-ack 后释放对应待写估算，不双计），软水位 16 MiB 时由 spool worker 压缩为「快照 + 后续增量」，记录按 `writeChunkBytes`（256 KiB）分块写入。spool worker 崩溃或退出后按退避有限重试重建，已打开 run 从 spool 文件重建、截断不完整尾部并按 seq 重放未确认写，超过重试上限进入冷却并受控终止其 run。worker 不可用/冷却/放弃重建或 close 丢失时，由主线程异步删除 spool 与 `.tmp`（有限重试并记录失败），恢复时扫描清理无主残留文件与临时文件。达到硬上限、写入失败或磁盘满时受控终止该 run：走现有 `abort` 停止路径，日志记录 warn（`run_resource_limit`），并向客户端广播 `error`（code `run_resource_limit`，文案为「运行占用的资源超过上限，已停止」）。spool 文件只追加当前 run 的物化增量，不改写任何运行时 transcript。
+- **生命周期**：run 结束、取消、会话删除或 server 关闭时删除 spool；客户端断线但 run 继续时保留 spool 供重连 `run_resync`；进程重启时清理孤立或不完整的尾部 spool。spool 位于 `STATE_DIR/run-spool/`，`HERMIT_STATE_DIR` 或测试隔离目录会一并隔离。
+- **`/ws` outbound 与两阶段溢出**：每连接队列高水位 1 MiB、硬上限 4 MiB 或 4096 帧；广播只入队不阻塞，高水位后连续同 block delta 保序拼接合并（结构帧先断开）。超过硬上限时：声明 `resync` 能力的新客户端以 4003（可重试 close code）断开，重连后经 `hello`、列表 revision 重拉、详情 HTTP 切片和活动 run 的 `run_resync` 分块全量替换恢复；未声明能力的旧客户端以 1013 断开，等价网络断开。诊断聚合计数在 `/api/diagnostics/perf` 的 `queues.hub`（outbound 字节/帧/最大字节/最大帧/合并次数、resyncActive），不含路径、标题或转录内容。
+- **`/ws/term` 终端口径**：与 `/ws` 一致，硬上限只断开慢连接、不静默丢弃已连接流中的字节；终端另有 256KB 环形缓冲，重连 attach 回放环形缓冲尾部（截断后的 VT 屏幕精确恢复不在契约内）。高/低水位暂停与恢复 PTY 读取由 `HERMIT_TERM_QUEUE_HIGH_BYTES` / `HERMIT_TERM_QUEUE_LOW_BYTES` 控制，硬上限由 `HERMIT_TERM_QUEUE_HARD_BYTES` 控制（见上表）。
 
 删除会话调用 SDK 原生 `deleteSession`，只删除 `<id>.jsonl` 和 `<id>/`（含 subagents）。只有 Hermit 起点记录、运行时还没有 transcript 的会话不调用原生删除，只清 Hermit 的状态与提示词绑定。Claude Code 的 `file-history/`、`session-env/` 等旁路数据**不会**清理。附件按 hash 共享，也不随会话删除。
 
@@ -89,6 +130,14 @@
 pnpm install
 pnpm start              # 构建前端并启动
 pnpm build              # 只构建 web
+pnpm perf:entry-bytes   # 测量 web/dist 入口/关键 chunk 的 raw 与 gzip 体积
+pnpm perf:entry-bytes:check  # 对照 tests/perf/perf-entry-baseline.json 检查入口字节预算
+```
+
+`pnpm build` 先运行 `packages/export/scripts/build-assets.mjs` 生成并校验 `@hermit/export` 的 `src/generated/{copy,locales,styles}.ts`（文案描述符、编译 catalog、从 `web/tokens/*.json` 与 `web/src/styles` 生成的 CSS 模块），并比对 `copy.ts` 宏文案与三份 `.po` catalog 的 msgid/译文，再构建 web。生成物已提交；改了 `packages/export/src/copy.ts`、`packages/export/locales/*.po`、`web/tokens/*.json` 或 `web/src/styles` 后，用 `pnpm -C packages/export build:assets` 重新生成。转录行 DOM 虚拟化只改 `web/src`（`App.tsx`、`utils/virtualRows.ts` 等）与 `workspace.css`，不新增服务端变量；CSS 变更同样需要 `pnpm build` 并同步生成物。桌面 stage 的 `--skip-web-build` 分支也会执行 `node packages/export/scripts/build-assets.mjs --check`，生成物缺失、过期或 catalog 缺/多/空译文时失败；可单独验证：
+
+```bash
+node desktop/scripts/stage-server.mjs --arch=arm64 --skip-web-build
 ```
 
 桌面打包（Electron 壳会拉起本地 server，窗口只是浏览器；开发壳只开窗口，连 `pnpm dev`）：
@@ -198,9 +247,11 @@ curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
 
 返回按新到旧排列。没有页面入口，先用 `curl` / `jq`；日志行同时可以用 `rg 'run=…'` 在 `server.jsonl` 里直接搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
 
-桌面壳另写一份 `~/.hermit-ai/logs/desktop.log`，一行一个事件，带 `window` 编号；URL 去掉 token。渲染进程崩溃（`renderer-gone`）、无响应（`renderer-unresponsive`）和内存采样（`renderer-memory`）都会带上最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`）。
+桌面壳另写一份 `~/.hermit-ai/logs/desktop.log`，一行一个事件，带 `window` 编号；URL 去掉 token。渲染进程崩溃（`renderer-gone`）、无响应（`renderer-unresponsive`）和内存采样（`renderer-memory`）都会带上最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`）；`renderer-memory` 行的 `pid` 是渲染进程 pid（`webContents.getOSProcessId()`），soak 周期性采样行带 `periodic=true`。启动里程碑也写入同一日志：`window-created`（`loadPlan=skeleton|defer|load`、`show`）、`skeleton-loaded`、`window-ready-to-show`、`server-ready`、`window-loaded`（`deferred`、`shown`、`reason`：`server-ready|show|command|settings|retry|recovery`）、`window-load-deferred`（隐藏窗口保持待加载）、`window-load-retry`（`attempts`、`retryMs`），均带 `sinceStartMs`。
 
-- **内存采样**：桌面壳每分钟对每个窗口采样一次，各窗口并行、互不阻塞；读取渲染进程 JS 堆最多等 5 秒，无响应的窗口本轮直接跳过，且前一次读取未返回时不会每分钟再堆一个挂起调用。只有工作集超过 1.5 GiB 才写 `renderer-memory` 行，同一窗口最多每 10 分钟一条；采样只记录，不会重载或结束窗口。
+- **启动缓存与骨架**：桌面壳只把外观偏好（`mode`/`family`/`resolved`，白名单校验、文件上限 4KB）写入启动缓存；不缓存令牌、URL 或会话数据。server 尚未就绪且窗口需要显示时先加载无脚本、无网络、CSP 限制的静态骨架页，server 就绪后再切换到真实页面。登录项/后台启动（`showOnStart` 为假）保持隐藏且不加载重 UI，直到首次真正显示（托盘、`activate`、菜单命令等）才加载；启动期用户关闭/隐藏的可见窗口在 server 就绪时只在后台加载真实页面，不会再次 `show()/focus()` 弹回；启动期菜单命令只排队，不会对尚未就绪的 server 触发加载；延迟加载失败时恢复待加载状态并做有限次退避重试；server 监督重启或手动重启恢复后，已失败过的可见窗口会重置重试预算并重新加载（`reason=recovery`），从未尝试真实加载或已被用户隐藏的窗口仍保持待加载。主题变化经 preload 的 `reportAppearance` 回写缓存。
+- **启动/内存门禁**：`pnpm perf:desktop-startup --check --mode ci --log <desktop.log>` 校验启动里程碑（含隐藏窗口不得在首次显示前加载的检查 `desktopStartupHiddenLoadedBeforeShow`）；`pnpm perf:desktop-memory --check --mode ci --log <desktop.log>` 校验 `renderer-memory` 采样、阈值与 10 分钟冷却。`pnpm perf:desktop-run --mode nightly|soak` 会在隔离 home 中启动真实桌面壳（隔离 `userData` 预置 `login-item-setup`，不注册登录项）、收集 `desktop.log` 后依次运行上述两个门禁（CI 的 nightly `desktop-gate` 与 8h `soak` 作业在自托管 macOS GUI runner 上自动执行）。缺日志/无样本/坏行都会明确失败，复现步骤见 [PERF.md](PERF.md)。
+- **内存采样**：桌面壳每分钟对每个窗口采样一次，各窗口并行、互不阻塞；读取渲染进程 JS 堆最多等 5 秒，无响应的窗口本轮直接跳过，且前一次读取未返回时不会每分钟再堆一个挂起调用。只有工作集超过 1.5 GiB 才写 `renderer-memory` 行，同一窗口最多每 10 分钟一条（壳侧按窗口 id 计冷却，`pid` 为渲染进程 pid；门禁按 `pid:window` 校验冷却）；soak 模式（`HERMIT_MEMORY_SOAK=1`）每次采样写一条 `periodic=true` 行供漂移检查，不计入冷却。采样只记录，不会重载或结束窗口。
 - **堆快照**：定位内存持有链时用 `HERMIT_HEAP_SNAPSHOT=1` 启动桌面壳，窗口第一次超过上述阈值会写 `logs/heap-window<编号>-<时间>.heapsnapshot`，用 Chrome DevTools 的 Memory 面板打开；文件可能很大，看完删除。
 
 ### 终端起不来
@@ -295,7 +346,7 @@ git 凭据推送。
 ### 发布桌面版
 
 发布分成两步，中间必须停一次让人审阅 CHANGELOG（`release` skill 负责在 agent 会话里触发，
-步骤和判定以本节为准）：
+步骤和判定以本节为准）。发版前先确认最近一次月度 8h `soak` 与 `desktop-gate` nightly 通过（GitHub Actions 的 Perf desktop / CI 运行记录）；超过一个月没有月度 soak 或 nightly 变红时，先在发版前跑一次 `gh workflow run CI -f soak=true` 并处理失败，不要带着未知性能回退发版。
 
 ```bash
 pnpm release 0.1.15                     # 准备版本并停住；不提交、不构建

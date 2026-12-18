@@ -1,0 +1,96 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  captureDetailEtagSnapshot,
+  detailEtagFor,
+  detailEtagFromSnapshot,
+  type DetailEtagInput,
+} from './detail-etag.js';
+import type { TranscriptDynamicSnapshot } from './detail-merge.js';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-detail-etag-'));
+test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+function snapshot(live = false): TranscriptDynamicSnapshot {
+  return {
+    state: {},
+    external: null,
+    run: { isWorking: live, isRunning: live, runStartedAt: null, sessionActivity: null, taskSnapshot: null },
+    promptBinding: null,
+    liveActivity: null,
+    taskInventory: null,
+    projectionListed: true,
+    originSummary: null,
+    live,
+    ownerStartedAt: null,
+    recordedBackend: null,
+    backgroundOwned: false,
+  };
+}
+
+test('detail ETag is stable for identical inputs and changes with every response input', () => {
+  const sessionId = 'session-etag';
+  const file = path.join(root, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, '{"row":1}\n');
+  const base: DetailEtagInput = {
+    sessionId,
+    file,
+    backend: 'claude-code',
+    snapshot: snapshot(),
+    query: {},
+    includeSubagents: true,
+  };
+  const etag = detailEtagFor(base);
+  assert.match(etag, /^W\/"[A-Za-z0-9_-]+"$/);
+  assert.equal(detailEtagFor({ ...base }), etag);
+
+  assert.notEqual(detailEtagFor({ ...base, snapshot: snapshot(true) }), etag, 'snapshot changes move the ETag');
+  assert.notEqual(detailEtagFor({ ...base, query: { limit: '10' } }), etag, 'query changes move the ETag');
+  assert.notEqual(detailEtagFor({ ...base, backend: 'codex' }), etag, 'backend changes move the ETag');
+
+  fs.writeFileSync(file, '{"row":1}\n{"row":2}\n');
+  const fileChanged = detailEtagFor(base);
+  assert.notEqual(fileChanged, etag, 'transcript changes move the ETag');
+
+  const subagents = path.join(root, sessionId, 'subagents');
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(path.join(subagents, 'agent-a.jsonl'), '{"child":1}\n');
+  const subagentChanged = detailEtagFor(base);
+  assert.notEqual(subagentChanged, fileChanged, 'subagent changes move the ETag');
+  assert.equal(
+    detailEtagFor({ ...base, includeSubagents: false }),
+    detailEtagFor({
+      ...base,
+      includeSubagents: false,
+    }),
+    'subagent changes are ignored when subagent enrichment is off',
+  );
+  fs.writeFileSync(path.join(subagents, 'agent-a.jsonl'), '{"child":1}\n{"child":2}\n');
+  assert.notEqual(detailEtagFor(base), subagentChanged, 'child transcript edits move the ETag');
+});
+
+test('an ETag computed from a captured snapshot stays bound to it after later file changes', () => {
+  const sessionId = 'session-snapshot';
+  const file = path.join(root, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, '{"row":1}\n');
+  const input: DetailEtagInput = {
+    sessionId,
+    file,
+    backend: 'claude-code',
+    snapshot: snapshot(),
+    query: {},
+    includeSubagents: true,
+  };
+  const before = captureDetailEtagSnapshot(input);
+  const fromBefore = detailEtagFromSnapshot(input, before);
+  assert.equal(fromBefore, detailEtagFor(input));
+  fs.appendFileSync(file, '{"row":2}\n');
+  const subagents = path.join(root, sessionId, 'subagents');
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(path.join(subagents, 'agent-a.jsonl'), '{"child":1}\n');
+  assert.equal(detailEtagFromSnapshot(input, before), fromBefore, 'snapshot ETag ignores later mutations');
+  assert.notEqual(detailEtagFor(input), fromBefore, 'live ETag moves with the files');
+});

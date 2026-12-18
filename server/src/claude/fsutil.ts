@@ -2,8 +2,22 @@ import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
+/** Test/bench counters: hot paths assert that cached layout reads do no fs work. */
+let canonicalCalls = 0;
+let directoryExistsCalls = 0;
+
+export function resetFsProbeStatsForTests(): void {
+  canonicalCalls = 0;
+  directoryExistsCalls = 0;
+}
+
+export function fsProbeStats(): { canonicalCalls: number; directoryExistsCalls: number } {
+  return { canonicalCalls, directoryExistsCalls };
+}
+
 /** True only for an existing directory; a missing path or a file is false. */
 export function directoryExists(target: string): boolean {
+  directoryExistsCalls += 1;
   try {
     return statSync(target).isDirectory();
   } catch {
@@ -16,6 +30,7 @@ export function directoryExists(target: string): boolean {
  * equal. A missing target falls back to the lexical path.
  */
 export function canonicalPath(target: string): string {
+  canonicalCalls += 1;
   try {
     return realpathSync(target);
   } catch {
