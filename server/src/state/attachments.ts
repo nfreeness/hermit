@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import type { ImageMediaType, ImageRef, ServerErrorCode } from '@hermit/protocol';
 import { ATTACHMENTS_DIR, ensureStateDir } from '../config.js';
@@ -117,4 +118,48 @@ export function attachmentById(id: string): ImageRef | null {
   const read = readAttachment(id);
   if (!read) return null;
   return refFor(id, read.mediaType, read.buffer.length);
+}
+
+/**
+ * Bounded, path-checked attachment read for server-side export inlining.
+ *
+ * The id must be a content hash, the resolved path must stay inside the data
+ * directory's attachments folder, the file must be a regular image no larger
+ * than the upload limit, and the bytes are read in fixed-size chunks so an
+ * unexpected file cannot allocate unbounded memory. Returns null for anything
+ * that fails validation; the exporter simply keeps the server URL.
+ */
+export async function readAttachmentBounded(id: string): Promise<{ buffer: Buffer; mediaType: ImageMediaType } | null> {
+  if (!ID_PATTERN.test(id)) return null;
+  let dirReal: string;
+  let fileReal: string;
+  try {
+    dirReal = await realpath(ATTACHMENTS_DIR);
+    fileReal = await realpath(attachmentPath(id));
+  } catch {
+    return null;
+  }
+  if (!fileReal.startsWith(dirReal + path.sep)) return null;
+  let handle;
+  try {
+    handle = await open(fileReal, 'r');
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.size <= 0 || stat.size > MAX_BYTES) return null;
+    const buffer = Buffer.alloc(stat.size);
+    const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, stat.size));
+    let offset = 0;
+    while (offset < stat.size) {
+      const { bytesRead } = await handle.read(chunk, 0, Math.min(chunk.length, stat.size - offset), offset);
+      if (bytesRead <= 0) return null;
+      chunk.copy(buffer, offset, 0, bytesRead);
+      offset += bytesRead;
+    }
+    const mediaType = sniffImageType(buffer);
+    if (!mediaType) return null;
+    return { buffer, mediaType };
+  } catch {
+    return null;
+  } finally {
+    await handle?.close().catch(() => undefined);
+  }
 }

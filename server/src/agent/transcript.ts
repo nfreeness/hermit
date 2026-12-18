@@ -9,6 +9,13 @@ export interface GoalTranscriptSnapshot {
 }
 import type { SessionPulse } from './turn-pulse.js';
 
+/** Mode facts a transcript read can supply for a session without app state. */
+export interface SessionModeInfo {
+  mode: PermissionMode | null;
+  planBaseMode: PermissionMode | null;
+  bypassAvailable: boolean;
+}
+
 /**
  * The read-only view of a harness's conversation history that the rest of the
  * server is allowed to see.
@@ -25,6 +32,11 @@ import type { SessionPulse } from './turn-pulse.js';
  */
 export interface TranscriptSource {
   listSessions(): SessionSummary[];
+  /**
+   * Summary for one listed conversation without building the full ordered
+   * list; optional for test doubles, which fall back to `listSessions()`.
+   */
+  listedSummary?(id: string): SessionSummary | null;
   getSession(id: string): SessionDetail | null;
   /** Whether this harness has a transcript for the session. */
   hasSession(id: string): boolean;
@@ -35,6 +47,11 @@ export interface TranscriptSource {
    */
   transcriptFile?(id: string): string | null;
   listProjects(): ProjectInfo[];
+  /**
+   * Project list for HTTP responses: live directory existence checks are
+   * async. Optional for test doubles; callers fall back to `listProjects()`.
+   */
+  listProjectsAsync?(): Promise<ProjectInfo[]>;
   sessionsForProject(projectPath: string): SessionSummary[];
   /** Stable id for a project directory, as used in HTTP routes. */
   projectIdFor(projectPath: string): string;
@@ -45,13 +62,19 @@ export interface TranscriptSource {
    * Goal recorded in the transcript. `undefined` means the transcript is not
    * readable yet, as opposed to `null` for "no goal".
    */
-  readGoal(id: string): GoalState | null | undefined;
+  readGoal(id: string): Promise<GoalState | null | undefined>;
   /**
    * Incremental transcript goal read used by the run manager's goal cache.
    * Present only for harnesses whose goal lives in a readable transcript.
    */
   readGoalTranscript?(id: string): GoalTranscriptSnapshot | undefined;
-  readSessionPermissionMode(id: string): PermissionMode | null;
+  readSessionPermissionMode(id: string): Promise<PermissionMode | null>;
+  /**
+   * Mode, plan base and bypass history recorded in the transcript. Typed
+   * transcript port so callers never parse a runtime file directly and the
+   * registry spy counts the read.
+   */
+  readSessionModeInfo(id: string): SessionModeInfo | null;
   /**
    * 回合边界，供外部回合追踪使用。只有 transcript 会被外部写入者的
    * harness 才需要实现；读取失败返回 null，由调用方重试。

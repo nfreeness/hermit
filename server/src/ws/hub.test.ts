@@ -60,14 +60,24 @@ function fakeSocket() {
   return { ws, sent };
 }
 
-function harness(options: { session?: unknown; queueSendNow?: () => unknown; sessionBackend?: string | null } = {}) {
+function harness(
+  options: {
+    session?: unknown;
+    queueSendNow?: () => unknown;
+    sessionBackend?: string | null | (() => string | null);
+    ensureSessionMeta?: (id: string) => Promise<void>;
+    interactivePool?: unknown;
+  } = {},
+) {
   const started: Record<string, unknown>[] = [];
   const interjects: Record<string, unknown>[] = [];
   const runManager = {
     // `live` is a session id a running process owns but no transcript names.
     sessionCwd: (id: string) => (id === 'live' ? projectDir : null),
-    sessionBackend: () => options.sessionBackend ?? null,
+    sessionBackend: () =>
+      typeof options.sessionBackend === 'function' ? options.sessionBackend() : (options.sessionBackend ?? null),
     isRunning: (id: string) => id === 'live',
+    ...(options.ensureSessionMeta ? { ensureSessionMeta: options.ensureSessionMeta } : {}),
     start: (input: Record<string, unknown>) => {
       started.push(input);
       return { ok: true, runId: input.runId };
@@ -79,10 +89,21 @@ function harness(options: { session?: unknown; queueSendNow?: () => unknown; ses
     queueSendNow: options.queueSendNow ?? (() => ({ ok: true })),
   };
   const transcript = {
+    listedSummary: (id: string) =>
+      id === 'live' || id === 'recorded'
+        ? { projectPath: projectDir }
+        : ((options.session as { summary?: unknown } | undefined)?.summary ?? null),
+    listSessions: () => [],
     getSession: () => options.session ?? null,
     knownProjectPaths: () => new Set([projectDir]),
   };
-  const hub = new Hub(runManager as never, transcript as never, promptStore);
+  const hub = new Hub(
+    runManager as never,
+    transcript as never,
+    promptStore,
+    undefined,
+    options.interactivePool as never,
+  );
   const { ws, sent } = fakeSocket();
   const record = openConnection({
     kind: 'chat',
@@ -117,6 +138,35 @@ test('a run for a live session without a readable transcript is accepted', async
     sent.some((message) => message.type === 'error'),
     false,
   );
+});
+
+test('a run start awaits the exact metadata refresh on a session projection miss', async () => {
+  let resolveMeta: () => void = () => {};
+  let calls = 0;
+  const { started, deliver } = harness({
+    ensureSessionMeta: (id) => {
+      calls += 1;
+      assert.equal(id, 'live');
+      return new Promise<void>((resolve) => {
+        resolveMeta = resolve;
+      });
+    },
+  });
+  const delivery = deliver({
+    type: 'run',
+    runId: 'run-meta',
+    sessionId: 'live',
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'default',
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(calls, 1);
+  assert.equal(started.length, 0);
+  resolveMeta();
+  await delivery;
+  assert.equal(started.length, 1);
+  assert.equal(started[0]!.runId, 'run-meta');
 });
 
 test('a mode the session backend does not offer is refused', async () => {
@@ -326,7 +376,11 @@ test('queue_send_now forwards the failure detail', async () => {
 });
 
 function syncHarness(
-  options: { sessionForRun?: (runId: string) => string | null; liveSnapshots?: (sessionId: string) => unknown[] } = {},
+  options: {
+    sessionForRun?: (runId: string) => string | null;
+    liveSnapshots?: (sessionId: string) => unknown[];
+    interactivePool?: unknown;
+  } = {},
 ) {
   const clients = new Map<unknown, Record<string, unknown>>();
   const runManager = {
@@ -348,7 +402,13 @@ function syncHarness(
     getSession: () => null,
     knownProjectPaths: () => new Set([projectDir]),
   };
-  const hub = new Hub(runManager as never, transcript as never, promptStore);
+  const hub = new Hub(
+    runManager as never,
+    transcript as never,
+    promptStore,
+    undefined,
+    options.interactivePool as never,
+  );
   (hub as unknown as { clients: Map<unknown, unknown> }).clients = clients as never;
   let counter = 0;
   const addClient = () => {
@@ -705,4 +765,149 @@ test('session activity updates are throttled, deduped, and flush terminal states
   const timers = (hub as unknown as { activityTimers: Map<string, unknown> }).activityTimers;
   hub.close();
   assert.equal(timers.size, 0, 'closing the hub clears pending activity timers');
+});
+
+test('a run whose metadata refresh races an external holder is rejected without claiming the run', async () => {
+  const sessionsDir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'sessions');
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const registryFile = path.join(sessionsDir, 'live.json');
+  let resolveMeta: () => void = () => {};
+  const { sent, started, deliver, ws, hub } = harness({
+    ensureSessionMeta: () =>
+      new Promise<void>((resolve) => {
+        resolveMeta = resolve;
+      }),
+  });
+  try {
+    const delivery = deliver({
+      type: 'run',
+      runId: 'run-race-holder',
+      sessionId: 'live',
+      cwd: projectDir,
+      text: 'hi',
+      permissionMode: 'default',
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const now = Date.now();
+    fs.writeFileSync(
+      registryFile,
+      JSON.stringify({
+        sessionId: 'live',
+        cwd: projectDir,
+        pid: process.ppid,
+        status: 'waiting',
+        entrypoint: 'cli',
+        kind: 'interactive',
+        waitingFor: 'permission prompt',
+        startedAt: now - 60_000,
+        updatedAt: now,
+        statusUpdatedAt: now,
+      }),
+    );
+    resolveMeta();
+    await delivery;
+    assert.equal(started.length, 0);
+    const error = sent.find((message) => message.type === 'error');
+    assert.equal(error?.code, 'session_busy');
+    const clientState = (hub as unknown as { clients: Map<unknown, { ownedRuns?: Set<string> }> }).clients.get(ws);
+    assert.equal(clientState?.ownedRuns?.has('run-race-holder') ?? false, false);
+  } finally {
+    fs.rmSync(registryFile, { force: true });
+    const { externalSessionsFresh } = await import('../claude/session-registry.js');
+    externalSessionsFresh();
+  }
+});
+
+test('a connection dropped during the metadata refresh never starts the run', async () => {
+  let resolveMeta: () => void = () => {};
+  const { started, deliver, ws, hub } = harness({
+    ensureSessionMeta: () =>
+      new Promise<void>((resolve) => {
+        resolveMeta = resolve;
+      }),
+  });
+  const delivery = deliver({
+    type: 'run',
+    runId: 'run-race-close',
+    sessionId: 'live',
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'default',
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  (hub as unknown as { dropClient: (socket: unknown) => void }).dropClient(ws);
+  resolveMeta();
+  await delivery;
+  assert.equal(started.length, 0);
+});
+
+test('a backend permission change during metadata refresh is re-validated before start', async () => {
+  const { registerHarness } = await import('../agent/registry.js');
+  registerHarness({
+    backend: 'codex',
+    readModel: {
+      transcript: 'rollout',
+      history: 'native',
+      title: { source: 'first-user-message' },
+      externalSessions: false,
+      resume: 'adapter',
+    },
+    startRun: () => {
+      throw new Error('must not start');
+    },
+    transcript: {} as never,
+    scan: () => ({ files: [], unreadableDirs: new Set<string>(), readable: true }),
+    rootReadable: () => true,
+    hasSession: () => false,
+    transcriptFile: () => null,
+    permissionModes: ['default'],
+    features: [],
+    builtinPrompts: [{ id: 'runtime_default', kind: 'none' }],
+    availability: () => ({ available: true }),
+  });
+  let backend: string | null = 'claude-code';
+  let resolveMeta: () => void = () => {};
+  const { sent, started, deliver, ws, hub } = harness({
+    sessionBackend: () => backend,
+    ensureSessionMeta: () =>
+      new Promise<void>((resolve) => {
+        resolveMeta = resolve;
+      }),
+  });
+  const delivery = deliver({
+    type: 'run',
+    runId: 'run-race-mode',
+    sessionId: 'live',
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'bypassPermissions',
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  backend = 'codex';
+  resolveMeta();
+  await delivery;
+  assert.equal(started.length, 0);
+  const error = sent.find((message) => message.type === 'error');
+  assert.equal(error?.code, 'permission_mode_unknown');
+  const clientState = (hub as unknown as { clients: Map<unknown, { ownedRuns?: Set<string> }> }).clients.get(ws);
+  assert.equal(clientState?.ownedRuns?.has('run-race-mode') ?? false, false);
+});
+
+test('switching away or closing the last viewer cancels the previous session pool jobs', async () => {
+  const canceled: string[] = [];
+  const { hub, addClient } = syncHarness({
+    interactivePool: { cancelSession: (sessionId: string) => canceled.push(sessionId) },
+  });
+  const a = addClient();
+  const b = addClient();
+  await a.deliver({ type: 'client_state', visible: true, sessionId: 'session-a' });
+  await b.deliver({ type: 'client_state', visible: true, sessionId: 'session-a' });
+  await a.deliver({ type: 'client_state', visible: true, sessionId: 'session-b' });
+  assert.deepEqual(canceled, [], 'another viewer still watches session-a');
+  (hub as unknown as { dropClient: (socket: unknown) => void }).dropClient(b.ws);
+  assert.deepEqual(canceled, ['session-a']);
+  await a.deliver({ type: 'client_state', visible: true, sessionId: 'session-c' });
+  assert.deepEqual(canceled, ['session-a', 'session-b']);
+  (hub as unknown as { dropClient: (socket: unknown) => void }).dropClient(a.ws);
+  assert.deepEqual(canceled, ['session-a', 'session-b', 'session-c']);
 });

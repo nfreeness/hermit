@@ -1439,9 +1439,77 @@ test('a Codex goal condition is echoed as the prompt that starts it', () => {
     const echoed = broadcasts.find((message) => message.type === 'user_item');
     assert.ok(echoed);
     assert.equal((echoed.item as { text: string }).text, '/goal 测试全绿');
+    // The runtime consumes the condition as a goal control and writes no
+    // transcript row, so the echo is live-only.
+    assert.equal((echoed.item as { local?: true }).local, true);
+    const snapshot = manager
+      .snapshots()
+      .find((entry) => entry.seedItems?.some((item) => item.kind === 'user' && item.text === '/goal 测试全绿'));
+    assert.equal((snapshot?.seedItems?.[0] as { local?: true } | undefined)?.local, true);
+
+    // A plain prompt and a native `/compact` differ: the former lands in the
+    // transcript, the latter goes through the runtime's compaction RPC.
+    const plain = manager.start(runInput({ sessionId: 'codex-goal-2', text: '普通消息' }));
+    assert.equal(plain.ok, true);
+    const plainEcho = [...broadcasts]
+      .reverse()
+      .find((message) => message.type === 'user_item' && (message.item as { text: string }).text === '普通消息');
+    assert.ok(plainEcho);
+    assert.equal((plainEcho.item as { local?: true }).local, undefined);
+    const compact = manager.start(runInput({ sessionId: 'codex-goal-3', text: '/compact 保留接口' }));
+    assert.equal(compact.ok, true);
+    const compactEcho = [...broadcasts]
+      .reverse()
+      .find(
+        (message) => message.type === 'user_item' && (message.item as { text: string }).text === '/compact 保留接口',
+      );
+    assert.ok(compactEcho);
+    assert.equal((compactEcho.item as { local?: true }).local, true);
   } finally {
     declareHarness('codex', ['fork', 'compact'], modes);
   }
+});
+
+test('a Codex /compact echo is live-only only for the exact command boundary', () => {
+  const modes = ['default', 'acceptEdits', 'plan', 'bypassPermissions', 'dontAsk'];
+  declareHarness('codex', ['fork', 'compact', 'goal'], modes, 'native');
+  try {
+    const { manager, broadcasts } = boundaryManager('codex');
+    const liveOnly = ['/compact', '/compact 保留接口', '/compact\n保留接口', '  /compact  ', '\n/compact\n'];
+    const plain = [
+      '/compact继续',
+      '/compact。',
+      '/compact,',
+      '/compact!',
+      '/compact(',
+      '/compact/foo',
+      '/compaction',
+      '/compact-x',
+    ];
+    let index = 0;
+    for (const text of [...liveOnly, ...plain]) {
+      const result = manager.start(runInput({ sessionId: `codex-compact-${index++}`, text }));
+      assert.equal(result.ok, true);
+      const echo = [...broadcasts]
+        .reverse()
+        .find((message) => message.type === 'user_item' && (message.item as { text: string }).text === text);
+      assert.ok(echo, `expected an echo for ${JSON.stringify(text)}`);
+      const expected = liveOnly.includes(text) ? true : undefined;
+      assert.equal((echo.item as { local?: true }).local, expected, JSON.stringify(text));
+    }
+  } finally {
+    declareHarness('codex', ['fork', 'compact'], modes);
+  }
+});
+
+test('a Claude goal condition is a persisted prompt, not a live-only echo', () => {
+  const { manager, broadcasts } = boundaryManager('claude-code');
+  const result = manager.start(runInput({ sessionId: 'claude-goal', text: '/goal 测试全绿' }));
+  assert.equal(result.ok, true);
+  const echoed = broadcasts.find((message) => message.type === 'user_item');
+  assert.ok(echoed);
+  assert.equal((echoed.item as { text: string }).text, '/goal 测试全绿');
+  assert.equal((echoed.item as { local?: true }).local, undefined);
 });
 
 test('a Codex goal control is delivered without a bubble', async () => {
@@ -2958,4 +3026,162 @@ test('pending stays anchored across large unfinished chunks and a budget rebuild
   const stateIndex = broadcasts.findIndex((message) => message.type === 'goal_state' && message.hasGoal === true);
   assert.notEqual(stateIndex, -1);
   assert.equal(broadcasts[stateIndex + 1]?.type, 'goal_update');
+});
+
+function seedLiveItem(fixture: ReturnType<typeof activityFixture>): void {
+  fixture.emit({
+    type: 'user_item',
+    runId: 'run-activity',
+    item: {
+      kind: 'user',
+      id: 'live-u1',
+      turnId: 'turn-activity',
+      text: 'live prompt',
+      timestamp: '2026-01-01T00:00:00.000Z',
+    },
+  });
+  fixture.emit({
+    type: 'assistant_started',
+    runId: 'run-activity',
+    itemId: 'live-a1',
+    timestamp: '2026-01-01T00:00:01.000Z',
+    turnId: 'turn-activity',
+  });
+  fixture.emit({
+    type: 'block_started',
+    runId: 'run-activity',
+    itemId: 'live-a1',
+    blockId: 'live-a1:0',
+    block: { kind: 'text', text: 'live reply' },
+  });
+  assert.deepEqual(fixture.manager.liveRunStats().items, 2);
+  assert.equal(fixture.manager.liveRunStats().runs, 1);
+  assert.ok(fixture.manager.liveRunStats().bytes > 0);
+  assert.ok(fixture.manager.liveRunGap('session-activity', { transcriptVersion: null, itemIds: new Set() }));
+  assert.ok(fixture.manager.liveRunMaterialization('session-activity'));
+}
+
+test('turn_end releases live materialization and refuses late events', () => {
+  const fixture = activityFixture();
+  seedLiveItem(fixture);
+  fixture.emit({ type: 'turn_end', runId: 'run-activity', sessionId: 'session-activity' });
+  assert.deepEqual(fixture.manager.liveRunStats(), { runs: 0, items: 0, bytes: 0 });
+  assert.equal(fixture.manager.liveRunGap('session-activity', { transcriptVersion: null, itemIds: new Set() }), null);
+  assert.equal(fixture.manager.liveRunMaterialization('session-activity'), null);
+  fixture.emit({
+    type: 'assistant_started',
+    runId: 'run-activity',
+    itemId: 'late-a1',
+    timestamp: '2026-01-01T00:00:02.000Z',
+    turnId: 'turn-activity',
+  });
+  assert.equal(fixture.manager.liveRunStats().runs, 0);
+  fixture.manager.shutdown();
+});
+
+test('abort, session delete and shutdown release live materialization immediately', () => {
+  const aborted = activityFixture();
+  seedLiveItem(aborted);
+  assert.equal(aborted.manager.abort('run-activity'), true);
+  assert.deepEqual(aborted.manager.liveRunStats(), { runs: 0, items: 0, bytes: 0 });
+  assert.equal(aborted.manager.liveRunGap('session-activity', { transcriptVersion: null, itemIds: new Set() }), null);
+  assert.equal(aborted.manager.liveRunMaterialization('session-activity'), null);
+  aborted.emit({
+    type: 'assistant_started',
+    runId: 'run-activity',
+    itemId: 'after-abort',
+    timestamp: '2026-01-01T00:00:02.000Z',
+    turnId: 'turn-activity',
+  });
+  assert.equal(aborted.manager.liveRunStats().runs, 0);
+  aborted.manager.shutdown();
+
+  const deleted = activityFixture();
+  seedLiveItem(deleted);
+  assert.equal(deleted.manager.abortSession('session-activity'), true);
+  assert.deepEqual(deleted.manager.liveRunStats(), { runs: 0, items: 0, bytes: 0 });
+  assert.equal(deleted.manager.liveRunGap('session-activity', { transcriptVersion: null, itemIds: new Set() }), null);
+  assert.equal(deleted.manager.liveRunMaterialization('session-activity'), null);
+  deleted.manager.shutdown();
+
+  const released = activityFixture();
+  seedLiveItem(released);
+  released.manager.releaseLiveRun('session-activity');
+  assert.deepEqual(released.manager.liveRunStats(), { runs: 0, items: 0, bytes: 0 });
+  assert.equal(released.manager.liveRunMaterialization('session-activity'), null);
+  released.manager.shutdown();
+
+  const closed = activityFixture();
+  seedLiveItem(closed);
+  closed.manager.shutdown();
+  assert.deepEqual(closed.manager.liveRunStats(), { runs: 0, items: 0, bytes: 0 });
+  assert.equal(closed.manager.liveRunGap('session-activity', { transcriptVersion: null, itemIds: new Set() }), null);
+  assert.equal(closed.manager.liveRunMaterialization('session-activity'), null);
+});
+
+test('shutdown flushes a debounced queue save so recent edits survive a restart', async () => {
+  const { manager } = queueReleaseFixture();
+  seedDraftRun(manager, 'codex');
+  await manager.interject({
+    clientId: 'shutdown-flush',
+    sessionId: null,
+    runId: 'draft-run',
+    cwd: stateDir,
+    text: 'queued before shutdown',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  const queue = (manager as unknown as { queues: Map<string, { items: { id: string }[] }> }).queues.get('d:draft-run');
+  assert.ok(queue);
+  const itemId = 'shutdown-flush';
+  assert.ok(queue.items.some((entry) => entry.id === itemId));
+  assert.equal(manager.queueEdit(null, 'draft-run', itemId, 'edited inside the debounce window'), true);
+  // Shut down immediately: the 150 ms debounce timer has not fired yet.
+  manager.shutdown();
+  manager.shutdown();
+
+  const { QUEUE_FILE } = await import('../config.js');
+  const stored = JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')) as {
+    queues: { items: { id: string; text: string }[] }[];
+  };
+  const item = stored.queues.flatMap((entry) => entry.items).find((entry) => entry.id === itemId);
+  assert.equal(item?.text, 'edited inside the debounce window');
+
+  const reloaded = new RunManager({ broadcast: () => {}, onSessionChanged: () => {} } as never, noHarness, promptStore);
+  const restored = (
+    reloaded as unknown as { queues: Map<string, { items: { id: string; text: string }[] }> }
+  ).queues.get('d:draft-run');
+  assert.equal(restored?.items.find((entry) => entry.id === itemId)?.text, 'edited inside the debounce window');
+  reloaded.shutdown();
+});
+
+test('shutdown flushes a debounced queue removal', async () => {
+  const { manager } = queueReleaseFixture();
+  seedDraftRun(manager, 'codex');
+  await manager.interject({
+    clientId: 'shutdown-remove',
+    sessionId: null,
+    runId: 'draft-run',
+    cwd: stateDir,
+    text: 'remove before shutdown',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  const queue = (manager as unknown as { queues: Map<string, { items: { id: string }[] }> }).queues.get('d:draft-run');
+  assert.ok(queue);
+  const itemId = 'shutdown-remove';
+  assert.ok(queue.items.some((entry) => entry.id === itemId));
+  assert.equal(manager.queueRemove(null, 'draft-run', itemId), true);
+  manager.shutdown();
+
+  const { QUEUE_FILE } = await import('../config.js');
+  const stored = JSON.parse(fs.readFileSync(QUEUE_FILE, 'utf8')) as {
+    queues: { items: { id: string }[] }[];
+  };
+  assert.equal(
+    stored.queues.flatMap((entry) => entry.items).some((entry) => entry.id === itemId),
+    false,
+  );
 });

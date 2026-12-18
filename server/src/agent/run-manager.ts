@@ -35,6 +35,21 @@ import { markRunEnded, markRunStarted } from '../state/run-state.js';
 import { recordTaskInventory, settleTaskInventory } from '../state/task-inventory.js';
 import { recordTurn } from '../state/telemetry.js';
 import { recordTurnDuration } from '../state/turn-durations.js';
+import {
+  RunLiveAccumulator,
+  isRunItemEvent,
+  type LiveGapReport,
+  type PersistedTranscriptSnapshot,
+  type TranscriptVersion,
+} from './run-transition.js';
+import {
+  RunSpoolManager,
+  type RunResyncSink,
+  type RunSpoolFailure,
+  type RunSpoolOptions,
+  type RunSpoolStats,
+} from './run-spool.js';
+import type { RunResyncErrorCode } from '@hermit/protocol';
 import type { CapabilitiesPayload, ResolvedPrompt, RunHandle, SessionPromptBinding, StartRun } from './harness.js';
 import {
   buildPlanApprovalOptions,
@@ -56,7 +71,7 @@ import {
   runtimeInfoFor,
   supportsFeature,
 } from './registry.js';
-import { localCommandName, lowerComposerInput } from './input.js';
+import { isCompactCommand, localCommandName, lowerComposerInput } from './input.js';
 import {
   goalMatchesPendingCommand,
   mergeGoalState,
@@ -173,7 +188,7 @@ interface RunManagerCallbacks {
    * commands change it without an `active_goal` event, so the manager reads it
    * after each turn. `undefined` means the transcript is not readable yet.
    */
-  readGoal?: (sessionId: string) => GoalState | null | undefined;
+  readGoal?: (sessionId: string) => Promise<GoalState | null | undefined>;
   /**
    * Authoritative incremental transcript goal read (revision/generation).
    * Only harnesses whose goal lives in a readable transcript provide it.
@@ -193,6 +208,13 @@ interface RunManagerCallbacks {
   readModeAvailability?: (cwd: string, backend?: AgentBackend) => PermissionModeAvailability;
   /** The session's project directory, for an idle mode change with no run. */
   readSessionCwd?: (sessionId: string) => string | null;
+  /**
+   * Await worker-backed session metadata when the in-memory projection misses.
+   * Exact entry points (run start, permission writes) call this first.
+   */
+  refreshSessionMeta?: (
+    sessionId: string,
+  ) => Promise<{ cwd: string | null; modeInfo: ObservedSessionMode | null } | null>;
   /** The effort the session last ran with, for a restart fallback. */
   readSessionEffort?: (sessionId: string) => string | null | undefined;
   /**
@@ -420,6 +442,8 @@ interface RunEntry {
   durationMs?: number;
   error?: string;
   endedAt?: string;
+  /** Live materialization was released (turn ended, aborted, deleted or shutdown). */
+  liveRunClosed?: boolean;
   cleanupTimer?: NodeJS.Timeout;
   /** How many snapshot windows a live background task has postponed cleanup. */
   cleanupDeferrals?: number;
@@ -498,6 +522,10 @@ const EDIT_GATE_EXIT_MS = 2_000;
 
 export class RunManager {
   private runs = new Map<string, RunEntry>();
+  /** W2.3a: live item materialization for active Hermit runs only. */
+  private liveRuns = new Map<string, RunLiveAccumulator>();
+  /** W4: spool files, hard ceilings and worker-backed resync serialization. */
+  private spool: RunSpoolManager;
   private runBySession = new Map<string, string>();
   /**
    * Ended runs whose background work is still live. The turn is over, so the
@@ -510,6 +538,7 @@ export class RunManager {
   private queues = new Map<string, QueueEntry>();
   private queueSaveTimer: NodeJS.Timeout | null = null;
   /** Last confirmed/known goal per session (never used for native pending). */
+  private shutdownDone = false;
   private sessionGoals = new Map<string, GoalState | null>();
   /**
    * Slash goal commands accepted by the runtime whose transcript row has not
@@ -531,6 +560,12 @@ export class RunManager {
    * lets the older write skip itself instead of reverting the newer choice.
    */
   private sessionModeWrites = new Map<string, number>();
+  /**
+   * One ticket per goal source: every write/trigger (event, seed, post-turn
+   * reconciliation, run end/cleanup/delete) bumps it. An async reader claims a
+   * ticket before awaiting and may write only when its ticket is still latest.
+   */
+  private goalGenerations = new Map<string, number>();
   /** The effort each conversation last ran under, for queued release. */
   private sessionEfforts = new Map<string, string | null>();
 
@@ -546,8 +581,13 @@ export class RunManager {
      * the runtime's `InputProfile`.
      */
     private lower: (request: LowerInputRequest) => LoweredInput = lowerComposerInput,
+    options: { spool?: RunSpoolOptions } = {},
   ) {
     this.callbacks = callbacks;
+    this.spool = new RunSpoolManager({
+      ...options.spool,
+      onFailure: (runId, reason) => this.terminateRunForResourceLimit(runId, reason),
+    });
     this.restoreQueues();
   }
 
@@ -587,26 +627,31 @@ export class RunManager {
     }
   }
 
+  /** Serialize the queue map to `queue.json` (used by the debounce timer and by shutdown). */
+  private persistQueues(): void {
+    const queues: StoredQueue[] = [];
+    for (const entry of this.queues.values()) {
+      if (entry.items.length === 0) continue;
+      queues.push({
+        sessionId: entry.sessionId,
+        ...(entry.sessionId ? {} : entry.runId ? { runId: entry.runId } : {}),
+        // The connection-owned reservation does not survive a restart.
+        items: entry.items.map(({ newRunId: _newRunId, ...item }) => item),
+        paused: entry.paused,
+      });
+    }
+    try {
+      writeJsonAtomic(QUEUE_FILE, { queues } satisfies QueueFile);
+    } catch (error) {
+      createLogger().warn('queue_persist_failed', { error: error instanceof Error ? error.message : String(error) });
+    }
+  }
+
   private scheduleQueueSave(): void {
     if (this.queueSaveTimer) clearTimeout(this.queueSaveTimer);
     this.queueSaveTimer = setTimeout(() => {
       this.queueSaveTimer = null;
-      const queues: StoredQueue[] = [];
-      for (const entry of this.queues.values()) {
-        if (entry.items.length === 0) continue;
-        queues.push({
-          sessionId: entry.sessionId,
-          ...(entry.sessionId ? {} : entry.runId ? { runId: entry.runId } : {}),
-          // The connection-owned reservation does not survive a restart.
-          items: entry.items.map(({ newRunId: _newRunId, ...item }) => item),
-          paused: entry.paused,
-        });
-      }
-      try {
-        writeJsonAtomic(QUEUE_FILE, { queues } satisfies QueueFile);
-      } catch {
-        /* best effort */
-      }
+      this.persistQueues();
     }, 150);
     this.queueSaveTimer.unref?.();
   }
@@ -754,6 +799,7 @@ export class RunManager {
         entry.runId,
       );
     }
+    this.liveRuns.get(entry.runId)?.adoptSession(sessionId);
     // The old id is no longer owned by this run. Dropping only its origin
     // fields keeps the sidebar from holding a ghost row when `/clear` left a
     // control-only (or empty) transcript behind; its transcript, if
@@ -1061,6 +1107,7 @@ export class RunManager {
                 text: input.text,
                 timestamp: new Date().toISOString(),
                 ...(input.images.length > 0 ? { images: input.images } : {}),
+                ...(this.isLiveOnlyPrompt(active.backend, input.text) ? { local: true as const } : {}),
               },
             });
           }
@@ -1192,11 +1239,7 @@ export class RunManager {
   }
 
   private readTranscriptGoal(sessionId: string): GoalTranscriptSnapshot | undefined {
-    if (this.callbacks.readGoalTranscript) return this.callbacks.readGoalTranscript(sessionId);
-    if (!this.callbacks.readGoal) return undefined;
-    const goal = this.callbacks.readGoal(sessionId);
-    if (goal === undefined) return undefined;
-    return { goal, revision: 0, generation: 0, version: '' };
+    return this.callbacks.readGoalTranscript?.(sessionId);
   }
 
   private currentGoalVersion(sessionId: string): string | null | undefined {
@@ -1574,6 +1617,23 @@ export class RunManager {
   }
 
   /**
+   * A native goal condition is the prompt that starts the goal, so the run
+   * echoes it live; the runtime consumes it as a control (`thread/goal/set`)
+   * and writes no transcript row. A native `/compact` likewise goes through
+   * the runtime's compaction RPC instead of the model. Such live-only echoes
+   * carry `local: true`: they stay in the live view but never count as an
+   * unpersisted item in the export live gap.
+   */
+  private isLiveOnlyPrompt(backend: AgentBackend, text: string): boolean {
+    if (harnessForBackend(backend)?.goalControl !== 'native') return false;
+    if (isCompactCommand(text)) return true;
+    const command = localCommandName(text);
+    if (command !== 'goal' || this.isNativeGoalControlCommand(backend, text)) return false;
+    const body = /^\s*\/goal(?:\s+([\s\S]*))?$/i.exec(text)?.[1]?.trim() ?? '';
+    return body.length > 0;
+  }
+
+  /**
    * What the sidebar should call the session until its transcript supplies a
    * title. A native goal's condition is the user's first message; the `/goal`
    * command syntax is not, and control words carry no title at all.
@@ -1942,21 +2002,24 @@ export class RunManager {
         // request (Claude's `now`); a runtime that folds the message into
         // the current turn keeps its turn id and open activity segment.
         this.adoptSteerTurn(active, turnId, wasPaused, now);
-        this.emit(active, {
-          type: 'user_item',
-          runId: active.runId,
-          turnStartedAt: active.clock.turnStartedAt,
-          // Read after the adopt: a new turn starts at zero, a folded steer
-          // still carries its open segment.
-          turnActiveMs: activeMsAt(active.clock, now),
-          item: {
-            kind: 'user',
-            id: item.id,
-            turnId: active.turnUuid,
-            text: item.text,
-            timestamp: new Date().toISOString(),
-          },
-        });
+        if (!this.isNativeGoalControlCommand(active.backend, item.text)) {
+          this.emit(active, {
+            type: 'user_item',
+            runId: active.runId,
+            turnStartedAt: active.clock.turnStartedAt,
+            // Read after the adopt: a new turn starts at zero, a folded steer
+            // still carries its open segment.
+            turnActiveMs: activeMsAt(active.clock, now),
+            item: {
+              kind: 'user',
+              id: item.id,
+              turnId: active.turnUuid,
+              text: item.text,
+              timestamp: new Date().toISOString(),
+              ...(this.isLiveOnlyPrompt(active.backend, item.text) ? { local: true as const } : {}),
+            },
+          });
+        }
         this.broadcastQueue(queue);
         return { ok: true, runId: active.runId };
       }
@@ -2167,6 +2230,7 @@ export class RunManager {
     const active = this.openRunCount();
     if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown', active });
     for (const entry of this.runs.values()) {
+      this.closeLiveRun(entry);
       try {
         entry.handle.abort();
       } catch {
@@ -2379,6 +2443,27 @@ export class RunManager {
     // reuse them. A legacy pending converges on this authoritative read.
     if (input.sessionId) {
       this.calibrateGoalOnStart(input.sessionId, backend);
+      // Without an incremental transcript snapshot port, the async callback is
+      // the only goal source: seed it with a generation ticket so a late read
+      // cannot overwrite a newer live goal.
+      if (!this.callbacks.readGoalTranscript && !this.callbacks.readGoalSummary && this.callbacks.readGoal) {
+        const sessionId = input.sessionId;
+        const ticket = this.bumpGoalGeneration(sessionId);
+        void (async () => {
+          let recorded: GoalState | null | undefined;
+          try {
+            recorded = await this.callbacks.readGoal?.(sessionId);
+          } catch {
+            return;
+          }
+          if (recorded === undefined) return;
+          if (this.goalGenerations.get(sessionId) !== ticket) return;
+          if (this.runs.get(input.runId) !== entry || this.sessionGoals.has(sessionId)) return;
+          this.sessionGoals.set(sessionId, recorded);
+          this.emit(entry, { type: 'goal_update', sessionId, goal: recorded });
+          if (recorded?.active && recorded.paused !== true) this.flushGoalQueue(sessionId, entry);
+        })();
+      }
     }
     const preparedGoal = this.prepareGoalDispatch(input.sessionId, backend, input.text);
 
@@ -2447,6 +2532,7 @@ export class RunManager {
         this.emit(entry, { type: 'context_update', sessionId, usage });
       },
       onGoal: (sessionId, goal) => {
+        this.bumpGoalGeneration(sessionId);
         if (!this.usesTranscriptGoal(entry.backend)) {
           this.sessionGoals.set(sessionId, goal);
           this.emit(entry, { type: 'goal_update', sessionId, goal });
@@ -2514,6 +2600,7 @@ export class RunManager {
         text: input.text,
         timestamp: entry.startedAt,
         ...(input.images.length > 0 ? { images: input.images } : {}),
+        ...(this.isLiveOnlyPrompt(backend, input.text) ? { local: true as const } : {}),
       };
       entry.seedItem = seedItem;
       this.emit(entry, {
@@ -2563,6 +2650,7 @@ export class RunManager {
       }
     }
     applyStepEvent(this.ensureStepState(entry), message);
+    this.applyLiveRunEvent(entry, message);
     this.track(entry, message);
     this.callbacks.broadcast(message);
     this.syncSessionActivity(entry);
@@ -2586,6 +2674,25 @@ export class RunManager {
    * iteration update carries richer fields (`iterations`, `last_reason`) in
    * the `active_goal` event than the matching summary row has.
    */
+  private bumpGoalGeneration(sessionId: string): number {
+    const next = (this.goalGenerations.get(sessionId) ?? 0) + 1;
+    this.goalGenerations.set(sessionId, next);
+    return next;
+  }
+
+  /**
+   * Exact metadata refresh for entry points. Projection hits return without a
+   * worker job; a miss awaits the typed metadata read and never parses here.
+   */
+  async ensureSessionMeta(sessionId: string): Promise<void> {
+    if (!this.callbacks.refreshSessionMeta) return;
+    try {
+      await this.callbacks.refreshSessionMeta(sessionId);
+    } catch {
+      // The next exact read retries; the projection stays authoritative.
+    }
+  }
+
   private reconcileGoal(entry: RunEntry): void {
     const sessionId = entry.sessionId;
     if (!sessionId) return;
@@ -2593,6 +2700,25 @@ export class RunManager {
     const pending = this.goalPending.get(sessionId);
     if (pending) {
       if (pending.ownerRunId === entry.runId) this.finalizePendingGoal(sessionId, entry.runId);
+      return;
+    }
+    if (!this.callbacks.readGoalTranscript && !this.callbacks.readGoalSummary && this.callbacks.readGoal) {
+      const ticket = this.bumpGoalGeneration(sessionId);
+      void (async () => {
+        let recorded: GoalState | null | undefined;
+        try {
+          recorded = await this.callbacks.readGoal?.(sessionId);
+        } catch {
+          return;
+        }
+        if (recorded === undefined) return;
+        if (this.goalGenerations.get(sessionId) !== ticket) return;
+        if (this.runs.get(entry.runId) !== entry) return;
+        const current = this.sessionGoals.get(sessionId) ?? null;
+        if (sameGoalLifecycle(current, recorded)) return;
+        this.sessionGoals.set(sessionId, recorded);
+        this.emit(entry, { type: 'goal_update', sessionId, goal: recorded });
+      })();
       return;
     }
     this.calibrateGoalOnStart(sessionId, entry.backend);
@@ -2604,6 +2730,171 @@ export class RunManager {
     const entry = runId ? this.runs.get(runId) : undefined;
     if (!entry || entry.endedAt) return null;
     return this.currentActivity(entry);
+  }
+
+  private applyLiveRunEvent(entry: RunEntry, message: ServerMsg): void {
+    if (entry.endedAt || entry.liveRunClosed || message.type === 'turn_end') return;
+    let accumulator = this.liveRuns.get(entry.runId);
+    if (!accumulator) {
+      // A draft run has no session id yet when its opening user item is
+      // emitted; keep materializing it so resync carries the opening message.
+      accumulator = new RunLiveAccumulator({
+        runId: entry.runId,
+        sessionId: entry.sessionId ?? '',
+        backend: entry.backend,
+        startedAt: entry.startedAt,
+      });
+      this.liveRuns.set(entry.runId, accumulator);
+    }
+    const wasSpilled = accumulator.isSpilled;
+    accumulator.apply(message);
+    if (!accumulator.isSpilled && accumulator.weightBytes > this.spool.memoryLimitBytes) {
+      // Crossed the per-run in-memory ceiling: hand the full item bodies to
+      // the spool worker and keep only identities in the main thread.
+      const bytesHint = accumulator.weightBytes;
+      const snapshot = accumulator.spill();
+      this.spool.openRun(entry.runId, snapshot, bytesHint);
+      return;
+    }
+    if ((wasSpilled || accumulator.isSpilled) && isRunItemEvent(message)) {
+      this.spool.append(entry.runId, accumulator.lastSeq, message);
+    }
+  }
+
+  private clearLiveRun(runId: string): void {
+    // A finished, canceled or deleted run drops its spool; a disconnected
+    // client leaves the run active and therefore keeps it for resync.
+    this.spool.closeRun(runId);
+    const accumulator = this.liveRuns.get(runId);
+    if (!accumulator) return;
+    accumulator.clear();
+    this.liveRuns.delete(runId);
+  }
+
+  /**
+   * Stop a run whose spool hit a hard ceiling, failed to write or filled the
+   * disk. Goes through the normal stop path and broadcasts an explicit error;
+   * the run is not silently truncated and no longer claims to be resyncable.
+   */
+  private terminateRunForResourceLimit(runId: string, reason: RunSpoolFailure): void {
+    const entry = this.runs.get(runId);
+    if (!entry || entry.liveRunClosed) return;
+    this.runLog(entry).warn('run_resource_limit', { reason });
+    this.emit(entry, {
+      type: 'error',
+      runId,
+      message: '运行占用的资源超过上限，已停止',
+      code: 'run_resource_limit',
+      detail: reason,
+    });
+    this.abort(runId, { hard: true, reason: 'run_resource_limit' });
+  }
+
+  /** Start streaming a complete run state/items replacement for resync. */
+  startRunResync(
+    runId: string,
+    resyncId: string,
+    sink: RunResyncSink,
+    options: { flowControl?: boolean } = {},
+  ): RunResyncErrorCode | null {
+    const entry = this.runs.get(runId);
+    if (!entry || entry.endedAt || entry.liveRunClosed) return 'run_not_active';
+    const accumulator = this.liveRuns.get(runId);
+    const boundarySeq = accumulator?.lastSeq ?? 0;
+    const snapshot = this.snapshotOf(entry);
+    const { seedItems, ...rest } = snapshot;
+    const runState: RunSnapshot = { ...rest, events: [], seq: boundarySeq };
+    // A run with no accumulated events yet still has its opening prompt in the
+    // snapshot; hand it over inline instead of asking the spool for it.
+    const inlineItems =
+      accumulator && !accumulator.isSpilled ? accumulator.snapshotItems() : accumulator ? undefined : (seedItems ?? []);
+    return this.spool.startResync(
+      {
+        resyncId,
+        runId,
+        runState,
+        boundarySeq,
+        ...(options.flowControl ? { flowControl: true } : {}),
+        ...(inlineItems ? { items: inlineItems } : {}),
+      },
+      sink,
+    );
+  }
+
+  cancelRunResync(resyncId: string): void {
+    this.spool.cancelResync(resyncId);
+  }
+
+  ackRunResync(resyncId: string, index: number): void {
+    this.spool.ackResync(resyncId, index);
+  }
+
+  runSpoolStats(): RunSpoolStats {
+    return this.spool.stats();
+  }
+
+  /** Release a run's live items and refuse any late events for it. */
+  private closeLiveRun(entry: RunEntry): void {
+    entry.liveRunClosed = true;
+    this.clearLiveRun(entry.runId);
+  }
+
+  /**
+   * Release live materialization for a session whose deletion is confirmed
+   * (or whose run is no longer owned by Hermit).
+   */
+  releaseLiveRun(sessionId: string): void {
+    for (const [runId, accumulator] of this.liveRuns) {
+      if (accumulator.sessionId !== sessionId) continue;
+      const entry = this.runs.get(runId);
+      if (entry) entry.liveRunClosed = true;
+      this.spool.closeRun(runId);
+      accumulator.clear();
+      this.liveRuns.delete(runId);
+    }
+  }
+
+  /**
+   * W2.3a export/prepare read: live item materialization and gap against a
+   * persisted transcript snapshot. Returns null when no active Hermit run
+   * materialization exists (ended, canceled, deleted, or external writer).
+   */
+  liveRunGap(sessionId: string, persisted: PersistedTranscriptSnapshot): LiveGapReport | null {
+    const runId = this.runBySession.get(sessionId);
+    const entry = runId ? this.runs.get(runId) : undefined;
+    if (!entry || entry.endedAt || entry.liveRunClosed) return null;
+    const accumulator = this.liveRuns.get(entry.runId);
+    if (!accumulator) return null;
+    return accumulator.liveGap(persisted);
+  }
+
+  /** Read-only copy of one active run's materialized items for S4 export. */
+  liveRunMaterialization(sessionId: string) {
+    const runId = this.runBySession.get(sessionId);
+    const entry = runId ? this.runs.get(runId) : undefined;
+    if (!entry || entry.endedAt || entry.liveRunClosed) return null;
+    const accumulator = this.liveRuns.get(entry.runId);
+    return accumulator ? accumulator.snapshot() : null;
+  }
+
+  /** Align the flush watermark with a persisted transcript snapshot identity. */
+  markLiveRunFlushed(sessionId: string, seq: number, transcriptVersion: TranscriptVersion): void {
+    const runId = this.runBySession.get(sessionId);
+    const entry = runId ? this.runs.get(runId) : undefined;
+    if (!entry || entry.endedAt || entry.liveRunClosed) return;
+    const accumulator = this.liveRuns.get(entry.runId);
+    accumulator?.markFlushed(seq, transcriptVersion);
+  }
+
+  /** Memory ledger input for live run materialization. */
+  liveRunStats(): { runs: number; items: number; bytes: number } {
+    let items = 0;
+    let bytes = 0;
+    for (const accumulator of this.liveRuns.values()) {
+      items += accumulator.itemCount;
+      bytes += accumulator.weightBytes;
+    }
+    return { runs: this.liveRuns.size, items, bytes };
   }
 
   private ensureStepState(entry: RunEntry): RunStepState {
@@ -2797,6 +3088,10 @@ export class RunManager {
         entry.costUsd = message.costUsd;
         entry.durationMs = message.durationMs;
         entry.error = message.error;
+        // The turn is over; live items are no longer an active gap source and
+        // must not be retained while the ended run waits for snapshot cleanup
+        // or a background task settles.
+        this.closeLiveRun(entry);
         // The turn is over, so no card in this run can still be answered. The
         // harness resolves its own resolver maps on abort without emitting a
         // `*_resolved` event, which used to leave the RunManager copies alive
@@ -3063,6 +3358,7 @@ export class RunManager {
   private rollbackEditGate(entry: RunEntry, gate: EditGate, reason: string): void {
     const sessionId = entry.sessionId;
     if (!sessionId) return;
+    this.bumpGoalGeneration(sessionId);
     this.clearEditGate(sessionId, gate);
     this.runLog(entry).warn('edit_gate_failed', { reason });
     this.callbacks.broadcast({
@@ -3079,6 +3375,7 @@ export class RunManager {
     });
     this.clearSessionRefresh(entry);
     this.forgetRunSessions(entry.runId);
+    this.closeLiveRun(entry);
     this.runs.delete(entry.runId);
     this.callbacks.onSessionChanged([sessionId]);
     this.dispatchNext(sessionId, entry.runId);
@@ -3122,6 +3419,7 @@ export class RunManager {
   }
 
   private scheduleCleanup(entry: RunEntry): void {
+    if (entry.sessionId) this.bumpGoalGeneration(entry.sessionId);
     if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
     entry.cleanupTimer = setTimeout(() => {
       if (this.runs.get(entry.runId) !== entry) return;
@@ -3135,10 +3433,12 @@ export class RunManager {
         this.scheduleCleanup(entry);
         return;
       }
+      if (entry.sessionId) this.bumpGoalGeneration(entry.sessionId);
       this.forgetRunSessions(entry.runId);
       if (entry.sessionId) this.finalizePendingGoal(entry.sessionId, entry.runId);
       this.forgetTaskOwner(entry.runId);
       this.clearSessionRefresh(entry);
+      this.closeLiveRun(entry);
       this.runs.delete(entry.runId);
       this.callbacks.broadcast({
         type: 'run_removed',
@@ -3312,6 +3612,9 @@ export class RunManager {
   abort(runId: string, options: { hard?: boolean; pauseQueue?: boolean; reason?: string } = {}): boolean {
     const entry = this.runs.get(runId);
     if (!entry) return false;
+    // Stop/cancel releases the live copy immediately; late events from the
+    // winding-down turn must not recreate it.
+    this.closeLiveRun(entry);
     // Diagnostics only: which path stopped a run, and whether it had already
     // settled. A silent turn end (no error, no answer) needs this line.
     this.runLog(entry).warn('run_abort', {
@@ -3462,6 +3765,7 @@ export class RunManager {
     sessionId: string,
     mode: PermissionMode,
   ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
+    if (this.callbacks.refreshSessionMeta) await this.ensureSessionMeta(sessionId);
     if (!permissionModesFor(this.backendFor(sessionId)).includes(mode)) {
       return { ok: false, error: '这个运行时不支持该权限模式', code: 'permission_mode_unknown' };
     }
@@ -3531,6 +3835,7 @@ export class RunManager {
     sessionId: string | null,
     runId?: string | null,
   ): Promise<{ ok: true } | { ok: false; error: string; code: ServerErrorCode }> {
+    if (sessionId && this.callbacks.refreshSessionMeta) await this.ensureSessionMeta(sessionId);
     const entry = runId ? this.runs.get(runId) : sessionId ? this.activeEntry(sessionId) : null;
     if (entry && !entry.endedAt) {
       if (entry.permissionMode !== 'plan') {
@@ -3726,6 +4031,7 @@ export class RunManager {
       ...(entry.durationMs !== undefined ? { durationMs: entry.durationMs } : {}),
       ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
       ...(entry.context ? { context: entry.context } : {}),
+      ...(entry.error ? { error: entry.error } : {}),
       events: entry.events.slice(),
       seq: entry.seq,
     };
@@ -3742,18 +4048,31 @@ export class RunManager {
   }
 
   shutdown(): void {
-    if (this.queueSaveTimer) clearTimeout(this.queueSaveTimer);
+    if (this.shutdownDone) return;
+    this.shutdownDone = true;
+    // Flush a pending debounced queue save before the process exits; otherwise
+    // changes made in the last 150 ms would be lost on restart.
+    if (this.queueSaveTimer) {
+      clearTimeout(this.queueSaveTimer);
+      this.queueSaveTimer = null;
+      this.persistQueues();
+    }
     const active = this.openRunCount();
     if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown_sync', active });
     for (const entry of this.runs.values()) {
+      if (entry.sessionId) this.bumpGoalGeneration(entry.sessionId);
       if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
       this.clearSessionRefresh(entry);
+      this.closeLiveRun(entry);
       try {
         entry.handle.abort();
       } catch {
         /* ignore */
       }
     }
+    for (const accumulator of this.liveRuns.values()) accumulator.clear();
+    this.liveRuns.clear();
+    this.spool.close();
     this.runs.clear();
     this.runBySession.clear();
   }

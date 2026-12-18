@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ClientMsg, TermClientMsg } from '@hermit/protocol';
-import { parseClientMessage, parseTermClientMessage } from './parse-client-message.js';
+import {
+  CLIENT_TEXT_MAX,
+  WS_MAX_PAYLOAD_BYTES,
+  parseClientMessage,
+  parseTermClientMessage,
+} from './parse-client-message.js';
 
 const run: ClientMsg = {
   type: 'run',
@@ -109,6 +114,118 @@ test('accepts question text of any length as an answer key', () => {
 test('ignores unrelated extra fields', () => {
   const parsed = parseClientMessage(JSON.stringify({ ...permissionAnswer, futureField: { anything: true } }));
   assert.deepEqual(parsed, { ...permissionAnswer, futureField: { anything: true } });
+});
+
+test('accepts run_resync and run_resync_cancel with bounded ids', () => {
+  const request: ClientMsg = { type: 'run_resync', runId: 'run-1', resyncId: 'rs-1' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(request)), request);
+  const generated: ClientMsg = { type: 'run_resync', runId: 'run-1' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(generated)), generated);
+  const cancel: ClientMsg = { type: 'run_resync_cancel', resyncId: 'rs-1' };
+  assert.deepEqual(parseClientMessage(JSON.stringify(cancel)), cancel);
+});
+
+test('rejects malformed, empty and over-long resync messages', () => {
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync' })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync', runId: '' })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 42 })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 'r'.repeat(513) })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 'run-1', resyncId: '' })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 'run-1', resyncId: 7 })), null);
+  assert.equal(
+    parseClientMessage(JSON.stringify({ type: 'run_resync', runId: 'run-1', resyncId: 'x'.repeat(513) })),
+    null,
+  );
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync_cancel' })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync_cancel', resyncId: '' })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync_cancel', resyncId: ['rs'] })), null);
+  assert.equal(parseClientMessage(JSON.stringify({ type: 'run_resync_cancel', resyncId: 'x'.repeat(513) })), null);
+});
+
+test('client_state validates capabilities against the whitelist and length cap', () => {
+  const state: ClientMsg = {
+    type: 'client_state',
+    visible: true,
+    sessionId: 's1',
+    viewingOnly: true,
+    capabilities: ['resync'],
+  };
+  assert.deepEqual(parseClientMessage(JSON.stringify(state)), state);
+  const legacy: ClientMsg = { type: 'client_state', visible: false };
+  assert.deepEqual(parseClientMessage(JSON.stringify(legacy)), legacy);
+  for (const capabilities of [
+    ['unknown'],
+    ['resync', 'unknown'],
+    [1],
+    'resync',
+    null,
+    Array.from({ length: 17 }, () => 'resync'),
+  ]) {
+    assert.equal(
+      parseClientMessage(JSON.stringify({ type: 'client_state', visible: true, capabilities })),
+      null,
+      `capabilities ${JSON.stringify(capabilities)} must be rejected`,
+    );
+  }
+});
+
+test('the ws payload limit covers worst-case escaped maximum text and the shared free-text budget is enforced', () => {
+  // JSON escaping is up to 6 ASCII bytes per UTF-16 code unit (control chars
+  // or lone surrogates); the frame cap must cover that plus bounded metadata.
+  assert.ok(WS_MAX_PAYLOAD_BYTES >= CLIENT_TEXT_MAX * 6 + 64 * 1024);
+  const maxText = 'a'.repeat(CLIENT_TEXT_MAX);
+  const maxRun: ClientMsg = { ...run, text: maxText };
+  assert.ok(JSON.stringify(maxRun).length < WS_MAX_PAYLOAD_BYTES);
+  assert.ok(parseClientMessage(JSON.stringify(maxRun)));
+
+  // Multiple free-text fields share one message-wide budget.
+  const part = 'x'.repeat(Math.ceil(CLIENT_TEXT_MAX * 0.6));
+  const overBudget: ClientMsg = { type: 'question_answer', requestId: 'req-1', answers: { q1: part, q2: part } };
+  assert.equal(parseClientMessage(JSON.stringify(overBudget)), null);
+  const withinBudget: ClientMsg = {
+    type: 'question_answer',
+    requestId: 'req-1',
+    answers: { q1: 'y'.repeat(CLIENT_TEXT_MAX) },
+  };
+  assert.ok(parseClientMessage(JSON.stringify(withinBudget)));
+
+  const maxTerminal: TermClientMsg = { type: 'terminal_input', terminalId: 'term-1', data: maxText };
+  const rawTerminal = JSON.stringify(maxTerminal);
+  assert.equal(rawTerminal.length, JSON.stringify({ ...maxTerminal, data: '' }).length + CLIENT_TEXT_MAX);
+  assert.ok(parseTermClientMessage(rawTerminal));
+});
+
+test('small fields keep independent caps and do not consume the free-text budget', () => {
+  const maxRunWithMetadata: ClientMsg = {
+    ...run,
+    text: 't'.repeat(CLIENT_TEXT_MAX),
+    cwd: 'c'.repeat(4096),
+    runId: 'r'.repeat(512),
+    uuid: 'u'.repeat(512),
+    model: 'm'.repeat(512),
+    images: Array.from({ length: 64 }, (_, index) => `/${'i'.repeat(1022)}${String(index % 10)}`),
+  };
+  const raw = JSON.stringify(maxRunWithMetadata);
+  assert.ok(raw.length <= WS_MAX_PAYLOAD_BYTES);
+  assert.deepEqual(parseClientMessage(raw), maxRunWithMetadata);
+  // Per-field caps still apply independently.
+  assert.equal(parseClientMessage(JSON.stringify({ ...run, cwd: 'c'.repeat(4097) })), null);
+  assert.equal(
+    parseClientMessage(JSON.stringify({ ...run, images: Array.from({ length: 65 }, () => '/api/a') })),
+    null,
+  );
+});
+
+test('worst-case escaped maximum free-text frame stays within the ws payload limit', () => {
+  // Every code unit escaped to 6 ASCII bytes: control char + lone surrogate
+  // fill the entire shared free-text budget.
+  const escaped = '\\u0000\\ud800'.repeat(CLIENT_TEXT_MAX / 2);
+  const raw = `{"type":"terminal_input","terminalId":"term-1","data":"${escaped}"}`;
+  assert.ok(raw.length <= WS_MAX_PAYLOAD_BYTES, `${raw.length} > ${WS_MAX_PAYLOAD_BYTES}`);
+  const parsed = parseTermClientMessage(raw) as TermClientMsg | null;
+  assert.ok(parsed);
+  assert.equal(parsed.type, 'terminal_input');
+  assert.equal((parsed as { data: string }).data.length, CLIENT_TEXT_MAX);
 });
 
 test('terminal messages use their own schema', () => {
