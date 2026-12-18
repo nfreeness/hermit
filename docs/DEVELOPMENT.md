@@ -20,11 +20,13 @@ pnpm -C packages/export build:assets  # 重新生成导出包文案/catalog/CSS 
 pnpm -C packages/export check:assets  # 校验导出包生成物存在且与源一致
 pnpm audit:css          # CSS 未引用选择器/变量（只报告）
 pnpm format             # 自动格式化
-pnpm dev                # server :8788 + vite :5173 + 桌面窗口
+pnpm dev                # 检查依赖后启动 server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
 pnpm dev --slot 2       # worktree 端口撞槽时换一套端口（状态仍属于该 worktree）
 HERMIT_NO_DESKTOP=1 pnpm dev   # 只起 server + vite（无窗口环境）
 pnpm dev:fast           # 只起 server watch + vite，不拉桌面窗口
+
+`pnpm dev` / `pnpm dev:fast` 启动前会检查 `node_modules` 与 `pnpm-lock.yaml` 是否一致、各工作区的 `workspace:*` 依赖是否已链接；拉取新增 workspace 依赖的提交后不重新安装会被直接拦下，按提示跑 `pnpm install --frozen-lockfile`。
 
 pnpm perf:gate          # 提交后在本机跑与 PR CI 同一组性能门禁（需干净 checkout）
 pnpm perf:build         # 观察构建（性能门禁前置）

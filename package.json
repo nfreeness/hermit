@@ -15,7 +15,7 @@
   },
   "scripts": {
     "dev": "node scripts/dev-server.mjs",
-    "dev:fast": "concurrently -n server,web -c blue,magenta \"pnpm -C server dev:watch\" \"pnpm -C web dev\"",
+    "dev:fast": "node scripts/ensure-deps.mjs && concurrently -n server,web -c blue,magenta \"pnpm -C server dev:watch\" \"pnpm -C web dev\"",
     "build": "pnpm -C web build",
     "start": "pnpm build && pnpm -C server start",
     "check": "biome check .",

@@ -4,6 +4,7 @@ import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { checkDeps, FIX_HINT } from './ensure-deps.mjs';
 
 // `pnpm dev`: a supervisor that owns the server, Vite and the dev desktop
 // window (the window is optional — `HERMIT_NO_DESKTOP=1` skips it).
@@ -1204,6 +1205,14 @@ process.on('exit', () => {
   releaseSupervisorLock();
   removeInstanceFile();
 });
+
+const depProblems = checkDeps(repoRoot);
+if (depProblems.length > 0) {
+  console.error('[dev] 依赖不完整，无法启动：');
+  for (const problem of depProblems) console.error(`  - ${problem}`);
+  console.error(`[dev] ${FIX_HINT}`);
+  process.exit(1);
+}
 
 const instanceLabel = SLOT ? `worktree 实例 slot ${SLOT}` : '主仓库实例';
 if (INHERITED_APP_PORT || INHERITED_APP_STATE) {
