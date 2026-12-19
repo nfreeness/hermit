@@ -49,6 +49,7 @@ import {
   RENDERER_MEMORY_EVENT,
 } from './perf-desktop-memory.mjs';
 import { readServerPid, sleep, stopChild } from './perf-desktop-process.mjs';
+import { writeJsonNoClobber } from './perf-abort-marker.mjs';
 import { createGuardState, driftEvaluationDue, updateGuard } from './perf-soak-guard.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
@@ -116,8 +117,8 @@ function abortFromOthers() {
 
 function writeAbortMarker(marker) {
   if (!abortFile || ownAbortMarker) return false;
-  if (existsSync(abortFile)) return false;
-  writeJsonAtomic(abortFile, marker);
+  const result = writeJsonNoClobber(abortFile, marker);
+  if (!result.written) return false;
   ownAbortMarker = marker;
   return true;
 }

@@ -23,6 +23,13 @@ import { chromium } from '@playwright/test';
 import { argValue, flag, gitInfo, repoRoot, sleep, startPerfSandbox } from './perf-sandbox.mjs';
 import { enforcePerfNodeVersion } from './perf-node-version.mjs';
 import { computeSteadyTrend } from './perf-drift.mjs';
+import { writeJsonNoClobber } from './perf-abort-marker.mjs';
+import {
+  buildDriftWindow,
+  buildLedgerFailureReport,
+  createLedgerNumericPaths,
+  summarizeLedgerSamples,
+} from './perf-ledger-report.mjs';
 import { hasInitialRender, nextSteadyState, quietSignature } from './perf-steady.mjs';
 import {
   createGuardState,
@@ -115,8 +122,8 @@ function abortFromOthers() {
 }
 function writeAbortMarker(marker) {
   if (!abortFile || ownAbortMarker) return false;
-  if (existsSync(abortFile)) return false;
-  writeJsonAtomic(abortFile, marker);
+  const result = writeJsonNoClobber(abortFile, marker);
+  if (!result.written) return false;
   ownAbortMarker = marker;
   return true;
 }
@@ -184,23 +191,45 @@ function trackedDiskBytes(server) {
   );
 }
 
-const sandbox = await startPerfSandbox('ledger');
+let sandbox = null;
 let browser = null;
 let report = null;
-
-if (stateFile) {
-  writeJsonAtomic(stateFile, {
-    kind: 'perf-ledger',
-    sandboxDir: sandbox.sandbox,
-    serverChildPid: sandbox.child?.pid ?? null,
-    httpPort: sandbox.port ?? null,
-    browserPid: null,
-    at: new Date().toISOString(),
-  });
-}
+let reportWritten = false;
+let indexStatus = null;
+const pageErrors = [];
+let observerReady = false;
+let sessionIds = [];
+let activeId = null;
+let setupFailure = null;
+let steadyReady = true;
+let steadyDiag = { enabled: steadyEnabled };
+let preSampleStop = null;
+let rawStop = null;
+let initialServer = null;
+let initialDiskBytes = 0;
+let initialReadModelWrites = 0;
+let initialReadModelWriteBytes = 0;
+let initialStoreWrites = 0;
+let initialStoreWriteBytes = 0;
+let previousDiskBytes = 0;
+let startedAtMs = null;
+let startedAt = null;
+const samples = [];
+const numericPaths = createLedgerNumericPaths();
 
 try {
-  const indexStatus = await sandbox.waitReady();
+  sandbox = await startPerfSandbox('ledger');
+  if (stateFile) {
+    writeJsonAtomic(stateFile, {
+      kind: 'perf-ledger',
+      sandboxDir: sandbox.sandbox,
+      serverChildPid: sandbox.child?.pid ?? null,
+      httpPort: sandbox.port ?? null,
+      browserPid: null,
+      at: new Date().toISOString(),
+    });
+  }
+  indexStatus = await sandbox.waitReady();
   browser = await chromium.launch({
     headless: true,
     args: ['--enable-precise-memory-info'],
@@ -213,7 +242,6 @@ try {
     reducedMotion: 'reduce',
   });
   const page = await context.newPage();
-  const pageErrors = [];
   let pageErrorBaseline = 0;
   let pageCrash = false;
   let pageClosed = false;
@@ -257,7 +285,7 @@ try {
     waitUntil: 'domcontentloaded',
   });
   await page.waitForSelector('.sidebar', { timeout: 30_000 });
-  const observerReady = await page
+  observerReady = await page
     .waitForFunction(() => Boolean(window.__hermitPerf), { timeout: 10_000 })
     .then(() => true)
     .catch(() => false);
@@ -368,10 +396,10 @@ try {
 
   const firstRow = page.locator('.session-row').first();
   await firstRow.waitFor({ timeout: 30_000 });
-  const sessionIds = await page
+  sessionIds = await page
     .locator('.session-row')
     .evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-session-id')).filter(Boolean));
-  const activeId = sessionIds[0] ?? null;
+  activeId = sessionIds[0] ?? null;
   let beforeDetail = 0;
   if (steadyEnabled && observerReady) {
     beforeDetail = await page.evaluate(() => window.__hermitPerf.status().published.detail);
@@ -380,11 +408,6 @@ try {
   if (activeId) {
     await firstRow.click();
   }
-
-  let setupFailure = null;
-  let steadyReady = true;
-  let steadyDiag = { enabled: steadyEnabled };
-  let preSampleStop = null;
 
   if (steadyEnabled) {
     const warmupStop = await waitOrStop(warmupMs);
@@ -662,20 +685,8 @@ try {
     writeFileSync(snapshotOnStale, chunks.join(''));
   }
 
-  let initialServer = null;
-  let initialDiskBytes = 0;
-  let initialReadModelWrites = 0;
-  let initialReadModelWriteBytes = 0;
-  let initialStoreWrites = 0;
-  let initialStoreWriteBytes = 0;
-  let previousDiskBytes = 0;
-  let startedAtMs = null;
-  let startedAt = null;
-  const samples = [];
-  let rawStop = preSampleStop;
+  rawStop = preSampleStop;
   const snapshotTaken = { value: false };
-  const mbToBytes = (mb) => (typeof mb === 'number' && Number.isFinite(mb) ? mb * 1024 * 1024 : null);
-  const numericPaths = createNumericPaths(mbToBytes);
 
   if (!preSampleStop && !setupFailure) {
     initialServer = await collectServer();
@@ -854,331 +865,22 @@ try {
   if (!startedAt) startedAt = new Date(finishAtMs).toISOString();
   const perHour = (value) => (sampleHours > 0 ? value / sampleHours : 0);
 
-  function createNumericPaths(mbToBytes) {
-    return {
-      'client.heapUsedBytes': (sample) => sample.client.metrics.jsHeapUsedBytes,
-      'client.heapTotalBytes': (sample) => sample.client.metrics.jsHeapTotalBytes,
-      'client.rssBytes': (sample) => sample.client.rssBytes,
-      'client.snapshotHeapUsedBytes': (sample) => sample.client.snapshot?.heap?.usedBytes ?? null,
-      'client.domNodes': (sample) => sample.client.snapshot?.domNodes ?? sample.client.metrics.nodes,
-      'client.documents': (sample) => sample.client.metrics.documents,
-      'client.listeners': (sample) => sample.client.snapshot?.listeners?.active ?? null,
-      'client.timers': (sample) => {
-        const timers = sample.client.snapshot?.timers;
-        if (!timers) return null;
-        return timers.timeouts + timers.intervals + timers.animationFrames;
-      },
-      'client.staleContexts': (sample) => sample.client.snapshot?.snapshots?.staleAliveByKind?.context ?? null,
-      'client.staleSessions': (sample) => sample.client.snapshot?.snapshots?.staleAliveByKind?.sessions ?? null,
-      'client.staleDetails': (sample) => sample.client.snapshot?.snapshots?.staleAliveByKind?.detail ?? null,
-      'client.longTasks': (sample) => sample.client.snapshot?.longTasks?.count ?? null,
-      'server.rssBytes': (sample) => sample.server.process.memory.rssBytes,
-      'server.heapTotalBytes': (sample) => sample.server.process.memory.heapTotalBytes,
-      'server.heapUsedBytes': (sample) => sample.server.process.memory.heapUsedBytes,
-      'server.externalBytes': (sample) => sample.server.process.memory.externalBytes,
-      'server.arrayBuffersBytes': (sample) => sample.server.process.memory.arrayBuffersBytes,
-      'server.maxRssBytes': (sample) => sample.server.process.maxRssBytes,
-      'server.eventLoopMeanMs': (sample) => sample.server.eventLoopDelayMs.mean,
-      'server.eventLoopP95Ms': (sample) => sample.server.eventLoopDelayMs.p95,
-      'server.eventLoopP99Ms': (sample) => sample.server.eventLoopDelayMs.p99,
-      'server.eventLoopMaxMs': (sample) => sample.server.eventLoopDelayMs.max,
-      'server.workerIndexPeakHeapBytes': (sample) => mbToBytes(sample.server.workers.stats.index.peakHeapUsedMB),
-      'server.workerCostPeakHeapBytes': (sample) => mbToBytes(sample.server.workers.stats.cost.peakHeapUsedMB),
-      'server.workerIndexConfiguredWorkers': (sample) => sample.server.workers.lanes?.index?.configuredWorkers ?? null,
-      'server.workerIndexActive': (sample) => sample.server.workers.lanes?.index?.active ?? null,
-      'server.workerIndexQueued': (sample) => sample.server.workers.lanes?.index?.queued ?? null,
-      'server.workerIndexMaxQueue': (sample) => sample.server.workers.lanes?.index?.maxQueue ?? null,
-      'server.workerCostConfiguredWorkers': (sample) => sample.server.workers.lanes?.cost?.configuredWorkers ?? null,
-      'server.workerCostActive': (sample) => sample.server.workers.lanes?.cost?.active ?? null,
-      'server.workerCostQueued': (sample) => sample.server.workers.lanes?.cost?.queued ?? null,
-      'server.workerCostMaxQueue': (sample) => sample.server.workers.lanes?.cost?.maxQueue ?? null,
-      'server.costQueriesQueries': (sample) => sample.server.costQueries?.queries ?? null,
-      'server.costQueryMaxMs': (sample) => sample.server.costQueries?.maxMs ?? null,
-      'server.costQueryMaxWindowRows': (sample) => sample.server.costQueries?.maxWindowRows ?? null,
-      'server.appStateQueued': (sample) => sample.server.appState?.queued ?? null,
-      'server.appStateBatches': (sample) => sample.server.appState?.batches ?? null,
-      'server.appStateWrites': (sample) => sample.server.appState?.writes ?? null,
-      'server.appStateExternalSyncs': (sample) => sample.server.appState?.externalSyncs ?? null,
-      'server.appStateEchoesIgnored': (sample) => sample.server.appState?.echoesIgnored ?? null,
-      'server.sessionSearchQueries': (sample) => sample.server.search?.sessions?.queries ?? null,
-      'server.sessionSearchMaxMs': (sample) => sample.server.search?.sessions?.maxMs ?? null,
-      'server.fileSearchEntries': (sample) => sample.server.search?.files?.entries ?? null,
-      'server.fileSearchBytes': (sample) => sample.server.search?.files?.bytes ?? null,
-      'server.fileSearchHits': (sample) => sample.server.search?.files?.hits ?? null,
-      'server.fileSearchMisses': (sample) => sample.server.search?.files?.misses ?? null,
-      'server.fileSearchEvictions': (sample) => sample.server.search?.files?.evictions ?? null,
-      'server.fileSearchRunnerActive': (sample) => sample.server.search?.files?.runner?.active ?? null,
-      'server.fileSearchRunnerQueued': (sample) => sample.server.search?.files?.runner?.queued ?? null,
-      'server.fileSearchRunnerMaxQueue': (sample) => sample.server.search?.files?.runner?.maxQueue ?? null,
-      'server.gitCacheEntries': (sample) => sample.server.search?.git?.entries ?? null,
-      'server.gitCacheBytes': (sample) => sample.server.search?.git?.bytes ?? null,
-      'server.gitCacheHits': (sample) => sample.server.search?.git?.hits ?? null,
-      'server.gitCacheMisses': (sample) => sample.server.search?.git?.misses ?? null,
-      'server.gitCacheEvictions': (sample) => sample.server.search?.git?.evictions ?? null,
-      'server.gitCacheInflight': (sample) => sample.server.search?.git?.inflight ?? null,
-      'server.gitRunnerActive': (sample) => sample.server.search?.git?.runner?.active ?? null,
-      'server.gitRunnerQueued': (sample) => sample.server.search?.git?.runner?.queued ?? null,
-      'server.gitRunnerMaxQueue': (sample) => sample.server.search?.git?.runner?.maxQueue ?? null,
-      'server.extensionCacheEntries': (sample) => sample.server.search?.extensions?.entries ?? null,
-      'server.extensionCacheBytes': (sample) => sample.server.search?.extensions?.bytes ?? null,
-      'server.extensionCacheInflight': (sample) => sample.server.search?.extensions?.inflight ?? null,
-      'server.extensionCacheMaxEntries': (sample) => sample.server.search?.extensions?.maxEntries ?? null,
-      'server.extensionCacheMaxBytes': (sample) => sample.server.search?.extensions?.maxBytes ?? null,
-      'server.terminalClients': (sample) => sample.server.terminal?.clients ?? null,
-      'server.terminalAttached': (sample) => sample.server.terminal?.attached ?? null,
-      'server.terminalPausedTerminals': (sample) => sample.server.terminal?.pausedTerminals ?? null,
-      'server.terminalHardDisconnects': (sample) => sample.server.terminal?.hardDisconnects ?? null,
-      'server.terminalOutboundQueuedBytes': (sample) => sample.server.terminal?.outbound?.queuedBytes ?? null,
-      'server.terminalOutboundMaxQueuedBytes': (sample) => sample.server.terminal?.outbound?.maxQueuedBytes ?? null,
-      'server.terminalOutboundHighWaterBytes': (sample) => sample.server.terminal?.outbound?.highWaterBytes ?? null,
-      'server.terminalOutboundLowWaterBytes': (sample) => sample.server.terminal?.outbound?.lowWaterBytes ?? null,
-      'server.terminalOutboundHardLimitBytes': (sample) => sample.server.terminal?.outbound?.hardLimitBytes ?? null,
-      'server.terminalManagerTerminals': (sample) => sample.server.terminal?.manager?.terminals ?? null,
-      'server.terminalManagerPaused': (sample) => sample.server.terminal?.manager?.paused ?? null,
-      'server.terminalManagerRingBytes': (sample) => sample.server.terminal?.manager?.ringBytes ?? null,
-      'server.terminalManagerRingLimitPerTerminal': (sample) =>
-        sample.server.terminal?.manager?.ringLimitPerTerminal ?? null,
-      'server.interactiveWorkers': (sample) => sample.server.interactiveWorkers?.workers ?? null,
-      'server.interactiveWorkersActive': (sample) => sample.server.interactiveWorkers?.active ?? null,
-      'server.interactiveWorkersQueued': (sample) => sample.server.interactiveWorkers?.queued ?? null,
-      'server.interactiveWorkersMaxQueued': (sample) => sample.server.interactiveWorkers?.maxQueued ?? null,
-      'server.interactiveWorkersJobs': (sample) => sample.server.interactiveWorkers?.jobs?.count ?? null,
-      'server.interactiveWorkersMaxMs': (sample) => sample.server.interactiveWorkers?.jobs?.maxMs ?? null,
-      'server.interactiveWorkersCanceled': (sample) => sample.server.interactiveWorkers?.jobs?.canceled ?? null,
-      'server.interactiveWorkersFailures': (sample) => sample.server.interactiveWorkers?.jobs?.failures ?? null,
-      'server.interactiveWorkersCacheBytes': (sample) => sample.server.interactiveWorkers?.jobs?.cacheBytes ?? null,
-      'server.interactiveWorkersCompactEntries': (sample) =>
-        sample.server.interactiveWorkers?.jobs?.compactEntries ?? null,
-      'server.interactiveWorkersCompactBytes': (sample) => sample.server.interactiveWorkers?.jobs?.compactBytes ?? null,
-      'server.interactiveWorkersOversizedCompact': (sample) =>
-        sample.server.interactiveWorkers?.jobs?.oversizedCompact ?? null,
-      'server.interactiveWorkersPeakHeapBytes': (sample) =>
-        mbToBytes(sample.server.interactiveWorkers?.jobs?.peakHeapUsedMB ?? null),
-      'server.interactiveStreamsActive': (sample) => sample.server.interactiveWorkers?.streamsActive ?? null,
-      'server.interactiveStreamsQueued': (sample) => sample.server.interactiveWorkers?.streamsQueued ?? null,
-      'server.interactiveStreamsMaxStreams': (sample) => sample.server.interactiveWorkers?.maxStreams ?? null,
-      'server.interactiveStreamHighWaterBytes': (sample) =>
-        sample.server.interactiveWorkers?.streamHighWaterBytes ?? null,
-      'server.interactiveStreamBytesTotal': (sample) => sample.server.interactiveWorkers?.streamBytesTotal ?? null,
-      'server.interactiveStreamCount': (sample) => sample.server.interactiveWorkers?.streamCount ?? null,
-      'server.interactiveWorkersSpawns': (sample) => sample.server.interactiveWorkers?.workerSpawns ?? null,
-      'server.interactiveWorkersSpawnFailures': (sample) =>
-        sample.server.interactiveWorkers?.workerSpawnFailures ?? null,
-      'server.interactiveWorkersSpawnBackoffs': (sample) =>
-        sample.server.interactiveWorkers?.workerSpawnBackoffs ?? null,
-      'server.interactiveWorkersCrashBackoffs': (sample) =>
-        sample.server.interactiveWorkers?.workerCrashBackoffs ?? null,
-      'server.interactiveWorkersSpawnMsMax': (sample) => sample.server.interactiveWorkers?.workerSpawnMsMax ?? null,
-      'server.interactiveWorkersColdRequests': (sample) => sample.server.interactiveWorkers?.workerColdRequests ?? null,
-      'server.interactiveWorkersHotRequests': (sample) => sample.server.interactiveWorkers?.workerHotRequests ?? null,
-      'server.interactiveWorkersRequestWaitMsMax': (sample) =>
-        sample.server.interactiveWorkers?.workerRequestWaitMsMax ?? null,
-      'server.interactiveWorkersTimeouts': (sample) => sample.server.interactiveWorkers?.workerTimeouts ?? null,
-      'server.interactiveWorkersStartupTimeouts': (sample) =>
-        sample.server.interactiveWorkers?.workerStartupTimeouts ?? null,
-      'server.interactiveWorkersQueueTimeouts': (sample) =>
-        sample.server.interactiveWorkers?.workerQueueTimeouts ?? null,
-      'server.interactiveWorkersRestarts': (sample) => sample.server.interactiveWorkers?.workerRestarts ?? null,
-      'server.liveRuns': (sample) => sample.server.interactiveWorkers?.liveRuns?.runs ?? null,
-      'server.liveRunItems': (sample) => sample.server.interactiveWorkers?.liveRuns?.items ?? null,
-      'server.liveRunBytes': (sample) => sample.server.interactiveWorkers?.liveRuns?.bytes ?? null,
-      'server.sqliteCacheSizeKib': (sample) => sample.server.disk.sqlite?.cacheSizeKib ?? null,
-      'server.sqliteCacheBytes': (sample) => {
-        const kib = sample.server.disk.sqlite?.cacheSizeKib;
-        return typeof kib === 'number' && Number.isFinite(kib) ? Math.abs(kib) * 1024 : null;
-      },
-      'server.sqlitePageCount': (sample) => sample.server.disk.sqlite?.pageCount ?? null,
-      'server.sqliteFreelistCount': (sample) => sample.server.disk.sqlite?.freelistCount ?? null,
-      'server.cacheTranscriptEntries': (sample) => sample.server.caches.transcript.entries,
-      'server.cacheTranscriptBytes': (sample) => sample.server.caches.transcript.bytes,
-      'server.cacheCompactEntries': (sample) => sample.server.caches.compact?.entries ?? null,
-      'server.cacheCompactBytes': (sample) => sample.server.caches.compact?.bytes ?? null,
-      'server.cacheCompactOversized': (sample) => sample.server.caches.compact?.oversized ?? null,
-      'server.cacheDetailEntries': (sample) => sample.server.caches.detail.entries,
-      'server.cacheDetailBytes': (sample) => sample.server.caches.detail.bytes,
-      'server.cacheSummaryEntries': (sample) => sample.server.caches.summary.entries,
-      'server.projectionLayoutEntries': (sample) => sample.server.projection?.layout?.entries ?? null,
-      'server.projectionLayoutBytes': (sample) => sample.server.projection?.layout?.bytes ?? null,
-      'server.projectionBaseOrderEntries': (sample) => sample.server.projection?.baseOrder?.entries ?? null,
-      'server.projectionBaseOrderBytes': (sample) => sample.server.projection?.baseOrder?.bytes ?? null,
-      'server.projectionStatsEntries': (sample) => sample.server.projection?.stats?.entries ?? null,
-      'server.projectionLayoutBuilds': (sample) => sample.server.projection?.builds?.layout ?? null,
-      'server.projectionBaseOrderBuilds': (sample) => sample.server.projection?.builds?.baseOrder ?? null,
-      'server.projectionStatsRebuilds': (sample) => sample.server.projection?.builds?.stats ?? null,
-      'server.diskReadModelBytes': (sample) => sample.server.disk.readModelBytes,
-      'server.diskReadModelWriteBytes': (sample) => sample.server.disk.readModelWriteBytes,
-      'server.readModelStoreDbBytes': (sample) => sample.server.readModelStore?.dbBytes ?? null,
-      'server.readModelStoreWalBytes': (sample) => sample.server.readModelStore?.walBytes ?? null,
-      'server.readModelStoreShmBytes': (sample) => sample.server.readModelStore?.shmBytes ?? null,
-      'server.readModelStoreBytes': (sample) => sample.server.readModelStore?.totalBytes ?? null,
-      'server.readModelStoreCacheBytes': (sample) => sample.server.readModelStore?.cacheBytes ?? null,
-      'server.readModelStoreMmapBytes': (sample) => sample.server.readModelStore?.mmapSizeBytes ?? null,
-      'server.readModelStoreFreelistCount': (sample) => sample.server.readModelStore?.freelistCount ?? null,
-      'server.readModelStoreWrites': (sample) => sample.server.readModelStore?.writes ?? null,
-      'server.readModelStoreWriteBytes': (sample) => sample.server.readModelStore?.writeBytes ?? null,
-      'server.readModelStoreCheckpoints': (sample) => sample.server.readModelStore?.checkpoints ?? null,
-      'server.readModelStoreCheckpointTruncates': (sample) => sample.server.readModelStore?.checkpointTruncates ?? null,
-      'server.readModelStoreLoading': (sample) => {
-        const store = sample.server.readModelStore;
-        return store ? (store.loading ? 1 : 0) : null;
-      },
-      'server.readModelStoreFallback': (sample) => {
-        const store = sample.server.readModelStore;
-        return store ? (store.fallback ? 1 : 0) : null;
-      },
-      'server.readModelStoreQueuedSessions': (sample) => sample.server.readModelStore?.queued?.sessions ?? null,
-      'server.readModelStoreQueuedIgnored': (sample) => sample.server.readModelStore?.queued?.ignored ?? null,
-      'server.readModelStoreQueuedPaths': (sample) => {
-        const queued = sample.server.readModelStore?.queued;
-        return queued ? (queued.paths ? 1 : 0) : null;
-      },
-      'server.readModelStoreQueuedTouch': (sample) => {
-        const queued = sample.server.readModelStore?.queued;
-        return queued ? (queued.touch ? 1 : 0) : null;
-      },
-      'server.readModelStorePersistRunning': (sample) => {
-        const queued = sample.server.readModelStore?.queued;
-        return queued ? (queued.persistRunning ? 1 : 0) : null;
-      },
-      'server.diskCostsDbBytes': (sample) => sample.server.disk.costs.dbBytes,
-      'server.diskCostsWalBytes': (sample) => sample.server.disk.costs.walBytes,
-      'server.diskCostsShmBytes': (sample) => sample.server.disk.costs.shmBytes,
-      'server.diskCostsReaderCacheKib': (sample) => sample.server.disk.costs.readerCacheKib ?? null,
-      'server.diskCostsWriterCacheKib': (sample) => sample.server.disk.costs.writerCacheKib ?? null,
-      'server.diskCostsMmapBytes': (sample) => sample.server.disk.costs.mmapSizeBytes ?? null,
-      'server.diskCostsBytes': (sample) =>
-        sample.server.disk.costs.dbBytes + sample.server.disk.costs.walBytes + sample.server.disk.costs.shmBytes,
-      'server.openRuns': (sample) => sample.server.queues.runs.open,
-      'server.drainableRuns': (sample) => sample.server.queues.runs.drainable,
-      'server.activeTasks': (sample) => sample.server.queues.runs.activeTasks,
-      'server.wsClients': (sample) => sample.server.queues.hub.clients,
-      'server.wsViewingOnlyClients': (sample) => sample.server.queues.hub.viewingOnlyClients,
-      'server.wsPendingActivity': (sample) => sample.server.queues.hub.pendingActivity,
-      'server.wsBroadcasts': (sample) => sample.server.queues.hub.broadcasts ?? null,
-      'server.wsBroadcastFrames': (sample) => sample.server.queues.hub.broadcastFrames ?? null,
-      'server.wsBroadcastBytes': (sample) => sample.server.queues.hub.broadcastBytes ?? null,
-      'server.wsBufferedBytes': (sample) => sample.server.queues.hub.bufferedAmountBytes,
-      'server.wsMaxBufferedBytes': (sample) => sample.server.queues.hub.maxBufferedAmountBytes,
-      'server.wsOutboundQueuedBytes': (sample) => sample.server.queues.hub.outboundQueuedBytes ?? null,
-      'server.wsOutboundQueuedFrames': (sample) => sample.server.queues.hub.outboundQueuedFrames ?? null,
-      'server.wsOutboundMaxQueuedBytes': (sample) => sample.server.queues.hub.outboundMaxQueuedBytes ?? null,
-      'server.wsOutboundMaxQueuedFrames': (sample) => sample.server.queues.hub.outboundMaxQueuedFrames ?? null,
-      'server.wsOutboundCoalescedFrames': (sample) => sample.server.queues.hub.outboundCoalescedFrames ?? null,
-      'server.wsResyncActive': (sample) => sample.server.queues.hub.resyncActive ?? null,
-      'server.sessionsChangesRequests': (sample) => sample.server.sessionsChanges?.requests ?? null,
-      'server.sessionsChangesBuilds': (sample) => sample.server.sessionsChanges?.builds ?? null,
-      'server.sessionsChangesCoalesced': (sample) => sample.server.sessionsChanges?.coalesced ?? null,
-      'server.sessionsChangesProjectsCalls': (sample) => sample.server.sessionsChanges?.projectsCalls ?? null,
-      'server.sessionsChangesInFlight': (sample) => sample.server.sessionsChanges?.inFlight ?? null,
-      'server.sessionsChangesMaxInFlight': (sample) => sample.server.sessionsChanges?.maxInFlight ?? null,
-      'server.runSpoolRuns': (sample) => sample.server.queues.runSpool?.runs ?? null,
-      'server.runSpoolBytes': (sample) => sample.server.queues.runSpool?.spoolBytes ?? null,
-      'server.runSpoolPendingBytes': (sample) => sample.server.queues.runSpool?.pendingBytes ?? null,
-      'server.runSpoolGlobalBytes': (sample) => sample.server.queues.runSpool?.globalBytes ?? null,
-      'server.runSpoolCompactions': (sample) => sample.server.queues.runSpool?.compactions ?? null,
-      'server.runSpoolHardTerminations': (sample) => sample.server.queues.runSpool?.hardTerminations ?? null,
-      'server.runSpoolWriteFailures': (sample) => sample.server.queues.runSpool?.writeFailures ?? null,
-      'server.runSpoolResyncActive': (sample) => sample.server.queues.runSpool?.resyncActive ?? null,
-      diskTotalBytes: (sample) => sample.diskStateBytes,
-    };
-  }
-
-  const sampleAtTimes = samples.map((sample) => Date.parse(sample.at));
-  const firstSampleAtMs = sampleAtTimes[0];
-  const lastSampleAtMs = sampleAtTimes[sampleAtTimes.length - 1];
-  const summary = {};
-  for (const [metric, read] of Object.entries(numericPaths)) {
-    const points = [];
-    samples.forEach((sample, index) => {
-      const value = read(sample);
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        points.push({ atMs: sampleAtTimes[index], value });
-      }
-    });
-    if (points.length === 0) continue;
-    const values = points.map((point) => point.value);
-    const sorted = [...values].sort((a, b) => a - b);
-    summary[metric] = {
-      first: values[0],
-      last: values[values.length - 1],
-      min: sorted[0],
-      max: sorted[sorted.length - 1],
-      median: sorted[Math.floor(sorted.length / 2)],
-      drift: values[values.length - 1] - values[0],
-      trend: computeSteadyTrend(points, {
-        ...driftCfg,
-        startAtMs: firstSampleAtMs,
-        endAtMs: lastSampleAtMs,
-      }),
-    };
-  }
-  // Write bytes per hour is a rate over the sampling window; expose it as a
-  // constant summary series so absolute ceilings can be checked like samples.
-  for (const [metric, rate] of [
-    ['server.readModelWriteBytesPerHour', perHour(readModelWriteBytesDelta)],
-    ['server.readModelStoreWriteBytesPerHour', perHour(storeWriteBytesDelta)],
-    ['server.readModelStoreWritesPerHour', perHour(storeWritesDelta)],
-  ]) {
-    const ratePoints = [];
-    samples.forEach((_, index) => {
-      if (Number.isFinite(sampleAtTimes[index])) {
-        ratePoints.push({ atMs: sampleAtTimes[index], value: rate });
-      }
-    });
-    summary[metric] = {
-      first: rate,
-      last: rate,
-      min: rate,
-      max: rate,
-      median: rate,
-      drift: 0,
-      trend: computeSteadyTrend(ratePoints, {
-        ...driftCfg,
-        startAtMs: firstSampleAtMs,
-        endAtMs: lastSampleAtMs,
-      }),
-    };
-  }
+  const summary = summarizeLedgerSamples(samples, numericPaths, driftCfg, {
+    'server.readModelWriteBytesPerHour': perHour(readModelWriteBytesDelta),
+    'server.readModelStoreWriteBytesPerHour': perHour(storeWriteBytesDelta),
+    'server.readModelStoreWritesPerHour': perHour(storeWritesDelta),
+  });
 
   const skipDrift = mode === 'soak' && soakSmoke;
   const driftMetricKeys = Object.keys(budgetConfig?.soak?.ledger?.driftPerHour ?? {});
-  const driftWindow = {
-    config: {
-      method: driftCfg.method ?? 'median-bucket-ols',
-      warmupHours: driftCfg.warmupHours,
-      minWindowHours: driftCfg.minWindowHours,
-      bucketMinutes: driftCfg.bucketMinutes,
-      zeroDrift: driftCfg.zeroDrift,
-    },
-    startAt: samples[0]?.at ?? null,
-    endAt: samples[samples.length - 1]?.at ?? null,
-    startAtMs: Number.isFinite(firstSampleAtMs) ? firstSampleAtMs : null,
-    endAtMs: Number.isFinite(lastSampleAtMs) ? lastSampleAtMs : null,
-    windowStartAt:
-      startedAtMs != null && Number.isFinite(driftCfg.warmupHours)
-        ? new Date(startedAtMs + driftCfg.warmupHours * 3_600_000).toISOString()
-        : null,
+  const driftWindow = buildDriftWindow({
+    driftCfg,
+    driftMetricKeys,
+    samples,
+    summary,
+    startedAtMs,
     elapsedHours: sampleHours,
-    metrics: Object.fromEntries(
-      driftMetricKeys.map((metric) => {
-        const trend = summary[metric]?.trend ?? null;
-        return [
-          metric,
-          trend
-            ? {
-                sampleCount: trend.sampleCount,
-                bucketCount: trend.bucketCount,
-                windowStartAt: trend.windowStartAt,
-                windowEndAt: trend.windowEndAt,
-                windowHours: trend.windowHours,
-                slopePerHour: trend.slopePerHour,
-                sustainedDriftPerHour: trend.sustainedDriftPerHour,
-              }
-            : null,
-        ];
-      }),
-    ),
-  };
+  });
   const soak = {
     targetHours: soakTargetHours,
     elapsedHours: sampleHours,
@@ -1356,6 +1058,7 @@ try {
   if (exitCode !== 0) process.exitCode = exitCode;
 
   writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
+  reportWritten = true;
   console.log(
     JSON.stringify(
       {
@@ -1375,12 +1078,98 @@ try {
       2,
     ),
   );
+} catch (error) {
+  console.error('[perf-ledger] 未处理错误', error instanceof Error ? (error.stack ?? error) : error);
+  if (!reportWritten) {
+    let chromiumVersion = null;
+    try {
+      if (browser) chromiumVersion = browser.version();
+    } catch {
+      /* browser may be closed or not fully launched */
+    }
+    const errorAtMs = Date.now();
+    const failureReport = buildLedgerFailureReport({
+      error,
+      errorAtMs,
+      samples,
+      numericPaths,
+      driftCfg,
+      mode,
+      soakSmoke,
+      samplesCount,
+      intervalMs,
+      warmupMs,
+      protocol,
+      driftMetricKeys: Object.keys(budgetConfig?.soak?.ledger?.driftPerHour ?? {}),
+      steadyEnabled,
+      steadyReady,
+      steadyDiag,
+      setupFailure,
+      observerReady,
+      indexStatus,
+      sessionIds,
+      activeId,
+      pageErrors,
+      startedAtMs,
+      startedAt,
+      initialServer,
+      initialDiskBytes,
+      initialReadModelWrites,
+      initialReadModelWriteBytes,
+      initialStoreWrites,
+      initialStoreWriteBytes,
+      chromium: chromiumVersion,
+      git: gitInfo(),
+      budgetFile,
+    });
+    report = failureReport;
+    if (!receivedAbort) {
+      try {
+        writeAbortMarker({
+          source: 'ledger',
+          kind: failureReport.soak?.stop?.kind ?? 'runnerError',
+          reason: failureReport.soak?.stop?.reason ?? 'runnerError',
+          at: new Date().toISOString(),
+          exitCode: 1,
+        });
+      } catch (markerError) {
+        console.error('[perf-ledger] 写入 abort marker 失败', markerError);
+      }
+    }
+    try {
+      writeFileSync(outFile, `${JSON.stringify(failureReport, null, 2)}\n`);
+      reportWritten = true;
+      console.log(
+        JSON.stringify(
+          {
+            out: outFile,
+            runnerError: failureReport.runnerError ?? null,
+            samples: samplesCount,
+            collectorSamples: samples.length,
+            observerReady,
+            steadyStateReady: failureReport.checks?.steadyStateReady ?? null,
+            stoppedEarly: true,
+            stop: failureReport.soak?.stop ?? null,
+            summaryKeys: Object.keys(failureReport.summary ?? {}).length,
+            budgets: failureReport.budgets ?? null,
+            pass: false,
+            pageErrors,
+          },
+          null,
+          2,
+        ),
+      );
+    } catch (writeError) {
+      console.error('[perf-ledger] 写入失败报告失败', writeError);
+    }
+  }
+  process.exitCode = 1;
 } finally {
   try {
     if (browser) await browser.close();
   } finally {
     try {
-      await sandbox.stop();
+      if (sandbox) await sandbox.stop();
     } finally {
       if (stateFile) {
         try {

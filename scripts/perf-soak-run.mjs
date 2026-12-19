@@ -14,9 +14,10 @@
  * tests and local fault injection.
  */
 import { spawn } from 'node:child_process';
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { mergeAbortFailedSide, writeJsonNoClobber } from './perf-abort-marker.mjs';
 import {
   processAlive,
   readServerPid,
@@ -89,13 +90,6 @@ function readJsonFile(file) {
   } catch {
     return null;
   }
-}
-
-function writeJsonAtomic(file, value) {
-  mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
-  renameSync(tmp, file);
 }
 
 /**
@@ -241,7 +235,6 @@ export async function runOrchestrator(options = {}) {
     ];
   }
 
-  let abortInfo = null;
   let abortWrittenByOrchestrator = false;
   let graceDeadlineMs = null;
   let termDeadlineMs = null;
@@ -255,20 +248,8 @@ export async function runOrchestrator(options = {}) {
 
   const otherSide = (side) => (side === 'ledger' ? 'desktop' : 'ledger');
 
-  function mergeAbortFailedSide(side) {
-    const existing = readJsonFile(abortFile);
-    if (!existing || typeof existing !== 'object') return;
-    if (existing.failedSide === undefined) {
-      const merged = { ...existing, failedSide: side };
-      try {
-        writeJsonAtomic(abortFile, merged);
-        abortInfo = merged;
-      } catch {
-        /* keep original marker if merging fails */
-      }
-    } else {
-      abortInfo = existing;
-    }
+  function mergeAbortFailedSideState(side) {
+    return mergeAbortFailedSide(abortFile, side);
   }
 
   function handleSideExit(s) {
@@ -284,7 +265,7 @@ export async function runOrchestrator(options = {}) {
     });
     s.outcome = outcome;
     if (outcome.writeAbort) {
-      abortInfo = {
+      const candidate = {
         source: 'orchestrator',
         reason: 'siblingExited',
         failedSide: s.side,
@@ -293,8 +274,14 @@ export async function runOrchestrator(options = {}) {
         at: new Date().toISOString(),
       };
       try {
-        writeJsonAtomic(abortFile, abortInfo);
-        abortWrittenByOrchestrator = true;
+        const result = writeJsonNoClobber(abortFile, candidate);
+        if (result.written) {
+          abortWrittenByOrchestrator = true;
+        } else {
+          // Another side wrote a marker between the exists check and here:
+          // preserve its source/reason and only record the failed side.
+          mergeAbortFailedSideState(s.side);
+        }
       } catch (error) {
         cleanupFailures.push({
           side: s.side,
@@ -303,7 +290,7 @@ export async function runOrchestrator(options = {}) {
         });
       }
     } else if (!outcome.ok && otherAlive && abortExists) {
-      mergeAbortFailedSide(s.side);
+      mergeAbortFailedSideState(s.side);
     }
     if (!outcome.ok && otherAlive && graceDeadlineMs === null) {
       graceDeadlineMs = Date.now() + graceMs;
