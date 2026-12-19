@@ -1559,7 +1559,7 @@ msgstr "主侧栏"
 msgid "主侧栏、消息与按钮文字"
 msgstr "主侧栏、消息与按钮文字"
 
-#: src/components/settings/ShortcutsSection.tsx
+#: src/shortcuts/registry.ts
 msgid "主侧栏、辅助侧栏、最近活动与终端"
 msgstr "主侧栏、辅助侧栏、最近活动与终端"
 
@@ -1822,9 +1822,8 @@ msgstr "会解除这台设备的配对，令牌立即失效。电脑和其他设
 #: src/components/mobile/MobileShell.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/SessionMenu.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
 #: src/components/Sidebar.tsx
+#: src/shortcuts/registry.ts
 msgid "会话"
 msgstr "会话"
 
@@ -2731,6 +2730,10 @@ msgstr "切换为单栏对比"
 msgid "切换为左右对比"
 msgstr "切换为左右对比"
 
+#: src/components/ShortcutHelpDialog.tsx
+msgid "切换会话"
+msgstr "切换会话"
+
 #: src/shortcuts/registry.ts
 msgid "切换到下一个等待允许或回答的会话"
 msgstr "切换到下一个等待允许或回答的会话"
@@ -2741,8 +2744,8 @@ msgid "切换到第 {0} 个会话"
 msgstr "切换到第 {0} 个会话"
 
 #: src/components/ShortcutHelpDialog.tsx
-msgid "切换第 1–9 个会话"
-msgstr "切换第 1–9 个会话"
+msgid "切换标签页"
+msgstr "切换标签页"
 
 #: src/components/NewChatView.tsx
 msgid "切换项目"
@@ -4915,10 +4918,6 @@ msgstr "所有提交必须使用公司邮箱"
 #: src/components/mobile/MobileCostsView.tsx
 msgid "所有来源"
 msgstr "所有来源"
-
-#: src/components/ShortcutHelpDialog.tsx
-msgid "所有绑定都能在设置里改。改动同步到每一台设备。"
-msgstr "所有绑定都能在设置里改。改动同步到每一台设备。"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/extensions/PluginDialog.tsx
@@ -7958,8 +7957,7 @@ msgid "粘贴本机令牌进入。它保存在运行 Hermit 的这台电脑上�
 msgstr "粘贴本机令牌进入。它保存在运行 Hermit 的这台电脑上："
 
 #: src/components/extensions/shared.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "系统"
 msgstr "系统"
 
@@ -8714,8 +8712,7 @@ msgid "辅助侧栏终端"
 msgstr "辅助侧栏终端"
 
 #: src/components/message/blocks.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "输入"
 msgstr "输入"
 
@@ -9609,8 +9606,7 @@ msgstr "需要访问令牌"
 msgid "静默时段提醒"
 msgstr "静默时段提醒"
 
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "面板"
 msgstr "面板"
 

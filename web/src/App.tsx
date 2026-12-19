@@ -9048,6 +9048,7 @@ export default function App() {
       open
       overrides={shortcutState.overrides}
       platform={shortcutState.platform}
+      primaryNumberTarget={primaryNumberTarget}
       onClose={() => setShortcutHelpOpen(false)}
       onOpenSettings={() => {
         setShortcutHelpOpen(false);

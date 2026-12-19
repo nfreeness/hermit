@@ -178,10 +178,11 @@
   animation: pulse-warn 1.8s infinite;
 }
 
-/* The title-bar trigger for live background work: the spinner and the count
-   alone, matching the pending pill's height and the header controls' rhythm.
+/* The title-bar trigger for live background work: a static panel mark and the
+   count, matching the pending pill's height and the header controls' rhythm.
    It follows the title on the left, not the trailing controls on the right. */
 .task-pill {
+  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -189,7 +190,7 @@
   height: 25px;
   padding: 0 8px 0 7px;
   border: var(--line-width) solid var(--border-default);
-  border-radius: var(--radius-pill);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -205,6 +206,55 @@
   background: var(--surface-hover-soft);
   border-color: var(--border-strong);
   color: var(--text-primary);
+}
+
+.task-pill-icon {
+  flex: 0 0 auto;
+}
+
+/* A running-colored arc travels around the button's own border: the icon
+   stays a calm label mark while motion lives on the edge, so it cannot fight
+   the title's weight or the header's other icons. */
+@property --task-ring-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+
+.task-pill::before {
+  content: '';
+  position: absolute;
+  inset: calc(var(--line-width) * -1);
+  padding: var(--line-width);
+  border-radius: var(--radius-control);
+  background: conic-gradient(
+    from var(--task-ring-angle),
+    transparent 0deg 225deg,
+    color-mix(in srgb, var(--status-running) 45%, transparent) 315deg,
+    var(--status-running) 360deg
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  mask-composite: exclude;
+  animation: task-ring 1.6s linear infinite;
+  pointer-events: none;
+}
+
+@keyframes task-ring {
+  to {
+    --task-ring-angle: 360deg;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .task-pill::before {
+    animation: none;
+  }
 }
 
 @keyframes pulse-warn {

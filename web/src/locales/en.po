@@ -1559,7 +1559,7 @@ msgstr "Main sidebar"
 msgid "主侧栏、消息与按钮文字"
 msgstr "Main sidebar, message, and button text"
 
-#: src/components/settings/ShortcutsSection.tsx
+#: src/shortcuts/registry.ts
 msgid "主侧栏、辅助侧栏、最近活动与终端"
 msgstr "Main sidebar, auxiliary sidebar, recent activity, and terminal"
 
@@ -1822,9 +1822,8 @@ msgstr "This will unpair this device and revoke its token immediately. Your comp
 #: src/components/mobile/MobileShell.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/SessionMenu.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
 #: src/components/Sidebar.tsx
+#: src/shortcuts/registry.ts
 msgid "会话"
 msgstr "Session"
 
@@ -2731,6 +2730,10 @@ msgstr "Switch to single-column diff"
 msgid "切换为左右对比"
 msgstr "Switch to side-by-side diff"
 
+#: src/components/ShortcutHelpDialog.tsx
+msgid "切换会话"
+msgstr "Switch sessions"
+
 #: src/shortcuts/registry.ts
 msgid "切换到下一个等待允许或回答的会话"
 msgstr "Switch to the next session waiting for permission or an answer"
@@ -2741,8 +2744,8 @@ msgid "切换到第 {0} 个会话"
 msgstr "Switch to session {0}"
 
 #: src/components/ShortcutHelpDialog.tsx
-msgid "切换第 1–9 个会话"
-msgstr "Switch between sessions 1–9"
+msgid "切换标签页"
+msgstr "Switch tabs"
 
 #: src/components/NewChatView.tsx
 msgid "切换项目"
@@ -4915,10 +4918,6 @@ msgstr "All commits must use your company email"
 #: src/components/mobile/MobileCostsView.tsx
 msgid "所有来源"
 msgstr "All sources"
-
-#: src/components/ShortcutHelpDialog.tsx
-msgid "所有绑定都能在设置里改。改动同步到每一台设备。"
-msgstr "Every binding can be changed in settings. Changes sync to every device."
 
 #: src/components/costs/CostsView.tsx
 #: src/components/extensions/PluginDialog.tsx
@@ -7958,8 +7957,7 @@ msgid "粘贴本机令牌进入。它保存在运行 Hermit 的这台电脑上�
 msgstr "Paste the local token to continue. It's stored on the computer running Hermit: "
 
 #: src/components/extensions/shared.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "系统"
 msgstr "System"
 
@@ -8714,8 +8712,7 @@ msgid "辅助侧栏终端"
 msgstr "Auxiliary sidebar terminal"
 
 #: src/components/message/blocks.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "输入"
 msgstr "Input"
 
@@ -9609,8 +9606,7 @@ msgstr "Access token required"
 msgid "静默时段提醒"
 msgstr "Quiet hours reminder"
 
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "面板"
 msgstr "Panels"
 

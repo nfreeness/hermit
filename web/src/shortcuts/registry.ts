@@ -131,6 +131,16 @@ export function primaryNumberLabel(platform: ShortcutPlatform): string {
   return platform === 'darwin' ? '⌘1–9' : 'Ctrl+1–9';
 }
 
+/** Groups shown in both the shortcut sheet and the settings page. */
+export function shortcutGroups(withHints = false): { id: ShortcutDefinition['group']; label: string; hint?: string }[] {
+  return [
+    { id: 'conversation', label: t`会话` },
+    { id: 'panels', label: t`面板`, ...(withHints ? { hint: t`主侧栏、辅助侧栏、最近活动与终端` } : {}) },
+    { id: 'system', label: t`系统` },
+    { id: 'input', label: t`输入` },
+  ];
+}
+
 function buildSessionSlotDefinitions(): ShortcutDefinition[] {
   return SESSION_SLOT_IDS.map(
     (id, index): ShortcutDefinition => ({

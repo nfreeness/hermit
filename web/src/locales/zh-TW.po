@@ -1559,7 +1559,7 @@ msgstr "主側邊欄"
 msgid "主侧栏、消息与按钮文字"
 msgstr "主側邊欄、訊息與按鈕文字"
 
-#: src/components/settings/ShortcutsSection.tsx
+#: src/shortcuts/registry.ts
 msgid "主侧栏、辅助侧栏、最近活动与终端"
 msgstr "主側邊欄、輔助側邊欄、最近活動與終端機"
 
@@ -1822,9 +1822,8 @@ msgstr "會解除這台裝置的配對，權杖立即失效。電腦和其他裝
 #: src/components/mobile/MobileShell.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/SessionMenu.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
 #: src/components/Sidebar.tsx
+#: src/shortcuts/registry.ts
 msgid "会话"
 msgstr "工作階段"
 
@@ -2731,6 +2730,10 @@ msgstr "切換為單欄對比"
 msgid "切换为左右对比"
 msgstr "切換為左右對比"
 
+#: src/components/ShortcutHelpDialog.tsx
+msgid "切换会话"
+msgstr "切換工作階段"
+
 #: src/shortcuts/registry.ts
 msgid "切换到下一个等待允许或回答的会话"
 msgstr "切換到下一個等待允許或回答的工作階段"
@@ -2741,8 +2744,8 @@ msgid "切换到第 {0} 个会话"
 msgstr "切換到第 {0} 個工作階段"
 
 #: src/components/ShortcutHelpDialog.tsx
-msgid "切换第 1–9 个会话"
-msgstr "切換第 1–9 個工作階段"
+msgid "切换标签页"
+msgstr "切換分頁"
 
 #: src/components/NewChatView.tsx
 msgid "切换项目"
@@ -4915,10 +4918,6 @@ msgstr "所有提交都必須使用公司電子郵件"
 #: src/components/mobile/MobileCostsView.tsx
 msgid "所有来源"
 msgstr "所有來源"
-
-#: src/components/ShortcutHelpDialog.tsx
-msgid "所有绑定都能在设置里改。改动同步到每一台设备。"
-msgstr "所有綁定都能在設定中修改。變更會同步到每一台裝置。"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/extensions/PluginDialog.tsx
@@ -7958,8 +7957,7 @@ msgid "粘贴本机令牌进入。它保存在运行 Hermit 的这台电脑上�
 msgstr "貼上本機權杖即可進入。它儲存在執行 Hermit 的這台電腦上："
 
 #: src/components/extensions/shared.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "系统"
 msgstr "系統"
 
@@ -8714,8 +8712,7 @@ msgid "辅助侧栏终端"
 msgstr "輔助側邊欄終端機"
 
 #: src/components/message/blocks.tsx
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "输入"
 msgstr "輸入"
 
@@ -9609,8 +9606,7 @@ msgstr "需要存取權杖"
 msgid "静默时段提醒"
 msgstr "靜默時段提醒"
 
-#: src/components/settings/ShortcutsSection.tsx
-#: src/components/ShortcutHelpDialog.tsx
+#: src/shortcuts/registry.ts
 msgid "面板"
 msgstr "面板"
 

@@ -6,7 +6,14 @@ import { Kbd } from '../ui/Kbd';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
 import { Tip } from '../ui/Tooltip';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
-import { EllipsisIcon, FileSearchIcon, LoaderCircleIcon, PanelLeftIcon, PanelRightIcon, SquarePenIcon } from '../Icons';
+import {
+  EllipsisIcon,
+  FileSearchIcon,
+  PanelLeftIcon,
+  PanelRightIcon,
+  SquareActivityIcon,
+  SquarePenIcon,
+} from '../Icons';
 import { t } from '@lingui/core/macro';
 
 interface Props {
@@ -284,7 +291,7 @@ export function WorkspaceHeader({
             aria-label={t`${runningTasks} 个后台任务运行中，打开后台任务面板`}
             onClick={onOpenTasks}
           >
-            <LoaderCircleIcon size={14} className="focus-spinner" />
+            <SquareActivityIcon size={13} className="task-pill-icon" />
             <span>{runningTasks}</span>
           </button>
         </Tip>

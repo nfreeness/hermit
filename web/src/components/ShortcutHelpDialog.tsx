@@ -1,5 +1,5 @@
 import { useMemo, useRef } from 'react';
-import type { ShortcutOverrides } from '@hermit/protocol';
+import type { NumberShortcutTarget, ShortcutOverrides } from '@hermit/protocol';
 import { Dialog } from './ui/Dialog';
 import { Kbd } from './ui/Kbd';
 import { Button } from './ui/Button';
@@ -10,40 +10,27 @@ import {
   SESSION_SLOT_IDS,
   effectiveShortcuts,
   formatCombo,
-  type ShortcutDefinition,
+  secondaryNumberLabel,
+  shortcutGroups,
   type ShortcutId,
   type ShortcutPlatform,
 } from '../shortcuts/registry';
 import { t } from '@lingui/core/macro';
-import { i18n } from '../i18n/core';
 
 interface Props {
   open: boolean;
   overrides: ShortcutOverrides;
   platform: ShortcutPlatform;
+  primaryNumberTarget: NumberShortcutTarget;
   onClose: () => void;
   onOpenSettings: () => void;
 }
-
-function buildGroups(): { id: ShortcutDefinition['group']; label: string }[] {
-  return [
-    { id: 'conversation', label: t`会话` },
-    { id: 'panels', label: t`面板` },
-    { id: 'system', label: t`系统` },
-    { id: 'input', label: t`输入` },
-  ];
-}
-
-let GROUPS = buildGroups();
-i18n.on('change', () => {
-  GROUPS = buildGroups();
-});
 
 /**
  * `⌘/` cheat sheet. It reads the same registry and overrides as the settings
  * page, so a rebound key is shown here immediately.
  */
-export function ShortcutHelpDialog({ open, overrides, platform, onClose, onOpenSettings }: Props) {
+export function ShortcutHelpDialog({ open, overrides, platform, primaryNumberTarget, onClose, onOpenSettings }: Props) {
   const closeRef = useRef<HTMLButtonElement>(null);
   // One table for the whole sheet: `formatShortcut` would rebuild it per row.
   const effective = useMemo(() => effectiveShortcuts(overrides, platform), [overrides, platform]);
@@ -56,13 +43,15 @@ export function ShortcutHelpDialog({ open, overrides, platform, onClose, onOpenS
 
   const helpLabel = labelFor('shortcut-help');
   const slotLabels = SESSION_SLOT_IDS.map(labelFor).filter(Boolean);
+  const secondaryRow = secondaryNumberLabel(platform);
+  const chatsLabel = t`切换会话`;
+  const tabsLabel = t`切换标签页`;
 
   return (
     <Dialog label={t`键盘快捷键`} className="shortcut-dialog" onClose={onClose} initialFocus={closeRef}>
       <header className="shortcut-dialog-head">
         <div>
           <h2>{t`键盘快捷键`}</h2>
-          <p>{t`所有绑定都能在设置里改。改动同步到每一台设备。`}</p>
         </div>
         <div className="shortcut-dialog-tools">
           {helpLabel && <Kbd>{helpLabel}</Kbd>}
@@ -75,7 +64,7 @@ export function ShortcutHelpDialog({ open, overrides, platform, onClose, onOpenS
       </header>
 
       <div className="shortcut-dialog-body hm-scroll-auto">
-        {GROUPS.map((group) => {
+        {shortcutGroups().map((group) => {
           const rows = SHORTCUT_DEFINITIONS.filter(
             (definition) => definition.group === group.id && !definition.hiddenInSettings,
           );
@@ -96,27 +85,35 @@ export function ShortcutHelpDialog({ open, overrides, platform, onClose, onOpenS
                   );
                 })}
                 {group.id === 'conversation' && (
-                  <div className="shortcut-dialog-row">
-                    <dt>{t`切换第 1–9 个会话`}</dt>
-                    <dd>
-                      {slotLabels.length === 0 ? (
-                        <span className="shortcut-dialog-unbound">{t`未绑定`}</span>
-                      ) : (
-                        <>
-                          <Kbd>{slotLabels[0]}</Kbd>
-                          {slotLabels.length > 1 && (
-                            <>
-                              <span className="shortcut-dialog-range">…</span>
-                              <Kbd>{slotLabels[slotLabels.length - 1]}</Kbd>
-                            </>
-                          )}
-                          {slotLabels.length < SESSION_SLOT_IDS.length && (
-                            <span className="shortcut-dialog-range">{t`（部分已改绑）`}</span>
-                          )}
-                        </>
-                      )}
-                    </dd>
-                  </div>
+                  <>
+                    <div className="shortcut-dialog-row">
+                      <dt>{primaryNumberTarget === 'chats' ? chatsLabel : tabsLabel}</dt>
+                      <dd>
+                        {slotLabels.length === 0 ? (
+                          <span className="shortcut-dialog-unbound">{t`未绑定`}</span>
+                        ) : (
+                          <>
+                            <Kbd>{slotLabels[0]}</Kbd>
+                            {slotLabels.length > 1 && (
+                              <>
+                                <span className="shortcut-dialog-range">…</span>
+                                <Kbd>{slotLabels[slotLabels.length - 1]}</Kbd>
+                              </>
+                            )}
+                            {slotLabels.length < SESSION_SLOT_IDS.length && (
+                              <span className="shortcut-dialog-range">{t`（部分已改绑）`}</span>
+                            )}
+                          </>
+                        )}
+                      </dd>
+                    </div>
+                    <div className="shortcut-dialog-row">
+                      <dt>{primaryNumberTarget === 'chats' ? tabsLabel : chatsLabel}</dt>
+                      <dd>
+                        <Kbd>{secondaryRow}</Kbd>
+                      </dd>
+                    </div>
+                  </>
                 )}
               </dl>
             </section>

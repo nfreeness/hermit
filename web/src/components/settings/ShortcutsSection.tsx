@@ -18,6 +18,7 @@ import {
   isReservedCombo,
   primaryNumberLabel,
   secondaryNumberLabel,
+  shortcutGroups,
   type ShortcutCombo,
   type ShortcutDefinition,
   type ShortcutId,
@@ -25,7 +26,6 @@ import {
 } from '../../shortcuts/registry';
 import { setShortcutRecording } from '../../shortcuts/store';
 import { t } from '@lingui/core/macro';
-import { i18n } from '../../i18n/core';
 
 interface Props {
   overrides: ShortcutOverrides;
@@ -36,20 +36,6 @@ interface Props {
   onRemove: (id: string) => void;
   onClearAll: () => void;
 }
-
-function buildGroups(): { id: ShortcutDefinition['group']; label: string; hint?: string }[] {
-  return [
-    { id: 'conversation', label: t`会话` },
-    { id: 'panels', label: t`面板`, hint: t`主侧栏、辅助侧栏、最近活动与终端` },
-    { id: 'system', label: t`系统` },
-    { id: 'input', label: t`输入` },
-  ];
-}
-
-let GROUPS = buildGroups();
-i18n.on('change', () => {
-  GROUPS = buildGroups();
-});
 
 type Recording = ShortcutId | null;
 
@@ -312,7 +298,7 @@ export function ShortcutsSection({
         </section>
       )}
 
-      {GROUPS.map((group) => {
+      {shortcutGroups(true).map((group) => {
         const definitions = visible.filter((definition) => definition.group === group.id);
         if (definitions.length === 0) return null;
         return (
