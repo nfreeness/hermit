@@ -127,7 +127,8 @@ test.describe('shortcuts', () => {
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText('主侧栏', { exact: true })).toBeVisible();
     await expect(dialog.getByText('聚焦输入框', { exact: true })).toBeVisible();
-    await expect(dialog.getByText('切换第 1–9 个会话', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('切换会话', { exact: true })).toBeVisible();
+    await expect(dialog.getByText('切换标签页', { exact: true })).toBeVisible();
     await page.screenshot({ path: 'artifacts/shortcuts-cheatsheet.png' });
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
