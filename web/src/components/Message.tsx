@@ -1289,12 +1289,12 @@ function TurnViewImpl({
   const waitingNote = !waitingHere
     ? null
     : questionHere
-      ? t`等待你在外部终端回答问题`
+      ? t`等待你在外部会话中回答问题`
       : pendingTools.length === 1
         ? pendingTools[0].block.name === 'ExitPlanMode'
-          ? t`等待你在外部终端确认计划`
-          : t`等待外部终端确认：${toolRowLabel(pendingTools[0].block.name, pendingTools[0].block.input)}`
-        : t`等待你在外部终端确认`;
+          ? t`等待你在外部会话中确认计划`
+          : t`等待外部会话确认：${toolRowLabel(pendingTools[0].block.name, pendingTools[0].block.input)}`
+        : t`等待你在外部会话中确认`;
   // The digest summarizes the whole turn and folds every run at once. A
   // finished turn follows its level: standard and concise fold it, detailed
   // keeps it open with the digest as the manual fold control. A running turn

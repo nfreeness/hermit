@@ -115,7 +115,7 @@ export function NotificationsSection({ notifications, onChange }: Props) {
         <SettingSwitch
           checked={notifications.done}
           label={t`完成通知`}
-          description={t`一轮正常结束时提醒，包括外部终端和 Claude Desktop 的运行。`}
+          description={t`一轮正常结束时提醒，包括外部会话的运行。`}
           onChange={(next) => onChange({ done: next })}
         />
         <SettingSwitch

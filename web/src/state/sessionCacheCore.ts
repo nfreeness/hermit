@@ -249,7 +249,8 @@ function stripLiveState(summary: SessionSummary): SessionSummary {
     summary.activity === undefined &&
     summary.turnEnded === undefined &&
     summary.waitingEpisode === undefined &&
-    summary.waitingAcked === undefined
+    summary.waitingAcked === undefined &&
+    summary.control === undefined
   ) {
     return summary;
   }
@@ -262,7 +263,21 @@ function stripLiveState(summary: SessionSummary): SessionSummary {
   delete copy.turnEnded;
   delete copy.waitingEpisode;
   delete copy.waitingAcked;
+  delete copy.control;
   return copy;
+}
+
+/**
+ * The list cache keeps fresh live fields so a cold paint can show spinners,
+ * but `control` is neither cacheable nor consistent with the response ETag
+ * once removed: any row that carried it disables revalidation for the whole
+ * cached body.
+ */
+function stripControl(summary: SessionSummary): { summary: SessionSummary; hadControl: boolean } {
+  if (summary.control === undefined) return { summary, hadControl: false };
+  const copy = { ...summary };
+  delete copy.control;
+  return { summary: copy, hadControl: true };
 }
 
 /**
@@ -339,12 +354,20 @@ export async function readList(name: string): Promise<CachedList | null> {
     // A live snapshot is safe to paint only while the full-body ETag that
     // produced it can still be revalidated against the same body. Once it is
     // old, strip the live fields *and* the ETag: a 304 would otherwise keep a
-    // spinner that describes a turn from minutes ago.
+    // spinner that describes a turn from minutes ago. Control is always
+    // stripped, and rows written by an older build that still carry it must
+    // not authorize a conditional GET.
     const fresh = Date.now() - row.savedAt <= LIST_LIVE_TTL_MS;
+    let hadControl = false;
+    const sessions = row.list.sessions.map((summary) => {
+      const stripped = stripControl(summary);
+      if (stripped.hadControl) hadControl = true;
+      return fresh ? stripped.summary : stripLiveState(stripped.summary);
+    });
     return {
       projects: row.list.projects,
-      sessions: fresh ? row.list.sessions : row.list.sessions.map(stripLiveState),
-      etag: fresh && typeof row.etag === 'string' ? row.etag : null,
+      sessions,
+      etag: fresh && !hadControl && typeof row.etag === 'string' ? row.etag : null,
     };
   } catch {
     return null;
@@ -355,6 +378,12 @@ export async function writeList(name: string, value: CachedList): Promise<boolea
   try {
     const db = await openDatabase(name);
     if (!db) return false;
+    let hadControl = false;
+    const sessions = value.sessions.map((summary) => {
+      const stripped = stripControl(summary);
+      if (stripped.hadControl) hadControl = true;
+      return stripped.summary;
+    });
     const transaction = db.transaction(STORE_LISTS, 'readwrite');
     transaction.objectStore(STORE_LISTS).put({
       key: 'default',
@@ -362,9 +391,10 @@ export async function writeList(name: string, value: CachedList): Promise<boolea
       listVersion: LIST_VERSION,
       // Keep live fields together with the ETag: the ETag describes this
       // exact body, so a 304 means they are still current. `readList` ages
-      // them out after LIST_LIVE_TTL_MS.
-      list: { projects: value.projects, sessions: value.sessions },
-      etag: value.etag,
+      // them out after LIST_LIVE_TTL_MS. A body that had control stripped no
+      // longer matches its ETag, so it must be fetched unconditionally.
+      list: { projects: value.projects, sessions },
+      etag: hadControl ? null : value.etag,
       savedAt: Date.now(),
     } satisfies StoredList);
     await transactionDone(transaction);

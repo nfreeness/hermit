@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
-import type { GoalState } from '@hermit/protocol';
+import type { GoalState, SessionControl } from '@hermit/protocol';
 import { PauseIcon, PlayIcon, SquarePenIcon, TargetIcon, TrashIcon, XIcon } from './Icons';
 import { Tip } from './ui/Tooltip';
 import { formatDuration as formatElapsed } from '../utils/duration';
 import { serverNowMs } from '../state/serverClock';
 import { activityIsWork, type RunActivity } from '../utils/runActivity';
 import { goalBarView } from '../utils/goalBar';
+import { controlGoalTitle } from '../utils/sessionControl';
 import { t } from '@lingui/core/macro';
 
 /**
@@ -53,14 +54,16 @@ function useElapsed(setAt: number | undefined, active: boolean, usedMs: number |
  * session owned by another process need different words and different
  * controls. A waiting-background run keeps the goal active and wakes a new
  * turn on its own, so it offers neither stop nor continue; only an idle
- * session is paused and resumable. The external state is read-only — another
- * writer owns the session, so nothing here may write to it (continued sending,
- * goal edits and clears included).
+ * session is paused and resumable. The external state and any session control
+ * are read-only — another writer owns the session, so nothing here may write
+ * to it (continued sending, goal edits and clears included). The control phase
+ * supplies the title while the editing marker stays visible for a local draft.
  */
 export function GoalBar({
   goal,
   activity,
   editing = false,
+  control = null,
   onStop,
   onContinue,
   onClear,
@@ -70,6 +73,7 @@ export function GoalBar({
   goal: GoalState;
   activity: RunActivity;
   editing?: boolean;
+  control?: SessionControl | null;
   onStop: () => void;
   onContinue: () => void;
   onClear: () => void;
@@ -77,18 +81,20 @@ export function GoalBar({
   onCancelEdit?: () => void;
 }) {
   const working = activityIsWork(activity);
-  const view = goalBarView({ goal, activity, editing, canCancelEdit: Boolean(onCancelEdit) });
+  const view = goalBarView({ goal, activity, editing, canCancelEdit: Boolean(onCancelEdit), control });
   const blocked = view.blocked;
   const title =
-    view.titleKey === 'blocked'
-      ? t`目标受阻`
-      : view.titleKey === 'generating'
-        ? t`目标运行中`
-        : view.titleKey === 'waiting-background'
-          ? t`后台任务运行中`
-          : view.titleKey === 'external'
-            ? t`在别处运行中`
-            : t`已暂停`;
+    view.controlled && control
+      ? controlGoalTitle(control)
+      : view.titleKey === 'blocked'
+        ? t`目标受阻`
+        : view.titleKey === 'generating'
+          ? t`目标运行中`
+          : view.titleKey === 'waiting-background'
+            ? t`后台任务运行中`
+            : view.titleKey === 'external'
+              ? t`在别处运行中`
+              : t`已暂停`;
   const elapsed = useElapsed(goal.setAt, working, goal.durationMs);
   return (
     // `goal-paused` marks the resting state for tests and future styling; the
@@ -124,8 +130,8 @@ export function GoalBar({
       {view.showEditMark ? <span className="goal-meta goal-edit-mark">{t`正在编辑`}</span> : null}
       {/* A process that is not this one owns the session: every action here
           would write to a conversation this window cannot drive. Observation
-          only, until that writer lets go. Cancelling a local edit writes
-          nothing and stays available. */}
+          only, until that writer lets go; the edit marker above remains so a
+          local draft is not lost. */}
       <span className="goal-actions">
         {view.showCancel ? (
           <Tip text={t`取消编辑`} side="top">

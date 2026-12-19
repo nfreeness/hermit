@@ -142,7 +142,7 @@ msgstr "“{0}”会从主侧栏消失，项目文件和会话都不会删除。
 msgid "（{0}）"
 msgstr "（{0}）"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "（图片）"
 msgstr "（图片）"
 
@@ -364,11 +364,6 @@ msgstr "{0} 默认提示词"
 #: src/components/costs/charts.tsx
 msgid "{0}–{1} · {2}{3}"
 msgstr "{0}–{1} · {2}{3}"
-
-#. placeholder {0}: externalBusyLabel ?? t`终端正在运行`
-#: src/components/Composer.tsx
-msgid "{0}，发送将排队…"
-msgstr "{0}，发送将排队…"
 
 #. placeholder {0}: PROCESS_KIND_LABEL[kind]
 #. placeholder {0}: item.label
@@ -784,10 +779,6 @@ msgstr "Claude Code 自身的界面偏好；Hermit 不改写这些语义。"
 #: src/i18n/server-errors.ts
 msgid "Claude Code 进程意外结束，本轮可能被中断，重新发送即可继续"
 msgstr "Claude Code 进程意外结束，本轮可能被中断，重新发送即可继续"
-
-#: src/App.tsx
-msgid "Claude Desktop 正在运行"
-msgstr "Claude Desktop 正在运行"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "Claude 可在任务过程中推送通知"
@@ -1286,8 +1277,8 @@ msgid "一轮以报错结束时提醒；主动停止不算失败。"
 msgstr "一轮以报错结束时提醒；主动停止不算失败。"
 
 #: src/components/settings/NotificationsSection.tsx
-msgid "一轮正常结束时提醒，包括外部终端和 Claude Desktop 的运行。"
-msgstr "一轮正常结束时提醒，包括外部终端和 Claude Desktop 的运行。"
+msgid "一轮正常结束时提醒，包括外部会话的运行。"
+msgstr "一轮正常结束时提醒，包括外部会话的运行。"
 
 #: src/shortcuts/registry.ts
 msgid "上一个会话"
@@ -1690,6 +1681,10 @@ msgstr "今天下午三点，团队一起评审新版本。"
 msgid "仍然打开"
 msgstr "仍然打开"
 
+#: src/utils/sessionControl.ts
+msgid "从上一轮已完成对话创建新会话；当前未结束的一轮、未回答的问题和未批准的权限不会带入。"
+msgstr "从上一轮已完成对话创建新会话；当前未结束的一轮、未回答的问题和未批准的权限不会带入。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "从不"
 msgstr "从不"
@@ -1786,6 +1781,10 @@ msgstr "任何权限模式下都拒绝 Read / Grep / Glob / LSP 越界读取"
 msgid "任务"
 msgstr "任务"
 
+#: src/i18n/server-errors.ts
+msgid "任务工作区还有未提交改动，先提交或暂存后再释放。"
+msgstr "任务工作区还有未提交改动，先提交或暂存后再释放。"
+
 #: src/components/message/blocks.tsx
 msgid "任务清单"
 msgstr "任务清单"
@@ -1794,6 +1793,10 @@ msgstr "任务清单"
 msgid "任务清单面板"
 msgstr "任务清单面板"
 
+#: src/i18n/server-errors.ts
+msgid "任务状态已变化，请查看最新状态后重试。"
+msgstr "任务状态已变化，请查看最新状态后重试。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "任务输出上限"
 msgstr "任务输出上限"
@@ -1801,6 +1804,10 @@ msgstr "任务输出上限"
 #: src/components/settings/claude-code/schema.ts
 msgid "企业受限网络下可跳过域名黑名单检查"
 msgstr "企业受限网络下可跳过域名黑名单检查"
+
+#: src/utils/sessionControl.ts
+msgid "会中断它正在做的事，会话内容保留；停止后就能在这里继续输入。"
+msgstr "会中断它正在做的事，会话内容保留；停止后就能在这里继续输入。"
 
 #: src/components/extensions/PluginDialog.tsx
 msgid "会从全局移除，所有项目都不再使用这个插件；插件数据也会删除。"
@@ -1839,6 +1846,10 @@ msgstr "会话不存在或已被删除"
 msgid "会话保留天数"
 msgstr "会话保留天数"
 
+#: src/utils/sessionControl.ts
+msgid "会话内容会保留，完成后就能在这里继续输入。"
+msgstr "会话内容会保留，完成后就能在这里继续输入。"
+
 #: src/i18n/server-errors.ts
 msgid "会话内容正在写入，请重试"
 msgstr "会话内容正在写入，请重试"
@@ -1866,6 +1877,10 @@ msgstr "会话已归档。运行中的会话会先被停止。文件历史和会
 #: src/App.tsx
 msgid "会话已恢复"
 msgstr "会话已恢复"
+
+#: src/utils/sessionControl.ts
+msgid "会话已释放，可以继续输入了"
+msgstr "会话已释放，可以继续输入了"
 
 #: src/i18n/server-errors.ts
 msgid "会话所属项目不在列表中"
@@ -1898,9 +1913,22 @@ msgstr "会话数"
 msgid "会话暂时无法加载，请稍后重试"
 msgstr "会话暂时无法加载，请稍后重试"
 
+#: src/App.tsx
+#: src/i18n/server-errors.ts
+msgid "会话正在被占用，暂时不能在这里继续。"
+msgstr "会话正在被占用，暂时不能在这里继续。"
+
+#: src/i18n/server-errors.ts
+msgid "会话正在被后台任务占用，暂时不能在这里继续。"
+msgstr "会话正在被后台任务占用，暂时不能在这里继续。"
+
 #: src/i18n/server-errors.ts
 msgid "会话正在运行，先停止再删除"
 msgstr "会话正在运行，先停止再删除"
+
+#: src/i18n/server-errors.ts
+msgid "会话状态已变化，请确认后再分叉。"
+msgstr "会话状态已变化，请确认后再分叉。"
 
 #: src/i18n/server-errors.ts
 msgid "会话的提示词文本不存在"
@@ -2005,8 +2033,8 @@ msgstr "侧边提问失败：{detail}"
 msgid "侧边提问超时，会话已释放，请重试"
 msgstr "侧边提问超时，会话已释放，请重试"
 
-#: src/components/Composer.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
+#: src/components/QueuePanel.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/components/SectionNameDialog.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
@@ -2117,10 +2145,22 @@ msgstr "值"
 msgid "停止 {0} 个运行"
 msgstr "停止 {0} 个运行"
 
+#: src/utils/sessionControl.ts
+msgid "停止任务"
+msgstr "停止任务"
+
 #. placeholder {0}: item.label
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "停止任务：{0}"
 msgstr "停止任务：{0}"
+
+#: src/utils/sessionControl.ts
+msgid "停止任务后就能在这里继续输入；或从上一轮已完成对话分叉。"
+msgstr "停止任务后就能在这里继续输入；或从上一轮已完成对话分叉。"
+
+#: src/utils/sessionControl.ts
+msgid "停止任务后就能在这里继续输入。"
+msgstr "停止任务后就能在这里继续输入。"
 
 #: src/i18n/server-errors.ts
 msgid "停止任务失败"
@@ -2141,6 +2181,10 @@ msgstr "停止运行超时，请稍后再试"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "停止这个任务"
 msgstr "停止这个任务"
+
+#: src/utils/sessionControl.ts
+msgid "停止这个后台任务？"
+msgstr "停止这个后台任务？"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/CodexPluginDetail.tsx
@@ -2706,7 +2750,7 @@ msgstr "分叉会话"
 msgid "分叉会话失败"
 msgstr "分叉会话失败"
 
-#: src/components/BackgroundSessionDock.tsx
+#: src/utils/sessionControl.ts
 msgid "分叉继续"
 msgstr "分叉继续"
 
@@ -2764,7 +2808,7 @@ msgid "创建分区"
 msgstr "创建分区"
 
 #: src/App.tsx
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 #: src/components/settings/ArchivedSection.tsx
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "删除"
@@ -2790,7 +2834,7 @@ msgstr "删除会话失败"
 msgid "删除当前会话及其记录，需要确认"
 msgstr "删除当前会话及其记录，需要确认"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "删除排队消息"
 msgstr "删除排队消息"
 
@@ -3126,18 +3170,19 @@ msgstr "发送侧边问题"
 msgid "发送测试通知"
 msgstr "发送测试通知"
 
-#: src/components/Composer.tsx
 #: src/components/ConfirmDialog.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/FsPicker.tsx
 #: src/components/MergeProjectDialog.tsx
 #: src/components/Message.tsx
+#: src/components/QueuePanel.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/components/SectionNameDialog.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/settings/SystemPromptsSection.tsx
 #: src/components/ui/Sheet.tsx
+#: src/utils/sessionControl.ts
 msgid "取消"
 msgstr "取消"
 
@@ -3281,6 +3326,14 @@ msgstr "只能由组织托管层下发，在这里修改不会生效。"
 msgid "只能解除自己的配对，或在运行 Hermit 的这台电脑上操作"
 msgstr "只能解除自己的配对，或在运行 Hermit 的这台电脑上操作"
 
+#: src/utils/sessionControl.ts
+msgid "只解除占用，不会删除对话；可能清理已无改动的任务工作区。释放后就能在这里继续输入。"
+msgstr "只解除占用，不会删除对话；可能清理已无改动的任务工作区。释放后就能在这里继续输入。"
+
+#: src/utils/sessionControl.ts
+msgid "只解除占用，不会删除对话；完成后就能在这里继续输入。"
+msgstr "只解除占用，不会删除对话；完成后就能在这里继续输入。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "只认托管允许规则"
 msgstr "只认托管允许规则"
@@ -3367,9 +3420,33 @@ msgstr "后台任务"
 msgid "后台任务会显示在这里。"
 msgstr "后台任务会显示在这里。"
 
+#: src/utils/sessionControl.ts
+msgid "后台任务在等你处理"
+msgstr "后台任务在等你处理"
+
+#: src/utils/sessionControl.ts
+msgid "后台任务已结束"
+msgstr "后台任务已结束"
+
 #: src/i18n/server-errors.ts
 msgid "后台任务已结束，但 Claude Code 没有继续响应，重新发送即可继续"
 msgstr "后台任务已结束，但 Claude Code 没有继续响应，重新发送即可继续"
+
+#: src/utils/sessionControl.ts
+msgid "后台任务已结束，但还在占用会话"
+msgstr "后台任务已结束，但还在占用会话"
+
+#: src/utils/sessionControl.ts
+msgid "后台任务已结束，可以继续输入了"
+msgstr "后台任务已结束，可以继续输入了"
+
+#: src/utils/sessionControl.ts
+msgid "后台任务正在运行"
+msgstr "后台任务正在运行"
+
+#: src/utils/sessionControl.ts
+msgid "后台任务正在运行，这里不能续聊"
+msgstr "后台任务正在运行，这里不能续聊"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "后台任务的 argv 前缀，等价于 CLAUDE_CODE_PROCESS_WRAPPER；项目与本地层不生效"
@@ -3784,6 +3861,10 @@ msgstr "在项目视图与最近活动之间切换"
 msgid "在项目菜单中合并项目。"
 msgstr "在项目菜单中合并项目。"
 
+#: src/utils/sessionControl.ts
+msgid "处理中"
+msgstr "处理中"
+
 #: src/components/ConfigRecoveryDialog.tsx
 #: src/components/ConfirmDialog.tsx
 msgid "处理中…"
@@ -3838,6 +3919,10 @@ msgstr "复制失败"
 msgid "复制失败，已选中"
 msgstr "复制失败，已选中"
 
+#: src/utils/sessionControl.ts
+msgid "复制完整对话创建新会话。"
+msgstr "复制完整对话创建新会话。"
+
 #: src/components/Markdown.tsx
 msgid "复制表格"
 msgstr "复制表格"
@@ -3862,34 +3947,50 @@ msgstr "外观"
 msgid "外部会话"
 msgstr "外部会话"
 
+#: src/utils/sessionControl.ts
+msgid "外部会话占用中"
+msgstr "外部会话占用中"
+
+#: src/utils/sessionControl.ts
+msgid "外部会话已结束，可以继续输入了"
+msgstr "外部会话已结束，可以继续输入了"
+
+#: src/utils/sessionControl.ts
+msgid "外部会话有后台任务在运行"
+msgstr "外部会话有后台任务在运行"
+
+#: src/i18n/server-errors.ts
+msgid "外部会话正在使用该会话，请等外部会话结束后再试"
+msgstr "外部会话正在使用该会话，请等外部会话结束后再试"
+
+#: src/utils/sessionControl.ts
+msgid "外部会话正在等你处理"
+msgstr "外部会话正在等你处理"
+
 #: src/components/Sidebar.tsx
 msgid "外部会话正在等待你"
 msgstr "外部会话正在等待你"
 
-#: src/App.tsx
-msgid "外部会话正在运行"
-msgstr "外部会话正在运行"
+#: src/notificationCopy.ts
+msgid "外部会话正在等待你的允许"
+msgstr "外部会话正在等待你的允许"
+
+#: src/notificationCopy.ts
+msgid "外部会话正在等待你的输入"
+msgstr "外部会话正在等待你的输入"
+
+#: src/utils/sessionControl.ts
+msgid "外部会话等你处理"
+msgstr "外部会话等你处理"
+
+#: src/utils/sessionControl.ts
+msgid "外部会话运行中"
+msgstr "外部会话运行中"
 
 #. placeholder {0}: recovery.backupPath
 #: src/components/ConfigRecoveryDialog.tsx
 msgid "外部修改已备份到：{0}"
 msgstr "外部修改已备份到：{0}"
-
-#: src/App.tsx
-msgid "外部终端"
-msgstr "外部终端"
-
-#: src/i18n/server-errors.ts
-msgid "外部终端正在使用该会话，请先在终端结束"
-msgstr "外部终端正在使用该会话，请先在终端结束"
-
-#: src/notificationCopy.ts
-msgid "外部终端正在等待你的允许"
-msgstr "外部终端正在等待你的允许"
-
-#: src/notificationCopy.ts
-msgid "外部终端正在等待你的输入"
-msgstr "外部终端正在等待你的输入"
 
 #: src/components/costs/charts.tsx
 msgid "多"
@@ -4217,6 +4318,10 @@ msgstr "已保留外部修改"
 msgid "已停止"
 msgstr "已停止"
 
+#: src/utils/sessionControl.ts
+msgid "已停止后台任务，可以继续输入了"
+msgstr "已停止后台任务，可以继续输入了"
+
 #: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
@@ -4433,8 +4538,8 @@ msgstr "已播放提示音。系统通知已关闭，不会弹出。"
 msgid "已是最新版本。"
 msgstr "已是最新版本。"
 
-#: src/components/Composer.tsx
 #: src/components/InteractionBars.tsx
+#: src/components/QueuePanel.tsx
 msgid "已暂停"
 msgstr "已暂停"
 
@@ -4725,6 +4830,10 @@ msgstr "当前平台没有系统通知。"
 #: src/i18n/desktop-update.ts
 msgid "当前构建不参与自动更新。"
 msgstr "当前构建不参与自动更新。"
+
+#: src/i18n/server-errors.ts
+msgid "当前没有可分叉的已完成对话。"
+msgstr "当前没有可分叉的已完成对话。"
 
 #: src/components/Composer.tsx
 msgid "当前没有可用命令"
@@ -5511,6 +5620,11 @@ msgstr "搜索设置"
 msgid "撤销"
 msgstr "撤销"
 
+#: src/i18n/server-errors.ts
+#: src/utils/sessionControl.ts
+msgid "操作没有完成，请稍后重试。"
+msgstr "操作没有完成，请稍后重试。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "支持 ~/ 前缀。默认为 ~/.claude/projects/<项目>/memory/"
 msgstr "支持 ~/ 前缀。默认为 ~/.claude/projects/<项目>/memory/"
@@ -5527,9 +5641,9 @@ msgstr "支持 effort 的模型生效；会话内的推理等级选择不会改�
 msgid "支持 fast mode 的模型以更快速度输出"
 msgstr "支持 fast mode 的模型以更快速度输出"
 
-#: src/components/Composer.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/message/blocks.tsx
+#: src/components/QueuePanel.tsx
 #: src/components/remote/ReachabilityStrip.tsx
 #: src/components/ui/CodeBlock.tsx
 msgid "收起"
@@ -5939,7 +6053,7 @@ msgstr "显示思考摘要"
 msgid "显示更多"
 msgstr "显示更多"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "显示更多（{hiddenQueue}）"
 msgstr "显示更多（{hiddenQueue}）"
 
@@ -5959,7 +6073,7 @@ msgstr "显示轮次耗时"
 msgid "显示队列、模式切换、文件历史和附件。"
 msgstr "显示队列、模式切换、文件历史和附件。"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "暂停"
 msgstr "暂停"
 
@@ -6123,6 +6237,14 @@ msgstr "暂无项目，点右上角 + 添加"
 #: src/components/mobile/MobileCostsView.tsx
 msgid "暂无项目数据"
 msgstr "暂无项目数据"
+
+#: src/utils/sessionControl.ts
+msgid "暂时不能在这里续聊"
+msgstr "暂时不能在这里续聊"
+
+#: src/i18n/server-errors.ts
+msgid "暂时无法确认会话状态，请稍后再试。"
+msgstr "暂时无法确认会话状态，请稍后再试。"
 
 #. placeholder {0}: backendName(capabilitiesBackend)
 #: src/App.tsx
@@ -6762,6 +6884,10 @@ msgstr "正在下载更新 {0}%"
 msgid "正在下载更新… {0}%"
 msgstr "正在下载更新… {0}%"
 
+#: src/utils/sessionControl.ts
+msgid "正在停止后台任务…"
+msgstr "正在停止后台任务…"
+
 #: src/App.tsx
 msgid "正在停止当前运行，随后执行命令"
 msgstr "正在停止当前运行，随后执行命令"
@@ -6838,6 +6964,10 @@ msgstr "正在导出 Markdown…"
 #: src/utils/tools.ts
 msgid "正在思考"
 msgstr "正在思考"
+
+#: src/App.tsx
+msgid "正在打开分叉会话…"
+msgstr "正在打开分叉会话…"
 
 #: src/components/QuestionWizard.tsx
 msgid "正在提问"
@@ -6941,6 +7071,10 @@ msgstr "正在进入 Hermit…"
 #: src/PairPage.tsx
 msgid "正在连接…"
 msgstr "正在连接…"
+
+#: src/utils/sessionControl.ts
+msgid "正在释放会话…"
+msgstr "正在释放会话…"
 
 #: src/i18n/desktop-update.ts
 msgid "正在重启…"
@@ -7811,10 +7945,11 @@ msgid "窗口没有拿到令牌，重新打开桌面应用通常就能恢复。�
 msgstr "窗口没有拿到令牌，重新打开桌面应用通常就能恢复。令牌保存在运行 Hermit 的这台电脑上："
 
 #: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "立即发送"
 msgstr "立即发送"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "立即发送（打断当前轮次）"
 msgstr "立即发送（打断当前轮次）"
 
@@ -7848,6 +7983,30 @@ msgstr "第三方组件"
 msgid "等同 Claude Code 的"
 msgstr "等同 Claude Code 的"
 
+#: src/utils/sessionControl.ts
+msgid "等外部会话的后台任务结束后，就能在这里继续输入；或从上一轮已完成对话分叉。"
+msgstr "等外部会话的后台任务结束后，就能在这里继续输入；或从上一轮已完成对话分叉。"
+
+#: src/utils/sessionControl.ts
+msgid "等外部会话的后台任务结束后，就能在这里继续输入。"
+msgstr "等外部会话的后台任务结束后，就能在这里继续输入。"
+
+#: src/utils/sessionControl.ts
+msgid "等外部会话这一轮结束后，就能在这里继续输入；或从上一轮已完成对话分叉。"
+msgstr "等外部会话这一轮结束后，就能在这里继续输入；或从上一轮已完成对话分叉。"
+
+#: src/utils/sessionControl.ts
+msgid "等外部会话这一轮结束后，就能在这里继续输入。"
+msgstr "等外部会话这一轮结束后，就能在这里继续输入。"
+
+#: src/utils/sessionControl.ts
+msgid "等外部会话释放这个会话后，才能在这里继续输入；或从上一轮已完成对话分叉。"
+msgstr "等外部会话释放这个会话后，才能在这里继续输入；或从上一轮已完成对话分叉。"
+
+#: src/utils/sessionControl.ts
+msgid "等外部会话释放这个会话后，才能在这里继续输入。"
+msgstr "等外部会话释放这个会话后，才能在这里继续输入。"
+
 #: src/notificationCopy.ts
 msgid "等待你允许"
 msgstr "等待你允许"
@@ -7861,16 +8020,16 @@ msgid "等待你回答"
 msgstr "等待你回答"
 
 #: src/components/Message.tsx
-msgid "等待你在外部终端回答问题"
-msgstr "等待你在外部终端回答问题"
+msgid "等待你在外部会话中回答问题"
+msgstr "等待你在外部会话中回答问题"
 
 #: src/components/Message.tsx
-msgid "等待你在外部终端确认"
-msgstr "等待你在外部终端确认"
+msgid "等待你在外部会话中确认"
+msgstr "等待你在外部会话中确认"
 
 #: src/components/Message.tsx
-msgid "等待你在外部终端确认计划"
-msgstr "等待你在外部终端确认计划"
+msgid "等待你在外部会话中确认计划"
+msgstr "等待你在外部会话中确认计划"
 
 #: src/state/runs.ts
 #: src/state/runsStore.ts
@@ -7898,8 +8057,8 @@ msgstr "等待回答"
 
 #. placeholder {0}: toolRowLabel(pendingTools[0].block.name, pendingTools[0].block.input)
 #: src/components/Message.tsx
-msgid "等待外部终端确认：{0}"
-msgstr "等待外部终端确认：{0}"
+msgid "等待外部会话确认：{0}"
+msgstr "等待外部会话确认：{0}"
 
 #: src/utils/tools.ts
 msgid "等待子代理"
@@ -8049,11 +8208,6 @@ msgstr "终端已存在"
 msgid "终端数量已达上限"
 msgstr "终端数量已达上限"
 
-#: src/App.tsx
-#: src/components/Composer.tsx
-msgid "终端正在运行"
-msgstr "终端正在运行"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "终端渲染器"
 msgstr "终端渲染器"
@@ -8090,11 +8244,7 @@ msgstr "终端通知通道"
 msgid "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 msgstr "终端里 claude 的起始模式；Hermit 新会话沿用界面选择，未选过时从 auto 开始。"
 
-#: src/components/BackgroundSessionDock.tsx
-msgid "结束后台任务后可继续，或分叉一份。"
-msgstr "结束后台任务后可继续，或分叉一份。"
-
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "继续"
 msgstr "继续"
 
@@ -8125,9 +8275,9 @@ msgstr "缓存命中 {0}%"
 msgid "缓存时间"
 msgstr "缓存时间"
 
-#: src/components/Composer.tsx
 #: src/components/Message.tsx
 #: src/components/QuestionReview.tsx
+#: src/components/QueuePanel.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
 #: src/utils/tools.ts
 msgid "编辑"
@@ -8149,7 +8299,7 @@ msgstr "编辑分区"
 msgid "编辑前快照，供 /rewind 回滚文件"
 msgstr "编辑前快照，供 /rewind 回滚文件"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "编辑排队消息"
 msgstr "编辑排队消息"
 
@@ -8529,6 +8679,14 @@ msgstr "请先把 Hermit 移到“应用程序”文件夹。"
 msgid "请先连接终端"
 msgstr "请先连接终端"
 
+#: src/utils/sessionControl.ts
+msgid "请到外部会话中回答或批准；或从上一轮已完成对话分叉。"
+msgstr "请到外部会话中回答或批准；或从上一轮已完成对话分叉。"
+
+#: src/utils/sessionControl.ts
+msgid "请到外部会话中回答或批准。"
+msgstr "请到外部会话中回答或批准。"
+
 #: src/App.tsx
 msgid "请到底部终端执行 /cd；Hermit 会按新目录自动归类会话"
 msgstr "请到底部终端执行 /cd；Hermit 会按新目录自动归类会话"
@@ -8905,10 +9063,6 @@ msgstr "这个任务没有命令输出"
 msgid "这个会话不在当前列表中，可能已归档或已删除"
 msgstr "这个会话不在当前列表中，可能已归档或已删除"
 
-#: src/i18n/server-errors.ts
-msgid "这个会话正在运行，先停止或等它结束"
-msgstr "这个会话正在运行，先停止或等它结束"
-
 #: src/App.tsx
 msgid "这个会话正在运行或有待处理请求，删除前会先停止运行。"
 msgstr "这个会话正在运行或有待处理请求，删除前会先停止运行。"
@@ -9041,14 +9195,6 @@ msgstr "这台设备现在有自己的访问令牌："
 #: src/components/remote/ReachabilityStrip.tsx
 msgid "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
 msgstr "这是上次检测到的地址，当前无法确认；扫码可能连接失败。"
-
-#: src/components/BackgroundSessionDock.tsx
-msgid "这是后台会话，不能在这里续聊"
-msgstr "这是后台会话，不能在这里续聊"
-
-#: src/i18n/server-errors.ts
-msgid "这是后台会话，先结束它或分叉一份"
-msgstr "这是后台会话，先结束它或分叉一份"
 
 #: src/i18n/server-errors.ts
 msgid "这是默认提示词，请先更换默认值"
@@ -9341,6 +9487,26 @@ msgstr "配置由 Codex 运行时解析；这里只展示结果。"
 msgid "采集时间"
 msgstr "采集时间"
 
+#: src/utils/sessionControl.ts
+msgid "释放中"
+msgstr "释放中"
+
+#: src/utils/sessionControl.ts
+msgid "释放会话"
+msgstr "释放会话"
+
+#: src/utils/sessionControl.ts
+msgid "释放只解除占用，不会删除对话；释放后就能在这里继续输入，也可以分叉一份。"
+msgstr "释放只解除占用，不会删除对话；释放后就能在这里继续输入，也可以分叉一份。"
+
+#: src/utils/sessionControl.ts
+msgid "释放只解除占用，不会删除对话；释放后就能在这里继续输入。"
+msgstr "释放只解除占用，不会删除对话；释放后就能在这里继续输入。"
+
+#: src/utils/sessionControl.ts
+msgid "释放这个会话？"
+msgstr "释放这个会话？"
+
 #: src/i18n/desktop-update.ts
 msgid "重启以完成更新"
 msgstr "重启以完成更新"
@@ -9509,7 +9675,7 @@ msgstr "问题不能为空"
 msgid "问题导航"
 msgstr "问题导航"
 
-#: src/components/Composer.tsx
+#: src/components/QueuePanel.tsx
 msgid "队列"
 msgstr "队列"
 

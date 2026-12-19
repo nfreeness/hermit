@@ -69,7 +69,7 @@ test('send hint follows the runtime state: active goal loops send now, paused/bl
   const activeGoal = { condition: '所有测试通过', active: true, setAt: 1 };
   const pausedGoal = { ...activeGoal, paused: true };
   const blockedGoal = { ...activeGoal, paused: true, blocked: true };
-  const base = { running: true, paused: false, externalBusy: false, goal: null };
+  const base = { running: true, paused: false, goal: null };
 
   // An ordinary running turn queues.
   assert.equal(composerSendMode(base), 'queue');
@@ -84,10 +84,10 @@ test('send hint follows the runtime state: active goal loops send now, paused/bl
   // A pending goal is hidden from the composer (goal null), so it queues too.
   assert.equal(composerSendMode({ ...base, goal: null }), 'queue');
 
-  // A paused run opens the next turn inside the live process; an external
-  // owner only queues; an idle composer sends.
+  // A paused run opens the next turn inside the live process; an idle
+  // composer sends. Another writer's control replaces the composer entirely,
+  // so there is no external-busy send mode to decide here.
   assert.equal(composerSendMode({ ...base, running: false, paused: true, goal: activeGoal }), 'now');
-  assert.equal(composerSendMode({ ...base, running: false, externalBusy: true, goal: activeGoal }), 'queue');
   assert.equal(composerSendMode({ ...base, running: false }), 'send');
 });
 
@@ -176,6 +176,53 @@ test('external sessions stay read-only except a local edit cancel', () => {
   });
   assert.equal(cancelling.showCancel, true);
   assert.equal(cancelling.showClear, false);
+});
+
+test('a session control makes the goal bar read-only and keeps the editing mark', () => {
+  const control = {
+    holder: 'background' as const,
+    phase: 'running' as const,
+    action: 'stop' as const,
+    revision: 'rev',
+    fork: { mode: 'last-completed-turn' as const, token: 'tok' },
+  };
+  for (const [phaseControl, titleKey] of [
+    [control, 'background-running'],
+    [{ ...control, phase: 'blocked' as const }, 'background-blocked'],
+    [{ ...control, phase: 'finished' as const, action: 'release' as const }, 'background-finished'],
+    [{ holder: 'external' as const, phase: 'running' as const, revision: 'r' }, 'external-running'],
+    [{ holder: 'external' as const, phase: 'waiting' as const, revision: 'r' }, 'external-waiting'],
+    [{ holder: 'external' as const, phase: 'background' as const, revision: 'r' }, 'external-background'],
+    [{ holder: 'external' as const, phase: 'idle' as const, revision: 'r' }, 'external-idle'],
+  ] as const) {
+    const view = goalBarView({
+      goal: { ...goal, paused: true, blocked: true },
+      activity: 'external',
+      editing: true,
+      canCancelEdit: true,
+      control: phaseControl,
+    });
+    assert.equal(view.controlled, true);
+    assert.equal(view.blocked, false);
+    assert.equal(view.titleKey, titleKey);
+    assert.equal(view.showCancel, false);
+    assert.equal(view.showEdit, false);
+    assert.equal(view.showStop, false);
+    assert.equal(view.showContinue, false);
+    assert.equal(view.showClear, false);
+    assert.equal(view.showEditMark, true);
+    assert.match(view.className, /\bgoal-controlled\b/);
+  }
+
+  // Without control the same editing goal keeps its local cancel action.
+  const local = goalBarView({
+    goal,
+    activity: 'generating',
+    editing: true,
+    canCancelEdit: true,
+  });
+  assert.equal(local.controlled, false);
+  assert.equal(local.showCancel, true);
 });
 
 test('the phone layout keeps the blocked icon visible while hiding the title', () => {

@@ -37,6 +37,7 @@ import type {
   SessionChanges,
   ExportPrepareResponse,
   ExportFormat,
+  SessionControl,
   SessionDetail,
   SessionDetailDelta,
   SessionSearchResponse,
@@ -563,7 +564,16 @@ export const api = {
       signal: options.signal,
     });
   },
-  forkSession: (id: string, options: { upToMessageId?: string; title?: string } = {}) =>
+  forkSession: (
+    id: string,
+    options: {
+      upToMessageId?: string;
+      title?: string;
+      /** Under another writer's control only the server's checked safe fork is allowed. */
+      mode?: 'safe';
+      expected?: { controlRevision: string; forkToken: string };
+    } = {},
+  ) =>
     request<{
       ok: true;
       sessionId: string;
@@ -574,6 +584,15 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(options),
     }),
+  /** Stop or release a runtime background job through the server's validated action. */
+  controlSession: (id: string, action: 'stop' | 'release', expectedRevision: string) =>
+    request<{ ok: true; sessionId: string; control: SessionControl | null }>(
+      `/api/sessions/${encodeURIComponent(id)}/control`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action, expectedRevision }),
+      },
+    ),
   /**
    * Turn an approved plan into the prompt for the next turn. Runtimes that
    * hand plan approval to the client (declared `planHandoff`) answer with the

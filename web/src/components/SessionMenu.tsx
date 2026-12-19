@@ -272,8 +272,10 @@ function SessionActions({
     moveSteps: Boolean(sheet && onMoveUp && onMoveDown),
     // The menu offers exactly what the session's runtime declares; a backend
     // without the capability hides the row instead of offering a failure.
+    // Another writer's control owns the transcript: only the dock's safe fork
+    // entry may fork while it lasts, never the full conversation menu row.
     rename: supportsFeature(backends, session.backend, 'rename'),
-    fork: supportsFeature(backends, session.backend, 'fork'),
+    fork: supportsFeature(backends, session.backend, 'fork') && !session.control,
     archive: supportsFeature(backends, session.backend, 'archive'),
     delete: supportsFeature(backends, session.backend, 'delete'),
   });

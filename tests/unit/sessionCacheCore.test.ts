@@ -174,11 +174,79 @@ test('an aged list snapshot drops live state and its ETag', async () => {
     assert.ok(cached);
     assert.equal(cached.sessions[0]?.running, undefined);
     assert.equal(cached.sessions[0]?.held, undefined);
+    assert.equal(cached.sessions[0]?.control, undefined);
     // Without the matching body the ETag cannot revalidate a stripped list.
     assert.equal(cached.etag, null);
   } finally {
     Date.now = realNow;
   }
+});
+
+test('control never round-trips through the list cache, and disables its ETag', async () => {
+  const name = scope();
+  const base = detail('s1', 1024, false).summary;
+  const summary = {
+    ...base,
+    control: {
+      holder: 'external' as const,
+      phase: 'running' as const,
+      revision: 'rev-1',
+      fork: { mode: 'full' as const, token: 'tok-1' },
+    },
+  };
+  await writeList(name, { projects: [], sessions: [summary], etag: '"list"' });
+  const cached = await readList(name);
+  assert.ok(cached);
+  assert.equal(cached.sessions[0]?.control, undefined);
+  // The stored body no longer matches the ETag it was written with, so the
+  // cold start must fetch unconditionally instead of revalidating to a 304.
+  assert.equal(cached.etag, null);
+});
+
+test('a fresh list without control keeps its ETag', async () => {
+  const name = scope();
+  const summary = detail('s1', 1024, false).summary;
+  await writeList(name, { projects: [], sessions: [summary], etag: '"list-plain"' });
+  const cached = await readList(name);
+  assert.ok(cached);
+  assert.equal(cached.sessions[0]?.control, undefined);
+  assert.equal(cached.etag, '"list-plain"');
+});
+
+test('an aged list with control strips both control and live fields', async () => {
+  const name = scope();
+  const base = detail('s1', 1024, true).summary;
+  const summary = {
+    ...base,
+    control: { holder: 'background' as const, phase: 'finished' as const, action: 'release' as const, revision: 'r' },
+  };
+  await writeList(name, { projects: [], sessions: [summary], etag: '"list"' });
+  const realNow = Date.now;
+  Date.now = () => realNow() + 61_000;
+  try {
+    const cached = await readList(name);
+    assert.ok(cached);
+    assert.equal(cached.sessions[0]?.control, undefined);
+    assert.equal(cached.sessions[0]?.running, undefined);
+    assert.equal(cached.sessions[0]?.held, undefined);
+    assert.equal(cached.sessions[0]?.runningSource, undefined);
+    assert.equal(cached.etag, null);
+  } finally {
+    Date.now = realNow;
+  }
+});
+
+test('the cached transcript never carries control', async () => {
+  const name = scope();
+  const value = detail('s1');
+  value.summary.control = { holder: 'external', phase: 'idle', revision: 'rev' };
+  await writeTranscript(name, 's1', value, null);
+  const cached = await readTranscript(name, 's1');
+  assert.ok(cached);
+  assert.equal(cached.detail.summary.control, undefined);
+  const tail = await readTranscriptTail(name, 's1');
+  assert.ok(tail);
+  assert.equal(tail.detail.summary.control, undefined);
 });
 
 test('an entry older than the retention window is not served', async () => {

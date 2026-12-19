@@ -40,8 +40,8 @@ test('needs-reply and error bodies state the action or the reason', () => {
   assert.equal(permissionNotificationBody('Bash'), '等待你允许“Bash”');
   assert.equal(questionNotificationBody(), '等待你回答');
   assert.equal(planNotificationBody(), '等待你确认计划');
-  assert.equal(externalWaitNotificationBody('approval'), '外部终端正在等待你的允许');
-  assert.equal(externalWaitNotificationBody('input'), '外部终端正在等待你的输入');
+  assert.equal(externalWaitNotificationBody('approval'), '外部会话正在等待你的允许');
+  assert.equal(externalWaitNotificationBody('input'), '外部会话正在等待你的输入');
   assert.equal(
     errorNotificationBody('wake_timeout', 'ignored'),
     '后台任务已结束，但 Claude Code 没有继续响应，重新发送即可继续',

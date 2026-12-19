@@ -10,6 +10,7 @@ import {
   type Preferences,
   type ProjectInfo,
   type SessionActivity,
+  type SessionControl,
   type SessionDetail,
   type SessionSummary,
 } from '@hermit/protocol';
@@ -30,6 +31,7 @@ import {
   pruneConfirmedOverlays,
   resolveServerDelta,
 } from './sessionListSync';
+import { sameValue } from './clientStore';
 import { sameActivityValue } from './sessionStore';
 import {
   deleteCachedTranscript,
@@ -254,6 +256,12 @@ interface SessionsData {
    * local overlay or invalidates the list ETag.
    */
   applyServerActivity: (sessionId: string, activity: SessionActivity | null) => void;
+  /**
+   * Apply the control returned by an action endpoint (stop/release) to the
+   * list entity, cached detail and memory summary without waiting for a list
+   * refetch.
+   */
+  applyServerControl: (sessionId: string, control: SessionControl | null) => void;
   removeSessionLocal: (id: string) => void;
   applyServerPreferences: (preferences: Preferences, source?: PreferenceSource) => void;
   /** Local-only write; never invents a revision or epoch. */
@@ -1539,6 +1547,30 @@ export function useSessionsData(
     [remember, store, transcript],
   );
 
+  /**
+   * Apply the control returned by an action endpoint. The server does not
+   * broadcast the action's own response, so this updates the list entity and
+   * the cached detail summary immediately; a following refresh confirms it.
+   */
+  const applyServerControl = useCallback(
+    (sessionId: string, control: SessionControl | null) => {
+      store.applyServerControl(sessionId, control);
+      const cached = memoryRef.current.get(sessionId);
+      if (!cached) return;
+      const currentControl = cached.summary.control;
+      if (control === null ? currentControl === undefined : sameValue(currentControl, control)) return;
+      const summary: SessionSummary =
+        control === null ? (({ control: _removed, ...rest }) => rest)(cached.summary) : { ...cached.summary, control };
+      const next = { ...cached, summary };
+      remember(next);
+      if (transcript.getMeta()?.summary.id === sessionId) {
+        transcript.updateSummary(summary);
+        detailRef.current = transcript.getMeta() ?? detailRef.current;
+      }
+    },
+    [remember, store, transcript],
+  );
+
   const removeSessionLocal = useCallback(
     (id: string) => {
       store.activityUpdates.delete(id);
@@ -1610,6 +1642,7 @@ export function useSessionsData(
     updateSessionLocal,
     patchSessionLocal,
     applyServerActivity,
+    applyServerControl,
     removeSessionLocal,
     applyServerPreferences,
     applyOptimisticPreferences,

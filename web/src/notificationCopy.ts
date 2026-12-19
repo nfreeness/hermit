@@ -35,5 +35,5 @@ export function planNotificationBody(): string {
 }
 
 export function externalWaitNotificationBody(waitKind: 'approval' | 'input'): string {
-  return waitKind === 'approval' ? t`外部终端正在等待你的允许` : t`外部终端正在等待你的输入`;
+  return waitKind === 'approval' ? t`外部会话正在等待你的允许` : t`外部会话正在等待你的输入`;
 }

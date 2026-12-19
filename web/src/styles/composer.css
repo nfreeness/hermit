@@ -37,9 +37,10 @@
   min-height: calc(140px * var(--ui-scale));
 }
 
-/* A Claude Code background job owns the transcript, so the composer is
-   replaced by an explanation and the runtime's native fork. */
-.background-session-card {
+/* Another writer owns the session, so the composer is replaced by a read-only
+   dock: explanation, the actions allowed on that writer, and inline confirm /
+   processing states that keep the layout stable. */
+.session-hold-card {
   display: flex;
   align-items: center;
   gap: 16px;
@@ -51,39 +52,55 @@
     var(--shadow-composer);
 }
 
-.background-session-copy {
+.session-hold-copy {
   flex: 1;
   min-width: 0;
 }
 
-.background-session-title {
+.session-hold-title {
   font-size: var(--text-md);
   font-weight: 500;
   line-height: 1.45;
   color: var(--text-primary);
 }
 
-.background-session-sub {
+.session-hold-sub {
   margin-top: 3px;
   font-size: var(--text-sm);
   line-height: 1.5;
   color: var(--text-secondary);
 }
 
-.background-session-action {
+.session-hold-actions {
   flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.session-hold-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
   white-space: nowrap;
 }
 
 @media (max-width: 640px), (max-width: 860px) and (pointer: coarse) {
-  .background-session-card {
+  .session-hold-card {
     flex-direction: column;
     align-items: stretch;
     gap: 12px;
     padding: 14px 14px 13px;
   }
 
-  .background-session-action {
+  .session-hold-actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .session-hold-actions .btn {
     width: 100%;
     height: 36px;
   }
@@ -531,6 +548,24 @@
 
 .queue-item:hover {
   background: var(--surface-hover-soft);
+}
+
+/* Another writer owns the session: the queue is read-only and its controls
+   return with the composer. */
+.queue-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 6px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-elevated-soft);
+  box-shadow: 0 0 0 var(--line-width) var(--border-default);
+}
+
+.queue-strip .queue-paused {
+  flex: 0 0 auto;
 }
 
 .queue-text {

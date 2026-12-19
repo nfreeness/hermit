@@ -47,6 +47,19 @@ test('detail on a code that has no detail sentence is ignored', () => {
   assert.equal(errorText('session_missing', 'fallback', 'session 123'), '会话不存在');
 });
 
+test('session control codes localize to the exact control copy', () => {
+  assert.equal(errorText('session_busy', 'fallback'), '外部会话正在使用该会话，请等外部会话结束后再试');
+  assert.equal(errorText('session_controlled', 'fallback'), '会话正在被占用，暂时不能在这里继续。');
+  assert.equal(errorText('session_state_unknown', 'fallback'), '暂时无法确认会话状态，请稍后再试。');
+  assert.equal(errorText('session_fork_unavailable', 'fallback'), '当前没有可分叉的已完成对话。');
+  assert.equal(errorText('session_fork_changed', 'fallback'), '会话状态已变化，请确认后再分叉。');
+  assert.equal(errorText('session_job_state_changed', 'fallback'), '任务状态已变化，请查看最新状态后重试。');
+  assert.equal(errorText('session_background_dirty', 'fallback'), '任务工作区还有未提交改动，先提交或暂存后再释放。');
+  assert.equal(errorText('session_background_action_failed', 'fallback'), '操作没有完成，请稍后重试。');
+  // The legacy code stays mapped for older servers.
+  assert.equal(errorText('session_background_owned', 'fallback'), '会话正在被后台任务占用，暂时不能在这里继续。');
+});
+
 test('server-worded notices translate from their code', () => {
   assert.equal(errorText('goal_met', 'fallback', '测试通过'), '目标已达成：测试通过');
   assert.equal(errorText('goal_failed', 'fallback', '测试失败 · 缺少依赖'), '目标未达成：测试失败 · 缺少依赖');

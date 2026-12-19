@@ -147,6 +147,24 @@ test('an acknowledged waiting episode is no longer a reminder', () => {
   assert.equal(isUnseenExternalWaiting(session('a', { held: true, heldBy: 'terminal' })), true);
 });
 
+test('control does not add or remove the legacy waiting reminder', () => {
+  // The reminder layer keeps reading the compatibility fields; a control-only
+  // summary is not treated as an interactive wait, and the old wait still is.
+  const controlOnly = session('a', {
+    control: { holder: 'external', phase: 'waiting', revision: 'r' },
+  });
+  assert.equal(isExternalWaiting(controlOnly), false);
+  assert.equal(isUnseenExternalWaiting(controlOnly), false);
+
+  const waiting = session('a', {
+    held: true,
+    heldBy: 'terminal',
+    control: { holder: 'external', phase: 'waiting', revision: 'r' },
+  });
+  assert.equal(isExternalWaiting(waiting), true);
+  assert.equal(isUnseenExternalWaiting(waiting), true);
+});
+
 test('an acknowledged external wait leaves the badge and title count', () => {
   const waiting = {
     held: true,

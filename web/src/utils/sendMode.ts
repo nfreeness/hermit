@@ -16,16 +16,15 @@ export function goalLoopTakesInputNow(goal: GoalState | null): boolean {
  * What the composer's send button actually does in this state, so its hint
  * matches the runtime's behavior instead of one fixed label. A paused run
  * opens the next turn inside the live process; an active goal loop steers
- * immediately; ordinary running and external turns queue.
+ * immediately; an ordinary running turn queues. Another writer's control
+ * replaces the composer entirely, so no external branch lives here.
  */
 export function composerSendMode(input: {
   running: boolean;
   paused: boolean;
-  externalBusy: boolean;
   goal: GoalState | null;
 }): ComposerSendMode {
   if (input.paused) return 'now';
   if (input.running) return goalLoopTakesInputNow(input.goal) ? 'now' : 'queue';
-  if (input.externalBusy) return 'queue';
   return 'send';
 }

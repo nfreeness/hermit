@@ -33,6 +33,8 @@ import type {
   ProjectInfo,
   ProjectVisibility,
   ServerMsg,
+  SessionControl,
+  SessionControlForkPlan,
   SessionSortMode,
   SessionPromptSummary,
   SessionSummary,
@@ -64,7 +66,9 @@ import { useLocale } from './i18n/LocaleProvider';
 import { errorText } from './i18n/server-errors';
 import type { ExportFormat } from './export/session-export';
 import { ApprovalCards, PlanHandoffCard } from './components/ApprovalCards';
-import { Composer, type ChatMode } from './components/Composer';
+import { Composer, type ChatMode, type ComposerGoalActions } from './components/Composer';
+import { SessionHoldDock } from './components/SessionHoldDock';
+import { QueueReadOnlyStrip } from './components/QueuePanel';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { ConfigRecoveryDialog } from './components/ConfigRecoveryDialog';
 import { UpdateReadyDialog } from './components/UpdateReadyDialog';
@@ -129,7 +133,7 @@ import {
 import { useHistoryMouseButtons } from './state/useNavigationHistory';
 import { isDialogOpen } from './components/ui/Dialog';
 import { useAppShortcut, useAppShortcuts, useSessionNumberHints, useShortcutState } from './shortcuts/useShortcut';
-import { attentionSessionIds, invisibleSessionIds, isExternalWaiting, notificationGate } from './state/attention';
+import { attentionSessionIds, invisibleSessionIds, notificationGate } from './state/attention';
 import { Sidebar, type SidebarSessionTarget } from './components/Sidebar';
 import { TerminalPanel } from './components/terminal/TerminalPanel';
 import { TerminalEngineProvider, requestTerminalTab } from './components/terminal/TerminalEngine';
@@ -265,6 +269,19 @@ import { buildSessionActivities, type TurnActivity } from './utils/activity';
 import { mergeTasks } from './utils/tasks';
 import { runningBackgroundCount } from './utils/process';
 import { sessionActivity as resolveSessionActivity } from './utils/runActivity';
+import { GoalBar } from './components/InteractionBars';
+import { applyGoalEditEvent } from './utils/goalEditing';
+import {
+  controlAutoToast,
+  controlChanged,
+  controlFailureToast,
+  controlForkPlan,
+  controlSuccessToast,
+  deriveSessionControl,
+  goalBarActivityFor,
+  pendingControlSettled,
+  type ControlAction,
+} from './utils/sessionControl';
 import { projectForPath, resolveNewChatTarget, type NewChatFallback, type NewChatTarget } from './utils/projectPaths';
 import {
   backendName,
@@ -277,6 +294,7 @@ import {
   isNativeGoalCommand,
   isNativeGoalControlCommand,
   questionCardActions,
+  supportsFeature,
 } from './utils/backend';
 import {
   offersPlanHandoff,
@@ -288,7 +306,6 @@ import {
 } from './utils/planHandoff';
 import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
-import { BackgroundSessionDock } from './components/BackgroundSessionDock';
 import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
 import { isOpenQuestion } from './utils/questions';
 import { useSocket } from './ws';
@@ -911,6 +928,18 @@ const chatNavigationKey = (state: ChatNavigationState): string => state.sessionI
 type SendChatOptions = { preserveInput?: boolean; command?: boolean; afterPlanExit?: boolean };
 
 /**
+ * A local stop/release request waiting for the server's next control value.
+ * The revision/token snapshot is what distinguishes a real server transition
+ * from the same control echoed back.
+ */
+interface PendingControlEntry {
+  action: ControlAction;
+  control: SessionControl;
+}
+
+const CONTROL_ACTION_TIMEOUT_MS = 35_000;
+
+/**
  * The context rewrite is matched by exact command name, not by a leading `/`:
  * a pasted absolute path is not a command, and other commands may accept
  * images. `/compact <instructions>` is still the same command.
@@ -1005,6 +1034,10 @@ export default function App() {
    * value) makes a fill land even when it repeats the text already there.
    */
   const [composerTextRequest, setComposerTextRequest] = useState(0);
+  /** Goal edit state lives here so a control dock swap preserves the draft marker. */
+  const [goalEditing, setGoalEditing] = useState(false);
+  /** The editor actions the page-level goal bar calls while the composer is mounted. */
+  const composerGoalActionsRef = useRef<ComposerGoalActions | null>(null);
   const [images, setImages] = useState<ImageRef[]>(initialDraft.current.images);
   /**
    * Whether the composer holds input this window actually produced. Loading a
@@ -1401,6 +1434,14 @@ export default function App() {
     return toastSeq.current;
   }, []);
   const [confirm, setConfirm] = useState<ConfirmState>(null);
+  /** Local background action requests, keyed by sessionId; never persisted. */
+  const [pendingControl, setPendingControl] = useState<Record<string, PendingControlEntry>>({});
+  const pendingControlRef = useRef<Record<string, PendingControlEntry>>({});
+  const controlTimersRef = useRef(new Map<string, number>());
+  const controlPrevRef = useRef<{ sessionId: string | null; control: SessionControl | null }>({
+    sessionId: null,
+    control: null,
+  });
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false);
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | null>(null);
@@ -1669,6 +1710,7 @@ export default function App() {
     updateSessionLocal,
     patchSessionLocal,
     applyServerActivity,
+    applyServerControl,
     removeSessionLocal,
     applyServerPreferences,
     applyOptimisticPreferences,
@@ -3522,6 +3564,12 @@ export default function App() {
   }, [missingAgents]);
 
   const goal: GoalState | null = goalForSession(runsState, focusSessionId);
+  useEffect(() => {
+    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'session-change' }).editing);
+  }, [activeSessionId]);
+  useEffect(() => {
+    if (!goal?.active) setGoalEditing((current) => applyGoalEditEvent(current, { type: 'goal-inactive' }).editing);
+  }, [goal?.active]);
 
   // Between promotion and the first transcript read there is no summary yet.
   // Show what the user just wrote instead of a generic "会话" header. A
@@ -3753,6 +3801,7 @@ export default function App() {
   // the runtime it will start on, including while a promoted session's summary
   // has not arrived yet.
   const composerBackend: AgentBackend = capabilitiesBackend;
+  const canGoal = supportsFeature(backends, composerBackend, 'goal');
 
   // A draft's explicit pick must stay valid for its runtime. Switching the
   // draft backend, restoring a persisted pick, or another window's library
@@ -4310,37 +4359,19 @@ export default function App() {
   // the tasks the CLI keeps alive remain.
   const paused = Boolean(viewRun && !viewRun.ended && viewRun.paused);
   const working = running && !paused;
-  // `running` on the summary also covers sessions owned by a terminal CLI,
-  // a desktop app or another Hermit; only Hermit runs have a live run state.
-  // External turns accept messages through the queue.
-  const backgroundOwned = Boolean(activeSessionId && sessionSummary?.backgroundOwned);
-  const externalRunningSource = sessionSummary?.runningSource;
-  // Any writer that is not Hermit itself. The server names it whenever the
-  // summary is `running` or `held` (at worst `external`), so these two flags
-  // only ever read the summary's own booleans: `busy` is generating, `held`
-  // is the whole open turn, waiting on the reader included.
-  const externalOwner = externalRunningSource === 'hermit' ? undefined : externalRunningSource;
-  const externalBusy = Boolean(activeSessionId && !running && externalOwner && sessionSummary?.running);
-  // The turn is still open — being worked on, or a CLI blocked on a permission
-  // or question prompt. The transcript fold follows this: `working` already
-  // excludes a run paused on background tasks (its reply is done, the wake-up
-  // turn is a new one), and `held` covers the CLI waiting on the reader.
-  const externalHeld = Boolean(
-    activeSessionId && !running && externalOwner && (sessionSummary?.held ?? sessionSummary?.running),
-  );
+  // Every occupancy decision reads the server's single live `control` value;
+  // a local Hermit run always wins (the server clears `control` for it).
+  const controlState = deriveSessionControl(sessionSummary, running);
+  const { control: sessionControl, controlled, externalBusy, externalHeld, externalWaiting } = controlState;
   const goalActivity = resolveSessionActivity({
     hasRun: running,
     paused,
-    external: externalOwner ? { running: sessionSummary?.running === true, held: sessionSummary?.held === true } : null,
+    external: controlled ? { held: true } : null,
   });
   // The bar describes the goal, not whatever run occupies the session: a goal
-  // the runtime paused stays paused while an ordinary turn runs, and only
-  // another writer's ownership outranks that.
-  const goalBarActivity = goal?.paused && goalActivity !== 'external' ? 'idle' : goalActivity;
-  // Held, but not generating: an interactive CLI is blocked on the reader.
-  // The turn stays live (and its fold must not close), yet "运行中" would be
-  // wrong and the pending question cannot be answered here.
-  const externalWaiting = Boolean(!running && sessionSummary && isExternalWaiting(sessionSummary));
+  // the runtime paused stays paused while an ordinary turn runs, and any
+  // control makes it read-only with the control phase supplying the title.
+  const goalBarActivity = goalBarActivityFor(goal, goalActivity, controlled);
   // The one question the external CLI is blocked on. Only the last question
   // counts: an older unanswered call (interrupted before its result landed)
   // must not borrow the current wait. TurnView further limits it to the live
@@ -4374,26 +4405,118 @@ export default function App() {
     for (const turn of turnsById.values()) if (turn.aborted) ids.add(turn.id);
     return ids;
   }, [turnsById]);
-  // `sdk-ts` only says the Agent SDK started the writer; Hermit is one such
-  // app among many, so anything we cannot name stays a generic external session.
-  const externalLabel =
-    externalRunningSource === 'desktop'
-      ? t`Claude Desktop 正在运行`
-      : externalRunningSource === 'terminal'
-        ? t`终端正在运行`
-        : t`外部会话正在运行`;
-  // Shown as a note under the step, so the step itself keeps the room.
-  const externalSourceName =
-    externalRunningSource === 'desktop'
-      ? 'Claude Desktop'
-      : externalRunningSource === 'terminal'
-        ? t`外部终端`
-        : t`外部会话`;
+  // Shown as a note under the step, so the step itself keeps the room. Every
+  // external writer is named the same way now that `control` is the one source.
+  const externalSourceName = t`外部会话`;
   // A run that has not produced an assistant row yet has no turn to render,
   // so the transcript would show nothing while the model is thinking. Give
   // that gap its own status line; once rows arrive the turn owns it.
   const lastRenderedEntry = renderEntries[renderEntries.length - 1];
   const showRunningIndicator = (running || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
+
+  const pendingControlEntry = activeSessionId ? pendingControl[activeSessionId] : undefined;
+
+  const clearPendingControl = useCallback((sessionId: string) => {
+    const timer = controlTimersRef.current.get(sessionId);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      controlTimersRef.current.delete(sessionId);
+    }
+    if (!pendingControlRef.current[sessionId]) return;
+    const next = { ...pendingControlRef.current };
+    delete next[sessionId];
+    pendingControlRef.current = next;
+    setPendingControl(next);
+  }, []);
+
+  const setPendingControlEntry = useCallback((sessionId: string, entry: PendingControlEntry | null) => {
+    const next = { ...pendingControlRef.current };
+    if (entry) next[sessionId] = entry;
+    else delete next[sessionId];
+    pendingControlRef.current = next;
+    setPendingControl(next);
+  }, []);
+
+  // A pending stop/release ends only when the server publishes a different
+  // control (new revision or fork token); no local guesswork.
+  useEffect(() => {
+    const previous = controlPrevRef.current;
+    if (previous.sessionId !== activeSessionId) {
+      controlPrevRef.current = { sessionId: activeSessionId, control: sessionControl };
+      const pending = activeSessionId ? pendingControlRef.current[activeSessionId] : undefined;
+      if (activeSessionId && pending && pendingControlSettled(pending.control, sessionControl)) {
+        clearPendingControl(activeSessionId);
+        setToast(controlSuccessToast(pending.action));
+      }
+      return;
+    }
+    if (!controlChanged(previous.control, sessionControl)) return;
+    controlPrevRef.current = { sessionId: activeSessionId, control: sessionControl };
+    if (!activeSessionId) return;
+    const pending = pendingControlRef.current[activeSessionId];
+    if (pending) {
+      clearPendingControl(activeSessionId);
+      setToast(controlSuccessToast(pending.action));
+      return;
+    }
+    const auto = controlAutoToast(previous.control, sessionControl);
+    if (auto) setToast(auto);
+  }, [activeSessionId, sessionControl, clearPendingControl, setToast]);
+
+  useEffect(
+    () => () => {
+      for (const timer of controlTimersRef.current.values()) window.clearTimeout(timer);
+      controlTimersRef.current.clear();
+    },
+    [],
+  );
+
+  const runControlAction = useCallback(
+    async (action: ControlAction) => {
+      const sessionId = activeSessionRef.current;
+      if (!sessionId) return;
+      if (pendingControlRef.current[sessionId]) return;
+      const summary = findSession(sessionId) ?? sessionDetailRef.current?.summary;
+      const control = summary?.control;
+      if (!control || control.holder !== 'background' || control.action !== action) return;
+      setPendingControlEntry(sessionId, { action, control });
+      const timer = window.setTimeout(() => {
+        controlTimersRef.current.delete(sessionId);
+        clearPendingControl(sessionId);
+        setToast(controlFailureToast());
+        void refreshList();
+        void refreshDetail(sessionId, true);
+      }, CONTROL_ACTION_TIMEOUT_MS);
+      controlTimersRef.current.set(sessionId, timer);
+      try {
+        const result = await api.controlSession(sessionId, action, control.revision);
+        applyServerControl(sessionId, result.control);
+        void refreshList();
+        void refreshDetail(sessionId, true);
+      } catch (error) {
+        clearPendingControl(sessionId);
+        const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : null;
+        setToast(
+          error instanceof ApiError
+            ? errorText(code, error.message)
+            : error instanceof Error
+              ? error.message
+              : controlFailureToast(),
+        );
+        void refreshList();
+        void refreshDetail(sessionId, true);
+      }
+    },
+    [
+      applyServerControl,
+      clearPendingControl,
+      findSession,
+      refreshDetail,
+      refreshList,
+      setPendingControlEntry,
+      setToast,
+    ],
+  );
 
   const [virtualViewport, setVirtualViewport] = useState({ top: 0, height: 0 });
   const [virtualTick, setVirtualTick] = useState(0);
@@ -7663,11 +7786,21 @@ export default function App() {
   }, []);
 
   const runFork = useCallback(
-    async (sessionId: string, options: { title?: string; upToMessageId?: string; toast?: string } = {}) => {
+    async (
+      sessionId: string,
+      options: {
+        title?: string;
+        upToMessageId?: string;
+        toast?: string;
+        safe?: { controlRevision: string; forkToken: string };
+        refreshOnConflict?: boolean;
+      } = {},
+    ) => {
       try {
         const result = await api.forkSession(sessionId, {
           ...(options.title ? { title: options.title } : {}),
           ...(options.upToMessageId ? { upToMessageId: options.upToMessageId } : {}),
+          ...(options.safe ? { mode: 'safe' as const, expected: options.safe } : {}),
         });
         await refreshList();
         // Switching to the fork clears the composer, and the draft write is
@@ -7691,6 +7824,14 @@ export default function App() {
         );
       } catch (error) {
         const code = error instanceof ApiError && typeof error.body?.code === 'string' ? error.body.code : '';
+        if (options.refreshOnConflict && (code === 'session_fork_changed' || code === 'session_fork_unavailable')) {
+          // The plan or token drifted: refresh so the dock shows the current
+          // state, and leave the retry to the reader.
+          void refreshList();
+          void refreshDetail(sessionId, true);
+          setToast(errorText(code, error instanceof Error ? error.message : t`分叉会话失败`));
+          return;
+        }
         const actions = promptRepairActions(code, sessionId);
         setToast({
           message: error instanceof Error ? error.message : t`分叉会话失败`,
@@ -7698,10 +7839,16 @@ export default function App() {
         });
       }
     },
-    [promptRepairActions, refreshList, persistComposerDraft],
+    [promptRepairActions, refreshList, refreshDetail, persistComposerDraft],
   );
 
-  const forkSession = (session: SessionSummary, title?: string) => runFork(session.id, title ? { title } : {});
+  const forkSession = (session: SessionSummary, title?: string) => {
+    if (session.control) {
+      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      return Promise.resolve();
+    }
+    return runFork(session.id, title ? { title } : {});
+  };
 
   /**
    * Fork right after one AI reply; the server moves the cut to the turn end.
@@ -7725,6 +7872,21 @@ export default function App() {
     if (!id) return;
     const session = findSession(id) ?? sessionDetailRef.current?.summary;
     if (session) void forkSession(session, title);
+  };
+
+  /** Safe fork from the control dock: sends the shown plan token, never retries. */
+  const runSafeFork = async (shownFork?: SessionControlForkPlan) => {
+    const sessionId = activeSessionRef.current;
+    if (!sessionId) return;
+    const summary = findSession(sessionId) ?? sessionDetailRef.current?.summary;
+    const control = summary?.control;
+    const fork = shownFork ?? (control ? controlForkPlan(control) : null);
+    if (!control || !fork) return;
+    notify(t`正在打开分叉会话…`);
+    await runFork(sessionId, {
+      safe: { controlRevision: control.revision, forkToken: fork.token },
+      refreshOnConflict: true,
+    });
   };
 
   const confirmDeleteSession = async () => {
@@ -7810,8 +7972,12 @@ export default function App() {
       setToast(t`先打开一个会话`);
       return;
     }
+    if (controlled) {
+      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      return;
+    }
     const current = activeRunForSession(runsState, activeSessionId);
-    if ((current && !current.ended) || externalBusy) {
+    if (current && !current.ended) {
       const projectPath = activeProjectRef.current;
       const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
       const model = selectedModel ?? undefined;
@@ -7855,8 +8021,12 @@ export default function App() {
       setToast(t`先选择一个项目`);
       return;
     }
+    if (controlled) {
+      setToast(errorText('session_controlled', t`会话正在被占用，暂时不能在这里继续。`));
+      return;
+    }
     const current = activeRunForSession(runsState, sessionId);
-    if ((current && !current.ended) || externalBusy) {
+    if (current && !current.ended) {
       const effectiveMode: PermissionMode = chatMode === 'plan' ? 'plan' : permissionMode;
       const model = selectedModel ?? undefined;
       const clientId = uid();
@@ -9388,7 +9558,7 @@ export default function App() {
     backend: composerBackend,
     chatMode,
     sessionId: activeSessionId,
-    busy: running || externalBusy || externalHeld || Boolean(pendingQuestions) || pendingApprovalCards,
+    busy: running || controlled || Boolean(pendingQuestions) || pendingApprovalCards,
     text: planHandoffTextOfSession,
   });
   const planHandoffId =
@@ -9717,7 +9887,7 @@ export default function App() {
                       timeline,
                       foldedReplies: displayPreferences.foldedReplies,
                       active: isLiveTurn,
-                      streaming: working && !externalOwner,
+                      streaming: working,
                       activeSource: externalHeld ? externalSourceName : undefined,
                       externalWaiting,
                       externalBusy,
@@ -9737,7 +9907,7 @@ export default function App() {
                       onOpenActivity: openActivity,
                       sessionId: activeSessionId,
                       forkCut: forkCutFor(backends, capabilitiesBackend),
-                      onFork: forkFromMessage,
+                      onFork: controlled ? undefined : forkFromMessage,
                       onManualToggle: detachFromBottom,
                       onViewportWrite: acknowledgeViewport,
                       onPreviewImage: previewImages,
@@ -9854,95 +10024,109 @@ export default function App() {
               </div>
             )}
 
-            {backgroundOwned ? (
-              <BackgroundSessionDock
-                onFork={() => {
-                  if (sessionSummary) return forkSession(sessionSummary);
-                }}
-              />
-            ) : pendingQuestions ? (
-              <QuestionWizard
-                questions={pendingQuestions}
-                canChat={questionActions.chat}
-                onAnswer={answerQuestion}
-                onReject={rejectQuestion}
-              />
-            ) : (
-              <Composer
-                focusRequest={composerFocusRequest}
-                value={inputRef.current}
-                onChange={changeInput}
-                textRequest={composerTextRequest}
-                images={images}
-                onImagesChange={changeImages}
-                onSend={() => {
-                  if (externalBusy) interject('queue', { forceQueue: true });
-                  else sendChat(inputRef.current);
-                }}
-                onStop={stopRun}
-                onInterject={(mode) => interject(mode, { forceQueue: externalBusy })}
-                running={working}
-                paused={paused}
-                goalActivity={goalBarActivity}
-                disabled={!cwd || !socket.connected || !projects.length}
-                externalBusy={externalBusy}
-                externalBusyLabel={externalLabel}
-                chatMode={chatMode}
-                onTogglePlan={togglePlan}
-                permissionMode={permissionMode}
-                onPermissionModeChange={changePermissionMode}
-                context={context}
-                onCompact={runCompact}
-                models={models}
-                modelsLoading={capabilitiesLoading}
-                selectedModel={selectedModel}
-                effectiveModel={effectiveModel}
-                onModelChange={(model) => void changeModel(model)}
-                prompt={selectedSystemPrompt}
-                promptUnrecorded={promptUnrecorded}
-                modelsError={capabilitiesError}
-                backend={composerBackend}
-                backends={backends}
-                draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
-                onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
-                pinnedBackends={preferences?.pinnedBackends ?? []}
-                onTogglePinnedBackend={togglePinnedBackend}
-                created={Boolean(activeSessionId || draftRunId)}
-                prompts={systemPrompts?.prompts ?? []}
-                promptLocked={Boolean(activeSessionId || draftRunId)}
-                onPromptChange={changeSystemPrompt}
-                onManagePrompts={openPromptsSettings}
-                selectedEffort={selectedEffort}
-                onEffortChange={(effort) => void changeEffort(effort)}
-                onRefreshModels={refreshModels}
-                refreshingModels={refreshingModels}
-                commands={commands}
-                skills={skills}
-                goal={goal}
-                onExitPlan={exitPlan}
-                onContinueGoal={() =>
-                  // Claude has no native resume command: nudge the loop with an
-                  // ordinary message. Its own key keeps UI labels (queue
-                  // continue, tooltips) from changing what gets sent.
-                  goalControlFor(backends, capabilitiesBackend) === 'native'
-                    ? continueNativeGoal()
-                    : sendChat(t`继续完成当前目标`)
-                }
-                onClearGoal={() => setConfirm({ kind: 'clear-goal' })}
-                onStopGoal={stopRun}
-                onToast={notify}
-                placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
-                cwd={cwd}
-                currentSessionId={activeSessionId}
-                queue={queue}
-                onEditQueue={editQueueItem}
-                onRemoveQueue={removeQueueItem}
-                onSendQueueNow={sendQueueNow}
-                onResumeQueue={resumeQueue}
-                onPreviewImage={previewImages}
-                draft={draftMode}
-              />
-            )}
+            <div className={`composer${draftMode ? ' composer-draft' : ''}`}>
+              {goal?.active && canGoal && (
+                <GoalBar
+                  goal={goal}
+                  activity={goalBarActivity}
+                  editing={goalEditing}
+                  control={sessionControl}
+                  onStop={stopRun}
+                  onContinue={() =>
+                    // Claude has no native resume command: nudge the loop with an
+                    // ordinary message. Its own key keeps UI labels (queue
+                    // continue, tooltips) from changing what gets sent.
+                    goalControlFor(backends, capabilitiesBackend) === 'native'
+                      ? continueNativeGoal()
+                      : sendChat(t`继续完成当前目标`)
+                  }
+                  onClear={() => setConfirm({ kind: 'clear-goal' })}
+                  onEdit={() => {
+                    if (goal) composerGoalActionsRef.current?.startGoal(goal.condition);
+                  }}
+                  onCancelEdit={() => composerGoalActionsRef.current?.cancelGoalEdit()}
+                />
+              )}
+              {controlled && <QueueReadOnlyStrip queue={queue} />}
+              {sessionControl ? (
+                <SessionHoldDock
+                  control={sessionControl}
+                  pending={pendingControlEntry?.action ?? null}
+                  onStop={() => void runControlAction('stop')}
+                  onRelease={() => void runControlAction('release')}
+                  onFork={runSafeFork}
+                />
+              ) : pendingQuestions ? (
+                <QuestionWizard
+                  questions={pendingQuestions}
+                  canChat={questionActions.chat}
+                  onAnswer={answerQuestion}
+                  onReject={rejectQuestion}
+                />
+              ) : (
+                <Composer
+                  focusRequest={composerFocusRequest}
+                  value={inputRef.current}
+                  onChange={changeInput}
+                  textRequest={composerTextRequest}
+                  images={images}
+                  onImagesChange={changeImages}
+                  onSend={() => sendChat(inputRef.current)}
+                  onStop={stopRun}
+                  onInterject={(mode) => interject(mode)}
+                  running={working}
+                  paused={paused}
+                  disabled={!cwd || !socket.connected || !projects.length}
+                  chatMode={chatMode}
+                  onTogglePlan={togglePlan}
+                  permissionMode={permissionMode}
+                  onPermissionModeChange={changePermissionMode}
+                  context={context}
+                  onCompact={runCompact}
+                  models={models}
+                  modelsLoading={capabilitiesLoading}
+                  selectedModel={selectedModel}
+                  effectiveModel={effectiveModel}
+                  onModelChange={(model) => void changeModel(model)}
+                  prompt={selectedSystemPrompt}
+                  promptUnrecorded={promptUnrecorded}
+                  modelsError={capabilitiesError}
+                  backend={composerBackend}
+                  backends={backends}
+                  draftBackend={!activeSessionId && !draftRunId ? draftBackend : null}
+                  onSelectBackend={!activeSessionId && !draftRunId ? changeDraftBackend : undefined}
+                  pinnedBackends={preferences?.pinnedBackends ?? []}
+                  onTogglePinnedBackend={togglePinnedBackend}
+                  created={Boolean(activeSessionId || draftRunId)}
+                  prompts={systemPrompts?.prompts ?? []}
+                  promptLocked={Boolean(activeSessionId || draftRunId)}
+                  onPromptChange={changeSystemPrompt}
+                  onManagePrompts={openPromptsSettings}
+                  selectedEffort={selectedEffort}
+                  onEffortChange={(effort) => void changeEffort(effort)}
+                  onRefreshModels={refreshModels}
+                  refreshingModels={refreshingModels}
+                  commands={commands}
+                  skills={skills}
+                  goal={goal}
+                  goalEditing={goalEditing}
+                  onGoalEditingChange={setGoalEditing}
+                  goalActionsRef={composerGoalActionsRef}
+                  onExitPlan={exitPlan}
+                  onToast={notify}
+                  placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
+                  cwd={cwd}
+                  currentSessionId={activeSessionId}
+                  queue={queue}
+                  onEditQueue={editQueueItem}
+                  onRemoveQueue={removeQueueItem}
+                  onSendQueueNow={sendQueueNow}
+                  onResumeQueue={resumeQueue}
+                  onPreviewImage={previewImages}
+                  draft={draftMode}
+                />
+              )}
+            </div>
           </div>
 
           <BootSplash active={loading && cacheChecked} building={indexBuilding} />

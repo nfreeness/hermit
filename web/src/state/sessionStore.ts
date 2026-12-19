@@ -1,4 +1,4 @@
-import type { ProjectInfo, SessionActivity, SessionSummary } from '@hermit/protocol';
+import type { ProjectInfo, SessionActivity, SessionControl, SessionSummary } from '@hermit/protocol';
 import {
   EntityTable,
   SelectorCache,
@@ -298,6 +298,27 @@ export class SessionListStore {
       activity === null
         ? this.table.upsert((({ activity: _removed, ...rest }) => rest)(current))
         : this.table.upsert({ ...current, activity });
+    this.emitStructureIfChanged(version, orderVersion);
+    return changed;
+  }
+
+  /**
+   * Apply a server-published control value to one row copy-on-write. This is
+   * server state rather than a local overlay: a stale optimistic patch must
+   * never outlive the next list snapshot, and `control` is not a structure
+   * field, so only entity subscribers re-render.
+   */
+  applyServerControl(sessionId: string, control: SessionControl | null): boolean {
+    if (this.disposed) return false;
+    const current = this.table.get(sessionId);
+    if (!current) return false;
+    if (control === null ? current.control === undefined : sameValue(current.control, control)) return false;
+    const version = this.structureVersion;
+    const orderVersion = this.table.getOrderVersion();
+    const changed =
+      control === null
+        ? this.table.upsert((({ control: _removed, ...rest }) => rest)(current))
+        : this.table.upsert({ ...current, control });
     this.emitStructureIfChanged(version, orderVersion);
     return changed;
   }

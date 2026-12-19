@@ -16,11 +16,7 @@ import type {
   SlashCommandInfo,
   SystemPromptInfo,
 } from '@hermit/protocol';
-import {
-  MAX_SESSION_REFERENCES,
-  parseSessionReferences,
-  sessionReferencePlainText,
-} from '@hermit/protocol/session-reference';
+import { MAX_SESSION_REFERENCES, parseSessionReferences } from '@hermit/protocol/session-reference';
 import { matchTextQuery, parsePathListing } from '@hermit/protocol/search';
 import { api, imageUrl } from '../api';
 import { ComposerEditor, type ComposerEditorHandle } from './ui/ComposerEditor';
@@ -31,7 +27,6 @@ import { useCommandCatalog } from '../state/commandCatalog';
 import { useSessionStructureVersion } from '../state/clientStoreHooks';
 import { useClientStores } from '../state/clientStoreContext';
 import { ContextRing } from './ContextRing';
-import { GoalBar } from './InteractionBars';
 import { ModelSelector } from './ModelSelector';
 import { PaletteRow } from './ui/PaletteRow';
 import { SlashPalette } from './SlashPalette';
@@ -45,16 +40,15 @@ import { classifyDroppedFiles, directoriesIn } from '../utils/droppedFiles';
 import { desktopPathForFile } from '../desktop';
 import { supportsFeature } from '../utils/backend';
 import { filterPermissionOptions } from '../utils/permissionModes';
-import type { RunActivity } from '../utils/runActivity';
 import { applyGoalEditEvent, planGoalStart, type GoalStartMessage } from '../utils/goalEditing';
 import { composerSendMode } from '../utils/sendMode';
+import { QueuePanel } from './QueuePanel';
 import {
   ArrowUpIcon,
   CheckIcon,
   ChevronRight,
   ClipboardListIcon,
   CodeXmlIcon,
-  CornerDownLeftIcon,
   FileSearchIcon,
   FileIcon,
   FolderIcon,
@@ -63,7 +57,6 @@ import {
   LockIcon,
   MessageIcon,
   PaperclipIcon,
-  PencilIcon,
   PlusIcon,
   ShieldExclamationPointIcon,
   SparkIcon,
@@ -128,6 +121,11 @@ i18n.on('change', () => {
   PERMISSION_OPTIONS = buildPermissionOptions();
 });
 
+export interface ComposerGoalActions {
+  startGoal: (condition?: string) => void;
+  cancelGoalEdit: () => void;
+}
+
 interface Props {
   value: string;
   onChange: (value: string) => void;
@@ -149,13 +147,7 @@ interface Props {
    * Sending a message opens a new turn inside it, like the CLI's prompt.
    */
   paused?: boolean;
-  /** What the goal bar should say: generating, waiting on tasks, idle, or external. */
-  goalActivity: RunActivity;
   disabled?: boolean;
-  /** The session is held by a terminal CLI, a desktop app or another Hermit. */
-  externalBusy?: boolean;
-  /** Who holds it; shown in the placeholder. */
-  externalBusyLabel?: string;
   chatMode: ChatMode;
   onTogglePlan: () => void;
   permissionMode: PermissionMode;
@@ -203,10 +195,12 @@ interface Props {
   /** Skills the current runtime + cwd can invoke; listed beside commands. */
   skills?: SkillRef[];
   goal: GoalState | null;
+  /** Editing state lives beside the goal bar in the page so it survives a control dock swap. */
+  goalEditing: boolean;
+  onGoalEditingChange: (editing: boolean) => void;
+  /** Page-level goal bar writes into this composer through these actions. */
+  goalActionsRef?: { current: ComposerGoalActions | null };
   onExitPlan: () => void;
-  onContinueGoal: () => void;
-  onClearGoal: () => void;
-  onStopGoal: () => void;
   onToast: (message: string) => void;
   placeholder: string;
   cwd: string | null;
@@ -218,7 +212,6 @@ interface Props {
   onSendQueueNow: (itemId?: string) => void;
   onResumeQueue: () => void;
   onPreviewImage: (sources: string[], index: number, name?: string) => void;
-  compact?: boolean;
   /** New-chat layout: taller card in the draft column. */
   draft?: boolean;
   /** Bumped by the ⌘L shortcut to put the caret back in the textarea. */
@@ -236,10 +229,7 @@ export function Composer({
   onInterject,
   running,
   paused = false,
-  goalActivity,
   disabled,
-  externalBusy,
-  externalBusyLabel,
   chatMode,
   onTogglePlan,
   permissionMode,
@@ -272,10 +262,10 @@ export function Composer({
   commands,
   skills = [],
   goal,
+  goalEditing,
+  onGoalEditingChange,
+  goalActionsRef,
   onExitPlan,
-  onContinueGoal,
-  onClearGoal,
-  onStopGoal,
   onToast,
   placeholder,
   cwd,
@@ -286,7 +276,6 @@ export function Composer({
   onSendQueueNow,
   onResumeQueue,
   onPreviewImage,
-  compact,
   draft = false,
   focusRequest = 0,
 }: Props) {
@@ -294,14 +283,7 @@ export function Composer({
   // and the send button in step with typing without lifting every keystroke to
   // the page, which would re-render the whole workbench.
   const [text, setText] = useState(value);
-  const [goalEditing, setGoalEditing] = useState(false);
   const [editorTextRequest, setEditorTextRequest] = useState(0);
-  useEffect(() => {
-    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'session-change' }).editing);
-  }, [currentSessionId]);
-  useEffect(() => {
-    if (!goal?.active) setGoalEditing((current) => applyGoalEditEvent(current, { type: 'goal-inactive' }).editing);
-  }, [goal?.active]);
   // Only a new request makes `value` authoritative. The page passes its copy
   // of the text on every render, and a render that started before a keystroke
   // can carry an older string; trusting `value` itself would erase that key.
@@ -324,7 +306,7 @@ export function Composer({
   };
   const changeText = (next: string) => {
     setText(next);
-    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'input', text: next }).editing);
+    onGoalEditingChange(applyGoalEditEvent(goalEditing, { type: 'input', text: next }).editing);
     onChange(next);
   };
   const editorRef = useRef<ComposerEditorHandle | null>(null);
@@ -343,8 +325,6 @@ export function Composer({
   const [uploading, setUploading] = useState(0);
   const [dragOver, setDragOver] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
-  const [expandedQueue, setExpandedQueue] = useState(false);
-  const [editing, setEditing] = useState<{ id: string; text: string } | null>(null);
   // The `@` panel is driven by the editor's caret, not by scanning the whole
   // draft: only the text right before the caret can open it.
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
@@ -352,7 +332,6 @@ export function Composer({
   const [mentionFiles, setMentionFiles] = useState<FileSearchItem[]>([]);
   const [mentionLoading, setMentionLoading] = useState(false);
   const mentionSeq = useRef(0);
-  const editRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     setMentionIndex(0);
@@ -391,15 +370,6 @@ export function Composer({
       document.removeEventListener('keydown', onKey);
     };
   }, [permissionOpen]);
-
-  useEffect(() => {
-    if (!editing) return;
-    const timer = window.setTimeout(() => {
-      editRef.current?.focus();
-      editRef.current?.select();
-    }, 20);
-    return () => window.clearTimeout(timer);
-  }, [editing?.id]);
 
   const slashQuery = useMemo(() => {
     const match = /^\/([^\s]*)$/.exec(text);
@@ -552,16 +522,26 @@ export function Composer({
     // live goal edit writes `/goal <condition>` into the same composer.
     writeGoal(plan.rest);
     if (plan.editing) {
-      setGoalEditing(applyGoalEditEvent(goalEditing, { type: 'edit-condition' }).editing);
+      onGoalEditingChange(applyGoalEditEvent(goalEditing, { type: 'edit-condition' }).editing);
     }
   };
 
   /** Leave goal editing without sending: drop the goal edit draft, keep the goal. */
   const cancelGoalEdit = () => {
     const effect = applyGoalEditEvent(goalEditing, { type: 'cancel' });
-    setGoalEditing(effect.editing);
+    onGoalEditingChange(effect.editing);
     if (effect.fill !== undefined) replaceText(effect.fill);
   };
+
+  // The goal bar now lives in the page above this dock, so its edit/cancel
+  // clicks reach the composer's editor through this action handle.
+  useEffect(() => {
+    if (!goalActionsRef) return;
+    goalActionsRef.current = { startGoal, cancelGoalEdit };
+    return () => {
+      goalActionsRef.current = null;
+    };
+  });
 
   const dismissMention = () => {
     setMentionQuery(null);
@@ -660,9 +640,8 @@ export function Composer({
   const canGoal = supportsFeature(backends, backend, 'goal');
   const hasContent = text.trim().length > 0 || images.length > 0;
   const canSend = !disabled && uploading === 0 && hasContent;
-  const sendMode = composerSendMode({ running, paused, externalBusy: Boolean(externalBusy), goal });
+  const sendMode = composerSendMode({ running, paused, goal });
   const sendNowInLoop = running && sendMode === 'now';
-  const inputPlaceholder = externalBusy ? t`${externalBusyLabel ?? t`终端正在运行`}，发送将排队…` : placeholder;
 
   const uploadFiles = async (files: File[]) => {
     const candidates = files.filter((file) => file.type.startsWith('image/'));
@@ -698,20 +677,15 @@ export function Composer({
 
   const submit = (mode: 'now' | 'queue' = 'queue') => {
     if (!canSend) return;
-    setGoalEditing((current) => applyGoalEditEvent(current, { type: 'submit' }).editing);
+    onGoalEditingChange(applyGoalEditEvent(goalEditing, { type: 'submit' }).editing);
     // A paused run's turn is already over, so there is nothing to queue
     // behind: the message opens the next turn inside the live process, and
     // the background tasks keep running (the CLI's own prompt behavior).
     if (paused) onInterject('now');
     else if (running && (mode === 'now' || sendMode === 'now')) onInterject('now');
     else if (running) onInterject('queue');
-    else if (externalBusy) onInterject('queue');
     else onSend();
   };
-
-  const queueItems = queue?.items ?? [];
-  const shownQueue = expandedQueue ? queueItems : queueItems.slice(0, 3);
-  const hiddenQueue = queueItems.length - shownQueue.length;
 
   /**
    * Keys the editor must not see while a palette is open, and the desktop
@@ -814,606 +788,496 @@ export function Composer({
   };
 
   return (
-    <div className={`composer ${compact ? 'composer-compact' : ''} ${draft ? 'composer-draft' : ''}`}>
-      {/* The native goal is cleared once it is met, failed or cleared, so the
-          bar only exists while the goal is still set. */}
-      {goal?.active && canGoal && (
-        <GoalBar
-          goal={goal}
-          activity={goalActivity}
-          editing={goalEditing}
-          onStop={onStopGoal}
-          onContinue={onContinueGoal}
-          onClear={onClearGoal}
-          onEdit={() => startGoal(goal.condition)}
-          onCancelEdit={cancelGoalEdit}
+    <div
+      ref={boxRef}
+      className={`composer-box ${dragOver ? 'drag-over' : ''}`}
+      onDragOver={(event) => {
+        const types = event.dataTransfer.types;
+        if (types.includes('Files')) {
+          event.preventDefault();
+          setDragOver(true);
+          return;
+        }
+        if (!types.includes(SESSION_DRAG_MIME)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'copy';
+        setDragOver(true);
+      }}
+      onDragLeave={() => setDragOver(false)}
+      onDrop={(event) => {
+        event.preventDefault();
+        setDragOver(false);
+        const session = readSessionDrag(event.dataTransfer);
+        if (session) {
+          acceptDroppedSession(session);
+          return;
+        }
+        acceptDroppedFiles(event.dataTransfer);
+      }}
+    >
+      <QueuePanel
+        queue={queue}
+        running={running}
+        onStop={onStop}
+        onEditQueue={onEditQueue}
+        onRemoveQueue={onRemoveQueue}
+        onSendQueueNow={onSendQueueNow}
+        onResumeQueue={onResumeQueue}
+      />
+
+      {(images.length > 0 || uploading > 0) && (
+        <div className="attachment-strip">
+          {images.map((image, index) => {
+            const sources = images.map((entry) => imageUrl(entry));
+            return (
+              <div className="image-chip" key={`${image.id}:${index}`}>
+                <button
+                  className="image-preview-btn"
+                  onClick={() => onPreviewImage(sources, index, image.name)}
+                  aria-label={image.name || t`预览图片`}
+                >
+                  <img src={imageUrl(image)} alt={image.name || t`图片 ${index + 1}`} />
+                </button>
+                <button
+                  className="image-remove"
+                  onClick={() => onImagesChange(images.filter((_, keep) => keep !== index))}
+                  aria-label={t`移除图片`}
+                >
+                  <XIcon size={11} />
+                </button>
+              </div>
+            );
+          })}
+          {uploading > 0 && (
+            <div className="image-chip uploading">
+              <span className="spinner dark" />
+            </div>
+          )}
+        </div>
+      )}
+
+      {slashMatches.length > 0 && (
+        <SlashPalette
+          entries={slashMatches}
+          activeIndex={slashIndex}
+          onPick={pickSlash}
+          onHover={hoverArmed ? setSlashIndex : undefined}
+          anchor={boxRef.current}
         />
       )}
 
-      <div
-        ref={boxRef}
-        className={`composer-box ${dragOver ? 'drag-over' : ''}`}
-        onDragOver={(event) => {
-          const types = event.dataTransfer.types;
-          if (types.includes('Files')) {
-            event.preventDefault();
-            setDragOver(true);
-            return;
-          }
-          if (!types.includes(SESSION_DRAG_MIME)) return;
-          event.preventDefault();
-          event.dataTransfer.dropEffect = 'copy';
-          setDragOver(true);
-        }}
-        onDragLeave={() => setDragOver(false)}
-        onDrop={(event) => {
-          event.preventDefault();
-          setDragOver(false);
-          const session = readSessionDrag(event.dataTransfer);
-          if (session) {
-            acceptDroppedSession(session);
-            return;
-          }
-          acceptDroppedFiles(event.dataTransfer);
-        }}
-      >
-        {queueItems.length > 0 && (
-          <div className="queue-panel">
-            <div className="queue-head">
-              <span className="queue-title">
-                <span className="queue-dot" />
-                {t`队列`} {queueItems.length}
-                {queue?.paused && <span className="queue-paused">{t`已暂停`}</span>}
-              </span>
-              <div className="queue-head-actions">
-                {queue?.paused ? (
-                  <button className="queue-text-btn" onClick={onResumeQueue}>
-                    {t`继续`}
-                  </button>
-                ) : running ? (
-                  <button className="queue-text-btn" onClick={onStop}>
-                    {t`暂停`}
-                  </button>
-                ) : null}
-              </div>
-            </div>
-            <div className="queue-list hm-scroll-reserve">
-              {shownQueue.map((item) => (
-                <div className="queue-item" key={item.id}>
-                  {editing?.id === item.id ? (
-                    <textarea
-                      ref={editRef}
-                      className="queue-edit"
-                      rows={2}
-                      value={editing.text}
-                      onChange={(event) => setEditing({ id: item.id, text: event.target.value })}
-                      onKeyDown={(event) => {
-                        if (event.key === 'Enter' && !event.shiftKey) {
-                          event.preventDefault();
-                          const text = editing.text.trim();
-                          if (text) onEditQueue(item.id, text);
-                          setEditing(null);
-                        } else if (event.key === 'Escape') {
-                          event.preventDefault();
-                          setEditing(null);
-                        }
+      {mentionOpen && (
+        <PopoverLayer
+          anchor={boxRef.current}
+          placement="top-start"
+          matchAnchorWidth
+          maxHeight={292}
+          className="mention-panel hm-scroll-auto"
+          role="listbox"
+          aria-label={t`引用`}
+        >
+          {mentionListing !== null && (
+            <nav className="mention-crumbs" aria-label={t`当前位置`}>
+              <button
+                type="button"
+                className="mention-crumb"
+                onMouseDown={(event) => {
+                  event.preventDefault();
+                  editorRef.current?.resetMention();
+                  setMentionIndex(0);
+                }}
+              >
+                {projectLabel(cwd ?? '')}
+              </button>
+              {mentionCrumbs.map((segment, index) => {
+                const segmentPath = mentionCrumbs.slice(0, index + 1).join('/');
+                const current = index === mentionCrumbs.length - 1;
+                return (
+                  <Fragment key={segmentPath}>
+                    <ChevronRight className="mention-crumb-sep" size={12} aria-hidden="true" />
+                    <button
+                      type="button"
+                      className={`mention-crumb ${current ? 'current' : ''}`}
+                      aria-current={current ? 'location' : undefined}
+                      disabled={current}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        if (!current) drillMention(segmentPath);
                       }}
-                    />
-                  ) : (
-                    <span className="queue-text">{item.text ? sessionReferencePlainText(item.text) : t`（图片）`}</span>
-                  )}
-                  <div className="queue-item-actions">
-                    {editing?.id === item.id ? (
-                      <>
-                        <button
-                          onClick={() => {
-                            const text = editing.text.trim();
-                            if (text) onEditQueue(item.id, text);
-                            setEditing(null);
-                          }}
-                        >
-                          {t`保存`}
-                        </button>
-                        <button onClick={() => setEditing(null)}>{t`取消`}</button>
-                      </>
-                    ) : (
-                      <>
-                        <Tip text={t`立即发送（打断当前轮次）`} side="top">
-                          <button onClick={() => onSendQueueNow(item.id)} aria-label={t`立即发送`}>
-                            <CornerDownLeftIcon size={13} />
-                          </button>
-                        </Tip>
-                        <Tip text={t`编辑`} side="top">
-                          <button
-                            onClick={() => setEditing({ id: item.id, text: item.text })}
-                            aria-label={t`编辑排队消息`}
-                          >
-                            <PencilIcon size={13} />
-                          </button>
-                        </Tip>
-                        <Tip text={t`删除`} side="top">
-                          <button onClick={() => onRemoveQueue(item.id)} aria-label={t`删除排队消息`}>
-                            <XIcon size={13} />
-                          </button>
-                        </Tip>
-                      </>
-                    )}
-                  </div>
-                </div>
-              ))}
+                    >
+                      {segment}
+                    </button>
+                  </Fragment>
+                );
+              })}
+            </nav>
+          )}
+          {mentionEmpty && (
+            <div className="mention-empty">
+              <div className="mention-empty-title">{t`文件和会话`}</div>
+              <div className="mention-empty-hint">{t`输入内容以搜索文件或会话`}</div>
             </div>
-            {hiddenQueue > 0 && (
-              <button className="queue-more" onClick={() => setExpandedQueue(true)}>
-                {t`显示更多（${hiddenQueue}）`}
-              </button>
-            )}
-            {expandedQueue && queueItems.length > 3 && (
-              <button className="queue-more" onClick={() => setExpandedQueue(false)}>
-                {t`收起`}
-              </button>
-            )}
-          </div>
-        )}
-
-        {(images.length > 0 || uploading > 0) && (
-          <div className="attachment-strip">
-            {images.map((image, index) => {
-              const sources = images.map((entry) => imageUrl(entry));
-              return (
-                <div className="image-chip" key={`${image.id}:${index}`}>
-                  <button
-                    className="image-preview-btn"
-                    onClick={() => onPreviewImage(sources, index, image.name)}
-                    aria-label={image.name || t`预览图片`}
-                  >
-                    <img src={imageUrl(image)} alt={image.name || t`图片 ${index + 1}`} />
-                  </button>
-                  <button
-                    className="image-remove"
-                    onClick={() => onImagesChange(images.filter((_, keep) => keep !== index))}
-                    aria-label={t`移除图片`}
-                  >
-                    <XIcon size={11} />
-                  </button>
-                </div>
-              );
-            })}
-            {uploading > 0 && (
-              <div className="image-chip uploading">
-                <span className="spinner dark" />
-              </div>
-            )}
-          </div>
-        )}
-
-        {slashMatches.length > 0 && (
-          <SlashPalette
-            entries={slashMatches}
-            activeIndex={slashIndex}
-            onPick={pickSlash}
-            onHover={hoverArmed ? setSlashIndex : undefined}
-            anchor={boxRef.current}
-          />
-        )}
-
-        {mentionOpen && (
-          <PopoverLayer
-            anchor={boxRef.current}
-            placement="top-start"
-            matchAnchorWidth
-            maxHeight={292}
-            className="mention-panel hm-scroll-auto"
-            role="listbox"
-            aria-label={t`引用`}
-          >
-            {mentionListing !== null && (
-              <nav className="mention-crumbs" aria-label={t`当前位置`}>
-                <button
-                  type="button"
-                  className="mention-crumb"
-                  onMouseDown={(event) => {
-                    event.preventDefault();
-                    editorRef.current?.resetMention();
-                    setMentionIndex(0);
-                  }}
-                >
-                  {projectLabel(cwd ?? '')}
-                </button>
-                {mentionCrumbs.map((segment, index) => {
-                  const segmentPath = mentionCrumbs.slice(0, index + 1).join('/');
-                  const current = index === mentionCrumbs.length - 1;
-                  return (
-                    <Fragment key={segmentPath}>
-                      <ChevronRight className="mention-crumb-sep" size={12} aria-hidden="true" />
-                      <button
-                        type="button"
-                        className={`mention-crumb ${current ? 'current' : ''}`}
-                        aria-current={current ? 'location' : undefined}
-                        disabled={current}
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          if (!current) drillMention(segmentPath);
-                        }}
-                      >
-                        {segment}
-                      </button>
-                    </Fragment>
-                  );
-                })}
-              </nav>
-            )}
-            {mentionEmpty && (
-              <div className="mention-empty">
-                <div className="mention-empty-title">{t`文件和会话`}</div>
-                <div className="mention-empty-hint">{t`输入内容以搜索文件或会话`}</div>
-              </div>
-            )}
-            {mentionListing === null && mentionSessions.length > 0 && (
-              <div className="menu-head">
-                <MessageIcon size={14} />
-                {mentionEmpty ? t`最近会话` : t`会话`}
-              </div>
-            )}
-            {mentionSessions.map((session, index) => (
+          )}
+          {mentionListing === null && mentionSessions.length > 0 && (
+            <div className="menu-head">
+              <MessageIcon size={14} />
+              {mentionEmpty ? t`最近会话` : t`会话`}
+            </div>
+          )}
+          {mentionSessions.map((session, index) => (
+            <PaletteRow
+              key={session.id}
+              active={index === mentionActiveIndex}
+              name={session.title}
+              detail={projectLabel(session.projectPath)}
+              onHover={
+                hoverArmed
+                  ? () => {
+                      if (index !== mentionActiveIndex) setMentionIndex(index);
+                    }
+                  : undefined
+              }
+              onPick={() => pickMention({ kind: 'session', session })}
+            />
+          ))}
+          {!mentionEmpty && (mentionFileResults.length > 0 || mentionLoading) && (
+            <div className="menu-head">
+              {t`文件与文件夹`}
+              {mentionLoading && <span className="spinner dark" />}
+            </div>
+          )}
+          {mentionFileResults.map((file, index) => {
+            const itemIndex = mentionSessions.length + index;
+            return (
               <PaletteRow
-                key={session.id}
-                active={index === mentionActiveIndex}
-                name={session.title}
-                detail={projectLabel(session.projectPath)}
+                key={file.path}
+                active={itemIndex === mentionActiveIndex}
+                icon={
+                  file.kind === 'dir' ? (
+                    <FolderIcon size={14} aria-hidden="true" />
+                  ) : (
+                    <FileIcon size={14} aria-hidden="true" />
+                  )
+                }
+                name={`${file.name}${file.kind === 'dir' ? '/' : ''}`}
+                mono
+                detail={file.dir || undefined}
+                hint={
+                  file.kind === 'dir' ? (
+                    <>
+                      {t`进入目录`}
+                      <kbd className="hm-kbd">Tab</kbd>
+                    </>
+                  ) : undefined
+                }
+                action={
+                  file.kind === 'dir' ? (
+                    <span
+                      role="button"
+                      tabIndex={-1}
+                      aria-label={t`进入目录`}
+                      className="menu-row-action"
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        event.stopPropagation();
+                        drillMention(file.path);
+                      }}
+                    >
+                      <ChevronRight size={12} aria-hidden="true" />
+                    </span>
+                  ) : undefined
+                }
                 onHover={
                   hoverArmed
                     ? () => {
-                        if (index !== mentionActiveIndex) setMentionIndex(index);
+                        if (itemIndex !== mentionActiveIndex) setMentionIndex(itemIndex);
                       }
                     : undefined
                 }
-                onPick={() => pickMention({ kind: 'session', session })}
+                onPick={() => pickMention({ kind: 'file', file })}
               />
-            ))}
-            {!mentionEmpty && (mentionFileResults.length > 0 || mentionLoading) && (
-              <div className="menu-head">
-                {t`文件与文件夹`}
-                {mentionLoading && <span className="spinner dark" />}
-              </div>
-            )}
-            {mentionFileResults.map((file, index) => {
-              const itemIndex = mentionSessions.length + index;
-              return (
-                <PaletteRow
-                  key={file.path}
-                  active={itemIndex === mentionActiveIndex}
-                  icon={
-                    file.kind === 'dir' ? (
-                      <FolderIcon size={14} aria-hidden="true" />
-                    ) : (
-                      <FileIcon size={14} aria-hidden="true" />
-                    )
-                  }
-                  name={`${file.name}${file.kind === 'dir' ? '/' : ''}`}
-                  mono
-                  detail={file.dir || undefined}
-                  hint={
-                    file.kind === 'dir' ? (
-                      <>
-                        {t`进入目录`}
-                        <kbd className="hm-kbd">Tab</kbd>
-                      </>
-                    ) : undefined
-                  }
-                  action={
-                    file.kind === 'dir' ? (
-                      <span
-                        role="button"
-                        tabIndex={-1}
-                        aria-label={t`进入目录`}
-                        className="menu-row-action"
-                        onMouseDown={(event) => {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          drillMention(file.path);
-                        }}
-                      >
-                        <ChevronRight size={12} aria-hidden="true" />
-                      </span>
-                    ) : undefined
-                  }
-                  onHover={
-                    hoverArmed
-                      ? () => {
-                          if (itemIndex !== mentionActiveIndex) setMentionIndex(itemIndex);
-                        }
-                      : undefined
-                  }
-                  onPick={() => pickMention({ kind: 'file', file })}
-                />
-              );
-            })}
-          </PopoverLayer>
-        )}
+            );
+          })}
+        </PopoverLayer>
+      )}
 
-        <div
-          className="composer-input-wrap"
-          onKeyDownCapture={handleEditorKeyDown}
-          onMouseDown={(event) => {
-            /* The wrapped placeholder can be taller than the 38px editor, so a
+      <div
+        className="composer-input-wrap"
+        onKeyDownCapture={handleEditorKeyDown}
+        onMouseDown={(event) => {
+          /* The wrapped placeholder can be taller than the 38px editor, so a
                click below the last line lands on the wrap; keep typing going. */
-            if (event.target === event.currentTarget) {
-              event.preventDefault();
-              editorRef.current?.focus();
-            }
-          }}
-          onBlur={(event) => {
-            if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
-            if (!mentionOpen) return;
-            setMentionQuery(null);
-            editorRef.current?.closeMention();
-          }}
-        >
-          <ComposerEditor
-            ref={editorRef}
-            value={text}
-            onChange={changeText}
-            textRequest={editorTextRequest}
-            onMention={(next) => setMentionQuery(next?.query ?? null)}
-            onPasteImages={acceptPastedImages}
-            ariaLabel={t`消息输入框`}
-            placeholder={
-              <span className="composer-placeholder" aria-hidden="true">
-                {inputPlaceholder}
-              </span>
-            }
-            disabled={disabled}
-            focusRequest={focusRequest}
-            commandCatalog={commandEntries}
-          />
-        </div>
+          if (event.target === event.currentTarget) {
+            event.preventDefault();
+            editorRef.current?.focus();
+          }
+        }}
+        onBlur={(event) => {
+          if (event.currentTarget.contains(event.relatedTarget as Node | null)) return;
+          if (!mentionOpen) return;
+          setMentionQuery(null);
+          editorRef.current?.closeMention();
+        }}
+      >
+        <ComposerEditor
+          ref={editorRef}
+          value={text}
+          onChange={changeText}
+          textRequest={editorTextRequest}
+          onMention={(next) => setMentionQuery(next?.query ?? null)}
+          onPasteImages={acceptPastedImages}
+          ariaLabel={t`消息输入框`}
+          placeholder={
+            <span className="composer-placeholder" aria-hidden="true">
+              {placeholder}
+            </span>
+          }
+          disabled={disabled}
+          focusRequest={focusRequest}
+          commandCatalog={commandEntries}
+        />
+      </div>
 
-        <div className="composer-bar">
-          <div className="composer-left">
-            <div className="composer-menu" ref={plusRef}>
-              <Tip text={t`添加`} side="top">
+      <div className="composer-bar">
+        <div className="composer-left">
+          <div className="composer-menu" ref={plusRef}>
+            <Tip text={t`添加`} side="top">
+              <button
+                className={`composer-pill composer-plus ${plusOpen ? 'active' : ''}`}
+                onClick={() => setPlusOpen((open) => !open)}
+                aria-label={t`更多操作`}
+                aria-haspopup="menu"
+                aria-expanded={plusOpen}
+                disabled={disabled}
+              >
+                <PlusIcon size={15} />
+              </button>
+            </Tip>
+            {plusOpen && (
+              <PopoverLayer
+                anchor={plusRef.current}
+                placement="top-start"
+                gap={8}
+                maxWidth={288}
+                className="composer-popover plus-menu"
+                role="menu"
+              >
                 <button
-                  className={`composer-pill composer-plus ${plusOpen ? 'active' : ''}`}
-                  onClick={() => setPlusOpen((open) => !open)}
-                  aria-label={t`更多操作`}
-                  aria-haspopup="menu"
-                  aria-expanded={plusOpen}
-                  disabled={disabled}
+                  role="menuitem"
+                  className="popover-row"
+                  onClick={() => {
+                    setPlusOpen(false);
+                    fileRef.current?.click();
+                  }}
                 >
-                  <PlusIcon size={15} />
+                  <ImageIcon size={14} />
+                  <span>{t`添加图片`}</span>
                 </button>
-              </Tip>
-              {plusOpen && (
-                <PopoverLayer
-                  anchor={plusRef.current}
-                  placement="top-start"
-                  gap={8}
-                  maxWidth={288}
-                  className="composer-popover plus-menu"
-                  role="menu"
+                <button
+                  role="menuitem"
+                  className="popover-row"
+                  onClick={() => {
+                    setPlusOpen(false);
+                    if (slashEntries(commands, skills).length === 0) {
+                      onToast(t`当前没有可用命令`);
+                      editorRef.current?.focus();
+                      return;
+                    }
+                    /* Images do not block a command: typing `/` keeps them. */
+                    if (text.trim().length > 0 || !editorRef.current?.insertCommandTrigger()) {
+                      onToast(t`清空输入后使用命令`);
+                      editorRef.current?.focus();
+                    }
+                  }}
                 >
-                  <button
-                    role="menuitem"
-                    className="popover-row"
-                    onClick={() => {
-                      setPlusOpen(false);
-                      fileRef.current?.click();
-                    }}
-                  >
-                    <ImageIcon size={14} />
-                    <span>{t`添加图片`}</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    className="popover-row"
-                    onClick={() => {
-                      setPlusOpen(false);
-                      if (slashEntries(commands, skills).length === 0) {
-                        onToast(t`当前没有可用命令`);
-                        editorRef.current?.focus();
-                        return;
-                      }
-                      /* Images do not block a command: typing `/` keeps them. */
-                      if (text.trim().length > 0 || !editorRef.current?.insertCommandTrigger()) {
-                        onToast(t`清空输入后使用命令`);
-                        editorRef.current?.focus();
-                      }
-                    }}
-                  >
-                    <TerminalIcon size={14} />
-                    <span>{t`命令与技能`}</span>
-                  </button>
-                  <button
-                    role="menuitem"
-                    className="popover-row"
-                    onClick={() => {
-                      setPlusOpen(false);
-                      editorRef.current?.insertMentionTrigger();
-                    }}
-                  >
-                    <FileSearchIcon size={14} />
-                    <span>{t`引用文件或会话`}</span>
-                  </button>
-                  <div className="popover-sep" />
-                  {/* Flat actions: a goal is a native
+                  <TerminalIcon size={14} />
+                  <span>{t`命令与技能`}</span>
+                </button>
+                <button
+                  role="menuitem"
+                  className="popover-row"
+                  onClick={() => {
+                    setPlusOpen(false);
+                    editorRef.current?.insertMentionTrigger();
+                  }}
+                >
+                  <FileSearchIcon size={14} />
+                  <span>{t`引用文件或会话`}</span>
+                </button>
+                <div className="popover-sep" />
+                {/* Flat actions: a goal is a native
                       `/goal` Stop hook and plan is a permission mode, so they
                       are two independent switches rather than one "mode" pick.
                       The rows carry no description column. */}
-                  {canGoal && (
-                    <button
-                      role="menuitem"
-                      className="popover-row"
-                      onClick={() => {
-                        setPlusOpen(false);
-                        if (goal?.active) startGoal(goal.condition);
-                        else startGoal();
-                      }}
-                    >
-                      <TargetIcon size={14} />
-                      <span>{goal?.active ? t`编辑目标` : t`新建目标`}</span>
-                    </button>
-                  )}
+                {canGoal && (
                   <button
-                    role="menuitemcheckbox"
-                    aria-checked={chatMode === 'plan'}
-                    className={`popover-row ${chatMode === 'plan' ? 'selected' : ''}`}
+                    role="menuitem"
+                    className="popover-row"
                     onClick={() => {
                       setPlusOpen(false);
-                      onTogglePlan();
+                      if (goal?.active) startGoal(goal.condition);
+                      else startGoal();
                     }}
                   >
-                    <ClipboardListIcon size={14} />
-                    <span>{t`计划模式`}</span>
-                    {chatMode === 'plan' && <CheckIcon size={13} className="menu-check" />}
+                    <TargetIcon size={14} />
+                    <span>{goal?.active ? t`编辑目标` : t`新建目标`}</span>
                   </button>
+                )}
+                <button
+                  role="menuitemcheckbox"
+                  aria-checked={chatMode === 'plan'}
+                  className={`popover-row ${chatMode === 'plan' ? 'selected' : ''}`}
+                  onClick={() => {
+                    setPlusOpen(false);
+                    onTogglePlan();
+                  }}
+                >
+                  <ClipboardListIcon size={14} />
+                  <span>{t`计划模式`}</span>
+                  {chatMode === 'plan' && <CheckIcon size={13} className="menu-check" />}
+                </button>
+              </PopoverLayer>
+            )}
+          </div>
+          <input
+            ref={fileRef}
+            type="file"
+            accept="image/png,image/jpeg,image/gif,image/webp"
+            multiple
+            hidden
+            onChange={(event) => {
+              const files = Array.from(event.target.files ?? []);
+              event.target.value = '';
+              void uploadFiles(files);
+            }}
+          />
+          {chatMode === 'plan' && (
+            <div className="composer-menu plan-menu">
+              <Tip text={t`退出计划模式`} side="top">
+                <button className="composer-pill plan-chip" onClick={onExitPlan} aria-label={t`退出计划模式`}>
+                  <ClipboardListIcon size={14} className="plan-glyph" />
+                  <XIcon size={14} className="plan-exit-glyph" />
+                  <span className="permission-label">{t`计划`}</span>
+                </button>
+              </Tip>
+            </div>
+          )}
+          {/* Plan mode owns the mode slot (as in the CLI footer), so the
+                permission chip would contradict it until it is left. */}
+          {chatMode !== 'plan' && (
+            <div className="composer-menu permission-menu" ref={permissionRef}>
+              <Tip text={t`更改权限`} side="top">
+                <button
+                  className={`composer-pill permission-chip ${permissionOpen ? 'active' : ''}`}
+                  onClick={() => setPermissionOpen((open) => !open)}
+                  /* The label is hidden in narrow bars; keep the button named. */
+                  aria-label={permission?.label ?? t`权限`}
+                  aria-haspopup="menu"
+                  aria-expanded={permissionOpen}
+                >
+                  {permission?.icon}
+                  <span className="permission-label">{permission?.label ?? t`权限`}</span>
+                </button>
+              </Tip>
+              {permissionOpen && (
+                <PopoverLayer
+                  anchor={permissionRef.current}
+                  placement="top-start"
+                  maxWidth={278}
+                  className="composer-popover permission-popover"
+                  role="menu"
+                >
+                  {permissionOptions.map((option) => (
+                    <Fragment key={option.value}>
+                      {option.dividerBefore && <div className="popover-sep" role="separator" />}
+                      <button
+                        className={`popover-row ${permissionMode === option.value ? 'selected' : ''}`}
+                        role="menuitem"
+                        onClick={() => {
+                          setPermissionOpen(false);
+                          onPermissionModeChange(option.value);
+                        }}
+                      >
+                        <span className="popover-icon">{option.icon}</span>
+                        <span className="popover-body">
+                          <span className="popover-title">{option.label}</span>
+                          <span className="popover-desc">{option.hint}</span>
+                        </span>
+                        {permissionMode === option.value && <CheckIcon size={13} className="menu-check" />}
+                      </button>
+                    </Fragment>
+                  ))}
                 </PopoverLayer>
               )}
             </div>
-            <input
-              ref={fileRef}
-              type="file"
-              accept="image/png,image/jpeg,image/gif,image/webp"
-              multiple
-              hidden
-              onChange={(event) => {
-                const files = Array.from(event.target.files ?? []);
-                event.target.value = '';
-                void uploadFiles(files);
-              }}
-            />
-            {chatMode === 'plan' && (
-              <div className="composer-menu plan-menu">
-                <Tip text={t`退出计划模式`} side="top">
-                  <button className="composer-pill plan-chip" onClick={onExitPlan} aria-label={t`退出计划模式`}>
-                    <ClipboardListIcon size={14} className="plan-glyph" />
-                    <XIcon size={14} className="plan-exit-glyph" />
-                    <span className="permission-label">{t`计划`}</span>
-                  </button>
-                </Tip>
-              </div>
-            )}
-            {/* Plan mode owns the mode slot (as in the CLI footer), so the
-                permission chip would contradict it until it is left. */}
-            {chatMode !== 'plan' && (
-              <div className="composer-menu permission-menu" ref={permissionRef}>
-                <Tip text={t`更改权限`} side="top">
-                  <button
-                    className={`composer-pill permission-chip ${permissionOpen ? 'active' : ''}`}
-                    onClick={() => setPermissionOpen((open) => !open)}
-                    /* The label is hidden in narrow bars; keep the button named. */
-                    aria-label={permission?.label ?? t`权限`}
-                    aria-haspopup="menu"
-                    aria-expanded={permissionOpen}
-                  >
-                    {permission?.icon}
-                    <span className="permission-label">{permission?.label ?? t`权限`}</span>
-                  </button>
-                </Tip>
-                {permissionOpen && (
-                  <PopoverLayer
-                    anchor={permissionRef.current}
-                    placement="top-start"
-                    maxWidth={278}
-                    className="composer-popover permission-popover"
-                    role="menu"
-                  >
-                    {permissionOptions.map((option) => (
-                      <Fragment key={option.value}>
-                        {option.dividerBefore && <div className="popover-sep" role="separator" />}
-                        <button
-                          className={`popover-row ${permissionMode === option.value ? 'selected' : ''}`}
-                          role="menuitem"
-                          onClick={() => {
-                            setPermissionOpen(false);
-                            onPermissionModeChange(option.value);
-                          }}
-                        >
-                          <span className="popover-icon">{option.icon}</span>
-                          <span className="popover-body">
-                            <span className="popover-title">{option.label}</span>
-                            <span className="popover-desc">{option.hint}</span>
-                          </span>
-                          {permissionMode === option.value && <CheckIcon size={13} className="menu-check" />}
-                        </button>
-                      </Fragment>
-                    ))}
-                  </PopoverLayer>
-                )}
-              </div>
-            )}
-          </div>
-
-          <div className="composer-right">
-            {!draft && canCompact && <ContextRing usage={context} onCompact={onCompact} />}
-            <ModelSelector
-              models={models}
-              loading={modelsLoading}
-              value={selectedModel}
-              effective={effectiveModel}
-              effort={selectedEffort}
-              refreshing={refreshingModels}
-              prompt={prompt}
-              promptUnrecorded={promptUnrecorded}
-              modelsError={modelsError}
-              backend={backend}
-              backends={backends}
-              draftBackend={draftBackend}
-              onSelectBackend={onSelectBackend}
-              pinnedBackends={pinnedBackends}
-              onTogglePinnedBackend={onTogglePinnedBackend}
-              created={created}
-              prompts={prompts}
-              promptLocked={promptLocked}
-              onPromptChange={onPromptChange}
-              onManagePrompts={onManagePrompts}
-              onToast={onToast}
-              onChange={onModelChange}
-              onEffortChange={onEffortChange}
-              onRefresh={onRefreshModels}
-            />
-            {running && (
-              <>
-                <Tip text={t`停止当前运行`} side="top">
-                  <button className="send-btn stop" onClick={onStop} aria-label={t`停止运行`}>
-                    <span className="stop-glyph" />
-                  </button>
-                </Tip>
-                {hasContent && (
-                  <Tip text={sendNowInLoop ? t`立即发送（目标循环中）` : t`排队发送（Ctrl+Enter 立即发送）`} side="top">
-                    <button
-                      className="send-btn"
-                      onClick={() => submit(sendNowInLoop ? 'now' : 'queue')}
-                      disabled={!canSend}
-                      aria-label={sendNowInLoop ? t`立即发送` : t`排队发送`}
-                    >
-                      {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
-                    </button>
-                  </Tip>
-                )}
-              </>
-            )}
-            {!running && (
-              <Tip text={externalBusy ? t`排队发送` : t`发送`} side="top">
-                <button
-                  className="send-btn"
-                  onClick={() => submit()}
-                  disabled={!canSend}
-                  aria-label={externalBusy ? t`排队发送` : t`发送`}
-                >
-                  {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
-                </button>
-              </Tip>
-            )}
-          </div>
+          )}
         </div>
 
-        {dragOver && (
-          <div className="composer-drop">
-            <PaperclipIcon size={16} />
-            {t`松开以添加图片。其他文件会插入 @引用`}
-          </div>
-        )}
+        <div className="composer-right">
+          {!draft && canCompact && <ContextRing usage={context} onCompact={onCompact} />}
+          <ModelSelector
+            models={models}
+            loading={modelsLoading}
+            value={selectedModel}
+            effective={effectiveModel}
+            effort={selectedEffort}
+            refreshing={refreshingModels}
+            prompt={prompt}
+            promptUnrecorded={promptUnrecorded}
+            modelsError={modelsError}
+            backend={backend}
+            backends={backends}
+            draftBackend={draftBackend}
+            onSelectBackend={onSelectBackend}
+            pinnedBackends={pinnedBackends}
+            onTogglePinnedBackend={onTogglePinnedBackend}
+            created={created}
+            prompts={prompts}
+            promptLocked={promptLocked}
+            onPromptChange={onPromptChange}
+            onManagePrompts={onManagePrompts}
+            onToast={onToast}
+            onChange={onModelChange}
+            onEffortChange={onEffortChange}
+            onRefresh={onRefreshModels}
+          />
+          {running && (
+            <>
+              <Tip text={t`停止当前运行`} side="top">
+                <button className="send-btn stop" onClick={onStop} aria-label={t`停止运行`}>
+                  <span className="stop-glyph" />
+                </button>
+              </Tip>
+              {hasContent && (
+                <Tip text={sendNowInLoop ? t`立即发送（目标循环中）` : t`排队发送（Ctrl+Enter 立即发送）`} side="top">
+                  <button
+                    className="send-btn"
+                    onClick={() => submit(sendNowInLoop ? 'now' : 'queue')}
+                    disabled={!canSend}
+                    aria-label={sendNowInLoop ? t`立即发送` : t`排队发送`}
+                  >
+                    {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
+                  </button>
+                </Tip>
+              )}
+            </>
+          )}
+          {!running && (
+            <Tip text={t`发送`} side="top">
+              <button className="send-btn" onClick={() => submit()} disabled={!canSend} aria-label={t`发送`}>
+                {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
+              </button>
+            </Tip>
+          )}
+        </div>
       </div>
+
+      {dragOver && (
+        <div className="composer-drop">
+          <PaperclipIcon size={16} />
+          {t`松开以添加图片。其他文件会插入 @引用`}
+        </div>
+      )}
     </div>
   );
 }
