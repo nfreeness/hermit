@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { computeSteadyTrend, driftRateForBudget } from '../../scripts/perf-drift.mjs';
 import type { SteadyTrend } from '../../scripts/perf-drift.mjs';
+
+const replay = JSON.parse(readFileSync(new URL('../perf/perf-soak-replay.json', import.meta.url), 'utf8'));
 
 const HOUR = 3_600_000;
 const BUCKET = 5 * 60_000;
@@ -287,3 +290,127 @@ test('sustained linear leak in bytes exceeds the 16.777 MB/h ceiling', () => {
   assert.ok(driftRateForBudget(trend, 16.777 * MB) > 16.777 * MB);
   assert.equal(driftRateForBudget(trend, 0), trend.sustainedDriftPerHour);
 });
+
+function replayPoints(run: any, metric: string) {
+  return run.drift.buckets[metric].map(([idx, value]: [number, number]) => ({
+    atMs: run.startAtMs + 2 * HOUR + idx * BUCKET,
+    value,
+  }));
+}
+
+function replayTrend(run: any, metric: string, transform?: (value: number, elapsedHours: number) => number) {
+  const points = replayPoints(run, metric).map((point: { atMs: number; value: number }) => {
+    if (!transform) return point;
+    const elapsedHours = (point.atMs - (run.startAtMs + 2 * HOUR)) / HOUR;
+    return { atMs: point.atMs, value: transform(point.value, elapsedHours) };
+  });
+  return compute(points, { startAtMs: run.startAtMs, endAtMs: run.endAtMs })!;
+}
+
+test('real soak replay: tracked in-process allocation stays flat while RSS drift is diagnostic only', () => {
+  const ceilings: Record<string, number> = {
+    'client.heapUsedBytes': 2 * MB,
+    'client.heapTotalBytes': 16 * MB,
+    'server.heapUsedBytes': 8 * MB,
+    'server.heapTotalBytes': 16 * MB,
+    'server.externalBytes': 16 * MB,
+    'server.workerIndexPeakHeapBytes': 16 * MB,
+    'server.interactiveWorkersPeakHeapBytes': 16 * MB,
+  };
+  const expectedSlopes: Record<string, { new: number; old: number }> = {
+    'client.heapUsedBytes': { new: 0.52, old: 0.46 },
+    'client.heapTotalBytes': { new: 0.54, old: 0.46 },
+    'server.heapUsedBytes': { new: 0.35, old: 0.26 },
+    'server.heapTotalBytes': { new: 0.64, old: 0.61 },
+    'server.externalBytes': { new: 0, old: -0.02 },
+    'server.workerIndexPeakHeapBytes': { new: 1.14, old: 0.74 },
+    'server.interactiveWorkersPeakHeapBytes': { new: 0.75, old: 0.63 },
+    'server.rssBytes': { new: 28.12, old: 3.2 },
+    'client.rssBytes': { new: 10.3, old: 1.32 },
+  };
+  for (const [name, run] of Object.entries(replay.runs) as Array<['new' | 'old', any]>) {
+    for (const [metric, ceiling] of Object.entries(ceilings)) {
+      const trend = replayTrend(run, metric);
+      const slopeMb = trend.slopePerHour / MB;
+      const expected = expectedSlopes[metric][name];
+      assert.ok(Math.abs(slopeMb - expected) < 0.05, `${name} ${metric} slope=${slopeMb}`);
+      assert.ok(driftRateForBudget(trend, ceiling) <= ceiling, `${name} ${metric} tracked ceiling`);
+    }
+    // RSS drift would have failed the old 16 MiB/h gate on the new run; it is no longer a gate.
+    const rss = replayTrend(run, 'server.rssBytes');
+    if (name === 'new') {
+      assert.ok(driftRateForBudget(rss, 16 * MB) > 16 * MB);
+    } else {
+      assert.ok(driftRateForBudget(rss, 16 * MB) < 16 * MB);
+    }
+    // The tracked sum used in the diagnosis (heapUsed + external + worker peaks) stays small.
+    const trackedSum = [
+      'server.heapUsedBytes',
+      'server.externalBytes',
+      'server.workerIndexPeakHeapBytes',
+      'server.interactiveWorkersPeakHeapBytes',
+    ].reduce((sum, metric) => {
+      return sum + replayTrend(run, metric).slopePerHour;
+    }, 0);
+    assert.ok(trackedSum / MB < 3, `${name} tracked sum ${trackedSum / MB}`);
+  }
+});
+
+test('real soak replay rejects synthetic tracked leaks and ignores transient single samples', () => {
+  const leakCases: Array<[string, number, number]> = [
+    ['server.heapUsedBytes', 8 * MB, 20],
+    ['server.heapUsedBytes', 8 * MB, 30],
+    ['server.externalBytes', 16 * MB, 20],
+    ['server.externalBytes', 16 * MB, 30],
+    ['server.workerIndexPeakHeapBytes', 16 * MB, 20],
+    ['server.workerIndexPeakHeapBytes', 16 * MB, 30],
+    ['server.heapTotalBytes', 16 * MB, 20],
+    ['client.heapTotalBytes', 16 * MB, 30],
+    ['client.heapUsedBytes', 2 * MB, 20],
+  ];
+  for (const [name, run] of Object.entries(replay.runs) as Array<['new' | 'old', any]>) {
+    for (const [metric, ceiling, rateMb] of leakCases) {
+      const leaked = replayTrend(run, metric, (value, elapsedHours) => value + elapsedHours * rateMb * MB);
+      const actual = driftRateForBudget(leaked, ceiling);
+      assert.ok(actual > ceiling, `${name} ${metric} +${rateMb} MB/h should fail: ${actual / MB}`);
+      assert.ok(Math.abs(actual / MB - (rateMb + expectedSlopeFor(name, metric))) < 1, `${name} ${metric} leak slope`);
+    }
+
+    // A single 10s sample spike inside a bucket does not move the bucket median.
+    const pairs = run.drift.buckets['server.heapTotalBytes'] as Array<[number, number]>;
+    const rawPoints: Array<{ atMs: number; value: number }> = [];
+    for (const [idx, median] of pairs) {
+      const bucketStart = run.startAtMs + 2 * HOUR + idx * BUCKET;
+      for (let offset = 0; offset < 30; offset += 1) {
+        rawPoints.push({ atMs: bucketStart + offset * 10_000, value: median });
+      }
+    }
+    const base = compute(rawPoints, { startAtMs: run.startAtMs, endAtMs: run.endAtMs })!;
+    const spikeIndex = rawPoints.findIndex((point) => point.atMs >= run.startAtMs + 3 * HOUR);
+    const spiked = rawPoints.map((point, index) =>
+      index === spikeIndex ? { ...point, value: point.value + 512 * MB } : point,
+    );
+    const transient = compute(spiked, { startAtMs: run.startAtMs, endAtMs: run.endAtMs })!;
+    assert.ok(Math.abs(transient.slopePerHour - base.slopePerHour) < 1, `${name} transient slope`);
+    assert.ok(driftRateForBudget(transient, 16 * MB) < 16 * MB, `${name} transient stays under ceiling`);
+
+    // Even one lifted 5-minute bucket stays below the 16 MiB/h ceiling.
+    const liftedBucket = replayTrend(run, 'server.heapTotalBytes', (value, elapsedHours) =>
+      Math.abs(elapsedHours - 2) < 1 / 12 ? value + 128 * MB : value,
+    );
+    assert.ok(driftRateForBudget(liftedBucket, 16 * MB) < 16 * MB, `${name} single bucket`);
+  }
+});
+
+function expectedSlopeFor(name: 'new' | 'old', metric: string): number {
+  const slopes: Record<string, { new: number; old: number }> = {
+    'client.heapUsedBytes': { new: 0.52, old: 0.46 },
+    'client.heapTotalBytes': { new: 0.54, old: 0.46 },
+    'server.heapUsedBytes': { new: 0.35, old: 0.26 },
+    'server.heapTotalBytes': { new: 0.64, old: 0.61 },
+    'server.externalBytes': { new: 0, old: -0.02 },
+    'server.workerIndexPeakHeapBytes': { new: 1.14, old: 0.74 },
+    'server.interactiveWorkersPeakHeapBytes': { new: 0.75, old: 0.63 },
+  };
+  return slopes[metric]?.[name] ?? 0;
+}

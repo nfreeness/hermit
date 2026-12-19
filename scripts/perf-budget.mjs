@@ -26,8 +26,12 @@ function workloadValues(report) {
 function ledgerValues(report) {
   const values = {};
   for (const [metric, stats] of Object.entries(report.summary ?? {})) {
+    if (!stats || typeof stats !== 'object') continue;
     values[metric] = stats.max;
     values[`${metric}#drift`] = stats.drift;
+    if (typeof stats.sustainedMax === 'number' && Number.isFinite(stats.sustainedMax)) {
+      values[`${metric}#sustainedMax`] = stats.sustainedMax;
+    }
     if (stats.trend && typeof stats.trend === 'object') {
       if (typeof stats.trend.slopePerHour === 'number' && Number.isFinite(stats.trend.slopePerHour)) {
         values[`${metric}#driftPerHour`] = stats.trend.slopePerHour;
@@ -219,6 +223,11 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
   const baseline = budgets.baseline?.[kind] ?? {};
   const strict = kind === 'workload' || kind === 'export';
   const soakLedger = kind === 'ledger' && mode === 'soak';
+  const sustainedWindowSamples =
+    Number.isInteger(budgets?.protocol?.earlyStop?.ledger?.absoluteConsecutiveSamples) &&
+    budgets.protocol.earlyStop.ledger.absoluteConsecutiveSamples > 0
+      ? budgets.protocol.earlyStop.ledger.absoluteConsecutiveSamples
+      : 3;
   let soakDriftChecked = null;
   if (soakLedger) {
     const header = report?.soak;
@@ -262,6 +271,9 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
     const relative = section.relative ?? {};
     const relativeMin = section.relativeMin ?? {};
     const absolute = section.absolute ?? {};
+    const sustainedAbsolute = new Set(
+      tier === 'soak' && kind === 'ledger' && Array.isArray(section.sustainedAbsolute) ? section.sustainedAbsolute : [],
+    );
     const driftPerHour = tier === 'ci' ? {} : (section.driftPerHour ?? {});
     for (const [metric, factor] of Object.entries(relative)) {
       if (typeof values[metric] !== 'number') {
@@ -316,6 +328,36 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
         const item = { tier, metric, kind: 'absolute', reason: 'missingValue' };
         missing.push(item);
         if (strict) failures.push({ tier, metric, actual: null, allowed: max, kind: 'missing' });
+        continue;
+      }
+      if (sustainedAbsolute.has(metric)) {
+        const rawMax = values[metric];
+        const sustainedMax = values[`${metric}#sustainedMax`];
+        if (typeof sustainedMax !== 'number' || !Number.isFinite(sustainedMax)) {
+          missing.push({ tier, metric, kind: 'absolute', reason: 'missingSustainedMax' });
+          failures.push({
+            tier,
+            metric,
+            actual: null,
+            allowed: max,
+            kind: 'absolute',
+            reason: 'missingSustainedMax',
+            rawMax,
+            sustainedWindowSamples,
+          });
+          continue;
+        }
+        const entry = {
+          tier,
+          metric,
+          actual: sustainedMax,
+          allowed: max,
+          kind: 'absolute',
+          rawMax,
+          sustainedWindowSamples,
+        };
+        checked.push(entry);
+        if (sustainedMax > max) failures.push({ ...entry });
         continue;
       }
       checked.push({ tier, metric, actual: values[metric], allowed: max, kind: 'absolute' });

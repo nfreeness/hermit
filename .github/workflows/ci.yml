@@ -395,6 +395,18 @@ jobs:
           pnpm -C desktop stage --skip-web-build
           pnpm perf:build
 
+      - name: 记录 soak 运行前主机状态
+        continue-on-error: true
+        run: |
+          mkdir -p tmp
+          {
+            date -u '+%Y-%m-%dT%H:%M:%SZ' || true
+            uptime || true
+            sysctl vm.swapusage || true
+            vm_stat || true
+            ps -axo pid,pcpu,rss,comm | sort -k2 -nr | head -20 || true
+          } > tmp/perf-soak-host-before.log 2>&1
+
       - name: 8h soak（账本 + 桌面壳 + 预算 + 时长门槛）
         run: |
           mkdir -p tmp
@@ -408,6 +420,19 @@ jobs:
             --desktop-log tmp/perf-desktop-soak-run.log \
             --grace-ms 60000 \
             --term-ms 15000
+
+      - name: 记录 soak 运行后主机状态
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p tmp
+          {
+            date -u '+%Y-%m-%dT%H:%M:%SZ' || true
+            uptime || true
+            sysctl vm.swapusage || true
+            vm_stat || true
+            ps -axo pid,pcpu,rss,comm | sort -k2 -nr | head -20 || true
+          } > tmp/perf-soak-host-after.log 2>&1
 
       - if: always()
         uses: actions/upload-artifact@v4
@@ -423,6 +448,8 @@ jobs:
             tmp/perf-soak.abort
             tmp/perf-desktop-startup-soak.json
             tmp/perf-desktop-memory-soak.json
+            tmp/perf-soak-host-before.log
+            tmp/perf-soak-host-after.log
           if-no-files-found: ignore
           retention-days: 30
 

@@ -4,7 +4,7 @@
  * with the samples collected so far and their summary/trend diagnostics).
  */
 import { computeSteadyTrend } from './perf-drift.mjs';
-import { soakDurationSatisfied } from './perf-soak-guard.mjs';
+import { soakDurationSatisfied, sustainedPeak } from './perf-soak-guard.mjs';
 
 const mbToBytes = (mb) => (typeof mb === 'number' && Number.isFinite(mb) ? mb * 1024 * 1024 : null);
 
@@ -233,18 +233,21 @@ export function createLedgerNumericPaths() {
   };
 }
 
-export function summarizeLedgerSamples(samples, numericPaths, driftCfg, rates = null) {
+export function summarizeLedgerSamples(samples, numericPaths, driftCfg, rates = null, sustainedWindowSamples = 3) {
+  const windowSamples =
+    Number.isInteger(sustainedWindowSamples) && sustainedWindowSamples > 0 ? sustainedWindowSamples : 3;
   const sampleAtTimes = samples.map((sample) => Date.parse(sample.at));
   const firstSampleAtMs = sampleAtTimes[0];
   const lastSampleAtMs = sampleAtTimes[sampleAtTimes.length - 1];
   const summary = {};
   for (const [metric, read] of Object.entries(numericPaths)) {
-    const points = [];
-    samples.forEach((sample, index) => {
+    const rawValues = samples.map((sample) => {
       const value = read(sample);
-      if (typeof value === 'number' && Number.isFinite(value)) {
-        points.push({ atMs: sampleAtTimes[index], value });
-      }
+      return typeof value === 'number' && Number.isFinite(value) ? value : null;
+    });
+    const points = [];
+    rawValues.forEach((value, index) => {
+      if (value !== null) points.push({ atMs: sampleAtTimes[index], value });
     });
     if (points.length === 0) continue;
     const values = points.map((point) => point.value);
@@ -256,6 +259,7 @@ export function summarizeLedgerSamples(samples, numericPaths, driftCfg, rates = 
       max: sorted[sorted.length - 1],
       median: sorted[Math.floor(sorted.length / 2)],
       drift: values[values.length - 1] - values[0],
+      sustainedMax: sustainedPeak(rawValues, windowSamples),
       trend: computeSteadyTrend(points, {
         ...driftCfg,
         startAtMs: firstSampleAtMs,
@@ -281,6 +285,10 @@ export function summarizeLedgerSamples(samples, numericPaths, driftCfg, rates = 
         max: rate,
         median: rate,
         drift: 0,
+        sustainedMax: sustainedPeak(
+          samples.map((_, index) => (Number.isFinite(sampleAtTimes[index]) ? rate : null)),
+          windowSamples,
+        ),
         trend: computeSteadyTrend(ratePoints, {
           ...driftCfg,
           startAtMs: firstSampleAtMs,
@@ -388,7 +396,8 @@ export function buildLedgerFailureReport({
     'server.readModelStoreWriteBytesPerHour': perHour(storeWriteBytesDelta),
     'server.readModelStoreWritesPerHour': perHour(storeWritesDelta),
   };
-  const summary = summarizeLedgerSamples(samples, numericPaths, driftCfg, rates);
+  const sustainedWindowSamples = protocol?.earlyStop?.ledger?.absoluteConsecutiveSamples ?? 3;
+  const summary = summarizeLedgerSamples(samples, numericPaths, driftCfg, rates, sustainedWindowSamples);
   const soakTargetHours = Number(protocol?.soakHours ?? 8);
   const stop = {
     kind: 'runnerError',

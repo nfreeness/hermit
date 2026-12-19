@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "updatedAt": "2026-12-18",
+  "updatedAt": "2026-12-19",
   "environment": {
     "platform": "darwin",
     "arch": "arm64",
@@ -842,6 +842,7 @@
     "ledger": {
       "absolute": {
         "client.heapUsedBytes": 134217728,
+        "client.heapTotalBytes": 134217728,
         "client.rssBytes": 536870912,
         "client.domNodes": 2500,
         "client.listeners": 1000,
@@ -851,6 +852,9 @@
         "client.staleDetails": 8,
         "server.rssBytes": 1610612736,
         "server.heapUsedBytes": 335544320,
+        "server.heapTotalBytes": 536870912,
+        "server.externalBytes": 268435456,
+        "server.workerIndexPeakHeapBytes": 268435456,
         "server.eventLoopP99Ms": 100,
         "server.eventLoopMaxMs": 250,
         "server.cacheTranscriptBytes": 134217728,
@@ -965,16 +969,20 @@
         "server.interactiveWorkersTimeouts": 1000,
         "server.interactiveWorkersRestarts": 1000
       },
+      "sustainedAbsolute": ["server.eventLoopP99Ms", "server.eventLoopMaxMs"],
       "driftPerHour": {
         "client.heapUsedBytes": 2097152,
-        "client.rssBytes": 16777216,
+        "client.heapTotalBytes": 16777216,
         "client.listeners": 0,
         "client.timers": 0,
         "client.staleContexts": 0,
         "client.staleSessions": 0,
         "client.staleDetails": 0,
-        "server.rssBytes": 16777216,
         "server.heapUsedBytes": 8388608,
+        "server.heapTotalBytes": 16777216,
+        "server.externalBytes": 16777216,
+        "server.workerIndexPeakHeapBytes": 16777216,
+        "server.interactiveWorkersPeakHeapBytes": 16777216,
         "server.cacheTranscriptBytes": 0,
         "server.cacheDetailBytes": 0,
         "server.diskReadModelBytes": 1048576,

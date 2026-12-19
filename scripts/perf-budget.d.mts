@@ -10,6 +10,8 @@ export interface PerfBudgetCheck {
   factor?: number;
   reason?: string;
   rawDriftPerHour?: number;
+  rawMax?: number;
+  sustainedWindowSamples?: number;
   driftRule?: 'sustained-zero' | 'median-bucket-ols' | 'legacy';
 }
 
@@ -17,7 +19,7 @@ export interface PerfBudgetMissing {
   tier: string;
   metric: string;
   kind: 'relative' | 'relativeMin' | 'absolute' | 'drift';
-  reason: 'missingValue' | 'missingOrZeroBaseline' | 'missingDuration' | 'missingSteadyTrend';
+  reason: 'missingValue' | 'missingOrZeroBaseline' | 'missingDuration' | 'missingSteadyTrend' | 'missingSustainedMax';
 }
 
 export interface PerfBudgetResult {

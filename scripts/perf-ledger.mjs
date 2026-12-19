@@ -31,6 +31,7 @@ import {
   summarizeLedgerSamples,
 } from './perf-ledger-report.mjs';
 import { hasInitialRender, nextSteadyState, quietSignature } from './perf-steady.mjs';
+import { collectStableRenderSample } from './perf-sampling.mjs';
 import {
   createGuardState,
   driftEvaluationDue,
@@ -647,15 +648,24 @@ try {
   }
 
   async function collectClient() {
-    await cdp.send('HeapProfiler.collectGarbage');
-    await sleep(60);
-    await cdp.send('HeapProfiler.collectGarbage');
-    await sleep(40);
+    const snapshot = await collectStableRenderSample({
+      observerReady,
+      collectGarbage: async () => {
+        await cdp.send('HeapProfiler.collectGarbage');
+        await sleep(60);
+        await cdp.send('HeapProfiler.collectGarbage');
+        await sleep(40);
+      },
+      read: () =>
+        page.evaluate(() => ({
+          status: window.__hermitPerf.status(),
+          sample: window.__hermitPerf.sample(),
+        })),
+    });
     const metrics = (await cdp.send('Performance.getMetrics')).metrics.reduce((map, entry) => {
       map[entry.name] = entry.value;
       return map;
     }, {});
-    const snapshot = observerReady ? await page.evaluate(() => window.__hermitPerf.sample()) : null;
     return {
       snapshot,
       rssBytes: await rendererRssBytes(),
@@ -865,11 +875,17 @@ try {
   if (!startedAt) startedAt = new Date(finishAtMs).toISOString();
   const perHour = (value) => (sampleHours > 0 ? value / sampleHours : 0);
 
-  const summary = summarizeLedgerSamples(samples, numericPaths, driftCfg, {
-    'server.readModelWriteBytesPerHour': perHour(readModelWriteBytesDelta),
-    'server.readModelStoreWriteBytesPerHour': perHour(storeWriteBytesDelta),
-    'server.readModelStoreWritesPerHour': perHour(storeWritesDelta),
-  });
+  const summary = summarizeLedgerSamples(
+    samples,
+    numericPaths,
+    driftCfg,
+    {
+      'server.readModelWriteBytesPerHour': perHour(readModelWriteBytesDelta),
+      'server.readModelStoreWriteBytesPerHour': perHour(storeWriteBytesDelta),
+      'server.readModelStoreWritesPerHour': perHour(storeWritesDelta),
+    },
+    earlyCfg.absoluteConsecutiveSamples ?? 3,
+  );
 
   const skipDrift = mode === 'soak' && soakSmoke;
   const driftMetricKeys = Object.keys(budgetConfig?.soak?.ledger?.driftPerHour ?? {});

@@ -10,6 +10,7 @@ export interface LedgerSummaryEntry {
   max: number;
   median: number;
   drift: number;
+  sustainedMax?: number | null;
   trend: SteadyTrend | null;
 }
 
@@ -24,7 +25,10 @@ export interface LedgerFailureReportInput {
   samplesCount?: number;
   intervalMs?: number;
   warmupMs?: number;
-  protocol?: { soakHours?: number } | null;
+  protocol?: {
+    soakHours?: number;
+    earlyStop?: { ledger?: { absoluteConsecutiveSamples?: number } };
+  } | null;
   driftMetricKeys?: string[];
   steadyEnabled?: boolean;
   steadyReady?: boolean;
@@ -126,6 +130,7 @@ export function summarizeLedgerSamples(
   numericPaths: LedgerNumericPaths,
   driftCfg: Record<string, unknown>,
   rates?: Record<string, number> | null,
+  sustainedWindowSamples?: number,
 ): Record<string, LedgerSummaryEntry>;
 export function buildDriftWindow(input: {
   driftCfg: Record<string, unknown>;

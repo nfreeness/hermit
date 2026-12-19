@@ -10,6 +10,7 @@ import {
   validateWorkloadProvenance,
 } from '../../scripts/perf-budget.mjs';
 import { WORKLOAD_TRIALS, aggregateTrialMetrics } from '../../scripts/perf-workload-protocol.mjs';
+import { summarizeLedgerSamples } from '../../scripts/perf-ledger-report.mjs';
 import {
   INTERACTIVE_WORKER_TRANSCRIPT_ENTRIES,
   MAX_INTERACTIVE_COMPACT_ENTRIES,
@@ -17,6 +18,7 @@ import {
 } from '../../server/src/transcript/interactive-budget.ts';
 
 const budgets = JSON.parse(readFileSync(new URL('../perf/perf-budgets.json', import.meta.url), 'utf8'));
+const replay = JSON.parse(readFileSync(new URL('../perf/perf-soak-replay.json', import.meta.url), 'utf8'));
 
 function steadyTrend(slopePerHour = 0, sustainedDriftPerHour = 0) {
   return {
@@ -737,6 +739,283 @@ test('W5 ledger metrics for stale contexts, broadcast fanout and changes coalesc
     }
   }
   assert.equal(budgets.soak.ledger.driftPerHour['client.staleContexts'], 0);
+});
+
+test('soak drift tracks in-process allocation ceilings instead of RSS and keeps RSS absolute', () => {
+  const drift = budgets.soak.ledger.driftPerHour as Record<string, number>;
+  const tracked = [
+    'client.heapTotalBytes',
+    'server.heapTotalBytes',
+    'server.externalBytes',
+    'server.workerIndexPeakHeapBytes',
+    'server.interactiveWorkersPeakHeapBytes',
+  ];
+  for (const metric of tracked) {
+    assert.equal(drift[metric], 16777216, `${metric} drift ceiling`);
+  }
+  assert.equal('server.rssBytes' in drift, false);
+  assert.equal('client.rssBytes' in drift, false);
+  // Existing thresholds stay unchanged.
+  assert.equal(drift['client.heapUsedBytes'], 2097152);
+  assert.equal(drift['server.heapUsedBytes'], 8388608);
+  assert.equal(budgets.soak.ledger.absolute['server.rssBytes'], 1610612736);
+  assert.equal(budgets.soak.ledger.absolute['client.rssBytes'], 536870912);
+
+  // RSS drift above the old 16 MiB/h ceiling is diagnostic only and still passes.
+  const rssOnly = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.rssBytes': {
+        max: budgets.soak.ledger.absolute['server.rssBytes'] - 1,
+        drift: 30 * 1024 * 1024,
+        trend: steadyTrend(30 * 1024 * 1024),
+      },
+      'client.rssBytes': {
+        max: 1,
+        drift: 20 * 1024 * 1024,
+        trend: steadyTrend(20 * 1024 * 1024),
+      },
+    },
+  });
+  assert.equal(rssOnly.pass, true);
+  // RSS absolute ceilings still fail.
+  const rssAbsolute = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.rssBytes': {
+        max: budgets.soak.ledger.absolute['server.rssBytes'] + 1,
+        drift: 0,
+        trend: steadyTrend(0),
+      },
+    },
+  });
+  assert.equal(rssAbsolute.pass, false);
+  assert.ok(
+    rssAbsolute.failures.some((failure) => failure.metric === 'server.rssBytes' && failure.kind === 'absolute'),
+  );
+
+  for (const metric of tracked) {
+    const result = checkSoakLedger({
+      durationMs: 8 * 3_600_000,
+      summary: {
+        [metric]: { max: 1, drift: 17 * 1024 * 1024, trend: steadyTrend(17 * 1024 * 1024) },
+      },
+    });
+    assert.equal(result.pass, false, metric);
+    assert.ok(
+      result.failures.some((failure) => failure.metric === `${metric}#drift/h` && failure.kind === 'drift'),
+      metric,
+    );
+  }
+
+  // Missing steady trends stay fail-closed for the new tracked keys.
+  const missingTrend = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 8 * 3_600_000,
+      soak: { driftChecked: true },
+      summary: { 'server.externalBytes': { max: 1, drift: 17 * 1024 * 1024 } },
+    },
+    budgets,
+    'soak',
+  );
+  assert.equal(missingTrend.pass, false);
+  assert.ok(
+    missingTrend.failures.some(
+      (failure) => failure.metric === 'server.externalBytes#drift/h' && failure.reason === 'missingSteadyTrend',
+    ),
+  );
+});
+
+test('soak absolute ceilings cover the tracked drift metrics with the existing nightly values', () => {
+  const expected: Record<string, number> = {
+    'client.heapTotalBytes': 134217728,
+    'server.heapTotalBytes': 536870912,
+    'server.externalBytes': 268435456,
+    'server.workerIndexPeakHeapBytes': 268435456,
+    'server.interactiveWorkersPeakHeapBytes': 268435456,
+  };
+  for (const [metric, ceiling] of Object.entries(expected)) {
+    assert.equal(budgets.soak.ledger.absolute[metric], ceiling, `${metric} soak absolute`);
+    assert.equal(budgets.nightly.ledger.absolute[metric], ceiling, `${metric} matches nightly`);
+    const atCeiling = checkSoakLedger({
+      durationMs: 3_600_000,
+      summary: { [metric]: { max: ceiling, drift: 0, trend: steadyTrend() } },
+    });
+    assert.equal(atCeiling.pass, true, `${metric} at ceiling`);
+    const over = checkSoakLedger({
+      durationMs: 3_600_000,
+      summary: { [metric]: { max: ceiling + 1, drift: 0, trend: steadyTrend() } },
+    });
+    assert.equal(over.pass, false, `${metric} over ceiling`);
+    assert.ok(
+      over.failures.some((failure) => failure.metric === metric && failure.kind === 'absolute'),
+      metric,
+    );
+  }
+});
+
+test('soak event-loop absolute ceilings use sustainedMax while ci and nightly keep raw max', () => {
+  assert.deepEqual(budgets.soak.ledger.sustainedAbsolute, ['server.eventLoopP99Ms', 'server.eventLoopMaxMs']);
+  const passing = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.eventLoopP99Ms': { max: 161.61, sustainedMax: 24.77, drift: 0 },
+      'server.eventLoopMaxMs': { max: 583.53, sustainedMax: 94.83, drift: 0 },
+    },
+  });
+  assert.equal(passing.pass, true);
+  const p99Checked = passing.checked.find((entry) => entry.metric === 'server.eventLoopP99Ms');
+  assert.equal(p99Checked?.actual, 24.77);
+  assert.equal(p99Checked?.rawMax, 161.61);
+  assert.equal(p99Checked?.sustainedWindowSamples, 3);
+
+  const atBoundary = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.eventLoopP99Ms': { max: 100, sustainedMax: 100, drift: 0 },
+      'server.eventLoopMaxMs': { max: 250, sustainedMax: 250, drift: 0 },
+    },
+  });
+  assert.equal(atBoundary.pass, true);
+
+  const failed = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.eventLoopP99Ms': { max: 150, sustainedMax: 150, drift: 0 },
+      'server.eventLoopMaxMs': { max: 94.83, sustainedMax: 94.83, drift: 0 },
+    },
+  });
+  assert.equal(failed.pass, false);
+  const p99Failure = failed.failures.find((failure) => failure.metric === 'server.eventLoopP99Ms');
+  assert.equal(p99Failure?.kind, 'absolute');
+  assert.equal(p99Failure?.actual, 150);
+  assert.equal(p99Failure?.allowed, 100);
+  assert.equal(p99Failure?.rawMax, 150);
+
+  const rawOver = {
+    durationMs: 60_000,
+    summary: {
+      'server.eventLoopP99Ms': { max: 101, sustainedMax: 24.77, drift: 0, trend: steadyTrend() },
+      'server.eventLoopMaxMs': { max: 251, sustainedMax: 20, drift: 0, trend: steadyTrend() },
+    },
+  };
+  const nightly = checkPerfBudgets('ledger', rawOver, budgets, 'nightly');
+  assert.ok(
+    nightly.failures.some((failure) => failure.metric === 'server.eventLoopP99Ms' && failure.kind === 'absolute'),
+  );
+  assert.ok(
+    nightly.failures.some((failure) => failure.metric === 'server.eventLoopMaxMs' && failure.kind === 'absolute'),
+  );
+  const ci = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 60_000,
+      summary: {
+        'server.eventLoopP99Ms': {
+          max: budgets.baseline.ledger['server.eventLoopP99Ms'] * 2 + 1,
+          sustainedMax: 1,
+          drift: 0,
+        },
+      },
+    },
+    budgets,
+    'ci',
+  );
+  assert.ok(ci.failures.some((failure) => failure.metric === 'server.eventLoopP99Ms' && failure.kind === 'relative'));
+});
+
+test('soak sustainedAbsolute fails closed on missing sustainedMax but keeps partial-summary compatibility', () => {
+  const rawPresent = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: { 'server.eventLoopP99Ms': { max: 50, drift: 0 } },
+  });
+  assert.equal(rawPresent.pass, false);
+  const failure = rawPresent.failures.find((entry) => entry.metric === 'server.eventLoopP99Ms');
+  assert.equal(failure?.kind, 'absolute');
+  assert.equal(failure?.reason, 'missingSustainedMax');
+  assert.equal(failure?.actual, null);
+  assert.equal(failure?.rawMax, 50);
+  assert.equal(failure?.sustainedWindowSamples, 3);
+  assert.ok(
+    rawPresent.missing.some(
+      (entry) => entry.metric === 'server.eventLoopP99Ms' && entry.reason === 'missingSustainedMax',
+    ),
+  );
+
+  const nonFinite = checkSoakLedger({
+    durationMs: 8 * 3_600_000,
+    summary: {
+      'server.eventLoopP99Ms': { max: 50, sustainedMax: null, drift: 0 },
+      'server.eventLoopMaxMs': { max: 260, sustainedMax: Number.NaN, drift: 0 },
+    },
+  });
+  assert.equal(nonFinite.pass, false);
+  assert.ok(
+    nonFinite.failures.some(
+      (entry) =>
+        entry.metric === 'server.eventLoopP99Ms' && entry.kind === 'absolute' && entry.reason === 'missingSustainedMax',
+    ),
+  );
+  assert.ok(
+    nonFinite.failures.some(
+      (entry) =>
+        entry.metric === 'server.eventLoopMaxMs' && entry.kind === 'absolute' && entry.reason === 'missingSustainedMax',
+    ),
+  );
+
+  // Partial fixtures whose summary omits the metric entirely only record missingValue.
+  const partial = checkSoakLedger({ durationMs: 8 * 3_600_000, summary: {} });
+  assert.equal(partial.pass, true);
+  assert.ok(
+    partial.missing.some((entry) => entry.metric === 'server.eventLoopP99Ms' && entry.reason === 'missingValue'),
+  );
+  assert.equal(
+    partial.failures.some((entry) => entry.metric === 'server.eventLoopP99Ms'),
+    false,
+  );
+});
+
+test('real soak event-loop replay passes the soak gate and exposes sustainedMax', () => {
+  const expected = {
+    new: { p99: 24.77, max: 94.83, rawP99: 161.61, rawMax: 583.53 },
+    old: { p99: 23.13, max: 61.83, rawP99: 86.57, rawMax: 180.22 },
+  } as const;
+  for (const [name, run] of Object.entries(replay.runs) as Array<[keyof typeof expected, any]>) {
+    const samples = run.eventLoop.p99.map((p99: number, index: number) => ({
+      at: new Date(run.startAtMs + index * 10_000).toISOString(),
+      p99,
+      max: run.eventLoop.max[index],
+    }));
+    const summary = summarizeLedgerSamples(
+      samples,
+      {
+        'server.eventLoopP99Ms': (sample: { p99?: number }) => sample.p99 ?? null,
+        'server.eventLoopMaxMs': (sample: { max?: number }) => sample.max ?? null,
+      },
+      {},
+    );
+    const p99 = summary['server.eventLoopP99Ms'];
+    const max = summary['server.eventLoopMaxMs'];
+    assert.ok(Math.abs((p99.sustainedMax ?? -1) - expected[name].p99) < 0.01, `${name} p99 sustainedMax`);
+    assert.ok(Math.abs((max.sustainedMax ?? -1) - expected[name].max) < 0.01, `${name} max sustainedMax`);
+    assert.equal(p99.max, expected[name].rawP99);
+    assert.equal(max.max, expected[name].rawMax);
+
+    const values = perfReportValues('ledger', { summary });
+    assert.equal(values['server.eventLoopP99Ms#sustainedMax'], p99.sustainedMax);
+    assert.equal(values['server.eventLoopMaxMs#sustainedMax'], max.sustainedMax);
+
+    const result = checkSoakLedger({ durationMs: 8 * 3_600_000, summary });
+    assert.equal(result.pass, true, name);
+    const checkedP99 = result.checked.find((entry) => entry.metric === 'server.eventLoopP99Ms');
+    assert.equal(checkedP99?.actual, p99.sustainedMax);
+    assert.equal(checkedP99?.rawMax, expected[name].rawP99);
+    const checkedMax = result.checked.find((entry) => entry.metric === 'server.eventLoopMaxMs');
+    assert.equal(checkedMax?.actual, max.sustainedMax);
+    assert.equal(checkedMax?.rawMax, expected[name].rawMax);
+  }
+  assert.equal(perfReportValues('ledger', { summary: { m: { max: 1, drift: 0 } } })['m#sustainedMax'], undefined);
 });
 
 test('missing metrics and baselines are reported explicitly instead of silently treated as zero', () => {

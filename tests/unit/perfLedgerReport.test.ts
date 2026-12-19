@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { LedgerFailureReportInput } from '../../scripts/perf-ledger-report.mjs';
-import { buildLedgerFailureReport, createLedgerNumericPaths } from '../../scripts/perf-ledger-report.mjs';
+import {
+  buildLedgerFailureReport,
+  createLedgerNumericPaths,
+  summarizeLedgerSamples,
+} from '../../scripts/perf-ledger-report.mjs';
 
 const driftCfg = {
   method: 'median-bucket-ols',
@@ -203,6 +207,74 @@ test('sampling-phase failure carries collected samples, summary and steady trend
   assert.equal(report.setup.initialDiskBytes, 0);
   assert.equal(report.setup.finalDiskBytes, 172);
   assert.equal(report.setup.readModelWrites, 72);
+});
+
+test('summarizeLedgerSamples computes sustainedMax in raw sample order without filling gaps', () => {
+  const baseMs = Date.parse('2026-01-01T00:00:00.000Z');
+  const make = (values: Array<number | null>) =>
+    values.map((value, index) => ({ at: new Date(baseMs + index * 10_000).toISOString(), value }));
+  const paths = { m: (sample: { value: number | null }) => sample.value };
+
+  const summary = summarizeLedgerSamples(make([10, 20, 30, 40, 50]), paths, driftCfg);
+  assert.equal(summary.m.max, 50);
+  assert.equal(summary.m.sustainedMax, 30);
+
+  // Missing values stay as gaps in raw order instead of being compacted.
+  const gapped = summarizeLedgerSamples(make([10, null, 20, 30, 40, 50]), paths, driftCfg);
+  assert.equal(gapped.m.max, 50);
+  assert.equal(gapped.m.sustainedMax, 30);
+
+  const trailingGap = summarizeLedgerSamples(make([40, 40, 40, null]), paths, driftCfg);
+  assert.equal(trailingGap.m.sustainedMax, 40);
+
+  const short = summarizeLedgerSamples(make([10, 20]), paths, driftCfg);
+  assert.equal(short.m.sustainedMax, null);
+
+  const windowTwo = summarizeLedgerSamples(make([10, 20, 30, 40, 50]), paths, driftCfg, null, 2);
+  assert.equal(windowTwo.m.sustainedMax, 40);
+
+  const rates = summarizeLedgerSamples(make([1, 1, 1, 1]), paths, driftCfg, { rate: 12 });
+  assert.equal(rates.rate.sustainedMax, 12);
+});
+
+test('buildLedgerFailureReport passes the protocol absolute window into sustainedMax', () => {
+  const start = Date.parse('2026-12-19T00:00:00.000Z');
+  const values = [40, 40, 10, 40];
+  const samples = values.map((value, index) => ({
+    at: new Date(start + index * 10_000).toISOString(),
+    value,
+  }));
+  const paths = {
+    ...tinyPaths,
+    m: (sample: { value?: number }) => sample.value ?? null,
+  };
+
+  const windowed = buildLedgerFailureReport(
+    baseInput({
+      error: new Error('boom'),
+      errorAtMs: start + 60_000,
+      samples,
+      numericPaths: paths,
+      startedAtMs: start,
+      startedAt: new Date(start).toISOString(),
+      observerReady: true,
+      protocol: { soakHours: 8, earlyStop: { ledger: { absoluteConsecutiveSamples: 2 } } },
+    }),
+  );
+  assert.equal(windowed.summary.m.sustainedMax, 40);
+
+  const defaulted = buildLedgerFailureReport(
+    baseInput({
+      error: new Error('boom'),
+      errorAtMs: start + 60_000,
+      samples,
+      numericPaths: paths,
+      startedAtMs: start,
+      startedAt: new Date(start).toISOString(),
+      observerReady: true,
+    }),
+  );
+  assert.equal(defaulted.summary.m.sustainedMax, 10);
 });
 
 test('soak smoke failure marks drift skipped while keeping the runner error failure', () => {

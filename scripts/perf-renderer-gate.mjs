@@ -23,6 +23,7 @@ import path from 'node:path';
 import { chromium } from '@playwright/test';
 import { argValue, flag, gitInfo, repoRoot, sleep, startPerfSandbox } from './perf-sandbox.mjs';
 import { enforcePerfNodeVersion } from './perf-node-version.mjs';
+import { collectStableRenderSample } from './perf-sampling.mjs';
 
 const samplesArg = Number(argValue('samples', '10'));
 const samplesCount = Number.isFinite(samplesArg) && samplesArg > 0 ? Math.round(samplesArg) : 10;
@@ -151,11 +152,19 @@ try {
   await sleep(1_500);
 
   async function collectAndSample() {
-    await cdp.send('HeapProfiler.collectGarbage');
-    await sleep(60);
-    await cdp.send('HeapProfiler.collectGarbage');
-    await sleep(40);
-    return page.evaluate(() => window.__hermitPerf.sample());
+    return collectStableRenderSample({
+      collectGarbage: async () => {
+        await cdp.send('HeapProfiler.collectGarbage');
+        await sleep(60);
+        await cdp.send('HeapProfiler.collectGarbage');
+        await sleep(40);
+      },
+      read: () =>
+        page.evaluate(() => ({
+          status: window.__hermitPerf.status(),
+          sample: window.__hermitPerf.sample(),
+        })),
+    });
   }
 
   const rows = await page.locator('.session-row').count();
@@ -222,7 +231,7 @@ try {
     'staleContextsCeiling',
     Math.max(...staleContextSeries),
     BUDGET.staleContextsCeiling,
-    'old render contexts still reachable after two forced GCs',
+    'old render contexts still reachable after a settled forced GC',
   );
   check(
     'staleContextsGrowth',
@@ -234,7 +243,7 @@ try {
     'staleSessionsCeiling',
     Math.max(...staleSessionSeries),
     BUDGET.staleSessionsCeiling,
-    'old sessions arrays still reachable after two forced GCs',
+    'old sessions arrays still reachable after a settled forced GC',
   );
   check(
     'staleSessionsGrowth',

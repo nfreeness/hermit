@@ -36,6 +36,7 @@ export interface GuardInput {
 }
 
 export function createGuardState(): GuardState;
+export function sustainedPeak(values: ReadonlyArray<number | null | undefined>, window?: number): number | null;
 export function driftEvaluationDue(
   lastEvaluateAtMs: number | null | undefined,
   nowMs: number,

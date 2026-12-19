@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import type { SteadyTrend } from '../../scripts/perf-drift.mjs';
 import { computeSteadyTrend } from '../../scripts/perf-drift.mjs';
@@ -8,8 +9,11 @@ import {
   driftEvaluationDue,
   soakDurationSatisfied,
   soakPasses,
+  sustainedPeak,
   updateGuard,
 } from '../../scripts/perf-soak-guard.mjs';
+
+const replay = JSON.parse(readFileSync(new URL('../perf/perf-soak-replay.json', import.meta.url), 'utf8'));
 
 function trend(slopePerHour: number, sustainedDriftPerHour = 0): SteadyTrend {
   return {
@@ -241,6 +245,50 @@ test('zero drift ceilings use the sustained-bucket rate instead of the raw slope
   });
   assert.equal(result.stop?.kind, 'drift-sustained');
   assert.equal(result.stop?.actual, 5);
+});
+
+test('sustainedPeak tolerates isolated spikes and fails only when a full window is over the ceiling', () => {
+  assert.equal(sustainedPeak([10, 20, 10, 10], 3), 10);
+  // Only the trailing three-sample window is above 25; equality is not over the ceiling.
+  assert.equal(sustainedPeak([10, 25, 26, 27], 3), 25);
+  assert.ok((sustainedPeak([10, 26, 26, 27], 3) ?? 0) > 25);
+  // A low sample in the middle breaks the run.
+  assert.equal(sustainedPeak([30, 30, 1, 30, 30], 3), 1);
+  // Missing or non-finite samples skip windows without filling gaps.
+  assert.equal(sustainedPeak([30, 30, null, 30, 30, 30], 3), 30);
+  assert.equal(sustainedPeak([30, 30, null, 30, 30], 3), null);
+  assert.equal(sustainedPeak([Number.NaN, Infinity, 40, 40, 40], 3), 40);
+  // Short reports and invalid windows yield null.
+  assert.equal(sustainedPeak([30, 30], 3), null);
+  assert.equal(sustainedPeak([], 3), null);
+  assert.equal(sustainedPeak([30, 30, 30], 0), null);
+  // Custom window widths.
+  assert.equal(sustainedPeak([10, 20, 30], 2), 20);
+});
+
+test('real soak event-loop replay: isolated spikes stay under sustained ceilings', () => {
+  const expected = {
+    new: { p99: 24.77, max: 94.83, rawP99: 161.61, rawMax: 583.53 },
+    old: { p99: 23.13, max: 61.83, rawP99: 86.57, rawMax: 180.22 },
+  } as const;
+  for (const [name, run] of Object.entries(replay.runs) as Array<[keyof typeof expected, any]>) {
+    const p99 = sustainedPeak(run.eventLoop.p99, 3);
+    const max = sustainedPeak(run.eventLoop.max, 3);
+    assert.ok(p99 !== null && Math.abs(p99 - expected[name].p99) < 0.01, `${name} p99=${p99}`);
+    assert.ok(max !== null && Math.abs(max - expected[name].max) < 0.01, `${name} max=${max}`);
+    assert.equal(Math.max(...run.eventLoop.p99), expected[name].rawP99, `${name} raw p99`);
+    assert.equal(Math.max(...run.eventLoop.max), expected[name].rawMax, `${name} raw max`);
+    assert.ok(p99 <= 100, `${name} p99 sustained ceiling`);
+    assert.ok(max <= 250, `${name} max sustained ceiling`);
+  }
+  // Raising three consecutive samples above the p99 ceiling trips the sustained gate,
+  // while the original isolated single-sample spike does not.
+  const raised = [...replay.runs.new.eventLoop.p99];
+  for (let index = 100; index < 103; index += 1) raised[index] = 150;
+  assert.ok((sustainedPeak(raised, 3) ?? 0) > 100);
+  const single = [...replay.runs.new.eventLoop.p99];
+  single[100] = 150;
+  assert.ok((sustainedPeak(single, 3) ?? 0) < 100);
 });
 
 test('soak duration and pass predicates distinguish normal, smoke and early stop', () => {

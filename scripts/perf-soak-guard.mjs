@@ -25,6 +25,34 @@ function cloneState(state) {
   };
 }
 
+/**
+ * Highest minimum across every contiguous window of `window` samples.
+ * Windows containing a missing or non-finite value are skipped; fewer than one
+ * valid window yields null. This matches the "consecutive new samples over the
+ * ceiling" early-stop rule for final absolute checks.
+ */
+export function sustainedPeak(values, window = 3) {
+  if (!Array.isArray(values)) return null;
+  if (!Number.isInteger(window) || window < 1) return null;
+  if (values.length < window) return null;
+  let peak = null;
+  for (let start = 0; start + window <= values.length; start += 1) {
+    let minimum = Infinity;
+    let valid = true;
+    for (let offset = 0; offset < window; offset += 1) {
+      const value = values[start + offset];
+      if (typeof value !== 'number' || !Number.isFinite(value)) {
+        valid = false;
+        break;
+      }
+      if (value < minimum) minimum = value;
+    }
+    if (!valid) continue;
+    if (peak === null || minimum > peak) peak = minimum;
+  }
+  return peak;
+}
+
 export function driftEvaluationDue(lastEvaluateAtMs, nowMs, evaluateMs) {
   if (!Number.isFinite(nowMs)) return false;
   if (!Number.isFinite(lastEvaluateAtMs)) return true;
