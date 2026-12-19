@@ -105,7 +105,6 @@
   display: flex;
   align-items: center;
   gap: 2px;
-  margin-right: auto;
 }
 
 .head-title {
@@ -177,6 +176,35 @@
   border-radius: var(--radius-circle);
   background: var(--warning);
   animation: pulse-warn 1.8s infinite;
+}
+
+/* The title-bar trigger for live background work: the spinner and the count
+   alone, matching the pending pill's height and the header controls' rhythm.
+   It follows the title on the left, not the trailing controls on the right. */
+.task-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 25px;
+  padding: 0 8px 0 7px;
+  border: var(--line-width) solid var(--border-default);
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  transition:
+    background var(--motion-fast),
+    border-color var(--motion-fast),
+    color var(--motion-fast);
+}
+
+.task-pill:hover {
+  background: var(--surface-hover-soft);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
 }
 
 @keyframes pulse-warn {
@@ -1740,9 +1768,9 @@
 
 /* ------------------------------ interaction ------------------------------ */
 
-/* The context status bar above the composer (goal + background tasks). It
-   shares the request cards' surface, border and type scale: one line, 36px
-   high, 12px radius. The whole bar is the control when it is clickable. */
+/* The goal bar above the composer. It shares the request cards' surface,
+   border and type scale: one line, 36px high, 12px radius. The whole bar is
+   the control when it is clickable. */
 .interaction-bar {
   width: 100%;
   min-height: 36px;
@@ -1761,33 +1789,6 @@
   user-select: none;
 }
 
-/* Sits above the composer but outside its card, aligned to the same column. */
-.background-tasks-dock {
-  position: relative;
-  width: 100%;
-  max-width: var(--chat-dock-width);
-  margin: 0 auto;
-  padding: 0 var(--chat-gutter);
-}
-
-.background-tasks-bar {
-  text-align: left;
-  font: inherit;
-  transition:
-    background var(--motion-fast),
-    border-color var(--motion-fast);
-}
-
-.background-tasks-bar:hover {
-  background: var(--surface-hover-soft);
-  border-color: var(--border-strong);
-}
-
-/* The title takes the free width so "查看" and the chevron sit at the end. */
-.background-tasks-bar .interaction-title {
-  flex: 1;
-}
-
 .interaction-icon {
   flex: 0 0 16px;
   width: 16px;
@@ -1802,18 +1803,6 @@
   color: var(--text-primary);
   font-size: var(--text-base);
   font-weight: 500;
-}
-
-.interaction-meta {
-  flex: 0 0 auto;
-  color: var(--text-tertiary);
-  font-size: var(--text-sm);
-  font-variant-numeric: tabular-nums;
-}
-
-.interaction-chevron {
-  flex: 0 0 auto;
-  color: var(--text-tertiary);
 }
 
 /* The condition and its meta stay together; only the condition shrinks. */

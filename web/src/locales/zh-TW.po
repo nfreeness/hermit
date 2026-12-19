@@ -216,11 +216,6 @@ msgstr "{0} 個工作階段 · 共 {1} 個"
 msgid "{0} 个会话 · 共 {1} 个 · {2} 个文件"
 msgstr "{0} 個工作階段 · 共 {1} 個 · {2} 個檔案"
 
-#. placeholder {0}: running.length
-#: src/components/BackgroundTasksDock.tsx
-msgid "{0} 个后台任务运行中，打开后台任务面板"
-msgstr "{0} 個背景任務執行中，開啟背景任務面板"
-
 #. placeholder {0}: ambient.length
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "{0} 个后台监视任务在维持这一轮。"
@@ -521,6 +516,14 @@ msgstr "{range} · 已重置"
 #: src/components/remote/PairingDialog.tsx
 msgid "{remaining} 秒内有效，仅可使用一次"
 msgstr "{remaining} 秒內有效，僅可使用一次"
+
+#: src/components/layout/WorkspaceHeader.tsx
+msgid "{runningTasks} 个后台任务运行中"
+msgstr "{runningTasks} 個背景任務執行中"
+
+#: src/components/layout/WorkspaceHeader.tsx
+msgid "{runningTasks} 个后台任务运行中，打开后台任务面板"
+msgstr "{runningTasks} 個背景任務執行中，開啟背景任務面板"
 
 #: src/components/ModelSelector.tsx
 msgid "{runtimeName} 内置"
@@ -1563,10 +1566,6 @@ msgstr "丟棄所有自訂按鍵。"
 #: src/components/settings/claude-code/schema.ts
 msgid "严格域名白名单"
 msgstr "嚴格的網域允許清單"
-
-#: src/components/BackgroundTasksDock.tsx
-msgid "个后台任务运行中"
-msgstr "個背景任務執行中"
 
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "个后台监视任务在维持这一轮，不计入活动。"
@@ -6612,10 +6611,6 @@ msgstr "尋找列開啟時，跳到上一個符合項目"
 msgid "查找栏打开时，跳到下一个匹配"
 msgstr "尋找列開啟時，跳到下一個符合項目"
 
-#: src/components/BackgroundTasksDock.tsx
-msgid "查看"
-msgstr "檢視"
-
 #: src/components/extensions/ExtensionRowCard.tsx
 #: src/components/extensions/SkillsPage.tsx
 msgid "查看 {title} 详情"
@@ -8716,6 +8711,10 @@ msgstr "轉送到遠端的權限彈窗等待多久後依預設處理。"
 #: src/shortcuts/registry.ts
 msgid "辅助侧栏"
 msgstr "輔助側邊欄"
+
+#: src/components/mobile/MobileShell.tsx
+msgid "辅助侧栏，{runningTasks} 个后台任务运行中"
+msgstr "輔助側邊欄，{runningTasks} 個背景任務執行中"
 
 #: src/shortcuts/registry.ts
 msgid "辅助侧栏全屏"

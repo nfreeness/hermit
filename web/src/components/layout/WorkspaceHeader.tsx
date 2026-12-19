@@ -6,12 +6,15 @@ import { Kbd } from '../ui/Kbd';
 import { useShortcutLabel } from '../../shortcuts/useShortcut';
 import { Tip } from '../ui/Tooltip';
 import { TipGroup, TipItem } from '../ui/TooltipGroup';
-import { EllipsisIcon, FileSearchIcon, PanelLeftIcon, PanelRightIcon, SquarePenIcon } from '../Icons';
+import { EllipsisIcon, FileSearchIcon, LoaderCircleIcon, PanelLeftIcon, PanelRightIcon, SquarePenIcon } from '../Icons';
 import { t } from '@lingui/core/macro';
 
 interface Props {
   title: string;
   pendingCount: number;
+  /** Live, session-owned work; zero keeps the title-bar trigger off screen. */
+  runningTasks: number;
+  onOpenTasks?: () => void;
   rightOpen: boolean;
   session: SessionSummary | null;
   /** Registered runtimes; the session menu reads their declared features. */
@@ -54,6 +57,8 @@ interface Props {
 export function WorkspaceHeader({
   title,
   pendingCount,
+  runningTasks,
+  onOpenTasks,
   rightOpen,
   session,
   backends,
@@ -140,7 +145,7 @@ export function WorkspaceHeader({
     const trailing = header?.querySelector('.head-right');
     if (trailing) observer.observe(trailing);
     return () => observer.disconnect();
-  }, [title]);
+  }, [title, runningTasks]);
 
   useEffect(() => {
     if (!renaming) return;
@@ -269,6 +274,20 @@ export function WorkspaceHeader({
             </Tip>
           )}
         </div>
+      )}
+
+      {runningTasks > 0 && onOpenTasks && (
+        <Tip text={t`${runningTasks} 个后台任务运行中`} side="bottom">
+          <button
+            type="button"
+            className="task-pill"
+            aria-label={t`${runningTasks} 个后台任务运行中，打开后台任务面板`}
+            onClick={onOpenTasks}
+          >
+            <LoaderCircleIcon size={14} className="focus-spinner" />
+            <span>{runningTasks}</span>
+          </button>
+        </Tip>
       )}
 
       <div className="head-right">

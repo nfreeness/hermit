@@ -115,6 +115,19 @@ export function buildProcessItems(tasks: BackgroundTaskInfo[], agents: SubagentI
   return [...merged.values()];
 }
 
+/**
+ * How many non-ambient items are running right now. The session-owned work is
+ * the one the title bar and the workbench tab point at; ambient monitors are
+ * left to the task panel.
+ */
+export function runningBackgroundCount(tasks: BackgroundTaskInfo[], agents: SubagentInfo[]): number {
+  let count = 0;
+  for (const item of buildProcessItems(tasks, agents)) {
+    if (!item.ambient && item.status === 'running') count += 1;
+  }
+  return count;
+}
+
 /** Running first, then most recent. */
 export function sortProcessItems(items: ProcessItem[]): ProcessItem[] {
   return [...items].sort((left, right) => {

@@ -216,11 +216,6 @@ msgstr "{0, plural, one {# session} other {# sessions}} · {1, plural, one {# to
 msgid "{0} 个会话 · 共 {1} 个 · {2} 个文件"
 msgstr "{0, plural, one {# session} other {# sessions}} · {1, plural, one {# total} other {# total}} · {2, plural, one {# file} other {# files}}"
 
-#. placeholder {0}: running.length
-#: src/components/BackgroundTasksDock.tsx
-msgid "{0} 个后台任务运行中，打开后台任务面板"
-msgstr "{0, plural, one {# background task running, open the background tasks panel} other {# background tasks running, open the background tasks panel}}"
-
 #. placeholder {0}: ambient.length
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "{0} 个后台监视任务在维持这一轮。"
@@ -521,6 +516,14 @@ msgstr "{range} · Reset"
 #: src/components/remote/PairingDialog.tsx
 msgid "{remaining} 秒内有效，仅可使用一次"
 msgstr "Valid for {remaining, plural, one {# second} other {# seconds}}. Single use only."
+
+#: src/components/layout/WorkspaceHeader.tsx
+msgid "{runningTasks} 个后台任务运行中"
+msgstr "{runningTasks} background tasks running"
+
+#: src/components/layout/WorkspaceHeader.tsx
+msgid "{runningTasks} 个后台任务运行中，打开后台任务面板"
+msgstr "{runningTasks} background tasks running, open the background tasks panel"
 
 #: src/components/ModelSelector.tsx
 msgid "{runtimeName} 内置"
@@ -1563,10 +1566,6 @@ msgstr "Discards all custom keybindings."
 #: src/components/settings/claude-code/schema.ts
 msgid "严格域名白名单"
 msgstr "Strict domain allowlist"
-
-#: src/components/BackgroundTasksDock.tsx
-msgid "个后台任务运行中"
-msgstr "background tasks running"
 
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "个后台监视任务在维持这一轮，不计入活动。"
@@ -6612,10 +6611,6 @@ msgstr "While the find bar is open, jump to the previous match"
 msgid "查找栏打开时，跳到下一个匹配"
 msgstr "While the find bar is open, jump to the next match"
 
-#: src/components/BackgroundTasksDock.tsx
-msgid "查看"
-msgstr "View"
-
 #: src/components/extensions/ExtensionRowCard.tsx
 #: src/components/extensions/SkillsPage.tsx
 msgid "查看 {title} 详情"
@@ -8716,6 +8711,10 @@ msgstr "How long a permission dialog forwarded to a remote waits before the defa
 #: src/shortcuts/registry.ts
 msgid "辅助侧栏"
 msgstr "Auxiliary sidebar"
+
+#: src/components/mobile/MobileShell.tsx
+msgid "辅助侧栏，{runningTasks} 个后台任务运行中"
+msgstr "Auxiliary sidebar, {runningTasks} background tasks running"
 
 #: src/shortcuts/registry.ts
 msgid "辅助侧栏全屏"

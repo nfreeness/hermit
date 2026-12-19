@@ -254,6 +254,7 @@ import { closeUpdateReadyPrompt, openUpdateReadyPrompt } from './state/updatePro
 import { updateRailLabel } from './i18n/desktop-update';
 import { buildSessionActivities, type TurnActivity } from './utils/activity';
 import { mergeTasks } from './utils/tasks';
+import { runningBackgroundCount } from './utils/process';
 import { sessionActivity as resolveSessionActivity } from './utils/runActivity';
 import { projectForPath, resolveNewChatTarget, type NewChatFallback, type NewChatTarget } from './utils/projectPaths';
 import {
@@ -278,7 +279,6 @@ import {
 } from './utils/planHandoff';
 import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
-import { BackgroundTasksDock } from './components/BackgroundTasksDock';
 import { BackgroundSessionDock } from './components/BackgroundSessionDock';
 import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
 import { isOpenQuestion } from './utils/questions';
@@ -3485,6 +3485,9 @@ export default function App() {
     () => mergeTasks(viewRun?.tasks, sessionDetailRef.current?.tasks),
     [viewRun?.tasks, detail?.tasks],
   );
+  // Live, session-owned work; the title bar's count and the phone badge share
+  // this one derivation.
+  const runningTasks = useMemo(() => runningBackgroundCount(sessionTasks, subagents), [sessionTasks, subagents]);
   // The detail read says tasks came from a previous process because the
   // runtime could not be asked. A live run in this window is fresher than that
   // read, so its presence already clears the warning.
@@ -3982,6 +3985,13 @@ export default function App() {
     },
     [openRight, rightVisible],
   );
+
+  /** The title bar's background-work trigger and the workbench share one tab. */
+  const openTasks = useCallback(() => {
+    const wasVisible = rightVisible;
+    openRight();
+    setRsbIntent({ kind: 'tasks', nonce: Date.now(), toggle: wasVisible });
+  }, [openRight, rightVisible]);
 
   const renderEntries = useMemo(() => groupRowTurns(visibleRows, turnsById), [visibleRows, turnsById]);
 
@@ -9849,19 +9859,6 @@ export default function App() {
               </div>
             )}
 
-            {/* The run can be paused on work the reader cannot see from the
-            composer. The trigger counts live tasks only and opens the task
-            panel; settled history stays there. */}
-            <BackgroundTasksDock
-              tasks={sessionTasks}
-              agents={subagents}
-              onOpen={() => {
-                const wasVisible = rightVisible;
-                openRight();
-                setRsbIntent({ kind: 'tasks', nonce: Date.now(), toggle: wasVisible });
-              }}
-            />
-
             {backgroundOwned ? (
               <BackgroundSessionDock
                 onFork={() => {
@@ -10019,6 +10016,7 @@ export default function App() {
         <MobileChatHeader
           title={mobileHeaderTitle}
           pendingCount={totalPendingCount}
+          runningTasks={activeSessionId ? runningTasks : 0}
           rightOpen={rightVisible}
           session={sessionSummary}
           backends={backends}
@@ -10032,6 +10030,7 @@ export default function App() {
             pushSessionPath(null, true);
           }}
           onToggleRight={toggleRight}
+          onOpenTasks={openTasks}
           onOpenPending={openPending}
           onFind={
             activeSessionId
@@ -10319,6 +10318,8 @@ export default function App() {
               hideRightToggle={newChatPage}
               showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
               pendingCount={view === 'settings' ? 0 : totalPendingCount}
+              runningTasks={view === 'chat' ? runningTasks : 0}
+              onOpenTasks={openTasks}
               rightOpen={rightVisible}
               session={view === 'settings' ? null : sessionSummary}
               backends={backends}

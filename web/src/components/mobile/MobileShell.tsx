@@ -521,12 +521,16 @@ export function MobileShell({ tab, onTab, onPreloadTab, detail, pageForTab, righ
 interface ChatHeadProps {
   title: string;
   pendingCount: number;
+  /** Live, session-owned work; shown as the badge on the workbench toggle. */
+  runningTasks: number;
   rightOpen: boolean;
   session: SessionSummary | null;
   /** Registered runtimes; the session menu reads their declared features. */
   backends: AgentBackendInfo[] | null;
   onBack: () => void;
   onToggleRight: () => void;
+  /** Opens the workbench straight on its tasks tab, like the desktop count. */
+  onOpenTasks?: () => void;
   onOpenPending: () => void;
   onFind?: () => void;
   onRename: (title: string) => void;
@@ -546,11 +550,13 @@ interface ChatHeadProps {
 export function MobileChatHeader({
   title,
   pendingCount,
+  runningTasks,
   rightOpen,
   session,
   backends,
   onBack,
   onToggleRight,
+  onOpenTasks,
   onOpenPending,
   onFind,
   onRename,
@@ -650,11 +656,19 @@ export function MobileChatHeader({
           <button
             type="button"
             className={`mobile-head-btn${rightOpen ? ' active' : ''}`}
-            aria-label={t`辅助侧栏`}
+            aria-label={runningTasks > 0 ? t`辅助侧栏，${runningTasks} 个后台任务运行中` : t`辅助侧栏`}
             aria-pressed={rightOpen}
-            onClick={onToggleRight}
+            onClick={() => {
+              if (runningTasks > 0 && onOpenTasks) onOpenTasks();
+              else onToggleRight();
+            }}
           >
             <PanelRightIcon size={20} />
+            {runningTasks > 0 && (
+              <span className="mobile-head-badge" aria-hidden="true">
+                {runningTasks > 99 ? '99+' : runningTasks}
+              </span>
+            )}
           </button>
         )}
       </div>
