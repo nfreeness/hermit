@@ -4,10 +4,11 @@ import { RowMenu } from '../ui/RowMenu';
 import { formatDayLabel } from '../../utils/time';
 import { projectMembership } from '../../utils/projectPaths';
 import { useServerClock } from '../../state/serverClock';
+import { useSessionStructureVersion } from '../../state/clientStoreHooks';
+import { useClientStores } from '../../state/clientStoreContext';
 import { t } from '@lingui/core/macro';
 
 interface Props {
-  sessions: SessionSummary[];
   projects: ProjectInfo[];
   /** No list has loaded yet; an empty state here would be a lie. */
   loading?: boolean;
@@ -24,10 +25,13 @@ function formatArchivedAt(value: string | undefined): string {
  * Settings tab for archived conversations. The sidebar no longer lists them;
  * this is the one place to find, restore or delete them.
  */
-export function ArchivedSection({ sessions, projects, loading = false, onOpen, onRestore, onDelete }: Props) {
+export function ArchivedSection({ projects, loading = false, onOpen, onRestore, onDelete }: Props) {
   useServerClock();
+  useSessionStructureVersion();
+  const sessionStore = useClientStores().sessions;
   const projectNames = projectMembership(projects);
-  const archived = sessions
+  const archived = sessionStore
+    .getStructureSnapshot()
     .filter((session) => session.archivedAt)
     .sort((a, b) => (b.archivedAt ?? '').localeCompare(a.archivedAt ?? ''));
 

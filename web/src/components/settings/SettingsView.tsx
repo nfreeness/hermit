@@ -95,8 +95,6 @@ interface Props {
   onDefaultSystemPromptChange: (backend: AgentBackend, id: string) => void;
   onRefreshSystemPrompts: () => void;
   onToast: (message: string) => void;
-  /** Archived conversations live here now that the sidebar no longer lists them. */
-  sessions: SessionSummary[];
   projects: ProjectInfo[];
   projectMerges: ProjectMerge[];
   onUnmergeProject: (from: string) => void;
@@ -210,7 +208,6 @@ export function SettingsView({
   onDefaultSystemPromptChange,
   onRefreshSystemPrompts,
   onToast,
-  sessions,
   projects,
   projectMerges,
   onUnmergeProject,
@@ -312,7 +309,6 @@ export function SettingsView({
       )}
       {activeTab === 'archived' && (
         <ArchivedSection
-          sessions={sessions}
           projects={projects}
           loading={sessionsLoading}
           onOpen={onOpenSession}

@@ -66,7 +66,8 @@ import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
 import { activityLabel as sessionActivityText } from '../utils/tools';
-import { useSessionEntity, useSessionRunActivity } from '../state/clientStoreHooks';
+import { useSessionEntity, useSessionRunActivity, useSessionStructureVersion } from '../state/clientStoreHooks';
+import { useClientStores } from '../state/clientStoreContext';
 import { browserLocalStorage, browserSessionStorage, writeJson } from '../state/viewStorage';
 import { t } from '@lingui/core/macro';
 import {
@@ -270,7 +271,6 @@ function HintModifierSync({ modifier }: { modifier: ShortcutModifierKey | null }
 
 interface Props {
   projects: ProjectInfo[];
-  sessions: SessionSummary[];
   /** Registered runtimes; the session menu reads their declared features. */
   backends: AgentBackendInfo[] | null;
   projectOrder: string[];
@@ -377,7 +377,6 @@ function SidebarRowHost({
 
 export function Sidebar({
   projects,
-  sessions,
   backends,
   projectOrder,
   pinnedOrder,
@@ -439,9 +438,12 @@ export function Sidebar({
   onExportHtml,
 }: Props) {
   // Read through a ref inside callbacks so a mount-time effect cleanup does
-  // not keep the first render's session list reachable.
-  const sessionsRef = useRef(sessions);
-  sessionsRef.current = sessions;
+  // not keep the first render's session list reachable. The array comes from
+  // the store and is keyed by the primitive structure version.
+  const sessionsStore = useClientStores().sessions;
+  const structureVersion = useSessionStructureVersion();
+  const sessionsRef = useRef(sessionsStore.getStructureSnapshot());
+  sessionsRef.current = sessionsStore.getStructureSnapshot();
   const searchShortcut = useShortcutLabel('search-conversations');
   const activityShortcut = useShortcutLabel('toggle-activity-view');
   const [expanded, setExpanded] = useState<Set<string>>(() =>
@@ -547,7 +549,7 @@ export function Sidebar({
         projectSessionOrder,
         sidebarSections,
       }),
-    [projects, sessions, projectOrder, pinnedOrder, sessionSortMode, projectSessionOrder, sidebarSections],
+    [projects, structureVersion, projectOrder, pinnedOrder, sessionSortMode, projectSessionOrder, sidebarSections],
   );
   const hasActivity = activitySections.some((section) => section.sessions.length > 0);
   const projectNames = useMemo(() => projectMembership(projects), [projects]);
@@ -1316,7 +1318,7 @@ export function Sidebar({
     setMenu(null);
     setRenameId(session.id);
     setRenameValue(session.title);
-  }, [renameRequest, sessions, activeSessionId]);
+  }, [renameRequest, structureVersion, activeSessionId]);
 
   const submitRename = (session: SessionSummary) => {
     const title = renameValue.trim();

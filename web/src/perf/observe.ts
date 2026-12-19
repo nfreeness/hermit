@@ -18,7 +18,26 @@ type SnapshotKind = 'context' | 'sessions' | 'detail';
 interface SnapshotRecord {
   generation: number;
   kind: SnapshotKind;
+  tag: string;
   ref: WeakRef<object>;
+}
+
+export interface RendererPerfStatus {
+  generation: number;
+  published: { context: number; sessions: number; detail: number };
+  /** Last successful `sessions` or `detail` publish; `context` never moves it. */
+  lastPublishAt: number | null;
+  listenersActive: number;
+  timers: { timeouts: number; intervals: number; animationFrames: number };
+  domNodes: number;
+}
+
+export interface RendererPerfLiveRecord {
+  kind: SnapshotKind;
+  generation: number;
+  /** True when this object is the newest published object of its kind. */
+  latest: boolean;
+  tag: string;
 }
 
 export interface RendererSnapshotStats {
@@ -44,6 +63,8 @@ export interface RendererPerfSample {
 
 export interface RendererPerfApi {
   sample: () => RendererPerfSample;
+  status: () => RendererPerfStatus;
+  live: () => RendererPerfLiveRecord[];
   reset: () => void;
 }
 
@@ -77,6 +98,10 @@ interface ObserverState {
     sessions: WeakRef<object> | null;
     detail: WeakRef<object> | null;
   };
+  /** Monotonic publish counters; `reset()` intentionally keeps them. */
+  published: { context: number; sessions: number; detail: number };
+  /** `sessions`/`detail` only; `context` is rebuilt on every render. */
+  lastPublishAt: number | null;
   listeners: ListenerCounters;
   timers: TimerCounters;
   longTasks: LongTaskCounters;
@@ -107,6 +132,8 @@ function createObserver(): ObserverState {
     records: [],
     seen: new WeakMap(),
     latest: { context: null, sessions: null, detail: null },
+    published: { context: 0, sessions: 0, detail: 0 },
+    lastPublishAt: null,
     listeners: { active: 0, added: 0, removed: 0 },
     timers: { timeouts: 0, intervals: 0, animationFrames: 0, added: 0 },
     longTasks: { count: 0, totalMs: 0, maxMs: 0 },
@@ -321,6 +348,41 @@ function buildSample(state: ObserverState): RendererPerfSample {
   };
 }
 
+function buildStatus(state: ObserverState): RendererPerfStatus {
+  return {
+    generation: state.generation,
+    published: { ...state.published },
+    lastPublishAt: state.lastPublishAt,
+    listenersActive: state.listeners.active,
+    timers: {
+      timeouts: state.activeTimeouts.size,
+      intervals: state.activeIntervals.size,
+      animationFrames: state.activeFrames.size,
+    },
+    domNodes: typeof document === 'undefined' ? 0 : document.getElementsByTagName('*').length,
+  };
+}
+
+function buildLive(state: ObserverState): RendererPerfLiveRecord[] {
+  const latest = {
+    context: state.latest.context?.deref(),
+    sessions: state.latest.sessions?.deref(),
+    detail: state.latest.detail?.deref(),
+  };
+  const out: RendererPerfLiveRecord[] = [];
+  for (const record of state.records) {
+    const target = record.ref.deref();
+    if (target === undefined) continue;
+    out.push({
+      kind: record.kind,
+      generation: record.generation,
+      latest: target === latest[record.kind],
+      tag: record.tag,
+    });
+  }
+  return out;
+}
+
 function pruneRecords(state: ObserverState): void {
   if (state.records.length < 8192) return;
   state.records = state.records.filter((record) => record.ref.deref() !== undefined);
@@ -345,8 +407,10 @@ function recordPublished(state: ObserverState, kind: SnapshotKind, value: unknow
     /* a frozen value is still observed through its WeakRef */
   }
   pruneRecords(state);
-  state.records.push({ generation: state.generation, kind, ref: new WeakRef(value) });
+  state.records.push({ generation: state.generation, kind, tag, ref: new WeakRef(value) });
   state.latest[kind] = new WeakRef(value);
+  state.published[kind] += 1;
+  if (kind === 'sessions' || kind === 'detail') state.lastPublishAt = Date.now();
 }
 
 let observer: ObserverState | null = null;
@@ -364,6 +428,8 @@ export function installPerfObserver(): void {
   installCounters(state);
   window.__hermitPerf = {
     sample: () => buildSample(state),
+    status: () => buildStatus(state),
+    live: () => buildLive(state),
     reset: () => {
       // Keep the live counters (listeners/timers installed before the gate
       // starts) so growth is measured from the settled steady state; only the

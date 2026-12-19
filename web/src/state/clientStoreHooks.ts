@@ -17,7 +17,6 @@ import {
   sessionEntityChannel,
   sessionLiveRowsChannel,
   sessionOrderChannel,
-  sessionStructureChannel,
   transcriptItemChannel,
   transcriptMetaChannel,
   transcriptOrderChannel,
@@ -43,10 +42,21 @@ export function useSessionEntity(id: string | null): SessionSummary | undefined 
   return id ? value : undefined;
 }
 
+/**
+ * Structure subscription without storing the materialized array in React
+ * state: the hook's external-store value is the store's primitive epoch and
+ * the array is read fresh during render. Keeping the array out of hook state
+ * and props means an alternate fiber cannot hold the previous snapshot alive.
+ */
+export function useSessionStructureVersion(): number {
+  const { sessions: store } = useClientStores();
+  return useSyncExternalStore(store.subscribeStructure, store.getStructureEpoch, store.getStructureEpoch);
+}
+
 export function useSessionStructureSnapshot(): SessionSummary[] {
-  const { sessions } = useClientStores();
-  const channel = sessionStructureChannel(sessions);
-  return useSyncExternalStore(channel.subscribe, channel.getSnapshot, channel.getSnapshot);
+  useSessionStructureVersion();
+  const { sessions: store } = useClientStores();
+  return store.getStructureSnapshot();
 }
 
 export function useSessionOrderIds(): readonly string[] {

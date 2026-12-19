@@ -41,6 +41,7 @@ import { MobileCostsSectionsSkeleton, MobileCostsSkeleton } from './MobileCostsS
 import { Tip } from '../ui/Tooltip';
 import { ArrowDownIcon, ArrowUpIcon, InfoIcon, RefreshIcon } from '../Icons';
 import { useServerClock } from '../../state/serverClock';
+import { useClientStores } from '../../state/clientStoreContext';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { i18n } from '../../i18n/core';
 import { listJoin } from '../../utils/list-join';
@@ -63,14 +64,14 @@ const RANK_ROWS = 5;
 
 interface Props {
   projects: ProjectInfo[];
-  sessions: SessionSummary[];
   revision: number;
   onOpenSession: (session: SessionSummary) => void;
   onToast: (message: string) => void;
   active: boolean;
 }
 
-export function MobileCostsView({ projects, sessions, revision, onOpenSession, onToast, active }: Props) {
+export function MobileCostsView({ projects, revision, onOpenSession, onToast, active }: Props) {
+  const sessionStore = useClientStores().sessions;
   useServerClock();
   // Rebuilding the labels when the language changes is not enough: a memo that
   // only watches `projects` keeps the first locale's "all projects" forever.
@@ -89,7 +90,7 @@ export function MobileCostsView({ projects, sessions, revision, onOpenSession, o
   );
 
   const openSession = (id: string) => {
-    const session = sessions.find((item) => item.id === id);
+    const session = sessionStore.getStructureSnapshot().find((item) => item.id === id);
     if (session) onOpenSession(session);
     else onToast(t`这个会话不在当前列表中，可能已归档或已删除`);
   };

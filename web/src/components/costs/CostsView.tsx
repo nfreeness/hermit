@@ -8,6 +8,7 @@ import { ScrollArea } from '../ui/ScrollArea';
 import { Select } from '../ui/Select';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
 import { useServerClock } from '../../state/serverClock';
+import { useClientStores } from '../../state/clientStoreContext';
 import { useLocale } from '../../i18n/LocaleProvider';
 import { i18n } from '../../i18n/core';
 import { listJoin } from '../../utils/list-join';
@@ -46,7 +47,6 @@ i18n.on('change', () => {
 
 interface Props {
   projects: ProjectInfo[];
-  sessions: SessionSummary[];
   /** Bumped by the app when a transcript changed; no polling. */
   revision: number;
   onOpenSession: (session: SessionSummary) => void;
@@ -64,7 +64,8 @@ interface Props {
 /** How many rows the project and model rankings show before "还有 N 个". */
 const RANK_ROWS = 7;
 
-export function CostsView({ projects, sessions, revision, onOpenSession, onToast, onMergeProject, active }: Props) {
+export function CostsView({ projects, revision, onOpenSession, onToast, onMergeProject, active }: Props) {
+  const sessionStore = useClientStores().sessions;
   useServerClock();
   // The "all projects" label is translated at build time; a memo that only
   // watches `projects` would keep the first language's word after a switch.
@@ -129,7 +130,7 @@ export function CostsView({ projects, sessions, revision, onOpenSession, onToast
   const sourceNotes = summary ? sourceCoverageNotes(summary.sourceInfo) : [];
 
   const openSession = (id: string) => {
-    const session = sessions.find((item) => item.id === id);
+    const session = sessionStore.getStructureSnapshot().find((item) => item.id === id);
     if (session) onOpenSession(session);
     else onToast(t`这个会话不在当前列表中，可能已归档或已删除`);
   };

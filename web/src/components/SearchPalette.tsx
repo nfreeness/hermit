@@ -16,11 +16,12 @@ import { ChevronLeftIcon, MessageIcon, SearchIcon, XIcon } from './Icons';
 import { Highlighted, rangesForTerms } from '../search/highlight';
 import { useSessionSearch } from '../search/useSessionSearch';
 import { projectForPath, projectMembership } from '../utils/projectPaths';
+import { useSessionStructureVersion } from '../state/clientStoreHooks';
+import { useClientStores } from '../state/clientStoreContext';
 import { t } from '@lingui/core/macro';
 
 interface Props {
   open: boolean;
-  sessions: SessionSummary[];
   projects: ProjectInfo[];
   onClose: () => void;
   /** `itemId` is the row to reveal; null for a title-only hit. */
@@ -105,7 +106,9 @@ function groupRow(group: SessionSearchGroup): Row {
  * ⌘K conversation palette: a query field on top, one row per conversation,
  * keyboard selection, and a recents list before anything is typed.
  */
-export function SearchPalette({ open, sessions, projects, onClose, onOpen, phone = false }: Props) {
+export function SearchPalette({ open, projects, onClose, onOpen, phone = false }: Props) {
+  const sessionStore = useClientStores().sessions;
+  const structureVersion = useSessionStructureVersion();
   const [query, setQuery] = useState('');
   const [active, setActive] = useState(0);
   // The frame tint is for keyboard traversal, not for the input simply being
@@ -157,7 +160,7 @@ export function SearchPalette({ open, sessions, projects, onClose, onOpen, phone
   const visibleSessions = useMemo(() => {
     const knownPaths = projectMembership(projects);
     const byId = new Map<string, SessionSummary>();
-    for (const session of sessions) {
+    for (const session of sessionStore.getStructureSnapshot()) {
       if (!knownPaths.has(session.projectPath)) continue;
       const current = byId.get(session.id);
       if (!current || session.updatedAt > current.updatedAt) {
@@ -165,7 +168,7 @@ export function SearchPalette({ open, sessions, projects, onClose, onOpen, phone
       }
     }
     return [...byId.values()];
-  }, [sessions, projects]);
+  }, [structureVersion, projects, sessionStore]);
 
   const recentRows = useMemo<Row[]>(() => {
     if (trimmed) return [];

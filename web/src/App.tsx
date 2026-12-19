@@ -1631,6 +1631,7 @@ export default function App() {
   const {
     projects,
     sessions,
+    structureVersion,
     detail: sessionDetail,
     structure: transcriptStructure,
     preferences,
@@ -3375,7 +3376,7 @@ export default function App() {
     });
   }, [
     projects,
-    sessions,
+    structureVersion,
     projectOrder,
     pinnedOrder,
     sessionSortMode,
@@ -3585,7 +3586,7 @@ export default function App() {
     activeSessionId,
     activeProjectPath,
     preferences,
-    sessions,
+    structureVersion,
     sessionDetail,
     runsState,
     backends,
@@ -4635,7 +4636,7 @@ export default function App() {
         runsState,
         sessionsRef.current.map((session) => session.id),
       ),
-    [runsState, sessions],
+    [runsState, structureVersion],
   );
 
   const queueSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
@@ -4662,7 +4663,7 @@ export default function App() {
       if (!run.ended && !run.paused && run.sessionId) ids.add(run.sessionId);
     }
     return ids;
-  }, [sessions, runsState.runs]);
+  }, [structureVersion, runsState.runs]);
 
   /**
    * The desktop shell throttles hidden windows by default. That turns a
@@ -4698,7 +4699,7 @@ export default function App() {
         nowMs: serverNowMs(),
         timeZone: serverTimeZone(),
       }),
-    [projects, sessions, runningSessionIds],
+    [projects, structureVersion, runningSessionIds],
   );
 
   /**
@@ -4974,7 +4975,7 @@ export default function App() {
       setToast(t`会话暂时无法加载，请稍后重试`);
     }
     clearMissing();
-  }, [missingSessionId, sessions, retryMissingDetail]);
+  }, [missingSessionId, structureVersion, retryMissingDetail]);
 
   // Stop retrying once the transcript on screen is the session we were waiting
   // for, or after the user moved to another conversation.
@@ -5006,14 +5007,14 @@ export default function App() {
         sessionsRef.current.map((session) => session.id),
         sidebarSessionOrder.map((session) => session.id),
       ),
-    [sessions, sidebarSessionOrder],
+    [structureVersion, sidebarSessionOrder],
   );
   invisibleIdsRef.current = invisibleIds;
 
   // The server owns the mark; every window and device derives the same set.
   const unreadSessionIds = useMemo(
     () => new Set(sessionsRef.current.filter((session) => session.unreadAt).map((session) => session.id)),
-    [sessions],
+    [structureVersion],
   );
 
   // Attention = conversations waiting for an answer + conversations that
@@ -5029,7 +5030,7 @@ export default function App() {
         running: runningSessionIds,
         invisible: invisibleIds,
       }),
-    [sessions, unreadSessionIds, pendingCounts, queuedCounts, runningSessionIds, invisibleIds],
+    [structureVersion, unreadSessionIds, pendingCounts, queuedCounts, runningSessionIds, invisibleIds],
   );
   const attentionCount = attentionIds.length;
 
@@ -5056,7 +5057,7 @@ export default function App() {
         () => clearingInvisible.current.delete(key),
       );
     }
-  }, [invisibleIds, sessions, loading, indexBuilding, projects.length]);
+  }, [invisibleIds, structureVersion, loading, indexBuilding, projects.length]);
 
   useEffect(() => {
     const title = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : viewRun ? t`新会话` : '');
@@ -6891,7 +6892,7 @@ export default function App() {
     if (readAttemptedRef.current.get(activeSessionId) === summary.unreadAt) return;
     readAttemptedRef.current.set(activeSessionId, summary.unreadAt);
     void markSessionRead(activeSessionId);
-  }, [activeSessionId, transcriptVisible, sessions, markSessionRead]);
+  }, [activeSessionId, transcriptVisible, structureVersion, markSessionRead]);
 
   // Coming back to the window is reading the conversation that was already
   // open; without this the badge would survive until the user switched away.
@@ -6928,7 +6929,7 @@ export default function App() {
       return;
     }
     void acknowledgeExternalWaiting(activeSessionId, summary.waitingEpisode);
-  }, [activeSessionId, transcriptVisible, sessions, acknowledgeExternalWaiting]);
+  }, [activeSessionId, transcriptVisible, structureVersion, acknowledgeExternalWaiting]);
 
   // Coming back to the window reads the waiting prompt that was already open.
   // This is separate from the unread listener: a manual "mark unread" is the
@@ -9068,7 +9069,6 @@ export default function App() {
   const searchPaletteNode = (
     <SearchPalette
       open={searchOpen}
-      sessions={sessions}
       projects={projects}
       onClose={closeSearch}
       onOpen={openSearchHit}
@@ -9116,7 +9116,6 @@ export default function App() {
         onDefaultSystemPromptChange={saveDefaultSystemPrompt}
         onRefreshSystemPrompts={() => void refreshSystemPrompts()}
         onToast={notify}
-        sessions={sessions}
         projects={projects}
         projectMerges={preferences?.projectMerges ?? []}
         onUnmergeProject={unmergeProject}
@@ -9174,7 +9173,6 @@ export default function App() {
   const sidebarNode = (
     <Sidebar
       projects={projects}
-      sessions={sessions}
       backends={backends}
       projectOrder={projectOrder}
       pinnedOrder={pinnedOrder}
@@ -9943,7 +9941,6 @@ export default function App() {
                 onToast={notify}
                 placeholder={cwd ? t`发消息，/ 调用命令，@ 引用文件或会话` : t`先选择一个项目`}
                 cwd={cwd}
-                sessions={sessions}
                 currentSessionId={activeSessionId}
                 queue={queue}
                 onEditQueue={editQueueItem}
@@ -10114,7 +10111,6 @@ export default function App() {
           <LazyBoundary fallback={<MobileCostsPageSkeleton />}>
             <MobileCostsView
               projects={projects}
-              sessions={sessions}
               revision={sessionsRevision}
               onOpenSession={selectSession}
               onToast={notify}
@@ -10237,7 +10233,6 @@ export default function App() {
               <LazyBoundary fallback={<CostsPageSkeleton />}>
                 <CostsView
                   projects={projects}
-                  sessions={sessions}
                   revision={sessionsRevision}
                   onOpenSession={selectSession}
                   onToast={notify}

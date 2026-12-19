@@ -111,6 +111,9 @@ export class SessionListStore {
   private structureSnapshot: SessionSummary[] | null = null;
   private structureOrderVersion = -1;
   private structureVersionSeen = -1;
+  /** Bumped on every structure notification; lets hooks subscribe without
+   * keeping the materialized snapshot array in React state. */
+  private structureEpoch = 0;
   private listSnapshot: SessionSummary[] = [];
   private listSnapshotOrderVersion = -1;
   private listSnapshotContentVersion = -1;
@@ -180,6 +183,13 @@ export class SessionListStore {
   getStructureVersion(): number {
     return this.structureVersion;
   }
+
+  /**
+   * Monotonic primitive that changes exactly when `getStructureSnapshot()` may
+   * return a different array. Hooks subscribe to this number and read the
+   * snapshot during render, so React never stores the array in fiber state.
+   */
+  getStructureEpoch = (): number => this.structureEpoch;
 
   /** Subscribe to structure (membership/order/grouping/attention field) changes only. */
   subscribeStructure = (listener: () => void): (() => void) => {
@@ -375,6 +385,7 @@ export class SessionListStore {
 
   private emitStructureIfChanged(version: number, orderVersion: number): void {
     if (this.structureVersion === version && this.table.getOrderVersion() === orderVersion) return;
+    this.structureEpoch += 1;
     for (const listener of [...this.structureListeners]) {
       if (this.stats) this.stats.notifications += 1;
       listener();

@@ -136,6 +136,12 @@ interface SessionsData {
   projects: ProjectInfo[];
   sessions: SessionSummary[];
   /**
+   * Monotonic primitive that changes when `sessions` may differ. Hook
+   * dependency lists and effect closures should key on this number instead of
+   * the array so an alternate fiber never retains a previous snapshot alive.
+   */
+  structureVersion: number;
+  /**
    * Transcript window metadata: summary, turns, tasks, branches and paging
    * cursors. Never the item array; rows are read per item from the store.
    */
@@ -300,7 +306,6 @@ export function useSessionsData(
   // messageCount) notifies the row's own entity subscription instead of
   // materializing the whole list here.
   const subscribeStructure = useCallback((listener: () => void) => store.subscribeStructure(listener), [store]);
-  const getStructureSnapshot = useCallback(() => store.getStructureSnapshot(), [store]);
   const subscribeProjects = useCallback((listener: () => void) => store.subscribeProjects(listener), [store]);
   const getProjects = useCallback(() => store.getProjects(), [store]);
   const subscribeMeta = useCallback((listener: () => void) => transcript.subscribeMeta(listener), [transcript]);
@@ -311,7 +316,10 @@ export function useSessionsData(
   );
   const getTranscriptStructureSnapshot = useCallback(() => transcript.getStructure(), [transcript]);
   const projects = useSyncExternalStore(subscribeProjects, getProjects, getProjects);
-  const sessions = useSyncExternalStore(subscribeStructure, getStructureSnapshot, getStructureSnapshot);
+  // Subscribe by epoch and read the array fresh during render. The external
+  // store value is a primitive, so React's hook state never holds the array.
+  const structureVersion = useSyncExternalStore(subscribeStructure, store.getStructureEpoch, store.getStructureEpoch);
+  const sessions = store.getStructureSnapshot();
   const detail = useSyncExternalStore(subscribeMeta, getMetaSnapshot, getMetaSnapshot);
   const structureSnapshot = useSyncExternalStore(
     subscribeTranscriptStructure,
@@ -1573,6 +1581,7 @@ export function useSessionsData(
   return {
     projects,
     sessions,
+    structureVersion,
     detail: shownDetail,
     structure: shownStructure,
     preferences,

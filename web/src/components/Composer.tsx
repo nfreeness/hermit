@@ -28,6 +28,8 @@ import { matchSessionsForMention, projectLabel } from '../utils/mention';
 import { slashEntries, type SlashEntry } from '../utils/slashCommands';
 import { commandEntry } from '../utils/commandTokens';
 import { useCommandCatalog } from '../state/commandCatalog';
+import { useSessionStructureVersion } from '../state/clientStoreHooks';
+import { useClientStores } from '../state/clientStoreContext';
 import { ContextRing } from './ContextRing';
 import { GoalBar } from './InteractionBars';
 import { ModelSelector } from './ModelSelector';
@@ -208,8 +210,6 @@ interface Props {
   onToast: (message: string) => void;
   placeholder: string;
   cwd: string | null;
-  /** Conversations offered under `@`; the current and archived ones are skipped. */
-  sessions: SessionSummary[];
   /** The conversation being written, which cannot reference itself. */
   currentSessionId?: string | null;
   queue: QueueState | null;
@@ -279,7 +279,6 @@ export function Composer({
   onToast,
   placeholder,
   cwd,
-  sessions,
   currentSessionId = null,
   queue,
   onEditQueue,
@@ -451,15 +450,17 @@ export function Composer({
   /** A drilled `@folder/` browses that folder instead of searching. */
   const mentionListing = mentionActive && mentionQuery !== null ? parsePathListing(mentionQuery) : null;
   const mentionCrumbs = mentionListing === null ? [] : mentionListing.split('/').filter(Boolean);
+  const sessionStore = useClientStores().sessions;
+  const structureVersion = useSessionStructureVersion();
   const mentionSessions = useMemo(
     () =>
       mentionActive && mentionQuery !== null && mentionListing === null
-        ? matchSessionsForMention(sessions, mentionQuery, {
+        ? matchSessionsForMention(sessionStore.getStructureSnapshot(), mentionQuery, {
             currentSessionId,
             currentProjectPath: cwd,
           })
         : [],
-    [mentionActive, mentionQuery, mentionListing, sessions, currentSessionId, cwd],
+    [mentionActive, mentionQuery, mentionListing, structureVersion, sessionStore, currentSessionId, cwd],
   );
   // The previous list stays on screen while the next query loads, so typing or
   // drilling never collapses the panel to a skeleton and back.
