@@ -1,4 +1,5 @@
 import { useId } from 'react';
+import { useSwitchMotion } from '../ui/useSwitchMotion';
 
 /**
  * One label/description row with a switch. The row itself is the switch: a
@@ -20,6 +21,7 @@ export function SettingSwitch({
   disabled?: boolean;
 }) {
   const descriptionId = useId();
+  const motion = useSwitchMotion(checked);
   return (
     <button
       type="button"
@@ -29,7 +31,7 @@ export function SettingSwitch({
       aria-describedby={description ? descriptionId : undefined}
       className={`settings-row settings-switch-row${checked ? ' is-on' : ''}`}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
+      onClick={() => motion.toggle(onChange)}
     >
       <span className="settings-row-label">
         <span className="settings-row-title">{label}</span>
@@ -39,7 +41,7 @@ export function SettingSwitch({
           </span>
         )}
       </span>
-      <span className={`hm-switch${checked ? ' on' : ''}`} aria-hidden="true">
+      <span className={`hm-switch${checked ? ' on' : ''}${motion.animating ? ' is-motion' : ''}`} aria-hidden="true">
         <span className="hm-switch-thumb" />
       </span>
     </button>

@@ -301,7 +301,7 @@
   },
   "switch-on-bg": {
     "$type": "color",
-    "$value": "#0169cc"
+    "$value": "var(--chart-2)"
   },
   "switch-on-fg": {
     "$type": "color",

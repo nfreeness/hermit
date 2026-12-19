@@ -1071,6 +1071,22 @@
   .ext-hook-label {
     display: inline;
   }
+
+  /* Keep the label and the command on one line, like event and matcher; the
+     command clips with its own ellipsis instead of dropping to a second row. */
+  .ext-hook-command-cell {
+    flex-wrap: nowrap;
+  }
+
+  .ext-hook-command-cell .ext-hook-label {
+    flex: 0 0 auto;
+  }
+
+  .ext-hook-command-cell .ext-hook-command-trigger {
+    flex: 1 1 0;
+    width: auto;
+    min-width: 0;
+  }
 }
 
 @container (max-width: 620px) {

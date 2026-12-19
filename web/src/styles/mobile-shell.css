@@ -372,10 +372,12 @@
   z-index: 20;
 }
 
-/* Pushed pages and drafts: the side tracks are equal, so the middle title is
-   exactly on the viewport centre line even when only one side has a button. */
+/* Every title bar keeps the middle title on the viewport's centre line: the
+   side tracks split the free space equally even when the two sides hold a
+   different number of buttons. Their max-content floors stop a long title from
+   running under the controls; it keeps the available width and clips instead. */
 .mobile-nav-head.is-centered {
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr);
 }
 
 .mobile-nav-head.is-centered > .mobile-head-btn:first-child {
@@ -1191,19 +1193,19 @@
   justify-content: center;
 }
 
-/* The switch is a state indicator inside a row that is itself the control;
-   the whole row must be the finger target, not this 20px-tall track. */
-.mobile-settings-content .settings-switch-row .hm-switch {
+/* One phone-sized switch on every mobile page (settings rows and extension
+   cards alike); the 36×20 desktop track is too small to read on a phone. */
+.mobile-shell .hm-switch {
   width: 44px;
   height: 26px;
 }
 
-.mobile-settings-content .settings-switch-row .hm-switch-thumb {
+.mobile-shell .hm-switch-thumb {
   width: 20px;
   height: 20px;
 }
 
-.mobile-settings-content .settings-switch-row .hm-switch.on .hm-switch-thumb {
+.mobile-shell .hm-switch.on .hm-switch-thumb {
   transform: translateX(18px);
 }
 

@@ -172,12 +172,14 @@ export function CodexMcpDialog({ backend, server, pending, onSave, onRemove, onC
             </>
           }
           actions={
-            <Switch
-              checked={enabled}
-              disabled={saving || loading}
-              label={t`${enabled ? t`停用` : t`启用`} ${title}`}
-              onChange={setEnabled}
-            />
+            !loading && config ? (
+              <Switch
+                checked={enabled}
+                disabled={saving}
+                label={t`${enabled ? t`停用` : t`启用`} ${title}`}
+                onChange={setEnabled}
+              />
+            ) : null
           }
           onClose={onClose}
         />

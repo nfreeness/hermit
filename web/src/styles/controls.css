@@ -227,6 +227,12 @@
   padding: 0;
   border: var(--line-width) solid var(--border-strong);
   background: var(--surface-chip);
+}
+
+/* Only a user toggle animates (`.is-motion`, set by `useSwitchMotion`).
+   A value that arrives from loading or a refresh snaps to its state instead
+   of replaying the toggle as if the user had just clicked it. */
+.hm-switch.is-motion {
   transition:
     background 120ms ease,
     border-color 120ms ease;
@@ -242,6 +248,9 @@
   height: 14px;
   border-radius: var(--radius-circle);
   background: var(--text-tertiary);
+}
+
+.hm-switch.is-motion .hm-switch-thumb {
   transition:
     transform 120ms ease,
     background 120ms ease;

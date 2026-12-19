@@ -600,7 +600,7 @@ export function MobileChatHeader({
   };
 
   return (
-    <header className={`mobile-nav-head${session ? '' : ' is-centered'}`} {...doubleTap}>
+    <header className="mobile-nav-head is-centered" {...doubleTap}>
       <button type="button" className="mobile-head-btn" aria-label={t`返回会话`} onClick={onBack}>
         <ChevronLeftIcon size={22} />
       </button>

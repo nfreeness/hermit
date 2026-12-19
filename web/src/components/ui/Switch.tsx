@@ -1,3 +1,5 @@
+import { useSwitchMotion } from './useSwitchMotion';
+
 /**
  * Binary switch. The visual contract lives in `styles/controls.css`
  * (`.hm-switch`); callers own layout only. Settings rows whose whole row is
@@ -22,15 +24,16 @@ export function Switch({
   className?: string;
   disabled?: boolean;
 }) {
+  const motion = useSwitchMotion(checked);
   return (
     <button
       type="button"
       role="switch"
       aria-checked={checked}
       aria-label={label}
-      className={`hm-switch ${checked ? 'on' : ''}${className ? ` ${className}` : ''}`}
+      className={`hm-switch ${checked ? 'on' : ''}${motion.animating ? ' is-motion' : ''}${className ? ` ${className}` : ''}`}
       disabled={disabled}
-      onClick={() => onChange(!checked)}
+      onClick={() => motion.toggle(onChange)}
     >
       <span className="hm-switch-thumb" />
     </button>

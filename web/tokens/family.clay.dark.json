@@ -181,7 +181,7 @@
   },
   "switch-on-bg": {
     "$type": "color",
-    "$value": "var(--accent-cta-bg)"
+    "$value": "var(--chart-2)"
   },
   "switch-on-fg": {
     "$type": "color",
