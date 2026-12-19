@@ -28,6 +28,17 @@ function ledgerValues(report) {
   for (const [metric, stats] of Object.entries(report.summary ?? {})) {
     values[metric] = stats.max;
     values[`${metric}#drift`] = stats.drift;
+    if (stats.trend && typeof stats.trend === 'object') {
+      if (typeof stats.trend.slopePerHour === 'number' && Number.isFinite(stats.trend.slopePerHour)) {
+        values[`${metric}#driftPerHour`] = stats.trend.slopePerHour;
+      }
+      if (typeof stats.trend.sustainedDriftPerHour === 'number' && Number.isFinite(stats.trend.sustainedDriftPerHour)) {
+        values[`${metric}#sustainedDriftPerHour`] = stats.trend.sustainedDriftPerHour;
+      }
+      if (stats.trend.zeroDrift && typeof stats.trend.zeroDrift === 'object') {
+        values[`${metric}#sustained`] = stats.trend.zeroDrift.sustained ? 1 : 0;
+      }
+    }
   }
   return values;
 }
@@ -207,6 +218,36 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
   const sections = mode === 'all' ? ['ci', 'nightly', 'soak'] : [mode];
   const baseline = budgets.baseline?.[kind] ?? {};
   const strict = kind === 'workload' || kind === 'export';
+  const soakLedger = kind === 'ledger' && mode === 'soak';
+  let soakDriftChecked = null;
+  if (soakLedger) {
+    const header = report?.soak;
+    if (!header || typeof header !== 'object' || typeof header.driftChecked !== 'boolean') {
+      failures.push({
+        tier: 'soak',
+        metric: 'soak.driftChecked',
+        actual: header?.driftChecked ?? null,
+        allowed: 'boolean',
+        kind: 'report',
+        reason: 'missingOrInvalidSoakHeader',
+      });
+    } else {
+      soakDriftChecked = header.driftChecked;
+      if (soakDriftChecked === false) {
+        const configured = Object.keys(budgets.soak?.ledger?.driftPerHour ?? {}).length;
+        if (configured !== 0) {
+          failures.push({
+            tier: 'soak',
+            metric: 'soakDriftChecked',
+            actual: configured,
+            allowed: 0,
+            kind: 'report',
+            reason: 'soakDriftSkippedWithConfiguredBudgets',
+          });
+        }
+      }
+    }
+  }
   if (strict && report?.ok !== true) {
     failures.push({ tier: mode, metric: 'report.ok', actual: report?.ok, allowed: true, kind: 'report' });
   }
@@ -280,12 +321,48 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
       checked.push({ tier, metric, actual: values[metric], allowed: max, kind: 'absolute' });
       if (values[metric] > max) failures.push({ tier, metric, actual: values[metric], allowed: max, kind: 'absolute' });
     }
+    if (soakLedger && soakDriftChecked === false) {
+      // Smoke explicitly skips drift with `driftChecked: false`; the ledger
+      // also clears the soak drift map so no ceiling is silently skipped.
+      continue;
+    }
     for (const [metric, maxPerHour] of Object.entries(driftPerHour)) {
+      const failureMetric = `${metric}#drift/h`;
+      if (soakLedger) {
+        const rawRate = maxPerHour === 0 ? values[`${metric}#sustainedDriftPerHour`] : values[`${metric}#driftPerHour`];
+        if (typeof rawRate !== 'number' || !Number.isFinite(rawRate)) {
+          missing.push({ tier, metric: failureMetric, kind: 'drift', reason: 'missingSteadyTrend' });
+          failures.push({
+            tier,
+            metric: failureMetric,
+            actual: null,
+            allowed: maxPerHour,
+            kind: 'drift',
+            reason: 'missingSteadyTrend',
+            driftRule: maxPerHour === 0 ? 'sustained-zero' : 'median-bucket-ols',
+          });
+          continue;
+        }
+        const actual = Math.max(0, rawRate);
+        const driftRule = maxPerHour === 0 ? 'sustained-zero' : 'median-bucket-ols';
+        const entry = {
+          tier,
+          metric: failureMetric,
+          actual,
+          allowed: maxPerHour,
+          kind: 'drift',
+          rawDriftPerHour: rawRate,
+          driftRule,
+        };
+        checked.push(entry);
+        if (actual > maxPerHour) failures.push({ ...entry });
+        continue;
+      }
       const drift = values[`${metric}#drift`];
       if (typeof drift !== 'number' || hours === null) {
         const item = {
           tier,
-          metric: `${metric}#drift/h`,
+          metric: failureMetric,
           kind: 'drift',
           reason: typeof drift !== 'number' ? 'missingValue' : 'missingDuration',
         };
@@ -295,9 +372,18 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
       }
       // Only growth counts as drift; lower memory at the end is not a leak.
       const rate = Math.max(0, drift) / hours;
-      checked.push({ tier, metric: `${metric}#drift/h`, actual: rate, allowed: maxPerHour, kind: 'drift' });
+      const entry = {
+        tier,
+        metric: failureMetric,
+        actual: rate,
+        allowed: maxPerHour,
+        kind: 'drift',
+        rawDriftPerHour: drift / hours,
+        driftRule: 'legacy',
+      };
+      checked.push(entry);
       if (rate > maxPerHour) {
-        failures.push({ tier, metric: `${metric}#drift/h`, actual: rate, allowed: maxPerHour, kind: 'drift' });
+        failures.push({ ...entry });
       }
     }
   }

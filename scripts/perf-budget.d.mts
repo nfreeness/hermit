@@ -8,13 +8,16 @@ export interface PerfBudgetCheck {
   kind: 'relative' | 'relativeMin' | 'absolute' | 'drift' | 'report' | 'budget' | 'missing' | 'baseline';
   baseline?: number;
   factor?: number;
+  reason?: string;
+  rawDriftPerHour?: number;
+  driftRule?: 'sustained-zero' | 'median-bucket-ols' | 'legacy';
 }
 
 export interface PerfBudgetMissing {
   tier: string;
   metric: string;
   kind: 'relative' | 'relativeMin' | 'absolute' | 'drift';
-  reason: 'missingValue' | 'missingOrZeroBaseline' | 'missingDuration';
+  reason: 'missingValue' | 'missingOrZeroBaseline' | 'missingDuration' | 'missingSteadyTrend';
 }
 
 export interface PerfBudgetResult {

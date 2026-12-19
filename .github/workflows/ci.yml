@@ -398,18 +398,16 @@ jobs:
       - name: 8h soak（账本 + 桌面壳 + 预算 + 时长门槛）
         run: |
           mkdir -p tmp
-          : > tmp/perf-desktop-soak-run.log
-          soak_status=0
-          desktop_status=0
-          pnpm perf:desktop-run --mode soak --out tmp/perf-desktop-soak.json > tmp/perf-desktop-soak-run.log 2>&1 &
-          desktop_pid=$!
-          pnpm perf:soak || soak_status=$?
-          wait "$desktop_pid" || desktop_status=$?
-          if [ "$soak_status" -ne 0 ] || [ "$desktop_status" -ne 0 ]; then
-            echo "soak 失败：perf:soak exit=$soak_status，perf:desktop-run exit=$desktop_status"
-          fi
-          if [ "$soak_status" -ne 0 ]; then exit "$soak_status"; fi
-          exit "$desktop_status"
+          node scripts/perf-soak-run.mjs \
+            --abort-file tmp/perf-soak.abort \
+            --ledger-out tmp/perf-soak.json \
+            --desktop-out tmp/perf-desktop-soak.json \
+            --ledger-state tmp/perf-soak-ledger.state.json \
+            --desktop-state tmp/perf-desktop-soak.state.json \
+            --ledger-log tmp/perf-soak-run.log \
+            --desktop-log tmp/perf-desktop-soak-run.log \
+            --grace-ms 60000 \
+            --term-ms 15000
 
       - if: always()
         uses: actions/upload-artifact@v4
@@ -421,6 +419,8 @@ jobs:
             tmp/perf-desktop-soak.log
             tmp/perf-desktop-soak.stderr.log
             tmp/perf-desktop-soak-run.log
+            tmp/perf-soak-run.log
+            tmp/perf-soak.abort
             tmp/perf-desktop-startup-soak.json
             tmp/perf-desktop-memory-soak.json
           if-no-files-found: ignore

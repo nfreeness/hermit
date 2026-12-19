@@ -12,6 +12,11 @@
  * memory gate has a real series to check for drift; the shell only logs the
  * trouble zone otherwise.
  *
+ * In soak mode the runner also watches the appended log incrementally and
+ * stops early on hard renderer events, sustained absolute violations, drift,
+ * an abort marker from the sibling runner, or SIGTERM/SIGINT. Early stops
+ * always write a partial report and exit non-zero.
+ *
  * Requires a logged-in macOS GUI session (WindowServer) and the Electron
  * binary installed by `pnpm install`; a headless runner or a missing binary
  * fails with an actionable message instead of a silent skip.
@@ -25,13 +30,26 @@ import {
   mkdtempSync,
   openSync,
   readFileSync,
+  renameSync,
   rmSync,
+  unlinkSync,
   writeFileSync,
 } from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  createLogTail,
+  extractMemoryMetrics,
+  maxTrendDrift,
+  memorySampleFromEntry,
+  MEMORY_LOG_COOLDOWN_MS,
+  parseDesktopLogLine,
+  RENDERER_MEMORY_EVENT,
+} from './perf-desktop-memory.mjs';
+import { readServerPid, sleep, stopChild } from './perf-desktop-process.mjs';
+import { createGuardState, driftEvaluationDue, updateGuard } from './perf-soak-guard.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
 const desktopDir = path.join(repoRoot, 'desktop');
@@ -56,8 +74,69 @@ const smoke = hasFlag('smoke');
 const keepHome = hasFlag('keep-home');
 const readyTimeoutMs = Number(argValue('ready-timeout-ms', '60000')) || 60_000;
 const stopTimeoutMs = Number(argValue('stop-timeout-ms', '10000')) || 10_000;
+const abortFileArg = argValue('abort-file', '');
+const abortFile = abortFileArg ? path.resolve(repoRoot, abortFileArg) : null;
+const stateFileArg = argValue('state-file', '');
+const stateFile = stateFileArg ? path.resolve(repoRoot, stateFileArg) : null;
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+let signalStop = null;
+const onSignal = (signal) => {
+  if (!signalStop) signalStop = signal;
+};
+process.on('SIGTERM', onSignal);
+process.on('SIGINT', onSignal);
+
+let ownAbortMarker = null;
+let receivedAbort = false;
+
+function writeJsonAtomic(file, value) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  const tmp = `${file}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+  renameSync(tmp, file);
+}
+
+function readAbortMarker() {
+  if (!abortFile || !existsSync(abortFile)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(abortFile, 'utf8'));
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function abortFromOthers() {
+  const marker = readAbortMarker();
+  if (!marker) return null;
+  if (ownAbortMarker && marker.source === 'desktop' && marker.at === ownAbortMarker.at) return null;
+  receivedAbort = true;
+  return marker;
+}
+
+function writeAbortMarker(marker) {
+  if (!abortFile || ownAbortMarker) return false;
+  if (existsSync(abortFile)) return false;
+  writeJsonAtomic(abortFile, marker);
+  ownAbortMarker = marker;
+  return true;
+}
+
+function checkAbortOrSignal() {
+  if (signalStop) {
+    return { kind: 'signal', reason: `收到 ${signalStop}`, signal: signalStop, atMs: Date.now() };
+  }
+  const marker = abortFromOthers();
+  if (marker) {
+    return {
+      kind: 'aborted',
+      reason: typeof marker.reason === 'string' ? marker.reason : 'aborted',
+      source: marker.source ?? null,
+      atMs: Date.now(),
+    };
+  }
+  return null;
+}
 
 function resolveElectronBinary() {
   const override = argValue('electron-bin', process.env.HERMIT_DESKTOP_ELECTRON_BIN || '');
@@ -94,61 +173,6 @@ function freePort() {
       server.close(() => resolve(port));
     });
   });
-}
-
-function processAlive(pid) {
-  if (!pid) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return Boolean(error && error.code === 'EPERM');
-  }
-}
-
-function signalGroup(pid, signal) {
-  try {
-    process.kill(-pid, signal);
-  } catch {
-    try {
-      process.kill(pid, signal);
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
-async function stopChild(child, home) {
-  if (!child) return;
-  const pid = child.pid;
-  if (pid) signalGroup(pid, 'SIGTERM');
-  const deadline = Date.now() + stopTimeoutMs;
-  while (Date.now() < deadline && pid && processAlive(pid)) await sleep(100);
-  if (pid && processAlive(pid)) signalGroup(pid, 'SIGKILL');
-  // The shell spawns its server detached; stop the recorded pid as well so a
-  // killed shell does not leave an orphan server on the isolated port.
-  if (!home) return;
-  try {
-    const instance = JSON.parse(readFileSync(path.join(home, 'server.json'), 'utf8'));
-    if (instance && typeof instance.pid === 'number' && processAlive(instance.pid)) {
-      try {
-        process.kill(-instance.pid, 'SIGTERM');
-      } catch {
-        process.kill(instance.pid, 'SIGTERM');
-      }
-      const serverDeadline = Date.now() + 5000;
-      while (Date.now() < serverDeadline && processAlive(instance.pid)) await sleep(100);
-      if (processAlive(instance.pid)) {
-        try {
-          process.kill(-instance.pid, 'SIGKILL');
-        } catch {
-          process.kill(instance.pid, 'SIGKILL');
-        }
-      }
-    }
-  } catch {
-    /* no server was spawned or it already stopped */
-  }
 }
 
 function logText(file, maxChars = 4000) {
@@ -189,6 +213,10 @@ function runGate(script, extraArgs, outPath) {
   };
 }
 
+function memoryGroupKey(sample) {
+  return sample.pid === undefined ? `window:${sample.window}` : `pid:${sample.pid}:window:${sample.window}`;
+}
+
 async function main() {
   const report = {
     kind: 'perf-desktop-run',
@@ -196,6 +224,8 @@ async function main() {
     createdAt: new Date().toISOString(),
     mode,
     smoke,
+    stoppedEarly: false,
+    stop: null,
     pass: false,
     failures: [],
   };
@@ -203,7 +233,15 @@ async function main() {
   mkdirSync(outDir, { recursive: true });
 
   const budgets = JSON.parse(readFileSync(budgetFile, 'utf8'));
-  const soakHours = Number(budgets?.protocol?.soakHours ?? 8);
+  const protocol = budgets?.protocol ?? {};
+  const earlyCfg = protocol?.earlyStop?.desktop ?? {
+    pollMs: 5000,
+    absoluteConsecutiveSamples: 3,
+    driftMinWindowHours: 4,
+    driftEvaluateMs: 600_000,
+    driftConfirmEvaluations: 3,
+  };
+  const soakHours = Number(protocol?.soakHours ?? 8);
   const durationArg = argValue('duration-ms', '');
   const durationMs =
     durationArg !== ''
@@ -242,18 +280,37 @@ async function main() {
   let child = null;
   let logFile = null;
   let stderrFile = null;
+  let userData = null;
+  let port = null;
+  let stop = null;
+  let runStartAtMs = null;
+  let guardSampleCount = 0;
+
+  const writeState = () => {
+    if (!stateFile) return;
+    writeJsonAtomic(stateFile, {
+      kind: 'perf-desktop',
+      electronPid: child?.pid ?? null,
+      home,
+      userData,
+      port,
+      serverPid: readServerPid(home),
+      at: new Date().toISOString(),
+    });
+  };
+
   try {
     const homeArg = argValue('home', '');
     home = homeArg ? path.resolve(homeArg) : mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-'));
     mkdirSync(path.join(home, 'logs'), { recursive: true });
     logFile = path.join(home, 'logs', 'desktop.log');
-    const userData = path.join(home, 'userdata');
+    userData = path.join(home, 'userdata');
     // The isolated profile opts out of login-item registration, so a
     // self-hosted runner does not register unpackaged Electron on every run.
     mkdirSync(userData, { recursive: true });
     writeFileSync(path.join(userData, 'login-item-setup'), '1');
     stderrFile = path.join(outDir, `perf-desktop-${mode}.stderr.log`);
-    const port = await freePort();
+    port = await freePort();
     const sampleIntervalMs =
       Number(argValue('sample-interval-ms', process.env.HERMIT_MEMORY_SAMPLE_INTERVAL_MS || '60000')) || 60_000;
 
@@ -286,6 +343,9 @@ async function main() {
       closeSync(stderrFd);
     }
     report.electronPid = child.pid ?? null;
+    writeState();
+    const launchedAt = Date.now();
+    runStartAtMs = launchedAt;
     let exited = null;
     child.once('exit', (code, signal) => {
       exited = { code, signal };
@@ -303,40 +363,196 @@ async function main() {
         );
         return report;
       }
+      if (mode === 'soak') {
+        const earlyStop = checkAbortOrSignal();
+        if (earlyStop) {
+          stop = earlyStop;
+          break;
+        }
+      }
       if (logReady(logFile)) {
         ready = true;
         break;
       }
       await sleep(500);
     }
-    if (!ready) {
+    if (!ready && !stop) {
       fail(
         'desktopReady',
         `${readyTimeoutMs}ms 内未在 desktop.log 看到 server-ready 与 window-loaded；日志尾部：\n${logText(stderrFile, 1500)}`,
       );
       return report;
     }
-    const readyAt = Date.now();
-    const runDeadline = readyAt + durationMs;
-    while (Date.now() < runDeadline) {
-      if (exited) {
-        fail('desktopExitedDuringRun', `桌面壳在运行期间退出（code=${exited.code} signal=${exited.signal}）。`);
+    if (stop) {
+      report.stoppedEarly = true;
+      report.stop = buildStopDetail(stop, runStartAtMs, guardSampleCount);
+      report.elapsedMs = Date.now() - runStartAtMs;
+      report.elapsedHours = report.elapsedMs / 3_600_000;
+      fail('desktopEarlyStop', `桌面壳早停（${report.stop.kind}）：${report.stop.reason ?? ''}`);
+      report.partial = true;
+    } else {
+      const readyAt = Date.now();
+      runStartAtMs = readyAt;
+      writeState();
+      const runDeadline = readyAt + durationMs;
+
+      if (mode === 'soak') {
+        const tail = createLogTail();
+        let guardState = createGuardState();
+        const guardSamples = [];
+        const lastNonPeriodicByGroup = new Map();
+        let cumulativeCooldownViolations = 0;
+        let lastDriftEvalAtMs = null;
+        const absoluteAllowed = budgets?.soak?.desktop?.absolute ?? {};
+        const driftAllowed = budgets?.soak?.desktop?.driftPerHour ?? {};
+        const driftKeys = Object.keys(driftAllowed);
+        const guardConfig = {
+          absoluteConsecutiveSamples: earlyCfg.absoluteConsecutiveSamples ?? 3,
+          driftConfirmEvaluations: earlyCfg.driftConfirmEvaluations ?? 3,
+        };
+        const pollMs = earlyCfg.pollMs ?? 5000;
+        const driftMinWindowMs = (earlyCfg.driftMinWindowHours ?? 4) * 3_600_000;
+        const driftEvaluateMs = earlyCfg.driftEvaluateMs ?? 600_000;
+        let lastStateServerPid = readServerPid(home);
+
+        while (Date.now() < runDeadline && !stop) {
+          if (exited) {
+            stop = {
+              kind: 'hard',
+              reason: 'desktopExited',
+              detail: { code: exited.code, signal: exited.signal },
+              atMs: Date.now(),
+            };
+            break;
+          }
+          const earlyStop = checkAbortOrSignal();
+          if (earlyStop) {
+            stop = earlyStop;
+            break;
+          }
+          const lines = tail.read(logFile);
+          const newSamples = [];
+          for (const line of lines) {
+            if (/\brenderer-(gone|unresponsive)\b/.test(line)) {
+              stop = {
+                kind: 'hard',
+                reason: line.includes('renderer-gone') ? 'renderer-gone' : 'renderer-unresponsive',
+                detail: line.trim(),
+                metric: 'desktopRendererEvents',
+                atMs: Date.now(),
+              };
+              break;
+            }
+            const entry = parseDesktopLogLine(line);
+            if (!entry || entry.event !== RENDERER_MEMORY_EVENT) continue;
+            const sample = memorySampleFromEntry(entry);
+            if (!sample) continue;
+            if (sample.periodic !== true) {
+              const key = memoryGroupKey(sample);
+              const previous = lastNonPeriodicByGroup.get(key);
+              if (previous !== undefined && sample.atMs - previous < MEMORY_LOG_COOLDOWN_MS) {
+                cumulativeCooldownViolations += 1;
+              }
+              lastNonPeriodicByGroup.set(key, sample.atMs);
+            }
+            newSamples.push(sample);
+            guardSamples.push(sample);
+          }
+          if (stop) break;
+          guardSampleCount = guardSamples.length;
+          if (newSamples.length > 0) {
+            for (const sample of newSamples) {
+              const sampleKey = `${sample.atMs}:${sample.pid ?? ''}:${sample.window}:${sample.workingSetMb}:${sample.peakWorkingSetMb}:${sample.heapMb ?? ''}`;
+              let driftTrends = null;
+              if (driftKeys.length > 0 && guardSamples.length > 0) {
+                const firstAtMs = guardSamples.reduce(
+                  (min, item) => (item.atMs < min ? item.atMs : min),
+                  guardSamples[0].atMs,
+                );
+                const elapsedMs = Math.max(0, sample.atMs - firstAtMs);
+                if (
+                  elapsedMs >= driftMinWindowMs &&
+                  driftEvaluationDue(lastDriftEvalAtMs, sample.atMs, driftEvaluateMs)
+                ) {
+                  const elapsedHours = elapsedMs / 3_600_000;
+                  const maxDriftMb = maxTrendDrift(guardSamples);
+                  const ratePerHour = elapsedHours > 0 ? maxDriftMb / elapsedHours : 0;
+                  driftTrends = {};
+                  for (const metric of driftKeys) {
+                    driftTrends[metric] =
+                      metric === 'desktop.rendererWorkingSetMaxMb'
+                        ? { slopePerHour: ratePerHour, sustainedDriftPerHour: ratePerHour }
+                        : null;
+                  }
+                  lastDriftEvalAtMs = sample.atMs;
+                }
+              }
+              const result = updateGuard(guardState, {
+                nowMs: sample.atMs,
+                sampleKey,
+                sampleAtMs: sample.atMs,
+                elapsedMs: Math.max(0, Date.now() - runStartAtMs),
+                absoluteValues: extractMemoryMetrics(sample, cumulativeCooldownViolations),
+                absoluteAllowed,
+                driftTrends,
+                driftAllowed,
+                config: guardConfig,
+              });
+              guardState = result.state;
+              if (result.stop) {
+                stop = result.stop;
+                break;
+              }
+            }
+            if (stop) break;
+          }
+          const serverPid = readServerPid(home);
+          if (serverPid !== lastStateServerPid) {
+            lastStateServerPid = serverPid;
+            writeState();
+          }
+          const remaining = runDeadline - Date.now();
+          if (remaining <= 0) break;
+          const pollEnd = Date.now() + Math.min(pollMs, remaining);
+          while (Date.now() < pollEnd && !signalStop && !exited) {
+            await sleep(Math.min(200, Math.max(1, pollEnd - Date.now())));
+          }
+        }
+      } else {
+        while (Date.now() < runDeadline) {
+          if (exited) {
+            fail('desktopExitedDuringRun', `桌面壳在运行期间退出（code=${exited.code} signal=${exited.signal}）。`);
+            return report;
+          }
+          await sleep(Math.min(1000, Math.max(50, runDeadline - Date.now())));
+        }
+      }
+
+      const elapsedMs = Date.now() - runStartAtMs;
+      report.elapsedMs = elapsedMs;
+      report.elapsedHours = elapsedMs / 3_600_000;
+      if (stop) {
+        report.stoppedEarly = true;
+        report.stop = buildStopDetail(stop, runStartAtMs, guardSampleCount || guardSamplesLength(stop));
+        fail('desktopEarlyStop', `桌面壳早停（${report.stop.kind}）：${report.stop.reason ?? ''}`);
+        report.partial = true;
+      } else if (mode === 'soak' && !smoke && report.elapsedHours < soakHours) {
+        fail(
+          'desktopRunDurationHours',
+          `soak 只运行了 ${report.elapsedHours.toFixed(3)}h，未达到 ${soakHours}h；短时验证请加 --smoke（--duration-ms 只缩短运行时间，不满足 soak 时长门槛）。`,
+        );
         return report;
       }
-      await sleep(Math.min(1000, Math.max(50, runDeadline - Date.now())));
-    }
-    const elapsedMs = Date.now() - readyAt;
-    report.elapsedMs = elapsedMs;
-    report.elapsedHours = elapsedMs / 3_600_000;
-    if (mode === 'soak' && !smoke && report.elapsedHours < soakHours) {
-      fail(
-        'desktopRunDurationHours',
-        `soak 只运行了 ${report.elapsedHours.toFixed(3)}h，未达到 ${soakHours}h；短时验证请加 --smoke（--duration-ms 只缩短运行时间，不满足 soak 时长门槛）。`,
-      );
-      return report;
     }
   } finally {
-    await stopChild(child, home);
+    await stopChild(child, home, stopTimeoutMs);
+    if (stateFile) {
+      try {
+        unlinkSync(stateFile);
+      } catch {
+        /* cleaned up or never written */
+      }
+    }
     if (home && logFile && existsSync(logFile)) {
       report.logFile = logFile;
       const archived = path.join(outDir, `perf-desktop-${mode}.log`);
@@ -361,6 +577,13 @@ async function main() {
     fail('desktopLogPresent', '桌面壳运行后没有产生 desktop.log。');
     return report;
   }
+  if (mode === 'soak' && !report.stoppedEarly) {
+    const fullLog = readFileSync(logFileForGate, 'utf8');
+    const eventLine = fullLog.split(/\r?\n/).find((line) => /\brenderer-(gone|unresponsive)\b/.test(line));
+    if (eventLine) {
+      fail('desktopRendererEvents', `日志出现渲染器异常事件：${eventLine.trim()}`);
+    }
+  }
   report.startup = runGate(
     startupScript,
     ['--log', logFileForGate],
@@ -371,6 +594,11 @@ async function main() {
     ['--log', logFileForGate],
     path.join(outDir, `perf-desktop-memory-${mode}.json`),
   );
+  if (report.stoppedEarly) {
+    report.partial = true;
+    report.startup.partial = true;
+    report.memory.partial = true;
+  }
   for (const [name, gate] of [
     ['startup', report.startup],
     ['memory', report.memory],
@@ -383,8 +611,33 @@ async function main() {
       fail(`desktop${name === 'startup' ? 'Startup' : 'Memory'}Gate`, detail);
     }
   }
-  report.pass = report.failures.length === 0;
+  report.pass = report.failures.length === 0 && !report.stoppedEarly;
   return report;
+}
+
+function guardSamplesLength(stop) {
+  return typeof stop?.collectedSamples === 'number' ? stop.collectedSamples : 0;
+}
+
+function buildStopDetail(stop, runStartAtMs, sampleCount) {
+  const now = Date.now();
+  const elapsedMs = runStartAtMs != null ? Math.max(0, now - runStartAtMs) : 0;
+  return {
+    kind: stop?.kind ?? 'stopped',
+    reason: stop?.reason ?? stop?.kind ?? 'stopped',
+    ...(stop?.metric ? { metric: stop.metric } : {}),
+    ...(typeof stop?.actual === 'number' ? { actual: stop.actual } : {}),
+    ...(typeof stop?.allowed === 'number' ? { allowed: stop.allowed } : {}),
+    ...(stop?.detail !== undefined ? { detail: stop.detail } : {}),
+    ...(stop?.signal ? { signal: stop.signal } : {}),
+    ...(stop?.source ? { source: stop.source } : {}),
+    ...(stop?.sampleKey !== undefined && stop?.sampleKey !== null ? { sampleKey: stop.sampleKey } : {}),
+    at: new Date(now).toISOString(),
+    elapsedMs,
+    elapsedHours: elapsedMs / 3_600_000,
+    samples: sampleCount,
+    collectedSamples: sampleCount,
+  };
 }
 
 let report;
@@ -397,12 +650,25 @@ try {
     createdAt: new Date().toISOString(),
     mode,
     smoke,
+    stoppedEarly: false,
+    stop: null,
     pass: false,
     failures: [{ metric: 'desktopRunError', message: error instanceof Error ? error.message : String(error) }],
   };
   console.error('[perf-desktop-run] 未处理错误', error);
 }
-report.pass = report.failures.length === 0;
+report.pass = report.failures.length === 0 && report.stoppedEarly !== true;
+if (mode === 'soak' && !report.pass && !receivedAbort) {
+  const firstFailure = report.failures[0];
+  writeAbortMarker({
+    source: 'desktop',
+    kind: report.stop?.kind ?? 'gateFailed',
+    reason: report.stop?.reason ?? firstFailure?.message ?? 'desktop soak failed',
+    ...((report.stop?.metric ?? firstFailure?.metric) ? { metric: report.stop?.metric ?? firstFailure?.metric } : {}),
+    at: new Date().toISOString(),
+    exitCode: 1,
+  });
+}
 mkdirSync(path.dirname(outFile), { recursive: true });
 writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
 console.log(
@@ -411,6 +677,8 @@ console.log(
       out: outFile,
       mode: report.mode,
       pass: report.pass,
+      stoppedEarly: report.stoppedEarly,
+      stop: report.stop,
       elapsedMs: report.elapsedMs ?? null,
       failures: report.failures,
       startup: report.startup ? { status: report.startup.status, pass: report.startup.report?.pass ?? null } : null,

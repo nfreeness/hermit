@@ -18,6 +18,57 @@ import {
 
 const budgets = JSON.parse(readFileSync(new URL('../perf/perf-budgets.json', import.meta.url), 'utf8'));
 
+function steadyTrend(slopePerHour = 0, sustainedDriftPerHour = 0) {
+  return {
+    method: 'median-bucket-ols',
+    slopePerHour,
+    sustainedDriftPerHour,
+    zeroDrift: {
+      baseline: 0,
+      baselineBuckets: 5,
+      confirmBuckets: 3,
+      epsilon: 0,
+      maxRisingRun: 0,
+      sustainedLift: 0,
+      sustained: sustainedDriftPerHour > 0,
+    },
+  };
+}
+
+function withSoakReport(
+  report: Record<string, any>,
+  { driftChecked = true, soak = {} }: { driftChecked?: boolean; soak?: Record<string, unknown> } = {},
+) {
+  const sourceSummary = (report.summary ?? {}) as Record<string, any>;
+  const summary = Object.fromEntries(
+    Object.entries(sourceSummary).map(([metric, stats]) => [
+      metric,
+      stats?.trend ? stats : { ...stats, trend: steadyTrend() },
+    ]),
+  ) as Record<string, any>;
+  for (const metric of Object.keys(budgets.soak.ledger.driftPerHour)) {
+    if (!summary[metric]) {
+      summary[metric] = {
+        first: 0,
+        last: 0,
+        min: 0,
+        max: 0,
+        median: 0,
+        drift: 0,
+        trend: steadyTrend(),
+      };
+    }
+  }
+  return { ...report, soak: { ...(report.soak ?? {}), driftChecked, ...soak }, summary };
+}
+
+function checkSoakLedger(
+  report: Record<string, any>,
+  options: { driftChecked?: boolean; soak?: Record<string, unknown> } = {},
+) {
+  return checkPerfBudgets('ledger', withSoakReport(report, options), budgets, 'soak');
+}
+
 test('frozen budgets record protocol, baseline, CI relative, nightly absolute and soak ceilings', () => {
   assert.equal(budgets.version, 1);
   assert.equal(budgets.protocol.soakHours, 8);
@@ -201,7 +252,7 @@ test('interactive compact and stream metrics use absolute ceilings instead of CI
   );
   assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary }, budgets, 'nightly').pass, true);
   assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary: ciSummary }, budgets, 'ci').pass, true);
-  assert.equal(checkPerfBudgets('ledger', { durationMs: 3_600_000, summary }, budgets, 'soak').pass, true);
+  assert.equal(checkSoakLedger({ durationMs: 3_600_000, summary }).pass, true);
   for (const metric of interactiveMetrics) {
     const over = {
       durationMs: 60_000,
@@ -235,11 +286,9 @@ test('live run metrics have absolute ceilings in ci, nightly and soak and reject
     Object.keys(liveRunMetrics).map((metric) => [metric, { max: budgets.ci.ledger.absolute[metric], drift: 0 }]),
   );
   for (const mode of ['ci', 'nightly', 'soak'] as const) {
-    assert.equal(
-      checkPerfBudgets('ledger', { durationMs: 3_600_000, summary: atCeiling }, budgets, mode).pass,
-      true,
-      `${mode} at ceiling`,
-    );
+    const report = { durationMs: 3_600_000, summary: atCeiling };
+    const result = mode === 'soak' ? checkSoakLedger(report) : checkPerfBudgets('ledger', report, budgets, mode);
+    assert.equal(result.pass, true, `${mode} at ceiling`);
   }
   for (const [metric, ceiling] of Object.entries(liveRunMetrics)) {
     const over = {
@@ -247,7 +296,7 @@ test('live run metrics have absolute ceilings in ci, nightly and soak and reject
       summary: { ...atCeiling, [metric]: { max: ceiling + 1, drift: 0 } },
     };
     for (const mode of ['ci', 'nightly', 'soak'] as const) {
-      const result = checkPerfBudgets('ledger', over, budgets, mode);
+      const result = mode === 'soak' ? checkSoakLedger(over) : checkPerfBudgets('ledger', over, budgets, mode);
       assert.equal(result.pass, false, `${mode} must reject over-limit ${metric}`);
       assert.equal(
         result.failures.some((failure) => failure.metric === metric && failure.kind === 'absolute'),
@@ -313,7 +362,9 @@ test('W3 scheduling, write, cache and terminal metrics use absolute ceilings ins
     const summary = Object.fromEntries(
       w3Metrics.map((metric) => [metric, { max: budgets[mode].ledger.absolute[metric], drift: 0 }]),
     );
-    assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary }, budgets, mode).pass, true, mode);
+    const report = { durationMs: 60_000, summary };
+    const result = mode === 'soak' ? checkSoakLedger(report) : checkPerfBudgets('ledger', report, budgets, mode);
+    assert.equal(result.pass, true, mode);
   }
   for (const metric of [
     'server.terminalManagerRingLimitPerTerminal',
@@ -331,7 +382,7 @@ test('W3 scheduling, write, cache and terminal metrics use absolute ceilings ins
         durationMs: 60_000,
         summary: { ...atCeiling, [metric]: { max: budgets[mode].ledger.absolute[metric] + 1, drift: 0 } },
       };
-      const result = checkPerfBudgets('ledger', over, budgets, mode);
+      const result = mode === 'soak' ? checkSoakLedger(over) : checkPerfBudgets('ledger', over, budgets, mode);
       assert.equal(result.pass, false, `${mode} must reject ${metric}`);
       assert.equal(
         result.failures.some((failure) => failure.metric === metric && failure.kind === 'absolute'),
@@ -355,10 +406,14 @@ test('nightly absolute and soak drift ceilings are enforced', () => {
   const soak = {
     durationMs: 3_600_000,
     summary: {
-      'client.heapUsedBytes': { max: 1, drift: 3 * 1024 * 1024 },
+      'client.heapUsedBytes': {
+        max: 1,
+        drift: 3 * 1024 * 1024,
+        trend: steadyTrend(3 * 1024 * 1024),
+      },
     },
   };
-  const soakResult = checkPerfBudgets('ledger', soak, budgets, 'soak');
+  const soakResult = checkSoakLedger(soak);
   assert.equal(soakResult.pass, false);
   assert.equal(soakResult.failures[0]?.kind, 'drift');
   assert.equal(soakResult.failures[0]?.metric, 'client.heapUsedBytes#drift/h');
@@ -366,10 +421,14 @@ test('nightly absolute and soak drift ceilings are enforced', () => {
   const shrinking = {
     durationMs: 3_600_000,
     summary: {
-      'client.heapUsedBytes': { max: 1, drift: -3 * 1024 * 1024 },
+      'client.heapUsedBytes': {
+        max: 1,
+        drift: -3 * 1024 * 1024,
+        trend: steadyTrend(-3 * 1024 * 1024),
+      },
     },
   };
-  assert.equal(checkPerfBudgets('ledger', shrinking, budgets, 'soak').pass, true);
+  assert.equal(checkSoakLedger(shrinking).pass, true);
 });
 
 test('renderer report values expose stale generations, heap and listener drift', () => {
@@ -510,12 +569,12 @@ test('interactive compact entries budget covers the legal maximum across all wor
     'server.interactiveWorkersCompactEntries': { max: legalMax + 1, drift: 0 },
   };
   for (const mode of ['ci', 'nightly', 'soak'] as const) {
-    assert.equal(
-      checkPerfBudgets('ledger', { durationMs: 3_600_000, summary }, budgets, mode).pass,
-      true,
-      `${mode} legal maximum`,
-    );
-    const result = checkPerfBudgets('ledger', { durationMs: 3_600_000, summary: over }, budgets, mode);
+    const base = { durationMs: 3_600_000, summary };
+    const overReport = { durationMs: 3_600_000, summary: over };
+    const baseResult = mode === 'soak' ? checkSoakLedger(base) : checkPerfBudgets('ledger', base, budgets, mode);
+    assert.equal(baseResult.pass, true, `${mode} legal maximum`);
+    const result =
+      mode === 'soak' ? checkSoakLedger(overReport) : checkPerfBudgets('ledger', overReport, budgets, mode);
     assert.equal(result.pass, false, `${mode} over limit`);
     assert.equal(
       result.failures.some(
@@ -581,7 +640,7 @@ test('W4 outbound queue, resync and run spool metrics have absolute ceilings ins
   );
   assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary }, budgets, 'ci').pass, true);
   assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary }, budgets, 'nightly').pass, true);
-  assert.equal(checkPerfBudgets('ledger', { durationMs: 3_600_000, summary }, budgets, 'soak').pass, true);
+  assert.equal(checkSoakLedger({ durationMs: 3_600_000, summary }).pass, true);
   // Missing metrics are skipped, not treated as zero failures.
   assert.equal(checkPerfBudgets('ledger', { durationMs: 60_000, summary: {} }, budgets, 'ci').pass, true);
   for (const metric of w4Metrics) {
@@ -591,7 +650,7 @@ test('W4 outbound queue, resync and run spool metrics have absolute ceilings ins
         durationMs: mode === 'soak' ? 3_600_000 : 60_000,
         summary: { [metric]: { max: ceiling + 1, drift: 0 } },
       };
-      const result = checkPerfBudgets('ledger', over, budgets, mode);
+      const result = mode === 'soak' ? checkSoakLedger(over) : checkPerfBudgets('ledger', over, budgets, mode);
       assert.equal(result.pass, false, `${mode} over limit ${metric}`);
       assert.equal(
         result.failures.some((failure) => failure.metric === metric && failure.kind === 'absolute'),
@@ -664,17 +723,15 @@ test('W5 ledger metrics for stale contexts, broadcast fanout and changes coalesc
     const summary = Object.fromEntries(
       w5Metrics.map((metric) => [metric, { max: budgets[mode].ledger.absolute[metric], drift: 0 }]),
     );
-    assert.equal(
-      checkPerfBudgets('ledger', { durationMs: 3_600_000, summary }, budgets, mode).pass,
-      true,
-      `${mode} at ceiling`,
-    );
+    const base = { durationMs: 3_600_000, summary };
+    const baseResult = mode === 'soak' ? checkSoakLedger(base) : checkPerfBudgets('ledger', base, budgets, mode);
+    assert.equal(baseResult.pass, true, `${mode} at ceiling`);
     for (const metric of w5Metrics) {
       const over = {
         durationMs: 3_600_000,
         summary: { ...summary, [metric]: { max: budgets[mode].ledger.absolute[metric] + 1, drift: 0 } },
       };
-      const result = checkPerfBudgets('ledger', over, budgets, mode);
+      const result = mode === 'soak' ? checkSoakLedger(over) : checkPerfBudgets('ledger', over, budgets, mode);
       assert.equal(result.pass, false, `${mode} over limit ${metric}`);
       assert.ok(result.failures.some((failure) => failure.metric === metric && failure.kind === 'absolute'));
     }
@@ -1009,6 +1066,161 @@ test('workload provenance fails closed on dirty trees and bad commits but allows
   assert.equal(validateWorkloadProvenance(wrongTrials, budgets).pass, false);
   const missingTrials = { ...base, protocol: undefined };
   assert.equal(validateWorkloadProvenance(missingTrials, budgets).pass, false);
+});
+
+test('soak ledger reports fail closed on missing header or skipped drift with configured ceilings', () => {
+  const minimal = { soak: { ledger: { absolute: {}, driftPerHour: { m: 0 } } } };
+  const missingHeader = checkPerfBudgets('ledger', { durationMs: 3_600_000, summary: {} }, budgets, 'soak');
+  assert.equal(missingHeader.pass, false);
+  assert.ok(
+    missingHeader.failures.some(
+      (failure) => failure.metric === 'soak.driftChecked' && failure.reason === 'missingOrInvalidSoakHeader',
+    ),
+  );
+
+  const skipped = checkPerfBudgets(
+    'ledger',
+    { durationMs: 3_600_000, soak: { driftChecked: false }, summary: {} },
+    minimal,
+    'soak',
+  );
+  assert.equal(skipped.pass, false);
+  assert.ok(
+    skipped.failures.some(
+      (failure) => failure.metric === 'soakDriftChecked' && failure.reason === 'soakDriftSkippedWithConfiguredBudgets',
+    ),
+  );
+
+  // Smoke explicitly clears the configured drift map and skips drift.
+  const smokeOk = checkPerfBudgets(
+    'ledger',
+    { durationMs: 6_000, soak: { driftChecked: false }, summary: {} },
+    { soak: { ledger: { absolute: {}, driftPerHour: {} } } },
+    'soak',
+  );
+  assert.equal(smokeOk.pass, true);
+});
+
+test('soak missing or partial trends fail closed with the matching drift rule', () => {
+  const zeroBudgets = { soak: { ledger: { absolute: {}, driftPerHour: { m: 0 } } } };
+  const missingZero = checkPerfBudgets(
+    'ledger',
+    { durationMs: 3_600_000, soak: { driftChecked: true }, summary: { m: { max: 1, drift: 0 } } },
+    zeroBudgets,
+    'soak',
+  );
+  assert.equal(missingZero.pass, false);
+  assert.equal(missingZero.failures[0]?.metric, 'm#drift/h');
+  assert.equal(missingZero.failures[0]?.reason, 'missingSteadyTrend');
+  assert.equal(missingZero.failures[0]?.driftRule, 'sustained-zero');
+  assert.ok(missingZero.missing.some((entry) => entry.metric === 'm#drift/h' && entry.reason === 'missingSteadyTrend'));
+
+  const missingPositive = checkPerfBudgets(
+    'ledger',
+    { durationMs: 3_600_000, soak: { driftChecked: true }, summary: { m: { max: 1, drift: 0 } } },
+    { soak: { ledger: { absolute: {}, driftPerHour: { m: 16 } } } },
+    'soak',
+  );
+  assert.equal(missingPositive.failures[0]?.reason, 'missingSteadyTrend');
+  assert.equal(missingPositive.failures[0]?.driftRule, 'median-bucket-ols');
+});
+
+test('soak drift budgets use sustained rate for zero ceilings and slope for positive ceilings', () => {
+  const zero = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 3_600_000,
+      soak: { driftChecked: true },
+      summary: { m: { max: 1, drift: 0, trend: steadyTrend(100, 0) } },
+    },
+    { soak: { ledger: { absolute: {}, driftPerHour: { m: 0 } } } },
+    'soak',
+  );
+  assert.equal(zero.pass, true);
+
+  const zeroFail = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 3_600_000,
+      soak: { driftChecked: true },
+      summary: { m: { max: 1, drift: 0, trend: steadyTrend(0, 2) } },
+    },
+    { soak: { ledger: { absolute: {}, driftPerHour: { m: 0 } } } },
+    'soak',
+  );
+  assert.equal(zeroFail.pass, false);
+  const zeroEntry = zeroFail.failures.find((failure) => failure.metric === 'm#drift/h');
+  assert.equal(zeroEntry?.kind, 'drift');
+  assert.equal(zeroEntry?.actual, 2);
+  assert.equal(zeroEntry?.rawDriftPerHour, 2);
+  assert.equal(zeroEntry?.driftRule, 'sustained-zero');
+
+  const positiveFail = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 3_600_000,
+      soak: { driftChecked: true },
+      summary: { m: { max: 1, drift: 0, trend: steadyTrend(20, 0) } },
+    },
+    { soak: { ledger: { absolute: {}, driftPerHour: { m: 16 } } } },
+    'soak',
+  );
+  assert.equal(positiveFail.pass, false);
+  const positiveEntry = positiveFail.failures.find((failure) => failure.metric === 'm#drift/h');
+  assert.equal(positiveEntry?.actual, 20);
+  assert.equal(positiveEntry?.rawDriftPerHour, 20);
+  assert.equal(positiveEntry?.driftRule, 'median-bucket-ols');
+
+  const negativeSlope = checkPerfBudgets(
+    'ledger',
+    {
+      durationMs: 3_600_000,
+      soak: { driftChecked: true },
+      summary: { m: { max: 1, drift: 0, trend: steadyTrend(-20, 0) } },
+    },
+    { soak: { ledger: { absolute: {}, driftPerHour: { m: 16 } } } },
+    'soak',
+  );
+  assert.equal(negativeSlope.pass, true);
+  const checked = negativeSlope.checked.find((entry) => entry.metric === 'm#drift/h');
+  assert.equal(checked?.actual, 0);
+  assert.equal(checked?.rawDriftPerHour, -20);
+});
+
+test('non-soak legacy drift budgets still use drift/hours and ignore steady trends', () => {
+  const legacy = checkPerfBudgets(
+    'desktop',
+    {
+      durationMs: 3_600_000,
+      summary: {
+        'desktop.rendererWorkingSetMaxMb': { max: 1600, drift: 200, trend: steadyTrend(0, 0) },
+      },
+    },
+    budgets,
+    'nightly',
+  );
+  assert.equal(legacy.pass, false);
+  const failure = legacy.failures.find((item) => item.metric === 'desktop.rendererWorkingSetMaxMb#drift/h');
+  assert.equal(failure?.kind, 'drift');
+  assert.equal(failure?.driftRule, 'legacy');
+  assert.equal(failure?.rawDriftPerHour, 200);
+
+  const trendOnly = checkPerfBudgets(
+    'desktop',
+    {
+      durationMs: 3_600_000,
+      summary: {
+        'desktop.rendererWorkingSetMaxMb': {
+          max: 1600,
+          drift: 0,
+          trend: steadyTrend(50 * 1024 * 1024, 0),
+        },
+      },
+    },
+    budgets,
+    'nightly',
+  );
+  assert.equal(trendOnly.pass, true);
 });
 
 test('desktop startup budgets are tightened below the old 2s/2s/10s/15s ceilings', () => {

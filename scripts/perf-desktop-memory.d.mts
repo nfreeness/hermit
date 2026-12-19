@@ -63,7 +63,25 @@ export const MEMORY_LOG_COOLDOWN_MS: number;
 export function parseLogFields(rest: string): Record<string, unknown> | null;
 export function parseDesktopLogLine(line: string): DesktopLogEntry | null;
 export function parseDesktopLog(text: string): DesktopMemoryParse;
+export function finiteNonNegative(value: unknown): number | null;
+export function memorySampleFromEntry(entry: DesktopLogEntry): DesktopMemorySample | null;
 export function findCooldownViolations(memory: DesktopMemorySample[], cooldownMs?: number): DesktopCooldownViolation[];
+export function trendDrift(samples: DesktopMemorySample[]): number;
+export function groupedTrendDrift(
+  memory: DesktopMemorySample[],
+): Array<{ key: string; samples: number; driftMb: number }>;
+export function maxTrendDrift(memory: DesktopMemorySample[]): number;
+export function extractMemoryMetrics(
+  sample: DesktopMemorySample,
+  cumulativeCooldownViolations?: number,
+): Record<string, number | null>;
+export interface LogTail {
+  readonly offset: number;
+  readonly partial: string;
+  push(chunk: string | Buffer): string[];
+  read(filePath: string): string[];
+}
+export function createLogTail(options?: { offset?: number; partial?: string }): LogTail;
 export function buildDesktopMemoryReport(options: {
   logFile: string;
   parsed: DesktopMemoryParse;

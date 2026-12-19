@@ -9,9 +9,13 @@ import {
   MEMORY_LOG_COOLDOWN_MS,
   MEMORY_LOG_THRESHOLD_KB,
   buildDesktopMemoryReport,
+  createLogTail,
+  extractMemoryMetrics,
   findCooldownViolations,
+  maxTrendDrift,
   parseDesktopLog,
   parseDesktopLogLine,
+  trendDrift,
 } from '../../scripts/perf-desktop-memory.mjs';
 import { checkPerfBudgets } from '../../scripts/perf-budget.mjs';
 
@@ -206,6 +210,87 @@ test('cooldown groups by renderer pid and window', () => {
     ].join('\n'),
   );
   assert.equal(findCooldownViolations(parsed.memory).length, 0);
+});
+
+test('createLogTail incrementally reads complete lines and keeps partial tails', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-tail-'));
+  try {
+    const file = path.join(dir, 'desktop.log');
+    const first = line('2026-12-16T00:00:00.000Z', 'pid=1 workingSetMb=100 peakWorkingSetMb=120');
+    const second = line('2026-12-16T00:01:00.000Z', 'pid=1 workingSetMb=110 peakWorkingSetMb=130');
+    const third = line('2026-12-16T00:02:00.000Z', 'pid=1 workingSetMb=120 peakWorkingSetMb=140');
+    const half = Math.floor(first.length / 2);
+    fs.writeFileSync(file, first.slice(0, half));
+    const tail = createLogTail();
+    assert.deepEqual(tail.read(file), []);
+    assert.equal(tail.offset, half);
+    assert.equal(tail.partial, first.slice(0, half));
+    fs.appendFileSync(file, `${first.slice(half)}\n${second}\n${third.slice(0, 10)}`);
+    assert.deepEqual(tail.read(file), [first, second]);
+    assert.equal(tail.partial, third.slice(0, 10));
+    // Re-reading without new bytes returns nothing and keeps the offset.
+    const offset = tail.offset;
+    assert.deepEqual(tail.read(file), []);
+    assert.equal(tail.offset, offset);
+    fs.appendFileSync(file, `${third.slice(10)}\n`);
+    assert.deepEqual(tail.read(file), [third]);
+    assert.equal(tail.partial, '');
+    // push() handles split chunks directly.
+    const chunked = createLogTail();
+    assert.deepEqual(chunked.push('a\nb'), ['a']);
+    assert.equal(chunked.partial, 'b');
+    assert.deepEqual(chunked.push('-c\n'), ['b-c']);
+    assert.equal(chunked.offset, Buffer.byteLength('a\nb-c\n'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('extractMemoryMetrics maps one sample into absolute guard metrics', () => {
+  const sample = parseDesktopLog(
+    line('2026-12-16T00:00:00.000Z', 'pid=1 workingSetMb=1600 peakWorkingSetMb=1700 heapMb=400 periodic=true'),
+  ).memory[0];
+  assert.deepEqual(extractMemoryMetrics(sample, 2), {
+    'desktop.rendererWorkingSetMaxMb': 1600,
+    'desktop.rendererPeakWorkingSetMaxMb': 1700,
+    'desktop.rendererHeapMaxMb': 400,
+    'desktop.rendererCooldownViolations': 2,
+  });
+  const noHeap = parseDesktopLog(line('2026-12-16T00:00:00.000Z', 'pid=1 workingSetMb=100 peakWorkingSetMb=120'))
+    .memory[0];
+  assert.equal(extractMemoryMetrics(noHeap, 0)['desktop.rendererHeapMaxMb'], null);
+  assert.equal(extractMemoryMetrics(noHeap, 0)['desktop.rendererCooldownViolations'], 0);
+});
+
+test('trendDrift and maxTrendDrift report per-group total growth over each span', () => {
+  const parsed = parseDesktopLog(
+    [
+      line('2026-12-16T00:00:00.000Z', 'pid=1 workingSetMb=100 peakWorkingSetMb=110 periodic=true'),
+      line('2026-12-16T02:00:00.000Z', 'pid=1 workingSetMb=150 peakWorkingSetMb=160 periodic=true'),
+      line('2026-12-16T04:00:00.000Z', 'pid=1 workingSetMb=200 peakWorkingSetMb=210 periodic=true'),
+      line(
+        '2026-12-16T00:00:00.000Z',
+        'pid=2 workingSetMb=300 peakWorkingSetMb=310 periodic=true',
+        'renderer-memory',
+        2,
+      ),
+      line(
+        '2026-12-16T02:00:00.000Z',
+        'pid=2 workingSetMb=320 peakWorkingSetMb=330 periodic=true',
+        'renderer-memory',
+        2,
+      ),
+    ].join('\n'),
+  );
+  assert.equal(trendDrift(parsed.memory.filter((item) => item.pid === 1)), 100);
+  assert.equal(trendDrift(parsed.memory.filter((item) => item.pid === 2)), 20);
+  assert.equal(maxTrendDrift(parsed.memory), 100);
+  assert.equal(trendDrift([parsed.memory[0]]), 0);
+  assert.equal(trendDrift([]), 0);
+  const shrinking = parsed.memory
+    .filter((item) => item.pid === 1)
+    .map((item, index) => ({ ...item, workingSetMb: 200 - index * 50 }));
+  assert.equal(trendDrift(shrinking), -100);
 });
 
 test('missing log and log without renderer-memory samples fail the CLI', () => {

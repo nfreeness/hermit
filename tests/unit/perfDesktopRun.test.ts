@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,6 +7,105 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('../../scripts/perf-desktop-run.mjs', import.meta.url));
+const baseBudgets = JSON.parse(
+  fs.readFileSync(fileURLToPath(new URL('../perf/perf-budgets.json', import.meta.url)), 'utf8'),
+);
+
+function writeBudgets(dir: string, mutate: (budgets: any) => void): string {
+  const budgets = structuredClone(baseBudgets);
+  mutate(budgets);
+  const file = path.join(dir, 'budgets.json');
+  fs.writeFileSync(file, JSON.stringify(budgets));
+  return file;
+}
+
+function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function forceKill(pid: number | null | undefined): void {
+  if (!pid) return;
+  try {
+    process.kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
+}
+
+function writeProgrammableElectron(dir: string, scenario: string): string {
+  const file = path.join(dir, 'fake-electron-dynamic');
+  const source = `#!${process.execPath}
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const home = process.env.HERMIT_DESKTOP_HOME;
+if (!home) process.exit(3);
+if (!fs.existsSync(path.join(process.env.HERMIT_DESKTOP_USER_DATA || '', 'login-item-setup'))) process.exit(4);
+const log = path.join(home, 'logs', 'desktop.log');
+fs.mkdirSync(path.dirname(log), { recursive: true });
+const now = Date.now();
+const iso = (ms) => new Date(ms).toISOString();
+const startup = [
+  iso(now - 5000) + ' window-created window=1 sinceStartMs=50 loadPlan="skeleton" show=true',
+  iso(now - 4950) + ' skeleton-loaded window=1 sinceStartMs=100',
+  iso(now - 4900) + ' window-ready-to-show window=1 sinceStartMs=150 skeleton=true',
+  iso(now - 4500) + ' server-ready window=1 sinceStartMs=550',
+  iso(now - 4400) + ' window-loaded window=1 sinceStartMs=650 deferred=true loaded=true shown=false reason="server-ready" serverReadyMs=550',
+];
+function mem(at, working, peak, heap) {
+  return iso(at) + ' renderer-memory window=1 pid=4242 workingSetMb=' + working + ' peakWorkingSetMb=' + peak + ' heapMb=' + heap + ' periodic=true';
+}
+fs.writeFileSync(log, startup.join('\\n') + '\\n' + mem(now, 300, 320, 200) + '\\n');
+fs.writeFileSync(path.join(home, 'fake.pid'), String(process.pid));
+function append(text) { fs.appendFileSync(log, text); }
+${scenario}
+process.on('SIGTERM', () => process.exit(0));
+process.on('SIGINT', () => process.exit(0));
+setInterval(() => {}, 1000);
+`;
+  fs.writeFileSync(file, source);
+  fs.chmodSync(file, 0o755);
+  return file;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error('waitFor timeout');
+}
+
+function runAsync(args: string[], env: Record<string, string> = {}) {
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { ...process.env, ...env },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => {
+    stdout += String(chunk);
+  });
+  child.stderr.on('data', (chunk) => {
+    stderr += String(chunk);
+  });
+  const done = new Promise<{ status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string }>(
+    (resolve) => {
+      child.on('close', (status, signal) => resolve({ status, signal, stdout, stderr }));
+    },
+  );
+  return { child, done };
+}
 
 function writeFakeElectron(dir: string): string {
   const file = path.join(dir, 'fake-electron');
@@ -159,6 +258,380 @@ test('soak mode enforces the full duration unless explicitly marked smoke', () =
     const smokeReport = JSON.parse(fs.readFileSync(smokeOut, 'utf8'));
     assert.equal(smokeReport.pass, true, JSON.stringify(smokeReport.failures));
   } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak hard renderer event appends stop immediately with a partial report', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-renderer-gone-'));
+  try {
+    const fake = writeProgrammableElectron(
+      dir,
+      'append(iso(now + 1000) + \' renderer-gone window=1 reason="crashed"\\n\');',
+    );
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--electron-bin',
+      fake,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '30000',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, true);
+    assert.equal(report.partial, true);
+    assert.equal(report.stop.kind, 'hard');
+    assert.equal(report.stop.reason, 'renderer-gone');
+    assert.equal(report.stop.metric, 'desktopRendererEvents');
+    assert.ok(
+      report.failures.some((item: { metric: string }) => item.metric === 'desktopEarlyStop'),
+      JSON.stringify(report.failures),
+    );
+    assert.ok(report.elapsedMs < 10_000);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak repeated over-limit sample polled again does not advance the absolute guard', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-repeat-'));
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(dir, "append(mem(now + 1000, 3000, 3100, 500) + '\\n');");
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--smoke',
+      '--electron-bin',
+      fake,
+      '--budgets',
+      budgets,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '1200',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.stoppedEarly, false);
+    assert.equal(report.stop, null);
+    assert.ok(
+      !report.failures.some((item: { metric: string }) => item.metric === 'desktopEarlyStop'),
+      JSON.stringify(report.failures),
+    );
+    assert.ok(
+      report.failures.some((item: { metric: string }) => item.metric === 'desktopMemoryGate'),
+      JSON.stringify(report.failures),
+    );
+    assert.ok(report.elapsedMs >= 900);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak three new over-limit samples stop early with absolute-sustained', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-absolute-'));
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(
+      dir,
+      `setTimeout(() => {
+  append([
+    mem(now + 1000, 3000, 3100, 500),
+    mem(now + 2000, 3100, 3200, 500),
+    mem(now + 3000, 3200, 3300, 500),
+  ].join('\\n') + '\\n');
+}, 1500);`,
+    );
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--electron-bin',
+      fake,
+      '--budgets',
+      budgets,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '30000',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, true);
+    assert.equal(report.partial, true);
+    assert.equal(report.stop.kind, 'absolute-sustained');
+    assert.equal(report.stop.metric, 'desktop.rendererWorkingSetMaxMb');
+    assert.equal(report.stop.actual, 3200);
+    assert.equal(report.stop.allowed, 2048);
+    assert.ok(report.elapsedMs < 10_000, `elapsedMs=${report.elapsedMs}`);
+    assert.ok(report.failures.some((item: { metric: string }) => item.metric === 'desktopEarlyStop'));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak drift requires repeated scheduled evaluations and stops on sustained growth', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-drift-'));
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(
+      dir,
+      `setTimeout(() => {
+  append([
+    mem(now + 6 * 3600000, 516, 536, 200),
+    mem(now + 6 * 3600000 + 600000, 522, 542, 200),
+    mem(now + 6 * 3600000 + 1200000, 528, 548, 200),
+  ].join('\\n') + '\\n');
+}, 1200);`,
+    );
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--electron-bin',
+      fake,
+      '--budgets',
+      budgets,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '30000',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, true);
+    assert.equal(report.partial, true);
+    assert.equal(report.stop.kind, 'drift-sustained');
+    assert.equal(report.stop.metric, 'desktop.rendererWorkingSetMaxMb');
+    assert.ok(report.stop.actual > report.stop.allowed, JSON.stringify(report.stop));
+    assert.ok(report.elapsedMs < 10_000, `elapsedMs=${report.elapsedMs}`);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak transient spike does not trigger drift early stop', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-transient-'));
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(
+      dir,
+      `setTimeout(() => {
+  append([
+    mem(now + 6 * 3600000, 500, 520, 200),
+    mem(now + 6 * 3600000 + 600000, 300, 320, 200),
+    mem(now + 6 * 3600000 + 1200000, 300, 320, 200),
+  ].join('\\n') + '\\n');
+}, 400);`,
+    );
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--smoke',
+      '--electron-bin',
+      fake,
+      '--budgets',
+      budgets,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '1000',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 0, result.stderr);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, true, JSON.stringify(report.failures));
+    assert.equal(report.stoppedEarly, false);
+    assert.equal(report.stop, null);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak final log gate still scans renderer events left as a partial trailing line', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-final-scan-'));
+  try {
+    const fake = writeProgrammableElectron(
+      dir,
+      'append(iso(now + 1000) + \' renderer-gone window=1 reason="crashed"\');',
+    );
+    const out = path.join(dir, 'run.json');
+    const result = run([
+      '--mode',
+      'soak',
+      '--smoke',
+      '--electron-bin',
+      fake,
+      '--home',
+      path.join(dir, 'home'),
+      '--duration-ms',
+      '300',
+      '--out',
+      out,
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, false);
+    assert.ok(
+      report.failures.some((item: { metric: string }) => item.metric === 'desktopRendererEvents'),
+      JSON.stringify(report.failures),
+    );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak external abort marker produces a partial report without overwriting the marker', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-abort-'));
+  let electronPid: number | null = null;
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(dir, '');
+    const home = path.join(dir, 'home');
+    const out = path.join(dir, 'run.json');
+    const abortFile = path.join(dir, 'soak.abort.json');
+    const stateFile = path.join(dir, 'desktop.state.json');
+    const spawned = runAsync([
+      '--mode',
+      'soak',
+      '--electron-bin',
+      fake,
+      '--budgets',
+      budgets,
+      '--home',
+      home,
+      '--duration-ms',
+      '30000',
+      '--abort-file',
+      abortFile,
+      '--state-file',
+      stateFile,
+      '--out',
+      out,
+    ]);
+    await waitFor(() => fs.existsSync(path.join(home, 'logs', 'desktop.log')));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    fs.writeFileSync(
+      abortFile,
+      JSON.stringify({ source: 'ledger', reason: 'siblingExited', at: new Date().toISOString() }),
+    );
+    const result = await Promise.race([
+      spawned.done,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('runner timeout')), 15_000)),
+    ]);
+    assert.equal(result.status, 1);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    electronPid = report.electronPid;
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, true);
+    assert.equal(report.partial, true);
+    assert.equal(report.stop.kind, 'aborted');
+    assert.equal(report.stop.reason, 'siblingExited');
+    assert.equal(report.stop.source, 'ledger');
+    assert.equal(fs.readFileSync(abortFile, 'utf8').includes('siblingExited'), true);
+    assert.equal(JSON.parse(fs.readFileSync(abortFile, 'utf8')).source, 'ledger');
+    assert.equal(fs.existsSync(stateFile), false);
+    assert.equal(pidAlive(report.electronPid), false);
+  } finally {
+    forceKill(electronPid);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('soak SIGTERM stops gracefully, writes a partial report and cleans Electron and server', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-sigterm-'));
+  let electronPid: number | null = null;
+  let serverPid: number | null = null;
+  try {
+    const budgets = writeBudgets(dir, (value) => {
+      value.protocol.earlyStop.desktop.pollMs = 100;
+    });
+    const fake = writeProgrammableElectron(
+      dir,
+      `const server = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });
+server.unref();
+fs.writeFileSync(path.join(home, 'server.json'), JSON.stringify({ pid: server.pid }));
+fs.writeFileSync(path.join(process.env.FAKE_PID_DIR, 'server.pid'), String(server.pid));`,
+    );
+    const home = path.join(dir, 'home');
+    const out = path.join(dir, 'run.json');
+    const stateFile = path.join(dir, 'desktop.state.json');
+    const spawned = runAsync(
+      [
+        '--mode',
+        'soak',
+        '--electron-bin',
+        fake,
+        '--budgets',
+        budgets,
+        '--home',
+        home,
+        '--duration-ms',
+        '30000',
+        '--state-file',
+        stateFile,
+        '--out',
+        out,
+      ],
+      { FAKE_PID_DIR: dir },
+    );
+    await waitFor(
+      () => fs.existsSync(path.join(home, 'logs', 'desktop.log')) && fs.existsSync(path.join(dir, 'server.pid')),
+    );
+    serverPid = Number(fs.readFileSync(path.join(dir, 'server.pid'), 'utf8'));
+    electronPid = Number(fs.readFileSync(path.join(home, 'fake.pid'), 'utf8'));
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+    spawned.child.kill('SIGTERM');
+    const result = await Promise.race([
+      spawned.done,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error('runner timeout')), 15_000)),
+    ]);
+    assert.equal(result.status, 1, result.stderr);
+    assert.equal(result.signal, null);
+    const report = JSON.parse(fs.readFileSync(out, 'utf8'));
+    assert.equal(report.pass, false);
+    assert.equal(report.stoppedEarly, true);
+    assert.equal(report.partial, true);
+    assert.equal(report.stop.kind, 'signal');
+    assert.equal(report.stop.signal, 'SIGTERM');
+    assert.ok(report.stop.reason.includes('SIGTERM'));
+    assert.ok(report.failures.some((item: { metric: string }) => item.metric === 'desktopEarlyStop'));
+    assert.equal(fs.existsSync(stateFile), false);
+    assert.equal(pidAlive(electronPid), false, `electron ${electronPid} should be dead`);
+    assert.equal(pidAlive(serverPid), false, `server ${serverPid} should be dead`);
+  } finally {
+    forceKill(serverPid);
+    forceKill(electronPid);
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -15,7 +15,7 @@
  * empty gate must not look green. A healthy desktop session writes no lines
  * (see docs/OPERATIONS.md for how to collect a sample when needed).
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -27,7 +27,7 @@ export const MEMORY_LOG_COOLDOWN_MS = 10 * 60_000;
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
 
-function finiteNonNegative(value) {
+export function finiteNonNegative(value) {
   if (typeof value === 'number') return Number.isFinite(value) && value >= 0 ? value : null;
   if (typeof value === 'string' && value.trim() !== '') {
     const number = Number(value);
@@ -104,6 +104,32 @@ export function parseDesktopLogLine(line) {
   return { at, atMs, event: match[2], window: Number(match[3]), fields };
 }
 
+/** Convert one parsed `renderer-memory` log entry into a valid sample, or null. */
+export function memorySampleFromEntry(entry) {
+  if (!entry || entry.event !== RENDERER_MEMORY_EVENT) return null;
+  const workingSetMb = finiteNonNegative(entry.fields.workingSetMb);
+  const peakWorkingSetMb = finiteNonNegative(entry.fields.peakWorkingSetMb);
+  const heapMb = entry.fields.heapMb === undefined ? undefined : finiteNonNegative(entry.fields.heapMb);
+  if (workingSetMb === null || peakWorkingSetMb === null || (entry.fields.heapMb !== undefined && heapMb === null)) {
+    return null;
+  }
+  const pid = finiteNonNegative(entry.fields.pid);
+  // `periodic=true` marks a soak sample written on every sample interval
+  // (`HERMIT_MEMORY_SOAK=1`); it feeds the series/drift stats but is not a
+  // trouble-zone line, so it does not count toward the cooldown.
+  const periodic = entry.fields.periodic === 'true' || entry.fields.periodic === true;
+  return {
+    at: entry.at,
+    atMs: entry.atMs,
+    window: entry.window,
+    ...(pid === null ? {} : { pid }),
+    workingSetMb,
+    peakWorkingSetMb,
+    ...(heapMb === undefined ? {} : { heapMb }),
+    ...(periodic ? { periodic: true } : {}),
+  };
+}
+
 export function parseDesktopLog(text) {
   const lines = String(text ?? '').split(/\r?\n/);
   const memory = [];
@@ -119,28 +145,12 @@ export function parseDesktopLog(text) {
       continue;
     }
     if (entry.event !== RENDERER_MEMORY_EVENT) continue;
-    const workingSetMb = finiteNonNegative(entry.fields.workingSetMb);
-    const peakWorkingSetMb = finiteNonNegative(entry.fields.peakWorkingSetMb);
-    const heapMb = entry.fields.heapMb === undefined ? undefined : finiteNonNegative(entry.fields.heapMb);
-    if (workingSetMb === null || peakWorkingSetMb === null || (entry.fields.heapMb !== undefined && heapMb === null)) {
+    const sample = memorySampleFromEntry(entry);
+    if (!sample) {
       invalidMemoryLines += 1;
       continue;
     }
-    const pid = finiteNonNegative(entry.fields.pid);
-    // `periodic=true` marks a soak sample written on every sample interval
-    // (`HERMIT_MEMORY_SOAK=1`); it feeds the series/drift stats but is not a
-    // trouble-zone line, so it does not count toward the cooldown.
-    const periodic = entry.fields.periodic === 'true' || entry.fields.periodic === true;
-    memory.push({
-      at: entry.at,
-      atMs: entry.atMs,
-      window: entry.window,
-      ...(pid === null ? {} : { pid }),
-      workingSetMb,
-      peakWorkingSetMb,
-      ...(heapMb === undefined ? {} : { heapMb }),
-      ...(periodic ? { periodic: true } : {}),
-    });
+    memory.push(sample);
   }
   memory.sort((a, b) => a.atMs - b.atMs || a.window - b.window);
   return { memory, totalLines, malformedLines, invalidMemoryLines };
@@ -193,7 +203,7 @@ function seriesStats(values) {
  * nightly runs; the fitted slope tracks sustained growth and lets a real
  * downward trend stay negative instead of raising a false alarm.
  */
-function trendDrift(samples) {
+export function trendDrift(samples) {
   if (samples.length < 2) return 0;
   const ordered = [...samples].sort((a, b) => a.atMs - b.atMs);
   const firstAt = ordered[0].atMs;
@@ -213,6 +223,85 @@ function trendDrift(samples) {
   return (numerator / denominator) * spanHours;
 }
 
+/** Per pid/window group drift values (total MB over each group's own span). */
+export function groupedTrendDrift(memory) {
+  const groups = new Map();
+  for (const sample of memory) {
+    const key = groupKey(sample);
+    const list = groups.get(key) ?? [];
+    list.push(sample);
+    groups.set(key, list);
+  }
+  const out = [];
+  for (const [key, list] of groups) {
+    if (list.length >= 2) out.push({ key, samples: list.length, driftMb: trendDrift(list) });
+  }
+  return out;
+}
+
+/** The largest group drift; the desktop gate divides it by elapsed hours. */
+export function maxTrendDrift(memory) {
+  const rows = groupedTrendDrift(memory);
+  return rows.length ? Math.max(...rows.map((row) => row.driftMb)) : 0;
+}
+
+/** Absolute metrics for one new memory sample for the early-stop guard. */
+export function extractMemoryMetrics(sample, cumulativeCooldownViolations = 0) {
+  return {
+    'desktop.rendererWorkingSetMaxMb': sample.workingSetMb,
+    'desktop.rendererPeakWorkingSetMaxMb': sample.peakWorkingSetMb,
+    'desktop.rendererHeapMaxMb': sample.heapMb ?? null,
+    'desktop.rendererCooldownViolations': cumulativeCooldownViolations,
+  };
+}
+
+/**
+ * Incremental log reader: keeps a byte offset and an incomplete trailing line
+ * so each poll parses only newly appended complete lines.
+ */
+export function createLogTail({ offset = 0, partial = '' } = {}) {
+  let position = offset;
+  let remainder = partial;
+  return {
+    get offset() {
+      return position;
+    },
+    get partial() {
+      return remainder;
+    },
+    push(chunk) {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk ?? ''), 'utf8');
+      position += buffer.length;
+      const text = remainder + buffer.toString('utf8');
+      const parts = text.split(/\r?\n/);
+      remainder = parts.pop() ?? '';
+      return parts;
+    },
+    read(filePath) {
+      let fd;
+      try {
+        fd = openSync(filePath, 'r');
+        const size = fstatSync(fd).size;
+        if (size <= position) return [];
+        const length = size - position;
+        const buffer = Buffer.alloc(length);
+        const bytes = readSync(fd, buffer, 0, length, position);
+        return bytes > 0 ? this.push(buffer.subarray(0, bytes)) : [];
+      } catch {
+        return [];
+      } finally {
+        if (fd !== undefined) {
+          try {
+            closeSync(fd);
+          } catch {
+            /* ignore */
+          }
+        }
+      }
+    },
+  };
+}
+
 export function buildDesktopMemoryReport({
   logFile,
   parsed,
@@ -227,10 +316,7 @@ export function buildDesktopMemoryReport({
     list.push(sample);
     groups.set(key, list);
   }
-  const growth = [];
-  for (const list of groups.values()) {
-    if (list.length >= 2) growth.push(trendDrift(list));
-  }
+  const growth = groupedTrendDrift(memory).map((row) => row.driftMb);
   const workingSet = seriesStats(memory.map((sample) => sample.workingSetMb));
   const peak = seriesStats(memory.map((sample) => sample.peakWorkingSetMb));
   const heaps = memory.filter((sample) => sample.heapMb !== undefined).map((sample) => sample.heapMb);

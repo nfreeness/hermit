@@ -20,7 +20,42 @@
       "intervalMs": 1000,
       "warmupMs": 2000
     },
-    "soakHours": 8
+    "soakHours": 8,
+    "soakSteadyState": {
+      "modes": ["soak"],
+      "quietMs": 10000,
+      "pollMs": 250,
+      "readyTimeoutMs": 120000,
+      "probeTimeoutMs": 120000,
+      "waitReadModelAfterProbe": true
+    },
+    "soakDrift": {
+      "method": "median-bucket-ols",
+      "warmupHours": 2,
+      "minWindowHours": 4,
+      "bucketMinutes": 5,
+      "zeroDrift": {
+        "baselineBuckets": 5,
+        "confirmBuckets": 3,
+        "epsilon": 0
+      }
+    },
+    "earlyStop": {
+      "ledger": {
+        "pollMs": 1000,
+        "hardCheckPollMs": 500,
+        "absoluteConsecutiveSamples": 3,
+        "driftEvaluateMs": 600000,
+        "driftConfirmEvaluations": 3
+      },
+      "desktop": {
+        "pollMs": 5000,
+        "absoluteConsecutiveSamples": 3,
+        "driftMinWindowHours": 4,
+        "driftEvaluateMs": 600000,
+        "driftConfirmEvaluations": 3
+      }
+    }
   },
   "renderer": {
     "gateBudget": {
