@@ -170,3 +170,13 @@ export class DeferredLoads {
     this.entries.delete(id);
   }
 }
+
+/**
+ * Whether a starting navigation installs a new document (and so invalidates
+ * the renderer's ready listener). In-page history updates are same-document
+ * navigations and keep the live renderer; `did-start-loading` cannot be used
+ * to tell them apart because it fires for both.
+ */
+export function replacesDocument(nav: { isMainFrame: boolean; isSameDocument: boolean }): boolean {
+  return nav.isMainFrame && !nav.isSameDocument;
+}

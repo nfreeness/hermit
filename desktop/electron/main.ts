@@ -45,7 +45,7 @@ import {
   writeStartupCache,
   type StartupCache,
 } from './startupCache.js';
-import { DeferredLoads } from './startupFlow.js';
+import { DeferredLoads, replacesDocument } from './startupFlow.js';
 import { countText, setDesktopLocale, tr } from './locale.js';
 import {
   MIN_WINDOW_HEIGHT,
@@ -560,7 +560,11 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
 
   // A reload installs a new renderer, so the old readiness claim is stale:
   // menu commands sent in the gap would reach a page with no listener.
-  win.webContents.on('did-start-loading', () => {
+  // `did-start-loading` fires for same-document navigations too (every session
+  // switch is a pushState), which would drop readiness for good because the
+  // page never remounts to call ready() again.
+  win.webContents.on('did-start-navigation', (details) => {
+    if (!replacesDocument(details)) return;
     readyWindows.delete(win.id);
   });
   // A dead renderer leaves a blank window. The page keeps no state the shell

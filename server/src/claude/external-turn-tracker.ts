@@ -360,7 +360,7 @@ export class ExternalTurnTracker {
         const report = this.shouldReport(candidate, present, id);
         if (report) {
           try {
-            await this.markDone(id, candidate);
+            await this.markDone(id, candidate, pulse.lastAssistantPreview);
           } catch (error) {
             // Keep the key unhandled: the next evaluation retries the write.
             this.log(`mark done ${id} failed`, error);
@@ -413,15 +413,19 @@ export class ExternalTurnTracker {
             this.deps.notifyReadModel([id]);
           } else {
             try {
-              await this.markDone(id, {
-                key: fallbackKey,
-                at: new Date(now).toISOString(),
-                pendingAgents: 0,
-                pendingWorkflows: 0,
-                open: false,
-                aborted: false,
-                hadContent: true,
-              });
+              await this.markDone(
+                id,
+                {
+                  key: fallbackKey,
+                  at: new Date(now).toISOString(),
+                  pendingAgents: 0,
+                  pendingWorkflows: 0,
+                  open: false,
+                  aborted: false,
+                  hadContent: true,
+                },
+                pulse.lastAssistantPreview,
+              );
             } catch (error) {
               this.log(`mark done ${id} failed`, error);
               return;
@@ -459,7 +463,7 @@ export class ExternalTurnTracker {
     return true;
   }
 
-  private async markDone(id: string, candidate: ExternalTurnEnd): Promise<void> {
+  private async markDone(id: string, candidate: ExternalTurnEnd, preview?: string): Promise<void> {
     // A turn end is a projection signal even when unread was already set: the
     // list must catch up now, not on the 60s reconcile. Attention is a
     // separate concern, so this runs before the unread write can fail.
@@ -475,6 +479,7 @@ export class ExternalTurnTracker {
       reason: 'external-turn-end',
       key: `done:${candidate.key}`,
       ...(candidate.durationMs !== undefined ? { durationMs: candidate.durationMs } : {}),
+      ...(preview ? { preview } : {}),
     });
   }
 

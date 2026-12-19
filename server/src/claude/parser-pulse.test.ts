@@ -178,6 +178,12 @@ test('turn_duration ends the turn unless it still owns background work', () => {
   assert.equal(parseForIndex(busy.file, busy.id, false).pulse.turnEnded, false);
 });
 
+test('the pulse carries the newest assistant reply for completion notifications', () => {
+  const { file, id } = transcript([prompt('hello'), reply(), prompt('again'), end()]);
+  const result = parseForIndex(file, id, false, false, 'appended-line', true);
+  assert.equal(result.pulse.lastAssistantPreview, 'ok');
+});
+
 test('a stop-hook summary is an end marker of its own', () => {
   const { file, id } = transcript([
     prompt('hello'),

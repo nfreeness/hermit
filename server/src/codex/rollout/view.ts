@@ -15,6 +15,7 @@ import type {
   UserQuestion,
 } from '@hermit/protocol';
 import { isSessionReferenceContext } from '@hermit/protocol/session-reference';
+import { notificationPreview } from '../../agent/notification-preview.js';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
 import { summarizeSessionTitle } from '../../agent/session-title.js';
 import { projectIdFor } from '../../claude/project-id.js';
@@ -367,6 +368,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     stats.turnHadContent = true;
     if (timestamp) stats.lastActivityAt = timestamp;
     if (text.trim()) stats.preview = previewOf(text);
+    if (text.trim()) stats.lastAssistantPreview = notificationPreview(text);
   };
 
   /** Record the client id Hermit used for this runtime turn, once. */

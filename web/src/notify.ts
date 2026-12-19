@@ -361,7 +361,7 @@ export async function sendTestNotification(
     key: `test:${Date.now()}`,
     kind: 'needs-reply' as const,
     title: 'Hermit',
-    body: t`通知已开启。Claude 请求权限或提问时，会这样提醒。`,
+    body: t`通知已开启。任务完成或需要你处理时，会这样提醒。`,
   };
   // The preferences the user just set are the thing under test; only the
   // window-focus gate is bypassed, so a test from a focused window still tells

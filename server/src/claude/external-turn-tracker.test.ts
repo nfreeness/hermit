@@ -140,14 +140,15 @@ test('a turn that existed before the server started is not replayed', async () =
 test('a new external turn that ends while the user is away is marked and notified', async () => {
   const harness = makeTracker();
   harness.externals.set('s1', row('s1'));
-  harness.setPulse(pulse(3, end()));
+  harness.setPulse({ ...pulse(3, end()), lastAssistantPreview: '迁移已完成' });
   await harness.tracker.onProjectFlush(['s1'], harness.externals);
   assert.deepEqual(harness.writes, [true]);
   assert.equal(harness.broadcasts.length, 1);
-  const message = harness.broadcasts[0] as { type: string; kind: string; key: string };
+  const message = harness.broadcasts[0] as { type: string; kind: string; key: string; preview?: string };
   assert.equal(message.type, 'session_attention');
   assert.equal(message.kind, 'done');
   assert.equal(message.key, 'done:turn-1');
+  assert.equal(message.preview, '迁移已完成');
   harness.tracker.shutdown();
 });
 

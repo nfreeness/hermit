@@ -29,6 +29,7 @@ import { isPersistentAllow, permissionAskMeta, persistedAllowUpdates } from './p
 import { WAKE_HARD_LIMIT_MS, WakeObligation } from './wake-obligation.js';
 import { errorMessage } from '../coded-error.js';
 import { createLogger } from '../logging/index.js';
+import { notificationPreview } from './notification-preview.js';
 import { toSdkSystemPrompt } from './prompt.js';
 import { InputQueue, buildUserMessage } from './user-messages.js';
 
@@ -275,6 +276,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   let aborted = false;
   let ended = false;
   let sawResult = false;
+  /** Last successful reply in this run, carried to the closing turn_end. */
+  let lastReplyPreview: string | undefined;
   /** A new session gets at most one native title request. */
   let titleRequested = false;
   let stream: ReturnType<typeof query> | null = null;
@@ -616,6 +619,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             ...('detail' in reported && reported.detail ? { detail: reported.detail } : {}),
           }
         : {}),
+      ...(!reported && !stopped && lastReplyPreview ? { preview: lastReplyPreview } : {}),
       ...(stopped ? { aborted: true } : {}),
     });
     input.close();
@@ -2114,6 +2118,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // Read the outcome once: the pause branch below needs it too, or a
           // failed turn would be forgotten while its tasks keep the run open.
           const failure = resultFailure(msg);
+          const replyPreview = failure || aborted || localCommand ? undefined : notificationPreview(msg.result);
+          if (replyPreview) lastReplyPreview = replyPreview;
 
           // Background work outlives the turn that started it. Keep the
           // process — and the agents, shells and monitors it owns — alive, and
@@ -2232,6 +2238,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             ...(reported ? { error: reported } : {}),
             ...(errorCode ? { errorCode } : {}),
             ...(errorDetail ? { detail: errorDetail } : {}),
+            ...(!reported && !aborted && lastReplyPreview ? { preview: lastReplyPreview } : {}),
             ...(aborted ? { aborted: true } : {}),
           });
           break;

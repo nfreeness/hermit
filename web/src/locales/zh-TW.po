@@ -34,10 +34,6 @@ msgstr " · {online} 台線上"
 msgid " · 归档于 {archivedAt}"
 msgstr " · 封存於 {archivedAt}"
 
-#: src/App.tsx
-msgid " · 用时 {seconds} 秒"
-msgstr " · 耗時 {seconds} 秒"
-
 #: src/components/costs/CostsView.tsx
 msgid " · 部分模型未定价"
 msgstr " · 部分模型未定價"
@@ -539,33 +535,6 @@ msgstr "{scopeHint} · 檔案{0}{1}"
 msgid "{scopeHint} · 选择项目后可编辑项目与本地设置"
 msgstr "{scopeHint} · 選擇專案後可編輯專案與本機設定"
 
-#. placeholder {0}: message.waitKind === 'approval' ? t`允许` : t`输入`
-#: src/App.tsx
-msgid "{title} · 外部终端正在等待你的{0}"
-msgstr "{title} · 外部終端機正在等待你的{0}"
-
-#. placeholder {0}: seconds ? t` · 用时 ${seconds} 秒` : ''
-#: src/App.tsx
-msgid "{title} · 已完成{0}"
-msgstr "{title} · 已完成{0}"
-
-#. placeholder {0}: message.toolName
-#: src/App.tsx
-msgid "{title} · 等待你允许“{0}”"
-msgstr "{title} · 等待你允許「{0}」"
-
-#: src/App.tsx
-msgid "{title} · 等待你回答"
-msgstr "{title} · 等待你回答"
-
-#: src/App.tsx
-msgid "{title} · 等待你确认计划"
-msgstr "{title} · 等待你核准計畫"
-
-#: src/App.tsx
-msgid "{title} · 运行失败"
-msgstr "{title} · 執行失敗"
-
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "{title} MCP 服务器"
 msgstr "{title} MCP 伺服器"
@@ -574,11 +543,6 @@ msgstr "{title} MCP 伺服器"
 #: src/components/extensions/PluginDialog.tsx
 msgid "{title} 插件"
 msgstr "{title} 插件"
-
-#. placeholder {0}: seconds ? t` · 用时 ${seconds} 秒` : ''
-#: src/App.tsx
-msgid "{title}{0} 已完成"
-msgstr "{title}{0} 已完成"
 
 #: src/utils/processActivity.ts
 msgid "{title}等"
@@ -2204,7 +2168,6 @@ msgstr "停用後不再提供給模型"
 msgid "停用时，运行时不会运行任何 Hooks，包括来自插件的 Hooks。"
 msgstr "停用時，執行階段不會執行任何 Hooks，包括來自外掛的 Hooks。"
 
-#: src/App.tsx
 #: src/components/extensions/McpPage.tsx
 msgid "允许"
 msgstr "允許"
@@ -3917,6 +3880,14 @@ msgstr "外部終端機"
 msgid "外部终端正在使用该会话，请先在终端结束"
 msgstr "外部終端機正在使用該工作階段，請先在終端機結束"
 
+#: src/notificationCopy.ts
+msgid "外部终端正在等待你的允许"
+msgstr "外部終端正在等待你的允許"
+
+#: src/notificationCopy.ts
+msgid "外部终端正在等待你的输入"
+msgstr "外部終端正在等待你的輸入"
+
 #: src/components/costs/charts.tsx
 msgid "多"
 msgstr "多"
@@ -4377,6 +4348,7 @@ msgstr "已失效"
 msgid "已存在"
 msgstr "已存在"
 
+#: src/notificationCopy.ts
 #: src/utils/status.ts
 #: src/utils/turns.ts
 msgid "已完成"
@@ -6297,6 +6269,7 @@ msgstr "未啟動"
 #: src/components/costs/tables.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/Sidebar.tsx
+#: src/notificationCopy.ts
 msgid "未命名会话"
 msgstr "未命名工作階段"
 
@@ -7876,6 +7849,18 @@ msgstr "第三方元件"
 msgid "等同 Claude Code 的"
 msgstr "等同 Claude Code 的"
 
+#: src/notificationCopy.ts
+msgid "等待你允许"
+msgstr "等待你允許"
+
+#: src/notificationCopy.ts
+msgid "等待你允许“{toolName}”"
+msgstr "等待你允許「{toolName}」"
+
+#: src/notificationCopy.ts
+msgid "等待你回答"
+msgstr "等待你回答"
+
 #: src/components/Message.tsx
 msgid "等待你在外部终端回答问题"
 msgstr "等待你在外部終端回答問題"
@@ -7898,6 +7883,10 @@ msgstr "等待你處理"
 #: src/utils/processActivity.ts
 msgid "等待你的操作"
 msgstr "等待你的操作"
+
+#: src/notificationCopy.ts
+msgid "等待你确认计划"
+msgstr "等待你確認計畫"
 
 #: src/state/runsStore.ts
 #: src/utils/tools.ts
@@ -8724,7 +8713,6 @@ msgstr "輔助側邊欄全螢幕"
 msgid "辅助侧栏终端"
 msgstr "輔助側邊欄終端機"
 
-#: src/App.tsx
 #: src/components/message/blocks.tsx
 #: src/components/settings/ShortcutsSection.tsx
 #: src/components/ShortcutHelpDialog.tsx
@@ -8820,6 +8808,7 @@ msgstr "執行指令"
 
 #: src/components/settings/NotificationsSection.tsx
 #: src/i18n/server-errors.ts
+#: src/notificationCopy.ts
 msgid "运行失败"
 msgstr "執行失敗"
 
@@ -9267,8 +9256,8 @@ msgid "通知"
 msgstr "通知"
 
 #: src/notify.ts
-msgid "通知已开启。Claude 请求权限或提问时，会这样提醒。"
-msgstr "通知已開啟。Claude 請求權限或提問時，會這樣提醒。"
+msgid "通知已开启。任务完成或需要你处理时，会这样提醒。"
+msgstr "通知已開啟。任務完成或需要你處理時，會這樣提醒。"
 
 #: src/components/SearchPalette.tsx
 msgid "部分会话索引失败，结果可能不完整"

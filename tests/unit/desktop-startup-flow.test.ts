@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DEFERRED_LOAD_MAX_RETRIES, DeferredLoads, deferredRetryDelay } from '../../desktop/electron/startupFlow.ts';
+import {
+  DEFERRED_LOAD_MAX_RETRIES,
+  DeferredLoads,
+  deferredRetryDelay,
+  replacesDocument,
+} from '../../desktop/electron/startupFlow.ts';
 
 test('a hidden login-item window stays pending at server-ready until first shown', () => {
   const loads = new DeferredLoads();
@@ -164,4 +169,12 @@ test('remove clears a pending window when it is closed', () => {
   loads.remove(3);
   assert.equal(loads.has(3), false);
   assert.equal(loads.planServerReady(3), 'stay-pending');
+});
+
+test('in-page session switches keep the renderer ready claim', () => {
+  // Session switches are pushState navigations: same document, same renderer
+  // and same IPC listeners. Only a real document load may drop readiness.
+  assert.equal(replacesDocument({ isMainFrame: true, isSameDocument: false }), true);
+  assert.equal(replacesDocument({ isMainFrame: true, isSameDocument: true }), false);
+  assert.equal(replacesDocument({ isMainFrame: false, isSameDocument: false }), false);
 });

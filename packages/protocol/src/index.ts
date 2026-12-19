@@ -2591,6 +2591,8 @@ export type ServerMsg =
       key: string;
       durationMs?: number;
       waitKind?: 'input' | 'approval';
+      /** One-line preview of the last assistant reply, for notification bodies. */
+      preview?: string;
     }
   | { type: 'goal_update'; sessionId: string; goal: GoalState | null }
   | {
@@ -2671,6 +2673,8 @@ export type ServerMsg =
        */
       errorCode?: ServerErrorCode;
       detail?: string;
+      /** One-line preview of the last assistant reply, for notification bodies. */
+      preview?: string;
       aborted?: boolean;
     }
   | {
