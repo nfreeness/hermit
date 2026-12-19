@@ -9,7 +9,7 @@ import type {
 import { api } from '../../api';
 import { t } from '@lingui/core/macro';
 import { errorMessage, mcpRemoveKey, mcpWriteKey, requestKey, uninstallKey, writableScope } from './shared';
-import { ExtensionSnapshotCache, extensionSnapshotKey } from './snapshotCache';
+import { ExtensionSnapshotCache, extensionSnapshotKey, snapshotIsStale } from './snapshotCache';
 
 interface Options {
   /** Runtime whose extension surface is shown. */
@@ -28,6 +28,11 @@ interface Options {
 
 /** Re-read after the window comes back, at most this often. */
 const FOREGROUND_REFRESH_THROTTLE_MS = 30_000;
+
+/** Wait long enough for a stale scan's background refresh or retry to finish. */
+const STALE_RECHECK_DELAY_MS = 6_000;
+/** Bound the follow-up reads when stale rows never recover. */
+const STALE_RECHECK_LIMIT = 2;
 
 /** Pending key for the module-wide MCP reload; the shell's refresh reads it too. */
 export const MCP_RELOAD_PENDING_KEY = 'mcp:reload';
@@ -88,6 +93,16 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
   const queueRef = useRef<Promise<unknown>>(Promise.resolve());
   const loadSeqRef = useRef(0);
   const lastForegroundRefreshRef = useRef(Date.now());
+  const recheckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const recheckRef = useRef<{ key: string; attempts: number } | null>(null);
+
+  const cancelRecheck = useCallback(() => {
+    if (recheckTimerRef.current !== null) {
+      clearTimeout(recheckTimerRef.current);
+      recheckTimerRef.current = null;
+    }
+    recheckRef.current = null;
+  }, []);
 
   useEffect(() => {
     toastRef.current = onToast;
@@ -98,6 +113,7 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
       const requestKey = extensionSnapshotKey(backend);
       const force = options?.force === true;
       const seq = ++loadSeqRef.current;
+      if (force) cancelRecheck();
       setErrorState((current) => (current?.key === requestKey ? null : current));
 
       const cached = cache.get(requestKey);
@@ -109,11 +125,32 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
       try {
         const next = await api.extensionsOverview(backend, cwd, { refresh: force, module: options?.module });
         if (seq !== loadSeqRef.current || currentKeyRef.current !== requestKey) return;
-        cache.set(requestKey, next, Date.now());
+        const stale = snapshotIsStale(next);
+        if (stale) cache.delete(requestKey);
+        else cache.set(requestKey, next, Date.now());
         setPainted({ key: requestKey, snapshot: next });
         setErrorState(null);
+        if (stale) {
+          // The server answers a stale scan before its background refresh
+          // lands, or after a failed scan whose retry can still recover. Read
+          // once more after that scan can finish; the attempts are bounded.
+          const attempts = recheckRef.current?.key === requestKey ? recheckRef.current.attempts + 1 : 1;
+          if (recheckTimerRef.current !== null) clearTimeout(recheckTimerRef.current);
+          recheckTimerRef.current = null;
+          if (attempts <= STALE_RECHECK_LIMIT) {
+            recheckRef.current = { key: requestKey, attempts };
+            recheckTimerRef.current = setTimeout(() => {
+              recheckTimerRef.current = null;
+              if (currentKeyRef.current !== requestKey) return;
+              void loadRef.current();
+            }, STALE_RECHECK_DELAY_MS);
+          }
+        } else {
+          cancelRecheck();
+        }
       } catch (cause) {
         if (seq !== loadSeqRef.current || currentKeyRef.current !== requestKey) return;
+        cancelRecheck();
         const message = errorMessage(cause, t`加载失败`);
         // A scan the user asked for reports its failure even when old rows
         // stay on screen; a background revalidation stays silent.
@@ -125,12 +162,14 @@ export function useExtensionsData({ backend, cwd, revision, projectsKey, onToast
         if (seq === loadSeqRef.current && currentKeyRef.current === requestKey) setLoading(false);
       }
     },
-    [backend, cwd, cache],
+    [backend, cwd, cache, cancelRecheck],
   );
 
   useEffect(() => {
     loadRef.current = load;
   }, [load]);
+
+  useEffect(() => cancelRecheck, [cancelRecheck, key]);
 
   // A settings revision or a changed project list alters the packed overview:
   // no cached key can be trusted, so everything is dropped and refetched. The

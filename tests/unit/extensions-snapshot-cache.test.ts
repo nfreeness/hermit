@@ -6,6 +6,7 @@ import {
   EXTENSION_SNAPSHOT_TTL_MS,
   ExtensionSnapshotCache,
   extensionSnapshotKey,
+  snapshotIsStale,
 } from '../../web/src/components/extensions/snapshotCache.ts';
 
 /**
@@ -58,4 +59,31 @@ test('re-setting a key refreshes it instead of duplicating it', () => {
 
   cache.clear();
   assert.equal(cache.get('a'), undefined);
+
+  cache.set('a', snap('codex'), 0);
+  cache.delete('a');
+  assert.equal(cache.get('a'), undefined);
+});
+
+test('any stale scan awaits a follow-up read, including one that failed', () => {
+  const withViews = (value: unknown) => value as ExtensionsSnapshot;
+  const fresh = withViews({ moduleViews: [{ id: 'skills' }] });
+  assert.equal(snapshotIsStale(fresh), false);
+
+  const pending = withViews({ stale: true, moduleViews: [{ id: 'skills', stale: true }] });
+  assert.equal(snapshotIsStale(pending), true);
+
+  const failed = withViews({
+    stale: true,
+    moduleViews: [{ id: 'skills', stale: true, error: { code: 'inventory_read_failed', message: 'failed' } }],
+  });
+  assert.equal(snapshotIsStale(failed), true);
+
+  const mixed = withViews({
+    moduleViews: [
+      { id: 'skills', stale: true },
+      { id: 'mcp', error: { code: 'inventory_read_failed', message: 'failed' } },
+    ],
+  });
+  assert.equal(snapshotIsStale(mixed), true);
 });

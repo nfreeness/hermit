@@ -22,6 +22,15 @@ export function extensionSnapshotKey(backend: string): string {
 }
 
 /**
+ * Whether the response carries rows kept from an earlier scan. Both a
+ * background refresh that has not landed and a failed scan can be recovered
+ * by reading again, so the page rechecks either within a bounded window.
+ */
+export function snapshotIsStale(snapshot: ExtensionsSnapshot): boolean {
+  return snapshot.stale === true || (snapshot.moduleViews ?? []).some((view) => view.stale === true);
+}
+
+/**
  * The extension page's per-window scan cache.
  *
  * Switching runtime or project used to throw the previous scan away, so every
@@ -57,6 +66,10 @@ export class ExtensionSnapshotCache {
       if (oldest === undefined) break;
       this.entries.delete(oldest);
     }
+  }
+
+  delete(key: string): void {
+    this.entries.delete(key);
   }
 
   clear(): void {

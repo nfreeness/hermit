@@ -299,14 +299,158 @@ test('the overview is one machine-wide read, kept apart from per-cwd views', asy
     ['a', 'b'],
   );
 
-  // A project list change keeps the old page rows but refreshes them.
+  // A project list change is a different scope: the read waits for a fresh
+  // scan instead of reporting the old rows as a failed refresh.
   store.setDirectories(['/repo/a', '/repo/b', '/repo/c']);
-  const stale = await store.read('codex', null, { overview: true });
-  assert.equal(stale.stale, true);
+  const changed = await store.read('codex', null, { overview: true });
+  assert.equal(changed.stale, false);
+  assert.deepEqual(
+    changed.skills.map((entry) => entry.name),
+    ['a', 'b', 'c'],
+  );
+  assert.deepEqual(requests.at(-1), { overview: true, cwds: ['/repo/a', '/repo/b', '/repo/c'] });
   await flush();
   assert.deepEqual(
     store.peekOverview('codex')?.skills.map((entry) => entry.name),
     ['a', 'b', 'c'],
+  );
+});
+
+test('a failed scope-change scan keeps the old rows and reports the error', async () => {
+  const { store } = makeStore();
+  let fail = false;
+  const source: InventorySource = {
+    backend: 'codex',
+    fingerprint: () => 'fp',
+    async read(request) {
+      if (fail) throw new Error('app-server exited');
+      return {
+        skills: request.cwds.map((dir) => skill(path.basename(dir), dir)),
+        commands: [],
+      };
+    },
+  };
+  store.registerSource(source);
+  store.setDirectories(['/repo/a']);
+  await store.read('codex', null, { overview: true });
+
+  fail = true;
+  store.setDirectories(['/repo/a', '/repo/b']);
+  const after = await store.read('codex', null, { overview: true });
+  assert.equal(after.stale, true);
+  assert.equal(after.error?.code, 'inventory_read_failed');
+  assert.deepEqual(
+    after.skills.map((entry) => entry.name),
+    ['a'],
+  );
+  assert.deepEqual(after.cwds, ['/repo/a', '/repo/b']);
+});
+
+test('a manual MCP refresh after a project change re-scans skills for the new scope', async () => {
+  const { store } = makeStore();
+  const requests: string[][] = [];
+  const source: InventorySource = {
+    backend: 'codex',
+    fingerprint: () => 'fp',
+    async read(request) {
+      requests.push(request.cwds);
+      return {
+        skills: request.cwds.map((dir) => skill(path.basename(dir), dir)),
+        commands: [],
+      };
+    },
+  };
+  store.registerSource(source);
+  store.setDirectories(['/repo/a']);
+  await store.read('codex', null, { overview: true });
+
+  store.setDirectories(['/repo/a', '/repo/b']);
+  const refreshed = await store.read('codex', null, {
+    overview: true,
+    force: true,
+    sections: 'mcp',
+  });
+  assert.deepEqual(requests, [['/repo/a'], ['/repo/a', '/repo/b']]);
+  assert.equal(refreshed.stale, false);
+  assert.deepEqual(refreshed.cwds, ['/repo/a', '/repo/b']);
+  assert.deepEqual(
+    refreshed.skills.map((entry) => entry.name),
+    ['a', 'b'],
+  );
+});
+
+test('a project change during the first scan waits for the current scope', async () => {
+  const { store } = makeStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const requested: string[][] = [];
+  const source: InventorySource = {
+    backend: 'codex',
+    fingerprint: () => 'fp',
+    async read(request) {
+      requested.push(request.cwds);
+      if (request.cwds.length === 1) await gate;
+      return {
+        skills: request.cwds.map((dir) => skill(path.basename(dir), dir)),
+        commands: [],
+      };
+    },
+  };
+  store.registerSource(source);
+  store.setDirectories(['/repo/a']);
+  const first = store.read('codex', null, { overview: true });
+  store.setDirectories(['/repo/a', '/repo/b']);
+  const second = store.read('codex', null, { overview: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const [oldScope, currentScope] = await Promise.all([first, second]);
+  assert.deepEqual(requested, [['/repo/a'], ['/repo/a', '/repo/b']]);
+  assert.deepEqual(oldScope.cwds, ['/repo/a']);
+  assert.equal(currentScope.stale, false);
+  assert.deepEqual(currentScope.cwds, ['/repo/a', '/repo/b']);
+  assert.deepEqual(
+    currentScope.skills.map((entry) => entry.name),
+    ['a', 'b'],
+  );
+});
+
+test('concurrent reads after a project change share one current-scope scan', async () => {
+  const { store } = makeStore();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const requested: string[][] = [];
+  const source: InventorySource = {
+    backend: 'codex',
+    fingerprint: () => 'fp',
+    async read(request) {
+      requested.push(request.cwds);
+      if (request.cwds.includes('/repo/b')) await gate;
+      return {
+        skills: request.cwds.map((dir) => skill(path.basename(dir), dir)),
+        commands: [],
+      };
+    },
+  };
+  store.registerSource(source);
+  store.setDirectories(['/repo/a']);
+  await store.read('codex', null, { overview: true });
+
+  store.setDirectories(['/repo/a', '/repo/b']);
+  const first = store.read('codex', null, { overview: true });
+  const second = store.read('codex', null, { overview: true });
+  await new Promise((resolve) => setImmediate(resolve));
+  release();
+  const [one, two] = await Promise.all([first, second]);
+  assert.deepEqual(requested, [['/repo/a'], ['/repo/a', '/repo/b']]);
+  assert.equal(one.stale, false);
+  assert.equal(two.stale, false);
+  assert.deepEqual(
+    two.skills.map((entry) => entry.name),
+    ['a', 'b'],
   );
 });
 

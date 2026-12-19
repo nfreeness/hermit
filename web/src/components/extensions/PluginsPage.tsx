@@ -182,7 +182,7 @@ export function PluginsPage({
           </ul>
         </div>
       )}
-      {view.stale && !view.error && <div className="ext-note">{t`显示上次读取的结果，刷新失败。`}</div>}
+      {view.stale && !view.error && <div className="ext-note">{t`显示上次读取的结果，正在刷新…`}</div>}
       {total === 0 ? (
         <ExtEmpty title={t`暂无插件`} detail={t`在运行时的插件管理里安装后，会出现在这里。`} />
       ) : visibleGroups.length === 0 ? (

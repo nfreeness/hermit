@@ -80,7 +80,7 @@ import {
   whenReadModelInitialPassDone,
 } from './read-model/index.js';
 import { classifyAppend } from './read-model/freshness.js';
-import { getSnapshot } from './read-model/model.js';
+import { getSnapshot, knownProjectPaths } from './read-model/model.js';
 import { createPerfObserver } from './observability/perf.js';
 import { getInteractivePool } from './transcript/interactive-pool.js';
 import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
@@ -1441,8 +1441,9 @@ server.listen(PORT, HOST, () => {
     });
     // The skill/command projections are read by both the extension page and
     // the composer; warming them here means a page visit paints the last list
-    // instead of spawning a runtime.
-    void warmInventories(loadConfig().projects.map((project) => project.path)).catch(() => {
+    // instead of spawning a runtime. It scans the same project set the
+    // extension page asks for, so the warm snapshot is not for another scope.
+    void warmInventories([...knownProjectPaths()]).catch(() => {
       // A warm-up failure leaves the previous projection; the first read retries.
     });
   }, 600).unref?.();

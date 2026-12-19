@@ -156,7 +156,7 @@ export function SkillsPage({ view, backend, modules, readOnly, query, pending, o
           </ul>
         </div>
       )}
-      {view.stale && !view.error && <div className="ext-note">{t`显示上次读取的结果，刷新失败。`}</div>}
+      {view.stale && !view.error && <div className="ext-note">{t`显示上次读取的结果，正在刷新…`}</div>}
       {allItems.length === 0 ? (
         <ExtEmpty title={t`暂无技能`} detail={t`技能放在运行时的技能目录或项目的技能目录中。`} />
       ) : visible.length === 0 ? (

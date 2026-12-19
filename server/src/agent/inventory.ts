@@ -260,6 +260,8 @@ export class InventoryStore {
   private readonly fingerprints = new Map<string, string | null>();
   private readonly lastReadAt = new Map<string, number>();
   private readonly inflight = new Map<string, Promise<InventorySnapshot>>();
+  /** The directories an in-flight scan was started for, to detect a changed overview scope. */
+  private readonly inflightCwds = new Map<string, string[]>();
   private readonly inflightReasons = new Map<string, InventoryRefreshReason>();
   /** A refresh signal that arrived while another read was in flight. */
   private readonly dirty = new Map<string, InventoryRefreshReason>();
@@ -335,8 +337,9 @@ export class InventoryStore {
 
   /**
    * Read the inventory. A known snapshot is returned at once (fresh or stale);
-   * a stale one is refreshed behind the answer. Only the first read waits for
-   * the runtime. `force` waits for a fresh read, for an explicit refresh.
+   * a stale one is refreshed behind the answer. Only a first read and a scope
+   * change wait for the runtime. `force` waits for a fresh read, for an
+   * explicit refresh.
    */
   async read(
     backend: AgentBackend,
@@ -368,17 +371,9 @@ export class InventoryStore {
       return empty;
     }
     const key = overview ? overviewKeyOf(backend) : keyOf(backend, normalized);
-    let snapshot = this.snapshots.get(key) ?? null;
-    if (overview && snapshot) {
-      // A newly added or removed project changes the overview's identity; the
-      // old rows are still paintable, but must be refreshed.
-      const current = this.directorySet();
-      if (!sameDirectories(snapshot.cwds ?? [], current)) {
-        snapshot = { ...snapshot, cwds: current, stale: true };
-        this.snapshots.set(key, snapshot);
-        this.lastReadAt.set(key, 0);
-      }
-    }
+    const snapshot = this.snapshots.get(key) ?? null;
+    const currentDirectories = this.directorySet();
+    const scopeChanged = overview && snapshot !== null && !sameDirectories(snapshot.cwds ?? [], currentDirectories);
     const reason = options.reason ?? 'missing';
     // Watch before any branch: a first-ever read must install the file
     // invalidation too, not only a subsequent one.
@@ -390,8 +385,9 @@ export class InventoryStore {
     if (options.force) {
       const sections = options.sections ?? 'all';
       // An MCP-only refresh still needs a container to merge into; a first
-      // read has none, so it reads the skill section first.
-      const refreshSkills = sections !== 'mcp' || !this.snapshots.get(key);
+      // read has none, and a changed project set belongs to another scope, so
+      // both read the skill section too.
+      const refreshSkills = sections !== 'mcp' || !this.snapshots.get(key) || scopeChanged;
       const forced = refreshSkills
         ? await this.forceRefresh(source, key, normalized, overview)
         : (this.snapshots.get(key) as InventorySnapshot);
@@ -400,14 +396,37 @@ export class InventoryStore {
       if (sections !== 'skills') await this.ensureLive(source, key, normalized, overview, true);
       return this.snapshots.get(key) ?? forced;
     }
-    if (!snapshot) {
+    if (!snapshot || scopeChanged) {
+      if (overview) {
+        // A newly added or removed project changes the overview's identity,
+        // and a first scan might still cover an older scope. Wait for the
+        // running scan unless it already covers the current directories; then
+        // either share that answer or start one for the current scope.
+        while (this.inflight.has(key)) {
+          const running = this.inflightCwds.get(key);
+          if (running && sameDirectories(running, this.directorySet())) break;
+          await this.inflight.get(key)?.catch(() => {
+            // A failed old-scope scan is replaced below.
+          });
+        }
+        const current = this.directorySet();
+        const latest = this.snapshots.get(key);
+        if (latest && sameDirectories(latest.cwds ?? [], current)) {
+          void this.ensureLive(source, key, normalized, overview);
+          return latest;
+        }
+      }
+      // A failed scope-change scan keeps the old rows, but records the scope
+      // it was asked for so the next read backs off instead of rescanning.
+      const base = snapshot ?? this.snapshots.get(key) ?? null;
+      const previous = overview && base ? { ...base, cwds: this.directorySet() } : base;
       const first = await this.refresh(
         source,
         key,
         normalized,
         overview,
-        reason === 'missing' ? 'missing' : reason,
-        null,
+        scopeChanged ? 'invalidated' : reason,
+        previous,
       );
       // The first answer is the skill rows; MCP arrives in the background.
       void this.ensureLive(source, key, normalized, overview);
@@ -521,10 +540,14 @@ export class InventoryStore {
       });
       if (wasManual) {
         const latest = this.snapshots.get(key);
-        if (latest) return latest;
+        if (latest && (!overview || sameDirectories(latest.cwds ?? [], this.directorySet()))) {
+          return latest;
+        }
       }
     }
-    return this.refresh(source, key, cwd, overview, 'manual', this.snapshots.get(key) ?? null);
+    const latest = this.snapshots.get(key) ?? null;
+    const previous = overview && latest ? { ...latest, cwds: this.directorySet() } : latest;
+    return this.refresh(source, key, cwd, overview, 'manual', previous);
   }
 
   /**
@@ -618,9 +641,9 @@ export class InventoryStore {
   ): Promise<InventorySnapshot> {
     const existing = this.inflight.get(key);
     if (existing) return existing;
+    const cwds = overview ? this.directorySet() : cwd ? [cwd] : [];
     const task = Promise.resolve().then(async (): Promise<InventorySnapshot> => {
       const fingerprint = this.fingerprintOf(source);
-      const cwds = overview ? this.directorySet() : cwd ? [cwd] : [];
       try {
         const result = await source.read({
           cwd,
@@ -677,6 +700,7 @@ export class InventoryStore {
         return stale;
       } finally {
         this.inflight.delete(key);
+        this.inflightCwds.delete(key);
         this.inflightReasons.delete(key);
         const pending = this.dirty.get(key);
         if (pending) {
@@ -687,6 +711,7 @@ export class InventoryStore {
       }
     });
     this.inflight.set(key, task);
+    this.inflightCwds.set(key, cwds);
     this.inflightReasons.set(key, reason);
     return task;
   }

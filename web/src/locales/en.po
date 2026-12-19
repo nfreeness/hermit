@@ -5919,8 +5919,8 @@ msgstr "Show"
 
 #: src/components/extensions/PluginsPage.tsx
 #: src/components/extensions/SkillsPage.tsx
-msgid "显示上次读取的结果，刷新失败。"
-msgstr "Showing the last result; refresh failed."
+msgid "显示上次读取的结果，正在刷新…"
+msgstr "Showing the last result; refreshing…"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "显示为 [redacted] 的值保持原样；删除该行才会移除它。"
