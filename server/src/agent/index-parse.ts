@@ -22,7 +22,9 @@ export async function parseIndexForBackend(
   }
   if (profile.transcript === 'native-jsonl') {
     const { parseForIndex } = await import('../claude/parser.js');
-    return parseForIndex(file, sessionId, collectText, false, profile.title.source);
+    // The external-turn tracker reads the pulse and attaches the reply preview
+    // to its notification; index-only reads carry that one extra field.
+    return parseForIndex(file, sessionId, collectText, false, profile.title.source, true);
   }
   // `hermit-log` / `replay` have no index parser yet; an undeclared format is
   // not silently read as some other runtime's jsonl.

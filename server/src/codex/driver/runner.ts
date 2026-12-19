@@ -18,6 +18,7 @@ import { asArray, asObject, asString } from '../../json-guards.js';
 import { createLogger } from '../../logging/index.js';
 import { readAttachment } from '../../state/attachments.js';
 import { isCompactCommand } from '../../agent/input.js';
+import { notificationPreview } from '../../agent/notification-preview.js';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from '../../agent/harness.js';
 import type { BackgroundTaskSource } from '../../agent/task-source.js';
 import {
@@ -219,6 +220,8 @@ interface LiveAssistant {
   kind: 'text' | 'thinking' | 'tool';
   /** Text already emitted, so a completed item never repeats it. */
   text: string;
+  /** Progress or closing reply, from the item frame that named it. */
+  phase?: AssistantPhase;
   /** Tool output collected from deltas. */
   output: string;
   input: unknown;
@@ -318,6 +321,10 @@ export function startCodexRun(options: RunOptions): RunHandle {
   let lastContext: ContextUsage | null = null;
   let contextWindow: number | null = null;
   let lastUsageRaw: unknown = null;
+  /** Last completed reply text, carried to the closing turn_end. */
+  let lastReplyPreview: string | undefined;
+  /** A closing reply seen in the current turn; later commentary must not replace it. */
+  let turnFinalPreview: string | undefined;
   let tempDir: string | null = null;
   let stopTimer: NodeJS.Timeout | null = null;
   /** The runtime goal this run is following, once one is set or read back. */
@@ -519,6 +526,8 @@ export function startCodexRun(options: RunOptions): RunHandle {
     }
     rawItems.clear();
     assistants.clear();
+    lastReplyPreview = undefined;
+    turnFinalPreview = undefined;
     currentTurnId = null;
     turnStarted = false;
   };
@@ -629,6 +638,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       blockId,
       kind: plan.kind,
       text: plan.kind === 'tool' ? '' : plan.text,
+      ...(phase ? { phase } : {}),
       output: '',
       input: plan.kind === 'tool' ? plan.input : undefined,
       sawDelta: false,
@@ -715,6 +725,15 @@ export function startCodexRun(options: RunOptions): RunHandle {
     if (live.kind !== 'tool') {
       const full = completedTextOf(item);
       if (full) emitMissingText(live, full);
+      if (live.kind === 'text') {
+        const phase = assistantPhaseOf(item) ?? live.phase;
+        if (phase) live.phase = phase;
+        const preview = notificationPreview(full || live.text);
+        if (preview && !(phase === 'commentary' && turnFinalPreview)) {
+          lastReplyPreview = preview;
+          if (phase === 'final_answer') turnFinalPreview = preview;
+        }
+      }
       return;
     }
     if (plan.kind === 'tool' && JSON.stringify(plan.input) !== JSON.stringify(live.input)) {
@@ -921,6 +940,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       sessionId,
       durationMs: Date.now() - runStartedAt,
       ...(lastUsageRaw === null || lastUsageRaw === undefined ? {} : { usage: lastUsageRaw }),
+      ...(status === 'completed' && lastReplyPreview ? { preview: lastReplyPreview } : {}),
       ...(status === 'interrupted' ? { aborted: true } : {}),
     });
     log('goal_loop_end', { status, connectionClosed: closeConnection });
@@ -1004,6 +1024,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       // claimed for the loop. A stop here must end the run locally instead of
       // waiting for an interrupt the runtime has nothing to interrupt.
       turnStarted = false;
+      turnFinalPreview = undefined;
       if (threadId) void connection.refreshTasks(threadId).catch(() => {});
       log('goal_turn_complete', { turnStatus: status, durationMs });
       return;
@@ -1037,6 +1058,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         ...(usageRaw === null || usageRaw === undefined ? {} : { usage: usageRaw }),
         ...(failed && rawError ? { error: rawError } : {}),
         ...(failed && !rawError ? { error: status, errorCode: 'execution_failed' as const, detail: status } : {}),
+        ...(!failed && !interrupted && lastReplyPreview ? { preview: lastReplyPreview } : {}),
         ...(interrupted ? { aborted: true } : {}),
       });
       log('turn_end', {

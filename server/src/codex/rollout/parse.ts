@@ -60,6 +60,7 @@ export async function parseCodexIndexOutcome(
     interrupted: fold.stats.interrupted,
     turnHadContent: fold.stats.turnHadContent,
     lastActivityAt: fold.stats.lastActivityAt,
+    ...(fold.stats.lastAssistantPreview ? { lastAssistantPreview: fold.stats.lastAssistantPreview } : {}),
     lastTurnEnd: fold.stats.lastTurnEnd,
     turnEnded: fold.stats.turnEnded,
     messageCount: summary.messageCount,

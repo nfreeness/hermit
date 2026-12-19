@@ -106,6 +106,15 @@ import {
 import { loadSidebarMode, saveSidebarMode, type SidebarMode } from './components/sidebar/mode';
 import { serverNowMs, serverTimeZone } from './state/serverClock';
 import { notifyEvent, setAttentionBadge, setNotificationOpenHandler } from './notify';
+import {
+  doneNotificationBody,
+  errorNotificationBody,
+  externalWaitNotificationBody,
+  permissionNotificationBody,
+  planNotificationBody,
+  questionNotificationBody,
+  sessionNotificationTitle,
+} from './notificationCopy';
 import { canShowFileManagerActions, desktopBridge, fileManagerPlatform, type DesktopCommand } from './desktop';
 import { SESSION_SLOT_IDS, matchesKeyboardEvent, secondaryNumberCombo } from './shortcuts/registry';
 import { getShortcutOverrides, isShortcutRecording, setShortcutOverrides } from './shortcuts/store';
@@ -5122,7 +5131,7 @@ export default function App() {
    */
   const notificationContext = (sessionId: string | null) => {
     const known = findSession(sessionId);
-    const title = known?.title || (sessionId ? 'Hermit' : sessionTitleRef.current) || 'Hermit';
+    const title = sessionNotificationTitle(known?.title || (sessionId ? '' : sessionTitleRef.current));
     const prefs = devicePrefsRef.current.values.notifications;
     const { hidden, away } = notificationGate({
       sessionId,
@@ -5776,28 +5785,15 @@ export default function App() {
         // it into a notification. Invisible sessions are dropped outright.
         const sessionId = message.sessionId;
         if (invisibleIdsRef.current.has(sessionId)) return;
-        const known = findSession(sessionId);
-        const title = known?.title || 'Hermit';
-        const prefs = devicePrefsRef.current.values.notifications;
-        const { hidden, away } = notificationGate({
-          sessionId,
-          activeSessionId: activeSessionRef.current,
-          view: viewRef.current,
-          transcriptVisible: transcriptVisibleRef.current,
-          documentHidden: document.visibilityState === 'hidden',
-          windowBlurred: typeof document.hasFocus === 'function' ? !document.hasFocus() : false,
-        });
-        const awayGlobal = away && !isSessionWatchedNow(sessionId);
+        const { title, prefs, hidden, awayGlobal } = notificationContext(sessionId);
         if (!awayGlobal) return;
         if (message.kind === 'done') {
           if (!(prefs?.done ?? true)) return;
-          const seconds =
-            typeof message.durationMs === 'number' ? Math.max(1, Math.round(message.durationMs / 1000)) : null;
           notifyEvent({
             key: `attention:${message.key}`,
             kind: 'done',
-            title: 'Hermit',
-            body: t`${title} · 已完成${seconds ? t` · 用时 ${seconds} 秒` : ''}`,
+            title,
+            body: doneNotificationBody(message.preview),
             sessionId,
             preferences: prefs,
             sound: true,
@@ -5807,8 +5803,8 @@ export default function App() {
           notifyEvent({
             key: `attention:${message.key}`,
             kind: 'needs-reply',
-            title: 'Hermit',
-            body: t`${title} · 外部终端正在等待你的${message.waitKind === 'approval' ? t`允许` : t`输入`}`,
+            title,
+            body: externalWaitNotificationBody(message.waitKind === 'approval' ? 'approval' : 'input'),
             sessionId,
             preferences: prefs,
             sound: true,
@@ -5830,8 +5826,8 @@ export default function App() {
               notifyEvent({
                 key: `turn:${message.runId}:error`,
                 kind: 'error',
-                title: 'Hermit',
-                body: t`${title} · 运行失败`,
+                title,
+                body: errorNotificationBody(message.errorCode, message.error, message.detail),
                 ...(sessionId ? { sessionId } : {}),
                 preferences: prefs,
                 sound: awayGlobal,
@@ -5839,13 +5835,11 @@ export default function App() {
               });
             }
           } else if (prefs?.done ?? true) {
-            const seconds =
-              typeof message.durationMs === 'number' ? Math.max(1, Math.round(message.durationMs / 1000)) : null;
             notifyEvent({
               key: `turn:${message.runId}`,
               kind: 'done',
-              title: 'Hermit',
-              body: t`${title}${seconds ? t` · 用时 ${seconds} 秒` : ''} 已完成`,
+              title,
+              body: doneNotificationBody(message.preview),
               ...(sessionId ? { sessionId } : {}),
               preferences: prefs,
               sound: awayGlobal,
@@ -5985,7 +5979,7 @@ export default function App() {
         if ((prefs?.needsReply ?? true) && awayGlobal) {
           const base = {
             kind: 'needs-reply' as const,
-            title: 'Hermit',
+            title,
             ...(sessionId ? { sessionId } : {}),
             preferences: prefs,
             sound: true,
@@ -5995,13 +5989,13 @@ export default function App() {
             notifyEvent({
               ...base,
               key: `permission:${message.requestId}`,
-              body: t`${title} · 等待你允许“${message.toolName}”`,
+              body: permissionNotificationBody(message.toolName),
             });
           } else if (message.type === 'question_request') {
             notifyEvent({
               ...base,
               key: `question:${message.requestId}`,
-              body: t`${title} · 等待你回答`,
+              body: questionNotificationBody(),
             });
           } else {
             const first = message.approvals[0];
@@ -6009,7 +6003,7 @@ export default function App() {
               notifyEvent({
                 ...base,
                 key: `approval:${first.id}`,
-                body: t`${title} · 等待你确认计划`,
+                body: planNotificationBody(),
               });
             }
           }

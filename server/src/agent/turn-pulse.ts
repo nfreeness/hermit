@@ -27,6 +27,8 @@ export interface TurnPulse {
   turnHadContent: boolean;
   /** Last prompt/assistant row the parser saw; the registry-only path uses it. */
   lastActivityAt: string | null;
+  /** One-line preview of the newest assistant reply on the active branch. */
+  lastAssistantPreview?: string;
   lastTurnEnd: TurnEndPulse | null;
   /**
    * The newest turn was closed by the CLI's own terminal marker (a

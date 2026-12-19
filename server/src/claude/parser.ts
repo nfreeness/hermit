@@ -2291,12 +2291,24 @@ function taskSnapshot(state: ParseState): BackgroundTaskInfo[] | undefined {
  * the same rows a user would call "the last message".
  */
 function latestMessagePreview(view: ResolvedView): string | undefined {
+  return latestPreview(view, (row) => row.isAssistant || row.isPrompt);
+}
+
+/** The newest assistant reply on the active branch, for completion notifications. */
+function latestAssistantPreview(view: ResolvedView): string | undefined {
+  return latestPreview(view, (row) => row.isAssistant);
+}
+
+function latestPreview(
+  view: ResolvedView,
+  matches: (row: { isAssistant: boolean; isPrompt: boolean }) => boolean,
+): string | undefined {
   let cursor = view.leaf;
   // A corrupt file could make the parent map cyclic; the bound keeps a bad
   // input from hanging the whole server.
   for (let hops = 0; cursor && hops < 200_000; hops += 1) {
     const row = view.rows.get(cursor);
-    if (row && !row.isSidechain && (row.isAssistant || row.isPrompt) && row.hasPreview !== false && row.preview) {
+    if (row && !row.isSidechain && matches(row) && row.hasPreview !== false && row.preview) {
       // The list reads like the rendered message, not its Markdown source.
       const text = plainText(row.preview);
       if (text) return truncate(text, 200);
@@ -2304,13 +2316,13 @@ function latestMessagePreview(view: ResolvedView): string | undefined {
     cursor = view.parents.get(cursor) ?? null;
   }
   // After a compaction the leaf chain can be rewritten and stop reaching a
-  // row that carries text; the history still has the last assistant row. Only
+  // row that carries text; the history still has the last matching row. Only
   // the cleared era is skipped — a message from a branch the user rewound away
   // must not reappear as the list subtitle.
   if (view.cleared) return undefined;
   let best: { line: number; preview: string } | null = null;
   for (const row of view.rows.values()) {
-    if (row.isSidechain || !(row.isAssistant || row.isPrompt) || row.hasPreview === false) continue;
+    if (row.isSidechain || !matches(row) || row.hasPreview === false) continue;
     if (!row.preview) continue;
     if (best === null || row.line > best.line) best = { line: row.line, preview: row.preview };
   }
@@ -2356,6 +2368,7 @@ function finishParse(
   id: string,
   view: ResolvedView,
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
+  includeAssistantPreview = false,
 ): ParsedSession {
   const projectPath = state.cwd || fallbackProjectPath(path.basename(path.dirname(file)));
   if (state.collectItems) {
@@ -2381,6 +2394,7 @@ function finishParse(
     : null;
   const context = laterContext(state.contextSnapshot, contextDerived);
   const preview = latestMessagePreview(view);
+  const lastAssistantPreview = includeAssistantPreview ? latestAssistantPreview(view) : undefined;
   // A step describes the open turn only. Once the CLI stamped the end, the
   // list shows the reply preview again — a stale tool name next to a stopped
   // spinner reads as work that is still happening.
@@ -2433,7 +2447,7 @@ function finishParse(
     items: state.items,
     turns: state.turns,
     branches: view.branches,
-    pulse: state.pulse,
+    pulse: lastAssistantPreview ? { ...state.pulse, lastAssistantPreview } : state.pulse,
     ...(tasks ? { tasks } : {}),
     historyTruncated: view.historyTruncated,
     substantive: state.hasRealUserContent || state.hasAssistantContent,
@@ -3812,7 +3826,13 @@ function parseFresh(
   includeSidechain: boolean,
   remember: boolean,
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
-  options: { strictSnapshot?: boolean; prefixSnapshot?: boolean; unitsOnly?: boolean; indexOnly?: boolean } = {},
+  options: {
+    strictSnapshot?: boolean;
+    prefixSnapshot?: boolean;
+    unitsOnly?: boolean;
+    indexOnly?: boolean;
+    assistantPreview?: boolean;
+  } = {},
 ): {
   parsed: ParsedSession;
   weight: number;
@@ -3834,6 +3854,7 @@ function parseFresh(
       options.prefixSnapshot === true,
       options.unitsOnly === true,
       options.indexOnly === true,
+      options.assistantPreview === true,
     );
   }
   const raw = readFileSync(file, 'utf8');
@@ -3871,7 +3892,7 @@ function parseFresh(
   for (const entry of rows) {
     consumeEntry(state, entry, view);
   }
-  const parsed = finishParse(state, parsedStat, file, id, view, titleSource);
+  const parsed = finishParse(state, parsedStat, file, id, view, titleSource, options.assistantPreview === true);
 
   const weight =
     remember && collectItems
@@ -3924,6 +3945,7 @@ function parseFreshStreamed(
   prefixSnapshot: boolean,
   unitsOnly: boolean,
   indexOnly: boolean,
+  assistantPreview: boolean,
 ): {
   parsed: ParsedSession;
   weight: number;
@@ -3992,7 +4014,7 @@ function parseFreshStreamed(
         skippedLongLines: pass1.skippedLongLines,
       });
     }
-    const parsed = finishParse(state, parsedStat, file, id, view, titleSource);
+    const parsed = finishParse(state, parsedStat, file, id, view, titleSource, assistantPreview);
     const weight =
       remember && collectItems
         ? rememberTranscript(
@@ -4070,6 +4092,7 @@ export function parseForIndex(
   collectText: boolean,
   includeSidechain = false,
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
+  assistantPreview = false,
 ): IndexParseResult {
   const stat = statSync(file);
   const { parsed, key, skippedLongLines, units, unitsTruncated, unitsDropped } = parseFresh(
@@ -4080,7 +4103,7 @@ export function parseForIndex(
     includeSidechain,
     false,
     titleSource,
-    { strictSnapshot: true, unitsOnly: collectText, indexOnly: true },
+    { strictSnapshot: true, unitsOnly: collectText, indexOnly: true, assistantPreview },
   );
   return {
     summary: parsed.summary,
