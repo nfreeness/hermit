@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { statSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { createGzip } from 'node:zlib';
 import {
@@ -13,8 +13,23 @@ import {
   parseSessionFileCooperative,
   parserCacheStats,
   type CompactTranscriptEntry,
+  type ForkSegmentInfo,
+  type ParsePathInfo,
 } from '../claude/parser.js';
 import { resolveForkPoint } from '../claude/store.js';
+import {
+  hashRawFull,
+  hashRawPrefix,
+  readForkRows,
+  summarizeForkContent,
+  summarizeForkFile,
+} from '../claude/fork-content.js';
+import type {
+  ControlForkPlanInput,
+  ControlForkPlanResult,
+  ControlForkVerifyInput,
+  ControlForkVerifyResult,
+} from '../agent/control-fork.js';
 import {
   INTERACTIVE_WORKER_TRANSCRIPT_ENTRIES,
   computeInteractiveCacheBudget,
@@ -57,6 +72,8 @@ export interface InteractiveJobMessage {
     | 'reference'
     | 'forkPoint'
     | 'verifyCheckpoint'
+    | 'controlForkPlan'
+    | 'controlForkVerify'
     | 'ping';
   sessionId: string;
   generation?: number;
@@ -77,6 +94,12 @@ export interface InteractiveJobMessage {
   ownedAgentId?: string | null;
   upToMessageId?: string;
   turnUuid?: string;
+  controlForkPlan?: {
+    allowFull: boolean;
+    liveTasks: Array<{ taskId: string; turnId?: string }>;
+    forceFull?: boolean;
+  };
+  controlForkVerify?: ControlForkVerifyInput['expected'];
   export?: ExportJobOptions;
 }
 
@@ -684,6 +707,7 @@ export function __exportCacheStatsForTests(): {
 export function clearWorkerCaches(): void {
   clearParserCache();
   clearGoalCache();
+  forkPrefixCheckpoints.clear();
   exportChunkCache.clear();
   exportCacheBytes = 0;
   exportCacheResidentPeak = 0;
@@ -1009,6 +1033,294 @@ async function streamExportDocument(
   }
 }
 
+interface ForkPrefixCheckpoint {
+  cutRowUuid: string;
+  cutRowLine: number;
+  cutRowEndOffset: number;
+  prefixDigest: string;
+  prefixContentDigest: string;
+  prefixRowCount: number;
+  fileKey: string;
+}
+
+const forkPrefixCheckpoints = new Map<string, ForkPrefixCheckpoint>();
+
+function forkCheckpointKey(sessionId: string, file: string): string {
+  return `${sessionId}\0${file}`;
+}
+
+function dropForkPlanCaches(sessionId: string, file: string): void {
+  invalidateSession(sessionId);
+  forkPrefixCheckpoints.delete(forkCheckpointKey(sessionId, file));
+}
+
+function fileKeyOf(file: string): { fileKey: string; size: number; mtimeMs: number } | null {
+  try {
+    const stat = statSync(file);
+    return { fileKey: `${stat.mtimeMs}:${stat.size}`, size: stat.size, mtimeMs: stat.mtimeMs };
+  } catch {
+    return null;
+  }
+}
+
+function segmentClosed(segment: ForkSegmentInfo, liveTaskIds: ReadonlySet<string>): boolean {
+  if (!segment.visible || !segment.terminal || segment.aborted || segment.shutdown || segment.contentAfterTerminal) {
+    return false;
+  }
+  if (!segment.lastRow) return false;
+  for (const taskId of segment.runningTaskIds) {
+    if (liveTaskIds.has(taskId)) return false;
+  }
+  return true;
+}
+
+function codexForkPlan(file: string, sessionId: string): ControlForkPlanResult {
+  let rollout;
+  try {
+    rollout = readCodexRollout(file, sessionId);
+  } catch {
+    rollout = null;
+  }
+  if (!rollout) return { status: 'ok', mode: 'none', reason: 'no_completed_turn' };
+  let targetTurnId: string | null = null;
+  for (let i = rollout.turns.length - 1; i >= 0; i -= 1) {
+    const turn = rollout.turns[i]!;
+    if (turn.endedAt === null || turn.aborted || turn.shutdown) continue;
+    targetTurnId = turn.nativeId ?? turn.id;
+    break;
+  }
+  if (!targetTurnId) return { status: 'ok', mode: 'none', reason: 'no_completed_turn' };
+  const key = fileKeyOf(file);
+  return {
+    status: 'ok',
+    mode: 'last-completed-turn',
+    targetTurnId,
+    snapshotKey: key ? `${key.fileKey}|${targetTurnId}` : `unknown|${targetTurnId}`,
+  };
+}
+
+async function controlForkPlan(
+  sessionId: string,
+  file: string,
+  backend: string | null | undefined,
+  input: ControlForkPlanInput,
+  token: ActiveJob,
+): Promise<ControlForkPlanResult> {
+  if (backend === 'codex') return codexForkPlan(file, sessionId);
+  const startStat = fileKeyOf(file);
+  if (!startStat) return { status: 'ok', mode: 'none', reason: 'no_transcript' };
+  if (input.forceFull === true) {
+    invalidateSession(sessionId);
+    forkPrefixCheckpoints.delete(forkCheckpointKey(sessionId, file));
+  }
+  const pathBox: { info: ParsePathInfo | null } = { info: null };
+  let parsed: Awaited<ReturnType<typeof parseSessionFileCooperative>>;
+  try {
+    parsed = await parseSessionFileCooperative(file, sessionId, true, false, makeControl(token), {
+      forkAnalysis: true,
+      onParsePath: (info) => {
+        pathBox.info = info;
+      },
+    });
+  } catch (error) {
+    if (error instanceof TranscriptChangedError) {
+      dropForkPlanCaches(sessionId, file);
+      return { status: 'stale' };
+    }
+    throw error;
+  }
+  const afterParse = fileKeyOf(file);
+  if (!afterParse || afterParse.fileKey !== startStat.fileKey) {
+    dropForkPlanCaches(sessionId, file);
+    return { status: 'stale' };
+  }
+  const analysis = parsed.forkAnalysis;
+  if (!analysis) return { status: 'ok', mode: 'none', reason: 'no_completed_turn' };
+  const segments = analysis.segments;
+  const segmentIndex = new Map<string, number>();
+  for (let i = 0; i < segments.length; i += 1) segmentIndex.set(segments[i]!.segmentId, i);
+  const liveTasks = input.liveTasks.filter((task) => typeof task.taskId === 'string' && task.taskId.length > 0);
+  const liveTaskIds = new Set(liveTasks.map((task) => task.taskId));
+
+  // Hidden/abandoned segments keep their unresolved tasks out of the visible
+  // pulse; without task-level evidence they must fail closed on their own.
+  for (const segment of segments) {
+    if (!segment.visible && segment.runningTaskIds.length > 0) {
+      return { status: 'ok', mode: 'none', reason: 'live_task_turn_unknown' };
+    }
+  }
+  let minLiveIndex = Number.POSITIVE_INFINITY;
+  for (const task of liveTasks) {
+    const candidates = analysis.taskLaunches.filter((launch) => {
+      if (launch.taskId !== task.taskId) return false;
+      if (!launch.turnId || launch.turnId.length === 0) return false;
+      const index = segmentIndex.get(launch.segmentId);
+      if (index === undefined) return false;
+      if (segments[index]!.turnId !== launch.turnId && segments[index]!.segmentId !== launch.segmentId) return false;
+      if (task.turnId && task.turnId.length > 0 && launch.turnId !== task.turnId) return false;
+      return true;
+    });
+    if (candidates.length === 0) {
+      return { status: 'ok', mode: 'none', reason: 'live_task_turn_unknown' };
+    }
+    const runningCandidates = candidates.filter((launch) => {
+      const segment = segments[segmentIndex.get(launch.segmentId)!]!;
+      return segment.runningTaskIds.includes(task.taskId);
+    });
+    const matched = runningCandidates.length > 0 ? runningCandidates : candidates;
+    matched.sort((a, b) => segmentIndex.get(a.segmentId)! - segmentIndex.get(b.segmentId)!);
+    const chosen = matched[0]!;
+    const index = segmentIndex.get(chosen.segmentId)!;
+    const segment = segments[index]!;
+    if (!segment.visible || !chosen.turnId || !segment.turnId) {
+      return { status: 'ok', mode: 'none', reason: 'live_task_turn_unknown' };
+    }
+    minLiveIndex = Math.min(minLiveIndex, index);
+  }
+
+  const lastIndex = segments.length - 1;
+  const lastSegment = lastIndex >= 0 ? segments[lastIndex]! : null;
+  if (
+    input.allowFull &&
+    liveTasks.length === 0 &&
+    !analysis.openSegment &&
+    lastSegment !== null &&
+    segmentClosed(lastSegment, liveTaskIds)
+  ) {
+    let buffer: Buffer;
+    try {
+      buffer = readFileSync(file);
+    } catch {
+      dropForkPlanCaches(sessionId, file);
+      return { status: 'stale' };
+    }
+    const afterRead = fileKeyOf(file);
+    if (!afterRead || afterRead.fileKey !== afterParse.fileKey || buffer.length !== afterParse.size) {
+      dropForkPlanCaches(sessionId, file);
+      return { status: 'stale' };
+    }
+    const full = summarizeForkFile(buffer);
+    return {
+      status: 'ok',
+      mode: 'full',
+      fullDigest: hashRawFull(buffer),
+      fullSize: buffer.length,
+      fullContentDigest: full.digest,
+      fullRowCount: full.rowCount,
+      snapshotKey: `${afterParse.fileKey}|full`,
+    };
+  }
+
+  let bestIndex = -1;
+  for (let i = 0; i < segments.length; i += 1) {
+    if (i >= minLiveIndex) break;
+    if (segmentClosed(segments[i]!, liveTaskIds)) bestIndex = i;
+  }
+  if (bestIndex < 0) return { status: 'ok', mode: 'none', reason: 'no_completed_turn' };
+  const target = segments[bestIndex]!;
+  const cutRow = target.lastRow!;
+  const checkpointKey = forkCheckpointKey(sessionId, file);
+  const previous = forkPrefixCheckpoints.get(checkpointKey);
+  const sameCut =
+    previous !== undefined &&
+    previous.cutRowUuid === cutRow.uuid &&
+    previous.cutRowLine === cutRow.line &&
+    previous.cutRowEndOffset === cutRow.endOffset;
+  const parsePath = pathBox.info;
+  const canReuse =
+    sameCut &&
+    parsePath !== null &&
+    (parsePath.kind === 'unchanged' ||
+      parsePath.kind === 'compact' ||
+      (parsePath.kind === 'incremental' && parsePath.fromOffset >= previous!.cutRowEndOffset));
+  if (canReuse) {
+    const checkpoint: ForkPrefixCheckpoint = { ...previous!, fileKey: afterParse.fileKey };
+    forkPrefixCheckpoints.set(checkpointKey, checkpoint);
+    return {
+      status: 'ok',
+      mode: 'last-completed-turn',
+      targetTurnId: target.turnId,
+      targetSegmentId: target.segmentId,
+      cutRowUuid: checkpoint.cutRowUuid,
+      cutRowLine: checkpoint.cutRowLine,
+      cutRowEndOffset: checkpoint.cutRowEndOffset,
+      prefixDigest: checkpoint.prefixDigest,
+      prefixContentDigest: checkpoint.prefixContentDigest,
+      prefixRowCount: checkpoint.prefixRowCount,
+      snapshotKey: `${afterParse.fileKey}|${target.segmentId}`,
+    };
+  }
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(file);
+  } catch {
+    dropForkPlanCaches(sessionId, file);
+    return { status: 'stale' };
+  }
+  const afterRead = fileKeyOf(file);
+  if (!afterRead || afterRead.fileKey !== afterParse.fileKey || buffer.length !== afterParse.size) {
+    dropForkPlanCaches(sessionId, file);
+    return { status: 'stale' };
+  }
+  const rows = readForkRows(buffer);
+  const rawCut = rows[cutRow.line];
+  if (!rawCut || rawCut.endOffset !== cutRow.endOffset || rawCut.row.uuid !== cutRow.uuid) {
+    dropForkPlanCaches(sessionId, file);
+    return { status: 'stale' };
+  }
+  const prefixDigest = hashRawPrefix(buffer, cutRow.endOffset);
+  const prefix = summarizeForkContent(rows, cutRow.line);
+  const checkpoint: ForkPrefixCheckpoint = {
+    cutRowUuid: cutRow.uuid,
+    cutRowLine: cutRow.line,
+    cutRowEndOffset: cutRow.endOffset,
+    prefixDigest,
+    prefixContentDigest: prefix.digest,
+    prefixRowCount: prefix.rowCount,
+    fileKey: afterParse.fileKey,
+  };
+  forkPrefixCheckpoints.set(checkpointKey, checkpoint);
+  return {
+    status: 'ok',
+    mode: 'last-completed-turn',
+    targetTurnId: target.turnId,
+    targetSegmentId: target.segmentId,
+    cutRowUuid: cutRow.uuid,
+    cutRowLine: cutRow.line,
+    cutRowEndOffset: cutRow.endOffset,
+    prefixDigest,
+    prefixContentDigest: prefix.digest,
+    prefixRowCount: prefix.rowCount,
+    snapshotKey: `${afterParse.fileKey}|${target.segmentId}`,
+  };
+}
+
+function controlForkVerify(file: string, expected: ControlForkVerifyInput['expected']): ControlForkVerifyResult {
+  let buffer: Buffer;
+  try {
+    buffer = readFileSync(file);
+  } catch (error) {
+    return { ok: false, reason: error instanceof Error ? error.message : 'read failed' };
+  }
+  const summary = summarizeForkFile(buffer);
+  if (expected.mode === 'last-completed-turn') {
+    if (summary.digest !== expected.prefixContentDigest) {
+      return { ok: false, reason: 'fork content digest mismatch' };
+    }
+    if (summary.rowCount !== expected.prefixRowCount) {
+      return { ok: false, reason: 'fork content row count mismatch' };
+    }
+    return { ok: true };
+  }
+  if (summary.digest !== expected.fullContentDigest) {
+    return { ok: false, reason: 'fork content digest mismatch' };
+  }
+  if (summary.rowCount !== expected.fullRowCount) {
+    return { ok: false, reason: 'fork content row count mismatch' };
+  }
+  return { ok: true };
+}
+
 async function runJob(
   message: InteractiveJobMessage,
   token: ActiveJob,
@@ -1172,6 +1484,31 @@ async function runJob(
       if (!base) return false;
       return base.items.some((item) => item.kind === 'user' && item.id === message.turnUuid);
     }
+    case 'controlForkPlan': {
+      if (!message.file || !message.controlForkPlan) {
+        return { status: 'ok', mode: 'none', reason: 'no_transcript' } satisfies ControlForkPlanResult;
+      }
+      return controlForkPlan(
+        message.sessionId,
+        message.file,
+        message.backend,
+        {
+          sessionId: message.sessionId,
+          file: message.file,
+          backend: message.backend,
+          allowFull: message.controlForkPlan.allowFull,
+          liveTasks: message.controlForkPlan.liveTasks,
+          forceFull: message.controlForkPlan.forceFull,
+        },
+        token,
+      );
+    }
+    case 'controlForkVerify': {
+      if (!message.file || !message.controlForkVerify) {
+        return { ok: false, reason: 'missing fork verification input' } satisfies ControlForkVerifyResult;
+      }
+      return controlForkVerify(message.file, message.controlForkVerify);
+    }
   }
 }
 
@@ -1190,6 +1527,7 @@ function emptySnapshot(): TranscriptDynamicSnapshot {
     live: false,
     ownerStartedAt: null,
     recordedBackend: null,
+    control: null,
   };
   return emptyCached;
 }

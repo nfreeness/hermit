@@ -348,3 +348,83 @@ test('没有任何运行时认领的会话也被拒绝', async () => {
   await assert.rejects(renameSessionAction('nobody-owns-this', '新标题'), isUnsupported);
   await assert.rejects(deleteSessionAction('nobody-owns-this', prompts), isUnsupported);
 });
+
+test('Codex safe fork 使用计划给出的 lastTurnId 并校验结果', async () => {
+  const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
+  const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
+    calls.push(request);
+    if (request.method === 'thread/fork') return { thread: { id: 'codex-safe-fork' } };
+    return {};
+  };
+  const verified: string[] = [];
+  const result = await forkSessionAction(
+    'codex-session',
+    {
+      title: '安全分叉',
+      safe: {
+        mode: 'last-completed-turn',
+        lastTurnId: 'turn-native-9',
+        verify: async (id, projectPath) => {
+          verified.push(`${id}@${projectPath}`);
+          return true;
+        },
+      },
+    },
+    prompts,
+    { codexRequest },
+  );
+  assert.equal(result.sessionId, 'codex-safe-fork');
+  assert.deepEqual(calls[0], {
+    method: 'thread/fork',
+    params: { threadId: 'codex-session', lastTurnId: 'turn-native-9' },
+    cwd: '/work/codex',
+  });
+  assert.deepEqual(verified, ['codex-safe-fork@/work/codex']);
+  assert.equal(getSessionState('codex-safe-fork').backend, 'codex');
+});
+
+test('safe fork 校验失败回调清理并抛出 session_fork_changed', async () => {
+  const codexRequest = async (request: { method: string }) => {
+    if (request.method === 'thread/fork') return { thread: { id: 'codex-safe-bad' } };
+    return {};
+  };
+  const failed: string[] = [];
+  await assert.rejects(
+    forkSessionAction(
+      'codex-session',
+      {
+        safe: {
+          mode: 'last-completed-turn',
+          lastTurnId: 'turn-native-9',
+          verify: async () => false,
+          onVerifyFailed: async (id, projectPath) => {
+            failed.push(`${id}@${projectPath}`);
+          },
+        },
+      },
+      prompts,
+      { codexRequest },
+    ),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_fork_changed',
+  );
+  assert.deepEqual(failed, ['codex-safe-bad@/work/codex']);
+  assert.deepEqual(getSessionState('codex-safe-bad'), {});
+});
+
+test('safe fork 缺少切点时返回 session_fork_unavailable', async () => {
+  const codexRequest = async () => ({});
+  await assert.rejects(
+    forkSessionAction('codex-session', { safe: { mode: 'last-completed-turn' } }, prompts, { codexRequest }),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_fork_unavailable',
+  );
+  await assert.rejects(
+    forkSessionAction('codex-session', { safe: { mode: 'full' } }, prompts, { codexRequest }),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_fork_unavailable',
+  );
+  await assert.rejects(
+    forkSessionAction('claude-session', { safe: { mode: 'last-completed-turn' } }, prompts, {
+      resolveSummary: () => summary('claude-session', 'claude-code', '/work/claude'),
+    }),
+    (error: unknown) => error instanceof CodedError && error.code === 'session_fork_unavailable',
+  );
+});

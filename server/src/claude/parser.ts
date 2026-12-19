@@ -70,9 +70,42 @@ import {
 // The pulse shape is shared with the other runtimes and the external-turn
 // tracker; it lives in `agent/` so a harness contract does not import a
 // backend module. Re-exported here for the existing callers.
-import type { SessionPulse, TurnEndPulse, TurnPulse } from '../agent/turn-pulse.js';
+import type { LiveTaskPulse, SessionPulse, TurnEndPulse, TurnPulse } from '../agent/turn-pulse.js';
 import { summarizeSessionTitle } from '../agent/session-title.js';
 export type { SessionPulse, TurnEndPulse };
+
+export interface ForkRowRef {
+  uuid: string;
+  line: number;
+  endOffset: number;
+}
+
+export interface ForkSegmentInfo {
+  segmentId: string;
+  turnId: string;
+  startedAt: string | null;
+  lastRow: (ForkRowRef & { kind: 'user' | 'assistant' | 'tool_result' }) | null;
+  terminal: boolean;
+  aborted: boolean;
+  shutdown: boolean;
+  contentAfterTerminal: boolean;
+  visible: boolean;
+  runningTaskIds: string[];
+  startsAfterWake: boolean;
+}
+
+export interface ForkTaskLaunchInfo {
+  taskId: string;
+  segmentId: string;
+  turnId: string;
+}
+
+export interface ForkAnalysis {
+  segments: ForkSegmentInfo[];
+  taskLaunches: ForkTaskLaunchInfo[];
+  openSegment: boolean;
+  historyTruncated: boolean;
+}
 
 interface ParsedSession {
   summary: SessionSummary;
@@ -85,6 +118,8 @@ interface ParsedSession {
   pulse: TurnPulse;
   /** Background tasks the transcript has not seen settle yet. */
   tasks?: BackgroundTaskInfo[];
+  /** Worker-only fork segment/task analysis; never persisted. */
+  forkAnalysis?: ForkAnalysis;
   /**
    * A compaction seam could not be stitched, so an earlier era is missing from
    * the transcript: Claude Code deleted those rows from the file. Absent on a
@@ -146,6 +181,47 @@ const TASK_OUTPUT_RE = /Output is being written to:\s*(\S+)/;
 const TASK_EXIT_RE = /\[exited with code (-?\d+)\]|\[killed\]/g;
 /** A monitor's result names how long it may run. */
 const TASK_TTL_RE = /expires in (\d+)m/;
+
+export interface TaskTailEvidence {
+  exited: boolean;
+  exitCode?: number;
+  killed?: boolean;
+}
+
+/**
+ * Read-only output tail check for a background task: the CLI's exit marker in
+ * the last `maxBytes` proves the task ended. No marker or any read failure
+ * returns `exited:false`, leaving the task conservatively alive.
+ */
+export function readTaskTailEvidence(file: string, maxBytes = 64 * 1024): TaskTailEvidence {
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile()) return { exited: false };
+    const length = Math.min(stat.size, maxBytes);
+    if (length <= 0) return { exited: false };
+    const fd = openSync(file, 'r');
+    let tail = '';
+    try {
+      const buffer = Buffer.alloc(length);
+      let total = 0;
+      while (total < length) {
+        const read = readSync(fd, buffer, total, length - total, stat.size - length + total);
+        if (read <= 0) break;
+        total += read;
+      }
+      tail = buffer.toString('utf8', 0, total);
+    } finally {
+      closeSync(fd);
+    }
+    let match: RegExpExecArray | null = null;
+    for (const candidate of tail.matchAll(TASK_EXIT_RE)) match = candidate;
+    if (!match) return { exited: false };
+    if (match[1] !== undefined) return { exited: true, exitCode: Number(match[1]) };
+    return { exited: true, killed: true };
+  } catch {
+    return { exited: false };
+  }
+}
 
 /** Description and agent type from the call that started a task. */
 const MAX_COMMAND_CHARS = 8 * 1024;
@@ -727,7 +803,7 @@ interface ParseResult extends ParsedSession {
   goal: GoalState | null;
 }
 
-export type RowEntry = { row: Record<string, unknown>; line: number };
+export type RowEntry = { row: Record<string, unknown>; line: number; endOffset?: number };
 
 function isCompactBoundary(row: Record<string, unknown>): boolean {
   return row.type === 'system' && row.subtype === 'compact_boundary';
@@ -956,6 +1032,57 @@ interface ParseState {
    * once before the first mutation and once after. Null outside an append.
    */
   pendingWeights: Map<object, number> | null;
+  /** Worker-only fork analysis built from raw rows, including hidden branches. */
+  fork: ForkAnalysisState;
+  /** Turn/segment that launched each background task, for liveTasks pulses. */
+  taskMeta: Map<string, { turnId?: string; segmentId?: string }>;
+}
+
+interface MutableForkSegment {
+  segmentId: string;
+  turnId: string;
+  startedAt: string | null;
+  lastRow: (ForkRowRef & { kind: 'user' | 'assistant' | 'tool_result' }) | null;
+  terminal: boolean;
+  aborted: boolean;
+  shutdown: boolean;
+  contentAfterTerminal: boolean;
+  visible: boolean;
+  runningTaskIds: Set<string>;
+  startsAfterWake: boolean;
+  promptId: string | null;
+}
+
+interface ForkTaskRuntime {
+  segmentId: string;
+  turnId: string;
+  running: boolean;
+}
+
+interface ForkAnalysisState {
+  segments: MutableForkSegment[];
+  taskLaunches: ForkTaskLaunchInfo[];
+  current: MutableForkSegment | null;
+  turnCounter: number;
+  segmentsByTurn: Map<string, number>;
+  taskRuntime: Map<string, ForkTaskRuntime>;
+  toolUseToTask: Map<string, string>;
+  rawToolUses: Map<string, { name: string; input: unknown }>;
+  historyTruncated: boolean;
+}
+
+function createForkState(): ForkAnalysisState {
+  return {
+    segments: [],
+    taskLaunches: [],
+    current: null,
+    turnCounter: 0,
+    segmentsByTurn: new Map(),
+    taskRuntime: new Map(),
+    toolUseToTask: new Map(),
+    rawToolUses: new Map(),
+    historyTruncated: false,
+  };
 }
 
 function createParseState(
@@ -1020,6 +1147,8 @@ function createParseState(
     },
     lastActivity: null,
     pendingWeights: null,
+    fork: createForkState(),
+    taskMeta: new Map(),
   };
 }
 
@@ -1468,12 +1597,305 @@ function recordPermissionMode(state: ParseState, next: string): void {
   state.permissionMode = next;
 }
 
+function forkNextSyntheticTurn(fork: ForkAnalysisState): string {
+  return `fork-turn-${fork.turnCounter++}`;
+}
+
+function forkSegmentForTurn(
+  fork: ForkAnalysisState,
+  turnId: string,
+  startsAfterWake: boolean,
+  timestamp: string | null,
+  promptId: string | null,
+): MutableForkSegment {
+  const index = fork.segmentsByTurn.get(turnId) ?? 0;
+  fork.segmentsByTurn.set(turnId, index + 1);
+  const segment: MutableForkSegment = {
+    segmentId: `${turnId}#${index}`,
+    turnId,
+    startedAt: timestamp,
+    lastRow: null,
+    terminal: false,
+    aborted: false,
+    shutdown: false,
+    contentAfterTerminal: false,
+    visible: false,
+    runningTaskIds: new Set(),
+    startsAfterWake,
+    promptId,
+  };
+  fork.segments.push(segment);
+  fork.current = segment;
+  return segment;
+}
+
+function forkEnsureSegment(state: ParseState, timestamp: string | null): MutableForkSegment {
+  return (
+    state.fork.current ?? forkSegmentForTurn(state.fork, forkNextSyntheticTurn(state.fork), false, timestamp, null)
+  );
+}
+
+function forkMarkVisible(
+  state: ParseState,
+  entry: RowEntry,
+  row: Record<string, unknown>,
+  active: boolean,
+  kind: 'user' | 'assistant' | 'tool_result',
+): void {
+  if (!active) return;
+  const segment = state.fork.current;
+  if (!segment) return;
+  segment.visible = true;
+  const uuid = typeof row.uuid === 'string' ? row.uuid : '';
+  if (!uuid) return;
+  segment.lastRow = { uuid, line: entry.line, endOffset: entry.endOffset ?? 0, kind };
+}
+
+function forkRowText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') continue;
+    const block = raw as Record<string, unknown>;
+    if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
+  }
+  return parts.join('\n');
+}
+
+function forkSettleTask(state: ParseState, taskId: string): void {
+  const runtime = state.fork.taskRuntime.get(taskId);
+  if (!runtime || !runtime.running) return;
+  runtime.running = false;
+  const segment = state.fork.segments.find((candidate) => candidate.segmentId === runtime.segmentId);
+  segment?.runningTaskIds.delete(taskId);
+}
+
+function forkLaunchTask(state: ParseState, taskId: string, toolUseId: string): void {
+  const fork = state.fork;
+  const segment = forkEnsureSegment(state, null);
+  const previous = fork.taskRuntime.get(taskId);
+  if (previous?.running) {
+    const old = fork.segments.find((candidate) => candidate.segmentId === previous.segmentId);
+    old?.runningTaskIds.delete(taskId);
+  }
+  fork.taskRuntime.set(taskId, { segmentId: segment.segmentId, turnId: segment.turnId, running: true });
+  segment.runningTaskIds.add(taskId);
+  fork.taskLaunches.push({ taskId, segmentId: segment.segmentId, turnId: segment.turnId });
+  if (toolUseId) fork.toolUseToTask.set(toolUseId, taskId);
+  state.taskMeta.set(taskId, {
+    turnId: segment.turnId,
+    segmentId: segment.segmentId,
+  });
+}
+
+function forkResumeTask(state: ParseState, taskId: string): void {
+  const runtime = state.fork.taskRuntime.get(taskId);
+  if (!runtime) return;
+  runtime.running = true;
+  const segment = state.fork.segments.find((candidate) => candidate.segmentId === runtime.segmentId);
+  segment?.runningTaskIds.add(taskId);
+}
+
+function forkSettleNotifications(state: ParseState, content: string): void {
+  for (const block of parseTaskNotifications(content)) {
+    if (!block.status) continue;
+    const targets = [...block.taskIds];
+    if (block.toolUseId) {
+      const mapped = state.fork.toolUseToTask.get(block.toolUseId);
+      if (mapped) targets.push(mapped);
+    }
+    for (const taskId of targets) forkSettleTask(state, taskId);
+  }
+}
+
+function forkScanAttachment(state: ParseState, row: Record<string, unknown>): void {
+  const attachment = row.attachment as Record<string, unknown> | undefined;
+  if (!attachment || attachment.type !== 'queued_command') return;
+  const text = contentToText(attachment.prompt);
+  if (text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, text);
+}
+
+function forkScanUserTasks(state: ParseState, content: unknown, text: string, hasToolResult: boolean): void {
+  if (typeof content === 'string') {
+    if (text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, content);
+    return;
+  }
+  if (!Array.isArray(content)) return;
+  if (!hasToolResult && text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, text);
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') continue;
+    const block = raw as Record<string, unknown>;
+    if (block.type !== 'tool_result') continue;
+    const toolUseId = typeof block.tool_use_id === 'string' ? block.tool_use_id : '';
+    const meta = toolUseId ? state.fork.rawToolUses.get(toolUseId) : undefined;
+    if (!meta) continue;
+    const resultText = contentToText(block.content);
+    const success = block.is_error !== true;
+    if (meta.name === 'TaskStop' && success) {
+      const taskId = stoppedTaskId(meta.input, resultText);
+      if (taskId) forkSettleTask(state, taskId);
+    }
+    if (meta.name === 'SendMessage' && success) {
+      const input = meta.input as Record<string, unknown> | null;
+      const to = input && typeof input.to === 'string' ? input.to : null;
+      if (to && isResumeAckText(resultText)) forkResumeTask(state, to);
+    }
+    const launched = launchedTask(meta.name, resultText);
+    if (launched) forkLaunchTask(state, launched.taskId, toolUseId);
+  }
+}
+
+/**
+ * Update fork segment/task facts for one raw row. Runs for every non-sidechain
+ * row, including rows hidden by compaction or abandoned branches, so the fork
+ * planner never depends on the active view or on `state.tasks`.
+ */
+function consumeForkRow(state: ParseState, entry: RowEntry, _view: ResolvedView, active: boolean): void {
+  const row = entry.row;
+  if (row.isSidechain === true) return;
+  const type = row.type;
+  const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+  const fork = state.fork;
+  if (type === 'attachment') {
+    forkScanAttachment(state, row);
+    return;
+  }
+  if (type === 'system') {
+    const subtype = row.subtype;
+    if (subtype === 'turn_duration') {
+      const pendingAgents = typeof row.pendingBackgroundAgentCount === 'number' ? row.pendingBackgroundAgentCount : 0;
+      const pendingWorkflows = typeof row.pendingWorkflowCount === 'number' ? row.pendingWorkflowCount : 0;
+      if (pendingAgents === 0 && pendingWorkflows === 0 && fork.current) {
+        fork.current.terminal = true;
+        fork.current.contentAfterTerminal = false;
+      }
+    } else if (subtype === 'stop_hook_summary' && fork.current) {
+      fork.current.terminal = true;
+      fork.current.contentAfterTerminal = false;
+    }
+    return;
+  }
+  if (type !== 'user' && type !== 'assistant') return;
+  const message = row.message as Record<string, unknown> | undefined;
+  const content = message?.content;
+
+  if (type === 'assistant') {
+    const segment = forkEnsureSegment(state, timestamp);
+    if (segment.terminal) {
+      segment.terminal = false;
+      segment.contentAfterTerminal = true;
+    }
+    forkMarkVisible(state, entry, row, active, 'assistant');
+    const modelName = typeof message?.model === 'string' ? message.model : '';
+    const stopReason = typeof message?.stop_reason === 'string' ? message.stop_reason : null;
+    if (stopReason && TERMINAL_STOP_REASONS.has(stopReason) && modelName !== '<synthetic>') {
+      segment.terminal = true;
+      segment.contentAfterTerminal = false;
+    }
+    if (Array.isArray(content)) {
+      for (const raw of content) {
+        if (!raw || typeof raw !== 'object') continue;
+        const block = raw as Record<string, unknown>;
+        if (block.type !== 'tool_use') continue;
+        const id = typeof block.id === 'string' ? block.id : '';
+        const name = typeof block.name === 'string' ? block.name : '';
+        if (id && name) fork.rawToolUses.set(id, { name, input: block.input });
+      }
+    }
+    return;
+  }
+
+  // user row
+  const text = forkRowText(content);
+  const hasToolResult =
+    Array.isArray(content) &&
+    content.some(
+      (raw) => Boolean(raw) && typeof raw === 'object' && (raw as Record<string, unknown>).type === 'tool_result',
+    );
+  const interrupt = !hasToolResult && isInterruptMarker(text);
+  const injected = !hasToolResult && text.length > 0 && looksLikeInjectedContext(text);
+  const prompt = !hasToolResult && !interrupt && !injected && isPromptRow(row);
+  let segment: MutableForkSegment;
+  if (prompt) {
+    const promptId = typeof row.promptId === 'string' && row.promptId ? row.promptId : null;
+    const turnId = promptId ?? (typeof row.uuid === 'string' && row.uuid ? row.uuid : forkNextSyntheticTurn(fork));
+    segment = forkSegmentForTurn(fork, turnId, false, timestamp, promptId);
+  } else if (injected) {
+    if (!fork.current || fork.current.terminal) {
+      const previous = fork.current;
+      const turnId = previous ? previous.turnId : forkNextSyntheticTurn(fork);
+      segment = forkSegmentForTurn(fork, turnId, true, timestamp, previous?.promptId ?? null);
+    } else {
+      segment = fork.current;
+    }
+  } else {
+    segment = forkEnsureSegment(state, timestamp);
+    if (segment.terminal) {
+      segment.terminal = false;
+      segment.contentAfterTerminal = true;
+    }
+  }
+  if (interrupt) {
+    if (row.interruptedByShutdown === true) segment.shutdown = true;
+    else segment.aborted = true;
+  }
+  forkMarkVisible(state, entry, row, active, isToolResultOnlyRow(row) ? 'tool_result' : 'user');
+  forkScanUserTasks(state, content, text, hasToolResult);
+}
+
+function forkAnalysisSnapshot(state: ParseState, view: ResolvedView): ForkAnalysis {
+  const fork = state.fork;
+  fork.historyTruncated = view.historyTruncated === true;
+  const segments: ForkSegmentInfo[] = fork.segments.map((segment) => ({
+    segmentId: segment.segmentId,
+    turnId: segment.turnId,
+    startedAt: segment.startedAt,
+    lastRow: segment.lastRow ? { ...segment.lastRow } : null,
+    terminal: segment.terminal,
+    aborted: segment.aborted,
+    shutdown: segment.shutdown,
+    contentAfterTerminal: segment.contentAfterTerminal,
+    visible: segment.visible,
+    runningTaskIds: [...segment.runningTaskIds].sort(),
+    startsAfterWake: segment.startsAfterWake,
+  }));
+  const last = fork.segments[fork.segments.length - 1];
+  return {
+    segments,
+    taskLaunches: fork.taskLaunches.map((launch) => ({ ...launch })),
+    openSegment: last !== undefined && !last.terminal,
+    historyTruncated: fork.historyTruncated,
+  };
+}
+
+function liveTaskPulse(state: ParseState): LiveTaskPulse[] {
+  const live: LiveTaskPulse[] = [];
+  for (const task of state.tasks.values()) {
+    if (task.status !== 'running') continue;
+    const meta = state.taskMeta.get(task.taskId);
+    const expiresAt = state.taskExpiry.get(task.taskId);
+    const outputPath = state.taskOutputs.get(task.taskId);
+    live.push({
+      taskId: task.taskId,
+      ...(meta?.turnId ? { turnId: meta.turnId } : {}),
+      ...(meta?.segmentId ? { segmentId: meta.segmentId } : {}),
+      ...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
+      ...(expiresAt !== undefined ? { expiresAt } : {}),
+      ...(outputPath ? { outputPath } : {}),
+      ...(task.taskType ? { taskType: task.taskType } : {}),
+    });
+  }
+  return live;
+}
+
 /** Feed one transcript row into the running parse. */
 function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): void {
   const row = entry.row;
   const type = row.type as string | undefined;
   const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
   const active = isActiveRow(entry, view);
+  consumeForkRow(state, entry, view, active);
   // A transcript can contain a replayed block: the same uuid twice. Only the
   // first active occurrence becomes an item — otherwise the transcript shows
   // the row twice and the client sees duplicate item ids.
@@ -2442,13 +2864,20 @@ function finishParse(
   }
 
   const tasks = taskSnapshot(state);
+  const liveTasks = liveTaskPulse(state);
+  const pulse: TurnPulse = {
+    ...state.pulse,
+    ...(lastAssistantPreview ? { lastAssistantPreview } : {}),
+    ...(liveTasks.length > 0 ? { liveTasks } : {}),
+  };
   return {
     summary,
     items: state.items,
     turns: state.turns,
     branches: view.branches,
-    pulse: lastAssistantPreview ? { ...state.pulse, lastAssistantPreview } : state.pulse,
+    pulse,
     ...(tasks ? { tasks } : {}),
+    forkAnalysis: forkAnalysisSnapshot(state, view),
     historyTruncated: view.historyTruncated,
     substantive: state.hasRealUserContent || state.hasAssistantContent,
   };
@@ -2524,6 +2953,7 @@ export interface CompactTranscriptEntry {
   branches: Branch[];
   pulse: TurnPulse;
   tasks?: BackgroundTaskInfo[];
+  forkAnalysis?: ForkAnalysis;
   historyTruncated: boolean;
   substantive: boolean;
   goal: GoalState | null;
@@ -2598,6 +3028,7 @@ function compactWeightOf(entry: CompactTranscriptEntry): number {
   let total = weighValue(entry.summary) + weighValue(entry.turns) + weighValue(entry.branches);
   total += weighValue(entry.pulse);
   if (entry.tasks) total += weighValue(entry.tasks);
+  if (entry.forkAnalysis) total += weighValue(entry.forkAnalysis);
   if (entry.goal) total += weighValue(entry.goal);
   for (const chunk of entry.chunks) total += chunk.length;
   total += entry.itemRefs.length * 64;
@@ -2827,6 +3258,19 @@ export function weighTranscript(state: ParseState, view: ResolvedView, graphRows
   total += state.taskExpiry.size * 32;
   total += state.turnChanges.size * 96;
   total += state.recaps.length * 64;
+  total += weighForkState(state);
+  return total;
+}
+
+function weighForkState(state: ParseState): number {
+  let total =
+    state.fork.segments.length * 256 +
+    state.fork.taskLaunches.length * 96 +
+    state.fork.taskRuntime.size * 64 +
+    state.fork.rawToolUses.size * 128 +
+    state.fork.toolUseToTask.size * 64 +
+    state.taskMeta.size * 64;
+  for (const segment of state.fork.segments) total += segment.runningTaskIds.size * 32;
   return total;
 }
 
@@ -2978,6 +3422,7 @@ export function buildCompactEntry(input: {
     branches: input.parsed.branches,
     pulse: input.parsed.pulse,
     ...(input.parsed.tasks ? { tasks: input.parsed.tasks } : {}),
+    ...(input.parsed.forkAnalysis ? { forkAnalysis: input.parsed.forkAnalysis } : {}),
     historyTruncated: input.parsed.historyTruncated === true,
     substantive: input.parsed.substantive,
     goal: input.parsed.summary.goal ?? null,
@@ -3162,6 +3607,7 @@ export function materializeCompactAll(entry: CompactTranscriptEntry): ParsedSess
     branches: entry.branches,
     pulse: entry.pulse,
     ...(entry.tasks ? { tasks: entry.tasks } : {}),
+    ...(entry.forkAnalysis ? { forkAnalysis: entry.forkAnalysis } : {}),
     ...(entry.historyTruncated ? { historyTruncated: true } : {}),
     substantive: entry.substantive,
   };
@@ -3263,7 +3709,7 @@ function tryIncrementalParse(
     const row = parseValidTranscriptRow(rawLine);
     if (!row) continue;
     if (line % 64 === 0) appendedCheckpoints.push({ line, offset: lineStart });
-    rows.push({ row, line });
+    rows.push({ row, line, endOffset: bytePos });
     line += 1;
   }
   if (rows.length === 0) return null;
@@ -3328,6 +3774,7 @@ function tryIncrementalParse(
   const taskExpiryBefore = state.taskExpiry.size;
   const turnChangesBefore = state.turnChanges.size;
   const recapsBefore = state.recaps.length;
+  const forkWeightBefore = weighForkState(state);
   const addedItems: Item[] = [];
   const addedTurns: TurnInfo[] = [];
   const pending = new Map<object, number>();
@@ -3383,6 +3830,7 @@ function tryIncrementalParse(
   weight += (state.taskExpiry.size - taskExpiryBefore) * 32;
   weight += (state.turnChanges.size - turnChangesBefore) * 96;
   weight += (state.recaps.length - recapsBefore) * 64;
+  weight += weighForkState(state) - forkWeightBefore;
   const checkpoints = cached.checkpoints.concat(appendedCheckpoints);
   weight += appendedCheckpoints.length * 24;
 
@@ -3510,6 +3958,34 @@ export type CooperativeDetailResult =
   | { kind: 'full'; parsed: ParseResult; weight: number }
   | { kind: 'compact'; compact: CompactTranscriptEntry };
 
+export type ParsePathInfo =
+  | { kind: 'unchanged' }
+  | { kind: 'compact' }
+  | { kind: 'incremental'; fromOffset: number; toOffset: number }
+  | { kind: 'full' };
+
+export interface CooperativeParseOptions {
+  /** Worker-only: the caller reads `forkAnalysis` (and nothing else). */
+  forkAnalysis?: boolean;
+  /** Worker-only: report how the parse was served (cache/incremental/full). */
+  onParsePath?: (info: ParsePathInfo) => void;
+}
+
+/** Compact entry metadata for fork planning without materializing items. */
+function compactForkAnalysisParsed(entry: CompactTranscriptEntry): ParseResult {
+  return {
+    summary: entry.summary,
+    items: [],
+    turns: entry.turns,
+    branches: entry.branches,
+    pulse: entry.pulse,
+    ...(entry.forkAnalysis ? { forkAnalysis: entry.forkAnalysis } : {}),
+    ...(entry.historyTruncated ? { historyTruncated: true } : {}),
+    goal: entry.goal,
+    substantive: entry.substantive,
+  };
+}
+
 /**
  * Cooperative async counterpart of {@link parseSessionFile}: uses the same
  * caches and incremental rules, but a cold read streams both passes in bounded
@@ -3523,19 +3999,34 @@ export async function parseSessionFileCooperative(
   collectItems = true,
   includeSidechain = false,
   control: CooperativeParseControl = {},
+  options: CooperativeParseOptions = {},
 ): Promise<ParseResult> {
   throwIfCanceled(control);
   try {
-    const result = await loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+    const result = await loadCooperativeDetailOnce(
+      file,
+      id,
+      collectItems,
+      includeSidechain,
+      control,
+      options.onParsePath,
+    );
     if (result.kind === 'full') return result.parsed;
     throwIfCanceled(control);
-    return compactAsParsed(result.compact);
+    return options.forkAnalysis ? compactForkAnalysisParsed(result.compact) : compactAsParsed(result.compact);
   } catch (error) {
     if (!(error instanceof TranscriptChangedError)) throw error;
     throwIfCanceled(control);
-    const result = await loadCooperativeDetailOnce(file, id, collectItems, includeSidechain, control);
+    const result = await loadCooperativeDetailOnce(
+      file,
+      id,
+      collectItems,
+      includeSidechain,
+      control,
+      options.onParsePath,
+    );
     if (result.kind === 'full') return result.parsed;
-    return compactAsParsed(result.compact);
+    return options.forkAnalysis ? compactForkAnalysisParsed(result.compact) : compactAsParsed(result.compact);
   }
 }
 
@@ -3567,12 +4058,14 @@ async function loadCooperativeDetailOnce(
   collectItems: boolean,
   includeSidechain: boolean,
   control: CooperativeParseControl,
+  onParsePath?: (info: ParsePathInfo) => void,
 ): Promise<CooperativeDetailResult> {
   const stat = statSync(file);
   const cacheKey = `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${includeSidechain ? 'side' : 'main'}`;
   if (!collectItems) {
     const compact = findCachedCompact(file, includeSidechain);
     if (compact) {
+      onParsePath?.({ kind: 'compact' });
       return {
         kind: 'full',
         weight: compact.weight,
@@ -3591,6 +4084,7 @@ async function loadCooperativeDetailOnce(
     if (summaryCached && summaryCached.key === cacheKey) {
       summaryCache.delete(id);
       summaryCache.set(id, summaryCached);
+      onParsePath?.({ kind: 'unchanged' });
       const cached = summaryCached.value;
       return {
         kind: 'full',
@@ -3609,6 +4103,7 @@ async function loadCooperativeDetailOnce(
     throwIfCanceled(control);
     const fresh = await parseFreshCooperativeStreamed(file, id, false, includeSidechain, control);
     throwIfCanceled(control);
+    onParsePath?.({ kind: 'full' });
     rememberParsed(file, id, cacheKey, fresh.parsed, false, fresh.weight);
     return { kind: 'full', weight: fresh.weight, parsed: { ...fresh.parsed, goal: fresh.parsed.summary.goal ?? null } };
   }
@@ -3618,6 +4113,7 @@ async function loadCooperativeDetailOnce(
     detailCache.set(id, detail);
     const transcript = transcriptCache.get(file);
     if (transcript) transcript.usedAt = nextCacheClock();
+    onParsePath?.({ kind: 'unchanged' });
     return {
       kind: 'full',
       weight: detail.weight ?? 0,
@@ -3625,10 +4121,15 @@ async function loadCooperativeDetailOnce(
     };
   }
   const compact = findCachedCompact(file, includeSidechain);
-  if (compact) return { kind: 'compact', compact };
+  if (compact) {
+    onParsePath?.({ kind: 'compact' });
+    return { kind: 'compact', compact };
+  }
+  const fromOffset = transcriptCache.get(file)?.offset ?? 0;
   const incremental = tryIncrementalParse(file, id, stat, includeSidechain);
   if (incremental) {
     throwIfCanceled(control);
+    onParsePath?.({ kind: 'incremental', fromOffset, toOffset: stat.size });
     rememberParsed(file, id, cacheKey, incremental.parsed, true, incremental.weight);
     return {
       kind: 'full',
@@ -3639,6 +4140,7 @@ async function loadCooperativeDetailOnce(
   throwIfCanceled(control);
   const fresh = await parseFreshCooperativeStreamed(file, id, true, includeSidechain, control);
   throwIfCanceled(control);
+  onParsePath?.({ kind: 'full' });
   const overBudget =
     fresh.weight > TRANSCRIPT_CACHE_BYTES || TRANSCRIPT_CACHE_BYTES <= 0 || TRANSCRIPT_CACHE_LIMIT <= 0;
   if (!overBudget) {
@@ -3753,13 +4255,14 @@ async function parseFreshCooperativeStreamed(
     const checkpoints: LineCheckpoint[] = [];
     const pass2 = await streamFdLinesAsync(
       { ...streamOptions, tailBytes: TAIL_BYTES },
-      (text, _lineBytes, lineStart) => {
+      (text, lineBytes, lineStart) => {
         const row = skipEmptyOrInvalid(text);
         if (!row) return;
         const line = pass2Rows;
         pass2Rows += 1;
         if (collectItems && line % 64 === 0) checkpoints.push({ line, offset: lineStart });
-        consumeEntry(state, { row, line }, view);
+        const lineEnd = lineStart + lineBytes;
+        consumeEntry(state, { row, line, endOffset: lineEnd + (lineEnd < size ? 1 : 0) }, view);
       },
     );
     if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {
@@ -3877,7 +4380,7 @@ function parseFresh(
     const row = parseValidTranscriptRow(line);
     if (!row) continue;
     if (rows.length % 64 === 0) checkpoints.push({ line: rows.length, offset: lineStart });
-    rows.push({ row, line: rows.length });
+    rows.push({ row, line: rows.length, endOffset: Math.min(bytePos, parsedStat.size) });
   }
 
   const graph = buildViewGraph(rows);
@@ -3988,13 +4491,14 @@ function parseFreshStreamed(
     const checkpoints: LineCheckpoint[] = [];
     const pass2 = streamFdLinesSync(
       { fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES, tailBytes: TAIL_BYTES },
-      (text, _lineBytes, lineStart) => {
+      (text, lineBytes, lineStart) => {
         const row = skipEmptyOrInvalid(text);
         if (!row) return;
         const line = pass2Rows;
         pass2Rows += 1;
         if (collectItems && line % 64 === 0) checkpoints.push({ line, offset: lineStart });
-        consumeEntry(state, { row, line }, view);
+        const lineEnd = lineStart + lineBytes;
+        consumeEntry(state, { row, line, endOffset: lineEnd + (lineEnd < size ? 1 : 0) }, view);
       },
     );
     if (pass2.bytesRead !== size || pass2Rows !== pass1Rows || pass2.skippedLongLines !== pass1.skippedLongLines) {

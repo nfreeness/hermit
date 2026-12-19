@@ -7,6 +7,7 @@
     "src",
     "scripts",
     "tsconfig.json",
+    "native",
     "!src/**/*.test.ts",
     "!src/**/testdata"
   ],
@@ -20,7 +21,8 @@
     "costs:fixture": "tsx scripts/costs-fixture.ts",
     "costs:bench": "tsx scripts/costs-bench.ts",
     "read-model:bench": "tsx scripts/read-model-bench.ts",
-    "postinstall": "node scripts/fix-node-pty.mjs"
+    "build:writer-lock": "node scripts/build-writer-lock.mjs",
+    "postinstall": "node scripts/fix-node-pty.mjs && (node scripts/build-writer-lock.mjs || echo \"[writer-lock] build failed; runtime falls back to unknown\")"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.332",
@@ -38,6 +40,7 @@
     "@types/node": "^24.19.5",
     "@types/ws": "^8.5.13",
     "fast-check": "^4.10.3",
+    "node-gyp": "^12.4.0",
     "typescript": "^5.7.3"
   }
 }

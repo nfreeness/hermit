@@ -14,6 +14,7 @@ import type {
   UserQuestion,
 } from '@hermit/protocol';
 import { CodedError, errorMessage } from '../../coded-error.js';
+import { codexControlErrorCode } from '../control.js';
 import { asArray, asObject, asString } from '../../json-guards.js';
 import { createLogger } from '../../logging/index.js';
 import { readAttachment } from '../../state/attachments.js';
@@ -2032,6 +2033,18 @@ export function startCodexRun(options: RunOptions): RunHandle {
           error: error.message,
           errorCode: error.code,
           detail: error.message,
+        });
+      } else if (codexControlErrorCode(error) !== null) {
+        const code = codexControlErrorCode(error)!;
+        finalStatus = 'failed';
+        finalErrorCode = code;
+        emit({
+          type: 'turn_end',
+          runId,
+          sessionId,
+          error: errorMessage(error),
+          errorCode: code,
+          detail: errorMessage(error),
         });
       } else {
         const message = errorMessage(error);

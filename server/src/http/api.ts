@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import express, { Router } from 'express';
 import type { Request, Response } from 'express';
@@ -16,6 +16,7 @@ import type {
   SessionDetail,
   SessionDetailDelta,
   SessionSummary,
+  ServerErrorCode,
   SidebarCommand,
   TaskInventory,
 } from '@hermit/protocol';
@@ -42,7 +43,7 @@ import { hasInventorySource, readInventory } from '../agent/inventory.js';
 import { canonicalPath } from '../claude/fsutil.js';
 import { createProjectResolver, validateProjectMerge } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
-import { externalSessions, externalSessionsFresh, isInteractiveExternalHolding } from '../claude/session-registry.js';
+import { externalSessions, externalSessionsFresh } from '../claude/session-registry.js';
 import { externalWaitingEpisode, isInteractiveWaiting } from '../claude/waiting.js';
 import {
   deleteSessionAction,
@@ -53,6 +54,7 @@ import {
   type SessionActionDeps,
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
+import { invalidateSession, sessionFilePath } from '../claude/store.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
@@ -168,7 +170,8 @@ import {
   sessionsChangesFlightKey,
 } from './sessions-changes-stats.js';
 import { mutatedItems } from './delta-items.js';
-import { isClaudeBackgroundOwned } from '../claude/background-jobs.js';
+import type { ForkPlanInternal, SessionControlService } from '../agent/session-control.js';
+import { codexControlErrorCode } from '../codex/control.js';
 import { resolvePageQuery, sessionPage } from './session-page.js';
 import { settleStaleTasks, writerStartedAt } from './stale-tasks.js';
 import {
@@ -222,6 +225,8 @@ interface ApiDeps {
    * error, never a main-thread fallback.
    */
   interactivePool?: InteractivePool;
+  /** Unified session occupancy service; absent only in legacy tests. */
+  controls?: SessionControlService;
 }
 
 function peerOf(address: string | null, peers: TailscalePeer[]): TailscalePeer | null {
@@ -363,6 +368,7 @@ function captureDynamicSnapshot(
     liveActivity?: SessionActivity | null;
     backendHint?: AgentBackend | null;
   } = {},
+  controls?: SessionControlService,
 ): TranscriptDynamicSnapshot {
   const state = options.state ?? getSessionState(id);
   const ext = externalSessions().get(id) ?? null;
@@ -382,9 +388,9 @@ function captureDynamicSnapshot(
   const held = options.held ?? runManager.isRunning(id);
   const runStartedAt = runManager.runStartedAt(id);
   const sessionActivity = runManager.sessionActivity(id);
-  const backend = options.backendHint ?? state.backend ?? backendOfSession(id) ?? null;
   const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
   const binding = prompts.bindingForSummary(id, state.backend) ?? null;
+  const control = controls?.current(id) ?? null;
   return {
     state,
     external,
@@ -403,7 +409,8 @@ function captureDynamicSnapshot(
     live: held || external?.alive === true,
     ownerStartedAt: snapshotOwnerStartedAt(runStartedAt, external),
     recordedBackend: state.backend ?? null,
-    backgroundOwned: (backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(id),
+    control,
+    backgroundOwned: control?.holder === 'background',
   };
 }
 
@@ -414,6 +421,7 @@ function mergeSummary(
   held: boolean,
   prompts: PromptStore,
   liveActivity: SessionActivity | null = null,
+  controls?: SessionControlService,
 ): SessionSummary {
   const externalRow = externalSessions().get(summary.id) ?? null;
   const external = externalRow
@@ -428,6 +436,7 @@ function mergeSummary(
         startedAt: externalRow.startedAt,
       }
     : null;
+  const control = controls?.current(summary.id) ?? null;
   const snapshot: TranscriptDynamicSnapshot = {
     state,
     external,
@@ -446,7 +455,8 @@ function mergeSummary(
     live: held || external?.alive === true,
     ownerStartedAt: null,
     recordedBackend: state.backend ?? null,
-    backgroundOwned: (summary.backend ?? 'claude-code') === 'claude-code' && isClaudeBackgroundOwned(summary.id),
+    control,
+    backgroundOwned: control?.holder === 'background',
   };
   return mergeSummaryFromSnapshot(summary, snapshot, snapshot.backgroundOwned === true);
 }
@@ -539,6 +549,79 @@ export function apiRouter(deps: ApiDeps): Router {
   const router = Router();
   const { prompts } = deps;
   const knownProjects = () => deps.transcript.knownProjectPaths();
+
+  const sendUnknown = (res: Response): void => {
+    res.setHeader('Retry-After', '1');
+    sendError(res, 503, 'session_state_unknown', '暂时无法确认会话状态，请稍后再试。');
+  };
+
+  const guardWritable = async (res: Response, sessionId: string): Promise<boolean> => {
+    const controls = deps.controls;
+    if (!controls) return true;
+    const guard = await controls.assertWritable(sessionId);
+    if (guard.status === 'held') {
+      sendError(res, 409, 'session_controlled', '会话正在被占用，暂时不能在这里继续。');
+      return false;
+    }
+    if (guard.status === 'unknown') {
+      sendUnknown(res);
+      return false;
+    }
+    return true;
+  };
+
+  const ACTION_ERROR_STATUS: Partial<Record<ServerErrorCode, number>> = {
+    session_controlled: 409,
+    session_state_unknown: 503,
+    session_fork_unavailable: 409,
+    session_fork_changed: 409,
+    session_job_state_changed: 409,
+    session_background_dirty: 409,
+    session_background_action_failed: 502,
+  };
+
+  const codeOfError = (error: unknown): string | null => {
+    if (error instanceof CodedError) return error.code;
+    if (error && typeof error === 'object') {
+      const code = (error as { code?: unknown }).code;
+      if (typeof code === 'string') return code;
+    }
+    return null;
+  };
+
+  const sendSessionActionError = async (
+    res: Response,
+    error: unknown,
+    sessionId: string,
+    options: { fork?: boolean } = {},
+  ): Promise<boolean> => {
+    const controls = deps.controls;
+    const message = errorMessage(error);
+    const errorCode = codeOfError(error);
+    let code: ServerErrorCode | null = null;
+    const nativeCode = codexControlErrorCode(error);
+    if (errorCode && ACTION_ERROR_STATUS[errorCode as ServerErrorCode] !== undefined) {
+      code = errorCode as ServerErrorCode;
+    } else if (nativeCode) {
+      code = nativeCode;
+      if (nativeCode === 'session_controlled') {
+        await controls?.refreshOccupancy(sessionId).catch(() => undefined);
+      }
+    } else if (
+      options.fork &&
+      ((error && typeof error === 'object' && (error as { name?: unknown }).name === 'TelemetrySafeError') ||
+        /unknown message|no message|message .*not found|not found.*message/i.test(message))
+    ) {
+      code = 'session_fork_changed';
+    }
+    if (!code) return false;
+    if (options.fork && code === 'session_fork_changed' && errorCode !== 'session_fork_changed') {
+      await controls?.invalidateFork(sessionId).catch(() => undefined);
+    }
+    if (code === 'session_state_unknown') sendUnknown(res);
+    else sendError(res, ACTION_ERROR_STATUS[code] ?? 400, code, message);
+    return true;
+  };
 
   // Raw uploads must be parsed before the JSON body middleware.
   router.post('/attachments', express.raw({ type: () => true, limit: '20mb' }), (req, res) => {
@@ -1758,6 +1841,7 @@ export function apiRouter(deps: ApiDeps): Router {
       deps.runManager.isRunning(id),
       prompts,
       deps.runManager.sessionActivity(id),
+      deps.controls,
     );
   };
 
@@ -1793,7 +1877,7 @@ export function apiRouter(deps: ApiDeps): Router {
       }
     }
     if (!base) return null;
-    const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed !== null, { state });
+    const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed !== null, { state }, deps.controls);
     return mergeSummaryFromSnapshot(base, snapshot, snapshot.backgroundOwned === true);
   };
 
@@ -1900,6 +1984,7 @@ export function apiRouter(deps: ApiDeps): Router {
         deps.runManager.isRunning(session.id),
         prompts,
         deps.runManager.sessionActivity(session.id),
+        deps.controls,
       ),
     );
     merged.sort((a, b) => {
@@ -1972,6 +2057,7 @@ export function apiRouter(deps: ApiDeps): Router {
                     deps.runManager.isRunning(id),
                     prompts,
                     deps.runManager.sessionActivity(id),
+                    deps.controls,
                   ),
                 );
                 continue;
@@ -1988,6 +2074,7 @@ export function apiRouter(deps: ApiDeps): Router {
                   deps.runManager.isRunning(id),
                   prompts,
                   deps.runManager.sessionActivity(id),
+                  deps.controls,
                 ),
               );
             }
@@ -2238,7 +2325,7 @@ export function apiRouter(deps: ApiDeps): Router {
         cleanup();
         return sendError(res, 404, 'session_missing', 'session not found');
       }
-      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state });
+      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
       const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
       const query = {
         after: typeof req.query.after === 'string' && req.query.after ? req.query.after : null,
@@ -2387,6 +2474,7 @@ export function apiRouter(deps: ApiDeps): Router {
       deps.runManager.isRunning(req.params.id),
       prompts,
       deps.runManager.sessionActivity(req.params.id),
+      deps.controls,
     );
     const live = sessionIsLive(req.params.id, deps.runManager);
     // Reading the parent transcript is only worth it when a running agent task
@@ -2554,14 +2642,117 @@ export function apiRouter(deps: ApiDeps): Router {
     }),
   );
 
+  router.post(
+    '/sessions/:id/control',
+    asyncRoute<{ id: string }>(async (req, res) => {
+      const controls = deps.controls;
+      if (!controls) return sendError(res, 500, 'internal_error', '会话占用控制不可用');
+      const action = req.body?.action;
+      const expectedRevision = req.body?.expectedRevision;
+      if ((action !== 'stop' && action !== 'release') || typeof expectedRevision !== 'string' || !expectedRevision) {
+        return sendError(res, 400, 'request_malformed', 'action 或 expectedRevision 无效');
+      }
+      const result = await controls.controlAction(req.params.id, action, expectedRevision);
+      if (!result.ok) {
+        if (result.code === 'session_state_unknown') return sendUnknown(res);
+        const status = result.code === 'session_background_action_failed' ? 502 : 409;
+        return sendError(res, status, result.code, '后台任务状态已变化或操作失败');
+      }
+      res.json({ ok: true, sessionId: req.params.id, control: result.control });
+    }),
+  );
+
   router.post('/sessions/:id/fork', async (req, res) => {
+    const sessionId = req.params.id;
+    const controls = deps.controls;
+    const mode = req.body?.mode;
     const upToMessageId = typeof req.body?.upToMessageId === 'string' ? req.body.upToMessageId : undefined;
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : undefined;
     try {
-      const result = await forkSessionAction(req.params.id, { upToMessageId, title }, prompts, actionDepsFor(req, res));
-      deps.notifySessionsChanged([req.params.id, result.sessionId]);
+      if (controls) {
+        const occupancy = await controls.refreshOccupancy(sessionId);
+        if (occupancy.status === 'unknown') return sendUnknown(res);
+        const control = controls.current(sessionId);
+        if (control) {
+          if (mode !== 'safe' || upToMessageId) {
+            return sendError(res, 409, 'session_controlled', '会话正在被占用，只能使用安全分叉');
+          }
+          const expected = req.body?.expected as { controlRevision?: unknown; forkToken?: unknown } | undefined;
+          const expectedRevision = typeof expected?.controlRevision === 'string' ? expected.controlRevision : '';
+          const expectedToken = typeof expected?.forkToken === 'string' ? expected.forkToken : '';
+          if (!expectedRevision || !expectedToken) {
+            return sendError(res, 409, 'session_controlled', '安全分叉缺少当前控制信息');
+          }
+          if (expectedRevision !== control.revision) {
+            return sendError(res, 409, 'session_fork_changed', '会话状态已变化，请刷新后重试');
+          }
+          const forkState = await controls.refreshFork(sessionId);
+          const fresh = controls.current(sessionId);
+          const fork = fresh?.fork;
+          if (!fresh || fresh.revision !== expectedRevision || !fork || fork.token !== expectedToken) {
+            return sendError(res, 409, 'session_fork_changed', '分叉计划已变化，请刷新后重试');
+          }
+          if (fork.mode === 'none' || forkState.status === 'none') {
+            return sendError(res, 409, 'session_fork_unavailable', '没有可安全分叉的已完成回合');
+          }
+          if (forkState.status !== 'ready') {
+            return sendError(res, 409, 'session_fork_changed', '分叉计划尚未就绪，请刷新后重试');
+          }
+          const validated = await controls.revalidateForkPlan(sessionId);
+          if (!validated.ok) {
+            return sendError(res, 409, 'session_fork_changed', '会话内容已变化，请刷新后重试');
+          }
+          const internal: ForkPlanInternal = validated.internal;
+          const result = await forkSessionAction(
+            sessionId,
+            {
+              title,
+              safe: {
+                mode: internal.mode === 'full' ? 'full' : 'last-completed-turn',
+                ...(internal.backend === 'codex'
+                  ? { lastTurnId: internal.targetTurnId }
+                  : { cutRowUuid: internal.cutRowUuid }),
+                ...(internal.backend === 'codex'
+                  ? {}
+                  : {
+                      verify: async (newSessionId: string) => {
+                        const file =
+                          sessionFilePath(newSessionId) ?? deps.transcript.transcriptFile?.(newSessionId) ?? null;
+                        if (!file) return false;
+                        return controls.verifyForkFile(file, internal, newSessionId);
+                      },
+                      onVerifyFailed: async (newSessionId: string) => {
+                        invalidateSession(newSessionId);
+                        const file =
+                          sessionFilePath(newSessionId) ?? deps.transcript.transcriptFile?.(newSessionId) ?? null;
+                        if (file) {
+                          try {
+                            unlinkSync(file);
+                          } catch (error) {
+                            console.warn('[session] 删除校验失败的分叉文件失败', errorMessage(error));
+                          }
+                        }
+                        await controls.invalidateFork(sessionId).catch(() => undefined);
+                      },
+                    }),
+              },
+            },
+            prompts,
+            actionDepsFor(req, res),
+          );
+          deps.notifySessionsChanged([sessionId, result.sessionId]);
+          res.json(result);
+          return;
+        }
+        if (mode === 'safe') {
+          return sendError(res, 409, 'session_fork_changed', '会话状态已变化，请刷新后重试');
+        }
+      }
+      const result = await forkSessionAction(sessionId, { upToMessageId, title }, prompts, actionDepsFor(req, res));
+      deps.notifySessionsChanged([sessionId, result.sessionId]);
       res.json(result);
     } catch (error) {
+      if (await sendSessionActionError(res, error, sessionId, { fork: true })) return;
       if (error instanceof PromptStoreError) {
         return sendError(res, 409, error.code, error.message);
       }
@@ -2584,10 +2775,12 @@ export function apiRouter(deps: ApiDeps): Router {
   router.post('/sessions/:id/plan-approval', async (req, res) => {
     const markdown = typeof req.body?.markdown === 'string' ? req.body.markdown.trim() : '';
     if (!markdown) return sendError(res, 400, 'request_malformed', '计划内容不能为空');
+    if (!(await guardWritable(res, req.params.id))) return;
     try {
       const result = await preparePlanApprovalAction(req.params.id, markdown, actionDepsFor(req, res));
       res.json(result);
     } catch (error) {
+      if (await sendSessionActionError(res, error, req.params.id)) return;
       if (sendInteractiveError(res, error)) return;
       sendError(
         res,
@@ -2818,6 +3011,7 @@ export function apiRouter(deps: ApiDeps): Router {
   router.patch('/sessions/:id', async (req, res) => {
     const title = typeof req.body?.title === 'string' ? req.body.title : '';
     if (!title.trim()) return sendError(res, 400, 'session_title_required', '标题不能为空');
+    if (!(await guardWritable(res, req.params.id))) return;
     try {
       const result = await renameSessionAction(req.params.id, title, actionDepsFor(req, res));
       deps.notifySessionsChanged([req.params.id]);
@@ -2828,6 +3022,7 @@ export function apiRouter(deps: ApiDeps): Router {
         title: title.trim(),
       });
     } catch (error) {
+      if (await sendSessionActionError(res, error, req.params.id)) return;
       if (sendInteractiveError(res, error)) return;
       sendError(res, 400, error instanceof CodedError ? error.code : 'session_rename_failed', errorMessage(error));
     }
@@ -2847,6 +3042,7 @@ export function apiRouter(deps: ApiDeps): Router {
       ) {
         return sendError(res, 404, 'session_missing', 'session not found');
       }
+      if (!(await guardWritable(res, sessionId))) return;
       if (deps.runManager.isRunning(sessionId)) {
         if (!force) {
           return sendError(res, 409, 'session_running', '会话正在运行，先停止再删除');
@@ -2854,12 +3050,6 @@ export function apiRouter(deps: ApiDeps): Router {
         deps.runManager.abortSession(sessionId);
         const idle = await deps.runManager.waitForIdle(sessionId, 30_000);
         if (!idle) return sendError(res, 409, 'session_stop_timeout', '停止运行超时，请稍后再试');
-      }
-      // A terminal/desktop CLI owns the transcript until it exits. It has no
-      // force path: deleting under it would leave the process writing to a file
-      // nobody can reach. SDK residue does not block; Hermit is one of them.
-      if (isInteractiveExternalHolding(sessionId)) {
-        return sendError(res, 409, 'session_terminal_busy', '外部终端正在使用该会话，请先在终端结束');
       }
       deps.interactivePool?.cancelSession(sessionId);
       try {
@@ -2891,6 +3081,7 @@ export function apiRouter(deps: ApiDeps): Router {
         if (pruned) deps.broadcast({ type: 'preferences_changed', preferences });
         res.json({ ok: true, sessionId, preferences });
       } catch (error) {
+        if (await sendSessionActionError(res, error, sessionId)) return;
         if (sendInteractiveError(res, error)) return;
         sendError(res, 400, error instanceof CodedError ? error.code : 'session_delete_failed', errorMessage(error));
       }

@@ -24,6 +24,8 @@ function row(id: string, patch: Partial<ExternalSession> = {}): ExternalSession 
     statusUpdatedAt: 100,
     hasTty: null,
     interactiveByTty: false,
+    kind: null,
+    jobId: null,
     ...patch,
   };
 }

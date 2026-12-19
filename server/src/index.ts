@@ -22,7 +22,8 @@ import {
 // list that could drift from the implementations.
 import './claude/backend.js';
 import './codex/backend.js';
-import { refreshClaudeBackgroundOwnedIds } from './claude/background-jobs.js';
+import { refreshBackgroundJobs } from './claude/background-jobs.js';
+import { SessionControlService } from './agent/session-control.js';
 import { RunManager } from './agent/run-manager.js';
 import { SideQuestionManager } from './agent/side-question.js';
 import { transcriptRunCallbacks } from './agent/run-callbacks.js';
@@ -263,7 +264,10 @@ const runManager = new RunManager(
   {
     broadcast: (message: ServerMsg) => hub?.broadcast(message),
     // A run wrote jsonl rows: reparse those sessions before broadcasting.
-    onSessionChanged: (ids: string[]) => notifyReadModel(ids, { reparse: true }),
+    onSessionChanged: (ids: string[]) => {
+      for (const id of ids) controls.onTranscriptChanged(id);
+      notifyReadModel(ids, { reparse: true });
+    },
     onSessionActivity: (sessionId, activity) => hub?.notifySessionActivity(sessionId, activity),
     onTurnEnd: (sessionId, info) => {
       // A Codex rollout can be written again long after this turn's
@@ -392,6 +396,18 @@ const runManager = new RunManager(
   promptStore,
 );
 hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
+const controls = new SessionControlService({
+  localHold: (sessionId) => runManager.isLocallyHeld(sessionId),
+  emitChanged: (ids) => hub?.notifySessionsChanged(ids),
+  onControlAppeared: (sessionId) => runManager.pauseQueueForControl(sessionId),
+  backendFor: (sessionId) => {
+    const state = getSessionState(sessionId);
+    return state.backend ?? getSnapshot().sessions.get(sessionId)?.backend ?? backendOfSession(sessionId) ?? null;
+  },
+  fileFor: (sessionId) => transcripts.transcriptFile?.(sessionId) ?? null,
+});
+runManager.setControls(controls);
+hub.setControls(controls);
 const terminal = new TerminalGateway();
 const perfObserver = process.env.HERMIT_PERF_OBSERVE === '1' ? createPerfObserver({ runManager, hub, terminal }) : null;
 /**
@@ -563,6 +579,7 @@ app.use(
     rotateAccessToken,
     revokeDevice,
     refreshPublicMode: () => refreshPublicMode(PORT),
+    controls,
     interactivePool: getInteractivePool(),
     ...(perfObserver ? { perfSnapshot: () => perfObserver.snapshot() } : {}),
   }),
@@ -709,9 +726,7 @@ async function runWatchFlush(ids: string[]): Promise<void> {
     await externalTracker.onProjectFlush(eligible, externalSessions());
   }
   runManager.refreshGoalsFromWatcher(ids);
-  // The final jsonl write of an external turn can arrive after the registry
-  // went idle; flushing here covers watchers that miss the status change.
-  runManager.flushIdleExternalQueues();
+  for (const id of ids) controls.onTranscriptChanged(id);
   // The watcher observed every write, but only a declared title line (or a
   // position the projection cannot trust) needs a full reparse now. Ordinary
   // turn content is refreshed by the run that wrote it or by the external
@@ -886,6 +901,7 @@ function probeInteractiveTtyAndRefresh(): void {
     void externalTracker.onRegistryChange().catch((error) => {
       console.error('[attention] 外部状态评估失败', error);
     });
+    void controls.refreshExternal();
     hub.notifySessionsChanged([]);
   });
 }
@@ -894,14 +910,12 @@ function scheduleRegistryNotify(): void {
   if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
   registryNotifyTimer = setTimeout(() => {
     registryNotifyTimer = null;
-    // A terminal turn ending is the signal to release messages queued for
-    // that session while the CLI held it.
-    runManager.flushIdleExternalQueues();
     // The tracker needs the status transition before the list refresh: it
     // decides completion/waiting from the same registry snapshot.
     void externalTracker.onRegistryChange().catch((error) => {
       console.error('[attention] 外部状态评估失败', error);
     });
+    void controls.refreshExternal();
     // Status changes can flip `running` on any session; refresh the list.
     hub.notifySessionsChanged([]);
     probeInteractiveTtyAndRefresh();
@@ -1024,41 +1038,36 @@ function ensureConfigWatcher(): void {
  * without a reload.
  */
 const BACKGROUND_OWNED_POLL_MS = 2_000;
-let backgroundOwnedPoll: NodeJS.Timeout | null = null;
-let backgroundOwnedKey: string | null = null;
-let backgroundOwnedNotifyTimer: NodeJS.Timeout | null = null;
+let controlPoll: NodeJS.Timeout | null = null;
 
-function scheduleBackgroundOwnedNotify(): void {
-  if (backgroundOwnedNotifyTimer) clearTimeout(backgroundOwnedNotifyTimer);
-  backgroundOwnedNotifyTimer = setTimeout(() => {
-    backgroundOwnedNotifyTimer = null;
-    hub.notifySessionsChanged([]);
-  }, 300);
-  backgroundOwnedNotifyTimer.unref?.();
-}
-
-function startBackgroundOwnedWatcher(): void {
-  if (shuttingDown || backgroundOwnedPoll) return;
+function startControlWatcher(): void {
+  if (shuttingDown || controlPoll) return;
   const poll = () => {
-    const key = [...refreshClaudeBackgroundOwnedIds()].sort().join(',');
-    if (backgroundOwnedKey === null) {
-      backgroundOwnedKey = key;
-      return;
-    }
-    if (key === backgroundOwnedKey) return;
-    backgroundOwnedKey = key;
-    scheduleBackgroundOwnedNotify();
+    if (shuttingDown) return;
+    const scan = refreshBackgroundJobs();
+    void controls
+      .onJobsSnapshot(scan)
+      .then(() => {
+        if (shuttingDown) return;
+        const ids: string[] = [];
+        for (const [id, session] of getSnapshot().sessions) {
+          const backend = getSessionState(id).backend ?? session.backend;
+          if (backend === 'codex') ids.push(id);
+        }
+        return controls.pollCodex(ids);
+      })
+      .catch(() => undefined);
   };
   poll();
-  backgroundOwnedPoll = setInterval(poll, BACKGROUND_OWNED_POLL_MS);
-  backgroundOwnedPoll.unref?.();
+  controlPoll = setInterval(poll, BACKGROUND_OWNED_POLL_MS);
+  controlPoll.unref?.();
 }
 
 function startWatching(): void {
   ensureConfigWatcher();
   ensureProjectWatcher();
   ensureRegistryWatcher();
-  startBackgroundOwnedWatcher();
+  startControlWatcher();
   startCodexWatcher();
   // Existing registry rows are classified before the first list snapshot
   // reaches a client; later registry writes re-probe through the notify above.
@@ -1230,8 +1239,8 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (watchRetryTimer) clearTimeout(watchRetryTimer);
   if (registryRetryTimer) clearTimeout(registryRetryTimer);
   if (registryNotifyTimer) clearTimeout(registryNotifyTimer);
-  if (backgroundOwnedNotifyTimer) clearTimeout(backgroundOwnedNotifyTimer);
-  if (backgroundOwnedPoll) clearInterval(backgroundOwnedPoll);
+  if (controlPoll) clearInterval(controlPoll);
+  controls.shutdown();
   if (settingsNotifyTimer) clearTimeout(settingsNotifyTimer);
   externalTracker.shutdown();
   // A flush already reading counts may be about to mark a session; let it

@@ -2403,14 +2403,14 @@ test('a draft queue released without a session id keeps the runtime it was queue
 
   // The first turn fails before `thread/start` yields a session id.
   (entry as { endedAt?: string }).endedAt = new Date().toISOString();
-  assert.equal(manager.queueResume(null, 'draft-run'), true);
+  assert.equal(await manager.queueResume(null, 'draft-run'), true);
 
   assert.equal(starts.length, 1);
   assert.equal(starts[0]!.sessionId, null);
   assert.equal(starts[0]!.backend, 'codex');
 });
 
-test('a released queue item never overrides the session it belongs to', () => {
+test('a released queue item never overrides the session it belongs to', async () => {
   const { manager, starts, sessionBackends } = queueReleaseFixture();
   sessionBackends.set('session-codex', 'codex');
   const queues = (
@@ -2435,7 +2435,7 @@ test('a released queue item never overrides the session it belongs to', () => {
     paused: false,
   });
 
-  assert.equal(manager.queueResume('session-codex', null), true);
+  assert.equal(await manager.queueResume('session-codex', null), true);
   assert.equal(starts.length, 1);
   assert.equal(starts[0]!.backend, 'codex', 'the session backend wins over the queued hint');
 });

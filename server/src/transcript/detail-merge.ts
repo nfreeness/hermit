@@ -4,6 +4,7 @@ import type {
   ContextUsage,
   PermissionMode,
   SessionActivity,
+  SessionControl,
   SessionPromptSummary,
   SessionSummary,
 } from '@hermit/protocol';
@@ -80,6 +81,8 @@ export interface TranscriptDynamicSnapshot {
   recordedBackend: AgentBackend | null;
   /** Whether a Claude background job currently owns this session's work. */
   backgroundOwned?: boolean;
+  /** Unified session occupancy control, captured on the main thread. */
+  control?: SessionControl | null;
 }
 
 const PERMISSION_MODES = new Set(['default', 'plan', 'acceptEdits', 'bypassPermissions', 'dontAsk', 'auto']);
@@ -193,11 +196,13 @@ export function mergeSummaryFromSnapshot(
   const systemPrompt = snapshot.promptBinding;
   const storedMode = isPermissionModeValue(state.permissionMode) ? state.permissionMode : null;
   const liveActivity = snapshot.liveActivity ?? snapshot.run.sessionActivity;
+  const { control: _previousControl, ...baseSummary } = summary;
   return {
-    ...summary,
+    ...baseSummary,
     ...status,
     ...waiting,
     ...(backgroundOwned ? { backgroundOwned: true } : {}),
+    ...(snapshot.control ? { control: snapshot.control } : {}),
     ...(storedMode
       ? {
           permissionMode: storedMode,

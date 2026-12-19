@@ -162,6 +162,12 @@ interface JobRequest {
   ownedAgentId?: string | null;
   upToMessageId?: string;
   turnUuid?: string;
+  controlForkPlan?: {
+    allowFull: boolean;
+    liveTasks: Array<{ taskId: string; turnId?: string }>;
+    forceFull?: boolean;
+  };
+  controlForkVerify?: import('../agent/control-fork.js').ControlForkVerifyExpected;
   export?: ExportJobOptions;
 }
 
@@ -1303,6 +1309,50 @@ export class InteractivePool {
     signal?: AbortSignal;
   }): Promise<boolean> {
     return this.request({ kind: 'verifyCheckpoint', ...input }, { signal: input.signal });
+  }
+
+  controlForkPlan(input: {
+    sessionId: string;
+    file: string;
+    backend?: string | null;
+    allowFull: boolean;
+    liveTasks: Array<{ taskId: string; turnId?: string }>;
+    forceFull?: boolean;
+    signal?: AbortSignal;
+  }): Promise<import('../agent/control-fork.js').ControlForkPlanResult> {
+    return this.request(
+      {
+        kind: 'controlForkPlan',
+        sessionId: input.sessionId,
+        file: input.file,
+        backend: input.backend,
+        controlForkPlan: {
+          allowFull: input.allowFull,
+          liveTasks: input.liveTasks,
+          ...(input.forceFull ? { forceFull: true } : {}),
+        },
+      },
+      { signal: input.signal },
+    );
+  }
+
+  controlForkVerify(input: {
+    sessionId: string;
+    file: string;
+    backend?: string | null;
+    expected: import('../agent/control-fork.js').ControlForkVerifyExpected;
+    signal?: AbortSignal;
+  }): Promise<import('../agent/control-fork.js').ControlForkVerifyResult> {
+    return this.request(
+      {
+        kind: 'controlForkVerify',
+        sessionId: input.sessionId,
+        file: input.file,
+        backend: input.backend,
+        controlForkVerify: input.expected,
+      },
+      { signal: input.signal },
+    );
   }
 
   private acquireStream(sessionId: string, signal?: AbortSignal): Promise<void> {

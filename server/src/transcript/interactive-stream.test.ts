@@ -83,10 +83,10 @@ test('compact worker detail matches the full worker for summary, pages, around a
     await pool.ping();
     return pool;
   });
-  // 64 KiB total: 32 KiB normal share + 32 KiB central oversized allowance,
-  // enough for the compact index (~55 KiB) while the full parse (~149 KiB) is
-  // over budget.
-  const compactPool = await withBudget('65536', async () => {
+  // 128 KiB total: 64 KiB normal share + 64 KiB central oversized allowance,
+  // enough for the compact index (including fork analysis) while the full
+  // parse (~149 KiB) is over budget.
+  const compactPool = await withBudget('131072', async () => {
     const pool = new InteractivePool({ workerCount: 1, idleMs: 1000 });
     await pool.ping();
     return pool;

@@ -122,9 +122,19 @@ function defaultForkTitle(title: string | undefined): string | undefined {
  * copied history behind `history_base`, and the read side follows it, so the
  * fork opens with the source conversation instead of an empty transcript.
  */
+export interface SafeForkOptions {
+  mode: 'full' | 'last-completed-turn';
+  /** Claude: explicit cut row uuid computed by the fork plan. */
+  cutRowUuid?: string;
+  /** Codex: explicit native turn id computed by the fork plan. */
+  lastTurnId?: string;
+  verify?: (newSessionId: string, projectPath: string) => Promise<boolean>;
+  onVerifyFailed?: (newSessionId: string, projectPath: string) => Promise<void> | void;
+}
+
 export async function forkSessionAction(
   sessionId: string,
-  options: { upToMessageId?: string; title?: string } = {},
+  options: { upToMessageId?: string; title?: string; safe?: SafeForkOptions } = {},
   prompts: PromptStore,
   deps: SessionActionDeps = {},
 ): Promise<SessionMutationResult> {
@@ -136,7 +146,19 @@ export async function forkSessionAction(
   // the cut to the turn's last chain entry so the fork never ends mid-tool.
   let forkPoint: string | undefined;
   let codexTurnId: string | undefined;
-  if (options.upToMessageId) {
+  if (options.safe) {
+    if (backend === 'codex') {
+      if (options.safe.mode !== 'last-completed-turn' || !options.safe.lastTurnId) {
+        throw new CodedError('session_fork_unavailable', '没有可安全分叉的已完成回合');
+      }
+      codexTurnId = options.safe.lastTurnId;
+    } else if (options.safe.mode === 'last-completed-turn') {
+      if (!options.safe.cutRowUuid) {
+        throw new CodedError('session_fork_unavailable', '没有可安全分叉的已完成回合');
+      }
+      forkPoint = options.safe.cutRowUuid;
+    }
+  } else if (options.upToMessageId) {
     if (backend === 'codex') {
       const resolved = deps.resolveForkPoint
         ? await deps.resolveForkPoint(sessionId, backend, options.upToMessageId)
@@ -162,8 +184,6 @@ export async function forkSessionAction(
       summary.projectPath,
       deps.codexRequest ?? runCodexOneShot,
     );
-    // 外部会话没有 Hermit 写下的 backend；分叉成功后补上，后续分派不再靠探测。
-    await setSessionBackend(newSessionId, backend);
   } else {
     const result = await forkSession(sessionId, {
       dir: summary.projectPath,
@@ -171,6 +191,22 @@ export async function forkSessionAction(
       ...(title ? { title } : {}),
     });
     newSessionId = result.sessionId;
+  }
+  if (options.safe?.verify) {
+    let verified = false;
+    try {
+      verified = await options.safe.verify(newSessionId, summary.projectPath);
+    } catch {
+      verified = false;
+    }
+    if (!verified) {
+      await options.safe.onVerifyFailed?.(newSessionId, summary.projectPath);
+      throw new CodedError('session_fork_changed', '分叉结果已变化，请刷新后重试');
+    }
+  }
+  if (backend === 'codex') {
+    // 外部会话没有 Hermit 写下的 backend；分叉成功后补上，后续分派不再靠探测。
+    await setSessionBackend(newSessionId, backend);
   }
   invalidateSession(newSessionId);
   let warning: 'binding_write_failed' | undefined;

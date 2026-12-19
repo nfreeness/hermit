@@ -19,9 +19,10 @@ const baseline: Record<string, number> = {
   'claude/store.ts': 1, // Claude detail read port (summary/mode use the read-model projection)
   'claude/subagents.ts': 1, // subagent transcript rows
   'agent/index-parse.ts': 1, // worker/index parse entry
+  'codex/control.ts': 1, // Codex writer-lock rollout state probe
   'codex/rollout/transcript.ts': 1, // Codex detail read port
   'codex/subagents.ts': 1, // Codex subagent rows
-  'transcript/interactive-core.ts': 1, // worker-side Codex detail parse (never main thread)
+  'transcript/interactive-core.ts': 2, // worker-side Codex detail + fork-plan rollout parse
 };
 
 function sourceFiles(dir: string): string[] {

@@ -19,12 +19,11 @@ import type {
   ServerErrorCode,
   ServerMsg,
   SessionActivity,
+  SessionControl,
   TaskOutput,
 } from '@hermit/protocol';
 import { sessionReferenceSegments } from '@hermit/protocol/session-reference';
 import { getCapabilities, setCapabilities } from './capabilities.js';
-import { isExternallyHolding } from '../claude/session-registry.js';
-import { isClaudeBackgroundOwned } from '../claude/background-jobs.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
 import { CodedError } from '../coded-error.js';
@@ -166,6 +165,22 @@ interface StartRunInput {
   /** The key that started this run; revocation aborts every run it owns. */
   deviceId?: string | null;
 }
+
+export type RunControlGuard =
+  | { status: 'clear' }
+  | { status: 'held'; control: SessionControl }
+  | { status: 'unknown'; reason: string };
+
+export interface RunManagerControlPort {
+  current(sessionId: string): SessionControl | null;
+  guardSync(sessionId: string): RunControlGuard;
+  assertWritable(sessionId: string): Promise<RunControlGuard>;
+  /** Occupancy + fork refresh for asynchronous recovery after `unknown`. */
+  refresh?(sessionId: string): Promise<RunControlGuard>;
+}
+
+const HELD_MESSAGE = '会话正在被占用，暂时不能在这里继续。';
+const UNKNOWN_MESSAGE = '暂时无法确认会话状态，请稍后再试。';
 
 interface RunManagerCallbacks {
   broadcast: (message: ServerMsg) => void;
@@ -535,6 +550,7 @@ export class RunManager {
   private taskOwners = new Map<string, string>();
   private editGates = new Map<string, EditGate>();
   private callbacks: RunManagerCallbacks;
+  private controls: RunManagerControlPort | null = null;
   private queues = new Map<string, QueueEntry>();
   private queueSaveTimer: NodeJS.Timeout | null = null;
   /** Last confirmed/known goal per session (never used for native pending). */
@@ -589,6 +605,36 @@ export class RunManager {
       onFailure: (runId, reason) => this.terminateRunForResourceLimit(runId, reason),
     });
     this.restoreQueues();
+  }
+
+  /** Injected by the server after both pieces exist, avoiding a service import here. */
+  setControls(controls: RunManagerControlPort): void {
+    this.controls = controls;
+  }
+
+  /**
+   * Whether a local writer owns this session right now: live/paused run,
+   * retained background task owner, pending edit gate, or a side question.
+   * Local queues alone do not count.
+   */
+  isLocallyHeld(sessionId: string): boolean {
+    if (this.hasPendingEditGate(sessionId)) return true;
+    const runId = this.runBySession.get(sessionId);
+    if (runId) {
+      const entry = this.runs.get(runId);
+      if (entry && !entry.endedAt) return true;
+    }
+    if (this.taskOwners.has(sessionId)) return true;
+    if (this.callbacks.isSessionBusy?.(sessionId)) return true;
+    return false;
+  }
+
+  pauseQueueForControl(sessionId: string): void {
+    const queue = this.queues.get(`s:${sessionId}`);
+    if (!queue || queue.paused) return;
+    queue.paused = true;
+    this.broadcastQueue(queue);
+    this.scheduleQueueSave();
   }
 
   /**
@@ -1008,9 +1054,6 @@ export class RunManager {
       active?.backend ??
       (input.runId ? this.runs.get(input.runId)?.backend : undefined) ??
       (sessionId ? this.backendFor(sessionId) : 'claude-code');
-    if (!active && sessionId && backend === 'claude-code' && isClaudeBackgroundOwned(sessionId)) {
-      return { ok: false, error: '这是后台会话，先结束它或分叉一份', code: 'session_background_owned' };
-    }
     const lowered = this.lowerFor(input.text, input.parts, backend, input.cwd, sessionId);
     if (lowered.unsupported) {
       return { ok: false, error: lowered.unsupported.message, code: lowered.unsupported.code as ServerErrorCode };
@@ -1166,18 +1209,16 @@ export class RunManager {
   }
 
   /**
-   * Called when the terminal registry reports an idle session: flush messages
-   * queued while a Claude Code CLI process owned the turn.
+   * A side question finishes and the local writer is gone; let any queue the
+   * user had already un-paused run if no control or local writer holds it.
+   * Control disappearing never auto-resumes a paused queue.
    */
-  flushIdleExternalQueues(): void {
-    for (const [key, queue] of [...this.queues.entries()]) {
-      if (!key.startsWith('s:') || queue.items.length === 0 || queue.paused) continue;
-      const sessionId = key.slice(2);
-      if (isExternallyHolding(sessionId)) continue;
-      if (this.hasPendingEditGate(sessionId)) continue;
-      if (this.activeEntry(sessionId)) continue;
-      this.dispatchNext(sessionId);
-    }
+  flushLocalQueuesAfterSideQuestion(sessionId: string): void {
+    const key = `s:${sessionId}`;
+    const queue = this.queues.get(key);
+    if (!queue || queue.items.length === 0 || queue.paused) return;
+    if (this.hasPendingEditGate(sessionId) || this.callbacks.isSessionBusy?.(sessionId)) return;
+    this.dispatchNext(sessionId);
   }
 
   private availability(cwd: string, backend?: AgentBackend): PermissionModeAvailability {
@@ -1856,14 +1897,27 @@ export class RunManager {
     const key = this.queueKey(sessionId, runId);
     if (!key) return null;
     if (sessionId && this.hasPendingEditGate(sessionId)) return null;
-    if (sessionId && isExternallyHolding(sessionId)) return null;
     // A side question can start after `turn_end` released the session but
     // before this timer runs; starting now would put two Claude processes on
     // the same transcript. The queue stays put and the side-question owner
     // flushes it when that writer is done.
     if (sessionId && this.callbacks.isSessionBusy?.(sessionId)) return null;
     const queue = this.queues.get(key);
-    if (!queue || queue.paused || queue.items.length === 0) return null;
+    if (!queue || queue.items.length === 0) return null;
+    if (sessionId && this.controls) {
+      const guard = this.controls.guardSync(sessionId);
+      if (guard.status === 'held') {
+        this.pauseQueueForHeldControl(sessionId);
+        return null;
+      }
+      if (guard.status === 'unknown') {
+        const controls = this.controls;
+        const refreshed = controls.refresh ? controls.refresh(sessionId) : controls.assertWritable(sessionId);
+        void refreshed.then((next) => this.retryDispatchAfterUnknown(sessionId, next)).catch(() => {});
+        return null;
+      }
+    }
+    if (queue.paused) return null;
     if (this.activeEntry(sessionId, runId)) return null;
     const item = queue.items.shift()!;
     this.broadcastQueue(queue);
@@ -1903,6 +1957,34 @@ export class RunManager {
     return result.runId;
   }
 
+  private pauseQueueForHeldControl(sessionId: string): void {
+    this.pauseQueueForControl(sessionId);
+    void this.controls?.assertWritable(sessionId).catch(() => {});
+  }
+
+  /**
+   * A `dispatchNext` that skipped an `unknown` guard wakes up when its
+   * occupancy refresh resolves: pause if the session is now held, stay put if
+   * still unknown (no spin), and re-check all local conditions before
+   * dispatching when it is clear. A paused queue is never auto-resumed here.
+   */
+  private retryDispatchAfterUnknown(sessionId: string, refreshed: RunControlGuard): void {
+    const queue = this.queues.get(`s:${sessionId}`);
+    if (!queue || queue.items.length === 0) return;
+    let guard = refreshed;
+    if (guard.status !== 'held') {
+      const latest = this.controls?.guardSync(sessionId);
+      if (latest?.status === 'held') guard = latest;
+      else if (latest?.status === 'unknown') guard = latest;
+    }
+    if (guard.status === 'held') {
+      this.pauseQueueForHeldControl(sessionId);
+      return;
+    }
+    if (guard.status === 'unknown') return;
+    this.dispatchNext(sessionId);
+  }
+
   queueEdit(sessionId: string | null, runId: string | null, itemId: string, text: string): boolean {
     const queue = this.queueOrExisting(this.resolveSession(sessionId, runId), runId);
     const item = queue?.items.find((entry) => entry.id === itemId);
@@ -1937,6 +2019,16 @@ export class RunManager {
     }
     const queue = this.queueOrExisting(sid, runId);
     if (!queue) return { ok: false, error: '队列为空或消息已失效', code: 'queue_empty' };
+    if (sid && this.controls) {
+      const guard = await this.controls.assertWritable(sid);
+      if (guard.status === 'held') {
+        this.pauseQueueForControl(sid);
+        return { ok: false, error: HELD_MESSAGE, code: 'session_controlled' };
+      }
+      if (guard.status === 'unknown') {
+        return { ok: false, error: UNKNOWN_MESSAGE, code: 'session_state_unknown' };
+      }
+    }
     queue.paused = false;
     const active = this.activeEntry(sid, runId);
     if (itemId) {
@@ -2057,10 +2149,18 @@ export class RunManager {
     return { ok: true, ...(startedRunId ? { runId: startedRunId } : {}) };
   }
 
-  queueResume(sessionId: string | null, runId: string | null): boolean {
+  async queueResume(sessionId: string | null, runId: string | null): Promise<boolean> {
     const sid = this.resolveSession(sessionId, runId);
     const queue = this.queueOrExisting(sid, runId);
     if (!queue) return false;
+    if (sid && this.controls) {
+      const guard = await this.controls.assertWritable(sid);
+      if (guard.status === 'held') {
+        this.pauseQueueForControl(sid);
+        return false;
+      }
+      if (guard.status === 'unknown') return false;
+    }
     queue.paused = false;
     this.broadcastQueue(queue);
     this.dispatchNext(sid, runId);
@@ -2266,13 +2366,8 @@ export class RunManager {
       };
     }
     // Every start path funnels through here (direct send, interject, a queued
-    // message released now or by dispatch), so the two foreign-writer checks
-    // live here instead of at each entry point. An outside CLI may own the
-    // transcript; a side question is Hermit's own second writer. Either way a
-    // new run resuming the same session would race it.
-    if (input.sessionId && isExternallyHolding(input.sessionId)) {
-      return { ok: false, error: '这个会话正被外部进程写入，先在那里结束或退出', code: 'session_busy' };
-    }
+    // message released now or by dispatch). Local conflicts keep their own
+    // codes before occupancy control is consulted.
     if (input.sessionId && this.callbacks.isSessionBusy?.(input.sessionId)) {
       return {
         ok: false,
@@ -2295,15 +2390,14 @@ export class RunManager {
     // request for this turn, and a draft has nothing stored yet. Resolving here
     // also restores plan's base across a refresh or a server restart.
     const backend = this.callbacks.resolveBackend?.(input.sessionId, input.backend) ?? input.backend ?? 'claude-code';
-    // A Claude Code background job refuses a plain resume for as long as it
-    // owns the session. Refuse before spawning a CLI that would exit with
-    // code 1, so the client keeps the text and shows the real reason.
-    if (input.sessionId && backend === 'claude-code' && isClaudeBackgroundOwned(input.sessionId)) {
-      return {
-        ok: false,
-        error: '这是后台会话，先结束它或分叉一份',
-        code: 'session_background_owned',
-      };
+    if (input.sessionId && this.controls) {
+      const guard = this.controls.guardSync(input.sessionId);
+      if (guard.status === 'held') {
+        return { ok: false, error: HELD_MESSAGE, code: 'session_controlled' };
+      }
+      if (guard.status === 'unknown') {
+        return { ok: false, error: UNKNOWN_MESSAGE, code: 'session_state_unknown' };
+      }
     }
     // An origin record without a runtime transcript/thread behind it is an
     // empty shell (a run stopped before its first prompt reached the runtime).
@@ -2655,6 +2749,9 @@ export class RunManager {
     this.callbacks.broadcast(message);
     this.syncSessionActivity(entry);
     if (message.type === 'turn_end') {
+      if (message.errorCode === 'session_controlled' && entry.sessionId && this.controls) {
+        void this.controls.assertWritable(entry.sessionId).catch(() => {});
+      }
       markRunEnded(entry.runId);
       const { sessionId, runId } = entry;
       const timer = setTimeout(() => this.dispatchNext(sessionId, runId), 0);

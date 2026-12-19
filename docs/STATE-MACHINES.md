@@ -18,7 +18,7 @@
 
 转移：
 
-- `start()`：无同 runId、无编辑门、无同会话运行、外部写入者未持有、无侧边提问 → 建 entry、启动 harness。
+- `start()`：本地检查先于占用守卫且错误码不变：`run_exists` → `hasPendingEditGate`（`edit_confirming`）→ `isSessionBusy`（`session_side_question_busy`）→ 本地 run 存在（`session_busy`）→ 其余本地检查；之后才同步调用 `guardSync(sessionId)` 处理外部/后台占用：`clear` 建 entry、启动 harness；`held` 返回 `session_controlled`；`unknown` 返回 `session_state_unknown`。
 - harness 事件：`approval_request` / `question_request` / `permission_request` → `requires_action`；对应 resolved / 回答 → 回到 `running`。
 - `turn_end`：置 `idle + endedAt`，清空该 run 的 approvals/questions/permissions；编辑运行转入编辑门；否则释放 `runBySession`、触发队列。
 - 原生目标循环（`goalControl: 'native'`）：运行时自己开续跑回合，这些回合之间的 `turn/completed` 只结算当前回合，不结束 run、不释放 thread 槽位；目标完成、暂停、清除或失败时才发一次 `turn_end`。间隙没有活动回合，但 run 仍是 `running`。
@@ -48,14 +48,15 @@
 
 ## 2. 队列
 
-每个会话（或草稿 runId）一条 `QueueEntry`：`items[]` + `paused`。
+每个会话（或草稿 runId）一条 `QueueEntry`：`items[]` + `paused`（持久化）。
 
-- 入队：`interject(mode='queue')`、运行中发送排队、队列编辑/删除。
-- 派出：`dispatchNext()` 只在无活动 run、无编辑门、外部写入者未持有、无侧边提问、队列未暂停时取队首启动。
-- `queueSendNow`：有活动 run 时走 `steer`，回合归属按运行时语义：Claude 的 `now` 切开当前请求并开新回合（live 回合 id 与时钟切到新回合，切前先结算并记录旧回合的 `workedMs`）；Codex 的 `turn/steer` 并入当前回合。无活动 run 时直接 `startQueued`，因此它同样经过 `start()` 的外写者/侧边提问检查。启动失败会把条目放回并暂停队列。
-- `turn_end` 后由定时器派出；侧边提问结束时 Hub 调 `flushIdleExternalQueues()` 补派。
+- 入队：`interject(mode='queue')`、运行中发送排队、队列编辑/删除；清理/编辑/删除不要求空闲。
+- 派出：`dispatchNext()` 只在无活动 run、无编辑门、无侧边提问、队列未暂停且统一占用 `guardSync === clear` 时取队首启动。`held` 立即把该队列置 `paused=true` 并安排刷新占用，不派发；`unknown` 跳过并触发刷新占用/分叉，不派发、不丢队列；刷新完成后再判定：`held` 走暂停路径、`clear` 重新检查全部本地条件后派发、仍 `unknown` 不循环重试。本地冲突（编辑门、侧边提问、本地 run）保持原有跳过语义。
+- 控制态：会话从无 control 变为有 control 时调用 `pauseQueueForControl` 暂停该会话队列、持久化并广播；control 消失时不自动恢复、不自动派发。重启后恢复的队列一律 `paused=true`，不因持久化的 `false` 自动执行。
+- `queueSendNow`、`queueResume`：入口先 `assertWritable` 通过统一守卫；`held` 返回 `session_controlled`，`unknown` 返回 `session_state_unknown`，只有 `clear` 才解除暂停/派发。`queueSendNow` 有活动 run 时走 `steer`，回合归属按运行时语义：Claude 的 `now` 切开当前请求并开新回合（live 回合 id 与时钟切到新回合，切前先结算并记录旧回合的 `workedMs`）；Codex 的 `turn/steer` 并入当前回合。无活动 run 时直接 `startQueued`，同样经过 `start()` 守卫。启动失败会把条目放回并暂停队列。
+- `turn_end` 后由定时器派出；侧边提问结束只补派本地、非暂停、`guardSync === clear` 且无活动 run/编辑门的队列，不再按外部空闲自动 flush。
 
-不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位。
+不变量：队列条目只在启动成功后离开队列；任何启动失败都必须放回原位；暂停队列不会因 control 消失自动恢复。
 
 ## 2.1 slash 目标 pending
 
@@ -163,15 +164,25 @@
 
 模型：`CodexTurnSlot.tla`。
 
-## 8. 外部写入者
+## 8. 外部与会话占用
 
-`claude/session-registry` 从 CLI 注册表/tty 探测得出会话是否正被外部进程持有：`idle | busy/held`。
+`SessionControlService` 是会话外部/后台占用的唯一读侧：`SessionSummary.control` 只存在于 live 响应/广播，由服务内存同步覆盖后合并，不写读模型或 SQLite。`revision` 只由占用事实派生（holder、phase、action、排序后的 job 快照、外部开始时间），fork 计划与 `token` 独立派生；占用事实不变时 `revision` 不变。
 
-- 所有本地启动路径统一在 `RunManager.start()` 检查 `isExternallyHolding`，`dispatchNext()` 再检查一次；Hub 的直接发送仍保留更具体的来源提示。
-- 外部进程可以在本地运行中途自行开始；Hermit 只能保证自己不在已知外部持有时启动，不能锁住外部 CLI。
+- `background`：Claude 后台 job（`~/.claude/jobs/<shortId>/state.json`）。状态归一化为 `running | blocked | finished` 与动作 `stop | release`；不可读/缺失/未知状态按 synthetic running 保守占用且不可 release；同会话多 job 按 running > blocked > finished 聚合；`stopped` 不占用，其后台 daemon 的 `kind:'bg'` registry 行不算外部写者。动作经运行时 CLI（`claude stop` / `claude rm`）执行并重扫验证，目标集合变化、脏 worktree、执行失败分别返回稳定错误码；动作完成后强制读取新鲜 registry 快照（绕过短缓存，读取失败仍按占用 `unknown` 规则）。
+- `external`：Claude registry 的 `busy`/`waiting`，或进程空闲但 transcript 末段仍有未结算后台任务（`background`）；Codex 由原生 writer-lock 探针（只读检查 `threads/<id>.lock` 与 `.coordination.lock`，不创建/改写文件）和已加载 thread 集合判定，Hermit own loaded 不算外部占用。Codex rollout 阶段只在异步刷新中读取并按文件快照缓存，同步 `current`/`guardSync` 只读缓存；probe held 而缓存缺失时返回可重试 `unknown`（fail-closed），不猜测 running/idle。
+- 守卫：异步写入口先 `assertWritable`（本地持有直接按 `clear` 交给 `RunManager` 本地检查）；`held` 返回 `session_controlled`，`unknown` 返回 `session_state_unknown`（HTTP 503 + `Retry-After: 1`），都不创建 run、不丢草稿。`RunManager.start` / `dispatchNext` 同步使用 `guardSync`，同步热路径不解析 transcript。
+- `unknown`：占用源失败进入未知；已有旧 control 时 30s 内继续保留并按 `held` 拦截，到期清除旧 control 并保持 fail-closed；无旧 control 时直接 `unknown`。Codex 探针能力不可用（缺原生模块、非 macOS、coordination lock 缺失/忙）不产生新 control，已有 control 同样在 TTL 后清除，写尝试由运行时 `already has an active writer` 错误映射兜底并触发刷新。
+- 控制动作 `POST /sessions/:id/control` 只刷新占用、按 `expectedRevision` 校验占用事实后执行 stop/release；不等分叉计划，分叉失败不影响动作与写守卫。
+- 外部进程仍可在本地运行中途自行开始；Hermit 只保证自己不在已知占用或未知时不启动/写入，不能锁住外部 CLI。
 - 外部回合的完成由 `ExternalTurnTracker` 从 transcript 推断：busy→idle、turn_duration、fallback、3 秒确认；不是 Hermit 的运行状态。
 
-不变量：已知外部持有时，Hermit 不启动同会话运行。
+### 8.1 安全分叉
+
+- 会话存在 control 时只接受 `POST /sessions/:id/fork` 的 `mode:'safe'` + `expected.controlRevision` + `expected.forkToken`；普通/消息级 fork 返回 `session_controlled`。
+- worker 在完整解析上计算分叉计划，返回显式切点与规范化内容摘要/行数：`last-completed-turn` 只选已闭合、可见且无活任务的最后回合；`full` 只在占用闭合、无活任务且允许完整复制时提供；否则为 `mode:'none'`。计划计算/校验失败只隐藏 fork，不影响占用与写入。
+- 执行前校验占用 revision、fork token 与源文件快照/切点：`last-completed-turn` 只比较内容绑定的切点字段（目标回合/段、切点行 uuid/行号/结束偏移、前缀摘要与行数）以及切点仍闭合、无活任务扰动，不比较 `snapshotKey`/`fileKey`，切点之后追加不变更 token、不触发漂移；`full` 比较完整快照（含 `snapshotKey`）。执行后用同一规范化器全量校验新 fork 内容。漂移或校验失败时删除本次新建 fork、强制全量重算源计划并广播新 token，返回 `session_fork_changed`，不自动重试或换切点。Codex 按最后已完成原生回合 fork，不传运行中回合。
+
+不变量：已知外部/后台占用或占用状态未知时，Hermit 不启动或写入同会话运行时；分叉结果必须匹配请求时的占用事实与内容快照。
 
 模型：`ExternalWriter.tla`。
 
@@ -180,9 +191,9 @@
 `SideQuestionManager` 是独立于 `RunManager` 的 Claude 进程：`persistSession: false`、无工具、一轮结束。
 
 - `idle | asking`（按 session 计）。
-- 开始前检查同会话没有主运行；`RunManager.start()` 反向检查没有侧边提问（返回 `session_side_question_busy`，与主运行占用的 `session_busy` 分开），队列派发同样检查。
+- 入口先通过统一写守卫；开始前检查同会话没有主运行；`RunManager.start()` 反向检查没有侧边提问（返回 `session_side_question_busy`，与主运行占用的 `session_busy` 分开），队列派发同样检查。
 - 单轮无工具的提问最多等 5 分钟；超时 abort SDK 查询并返回 `side_question_timeout`，`finally` 释放会话，避免卡住的提问永久占用会话。
-- 侧边提问结束后 Hub 触发队列补派。
+- 侧边提问结束后 Hub 只补派本地、非暂停且占用为 `clear` 的队列，不处理外部空闲会话。
 - 侧边提问不支持的后端在入口返回 `side_question_unsupported`。
 
 不变量：同一会话不能同时有主运行和侧边提问，也不能有两个侧边提问。

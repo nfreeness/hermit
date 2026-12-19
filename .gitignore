@@ -34,6 +34,10 @@ coverage/
 # local stage output left under server/ by a manual --stage-dir run
 /server/desktop/
 
+# native writer-lock prebuilds (built per target arch)
+/server/native/writer-lock/prebuilds/
+/server/native/writer-lock/build/
+
 # Android app build output and local signing material
 /app/android/.gradle/
 /app/android/build/

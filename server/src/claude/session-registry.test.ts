@@ -20,6 +20,7 @@ const processesFile = path.join(stateDir, 'processes.json');
 const {
   externalSessions,
   externalSessionsFresh,
+  externalSessionsState,
   externalSource,
   hasControllingTty,
   parseTtyTable,
@@ -471,4 +472,38 @@ test('rows in one session are classified by their own pid', async () => {
   } finally {
     child.kill();
   }
+});
+
+test('exposes bg daemon kind/jobId and fresh state bypasses the cache', () => {
+  writeRow('72001.json', {
+    sessionId: 'session-bg-daemon',
+    pid: process.pid,
+    entrypoint: 'sdk-ts',
+    kind: 'bg',
+    jobId: 'aaaa1111',
+    status: 'busy',
+    startedAt: 72_001,
+    updatedAt: 100,
+  });
+  const before = externalSessionsState(true);
+  assert.equal(before.ok, true);
+  const bg = before.rows.get('session-bg-daemon');
+  assert.equal(bg?.kind, 'bg');
+  assert.equal(bg?.jobId, 'aaaa1111');
+
+  writeRow('72001.json', {
+    sessionId: 'session-bg-daemon',
+    pid: process.pid,
+    entrypoint: 'sdk-ts',
+    kind: 'interactive',
+    status: 'idle',
+    startedAt: 72_001,
+    updatedAt: 200,
+  });
+  const cached = externalSessionsState();
+  assert.equal(cached.rows.get('session-bg-daemon')?.kind, 'bg');
+  const fresh = externalSessionsState(true);
+  assert.equal(fresh.ok, true);
+  assert.equal(fresh.rows.get('session-bg-daemon')?.kind, 'interactive');
+  assert.equal(fresh.rows.get('session-bg-daemon')?.jobId, null);
 });

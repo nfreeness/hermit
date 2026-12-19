@@ -778,6 +778,19 @@ test('a run whose metadata refresh races an external holder is rejected without 
         resolveMeta = resolve;
       }),
   });
+  let guardCalls = 0;
+  hub.setControls({
+    current: () => null,
+    guardSync: () => ({ status: 'clear' }),
+    assertWritable: async () => {
+      guardCalls += 1;
+      if (guardCalls < 2) return { status: 'clear' };
+      return {
+        status: 'held',
+        control: { holder: 'external', phase: 'waiting', revision: 'external:waiting:terminal:1' } as never,
+      };
+    },
+  });
   try {
     const delivery = deliver({
       type: 'run',
@@ -808,7 +821,7 @@ test('a run whose metadata refresh races an external holder is rejected without 
     await delivery;
     assert.equal(started.length, 0);
     const error = sent.find((message) => message.type === 'error');
-    assert.equal(error?.code, 'session_busy');
+    assert.equal(error?.code, 'session_controlled');
     const clientState = (hub as unknown as { clients: Map<unknown, { ownedRuns?: Set<string> }> }).clients.get(ws);
     assert.equal(clientState?.ownedRuns?.has('run-race-holder') ?? false, false);
   } finally {

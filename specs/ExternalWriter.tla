@@ -1,100 +1,134 @@
 ---- MODULE ExternalWriter ----
-\* Two writers of the same transcript: an outside CLI process (registered by
-\* the Claude session registry) and a Hermit run. Only the start paths marked
-\* here can be guarded inside this process; the outside writer is autonomous.
+\* Two writers of the same transcript: an outside writer (a Claude external
+\* process / background job or a Codex writer-lock holder) and a Hermit run.
+\* The outside writer is autonomous and can appear or become unreachable while
+\* Hermit is idle; only Hermit's start/dispatch paths are guarded here.
 \*
-\* StartGuard is a model switch: FALSE is the code before the fix (the check
-\* lives only in the ws/hub entry points), TRUE is the check inside
-\* RunManager.start, which every start path goes through.
+\* StartGuard is a model switch: FALSE is the old behaviour (only the hub
+\* direct-run and dispatch paths checked the registry, so interject and
+\* queueSendNow could start while held/unknown), TRUE is the unified occupancy
+\* guard used by every async entry point and by RunManager.start/dispatchNext.
+\* A control-only change also pauses the session queue, and releasing the
+\* control does not auto-resume it.
 EXTENDS Naturals, Sequences, TLC
 
 CONSTANTS StartGuard
 
-VARIABLES external, run, queue, source
+VARIABLES occupancy, run, queue, paused, source
 
-vars == <<external, run, queue, source>>
+vars == <<occupancy, run, queue, paused, source>>
 
 Init ==
-    /\ external = "idle"
+    /\ occupancy = "idle"
     /\ run = "none"
     /\ queue = <<>>
+    /\ paused = FALSE
     /\ source = "none"
 
-\* An outside CLI is an autonomous writer: Hermit cannot stop it from starting
-\* in the middle of a local run. The model therefore assumes the outside
-\* writer appears while Hermit is idle (the case Hermit can govern) and checks
-\* that no local start path then ignores it.
+\* An outside writer or a Claude background job starts owning the session.
 ExternalStart ==
-    /\ external = "idle"
+    /\ occupancy = "idle"
     /\ run = "none"
-    /\ external' = "held"
+    /\ occupancy' = "held"
+    /\ paused' = TRUE
     /\ UNCHANGED <<run, queue, source>>
 
 ExternalEnd ==
-    /\ external = "held"
-    /\ external' = "idle"
+    /\ occupancy = "held"
+    /\ occupancy' = "idle"
+    /\ UNCHANGED <<run, queue, paused, source>>
+
+\* Occupancy facts cannot be confirmed (job scan / registry / pulse failure).
+UnknownStart ==
+    /\ occupancy \in {"idle", "held"}
+    /\ run = "none"
+    /\ occupancy' = "unknown"
+    /\ paused' = TRUE
     /\ UNCHANGED <<run, queue, source>>
+
+UnknownResolveIdle ==
+    /\ occupancy = "unknown"
+    /\ occupancy' = "idle"
+    /\ UNCHANGED <<run, queue, paused, source>>
+
+UnknownResolveHeld ==
+    /\ occupancy = "unknown"
+    /\ occupancy' = "held"
+    /\ UNCHANGED <<run, queue, paused, source>>
 
 Enqueue ==
     /\ queue = <<>>
     /\ queue' = <<"q1">>
-    /\ UNCHANGED <<external, run, source>>
+    /\ UNCHANGED <<occupancy, run, paused, source>>
 
-\* ws/hub.ts checks the registry before calling start().
+\* Explicit user resume is itself a guarded write; releasing a control throws
+\* no Resume transition by itself.
+Resume ==
+    /\ paused
+    /\ (StartGuard => occupancy = "idle")
+    /\ paused' = FALSE
+    /\ UNCHANGED <<occupancy, run, queue, source>>
+
+\* Hub direct-run and every other start path go through start().
 DirectStart ==
     /\ run = "none"
-    /\ external = "idle"
+    /\ occupancy = "idle"
     /\ run' = "running"
     /\ source' = "direct"
-    /\ UNCHANGED <<external, queue>>
+    /\ UNCHANGED <<occupancy, queue, paused>>
 
-\* interject only checks for a live run; with none it calls start().
 InterjectNow ==
     /\ run = "none"
-    /\ (StartGuard => external = "idle")
+    /\ (StartGuard => occupancy = "idle")
     /\ run' = "running"
     /\ source' = "interject"
-    /\ UNCHANGED <<external, queue>>
+    /\ UNCHANGED <<occupancy, queue, paused>>
 
-\* queueSendNow with no live run calls start() without a registry check.
 QueueNowStart ==
     /\ run = "none"
     /\ queue # <<>>
-    /\ (StartGuard => external = "idle")
+    /\ (StartGuard => occupancy = "idle")
     /\ queue' = <<>>
     /\ run' = "running"
     /\ source' = "queue-now"
-    /\ UNCHANGED <<external>>
+    /\ paused' = IF StartGuard THEN FALSE ELSE paused
+    /\ UNCHANGED <<occupancy>>
 
-\* dispatchNext already checks the registry, but the shared start() guard is
-\* what makes that check impossible to bypass from a future caller.
 Dispatch ==
     /\ run = "none"
-    /\ external = "idle"
+    /\ occupancy = "idle"
+    /\ ~paused
     /\ queue # <<>>
     /\ queue' = <<>>
     /\ run' = "running"
     /\ source' = "dispatch"
-    /\ UNCHANGED <<external>>
+    /\ UNCHANGED <<occupancy, paused>>
 
 TurnEnd ==
     /\ run = "running"
     /\ run' = "none"
-    /\ UNCHANGED <<external, queue, source>>
+    /\ UNCHANGED <<occupancy, queue, paused, source>>
 
 TypeOK ==
-    /\ external \in {"idle", "held"}
+    /\ occupancy \in {"idle", "held", "unknown"}
     /\ run \in {"none", "running"}
     /\ queue \in Seq({"q1"})
+    /\ paused \in BOOLEAN
     /\ source \in {"none", "direct", "interject", "queue-now", "dispatch"}
 
-\* A run and an outside writer must never own the same session at once.
+\* A run must never own a session whose external/background occupancy is known
+\* or unknown.
 WriterExclusion ==
-    (external = "held") => (run = "none")
+    (occupancy # "idle") => (run = "none")
+
+\* While occupancy is not clear, the queue must stay paused.
+BlockedPausesQueue ==
+    (occupancy # "idle") => paused
 
 Next ==
     \/ ExternalStart \/ ExternalEnd
-    \/ Enqueue
+    \/ UnknownStart \/ UnknownResolveIdle \/ UnknownResolveHeld
+    \/ Enqueue \/ Resume
     \/ DirectStart \/ InterjectNow \/ QueueNowStart \/ Dispatch
     \/ TurnEnd
 

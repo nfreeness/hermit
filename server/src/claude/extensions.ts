@@ -1136,7 +1136,7 @@ function defaultScope(
   return scope === 'project' || scope === 'local' || scope === 'user' ? scope : fallback;
 }
 
-function claudeBinary(): string {
+export function claudeBinary(): string {
   if (process.env.CLAUDE_BIN) return process.env.CLAUDE_BIN;
   const suffix = process.platform === 'win32' ? '.exe' : '';
   const arch = process.arch;

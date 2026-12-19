@@ -153,6 +153,18 @@ function threadIdOfFrame(params: unknown): string | null {
   return asString(turn?.threadId) ?? asString(turn?.turnId) ?? null;
 }
 
+function requestThreadId(params: unknown): string | null {
+  return asString(asObject(params)?.threadId) ?? null;
+}
+
+function responseThreadId(result: unknown): string | null {
+  const object = asObject(result);
+  const thread = asObject(object?.thread);
+  return (
+    asString(thread?.id) ?? asString(thread?.threadId) ?? asString(object?.threadId) ?? asString(object?.id) ?? null
+  );
+}
+
 /**
  * Answers a server request that no run claims. Hanging would stall the
  * runtime's turn, and inventing an approval would grant something nobody
@@ -262,6 +274,8 @@ export class CodexConnection {
   private configFingerprint = '';
 
   private readonly subscribers = new Map<string, CodexThreadSink>();
+  /** Threads this process has actually loaded (thread/start|resume|fork). */
+  private readonly loadedThreadIds = new Set<string>();
   /** Listeners for notifications that belong to no thread (inventory changes). */
   private readonly globalNotificationSinks = new Set<(method: string, params: unknown) => void>();
   private readonly activeTurns = new Set<string>();
@@ -311,6 +325,11 @@ export class CodexConnection {
   /** Whether a turn of this connection is in flight. */
   hasActiveTurn(threadId?: string): boolean {
     return threadId ? this.activeTurns.has(threadId) : this.activeTurns.size > 0;
+  }
+
+  /** Whether this connection loaded the thread (holds its writer lock). */
+  ownsLoadedThread(threadId: string): boolean {
+    return this.loadedThreadIds.has(threadId);
   }
 
   hasRunningTasks(): boolean {
@@ -493,7 +512,15 @@ export class CodexConnection {
     this.inFlight += 1;
     this.clearIdle();
     try {
-      return await client.request<T>(method, params, timeoutMs);
+      const result = await client.request<T>(method, params, timeoutMs);
+      if (method === 'thread/start' || method === 'thread/resume' || method === 'thread/fork') {
+        const threadId = responseThreadId(result);
+        if (threadId) this.loadedThreadIds.add(threadId);
+      } else if (method === 'thread/delete') {
+        const threadId = requestThreadId(params);
+        if (threadId) this.loadedThreadIds.delete(threadId);
+      }
+      return result;
     } finally {
       this.inFlight -= 1;
       this.scheduleIdle();
@@ -799,6 +826,7 @@ export class CodexConnection {
     this.settled = true;
     this.state = 'closed';
     this.clearIdle();
+    this.loadedThreadIds.clear();
     // Settle every thread's terminals first: the process owned them, so none
     // can still be running once it is gone.
     for (const [threadId, thread] of this.threads) {
@@ -865,6 +893,11 @@ export class CodexConnection {
 
   private dispatchNotification(method: string, params: unknown): void {
     const threadId = threadIdOfFrame(params);
+    if (method === 'thread/started' && threadId) {
+      this.loadedThreadIds.add(threadId);
+    } else if (method === 'thread/closed' && threadId) {
+      this.loadedThreadIds.delete(threadId);
+    }
     if (threadId) {
       const sink = this.subscribers.get(threadId);
       if (sink) {
@@ -1078,6 +1111,15 @@ export function dropExecutionConnection(key: string, connection: CodexConnection
 /** Every execution connection, for the MCP reload guard and shutdown. */
 export function activeExecutionConnections(): CodexConnection[] {
   return [...new Set([...executionConnections.values(), ...threadAliases.values()])];
+}
+
+/** Whether any live Hermit connection currently has this thread loaded. */
+export function ownsLoadedThread(threadId: string): boolean {
+  for (const connection of activeExecutionConnections()) {
+    if (!connection.closed && connection.ownsLoadedThread(threadId)) return true;
+  }
+  if (opsConnection && !opsConnection.closed && opsConnection.ownsLoadedThread(threadId)) return true;
+  return false;
 }
 
 /**

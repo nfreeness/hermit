@@ -162,6 +162,9 @@ importers:
       fast-check:
         specifier: ^4.10.3
         version: 4.10.3
+      node-gyp:
+        specifier: ^12.4.0
+        version: 12.4.0
       typescript:
         specifier: ^5.7.3
         version: 5.9.3

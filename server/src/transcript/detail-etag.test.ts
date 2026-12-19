@@ -48,6 +48,17 @@ test('detail ETag is stable for identical inputs and changes with every response
   assert.equal(detailEtagFor({ ...base }), etag);
 
   assert.notEqual(detailEtagFor({ ...base, snapshot: snapshot(true) }), etag, 'snapshot changes move the ETag');
+  assert.notEqual(
+    detailEtagFor({
+      ...base,
+      snapshot: {
+        ...snapshot(),
+        control: { holder: 'external', phase: 'running', revision: 'external:running:1' },
+      },
+    }),
+    etag,
+    'control changes move the ETag',
+  );
   assert.notEqual(detailEtagFor({ ...base, query: { limit: '10' } }), etag, 'query changes move the ETag');
   assert.notEqual(detailEtagFor({ ...base, backend: 'codex' }), etag, 'backend changes move the ETag');
 

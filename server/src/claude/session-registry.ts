@@ -96,6 +96,10 @@ export interface ExternalSession {
    * that merely shares the transcript as an external writer's turn.
    */
   interactiveByTty: boolean;
+  /** Registry row kind (`interactive`, `bg`, …), when recorded. */
+  kind: string | null;
+  /** Background job shortId for a `bg` daemon row. */
+  jobId: string | null;
 }
 
 interface RegistryRow {
@@ -105,6 +109,7 @@ interface RegistryRow {
   status?: unknown;
   entrypoint?: unknown;
   kind?: unknown;
+  jobId?: unknown;
   waitingFor?: unknown;
   startedAt?: unknown;
   updatedAt?: unknown;
@@ -118,6 +123,7 @@ interface RegistryEntry {
   status: string;
   entrypoint: string;
   kind: string | null;
+  jobId: string | null;
   waitingFor: string | null;
   updatedAt: number;
   startedAt: number | null;
@@ -127,7 +133,7 @@ interface RegistryEntry {
 const REGISTRY_DIR = path.join(CLAUDE_CONFIG_DIR, 'sessions');
 const CACHE_MS = 400;
 
-let cached: { at: number; rows: Map<string, ExternalSession> } | null = null;
+let cached: { at: number; rows: Map<string, ExternalSession>; ok: boolean; reason?: string } | null = null;
 /** `pid:startedAt` → has a controlling terminal. A process's tty never changes. */
 const ttyCache = new Map<string, boolean>();
 let ttyProbe: Promise<boolean> | null = null;
@@ -180,14 +186,14 @@ function ownPids(): Set<number> {
   );
 }
 
-function readRegistryEntries(): RegistryEntry[] {
+function readRegistryEntries(): { entries: RegistryEntry[]; ok: boolean; reason?: string } {
   const entries: RegistryEntry[] = [];
-  if (!existsSync(REGISTRY_DIR)) return entries;
+  if (!existsSync(REGISTRY_DIR)) return { entries, ok: true };
   let files: string[] = [];
   try {
     files = readdirSync(REGISTRY_DIR).filter((file) => file.endsWith('.json'));
-  } catch {
-    return entries;
+  } catch (error) {
+    return { entries, ok: false, reason: error instanceof Error ? error.message : String(error) };
   }
   for (const file of files) {
     const full = path.join(REGISTRY_DIR, file);
@@ -204,6 +210,7 @@ function readRegistryEntries(): RegistryEntry[] {
         status: typeof row.status === 'string' ? row.status : '',
         entrypoint: typeof row.entrypoint === 'string' ? row.entrypoint : '',
         kind: typeof row.kind === 'string' ? row.kind : null,
+        jobId: typeof row.jobId === 'string' && row.jobId.trim() ? row.jobId.trim() : null,
         waitingFor:
           typeof row.waitingFor === 'string' && row.waitingFor.trim() ? row.waitingFor.trim().slice(0, 128) : null,
         updatedAt,
@@ -217,7 +224,7 @@ function readRegistryEntries(): RegistryEntry[] {
       // A registry file can be mid-write.
     }
   }
-  return entries;
+  return { entries, ok: true };
 }
 
 /**
@@ -246,7 +253,8 @@ export function externalSessions(): Map<string, ExternalSession> {
   // background work) would be reported as an external writer, and the UI
   // would label its turns "由外部会话发起".
   const own = ownPids();
-  for (const entry of readRegistryEntries()) {
+  const read = readRegistryEntries();
+  for (const entry of read.entries) {
     if (own.has(entry.pid)) continue;
     const alive = processAlive(entry.pid);
     const baseSource = externalSource(entry.entrypoint);
@@ -257,7 +265,9 @@ export function externalSessions(): Map<string, ExternalSession> {
     const interactiveByTty = (baseSource === 'external' || baseSource === 'unknown') && hasTty === true;
     const source: ExternalSource = interactiveByTty ? 'terminal' : baseSource;
     const busy = entry.status === 'busy' && alive;
-    const held = alive && (entry.status === 'busy' || entry.status === 'waiting');
+    const held =
+      alive &&
+      (entry.status === 'busy' || entry.status === 'waiting' || entry.status === 'held' || entry.waitingFor !== null);
     const candidate: ExternalSession = {
       sessionId: entry.sessionId,
       cwd: entry.cwd,
@@ -274,13 +284,34 @@ export function externalSessions(): Map<string, ExternalSession> {
       statusUpdatedAt: entry.statusUpdatedAt,
       hasTty,
       interactiveByTty,
+      kind: entry.kind,
+      jobId: entry.jobId,
     };
     const existing = rows.get(candidate.sessionId);
     if (!existing || outranks(candidate, existing)) rows.set(candidate.sessionId, candidate);
   }
-  cached = { at: now, rows };
+  cached = { at: now, rows, ok: read.ok, reason: read.reason };
   bumpRuntimeVersion();
   return rows;
+}
+
+export interface ExternalSessionsState {
+  ok: boolean;
+  rows: Map<string, ExternalSession>;
+  reason?: string;
+}
+
+/**
+ * Same snapshot as `externalSessions()`, but exposes a registry read failure
+ * instead of treating it as empty. `fresh` bypasses the short cache so a
+ * caller reacting to an action sees rows that changed right after it returned,
+ * while still reporting read failures.
+ */
+export function externalSessionsState(fresh = false): ExternalSessionsState {
+  if (fresh) cached = null;
+  externalSessions();
+  if (!cached) return { ok: true, rows: new Map() };
+  return { ok: cached.ok, rows: cached.rows, reason: cached.reason };
 }
 
 interface TtyProbe {
@@ -313,7 +344,9 @@ export function probeInteractiveTty(deps: TtyProbe = {}): Promise<boolean> {
 async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
   try {
     const own = ownPids();
-    const candidates = readRegistryEntries().flatMap((entry) => {
+    const read = readRegistryEntries();
+    if (!read.ok) return false;
+    const candidates = read.entries.flatMap((entry) => {
       if (own.has(entry.pid)) return [];
       if (entry.startedAt === null) return [];
       if (entry.kind !== null && entry.kind !== 'interactive') return [];
@@ -355,14 +388,6 @@ async function runTtyProbe(deps: TtyProbe): Promise<boolean> {
 }
 
 /**
- * Another Claude Code process owns this session's turn. Waiting counts: a CLI
- * blocked on a prompt is still the writer of that transcript.
- */
-export function isExternallyHolding(sessionId: string): boolean {
-  return externalSessions().get(sessionId)?.held === true;
-}
-
-/**
  * Force a registry read, bypassing the short shared cache. The waiting-notice
  * timer runs 3s after the transition and must not be answered by a snapshot
  * another caller filled moments earlier.
@@ -370,21 +395,4 @@ export function isExternallyHolding(sessionId: string): boolean {
 export function externalSessionsFresh(): Map<string, ExternalSession> {
   cached = null;
   return externalSessions();
-}
-
-/**
- * An interactive Claude Code process (terminal or desktop) owns this turn.
- * A real CLI writes `sdk-ts` like any SDK app; the tty probe is what puts it in
- * this set, and Hermit's own children are already filtered out of
- * `externalSessions()`. `updatedAt` is not a freshness gate either — a long
- * turn can run for hours without touching it.
- */
-export function isInteractiveExternalHolding(sessionId: string): boolean {
-  const row = externalSessions().get(sessionId);
-  return row !== undefined && (row.source === 'terminal' || row.source === 'desktop') && row.held;
-}
-
-/** The external process holding a session, for messages that name its source. */
-export function externalOwner(sessionId: string): ExternalSession | undefined {
-  return externalSessions().get(sessionId);
 }

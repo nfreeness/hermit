@@ -75,17 +75,17 @@ Claude Code 的会话文件是**追加式 DAG**：每行有 `uuid`/`parentUuid`�
 
 **分叉点（`resolveForkPoint`）以 `history` 为判据，不是 `chain`。** 压缩前的回复仍然渲染、仍然带分叉按钮，而 `chain` 只是当前纪元；用 `chain` 会把界面上能点的按钮全部拒掉。向后延长到回合最后一条时止于起点所在纪元的 compaction seam，否则切点会跨到压缩后的轮次。
 
-## 3. 外部持有
+## 3. 外部持有与统一占用
 
-`server/src/claude/session-registry.ts` 读 `~/.claude/sessions/*.json`，按 pid 存活与 `status` 判定 `busy` / `held`（`waiting` 也算持有），同一会话多行时取 `held` 优先、其次 `updatedAt` 最新的一行。Hermit 自己拉起的 CLI 记在 `processes.json`（`kind: claude`），按 pid 从这些行里剔除：`sdk-ts` 分不清自己的子进程和别的 SDK 应用，不剔除会把暂停中或刚结束的回合标成「由外部会话发起」。真实终端里的 CLI 也写 `sdk-ts`，所以还要看控制终端：异步 `ps -A -o pid=,tty=` 按 `pid:startedAt` 缓存，有 tty 的 SDK / 未知来源行按 `terminal` 处理；没有 `startedAt`、没有 tty 或探测失败的行保持原判，死行不套用 tty 结论。`isInteractiveExternalHolding` 因此也会拦住删除终端持有的会话。`hub` 在启动 run 前用 `isExternallyHolding` 拒绝；`held` / `runningSource` 随会话摘要下发，客户端据此显示来源并在写缓存前剥离。
+`server/src/claude/session-registry.ts` 读 `~/.claude/sessions/*.json`，按 pid 存活与 `status` 判定 `busy` / `held`（`waiting` 也算持有），同一会话多行时取 `held` 优先、其次 `updatedAt` 最新的一行。Hermit 自己拉起的 CLI 记在 `processes.json`（`kind: claude`），按 pid 从这些行里剔除：`sdk-ts` 分不清自己的子进程和别的 SDK 应用，不剔除会把暂停中或刚结束的回合标成「由外部会话发起」。真实终端里的 CLI 也写 `sdk-ts`，所以还要看控制终端：异步 `ps -A -o pid=,tty=` 按 `pid:startedAt` 缓存，有 tty 的 SDK / 未知来源行按 `terminal` 处理；没有 `startedAt`、没有 tty 或探测失败的行保持原判，死行不套用 tty 结论。`isInteractiveExternalHolding` 因此也会拦住删除终端持有的会话。
+
+所有外部/后台占用统一由 `SessionControlService` 汇总为会话摘要的 live `control`（`session_controlled` / `session_state_unknown` 守卫，见 [STATE-MACHINES.md §8](STATE-MACHINES.md#8-外部与会话占用)）：Claude registry 的 `busy`/`waiting`（`kind:'bg'` 的后台 job daemon 行由 job 快照代表，停止后的短暂残留不算外部写者）、进程空闲但 transcript 末段仍有未结算后台任务、Claude 后台 job 与 Codex writer-lock/own thread 都进入同一份 control，前端写缓存前由 `stripLiveState` 剥离。会话存在 control 时不能直接续写，只能安全分叉（`POST /sessions/:id/fork` `mode:'safe'`，带 `expected.controlRevision`/`forkToken`）：分叉计划从原始 transcript 的完整解析计算已完成回合切点与进度摘要，执行前校验源前缀与内容绑定切点字段（切点之后追加不算漂移，`full` 才比较整份快照含 `snapshotKey`），执行后用同一规范化器全量校验新 fork 内容，漂移时删除新 fork、强制全量重算并返回 `session_fork_changed`。外部回合本身仍只观察不接管：启动 run/写入前由统一写守卫拦截；`held` / `runningSource` 仍随摘要下发用于来源展示与旧客户端兼容。
 
 ### 3.1 已知缺口
 
-- 多 owner 聚合；
-- `shell` 状态；
-- 半行 fail-closed；
-- 启动后的冲突检测；
-- 集中写入闸门与跨实例租约。
+- 控制态按单进程缓存生效；多实例共用同一状态目录时的跨实例租约仍未实现；
+- Claude 外部注册表在没有 pid/tty 归属信息时仍按原判保守处理，不能区分所有未知 shell/半行状态；
+- 外部进程可在 Hermit 本地运行中途自行开始，Hermit 只能保证自身不在已知占用或未知时启动/写入。
 
 ## 4. 计划与 todo
 

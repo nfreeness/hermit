@@ -184,6 +184,43 @@ if (leftovers.length > 0) {
 log('恢复 node-pty spawn-helper 权限');
 run(process.execPath, [path.join(stageServer, 'scripts', 'fix-node-pty.mjs')]);
 
+// Writer-lock native probe: keep only the target architecture; macOS stages a
+// real .node (building it when missing) and verifies the Mach-O architecture.
+{
+  const writerLockRoot = path.join(stageServer, 'native', 'writer-lock');
+  const prebuilds = path.join(writerLockRoot, 'prebuilds');
+  if (targetPlatform === 'darwin') {
+    const targetKey = `darwin-${targetArch}`;
+    const targetDir = path.join(prebuilds, targetKey);
+    const targetFile = path.join(targetDir, 'writer_lock.node');
+    if (!existsSync(targetFile)) {
+      log(`构建 writer-lock ${targetKey}`);
+      run(process.execPath, [
+        path.join(repoRoot, 'server', 'scripts', 'build-writer-lock.mjs'),
+        `--arch=${targetArch}`,
+        '--platform=darwin',
+      ]);
+      const built = path.join(repoRoot, 'server', 'native', 'writer-lock', 'prebuilds', targetKey, 'writer_lock.node');
+      if (!existsSync(built)) throw new Error(`writer-lock 构建产物缺失：${built}`);
+      mkdirSync(targetDir, { recursive: true });
+      cpSync(built, targetFile);
+    }
+    if (!existsSync(targetFile)) throw new Error(`缺少 writer-lock ${targetKey}`);
+    const fileInfo = execFileSync('file', ['-b', targetFile], { encoding: 'utf8' }).trim();
+    if (!fileInfo.includes(expectedMachO)) {
+      throw new Error(`writer-lock 架构不符（期望 ${expectedMachO}）：${fileInfo}`);
+    }
+    for (const entry of existsSync(prebuilds) ? readdirSync(prebuilds) : []) {
+      if (entry !== targetKey) rmSync(path.join(prebuilds, entry), { recursive: true, force: true });
+    }
+    rmSync(path.join(writerLockRoot, 'build'), { recursive: true, force: true });
+    log(`保留 writer-lock ${targetKey}（${expectedMachO}）`);
+  } else {
+    rmSync(writerLockRoot, { recursive: true, force: true });
+    log('非 macOS 平台不打包 writer-lock，运行时降级为 unknown');
+  }
+}
+
 // `pnpm deploy` hoists workspace links under `.pnpm/node_modules` that still
 // resolve relative to the repo (`@hermit/server` → `../../../../../../../server`,
 // i.e. the repo's own server/). Here they look valid, but electron-builder

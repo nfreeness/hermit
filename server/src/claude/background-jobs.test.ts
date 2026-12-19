@@ -14,9 +14,9 @@ function writeJob(root: string, shortId: string, state: Record<string, unknown> 
 test('background jobs own their session until stopped', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-jobs-'));
   try {
-    writeJob(root, '01b3890b', { state: 'done' });
-    writeJob(root, '3bf943cb', { state: 'stopped' });
-    writeJob(root, 'aaaaaaaa', { state: 'running' });
+    writeJob(root, '01b3890b', { state: 'done', sessionId: 'session-done' });
+    writeJob(root, '3bf943cb', { state: 'stopped', sessionId: 'session-stopped' });
+    writeJob(root, 'aaaaaaaa', { state: 'running', sessionId: 'session-running' });
     writeJob(root, 'bbbbbbbb', '{not json');
     fs.writeFileSync(path.join(root, 'pins.json'), '{}');
     fs.mkdirSync(path.join(root, 'notes'));
@@ -31,9 +31,9 @@ test('background jobs own their session until stopped', () => {
 test('stopping a background job releases the session on the next scan', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-jobs-'));
   try {
-    writeJob(root, '01b3890b', { state: 'done' });
+    writeJob(root, '01b3890b', { state: 'done', sessionId: 'session-done' });
     assert.deepEqual([...backgroundOwnedIds(root)], ['01b3890b']);
-    writeJob(root, '01b3890b', { state: 'stopped' });
+    writeJob(root, '01b3890b', { state: 'stopped', sessionId: 'session-done' });
     assert.equal(backgroundOwnedIds(root).size, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

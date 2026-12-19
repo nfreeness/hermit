@@ -656,11 +656,11 @@ test('pool reports worker peak heap, heartbeat cache stats and the legal queue b
 test('pool aggregates live cache residency across workers and keeps oversized compact within global budget', async () => {
   const previous = process.env.DETAIL_CACHE_BYTES;
   const prevWorkers = process.env.HERMIT_INTERACTIVE_WORKERS;
-  // 32 KiB global: reserve 16 KiB for worker 0's oversized entry, each worker
-  // gets 8 KiB normal share. Full 12-turn parse (~29 KiB) is over share; its
-  // compact index (~15 KiB) fits worker 0's 8+16 KiB cap. The small session
-  // fits worker 1's normal share.
-  process.env.DETAIL_CACHE_BYTES = '32768';
+  // 64 KiB global: reserve 32 KiB for worker 0's oversized entry, each worker
+  // gets 16 KiB normal share. Full 12-turn parse (~29 KiB) is over share; its
+  // compact index (with fork analysis) fits worker 0's 16+32 KiB cap. The
+  // small session fits worker 1's normal share.
+  process.env.DETAIL_CACHE_BYTES = '65536';
   process.env.HERMIT_INTERACTIVE_WORKERS = '2';
   const compactFile = sessionFile('agg-compact', weightedRows(12));
   const smallFile = sessionFile('agg-small', basicRows(2));
@@ -683,7 +683,7 @@ test('pool aggregates live cache residency across workers and keeps oversized co
     assert.equal(afterCompact.jobs.compactEntries, 1);
     assert.equal(afterCompact.jobs.oversizedCompact, 1);
     assert.ok(afterCompact.jobs.compactBytes > 0);
-    assert.ok(afterCompact.jobs.compactBytes <= 32768);
+    assert.ok(afterCompact.jobs.compactBytes <= 65536);
 
     const smallRes = await pool.detail({
       sessionId: 'agg-small',

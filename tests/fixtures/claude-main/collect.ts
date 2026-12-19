@@ -36,8 +36,12 @@ export const BASELINE_RUN_ID = 'run-baseline';
 export const NOTICE_TIMESTAMP = '<notice-time>';
 
 export function transcriptSnapshot(api: ClaudeParseApi, file: string, id: string): unknown {
+  // `forkAnalysis` is worker-only metadata for the fork planner; it is never
+  // part of the wire detail and main's baseline predates it.
+  const detail = api.parseSessionFile(file, id, true, false) as Record<string, unknown>;
+  const { forkAnalysis: _forkAnalysis, ...observableDetail } = detail;
   return {
-    detail: api.parseSessionFile(file, id, true, false),
+    detail: observableDetail,
     index: api.parseForIndex(file, id, true, false),
   };
 }

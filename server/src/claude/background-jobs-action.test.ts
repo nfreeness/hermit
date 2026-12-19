@@ -1,0 +1,326 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import {
+  aggregateBackgroundJobs,
+  jobSnapshotKey,
+  jobsForSession,
+  runBackgroundJobAction,
+  scanBackgroundJobs,
+  type JobSnapshot,
+} from './background-jobs.js';
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-action-'));
+test.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+function writeJob(jobsDir: string, shortId: string, state: Record<string, unknown> | string | null): void {
+  const dir = path.join(jobsDir, shortId);
+  fs.mkdirSync(dir, { recursive: true });
+  if (state === null) return;
+  fs.writeFileSync(path.join(dir, 'state.json'), typeof state === 'string' ? state : JSON.stringify(state));
+}
+
+function makeJobsDir(name: string): string {
+  const configDir = path.join(root, name);
+  const jobsDir = path.join(configDir, 'jobs');
+  fs.mkdirSync(jobsDir, { recursive: true });
+  return jobsDir;
+}
+
+interface FakeBehavior {
+  code?: number;
+  stdout?: string;
+  stderr?: string;
+  /** Filesystem effect on success (rc 0). */
+  effect?: 'stop' | 'remove' | 'none';
+}
+
+function fakeCli(
+  _dir: string,
+  jobsDir: string,
+  behavior: Record<string, FakeBehavior>,
+): { binary: string; logFile: string } {
+  const cliDir = path.join(path.dirname(jobsDir), '__cli');
+  fs.mkdirSync(cliDir, { recursive: true });
+  const script = path.join(cliDir, 'fake-claude.mjs');
+  const logFile = path.join(cliDir, 'invocations.jsonl');
+  const code = `#!${process.execPath}
+import fs from 'node:fs';
+import path from 'node:path';
+const jobsDir = ${JSON.stringify(jobsDir)};
+const behavior = ${JSON.stringify(behavior)};
+const logFile = ${JSON.stringify(logFile)};
+const [command, shortId] = process.argv.slice(2);
+fs.appendFileSync(logFile, JSON.stringify({ command, shortId, configDir: process.env.CLAUDE_CONFIG_DIR, cwd: process.cwd() }) + '\\n');
+const rule = behavior[shortId] ?? {};
+if (rule.stdout) process.stdout.write(rule.stdout);
+if (rule.stderr) process.stderr.write(rule.stderr);
+const code = rule.code ?? 0;
+if (code === 0) {
+  const jobDir = path.join(jobsDir, shortId);
+  if (command === 'stop' && rule.effect === 'stop') {
+    const stateFile = path.join(jobDir, 'state.json');
+    if (fs.existsSync(stateFile)) {
+      const state = JSON.parse(fs.readFileSync(stateFile, 'utf8'));
+      state.state = 'stopped';
+      fs.writeFileSync(stateFile, JSON.stringify(state));
+    }
+  } else if (command === 'rm' && rule.effect === 'remove') {
+    fs.rmSync(jobDir, { recursive: true, force: true });
+  }
+}
+process.exit(code);
+`;
+  fs.writeFileSync(script, code);
+  fs.chmodSync(script, 0o755);
+  return { binary: script, logFile };
+}
+
+function readLog(logFile: string): Array<{ command: string; shortId: string; configDir: string; cwd: string }> {
+  if (!fs.existsSync(logFile)) return [];
+  return fs
+    .readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line));
+}
+
+test('scan classifies job states and unreadable entries without touching files', () => {
+  const jobsDir = makeJobsDir('scan');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-working' });
+  writeJob(jobsDir, '22222222', { state: 'working', sessionId: 's-blocked', tempo: 'blocked' });
+  writeJob(jobsDir, '33333333', { state: 'working', sessionId: 's-needs', needs: ['question'] });
+  writeJob(jobsDir, '44444444', { state: 'working', sessionId: 's-ask', needsAsk: 'permission' });
+  writeJob(jobsDir, '55555555', { state: 'blocked', sessionId: 's-state-blocked' });
+  writeJob(jobsDir, '66666666', { state: 'done', sessionId: 's-done', cwd: '/tmp/project' });
+  writeJob(jobsDir, '77777777', { state: 'stopped', sessionId: 's-stopped' });
+  writeJob(jobsDir, '88888888', '{broken');
+  writeJob(jobsDir, '99999999', null);
+  writeJob(jobsDir, 'aaaaaaaa', { state: 'working', resumeSessionId: 's-resume' });
+  fs.writeFileSync(path.join(jobsDir, 'pins.json'), '{}');
+  fs.mkdirSync(path.join(jobsDir, 'notes'));
+
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.equal(scan.ok, true);
+  const byId = new Map(scan.jobs.map((job) => [job.shortId, job]));
+  assert.equal(byId.get('11111111')?.stateClass, 'working');
+  assert.equal(byId.get('11111111')?.phase, 'running');
+  assert.equal(byId.get('11111111')?.action, 'stop');
+  assert.equal(byId.get('22222222')?.stateClass, 'blocked');
+  assert.equal(byId.get('33333333')?.blocked, true);
+  assert.equal(byId.get('44444444')?.blocked, true);
+  assert.equal(byId.get('55555555')?.phase, 'blocked');
+  assert.equal(byId.get('66666666')?.phase, 'finished');
+  assert.equal(byId.get('66666666')?.action, 'release');
+  assert.equal(byId.get('66666666')?.cwd, '/tmp/project');
+  assert.equal(byId.get('77777777')?.phase, null);
+  assert.equal(byId.get('77777777')?.action, null);
+  assert.equal(byId.get('aaaaaaaa')?.sessionId, 's-resume');
+  assert.equal(byId.has('pins'), false);
+  assert.equal(byId.has('notes'), false);
+
+  for (const id of ['88888888', '99999999']) {
+    const job = byId.get(id);
+    assert.equal(job?.stateClass, 'unreadable');
+    assert.equal(job?.phase, 'running');
+    assert.equal(job?.action, 'stop');
+    assert.equal(job?.sessionId, id);
+    assert.equal(job?.unreadable, true);
+  }
+  // Unknown state is unreadable as well.
+  writeJob(jobsDir, 'bbbbbbbb', { state: 'mystery', sessionId: 's-mystery' });
+  const after = scanBackgroundJobs(jobsDir);
+  const mystery = after.ok ? after.jobs.find((job) => job.shortId === 'bbbbbbbb') : undefined;
+  assert.equal(mystery?.stateClass, 'unreadable');
+  assert.equal(mystery?.sessionId, 's-mystery');
+});
+
+test('aggregation ranks running over blocked over finished and ignores stopped', () => {
+  const jobsDir = makeJobsDir('aggregate');
+  writeJob(jobsDir, '11111111', { state: 'done', sessionId: 's-aggregate' });
+  writeJob(jobsDir, '22222222', { state: 'blocked', sessionId: 's-aggregate' });
+  writeJob(jobsDir, '33333333', { state: 'stopped', sessionId: 's-aggregate' });
+  let scan = scanBackgroundJobs(jobsDir);
+  assert.equal(scan.ok, true);
+  const aggregate = scan.ok ? aggregateBackgroundJobs(jobsForSession(scan.jobs, 's-aggregate')) : null;
+  assert.equal(aggregate?.phase, 'blocked');
+  assert.equal(aggregate?.action, 'stop');
+  assert.deepEqual(
+    aggregate?.jobs.map((job) => job.shortId),
+    ['11111111', '22222222'],
+  );
+
+  writeJob(jobsDir, '44444444', { state: 'working', sessionId: 's-aggregate' });
+  scan = scanBackgroundJobs(jobsDir);
+  const running = scan.ok ? aggregateBackgroundJobs(jobsForSession(scan.jobs, 's-aggregate')) : null;
+  assert.equal(running?.phase, 'running');
+
+  // Unreadable job belongs to its synthetic short-id session.
+  writeJob(jobsDir, '55555555', null);
+  const shortScan = scanBackgroundJobs(jobsDir);
+  const unreadable = shortScan.ok ? jobsForSession(shortScan.jobs, '55555555') : [];
+  assert.equal(unreadable.length, 1);
+
+  const key = scan.ok ? jobSnapshotKey(scan.jobs) : '';
+  writeJob(jobsDir, '44444444', { state: 'blocked', sessionId: 's-aggregate' });
+  const changed = scanBackgroundJobs(jobsDir);
+  assert.ok(changed.ok);
+  assert.notEqual(jobSnapshotKey(changed.jobs), key);
+});
+
+test('stop and release succeed through the CLI and rescan the resulting state', async () => {
+  const jobsDir = makeJobsDir('success');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-stop' });
+  writeJob(jobsDir, '22222222', { state: 'done', sessionId: 's-release' });
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { effect: 'stop' },
+    '22222222': { effect: 'remove' },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const stopTarget = scan.jobs.find((job) => job.shortId === '11111111')!;
+  const releaseTarget = scan.jobs.find((job) => job.shortId === '22222222')!;
+
+  const stop = await runBackgroundJobAction('stop', [stopTarget], { jobsDir, binary });
+  assert.equal(stop.ok, true);
+  const release = await runBackgroundJobAction('release', [releaseTarget], { jobsDir, binary });
+  assert.equal(release.ok, true);
+
+  const log = readLog(logFile);
+  assert.deepEqual(
+    log.map((entry) => [entry.command, entry.shortId]),
+    [
+      ['stop', '11111111'],
+      ['rm', '22222222'],
+    ],
+  );
+  assert.equal(log[0]!.configDir, path.dirname(jobsDir));
+  assert.equal(fs.existsSync(path.join(jobsDir, '22222222')), false);
+});
+
+test('release refuses running and stop refuses done before invoking the CLI', async () => {
+  const jobsDir = makeJobsDir('guard');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-running' });
+  writeJob(jobsDir, '22222222', { state: 'done', sessionId: 's-done' });
+  const { binary, logFile } = fakeCli(root, jobsDir, {});
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const running = scan.jobs.find((job) => job.shortId === '11111111')!;
+  const done = scan.jobs.find((job) => job.shortId === '22222222')!;
+
+  const release = await runBackgroundJobAction('release', [running], { jobsDir, binary });
+  assert.equal(release.ok, false);
+  assert.equal(release.code, 'session_background_action_failed');
+  const stop = await runBackgroundJobAction('stop', [done], { jobsDir, binary });
+  assert.equal(stop.ok, false);
+  assert.equal(stop.results[0]?.ok, false);
+  assert.deepEqual(readLog(logFile), []);
+});
+
+test('dirty release output maps to session_background_dirty and beats other failures', async () => {
+  const jobsDir = makeJobsDir('dirty');
+  writeJob(jobsDir, '11111111', { state: 'done', sessionId: 's-dirty' });
+  writeJob(jobsDir, '22222222', { state: 'done', sessionId: 's-dirty-too' });
+  writeJob(jobsDir, '33333333', { state: 'done', sessionId: 's-clean-fail' });
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { code: 1, stdout: 'branch kept due to uncommitted changes\n' },
+    '22222222': { code: 1, stderr: 'fatal: kept worktree\n' },
+    '33333333': { code: 1, stdout: 'boom' },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const target = (id: string) => scan.jobs.find((job) => job.shortId === id)!;
+
+  const stdoutDirty = await runBackgroundJobAction('release', [target('11111111')], { jobsDir, binary });
+  assert.equal(stdoutDirty.ok, false);
+  assert.equal(stdoutDirty.code, 'session_background_dirty');
+  assert.equal(stdoutDirty.results[0]?.code, 'session_background_dirty');
+
+  const stderrDirty = await runBackgroundJobAction('release', [target('22222222')], { jobsDir, binary });
+  assert.equal(stderrDirty.code, 'session_background_dirty');
+
+  const mixed = await runBackgroundJobAction('release', [target('33333333'), target('11111111')], { jobsDir, binary });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.code, 'session_background_dirty');
+  assert.deepEqual(
+    mixed.results.map((result) => [result.shortId, result.ok, result.code]),
+    [
+      ['33333333', false, 'session_background_action_failed'],
+      ['11111111', false, 'session_background_dirty'],
+    ],
+  );
+  assert.equal(readLog(logFile).length, 4);
+});
+
+test('rc 0 with an unchanged state is a failed action; missing cwd fails without spawning', async () => {
+  const jobsDir = makeJobsDir('noeffect');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-noeffect', cwd: path.join(root, 'missing-dir') });
+  writeJob(jobsDir, '22222222', { state: 'working', sessionId: 's-noeffect' });
+  const { binary, logFile } = fakeCli(root, jobsDir, { '22222222': { effect: 'none' } });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const missingCwd = scan.jobs.find((job) => job.shortId === '11111111')!;
+  const noEffect = scan.jobs.find((job) => job.shortId === '22222222')!;
+
+  const missing = await runBackgroundJobAction('stop', [missingCwd], { jobsDir, binary });
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, 'session_background_action_failed');
+  assert.equal(readLog(logFile).length, 0);
+
+  const unchanged = await runBackgroundJobAction('stop', [noEffect], { jobsDir, binary });
+  assert.equal(unchanged.ok, false);
+  assert.equal(unchanged.results[0]?.ok, false);
+  assert.equal(readLog(logFile).length, 1);
+});
+
+test('partial success reports per-job results and aggregates failure', async () => {
+  const jobsDir = makeJobsDir('partial');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-partial' });
+  writeJob(jobsDir, '22222222', { state: 'working', sessionId: 's-partial' });
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { effect: 'stop' },
+    '22222222': { code: 2, stderr: 'refused' },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const targets: JobSnapshot[] = scan.jobs;
+  const result = await runBackgroundJobAction('stop', targets, { jobsDir, binary });
+  assert.equal(result.ok, false);
+  assert.equal(result.code, 'session_background_action_failed');
+  assert.deepEqual(
+    result.results.map((entry) => [entry.shortId, entry.ok]),
+    [
+      ['11111111', true],
+      ['22222222', false],
+    ],
+  );
+  assert.equal(readLog(logFile).length, 2);
+  const after = scanBackgroundJobs(jobsDir);
+  assert.ok(after.ok);
+  assert.equal(after.jobs.find((job) => job.shortId === '11111111')?.stateClass, 'stopped');
+});
+
+test('invalid short ids are rejected without invoking the CLI', async () => {
+  const jobsDir = makeJobsDir('invalid');
+  const { binary, logFile } = fakeCli(root, jobsDir, {});
+  const result = await runBackgroundJobAction(
+    'stop',
+    [
+      {
+        shortId: '../escape',
+        sessionId: 's',
+        stateClass: 'working',
+        phase: 'running',
+        action: 'stop',
+        blocked: false,
+        unreadable: false,
+      },
+    ],
+    { jobsDir, binary },
+  );
+  assert.equal(result.ok, false);
+  assert.deepEqual(readLog(logFile), []);
+});

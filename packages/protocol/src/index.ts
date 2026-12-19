@@ -381,6 +381,33 @@ export interface SessionPromptSummary {
   name?: string;
 }
 
+export type SessionControlForkMode = 'full' | 'last-completed-turn' | 'none';
+
+export interface SessionControlForkPlan {
+  mode: SessionControlForkMode;
+  /** Opaque token bound to the session, plan facts and cut prefix/full snapshot. */
+  token: string;
+}
+
+export type SessionBackgroundPhase = 'running' | 'blocked' | 'finished';
+export type SessionExternalPhase = 'running' | 'waiting' | 'idle' | 'background';
+
+export type SessionControl =
+  | {
+      holder: 'background';
+      phase: SessionBackgroundPhase;
+      /** Always present: running/blocked stop, finished release. */
+      action: 'stop' | 'release';
+      fork?: SessionControlForkPlan;
+      revision: string;
+    }
+  | {
+      holder: 'external';
+      phase: SessionExternalPhase;
+      fork?: SessionControlForkPlan;
+      revision: string;
+    };
+
 export interface SessionSummary {
   id: string;
   projectId: string;
@@ -466,6 +493,11 @@ export interface SessionSummary {
    * a plain resume until the job is stopped, so Hermit shows it read-only.
    */
   backgroundOwned?: boolean;
+  /**
+   * Live only. Unified session ownership: a background job or external writer
+   * currently owns the conversation. Never persisted to the read model.
+   */
+  control?: SessionControl;
   /**
    * Live only. The last step of an external turn while it is open. Phones show
    * it on the second line; it is never persisted as transcript history.
@@ -2822,8 +2854,22 @@ export type ServerErrorCode =
   | 'session_title_required'
   | 'session_running'
   | 'session_busy'
-  /** A Claude Code background job owns the session; resume is refused. */
+  /** A Claude Code background job owns the session; kept for old clients only. */
   | 'session_background_owned'
+  /** A write was blocked by an active background/external session control. */
+  | 'session_controlled'
+  /** Occupancy could not be confirmed; retryable (HTTP 503 + Retry-After). */
+  | 'session_state_unknown'
+  /** No completed turn can be safely forked. */
+  | 'session_fork_unavailable'
+  /** The control state or fork plan/token changed; refresh and retry. */
+  | 'session_fork_changed'
+  /** The background job set or its state changed since the request. */
+  | 'session_job_state_changed'
+  /** Releasing a background job was blocked by uncommitted changes. */
+  | 'session_background_dirty'
+  /** A background job action failed or its result is uncertain. */
+  | 'session_background_action_failed'
   /** A side question owns the session; the caller must wait for it. */
   | 'session_side_question_busy'
   | 'edit_confirming'

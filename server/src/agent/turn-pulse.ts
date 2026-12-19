@@ -20,6 +20,16 @@ export interface TurnEndPulse {
   entrypoint?: string;
 }
 
+export interface LiveTaskPulse {
+  taskId: string;
+  turnId?: string;
+  segmentId?: string;
+  startedAt?: string | null;
+  expiresAt?: number;
+  outputPath?: string;
+  taskType?: string;
+}
+
 export interface TurnPulse {
   /** A `[Request interrupted by user]` row is still the latest event. */
   interrupted: boolean;
@@ -38,6 +48,12 @@ export interface TurnPulse {
    * overrides it.
    */
   turnEnded: boolean;
+  /**
+   * Worker→main only: background tasks still running in the transcript,
+   * with the turn/segment that launched them. Never persisted or returned to
+   * clients.
+   */
+  liveTasks?: LiveTaskPulse[];
 }
 
 export interface SessionPulse extends TurnPulse {

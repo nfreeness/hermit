@@ -45,8 +45,15 @@ const promptStore = new PromptStore();
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
-function manager() {
-  return new RunManager(
+const heldControl = {
+  holder: 'background' as const,
+  phase: 'finished' as const,
+  action: 'release' as const,
+  revision: `background:finished:release:${sessionId}`,
+};
+
+function manager(guard: 'held' | 'unknown' = 'held') {
+  const rm = new RunManager(
     {
       broadcast: () => {},
       onSessionChanged: () => {},
@@ -55,9 +62,17 @@ function manager() {
     noHarness,
     promptStore,
   );
+  rm.setControls({
+    current: () => (guard === 'held' ? heldControl : null),
+    guardSync: () =>
+      guard === 'held' ? { status: 'held', control: heldControl } : { status: 'unknown', reason: 'jobs unavailable' },
+    assertWritable: async () =>
+      guard === 'held' ? { status: 'held', control: heldControl } : { status: 'unknown', reason: 'jobs unavailable' },
+  });
+  return rm;
 }
 
-test('start refuses a session owned by a Claude background job', () => {
+test('start refuses a session held by session control', () => {
   const result = manager().start({
     runId: 'run-bg-owned',
     sessionId,
@@ -68,23 +83,39 @@ test('start refuses a session owned by a Claude background job', () => {
   });
   assert.deepEqual(result, {
     ok: false,
-    error: '这是后台会话，先结束它或分叉一份',
-    code: 'session_background_owned',
+    error: '会话正在被占用，暂时不能在这里继续。',
+    code: 'session_controlled',
   });
 });
 
-test('interject refuses a session owned by a Claude background job', async () => {
+test('start maps an unknown occupancy to a retryable error', () => {
+  const result = manager('unknown').start({
+    runId: 'run-bg-unknown',
+    sessionId,
+    cwd: root,
+    text: 'hello',
+    permissionMode: 'default',
+    images: [],
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: '暂时无法确认会话状态，请稍后再试。',
+    code: 'session_state_unknown',
+  });
+});
+
+test('interject now refuses a session held by session control', async () => {
   const result = await manager().interject({
     sessionId,
     cwd: root,
     text: 'hello',
     images: [],
     permissionMode: 'default',
-    mode: 'queue',
+    mode: 'now',
   });
   assert.deepEqual(result, {
     ok: false,
-    error: '这是后台会话，先结束它或分叉一份',
-    code: 'session_background_owned',
+    error: '会话正在被占用，暂时不能在这里继续。',
+    code: 'session_controlled',
   });
 });

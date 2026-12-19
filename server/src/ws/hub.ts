@@ -18,13 +18,12 @@ import {
   type RunResyncErrorCode,
 } from '@hermit/protocol';
 import type { RunResyncSink } from '../agent/run-spool.js';
-import type { RunManager } from '../agent/run-manager.js';
+import type { RunManager, RunManagerControlPort } from '../agent/run-manager.js';
 import { SideQuestionManager } from '../agent/side-question.js';
 import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { backendOfSession, effortAllowedForBackend, permissionModesFor, supportsFeature } from '../agent/registry.js';
 import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
-import { externalOwner, externalSessionsFresh, isExternallyHolding } from '../claude/session-registry.js';
 import type { InteractivePool } from '../transcript/interactive-pool.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
@@ -112,6 +111,7 @@ export class Hub {
   private activityPending = new Map<string, SessionActivity | null>();
   private activitySent = new Map<string, SessionActivity>();
   private runManager: RunManager;
+  private controls: RunManagerControlPort | null = null;
   private interrupted: InterruptedRun[];
   private closed = false;
   private readonly outboundLimits: WsOutboundLimits;
@@ -124,9 +124,10 @@ export class Hub {
     // managers must agree on whether a side question owns a session.
     private sideQuestions: SideQuestionManager = new SideQuestionManager(),
     private interactivePool?: InteractivePool,
-    options: { outbound?: Partial<WsOutboundLimits>; maxPayload?: number } = {},
+    options: { outbound?: Partial<WsOutboundLimits>; maxPayload?: number; controls?: RunManagerControlPort } = {},
   ) {
     this.runManager = runManager;
+    this.controls = options.controls ?? null;
     this.outboundLimits = { ...DEFAULT_WS_OUTBOUND_LIMITS, ...options.outbound };
     this.wss = new WebSocketServer({ noServer: true, maxPayload: options.maxPayload ?? WS_MAX_PAYLOAD_BYTES });
     this.interrupted = takeInterruptedRuns().map((run) => ({
@@ -136,6 +137,24 @@ export class Hub {
     this.wss.on('connection', (ws, req) => this.onConnection(ws, req));
     this.heartbeat = setInterval(() => this.tick(), HEARTBEAT_MS);
     this.heartbeat.unref?.();
+  }
+
+  setControls(controls: RunManagerControlPort): void {
+    this.controls = controls;
+  }
+
+  private async controlGuardForWrite(
+    sessionId: string,
+  ): Promise<{ ok: true } | { ok: false; code: ServerErrorCode; message: string }> {
+    if (!this.controls) return { ok: true };
+    const guard = await this.controls.assertWritable(sessionId);
+    if (guard.status === 'held') {
+      return { ok: false, code: 'session_controlled', message: '会话正在被占用，暂时不能在这里继续。' };
+    }
+    if (guard.status === 'unknown') {
+      return { ok: false, code: 'session_state_unknown', message: '暂时无法确认会话状态，请稍后再试。' };
+    }
+    return { ok: true };
   }
 
   private outboundFor(ws: WebSocket, state: ClientState): WsOutboundQueue {
@@ -778,7 +797,7 @@ export class Hub {
         return;
       }
       case 'run':
-        void this.startRun(ws, message).catch((error: unknown) => {
+        await this.startRun(ws, message).catch((error: unknown) => {
           this.fail(ws, errorMessage(error), {
             runId: message.runId,
             ...(typeof message.sessionId === 'string' ? { sessionId: message.sessionId } : {}),
@@ -855,6 +874,13 @@ export class Hub {
           this.fail(ws, '未知的权限模式', { sessionId: message.sessionId, code: 'permission_mode_unknown' });
           return;
         }
+        {
+          const guard = await this.controlGuardForWrite(message.sessionId);
+          if (!guard.ok) {
+            this.fail(ws, guard.message, { sessionId: message.sessionId, code: guard.code });
+            return;
+          }
+        }
         try {
           const result = await this.runManager.setSessionMode(message.sessionId, message.permissionMode);
           if (!result.ok) {
@@ -872,6 +898,20 @@ export class Hub {
       case 'exit_plan': {
         const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
         const runId = typeof message.runId === 'string' && message.runId ? message.runId : null;
+        // Only a message naming the session is gated here; a runId-only
+        // request keeps its original run_not_active behaviour when no local
+        // run owns it.
+        if (sessionId) {
+          const guard = await this.controlGuardForWrite(sessionId);
+          if (!guard.ok) {
+            this.fail(ws, guard.message, {
+              ...(runId ? { runId } : {}),
+              sessionId,
+              code: guard.code,
+            });
+            return;
+          }
+        }
         try {
           const result = await this.runManager.exitPlan(sessionId, runId);
           if (!result.ok) {
@@ -1005,6 +1045,19 @@ export class Hub {
           this.fail(ws, '问题不能为空', { requestId: message.requestId, code: 'question_required' });
           return;
         }
+        {
+          const guard = await this.controlGuardForWrite(message.sessionId);
+          if (!guard.ok) {
+            this.broadcast({
+              type: 'side_done',
+              requestId: message.requestId,
+              sessionId: message.sessionId,
+              error: guard.message,
+              code: guard.code,
+            });
+            return;
+          }
+        }
         let prompt: ReturnType<typeof this.prompts.bindingForRun>['resolved'];
         try {
           prompt = this.prompts.bindingForRun({ sessionId: message.sessionId, backend: sideBackend }).resolved;
@@ -1042,7 +1095,7 @@ export class Hub {
             // A queued message may have been held back by this side question;
             // the side writer is gone now, so let the queue run. The hub is
             // closed during shutdown, when starting new work is wrong.
-            if (!this.closed) this.runManager.flushIdleExternalQueues();
+            if (!this.closed) this.runManager.flushLocalQueuesAfterSideQuestion(message.sessionId);
           });
         return;
       }
@@ -1140,6 +1193,13 @@ export class Hub {
           ack({ error: '消息不能为空', code: 'message_required' });
           return;
         }
+        if (sessionId) {
+          const guard = await this.controlGuardForWrite(sessionId);
+          if (!guard.ok) {
+            ack({ error: guard.message, code: guard.code, sessionId });
+            return;
+          }
+        }
         const runId = typeof message.runId === 'string' && message.runId ? message.runId : null;
         // A draft has no session id to match the viewing filter, so its new run
         // must be owned before the manager can emit its first frame. The id is
@@ -1215,6 +1275,17 @@ export class Hub {
         return;
       }
       case 'queue_send_now': {
+        const guardSession = message.sessionId ?? (message.runId ? this.runManager.sessionForRun(message.runId) : null);
+        if (guardSession) {
+          const guard = await this.controlGuardForWrite(guardSession);
+          if (!guard.ok) {
+            this.fail(ws, guard.message, {
+              ...(message.sessionId ? { sessionId: message.sessionId } : {}),
+              code: guard.code,
+            });
+            return;
+          }
+        }
         const sent = await this.runManager.queueSendNow(message.sessionId, message.runId ?? null, message.itemId);
         if (!sent.ok) {
           this.fail(ws, sent.error, {
@@ -1232,7 +1303,19 @@ export class Hub {
         return;
       }
       case 'queue_resume': {
-        this.runManager.queueResume(message.sessionId, message.runId ?? null);
+        const guardSession = message.sessionId ?? (message.runId ? this.runManager.sessionForRun(message.runId) : null);
+        if (guardSession) {
+          const guard = await this.controlGuardForWrite(guardSession);
+          if (!guard.ok) {
+            this.fail(ws, guard.message, {
+              ...(message.sessionId ? { sessionId: message.sessionId } : {}),
+              ...(message.runId ? { runId: message.runId } : {}),
+              code: guard.code,
+            });
+            return;
+          }
+        }
+        await this.runManager.queueResume(message.sessionId, message.runId ?? null);
         return;
       }
       case 'queue_clear': {
@@ -1313,11 +1396,12 @@ export class Hub {
       return;
     }
 
-    if (sessionId && isExternallyHolding(sessionId)) {
-      const source = externalOwner(sessionId)?.source;
-      const where = source === 'desktop' ? 'Claude Desktop' : source === 'terminal' ? '终端' : '别处';
-      this.reject(ws, `该会话正在${where}运行，请先在那里结束或退出`, message.runId, 'session_busy');
-      return;
+    if (sessionId) {
+      const guard = await this.controlGuardForWrite(sessionId);
+      if (!guard.ok) {
+        this.reject(ws, guard.message, message.runId, guard.code);
+        return;
+      }
     }
 
     const model = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
@@ -1357,11 +1441,9 @@ export class Hub {
         return;
       }
       backend = freshBackend;
-      externalSessionsFresh();
-      if (isExternallyHolding(sessionId)) {
-        const source = externalOwner(sessionId)?.source;
-        const where = source === 'desktop' ? 'Claude Desktop' : source === 'terminal' ? '终端' : '别处';
-        this.reject(ws, `该会话正在${where}运行，请先在那里结束或退出`, message.runId, 'session_busy');
+      const guard = await this.controlGuardForWrite(sessionId);
+      if (!guard.ok) {
+        this.reject(ws, guard.message, message.runId, guard.code);
         return;
       }
     } else {
