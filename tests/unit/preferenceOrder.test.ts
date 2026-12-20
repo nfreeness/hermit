@@ -30,6 +30,13 @@ test('broadcast before its command response is accepted once; same-revision comm
   assert.equal(shouldAcceptPreference('command', preferenceRevision(prefs(4)), 'e1', 5), false);
 });
 
+test('a failure refetch applies at the same revision to roll back an optimistic edit', () => {
+  const snapshot = prefs(5);
+  assert.equal(shouldAcceptPreference('failure', preferenceRevision(snapshot), 'e1', 5), true);
+  assert.equal(shouldAcceptPreference('failure', preferenceRevision(prefs(4)), 'e1', 5), false);
+  assert.equal(shouldDeferForPending('failure', 1), false);
+});
+
 test('a new epoch resets the revision guard', () => {
   assert.equal(shouldAcceptPreference('external', preferenceRevision(prefs(1, 'e2')), 'e1', 50), true);
 });

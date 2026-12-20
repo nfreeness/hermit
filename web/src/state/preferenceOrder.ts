@@ -1,6 +1,6 @@
 import type { Preferences } from '@hermit/protocol';
 
-export type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
+export type PreferenceSource = 'hello' | 'command' | 'failure' | 'external' | 'refresh';
 
 export interface PreferenceRevision {
   epoch: string | null;
@@ -16,7 +16,7 @@ export function preferenceRevision(preferences: Preferences | null | undefined):
 
 /** Non-command snapshots never run while any preference write is in flight. */
 export function shouldDeferForPending(source: PreferenceSource, pendingWrites: number): boolean {
-  return source !== 'command' && pendingWrites > 0;
+  return source !== 'command' && source !== 'failure' && pendingWrites > 0;
 }
 
 /**
@@ -34,7 +34,9 @@ export function shouldAcceptPreference(
   if (lastEpoch === undefined) return true;
   if (next.epoch !== lastEpoch) return true;
   if (next.revision < 0) return true;
-  if (source === 'command') return next.revision >= lastRevision;
+  // A failed-write refetch is authoritative exactly like a command response:
+  // when the server revision did not move it is still the rollback snapshot.
+  if (source === 'command' || source === 'failure') return next.revision >= lastRevision;
   return next.revision > lastRevision;
 }
 

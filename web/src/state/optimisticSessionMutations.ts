@@ -106,7 +106,7 @@ export interface OptimisticSessionHost {
   }): number;
   settlePreferenceWrite(ticket: number, preferences: Preferences): void;
   endPreferenceWrite(ticket: number): void;
-  refreshPreferencesOnFailure(): void;
+  refreshPreferencesOnFailure(ticket: number): void;
 }
 
 interface InternalIntent extends QueuedSessionIntent {
@@ -299,7 +299,7 @@ export class OptimisticSessionQueue {
       });
     } catch (error) {
       try {
-        if (intent.preferences?.refreshOnFailure) host.refreshPreferencesOnFailure();
+        if (intent.preferences?.refreshOnFailure && ticket !== null) host.refreshPreferencesOnFailure(ticket);
       } finally {
         if (ticket !== null) host.endPreferenceWrite(ticket);
       }

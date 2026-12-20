@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { Preferences, SessionSummary } from '@hermit/protocol';
+import { unreadClearTimestamp } from '../../web/src/state/unreadAck.ts';
 import {
   OptimisticSessionQueue,
   type OptimisticSessionHost,
@@ -57,6 +58,7 @@ class FakeHost implements OptimisticSessionHost {
   errors: Array<{ error: unknown; sessionId: string; kind: SessionMutationKind }> = [];
   refreshes: Array<{ id: string; immediate: boolean }> = [];
   preferenceRefreshes = 0;
+  refreshedPreferenceTickets: number[] = [];
   tickets = 0;
   openTickets = new Set<number>();
   settledPreferences: Array<{ ticket: number; preferences: Preferences }> = [];
@@ -133,8 +135,9 @@ class FakeHost implements OptimisticSessionHost {
   endPreferenceWrite(ticket: number): void {
     this.openTickets.delete(ticket);
   }
-  refreshPreferencesOnFailure(): void {
+  refreshPreferencesOnFailure(ticket: number): void {
     this.preferenceRefreshes += 1;
+    this.refreshedPreferenceTickets.push(ticket);
   }
 }
 
@@ -483,6 +486,39 @@ test('auto-read requests the authoritative unread timestamp captured at send tim
   await p1;
   await p2;
   assert.deepEqual(seen, ['server-at']);
+});
+
+test('auto-read falls back to the cached row timestamp when no server row exists yet', async () => {
+  const host = new FakeHost();
+  const cached = summary('s1', { unreadAt: 'cached-mark' });
+  // Cold start paints from the list cache: the row is visible, serverRows is empty.
+  host.rows.set('s1', cached);
+  const queue = new OptimisticSessionQueue(host);
+  const seen: Array<string | undefined> = [];
+  const pending = queue.enqueue({
+    sessionId: 's1',
+    kind: 'unread',
+    replaceKey: '',
+    dedupeKey: 'unread-read:cached-mark',
+    patch: { unreadAt: undefined },
+    request: (ctx) => {
+      seen.push(unreadClearTimestamp(ctx, cached));
+      return Promise.resolve({
+        session: summary('s1', { unreadAt: 'newer-mark' }),
+      });
+    },
+  });
+  await pending;
+  assert.deepEqual(seen, ['cached-mark'], 'the cache-painted unread mark guards the clear');
+
+  const authoritative = summary('s1', { unreadAt: 'server-mark' });
+  host.serverRows.set('s1', authoritative);
+  const context = { getAuthoritative: () => host.getServerRow('s1'), getRow: () => host.getRow('s1') };
+  assert.equal(
+    unreadClearTimestamp(context, { unreadAt: 'stale-cached-mark' }),
+    'server-mark',
+    'the authoritative row wins when it exists',
+  );
 });
 
 test('rename confirms the server title patch without overwriting other fields', async () => {

@@ -206,6 +206,7 @@ import {
   saveComposerDraft,
 } from './state/drafts';
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
+import { unreadClearTimestamp } from './state/unreadAck';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -1800,7 +1801,7 @@ export default function App() {
           // Send the mark we are clearing, read from the authoritative row at
           // send time: a newer turn can land while queued, and an unconditional
           // clear would swallow it.
-          request: (context) => api.setSessionUnread(id, false, context.getAuthoritative()?.unreadAt),
+          request: (context) => api.setSessionUnread(id, false, unreadClearTimestamp(context, summary)),
           onFailure: () => {
             void refreshList();
           },
