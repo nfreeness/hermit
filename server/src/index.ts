@@ -60,10 +60,10 @@ import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
 import { closeCodexConnections } from './codex/connection.js';
 import {
-  collectWatchReparseIds,
+  createPendingWatchFiles,
   createTurnEndRefreshWindow,
   markTurnEndBaseline,
-  resolveProjectWatchFile,
+  notifyWatchReparse,
   type WatchFlushEntry,
 } from './claude/turn-end-refresh.js';
 import { generateCodexSessionTitle } from './codex/title.js';
@@ -714,7 +714,7 @@ let watcher: FSWatcher | null = null;
 let watchTimer: NodeJS.Timeout | null = null;
 let subagentWatchTimer: NodeJS.Timeout | null = null;
 /** Latest event file path per session, used directly so a flush never scans the corpus. */
-const pendingWatchFiles = new Map<string, string>();
+const pendingWatchFiles = createPendingWatchFiles();
 const pendingSubagentIds = new Set<string>();
 /** The in-flight flush, so shutdown can wait for a mark it already started. */
 let flushingWatch: Promise<void> | null = null;
@@ -723,8 +723,7 @@ function flushWatch(): Promise<void> {
   // A flush awaits worker parses; a second timer must not interleave with it.
   if (flushingWatch) return flushingWatch;
   if (pendingWatchFiles.size === 0) return Promise.resolve();
-  const entries: WatchFlushEntry[] = [...pendingWatchFiles].map(([id, file]) => ({ id, file }));
-  pendingWatchFiles.clear();
+  const entries = pendingWatchFiles.take();
   const run = runWatchFlush(entries);
   flushingWatch = run;
   const done = (): void => {
@@ -756,15 +755,15 @@ async function runWatchFlush(entries: WatchFlushEntry[]): Promise<void> {
   // turn is not reparsed per write. The catch-up decision runs on every entry
   // even when the ordinary predicate already asks for a refresh, so the
   // window baseline still advances.
-  const reparse = collectWatchReparseIds({
+  notifyWatchReparse({
     entries,
     window: turnEndRefresh,
     now: Date.now(),
     isRunning: (id) => runManager.isRunning(id),
     snapshotFile: (id) => getSnapshot().sessions.get(id)?.file,
     needsRefresh: needsReadModelRefresh,
+    notify: notifyReadModel,
   });
-  if (reparse.length > 0) notifyReadModel(reparse, { reparse: true });
 }
 
 /**
@@ -864,7 +863,7 @@ function onProjectWatchEvent(filename: string | null): void {
     scheduleSubagentNotify();
     return;
   }
-  pendingWatchFiles.set(id, resolveProjectWatchFile(String(filename), CLAUDE_PROJECTS_DIR));
+  pendingWatchFiles.recordProjectFile(id, String(filename), CLAUDE_PROJECTS_DIR);
   scheduleWatchFlush();
 }
 
@@ -1138,7 +1137,7 @@ function startCodexWatcher(): void {
       subagentFile: false,
     });
     if (target === 'skip') return;
-    pendingWatchFiles.set(id, file);
+    pendingWatchFiles.recordFile(id, file);
     scheduleWatchFlush();
   });
 }

@@ -7,9 +7,11 @@ import {
   MAX_TURN_END_WINDOWS,
   TURN_END_SETTLE_MS,
   collectWatchReparseIds,
+  createPendingWatchFiles,
   createTurnEndRefreshWindow,
   fileSignature,
   markTurnEndBaseline,
+  notifyWatchReparse,
   resolveProjectWatchFile,
 } from './turn-end-refresh.js';
 
@@ -329,6 +331,110 @@ test('queued follow-up and unread-suppressed writes still converge within the wi
   fs.appendFileSync(file, 'suppressed-write\n');
   const suppressedFixture = flushFixture([{ id: 'suppressed', file }]);
   assert.deepEqual(suppressedFixture.collect(suppressedWindow, 2_100), ['suppressed']);
+});
+
+test('watcher wiring drains project events into one deduped reparse notification', () => {
+  const projectsDir = path.join(root, 'projects-wiring');
+  const relativeA = path.join('-repo', 'wire-a.jsonl');
+  const relativeB = path.join('-repo', 'wire-b.jsonl');
+  const fileA = path.join(projectsDir, relativeA);
+  const fileB = path.join(projectsDir, relativeB);
+  fs.mkdirSync(path.dirname(fileA), { recursive: true });
+  fs.writeFileSync(fileA, 'a0\n');
+  fs.writeFileSync(fileB, 'b0\n');
+
+  const window = createTurnEndRefreshWindow();
+  markTurnEndBaseline(
+    window,
+    'wire-a',
+    () => fileA,
+    () => null,
+    1_000,
+  );
+  const pending = createPendingWatchFiles();
+  const notifications: Array<{ ids: string[]; options: { reparse: true } }> = [];
+  const snapshotCalls: string[] = [];
+  const refreshed: string[] = [];
+
+  const flush = (now: number, needsRefresh: (id: string) => boolean) => {
+    const entries = pending.take();
+    return notifyWatchReparse({
+      entries,
+      window,
+      now,
+      isRunning: () => false,
+      snapshotFile: (id) => {
+        snapshotCalls.push(id);
+        return id === 'wire-a' ? fileA : fileB;
+      },
+      needsRefresh: (id) => {
+        refreshed.push(id);
+        return needsRefresh(id);
+      },
+      notify: (ids, options) => {
+        notifications.push({ ids: [...ids], options });
+      },
+    });
+  };
+
+  // Relative project events resolve against the watcher root before buffering.
+  assert.equal(pending.recordProjectFile('wire-a', relativeA, projectsDir), fileA);
+  assert.equal(pending.size, 1);
+  assert.deepEqual(
+    pending.take().map((entry) => entry.file),
+    [fileA],
+  );
+  assert.equal(pending.size, 0, 'taking entries clears the buffer for the next flush');
+  assert.deepEqual(snapshotCalls, []);
+
+  // An event with the same version as the turn-end baseline is not a change.
+  pending.recordProjectFile('wire-a', relativeA, projectsDir);
+  assert.deepEqual(
+    flush(1_100, () => false),
+    [],
+  );
+  assert.deepEqual(notifications, []);
+  assert.deepEqual(snapshotCalls, [], 'the event path is used without a snapshot lookup');
+  assert.deepEqual(refreshed, ['wire-a']);
+
+  // A late write triggers one reparse; a duplicate event for the same id is
+  // folded into the same notification.
+  fs.appendFileSync(fileA, 'a1\n');
+  pending.recordProjectFile('wire-a', relativeA, projectsDir);
+  pending.recordProjectFile('wire-a', relativeA, projectsDir);
+  assert.deepEqual(
+    flush(1_200, () => false),
+    ['wire-a'],
+  );
+  assert.deepEqual(notifications, [{ ids: ['wire-a'], options: { reparse: true } }]);
+  assert.deepEqual(refreshed, ['wire-a', 'wire-a']);
+  assert.equal(snapshotCalls.length, 0);
+
+  // The ordinary predicate and the turn-end window merge into one notification
+  // without duplicates, and the window still advances when the predicate matches.
+  fs.appendFileSync(fileA, 'a2\n');
+  pending.recordProjectFile('wire-a', relativeA, projectsDir);
+  pending.recordProjectFile('wire-b', relativeB, projectsDir);
+  assert.deepEqual(
+    flush(1_300, (id) => id === 'wire-b'),
+    ['wire-a', 'wire-b'],
+  );
+  assert.deepEqual(notifications.at(-1), { ids: ['wire-a', 'wire-b'], options: { reparse: true } });
+  pending.recordProjectFile('wire-a', relativeA, projectsDir);
+  assert.deepEqual(
+    flush(1_400, () => false),
+    [],
+    'the earlier predicate match did not skip advancing the baseline',
+  );
+  assert.equal(notifications.length, 2);
+
+  // A newer event for the same id overwrites the buffered path.
+  pending.recordFile('wire-b', fileA);
+  pending.recordFile('wire-b', fileB);
+  assert.deepEqual(
+    pending.take().map((entry) => entry.file),
+    [fileB],
+  );
 });
 
 test('multiple sessions settle and reparse independently', () => {

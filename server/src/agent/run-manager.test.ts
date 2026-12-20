@@ -27,6 +27,9 @@ const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { getSessionState, recordSessionOrigin, setSessionModeState } = await import('../state/app-state.js');
 const { readTurnDurations } = await import('../state/turn-durations.js');
+const { createTurnEndRefreshWindow, fileSignature, markTurnEndBaseline } = await import(
+  '../claude/turn-end-refresh.js'
+);
 const { STATE_FILE, withFileLock } = await import('../config.js');
 const { registerHarness } = await import('./registry.js');
 const promptStore = new PromptStore();
@@ -770,7 +773,10 @@ test('liveAgentIds reports only the running agents of the current task snapshot'
  * harness: the process never really starts, but its exit is reported the way
  * the runner reports it.
  */
-function editGateFixture(options: { verify?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean> }) {
+function editGateFixture(options: {
+  verify?: (sessionId: string, turnUuid: string) => boolean | Promise<boolean>;
+  onTurnEnd?: (sessionId: string, info: { aborted?: boolean; turnId?: string }) => void;
+}) {
   const broadcasts: { type: string; [key: string]: unknown }[] = [];
   const changes: string[][] = [];
   const ends: { sessionId: string; aborted?: boolean; turnId?: string }[] = [];
@@ -808,8 +814,9 @@ function editGateFixture(options: { verify?: (sessionId: string, turnUuid: strin
     {
       broadcast: (message: { type: string }) => broadcasts.push(message),
       onSessionChanged: (ids: string[]) => changes.push(ids),
-      onTurnEnd: (sessionId: string, info: { aborted?: boolean }) => {
+      onTurnEnd: (sessionId: string, info: { aborted?: boolean; turnId?: string }) => {
         ends.push({ sessionId, ...info });
+        options.onTurnEnd?.(sessionId, info);
       },
       verifyEditCheckpoint: (sessionId: string, turnUuid: string) => {
         verifyCalls.push({ sessionId, turnUuid });
@@ -908,8 +915,99 @@ test('a process that exits before turn_end still releases the gate', async () =>
   assert.ok(fixture.ends[0]!.turnId);
 });
 
+test('a confirmed edit gate registers the turn-end window only when it finishes', async () => {
+  const file = path.join(stateDir, 'edit-gate-window.jsonl');
+  fs.writeFileSync(file, 'first\n');
+  const window = createTurnEndRefreshWindow();
+  let snapshotLookups = 0;
+  const fixture = editGateFixture({
+    verify: () => true,
+    onTurnEnd: (sessionId) => {
+      markTurnEndBaseline(
+        window,
+        sessionId,
+        () => {
+          snapshotLookups += 1;
+          return file;
+        },
+        () => {
+          throw new Error('the snapshot path is available');
+        },
+        1_000,
+      );
+    },
+  });
+  fixture.turnEnd();
+  // beginEditGate still owns the turn: no onTurnEnd, so no window baseline.
+  assert.deepEqual(fixture.ends, []);
+  assert.equal(window.size(), 0);
+  assert.equal(snapshotLookups, 0);
+  fs.appendFileSync(file, 'written-while-gate-is-open\n');
+  assert.equal(window.takeChanged('session-edit', fileSignature(file), { running: false, now: 1_100 }), false);
+
+  fixture.exit();
+  await flush();
+  // finishEditGate(..., true) calls onTurnEnd and registers the baseline taken
+  // at confirmation, so only writes after that baseline trigger catch-up.
+  assert.equal(fixture.ends.length, 1);
+  assert.equal(window.size(), 1);
+  assert.equal(snapshotLookups, 1);
+  assert.equal(window.takeChanged('session-edit', fileSignature(file), { running: false, now: 1_200 }), false);
+  fs.appendFileSync(file, 'late-after-gate-confirmed\n');
+  assert.equal(window.takeChanged('session-edit', fileSignature(file), { running: false, now: 1_300 }), true);
+});
+
+test('an unconfirmed edit that lands releases the gate without registering the window', async () => {
+  const file = path.join(stateDir, 'edit-gate-failed.jsonl');
+  fs.writeFileSync(file, 'first\n');
+  const window = createTurnEndRefreshWindow();
+  let verifyCalls = 0;
+  const fixture = editGateFixture({
+    verify: () => {
+      verifyCalls += 1;
+      return verifyCalls >= 5;
+    },
+    onTurnEnd: (sessionId) => {
+      markTurnEndBaseline(
+        window,
+        sessionId,
+        () => file,
+        () => null,
+        1_000,
+      );
+    },
+  });
+  fixture.turnEnd();
+  fixture.exit();
+  // Three bounded retries, then the fail path reads the branch once more and
+  // sees it landed: finishEditGate(..., false) releases without onTurnEnd.
+  await new Promise<void>((resolve) => setTimeout(resolve, 1900));
+  await flush();
+  assert.equal(verifyCalls, 5);
+  assert.equal(fixture.gateCount(), 0);
+  assert.equal(fixture.sessionRunId('session-edit'), undefined);
+  assert.deepEqual(fixture.ends, []);
+  assert.equal(window.size(), 0);
+  fs.appendFileSync(file, 'written-after-failed-confirmation\n');
+  assert.equal(window.takeChanged('session-edit', fileSignature(file), { running: false, now: 1_100 }), false);
+});
+
 test('an unconfirmed branch retries, then rolls back and restores the old branch', async () => {
-  const fixture = editGateFixture({ verify: () => false });
+  const file = path.join(stateDir, 'edit-gate-rollback.jsonl');
+  fs.writeFileSync(file, 'first\n');
+  const window = createTurnEndRefreshWindow();
+  const fixture = editGateFixture({
+    verify: () => false,
+    onTurnEnd: (sessionId) => {
+      markTurnEndBaseline(
+        window,
+        sessionId,
+        () => file,
+        () => null,
+        1_000,
+      );
+    },
+  });
   fixture.turnEnd();
   fixture.exit();
   // Three bounded retries after the first read (200 + 500 + 1000 ms), then
@@ -935,12 +1033,27 @@ test('an unconfirmed branch retries, then rolls back and restores the old branch
   );
   assert.equal(fixture.gateCount(), 0);
   assert.equal(fixture.sessionRunId('session-edit'), undefined);
-  // A rejection is not an unread turn.
+  // A rejection is not an unread turn, and rollback leaves no catch-up window.
   assert.deepEqual(fixture.ends, []);
+  assert.equal(window.size(), 0);
 });
 
 test('an aborted edit rolls back immediately without an unread dot', async () => {
-  const aborted = editGateFixture({ verify: () => false });
+  const file = path.join(stateDir, 'edit-gate-aborted.jsonl');
+  fs.writeFileSync(file, 'first\n');
+  const window = createTurnEndRefreshWindow();
+  const aborted = editGateFixture({
+    verify: () => false,
+    onTurnEnd: (sessionId) => {
+      markTurnEndBaseline(
+        window,
+        sessionId,
+        () => file,
+        () => null,
+        1_000,
+      );
+    },
+  });
   aborted.turnEnd(true);
   await flush();
   assert.equal(
@@ -950,17 +1063,33 @@ test('an aborted edit rolls back immediately without an unread dot', async () =>
   assert.equal(aborted.hasRun('run-edit'), false);
   assert.equal(aborted.gateCount(), 0);
   assert.deepEqual(aborted.ends, []);
+  assert.equal(window.size(), 0);
   // The gate reaped the process itself; abort is a no-op after turn_end.
   assert.deepEqual(aborted.forceCloses, ['run-edit']);
 });
 
 test('an aborted edit whose branch landed keeps the new prompt without an unread dot', async () => {
-  const fixture = editGateFixture({ verify: () => true });
+  const file = path.join(stateDir, 'edit-gate-aborted-landed.jsonl');
+  fs.writeFileSync(file, 'first\n');
+  const window = createTurnEndRefreshWindow();
+  const fixture = editGateFixture({
+    verify: () => true,
+    onTurnEnd: (sessionId) => {
+      markTurnEndBaseline(
+        window,
+        sessionId,
+        () => file,
+        () => null,
+        1_000,
+      );
+    },
+  });
   fixture.turnEnd(true);
   await flush();
   assert.equal(fixture.gateCount(), 0);
   assert.equal(fixture.sessionRunId('session-edit'), undefined);
   assert.deepEqual(fixture.ends, []);
+  assert.equal(window.size(), 0);
   assert.equal(
     fixture.broadcasts.some((message) => message.type === 'error'),
     false,

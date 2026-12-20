@@ -140,6 +140,44 @@ export interface WatchFlushEntry {
   file: string | null;
 }
 
+export type WatchReparseNotifier = (ids: string[], options: { reparse: true }) => void;
+
+/**
+ * Event paths waiting for the debounced flush, keyed by session. Project
+ * watcher events arrive relative to their root and are resolved once here so
+ * turn-end baselines and flushes compare the same absolute path. Taking the
+ * entries clears the buffer; writes that arrive while a flush runs land in a
+ * fresh buffer for the next flush.
+ */
+export interface PendingWatchFiles {
+  recordFile(sessionId: string, file: string): void;
+  recordProjectFile(sessionId: string, filename: string, projectsDir: string): string;
+  take(): WatchFlushEntry[];
+  readonly size: number;
+}
+
+export function createPendingWatchFiles(): PendingWatchFiles {
+  const files = new Map<string, string>();
+  return {
+    recordFile(sessionId, file) {
+      files.set(sessionId, file);
+    },
+    recordProjectFile(sessionId, filename, projectsDir) {
+      const file = resolveProjectWatchFile(filename, projectsDir);
+      files.set(sessionId, file);
+      return file;
+    },
+    take() {
+      const entries: WatchFlushEntry[] = [...files].map(([id, file]) => ({ id, file }));
+      files.clear();
+      return entries;
+    },
+    get size() {
+      return files.size;
+    },
+  };
+}
+
 /**
  * Decide which observed watcher writes need a read-model reparse. Every entry
  * evaluates the turn-end window before the ordinary refresh predicate so a
@@ -167,5 +205,26 @@ export function collectWatchReparseIds(options: {
     const needsRefresh = options.needsRefresh(entry.id);
     if (changed || needsRefresh) reparse.push(entry.id);
   }
+  return reparse;
+}
+
+/**
+ * The watcher flush's reparse step: decide every observed entry, then send
+ * one merged reparse notification with the deduplicated ids. The decision
+ * runs before the notification and never consults a transcript scan; the
+ * caller supplies the snapshot path lookup and ordinary refresh predicate.
+ */
+export function notifyWatchReparse(options: {
+  entries: ReadonlyArray<WatchFlushEntry>;
+  window: TurnEndRefreshWindow;
+  now: number;
+  isRunning: (id: string) => boolean;
+  snapshotFile: (id: string) => string | null | undefined;
+  needsRefresh: (id: string) => boolean;
+  notify: WatchReparseNotifier;
+}): string[] {
+  const { notify, ...decision } = options;
+  const reparse = collectWatchReparseIds(decision);
+  if (reparse.length > 0) notify(reparse, { reparse: true });
   return reparse;
 }

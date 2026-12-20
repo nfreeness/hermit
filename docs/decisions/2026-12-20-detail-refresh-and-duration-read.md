@@ -40,6 +40,6 @@ Status: accepted (2026-12-20)
 
 ## 验证
 
-- 服务端：`turn-duration-overlay.test.ts`（记录优先、无记录原样返回同引用、不改缓存/输入/`source`、原型键防护、非法值过滤、摘要键序稳定与空/非空区分）；`turn-durations.test.ts`（读缓存命中/失效、stat/读/stat 竞态不入缓存、损坏回退、写路径不复用缓存、写失败不污染）；`turn-end-refresh.test.ts`（基线、同大小改写/截断签名、15s 窗口与过期 deferred drain、running 每窗口一次、上限清理、路径解析、先窗口后普通刷新、`markUnread` 编辑 gate 边界）；详情与 ETag/去重相关测试（生产详情全量、分页、delta、紧凑/原样/空基线叠加，记录变化时 ETag 变化且不复用旧任务）。
+- 服务端：`turn-duration-overlay.test.ts`（记录优先、无记录原样返回同引用、不改缓存/输入/`source`、原型键防护、非法值过滤、摘要键序稳定与空/非空区分）；`turn-durations.test.ts`（读缓存命中/失效、stat/读/stat 竞态不入缓存、损坏回退、写路径不复用缓存、写失败不污染、过期会话再次写入不复活旧回合）；`turn-end-refresh.test.ts`（基线、同大小改写/截断签名、15s 窗口与过期 deferred drain、running 每窗口一次、上限清理、路径解析、先窗口后普通刷新、项目 watcher 相对路径缓冲与 `notifyWatchReparse` 合并去重通知）；`run-manager.test.ts`（编辑 gate：`beginEditGate` 不调 `onTurnEnd`、仅 `markUnread=true` 的 `finishEditGate` 调 `onTurnEnd` 并登记窗口，`finishEditGate(..., false)`/`rollbackEditGate` 与中止回滚不触发/不登记）；详情与 ETag/去重相关测试（生产详情全量、分页、delta、紧凑/原样/空基线叠加，记录变化时 ETag 变化且不复用旧任务）。
 - 客户端：`tests/unit/detail-flight.test.ts`（无 join 一轮、连续 join 与多波补跑、发出前 join 不补跑、rerunAllowed/canRerun 终止、游标推进、结算前释放后立即 join 开新 flight）；`tests/e2e/detail-refresh.spec.ts`（尾页/增量在途补跑、连续两波各补一轮、reset 强制重载且不循环、补跑 404 清理、切换会话停止旧 flight 且不套用到别的会话、`loadFull` 被旧 delta 释放影响且被后到刷新取代、双窗口收敛与切回保留最终回复，以及记录叠加到全量/分页/delta 详情、ETag 304 与记录变化后失效、渲染摘要从 35 秒更新到 41 秒，均基于隔离沙箱转录夹具，不读真实用户目录）。
 - 真实运行与性能账本按 [VERIFY.md](../VERIFY.md) 与 [PERF.md](../PERF.md) 执行；隔离 dev 验证记录叠加在详情全量、分页与 delta 读到同一值，ETag/304 随记录变化失效，迟到写入在窗口或对账后广播刷新。
