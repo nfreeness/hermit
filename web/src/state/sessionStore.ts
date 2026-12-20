@@ -9,7 +9,7 @@ import {
   type StoreStats,
 } from './clientStore';
 import type { ActivityOverrides, LocalOverlay } from './sessionListSync';
-import { compareSessions } from './sessionListSync';
+import { applySessionPatch, compareSessions } from './sessionListSync';
 
 /**
  * Compare two live activity values; `null` clears the field. Kept here so the
@@ -95,6 +95,17 @@ export class SessionListStore {
   /** Local optimistic writes, keyed by session id. */
   localEpoch = 0;
   overlays = new Map<string, LocalOverlay>();
+  /**
+   * Last server-authoritative row accepted for each id, without local overlays.
+   * Only list responses, deltas and mutation confirmations write here; the
+   * optimistic queue reads it to capture rollback values.
+   */
+  serverRows = new Map<string, SessionSummary>();
+  /**
+   * Ids whose server row (or removal) was blocked by a sticky local overlay.
+   * The queue refetches them as soon as the last sticky intent clears.
+   */
+  stickyBlockedIds = new Set<string>();
   /** Local clock stamping `session_activity` frames. */
   activityClock = 0;
   activityUpdates = new Map<string, { at: number; value: SessionActivity | null }>();
@@ -273,7 +284,7 @@ export class SessionListStore {
     if (this.disposed) return false;
     const existing = this.table.get(sessionId);
     if (!existing) return false;
-    const next = { ...existing, ...patch };
+    const next = applySessionPatch(existing, patch);
     const version = this.structureVersion;
     const orderVersion = this.table.getOrderVersion();
     const changed = this.table.upsert(next);
@@ -326,6 +337,8 @@ export class SessionListStore {
   removeLocal(id: string): boolean {
     if (this.disposed) return false;
     this.activityUpdates.delete(id);
+    this.serverRows.delete(id);
+    this.stickyBlockedIds.delete(id);
     const version = this.structureVersion;
     const orderVersion = this.table.getOrderVersion();
     const removed = this.table.remove(id);
@@ -436,6 +449,8 @@ export class SessionListStore {
     this.pendingChangeIds.clear();
     this.activityUpdates.clear();
     this.overlays.clear();
+    this.serverRows.clear();
+    this.stickyBlockedIds.clear();
     this.listSnapshot = [];
     this.projects = [];
     this.orderDirty = false;

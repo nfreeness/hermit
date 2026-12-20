@@ -26,11 +26,22 @@ import type { TranscriptMeta, TranscriptStructure } from './transcriptStore';
 import { foldLocalNotices, mergeOlderPage, trimTailWindow } from './transcriptPage';
 import {
   applyServerFullList,
+  applySessionPatch,
   isStaleRevision,
+  keepStickyOverlays,
+  mergeLocalPatchOverlay,
+  mergeLocalReplaceOverlay,
   nextAppliedRevision,
   pruneConfirmedOverlays,
   resolveServerDelta,
 } from './sessionListSync';
+import {
+  OptimisticSessionQueue,
+  type EnqueueSessionMutation,
+  type OptimisticSessionHost,
+  type SessionMutationKind,
+  type SessionMutationResult,
+} from './optimisticSessionMutations';
 import { sameValue } from './clientStore';
 import { sameActivityValue } from './sessionStore';
 import {
@@ -269,6 +280,10 @@ interface SessionsData {
   /** Protects optimistic sidebar edits from concurrent GET/WS snapshots. */
   beginSidebarOp: () => void;
   endSidebarOp: () => void;
+  /** Sessions with optimistic writes in flight or queued, by mutation kind. */
+  pendingSessionOps: ReadonlyMap<string, ReadonlySet<SessionMutationKind>>;
+  /** Queue one optimistic session-field write (restore, sticky overlay, rollback). */
+  enqueueSessionMutation: (input: EnqueueSessionMutation) => Promise<SessionMutationResult>;
   clearMissing: () => void;
   setUnauthorized: (value: boolean) => void;
 }
@@ -304,11 +319,17 @@ export function useSessionsData(
    */
   liveRowIds?: { current: () => ReadonlySet<string> },
   goalDetail?: { current: DetailGoalPolicy | null },
+  /** Surface a non-superseded optimistic write failure (toast). */
+  mutationError?: (error: unknown, sessionId: string, kind: SessionMutationKind) => void,
 ): SessionsData {
   // The Provider owns one store set per window; nothing here is module-global.
   const stores = useClientStores();
   const store = stores.sessions;
   const transcript = stores.transcript;
+  const queueRef = useRef<OptimisticSessionQueue | null>(null);
+  const mutationErrorRef = useRef(mutationError);
+  mutationErrorRef.current = mutationError;
+  const preferenceTicketSeqRef = useRef(0);
   // Structural consumers read the structure snapshot: membership/order and
   // grouping/attention fields only. A row-local update (preview, activity,
   // messageCount) notifies the row's own entity subscription instead of
@@ -642,6 +663,8 @@ export function useSessionsData(
                 ...(activityOverrides ? { activityOverrides } : {}),
               });
               store.overlays = merged.overlays;
+              for (const session of incomingSessions) store.serverRows.set(session.id, session);
+              for (const id of merged.blockedStickyIds) store.stickyBlockedIds.add(id);
               mergedSessions = commitSessions(() => merged.sessions);
             }
             if (result.etag) store.etag = result.etag;
@@ -667,6 +690,8 @@ export function useSessionsData(
               ...(activityOverrides ? { activityOverrides } : {}),
             });
             store.overlays = merged.overlays;
+            store.serverRows = new Map(incomingSessions.map((session) => [session.id, session]));
+            for (const id of merged.blockedStickyIds) store.stickyBlockedIds.add(id);
             nextSessions = commitSessions(() => merged.sessions);
           } else {
             store.overlays = pruneConfirmedOverlays(store.overlays, requestEpoch);
@@ -798,6 +823,9 @@ export function useSessionsData(
           ...(activityOverrides ? { activityOverrides } : {}),
         });
         store.overlays = plan.overlays;
+        for (const session of payload.sessions) store.serverRows.set(session.id, session);
+        for (const id of payload.removed) store.serverRows.delete(id);
+        for (const id of plan.blockedStickyIds) store.stickyBlockedIds.add(id);
         store.applyDelta(plan);
         store.appliedRevision = nextAppliedRevision(store.appliedRevision, responseRevision);
         setProjects(incomingProjects);
@@ -848,6 +876,164 @@ export function useSessionsData(
     };
   }, [flushSessionChanges]);
 
+  /** Push a summary into the memory cache and the open transcript meta. */
+  const rememberSummary = useCallback(
+    (sessionId: string, summary: SessionSummary) => {
+      const cached = memoryRef.current.get(sessionId);
+      if (!cached) return;
+      remember({ ...cached, summary });
+      if (transcript.getMeta()?.summary.id === sessionId) {
+        transcript.updateSummary(summary);
+        detailRef.current = transcript.getMeta() ?? detailRef.current;
+      }
+    },
+    [remember, transcript],
+  );
+
+  /**
+   * Drop one row everywhere locally after the server confirmed it is gone (a
+   * deletion broadcast, a delete response or a 404 on an optimistic write).
+   */
+  const removeLocalSessionRow = useCallback(
+    (id: string) => {
+      queueRef.current?.forget(id);
+      store.activityUpdates.delete(id);
+      const epoch = store.beginLocalEpoch();
+      store.overlays.set(id, { kind: 'remove', epoch });
+      store.removeLocal(id);
+      store.serverRows.delete(id);
+      store.stickyBlockedIds.delete(id);
+      const next = store.getListSnapshot();
+      store.etag = null;
+      memoryRef.current.delete(id);
+      memoryRows.current.delete(id);
+      if (transcript.getMeta()?.summary.id === id) transcript.replace(null);
+      scheduleCachedList({ projects: store.getProjects(), sessions: next, etag: null });
+      void deleteCachedTranscript(id);
+    },
+    [store, transcript],
+  );
+
+  if (queueRef.current === null) {
+    const host: OptimisticSessionHost = {
+      getRow: (id) => store.get(id),
+      getServerRow: (id) => store.serverRows.get(id),
+      setServerRow: (id, row) => {
+        store.serverRows.set(id, row);
+      },
+      showSticky: (id, base, patch) => {
+        if (!store.has(id)) return;
+        const epoch = store.beginLocalEpoch();
+        store.overlays.set(id, { kind: 'patch', epoch, patch, sticky: true });
+        if (!base) return;
+        const live = store.get(id);
+        const next = applySessionPatch(base, patch);
+        // Live-only fields applied outside the overlay (activity/control) must
+        // survive a sticky redraw built from an older base.
+        if (next.activity === undefined && live?.activity !== undefined) next.activity = live.activity;
+        if (next.control === undefined && live?.control !== undefined) next.control = live.control;
+        store.updateLocal(next);
+        store.etag = null;
+        rememberSummary(id, next);
+      },
+      confirmRow: (id, row) => {
+        store.serverRows.set(id, row);
+        const epoch = store.beginLocalEpoch();
+        if (store.has(id)) {
+          store.overlays.set(id, { kind: 'replace', epoch, session: row });
+          store.updateLocal(row);
+        }
+        store.etag = null;
+        const previous = memoryRef.current.get(id)?.summary;
+        if (!previous) return;
+        const summary: SessionSummary = {
+          ...row,
+          ...(row.context === undefined && previous.context !== undefined ? { context: previous.context } : {}),
+          ...(row.goal === undefined && previous.goal !== undefined ? { goal: previous.goal } : {}),
+          ...(row.lastTurnId === undefined && previous.lastTurnId !== undefined
+            ? { lastTurnId: previous.lastTurnId }
+            : {}),
+        };
+        rememberSummary(id, summary);
+      },
+      confirmServerPatch: (id, patch) => {
+        const server = store.serverRows.get(id);
+        if (server) store.serverRows.set(id, applySessionPatch(server, patch));
+        const epoch = store.beginLocalEpoch();
+        if (store.has(id)) {
+          store.overlays.set(id, { kind: 'patch', epoch, patch });
+          store.patchLocal(id, patch);
+        }
+        store.etag = null;
+        const cached = memoryRef.current.get(id);
+        if (cached) rememberSummary(id, applySessionPatch(cached.summary, patch));
+      },
+      confirmLocalPatch: (id, patch) => {
+        const epoch = store.beginLocalEpoch();
+        if (store.has(id)) {
+          store.overlays.set(id, { kind: 'patch', epoch, patch });
+          store.patchLocal(id, patch);
+        }
+        store.etag = null;
+        const cached = memoryRef.current.get(id);
+        if (cached) rememberSummary(id, applySessionPatch(cached.summary, patch));
+      },
+      rollback: (id, restore) => {
+        const epoch = store.beginLocalEpoch();
+        if (store.has(id)) {
+          store.overlays.set(id, { kind: 'patch', epoch, patch: restore });
+          store.patchLocal(id, restore);
+        }
+        store.etag = null;
+        const cached = memoryRef.current.get(id);
+        if (cached) rememberSummary(id, applySessionPatch(cached.summary, restore));
+      },
+      onSessionMissing: (id) => removeLocalSessionRow(id),
+      onStickyCleared: (id) => {
+        if (!store.stickyBlockedIds.has(id)) return false;
+        store.stickyBlockedIds.delete(id);
+        store.pendingChangeIds.add(id);
+        scheduleDeltaFlush(0);
+        return true;
+      },
+      requestRefresh: (id) => {
+        if (store.changesUnsupported) {
+          void refreshListRef.current();
+          return;
+        }
+        store.pendingChangeIds.add(id);
+        scheduleDeltaFlush(120);
+      },
+      onError: (error, sessionId, kind) => {
+        mutationErrorRef.current?.(error, sessionId, kind);
+      },
+      isNotFound: (error) => error instanceof ApiError && error.status === 404,
+      beginPreferenceWrite: () => {
+        preferenceTicketSeqRef.current += 1;
+        beginSidebarOp();
+        return preferenceTicketSeqRef.current;
+      },
+      settlePreferenceWrite: (_ticket, preferences) => {
+        applyServerPreferences(preferences, 'command');
+      },
+      endPreferenceWrite: () => {
+        endSidebarOp();
+      },
+      refreshPreferencesOnFailure: () => {
+        void api
+          .preferences()
+          .then((fresh) => applyServerPreferences(fresh, 'refresh'))
+          .catch(() => {
+            /* the next broadcast refreshes */
+          });
+      },
+    };
+    queueRef.current = new OptimisticSessionQueue(host);
+  }
+  const queue = queueRef.current;
+  const pendingSessionOps = useSyncExternalStore(queue.subscribe, queue.getPendingSnapshot, queue.getPendingSnapshot);
+  const enqueueSessionMutation = useCallback((input: EnqueueSessionMutation) => queue.enqueue(input), [queue]);
+
   const sessionsChanged = useCallback(
     (ids: string[], revision?: number) => {
       if (typeof revision === 'number') {
@@ -877,9 +1063,12 @@ export function useSessionsData(
       if (typeof previous === 'number' && revision < previous) {
         // A fresh server process reset its revision counter. Drop what belonged
         // to the previous epoch; the hello-triggered full refresh rebuilds it.
+        // Sticky local intents and their blocked refetch marks belong to still
+        // in-flight HTTP requests, so they survive the reset.
         store.appliedRevision = -1;
         store.observedRevision = revision;
-        store.overlays.clear();
+        store.overlays = keepStickyOverlays(store.overlays);
+        store.serverRows.clear();
         store.activityUpdates.clear();
         store.pendingChangeIds.clear();
         store.clearDeltaFlush();
@@ -1460,35 +1649,46 @@ export function useSessionsData(
     (session: SessionSummary) => {
       const epoch = store.beginLocalEpoch();
       const inList = store.has(session.id);
-      if (inList) store.overlays.set(session.id, { kind: 'replace', epoch, session });
+      const existing = store.overlays.get(session.id);
+      const merged = mergeLocalReplaceOverlay(existing, session, epoch);
+      if (inList) store.overlays.set(session.id, merged.overlay);
       // Replace-only: a locally updated session must not reappear in another
       // sidebar group before the next server refresh.
-      store.updateLocal(session);
+      store.updateLocal(merged.row);
       store.etag = null;
-      const cached = memoryRef.current.get(session.id);
-      if (cached) {
+      const previous = memoryRef.current.get(session.id)?.summary;
+      if (existing?.kind === 'patch' && existing.sticky) {
+        if (previous) {
+          rememberSummary(session.id, {
+            ...merged.row,
+            ...(merged.row.context === undefined && previous.context !== undefined
+              ? { context: previous.context }
+              : {}),
+            ...(merged.row.goal === undefined && previous.goal !== undefined ? { goal: previous.goal } : {}),
+            ...(merged.row.lastTurnId === undefined && previous.lastTurnId !== undefined
+              ? { lastTurnId: previous.lastTurnId }
+              : {}),
+          });
+        }
+        return;
+      }
+      if (previous) {
         // Replace, don't spread: the server returns a complete summary, and a
         // spread would keep a field the server just removed (`unreadAt` when a
         // mark is cleared). The sidebar list is compact (no goal/context/last
         // turn id), so keep the detail copy's values when the update omits them.
-        const previous = cached.summary;
         const summary: SessionSummary = {
-          ...session,
-          ...(session.context === undefined && previous.context !== undefined ? { context: previous.context } : {}),
-          ...(session.goal === undefined && previous.goal !== undefined ? { goal: previous.goal } : {}),
-          ...(session.lastTurnId === undefined && previous.lastTurnId !== undefined
+          ...merged.row,
+          ...(merged.row.context === undefined && previous.context !== undefined ? { context: previous.context } : {}),
+          ...(merged.row.goal === undefined && previous.goal !== undefined ? { goal: previous.goal } : {}),
+          ...(merged.row.lastTurnId === undefined && previous.lastTurnId !== undefined
             ? { lastTurnId: previous.lastTurnId }
             : {}),
         };
-        const next = { ...cached, summary };
-        remember(next);
-        if (transcript.getMeta()?.summary.id === session.id) {
-          transcript.updateSummary(summary);
-          detailRef.current = transcript.getMeta() ?? detailRef.current;
-        }
+        rememberSummary(session.id, summary);
       }
     },
-    [remember, store, transcript],
+    [rememberSummary, store],
   );
 
   const patchSessionLocal = useCallback(
@@ -1496,36 +1696,16 @@ export function useSessionsData(
       const epoch = store.beginLocalEpoch();
       const inList = store.has(sessionId);
       if (inList) {
-        const existing = store.overlays.get(sessionId);
-        if (existing?.kind === 'replace') {
-          store.overlays.set(sessionId, {
-            kind: 'replace',
-            epoch,
-            session: { ...existing.session, ...patch },
-          });
-        } else if (existing?.kind === 'patch') {
-          store.overlays.set(sessionId, {
-            kind: 'patch',
-            epoch,
-            patch: { ...existing.patch, ...patch },
-          });
-        } else if (existing?.kind !== 'remove') {
-          store.overlays.set(sessionId, { kind: 'patch', epoch, patch });
-        }
+        const next = mergeLocalPatchOverlay(store.overlays.get(sessionId), patch, epoch);
+        if (next) store.overlays.set(sessionId, next);
       }
       store.patchLocal(sessionId, patch);
       store.etag = null;
       const cached = memoryRef.current.get(sessionId);
       if (!cached) return;
-      const summary: SessionSummary = { ...cached.summary, ...patch };
-      const next = { ...cached, summary };
-      remember(next);
-      if (transcript.getMeta()?.summary.id === sessionId) {
-        transcript.updateSummary(summary);
-        detailRef.current = transcript.getMeta() ?? detailRef.current;
-      }
+      rememberSummary(sessionId, applySessionPatch(cached.summary, patch));
     },
-    [remember, store, transcript],
+    [rememberSummary, store],
   );
 
   const applyServerActivity = useCallback(
@@ -1573,19 +1753,9 @@ export function useSessionsData(
 
   const removeSessionLocal = useCallback(
     (id: string) => {
-      store.activityUpdates.delete(id);
-      const epoch = store.beginLocalEpoch();
-      store.overlays.set(id, { kind: 'remove', epoch });
-      store.removeLocal(id);
-      const next = store.getListSnapshot();
-      store.etag = null;
-      memoryRef.current.delete(id);
-      memoryRows.current.delete(id);
-      if (transcript.getMeta()?.summary.id === id) transcript.replace(null);
-      scheduleCachedList({ projects: store.getProjects(), sessions: next, etag: null });
-      void deleteCachedTranscript(id);
+      removeLocalSessionRow(id);
     },
-    [store, transcript],
+    [removeLocalSessionRow],
   );
 
   const clearMissing = useCallback(() => setMissingSessionId(null), []);
@@ -1648,6 +1818,8 @@ export function useSessionsData(
     applyOptimisticPreferences,
     beginSidebarOp,
     endSidebarOp,
+    pendingSessionOps,
+    enqueueSessionMutation,
     clearMissing,
     setUnauthorized,
   };
