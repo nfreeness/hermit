@@ -18,6 +18,7 @@ import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from 
 import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
+import { runDetailFlight, type DetailFlight } from './detail-flight';
 import { useClientStores } from './clientStoreProvider';
 import { MEMORY_ROWS, MEMORY_SESSIONS, WINDOW_ROWS, evictWeighted, totalWeight } from './memoryBudget';
 import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
@@ -463,7 +464,7 @@ export function useSessionsData(
   /** The cache read for the session being opened; revalidation waits for it. */
   const paintRef = useRef<Promise<void> | null>(null);
   /** The delta request currently on the wire, so a duplicate caller joins it. */
-  const deltaRef = useRef<{ id: string; cursor: string; promise: Promise<TranscriptMeta | null> } | null>(null);
+  const deltaRef = useRef<DetailFlight<TranscriptMeta | null, { id: string; cursor: string | null }> | null>(null);
   const olderReq = useRef(0);
   const olderInFlight = useRef(false);
   /**
@@ -507,7 +508,7 @@ export function useSessionsData(
    * it; restarting would abort the only request that can give the window a
    * cursor.
    */
-  const reloadRef = useRef<{ id: string; promise: Promise<TranscriptMeta | null> } | null>(null);
+  const reloadRef = useRef<DetailFlight<TranscriptMeta | null, { id: string }> | null>(null);
   /** Aborts the transcript request a newer one supersedes. */
   const detailAbort = useRef<AbortController | null>(null);
   /** Aborts the older-page request when the window is replaced. */
@@ -519,13 +520,19 @@ export function useSessionsData(
    */
   const windowVersion = useRef(0);
 
-  /** Start a transcript request, dropping whatever it replaces. */
-  const beginDetailRequest = useCallback(() => {
-    detailAbort.current?.abort();
-    // The promises that described the aborted requests must not be joined: a
-    // caller that joins one would wait for a null result and send nothing.
+  /**
+   * Clear the in-flight registrations that a newer detail request replaces.
+   * The aborted loop checks its registration before rerunning, so dropping the
+   * refs is what makes a newer request win over an older page/delta loop.
+   */
+  const supersedeDetailFlights = useCallback(() => {
     reloadRef.current = null;
     deltaRef.current = null;
+  }, []);
+
+  /** Start a transcript request, aborting whatever it replaces. */
+  const beginDetailRequest = useCallback(() => {
+    detailAbort.current?.abort();
     const controller = new AbortController();
     detailAbort.current = controller;
     return controller;
@@ -1132,70 +1139,85 @@ export function useSessionsData(
       const target = id === undefined ? activeRef.current : id;
       // A tail reload already on the wire is the one that will give the window
       // its cursor. A scroll or a broadcast that asks again joins it instead of
-      // aborting and starting over on a link where one attempt takes seconds.
+      // aborting and starting over on a link where one attempt takes seconds;
+      // if the ask arrived after the request went out, the flight runs one
+      // catch-up round once this response lands.
       if (!force && target) {
         const inFlight = reloadRef.current;
-        if (inFlight && inFlight.id === target) return inFlight.promise;
+        if (inFlight && inFlight.key.id === target) return inFlight.join();
       }
-      const run = (async (): Promise<TranscriptMeta | null> => {
+      if (!target) {
         // A page in flight was computed against the old window; prepending it to
         // the new one would leave a hole where the two no longer meet.
         resetOlder();
-        if (!target) {
-          detailReq.current += 1;
-          transcript.replace(null);
-          setLoadingDetail(false);
-          return null;
-        }
-        const seq = ++detailReq.current;
-        const controller = beginDetailRequest();
-        const goalStamp = goalDetail?.current?.stamp(target) ?? null;
-        setLoadingDetail(true);
-        const budget = pageBudget();
-        try {
-          const page = await api.sessionPage(target, {
-            limit: budget.limit,
-            maxBytes: budget.maxBytes,
-            signal: controller.signal,
-          });
-          if (seq !== detailReq.current || activeRef.current !== target) return null;
-          setMissingSessionId(null);
-          scheduleCachedTranscript(target, page, null);
-          const applied = apply(page);
-          if (goalStamp) {
-            goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
-          }
-          setWindowEpoch((epoch) => epoch + 1);
-          return applied;
-        } catch (error) {
-          if (
-            seq === detailReq.current &&
-            activeRef.current === target &&
-            error instanceof ApiError &&
-            error.status === 404
-          ) {
-            detailReq.current += 1;
-            transcript.replace(null);
-            setMissingSessionId(target);
-            // The bump above makes the finally skip its cleanup, but the page
-            // loader is this request's; leaving it on would read as "loading"
-            // forever next to the missing-session notice.
-            setLoadingDetail(false);
-            void deleteCachedTranscript(target);
-          }
-          return null;
-        } finally {
-          if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
-        }
-      })();
-      if (target) reloadRef.current = { id: target, promise: run };
-      try {
-        return await run;
-      } finally {
-        if (reloadRef.current?.promise === run) reloadRef.current = null;
+        supersedeDetailFlights();
+        detailReq.current += 1;
+        transcript.replace(null);
+        setLoadingDetail(false);
+        return null;
       }
+      supersedeDetailFlights();
+      const flight = runDetailFlight<TranscriptMeta | null, { id: string }>({
+        initialKey: { id: target },
+        canRerun: (current) =>
+          reloadRef.current === current && current.seq === detailReq.current && activeRef.current === target,
+        release: (current) => {
+          if (reloadRef.current === current) reloadRef.current = null;
+        },
+        attempt: async (_key, current) => {
+          // A page in flight was computed against the old window; prepending it to
+          // the new one would leave a hole where the two no longer meet.
+          resetOlder();
+          const seq = ++detailReq.current;
+          const controller = beginDetailRequest();
+          const goalStamp = goalDetail?.current?.stamp(target) ?? null;
+          setLoadingDetail(true);
+          const budget = pageBudget();
+          try {
+            current.markStarted(seq);
+            const page = await api.sessionPage(target, {
+              limit: budget.limit,
+              maxBytes: budget.maxBytes,
+              signal: controller.signal,
+            });
+            if (seq !== detailReq.current || activeRef.current !== target) {
+              return { value: null, rerunAllowed: false };
+            }
+            setMissingSessionId(null);
+            scheduleCachedTranscript(target, page, null);
+            const applied = apply(page);
+            if (goalStamp) {
+              goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
+            }
+            setWindowEpoch((epoch) => epoch + 1);
+            return { value: applied, rerunAllowed: true };
+          } catch (error) {
+            if (
+              seq === detailReq.current &&
+              activeRef.current === target &&
+              error instanceof ApiError &&
+              error.status === 404
+            ) {
+              detailReq.current += 1;
+              transcript.replace(null);
+              setMissingSessionId(target);
+              // The bump above makes the finally skip its cleanup, but the page
+              // loader is this request's; leaving it on would read as "loading"
+              // forever next to the missing-session notice.
+              setLoadingDetail(false);
+              void deleteCachedTranscript(target);
+              return { value: null, rerunAllowed: false };
+            }
+            return { value: null, rerunAllowed: true };
+          } finally {
+            if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
+          }
+        },
+      });
+      reloadRef.current = flight;
+      return flight.promise;
     },
-    [apply, beginDetailRequest, goalDetail, resetOlder],
+    [apply, beginDetailRequest, goalDetail, resetOlder, supersedeDetailFlights, transcript],
   );
 
   const refreshDetail = useCallback(
@@ -1216,121 +1238,144 @@ export function useSessionsData(
       const cursor = last.id;
       // Two callers ask at once on a cold start — the switch effect and the
       // first `sessions_changed` — and both would send the same cursor. Share
-      // the request instead of paying for it twice.
+      // the request instead of paying for it twice. A broadcast that arrives
+      // after the request went out joins it and makes it run a catch-up round
+      // once the response lands.
       const inFlight = deltaRef.current;
-      if (!force && inFlight && inFlight.id === target && inFlight.cursor === cursor) {
-        return inFlight.promise;
+      if (!force && inFlight && inFlight.key.id === target && inFlight.key.cursor === cursor) {
+        return inFlight.join();
       }
-      const seq = ++detailReq.current;
-      const controller = beginDetailRequest();
-      const goalStamp = goalDetail?.current?.stamp(target) ?? null;
-      // This delta supersedes (and aborts) any page load still on the wire.
-      // The window is already on screen, so the page loader no longer applies;
-      // leaving it on would block the short-page fill and read as a stuck load.
-      setLoadingDetail(false);
-      const promise = (async (): Promise<TranscriptMeta | null> => {
-        try {
-          const delta = await api.sessionDelta(target, cursor, controller.signal);
-          if (seq !== detailReq.current || activeRef.current !== target) return null;
-          // The cursor is gone (a branch switch or rewind): only a fresh tail
-          // page can re-anchor the window, and joining the page this delta
-          // replaced would bring back the stale window.
-          if (delta.reset) return reloadDetail(target, true);
-          const base = detailRef.current;
-          if (!base || base.summary.id !== target) return reloadDetail(target, true);
-          // A branch switch (edited prompt, rewind) can leave the cursor id in
-          // place: positional internal rows keep their id across branches, and
-          // everything the client held before it belongs to the old branch.
-          // Only a fresh page re-anchors the window. The last turn the window
-          // knows must still exist in the server's turn list; a normal append
-          // keeps it, so only a switch pays for the reload. A window cached
-          // before the summary carried `lastTurnId` falls back to its own last
-          // user row, so an upgrade does not keep the old branch on screen.
-          const baseRows = transcript.getStructure()?.rows ?? structure.rows;
-          let baseLastTurn = typeof base.summary.lastTurnId === 'string' ? base.summary.lastTurnId : undefined;
-          if (baseLastTurn === undefined) {
-            for (let i = baseRows.length - 1; i >= 0; i -= 1) {
-              const row = baseRows[i];
-              if (row?.kind === 'user') {
-                baseLastTurn = row.id;
-                break;
+      supersedeDetailFlights();
+      const flight = runDetailFlight<TranscriptMeta | null, { id: string; cursor: string | null }>({
+        initialKey: { id: target, cursor },
+        canRerun: (current) =>
+          deltaRef.current === current && current.seq === detailReq.current && activeRef.current === target,
+        release: (current) => {
+          if (deltaRef.current === current) deltaRef.current = null;
+        },
+        attempt: async (key, current) => {
+          if (!key.cursor) {
+            // The window has no server row left to page from; only a fresh
+            // tail page can re-anchor it.
+            return { value: await reloadDetail(target, true), rerunAllowed: false };
+          }
+          const seq = ++detailReq.current;
+          const controller = beginDetailRequest();
+          const goalStamp = goalDetail?.current?.stamp(target) ?? null;
+          // This delta supersedes (and aborts) any page load still on the wire.
+          // The window is already on screen, so the page loader no longer applies;
+          // leaving it on would block the short-page fill and read as a stuck load.
+          setLoadingDetail(false);
+          try {
+            current.markStarted(seq);
+            const delta = await api.sessionDelta(target, key.cursor, controller.signal);
+            if (seq !== detailReq.current || activeRef.current !== target) {
+              return { value: null, rerunAllowed: false };
+            }
+            // The cursor is gone (a branch switch or rewind): only a fresh tail
+            // page can re-anchor the window, and joining the page this delta
+            // replaced would bring back the stale window.
+            if (delta.reset) {
+              return { value: await reloadDetail(target, true), rerunAllowed: false };
+            }
+            const base = detailRef.current;
+            if (!base || base.summary.id !== target) {
+              return { value: await reloadDetail(target, true), rerunAllowed: false };
+            }
+            // A branch switch (edited prompt, rewind) can leave the cursor id in
+            // place: positional internal rows keep their id across branches, and
+            // everything the client held before it belongs to the old branch.
+            // Only a fresh page re-anchors the window. The last turn the window
+            // knows must still exist in the server's turn list; a normal append
+            // keeps it, so only a switch pays for the reload. A window cached
+            // before the summary carried `lastTurnId` falls back to its own last
+            // user row, so an upgrade does not keep the old branch on screen.
+            const baseRows = transcript.getStructure()?.rows ?? structure.rows;
+            let baseLastTurn = typeof base.summary.lastTurnId === 'string' ? base.summary.lastTurnId : undefined;
+            if (baseLastTurn === undefined) {
+              for (let i = baseRows.length - 1; i >= 0; i -= 1) {
+                const row = baseRows[i];
+                if (row?.kind === 'user') {
+                  baseLastTurn = row.id;
+                  break;
+                }
               }
             }
+            if (
+              delta.turns &&
+              typeof baseLastTurn === 'string' &&
+              !delta.turns.some((turn) => turn.id === baseLastTurn)
+            ) {
+              // The cached copy is the old branch; painting it again would show
+              // the replaced messages until the network answers.
+              void deleteCachedTranscript(target);
+              return { value: await reloadDetail(target, true), rerunAllowed: false };
+            }
+            // Rows rewritten in place (the open turn's plan card) keep their
+            // id, so they replace instead of being appended. The store applies
+            // the delta copy-on-write per item; a reader following the tail also
+            // gets the same window cap as `trimTailWindow`.
+            const shouldTrim = target === activeRef.current && followTail.current;
+            transcript.applyDelta({
+              summary: delta.summary,
+              items: delta.items,
+              ...(delta.updatedItems ? { updatedItems: delta.updatedItems } : {}),
+              ...(delta.turns ? { turns: delta.turns } : {}),
+              ...(delta.tasks !== undefined ? { tasks: delta.tasks } : {}),
+              ...(delta.tasksStale !== undefined ? { tasksStale: delta.tasksStale } : {}),
+              ...(delta.branches !== undefined ? { branches: delta.branches } : {}),
+              ...(shouldTrim ? { trim: { maxRows: WINDOW_ROWS, pinned: liveRowIds?.current() } } : {}),
+            });
+            const next = transcript.getMeta() ?? base;
+            detailRef.current = next;
+            setMissingSessionId(null);
+            // A copy whose start cursor is unknown (the tail chunk painted before
+            // the whole cache read) must not be written back: it would lose the
+            // cursor and strand the older rows. The cache write materializes the
+            // full detail only when its coalesced flush runs, never per delta.
+            if (!(next.hasMoreBefore && !next.before)) {
+              scheduleCachedTranscript(
+                target,
+                () => {
+                  const stored = transcript.getMeta();
+                  if (!stored || stored.summary.id !== target) return null;
+                  return transcript.getDetail();
+                },
+                null,
+              );
+            }
+            if (goalStamp) {
+              goalDetail?.current?.commit(target, delta.summary.goal ?? null, goalStamp, delta.summary.backend);
+            }
+            // A caller joining after this response starts the catch-up against
+            // the window as it stands now, not the cursor this round consumed.
+            const nextRows = transcript.getStructure()?.rows;
+            const tail = nextRows ? lastServerDesc(nextRows) : undefined;
+            current.updateKey({ id: target, cursor: tail?.id ?? null });
+            return { value: next, rerunAllowed: true };
+          } catch (error) {
+            if (
+              seq === detailReq.current &&
+              activeRef.current === target &&
+              error instanceof ApiError &&
+              error.status === 404
+            ) {
+              detailReq.current += 1;
+              transcript.replace(null);
+              detailRef.current = null;
+              setMissingSessionId(target);
+              setLoadingDetail(false);
+              void deleteCachedTranscript(target);
+              return { value: null, rerunAllowed: false };
+            }
+            return { value: null, rerunAllowed: true };
           }
-          if (
-            delta.turns &&
-            typeof baseLastTurn === 'string' &&
-            !delta.turns.some((turn) => turn.id === baseLastTurn)
-          ) {
-            // The cached copy is the old branch; painting it again would show
-            // the replaced messages until the network answers.
-            void deleteCachedTranscript(target);
-            return reloadDetail(target, true);
-          }
-          // Rows rewritten in place (the open turn's plan card) keep their
-          // id, so they replace instead of being appended. The store applies
-          // the delta copy-on-write per item; a reader following the tail also
-          // gets the same window cap as `trimTailWindow`.
-          const shouldTrim = target === activeRef.current && followTail.current;
-          transcript.applyDelta({
-            summary: delta.summary,
-            items: delta.items,
-            ...(delta.updatedItems ? { updatedItems: delta.updatedItems } : {}),
-            ...(delta.turns ? { turns: delta.turns } : {}),
-            ...(delta.tasks !== undefined ? { tasks: delta.tasks } : {}),
-            ...(delta.tasksStale !== undefined ? { tasksStale: delta.tasksStale } : {}),
-            ...(delta.branches !== undefined ? { branches: delta.branches } : {}),
-            ...(shouldTrim ? { trim: { maxRows: WINDOW_ROWS, pinned: liveRowIds?.current() } } : {}),
-          });
-          const next = transcript.getMeta() ?? base;
-          detailRef.current = next;
-          setMissingSessionId(null);
-          // A copy whose start cursor is unknown (the tail chunk painted before
-          // the whole cache read) must not be written back: it would lose the
-          // cursor and strand the older rows. The cache write materializes the
-          // full detail only when its coalesced flush runs, never per delta.
-          if (!(next.hasMoreBefore && !next.before)) {
-            scheduleCachedTranscript(
-              target,
-              () => {
-                const stored = transcript.getMeta();
-                if (!stored || stored.summary.id !== target) return null;
-                return transcript.getDetail();
-              },
-              null,
-            );
-          }
-          if (goalStamp) {
-            goalDetail?.current?.commit(target, delta.summary.goal ?? null, goalStamp, delta.summary.backend);
-          }
-          return next;
-        } catch (error) {
-          if (
-            seq === detailReq.current &&
-            activeRef.current === target &&
-            error instanceof ApiError &&
-            error.status === 404
-          ) {
-            detailReq.current += 1;
-            transcript.replace(null);
-            detailRef.current = null;
-            setMissingSessionId(target);
-            // The bump above makes the finally skip its cleanup, but the page
-            // loader is this request's; leaving it on would read as "loading"
-            // forever next to the missing-session notice.
-            setLoadingDetail(false);
-            void deleteCachedTranscript(target);
-          }
-          return null;
-        } finally {
-          const entry = deltaRef.current;
-          if (entry?.id === target && entry.cursor === cursor) deltaRef.current = null;
-        }
-      })();
-      deltaRef.current = { id: target, cursor, promise };
-      return promise;
+        },
+      });
+      deltaRef.current = flight;
+      return flight.promise;
     },
-    [apply, beginDetailRequest, goalDetail, reloadDetail, liveRowIds, transcript],
+    [apply, beginDetailRequest, goalDetail, reloadDetail, liveRowIds, supersedeDetailFlights, transcript],
   );
 
   const keepRunNotices = useCallback(
@@ -1456,7 +1501,9 @@ export function useSessionsData(
       const target = id === undefined ? activeRef.current : id;
       if (!target) return null;
       // The whole transcript replaces the window; an older page computed
-      // against the window it replaces must not be prepended to it.
+      // against the window it replaces must not be prepended to it, and any
+      // page/delta flight on the wire loses its registration and sequence.
+      supersedeDetailFlights();
       resetOlder();
       const seq = ++detailReq.current;
       const controller = beginDetailRequest();
@@ -1480,7 +1527,7 @@ export function useSessionsData(
         if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
       }
     },
-    [apply, beginDetailRequest, goalDetail, resetOlder],
+    [apply, beginDetailRequest, goalDetail, resetOlder, supersedeDetailFlights],
   );
 
   useEffect(() => {
@@ -1530,8 +1577,7 @@ export function useSessionsData(
     // its bytes must stop competing for the link.
     resetOlder();
     detailAbort.current?.abort();
-    reloadRef.current = null;
-    deltaRef.current = null;
+    supersedeDetailFlights();
     if (!activeSessionId) {
       detailReq.current += 1;
       transcript.replace(null);
@@ -1607,7 +1653,7 @@ export function useSessionsData(
         if (full) remember(full);
       }
     };
-  }, [activeSessionId, refreshDetail, reloadDetail, remember, resetOlder, transcript]);
+  }, [activeSessionId, refreshDetail, reloadDetail, remember, resetOlder, supersedeDetailFlights, transcript]);
 
   const updateSessionLocal = useCallback(
     (session: SessionSummary) => {
@@ -1733,15 +1779,14 @@ export function useSessionsData(
       olderAbort.current?.abort();
       detailAbort.current = null;
       olderAbort.current = null;
-      reloadRef.current = null;
-      deltaRef.current = null;
+      supersedeDetailFlights();
       listRef.current = null;
       listDeltaRef.current = null;
       paintRef.current = null;
       pendingOlderRef.current = null;
       flushChangesRef.current = () => {};
     },
-    [store],
+    [store, supersedeDetailFlights],
   );
 
   return {
