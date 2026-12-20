@@ -454,12 +454,10 @@ test('route parser spy records transcript boundary calls', () => {
   assert.equal(byRoute.get('POST /projects/:id/open')?.includes('knownProjectPaths'), true);
   assert.deepEqual(systemOpens, [`open:${PROJECT}`]);
 
-  // The extra state write parses the full session before and after like the
-  // other mutations.
-  assert.equal(byRoute.get('POST /sessions/:id/effort')?.filter((call) => call.startsWith('getSession:')).length, 2);
+  // State writes resolve the raw base once before writing; the response merges
+  // the fresh dynamic snapshot without a second full getSession parse.
+  assert.equal(byRoute.get('POST /sessions/:id/effort')?.filter((call) => call.startsWith('getSession:')).length, 1);
 
-  // State writes currently call mergedSession before and after writing, each
-  // with a full getSession parse. This is the baseline debt W2 removes.
   for (const route of [
     'POST /sessions/:id/pin',
     'POST /sessions/:id/unread',
@@ -467,7 +465,7 @@ test('route parser spy records transcript boundary calls', () => {
     'POST /sessions/:id/model',
   ]) {
     const getCalls = byRoute.get(route)?.filter((call) => call.startsWith('getSession:')) ?? [];
-    assert.equal(getCalls.length, 2, `${route} full parses`);
+    assert.equal(getCalls.length, 1, `${route} full parses`);
   }
 });
 

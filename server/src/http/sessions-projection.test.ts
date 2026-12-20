@@ -550,3 +550,57 @@ test('pin/unread writes do not rebuild base order, layout or statistics', async 
   assert.equal(stats.builds.layout, 0);
   assert.equal(stats.builds.stats, 0);
 });
+
+test('metadata overlays stay correct after a projection reload without being stored in it', async () => {
+  await reset([
+    summary('s1', projA, { permissionMode: 'default', planBaseMode: null, bypassAvailable: false }),
+    summary('s2', projA),
+  ]);
+  await appState.setPinned('s1', true);
+  await appState.setUnread('s1', true);
+  await appState.setSessionModel('s1', 'claude-opus-5');
+  await appState.setSessionEffort('s1', 'high');
+  await appState.setArchived('s2', true);
+
+  // Simulate a fresh process projection snapshot: only transcript fields are
+  // stored, while app-state is re-read from state.json.
+  install([
+    summary('s1', projA, { permissionMode: 'default', planBaseMode: null, bypassAvailable: false }),
+    summary('s2', projA),
+  ]);
+  appState.__resetAppStateForTests();
+  const storedS1 = model.getSnapshot().sessions.get('s1')?.summary;
+  assert.equal(storedS1?.pinnedAt, undefined);
+  assert.equal(storedS1?.unreadAt, undefined);
+  assert.equal(storedS1?.archivedAt, undefined);
+  assert.equal(storedS1?.preferredModel, undefined);
+
+  const full = await request('/sessions?compact=1');
+  assert.equal(full.status, 200);
+  const rows = full.body as Record<string, unknown>[];
+  const s1 = rows.find((row) => row.id === 's1');
+  const s2 = rows.find((row) => row.id === 's2');
+  assert.ok(s1 && s2);
+  assert.ok(s1.pinnedAt);
+  assert.ok(s1.unreadAt);
+  assert.equal(s1.preferredModel, 'claude-opus-5');
+  assert.equal(s1.preferredEffort, 'high');
+  assert.equal(s1.permissionMode, 'default');
+  assert.equal(s1.planBaseMode, null);
+  assert.equal(s1.bypassAvailable, false);
+  assert.ok(s2.archivedAt);
+  assert.equal(s2.unreadAt, undefined);
+
+  const changes = await postChanges(['s1', 's2']);
+  assert.equal(changes.status, 200);
+  const changeRows = (changes.body as { sessions: Record<string, unknown>[] }).sessions;
+  const changedS1 = changeRows.find((row) => row.id === 's1');
+  const changedS2 = changeRows.find((row) => row.id === 's2');
+  assert.equal(changedS1?.pinnedAt, s1.pinnedAt);
+  assert.equal(changedS1?.unreadAt, s1.unreadAt);
+  assert.equal(changedS1?.preferredModel, 'claude-opus-5');
+  assert.equal(changedS1?.preferredEffort, 'high');
+  assert.equal(changedS1?.permissionMode, 'default');
+  assert.equal(changedS2?.archivedAt, s2.archivedAt);
+  assert.equal(changedS2?.unreadAt, undefined);
+});

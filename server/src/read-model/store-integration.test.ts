@@ -28,6 +28,7 @@ fs.mkdirSync(path.join(root, 'state'), { recursive: true });
 
 const {
   __flushReadModelPersistForTests,
+  __markSessionDirtyForTests,
   __resetReadModelForTests,
   __simulateStoreUnavailableForTests,
   __terminateStoreWorkerForTests,
@@ -36,7 +37,6 @@ const {
   readModelStoreDiagnostics,
   shutdownReadModel,
   startReadModel,
-  notifySessionsChanged,
 } = await import('./index.js');
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
@@ -312,10 +312,10 @@ test('incremental writes only dirty sessions, keep changes made during commit an
   const small = getSnapshot().sessions.get('small');
   assert.ok(big && small);
   small.summary.title = 'mid-commit';
-  notifySessionsChanged(['small'], { reparse: false });
+  __markSessionDirtyForTests('small');
   const firstFlush = __flushReadModelPersistForTests();
   small.summary.title = 'changed-during-commit';
-  notifySessionsChanged(['small'], { reparse: false });
+  __markSessionDirtyForTests('small');
   assert.equal(readModelStoreDiagnostics().queued.sessions, 1);
   await firstFlush;
   assert.equal(readModelStoreDiagnostics().queued.sessions, 1);
@@ -329,7 +329,7 @@ test('incremental writes only dirty sessions, keep changes made during commit an
   // A failed commit keeps the dirty row queued so a later retry succeeds.
   small.id = 'wrong-id';
   small.summary.title = 'retry-title';
-  notifySessionsChanged(['small'], { reparse: false });
+  __markSessionDirtyForTests('small');
   await __flushReadModelPersistForTests();
   assert.equal(readModelStoreDiagnostics().queued.sessions, 1);
   assert.equal(loadStoredReadModelSync()?.sessions.get('small')?.summary.title, 'changed-during-commit');
@@ -359,7 +359,7 @@ test('runtime store failure falls back to JSON writes and the next SQLite boot r
   const sessionRef = getSnapshot().sessions.get('fb-1');
   assert.ok(sessionRef);
   sessionRef.summary.title = 'fallback title';
-  notifySessionsChanged(['fb-1'], { reparse: false });
+  __markSessionDirtyForTests('fb-1');
   await new Promise((resolve) => setTimeout(resolve, 10));
   await __simulateStoreUnavailableForTests('worker-unavailable');
   const diagnostics = readModelStoreDiagnostics();
@@ -400,7 +400,7 @@ test('worker exit during runtime falls back to JSON with diagnostics, degraded s
   const sessionRef = getSnapshot().sessions.get('crash-1');
   assert.ok(sessionRef);
   sessionRef.summary.title = 'changed-after-crash';
-  notifySessionsChanged(['crash-1'], { reparse: false });
+  __markSessionDirtyForTests('crash-1');
   await new Promise((resolve) => setTimeout(resolve, 10));
   await __terminateStoreWorkerForTests();
   await waitFor(() => !readModelStoreDiagnostics().available);
@@ -474,7 +474,7 @@ test('repeated SQLite write failures fall back to JSON after the threshold and r
   // A record id mismatch makes applyBatch reject every attempt while the worker stays alive.
   sessionRef.id = 'wrong-id';
   sessionRef.summary.title = 'made-in-json';
-  notifySessionsChanged(['retry-1'], { reparse: false });
+  __markSessionDirtyForTests('retry-1');
   await new Promise((resolve) => setTimeout(resolve, 10));
   for (let attempt = 1; attempt < 3; attempt += 1) {
     await __flushReadModelPersistForTests();
@@ -495,7 +495,7 @@ test('repeated SQLite write failures fall back to JSON after the threshold and r
   // Fix the record and flush again in JSON mode so the recovered data is durable.
   sessionRef.id = 'retry-1';
   sessionRef.summary.title = 'recovered-title';
-  notifySessionsChanged(['retry-1'], { reparse: false });
+  __markSessionDirtyForTests('retry-1');
   await __flushReadModelPersistForTests();
   const json = JSON.parse(fs.readFileSync(READ_MODEL_FILE, 'utf8')) as {
     sessions: Record<string, { summary: { id: string; title: string } }>;

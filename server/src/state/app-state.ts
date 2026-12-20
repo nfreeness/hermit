@@ -1,9 +1,10 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { mkdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentBackend, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { summarizeSessionTitle } from '../agent/session-title.js';
-import { STATE_FILE, withFileLock, writeJsonAtomic } from '../config.js';
+import { STATE_FILE, withFileLock } from '../config.js';
 
 export interface SessionState {
   pinnedAt?: string;
@@ -92,15 +93,7 @@ function normalizeSessions(raw: unknown): Record<string, SessionState> {
   return out;
 }
 
-function readDisk(): DiskState {
-  let raw: string;
-  try {
-    raw = readFileSync(STATE_FILE, 'utf8');
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT' || code === 'ENOTDIR') return { sessions: {}, hash: null, valid: true, missing: true };
-    return { sessions: {}, hash: null, valid: false, missing: false };
-  }
+function parseDiskText(raw: string): DiskState {
   const hash = hashText(raw);
   try {
     const parsed = JSON.parse(raw) as unknown;
@@ -111,6 +104,47 @@ function readDisk(): DiskState {
     return { sessions, hash, valid: true, missing: false };
   } catch {
     return { sessions: {}, hash, valid: false, missing: false };
+  }
+}
+
+function readDisk(): DiskState {
+  let raw: string;
+  try {
+    raw = readFileSync(STATE_FILE, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { sessions: {}, hash: null, valid: true, missing: true };
+    return { sessions: {}, hash: null, valid: false, missing: false };
+  }
+  return parseDiskText(raw);
+}
+
+async function readDiskAsync(): Promise<DiskState> {
+  let raw: string;
+  try {
+    raw = await readFile(STATE_FILE, 'utf8');
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT' || code === 'ENOTDIR') return { sessions: {}, hash: null, valid: true, missing: true };
+    return { sessions: {}, hash: null, valid: false, missing: false };
+  }
+  return parseDiskText(raw);
+}
+
+/** Async atomic text write (0600, temp+rename, temp cleanup on failure). */
+async function writeTextAtomicAsync(file: string, text: string): Promise<void> {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFile(temp, text, { mode: 0o600 });
+    await rename(temp, file);
+  } catch (error) {
+    try {
+      await unlink(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
   }
 }
 
@@ -301,8 +335,8 @@ async function processBatch(batch: MutationItem[]): Promise<void> {
   const outcomes: Array<{ ok: boolean; value?: unknown; error?: unknown }> = new Array(batch.length);
   let commitError: unknown = null;
   try {
-    await withFileLock(STATE_FILE, () => {
-      const disk = readDisk();
+    await withFileLock(STATE_FILE, async () => {
+      const disk = await readDiskAsync();
       const sessions = cloneSessions(disk.sessions);
       let changed = false;
       for (let index = 0; index < batch.length; index += 1) {
@@ -320,7 +354,9 @@ async function processBatch(batch: MutationItem[]): Promise<void> {
       if (changed) {
         const state: AppState = { sessions };
         const text = `${JSON.stringify(state, null, 2)}\n`;
-        writeJsonAtomic(STATE_FILE, state);
+        // Async I/O keeps the event loop free while the cross-process lock is
+        // held; memory state commits only after the atomic rename succeeded.
+        await writeTextAtomicAsync(STATE_FILE, text);
         store = buildStore(sessions);
         lastFileHash = hashText(text);
         stateVersion += 1;
@@ -429,6 +465,7 @@ async function update(
   sessionId: string,
   patch: Partial<SessionState>,
   stillWanted?: () => boolean,
+  noopIf?: (current: SessionState) => boolean,
 ): Promise<SessionState> {
   return enqueueMutation<SessionState>((sessions) => {
     // A queued write can be overtaken while it waits for the lock. Writing
@@ -438,8 +475,13 @@ async function update(
     if (stillWanted && !stillWanted()) {
       return { result: { ...(sessions[sessionId] ?? {}) }, changed: false };
     }
+    const existing = sessions[sessionId];
+    const current = existing ?? {};
+    if (existing && noopIf?.(current)) {
+      return { result: { ...current }, changed: false };
+    }
     const next: SessionState = {
-      ...(sessions[sessionId] ?? {}),
+      ...current,
       ...patch,
       updatedAt: new Date().toISOString(),
     };
@@ -453,20 +495,35 @@ async function update(
 }
 
 export async function setPinned(sessionId: string, pinned: boolean): Promise<SessionState> {
-  return update(sessionId, { pinnedAt: pinned ? new Date().toISOString() : undefined });
+  return update(
+    sessionId,
+    { pinnedAt: pinned ? new Date().toISOString() : undefined },
+    undefined,
+    pinned ? undefined : (current) => !current.pinnedAt,
+  );
 }
 
 export async function setArchived(sessionId: string, archived: boolean): Promise<SessionState> {
-  return update(sessionId, {
-    archivedAt: archived ? new Date().toISOString() : undefined,
-    // An archived conversation is out of the sidebar; a badge for it would
-    // come back the moment it is restored. Archive clears the mark.
-    ...(archived ? { unreadAt: undefined, waitingAck: undefined } : {}),
-  });
+  return update(
+    sessionId,
+    {
+      archivedAt: archived ? new Date().toISOString() : undefined,
+      // An archived conversation is out of the sidebar; a badge for it would
+      // come back the moment it is restored. Archive clears the mark.
+      ...(archived ? { unreadAt: undefined, waitingAck: undefined } : {}),
+    },
+    undefined,
+    archived ? undefined : (current) => !current.archivedAt,
+  );
 }
 
 export async function setUnread(sessionId: string, unread: boolean): Promise<SessionState> {
-  return update(sessionId, { unreadAt: unread ? new Date().toISOString() : undefined });
+  return update(
+    sessionId,
+    { unreadAt: unread ? new Date().toISOString() : undefined },
+    undefined,
+    unread ? undefined : (current) => !current.unreadAt,
+  );
 }
 
 /**
@@ -475,7 +532,12 @@ export async function setUnread(sessionId: string, unread: boolean): Promise<Ses
  * looking at reminder-worthy again.
  */
 export async function setWaitingAck(sessionId: string, episode: string | null): Promise<SessionState> {
-  return update(sessionId, { waitingAck: episode ?? undefined });
+  return update(
+    sessionId,
+    { waitingAck: episode ?? undefined },
+    undefined,
+    (current) => current.waitingAck === (episode ?? undefined),
+  );
 }
 
 /**
@@ -526,11 +588,11 @@ export async function clearWaitingAckForSessions(sessionIds: readonly string[]):
 }
 
 export async function setSessionModel(sessionId: string, model: string | null): Promise<SessionState> {
-  return update(sessionId, { model });
+  return update(sessionId, { model }, undefined, (current) => (current.model ?? null) === model);
 }
 
 export async function setSessionEffort(sessionId: string, preferredEffort: string | null): Promise<SessionState> {
-  return update(sessionId, { preferredEffort });
+  return update(sessionId, { preferredEffort }, undefined, (current) => current.preferredEffort === preferredEffort);
 }
 
 /**

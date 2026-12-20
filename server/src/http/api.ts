@@ -1827,34 +1827,27 @@ export function apiRouter(deps: ApiDeps): Router {
       ? deps.transcript.listedSummary(id)
       : (deps.transcript.listSessions().find((session) => session.id === id) ?? null);
 
-  const mergedSession = (id: string): SessionSummary | null => {
-    const state = getSessionState(id);
-    const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
-    const listed = origin ? listedTranscript(id) : null;
-    const detail = origin && !listed ? null : deps.transcript.getSession(id);
-    const base = detail?.summary ?? listed ?? origin;
-    if (!base) return null;
-    return mergeSummary(
-      base,
-      state,
-      deps.runManager.isWorking(id),
-      deps.runManager.isRunning(id),
-      prompts,
-      deps.runManager.sessionActivity(id),
-      deps.controls,
-    );
-  };
-
   /**
-   * Three-tier summary resolution for state writes when the interactive pool
-   * is active: origin-not-listed uses the origin record without parsing;
-   * projection hits reuse the listed summary; only remaining misses ask the
-   * worker for summary-only metadata (no item parse). The response reuses the
-   * live dynamic snapshot captured after the mutation.
+   * Raw, unmerged transcript/origin summary used both for 404 checks and as
+   * the stable half of a state-write response. Resolved once before the write;
+   * the response merges fresh live state onto it without reading the transcript
+   * or asking the worker again.
    */
-  const mergedSessionAsync = async (id: string, req?: Request, res?: Response): Promise<SessionSummary | null> => {
+  const resolveSessionSummaryBase = async (
+    id: string,
+    req?: Request,
+    res?: Response,
+  ): Promise<{ base: SessionSummary; listed: boolean } | null> => {
     const pool = deps.interactivePool;
-    if (!pool) return mergedSession(id);
+    if (!pool) {
+      const state = getSessionState(id);
+      const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+      const listed = origin ? listedTranscript(id) : null;
+      const detail = origin && !listed ? null : deps.transcript.getSession(id);
+      const base = detail?.summary ?? listed ?? origin;
+      if (!base) return null;
+      return { base, listed: listed !== null };
+    }
     const state = getSessionState(id);
     const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
     const listed = listedTranscript(id);
@@ -1877,8 +1870,54 @@ export function apiRouter(deps: ApiDeps): Router {
       }
     }
     if (!base) return null;
-    const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed !== null, { state }, deps.controls);
-    return mergeSummaryFromSnapshot(base, snapshot, snapshot.backgroundOwned === true);
+    return { base, listed: listed !== null };
+  };
+
+  /**
+   * Keys that only app-state/dynamic overlays can produce. A raw transcript
+   * summary never carries them, and `mergeSummaryFromSnapshot` only spreads
+   * them conditionally, so leaving an old value on the base would survive a
+   * clear (unpin, read, archive restore, model/effort reset).
+   */
+  const STATE_DERIVED_SUMMARY_KEYS = [
+    'pinnedAt',
+    'archivedAt',
+    'unreadAt',
+    'waitingEpisode',
+    'waitingAcked',
+    'effort',
+    'preferredEffort',
+    'backgroundOwned',
+  ] as const;
+
+  const stripStateDerivedFields = (base: SessionSummary): SessionSummary => {
+    const out: Record<string, unknown> = { ...base };
+    for (const key of STATE_DERIVED_SUMMARY_KEYS) delete out[key];
+    return out as unknown as SessionSummary;
+  };
+
+  const mergeSessionDynamic = (base: SessionSummary, id: string, listed: boolean): SessionSummary => {
+    const snapshot = captureDynamicSnapshot(
+      id,
+      deps.runManager,
+      prompts,
+      listed,
+      { state: getSessionState(id) },
+      deps.controls,
+    );
+    return mergeSummaryFromSnapshot(stripStateDerivedFields(base), snapshot, snapshot.backgroundOwned === true);
+  };
+
+  /**
+   * Three-tier summary resolution when the interactive pool is active:
+   * origin-not-listed uses the origin record without parsing; projection hits
+   * reuse the listed summary; only remaining misses ask the worker for
+   * summary-only metadata (no item parse).
+   */
+  const mergedSessionAsync = async (id: string, req?: Request, res?: Response): Promise<SessionSummary | null> => {
+    const resolved = await resolveSessionSummaryBase(id, req, res);
+    if (!resolved) return null;
+    return mergeSessionDynamic(resolved.base, id, resolved.listed);
   };
 
   /** Pool-mode session action deps: summary/fork lookups stay in the worker. */
@@ -3116,24 +3155,25 @@ export function apiRouter(deps: ApiDeps): Router {
   router.post(
     '/sessions/:id/pin',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!(await mergedSessionAsync(req.params.id, req, res)))
-        return sendError(res, 404, 'session_missing', 'session not found');
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const pinned = req.body?.pinned !== false;
-      await setPinned(req.params.id, pinned);
+      await setPinned(id, pinned);
       // Both directions drop the old rank: a re-pin starts at the top, and a
       // move that failed after unpinning cannot resurrect a stale slot. The
       // pin itself lives in session state; only the rank cleanup touches
       // config, so config recovery pending must not block pinning.
       let changed = false;
       try {
-        changed = await removePinnedOrderEntry(req.params.id);
+        changed = await removePinnedOrderEntry(id);
       } catch (error) {
         if (!(error instanceof ConfigRecoveryPendingError)) throw error;
       }
       const preferences = getPreferences();
-      deps.notifySessionsChanged([req.params.id], { reparse: false });
+      deps.notifySessionsChanged([id], { reparse: false });
       if (changed) deps.broadcast({ type: 'preferences_changed', preferences });
-      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res), preferences });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed), preferences });
     }),
   );
 
@@ -3141,8 +3181,9 @@ export function apiRouter(deps: ApiDeps): Router {
     '/sessions/:id/unread',
     asyncRoute<{ id: string }>(async (req, res) => {
       const id = req.params.id;
-      const session = await mergedSessionAsync(id, req, res);
-      if (!session) return sendError(res, 404, 'session_missing', 'session not found');
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
+      const before = mergeSessionDynamic(resolved.base, id, resolved.listed);
       const unread = req.body?.unread !== false;
       // `at` is the mark the client is acknowledging. Only clear when it still
       // matches: a newer turn can land while the request is in flight, and
@@ -3150,19 +3191,18 @@ export function apiRouter(deps: ApiDeps): Router {
       // `at` and clears whatever is there.
       const at = typeof req.body?.at === 'string' && req.body.at ? req.body.at : null;
       if (!unread && at) {
-        if (await clearUnreadIfMatches(id, at)) {
-          deps.notifySessionsChanged([id], { reparse: false });
-        }
-        return res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
+        if (!(await clearUnreadIfMatches(id, at))) return res.json({ ok: true, session: before });
+        deps.notifySessionsChanged([id], { reparse: false });
+        return res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
       }
       // Already in the requested state: no write, no broadcast. Opening a
       // conversation that was read must not wake every other window.
       if (unread === !!getSessionState(id).unreadAt) {
-        return res.json({ ok: true, session });
+        return res.json({ ok: true, session: before });
       }
       await setUnread(id, unread);
       deps.notifySessionsChanged([id], { reparse: false });
-      res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );
 
@@ -3170,7 +3210,8 @@ export function apiRouter(deps: ApiDeps): Router {
     '/sessions/:id/waiting-ack',
     asyncRoute<{ id: string }>(async (req, res) => {
       const id = req.params.id;
-      if (!(await mergedSessionAsync(id, req, res))) return sendError(res, 404, 'session_missing', 'session not found');
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const episode = typeof req.body?.episode === 'string' ? req.body.episode : '';
       if (!episode || episode.length > 256) {
         return sendError(res, 400, 'waiting_episode_invalid', 'episode 无效');
@@ -3184,50 +3225,53 @@ export function apiRouter(deps: ApiDeps): Router {
         await setWaitingAck(id, episode);
         deps.notifySessionsChanged([id], { reparse: false });
       }
-      res.json({ ok: true, session: await mergedSessionAsync(id, req, res) });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );
 
   router.post(
     '/sessions/:id/archive',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!(await mergedSessionAsync(req.params.id, req, res)))
-        return sendError(res, 404, 'session_missing', 'session not found');
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const archived = req.body?.archived !== false;
-      await setArchived(req.params.id, archived);
-      deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
+      await setArchived(id, archived);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );
 
   router.post(
     '/sessions/:id/model',
     asyncRoute<{ id: string }>(async (req, res) => {
-      if (!(await mergedSessionAsync(req.params.id, req, res)))
-        return sendError(res, 404, 'session_missing', 'session not found');
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const model = typeof req.body?.model === 'string' && req.body.model ? req.body.model : null;
-      await setSessionModel(req.params.id, model);
-      deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
+      await setSessionModel(id, model);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );
 
   router.post(
     '/sessions/:id/effort',
     asyncRoute<{ id: string }>(async (req, res) => {
-      const session = await mergedSessionAsync(req.params.id, req, res);
-      if (!session) return sendError(res, 404, 'session_missing', 'session not found');
+      const id = req.params.id;
+      const resolved = await resolveSessionSummaryBase(id, req, res);
+      if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const raw = req.body?.effort;
       // Each runtime has its own vocabulary: Claude Code's five, Codex's
       // catalog (which also reports `ultra` / `none`). `null` clears the
       // override; a missing key is malformed, not a silent clear.
-      const backend = session.backend ?? backendOfSession(req.params.id) ?? 'claude-code';
+      const backend = resolved.base.backend ?? backendOfSession(id) ?? 'claude-code';
       if (raw !== null && (raw === undefined || !effortAllowedForBackend(backend, raw))) {
         return sendError(res, 400, 'effort_level_unknown', 'effort 不是有效的推理等级');
       }
-      await setSessionEffort(req.params.id, raw);
-      deps.notifySessionsChanged([req.params.id], { reparse: false });
-      res.json({ ok: true, session: await mergedSessionAsync(req.params.id, req, res) });
+      await setSessionEffort(id, raw);
+      deps.notifySessionsChanged([id], { reparse: false });
+      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );
 

@@ -28,6 +28,7 @@ fs.mkdirSync(path.join(root, 'state'), { recursive: true });
 
 const {
   __abandonedForTests,
+  __flushReadModelPersistForTests,
   __reconcileForTests,
   __resetReadModelForTests,
   __scheduleRetryForTests,
@@ -36,6 +37,7 @@ const {
   indexHeader,
   notifySessionsChanged,
   readModelStatus,
+  readModelStoreDiagnostics,
   shutdownReadModel,
   startReadModel,
 } = await import('./index.js');
@@ -43,7 +45,7 @@ const {
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
 const { sessionsRootReadable } = await import('../claude/parser.js');
-const { READ_MODEL_FILE, buildPersisted, savePersisted } = await import('./persist.js');
+const { READ_MODEL_FILE, buildPersisted, readModelWriteStats, savePersisted } = await import('./persist.js');
 const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
 const removeStoreFiles = () => {
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
@@ -194,6 +196,32 @@ test('a metadata-only notification names its ids in the broadcast', async () => 
   notifySessionsChanged(['meta'], { reparse: false });
   await waitFor(() => notifications.length > 0);
   assert.deepEqual(notifications.at(-1), ['meta']);
+});
+
+test('a metadata-only notification does not dirty the projection or write the store', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('meta-clean', 'metadata clean');
+  // Let any config watcher replay from the setup write settle before watching
+  // for metadata-only side effects.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const notifications: string[][] = [];
+  startReadModel({ notifySessionsChanged: (ids) => notifications.push(ids) });
+  await waitReady();
+  await waitFor(() => Boolean(getSnapshot().sessions.get('meta-clean')?.units));
+  await __flushReadModelPersistForTests();
+  assert.equal(readModelStoreDiagnostics().queued.sessions, 0);
+  assert.equal(readModelStoreDiagnostics().queued.touch, false);
+  const writesBefore = readModelWriteStats().writes;
+  notifications.length = 0;
+
+  notifySessionsChanged(['meta-clean'], { reparse: false });
+  assert.equal(readModelStoreDiagnostics().queued.sessions, 0, 'metadata notify must not dirty the row');
+  assert.equal(readModelStoreDiagnostics().queued.touch, false, 'metadata notify must not request a touch write');
+  await waitFor(() => notifications.at(-1)?.[0] === 'meta-clean');
+  assert.deepEqual(notifications.at(-1), ['meta-clean']);
+  await __flushReadModelPersistForTests();
+  assert.equal(readModelWriteStats().writes, writesBefore, 'no projection rewrite for metadata');
 });
 
 test('an incremental reparse does not report a build', async () => {

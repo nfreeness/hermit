@@ -318,7 +318,7 @@ test('GET /sessions/:id/goal uses the native RPC for Codex and keeps Claude non-
     },
   });
   try {
-    recordSessionOrigin('goal-codex', {
+    await recordSessionOrigin('goal-codex', {
       backend: 'codex',
       projectPath: '/repo/goal-codex',
       titleSeed: 'goal',

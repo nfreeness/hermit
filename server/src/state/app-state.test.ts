@@ -425,3 +425,52 @@ test('the session mode is stored as one atomic record', async () => {
   assert.equal(getSessionState('s13').planBaseMode, null);
   assert.equal(getSessionState('s13').bypassAvailable, true);
 });
+
+test('a committed batch serializes the state document once and writes asynchronously', async () => {
+  const original = JSON.stringify;
+  let stateSerializations = 0;
+  JSON.stringify = function patchedStringify(value: unknown, ...rest: unknown[]) {
+    if (value && typeof value === 'object' && Object.keys(value).length === 1 && 'sessions' in value) {
+      stateSerializations += 1;
+    }
+    return (original as (...args: unknown[]) => string).call(JSON, value, ...rest);
+  } as typeof JSON.stringify;
+  try {
+    await setUnread('single-serif', true);
+    await __flushStateQueueForTests();
+  } finally {
+    JSON.stringify = original;
+  }
+  assert.equal(stateSerializations, 1);
+  const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as {
+    sessions: Record<string, Record<string, unknown>>;
+  };
+  assert.ok(parsed.sessions['single-serif']?.unreadAt);
+});
+
+test('same-value writes are no-ops and do not bump the version or write', async () => {
+  await setUnread('noop-a', true);
+  await setSessionModel('noop-b', 'm');
+  await setSessionModel('noop-c', 'm');
+  await setSessionEffort('noop-b', 'high');
+  const before = appStateStats();
+  const version = getStateVersion();
+  await setPinned('noop-a', false);
+  await setArchived('noop-a', false);
+  await setWaitingAck('noop-a', null);
+  await setUnread('noop-c', false);
+  await setSessionModel('noop-b', 'm');
+  await setSessionEffort('noop-b', 'high');
+  await setWaitingAck('noop-b', 'episode-1');
+  const afterFirst = appStateStats();
+  const versionAfterFirst = getStateVersion();
+  assert.equal(afterFirst.writes - before.writes, 1, 'only the first real wait-ack write hit disk');
+  assert.equal(versionAfterFirst, version + 1);
+  assert.equal(afterFirst.mutations - before.mutations, 7);
+
+  await setWaitingAck('noop-b', 'episode-1');
+  await __flushStateQueueForTests();
+  const final = appStateStats();
+  assert.equal(final.writes, afterFirst.writes, 'repeating the same acknowledgement stays a no-op');
+  assert.equal(getStateVersion(), versionAfterFirst);
+});

@@ -10,7 +10,7 @@ process.env.HERMIT_DATA_DIR = dataDir;
 process.env.HERMIT_STATE_DIR = path.join(dataDir, 'state');
 process.env.HERMIT_CONFIG_FILE = path.join(dataDir, 'config.json');
 
-const { CONFIG_FILE, applySidebarCommand, getPreferences } = await import('./config.js');
+const { CONFIG_FILE, applySidebarCommand, getPreferences, removePinnedOrderEntry } = await import('./config.js');
 
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
@@ -394,4 +394,15 @@ test('create-section accepts a valid client id and falls back to a server id oth
       assert.match(created.id, /^[A-Za-z0-9_-]+$/);
     }
   }
+});
+
+test('removing an absent pinned rank skips the locked config write; a present one is removed', async () => {
+  reset({ pinnedOrder: ['pin-1', 'pin-2'] });
+  const before = fs.readFileSync(CONFIG_FILE, 'utf8');
+  assert.equal(await removePinnedOrderEntry('not-ranked'), false);
+  assert.equal(fs.readFileSync(CONFIG_FILE, 'utf8'), before, 'fast path leaves config untouched');
+  assert.equal(await removePinnedOrderEntry('pin-1'), true);
+  assert.deepEqual(getPreferences().pinnedOrder, ['pin-2']);
+  assert.equal(await removePinnedOrderEntry('pin-1'), false);
+  assert.deepEqual(getPreferences().pinnedOrder, ['pin-2']);
 });

@@ -1261,8 +1261,10 @@ export function noteExternalConfigChange(): void {
 function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, previousHash: string): void {
   config.preferencesRevision = finalRevision;
   const text = `${JSON.stringify(config, null, 2)}\n`;
-  const parsedForHash = JSON.parse(text) as unknown;
-  const targetHash = semanticHash(parsedForHash);
+  // `semanticHash` canonicalizes and JSON-encodes the value itself, so the
+  // JSON.parse(JSON.stringify(...)) round-trip that used to precede it was
+  // redundant: undefined properties and array holes stringify identically.
+  const targetHash = semanticHash(config);
   const intent: WriteIntent = { targetHash, previousHash, at: new Date().toISOString() };
   writeJsonAtomic(CONFIG_INTENT_FILE, intent);
   try {
@@ -2079,10 +2081,17 @@ export async function applySidebarCommand(
 
 /** Drop one id from the pinned rank. Returns whether anything changed. */
 export async function removePinnedOrderEntry(sessionId: string): Promise<boolean> {
+  // Most pin toggles have no manual rank to clean up. Read once without the
+  // lock first; if the id is absent, skip the locked inspect+rewrite pass.
+  // A concurrent writer adding the same id only leaves a benign stale entry
+  // (readers filter it and the next pin/move cleans it).
+  const config = loadConfig();
+  const current = Array.isArray(config.pinnedOrder) ? config.pinnedOrder : [];
+  if (!current.includes(sessionId)) return false;
   return updateConfig((config) => {
-    const current = Array.isArray(config.pinnedOrder) ? config.pinnedOrder : [];
-    const next = current.filter((id) => id !== sessionId);
-    if (next.length === current.length) return false;
+    const existing = Array.isArray(config.pinnedOrder) ? config.pinnedOrder : [];
+    const next = existing.filter((id) => id !== sessionId);
+    if (next.length === existing.length) return false;
     config.pinnedOrder = next;
     bumpPreferencesRevision(config);
     return true;

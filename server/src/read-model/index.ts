@@ -1717,16 +1717,13 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
     if (ids.length > 0) scheduleDirtyFlush();
     return;
   }
-  // Metadata-only changes never touch the transcript, so nothing enters the
-  // dirty queue; still name the ids in the broadcast or clients cannot know
-  // which session changed.
-  for (const id of ids) {
-    changedIds.add(id);
-    if (getSnapshot().sessions.has(id)) markSessionDirty(id);
-  }
+  // Metadata-only changes never touch the transcript or the projected summary:
+  // pin/archive/unread/model/effort live in app-state and are overlaid at read
+  // time (list, changes, detail). Still name the ids in the broadcast or clients
+  // cannot know which session changed; the projection stays clean, so a metadata
+  // toggle no longer dirties a row or schedules a SQLite rewrite.
+  for (const id of ids) changedIds.add(id);
   refreshVisibility();
-  touchPersist();
-  schedulePersist();
   scheduleBroadcast();
 }
 
@@ -1844,6 +1841,13 @@ export function __resetReadModelForTests(): void {
 /** Test hook: run one reconcile step. */
 export async function __reconcileForTests(): Promise<void> {
   await reconcile();
+}
+
+/** Test hook: mark one session dirty for incremental persistence without a parse. */
+export function __markSessionDirtyForTests(id: string): void {
+  markSessionDirty(id);
+  changedIds.add(id);
+  schedulePersist();
 }
 
 /** Test hook: queue text requests without running a pass. */
