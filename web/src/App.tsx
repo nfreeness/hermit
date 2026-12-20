@@ -175,6 +175,7 @@ import {
   pendingSessions,
   queueKey,
   runForSession,
+  runRunningInList,
   totalPending,
 } from './state/runs';
 import { RunResyncQueue, helloRunResyncTargets, snapshotRunResyncTargets } from './state/runResyncQueue';
@@ -4868,15 +4869,15 @@ export default function App() {
     return counts;
   }, [runsState.queues]);
 
-  // The spinner means the model is working, not that a process is alive: a
-  // run paused on background tasks is idle in the list, as in the CLI.
+  // One running signal for the list: a turn in flight or live background
+  // tasks the CLI still owns. A paused run with no live task stays idle.
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>();
     for (const session of sessionsRef.current) {
       if (session.running) ids.add(session.id);
     }
     for (const run of Object.values(runsState.runs)) {
-      if (!run.ended && !run.paused && run.sessionId) ids.add(run.sessionId);
+      if (run.sessionId && runRunningInList(run)) ids.add(run.sessionId);
     }
     return ids;
   }, [structureVersion, runsState.runs]);

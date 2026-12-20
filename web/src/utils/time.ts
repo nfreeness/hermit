@@ -1,4 +1,5 @@
 /** All date/time rendering, in the server's zone. See `state/serverClock.ts`. */
+import { t } from '@lingui/core/macro';
 import { getLocale } from '../i18n/core.ts';
 import { serverNowMs, serverTimeZone } from '../state/serverClock.ts';
 
@@ -106,6 +107,22 @@ export function formatMessageTime(value: string | null | undefined): string | nu
     ...(sameYear ? { month: 'short', day: 'numeric' } : { year: 'numeric', month: 'short', day: 'numeric' }),
   }).format(date);
   return locale.startsWith('en') ? `${day}, ${clock}` : `${day} ${clock}`;
+}
+
+/**
+ * Coarsest useful unit since a timestamp, against the server clock: a phone
+ * whose clock is off would otherwise report "3 小时前" for a row the server
+ * just updated.
+ */
+export function formatRelativeTime(value: string, nowMs = serverNowMs()): string {
+  const diff = nowMs - Date.parse(value);
+  if (!Number.isFinite(diff) || diff < 0) return t`刚刚`;
+  const minutes = Math.floor(diff / 60_000);
+  if (minutes < 1) return t`刚刚`;
+  if (minutes < 60) return t`${minutes} 分钟前`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return t`${hours} 小时前`;
+  return t`${Math.floor(hours / 24)} 天前`;
 }
 
 /**

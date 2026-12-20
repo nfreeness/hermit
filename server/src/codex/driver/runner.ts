@@ -468,6 +468,19 @@ export function startCodexRun(options: RunOptions): RunHandle {
   };
 
   /**
+   * Hand live terminals to the ended run's inventory keeper. `turn_end`
+   * clears the client's live count, so the list is re-published after it;
+   * without this a turn that ended with running terminals would read idle
+   * until one of them changed state.
+   */
+  const retainEndedTasks = (id: string | null): boolean => {
+    if (!id || connection.runningTaskCount(id) === 0) return false;
+    connection.startTaskPolling(id);
+    emitTasks();
+    return true;
+  };
+
+  /**
    * Background terminals change while no turn is running. They keep this run
    * alive as an inventory keeper: the connection must not idle-close while a
    * terminal is live, so the subscription stays until the last one settles.
@@ -950,9 +963,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       if (closeConnection) {
         connection.unsubscribe(threadId, sink);
         void connection.close(status === 'interrupted' ? 'interrupted' : 'closed');
-      } else if (connection.runningTaskCount(threadId) > 0) {
-        connection.startTaskPolling(threadId);
-      } else {
+      } else if (!retainEndedTasks(threadId)) {
         connection.unsubscribe(threadId, sink);
       }
     }
@@ -1070,11 +1081,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       });
       cleanupTemp();
       if (!threadId) return;
-      if (connection.runningTaskCount(threadId) > 0) {
-        // Live terminals keep this run as the inventory keeper and keep the
-        // connection from idle-closing.
-        connection.startTaskPolling(threadId);
-      } else {
+      if (!retainEndedTasks(threadId)) {
         connection.unsubscribe(threadId, sink);
       }
     })();
@@ -1556,9 +1563,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         // session stays resumable because the next run rebuilds the owner.
         connection.unsubscribe(threadId, sink);
         void connection.close('interrupted');
-      } else if (connection.runningTaskCount(threadId) > 0) {
-        connection.startTaskPolling(threadId);
-      } else {
+      } else if (!retainEndedTasks(threadId)) {
         connection.unsubscribe(threadId, sink);
       }
     } else {
@@ -2068,8 +2073,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         log('start_failed', { error: message });
       }
       if (threadId) {
-        if (connection.runningTaskCount(threadId) > 0) connection.startTaskPolling(threadId);
-        else connection.unsubscribe(threadId, sink);
+        if (!retainEndedTasks(threadId)) connection.unsubscribe(threadId, sink);
       }
       cleanupTemp();
       notifyProcessExit();

@@ -266,7 +266,7 @@ msgid "{0} 个项目"
 msgstr "{0} 個專案"
 
 #. placeholder {0}: Math.floor(hours / 24)
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{0} 天前"
 msgstr "{0} 天前"
 
@@ -433,7 +433,7 @@ msgstr "{first}，{rest}"
 msgid "{first}并{0}"
 msgstr "{first}並{0}"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{hours} 小时前"
 msgstr "{hours} 小時前"
 
@@ -445,7 +445,7 @@ msgstr "{label} · {detail}"
 msgid "{label}（像素）"
 msgstr "{label}（像素）"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{minutes} 分钟前"
 msgstr "{minutes} 分鐘前"
 
@@ -2799,7 +2799,7 @@ msgstr "切換專案"
 msgid "列"
 msgstr "欄"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "刚刚"
 msgstr "剛剛"
 
@@ -3379,6 +3379,7 @@ msgstr "合併到專案…"
 msgid "合并只改变项目归类与费用统计，不改变会话的运行目录。合并后可在“设置 → 通用”取消。"
 msgstr "合併只改變專案歸類與費用統計，不改變工作階段的執行目錄。合併後可在「設定 → 一般」取消。"
 
+#: src/App.tsx
 #: src/components/MergeProjectDialog.tsx
 msgid "合并失败"
 msgstr "合併失敗"
@@ -6536,6 +6537,7 @@ msgid "未设置时由账号决定；点击会显式开启，写入当前范围�
 msgstr "未設定時由帳號決定；點擊會明確開啟，寫入目前範圍。"
 
 #: src/components/Sidebar.tsx
+#: src/components/sidebar/sessionCard.ts
 msgid "未读"
 msgstr "未讀"
 
@@ -7928,6 +7930,10 @@ msgstr "稍後處理"
 msgid "空的请求体"
 msgstr "空的請求主體"
 
+#: src/components/sidebar/sessionCard.ts
+msgid "空闲"
+msgstr "空閒"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "空闲时压缩"
 msgstr "閒置時壓縮"
@@ -7978,6 +7984,18 @@ msgstr "第一則訊息沒有可還原的父鏈，無法修改"
 #: src/components/settings/AboutSection.tsx
 msgid "第三方组件"
 msgstr "第三方元件"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理"
+msgstr "等你處理"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理 · 另有 {backgroundTasks} 个后台任务"
+msgstr "等你處理 · 另有 {backgroundTasks} 個背景任務"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理 · 等待 {backgroundTasks} 个后台任务"
+msgstr "等你處理 · 等待 {backgroundTasks} 個背景任務"
 
 #: src/components/RightSidebar/SideChatTab.tsx
 msgid "等同 Claude Code 的"
@@ -8941,6 +8959,7 @@ msgstr "執行"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/ActivityRow.tsx
+#: src/components/sidebar/sessionCard.ts
 #: src/utils/status.ts
 msgid "运行中"
 msgstr "執行中"
@@ -8948,6 +8967,14 @@ msgstr "執行中"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "运行中 ·"
 msgstr "執行中 ·"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "运行中 · 另有 {backgroundTasks} 个后台任务"
+msgstr "執行中 · 另有 {backgroundTasks} 個背景任務"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "运行中 · 等待 {backgroundTasks} 个后台任务"
+msgstr "執行中 · 等待 {backgroundTasks} 個背景任務"
 
 #: src/App.tsx
 msgid "运行中的会话需要先停止，请再确认一次"

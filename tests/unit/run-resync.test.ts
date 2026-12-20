@@ -538,8 +538,8 @@ test('run-resync reducer atomically replaces items and state while keeping local
   assert.equal(done.error, 'failed');
   assert.equal(done.errorCode, 'run_resource_limit');
   assert.equal(done.errorDetail, 'spool_limit');
-  assert.equal(done.tasks[0]?.status, 'stopped');
-  assert.equal(done.backgroundTasks, 0);
+  assert.equal(done.tasks[0]?.status, 'running');
+  assert.equal(done.backgroundTasks, 1);
   assert.equal(done.local, true);
 });
 

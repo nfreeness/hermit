@@ -266,7 +266,7 @@ msgid "{0} 个项目"
 msgstr "{0, plural, one {# project} other {# projects}}"
 
 #. placeholder {0}: Math.floor(hours / 24)
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{0} 天前"
 msgstr "{0, plural, one {# day ago} other {# days ago}}"
 
@@ -433,7 +433,7 @@ msgstr "{first}, {rest}"
 msgid "{first}并{0}"
 msgstr "{first} and {0}"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{hours} 小时前"
 msgstr "{hours, plural, one {# hour ago} other {# hours ago}}"
 
@@ -445,7 +445,7 @@ msgstr "{label} · {detail}"
 msgid "{label}（像素）"
 msgstr "{label} (px)"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "{minutes} 分钟前"
 msgstr "{minutes, plural, one {# minute ago} other {# minutes ago}}"
 
@@ -2799,7 +2799,7 @@ msgstr "Switch project"
 msgid "列"
 msgstr "Column"
 
-#: src/components/remote/device-format.ts
+#: src/utils/time.ts
 msgid "刚刚"
 msgstr "Just now"
 
@@ -3379,6 +3379,7 @@ msgstr "Merge into project…"
 msgid "合并只改变项目归类与费用统计，不改变会话的运行目录。合并后可在“设置 → 通用”取消。"
 msgstr "Merging only changes project grouping and cost totals; it does not change where conversations run. Undo it in Settings → General."
 
+#: src/App.tsx
 #: src/components/MergeProjectDialog.tsx
 msgid "合并失败"
 msgstr "Merge failed"
@@ -6536,6 +6537,7 @@ msgid "未设置时由账号决定；点击会显式开启，写入当前范围�
 msgstr "When unset, the account decides; clicking turns it on explicitly and writes it to the current scope."
 
 #: src/components/Sidebar.tsx
+#: src/components/sidebar/sessionCard.ts
 msgid "未读"
 msgstr "Unread"
 
@@ -7928,6 +7930,10 @@ msgstr "Later"
 msgid "空的请求体"
 msgstr "The request body is empty"
 
+#: src/components/sidebar/sessionCard.ts
+msgid "空闲"
+msgstr "Idle"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "空闲时压缩"
 msgstr "Compact when idle"
@@ -7978,6 +7984,18 @@ msgstr "The first message has no parent chain to restore, so it can't be edited"
 #: src/components/settings/AboutSection.tsx
 msgid "第三方组件"
 msgstr "Third-party components"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理"
+msgstr "Needs your input"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理 · 另有 {backgroundTasks} 个后台任务"
+msgstr "Needs your input · {backgroundTasks, plural, one {# more background task} other {# more background tasks}}"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "等你处理 · 等待 {backgroundTasks} 个后台任务"
+msgstr "Needs your input · waiting on {backgroundTasks, plural, one {# background task} other {# background tasks}}"
 
 #: src/components/RightSidebar/SideChatTab.tsx
 msgid "等同 Claude Code 的"
@@ -8941,6 +8959,7 @@ msgstr "Run"
 
 #: src/components/message/blocks.tsx
 #: src/components/process/ActivityRow.tsx
+#: src/components/sidebar/sessionCard.ts
 #: src/utils/status.ts
 msgid "运行中"
 msgstr "Running"
@@ -8948,6 +8967,14 @@ msgstr "Running"
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "运行中 ·"
 msgstr "Running ·"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "运行中 · 另有 {backgroundTasks} 个后台任务"
+msgstr "Running · {backgroundTasks, plural, one {# more background task} other {# more background tasks}}"
+
+#: src/components/sidebar/sessionCard.ts
+msgid "运行中 · 等待 {backgroundTasks} 个后台任务"
+msgstr "Running · waiting on {backgroundTasks, plural, one {# background task} other {# background tasks}}"
 
 #: src/App.tsx
 msgid "运行中的会话需要先停止，请再确认一次"

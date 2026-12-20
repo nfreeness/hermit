@@ -50,6 +50,9 @@ import { Kbd } from './ui/Kbd';
 import { useHeldModifier, useShortcutLabel } from '../shortcuts/useShortcut';
 import type { ShortcutModifierKey } from '../shortcuts/hints';
 import { ScrollingText } from './sidebar/ScrollingText';
+import { SessionHoverCard } from './sidebar/SessionHoverCard';
+import { sessionCardStatus } from './sidebar/sessionCard';
+import { HoverCard } from './ui/HoverCard';
 import {
   buildSidebarSections,
   orderSidebarBlocks,
@@ -66,7 +69,13 @@ import { useOverlayBack } from '../utils/overlayBack';
 import { writeSessionDrag } from '../utils/sessionDrag';
 import { formatSessionListTime } from '../utils/time';
 import { activityLabel as sessionActivityText } from '../utils/tools';
-import { useSessionEntity, useSessionRunActivity, useSessionStructureVersion } from '../state/clientStoreHooks';
+import {
+  useSessionEntity,
+  useSessionRunActivity,
+  useSessionRunSignal,
+  useSessionStructureVersion,
+} from '../state/clientStoreHooks';
+import type { SessionRunSignal } from '../state/clientStoreHooks';
 import { useClientStores } from '../state/clientStoreContext';
 import { browserLocalStorage, browserSessionStorage, writeJson } from '../state/viewStorage';
 import { t } from '@lingui/core/macro';
@@ -369,12 +378,14 @@ function SidebarRowHost({
     session: SessionSummary,
     options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer },
     runActivity?: string | null,
+    runSignal?: SessionRunSignal,
   ) => ReactNode;
 }) {
   const live = useSessionEntity(session.id) ?? session;
   const rawActivity = useSessionRunActivity(session.id);
   const runActivity = useDwelledActivityValue(rawActivity);
-  return <>{render(live, options, runActivity)}</>;
+  const runSignal = useSessionRunSignal(session.id);
+  return <>{render(live, options, runActivity, runSignal)}</>;
 }
 
 export function Sidebar({
@@ -1466,6 +1477,7 @@ export function Sidebar({
     session: SessionSummary,
     options?: { pinned?: boolean; activity?: boolean; container?: SessionContainer },
     rowActivity?: string | null,
+    rowSignal?: SessionRunSignal,
   ) => {
     const running = runningSessionIds.has(session.id) || session.running === true;
     const sessionPending = (pendingSessionOps?.get(session.id)?.size ?? 0) > 0;
@@ -1508,12 +1520,11 @@ export function Sidebar({
     // The server leaves the title empty when a transcript has no user text;
     // the placeholder is interface copy, so it follows the current language.
     const title = session.title || t`未命名会话`;
-    // The activity view is the only place a row has no project group above it,
-    // so it carries the project name itself. The server already dropped
-    // sessions whose project is unknown; the path basename is defensive.
-    const projectName = activity
-      ? (projectNames.get(session.projectPath)?.name ?? session.projectPath.split(/[\\/]/).filter(Boolean).pop() ?? '')
-      : '';
+    // The activity view shows the project as a trailing label and the hover
+    // card names it on every row, always without the path. The server already
+    // dropped sessions whose project is unknown; the basename is defensive.
+    const projectName =
+      projectNames.get(session.projectPath)?.name ?? session.projectPath.split(/[\\/]/).filter(Boolean).pop() ?? '';
 
     const timeLabel = formatSessionListTime(session.updatedAt);
     // A transcript preview can contain line breaks from multi-block replies;
@@ -1578,6 +1589,21 @@ export function Sidebar({
           <span className="session-project">{projectName}</span>
         </Tip>
       ) : null;
+    const cardContent = (
+      <SessionHoverCard
+        title={title}
+        projectName={projectName}
+        updatedAt={session.updatedAt}
+        status={sessionCardStatus({
+          waiting: pending > 0 || externalWaiting,
+          running,
+          queued: queued > 0,
+          unread: unreadSessionIds.has(session.id),
+          activeTurn: rowSignal?.activeTurn ?? false,
+          backgroundTasks: rowSignal?.backgroundTasks ?? 0,
+        })}
+      />
+    );
     const renameField = (
       <input
         ref={renameRef}
@@ -1639,6 +1665,72 @@ export function Sidebar({
       );
     }
 
+    const sessionButton = (
+      <button
+        className={`session-row ${active ? 'active' : ''}`}
+        data-session-id={session.id}
+        aria-busy={sessionPending || undefined}
+        draggable={draggable}
+        onDragStart={
+          draggable
+            ? (event) => {
+                if (pinned) beginPinnedDrag(event, session);
+                else if (container) beginSessionDrag(event, session, container);
+                else if (activity) beginReferenceDrag(event, session);
+              }
+            : undefined
+        }
+        onDragEnd={
+          draggable
+            ? () => {
+                finishSessionDrag(false);
+              }
+            : undefined
+        }
+        onClick={() => {
+          onSelectSession(session);
+          onClose();
+        }}
+        onDoubleClick={page ? undefined : () => beginRename(session)}
+        onPointerDown={(event) => startLongPress(event, session)}
+        onPointerMove={moveLongPress}
+        onPointerUp={cancelLongPress}
+        onPointerCancel={cancelLongPress}
+        onPointerLeave={cancelLongPress}
+      >
+        {page ? (
+          <>
+            {/* The phone row is a two-line grid with one icon column: the
+                runtime mark on the title line, the draft mark on the preview
+                line. Both lines then start at the same left edge. */}
+            <span className="session-mark session-mark-engine">{engineMark}</span>
+            <span className="session-main">
+              <span className="session-title">{titleText}</span>
+              <time className="session-time" dateTime={session.updatedAt}>
+                {timeLabel}
+              </time>
+            </span>
+            {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
+            <span className="session-sub">
+              <span className="session-preview">{subText}</span>
+              {statusSlot}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="session-title">{titleSlot}</span>
+            {projectLabel}
+            {statusSlot}
+            {shortcut ? (
+              <span className="session-shortcut" aria-hidden="true">
+                <Kbd>{shortcut}</Kbd>
+              </span>
+            ) : null}
+          </>
+        )}
+      </button>
+    );
+
     return (
       <div
         key={session.id}
@@ -1683,69 +1775,13 @@ export function Sidebar({
             }
           : {})}
       >
-        <button
-          className={`session-row ${active ? 'active' : ''}`}
-          data-session-id={session.id}
-          aria-busy={sessionPending || undefined}
-          draggable={draggable}
-          onDragStart={
-            draggable
-              ? (event) => {
-                  if (pinned) beginPinnedDrag(event, session);
-                  else if (container) beginSessionDrag(event, session, container);
-                  else if (activity) beginReferenceDrag(event, session);
-                }
-              : undefined
-          }
-          onDragEnd={
-            draggable
-              ? () => {
-                  finishSessionDrag(false);
-                }
-              : undefined
-          }
-          onClick={() => {
-            onSelectSession(session);
-            onClose();
-          }}
-          onDoubleClick={page ? undefined : () => beginRename(session)}
-          onPointerDown={(event) => startLongPress(event, session)}
-          onPointerMove={moveLongPress}
-          onPointerUp={cancelLongPress}
-          onPointerCancel={cancelLongPress}
-          onPointerLeave={cancelLongPress}
-        >
-          {page ? (
-            <>
-              {/* The phone row is a two-line grid with one icon column: the
-                  runtime mark on the title line, the draft mark on the preview
-                  line. Both lines then start at the same left edge. */}
-              <span className="session-mark session-mark-engine">{engineMark}</span>
-              <span className="session-main">
-                <span className="session-title">{titleText}</span>
-                <time className="session-time" dateTime={session.updatedAt}>
-                  {timeLabel}
-                </time>
-              </span>
-              {draftMark && <span className="session-mark session-mark-draft">{draftMark}</span>}
-              <span className="session-sub">
-                <span className="session-preview">{subText}</span>
-                {statusSlot}
-              </span>
-            </>
-          ) : (
-            <>
-              <span className="session-title">{titleSlot}</span>
-              {projectLabel}
-              {statusSlot}
-              {shortcut ? (
-                <span className="session-shortcut" aria-hidden="true">
-                  <Kbd>{shortcut}</Kbd>
-                </span>
-              ) : null}
-            </>
-          )}
-        </button>
+        {page ? (
+          sessionButton
+        ) : (
+          <HoverCard className="session-card-shell" content={cardContent}>
+            {sessionButton}
+          </HoverCard>
+        )}
         {sessionPending && <span className="session-op-dot" aria-hidden="true" />}
         {!page && (
           <div className="session-actions">

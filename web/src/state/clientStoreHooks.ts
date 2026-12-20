@@ -113,6 +113,33 @@ export function useSessionRunActivity(sessionId: string | null): string | null {
   return useRunActivity(runId ?? null);
 }
 
+export interface SessionRunSignal {
+  /** A turn is being worked on (the run has not paused or ended). */
+  activeTurn: boolean;
+  /**
+   * Live background tasks the runtime still owns for this session's run. An
+   * ended run may keep them when its runtime leaves background work open.
+   */
+  backgroundTasks: number;
+}
+
+const NO_RUN_SIGNAL: SessionRunSignal = Object.freeze({ activeTurn: false, backgroundTasks: 0 });
+
+/**
+ * Per-row run signal for the list's hover card: whether a turn is active and
+ * how many background tasks are live. Subscribes to the run's metadata only,
+ * so streamed tokens do not re-render the row for this.
+ */
+export function useSessionRunSignal(sessionId: string | null): SessionRunSignal {
+  const runId = useRunIdForSession(sessionId);
+  const meta = useRunMeta(runId ?? null);
+  if (!meta) return NO_RUN_SIGNAL;
+  const backgroundTasks = meta.backgroundTasks ?? 0;
+  const activeTurn = !meta.ended && !meta.paused;
+  if (!activeTurn && backgroundTasks === 0) return NO_RUN_SIGNAL;
+  return { activeTurn, backgroundTasks };
+}
+
 /** One merged view row resolved to its current Item (per-row subscription). */
 export function useViewRowItem(row: ViewRow | null, questionTools: ReadonlySet<string>): Item | undefined {
   const { transcript, runs } = useClientStores();

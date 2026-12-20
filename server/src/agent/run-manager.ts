@@ -4158,8 +4158,12 @@ export class RunManager {
   private snapshotBaseOf(entry: RunEntry): Omit<RunSnapshot, 'events' | 'seedItems' | 'truncated'> {
     const rawTasks = entry.tasks ?? [];
     const endedAt = entry.endedAt;
+    // A runtime may keep background work alive after the turn ends (the run
+    // stays only as its inventory keeper). Those tasks are still live and
+    // must reach a reconnecting window; settle only when the handle no longer
+    // owns anything.
     const tasks =
-      endedAt && rawTasks.some((task) => task.status === 'running')
+      endedAt && this.liveTaskCount(entry) === 0 && rawTasks.some((task) => task.status === 'running')
         ? rawTasks.map((task) =>
             task.status === 'running'
               ? { ...task, status: 'stopped' as const, endedAt: task.endedAt ?? endedAt }

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
+import type { BackgroundTaskInfo } from '@hermit/protocol';
 
 /**
  * A hard abort must not release the thread's turn slot while the runtime turn
@@ -42,6 +43,9 @@ class FakeConnection {
   closed = false;
   /** Simulate a turn/start whose answer never arrived (a timeout). */
   startError: Error | null = null;
+  /** Background terminals the runtime still owns after the turn. */
+  liveTasks: BackgroundTaskInfo[] = [];
+  pollingStarts = 0;
 
   async ensure(): Promise<void> {}
   claimThread(_threadId: string, sink: Sink): boolean {
@@ -69,13 +73,15 @@ class FakeConnection {
     this.claimed = false;
     this.endTurns += 1;
   }
-  tasks(): [] {
-    return [];
+  tasks(): BackgroundTaskInfo[] {
+    return this.liveTasks;
   }
   runningTaskCount(): number {
-    return 0;
+    return this.liveTasks.filter((task) => task.status === 'running').length;
   }
-  startTaskPolling(): void {}
+  startTaskPolling(): void {
+    this.pollingStarts += 1;
+  }
   stopTaskPolling(): void {}
   refreshTasks(): Promise<unknown> {
     return Promise.resolve([]);
@@ -107,6 +113,7 @@ interface RunEvent {
   type: string;
   aborted?: boolean;
   durationMs?: number;
+  tasks?: BackgroundTaskInfo[];
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -157,6 +164,56 @@ test('a hard abort waits for the runtime turn before releasing the slot', async 
   assert.equal(fake.endTurns, 1);
   assert.equal(fake.claimed, false);
   assert.equal(fake.closed, false);
+});
+
+test('a completed turn republishes live background terminals after turn_end', async () => {
+  fake = new FakeConnection();
+  fake.liveTasks = [
+    {
+      taskId: 'term-1',
+      taskType: 'local_bash',
+      description: 'sleep 100',
+      command: 'sleep 100',
+      status: 'running',
+      startedAt: '2026-01-01T00:00:00.000Z',
+    },
+  ];
+  const events: RunEvent[] = [];
+  startCodexRun({
+    runId: 'run-bg-tasks',
+    sessionId: 'thread-1',
+    backend: 'codex',
+    cwd: stateDir,
+    text: 'start a background terminal',
+    prompt: { kind: 'none' },
+    turnUuid: 'turn-uuid',
+    permissionMode: 'acceptEdits',
+    images: [],
+    emit: (message) => events.push(message as RunEvent),
+    onSession: () => {},
+    onProcessExit: () => {},
+    onSessionTitle: () => {},
+    onCapabilities: () => {},
+    onContext: () => {},
+    onGoal: () => {},
+  });
+  await fake.turnStarted.promise;
+  await sleep(10);
+
+  fake.sink?.onNotification?.('turn/completed', {
+    threadId: 'thread-1',
+    turn: { id: 'turn-1', status: 'completed' },
+  });
+  await sleep(50);
+
+  const types = events.map((event) => event.type);
+  const turnEnd = types.indexOf('turn_end');
+  const tasks = types.lastIndexOf('background_tasks');
+  assert.ok(turnEnd >= 0);
+  assert.ok(tasks > turnEnd, 'live tasks follow turn_end so the list never dips to idle');
+  assert.deepEqual(events[tasks]?.tasks, fake.liveTasks);
+  assert.ok(fake.pollingStarts >= 1);
+  assert.equal(fake.unsubscribed, 0);
 });
 
 test('an unconfirmed turn/start rebuilds the connection instead of freeing the slot', async () => {

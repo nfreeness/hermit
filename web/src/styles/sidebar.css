@@ -1219,6 +1219,83 @@ img.brand-mark {
   box-shadow: inset 0 0 0 1.5px var(--warning);
 }
 
+/* Session hover card content: full title, project name only, relative time and
+   the status line. The row stays one line; this card carries the detail. */
+.session-card-shell {
+  width: 244px;
+}
+
+.session-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.session-card-title {
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: var(--sidebar-text-line);
+  overflow-wrap: anywhere;
+}
+
+.session-card-project {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.session-card-project svg {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+}
+
+.session-card-time {
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.session-card-status {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: var(--text-sm);
+  line-height: var(--sidebar-text-line);
+  color: var(--text-tertiary);
+}
+
+.session-card-status.running {
+  color: var(--text-secondary);
+}
+
+.session-card-dot {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  margin-top: calc((var(--sidebar-text-line) - 6px) / 2);
+  border-radius: var(--radius-circle);
+  background: var(--text-tertiary);
+}
+
+.session-card-dot.running {
+  background: var(--status-running);
+}
+
+.session-card-dot.unread {
+  background: var(--focus-ring);
+}
+
+.session-card-dot.waiting {
+  width: 7px;
+  height: 7px;
+  margin-top: calc((var(--sidebar-text-line) - 7px) / 2);
+  background: none;
+  box-shadow: inset 0 0 0 1.5px var(--warning);
+}
+
 /* The footer's own label is left-aligned; its badge rides the right edge. */
 .session-show-all .session-unread,
 .session-show-all .session-waiting {

@@ -277,6 +277,29 @@ test('a snapshot carries a goal the manager knows and omits one it never learned
   assert.equal(manager.snapshots()[0]!.goal, null);
 });
 
+test('a snapshot keeps live tasks of an ended run while the runtime still owns them', () => {
+  const { manager, entry } = seededRun();
+  const task = {
+    taskId: 'term-1',
+    taskType: 'local_bash' as const,
+    description: 'sleep 100',
+    command: 'sleep 100',
+    status: 'running' as const,
+    startedAt: new Date().toISOString(),
+  };
+  const ended = entry as { status?: string; tasks?: unknown[]; endedAt?: string };
+  ended.status = 'idle';
+  ended.tasks = [task];
+  ended.endedAt = new Date().toISOString();
+  const liveCount = entry.handle.tasks!.liveCount;
+  entry.handle.tasks!.liveCount = () => 1;
+  assert.equal(manager.snapshots()[0]?.tasks?.[0]?.status, 'running');
+  // Once the runtime lets go, a leftover running record is settled.
+  entry.handle.tasks!.liveCount = () => 0;
+  assert.equal(manager.snapshots()[0]?.tasks?.[0]?.status, 'stopped');
+  entry.handle.tasks!.liveCount = liveCount;
+});
+
 test('a run paused on background work owns its session but is not working', () => {
   const { manager } = seededRun();
   const entry = (manager as unknown as { runs: Map<string, { paused: boolean }> }).runs.get('run-1')!;

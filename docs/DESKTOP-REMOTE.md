@@ -114,7 +114,7 @@ Claude Code 的后台任务（代理、后台 shell、监视）在回合结束�
 
 - **协议**：`background_tasks` 是 level 信号，每次携带这个 run 见过的完整任务快照，条目带 `status`（`running`/`completed`/`failed`/`stopped`）、`toolUseId`、`runId` 和结束摘要；终态任务留在快照里，空数组只表示这个会话没有任务。`turn_pause` 表示回合结束但 run 继续等待，`backgroundTasks` 只算运行中的非 ambient 任务，run 快照带 `paused`。
 - **外部会话**：没有 SDK 事件流时，服务端从 transcript 的工具结果和 `<task-notification>` 重建同一份快照；回合进行中完成的任务，通知会被 CLI 折叠成 queued command，这个形态同样结算（同一通知重复到达时保留第一次的结束时间）；会话进程已结束但记录仍写 `running` 时，读取层在响应副本里收敛为 `stopped`，不改写 parser 缓存。
-- **暂停 ≠ 工作中**：与 CLI 一致，回合结束后 prompt 就空闲了。界面按空闲处理：输入框正常发送（消息以 steer 进入同一个进程，后台任务不受影响），侧栏不转圈，会话列表 `running=false`；只有右栏「后台任务」和标题栏的运行中胶囊（手机是辅助侧栏按钮角标）表示还有进程活着。暂停中不显示停止按钮，避免一次点击把后台任务全部杀掉。
+- **暂停 ≠ 工作中**：与 CLI 一致，回合结束后 prompt 就空闲了。输入框正常发送（消息以 steer 进入同一个进程，后台任务不受影响），暂停中不显示停止按钮，避免一次点击把后台任务全部杀掉。服务端 `SessionSummary.running` 仍为 `false`（协议语义不变），但客户端会话列表用一个运行信号（`runRunningInList`）显示「有工作在进行」：回合进行中，或 run 仍有运行中的后台任务——包括 Claude 暂停等待唤醒的 run，以及 Codex 回合结束后仍由已结束 run 作为清册保管者持有的后台终端。此时该行显示转圈、归入最近活动视图的「正在运行」、收起项目头的文件夹呼吸；暂停且已无活任务（只等 CLI 唤醒回合）或已结束且无活任务仍按空闲显示。重连与快照同样以服务端任务清单为准：`status: 'idle'` 不再把仍在运行的任务结算为停止，`turn_end` 之后的 `background_tasks` 也会保留下来。桌面悬停会话行延时弹出信息卡，显示完整标题、项目名（不含路径）、相对时间与状态（`运行中 · 等待 N 个后台任务` / `运行中 · 另有 N 个后台任务` / `等你处理` / `未读` / `空闲`）；手机不弹卡片，第二行仍显示「等待后台任务」。右栏「后台任务」和标题栏的运行中胶囊（手机是辅助侧栏按钮角标）继续表示还有进程活着。
 - **唤醒**：后台任务自然结束（`completed` / `failed`）会唤醒 CLI 生成一个回合；后台命令到时限被 CLI 终止（`task_updated` 的 `patch.status=killed`，随后结算的通知仍报 `stopped`）同样会开唤醒回合，但面板停止、模型自己的 `TaskStop` 与 resume 重放的 `worker_restart` 不算，中断也不排除之后 CLI 自己的终止。Monitor 到期虽然由 CLI 结算成 `stopped`，它仍会为到期开一个回合，所以按通知的 `tool_use_id` 对应到 `Monitor` 调用后也算唤醒义务（`tool_use_id` 缺失时按 tracker 记下的任务类型回退；面板停止、模型自己的 `TaskStop` 与 resume 重放的 `worker_restart` 不算；中断只切当前回合，不影响之后的到期回合）。其余 `stopped`（用户停任务或整轮中断导致的停止）不产生唤醒回合。监视事件本身直接以回合进入消息流，不靠任务结算。SDK 默认把这类回合走子代理文本通道，必须开 `forwardSubagentText: true` 才会进入消息流；真正的子代理流量仍带 `parent_tool_use_id`，被过滤掉，不会混进主对话。唤醒回合开始前 CLI 可能先做饭前工作（大会话自动压缩实测 43s–205s）且不出任何消息帧，run 在第一个真实帧到达前保持暂停、进程不退出；会话列表此时显示「继续处理中」。
 - **停止语义**：UI 的停止只 `interrupt` 当前回合（声明 `perTaskStopAffordance: true`，后台任务存活）；排队消息替换、删除会话、关机才走硬 abort。逐任务停止走 `stop_task`；暂停中的 run 在最后一个任务被停掉后约 3s 收尾，回合仍在进行时则等回合结束自然收尾。
 - **计时器**：中断后 5s 看门狗（CLI 没响应才硬停）；最后一个任务自然结束（`completed` / `failed`）、被 CLI 终止（`task_updated.patch.status=killed`）或 Monitor 到期后欠一次唤醒回合，run 保持打开直到该回合开始，15 分钟无进展才兜底释放，释放时若没有更早的失败，`turn_end` 以 `wake_timeout` 报告唤醒回合没有来；最后一个任务以其他 `stopped` 结束（用户逐项停止，或整轮中断把任务结算掉）不产生唤醒回合，用 3s 静默收尾。
@@ -129,7 +129,7 @@ Claude Code 的后台任务（代理、后台 shell、监视）在回合结束�
 Codex 的后台任务是 app-server 的线程级终端，复用同一份「后台任务」面板与 `background_tasks` 契约，但来源和执行语义不同：
 
 - **清册**：运行时不发任务变更通知，驱动侧每 2 秒读 `thread/backgroundTerminals/list`（`processId` 作 task id、`itemId` 作 `toolUseId`、命令作标签），把离开列表的终端结算为 `completed`；停止走 `thread/backgroundTerminals/terminate`，确认成功标 `stopped`。线程终端没有可读的命令输出，输出入口如实返回不可用。`process/*` 是连接级独立进程，与线程终端不互通，Hermit 不启动这类进程，因此不接入。
-- **回合结束**：仍关闭本轮 app-server，进程退出会带走它派生的终端；关闭前做最后一次清册读取，把仍在跑的终端结算为 `stopped`，所以不存在暂停 run 与唤醒回合。
+- **回合结束**：`turn/completed` 结束回合（run 标为 ended 且 `paused: false`，没有唤醒回合）；仍有运行中的终端时，连接继续作为清册保管者轮询 `thread/backgroundTerminals/list`，直到最后一个终端结算后才进入空闲回收。`turn_end` 会清掉客户端的后台任务数，驱动随即在 `turn_end` 之后重发当前 `background_tasks`，列表和悬停卡据此继续显示「运行中 · 等待 N 个后台任务」；重连快照保留仍在运行的终端，不因 run 已结束而结算。
 - **重连清册**：服务端把每个会话最近一次清册写到应用状态目录的 `task-inventory/<sessionId>.json`（不进 transcript），重启后 `GET /api/sessions/:id/tasks` 返回上次清单。有活的 run 时先问运行时；问不到时 `running` 记录标为 `unknown`，会话详情带 `tasksStale`，面板注明「可能已结束，以运行时为准」。新 run 开始时，上一份清册里仍在 running 的记录结算为 `stopped`。
 
 ## 相关环境变量

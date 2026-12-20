@@ -238,7 +238,7 @@ test('run-snapshot applies authoritative live state from the server', () => {
   assert.equal(run?.aborted, true);
 });
 
-test('an idle snapshot settles running tasks even when it carries tasks', () => {
+test('an idle snapshot keeps live background tasks the runtime still owns', () => {
   let state = liveRunState();
   state = runsReducer(state, {
     type: 'run-snapshot',
@@ -254,9 +254,8 @@ test('an idle snapshot settles running tasks even when it carries tasks', () => 
   });
   const run = state.runs['run-live'];
   assert.equal(run?.ended, true);
-  assert.equal(run?.tasks[0]?.status, 'stopped');
-  assert.equal(run?.tasks[0]?.endedAt !== null && run?.tasks[0]?.endedAt !== undefined, true);
-  assert.equal(run?.backgroundTasks, 0);
+  assert.equal(run?.tasks[0]?.status, 'running');
+  assert.equal(run?.backgroundTasks, 1);
 });
 
 test('hello keeps local for edit restore but clears background streaming ownership', () => {

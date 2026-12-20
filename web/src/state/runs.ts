@@ -604,11 +604,11 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
     ...(snapshot.turnActiveMs !== undefined ? { turnActiveMs: snapshot.turnActiveMs } : {}),
   };
   // State kept outside the bounded event log wins over a replay that may have
-  // lost its origin, but an idle run can never still be running tasks.
-  if (snapshot.tasks !== undefined || snapshot.status === 'idle') {
-    const tasks = snapshot.tasks ?? run.tasks;
-    const resolved = snapshot.status === 'idle' ? settleRunningTasks(tasks, serverNowIso()) : tasks;
-    run = { ...run, tasks: resolved, backgroundTasks: runningTaskCount(resolved) };
+  // lost its origin. The task list is authoritative even when the turn is
+  // over: a runtime may keep background terminals alive after `turn_end` with
+  // the ended run as their inventory keeper.
+  if (snapshot.tasks !== undefined) {
+    run = { ...run, tasks: snapshot.tasks, backgroundTasks: runningTaskCount(snapshot.tasks) };
   }
   if (snapshot.permissions !== undefined) run = { ...run, permissions: snapshot.permissions };
   if (snapshot.questions !== undefined) run = { ...run, questions: snapshot.questions };
@@ -662,14 +662,15 @@ function mergeSnapshotItems(existing: Item[], replayed: Item[]): Item[] {
  * keep the live state we already have instead of letting the replay erase it.
  */
 function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSnapshot): RunView {
-  const keptTasks = snapshot.status === 'idle' ? settleRunningTasks(existing.tasks, serverNowIso()) : existing.tasks;
   return {
     ...existing,
     ...replayed,
     items: mergeSnapshotItems(existing.items, replayed.items),
     ...(existing.local ? { local: true } : {}),
     ...(existing.streaming ? { streaming: true } : {}),
-    ...(snapshot.tasks === undefined ? { tasks: keptTasks, backgroundTasks: runningTaskCount(keptTasks) } : {}),
+    ...(snapshot.tasks === undefined
+      ? { tasks: existing.tasks, backgroundTasks: runningTaskCount(existing.tasks) }
+      : {}),
     ...(snapshot.permissions === undefined ? { permissions: existing.permissions } : {}),
     ...(snapshot.questions === undefined ? { questions: existing.questions } : {}),
     ...(snapshot.approvals === undefined ? { approvals: existing.approvals } : {}),
@@ -723,8 +724,10 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(existing?.local ? { local: true } : {}),
     ...(existing?.streaming ? { streaming: true } : {}),
   });
-  const tasks =
-    snapshot.status === 'idle' ? settleRunningTasks(snapshot.tasks ?? [], serverNowIso()) : (snapshot.tasks ?? []);
+  // An ended run may still own live background tasks (the runtime keeps its
+  // terminals open while the run only inventories them); the snapshot's list
+  // already reflects what the runtime owns.
+  const tasks = snapshot.tasks ?? [];
   const turnStartedAt = snapshot.turnStartedAt ? Date.parse(snapshot.turnStartedAt) : undefined;
   return {
     ...base,
@@ -1317,6 +1320,18 @@ export function runForSession(state: RunsMetaLike, sessionId: string | null): Ru
 export function activeRunForSession(state: RunsMetaLike, sessionId: string | null): RunMetaView | null {
   const run = runForSession(state, sessionId);
   return run && !run.ended ? run : null;
+}
+
+/**
+ * Whether the session list shows this run as running. The list keeps one
+ * running signal: live background tasks the runtime still owns, or a turn
+ * being worked on. A run paused with no live task is only waiting for the CLI
+ * to wake it and stays idle in the list. A runtime may end the turn while its
+ * background terminals keep running (the ended run only inventories them), so
+ * live tasks count even when the run has ended.
+ */
+export function runRunningInList(run: Pick<RunView, 'ended' | 'paused' | 'backgroundTasks'>): boolean {
+  return (run.backgroundTasks ?? 0) > 0 || (!run.ended && !run.paused);
 }
 
 /**
