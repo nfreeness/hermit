@@ -13,6 +13,8 @@ import {
 import {
   DEFAULT_DISPLAY,
   DEFAULT_NOTIFICATIONS,
+  SIDEBAR_BLOCK_PINNED,
+  SIDEBAR_BLOCK_PROJECTS,
   applyShortcutPatch,
   mergeProjectOrder,
   mergeSectionOrder,
@@ -54,6 +56,12 @@ import {
 } from '@hermit/protocol';
 import { api, ApiError, clientId, onConfigRecoveryRequired } from './api';
 import { resolveDraftBackend, resolveDraftSelection } from './utils/draft-selection';
+import {
+  deleteSidebarSectionOptimistic,
+  insertSidebarSectionOptimistic,
+  renameSidebarSectionOptimistic,
+  setSessionSortModeOptimistic,
+} from './utils/sidebarOptimistic';
 import { isDevBuild } from './env';
 import {
   setDisplay as persistDisplay,
@@ -1678,7 +1686,9 @@ export default function App() {
    */
   const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
   const detailGoalRef = useRef<DetailGoalPolicy | null>(null);
-  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef, detailGoalRef);
+  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef, detailGoalRef, undefined, (message) =>
+    setToast(message),
+  );
   const {
     projects,
     sessions,
@@ -1713,10 +1723,13 @@ export default function App() {
     applyServerActivity,
     applyServerControl,
     removeSessionLocal,
+    overrideProjectName,
+    commitProjectName,
     applyServerPreferences,
-    applyOptimisticPreferences,
-    beginSidebarOp,
-    endSidebarOp,
+    beginPreferenceWrite,
+    settlePreferenceWrite,
+    endPreferenceWrite,
+    runPreferenceWrite,
     clearMissing,
     setUnauthorized,
   } = sessionsData;
@@ -2583,12 +2596,16 @@ export default function App() {
     // mode, so this never leaks into one of them. Plan mode is a chat mode and
     // is deliberately not stored here.
     if (next.permissionMode !== undefined && merged.permissionMode !== permissionMode) {
+      // Passive ticket: a concurrent optimistic preference write stays protected,
+      // and this best-effort mirror never toasts, refetches or invalidates undo.
+      const ticket = beginPreferenceWrite();
       void api
         .savePreferences({ lastPermissionMode: merged.permissionMode })
-        .then((saved) => applyServerPreferences(saved))
+        .then((saved) => settlePreferenceWrite(ticket, saved))
         .catch(() => {
           /* remembering is best effort */
-        });
+        })
+        .finally(() => endPreferenceWrite(ticket));
     }
   };
 
@@ -2847,35 +2864,33 @@ export default function App() {
       setRecoveryBusy(true);
       setRecoveryError(null);
       try {
-        const saved = await api.recoverConfig(action, current.externalHash);
-        applyServerPreferences(saved, 'command');
+        const result = await runPreferenceWrite({
+          request: () => api.recoverConfig(action, current.externalHash),
+          failureMessage: null,
+          onFailure: (error) => {
+            const detail =
+              error instanceof ApiError &&
+              error.body?.code === 'config_backup_unavailable' &&
+              typeof error.body.backupDir === 'string'
+                ? `${error.message}${t`。请让备份目录可写后重试：`}${error.body.backupDir}`
+                : error instanceof Error
+                  ? error.message
+                  : t`处理配置恢复失败`;
+            setRecoveryError(detail);
+            setToast(detail);
+          },
+        });
+        if (!result.ok) return;
         setRecoveryDismissed(null);
         await refreshList();
         setToast(
           action === 'restore' ? t`已恢复上一份配置` : action === 'adopt' ? t`已保留外部修改` : t`已重置为空配置`,
         );
-      } catch (error) {
-        const detail =
-          error instanceof ApiError &&
-          error.body?.code === 'config_backup_unavailable' &&
-          typeof error.body.backupDir === 'string'
-            ? `${error.message}${t`。请让备份目录可写后重试：`}${error.body.backupDir}`
-            : error instanceof Error
-              ? error.message
-              : t`处理配置恢复失败`;
-        setRecoveryError(detail);
-        setToast(detail);
-        try {
-          const fresh = await api.preferences();
-          applyServerPreferences(fresh, 'refresh');
-        } catch {
-          // The original failure stays visible; the next broadcast refreshes.
-        }
       } finally {
         setRecoveryBusy(false);
       }
     },
-    [recoveryBusy, configRecovery, applyServerPreferences, refreshList, setToast],
+    [recoveryBusy, configRecovery, runPreferenceWrite, refreshList, setToast],
   );
 
   const recheckConfigRecovery = useCallback(async () => {
@@ -2974,35 +2989,42 @@ export default function App() {
   }, []);
   const unmergeProject = useCallback(
     (from: string) => {
-      void api
-        .unmergeProject(from)
-        .then((saved) => {
-          applyServerPreferences(saved);
-          void refreshList();
-          setToast(t`已取消项目合并`);
-        })
-        .catch((error: unknown) => {
-          setToast(error instanceof Error ? error.message : t`取消合并失败`);
-        });
+      void runPreferenceWrite({
+        request: () => api.unmergeProject(from),
+        failureMessage: (error) => (error instanceof Error ? error.message : t`取消合并失败`),
+      }).then((result) => {
+        if (!result.ok) return;
+        void refreshList();
+        setToast(t`已取消项目合并`);
+      });
     },
-    [applyServerPreferences, refreshList],
+    [runPreferenceWrite, refreshList, setToast],
+  );
+  const submitMergeProject = useCallback(
+    async (from: string, to: string): Promise<{ ok: boolean; error?: string }> => {
+      const result = await runPreferenceWrite({
+        request: () => api.mergeProject(from, to),
+        refreshSessionsOnFailure: true,
+        failureMessage: null,
+      });
+      if (result.ok) return { ok: true };
+      return {
+        ok: false,
+        error: result.error instanceof Error ? result.error.message : t`合并失败`,
+      };
+    },
+    [runPreferenceWrite],
   );
   const projectVisibility = preferences?.projectVisibility ?? 'manual';
   const saveProjectVisibility = useCallback(
     (value: ProjectVisibility) => {
-      const current = preferences;
-      // Optimistic: the sidebar re-reads its list from the server broadcast,
-      // which the preferences write triggers.
-      if (current) applyServerPreferences({ ...current, projectVisibility: value });
-      void api
-        .savePreferences({ projectVisibility: value })
-        .then((saved) => applyServerPreferences(saved))
-        .catch((error: unknown) => {
-          if (current) applyServerPreferences(current);
-          setToast(error instanceof Error ? error.message : t`保存项目显示设置失败`);
-        });
+      void runPreferenceWrite({
+        request: () => api.savePreferences({ projectVisibility: value }),
+        optimistic: (current) => (current ? { ...current, projectVisibility: value } : current),
+        failureMessage: (error) => (error instanceof Error ? error.message : t`保存项目显示设置失败`),
+      });
     },
-    [preferences, applyServerPreferences, setToast],
+    [runPreferenceWrite],
   );
   const projectOrder = preferences?.projectOrder ?? [];
   const pinnedOrder = preferences?.pinnedOrder ?? [];
@@ -3032,56 +3054,36 @@ export default function App() {
     async (
       command: SidebarCommand,
       optimistic?: (current: AccountPreferences | null) => AccountPreferences | null,
-    ): Promise<{ ok: boolean; seq: number }> => {
+    ): Promise<{ ok: boolean; seq: number; preferenceTicket: number }> => {
       sidebarEditSeqRef.current += 1;
       const seq = sidebarEditSeqRef.current;
       clearSidebarUndo();
-      beginSidebarOp();
-      if (optimistic) applyOptimisticPreferences(optimistic);
-      try {
-        const saved = await api.sidebarCommand(command);
-        // A newer edit already owns the local state; applying this snapshot
-        // would flash its optimistic change away until the newer response.
-        if (seq === sidebarEditSeqRef.current) applyServerPreferences(saved, 'command');
-        return { ok: true, seq };
-      } catch (error) {
-        // The optimistic step may have touched local session summaries (moves
-        // clear `pinnedAt`); the preferences snapshot alone cannot undo that.
-        const [fresh] = await Promise.all([api.preferences().catch(() => null), refreshList().catch(() => null)]);
-        if (fresh && seq === sidebarEditSeqRef.current) applyServerPreferences(fresh, 'command');
-        setToast(error instanceof Error ? error.message : t`保存侧栏设置失败`);
-        return { ok: false, seq };
-      } finally {
-        endSidebarOp();
-      }
+      const result = await runPreferenceWrite({
+        request: () => api.sidebarCommand(command),
+        ...(optimistic ? { optimistic } : {}),
+        refreshSessionsOnFailure: true,
+        failureMessage: (error) => (error instanceof Error ? error.message : t`保存侧栏设置失败`),
+      });
+      return { ok: result.ok, seq, preferenceTicket: result.seq };
     },
-    [
-      clearSidebarUndo,
-      applyOptimisticPreferences,
-      applyServerPreferences,
-      beginSidebarOp,
-      endSidebarOp,
-      refreshList,
-      setToast,
-    ],
+    [clearSidebarUndo, runPreferenceWrite],
   );
 
   const saveProjectOrder = useCallback(
     (order: string[]) => {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
-      const current = preferences;
       // The sidebar only renders visible projects. Writing its list verbatim
       // would drop the rank of a merged-away source, so merge the visible
       // order into the saved slots instead.
-      const saved = mergeProjectOrder(current?.projectOrder ?? [], order);
-      if (current) applyOptimisticPreferences((value) => (value ? { ...value, projectOrder: saved } : value));
-      void api
-        .savePreferences({ projectOrder: saved })
-        .then((savedPreferences) => applyServerPreferences(savedPreferences))
-        .catch((error: unknown) => setToast(error instanceof Error ? error.message : t`保存项目排序失败`));
+      const saved = mergeProjectOrder(preferences?.projectOrder ?? [], order);
+      void runPreferenceWrite({
+        request: () => api.savePreferences({ projectOrder: saved }),
+        optimistic: (current) => (current ? { ...current, projectOrder: saved } : current),
+        failureMessage: (error) => (error instanceof Error ? error.message : t`保存项目排序失败`),
+      });
     },
-    [clearSidebarUndo, preferences, applyOptimisticPreferences, applyServerPreferences, setToast],
+    [clearSidebarUndo, preferences, runPreferenceWrite],
   );
 
   const reorderProjectSessions = useCallback(
@@ -3144,7 +3146,9 @@ export default function App() {
 
   const saveSessionSortMode = useCallback(
     (mode: SessionSortMode) => {
-      void runSidebarCommand({ type: 'set-sort-mode', mode });
+      void runSidebarCommand({ type: 'set-sort-mode', mode }, (value) =>
+        value ? setSessionSortModeOptimistic(value, mode) : value,
+      );
     },
     [runSidebarCommand],
   );
@@ -3178,21 +3182,37 @@ export default function App() {
 
   const createSidebarSection = useCallback(
     (name: string) => {
-      void runSidebarCommand({ type: 'create-section', name });
+      const trimmed = name.trim();
+      const taken = new Set<string>([
+        SIDEBAR_BLOCK_PINNED,
+        SIDEBAR_BLOCK_PROJECTS,
+        ...(preferences?.sidebarSections?.map((section) => section.id) ?? []),
+        ...(preferences?.sidebarBlockOrder ?? []),
+      ]);
+      let id = uid();
+      while (taken.has(id)) id = uid();
+      void runSidebarCommand({ type: 'create-section', name: trimmed, id }, (value) =>
+        value ? insertSidebarSectionOptimistic(value, { id, name: trimmed }) : value,
+      );
     },
-    [runSidebarCommand],
+    [preferences, runSidebarCommand],
   );
 
   const renameSidebarSection = useCallback(
     (sectionId: string, name: string) => {
-      void runSidebarCommand({ type: 'rename-section', sectionId, name });
+      const trimmed = name.trim();
+      void runSidebarCommand({ type: 'rename-section', sectionId, name: trimmed }, (value) =>
+        value ? renameSidebarSectionOptimistic(value, sectionId, trimmed) : value,
+      );
     },
     [runSidebarCommand],
   );
 
   const deleteSidebarSection = useCallback(
     (sectionId: string) => {
-      void runSidebarCommand({ type: 'delete-section', sectionId });
+      void runSidebarCommand({ type: 'delete-section', sectionId }, (value) =>
+        value ? deleteSidebarSectionOptimistic(value, sectionId) : value,
+      );
     },
     [runSidebarCommand],
   );
@@ -3264,25 +3284,25 @@ export default function App() {
     async (session: SessionSummary, order: string[]) => {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
-      beginSidebarOp();
+      const ticket = beginPreferenceWrite();
       try {
         const result = await api.pinSession(session.id, true);
         updateSessionLocal(result.session);
-        applyServerPreferences(result.preferences, 'command');
+        settlePreferenceWrite(ticket, result.preferences);
       } catch (error) {
         setToast(error instanceof Error ? error.message : String(error));
         return;
       } finally {
-        endSidebarOp();
+        endPreferenceWrite(ticket);
       }
       await reorderPinnedOrder(order);
     },
     [
       clearSidebarUndo,
       reorderPinnedOrder,
-      applyServerPreferences,
-      beginSidebarOp,
-      endSidebarOp,
+      beginPreferenceWrite,
+      settlePreferenceWrite,
+      endPreferenceWrite,
       updateSessionLocal,
       setToast,
     ],
@@ -3308,14 +3328,19 @@ export default function App() {
     (backend: AgentBackend, id: string) => {
       // Account-wide: every device starts new conversations of this runtime the
       // same way. Other backends keep their own key.
-      void api
-        .savePreferences({ defaultSystemPromptIdsPatch: { [backend]: id } })
-        .then((saved) => applyServerPreferences(saved))
-        .catch((error: unknown) => {
-          setToast(error instanceof Error ? error.message : t`保存默认提示词失败`);
-        });
+      void runPreferenceWrite({
+        request: () => api.savePreferences({ defaultSystemPromptIdsPatch: { [backend]: id } }),
+        optimistic: (current) =>
+          current
+            ? {
+                ...current,
+                defaultSystemPromptIds: { ...current.defaultSystemPromptIds, [backend]: id },
+              }
+            : current,
+        failureMessage: (error) => (error instanceof Error ? error.message : t`保存默认提示词失败`),
+      });
     },
-    [applyServerPreferences, setToast],
+    [runPreferenceWrite],
   );
 
   const saveShortcut = useCallback(
@@ -3325,15 +3350,17 @@ export default function App() {
       // other; the server merges the patch under its config lock.
       const current = getShortcutOverrides();
       setShortcutOverrides(applyShortcutPatch(current, patch));
-      void api
-        .savePreferences({ shortcutsPatch: patch })
-        .then((saved) => applyServerPreferences(saved))
-        .catch((error: unknown) => {
-          setShortcutOverrides(preferences?.shortcuts);
-          setToast(error instanceof Error ? error.message : t`保存快捷键失败`);
-        });
+      void runPreferenceWrite({
+        request: () => api.savePreferences({ shortcutsPatch: patch }),
+        optimistic: (value) =>
+          value ? { ...value, shortcuts: applyShortcutPatch({ ...(value.shortcuts ?? current) }, patch) } : value,
+        onFailure: (_error, fresh) => {
+          setShortcutOverrides(fresh ? fresh.shortcuts : preferences?.shortcuts);
+        },
+        failureMessage: (error) => (error instanceof Error ? error.message : t`保存快捷键失败`),
+      });
     },
-    [preferences?.shortcuts, applyServerPreferences],
+    [preferences?.shortcuts, runPreferenceWrite],
   );
 
   // Preferences are the single source: initial load and another device's edit
@@ -7500,10 +7527,14 @@ export default function App() {
   // Hermit-only alias; the folder on disk keeps its name. Removal drops the
   // alias with the entry, so a re-added folder shows its basename again.
   const renameProject = async (project: ProjectInfo, name: string) => {
+    const trimmed = name.trim();
+    overrideProjectName(project.id, trimmed);
     try {
-      await api.renameProject(project.id, name);
+      const updated = await api.renameProject(project.id, trimmed);
+      commitProjectName(project.id, updated.name);
       await refreshList();
     } catch (error) {
+      overrideProjectName(project.id, null);
       setToast(error instanceof Error ? error.message : String(error));
     }
   };
@@ -7519,14 +7550,17 @@ export default function App() {
   const togglePin = async (session: SessionSummary) => {
     sidebarEditSeqRef.current += 1;
     clearSidebarUndo();
+    const ticket = beginPreferenceWrite();
     try {
       const result = await api.pinSession(session.id, !session.pinnedAt);
       updateSessionLocal(result.session);
       // The server owns the rank cleanup in both directions; applying its
       // snapshot keeps this window and every other one on the same table.
-      applyServerPreferences(result.preferences, 'command');
+      settlePreferenceWrite(ticket, result.preferences);
     } catch (error) {
       setToast(error instanceof Error ? error.message : String(error));
+    } finally {
+      endPreferenceWrite(ticket);
     }
   };
 
@@ -7922,12 +7956,13 @@ export default function App() {
     const target = confirm.session;
     const force = busySessionIds.has(target.id) || (pendingCounts[target.id] ?? 0) > 0;
     setConfirmBusy(true);
+    const ticket = beginPreferenceWrite();
     try {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
       const result = await api.deleteSession(target.id, force);
       removeSessionLocal(target.id);
-      applyServerPreferences(result.preferences, 'command');
+      settlePreferenceWrite(ticket, result.preferences);
       clearComposerDraft(target.id);
       syncDraftPresence(target.id);
       for (const terminalId of forgetSessionTabs(target.id)) {
@@ -7949,6 +7984,7 @@ export default function App() {
         setToast(error instanceof Error ? error.message : String(error));
       }
     } finally {
+      endPreferenceWrite(ticket);
       setConfirmBusy(false);
     }
   };
@@ -8263,14 +8299,11 @@ export default function App() {
     const current = preferences;
     if (!current) return;
     const pinnedBackends = pinnedAfterToggle(current.pinnedBackends, backend);
-    applyServerPreferences({ ...current, pinnedBackends });
-    api
-      .savePreferences({ pinnedBackends })
-      .then((saved) => applyServerPreferences(saved))
-      .catch((error) => {
-        applyServerPreferences(current);
-        setToast(error instanceof Error ? error.message : String(error));
-      });
+    void runPreferenceWrite({
+      request: () => api.savePreferences({ pinnedBackends }),
+      optimistic: (value) => (value ? { ...value, pinnedBackends } : value),
+      failureMessage: (error) => (error instanceof Error ? error.message : String(error)),
+    });
   };
 
   const changeModel = async (model: string | null) => {
@@ -9217,6 +9250,7 @@ export default function App() {
         source={mergeSource}
         projects={projects}
         onClose={() => setMergeSource(null)}
+        onSubmit={submitMergeProject}
         onMerged={(_sourcePath, targetName) => {
           notify(t`已将项目合并到“${targetName}”`);
           void refreshList();

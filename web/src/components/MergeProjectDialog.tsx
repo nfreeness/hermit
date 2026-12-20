@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ProjectInfo } from '@hermit/protocol';
-import { api } from '../api';
 import { Button } from './ui/Button';
 import { Dialog } from './ui/Dialog';
 import { Select } from './ui/Select';
@@ -11,6 +10,8 @@ interface Props {
   source: { path: string; name: string } | null;
   projects: ProjectInfo[];
   onClose: () => void;
+  /** Runs the preference write in the app and reports failure text for the dialog. */
+  onSubmit: (sourcePath: string, targetPath: string) => Promise<{ ok: boolean; error?: string }>;
   /** Called after the server accepted the merge and the list was refreshed. */
   onMerged: (sourcePath: string, targetName: string) => void;
 }
@@ -19,7 +20,7 @@ interface Props {
  * One dialog for both entry points (cost row and project menu). It only sends
  * the merge; execution remains in the source cwd, and the server rejects chains.
  */
-export function MergeProjectDialog({ source, projects, onClose, onMerged }: Props) {
+export function MergeProjectDialog({ source, projects, onClose, onSubmit, onMerged }: Props) {
   const targets = useMemo(() => {
     if (!source) return [];
     return mergeTargets(projects, source.path);
@@ -54,11 +55,14 @@ export function MergeProjectDialog({ source, projects, onClose, onMerged }: Prop
     const token = ++requestRef.current;
     setBusy(true);
     setError(null);
-    void api
-      .mergeProject(source.path, target.path)
-      .then(() => {
+    void onSubmit(source.path, target.path)
+      .then((result) => {
         if (token !== requestRef.current) return;
         setBusy(false);
+        if (!result.ok) {
+          if (result.error) setError(result.error);
+          return;
+        }
         onMerged(source.path, target.name);
         onClose();
       })

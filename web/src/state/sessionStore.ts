@@ -116,6 +116,9 @@ export class SessionListStore {
   private deltaTimer: ReturnType<typeof setTimeout> | null = null;
 
   private projects: ProjectInfo[] = [];
+  private rawProjects: ProjectInfo[] = [];
+  /** Pending local project aliases shown until the rename response lands. */
+  readonly projectNameOverrides = new Map<string, string>();
   private readonly projectsListeners = new Set<() => void>();
   private readonly structureListeners = new Set<() => void>();
   private structureVersion = 0;
@@ -228,12 +231,51 @@ export class SessionListStore {
     return this.projects;
   }
 
-  setProjects(projects: ProjectInfo[]): boolean {
+  private namedProjects(projects: ProjectInfo[]): ProjectInfo[] {
+    if (this.projectNameOverrides.size === 0) return projects;
+    let changed = false;
+    const named = projects.map((project) => {
+      const override = this.projectNameOverrides.get(project.id);
+      if (override === undefined || override === project.name) return project;
+      changed = true;
+      return { ...project, name: override };
+    });
+    return changed ? named : projects;
+  }
+
+  private commitProjects(next: ProjectInfo[]): boolean {
     if (this.disposed) return false;
-    if (projects === this.projects || sameValue(projects, this.projects)) return false;
-    this.projects = projects;
+    if (next === this.projects || sameValue(next, this.projects)) return false;
+    this.projects = next;
     this.emitProjects();
     return true;
+  }
+
+  setProjects(projects: ProjectInfo[]): boolean {
+    if (this.disposed) return false;
+    this.rawProjects = projects;
+    return this.commitProjects(this.namedProjects(projects));
+  }
+
+  overrideProjectName(projectId: string, name: string | null): void {
+    if (this.disposed) return;
+    if (name === null) this.projectNameOverrides.delete(projectId);
+    else this.projectNameOverrides.set(projectId, name);
+    this.commitProjects(this.namedProjects(this.rawProjects));
+  }
+
+  /** Commit the renamed alias as the new base name and drop the override. */
+  commitProjectName(projectId: string, name: string): void {
+    if (this.disposed) return;
+    this.projectNameOverrides.delete(projectId);
+    let changed = false;
+    const raw = this.rawProjects.map((project) => {
+      if (project.id !== projectId || project.name === name) return project;
+      changed = true;
+      return { ...project, name };
+    });
+    if (changed) this.rawProjects = raw;
+    this.commitProjects(this.namedProjects(this.rawProjects));
   }
 
   /** Replace the list with the merged server/cache result (structural). */
@@ -453,6 +495,8 @@ export class SessionListStore {
     this.stickyBlockedIds.clear();
     this.listSnapshot = [];
     this.projects = [];
+    this.rawProjects = [];
+    this.projectNameOverrides.clear();
     this.orderDirty = false;
   }
 }

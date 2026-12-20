@@ -36,6 +36,15 @@ import {
   resolveServerDelta,
 } from './sessionListSync';
 import {
+  failurePreferenceAction,
+  preferenceRevision,
+  settlePreferenceAction,
+  shouldAcceptPreference,
+  shouldDeferForPending,
+  shouldReplaceDeferred,
+  type PreferenceSource,
+} from './preferenceOrder';
+import {
   OptimisticSessionQueue,
   type EnqueueSessionMutation,
   type OptimisticSessionHost,
@@ -120,7 +129,23 @@ export interface ListRefreshOptions {
   revision?: number;
 }
 
-type PreferenceSource = 'hello' | 'command' | 'external' | 'refresh';
+export interface PreferenceWriteOptions {
+  request: () => Promise<Preferences>;
+  optimistic?: (current: AccountPreferences | null) => AccountPreferences | null;
+  /** Also refresh the session list when the write fails (move-like commands). */
+  refreshSessionsOnFailure?: boolean;
+  /** Called with the refetched snapshot, e.g. to reset local shortcut overrides. */
+  onFailure?: (error: unknown, fresh: Preferences | null) => void;
+  /** Toast text or formatter; `undefined` uses error.message, `null` stays silent. */
+  failureMessage?: string | ((error: unknown) => string) | null;
+}
+
+export interface PreferenceWriteResult {
+  ok: boolean;
+  seq: number;
+  preferences?: Preferences;
+  error?: unknown;
+}
 
 /**
  * Why an older page was fetched. A reader page keeps the reading position and
@@ -274,12 +299,23 @@ interface SessionsData {
    */
   applyServerControl: (sessionId: string, control: SessionControl | null) => void;
   removeSessionLocal: (id: string) => void;
+  /** Show a project rename locally until the mutation settles. */
+  overrideProjectName: (projectId: string, name: string | null) => void;
+  /** Commit a confirmed rename as the base project name and clear the override. */
+  commitProjectName: (projectId: string, name: string) => void;
   applyServerPreferences: (preferences: Preferences, source?: PreferenceSource) => void;
   /** Local-only write; never invents a revision or epoch. */
   applyOptimisticPreferences: (updater: (current: AccountPreferences | null) => AccountPreferences | null) => void;
-  /** Protects optimistic sidebar edits from concurrent GET/WS snapshots. */
-  beginSidebarOp: () => void;
-  endSidebarOp: () => void;
+  /** Open a preference-write ticket; optimistic entries apply their updater now. */
+  beginPreferenceWrite: (opts?: {
+    optimistic?: (current: AccountPreferences | null) => AccountPreferences | null;
+  }) => number;
+  /** Apply a response for one ticket (or defer it behind a newer optimistic write). */
+  settlePreferenceWrite: (ticket: number, preferences: Preferences) => void;
+  /** Close a ticket and flush the newest deferred snapshot once none remain. */
+  endPreferenceWrite: (ticket: number) => void;
+  /** Run a preference write with ticket protection, failure refetch and rollback. */
+  runPreferenceWrite: (options: PreferenceWriteOptions) => Promise<PreferenceWriteResult>;
   /** Sessions with optimistic writes in flight or queued, by mutation kind. */
   pendingSessionOps: ReadonlyMap<string, ReadonlySet<SessionMutationKind>>;
   /** Queue one optimistic session-field write (restore, sticky overlay, rollback). */
@@ -321,6 +357,8 @@ export function useSessionsData(
   goalDetail?: { current: DetailGoalPolicy | null },
   /** Surface a non-superseded optimistic write failure (toast). */
   mutationError?: (error: unknown, sessionId: string, kind: SessionMutationKind) => void,
+  /** Surface a preference write failure (toast). */
+  preferenceError?: (message: string) => void,
 ): SessionsData {
   // The Provider owns one store set per window; nothing here is module-global.
   const stores = useClientStores();
@@ -329,7 +367,8 @@ export function useSessionsData(
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
   const mutationErrorRef = useRef(mutationError);
   mutationErrorRef.current = mutationError;
-  const preferenceTicketSeqRef = useRef(0);
+  const preferenceErrorRef = useRef(preferenceError);
+  preferenceErrorRef.current = preferenceError;
   // Structural consumers read the structure snapshot: membership/order and
   // grouping/attention fields only. A row-local update (preview, activity,
   // messageCount) notifies the row's own entity subscription instead of
@@ -524,65 +563,101 @@ export function useSessionsData(
   // fresh authority.
   const lastEpochRef = useRef<string | null | undefined>(undefined);
   const lastRevisionRef = useRef(-1);
-  const pendingSidebarOpsRef = useRef(0);
+  const preferenceWriteSeqRef = useRef(0);
+  const pendingPreferenceWritesRef = useRef(new Map<number, { optimistic: boolean }>());
   const deferredPreferencesRef = useRef<Preferences | null>(null);
+  const preferencesRef = useRef<AccountPreferences | null>(null);
+
+  const commitPreferences = useCallback((next: AccountPreferences | null) => {
+    preferencesRef.current = next;
+    setPreferences(next);
+  }, []);
+
+  const deferPreferences = useCallback((next: Preferences) => {
+    if (shouldReplaceDeferred(deferredPreferencesRef.current, next)) {
+      deferredPreferencesRef.current = next;
+    }
+  }, []);
 
   /**
    * One entry point for a server preference object from hello, refreshList or
    * a PATCH/command response. Account fields replace state unless a newer
    * snapshot was already applied; device fields become a first snapshot and
-   * seed the local store once. While a sidebar command is in flight, external
-   * snapshots are deferred so they cannot roll back the optimistic edit; the
-   * newest deferred snapshot is applied when the command settles.
+   * seed the local store once. While any preference write is in flight,
+   * non-command snapshots are deferred so they cannot roll back an optimistic
+   * edit; the newest deferred snapshot is applied when the writes settle.
    */
-  const applyServerPreferences = useCallback((next: Preferences, source: PreferenceSource = 'command') => {
-    const { account, device } = splitPreferences(next);
-    setDeviceDefaults((current) => current ?? device);
-    adoptServerDefaults(device);
-    if (!account && next.configRecovery === undefined) return;
+  const applyServerPreferences = useCallback(
+    (next: Preferences, source: PreferenceSource = 'command') => {
+      const { account, device } = splitPreferences(next);
+      setDeviceDefaults((current) => current ?? device);
+      adoptServerDefaults(device);
+      if (!account && next.configRecovery === undefined) return;
 
-    const epoch = typeof next.preferencesEpoch === 'string' ? next.preferencesEpoch : null;
-    const revision = typeof next.preferencesRevision === 'number' ? next.preferencesRevision : -1;
-
-    if (source !== 'command' && pendingSidebarOpsRef.current > 0) {
-      const current = deferredPreferencesRef.current;
-      const currentEpoch = typeof current?.preferencesEpoch === 'string' ? current.preferencesEpoch : null;
-      const currentRevision = typeof current?.preferencesRevision === 'number' ? current.preferencesRevision : -1;
-      if (!current || epoch !== currentEpoch || revision > currentRevision) {
-        deferredPreferencesRef.current = next;
+      if (shouldDeferForPending(source, pendingPreferenceWritesRef.current.size)) {
+        deferPreferences(next);
+        return;
       }
-      return;
-    }
 
-    const epochChanged = lastEpochRef.current !== undefined && epoch !== lastEpochRef.current;
-    if (lastEpochRef.current !== undefined && !epochChanged && revision < lastRevisionRef.current) return;
+      const version = preferenceRevision(next);
+      if (!shouldAcceptPreference(source, version, lastEpochRef.current, lastRevisionRef.current)) return;
 
-    lastEpochRef.current = epoch;
-    lastRevisionRef.current = revision;
-    setConfigRecovery(next.configRecovery ?? null);
-    if (account) setPreferences(account);
-  }, []);
+      const epochChanged = lastEpochRef.current !== undefined && version.epoch !== lastEpochRef.current;
+      lastEpochRef.current = version.epoch;
+      if (epochChanged || version.revision > lastRevisionRef.current) lastRevisionRef.current = version.revision;
+      setConfigRecovery(next.configRecovery ?? null);
+      if (account) {
+        // Same revision can arrive as a broadcast before or after the command
+        // response; skip the render when the account fields already match.
+        if (JSON.stringify(preferencesRef.current) !== JSON.stringify(account)) commitPreferences(account);
+      }
+    },
+    [adoptServerDefaults, commitPreferences, deferPreferences],
+  );
 
   const applyOptimisticPreferences = useCallback(
     (updater: (current: AccountPreferences | null) => AccountPreferences | null) => {
-      setPreferences(updater);
+      const current = preferencesRef.current;
+      const next = updater(current);
+      if (next !== current) commitPreferences(next);
     },
-    [],
+    [commitPreferences],
   );
 
-  const beginSidebarOp = useCallback(() => {
-    pendingSidebarOpsRef.current += 1;
-  }, []);
+  const beginPreferenceWrite = useCallback(
+    (opts?: { optimistic?: (current: AccountPreferences | null) => AccountPreferences | null }) => {
+      const ticket = ++preferenceWriteSeqRef.current;
+      pendingPreferenceWritesRef.current.set(ticket, { optimistic: !!opts?.optimistic });
+      if (opts?.optimistic) applyOptimisticPreferences(opts.optimistic);
+      return ticket;
+    },
+    [applyOptimisticPreferences],
+  );
 
-  const endSidebarOp = useCallback(() => {
-    pendingSidebarOpsRef.current = Math.max(0, pendingSidebarOpsRef.current - 1);
-    if (pendingSidebarOpsRef.current > 0) return;
-    const deferred = deferredPreferencesRef.current;
-    deferredPreferencesRef.current = null;
-    // A command source makes the revision check apply but does not defer
-    // again; the snapshot is the newest the server sent while we were busy.
-    if (deferred) applyServerPreferences(deferred, 'command');
-  }, [applyServerPreferences]);
+  const settlePreferenceWrite = useCallback(
+    (ticket: number, next: Preferences) => {
+      const entry = pendingPreferenceWritesRef.current.get(ticket);
+      if (!entry) return;
+      const optimisticPending = [...pendingPreferenceWritesRef.current.values()].some((item) => item.optimistic);
+      const action = settlePreferenceAction(entry.optimistic, ticket, preferenceWriteSeqRef.current, optimisticPending);
+      if (action === 'apply') applyServerPreferences(next, 'command');
+      else deferPreferences(next);
+    },
+    [applyServerPreferences, deferPreferences],
+  );
+
+  const endPreferenceWrite = useCallback(
+    (ticket: number) => {
+      pendingPreferenceWritesRef.current.delete(ticket);
+      if (pendingPreferenceWritesRef.current.size > 0) return;
+      const deferred = deferredPreferencesRef.current;
+      deferredPreferencesRef.current = null;
+      // A command source makes the revision check apply but does not defer
+      // again; the snapshot is the newest the server sent while we were busy.
+      if (deferred) applyServerPreferences(deferred, 'command');
+    },
+    [applyServerPreferences],
+  );
 
   const refreshList = useCallback(
     async (options?: ListRefreshOptions): Promise<ListResult> => {
@@ -876,6 +951,60 @@ export function useSessionsData(
     };
   }, [flushSessionChanges]);
 
+  const runPreferenceWrite = useCallback(
+    async (options: PreferenceWriteOptions): Promise<PreferenceWriteResult> => {
+      const ticket = beginPreferenceWrite(options.optimistic ? { optimistic: options.optimistic } : undefined);
+      const previous = preferencesRef.current;
+      try {
+        const saved = await options.request();
+        settlePreferenceWrite(ticket, saved);
+        return { ok: true, seq: ticket, preferences: saved };
+      } catch (error) {
+        if (options.refreshSessionsOnFailure) void refreshList();
+        const newerOptimistic = [...pendingPreferenceWritesRef.current.entries()].some(
+          ([id, entry]) => id !== ticket && entry.optimistic,
+        );
+        let fresh: Preferences | null = null;
+        try {
+          fresh = await api.preferences();
+        } catch {
+          fresh = null;
+        }
+        if (fresh) {
+          if (failurePreferenceAction(ticket, preferenceWriteSeqRef.current, newerOptimistic) === 'apply') {
+            applyServerPreferences(fresh, 'command');
+          } else {
+            deferPreferences(fresh);
+          }
+        } else if (ticket === preferenceWriteSeqRef.current && !newerOptimistic) {
+          // Refetch failed: fall back to the value captured before this write,
+          // but never over another newer optimistic write in flight.
+          commitPreferences(previous);
+        }
+        options.onFailure?.(error, fresh);
+        if (options.failureMessage !== null) {
+          const message =
+            typeof options.failureMessage === 'function'
+              ? options.failureMessage(error)
+              : (options.failureMessage ?? (error instanceof Error ? error.message : String(error)));
+          preferenceErrorRef.current?.(message);
+        }
+        return { ok: false, seq: ticket, error };
+      } finally {
+        endPreferenceWrite(ticket);
+      }
+    },
+    [
+      applyServerPreferences,
+      beginPreferenceWrite,
+      commitPreferences,
+      deferPreferences,
+      endPreferenceWrite,
+      refreshList,
+      settlePreferenceWrite,
+    ],
+  );
+
   /** Push a summary into the memory cache and the open transcript meta. */
   const rememberSummary = useCallback(
     (sessionId: string, summary: SessionSummary) => {
@@ -1008,17 +1137,9 @@ export function useSessionsData(
         mutationErrorRef.current?.(error, sessionId, kind);
       },
       isNotFound: (error) => error instanceof ApiError && error.status === 404,
-      beginPreferenceWrite: () => {
-        preferenceTicketSeqRef.current += 1;
-        beginSidebarOp();
-        return preferenceTicketSeqRef.current;
-      },
-      settlePreferenceWrite: (_ticket, preferences) => {
-        applyServerPreferences(preferences, 'command');
-      },
-      endPreferenceWrite: () => {
-        endSidebarOp();
-      },
+      beginPreferenceWrite: () => beginPreferenceWrite(),
+      settlePreferenceWrite: (ticket, preferences) => settlePreferenceWrite(ticket, preferences),
+      endPreferenceWrite: (ticket) => endPreferenceWrite(ticket),
       refreshPreferencesOnFailure: () => {
         void api
           .preferences()
@@ -1033,6 +1154,14 @@ export function useSessionsData(
   const queue = queueRef.current;
   const pendingSessionOps = useSyncExternalStore(queue.subscribe, queue.getPendingSnapshot, queue.getPendingSnapshot);
   const enqueueSessionMutation = useCallback((input: EnqueueSessionMutation) => queue.enqueue(input), [queue]);
+  const overrideProjectName = useCallback(
+    (projectId: string, name: string | null) => store.overrideProjectName(projectId, name),
+    [store],
+  );
+  const commitProjectName = useCallback(
+    (projectId: string, name: string) => store.commitProjectName(projectId, name),
+    [store],
+  );
 
   const sessionsChanged = useCallback(
     (ids: string[], revision?: number) => {
@@ -1814,10 +1943,14 @@ export function useSessionsData(
     applyServerActivity,
     applyServerControl,
     removeSessionLocal,
+    overrideProjectName,
+    commitProjectName,
     applyServerPreferences,
     applyOptimisticPreferences,
-    beginSidebarOp,
-    endSidebarOp,
+    beginPreferenceWrite,
+    settlePreferenceWrite,
+    endPreferenceWrite,
+    runPreferenceWrite,
     pendingSessionOps,
     enqueueSessionMutation,
     clearMissing,
