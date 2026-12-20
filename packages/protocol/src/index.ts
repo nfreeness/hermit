@@ -1432,8 +1432,21 @@ export interface RunSnapshot {
   error?: string;
   errorCode?: ServerErrorCode;
   errorDetail?: string;
+  /**
+   * Newest suffix of the bounded event log. The log cuts old events at its
+   * item limit; a wire `hello` / `run_snapshot` frame may cut further from the
+   * head to fit its frame budget, leaving the newest suffix and complete
+   * metadata. The full materialized state is fetched with `run_resync`.
+   */
   events: ServerMsg[];
   seq: number;
+  /**
+   * Replay content (`events` head, or `seedItems` when too large) was trimmed
+   * or omitted to keep this wire frame within its byte budget; metadata is
+   * complete. Absent when nothing was trimmed. Never present on a resync
+   * payload, which carries the complete state.
+   */
+  truncated?: true;
 }
 
 export interface Telemetry {

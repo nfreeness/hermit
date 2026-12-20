@@ -517,6 +517,13 @@ interface EditGate {
 }
 
 const EVENT_LIMIT = 4000;
+/**
+ * Default per-frame byte budget for replay content (`events` + `seedItems`)
+ * of wire snapshots. `hello` and `run_snapshot` are global frames, so the
+ * budget is shared by all runs in the frame; full state still travels through
+ * the chunked `run_resync` replacement channel.
+ */
+export const WIRE_SNAPSHOT_BUDGET_BYTES = 512 * 1024;
 const SNAPSHOT_TTL_MS = 30_000;
 /**
  * How many snapshot windows a live background task may postpone run cleanup.
@@ -4072,18 +4079,83 @@ export class RunManager {
     return true;
   }
 
-  snapshots(): RunSnapshot[] {
-    return [...this.runs.values()].map((entry) => this.snapshotOf(entry));
+  snapshots(options: { replayBudgetBytes?: number } = {}): RunSnapshot[] {
+    return this.budgetedSnapshots([...this.runs.values()], options);
   }
 
   /** The live runs of one session, for a client that just started viewing it. */
-  liveSnapshots(sessionId: string): RunSnapshot[] {
-    return [...this.runs.values()]
-      .filter((entry) => !entry.endedAt && entry.sessionId === sessionId)
-      .map((entry) => this.snapshotOf(entry));
+  liveSnapshots(sessionId: string, options: { replayBudgetBytes?: number } = {}): RunSnapshot[] {
+    return this.budgetedSnapshots(
+      [...this.runs.values()].filter((entry) => !entry.endedAt && entry.sessionId === sessionId),
+      options,
+    );
+  }
+
+  /**
+   * Wire snapshots share one replay byte budget across the frame, split
+   * fairly across the remaining runs with unused shares carried forward. Only
+   * the `hello` / `run_snapshot` paths use this; resync keeps `snapshotOf`.
+   */
+  private budgetedSnapshots(entries: RunEntry[], options: { replayBudgetBytes?: number }): RunSnapshot[] {
+    let remaining = Math.max(0, Math.floor(options.replayBudgetBytes ?? WIRE_SNAPSHOT_BUDGET_BYTES));
+    let runsLeft = entries.length;
+    const snapshots: RunSnapshot[] = [];
+    for (const entry of entries) {
+      const share = runsLeft > 0 ? Math.floor(remaining / runsLeft) : 0;
+      const { snapshot, usedBytes } = this.wireSnapshotOf(entry, share);
+      remaining = Math.max(0, remaining - usedBytes);
+      runsLeft -= 1;
+      snapshots.push(snapshot);
+    }
+    return snapshots;
+  }
+
+  /**
+   * A wire snapshot keeps complete metadata but only the newest replay suffix
+   * that fits the run's share: `seedItems` first, then events from the tail.
+   * Stops at the first event that does not fit so `events` stays a contiguous
+   * suffix; an oversized newest event leaves `events` empty.
+   */
+  private wireSnapshotOf(entry: RunEntry, replayBudgetBytes: number): { snapshot: RunSnapshot; usedBytes: number } {
+    const budget = Math.max(0, Math.floor(replayBudgetBytes));
+    let usedBytes = 0;
+    let truncated = false;
+    let seedItems: RunSnapshot['seedItems'];
+    if (entry.seedItem) {
+      const seedBytes = Buffer.byteLength(JSON.stringify([entry.seedItem]));
+      if (usedBytes + seedBytes <= budget) {
+        seedItems = [entry.seedItem];
+        usedBytes += seedBytes;
+      } else {
+        truncated = true;
+      }
+    }
+    let start = entry.events.length;
+    for (let index = entry.events.length - 1; index >= 0; index -= 1) {
+      const eventBytes = Buffer.byteLength(JSON.stringify(entry.events[index]!)) + 1;
+      if (usedBytes + eventBytes > budget) break;
+      usedBytes += eventBytes;
+      start = index;
+    }
+    if (start > 0) truncated = true;
+    const snapshot: RunSnapshot = {
+      ...this.snapshotBaseOf(entry),
+      ...(seedItems ? { seedItems } : {}),
+      events: start === entry.events.length ? [] : entry.events.slice(start),
+      ...(truncated ? { truncated: true as const } : {}),
+    };
+    return { snapshot, usedBytes };
   }
 
   private snapshotOf(entry: RunEntry): RunSnapshot {
+    return {
+      ...this.snapshotBaseOf(entry),
+      ...(entry.seedItem ? { seedItems: [entry.seedItem] } : {}),
+      events: entry.events.slice(),
+    };
+  }
+
+  private snapshotBaseOf(entry: RunEntry): Omit<RunSnapshot, 'events' | 'seedItems' | 'truncated'> {
     const rawTasks = entry.tasks ?? [];
     const endedAt = entry.endedAt;
     const tasks =
@@ -4119,7 +4191,6 @@ export class RunManager {
       ...(entry.effort !== undefined ? { effort: entry.effort } : {}),
       ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
       ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
-      ...(entry.seedItem ? { seedItems: [entry.seedItem] } : {}),
       tasks,
       permissions: [...entry.permissions.values()],
       questions: [...entry.questions.values()],
@@ -4129,7 +4200,6 @@ export class RunManager {
       ...(entry.aborted !== undefined ? { aborted: entry.aborted } : {}),
       ...(entry.context ? { context: entry.context } : {}),
       ...(entry.error ? { error: entry.error } : {}),
-      events: entry.events.slice(),
       seq: entry.seq,
     };
   }

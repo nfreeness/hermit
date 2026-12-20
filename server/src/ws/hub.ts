@@ -19,6 +19,7 @@ import {
 } from '@hermit/protocol';
 import type { RunResyncSink } from '../agent/run-spool.js';
 import type { RunManager, RunManagerControlPort } from '../agent/run-manager.js';
+import { WIRE_SNAPSHOT_BUDGET_BYTES } from '../agent/run-manager.js';
 import { SideQuestionManager } from '../agent/side-question.js';
 import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { TranscriptSource } from '../agent/transcript.js';
@@ -184,6 +185,15 @@ export class Hub {
       );
     }
     return state.outbound;
+  }
+
+  /**
+   * Frame-level replay budget for `hello` / `run_snapshot`. Derived from the
+   * outbound ceiling so test limits also exercise trimming; leaving three
+   * quarters of the hard limit for metadata and queued frames.
+   */
+  private snapshotBudgetBytes(): number {
+    return Math.min(WIRE_SNAPSHOT_BUDGET_BYTES, Math.floor(this.outboundLimits.hardLimitBytes / 4));
   }
 
   private enqueueMessage(ws: WebSocket, message: ServerMsg, onSent?: () => void): void {
@@ -583,7 +593,7 @@ export class Hub {
       type: 'hello',
       tokenRequired: true,
       revision: this.revision,
-      runs: this.runManager.snapshots(),
+      runs: this.runManager.snapshots({ replayBudgetBytes: this.snapshotBudgetBytes() }),
       approvals: this.runManager.pendingApprovals(),
       questions: this.runManager.pendingQuestions(),
       telemetry: getTelemetry(),
@@ -789,7 +799,9 @@ export class Hub {
           this.cancelViewingIfAlone(previousViewing);
         }
         if (state.viewingOnly && typeof viewing === 'string' && viewing !== previousViewing) {
-          const runs = this.runManager.liveSnapshots(viewing);
+          const runs = this.runManager.liveSnapshots(viewing, {
+            replayBudgetBytes: this.snapshotBudgetBytes(),
+          });
           if (runs.length > 0) this.send(ws, { type: 'run_snapshot', runs });
           const goalFrames = this.runManager.viewingGoalFrames?.(viewing) ?? [];
           for (const frame of goalFrames) this.send(ws, frame);
