@@ -3219,6 +3219,7 @@ export type {
 
 /* ----------------------------- extensions -------------------------------- */
 
+export * from './frame-chunks.js';
 export * from './run-resync.js';
 export { EXTENSION_MODULE_ORDER } from './extensions.js';
 export { MCP_REDACTED_VALUE } from './extensions.js';
