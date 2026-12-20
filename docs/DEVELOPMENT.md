@@ -4,7 +4,7 @@
 
 - Node.js 24.24+（与 Electron 内置 Node 对齐；Node 26.13+ 已验证）
 - pnpm
-- Claude Code CLI 已安装并登录（终端里 `claude` 能直接用）
+- 至少一个已接入的运行时已安装并登录（Claude Code CLI 或 Codex，终端里能直接运行）
 - macOS / Linux；Windows 的 PTY 支持未验证
 
 ## 2. 常用命令
@@ -13,12 +13,14 @@
 pnpm install
 pnpm verify             # 提交前全量检查（CI 跑同一组命令）
 pnpm check              # Biome 格式与 lint
+pnpm check:docs         # Markdown 相对链接与标题锚点
+pnpm check:css          # CSS 未引用选择器/变量（严格，失败退出）
 pnpm deadcode           # 未使用的文件、导出与依赖（knip）
 pnpm -C server costs:bench --tier smoke  # 费用账本冷启动/增量/查询基准（合成语料）
 pnpm check:i18n         # 校验 web 与 @hermit/export 三语 catalog
 pnpm -C packages/export build:assets  # 重新生成导出包文案/catalog/CSS 模块
 pnpm -C packages/export check:assets  # 校验导出包生成物存在且与源一致
-pnpm audit:css          # CSS 未引用选择器/变量（只报告）
+pnpm audit:css          # 同 check:css，只报告不失败
 pnpm format             # 自动格式化
 pnpm dev                # 检查依赖后启动 server :8788 + vite :5173 + 桌面窗口
 pnpm dev --takeover     # 先停掉本仓库残留的 dev 环境再启动（hmdev 默认带上）
@@ -64,7 +66,7 @@ linked worktree 里的 `pnpm dev` 自动是一个独立实例，不需要手写�
 
 ## 3. 测试
 
-CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。每日 `main-full` 额外跑 `pnpm deadcode`（目前只报告、不阻塞）；PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（不自动重试）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
+CI 在 ubuntu 与 macos 上各跑一遍 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`、`pnpm typecheck`、`pnpm test:unit`、`pnpm test:server` 和 `pnpm -C web run build`。`verify` 里还会先跑一次 `lingui extract --clean`，要求 catalog 与源码完全一致；PR 另有独立的 `pr-title` job 校验标题前缀。e2e 在单独的 job 里跑，与本地同一条命令。PR 的 `e2e` job 只跑功能 e2e；全部性能采样门禁（渲染器/账本/workload/export/mobile/multi-window 与 nightly soak 冒烟）在固定硬件的自托管 macOS runner 上由 `perf-gate` job 跑（同仓库 PR/分支门禁 `run_perf` 时用 CI 档，每日定时用 nightly 档，fork PR 不触发），失败直接阻断（不自动重试）；每日 `main-full` 不再跑性能采样。完整 8h `perf:soak` 每月 1 号定时或由 `workflow_dispatch` 的 `soak=true` 在自托管 macOS runner 上执行（GitHub 托管 runner 单 job 上限 6 小时），本地用 `pnpm perf:soak`；短时验证用 `pnpm perf:soak:smoke`（跳过漂移，仍检查绝对上限与报告结构）。桌面真实壳门禁在 `.github/workflows/perf-desktop.yml`：每日定时、手动或同一仓库 PR 打 `perf:desktop` 标签时在自托管 macOS runner 上运行。
 
 ```bash
 pnpm test:unit          # tests/unit 的纯逻辑单测（Node 原生跑 TS）
@@ -105,7 +107,7 @@ pnpm merge:main
 
 门禁把分支推上去，CI 按 `git diff origin/main...HEAD` 选择验证范围：
 
-- 只有 `docs/**`、`*.md`：只跑 `pnpm check`
+- 只有 `docs/**`、`*.md`：只跑 `pnpm check` 与 `pnpm check:docs`
 - 只改 `server/**`：check、typecheck、单测、server 测试，不跑 e2e
 - 改 `web/**`、`packages/protocol/**`：加 web 构建、i18n catalog 检查和全量 e2e
 - 根配置、锁文件、CI、scripts、认不出的路径：全量
@@ -161,7 +163,7 @@ pnpm merge:main
 
 ## 6. 文档维护
 
-分工与分层见 [docs/README.md](README.md) 和根目录 [AGENTS.md](../AGENTS.md)。当前行为写 `docs/`，决定理由写 `docs/decisions/`，计划、调研与验收证据放 `tmp/`。改代码导致文档失真时，同一次提交里一起改，至少保证链接不失效。
+分工、写作与分层见 [docs/README.md](README.md) 和根目录 [AGENTS.md](../AGENTS.md)。当前行为写 `docs/`，决定理由写 `docs/decisions/`，计划、调研与验收证据放 `tmp/`。改代码导致文档失真时，同一次提交里一起改；相对链接与标题锚点由 `pnpm check:docs` 校验。
 
 ## 7. 依赖升级
 

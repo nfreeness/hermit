@@ -144,7 +144,7 @@ Hermit 不实现自己的 agent 运行时：执行、会话和权限语义以对
 
 ## 贡献
 
-欢迎 issue 和 PR。开始之前读 [贡献指南](CONTRIBUTING.md)：环境、验证命令（`pnpm verify`）、代码约定和提交规范都在里面。CI 在 ubuntu 与 macos 上跑格式、类型、单测、server 测试和 web 构建，并有独立的 e2e job（沙箱自带确定性语料），同时校验 i18n catalog 与 PR 标题格式。
+欢迎 issue 和 PR。开始之前读 [贡献指南](CONTRIBUTING.md)：环境、验证命令（`pnpm verify`）、代码约定和提交规范都在里面。CI 在 ubuntu 与 macos 上跑格式、文档链接、CSS 未引用、死代码、类型、单测、server 测试和 web 构建，并有独立的 e2e job（沙箱自带确定性语料），同时校验 i18n catalog 与 PR 标题格式。
 
 安全漏洞不要开公开 issue，按 [安全策略](SECURITY.md) 的私密渠道报告。
 

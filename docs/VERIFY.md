@@ -12,6 +12,19 @@
 - dev 的端口、状态目录和 token 以实例目录下的 `instance.json` 为准（只在实例运行时存在）：在 worktree 里默认是 `<worktree>/tmp/dev-state/instance.json`，主仓库是 `~/.hermit-ai-dev/instance.json`。自定义 Vite 端口由 `HERMIT_WEB_PORT` 声明后会通过 Origin 校验，不需要再设 `HERMIT_ALLOWED_ORIGINS`。
 - 证据落盘：截图放 `artifacts/`（已 ignore）；记录命令、退出码、关键响应。
 - 先跑受影响包的检查，再做真实运行验证；最后按改动面跑 `pnpm verify` 对应的检查。
+- 语义 / 运行时改动用真实 Claude 和 Codex 会话分别验证；只跑单测、类型检查或解析器语料不算完成。
+- 除耗时 8 小时的 soak 外，不因耗时跳过验证；没跑的项在报告「未覆盖」中写明原因。
+- 交付前跑 `pnpm verify`（含 `pnpm check`、`pnpm check:docs`、`pnpm check:css`、`pnpm deadcode`）；格式、lint error、新增死代码与未引用 CSS 必须清零。`pnpm check` 的历史 warning 不批量清，但改动或触碰的文件不新增 warning；能安全自动修的用 `pnpm exec biome check --write <files>`，其余手动处理或按行 `biome-ignore` 并写原因。
+
+## 横切清单
+
+按影响选，不必全跑；没跑的写进「未覆盖」。
+
+- **端**：Web、macOS 桌面、iOS/Android 原生壳；触及桥契约时两端都看。
+- **运行时**：Claude Code 与 Codex 分别验证；只改工作台共用层时说明为何不需要。
+- **环境**：窄屏 / 宽屏、浅色 / 深色、zh-CN / en / zh-TW；涉及连接、鉴权或终端时补本地与远程访问。
+- **输入**：鼠标、键盘快捷键、触屏 / 移动端手势，按平台取舍。
+- **数据**：改行为、格式或默认值时，说明已有数据、旧会话和旧配置如何表现；不迁移就写明后果。
 
 ## 按改动面
 
@@ -25,7 +38,7 @@
    - `GET /api/health`：pid、buildId、活跃 run/task；
    - 会话：列表、`GET /api/sessions/:id`、`?after=` 增量与重连快照；
    - 权限/设置/设备：按改动面各取一条真实响应。
-4. 涉及 run / 权限 / 终端时，在真实会话里走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
+4. 涉及 run / 权限 / 终端时，分别用真实 Claude 与 Codex 会话走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
 5. 解析器改动：`pnpm -C server view:corpus`（本机真实语料，增量 == 全量），再跑 `pnpm test:server`。
 
 ### web / 交互 / 布局 / CSS

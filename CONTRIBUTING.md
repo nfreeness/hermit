@@ -1,10 +1,10 @@
 # 贡献指南
 
-Hermit 是 Claude Code 的任务工作台。浏览器、桌面壳和手机 App 共用同一份 Web UI，会话由一个跑在本机的 Node 进程通过官方 `@anthropic-ai/claude-agent-sdk` 执行；任务层在 v0.2 开发中。
+Hermit 是本地优先的 AI 工作台：任务是主线，执行交给可插拔的 agent 运行时（已接入 Claude Code 与 Codex）。浏览器、桌面壳和手机 App 共用同一份 Web UI，会话由一个跑在本机的 Node 进程通过各运行时的官方 SDK 或原生连接执行；任务层在 v0.2 开发中。
 
-项目的核心约束是**不造第二套 harness**：执行、会话、权限、slash 命令和 jsonl 语义以 Claude Code 为准。工作台可以补充呈现、组织和跨端能力，但不能另起一套执行模型。
+项目的核心约束是**不造第二套 harness**：执行、会话、权限、slash 命令和 jsonl 语义以对应运行时的实际行为为准。工作台可以补充呈现、组织和跨端能力，但不能另起一套执行模型。
 
-本项目是非官方项目，与 Anthropic 没有隶属或背书关系。
+本项目是非官方项目，与 Anthropic、OpenAI 均没有隶属或背书关系。
 
 ## 开始之前
 
@@ -14,12 +14,13 @@ Hermit 是 Claude Code 的任务工作台。浏览器、桌面壳和手机 App �
 2. [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)：进程模型、模块、协议与数据流。
 3. [docs/SECURITY.md](docs/SECURITY.md)：鉴权、来源白名单、终端与文件边界。
 4. [AGENTS.md](AGENTS.md)：长期不变量、命令与工作流。虽然它面向 AI 助手，但里面的不变量同样是代码评审的标准。
+5. [docs/VERIFY.md](docs/VERIFY.md)：改动验收的证据要求与横切清单。
 
 ## 环境
 
 - Node.js 24.24+（仓库根目录的 `.node-version` 是 CI 使用的版本，与 Electron 内置 Node 对齐；CI 另跑 Node 26 兼容任务）
 - pnpm 10（`packageManager` 字段固定了版本，Corepack 会自动选择）
-- 已安装并登录 Claude Code CLI，终端里 `claude` 能直接运行
+- 至少安装并登录一个已接入的运行时（Claude Code CLI 或 Codex），终端里能直接运行
 - macOS 或 Linux；Windows 的 PTY 支持尚未验证
 
 ## 开发
@@ -42,12 +43,15 @@ HERMIT_NO_DESKTOP=1 pnpm dev   # 无窗口环境
 pnpm verify
 ```
 
-它依次执行：Biome 检查 → 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验。CI 会按改动范围选择检查：只改文档时只跑格式检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
+它依次执行：Biome 检查 → 文档链接检查 → CSS 未引用检查 → deadcode（knip）→ 四个包的类型检查 → 单元测试 → server 测试 → web 构建（含 token、形状、滚动条、i18n 检查）→ 发布构建剥离检查。CI 在 ubuntu 与 macos 上跑同一组命令，并另跑 e2e 与 PR 标题校验。CI 会按改动范围选择检查：只改文档时只跑格式与文档链接检查，改到 server 才跑 server 测试，改到 web 或协议才跑全量 e2e；完整规则见 [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md#3-测试)。
 
 只改了某一块时，可以用更快的单包命令：
 
 ```bash
 pnpm check                       # Biome 格式与 lint
+pnpm check:docs                  # Markdown 相对链接与标题锚点
+pnpm check:css                   # CSS 未引用选择器/变量
+pnpm deadcode                    # 未使用的文件、导出与依赖
 pnpm typecheck                   # server + web + desktop + tests 类型检查
 pnpm test:unit                   # 纯逻辑单测
 pnpm test:server                 # server 内与实现同目录的测试
@@ -91,7 +95,7 @@ JSON
 
 - **协议先改 `packages/protocol`**，再同步 server 与 web；不要两端各写一份类型。
 - **服务端单点执行**：所有已授权客户端看到同一条运行流，不做轮询；视图状态留在窗口本地。
-- **`~/.claude/projects` 默认只读**，唯一例外是用户主动触发的原生重命名/删除。应用状态放 `~/.hermit-ai`。
+- **运行时存储默认只读**（如 `~/.claude/projects`、`~/.codex`），唯一例外是用户主动触发的该运行时原生重命名/删除。应用状态放 `~/.hermit-ai`。
 - **文案走 `t` 宏**，zh-CN 是源语言。改完运行 `pnpm -C web exec lingui extract`，补齐 `web/src/locales/{zh-CN,en,zh-TW}.po`，再跑 `pnpm check:i18n`。原生壳的三套资源同步改。见 [docs/COPY.md](docs/COPY.md)。
 - **颜色 token 的唯一事实源是 `web/tokens/*.json`**，组件只消费语义变量。见 [docs/CSS-ARCHITECTURE.md](docs/CSS-ARCHITECTURE.md)。
 - **平台分层**：浏览器、桌面 App、手机 App 共用 `web/`；手机布局按 `MOBILE_QUERY` 分支，原生能力按 `window.hermitMobile` 检测，不按 UA 或系统在 Web 里分叉。见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md#9-平台分层)。
