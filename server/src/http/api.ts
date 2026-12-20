@@ -389,7 +389,9 @@ function captureDynamicSnapshot(
   const runStartedAt = runManager.runStartedAt(id);
   const sessionActivity = runManager.sessionActivity(id);
   const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
-  const binding = prompts.bindingForSummary(id, state.backend) ?? null;
+  // The recorded session backend wins; transcripts without a state record
+  // fall back to the backend their summary carries.
+  const binding = prompts.bindingForSummary(id, state.backend ?? options.backendHint ?? undefined) ?? null;
   const control = controls?.current(id) ?? null;
   return {
     state,
@@ -447,7 +449,7 @@ function mergeSummary(
       sessionActivity: null,
       taskSnapshot: null,
     },
-    promptBinding: prompts.bindingForSummary(summary.id, summary.backend) ?? null,
+    promptBinding: prompts.bindingForSummary(summary.id, state.backend ?? summary.backend) ?? null,
     liveActivity,
     taskInventory: null,
     projectionListed: true,
@@ -1902,7 +1904,7 @@ export function apiRouter(deps: ApiDeps): Router {
       deps.runManager,
       prompts,
       listed,
-      { state: getSessionState(id) },
+      { state: getSessionState(id), backendHint: base.backend ?? null },
       deps.controls,
     );
     return mergeSummaryFromSnapshot(stripStateDerivedFields(base), snapshot, snapshot.backgroundOwned === true);
@@ -3183,7 +3185,6 @@ export function apiRouter(deps: ApiDeps): Router {
       const id = req.params.id;
       const resolved = await resolveSessionSummaryBase(id, req, res);
       if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
-      const before = mergeSessionDynamic(resolved.base, id, resolved.listed);
       const unread = req.body?.unread !== false;
       // `at` is the mark the client is acknowledging. Only clear when it still
       // matches: a newer turn can land while the request is in flight, and
@@ -3191,14 +3192,15 @@ export function apiRouter(deps: ApiDeps): Router {
       // `at` and clears whatever is there.
       const at = typeof req.body?.at === 'string' && req.body.at ? req.body.at : null;
       if (!unread && at) {
-        if (!(await clearUnreadIfMatches(id, at))) return res.json({ ok: true, session: before });
-        deps.notifySessionsChanged([id], { reparse: false });
+        if (await clearUnreadIfMatches(id, at)) deps.notifySessionsChanged([id], { reparse: false });
+        // The clear may have lost a race with another window or a newer turn;
+        // always answer with the current row, never the pre-await summary.
         return res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
       }
       // Already in the requested state: no write, no broadcast. Opening a
       // conversation that was read must not wake every other window.
       if (unread === !!getSessionState(id).unreadAt) {
-        return res.json({ ok: true, session: before });
+        return res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
       }
       await setUnread(id, unread);
       deps.notifySessionsChanged([id], { reparse: false });

@@ -31,7 +31,9 @@ const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 const { externalSessionsFresh } = await import('../claude/session-registry.js');
+const { clearUnreadIfMatches, getSessionState, setSessionBackend, setUnread } = await import('../state/app-state.js');
 await import('../claude/backend.js');
+await import('../codex/backend.js');
 const prompts = new PromptStore();
 
 const PROJECT = '/repo/state-write';
@@ -513,3 +515,138 @@ for (const mode of modes) {
     }
   });
 }
+
+for (const mode of modes) {
+  test(`state writes merge the prompt binding with the session backend in ${mode.name} mode`, async () => {
+    const { deps } = mode.createDeps();
+    const app = await startApp(deps);
+    const id = `${mode.name}-prompt-binding`;
+    const fallbackId = `${mode.name}-prompt-fallback`;
+    const seed = (sessionId: string, backend: SessionSummary['backend']): SessionSummary => {
+      const summary = { ...baseSummary(sessionId), backend };
+      rows.set(sessionId, summary);
+      files.set(sessionId, path.join(root, `${sessionId}.jsonl`));
+      metaSummaries.set(sessionId, summary);
+      return summary;
+    };
+    const pin = async (sessionId: string): Promise<{ systemPrompt?: { id?: string; kind?: string } }> => {
+      const response = await fetch(`${app.base}/sessions/${sessionId}/pin`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ pinned: true }),
+      });
+      assert.equal(response.status, 200);
+      const body = (await response.json()) as { session: { systemPrompt?: { id?: string; kind?: string } } };
+      return body.session;
+    };
+    try {
+      // Recorded session state wins over a legacy binding's own backend.
+      seed(id, 'claude-code');
+      prompts.saveBinding(id, { backend: 'claude-code', kind: 'preset', createdAt: '2026-01-01T00:00:00.000Z' });
+      await setSessionBackend(id, 'codex');
+      const recorded = await pin(id);
+      assert.equal(recorded.systemPrompt?.kind, 'preset');
+      assert.equal(recorded.systemPrompt?.id, 'runtime_default');
+
+      // Without a recorded state backend, the transcript summary's backend fills in.
+      seed(fallbackId, 'codex');
+      prompts.saveBinding(fallbackId, {
+        backend: 'claude-code',
+        kind: 'preset',
+        createdAt: '2026-01-01T00:00:00.000Z',
+      });
+      const fallback = await pin(fallbackId);
+      assert.equal(fallback.systemPrompt?.kind, 'preset');
+      assert.equal(fallback.systemPrompt?.id, 'runtime_default');
+    } finally {
+      await app.close();
+      for (const sessionId of [id, fallbackId]) {
+        rows.delete(sessionId);
+        files.delete(sessionId);
+        metaSummaries.delete(sessionId);
+      }
+    }
+  });
+}
+
+test('unread clear miss answers with the current row after a concurrent write', async () => {
+  const mode = modes.find((item) => item.name === 'poolmiss');
+  assert.ok(mode);
+  const { deps } = mode.createDeps();
+  const pool = deps.interactivePool as {
+    meta: (input: { sessionId: string }) => Promise<{ summary: SessionSummary } | null>;
+  };
+  const originalMeta = pool.meta;
+  let trigger: (() => Promise<unknown>) | null = null;
+  let queued: Promise<unknown> | null = null;
+  pool.meta = async (input) => {
+    if (trigger) {
+      const run = trigger;
+      trigger = null;
+      queued = run();
+    }
+    return originalMeta(input);
+  };
+  const app = await startApp(deps);
+  const seed = (sessionId: string): void => {
+    const summary = baseSummary(sessionId);
+    rows.set(sessionId, summary);
+    files.set(sessionId, path.join(root, `${sessionId}.jsonl`));
+    metaSummaries.set(sessionId, summary);
+  };
+  const markUnread = async (sessionId: string): Promise<string> => {
+    const response = await fetch(`${app.base}/sessions/${sessionId}/unread`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ unread: true }),
+    });
+    const body = (await response.json()) as { session: { unreadAt?: string } };
+    const unreadAt = body.session.unreadAt;
+    assert.equal(typeof unreadAt, 'string');
+    if (typeof unreadAt !== 'string') throw new Error('unread mark missing');
+    return unreadAt;
+  };
+  const clearUnread = async (sessionId: string, at: string): Promise<{ session: { unreadAt?: string } }> => {
+    const response = await fetch(`${app.base}/sessions/${sessionId}/unread`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ unread: false, at }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json()) as { session: { unreadAt?: string } };
+  };
+  try {
+    const newMarkId = 'race-unread-new-mark';
+    const readId = 'race-unread-concurrent-read';
+    seed(newMarkId);
+    seed(readId);
+
+    // A newer turn writes a fresh unread mark before this clear runs: the
+    // mismatch branch must return the newer row, not the summary captured
+    // before awaiting the mutation.
+    const staleAt = await markUnread(newMarkId);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    trigger = () => setUnread(newMarkId, true);
+    const newer = await clearUnread(newMarkId, staleAt);
+    await queued;
+    assert.notEqual(newer.session.unreadAt, staleAt, 'must not echo the stale mark');
+    assert.equal(newer.session.unreadAt, getSessionState(newMarkId).unreadAt);
+
+    // Another window clears the same mark first: the response reflects the
+    // current read row instead of returning the pre-await unread mark.
+    const readAt = await markUnread(readId);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    trigger = () => clearUnreadIfMatches(readId, readAt);
+    const alreadyRead = await clearUnread(readId, readAt);
+    await queued;
+    assert.equal(alreadyRead.session.unreadAt, undefined);
+    assert.equal(getSessionState(readId).unreadAt, undefined);
+  } finally {
+    await app.close();
+    for (const sessionId of ['race-unread-new-mark', 'race-unread-concurrent-read']) {
+      rows.delete(sessionId);
+      files.delete(sessionId);
+      metaSummaries.delete(sessionId);
+    }
+  }
+});
