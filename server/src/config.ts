@@ -1897,7 +1897,20 @@ export async function applySidebarCommand(
           error = 'section_duplicate';
           break;
         }
-        let id = randomUUID();
+        // A client may propose the id of a section it optimistically inserted,
+        // so the confirmed row keeps the same identity. Accept only a simple
+        // token that collides with nothing; otherwise mint a server id.
+        const requestedId = command.id;
+        const requestedUsable =
+          typeof requestedId === 'string' &&
+          requestedId.length > 0 &&
+          requestedId.length <= 64 &&
+          /^[A-Za-z0-9_-]+$/.test(requestedId) &&
+          requestedId !== SIDEBAR_BLOCK_PINNED &&
+          requestedId !== SIDEBAR_BLOCK_PROJECTS &&
+          !sections.some((item) => item.id === requestedId) &&
+          !blocks.includes(requestedId);
+        let id = requestedUsable && typeof requestedId === 'string' ? requestedId : randomUUID();
         while (sections.some((item) => item.id === id)) id = randomUUID();
         sections.push({ id, name, sessionIds: [] });
         // New sections land after the last existing section, just above 项目

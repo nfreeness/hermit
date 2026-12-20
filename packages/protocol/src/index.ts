@@ -2072,7 +2072,7 @@ export type SidebarCommand =
   | { type: 'restore-project-sort'; projectPath: string; mode: SessionSortMode; order: string[] | null }
   | { type: 'reorder-pinned'; order: string[] }
   | { type: 'reorder-section-sessions'; sectionId: string; order: string[] }
-  | { type: 'create-section'; name: string }
+  | { type: 'create-section'; name: string; id?: string }
   | { type: 'rename-section'; sectionId: string; name: string }
   | { type: 'delete-section'; sectionId: string }
   | { type: 'reorder-sections'; order: string[] }

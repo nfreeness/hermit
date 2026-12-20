@@ -364,3 +364,34 @@ test('an unchanged block order does not bump the snapshot revision', async () =>
   if (result.ok) assert.equal(result.changed, false);
   assert.equal(getPreferences().preferencesRevision, before);
 });
+
+test('create-section accepts a valid client id and falls back to a server id otherwise', async () => {
+  reset({
+    sidebarSections: [{ id: 'taken', name: 'Taken', sessionIds: [] }],
+    sidebarBlockOrder: ['taken', SIDEBAR_BLOCK_PINNED, SIDEBAR_BLOCK_PROJECTS],
+  });
+  const accepted = await applySidebarCommand({
+    type: 'create-section',
+    name: 'Client',
+    id: 'client_1-A',
+  });
+  assert.equal(accepted.ok, true);
+  if (accepted.ok) {
+    assert.equal(
+      accepted.preferences.sidebarSections?.some((s) => s.id === 'client_1-A'),
+      true,
+    );
+  }
+  const badIds = ['taken', '@pinned', '@projects', 'has space', 'x'.repeat(65), '', '../x'];
+  for (const [index, bad] of badIds.entries()) {
+    const name = `Fallback ${index}`;
+    const result = await applySidebarCommand({ type: 'create-section', name, id: bad });
+    assert.equal(result.ok, true, `fallback for ${JSON.stringify(bad)}`);
+    if (result.ok) {
+      const created = result.preferences.sidebarSections?.find((s) => s.name === name);
+      assert.ok(created, 'section exists');
+      assert.notEqual(created.id, bad);
+      assert.match(created.id, /^[A-Za-z0-9_-]+$/);
+    }
+  }
+});
