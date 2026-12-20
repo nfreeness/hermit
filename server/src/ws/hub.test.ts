@@ -514,8 +514,20 @@ test('a draft run streams to the connection that started it before the session e
   const { hub, addClient, runManager } = syncHarness();
   const creator = addClient();
   const bystander = addClient();
-  await creator.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
-  await bystander.deliver({ type: 'client_state', visible: true, sessionId: null, viewingOnly: true });
+  await creator.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: null,
+    viewingOnly: true,
+    capabilities: ['resync'],
+  });
+  await bystander.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: null,
+    viewingOnly: true,
+    capabilities: ['resync'],
+  });
   runManager.start = (input: Record<string, unknown>) => {
     hub.broadcast({
       type: 'user_item',
@@ -544,6 +556,22 @@ test('a draft run streams to the connection that started it before the session e
   );
   assert.equal(
     bystander.sent.some((message) => message.type === 'user_item'),
+    false,
+  );
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-draft',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'draft stream',
+  } as never);
+  assert.equal(
+    creator.sent.some((message) => message.type === 'block_delta' && message.text === 'draft stream'),
+    true,
+  );
+  assert.equal(
+    bystander.sent.some((message) => message.type === 'block_delta'),
     false,
   );
   const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(creator.ws);
@@ -644,6 +672,150 @@ test('a successful interject claims the run it actually hit, not the requested i
     viewerA.sent.some((message) => message.type === 'block_delta' && message.text === 'owned'),
     true,
   );
+});
+
+test('a resync-capable owner trims recoverable background run frames and keeps local_output and globals', async () => {
+  const snapshot = {
+    runId: 'run-a',
+    sessionId: 'session-a',
+    cwd: projectDir,
+    startedAt: '2026-01-01T00:00:00.000Z',
+    status: 'running',
+    events: [],
+    seq: 7,
+  };
+  const { hub, addClient, runManager } = syncHarness({
+    sessionForRun: (runId) => (runId === 'run-a' ? 'session-a' : runId === 'run-b' ? 'session-b' : null),
+    liveSnapshots: (sessionId) => (sessionId === 'session-a' ? [snapshot] : []),
+  });
+  runManager.interject = () => ({ ok: true, itemId: 'item-1', runId: 'run-a' });
+  const viewer = addClient();
+  const legacy = addClient();
+  await viewer.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: 'session-b',
+    viewingOnly: true,
+    capabilities: ['resync'],
+  });
+  await legacy.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: false });
+  // Claim ownership of run-a (its session-a) while the viewer reads session-b.
+  await viewer.deliver({
+    type: 'interject',
+    clientId: 'client-a',
+    sessionId: null,
+    cwd: projectDir,
+    runId: 'run-b',
+    text: 'more',
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  const record = (hub as unknown as { clients: Map<unknown, { ownedRuns: Set<string> }> }).clients.get(viewer.ws);
+  assert.equal(record?.ownedRuns.has('run-a'), true);
+  viewer.sent.length = 0;
+  legacy.sent.length = 0;
+
+  const recoverable = [
+    {
+      type: 'user_item',
+      runId: 'run-a',
+      item: {
+        kind: 'user',
+        id: 'turn-1',
+        turnId: 'turn-1',
+        text: 'hi',
+        timestamp: '2026-01-01T00:00:00.000Z',
+      },
+    },
+    { type: 'assistant_started', runId: 'run-a' },
+    { type: 'block_started', runId: 'run-a' },
+    {
+      type: 'block_delta',
+      runId: 'run-a',
+      itemId: 'item-1',
+      blockId: 'item-1:0',
+      channel: 'text',
+      text: 'stream',
+    },
+    { type: 'tool_input', runId: 'run-a' },
+    { type: 'tool_result', runId: 'run-a' },
+    { type: 'notice', runId: 'run-a' },
+    { type: 'background_tasks', runId: 'run-a' },
+  ];
+  for (const frame of recoverable) hub.broadcast(frame as never);
+  assert.deepEqual(
+    viewer.sent.map((message) => message.type),
+    [],
+    'recoverable run frames for the unviewed session are trimmed',
+  );
+  assert.equal(legacy.sent.length, recoverable.length, 'non-viewingOnly connections keep receiving every frame');
+
+  hub.broadcast({ type: 'local_output', runId: 'run-a', output: 'local note' } as never);
+  assert.equal(
+    viewer.sent.some((message) => message.type === 'local_output'),
+    true,
+    'local_output is not restorable from resync and always reaches its owner',
+  );
+  hub.broadcast({ type: 'turn_end', runId: 'run-a', sessionId: 'session-a' });
+  hub.broadcast({
+    type: 'permission_request',
+    runId: 'run-a',
+    requestId: 'r-1',
+    toolName: 'Bash',
+    toolUseId: null,
+    input: {},
+  });
+  hub.broadcast({ type: 'session_activity', sessionId: 'session-a', activity: { kind: 'waiting', reason: 'model' } });
+  assert.equal(viewer.sent.filter((message) => message.type === 'turn_end').length, 1);
+  assert.equal(viewer.sent.filter((message) => message.type === 'permission_request').length, 1);
+  assert.equal(viewer.sent.filter((message) => message.type === 'session_activity').length, 1);
+
+  // A visibility-only client_state (no capabilities) keeps the negotiated set.
+  await viewer.deliver({ type: 'client_state', visible: true, sessionId: 'session-b', viewingOnly: true });
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-a',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'still trimmed',
+  } as never);
+  assert.equal(
+    viewer.sent.some((message) => message.type === 'block_delta'),
+    false,
+  );
+
+  // Returning to the run's session sends a snapshot and resumes live frames.
+  await viewer.deliver({
+    type: 'client_state',
+    visible: true,
+    sessionId: 'session-a',
+    viewingOnly: true,
+    capabilities: ['resync'],
+  });
+  const snapshots = viewer.sent.filter((message) => message.type === 'run_snapshot');
+  assert.equal(snapshots.length, 1);
+  assert.deepEqual(snapshots[0]!.runs, [snapshot]);
+  hub.broadcast({
+    type: 'block_delta',
+    runId: 'run-a',
+    itemId: 'item-1',
+    blockId: 'item-1:0',
+    channel: 'text',
+    text: 'visible again',
+  } as never);
+  assert.equal(
+    viewer.sent.some((message) => message.type === 'block_delta' && message.text === 'visible again'),
+    true,
+  );
+
+  // run_removed is global, reaches the connection and clears ownership.
+  hub.broadcast({ type: 'run_removed', runId: 'run-a', sessionId: 'session-a' });
+  assert.equal(
+    viewer.sent.some((message) => message.type === 'run_removed'),
+    true,
+  );
+  assert.equal(record?.ownedRuns.has('run-a'), false);
 });
 
 test('a draft interject that starts a run streams its first frame to the sender', async () => {

@@ -94,3 +94,26 @@ export function scopeOfFrame(message: ServerMsg, sessionForRun: (runId: string) 
     }
   }
 }
+
+/**
+ * Run frames whose content is fully restorable from `run_resync`
+ * (RunLiveAccumulator items plus the run's task snapshot). A resync-capable
+ * connection viewing another session may skip these for a run it owns and
+ * recover on return. `local_output` is deliberately absent: it is not part of
+ * the resync payload and must reach its owner live. Unknown future run frames
+ * fall on the safe side and are still delivered.
+ */
+const TRIMMABLE_RUN_FRAMES = new Set<ServerMsg['type']>([
+  'user_item',
+  'assistant_started',
+  'block_started',
+  'block_delta',
+  'tool_input',
+  'tool_result',
+  'notice',
+  'background_tasks',
+]);
+
+export function isTrimmableRunFrame(type: ServerMsg['type']): boolean {
+  return FRAME_SCOPE[type] === 'run' && TRIMMABLE_RUN_FRAMES.has(type);
+}

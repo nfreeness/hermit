@@ -46,7 +46,7 @@ import {
 } from '../state/connections.js';
 import { takeInterruptedRuns } from '../state/run-state.js';
 import { errorMessage } from '../coded-error.js';
-import { scopeOfFrame } from './session-scope.js';
+import { scopeOfFrame, isTrimmableRunFrame } from './session-scope.js';
 import { sameSessionActivity } from '../agent/run-activity.js';
 import { DEFAULT_WS_OUTBOUND_LIMITS, WsOutboundQueue, type WsOutboundLimits } from './outbound.js';
 
@@ -385,6 +385,20 @@ export class Hub {
         const inSession = scope.sessionId !== null && viewing === scope.sessionId;
         const ownsRun = scope.runId !== undefined && state.ownedRuns?.has(scope.runId) === true;
         if (!inSession && !ownsRun) continue;
+        // A client that negotiated resync recovers a background owned run from
+        // run_snapshot + run_resync when it returns, so only the live stream
+        // frames for the session it is actually reading are sent. Draft runs
+        // (no session yet) keep streaming to their creator, and local_output is
+        // not part of the resync payload so it always reaches its owner.
+        if (
+          ownsRun &&
+          !inSession &&
+          scope.sessionId !== null &&
+          state.capabilities?.has('resync') === true &&
+          isTrimmableRunFrame(message.type)
+        ) {
+          continue;
+        }
       }
       if (client.readyState !== WebSocket.OPEN) continue;
       const outbound = this.outboundFor(client, state);

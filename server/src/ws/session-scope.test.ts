@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ServerMsg } from '@hermit/protocol';
-import { scopeOfFrame } from './session-scope.js';
+import { isTrimmableRunFrame, scopeOfFrame } from './session-scope.js';
 
 const sessionForRun = (runId: string) => (runId === 'run-a' ? 'session-a' : runId === 'run-b' ? 'session-b' : null);
 
@@ -47,5 +47,31 @@ test('global frames are never scoped', () => {
     { type: 'ping' },
   ] satisfies ServerMsg[]) {
     assert.equal(scopeOfFrame(frame, sessionForRun), null, frame.type);
+  }
+});
+
+test('only restorable run frames are trimmable; local_output and other scopes stay', () => {
+  for (const type of [
+    'user_item',
+    'assistant_started',
+    'block_started',
+    'block_delta',
+    'tool_input',
+    'tool_result',
+    'notice',
+    'background_tasks',
+  ] as const satisfies ServerMsg['type'][]) {
+    assert.equal(isTrimmableRunFrame(type), true, type);
+  }
+  for (const type of [
+    'local_output',
+    'turn_end',
+    'run_status',
+    'run_removed',
+    'permission_request',
+    'goal_update',
+    'session_activity',
+  ] as const satisfies ServerMsg['type'][]) {
+    assert.equal(isTrimmableRunFrame(type), false, type);
   }
 });

@@ -135,7 +135,7 @@ try {
   const targetId = ids[0];
   const otherId = ids[1];
 
-  async function openClient({ viewingOnly = false, sessionId = null } = {}) {
+  async function openClient({ viewingOnly = false, sessionId = null, capabilities = ['resync'] } = {}) {
     const ticket = await api('POST', '/ws-ticket');
     const ws = new WebSocket(`ws://127.0.0.1:${sandbox.port}/ws?ticket=${encodeURIComponent(ticket.body.ticket)}`);
     const client = {
@@ -169,7 +169,15 @@ try {
     for (let i = 0; i < 100 && !client.frames.some((message) => message?.type === 'hello'); i += 1) {
       await sleep(10);
     }
-    ws.send(JSON.stringify({ type: 'client_state', visible: true, sessionId, viewingOnly }));
+    ws.send(
+      JSON.stringify({
+        type: 'client_state',
+        visible: true,
+        sessionId,
+        viewingOnly,
+        ...(capabilities ? { capabilities } : {}),
+      }),
+    );
     return client;
   }
 
