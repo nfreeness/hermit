@@ -27,7 +27,7 @@ Status: accepted (2026-12-20)
 ## 代价
 
 - 未声明 `resync` 的旧客户端不再被超大 `hello` 秒断，但只能看到最新尾部事件与完整元数据，历史前缀靠后续广播与 HTTP transcript／详情补齐；旧服务端行为不变，新客户端无法单方面修复旧服务端。
-- 其它单帧超大内容（单条巨型工具结果、`notice`、排队提示文本、计划正文等）仍可能触发 outbound 溢出断开并重连，本次不裁剪这些权威或决策内容，属于已知残余。
+- 其它单帧超大内容（单条巨型工具结果、`notice`、排队提示文本、计划正文等）本次不裁剪；其传输层处理见 [2026-12-20-chunked-wire-frames.md](2026-12-20-chunked-wire-frames.md)（能力协商分片），本次仍是已知残余的后续处理。
 - idle／已结束但仍留在 `runs` 清理窗口内的 run 只带完整元数据、`seedItems` 与有界尾部，不请求 `run_resync`（`run_not_active`），完整历史由 HTTP 详情提供。
 - 最新一条事件或 `seedItems` 自身超过单 run 份额时，该 run 的 `events` 为空或 `seedItems` 省略；活动 run 靠 `run_resync` 完整替换恢复，期间旧视图保持可见。
 
