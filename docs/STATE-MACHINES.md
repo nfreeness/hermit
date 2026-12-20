@@ -218,6 +218,7 @@
 
 - 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。
 - 可见且正在看某会话的窗口决定 turn_end 是否产生未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
+- 回合结束/读侧刷新时序：`turn_end` 结算时钟、写用时记录并触发 `onSessionChanged` 的定点重解析，同时在内存登记 15s 补解析窗口（文件签名基线；仅 `markUnread=true` 的 `finishEditGate` 登记，失败/回滚的编辑 gate 不登记）。watcher flush 按事件绝对路径比较当前签名：变化即定点 reparse 并走既有 200ms 防抖/300ms 合批广播 `sessions_changed`，与未读抑制及外部 tracker 解耦；`running` 会话（如 queued follow-up 立即启动）每窗口至多一次补解析且不推进后续流式基线，窗口过期后未使用的机会可由下一次 flush 补做一次。无新增轮询/定时器，窗口外或事件丢失由后续 `turn_end` 与 60s 对账兜底。
 - 设备撤销：先关闭该设备所有 socket，再中止其发起的运行、删除其排队消息；其他设备保留。
 - 配对码：`none | live | consumed/expired/locked`；一次性、5 分钟、10 次错误上限、按来源限流；公开入口还需要 QR 里的 secret。流程是 `verify(consume=false) → addDevice → consume`。
 

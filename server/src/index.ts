@@ -59,6 +59,13 @@ import { externalSessions, externalSessionsFresh, probeInteractiveTty } from './
 import { ExternalTurnTracker } from './claude/external-turn-tracker.js';
 import { watchTarget } from './claude/watch-policy.js';
 import { closeCodexConnections } from './codex/connection.js';
+import {
+  collectWatchReparseIds,
+  createTurnEndRefreshWindow,
+  markTurnEndBaseline,
+  resolveProjectWatchFile,
+  type WatchFlushEntry,
+} from './claude/turn-end-refresh.js';
 import { generateCodexSessionTitle } from './codex/title.js';
 import { watchCodexSessions } from './codex/watch.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
@@ -260,6 +267,8 @@ setExactSessionMetaLoader(async (sessionId) => {
     return null;
   }
 });
+/** Turn-end settle windows: late writes after turn_end get one bounded reparse. */
+const turnEndRefresh = createTurnEndRefreshWindow();
 const runManager = new RunManager(
   {
     broadcast: (message: ServerMsg) => hub?.broadcast(message),
@@ -278,6 +287,17 @@ const runManager = new RunManager(
       // debounce. Suppress it before the aborted/viewer checks: it is Hermit's
       // own write, not an external turn.
       suppressAutoUnread(sessionId);
+      // Remember the file version this turn ended at so a later watcher
+      // flush can re-parse rows that the runtime wrote after turn_end.
+      if (!shuttingDown) {
+        markTurnEndBaseline(
+          turnEndRefresh,
+          sessionId,
+          () => getSnapshot().sessions.get(sessionId)?.file,
+          () => transcripts.transcriptFile?.(sessionId),
+          Date.now(),
+        );
+      }
       // A turn the user stopped, or one aborted because the server is going
       // down, is not new content. `abortAllAndWait` fires this for every run.
       if (info.aborted || shuttingDown) return;
@@ -693,7 +713,8 @@ server.on('upgrade', (req, socket, head) => {
 let watcher: FSWatcher | null = null;
 let watchTimer: NodeJS.Timeout | null = null;
 let subagentWatchTimer: NodeJS.Timeout | null = null;
-const pendingWatchIds = new Set<string>();
+/** Latest event file path per session, used directly so a flush never scans the corpus. */
+const pendingWatchFiles = new Map<string, string>();
 const pendingSubagentIds = new Set<string>();
 /** The in-flight flush, so shutdown can wait for a mark it already started. */
 let flushingWatch: Promise<void> | null = null;
@@ -701,21 +722,22 @@ let flushingWatch: Promise<void> | null = null;
 function flushWatch(): Promise<void> {
   // A flush awaits worker parses; a second timer must not interleave with it.
   if (flushingWatch) return flushingWatch;
-  if (pendingWatchIds.size === 0) return Promise.resolve();
-  const ids = [...pendingWatchIds];
-  pendingWatchIds.clear();
-  const run = runWatchFlush(ids);
+  if (pendingWatchFiles.size === 0) return Promise.resolve();
+  const entries: WatchFlushEntry[] = [...pendingWatchFiles].map(([id, file]) => ({ id, file }));
+  pendingWatchFiles.clear();
+  const run = runWatchFlush(entries);
   flushingWatch = run;
   const done = (): void => {
     if (flushingWatch === run) flushingWatch = null;
     // Writes that arrived while this flush waited for a worker.
-    if (!shuttingDown && pendingWatchIds.size > 0) scheduleWatchFlush();
+    if (!shuttingDown && pendingWatchFiles.size > 0) scheduleWatchFlush();
   };
   run.then(done, done);
   return run;
 }
 
-async function runWatchFlush(ids: string[]): Promise<void> {
+async function runWatchFlush(entries: WatchFlushEntry[]): Promise<void> {
+  const ids = entries.map((entry) => entry.id);
   // A rename or title row Hermit wrote itself must not be read as an external
   // turn. The suppression is one-shot and only covers the watcher's first
   // observation of that write.
@@ -728,10 +750,20 @@ async function runWatchFlush(ids: string[]): Promise<void> {
   runManager.refreshGoalsFromWatcher(ids);
   for (const id of ids) controls.onTranscriptChanged(id);
   // The watcher observed every write, but only a declared title line (or a
-  // position the projection cannot trust) needs a full reparse now. Ordinary
-  // turn content is refreshed by the run that wrote it or by the external
-  // tracker once the turn ends, so a streaming turn is not reparsed per write.
-  const reparse = ids.filter(needsReadModelRefresh);
+  // position the projection cannot trust) or a late write after turn_end
+  // needs a reparse now. Ordinary turn content is refreshed by the run that
+  // wrote it or by the external tracker once the turn ends, so a streaming
+  // turn is not reparsed per write. The catch-up decision runs on every entry
+  // even when the ordinary predicate already asks for a refresh, so the
+  // window baseline still advances.
+  const reparse = collectWatchReparseIds({
+    entries,
+    window: turnEndRefresh,
+    now: Date.now(),
+    isRunning: (id) => runManager.isRunning(id),
+    snapshotFile: (id) => getSnapshot().sessions.get(id)?.file,
+    needsRefresh: needsReadModelRefresh,
+  });
   if (reparse.length > 0) notifyReadModel(reparse, { reparse: true });
 }
 
@@ -832,7 +864,7 @@ function onProjectWatchEvent(filename: string | null): void {
     scheduleSubagentNotify();
     return;
   }
-  pendingWatchIds.add(id);
+  pendingWatchFiles.set(id, resolveProjectWatchFile(String(filename), CLAUDE_PROJECTS_DIR));
   scheduleWatchFlush();
 }
 
@@ -1106,7 +1138,7 @@ function startCodexWatcher(): void {
       subagentFile: false,
     });
     if (target === 'skip') return;
-    pendingWatchIds.add(id);
+    pendingWatchFiles.set(id, file);
     scheduleWatchFlush();
   });
 }
