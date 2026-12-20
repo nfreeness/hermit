@@ -34,6 +34,10 @@ interface SocketMock {
   cancels: string[];
   /** Send a complete resync payload for one held request. */
   reply(index: number, run: RunSnapshot, items: Item[]): void;
+  /** Send one logical server message split into frame_chunk frames. */
+  sendChunked(message: ServerMsg, chunkChars?: number): void;
+  /** Send a raw wire payload to the page. */
+  sendWire(payload: string): void;
 }
 
 type HelloMessage = Extract<ServerMsg, { type: 'hello' }>;
@@ -46,6 +50,8 @@ interface MockOptions {
     message: { type: 'client_state'; sessionId?: string | null },
     send: (message: ServerMsg) => void,
   ) => void;
+  /** Split resync replies into frame_chunk frames. */
+  chunkResync?: boolean;
 }
 
 function userItem(id: string, text: string): Extract<Item, { kind: 'user' }> {
@@ -133,6 +139,8 @@ function parseMessage(message: string | Buffer): Record<string, unknown> | null 
 }
 
 async function installSocketMock(page: Page, options: MockOptions = {}): Promise<SocketMock> {
+  let rawSend: ((payload: string) => void) | null = null;
+  let chunkCounter = 0;
   const mock: SocketMock = {
     connections: 0,
     sent: [],
@@ -147,13 +155,37 @@ async function installSocketMock(page: Page, options: MockOptions = {}): Promise
       mock.pending.splice(index, 1);
       mock.inFlight = Math.max(0, mock.inFlight - 1);
       for (const frame of resyncFrames(entry.request.resyncId, run, items)) {
-        entry.send(frame);
+        if (options.chunkResync) mock.sendChunked(frame);
+        else entry.send(frame);
       }
+    },
+    sendChunked(message, chunkChars = 96) {
+      if (!rawSend) throw new Error('socket mock is not connected');
+      const payload = JSON.stringify(message);
+      chunkCounter += 1;
+      const id = `e2e-${chunkCounter}`;
+      const count = Math.max(1, Math.ceil(payload.length / chunkChars));
+      for (let index = 0; index < count; index += 1) {
+        rawSend(
+          JSON.stringify({
+            type: 'frame_chunk',
+            id,
+            index,
+            count,
+            data: payload.slice(index * chunkChars, (index + 1) * chunkChars),
+          }),
+        );
+      }
+    },
+    sendWire(payload) {
+      if (!rawSend) throw new Error('socket mock is not connected');
+      rawSend(payload);
     },
   };
   const helloRuns = options.helloRuns ?? [];
   await page.routeWebSocket(/\/ws\?ticket=/, (ws) => {
     mock.connections += 1;
+    rawSend = (payload) => ws.send(payload);
     const server = ws.connectToServer();
     ws.onMessage((message) => {
       const parsed = parseMessage(message);
@@ -297,6 +329,30 @@ test('switching conversations asks for the bounded run_snapshot target via resyn
   mock.reply(0, fullSnapshot('run-nav', target, 2), [userItem('full-nav', '切换后同步的完整内容')]);
   await expect(page.getByText('切换后同步的完整内容')).toBeVisible();
   expect(mock.connections).toBe(1);
+});
+
+test('chunked server frames are reassembled while invalid chunks are dropped without reconnect', async ({ page }) => {
+  const viewed = SESSION_IDS.short;
+  const mock = await installSocketMock(page, {
+    helloRuns: [liveSnapshot('run-chunk', viewed, 'hello 尾部 run-chunk')],
+    chunkResync: true,
+  });
+  await page.goto(`/session/${viewed}${TOKEN_QUERY}`);
+  await expect(page.locator('.composer-plus')).toBeEnabled();
+  await expect.poll(() => mock.requests.length).toBe(1);
+
+  // Malformed and out-of-order frames must be discarded without breaking the connection.
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 'bad', index: 0, count: 2, data: '{"type":' }));
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 'bad', index: 3, count: 2, data: 'x' }));
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 7, index: 0, count: 1, data: 'x' }));
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 'partial', index: 0, count: 2, data: '{"type":' }));
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 'other', index: 0, count: 2, data: '{"type":"po' }));
+  mock.sendWire(JSON.stringify({ type: 'frame_chunk', id: 'other', index: 1, count: 2, data: 'ng"}' }));
+
+  mock.reply(0, fullSnapshot('run-chunk', viewed, 2), [userItem('full-chunk', '分片重组后的内容')]);
+  await expect(page.getByText('分片重组后的内容')).toBeVisible();
+  expect(mock.connections).toBe(1);
+  await expect(page.locator('.composer-plus')).toBeEnabled();
 });
 
 test('two windows request their own viewed session runs independently', async ({ context }) => {

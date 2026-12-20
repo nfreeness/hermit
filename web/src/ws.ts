@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientMsg, ServerMsg } from '@hermit/protocol';
+import {
+  FRAME_CHUNKS_CAPABILITY,
+  applyFrameChunkFrame,
+  emptyFrameChunkAssembly,
+  isFrameChunkMessage,
+} from '@hermit/protocol';
 import { createWsTicket, getToken, refreshDesktopToken, setToken, UnauthorizedError } from './api';
 import { isMobileApp, openMobileConnect } from './mobile';
 import { TicketGate } from './wsTicket';
@@ -163,7 +169,15 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         return;
       }
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${protocol}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}`;
+      const url = `${protocol}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}&capabilities=${encodeURIComponent(FRAME_CHUNKS_CAPABILITY)}`;
+      let frameChunkAssembly = emptyFrameChunkAssembly();
+      let warnedFrameChunk = false;
+      const dropFrameChunk = () => {
+        frameChunkAssembly = emptyFrameChunkAssembly();
+        if (warnedFrameChunk) return;
+        warnedFrameChunk = true;
+        console.warn('[ws] dropped invalid frame chunk');
+      };
       let socket: WebSocket;
       try {
         socket = new WebSocket(url);
@@ -274,11 +288,33 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         // Any frame — including the pong to a resume probe — proves the
         // socket is alive; stop waiting to replace it.
         clearProbe();
-        let message: ServerMsg;
+        let raw: unknown;
         try {
-          message = JSON.parse(event.data as string) as ServerMsg;
+          raw = JSON.parse(event.data as string);
         } catch {
           return;
+        }
+        let message: ServerMsg;
+        if (isFrameChunkMessage(raw)) {
+          const applied = applyFrameChunkFrame(frameChunkAssembly, raw);
+          if (!applied.ok) {
+            dropFrameChunk();
+            return;
+          }
+          frameChunkAssembly = applied.state;
+          if (applied.payload === undefined) return;
+          try {
+            message = JSON.parse(applied.payload) as ServerMsg;
+          } catch {
+            dropFrameChunk();
+            return;
+          }
+        } else if (typeof raw === 'object' && raw !== null && (raw as { type?: unknown }).type === 'frame_chunk') {
+          dropFrameChunk();
+          return;
+        } else {
+          if (!raw || typeof raw !== 'object') return;
+          message = raw as ServerMsg;
         }
         if (message.type === 'ping') {
           if (socket.readyState === WebSocket.OPEN) {
