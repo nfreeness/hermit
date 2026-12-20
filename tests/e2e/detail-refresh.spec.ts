@@ -48,10 +48,37 @@ interface Fixture {
   counter: number;
 }
 
+/** Fixtures and duration records created by a test, removed after it ends. */
+const fixtures = new Set<Fixture>();
+const recordedSessions = new Set<string>();
+
+test.afterEach(async ({ request }) => {
+  const ids = [...fixtures].map((fixture) => fixture.id);
+  for (const fixture of fixtures) fs.rmSync(fixture.file, { force: true });
+  removeDurationRecords(recordedSessions);
+  fixtures.clear();
+  recordedSessions.clear();
+  if (ids.length === 0) return;
+  // Wait until the shared sandbox projection has dropped the deleted fixtures,
+  // so later specs see the same session list as at suite start.
+  await expect
+    .poll(
+      async () => {
+        const response = await request.get('/api/sessions?compact=1', { headers });
+        if (!response.ok()) return -1;
+        const listed = (await response.json()) as Array<{ id: string }>;
+        const removed = new Set(ids);
+        return listed.filter((session) => removed.has(session.id)).length;
+      },
+      { timeout: 20_000, intervals: [100, 200, 300] },
+    )
+    .toBe(0);
+});
+
 function createFixtureBase(): Fixture {
   const id = randomUUID();
   fs.mkdirSync(PROJECT_DIR, { recursive: true });
-  return {
+  const fixture: Fixture = {
     id,
     file: path.join(PROJECT_DIR, `${id}.jsonl`),
     cwd: repoRoot,
@@ -59,6 +86,8 @@ function createFixtureBase(): Fixture {
     clock: Date.UTC(2026, 11, 20, 8, 0),
     counter: 0,
   };
+  fixtures.add(fixture);
+  return fixture;
 }
 
 function makeFixture(label: string): Fixture {
@@ -195,8 +224,12 @@ function turnDurationRow(fixture: Fixture, durationMs: number): Row {
   };
 }
 
+function turnDurationsFile(): string {
+  return path.join(E2E_SANDBOX_DIR, 'turn-durations.json');
+}
+
 function recordDuration(sessionId: string, turnId: string, workedMs: number): void {
-  const file = path.join(E2E_SANDBOX_DIR, 'turn-durations.json');
+  const file = turnDurationsFile();
   interface Stored {
     version: 1;
     sessions: Record<string, { turns: Record<string, number>; updatedAt: number }>;
@@ -213,6 +246,36 @@ function recordDuration(sessionId: string, turnId: string, workedMs: number): vo
     turns: { ...(existing?.turns ?? {}), [turnId]: workedMs },
     updatedAt: Date.now(),
   };
+  recordedSessions.add(sessionId);
+  fs.writeFileSync(file, `${JSON.stringify(stored)}\n`, { mode: 0o600 });
+}
+
+function removeDurationRecords(sessionIds: ReadonlySet<string>): void {
+  if (sessionIds.size === 0) return;
+  const file = turnDurationsFile();
+  interface Stored {
+    version: 1;
+    sessions: Record<string, { turns: Record<string, number>; updatedAt: number }>;
+  }
+  let stored: Stored;
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as Stored;
+    if (parsed?.version !== 1 || !parsed.sessions || typeof parsed.sessions !== 'object') return;
+    stored = parsed;
+  } catch {
+    return;
+  }
+  let changed = false;
+  for (const sessionId of sessionIds) {
+    if (!Object.hasOwn(stored.sessions, sessionId)) continue;
+    delete stored.sessions[sessionId];
+    changed = true;
+  }
+  if (!changed) return;
+  if (Object.keys(stored.sessions).length === 0) {
+    fs.rmSync(file, { force: true });
+    return;
+  }
   fs.writeFileSync(file, `${JSON.stringify(stored)}\n`, { mode: 0o600 });
 }
 
