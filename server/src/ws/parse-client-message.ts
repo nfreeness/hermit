@@ -1,5 +1,5 @@
 import type { ClientMsg, PermissionMode, TermClientMsg } from '@hermit/protocol';
-import { isEffortLevel } from '@hermit/protocol';
+import { CLIENT_CAPABILITIES, isEffortLevel } from '@hermit/protocol';
 
 /**
  * Runtime validation for frames arriving on a WebSocket.
@@ -35,7 +35,7 @@ const CAPABILITIES_MAX = 16;
  * 1009.
  */
 export const WS_MAX_PAYLOAD_BYTES = CLIENT_TEXT_MAX * 6 + 4 * 1024 * 1024;
-const CLIENT_CAPABILITIES: ReadonlySet<string> = new Set(['resync']);
+const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
 
 interface ValidateContext {
   textUsed: number;
@@ -179,7 +179,7 @@ function isSessionRef(ctx: ValidateContext, value: unknown): value is string | n
 function isClientCapabilities(value: unknown): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value) || value.length > CAPABILITIES_MAX) return false;
-  return value.every((entry) => typeof entry === 'string' && CLIENT_CAPABILITIES.has(entry));
+  return value.every((entry) => typeof entry === 'string' && CLIENT_CAPABILITY_SET.has(entry));
 }
 
 function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {

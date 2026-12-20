@@ -13,8 +13,11 @@ import type {
 } from '@hermit/protocol';
 import { isEffortLevel } from '@hermit/protocol';
 import {
+  CLIENT_CAPABILITIES,
   CLOSE_OUTBOUND_OVERFLOW,
+  FRAME_CHUNKS_CAPABILITY,
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
+  SERVER_CAPABILITIES,
   type RunResyncErrorCode,
 } from '@hermit/protocol';
 import type { RunResyncSink } from '../agent/run-spool.js';
@@ -48,7 +51,14 @@ import { takeInterruptedRuns } from '../state/run-state.js';
 import { errorMessage } from '../coded-error.js';
 import { scopeOfFrame, isTrimmableRunFrame } from './session-scope.js';
 import { sameSessionActivity } from '../agent/run-activity.js';
-import { DEFAULT_WS_OUTBOUND_LIMITS, WsOutboundQueue, type WsOutboundLimits } from './outbound.js';
+import {
+  DEFAULT_WS_OUTBOUND_LIMITS,
+  FragmentBufferBudget,
+  WsOutboundQueue,
+  isFragmentableFrame,
+  type FragmentAdmission,
+  type WsOutboundLimits,
+} from './outbound.js';
 
 const HEARTBEAT_MS = 25_000;
 /** Background-step summaries are coalesced per session instead of per token. */
@@ -62,6 +72,23 @@ const PERMISSION_MODES = new Set<PermissionMode>([
   'dontAsk',
   'auto',
 ]);
+const CLIENT_CAPABILITY_SET: ReadonlySet<string> = new Set(CLIENT_CAPABILITIES);
+
+function queryCapabilities(req: IncomingMessage): string[] {
+  let raw: string | null = null;
+  try {
+    raw = new URL(req.url ?? '/', 'http://localhost').searchParams.get('capabilities');
+  } catch {
+    return [];
+  }
+  if (!raw) return [];
+  const recognized = new Set<string>();
+  for (const part of raw.split(',')) {
+    const capability = part.trim();
+    if (CLIENT_CAPABILITY_SET.has(capability)) recognized.add(capability);
+  }
+  return [...recognized];
+}
 
 interface ClientState {
   lastSeen: number;
@@ -70,9 +97,11 @@ interface ClientState {
   viewingOnly: boolean;
   /** Runs this connection started; they keep streaming even after a switch. */
   ownedRuns: Set<string>;
-  /** Capabilities the client declared in `client_state`. */
+  /** Capabilities the client declared in the upgrade query or `client_state`. */
   capabilities?: Set<string>;
   outbound?: WsOutboundQueue;
+  /** Shared large-frame budget across this connection's outbound queue and resync hold. */
+  fragmentBudget?: FragmentBufferBudget;
   resyncs?: Map<string, ActiveClientResync>;
   /** Broadcast frames held while a run resync is in flight on this connection. */
   pendingBroadcast?: PendingBroadcast[];
@@ -89,6 +118,8 @@ interface PendingBroadcast {
   message: ServerMsg;
   payload: string;
   heldBy: Set<string>;
+  /** Set for a large frame already admitted to the shared fragment budget. */
+  admission?: FragmentAdmission;
 }
 
 /** Session-level frames that can race a resync snapshot and must wait for it. */
@@ -158,6 +189,11 @@ export class Hub {
     return { ok: true };
   }
 
+  private budgetFor(state: ClientState): FragmentBufferBudget {
+    if (!state.fragmentBudget) state.fragmentBudget = new FragmentBufferBudget();
+    return state.fragmentBudget;
+  }
+
   private outboundFor(ws: WebSocket, state: ClientState): WsOutboundQueue {
     if (!state.outbound) {
       state.outbound = new WsOutboundQueue(
@@ -182,6 +218,10 @@ export class Hub {
           closeSlow: (reason) => this.closeSlow(ws, state, reason),
         },
         this.outboundLimits,
+        {
+          canFragment: () => state.capabilities?.has(FRAME_CHUNKS_CAPABILITY) === true,
+          budget: this.budgetFor(state),
+        },
       );
     }
     return state.outbound;
@@ -223,17 +263,18 @@ export class Hub {
     }
   }
 
-  private cancelClientResyncs(state: ClientState): void {
-    const resyncs = state.resyncs;
-    if (resyncs && resyncs.size > 0) {
-      const ids = [...resyncs.keys()];
-      resyncs.clear();
-      state.pendingBroadcast = [];
-      state.pendingBytes = 0;
-      for (const id of ids) this.runManager.cancelRunResync(id);
-    }
+  private clearPendingBroadcast(state: ClientState): void {
+    for (const entry of state.pendingBroadcast ?? []) entry.admission?.release();
     state.pendingBroadcast = [];
     state.pendingBytes = 0;
+  }
+
+  private cancelClientResyncs(state: ClientState): void {
+    const resyncs = state.resyncs;
+    const ids = resyncs && resyncs.size > 0 ? [...resyncs.keys()] : [];
+    resyncs?.clear();
+    this.clearPendingBroadcast(state);
+    for (const id of ids) this.runManager.cancelRunResync(id);
   }
 
   private resyncHoldIds(
@@ -269,6 +310,16 @@ export class Hub {
     if (!state.pendingBroadcast) state.pendingBroadcast = [];
     const pending = state.pendingBroadcast;
     const bytes = Buffer.byteLength(payload);
+    if (isFragmentableFrame(this.outboundLimits, bytes, state.capabilities?.has(FRAME_CHUNKS_CAPABILITY) === true)) {
+      const admission = this.budgetFor(state).admit(bytes);
+      if (!admission) {
+        this.closeSlow(ws, state, 'bytes');
+        return;
+      }
+      pending.push({ message, payload, heldBy, admission });
+      this.flushBroadcast(ws, state);
+      return;
+    }
     const nextBytes = (state.pendingBytes ?? 0) + bytes;
     if (nextBytes > this.outboundLimits.hardLimitBytes || pending.length + 1 > this.outboundLimits.maxFrames) {
       this.closeSlow(ws, state, 'bytes');
@@ -285,8 +336,12 @@ export class Hub {
     const outbound = state.outbound ?? this.outboundFor(ws, state);
     while (pending.length > 0 && pending[0].heldBy.size === 0) {
       const entry = pending.shift()!;
-      state.pendingBytes = Math.max(0, (state.pendingBytes ?? 0) - Buffer.byteLength(entry.payload));
-      outbound.enqueue(entry.message, entry.payload);
+      if (entry.admission) {
+        outbound.enqueueAdmitted(entry.message, entry.payload, entry.admission);
+      } else {
+        state.pendingBytes = Math.max(0, (state.pendingBytes ?? 0) - Buffer.byteLength(entry.payload));
+        outbound.enqueue(entry.message, entry.payload);
+      }
     }
   }
 
@@ -600,7 +655,15 @@ export class Hub {
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
       close: () => ws.close(1013, 'too many connections'),
     });
-    this.clients.set(ws, { lastSeen: Date.now(), record, viewingOnly: false, ownedRuns: new Set() });
+    const capabilities = queryCapabilities(req);
+    this.clients.set(ws, {
+      lastSeen: Date.now(),
+      record,
+      viewingOnly: false,
+      ownedRuns: new Set(),
+      ...(capabilities.length > 0 ? { capabilities: new Set(capabilities) } : {}),
+      fragmentBudget: new FragmentBufferBudget(),
+    });
 
     const pendingGoals = this.runManager.pendingGoalSessionIds();
     const hello: ServerMsg = {
@@ -618,7 +681,7 @@ export class Hub {
       interrupted: this.interrupted,
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
-      capabilities: ['resync'],
+      capabilities: [...SERVER_CAPABILITIES],
     };
     this.send(ws, hello);
 
@@ -793,10 +856,13 @@ export class Hub {
         if (Array.isArray(message.capabilities)) {
           // The wire parser already whitelists capabilities; keep the direct
           // handler defensive so only capabilities this server implements
-          // enter the negotiated set.
-          state.capabilities = new Set<string>(
-            message.capabilities.filter((capability) => typeof capability === 'string' && capability === 'resync'),
-          );
+          // enter the negotiated set. Union with the upgrade-query declaration
+          // so a later client_state cannot drop `frame_chunks`.
+          const negotiated = new Set(state.capabilities ?? []);
+          for (const capability of message.capabilities) {
+            if (typeof capability === 'string' && CLIENT_CAPABILITY_SET.has(capability)) negotiated.add(capability);
+          }
+          state.capabilities = negotiated;
         }
         // Older clients send visibility only; they must not clear the session
         // another part of this page reported.

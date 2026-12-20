@@ -271,6 +271,21 @@ test('a ticket for a device that was revoked in the meantime no longer upgrades'
   assert.equal(checkUpgrade(upgradeRequest(stale)).status, 401);
 });
 
+test('the upgrade check ignores unknown query capabilities for forward compatibility', () => {
+  const added = addDevice('capability query device');
+  assert.ok(added);
+  const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false });
+  const req = {
+    ...request({ remote: '127.0.0.1' }),
+    url: `/ws?ticket=${encodeURIComponent(ticket)}&capabilities=frame_chunks`,
+  } as unknown as Request;
+  try {
+    assert.equal(checkUpgrade(req).status, 200);
+  } finally {
+    removeDevice(added.device.id);
+  }
+});
+
 test('X-Forwarded-For is only believed from loopback', () => {
   const proxied = {
     ...request({}),

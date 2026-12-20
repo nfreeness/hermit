@@ -151,6 +151,14 @@ test('client_state validates capabilities against the whitelist and length cap',
     capabilities: ['resync'],
   };
   assert.deepEqual(parseClientMessage(JSON.stringify(state)), state);
+  const fragmented: ClientMsg = {
+    type: 'client_state',
+    visible: true,
+    sessionId: 's1',
+    viewingOnly: true,
+    capabilities: ['resync', 'frame_chunks'],
+  };
+  assert.deepEqual(parseClientMessage(JSON.stringify(fragmented)), fragmented);
   const legacy: ClientMsg = { type: 'client_state', visible: false };
   assert.deepEqual(parseClientMessage(JSON.stringify(legacy)), legacy);
   for (const capabilities of [
