@@ -55,6 +55,7 @@ import {
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { invalidateSession, sessionFilePath } from '../claude/store.js';
+import { readTurnDurations } from '../state/turn-durations.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
@@ -2368,6 +2369,9 @@ export function apiRouter(deps: ApiDeps): Router {
       }
       const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
       const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
+      // One authoritative read for this request: the pre-parse ETag check and
+      // the worker payload (and its final ETag) share this same map.
+      const turnDurations = readTurnDurations(id);
       const query = {
         after: typeof req.query.after === 'string' && req.query.after ? req.query.after : null,
         before: typeof req.query.before === 'string' ? req.query.before : null,
@@ -2390,6 +2394,7 @@ export function apiRouter(deps: ApiDeps): Router {
         query,
         emptyBase: originNotListed ? { summary: origin, items: [], turns: [] } : undefined,
         includeSubagents: !originNotListed && backend === 'claude-code',
+        turnDurations,
         signal: abort.signal,
       };
       try {

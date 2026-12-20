@@ -127,6 +127,59 @@ test('compact worker detail matches the full worker for summary, pages, around a
   }
 });
 
+test('recorded durations overlay both compact and full paths and stream with a matching ETag', async () => {
+  const file = writeSession('compact-durations', 30);
+  const fullPool = await withBudget(String(64 * 1024 * 1024), async () => {
+    const pool = new InteractivePool({ workerCount: 1, idleMs: 1000 });
+    await pool.ping();
+    return pool;
+  });
+  const compactPool = await withBudget('131072', async () => {
+    const pool = new InteractivePool({ workerCount: 1, idleMs: 1000 });
+    await pool.ping();
+    return pool;
+  });
+  try {
+    const base = { sessionId: 'compact-durations', file, backend: 'claude-code', snapshot: snapshot() };
+    const turnDurations = { 'u-0': 35_000, 'u-1': 28_000 };
+    const full = (await fullPool.detail({ ...base, query: {}, turnDurations })) as SessionDetail;
+    const compact = (await compactPool.detail({ ...base, query: {}, turnDurations })) as SessionDetail;
+    assert.equal(full.turns?.find((turn) => turn.id === 'u-0')?.durationMs, 35_000);
+    assert.equal(full.turns?.find((turn) => turn.id === 'u-1')?.durationMs, 28_000);
+    assert.equal(compact.turns?.find((turn) => turn.id === 'u-0')?.durationMs, 35_000);
+    assert.equal(compact.turns?.find((turn) => turn.id === 'u-1')?.durationMs, 28_000);
+    assert.deepEqual(compact.turns, full.turns);
+
+    const paged = (await compactPool.detail({ ...base, query: { limit: '5' }, turnDurations })) as SessionDetail;
+    assert.equal(paged.turns?.find((turn) => turn.id === 'u-0')?.durationMs, 35_000);
+    assert.ok(compactPool.statsSnapshot().jobs.compactEntries >= 1);
+
+    const input = { ...base, turnDurations };
+    let meta: { etag: string } | null = null;
+    const chunks: Buffer[] = [];
+    await compactPool.detailStream(input, {
+      onMeta: async (value) => {
+        meta = value;
+        return { gzip: false };
+      },
+      onChunk: async (chunk) => {
+        chunks.push(Buffer.from(chunk));
+      },
+    });
+    assert.ok(meta);
+    assert.equal((meta! as { etag: string }).etag, detailEtagFor(input));
+    assert.notEqual(detailEtagFor(input), detailEtagFor(base), 'the record moves the stream ETag');
+    const streamed = JSON.parse(Buffer.concat(chunks).toString('utf8')) as SessionDetail;
+    assert.equal(streamed.turns?.find((turn) => turn.id === 'u-0')?.durationMs, 35_000);
+
+    const unrecorded = (await compactPool.detail({ ...base, query: {} })) as SessionDetail;
+    assert.equal(unrecorded.turns?.find((turn) => turn.id === 'u-0')?.durationMs, undefined);
+  } finally {
+    await fullPool.close();
+    await compactPool.close();
+  }
+});
+
 test('legacy full detail streams one-pass serialization and matches the full payload', async () => {
   const file = writeSession('stream-full', 100);
   const pool = await withBudget(

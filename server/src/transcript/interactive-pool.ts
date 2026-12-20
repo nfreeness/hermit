@@ -4,6 +4,7 @@ import type { SessionDetail, SessionSummary } from '@hermit/protocol';
 import type { DetailPipelineResponse, DetailQueryInput, ParsedDetailBase } from './detail-pipeline.js';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
+import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
 import {
   DEFAULT_DETAIL_CACHE_BYTES,
   MAX_INTERACTIVE_WORKERS,
@@ -152,6 +153,7 @@ interface JobRequest {
   snapshot?: TranscriptDynamicSnapshot;
   emptyBase?: ParsedDetailBase | null;
   includeSubagents?: boolean;
+  turnDurations?: RecordedTurnDurations;
   etag?: string;
   line?: number;
   agentId?: string;
@@ -1200,6 +1202,7 @@ export class InteractivePool {
     query?: DetailQueryInput;
     emptyBase?: ParsedDetailBase | null;
     includeSubagents?: boolean;
+    turnDurations?: RecordedTurnDurations;
     signal?: AbortSignal;
   }): Promise<DetailPipelineResponse | null> {
     const dedupeKey = contentKey('detail', {
@@ -1210,6 +1213,7 @@ export class InteractivePool {
       emptyBase: input.emptyBase ?? null,
       includeSubagents: input.includeSubagents === true,
       snapshot: input.snapshot,
+      turnDurations: turnDurationsDigest(input.turnDurations),
     });
     return this.request<DetailPipelineResponse | null>(
       {
@@ -1221,6 +1225,7 @@ export class InteractivePool {
         snapshot: input.snapshot,
         emptyBase: input.emptyBase,
         includeSubagents: input.includeSubagents === true,
+        ...(input.turnDurations ? { turnDurations: input.turnDurations } : {}),
       },
       { dedupeKey, signal: input.signal },
     );
@@ -1409,6 +1414,7 @@ export class InteractivePool {
       query?: DetailQueryInput;
       emptyBase?: ParsedDetailBase | null;
       includeSubagents?: boolean;
+      turnDurations?: RecordedTurnDurations;
       etag?: string;
       signal?: AbortSignal;
     },
@@ -1428,6 +1434,7 @@ export class InteractivePool {
           snapshot: input.snapshot,
           emptyBase: input.emptyBase,
           includeSubagents: input.includeSubagents === true,
+          ...(input.turnDurations ? { turnDurations: input.turnDurations } : {}),
           ...(input.etag !== undefined ? { etag: input.etag } : {}),
         },
         { signal: input.signal, stream: handlers },

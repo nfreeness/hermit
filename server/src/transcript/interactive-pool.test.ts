@@ -568,6 +568,73 @@ test('dedupe keys include dynamic snapshot, backend and file content', async () 
   }
 });
 
+test('detail dedupe keys include the recorded duration digest', async () => {
+  const pool = new InteractivePool({
+    workerCount: 1,
+    route: () => 0,
+    workerModule: fakeWorkerModule('duration-worker'),
+  });
+  try {
+    const run = (sessionId: string, turnDurations?: Record<string, number>) =>
+      pool.detail({
+        sessionId,
+        file: `/${sessionId}.jsonl`,
+        backend: 'claude-code',
+        snapshot: snapshot(),
+        ...(turnDurations ? { turnDurations } : {}),
+      });
+
+    const [sameA, sameB] = await Promise.all([
+      run('meta-duration-same-1', { 'turn-1': 35_000 }),
+      run('meta-duration-same-1', { 'turn-1': 35_000 }),
+    ]);
+    assert.equal(
+      (sameA as unknown as { count: number }).count,
+      (sameB as unknown as { count: number }).count,
+      'identical records share one job',
+    );
+
+    const [orderedA, orderedB] = await Promise.all([
+      run('meta-duration-order', { a: 1, b: 2 }),
+      run('meta-duration-order', { b: 2, a: 1 }),
+    ]);
+    assert.equal(
+      (orderedA as unknown as { count: number }).count,
+      (orderedB as unknown as { count: number }).count,
+      'records with the same content in another key order share one job',
+    );
+
+    const [emptyA, emptyB] = await Promise.all([run('meta-duration-empty'), run('meta-duration-empty', {})]);
+    assert.equal(
+      (emptyA as unknown as { count: number }).count,
+      (emptyB as unknown as { count: number }).count,
+      'an absent and an empty record are the same projection',
+    );
+
+    const [oldRecord, newRecord] = await Promise.all([
+      run('meta-duration-changed', { 'turn-1': 35_000 }),
+      run('meta-duration-changed', { 'turn-1': 28_000 }),
+    ]);
+    assert.notEqual(
+      (oldRecord as unknown as { count: number }).count,
+      (newRecord as unknown as { count: number }).count,
+      'a changed record never reuses the job started before the write',
+    );
+
+    const [emptyRecord, nonEmptyRecord] = await Promise.all([
+      run('meta-duration-mixed', {}),
+      run('meta-duration-mixed', { 'turn-1': 1_000 }),
+    ]);
+    assert.notEqual(
+      (emptyRecord as unknown as { count: number }).count,
+      (nonEmptyRecord as unknown as { count: number }).count,
+      'empty and non-empty records never share a job',
+    );
+  } finally {
+    await pool.close();
+  }
+});
+
 test('aborting one subscriber does not cancel the shared job; the last abort cancels it once', async () => {
   const pool = new InteractivePool({ workerCount: 1, route: () => 0, workerModule: fakeWorkerModule('abort-worker') });
   try {

@@ -105,3 +105,38 @@ test('an ETag computed from a captured snapshot stays bound to it after later fi
   assert.equal(detailEtagFromSnapshot(input, before), fromBefore, 'snapshot ETag ignores later mutations');
   assert.notEqual(detailEtagFor(input), fromBefore, 'live ETag moves with the files');
 });
+
+test('recorded turn durations are part of the ETag fingerprint', () => {
+  const sessionId = 'session-durations';
+  const file = path.join(root, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, '{"row":1}\n');
+  const base: DetailEtagInput = {
+    sessionId,
+    file,
+    backend: 'claude-code',
+    snapshot: snapshot(),
+    query: {},
+    includeSubagents: true,
+  };
+  const absent = detailEtagFor(base);
+  assert.equal(detailEtagFor({ ...base, turnDurations: {} }), absent, 'an empty record matches no record');
+  const recorded = detailEtagFor({ ...base, turnDurations: { 'turn-1': 35_000, 'turn-2': 28_000 } });
+  assert.notEqual(recorded, absent, 'a non-empty record moves the ETag without a transcript change');
+  assert.equal(
+    detailEtagFor({ ...base, turnDurations: { 'turn-2': 28_000, 'turn-1': 35_000 } }),
+    recorded,
+    'key insertion order does not matter',
+  );
+  assert.notEqual(
+    detailEtagFor({ ...base, turnDurations: { 'turn-1': 35_000, 'turn-2': 29_000 } }),
+    recorded,
+    'a changed recorded value moves the ETag',
+  );
+  assert.notEqual(
+    detailEtagFor({ ...base, turnDurations: { 'turn-1': 35_000 } }),
+    recorded,
+    'a removed record moves the ETag',
+  );
+  // The pre-record ETag no longer revalidates once the record exists.
+  assert.notEqual(detailEtagFor({ ...base, turnDurations: { 'turn-1': 35_000 } }), absent);
+});

@@ -3,6 +3,7 @@ import { readdirSync, statSync } from 'node:fs';
 import path from 'node:path';
 import type { DetailQueryInput, ParsedDetailBase } from './detail-pipeline.js';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
+import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
 
 /**
  * Cheap conditional-request fingerprint for a full detail response.
@@ -22,6 +23,8 @@ export interface DetailEtagInput {
   snapshot?: TranscriptDynamicSnapshot;
   emptyBase?: ParsedDetailBase | null;
   includeSubagents?: boolean;
+  /** Hermit-recorded worked time overlaid on the turns; part of the projection version. */
+  turnDurations?: RecordedTurnDurations;
 }
 
 /** File/directory evidence captured at one point in time. */
@@ -84,6 +87,7 @@ export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailE
     input.emptyBase ?? null,
     input.includeSubagents === true,
     snapshot.subagentsVersion,
+    turnDurationsDigest(input.turnDurations),
   ]);
   return `W/"${createHash('sha1').update(fingerprint).digest('base64url')}"`;
 }

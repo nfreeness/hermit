@@ -8,7 +8,13 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-turn-durations-')
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_DATA_DIR = stateDir;
 
-const { readTurnDurations, recordTurnDuration } = await import('./turn-durations.js');
+const {
+  readTurnDurations,
+  recordTurnDuration,
+  __resetTurnDurationsCacheForTests,
+  __turnDurationsReadStatsForTests,
+  __setTurnDurationsReadHookForTests,
+} = await import('./turn-durations.js');
 
 const file = path.join(stateDir, 'turn-durations.json');
 
@@ -80,7 +86,7 @@ test('prototype-named keys from a JSON-parsed file are ignored and never throw',
   assert.deepEqual(readTurnDurations('toString'), {});
   assert.deepEqual(readTurnDurations('session-p'), { good: 700 });
   assert.equal(({} as Record<string, unknown>).evil, undefined);
-  assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, 'evil'), false);
+  assert.equal(Object.hasOwn(Object.prototype, 'evil'), false);
 
   for (const key of ['toString', 'valueOf', 'hasOwnProperty', 'constructor', '__proto__', 'prototype', '']) {
     assert.doesNotThrow(() => recordTurnDuration(key, 'turn-1', 100), `session key ${key}`);
@@ -151,4 +157,177 @@ test('a failed write is ignored and leaves no stale in-memory value', () => {
     fs.rmSync(file, { recursive: true, force: true });
     if (backup) fs.writeFileSync(file, backup);
   }
+});
+
+test('repeated reads reuse the parsed file and return isolated copies', () => {
+  recordTurnDuration('cache-session', 'turn-1', 1_500);
+  __resetTurnDurationsCacheForTests();
+  const first: Record<string, number> = readTurnDurations('cache-session');
+  assert.deepEqual(first, { 'turn-1': 1_500 });
+  first['turn-1'] = 99;
+  (first as Record<string, unknown>).injected = 1;
+  const second: Record<string, number> = readTurnDurations('cache-session');
+  assert.deepEqual(second, { 'turn-1': 1_500 }, 'a caller mutating its copy cannot touch later reads');
+  assert.equal((second as Record<string, unknown>).injected, undefined);
+  assert.deepEqual(__turnDurationsReadStatsForTests(), { parses: 1, hits: 1 });
+
+  // A write invalidates the cache so the next read sees the new value.
+  recordTurnDuration('cache-session', 'turn-2', 2_500);
+  assert.deepEqual(readTurnDurations('cache-session'), { 'turn-1': 1_500, 'turn-2': 2_500 });
+  assert.equal(__turnDurationsReadStatsForTests().parses, 2);
+});
+
+test('external rewrites, truncation, missing and corrupt files are rediscovered', () => {
+  const now = Date.now();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, sessions: { ext: { turns: { 'turn-1': 111 }, updatedAt: now } } }),
+  );
+  assert.deepEqual(readTurnDurations('ext'), { 'turn-1': 111 });
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, sessions: { ext: { turns: { 'turn-1': 222 }, updatedAt: now } } }),
+  );
+  assert.deepEqual(readTurnDurations('ext'), { 'turn-1': 222 }, 'same-size rewrite is a new signature');
+
+  fs.truncateSync(file, 0);
+  assert.deepEqual(readTurnDurations('ext'), {}, 'truncation is a new signature');
+
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, sessions: { ext: { turns: { 'turn-1': 333 }, updatedAt: now } } }),
+  );
+  assert.deepEqual(readTurnDurations('ext'), { 'turn-1': 333 });
+
+  fs.rmSync(file);
+  assert.deepEqual(readTurnDurations('ext'), {});
+  assert.deepEqual(readTurnDurations('ext'), {}, 'a missing file is not cached as an error');
+
+  fs.writeFileSync(file, '{not json');
+  assert.deepEqual(readTurnDurations('ext'), {});
+  fs.writeFileSync(file, JSON.stringify({ version: 1, sessions: { fresh: { turns: { ok: 5 }, updatedAt: now } } }));
+  assert.deepEqual(readTurnDurations('fresh'), { ok: 5 }, 'repair after corruption is seen immediately');
+});
+
+test('age filtering is applied against now on every read while the parsed file stays cached', (t) => {
+  const base = Date.UTC(2026, 0, 1);
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(base);
+  __resetTurnDurationsCacheForTests();
+  recordTurnDuration('aged-session', 'turn-1', 700);
+  __resetTurnDurationsCacheForTests();
+  assert.deepEqual(readTurnDurations('aged-session'), { 'turn-1': 700 });
+
+  t.mock.timers.setTime(base + 181 * 24 * 60 * 60 * 1000);
+  assert.deepEqual(readTurnDurations('aged-session'), {}, 'past MAX_AGE_MS reads expire');
+
+  t.mock.timers.setTime(base + 24 * 60 * 60 * 1000);
+  assert.deepEqual(readTurnDurations('aged-session'), { 'turn-1': 700 }, 'the cached parse does not freeze expiry');
+  assert.deepEqual(__turnDurationsReadStatsForTests(), { parses: 1, hits: 2 });
+});
+
+test('a failed write leaves the cached value and the file untouched', () => {
+  recordTurnDuration('fail-session', 'turn-1', 1_000);
+  __resetTurnDurationsCacheForTests();
+  assert.deepEqual(readTurnDurations('fail-session'), { 'turn-1': 1_000 });
+  assert.equal(__turnDurationsReadStatsForTests().parses, 1);
+  fs.chmodSync(stateDir, 0o500);
+  try {
+    assert.doesNotThrow(() => recordTurnDuration('fail-session', 'turn-2', 2_000));
+  } finally {
+    fs.chmodSync(stateDir, 0o700);
+  }
+  assert.deepEqual(readTurnDurations('fail-session'), { 'turn-1': 1_000 }, 'no ghost record from a failed write');
+  const stats = __turnDurationsReadStatsForTests();
+  assert.equal(stats.parses, 1, 'the write failure did not invalidate or pollute the cache');
+  assert.equal(stats.hits, 1);
+});
+
+test('the write path parses disk independently instead of reusing the read cache', () => {
+  const now = Date.now();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, sessions: { first: { turns: { 'turn-1': 100 }, updatedAt: now } } }),
+  );
+  __resetTurnDurationsCacheForTests();
+  assert.deepEqual(readTurnDurations('first'), { 'turn-1': 100 });
+
+  // Another process rewrites the file without this process reading it.
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        first: { turns: { 'turn-1': 100 }, updatedAt: now },
+        external: { turns: { 'ext-turn': 200 }, updatedAt: now },
+      },
+    }),
+  );
+  recordTurnDuration('added', 'turn-1', 300);
+  const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+    sessions: Record<string, { turns: Record<string, number> }>;
+  };
+  assert.deepEqual(stored.sessions.first?.turns, { 'turn-1': 100 });
+  assert.deepEqual(stored.sessions.external?.turns, { 'ext-turn': 200 }, 'external record survives the write');
+  assert.deepEqual(stored.sessions.added?.turns, { 'turn-1': 300 });
+});
+
+test('a read that races a rewrite retries and does not cache old content under a new signature', () => {
+  recordTurnDuration('race-session', 'old', 100);
+  __resetTurnDurationsCacheForTests();
+  let fired = false;
+  __setTurnDurationsReadHookForTests(() => {
+    if (fired) return;
+    fired = true;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        sessions: { 'race-session': { turns: { newer: 222 }, updatedAt: Date.now() } },
+      }),
+    );
+  });
+  try {
+    assert.deepEqual(readTurnDurations('race-session'), { newer: 222 });
+  } finally {
+    __setTurnDurationsReadHookForTests(null);
+  }
+  assert.equal(fired, true);
+  assert.equal(__turnDurationsReadStatsForTests().parses, 2);
+  assert.deepEqual(readTurnDurations('race-session'), { newer: 222 });
+  assert.equal(__turnDurationsReadStatsForTests().hits, 1, 'the retried parse was cached under the new signature');
+});
+
+test('a read that keeps racing returns its parse without caching it', () => {
+  recordTurnDuration('race-forever', 'turn-0', 1);
+  __resetTurnDurationsCacheForTests();
+  let writes = 0;
+  __setTurnDurationsReadHookForTests(() => {
+    writes += 1;
+    fs.writeFileSync(
+      file,
+      JSON.stringify({
+        version: 1,
+        sessions: {
+          'race-forever': {
+            turns: { [`turn-${writes}`]: writes === 1 ? 99_999 : 100_000 },
+            updatedAt: Date.now(),
+          },
+        },
+      }),
+    );
+  });
+  let value: Record<string, number>;
+  try {
+    value = readTurnDurations('race-forever');
+  } finally {
+    __setTurnDurationsReadHookForTests(null);
+  }
+  assert.equal(writes, 2);
+  assert.deepEqual(value, { 'turn-2': 100_000 });
+  assert.equal(__turnDurationsReadStatsForTests().parses, 2);
+  assert.equal(__turnDurationsReadStatsForTests().hits, 0);
+  // Nothing was cached: the next read parses disk once more.
+  assert.deepEqual(readTurnDurations('race-forever'), { 'turn-2': 100_000 });
+  assert.equal(__turnDurationsReadStatsForTests().parses, 3);
 });

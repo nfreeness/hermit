@@ -36,6 +36,7 @@ import { backendOfSession } from '../agent/registry.js';
 import { projectIdFor, projectPathFromId } from './project-id.js';
 import { CLAUDE_READ_MODEL } from './read-model-profile.js';
 import { readTurnDurations } from '../state/turn-durations.js';
+import { applyRecordedTurnDurations } from '../transcript/turn-duration-overlay.js';
 
 /**
  * The public transcript surface. Parsing lives in `parser.ts`, the projection
@@ -73,14 +74,7 @@ export function getSession(id: string): SessionDetail | null {
   // turn the record beats both the CLI's `turn_duration` and the row span; a
   // turn without a record (external or older sessions) keeps what the parser
   // derived.
-  const recorded = readTurnDurations(id);
-  const turns =
-    Object.keys(recorded).length > 0
-      ? parsed.turns.map((turn) => {
-          const workedMs = Object.hasOwn(recorded, turn.id) ? recorded[turn.id] : undefined;
-          return workedMs === undefined ? turn : { ...turn, durationMs: workedMs };
-        })
-      : parsed.turns;
+  const turns = applyRecordedTurnDurations(parsed.turns, readTurnDurations(id)) ?? parsed.turns;
   return {
     summary: parsed.summary,
     items: parsed.items,

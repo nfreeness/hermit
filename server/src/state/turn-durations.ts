@@ -1,3 +1,4 @@
+import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR, readJson, writeJsonAtomic } from '../config.js';
 
@@ -45,8 +46,12 @@ function isSafeKey(key: string): boolean {
   return key.length > 0 && key !== 'prototype' && !Object.hasOwn(Object.prototype, key);
 }
 
-function load(now: number): StoredFile {
-  const raw = readJson<unknown>(FILE, null);
+/**
+ * Parse and validate the raw file shape. The age filter is deliberately not
+ * applied here: the read cache keeps only this parsed file, and the 180-day
+ * cutoff is evaluated against the caller's current clock on every read.
+ */
+function parseStoredFile(raw: unknown): StoredFile {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return emptyFile();
   const sessionsRaw = (raw as { sessions?: unknown }).sessions;
   if (!sessionsRaw || typeof sessionsRaw !== 'object' || Array.isArray(sessionsRaw)) return emptyFile();
@@ -54,7 +59,7 @@ function load(now: number): StoredFile {
   for (const [sessionId, value] of Object.entries(sessionsRaw as Record<string, unknown>)) {
     if (!isSafeKey(sessionId) || !value || typeof value !== 'object' || Array.isArray(value)) continue;
     const updatedAt = Number((value as { updatedAt?: unknown }).updatedAt);
-    if (!Number.isFinite(updatedAt) || now - updatedAt > MAX_AGE_MS) continue;
+    if (!Number.isFinite(updatedAt)) continue;
     const turnsRaw = (value as { turns?: unknown }).turns;
     if (!turnsRaw || typeof turnsRaw !== 'object' || Array.isArray(turnsRaw)) continue;
     const turns = Object.create(null) as Record<string, number>;
@@ -65,6 +70,88 @@ function load(now: number): StoredFile {
     if (Object.keys(turns).length > 0) result.sessions[sessionId] = { turns, updatedAt };
   }
   return result;
+}
+
+/** Same version shape as the detail file fingerprint; absent/unreadable is its own value. */
+function fileSignature(file: string): string {
+  try {
+    const stat = statSync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return `missing:${file}`;
+  }
+}
+
+/**
+ * In-process cache of the parsed file keyed by its file version. Detail reads
+ * hit this on every request instead of re-parsing the whole JSON each time.
+ * The cached value is never mutated: callers get filtered copies, and writes
+ * parse an independent copy from disk.
+ */
+let readCache: { signature: string; parsed: StoredFile } | null = null;
+let readHookForTests: (() => void) | null = null;
+const readStats = { parses: 0, hits: 0 };
+
+/** Test hook: drop the read cache, stats and read hook without touching the file. */
+export function __resetTurnDurationsCacheForTests(): void {
+  readCache = null;
+  readHookForTests = null;
+  readStats.parses = 0;
+  readStats.hits = 0;
+}
+
+/** Test hook: observe cache hits and disk parses. */
+export function __turnDurationsReadStatsForTests(): { parses: number; hits: number } {
+  return { ...readStats };
+}
+
+/** Test hook: run between the first stat and the read to simulate a concurrent rewrite. */
+export function __setTurnDurationsReadHookForTests(hook: (() => void) | null): void {
+  readHookForTests = hook;
+}
+
+function loadForRead(): StoredFile {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = fileSignature(FILE);
+    const cached = readCache;
+    if (cached && cached.signature === before) {
+      readStats.hits += 1;
+      return cached.parsed;
+    }
+    readHookForTests?.();
+    let raw: unknown;
+    try {
+      raw = JSON.parse(readFileSync(FILE, 'utf8'));
+    } catch {
+      // Missing, unreadable or corrupt: report empty and do not cache the
+      // failure. If the file later appears or is repaired, the next read
+      // stats and parses it.
+      readCache = null;
+      return emptyFile();
+    }
+    readStats.parses += 1;
+    const parsed = parseStoredFile(raw);
+    const after = fileSignature(FILE);
+    if (before === after) {
+      readCache = { signature: after, parsed };
+      return parsed;
+    }
+    // The file changed while being read: retry so old content is never paired
+    // with a newer signature. A second mismatch still returns this parse but
+    // leaves the cache untouched.
+    if (attempt === 1) return parsed;
+  }
+  return emptyFile();
+}
+
+/**
+ * Independent parse straight from disk for the write path. It deliberately
+ * never reads or copies the read cache: a cached parse may predate another
+ * writer's atomic replacement, and using it as the base for a whole-file write
+ * would erase records Hermit did not read yet.
+ */
+function loadForWrite(): StoredFile {
+  return parseStoredFile(readJson<unknown>(FILE, null));
 }
 
 function trimSessions(file: StoredFile, now: number): void {
@@ -94,7 +181,7 @@ export function recordTurnDuration(
   // disk, permissions) must never escape into the run's turn-end handling.
   try {
     const now = Date.now();
-    const file = load(now);
+    const file = loadForWrite();
     const existing = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
     const session = existing ?? { turns: Object.create(null) as Record<string, number>, updatedAt: now };
     delete session.turns[turnId];
@@ -108,16 +195,23 @@ export function recordTurnDuration(
     file.sessions[sessionId] = session;
     trimSessions(file, now);
     writeJsonAtomic(FILE, file);
+    // The write landed; the old parse must not survive a same-tick stat match.
+    readCache = null;
   } catch {
-    /* best effort: the next read falls back to the transcript's own duration */
+    // Best effort: the cache stays as it was so readers keep the last value
+    // that actually reached disk, and the next read falls back to the
+    // transcript's own duration.
   }
 }
 
 /** Recorded worked time by UI turn id; empty when none is stored. */
 export function readTurnDurations(sessionId: string | null | undefined): Record<string, number> {
   if (!sessionId || !isSafeKey(sessionId)) return {};
-  const sessions = load(Date.now()).sessions;
+  const sessions = loadForRead().sessions;
   if (!Object.hasOwn(sessions, sessionId)) return {};
   const session = sessions[sessionId];
-  return session ? { ...session.turns } : {};
+  if (!session) return {};
+  const now = Date.now();
+  if (now - session.updatedAt > MAX_AGE_MS) return {};
+  return { ...session.turns };
 }

@@ -50,6 +50,7 @@ import {
   type ParsedDetailBase,
 } from './detail-pipeline.js';
 import { captureDetailEtagSnapshot, detailEtagFromSnapshot } from './detail-etag.js';
+import { applyRecordedTurnDurations, type RecordedTurnDurations } from './turn-duration-overlay.js';
 import { TranscriptChangedError } from './read.js';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
@@ -83,6 +84,8 @@ export interface InteractiveJobMessage {
   snapshot?: TranscriptDynamicSnapshot;
   emptyBase?: ParsedDetailBase | null;
   includeSubagents?: boolean;
+  /** Hermit-recorded worked time, read once on the main thread. */
+  turnDurations?: RecordedTurnDurations;
   /** Precomputed conditional-request ETag from the request path. */
   etag?: string;
   line?: number;
@@ -395,8 +398,14 @@ async function buildDetailPayload(
   message: InteractiveJobMessage,
   token: ActiveJob,
 ): Promise<DetailPipelineResponse | null> {
+  const recorded = message.turnDurations;
+  const overlay = (base: ParsedDetailBase): ParsedDetailBase => {
+    if (!base.turns) return base;
+    const turns = applyRecordedTurnDurations(base.turns, recorded);
+    return turns === base.turns ? base : { ...base, turns };
+  };
   if (message.emptyBase) {
-    return buildDetailResponse(message.emptyBase, message.snapshot ?? emptySnapshot(), message.query ?? {});
+    return buildDetailResponse(overlay(message.emptyBase), message.snapshot ?? emptySnapshot(), message.query ?? {});
   }
   const file = message.file;
   if (!file) return null;
@@ -404,7 +413,7 @@ async function buildDetailPayload(
     const base = parseCodexBase(file, message.sessionId);
     if (!base) return null;
     if (token.canceled) throw new CooperativeParseCanceledError();
-    const enriched = applySubagentEnrichment(message, base);
+    const enriched = overlay(applySubagentEnrichment(message, base));
     return buildDetailResponse(
       enriched,
       message.snapshot ?? emptySnapshot(),
@@ -424,7 +433,7 @@ async function buildDetailPayload(
       ...(parsed.tasks ? { tasks: parsed.tasks } : {}),
       ...(parsed.historyTruncated ? { historyTruncated: true } : {}),
     };
-    const enriched = applySubagentEnrichment(message, base);
+    const enriched = overlay(applySubagentEnrichment(message, base));
     return buildDetailResponse(
       enriched,
       message.snapshot ?? emptySnapshot(),
@@ -439,6 +448,7 @@ async function buildDetailPayload(
       withSubagentTurnChanges(message.sessionId, compact.turns, compact.toolTurns, compact.summary.projectPath),
     );
   }
+  turns = applyRecordedTurnDurations(turns, recorded) ?? turns;
   const resumedAt = resumedTimesFor(message, compact.tasks);
   return buildDetailResponseFromSource(
     {
@@ -749,6 +759,7 @@ async function buildDetailWithSnapshot(
     snapshot: message.snapshot,
     emptyBase: message.emptyBase,
     includeSubagents: message.includeSubagents,
+    turnDurations: message.turnDurations,
   };
   for (let attempt = 0; attempt < DETAIL_SNAPSHOT_ATTEMPTS; attempt += 1) {
     const before = captureDetailEtagSnapshot(etagInput);
