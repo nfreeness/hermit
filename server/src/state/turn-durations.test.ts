@@ -146,6 +146,38 @@ test('stale sessions expire after 180 days', (t) => {
   assert.deepEqual(readTurnDurations('fresh-session'), {}, 'an expired session is not kept by a later write');
 });
 
+test('writing a new turn to an expired session does not revive its old turns', (t) => {
+  const base = Date.UTC(2026, 0, 1);
+  const day = 24 * 60 * 60 * 1000;
+  t.mock.timers.enable({ apis: ['Date'] });
+  t.mock.timers.setTime(base);
+  __resetTurnDurationsCacheForTests();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        expired: { turns: { 'old-turn': 999 }, updatedAt: base - 200 * day },
+        fresh: { turns: { 'kept-turn': 111 }, updatedAt: base - 10 * day },
+      },
+    }),
+  );
+  assert.deepEqual(readTurnDurations('expired'), {});
+  assert.deepEqual(readTurnDurations('fresh'), { 'kept-turn': 111 });
+
+  recordTurnDuration('expired', 'new-turn', 123);
+  const stored = JSON.parse(fs.readFileSync(file, 'utf8')) as {
+    sessions: Record<string, { turns: Record<string, number>; updatedAt: number }>;
+  };
+  assert.deepEqual(stored.sessions.expired?.turns, { 'new-turn': 123 });
+  assert.deepEqual(readTurnDurations('expired'), { 'new-turn': 123 }, 'old turns are not revived');
+
+  recordTurnDuration('fresh', 'new-turn', 222);
+  const after = JSON.parse(fs.readFileSync(file, 'utf8')) as typeof stored;
+  assert.deepEqual(after.sessions.fresh?.turns, { 'kept-turn': 111, 'new-turn': 222 });
+  assert.deepEqual(readTurnDurations('fresh'), { 'kept-turn': 111, 'new-turn': 222 });
+});
+
 test('a failed write is ignored and leaves no stale in-memory value', () => {
   const backup = fs.existsSync(file) ? fs.readFileSync(file) : null;
   fs.rmSync(file, { recursive: true, force: true });

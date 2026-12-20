@@ -182,7 +182,11 @@ export function recordTurnDuration(
   try {
     const now = Date.now();
     const file = loadForWrite();
-    const existing = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
+    const stored = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
+    // The parse keeps the raw file so readers can apply the age cutoff against
+    // their own clock; the write path must apply it too, or writing one new
+    // turn would revive an expired session's old turns with a fresh updatedAt.
+    const existing = stored && now - stored.updatedAt <= MAX_AGE_MS ? stored : undefined;
     const session = existing ?? { turns: Object.create(null) as Record<string, number>, updatedAt: now };
     delete session.turns[turnId];
     session.turns[turnId] = Math.round(workedMs);
