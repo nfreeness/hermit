@@ -1,6 +1,7 @@
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
+import { remarkCjkSoftBreaks } from '@hermit/protocol/cjk-soft-breaks';
 import { sessionHrefTarget, remarkSessionReferenceMentions } from './session-links';
 import { WeightedCache } from './weightedCache';
 
@@ -21,10 +22,15 @@ interface MdNode {
   children?: MdNode[];
 }
 
-// The same session-mention pass the Markdown renderer runs: the `@` marker
-// before a canonical mention is dropped, and the mention itself renders as a
-// button chip that the DOM collector skips as chrome.
-const processor = unified().use(remarkParse).use(remarkGfm).use(remarkSessionReferenceMentions);
+// The same CJK soft-break and session-mention passes the Markdown renderer
+// runs: wrapped Chinese prose joins without the space CommonMark would add,
+// and the `@` marker before a canonical mention is dropped because the mention
+// itself renders as a button chip that the DOM collector skips as chrome.
+const processor = unified()
+  .use(remarkParse)
+  .use(remarkGfm)
+  .use(remarkCjkSoftBreaks)
+  .use(remarkSessionReferenceMentions);
 
 const cache = new WeightedCache<string[]>({ entries: 512, weight: 2_000_000 });
 

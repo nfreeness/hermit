@@ -3,6 +3,7 @@ import ReactMarkdown, { type Components, defaultUrlTransform } from 'react-markd
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { SESSION_REFERENCE_SCHEME, decodeSessionReferenceUri } from '@hermit/protocol/session-reference';
+import { remarkCjkSoftBreaks } from '@hermit/protocol/cjk-soft-breaks';
 import { copy } from './generated/copy.js';
 import { createTranslator } from './i18n.js';
 import { MessageIcon } from './icons.js';
@@ -162,7 +163,7 @@ export function ExportMarkdown({ text, locale }: { text: string; locale: AppLoca
   return (
     <div className="markdown">
       <ReactMarkdown
-        remarkPlugins={[remarkGfm, remarkSessionReferenceMentions]}
+        remarkPlugins={[remarkGfm, remarkCjkSoftBreaks, remarkSessionReferenceMentions]}
         rehypePlugins={[[rehypeHighlight, { detect: false, ignoreMissing: true }]]}
         urlTransform={urlTransform}
         components={components}

@@ -3,6 +3,7 @@ import type { ComponentProps, ReactElement, ReactNode } from 'react';
 import ReactMarkdown, { type Components, type Options, defaultUrlTransform } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import { SESSION_REFERENCE_SCHEME } from '@hermit/protocol/session-reference';
+import { remarkCjkSoftBreaks } from '@hermit/protocol/cjk-soft-breaks';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { parseFileLink, remarkLocalFileLinks } from '../utils/file-links';
 import { sessionHrefTarget, remarkSessionReferenceMentions } from '../utils/session-links';
@@ -451,8 +452,8 @@ export const Markdown = memo(function Markdown({
   const remarkPlugins = useMemo<RemarkPlugins>(
     () =>
       onFileLink
-        ? [remarkGfm, remarkLocalFileLinks, remarkSessionReferenceMentions]
-        : [remarkGfm, remarkSessionReferenceMentions],
+        ? [remarkGfm, remarkCjkSoftBreaks, remarkLocalFileLinks, remarkSessionReferenceMentions]
+        : [remarkGfm, remarkCjkSoftBreaks, remarkSessionReferenceMentions],
     [onFileLink],
   );
   const shown = useStreamingText(text, streaming);
