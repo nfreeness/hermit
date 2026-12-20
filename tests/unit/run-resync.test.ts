@@ -542,3 +542,48 @@ test('run-resync reducer atomically replaces items and state while keeping local
   assert.equal(done.backgroundTasks, 0);
   assert.equal(done.local, true);
 });
+
+test('local_output is a local notice and survives resync without duplicating', () => {
+  let state = runsReducer(emptyRuns, {
+    type: 'local-run',
+    runId: 'r1',
+    uuid: 'u1',
+    sessionId: 's1',
+    cwd: '/tmp',
+    text: 'hello',
+    images: [],
+    permissionMode: 'default',
+  });
+  state = runsReducer(state, {
+    type: 'event',
+    message: { type: 'local_output', runId: 'r1', sessionId: 's1', output: '/help output' },
+  });
+  const notice = state.runs.r1?.items.find((item) => item.kind === 'notice');
+  assert.equal(notice?.kind, 'notice');
+  if (notice?.kind !== 'notice') return;
+  assert.equal(notice.local, true);
+  assert.equal(notice.text, '/help output');
+
+  const payload: RunResyncPayload = {
+    version: 1,
+    run: { ...snapshot('r1'), status: 'running', events: [] },
+    items: [{ kind: 'user', id: 'u-resync', turnId: 't2', text: 'hello', timestamp: '2026-01-01T00:00:01.000Z' }],
+  };
+  state = runsReducer(state, { type: 'run-resync', payload });
+  const after = state.runs.r1;
+  assert.equal(after?.items.length, 2);
+  assert.equal(after?.items[0]?.id, 'u-resync');
+  assert.equal(after?.items[1]?.id, notice.id, 'local notice stays after payload items');
+
+  // A second resync keeps the same single copy.
+  state = runsReducer(state, { type: 'run-resync', payload });
+  assert.equal(state.runs.r1?.items.length, 2);
+
+  // A payload that already carries the notice (same id/content) does not duplicate it.
+  state = runsReducer(state, {
+    type: 'run-resync',
+    payload: { version: 1, run: { ...snapshot('r1'), events: [] }, items: [notice] },
+  });
+  const notices = state.runs.r1?.items.filter((item) => item.kind === 'notice' && item.text === '/help output') ?? [];
+  assert.equal(notices.length, 1);
+});

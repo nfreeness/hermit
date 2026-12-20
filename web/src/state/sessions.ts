@@ -1137,7 +1137,7 @@ export function useSessionsData(
         mutationErrorRef.current?.(error, sessionId, kind);
       },
       isNotFound: (error) => error instanceof ApiError && error.status === 404,
-      beginPreferenceWrite: () => beginPreferenceWrite(),
+      beginPreferenceWrite: (opts) => beginPreferenceWrite(opts),
       settlePreferenceWrite: (ticket, preferences) => settlePreferenceWrite(ticket, preferences),
       endPreferenceWrite: (ticket) => endPreferenceWrite(ticket),
       refreshPreferencesOnFailure: () => {

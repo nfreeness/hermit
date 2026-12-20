@@ -246,7 +246,12 @@ function settleBlocks(run: RunView): RunView {
   };
 }
 
-function addNotice(run: RunView, text: string, level: 'info' | 'success' | 'warning' | 'error'): RunView {
+function addNotice(
+  run: RunView,
+  text: string,
+  level: 'info' | 'success' | 'warning' | 'error',
+  local = false,
+): RunView {
   return {
     ...run,
     items: [
@@ -257,6 +262,7 @@ function addNotice(run: RunView, text: string, level: 'info' | 'success' | 'warn
         timestamp: serverNowIso(),
         text,
         level,
+        ...(local ? { local: true } : {}),
       },
     ],
   };
@@ -446,7 +452,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       return items ? { ...run, items } : run;
     }
     case 'local_output': {
-      return addNotice(run, message.output, 'info');
+      return addNotice(run, message.output, 'info', true);
     }
     case 'session_started': {
       return { ...run, sessionId: message.sessionId };
@@ -672,10 +678,35 @@ function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSna
 }
 
 /**
+ * Resync replaces items wholesale, but client-only notices (`local: true`,
+ * including slash-command local output) never exist on the server. Keep the
+ * ones the payload does not already carry, appending them after the payload
+ * rows and deduplicating by id and content.
+ */
+function keepLocalNotices(previous: readonly Item[], next: Item[]): Item[] {
+  const local = previous.filter((item) => isLocalRow(item));
+  if (local.length === 0) return next;
+  const ids = new Set(next.map((item) => item.id));
+  const seen = new Set<string>();
+  for (const item of next) {
+    if (isLocalRow(item)) seen.add(`${item.level}\u0000${item.text}`);
+  }
+  const kept: Item[] = [];
+  for (const item of local) {
+    if (ids.has(item.id)) continue;
+    const key = `${item.level}\u0000${item.text}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    kept.push(item);
+  }
+  return kept.length > 0 ? [...next, ...kept] : next;
+}
+
+/**
  * Build a run from a complete resync payload. Unlike `replaySnapshot` this
  * replaces items wholesale: the payload is the materialized state at one
  * boundary, not a bounded event log merged with stale rows. Only client-local
- * flags (`local`, `streaming`) survive from the previous view.
+ * flags (`local`, `streaming`) and local notices survive from the previous view.
  */
 function runFromResync(payload: RunResyncPayload, existing: RunView | undefined): RunView {
   const snapshot = payload.run;
@@ -706,7 +737,7 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(snapshot.planBaseMode !== undefined ? { planBaseMode: snapshot.planBaseMode } : {}),
     ...(snapshot.model ? { model: snapshot.model } : {}),
     ...(snapshot.effort !== undefined ? { effort: snapshot.effort } : {}),
-    items: payload.items,
+    items: keepLocalNotices(existing?.items ?? [], payload.items),
     permissions: snapshot.permissions ?? [],
     questions: snapshot.questions ?? [],
     approvals: snapshot.approvals ?? [],

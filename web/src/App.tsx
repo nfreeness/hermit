@@ -1117,9 +1117,6 @@ export default function App() {
   const [sessionEffortOverrides, setSessionEffortOverrides] = useState<
     Record<string, { value: string | null; pending: boolean }>
   >({});
-  // Serializes an optimistic effort pick with its response: a slower earlier
-  // request must not overwrite a newer click (or another window's write).
-  const effortRequestSeq = useRef<Record<string, number>>({});
   // ---------------------------------------------------------------------------
   // Responsive panel visibility.
   //
@@ -1686,8 +1683,13 @@ export default function App() {
    */
   const liveRowIdsRef = useRef<() => ReadonlySet<string>>(() => new Set<string>());
   const detailGoalRef = useRef<DetailGoalPolicy | null>(null);
-  const sessionsData = useSessionsData(activeSessionId, stickRef, liveRowIdsRef, detailGoalRef, undefined, (message) =>
-    setToast(message),
+  const sessionsData = useSessionsData(
+    activeSessionId,
+    stickRef,
+    liveRowIdsRef,
+    detailGoalRef,
+    (error) => setToast(error instanceof Error ? error.message : String(error)),
+    (message) => setToast(message),
   );
   const {
     projects,
@@ -1718,7 +1720,6 @@ export default function App() {
     consumeOlder,
     discardOlder,
     loadFull,
-    updateSessionLocal,
     patchSessionLocal,
     applyServerActivity,
     applyServerControl,
@@ -1730,6 +1731,8 @@ export default function App() {
     settlePreferenceWrite,
     endPreferenceWrite,
     runPreferenceWrite,
+    pendingSessionOps,
+    enqueueSessionMutation,
     clearMissing,
     setUnauthorized,
   } = sessionsData;
@@ -1785,24 +1788,28 @@ export default function App() {
       // so an absent summary is not a reason to skip.
       if (summary && !summary.unreadAt) return;
       clearingRead.current.add(id);
-      if (summary) updateSessionLocal({ ...summary, unreadAt: undefined });
       try {
-        // Send the mark we are clearing: a newer turn can land while this
-        // request is in flight, and an unconditional clear would swallow it.
-        const result = await api.setSessionUnread(id, false, summary?.unreadAt);
-        updateSessionLocal(result.session);
-      } catch {
-        // Undo the optimistic removal: the next list refresh may be a 304 that
-        // keeps the locally edited copy, and the dot would never come back.
-        if (summary) updateSessionLocal(summary);
-        // Re-sync the list cache too; the 304 write-back may already hold the
-        // optimistic copy.
-        void refreshList();
+        await enqueueSessionMutation({
+          sessionId: id,
+          kind: 'unread',
+          // Automatic clears never replace a queued manual unread/archive intent.
+          replaceKey: '',
+          ...(summary?.unreadAt ? { dedupeKey: `unread-read:${summary.unreadAt}` } : {}),
+          patch: { unreadAt: undefined },
+          silentFailure: true,
+          // Send the mark we are clearing, read from the authoritative row at
+          // send time: a newer turn can land while queued, and an unconditional
+          // clear would swallow it.
+          request: (context) => api.setSessionUnread(id, false, context.getAuthoritative()?.unreadAt),
+          onFailure: () => {
+            void refreshList();
+          },
+        });
       } finally {
         clearingRead.current.delete(id);
       }
     },
-    [updateSessionLocal, refreshList, findSession],
+    [enqueueSessionMutation, refreshList, findSession],
   );
 
   /**
@@ -1816,20 +1823,27 @@ export default function App() {
       if (waitingAckingRef.current.has(id)) return;
       waitingAckingRef.current.add(id);
       waitingAckAttemptedRef.current.set(id, episode);
+      const summary = findSession(id);
       try {
-        const result = await api.ackSessionWaiting(id, episode);
-        updateSessionLocal(result.session);
-      } catch {
-        // A transient failure must not silence the reminder; leave the episode
-        // unattempted so regaining focus can try again.
-        if (waitingAckAttemptedRef.current.get(id) === episode) {
-          waitingAckAttemptedRef.current.delete(id);
-        }
+        await enqueueSessionMutation({
+          sessionId: id,
+          kind: 'waiting-ack',
+          patch: summary?.waitingEpisode === episode ? { waitingAcked: true } : {},
+          silentFailure: true,
+          request: () => api.ackSessionWaiting(id, episode),
+          onFailure: () => {
+            // A transient failure must not silence the reminder; leave the
+            // episode unattempted so regaining focus can try again.
+            if (waitingAckAttemptedRef.current.get(id) === episode) {
+              waitingAckAttemptedRef.current.delete(id);
+            }
+          },
+        });
       } finally {
         waitingAckingRef.current.delete(id);
       }
     },
-    [updateSessionLocal],
+    [enqueueSessionMutation, findSession],
   );
   const appearance = useAppearance(deviceDefaults?.appearance);
   useDesktopTitleBar(appearance.appearance, appearance.resolved);
@@ -3228,51 +3242,84 @@ export default function App() {
 
   const moveSessionToSection = useCallback(
     async (session: SessionSummary, sectionId: string, order?: string[]) => {
-      updateSessionLocal({ ...session, pinnedAt: undefined });
-      const { ok } = await runSidebarCommand(
-        { type: 'move-session-to-section', sessionId: session.id, sectionId },
-        (value) =>
-          value
-            ? {
-                ...value,
-                pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
-                sidebarSections: value.sidebarSections?.map((section) => ({
-                  ...section,
-                  sessionIds:
-                    section.id === sectionId
-                      ? [session.id, ...section.sessionIds.filter((id) => id !== session.id)]
-                      : section.sessionIds.filter((id) => id !== session.id),
-                })),
-              }
-            : value,
-      );
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      const result = await enqueueSessionMutation({
+        sessionId: session.id,
+        kind: 'move',
+        patch: { pinnedAt: undefined },
+        preferences: {
+          refreshOnFailure: true,
+          optimistic: (value) =>
+            value
+              ? {
+                  ...value,
+                  pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
+                  sidebarSections: value.sidebarSections?.map((section) => ({
+                    ...section,
+                    sessionIds:
+                      section.id === sectionId
+                        ? [session.id, ...section.sessionIds.filter((id) => id !== session.id)]
+                        : section.sessionIds.filter((id) => id !== session.id),
+                  })),
+                }
+              : value,
+        },
+        request: async () => ({
+          preferences: await api.sidebarCommand({
+            type: 'move-session-to-section',
+            sessionId: session.id,
+            sectionId,
+          }),
+        }),
+        onFailure: () => {
+          void refreshList();
+        },
+      });
       // A drag commits membership first, then the exact drop position. The
       // server merge keeps rows the submitting client did not render.
-      if (ok && order) await reorderSectionSessions(sectionId, order);
+      if (result.ok && !result.superseded && order) await reorderSectionSessions(sectionId, order);
     },
-    [reorderSectionSessions, runSidebarCommand, updateSessionLocal],
+    [clearSidebarUndo, enqueueSessionMutation, reorderSectionSessions, refreshList],
   );
 
   const moveSessionToProject = useCallback(
     async (session: SessionSummary, order?: string[], projectPath?: string) => {
-      updateSessionLocal({ ...session, pinnedAt: undefined });
-      const { ok } = await runSidebarCommand({ type: 'move-session-to-project', sessionId: session.id }, (value) =>
-        value
-          ? {
-              ...value,
-              pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
-              sidebarSections: value.sidebarSections?.map((section) => ({
-                ...section,
-                sessionIds: section.sessionIds.filter((id) => id !== session.id),
-              })),
-            }
-          : value,
-      );
-      if (ok && order && projectPath) {
+      sidebarEditSeqRef.current += 1;
+      clearSidebarUndo();
+      const result = await enqueueSessionMutation({
+        sessionId: session.id,
+        kind: 'move',
+        patch: { pinnedAt: undefined },
+        preferences: {
+          refreshOnFailure: true,
+          optimistic: (value) =>
+            value
+              ? {
+                  ...value,
+                  pinnedOrder: (value.pinnedOrder ?? []).filter((id) => id !== session.id),
+                  sidebarSections: value.sidebarSections?.map((section) => ({
+                    ...section,
+                    sessionIds: section.sessionIds.filter((id) => id !== session.id),
+                  })),
+                }
+              : value,
+        },
+        request: async () => ({
+          preferences: await api.sidebarCommand({
+            type: 'move-session-to-project',
+            sessionId: session.id,
+          }),
+        }),
+        onFailure: () => {
+          void refreshList();
+        },
+      });
+      if (result.ok && !result.superseded && order && projectPath) {
         await reorderProjectSessions(projectPath, order, { undo: false });
       }
     },
-    [reorderProjectSessions, runSidebarCommand, updateSessionLocal],
+    [clearSidebarUndo, enqueueSessionMutation, reorderProjectSessions, refreshList],
   );
 
   /**
@@ -3284,28 +3331,20 @@ export default function App() {
     async (session: SessionSummary, order: string[]) => {
       sidebarEditSeqRef.current += 1;
       clearSidebarUndo();
-      const ticket = beginPreferenceWrite();
-      try {
-        const result = await api.pinSession(session.id, true);
-        updateSessionLocal(result.session);
-        settlePreferenceWrite(ticket, result.preferences);
-      } catch (error) {
-        setToast(error instanceof Error ? error.message : String(error));
-        return;
-      } finally {
-        endPreferenceWrite(ticket);
-      }
+      const result = await enqueueSessionMutation({
+        sessionId: session.id,
+        kind: 'pin',
+        patch: { pinnedAt: new Date().toISOString() },
+        preferences: {},
+        request: () => api.pinSession(session.id, true),
+      });
+      // A failed first step rolls pinnedAt back and refreshes through the
+      // queue. A superseded intent belongs to a newer action. If only the rank
+      // write fails, the pinned state from step one stays.
+      if (!result.ok || result.superseded) return;
       await reorderPinnedOrder(order);
     },
-    [
-      clearSidebarUndo,
-      reorderPinnedOrder,
-      beginPreferenceWrite,
-      settlePreferenceWrite,
-      endPreferenceWrite,
-      updateSessionLocal,
-      setToast,
-    ],
+    [clearSidebarUndo, enqueueSessionMutation, reorderPinnedOrder],
   );
 
   const moveSessionToContainer = useCallback(
@@ -7550,18 +7589,14 @@ export default function App() {
   const togglePin = async (session: SessionSummary) => {
     sidebarEditSeqRef.current += 1;
     clearSidebarUndo();
-    const ticket = beginPreferenceWrite();
-    try {
-      const result = await api.pinSession(session.id, !session.pinnedAt);
-      updateSessionLocal(result.session);
-      // The server owns the rank cleanup in both directions; applying its
-      // snapshot keeps this window and every other one on the same table.
-      settlePreferenceWrite(ticket, result.preferences);
-    } catch (error) {
-      setToast(error instanceof Error ? error.message : String(error));
-    } finally {
-      endPreferenceWrite(ticket);
-    }
+    const pinned = !session.pinnedAt;
+    await enqueueSessionMutation({
+      sessionId: session.id,
+      kind: 'pin',
+      patch: { pinnedAt: pinned ? new Date().toISOString() : undefined },
+      preferences: {},
+      request: () => api.pinSession(session.id, pinned),
+    });
   };
 
   const setSessionUnreadState = async (session: SessionSummary, unread: boolean) => {
@@ -7569,13 +7604,15 @@ export default function App() {
     // effect does not immediately clear it while the conversation stays open.
     if (unread) manualUnreadRef.current.add(session.id);
     else manualUnreadRef.current.delete(session.id);
-    try {
-      const result = await api.setSessionUnread(session.id, unread);
-      updateSessionLocal(result.session);
-    } catch (error) {
-      if (unread) manualUnreadRef.current.delete(session.id);
-      setToast(error instanceof Error ? error.message : String(error));
-    }
+    await enqueueSessionMutation({
+      sessionId: session.id,
+      kind: 'unread',
+      patch: { unreadAt: unread ? new Date().toISOString() : undefined },
+      request: () => api.setSessionUnread(session.id, unread),
+      onFailure: () => {
+        if (unread) manualUnreadRef.current.delete(session.id);
+      },
+    });
   };
 
   const toggleUnread = (session: SessionSummary) => setSessionUnreadState(session, !session.unreadAt);
@@ -7698,58 +7735,66 @@ export default function App() {
 
   const setSessionArchived = useCallback(
     async (session: SessionSummary, archived: boolean): Promise<void> => {
-      try {
-        const result = await api.archiveSession(session.id, archived);
-        updateSessionLocal(result.session);
-        if (archived) {
-          setToast({
-            // The verbs stay in the sentence: this is a status line, not a dialog.
-            message: (
-              <Trans>
-                会话已归档，可{' '}
-                <button
-                  type="button"
-                  className="hm-toast-link"
-                  onClick={() => void setSessionArchived(result.session, false)}
-                >
-                  撤销
-                </button>{' '}
-                或{' '}
-                <button type="button" className="hm-toast-link" onClick={openArchivedSettings}>
-                  查看已归档会话
-                </button>
-              </Trans>
-            ),
-            icon: <CheckIcon size={15} className="hm-toast-success-icon" />,
-            // Leaves time to undo or jump to the archived list.
-            duration: 8000,
-          });
-        } else {
-          setToast({
-            message: t`会话已恢复`,
-            tone: 'success',
-            icon: <CheckIcon size={15} />,
-          });
-        }
-      } catch (error) {
-        setToast(error instanceof Error ? error.message : String(error));
-      }
+      const patch = archived
+        ? {
+            archivedAt: new Date().toISOString(),
+            unreadAt: undefined,
+            waitingAcked: undefined,
+            waitingEpisode: undefined,
+          }
+        : { archivedAt: undefined };
+      await enqueueSessionMutation({
+        sessionId: session.id,
+        kind: 'archive',
+        patch,
+        request: () => api.archiveSession(session.id, archived),
+        onSuccess: (response) => {
+          const target = response.session ?? session;
+          if (archived) {
+            setToast({
+              // The verbs stay in the sentence: this is a status line, not a dialog.
+              message: (
+                <Trans>
+                  会话已归档，可{' '}
+                  <button
+                    type="button"
+                    className="hm-toast-link"
+                    onClick={() => void setSessionArchived(target, false)}
+                  >
+                    撤销
+                  </button>{' '}
+                  或{' '}
+                  <button type="button" className="hm-toast-link" onClick={openArchivedSettings}>
+                    查看已归档会话
+                  </button>
+                </Trans>
+              ),
+              icon: <CheckIcon size={15} className="hm-toast-success-icon" />,
+              // Leaves time to undo or jump to the archived list.
+              duration: 8000,
+            });
+          } else {
+            setToast({
+              message: t`会话已恢复`,
+              tone: 'success',
+              icon: <CheckIcon size={15} />,
+            });
+          }
+        },
+      });
     },
-    [openArchivedSettings, updateSessionLocal, setToast],
+    [enqueueSessionMutation, openArchivedSettings, setToast],
   );
 
   const toggleArchive = (session: SessionSummary) => void setSessionArchived(session, !session.archivedAt);
 
   const renameSession = async (session: SessionSummary, title: string) => {
-    const previous = session.title;
-    updateSessionLocal({ ...session, title });
-    try {
-      const result = await api.renameSession(session.id, title);
-      updateSessionLocal({ ...session, title: result.title });
-    } catch (error) {
-      updateSessionLocal({ ...session, title: previous });
-      setToast(error instanceof Error ? error.message : String(error));
-    }
+    await enqueueSessionMutation({
+      sessionId: session.id,
+      kind: 'rename',
+      patch: { title },
+      request: () => api.renameSession(session.id, title),
+    });
   };
 
   const editResend = useCallback(
@@ -8318,15 +8363,21 @@ export default function App() {
           sendRef.current({ type: 'set_model', runId: viewRun.runId, model });
         }
       }
-      if (sessionSummary) {
-        updateSessionLocal({ ...sessionSummary, preferredModel: model });
-      }
-      try {
-        const result = await api.setSessionModel(targetSession, model);
-        updateSessionLocal(result.session);
-      } catch (error) {
-        setToast(error instanceof Error ? error.message : String(error));
-      }
+      const clearOverride = () =>
+        setSessionModelOverrides((current) => {
+          if (!Object.hasOwn(current, targetSession)) return current;
+          const next = { ...current };
+          delete next[targetSession];
+          return next;
+        });
+      await enqueueSessionMutation({
+        sessionId: targetSession,
+        kind: 'model',
+        patch: { preferredModel: model },
+        request: () => api.setSessionModel(targetSession, model),
+        onSuccess: clearOverride,
+        onFailure: clearOverride,
+      });
     } else {
       setDraftModel(model);
     }
@@ -8339,9 +8390,6 @@ export default function App() {
       return;
     }
     setDraftEffort(undefined);
-    const previousSummary = sessionSummary;
-    const requestSeq = (effortRequestSeq.current[targetSession] ?? 0) + 1;
-    effortRequestSeq.current[targetSession] = requestSeq;
     setSessionEffortOverrides((current) => ({
       ...current,
       [targetSession]: { value: effort, pending: true },
@@ -8349,33 +8397,21 @@ export default function App() {
     if (viewRun && !viewRun.ended) {
       sendRef.current({ type: 'set_effort', runId: viewRun.runId, effort });
     }
-    if (sessionSummary) {
-      updateSessionLocal({ ...sessionSummary, preferredEffort: effort });
-    }
-    try {
-      const result = await api.setSessionEffort(targetSession, effort);
-      if (effortRequestSeq.current[targetSession] !== requestSeq) return;
-      // The response is the server's truth: another window may have won the
-      // race, so drop the optimistic value instead of pinning ours.
-      updateSessionLocal(result.session);
+    const clearOverride = () =>
       setSessionEffortOverrides((current) => {
         if (!current[targetSession]) return current;
         const next = { ...current };
         delete next[targetSession];
         return next;
       });
-    } catch (error) {
-      if (effortRequestSeq.current[targetSession] !== requestSeq) return;
-      // The optimistic summary edit is visible too; undo it with the override.
-      if (previousSummary) updateSessionLocal(previousSummary);
-      setSessionEffortOverrides((current) => {
-        if (!current[targetSession]) return current;
-        const next = { ...current };
-        delete next[targetSession];
-        return next;
-      });
-      setToast(error instanceof Error ? error.message : String(error));
-    }
+    await enqueueSessionMutation({
+      sessionId: targetSession,
+      kind: 'effort',
+      patch: { preferredEffort: effort },
+      request: () => api.setSessionEffort(targetSession, effort),
+      onSuccess: clearOverride,
+      onFailure: clearOverride,
+    });
   };
 
   const refreshModels = () => {
@@ -9432,6 +9468,7 @@ export default function App() {
       queuedCounts={queuedCounts}
       pendingCounts={pendingCounts}
       unreadSessionIds={unreadSessionIds}
+      pendingSessionOps={pendingSessionOps}
       renameRequest={sidebarRenameRequest}
       page={isMobile}
       open={!isMobile && leftFloating}

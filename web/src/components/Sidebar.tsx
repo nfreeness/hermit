@@ -302,6 +302,8 @@ interface Props {
   pendingCounts: Record<string, number>;
   /** Conversations that finished while the user was elsewhere. */
   unreadSessionIds: Set<string>;
+  /** Sessions with a pending optimistic write; shown only after a short delay. */
+  pendingSessionOps?: ReadonlyMap<string, ReadonlySet<string>>;
   /** Bumped by the rename shortcut to put the active row into edit mode. */
   renameRequest?: number;
   open: boolean;
@@ -398,6 +400,7 @@ export function Sidebar({
   queuedCounts,
   pendingCounts,
   unreadSessionIds,
+  pendingSessionOps,
   renameRequest = 0,
   open,
   onClose,
@@ -1465,6 +1468,7 @@ export function Sidebar({
     rowActivity?: string | null,
   ) => {
     const running = runningSessionIds.has(session.id) || session.running === true;
+    const sessionPending = (pendingSessionOps?.get(session.id)?.size ?? 0) > 0;
     const pending = pendingCounts[session.id] ?? 0;
     const queued = queuedCounts[session.id] ?? 0;
     // An external CLI blocked on the reader is the yellow dot; a Hermit run's
@@ -1643,6 +1647,7 @@ export function Sidebar({
         } ${dropBefore ? 'drop-before' : ''} ${dropAfter ? 'drop-after' : ''} ${
           menu?.session.id === session.id ? 'menu-open' : ''
         }${shortcut ? ' number-hints' : ''}`}
+        data-pending={sessionPending ? '' : undefined}
         onContextMenu={(event) => {
           // Android dispatches contextmenu on a long press; that must not
           // replace the sheet with a desktop popover under the finger.
@@ -1681,6 +1686,7 @@ export function Sidebar({
         <button
           className={`session-row ${active ? 'active' : ''}`}
           data-session-id={session.id}
+          aria-busy={sessionPending || undefined}
           draggable={draggable}
           onDragStart={
             draggable
@@ -1740,6 +1746,7 @@ export function Sidebar({
             </>
           )}
         </button>
+        {sessionPending && <span className="session-op-dot" aria-hidden="true" />}
         {!page && (
           <div className="session-actions">
             <TipGroup>

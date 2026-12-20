@@ -834,6 +834,36 @@ img.brand-mark {
   border-radius: var(--sidebar-row-radius);
 }
 
+/* A pending optimistic write is already visible in the row's state. Only a
+   slow request leaves a small, low-opacity dot; it fades in after the first
+   400ms without taking layout space. */
+.session-op-dot {
+  position: absolute;
+  left: 3px;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  margin-top: -2px;
+  border-radius: var(--radius-circle);
+  background: var(--text-tertiary);
+  opacity: 0;
+  pointer-events: none;
+  animation: session-op-dot-in 180ms ease-out 400ms forwards;
+}
+
+@keyframes session-op-dot-in {
+  to {
+    opacity: 0.5;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .session-op-dot {
+    animation: none;
+    opacity: 0.5;
+  }
+}
+
 .session-row {
   width: 100%;
   display: flex;

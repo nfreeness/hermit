@@ -1,4 +1,4 @@
-import type { Preferences, SessionSummary } from '@hermit/protocol';
+import type { AccountPreferences, Preferences, SessionSummary } from '@hermit/protocol';
 import { applySessionPatch, mergeSessionPatch, stripPendingPatchKeys } from './sessionListSync';
 
 export type SessionMutationKind = 'pin' | 'move' | 'unread' | 'archive' | 'rename' | 'model' | 'effort' | 'waiting-ack';
@@ -33,14 +33,20 @@ export interface QueuedSessionIntent {
   /** Enqueue is skipped while an intent with the same key is pending. */
   dedupeKey?: string;
   /**
-   * The request returns preferences in the same response; a passive
-   * preference-write ticket is opened when the request is sent.
+   * The request returns preferences in the same response; a preference-write
+   * ticket is opened when the request is sent (optimistic when an updater is
+   * supplied) and settled with the response or refetched on failure.
    */
-  preferences?: { refreshOnFailure?: boolean };
+  preferences?: {
+    refreshOnFailure?: boolean;
+    optimistic?: (current: AccountPreferences | null) => AccountPreferences | null;
+  };
   onSuccess?: (res: SessionMutationResponse) => void;
   onFailure?: (error: unknown, superseded: boolean) => void;
   /** A result that proves the local patch should not override the row. */
   guardAgainstResult?: (session: SessionSummary) => boolean;
+  /** Suppress the failure toast (best-effort background acknowledgements). */
+  silentFailure?: boolean;
   forgotten?: boolean;
 }
 
@@ -51,10 +57,14 @@ export interface EnqueueSessionMutation {
   request: (context: MutationRequestContext) => Promise<SessionMutationResponse>;
   replaceKey?: string;
   dedupeKey?: string;
-  preferences?: { refreshOnFailure?: boolean };
+  preferences?: {
+    refreshOnFailure?: boolean;
+    optimistic?: (current: AccountPreferences | null) => AccountPreferences | null;
+  };
   onSuccess?: (res: SessionMutationResponse) => void;
   onFailure?: (error: unknown, superseded: boolean) => void;
   guardAgainstResult?: (session: SessionSummary) => boolean;
+  silentFailure?: boolean;
 }
 
 export interface SessionMutationResult {
@@ -90,8 +100,10 @@ export interface OptimisticSessionHost {
   /** Surface a non-superseded failure (toast). */
   onError(error: unknown, sessionId: string, kind: SessionMutationKind): void;
   isNotFound(error: unknown): boolean;
-  /** Passive preference-write ticket hooks for pin/move responses. */
-  beginPreferenceWrite(): number;
+  /** Preference-write ticket hooks for pin/move responses. */
+  beginPreferenceWrite(opts?: {
+    optimistic?: (current: AccountPreferences | null) => AccountPreferences | null;
+  }): number;
   settlePreferenceWrite(ticket: number, preferences: Preferences): void;
   endPreferenceWrite(ticket: number): void;
   refreshPreferencesOnFailure(): void;
@@ -211,6 +223,7 @@ export class OptimisticSessionQueue {
       ...(input.onSuccess ? { onSuccess: input.onSuccess } : {}),
       ...(input.onFailure ? { onFailure: input.onFailure } : {}),
       ...(input.guardAgainstResult ? { guardAgainstResult: input.guardAgainstResult } : {}),
+      ...(input.silentFailure ? { silentFailure: true } : {}),
       resolve,
     };
 
@@ -273,7 +286,11 @@ export class OptimisticSessionQueue {
 
   private async runActive(sessionId: string, state: SessionQueue, intent: InternalIntent): Promise<void> {
     const host = this.host;
-    const ticket = intent.preferences ? host.beginPreferenceWrite() : null;
+    const ticket = intent.preferences
+      ? host.beginPreferenceWrite(
+          intent.preferences.optimistic ? { optimistic: intent.preferences.optimistic } : undefined,
+        )
+      : null;
     let response: SessionMutationResponse;
     try {
       response = await intent.request({
@@ -383,7 +400,7 @@ export class OptimisticSessionQueue {
       const base = this.resolveBase(sessionId, state);
       if (base) state.baseRow = base;
       host.showSticky(sessionId, base, aggregatePatches(waiting));
-      if (!superseded) host.onError(error, sessionId, intent.kind);
+      if (!superseded && !intent.silentFailure) host.onError(error, sessionId, intent.kind);
       intent.resolve({ ok: false, superseded });
       this.updatePending();
       this.startNext(sessionId);
@@ -393,7 +410,7 @@ export class OptimisticSessionQueue {
     host.rollback(sessionId, intent.restore);
     const refreshed = host.onStickyCleared(sessionId);
     if (!refreshed) host.requestRefresh(sessionId);
-    if (!superseded) host.onError(error, sessionId, intent.kind);
+    if (!superseded && !intent.silentFailure) host.onError(error, sessionId, intent.kind);
     intent.resolve({ ok: false, superseded });
     this.queues.delete(sessionId);
     this.updatePending();
