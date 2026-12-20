@@ -116,9 +116,15 @@ app.setPath('userData', process.env.HERMIT_DESKTOP_USER_DATA || path.join(app.ge
 type DesktopCommand = 'new-chat' | 'open-settings' | 'shortcut-help';
 type PendingChannel = 'hermit:command' | 'hermit:open-session';
 
+/** A clicked notification names its conversation and asks for the newest row. */
+interface OpenSessionMessage {
+  sessionId: string;
+  revealLatest: boolean;
+}
+
 interface PendingMessage {
   channel: PendingChannel;
-  payload: string;
+  payload: string | OpenSessionMessage;
 }
 
 let primaryWindow: BrowserWindow | null = null;
@@ -1336,7 +1342,7 @@ function currentWhatsNew(): WhatsNew | null {
  * registers `onCommand` runs after the first paint, and a `send` before that
  * is silently lost.
  */
-function sendWhenReady(win: BrowserWindow, channel: PendingChannel, payload: string): void {
+function sendWhenReady(win: BrowserWindow, channel: PendingChannel, payload: string | OpenSessionMessage): void {
   if (!alive(win)) return;
   if (readyWindows.has(win.id)) {
     win.webContents.send(channel, payload);
@@ -1346,6 +1352,11 @@ function sendWhenReady(win: BrowserWindow, channel: PendingChannel, payload: str
   if (queue.length >= 20) queue.shift();
   queue.push({ channel, payload });
   pendingMessages.set(win.id, queue);
+}
+
+/** A notification click opens the conversation at its newest row. */
+function sendOpenSession(win: BrowserWindow, sessionId: string): void {
+  sendWhenReady(win, 'hermit:open-session', { sessionId, revealLatest: true });
 }
 
 function sendCommand(command: DesktopCommand): void {
@@ -1589,20 +1600,20 @@ function focusFromNotification(sessionId?: string): void {
   const target = sessionId ? windowShowingSession(sessionId) : null;
   if (target) {
     reveal(target);
-    if (sessionId) sendWhenReady(target, 'hermit:open-session', sessionId);
+    if (sessionId) sendOpenSession(target, sessionId);
     return;
   }
   const fallback = focusedWindow() ?? (alive(primaryWindow) ? primaryWindow : null);
   if (fallback) {
     reveal(fallback);
-    if (sessionId) sendWhenReady(fallback, 'hermit:open-session', sessionId);
+    if (sessionId) sendOpenSession(fallback, sessionId);
     return;
   }
   showWindow();
   // A notification that arrives while every window is gone still has to land
   // on its conversation, not on whatever the last session happened to be.
   if (sessionId && alive(primaryWindow)) {
-    sendWhenReady(primaryWindow, 'hermit:open-session', sessionId);
+    sendOpenSession(primaryWindow, sessionId);
   }
 }
 

@@ -127,7 +127,13 @@ import {
   questionNotificationBody,
   sessionNotificationTitle,
 } from './notificationCopy';
-import { canShowFileManagerActions, desktopBridge, fileManagerPlatform, type DesktopCommand } from './desktop';
+import {
+  canShowFileManagerActions,
+  desktopBridge,
+  fileManagerPlatform,
+  type DesktopCommand,
+  type OpenSessionIntent,
+} from './desktop';
 import { SESSION_SLOT_IDS, matchesKeyboardEvent, secondaryNumberCombo } from './shortcuts/registry';
 import { getShortcutOverrides, isShortcutRecording, setShortcutOverrides } from './shortcuts/store';
 import {
@@ -6876,15 +6882,51 @@ export default function App() {
   };
 
   /**
+   * Show a conversation's newest row and follow it again. A notification click
+   * names the row the reader wants now; the remembered reading position is
+   * dropped before the switch so the mount effect cannot restore it instead.
+   */
+  const revealLatestInSession = (id: string) => {
+    clearSessionView(id);
+    if (!transcriptVisibleRef.current) {
+      // The conversation stays the same; only bring its pane back without
+      // re-applying the draft or pushing a second copy of its URL.
+      if (viewRef.current !== 'chat') setView('chat');
+      if (isMobile) setMobileChatOpen(true);
+      pushSessionPath(id);
+      return;
+    }
+    followBottomIntent();
+    const element = scrollRef.current;
+    if (element) pinToBottom(element, true);
+  };
+
+  /**
    * A notification click can name a conversation the list has not loaded yet
    * (a deep link, or a session created after this client connected). Known
    * sessions take the normal path; an unknown id becomes the active id and the
    * detail loader resolves it.
    */
-  const openSessionById = (id: string) => {
-    // A notification or deep link for the conversation already on screen must
-    // not re-apply it: that jumps to the bottom and reloads the draft.
-    if (id === activeSessionRef.current && viewRef.current === 'chat' && (!isMobile || mobileChatOpen)) {
+  const openSessionById = (id: string, intent?: OpenSessionIntent) => {
+    const revealLatest = intent?.revealLatest === true;
+    if (revealLatest) {
+      // Clearing first keeps the session-mount effect from restoring a saved
+      // reading position instead of landing at the newest row.
+      if (id === activeSessionRef.current) {
+        revealLatestInSession(id);
+        return;
+      }
+      clearSessionView(id);
+    }
+    // An open for the conversation already on screen must not re-apply it:
+    // that reloads the draft. A notification still has to scroll, so it took
+    // the reveal path above before returning here.
+    if (
+      !revealLatest &&
+      id === activeSessionRef.current &&
+      viewRef.current === 'chat' &&
+      (!isMobile || mobileChatOpen)
+    ) {
       return;
     }
     const known = findSession(id);
@@ -7071,13 +7113,17 @@ export default function App() {
   // plain row detail instead of forcing every row to re-render.
   const openSessionLink = useCallback((id: string) => openSessionByIdRef.current(id), []);
   useEffect(() => {
-    setNotificationOpenHandler((id) => openSessionByIdRef.current(id));
+    setNotificationOpenHandler((id, intent) => {
+      openSessionByIdRef.current(id, { revealLatest: intent?.revealLatest ?? true });
+    });
     return () => setNotificationOpenHandler(null);
   }, []);
 
   useEffect(() => {
     if (!desktopBridge) return;
-    return desktopBridge.onOpenSession((id) => openSessionByIdRef.current(id));
+    return desktopBridge.onOpenSession((id, intent) => {
+      openSessionByIdRef.current(id, { revealLatest: intent?.revealLatest ?? true });
+    });
   }, []);
 
   // Opening a conversation reads it: its completion badge goes away. Coming

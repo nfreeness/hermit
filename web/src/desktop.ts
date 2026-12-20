@@ -11,6 +11,14 @@ export const isMacDesktopShell = isDesktopShell && /Macintosh/.test(navigator.us
 export const isWindowsDesktopShell = isDesktopShell && /Windows/.test(navigator.userAgent);
 
 /**
+ * How a clicked notification opens its conversation: at the newest row and
+ * following the tail, not at a remembered reading position.
+ */
+export interface OpenSessionIntent {
+  revealLatest?: boolean;
+}
+
+/**
  * File-manager actions run on the machine that owns the files. Only the
  * desktop shell is guaranteed to be showing a window on that machine; a
  * browser — on this computer or another one — cannot promise the user sees
@@ -170,7 +178,7 @@ interface HermitDesktopBridge {
   /** Optional: older packaged shells do not know this channel. */
   whatsNew?: DesktopWhatsNewBridge;
   /** A toast was clicked; the shell already focused the window. */
-  onOpenSession(listener: (sessionId: string) => void): () => void;
+  onOpenSession(listener: (sessionId: string, intent?: OpenSessionIntent) => void): () => void;
   /** Menu items and other native entry points. */
   onCommand(listener: (command: DesktopCommand) => void): () => void;
 }

@@ -1,5 +1,5 @@
 import { DEFAULT_NOTIFICATIONS, type NotificationPreferences } from '@hermit/protocol';
-import { desktopBridge } from './desktop';
+import { desktopBridge, type OpenSessionIntent } from './desktop';
 import { getMobileBridge } from './mobile';
 import { isAnyWindowFocusedNow, isSessionWatchedNow } from './state/presence';
 import { t } from '@lingui/core/macro';
@@ -170,7 +170,7 @@ export async function requestNotificationPermission(): Promise<NotificationPermi
 
 /* -------------------------------- routing -------------------------------- */
 
-type OpenSession = (sessionId: string) => void;
+type OpenSession = (sessionId: string, intent?: OpenSessionIntent) => void;
 let openSessionHandler: OpenSession | null = null;
 
 /** App installs this so a notification click lands on the right conversation. */
@@ -187,7 +187,7 @@ function openSession(sessionId: string | undefined): void {
     }
     return;
   }
-  openSessionHandler?.(sessionId);
+  openSessionHandler?.(sessionId, { revealLatest: true });
 }
 
 /* ------------------------------- delivery -------------------------------- */

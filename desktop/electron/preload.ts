@@ -93,8 +93,21 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
     get: (): Promise<unknown> => ipcRenderer.invoke('hermit:whats-new-get'),
     dismiss: (): Promise<void> => ipcRenderer.invoke('hermit:whats-new-dismiss'),
   },
-  onOpenSession: (listener: (sessionId: string) => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, sessionId: string) => listener(sessionId);
+  /**
+   * A clicked notification. Older shells sent only the id on this channel; it
+   * is still a notification click, so both spellings reveal the newest row.
+   */
+  onOpenSession: (listener: (sessionId: string, intent?: { revealLatest?: boolean }) => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, raw: unknown) => {
+      if (typeof raw === 'string') {
+        listener(raw, { revealLatest: true });
+        return;
+      }
+      if (!raw || typeof raw !== 'object') return;
+      const value = raw as { sessionId?: unknown; revealLatest?: unknown };
+      if (typeof value.sessionId !== 'string') return;
+      listener(value.sessionId, { revealLatest: value.revealLatest === true });
+    };
     ipcRenderer.on('hermit:open-session', handler);
     return () => ipcRenderer.removeListener('hermit:open-session', handler);
   },
