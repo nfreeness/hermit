@@ -163,6 +163,7 @@ import {
   runForSession,
   totalPending,
 } from './state/runs';
+import { RunResyncQueue, helloRunResyncTargets, snapshotRunResyncTargets } from './state/runResyncQueue';
 import { useClientStores } from './state/clientStoreProvider';
 import {
   useRunsMetaIndex,
@@ -5565,39 +5566,59 @@ export default function App() {
 
   // Chunked full-state replacement for live runs after a slow-connection
   // drop or reconnect. Assemblies are keyed by the client-minted resync id;
-  // the run mapping avoids requesting the same run twice.
+  // the run mapping holds only the in-flight request, while queued and
+  // busy-retrying runs live in the scheduler so the server's per-connection
+  // concurrency limit is respected.
   const resyncAssemblies = useRef(new Map<string, { state: RunResyncAssembly; timer: number | null }>());
   const resyncByRun = useRef(new Map<string, string>());
   const serverSupportsResync = useRef(false);
+  const resyncQueueRef = useRef<RunResyncQueue | null>(null);
 
-  const clearResync = useCallback((resyncId: string) => {
+  const clearResync = useCallback((resyncId: string): string | undefined => {
     const entry = resyncAssemblies.current.get(resyncId);
-    if (!entry) return;
+    if (!entry) return undefined;
     if (entry.timer !== null) window.clearTimeout(entry.timer);
     resyncAssemblies.current.delete(resyncId);
     const runId = entry.state.runId;
-    if (runId && resyncByRun.current.get(runId) === resyncId) resyncByRun.current.delete(runId);
+    if (runId && resyncByRun.current.get(runId) === resyncId) {
+      resyncByRun.current.delete(runId);
+      return runId;
+    }
+    return undefined;
   }, []);
 
-  const requestRunResync = useCallback((runId: string) => {
+  const startRunResync = useCallback(
+    (runId: string): boolean => {
+      if (!serverSupportsResync.current) return false;
+      if (resyncByRun.current.has(runId)) return true;
+      const resyncId = uid();
+      resyncByRun.current.set(runId, resyncId);
+      if (!sendRef.current({ type: 'run_resync', runId, resyncId })) {
+        resyncByRun.current.delete(runId);
+        return false;
+      }
+      const state: RunResyncAssembly = { ...emptyRunResyncAssembly(), resyncId, runId };
+      const timer = window.setTimeout(() => {
+        const entry = resyncAssemblies.current.get(resyncId);
+        if (!entry) return;
+        entry.timer = null;
+        const cleared = clearResync(resyncId);
+        sendRef.current({ type: 'run_resync_cancel', resyncId });
+        if (cleared) resyncQueueRef.current?.done(cleared);
+      }, RUN_RESYNC_TIMEOUT_MS + 1_000);
+      resyncAssemblies.current.set(resyncId, { state, timer });
+      return true;
+    },
+    [clearResync],
+  );
+
+  if (resyncQueueRef.current === null) {
+    resyncQueueRef.current = new RunResyncQueue({ start: (runId) => startRunResync(runId) });
+  }
+
+  const requestRunResync = useCallback((runId: string, options?: { priority?: boolean }) => {
     if (!serverSupportsResync.current) return;
-    if (resyncByRun.current.has(runId)) return;
-    const resyncId = uid();
-    resyncByRun.current.set(runId, resyncId);
-    if (!sendRef.current({ type: 'run_resync', runId, resyncId })) {
-      resyncByRun.current.delete(runId);
-      return;
-    }
-    const state: RunResyncAssembly = { ...emptyRunResyncAssembly(), resyncId, runId };
-    const timer = window.setTimeout(() => {
-      const entry = resyncAssemblies.current.get(resyncId);
-      if (!entry) return;
-      entry.timer = null;
-      resyncAssemblies.current.delete(resyncId);
-      if (resyncByRun.current.get(runId) === resyncId) resyncByRun.current.delete(runId);
-      sendRef.current({ type: 'run_resync_cancel', resyncId });
-    }, RUN_RESYNC_TIMEOUT_MS + 1_000);
-    resyncAssemblies.current.set(resyncId, { state, timer });
+    resyncQueueRef.current?.request(runId, options);
   }, []);
 
   /**
@@ -5639,19 +5660,23 @@ export default function App() {
         const result = applyRunResyncFrame(entry.state, message);
         if (!result.ok) {
           const runId = result.state.runId ?? entry.state.runId;
-          clearResync(message.resyncId);
-          if (runId && resyncByRun.current.get(runId) === message.resyncId) resyncByRun.current.delete(runId);
+          const cleared = clearResync(message.resyncId);
           if (message.type !== 'run_resync_error') {
             sendRef.current({ type: 'run_resync_cancel', resyncId: message.resyncId });
             console.warn('[ws] run resync rejected', result.code);
+          }
+          const release = cleared ?? runId ?? undefined;
+          if (release) {
+            if (result.code === 'resync_busy') resyncQueueRef.current?.busy(release);
+            else resyncQueueRef.current?.done(release);
           }
           return;
         }
         if (result.state.status === 'committed' && result.payload) {
           const runId = result.payload.run.runId;
           clearResync(message.resyncId);
-          resyncByRun.current.delete(runId);
           dispatch({ type: 'run-resync', payload: result.payload });
+          resyncQueueRef.current?.done(runId);
           return;
         }
         entry.state = result.state;
@@ -5660,15 +5685,18 @@ export default function App() {
       if (message.type === 'run_snapshot') {
         dispatch({ type: 'run-snapshot', runs: message.runs });
         if (serverSupportsResync.current) {
-          for (const run of message.runs) {
-            if (run.status !== 'idle') requestRunResync(run.runId);
+          for (const target of snapshotRunResyncTargets(message.runs)) {
+            requestRunResync(target.runId, { priority: target.priority });
           }
         }
         return;
       }
       if (message.type === 'hello') {
         // A new socket starts with no resync in flight on the server; discard
-        // assemblies from the previous connection before requesting fresh ones.
+        // assemblies and pending/retrying requests from the previous
+        // connection before requesting fresh ones. Clearing the queue must
+        // not pump a stale request onto the new socket.
+        resyncQueueRef.current?.clear();
         for (const id of [...resyncAssemblies.current.keys()]) clearResync(id);
         resyncByRun.current.clear();
         serverSupportsResync.current = Array.isArray(message.capabilities) && message.capabilities.includes('resync');
@@ -5688,13 +5716,13 @@ export default function App() {
         // catch-up runs in the helloSeq effect below so its goal stamp reads
         // the new connection/epoch after this render commits.
         if (serverSupportsResync.current) {
-          const activeSession = activeSessionRef.current;
-          for (const run of message.runs) {
-            if (run.status === 'idle') continue;
-            const local = runsRef.current.runs[run.runId]?.local === true;
-            if (local || (activeSession !== null && run.sessionId === activeSession)) {
-              requestRunResync(run.runId);
-            }
+          const targets = helloRunResyncTargets(
+            message.runs,
+            activeSessionRef.current,
+            (runId) => runsRef.current.runs[runId]?.local === true,
+          );
+          for (const target of targets) {
+            requestRunResync(target.runId, { priority: target.priority });
           }
         }
         const interrupted = message.interrupted ?? [];

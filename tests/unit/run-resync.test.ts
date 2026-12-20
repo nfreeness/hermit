@@ -107,6 +107,44 @@ test('resync assembly accepts ordered chunks and commits the parsed payload', ()
   assert.equal(runResyncTimedOut(commit.state, 999_999), false);
 });
 
+test('a resync payload carrying the optional truncated marker still validates and commits', () => {
+  const payload: RunResyncPayload = {
+    version: 1,
+    run: { ...snapshot(), truncated: true },
+    items: [{ kind: 'user', id: 'u1', turnId: 't1', text: 'hello', timestamp: '2026-01-01T00:00:00.000Z' }],
+  };
+  const { bytes, chunks, sha } = encodePayload(payload, 17);
+  let state = emptyRunResyncAssembly();
+  const start = applyRunResyncFrame(state, startFrame('rs-trunc', 'r1', bytes, 17, chunks.length), 1000);
+  assert.equal(start.ok, true);
+  state = start.state;
+  for (let index = 0; index < chunks.length; index += 1) {
+    const next = applyRunResyncFrame(state, {
+      type: 'run_resync_chunk',
+      resyncId: 'rs-trunc',
+      runId: 'r1',
+      index,
+      data: bytesToBase64(chunks[index]!),
+    });
+    assert.equal(next.ok, true);
+    state = next.state;
+  }
+  const commit = applyRunResyncFrame(state, {
+    type: 'run_resync_commit',
+    resyncId: 'rs-trunc',
+    runId: 'r1',
+    seq: 0,
+    totalBytes: bytes.length,
+    totalChunks: chunks.length,
+    sha256: sha,
+  });
+  assert.equal(commit.ok, true);
+  assert.equal(commit.state.status, 'committed');
+  assert.deepEqual(commit.payload, payload);
+  const next = runsReducer(emptyRuns, { type: 'run-resync', payload: payload });
+  assert.deepEqual(next.runs.r1?.items, payload.items);
+});
+
 test('resync state machine rejects out-of-order, duplicate, overflow, incomplete, corrupt and oversize frames', () => {
   const payload: RunResyncPayload = { version: 1, run: snapshot(), items: [] };
   const { bytes, chunks, sha } = encodePayload(payload, 5);

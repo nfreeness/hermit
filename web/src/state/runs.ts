@@ -828,11 +828,20 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
       const runs: Record<string, RunView> = {};
       const order: string[] = [];
       for (const snapshot of action.message.runs) {
+        const existing = state.runs[snapshot.runId];
         const replayed = replaySnapshot(snapshot);
+        // A truncated wire snapshot only carries the newest suffix; keep the
+        // earlier items this window already has until `run_resync` replaces
+        // the run with its complete state. Non-truncated snapshots keep the
+        // existing whole-snapshot replacement.
+        const merged =
+          snapshot.truncated === true && existing
+            ? { ...replayed, items: mergeSnapshotItems(existing.items, replayed.items) }
+            : replayed;
         // `local` is client-only and absent from the wire snapshot. A
         // reconnect must not turn the window that sent an edit into a
         // bystander before a failure can restore its text.
-        runs[snapshot.runId] = state.runs[snapshot.runId]?.local ? { ...replayed, local: true } : replayed;
+        runs[snapshot.runId] = existing?.local ? { ...merged, local: true } : merged;
         order.push(snapshot.runId);
       }
       // Approvals/questions in hello may arrive separately from snapshot

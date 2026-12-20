@@ -288,6 +288,251 @@ test('hello keeps local for edit restore but clears background streaming ownersh
   assert.equal(state.runs['run-1']?.streaming, undefined);
 });
 
+test('a truncated hello merges the new tail with items this window already has', () => {
+  const context = { usedTokens: 1200, maxTokens: 200000, percentage: 0.6 };
+  let state = runsReducer(emptyRuns, {
+    type: 'local-run',
+    runId: 'run-1',
+    uuid: 'turn-1',
+    sessionId: 'session-1',
+    cwd: '/work',
+    text: 'hi',
+    images: [],
+    permissionMode: 'default',
+  });
+  state = runsReducer(state, {
+    type: 'event',
+    message: {
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'assistant-early',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    },
+  });
+  assert.deepEqual(
+    state.runs['run-1']?.items.map((item) => item.id),
+    ['turn-1', 'assistant-early'],
+  );
+  assert.equal(state.runs['run-1']?.streaming, true);
+
+  state = runsReducer(state, {
+    type: 'hello',
+    message: {
+      type: 'hello',
+      tokenRequired: false,
+      revision: 2,
+      runs: [
+        snapshot({
+          runId: 'run-1',
+          sessionId: 'session-1',
+          status: 'requires_action',
+          truncated: true,
+          goal,
+          context,
+          permissionMode: 'plan',
+          model: 'model-x',
+          effort: 'high',
+          tasks: [liveTask],
+          seedItems: [
+            {
+              kind: 'user',
+              id: 'turn-1',
+              turnId: 'turn-1',
+              text: 'hi',
+              timestamp: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+          events: [
+            {
+              type: 'assistant_started',
+              runId: 'run-1',
+              itemId: 'assistant-late',
+              timestamp: '2026-01-01T00:00:02.000Z',
+            },
+          ],
+        }),
+      ],
+      approvals: [],
+      questions: [],
+      models: {},
+      telemetry: {},
+    } as never,
+  });
+  const run = state.runs['run-1'];
+  assert.deepEqual(
+    run?.items.map((item) => item.id),
+    ['turn-1', 'assistant-early', 'assistant-late'],
+  );
+  assert.equal(run?.local, true);
+  assert.equal(run?.streaming, undefined);
+  assert.equal(run?.status, 'requires_action');
+  assert.equal(run?.permissionMode, 'plan');
+  assert.equal(run?.model, 'model-x');
+  assert.equal(run?.effort, 'high');
+  assert.deepEqual(run?.tasks, [liveTask]);
+  assert.deepEqual(state.goals['session-1'], goal);
+  assert.deepEqual(state.contexts['session-1'], context);
+});
+
+test('a truncated hello without prior state builds the run from metadata and tail items', () => {
+  const context = { usedTokens: 10, maxTokens: 100, percentage: 0.1 };
+  const state = runsReducer(emptyRuns, {
+    type: 'hello',
+    message: {
+      type: 'hello',
+      tokenRequired: false,
+      revision: 1,
+      runs: [
+        snapshot({
+          runId: 'run-new',
+          sessionId: 'session-new',
+          status: 'running',
+          truncated: true,
+          goalPending: true,
+          context,
+          seedItems: [
+            {
+              kind: 'user',
+              id: 'turn-new',
+              turnId: 'turn-new',
+              text: 'prompt',
+              timestamp: '2026-01-01T00:00:00.000Z',
+            },
+          ],
+          events: [
+            {
+              type: 'assistant_started',
+              runId: 'run-new',
+              itemId: 'assistant-tail',
+              timestamp: '2026-01-01T00:00:01.000Z',
+            },
+          ],
+        }),
+      ],
+      approvals: [],
+      questions: [],
+      models: {},
+      telemetry: {},
+    } as never,
+  });
+  assert.deepEqual(
+    state.runs['run-new']?.items.map((item) => item.id),
+    ['turn-new', 'assistant-tail'],
+  );
+  assert.equal(state.runs['run-new']?.status, 'running');
+  assert.equal(state.goals['session-new'], undefined);
+  assert.equal(state.goalPending['session-new'], true);
+  assert.deepEqual(state.contexts['session-new'], context);
+});
+
+test('a non-truncated hello keeps whole-snapshot replacement for items', () => {
+  let state = runsReducer(emptyRuns, {
+    type: 'local-run',
+    runId: 'run-1',
+    uuid: 'turn-1',
+    sessionId: 'session-1',
+    cwd: '/work',
+    text: 'hi',
+    images: [],
+    permissionMode: 'default',
+  });
+  state = runsReducer(state, {
+    type: 'event',
+    message: {
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'assistant-early',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    },
+  });
+  state = runsReducer(state, {
+    type: 'hello',
+    message: {
+      type: 'hello',
+      tokenRequired: false,
+      revision: 1,
+      runs: [
+        snapshot({
+          runId: 'run-1',
+          sessionId: 'session-1',
+          events: [
+            {
+              type: 'assistant_started',
+              runId: 'run-1',
+              itemId: 'assistant-only',
+              timestamp: '2026-01-01T00:00:02.000Z',
+            },
+          ],
+        }),
+      ],
+      approvals: [],
+      questions: [],
+      models: {},
+      telemetry: {},
+    } as never,
+  });
+  assert.deepEqual(
+    state.runs['run-1']?.items.map((item) => item.id),
+    ['assistant-only'],
+  );
+  assert.equal(state.runs['run-1']?.local, true);
+  assert.equal(state.runs['run-1']?.streaming, undefined);
+});
+
+test('a truncated run-snapshot merges items and keeps omitted live collections', () => {
+  let state = liveRunState();
+  state = runsReducer(state, {
+    type: 'event',
+    message: {
+      type: 'assistant_started',
+      runId: 'run-live',
+      itemId: 'assistant-early',
+      timestamp: '2026-01-02T00:00:01.000Z',
+    },
+  });
+  state = runsReducer(state, {
+    type: 'run-snapshot',
+    runs: [
+      snapshot({
+        runId: 'run-live',
+        sessionId: 'session-live',
+        status: 'requires_action',
+        truncated: true,
+        events: [
+          {
+            type: 'assistant_started',
+            runId: 'run-live',
+            itemId: 'assistant-late',
+            timestamp: '2026-01-02T00:00:02.000Z',
+          },
+        ],
+      }),
+    ],
+  });
+  const run = state.runs['run-live'];
+  assert.deepEqual(
+    run?.items.map((item) => item.id),
+    ['turn-live', 'assistant-early', 'assistant-late'],
+  );
+  assert.equal(run?.local, true);
+  assert.deepEqual(
+    run?.tasks.map((task) => task.taskId),
+    ['task-live'],
+  );
+  assert.deepEqual(
+    run?.permissions.map((item) => item.requestId),
+    ['permission-live'],
+  );
+  assert.deepEqual(
+    run?.questions.map((item) => item.requestId),
+    ['question-live'],
+  );
+  assert.deepEqual(
+    run?.approvals.map((item) => item.id),
+    ['approval-live'],
+  );
+});
+
 test('run-snapshot and hello hydrate context usage for a live session', () => {
   const context = { usedTokens: 1200, maxTokens: 200000, percentage: 0.6 };
   let state = runsReducer(emptyRuns, {
