@@ -1,16 +1,18 @@
 #!/usr/bin/env node
 /**
- * CSS dead-selector report.
+ * CSS dead-selector check.
  *
  * Finds class names declared in `web/src/styles/*.css` that never appear as a
- * string in the app source, and custom properties declared there that no other
- * rule or script references. Report-only: prints candidates and exits 0.
+ * string in the source that renders them (web, export document, server, tests),
+ * and custom properties declared there that no other rule or source references.
+ * Default report-only exits 0; `--strict` exits 1 on candidates for CI.
  *
  * A class counts as used when its name occurs anywhere in the source text; that
  * deliberately over-accepts (`foo` matches `foobar`), because a false negative
  * is cheap and a false positive costs a triage. Classes and variables built from
  * template literals (`panel-${kind}`) are recognised by their literal prefix.
  * Classes owned by third-party renderers (`hljs-*`, `xterm-*`) are skipped.
+ * Generated files are excluded so the bundled CSS cannot count as a consumer.
  */
 
 import { readdirSync, readFileSync, statSync } from 'node:fs';
@@ -19,7 +21,14 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const STYLES = path.join(ROOT, 'web/src/styles');
-const SOURCE_ROOTS = [path.join(ROOT, 'web/src'), path.join(ROOT, 'web/index.html'), path.join(ROOT, 'tests')];
+const SOURCE_ROOTS = [
+  path.join(ROOT, 'web/src'),
+  path.join(ROOT, 'packages/export/src'),
+  path.join(ROOT, 'server/src'),
+  path.join(ROOT, 'tests'),
+  path.join(ROOT, 'web/index.html'),
+];
+const SKIP_DIRS = new Set(['node_modules', 'dist', 'generated']);
 const TOKEN_FILE = /^tokens(\..+)?\.css$/;
 const LIBRARY_PREFIXES = ['hljs-', 'xterm-', 'cm-', 'monaco-', 'katex-'];
 
@@ -33,7 +42,7 @@ function walk(dir, out = []) {
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name === 'node_modules' || entry.name === 'dist') continue;
+      if (SKIP_DIRS.has(entry.name)) continue;
       walk(full, out);
     } else {
       out.push(full);
@@ -103,6 +112,7 @@ const variableUsed = (name) => {
 
 const unusedClasses = [...classes.keys()].filter((name) => !isLibrary(name) && !isUsed(name)).sort();
 const unusedVariables = [...variables.keys()].filter((name) => !isUsed(name) && !variableUsed(name)).sort();
+const strict = process.argv.includes('--strict');
 
 console.log(`CSS: ${styleFiles.length} files, ${classes.size} classes, ${variables.size} custom properties`);
 if (unusedClasses.length === 0 && unusedVariables.length === 0) {
@@ -119,5 +129,9 @@ if (unusedVariables.length > 0) {
   for (const name of unusedVariables) console.log(`  ${name}  ${[...new Set(variables.get(name))].join(', ')}`);
 }
 
-console.log('\nReport only; confirm with a visual/DOM check before deleting.');
-process.exit(0);
+console.log(
+  strict
+    ? '\nStrict mode: unreferenced selectors fail this check.'
+    : '\nReport only; confirm with a visual/DOM check before deleting.',
+);
+process.exit(strict ? 1 : 0);

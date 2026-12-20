@@ -119,6 +119,16 @@ jobs:
 
       - run: pnpm check
 
+      - run: pnpm check:docs
+
+      - name: CSS dead selectors
+        if: needs.scope.outputs.run_typecheck == 'true'
+        run: pnpm check:css
+
+      - name: dead code
+        if: needs.scope.outputs.run_typecheck == 'true'
+        run: pnpm deadcode
+
       - if: needs.scope.outputs.run_typecheck == 'true'
         run: pnpm typecheck
 
@@ -341,12 +351,6 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm verify
-
-      # 非阻塞观察：未使用的文件、导出与依赖。先跑一段时间看噪声和误报，
-      # 稳定后再考虑升级为门禁。
-      - name: dead code
-        continue-on-error: true
-        run: pnpm deadcode
 
       - name: i18n catalogs
         run: |
