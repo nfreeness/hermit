@@ -1065,6 +1065,20 @@
   margin-top: 6px;
 }
 
+/* Scope tabs and, outside 全局, the project they apply to share one row. */
+.cs-toolbar-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-height: 30px;
+}
+
+.cs-project-select {
+  min-width: 0;
+  max-width: 260px;
+}
+
 /* Codex has a single writable scope, so the row carries its name instead of
    scope tabs. */
 .cs-scope-label {
@@ -1077,19 +1091,6 @@
   color: var(--text-primary);
   font-size: var(--text-sm);
   font-weight: 500;
-}
-
-/* The scope tabs are the shared `.hm-segmented`; only the status dot is this
-   page's own content. */
-.cs-scope-dot {
-  width: 5px;
-  height: 5px;
-  border-radius: var(--radius-circle);
-  background: var(--status-running);
-}
-
-.hm-segmented-item.active .cs-scope-dot {
-  background: var(--text-primary);
 }
 
 .cs-toolbar-actions {
@@ -1106,9 +1107,23 @@
 }
 
 .cs-scope-hint {
-  margin: -6px 0 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 10px 0 0;
   color: var(--text-tertiary);
   font-size: var(--text-sm);
+}
+
+.cs-scope-path {
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: calc(11.5px * var(--code-scale));
+}
+
+.cs-scope-missing {
+  color: var(--warning);
 }
 
 /* View filter (常用 / 全部 / 组织托管) sits under the scope row. */

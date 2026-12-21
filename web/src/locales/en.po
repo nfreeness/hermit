@@ -63,10 +63,6 @@ msgstr ", and a 6-digit code cannot be used alone while the public entry is on. 
 msgid "，已设置 {0} 项"
 msgstr ", {0, plural, one {# item set} other {# items set}}"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "，已设置 {ownCount} 项"
-msgstr ", {ownCount, plural, one {# item set} other {# items set}}"
-
 #: src/PairPage.tsx
 msgid "，请先在电脑上解除不用的设备后再重试。"
 msgstr ". Remove an unused device on the computer, then retry."
@@ -95,14 +91,6 @@ msgstr "Keep replying after ! commands"
 #: src/components/process/TaskOutput.tsx
 msgid "……较早的输出已丢弃……"
 msgstr "… earlier output discarded …"
-
-#: src/components/settings/claude-code/schema.ts
-msgid ".claude/settings.json，随仓库共享"
-msgstr ".claude/settings.json, shared with the repository"
-
-#: src/components/settings/claude-code/schema.ts
-msgid ".claude/settings.local.json，仅本机且通常不入库"
-msgstr ".claude/settings.local.json, local only and usually not committed"
 
 #: src/PairPage.tsx
 msgid "。"
@@ -520,16 +508,6 @@ msgstr "{runningTasks} background tasks running, open the background tasks panel
 msgid "{runtimeName} 内置"
 msgstr "Built into {runtimeName}"
 
-#. placeholder {0}: scopeFile?.exists ? t`已存在` : t`尚未创建`
-#. placeholder {1}: ownCount > 0 ? t`，已设置 ${ownCount} 项` : ''
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "{scopeHint} · 文件{0}{1}"
-msgstr "{scopeHint} · file {0}{1}"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "{scopeHint} · 选择项目后可编辑项目与本地设置"
-msgstr "{scopeHint} · select a project to edit project and local settings"
-
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "{title} MCP 服务器"
 msgstr "{title} MCP server"
@@ -562,10 +540,6 @@ msgstr "/model menu"
 #: src/components/settings/claude-code/schema.ts
 msgid "/rename 更新终端标题"
 msgstr "/rename updates the terminal title"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "~/.claude/settings.json，对所有项目生效"
-msgstr "~/.claude/settings.json, applies to all projects"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "0 表示桌面端会话不受 cleanupPeriodDays 清理"
@@ -2141,13 +2115,21 @@ msgstr "Changes are written to Codex's user config"
 msgid "修改先暂存，点「保存」写入用户配置文件。"
 msgstr "Edits are held until you click Save, then written to the user configuration file."
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。"
-msgstr "Changes save immediately and only to the current scope; clearing a value restores other scopes. Environment variables and raw JSON need Save. Running sessions pick them up next turn."
-
 #: src/components/extensions/useExtensionsData.ts
 msgid "修改失败"
 msgstr "Update failed"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入全局设置；运行中的会话从下一轮生效。"
+msgstr "Changes save immediately to global settings; running sessions pick them up next turn."
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入这个项目的 .claude/settings.json（随仓库共享）；运行中的会话从下一轮生效。"
+msgstr "Changes save immediately to this project's .claude/settings.json (shared with the repository); running sessions pick them up next turn."
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入这个项目的 .claude/settings.local.json（仅本机）；运行中的会话从下一轮生效。"
+msgstr "Changes save immediately to this project's .claude/settings.local.json (this machine only); running sessions pick them up next turn."
 
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "值"
@@ -2325,8 +2307,8 @@ msgid "先启用所属插件后才能使用"
 msgstr "Enable the owning plugin first"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "先在主侧栏选择一个项目"
-msgstr "Select a project in the main sidebar first"
+msgid "先在侧栏添加项目。"
+msgstr "Add a project in the sidebar first."
 
 #: src/App.tsx
 msgid "先打开一个会话"
@@ -3325,6 +3307,14 @@ msgstr "Only affects sessions created afterwards"
 msgid "只影响终端里的 claude。Hermit 的主题在外观页设置"
 msgstr "Only affects claude in the terminal. Set Hermit's theme on the Appearance page"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "只影响选中的项目，随仓库共享（.claude/settings.json）"
+msgstr "Affects only the selected project; shared with the repository (.claude/settings.json)"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）"
+msgstr "Affects only the selected project on this machine; usually not committed (.claude/settings.local.json)"
+
 #: src/components/Composer.tsx
 msgid "只执行已允许的操作，其余拒绝"
 msgstr "Only run actions that are already allowed; deny the rest"
@@ -3751,6 +3741,10 @@ msgstr "Append a session link to commits and PRs created from web or Remote Cont
 #: src/components/settings/claude-code/schema.ts
 msgid "在 WSL 中读取完整 Windows 托管策略链；需在 Windows 侧开启"
 msgstr "Read the full Windows managed policy chain in WSL; must also be enabled on the Windows side"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "在上方选择要编辑的项目。"
+msgstr "Choose a project above to edit."
 
 #: src/App.tsx
 msgid "在下面输入消息。会话会自动保存，在手机和电脑上都能继续。"
@@ -4190,6 +4184,10 @@ msgstr "Client"
 msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "Corresponds to /output-style, such as Explanatory or Learning"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "对所有项目生效（~/.claude/settings.json）"
+msgstr "Applies to all projects (~/.claude/settings.json)"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "对话"
 msgstr "Conversation"
@@ -4502,10 +4500,6 @@ msgstr "Output copied"
 msgid "已失效"
 msgstr "Unavailable"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "已存在"
-msgstr "exists"
-
 #: src/notificationCopy.ts
 #: src/utils/status.ts
 #: src/utils/turns.ts
@@ -4639,10 +4633,6 @@ msgstr "Edited {total} files"
 #: src/components/remote/useRemoteConnection.ts
 msgid "已解除与“{0}”的配对"
 msgstr "Unpaired “{0}”"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "已设置"
-msgstr "Set here"
 
 #: src/utils/processActivity.ts
 msgid "已访问网页"
@@ -4904,10 +4894,6 @@ msgstr "No access address is available right now"
 #: src/components/preview/ImageLightbox.tsx
 msgid "当前环境无法复制图片，请另存为"
 msgstr "This environment cannot copy images. Save it instead."
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "当前生效："
-msgstr "Currently active: "
 
 #: src/components/extensions/HooksPage.tsx
 msgid "当前由上层设置控制"
@@ -6656,10 +6642,6 @@ msgstr "No project selected"
 msgid "本会话总是允许"
 msgstr "Always allow for this session"
 
-#: src/components/settings/claude-code/schema.ts
-msgid "本地"
-msgstr "Local"
-
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/McpPage.tsx
 msgid "本地命令"
@@ -6675,6 +6657,7 @@ msgstr "Local plugin"
 
 #: src/components/extensions/HooksPage.tsx
 #: src/components/remote/device-format.ts
+#: src/components/settings/claude-code/schema.ts
 msgid "本机"
 msgstr "Local"
 
@@ -6765,8 +6748,8 @@ msgid "来源筛选"
 msgstr "Source filter"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "来自{sourceLabel}设置"
-msgstr "From {sourceLabel} settings"
+msgid "来自{sourceLabel}"
+msgstr "From {sourceLabel}"
 
 #: src/components/extensions/shared.tsx
 msgid "来自插件"
@@ -7050,10 +7033,6 @@ msgstr "Loading settings…"
 #: src/utils/processActivity.ts
 msgid "正在协调子代理"
 msgstr "Coordinating subagents"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "正在合并全局、项目和本地设置。"
-msgstr "Merging global, project, and local settings."
 
 #: src/utils/tools.ts
 msgid "正在回复"
@@ -9213,6 +9192,10 @@ msgstr "No matching logs yet"
 msgid "还没有自定义提示词。"
 msgstr "No custom prompts yet."
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "还没有项目"
+msgstr "No projects yet"
+
 #: src/i18n/server-errors.ts
 msgid "这个任务已经结束"
 msgstr "This task has already ended"
@@ -9506,6 +9489,10 @@ msgstr "Select"
 msgid "选择一个文件查看 diff"
 msgstr "Select a file to view its diff"
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "选择一个项目"
+msgstr "Select a project"
+
 #: src/components/QuestionWizard.tsx
 msgid "选择即下一题"
 msgstr "Selecting moves to the next question"
@@ -9540,6 +9527,7 @@ msgstr "Choose runtime"
 
 #: src/App.tsx
 #: src/components/NewChatView.tsx
+#: src/components/settings/ClaudeCodeSection.tsx
 msgid "选择项目"
 msgstr "Choose project"
 
@@ -9964,6 +9952,7 @@ msgstr "items"
 #: src/components/extensions/shared.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/settings/claude-code/schema.ts
+#: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/GeneralSection.tsx
 #: src/components/Sidebar.tsx
 msgid "项目"

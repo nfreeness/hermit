@@ -63,10 +63,6 @@ msgstr "，公网入口开启时 6 位码不能单独使用，请改用二维码
 msgid "，已设置 {0} 项"
 msgstr "，已设置 {0} 项"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "，已设置 {ownCount} 项"
-msgstr "，已设置 {ownCount} 项"
-
 #: src/PairPage.tsx
 msgid "，请先在电脑上解除不用的设备后再重试。"
 msgstr "，请先在电脑上解除不用的设备后再重试。"
@@ -95,14 +91,6 @@ msgstr "! 命令后继续回复"
 #: src/components/process/TaskOutput.tsx
 msgid "……较早的输出已丢弃……"
 msgstr "……较早的输出已丢弃……"
-
-#: src/components/settings/claude-code/schema.ts
-msgid ".claude/settings.json，随仓库共享"
-msgstr ".claude/settings.json，随仓库共享"
-
-#: src/components/settings/claude-code/schema.ts
-msgid ".claude/settings.local.json，仅本机且通常不入库"
-msgstr ".claude/settings.local.json，仅本机且通常不入库"
 
 #: src/PairPage.tsx
 msgid "。"
@@ -520,16 +508,6 @@ msgstr "{runningTasks} 个后台任务运行中，打开后台任务面板"
 msgid "{runtimeName} 内置"
 msgstr "{runtimeName} 内置"
 
-#. placeholder {0}: scopeFile?.exists ? t`已存在` : t`尚未创建`
-#. placeholder {1}: ownCount > 0 ? t`，已设置 ${ownCount} 项` : ''
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "{scopeHint} · 文件{0}{1}"
-msgstr "{scopeHint} · 文件{0}{1}"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "{scopeHint} · 选择项目后可编辑项目与本地设置"
-msgstr "{scopeHint} · 选择项目后可编辑项目与本地设置"
-
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "{title} MCP 服务器"
 msgstr "{title} MCP 服务器"
@@ -562,10 +540,6 @@ msgstr "/model 选单"
 #: src/components/settings/claude-code/schema.ts
 msgid "/rename 更新终端标题"
 msgstr "/rename 更新终端标题"
-
-#: src/components/settings/claude-code/schema.ts
-msgid "~/.claude/settings.json，对所有项目生效"
-msgstr "~/.claude/settings.json，对所有项目生效"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "0 表示桌面端会话不受 cleanupPeriodDays 清理"
@@ -2141,13 +2115,21 @@ msgstr "修改会写入 Codex 的用户配置"
 msgid "修改先暂存，点「保存」写入用户配置文件。"
 msgstr "修改先暂存，点「保存」写入用户配置文件。"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。"
-msgstr "修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。"
-
 #: src/components/extensions/useExtensionsData.ts
 msgid "修改失败"
 msgstr "修改失败"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入全局设置；运行中的会话从下一轮生效。"
+msgstr "修改立即写入全局设置；运行中的会话从下一轮生效。"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入这个项目的 .claude/settings.json（随仓库共享）；运行中的会话从下一轮生效。"
+msgstr "修改立即写入这个项目的 .claude/settings.json（随仓库共享）；运行中的会话从下一轮生效。"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "修改立即写入这个项目的 .claude/settings.local.json（仅本机）；运行中的会话从下一轮生效。"
+msgstr "修改立即写入这个项目的 .claude/settings.local.json（仅本机）；运行中的会话从下一轮生效。"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 msgid "值"
@@ -2325,8 +2307,8 @@ msgid "先启用所属插件后才能使用"
 msgstr "先启用所属插件后才能使用"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "先在主侧栏选择一个项目"
-msgstr "先在主侧栏选择一个项目"
+msgid "先在侧栏添加项目。"
+msgstr "先在侧栏添加项目。"
 
 #: src/App.tsx
 msgid "先打开一个会话"
@@ -3325,6 +3307,14 @@ msgstr "只影响之后新建的会话"
 msgid "只影响终端里的 claude。Hermit 的主题在外观页设置"
 msgstr "只影响终端里的 claude。Hermit 的主题在外观页设置"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "只影响选中的项目，随仓库共享（.claude/settings.json）"
+msgstr "只影响选中的项目，随仓库共享（.claude/settings.json）"
+
+#: src/components/settings/claude-code/schema.ts
+msgid "只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）"
+msgstr "只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）"
+
 #: src/components/Composer.tsx
 msgid "只执行已允许的操作，其余拒绝"
 msgstr "只执行已允许的操作，其余拒绝"
@@ -3751,6 +3741,10 @@ msgstr "在 web / Remote Control 的提交与 PR 后追加会话链接"
 #: src/components/settings/claude-code/schema.ts
 msgid "在 WSL 中读取完整 Windows 托管策略链；需在 Windows 侧开启"
 msgstr "在 WSL 中读取完整 Windows 托管策略链；需在 Windows 侧开启"
+
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "在上方选择要编辑的项目。"
+msgstr "在上方选择要编辑的项目。"
 
 #: src/App.tsx
 msgid "在下面输入消息。会话会自动保存，在手机和电脑上都能继续。"
@@ -4190,6 +4184,10 @@ msgstr "客户端"
 msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "对应 /output-style，例如 Explanatory、Learning"
 
+#: src/components/settings/claude-code/schema.ts
+msgid "对所有项目生效（~/.claude/settings.json）"
+msgstr "对所有项目生效（~/.claude/settings.json）"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "对话"
 msgstr "对话"
@@ -4502,10 +4500,6 @@ msgstr "已复制输出"
 msgid "已失效"
 msgstr "已失效"
 
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "已存在"
-msgstr "已存在"
-
 #: src/notificationCopy.ts
 #: src/utils/status.ts
 #: src/utils/turns.ts
@@ -4639,10 +4633,6 @@ msgstr "已编辑 {total} 个文件"
 #: src/components/remote/useRemoteConnection.ts
 msgid "已解除与“{0}”的配对"
 msgstr "已解除与“{0}”的配对"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "已设置"
-msgstr "已设置"
 
 #: src/utils/processActivity.ts
 msgid "已访问网页"
@@ -4904,10 +4894,6 @@ msgstr "当前没有可用的访问地址"
 #: src/components/preview/ImageLightbox.tsx
 msgid "当前环境无法复制图片，请另存为"
 msgstr "当前环境无法复制图片，请另存为"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "当前生效："
-msgstr "当前生效："
 
 #: src/components/extensions/HooksPage.tsx
 msgid "当前由上层设置控制"
@@ -6656,10 +6642,6 @@ msgstr "未选择项目"
 msgid "本会话总是允许"
 msgstr "本会话总是允许"
 
-#: src/components/settings/claude-code/schema.ts
-msgid "本地"
-msgstr "本地"
-
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/McpPage.tsx
 msgid "本地命令"
@@ -6675,6 +6657,7 @@ msgstr "本地插件"
 
 #: src/components/extensions/HooksPage.tsx
 #: src/components/remote/device-format.ts
+#: src/components/settings/claude-code/schema.ts
 msgid "本机"
 msgstr "本机"
 
@@ -6765,8 +6748,8 @@ msgid "来源筛选"
 msgstr "来源筛选"
 
 #: src/components/settings/ClaudeCodeSection.tsx
-msgid "来自{sourceLabel}设置"
-msgstr "来自{sourceLabel}设置"
+msgid "来自{sourceLabel}"
+msgstr "来自{sourceLabel}"
 
 #: src/components/extensions/shared.tsx
 msgid "来自插件"
@@ -7050,10 +7033,6 @@ msgstr "正在加载设置…"
 #: src/utils/processActivity.ts
 msgid "正在协调子代理"
 msgstr "正在协调子代理"
-
-#: src/components/settings/ClaudeCodeSection.tsx
-msgid "正在合并全局、项目和本地设置。"
-msgstr "正在合并全局、项目和本地设置。"
 
 #: src/utils/tools.ts
 msgid "正在回复"
@@ -9213,6 +9192,10 @@ msgstr "还没有匹配的日志"
 msgid "还没有自定义提示词。"
 msgstr "还没有自定义提示词。"
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "还没有项目"
+msgstr "还没有项目"
+
 #: src/i18n/server-errors.ts
 msgid "这个任务已经结束"
 msgstr "这个任务已经结束"
@@ -9506,6 +9489,10 @@ msgstr "选择"
 msgid "选择一个文件查看 diff"
 msgstr "选择一个文件查看 diff"
 
+#: src/components/settings/ClaudeCodeSection.tsx
+msgid "选择一个项目"
+msgstr "选择一个项目"
+
 #: src/components/QuestionWizard.tsx
 msgid "选择即下一题"
 msgstr "选择即下一题"
@@ -9540,6 +9527,7 @@ msgstr "选择运行时"
 
 #: src/App.tsx
 #: src/components/NewChatView.tsx
+#: src/components/settings/ClaudeCodeSection.tsx
 msgid "选择项目"
 msgstr "选择项目"
 
@@ -9964,6 +9952,7 @@ msgstr "项"
 #: src/components/extensions/shared.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/settings/claude-code/schema.ts
+#: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/GeneralSection.tsx
 #: src/components/Sidebar.tsx
 msgid "项目"

@@ -2020,9 +2020,9 @@ function buildFieldLabels(): Map<string, string> {
 
 function buildScopes(): { id: ClaudeSettingsScope; label: string; hint: string }[] {
   return [
-    { id: 'user', label: t`全局`, hint: t`~/.claude/settings.json，对所有项目生效` },
-    { id: 'project', label: t`项目`, hint: t`.claude/settings.json，随仓库共享` },
-    { id: 'local', label: t`本地`, hint: t`.claude/settings.local.json，仅本机且通常不入库` },
+    { id: 'user', label: t`全局`, hint: t`对所有项目生效（~/.claude/settings.json）` },
+    { id: 'project', label: t`项目`, hint: t`只影响选中的项目，随仓库共享（.claude/settings.json）` },
+    { id: 'local', label: t`本机`, hint: t`只影响选中的项目和这台机器，通常不入库（.claude/settings.local.json）` },
   ];
 }
 

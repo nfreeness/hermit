@@ -325,7 +325,7 @@ export function SettingsView({
         />
       )}
       {activeTab === 'diagnostics' && <DiagnosticsSection onToast={onToast} />}
-      {activeTab === 'claude' && <ClaudeCodeSection cwd={cwd} revision={settingsRevision} />}
+      {activeTab === 'claude' && <ClaudeCodeSection cwd={cwd} projects={projects} revision={settingsRevision} />}
       {activeTab === 'codex' && <CodexSection cwd={cwd} revision={settingsRevision} />}
       {activeTab === 'about' && <AboutSection webUpdateAvailable={webUpdateAvailable} />}
     </>

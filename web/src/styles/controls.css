@@ -883,6 +883,29 @@
   min-width: 0;
 }
 
+.select-option-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.select-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.select-option-description {
+  overflow: hidden;
+  color: var(--text-tertiary);
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* A disabled control emits no pointer events, so `Tip` hangs its handlers on
    this wrapper. `display: contents` leaves the control as the real layout box. */
 .ui-tip-anchor {

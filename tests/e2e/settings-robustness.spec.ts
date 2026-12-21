@@ -46,7 +46,7 @@ async function openSettingsFor(page: Page, name: string): Promise<void> {
   await page.locator('.app-rail button[aria-label="设置"]').click();
   await page.getByRole('button', { name: 'Claude Code' }).click();
   await expect(page.getByRole('tab', { name: '全局' })).toBeVisible();
-  await page.getByRole('tab', { name: '本地' }).click();
+  await page.getByRole('tab', { name: '本机' }).click();
 }
 
 test('a sub-field whose parent lives in another tier is inert, not keyboard-editable', async ({ page, request }) => {
@@ -221,7 +221,7 @@ test('the settings dropdown escapes the card and Escape only dismisses it', asyn
     await expect(list).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(list).toHaveCount(0);
-    await expect(page.getByRole('tab', { name: '本地' })).toBeVisible();
+    await expect(page.getByRole('tab', { name: '本机' })).toBeVisible();
   } finally {
     await request.delete(`/api/projects/${id}`, { headers });
     fs.rmSync(dir, { recursive: true, force: true });
@@ -248,7 +248,7 @@ test('an unset switch shows the CLI default instead of looking off', async ({ pa
     // An explicit choice is written and the badge stops claiming a default.
     await onSwitch.click();
     await expect(onSwitch).toHaveAttribute('aria-checked', 'false');
-    await expect(onRow.locator('.cs-badge')).toHaveText('已设置');
+    await expect(onRow.locator('.cs-badge')).toHaveCount(0);
     await expect.poll(() => local().alwaysThinkingEnabled).toBe(false);
 
     // Clearing the key returns to the native default, not to a blank switch.
@@ -275,7 +275,7 @@ test('an unset switch shows the CLI default instead of looking off', async ({ pa
 
     await dynSwitch.click();
     await expect(dynSwitch).toHaveAttribute('aria-checked', 'true');
-    await expect(dynRow.locator('.cs-badge')).toHaveText('已设置');
+    await expect(dynRow.locator('.cs-badge')).toHaveCount(0);
     await expect.poll(() => local().showThinkingSummaries).toBe(true);
   } finally {
     await request.delete(`/api/projects/${id}`, { headers });
@@ -319,5 +319,146 @@ test('a successful raw save never inherits the previous error styling', async ({
   } finally {
     await request.delete(`/api/projects/${id}`, { headers });
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the project picker chooses which project the local scope edits', async ({ page, request }) => {
+  const dirA = tempProject();
+  const dirB = tempProject();
+  fs.writeFileSync(localFile(dirA), '{"model":"model-a"}\n');
+  fs.writeFileSync(localFile(dirB), '{"model":"model-b"}\n');
+  const idA = await createProject(request, dirA);
+  const idB = await createProject(request, dirB);
+  try {
+    await openSettingsFor(page, projectName(dirA));
+    await page.getByRole('textbox', { name: '搜索 Claude Code 设置' }).fill('默认模型');
+    const picker = page.getByRole('combobox', { name: '项目' });
+    await expect(picker).toContainText(projectName(dirA));
+    const model = page
+      .locator('.settings-row')
+      .filter({ hasText: '默认模型' })
+      .first()
+      .getByRole('textbox', { name: '默认模型' });
+    await expect(model).toHaveValue('model-a');
+
+    await picker.click();
+    const list = page.getByRole('listbox', { name: '项目' });
+    await list
+      .getByRole('option')
+      .filter({ hasText: projectName(dirB) })
+      .click();
+    await expect(picker).toContainText(projectName(dirB));
+    await expect(model).toHaveValue('model-b');
+    await expect(page.locator('.cs-scope-path')).toContainText(`${dirB}/.claude/settings.local.json`);
+
+    // The global tab stays global and does not show a project picker or path.
+    await page.getByRole('tab', { name: '全局' }).click();
+    await expect(page.getByRole('combobox', { name: '项目' })).toHaveCount(0);
+    await expect(page.locator('.cs-scope-path')).toContainText('settings.json');
+    await expect(page.locator('.cs-scope-path')).not.toContainText(dirB);
+  } finally {
+    await request.delete(`/api/projects/${idA}`, { headers });
+    await request.delete(`/api/projects/${idB}`, { headers });
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('a failed project switch does not show the previous project settings', async ({ page, request }) => {
+  const dirA = tempProject();
+  const dirB = tempProject();
+  fs.writeFileSync(localFile(dirA), '{"model":"model-a"}\n');
+  fs.writeFileSync(localFile(dirB), '{"model":"model-b"}\n');
+  const idA = await createProject(request, dirA);
+  const idB = await createProject(request, dirB);
+  // Removing the directory leaves the project listed but makes the settings
+  // endpoint reject it; the picker selection must not fall back to A's data.
+  fs.rmSync(dirB, { recursive: true, force: true });
+  try {
+    await openSettingsFor(page, projectName(dirA));
+    await page.getByRole('textbox', { name: '搜索 Claude Code 设置' }).fill('默认模型');
+    const model = page
+      .locator('.settings-row')
+      .filter({ hasText: '默认模型' })
+      .first()
+      .getByRole('textbox', { name: '默认模型' });
+    await expect(model).toHaveValue('model-a');
+
+    const picker = page.getByRole('combobox', { name: '项目' });
+    await picker.click();
+    const list = page.getByRole('listbox', { name: '项目' });
+    await list
+      .getByRole('option')
+      .filter({ hasText: projectName(dirB) })
+      .click();
+    await expect(picker).toContainText(projectName(dirB));
+    await expect(page.getByText('加载设置失败')).toBeVisible();
+    await expect(page.locator('.cs-scope-path')).toHaveCount(0);
+    await expect(model).toHaveCount(0);
+  } finally {
+    await request.delete(`/api/projects/${idA}`, { headers });
+    await request.delete(`/api/projects/${idB}`, { headers });
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
+  }
+});
+
+test('a save that finishes after switching projects refreshes the new project', async ({ page, request }) => {
+  const dirA = tempProject();
+  const dirB = tempProject();
+  fs.writeFileSync(localFile(dirA), '{"model":"model-a","includeCoAuthoredBy":false}\n');
+  fs.writeFileSync(localFile(dirB), '{"model":"model-b","includeCoAuthoredBy":false}\n');
+  const idA = await createProject(request, dirA);
+  const idB = await createProject(request, dirB);
+  try {
+    await openSettingsFor(page, projectName(dirA));
+    const search = page.getByRole('textbox', { name: '搜索 Claude Code 设置' });
+    await search.fill('Co-Authored-By');
+    const toggle = page
+      .locator('.settings-row')
+      .filter({ hasText: '保留 Co-Authored-By' })
+      .locator('.hm-switch')
+      .first();
+    await expect(toggle).toBeVisible();
+
+    // Hold project A's write so the user switches to B while it is in flight.
+    await page.route(
+      (url) => url.pathname === '/api/claude-settings',
+      async (route) => {
+        if (route.request().method() === 'PATCH') await new Promise((resolve) => setTimeout(resolve, 1500));
+        await route.continue();
+      },
+    );
+    await toggle.click();
+
+    const picker = page.getByRole('combobox', { name: '项目' });
+    await picker.click();
+    const list = page.getByRole('listbox', { name: '项目' });
+    await list
+      .getByRole('option')
+      .filter({ hasText: projectName(dirB) })
+      .click();
+    await expect(picker).toContainText(projectName(dirB));
+    await expect(page.locator('.cs-scope-path')).toContainText(`${dirB}/.claude/settings.local.json`);
+
+    // A's delayed save lands and triggers its refresh; B must stay on screen.
+    await expect.poll(() => JSON.parse(fs.readFileSync(localFile(dirA), 'utf8')).includeCoAuthoredBy).toBe(true);
+    await page.waitForTimeout(500);
+    await expect(picker).toContainText(projectName(dirB));
+    await expect(page.locator('.cs-scope-path')).toContainText(`${dirB}/.claude/settings.local.json`);
+
+    await search.fill('默认模型');
+    const model = page
+      .locator('.settings-row')
+      .filter({ hasText: '默认模型' })
+      .first()
+      .getByRole('textbox', { name: '默认模型' });
+    await expect(model).toHaveValue('model-b');
+    expect(JSON.parse(fs.readFileSync(localFile(dirB), 'utf8')).includeCoAuthoredBy).toBe(false);
+  } finally {
+    await request.delete(`/api/projects/${idA}`, { headers });
+    await request.delete(`/api/projects/${idB}`, { headers });
+    fs.rmSync(dirA, { recursive: true, force: true });
+    fs.rmSync(dirB, { recursive: true, force: true });
   }
 });

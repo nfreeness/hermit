@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ClaudeSettingsFile, ClaudeSettingsScope, ClaudeSettingsSnapshot } from '@hermit/protocol';
+import type { ClaudeSettingsFile, ClaudeSettingsScope, ClaudeSettingsSnapshot, ProjectInfo } from '@hermit/protocol';
 import { ApiError, api } from '../../api';
+import { projectForPath } from '../../utils/projectPaths';
 import { formatDateTime } from '../../utils/time';
 import { useServerClock } from '../../state/serverClock';
 import { CheckIcon, ChevronDown, FolderIcon, GlobeIcon, InfoIcon, RefreshIcon, WarningIcon, XIcon } from '../Icons';
 import { Dialog } from '../ui/Dialog';
 import { Input } from '../ui/Input';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
+import { Select } from '../ui/Select';
 import { Switch } from '../ui/Switch';
 import { Textarea } from '../ui/Textarea';
 import { Toast } from '../ui/Toast';
@@ -45,20 +47,33 @@ function formatSnapshotTime(at: string): string {
 }
 
 interface Props {
-  /** Active sidebar project; project/local tiers resolve against it. */
+  /** Active sidebar project; the project picker starts here. */
   cwd?: string | null;
+  /** Sidebar projects the project and local scopes can target. */
+  projects?: ProjectInfo[];
   /** Bumped by the app when another client edits settings. */
   revision?: number;
 }
 
-export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
+export function ClaudeCodeSection({ cwd = null, projects = [], revision = 0 }: Props) {
   const { locale } = useLocale();
   // Re-render once `hello` brings the server's zone, so snapshot times do not
   // stay formatted in the browser's zone.
   useServerClock();
   const [scope, setScope] = useState<ClaudeSettingsScope>('user');
+  /**
+   * The project picked in the toolbar. Starts unset so the picker shows the
+   * sidebar's active project; once the user chooses one it stays put even if
+   * the sidebar selection moves.
+   */
+  const [pickedProject, setPickedProject] = useState<string | null>(null);
   const [view, setView] = useState<SettingsView>('common');
   const [snapshot, setSnapshot] = useState<ClaudeSettingsSnapshot | null>(null);
+  /**
+   * The target directory `snapshot` was read for. A failed switch must not let
+   * the previous target's data render under the new picker selection.
+   */
+  const [snapshotCwd, setSnapshotCwd] = useState<string | null | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -89,53 +104,83 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const [envOpen, setEnvOpen] = useState(false);
   const requestSeq = useRef(0);
   /**
-   * Version each tier will be written against.
+   * Version each tier will be written against, keyed by the target directory
+   * (null for global). A slow write on one project must not overwrite the
+   * version the user is editing against on another.
    *
    * Only a completed `load` and a write's own result may move these. The
    * optimistic snapshot an edit produces still carries the version this save is
    * replacing, so deriving versions from every snapshot would turn the user's
    * own second click into a conflict from "another window".
    */
-  const versionRef = useRef<Partial<Record<ClaudeSettingsScope, string | null>>>({});
+  const versionRef = useRef(new Map<string | null, Partial<Record<ClaudeSettingsScope, string | null>>>());
 
-  const load = useCallback(
-    async (silent = false): Promise<ClaudeSettingsSnapshot | null> => {
-      const seq = ++requestSeq.current;
-      if (!silent) setLoading(true);
-      try {
-        const next = await api.claudeSettings(cwd);
-        if (seq !== requestSeq.current) return null;
-        const versions: Partial<Record<ClaudeSettingsScope, string | null>> = {};
-        for (const file of next.files) {
-          versions[file.scope] = file.exists ? (file.version ?? null) : null;
-        }
-        versionRef.current = versions;
-        setSnapshot(next);
-        setError(null);
-        return next;
-      } catch (err) {
-        if (seq !== requestSeq.current) return null;
-        setError(err instanceof Error ? err.message : t`加载设置失败`);
-        return null;
-      } finally {
-        if (seq === requestSeq.current) setLoading(false);
+  const projectPaths = useMemo(() => new Set(projects.map((project) => project.path)), [projects]);
+  const pickedPath = pickedProject && projectPaths.has(pickedProject) ? pickedProject : null;
+  /**
+   * The sidebar's current session may run in a member spelling (a linked
+   * worktree or a merged source), so resolve it to the owning project instead
+   * of matching only the project root. An unknown cwd does not fall back to an
+   * unrelated first project; the picker asks the user to choose one.
+   */
+  const sidebarPath = useMemo(() => projectForPath(projects, cwd)?.path ?? null, [projects, cwd]);
+  const activeProjectPath = pickedPath ?? sidebarPath ?? (cwd ? null : (projects[0]?.path ?? null));
+  const hasProjects = projects.length > 0;
+  const projectScopeEmpty = scope !== 'user' && !hasProjects;
+  const projectScopeUnselected = scope !== 'user' && hasProjects && !activeProjectPath;
+  const projectScopeUnavailable = projectScopeEmpty || projectScopeUnselected;
+  /**
+   * The global tier must not inherit the hidden project's values: a snapshot
+   * taken with a project merges project/local into `effective` and provenance.
+   */
+  const requestCwd = scope === 'user' ? null : activeProjectPath;
+  const currentSnapshot = snapshotCwd === requestCwd ? snapshot : null;
+  /**
+   * Read by `load` when the response lands and when a save triggers its own
+   * refresh. A save that finishes after switching scope/project must refresh
+   * the new target, never overwrite it with the old target's snapshot.
+   */
+  const requestCwdRef = useRef(requestCwd);
+  requestCwdRef.current = requestCwd;
+
+  const load = useCallback(async (silent = false): Promise<ClaudeSettingsSnapshot | null> => {
+    const seq = ++requestSeq.current;
+    const targetCwd = requestCwdRef.current;
+    const isCurrent = () => seq === requestSeq.current && requestCwdRef.current === targetCwd;
+    if (!silent) setLoading(true);
+    try {
+      const next = await api.claudeSettings(targetCwd);
+      if (!isCurrent()) return null;
+      const versions: Partial<Record<ClaudeSettingsScope, string | null>> = {};
+      for (const file of next.files) {
+        versions[file.scope] = file.exists ? (file.version ?? null) : null;
       }
-    },
-    [cwd],
-  );
+      versionRef.current.set(targetCwd, versions);
+      setSnapshot(next);
+      setSnapshotCwd(targetCwd);
+      setError(null);
+      return next;
+    } catch (err) {
+      if (!isCurrent()) return null;
+      setError(err instanceof Error ? err.message : t`加载设置失败`);
+      return null;
+    } finally {
+      if (isCurrent()) setLoading(false);
+    }
+  }, []);
 
   useEffect(() => {
     void load();
-  }, [load]);
+  }, [requestCwd, load]);
 
   useEffect(() => {
     if (revision > 0) void load(true);
-  }, [revision]);
+  }, [revision, load]);
 
   const fileFor = useCallback(
     (target: ClaudeSettingsScope): ClaudeSettingsFile | null =>
-      snapshot?.files.find((file) => file.scope === target) ?? null,
-    [snapshot],
+      currentSnapshot?.files.find((file) => file.scope === target) ?? null,
+    [currentSnapshot],
   );
 
   const scopeFile = fileFor(scope);
@@ -146,13 +191,8 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
    * those memos then re-fires forever.
    */
   const scopeValue = scopeFile?.value ?? EMPTY_SETTINGS;
-  const effective = snapshot?.effective ?? EMPTY_SETTINGS;
-  const provenance = snapshot?.provenance ?? EMPTY_PROVENANCE;
-  const projectDisabled = !cwd;
-
-  useEffect(() => {
-    if (scope !== 'user' && !cwd) setScope('user');
-  }, [scope, cwd]);
+  const effective = currentSnapshot?.effective ?? EMPTY_SETTINGS;
+  const provenance = currentSnapshot?.provenance ?? EMPTY_PROVENANCE;
 
   /** Writes run one at a time, so each one sees the version the last one left. */
   const writeQueue = useRef<Promise<unknown>>(Promise.resolve());
@@ -160,6 +200,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const applyPatch = useCallback(
     async (patch: Record<string, unknown>): Promise<boolean> => {
       const target = scope;
+      const targetCwd = requestCwd;
       // Optimistic local merge against whatever the form currently holds, so a
       // second quick edit does not start from a stale copy of the file.
       setSnapshot((current) => {
@@ -175,13 +216,16 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
         try {
           const result = await api.saveClaudeSettings({
             scope: target,
-            cwd,
+            cwd: targetCwd,
             patch,
-            ifVersion: versionRef.current[target] ?? null,
+            ifVersion: versionRef.current.get(targetCwd)?.[target] ?? null,
           });
           // The server tells us the bytes it wrote; the next edit builds on
-          // those instead of on the snapshot this one started from.
-          versionRef.current[target] = result.version ?? null;
+          // those instead of on the snapshot this one started from. Keyed by
+          // target, so a write finishing after a switch stays out of the new
+          // project's version state.
+          const versions = versionRef.current.get(targetCwd) ?? {};
+          versionRef.current.set(targetCwd, { ...versions, [target]: result.version ?? null });
           setToastIsError(false);
           setToast(result.unverified ? t`未能用 Claude Code 校验这处改动，请确认值合法` : t`已写入原生 settings.json`);
           void load(true);
@@ -200,7 +244,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
       writeQueue.current = queued.catch(() => undefined);
       return queued;
     },
-    [scope, cwd, load],
+    [scope, requestCwd, load],
   );
 
   const commitField = useCallback(
@@ -250,7 +294,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   // a draft that belonged to the previous one.
   useEffect(() => {
     envDirty.current = false;
-  }, [scope]);
+  }, [scope, requestCwd]);
   useEffect(() => {
     if (envDirty.current) return;
     setEnvDraft(envEntries);
@@ -279,7 +323,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const loadHistory = useCallback(async () => {
     setHistoryBusy(true);
     try {
-      const result = await api.claudeSettingsHistory(scope, cwd);
+      const result = await api.claudeSettingsHistory(scope, requestCwd);
       setHistory(result.snapshots);
     } catch {
       // History is supplementary; a failure must not block editing the file.
@@ -287,7 +331,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
     } finally {
       setHistoryBusy(false);
     }
-  }, [scope, cwd]);
+  }, [scope, requestCwd]);
 
   const openRaw = useCallback(() => {
     setRawDraft(scopeFile?.text ?? '');
@@ -306,14 +350,16 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const restore = async (id: string) => {
     setHistoryBusy(true);
     setRawError(null);
+    const targetCwd = requestCwd;
     try {
       const result = await api.restoreClaudeSettings({
         scope,
-        cwd,
+        cwd: targetCwd,
         id,
-        ifVersion: versionRef.current[scope] ?? null,
+        ifVersion: versionRef.current.get(targetCwd)?.[scope] ?? null,
       });
-      versionRef.current[scope] = result.version ?? null;
+      const versions = versionRef.current.get(targetCwd) ?? {};
+      versionRef.current.set(targetCwd, { ...versions, [scope]: result.version ?? null });
       setToastIsError(false);
       setToast(result.unverified ? t`未能用 Claude Code 校验这处改动，请确认值合法` : t`已恢复到这个版本`);
       setRawOpen(false);
@@ -367,16 +413,18 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const saveRaw = async () => {
     setRawBusy(true);
     setRawError(null);
+    const targetCwd = requestCwd;
     try {
       const result = await api.writeClaudeSettingsFile({
         scope,
-        cwd,
+        cwd: targetCwd,
         text: rawDraft,
         // The version the dialog opened with: if a field elsewhere (or another
         // window) rewrote the file, saving would silently discard that edit.
         ifVersion: rawBaseVersion,
       });
-      versionRef.current[scope] = result.version ?? null;
+      const versions = versionRef.current.get(targetCwd) ?? {};
+      versionRef.current.set(targetCwd, { ...versions, [scope]: result.version ?? null });
       setToastIsError(false);
       setToast(result.unverified ? t`未能用 Claude Code 校验这处改动，请确认值合法` : t`原始 JSON 已保存`);
       setRawOpen(false);
@@ -413,8 +461,30 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
     }
   };
 
-  const scopeHint = SCOPES.find((item) => item.id === scope)?.hint ?? '';
-  const ownCount = Object.keys(scopeValue).length;
+  const changeScope = (next: ClaudeSettingsScope) => {
+    if (next === scope) return;
+    // Only a different resolved file needs a fresh snapshot; project <-> local
+    // share the same project snapshot.
+    if ((next === 'user' ? null : activeProjectPath) !== requestCwd) setLoading(true);
+    setScope(next);
+  };
+
+  const changeProject = (next: string) => {
+    if (next === activeProjectPath) return;
+    if (scope !== 'user') setLoading(true);
+    setPickedProject(next);
+  };
+
+  const projectOptions = useMemo(
+    () =>
+      projects.map((project) => ({
+        value: project.path,
+        label: project.name,
+        description: project.path,
+        icon: <FolderIcon size={13} />,
+      })),
+    [projects],
+  );
 
   // A query always searches every field, whichever view is open, so moving a
   // managed or deprecated key out of 常用 never makes it unreachable. Without a
@@ -451,6 +521,9 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
   const envMatches =
     (searching || view !== 'managed') && (!searching || ENV_GROUP_TEXT.includes(query.trim().toLowerCase()));
   const noResults = searching && visibleGroups.length === 0 && !envMatches;
+  // Nothing below the empty/loading placeholder may render from a stale
+  // snapshot: the project tier has no file to edit without a project.
+  const contentReady = !projectScopeUnavailable && !loading && currentSnapshot !== null;
 
   return (
     <div className="settings-section">
@@ -464,26 +537,25 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
       </header>
 
       <div className="cs-toolbar">
-        <SegmentedTabs
-          items={SCOPES.map((item) => {
-            const disabled = item.id !== 'user' && projectDisabled;
-            return {
-              id: item.id,
-              label: (
-                <>
-                  {item.label}
-                  {fileFor(item.id)?.exists && <span className="cs-scope-dot" aria-hidden />}
-                </>
-              ),
-              disabled,
-              // `Tip` carries the explanation for a disabled tab too.
-              tip: disabled ? t`先在主侧栏选择一个项目` : item.hint,
-            };
-          })}
-          value={scope}
-          onChange={setScope}
-          label={t`设置范围`}
-        />
+        <div className="cs-toolbar-main">
+          <SegmentedTabs
+            items={SCOPES.map((item) => ({ id: item.id, label: item.label, tip: item.hint }))}
+            value={scope}
+            onChange={changeScope}
+            label={t`设置范围`}
+          />
+          {scope !== 'user' && hasProjects && (
+            <div className="cs-project-select">
+              <Select
+                value={activeProjectPath ?? ''}
+                options={projectOptions}
+                label={t`项目`}
+                placeholder={t`选择项目`}
+                onChange={changeProject}
+              />
+            </div>
+          )}
+        </div>
         <div className="cs-toolbar-actions">
           <Input
             className="cs-search"
@@ -498,53 +570,64 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
               {t`刷新`}
             </button>
           </Tip>
-          <button type="button" className="btn-ghost small" onClick={openRaw}>
+          <button
+            type="button"
+            className="btn-ghost small"
+            disabled={loading || projectScopeUnavailable || currentSnapshot === null}
+            onClick={openRaw}
+          >
             <FolderIcon size={13} />
             {t`原始 JSON`}
           </button>
         </div>
       </div>
 
-      <p className="cs-scope-hint">
-        {projectDisabled && scope === 'user'
-          ? t`${scopeHint} · 选择项目后可编辑项目与本地设置`
-          : t`${scopeHint} · 文件${scopeFile?.exists ? t`已存在` : t`尚未创建`}${
-              ownCount > 0 ? t`，已设置 ${ownCount} 项` : ''
-            }`}
-      </p>
+      {contentReady && scopeFile && (
+        <p className="cs-scope-hint">
+          <code className="cs-scope-path">{scopeFile.path}</code>
+          {!scopeFile.exists && (
+            <>
+              <span>·</span>
+              <span className="cs-scope-missing">{t`尚未创建`}</span>
+            </>
+          )}
+        </p>
+      )}
 
-      <div className="cs-view">
-        <SegmentedTabs items={VIEWS} value={view} onChange={setView} label={t`显示`} />
-        <span className="cs-view-note">
-          {searching
-            ? t`搜索覆盖全部设置。`
-            : view === 'common'
-              ? t`日常项；搜索可找到全部。`
-              : view === 'managed'
-                ? t`只在组织托管层生效，不能在这里修改。`
-                : t`全部可编辑项。`}
-        </span>
-      </div>
+      {contentReady && (
+        <div className="cs-view">
+          <SegmentedTabs items={VIEWS} value={view} onChange={setView} label={t`显示`} />
+          <span className="cs-view-note">
+            {searching
+              ? t`搜索覆盖全部设置。`
+              : view === 'common'
+                ? t`日常项；搜索可找到全部。`
+                : view === 'managed'
+                  ? t`只在组织托管层生效，不能在这里修改。`
+                  : t`全部可编辑项。`}
+          </span>
+        </div>
+      )}
 
-      {error && (
+      {error && currentSnapshot && (
         <div className="settings-hint cs-error">
           <WarningIcon size={14} />
           <span>{error}</span>
         </div>
       )}
-      {scopeFile?.error && (
+      {contentReady && scopeFile?.error && (
         <div className="settings-hint cs-error">
           <WarningIcon size={14} />
           <span>{t`文件无法解析（${scopeFile.error}）。请修复后用原始 JSON 保存。`}</span>
         </div>
       )}
-      {scopeFile?.relaxed && !scopeFile.error && (
+      {contentReady && scopeFile?.relaxed && !scopeFile.error && (
         <div className="settings-hint cs-error">
           <WarningIcon size={14} />
           <span>{t`文件含注释或尾逗号，Claude Code 会整份忽略（权限规则也失效）。请用原始 JSON 改成标准 JSON。`}</span>
         </div>
       )}
-      {scopeFile?.invalidKeys && scopeFile.invalidKeys.length > 0 && !scopeFile.error && (
+      {contentReady && scopeFile?.invalidKeys && scopeFile.invalidKeys.length > 0 && !scopeFile.error && (
         <div className="settings-hint cs-error cs-invalid">
           <WarningIcon size={14} />
           <div>
@@ -564,14 +647,43 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
         </div>
       )}
 
-      {loading && !snapshot ? (
+      {projectScopeEmpty ? (
+        <div className="settings-empty">
+          <span className="settings-empty-icon">
+            <FolderIcon size={18} />
+          </span>
+          <div>
+            <strong>{t`还没有项目`}</strong>
+            <p>{t`先在侧栏添加项目。`}</p>
+          </div>
+        </div>
+      ) : projectScopeUnselected ? (
+        <div className="settings-empty">
+          <span className="settings-empty-icon">
+            <FolderIcon size={18} />
+          </span>
+          <div>
+            <strong>{t`选择一个项目`}</strong>
+            <p>{t`在上方选择要编辑的项目。`}</p>
+          </div>
+        </div>
+      ) : loading ? (
         <div className="settings-empty">
           <span className="settings-empty-icon">
             <RefreshIcon size={18} />
           </span>
           <div>
             <strong>{t`正在加载设置…`}</strong>
-            <p>{t`正在合并全局、项目和本地设置。`}</p>
+          </div>
+        </div>
+      ) : !currentSnapshot ? (
+        <div className="settings-empty">
+          <span className="settings-empty-icon">
+            <WarningIcon size={18} />
+          </span>
+          <div>
+            <strong>{t`加载设置失败`}</strong>
+            <p>{error}</p>
           </div>
         </div>
       ) : (
@@ -622,7 +734,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                     // named tier actually sets this exact path.
                     const sourceFile =
                       source === 'user' || source === 'project' || source === 'local'
-                        ? snapshot?.files.find((file) => file.scope === source)
+                        ? currentSnapshot?.files.find((file) => file.scope === source)
                         : undefined;
                     const sourceSetsPath = sourceFile
                       ? readPath(sourceFile.value, field.key) !== undefined
@@ -649,13 +761,11 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                       ? t`仅托管`
                       : deprecated
                         ? t`已废弃`
-                        : own !== undefined
-                          ? t`已设置`
-                          : fromOther && sourceLabel
-                            ? t`来自${sourceLabel}设置`
-                            : showDefault
-                              ? switchDefaultLabel(defaultState)
-                              : '';
+                        : fromOther && sourceLabel
+                          ? t`来自${sourceLabel}`
+                          : showDefault
+                            ? switchDefaultLabel(defaultState)
+                            : '';
                     return (
                       <div className="settings-row cs-row" key={field.key}>
                         <div className="settings-row-label">
@@ -686,12 +796,6 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
                           )}
                           {managed && (searching || view !== 'managed') && (
                             <p className="cs-inherit">{t`只能由组织托管层下发，在这里修改不会生效。`}</p>
-                          )}
-                          {fromOther && (
-                            <p className="cs-inherit">
-                              {t`当前生效：`}
-                              {labelFor(inherited, field)}
-                            </p>
                           )}
                         </div>
                         <div className={`cs-control ${disabled ? 'cs-control-blocked' : ''}`}>
@@ -797,7 +901,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
         })
       )}
 
-      {noResults && (
+      {contentReady && noResults && (
         <div className="settings-empty cs-no-results">
           <span className="settings-empty-icon">
             <InfoIcon size={18} />
@@ -810,7 +914,7 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
       )}
 
       {/* environment variables: a free-form map, so it gets its own editor */}
-      {envMatches && (
+      {contentReady && envMatches && (
         <section className="cs-group">
           <button
             type="button"
@@ -1016,12 +1120,18 @@ export function ClaudeCodeSection({ cwd = null, revision = 0 }: Props) {
         </Dialog>
       )}
 
-      <div className="settings-hint">
-        <InfoIcon size={14} />
-        <span>
-          {t`修改后立即保存，只写入当前范围，清空即恢复其他范围的值；环境变量和原始 JSON 需点保存；运行中的会话从下一轮生效。`}
-        </span>
-      </div>
+      {contentReady && (
+        <div className="settings-hint">
+          <InfoIcon size={14} />
+          <span>
+            {scope === 'user'
+              ? t`修改立即写入全局设置；运行中的会话从下一轮生效。`
+              : scope === 'project'
+                ? t`修改立即写入这个项目的 .claude/settings.json（随仓库共享）；运行中的会话从下一轮生效。`
+                : t`修改立即写入这个项目的 .claude/settings.local.json（仅本机）；运行中的会话从下一轮生效。`}
+          </span>
+        </div>
+      )}
 
       <Toast
         message={toast}

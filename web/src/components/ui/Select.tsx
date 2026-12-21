@@ -10,6 +10,8 @@ interface SelectOption {
   label: string;
   /** A leading mark, such as a harness logo; the label stays the name. */
   icon?: ReactNode;
+  /** Secondary line in the list only, for values that need disambiguating. */
+  description?: string;
 }
 
 interface Props {
@@ -206,7 +208,14 @@ export function Select({
                 onClick={() => choose(option.value)}
               >
                 {option.icon}
-                <span>{option.label}</span>
+                {option.description ? (
+                  <span className="select-option-text">
+                    <span className="select-option-label">{option.label}</span>
+                    <span className="select-option-description">{option.description}</span>
+                  </span>
+                ) : (
+                  <span>{option.label}</span>
+                )}
                 {active && <CheckIcon size={13} className="menu-check" />}
               </button>
             );
