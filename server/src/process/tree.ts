@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { childProcessEnv } from './host-env.js';
 
@@ -52,6 +52,13 @@ export interface ProcessEntry {
 
 export type ProcessSnapshot = Map<number, ProcessEntry>;
 
+// Force the C locale so `lstart` is always `Fri Oct 30 10:43:16 2026`
+// (the default locale puts the day before the month), and UTC so the field
+// does not shift by an hour when a run outlives a DST switch.
+function psEnv(): NodeJS.ProcessEnv {
+  return childProcessEnv(process.env, { LC_ALL: 'C', TZ: 'UTC' });
+}
+
 function runPs(args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
@@ -61,10 +68,7 @@ function runPs(args: string[]): Promise<string> {
         encoding: 'utf8',
         timeout: PS_TIMEOUT_MS,
         maxBuffer: PS_MAX_BUFFER,
-        // Force the C locale so `lstart` is always `Fri Oct 30 10:43:16 2026`
-        // (the default locale puts the day before the month), and UTC so the
-        // field does not shift by an hour when a run outlives a DST switch.
-        env: childProcessEnv(process.env, { LC_ALL: 'C', TZ: 'UTC' }),
+        env: psEnv(),
       },
       (error, stdout) => {
         if (error) reject(error);
@@ -74,12 +78,47 @@ function runPs(args: string[]): Promise<string> {
   });
 }
 
-const PS_LINE = /^\s*(\d+)\s+(\d+)\s+(\d+)\s+(\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/;
+const LSTART_PATTERN = String.raw`\w{3}\s+\w{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4}`;
+const PS_LINE = new RegExp(`^\\s*(\\d+)\\s+(\\d+)\\s+(\\d+)\\s+(${LSTART_PATTERN})\\s+(.*)$`);
+const PS_IDENTITY_LINE = new RegExp(`^\\s*(${LSTART_PATTERN})\\s+(.*)$`);
 
 /** Epoch ms of a `ps -o lstart=` value. `ps` runs with TZ=UTC, so parse as UTC. */
 export function parseLstart(lstart: string): number {
   const utc = Date.parse(`${lstart} UTC`);
   return Number.isNaN(utc) ? Date.parse(lstart) : utc;
+}
+
+export interface ProcessIdentity {
+  /** `ps -o lstart=` start time: a stable identity for a pid. */
+  lstart: string;
+  command: string;
+}
+
+/**
+ * Synchronous identity lookup for one pid (ownership files are read and
+ * written synchronously at startup/exit). `null` when the pid is gone, `ps`
+ * failed, or the platform is unsupported — callers cannot prove a mismatch
+ * from `null`.
+ */
+export function processIdentityOf(pid: number): ProcessIdentity | null {
+  if (!SUPPORTED || !Number.isInteger(pid) || pid <= 0) return null;
+  try {
+    const stdout = execFileSync('ps', ['-p', String(pid), '-o', 'lstart=,command='], {
+      encoding: 'utf8',
+      timeout: PS_TIMEOUT_MS,
+      maxBuffer: PS_MAX_BUFFER,
+      env: psEnv(),
+    });
+    for (const line of stdout.split('\n')) {
+      const match = PS_IDENTITY_LINE.exec(line);
+      if (match) {
+        return { lstart: match[1]!.replace(/\s+/g, ' '), command: match[2]!.trim() };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 /** pid -> process table entry. `null` when `ps` is unavailable or failed. */

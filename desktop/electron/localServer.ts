@@ -14,6 +14,7 @@ import path from 'node:path';
 import {
   HERMIT_HOME,
   INSTANCE_FILE,
+  INSTANCE_LOCK_FILE,
   LOG_DIR,
   LOG_FILE,
   PORT,
@@ -23,6 +24,13 @@ import {
 } from './paths.js';
 import { MAX_RESTART_ATTEMPTS, STABLE_AFTER_MS, restartDelay } from './restartPolicy.js';
 import { tr } from './locale.js';
+import {
+  clearStaleInstanceLock,
+  isHermitServerCommand,
+  processIdentityOf,
+  recordedProcessStatus,
+  type RecordedOwner,
+} from './processIdentity.js';
 
 type ProbeResult = 'hermit' | 'unauthorized' | 'foreign' | 'down' | 'shuttingDown';
 
@@ -38,6 +46,10 @@ interface InstanceFile {
   pid: number;
   port: number;
   buildId?: string;
+  /** Legacy field: process start time recorded just after spawn. */
+  startedAt?: string;
+  /** `ps -o lstart=` of the server process, when recorded. */
+  processStart?: string;
 }
 
 interface ProcessRecord {
@@ -125,31 +137,23 @@ function killPid(pid: number, signal: NodeJS.Signals): void {
  * Whether `pid` is still running the Hermit server we recorded.
  *
  * `server.json` outlives a crash, and macOS recycles pids — a blind SIGKILL of
- * the recorded number can take down an unrelated process group. The server
- * entry is `src/index.ts` run through tsx (`--import tsx` when spawned by the
- * desktop shell, a tsx CLI otherwise), so the command line must name that
- * entry and either a Hermit path or the tsx loader.
+ * the recorded number can take down an unrelated process group. The command
+ * line rule matches the server's `isHermitServerCommand` (absolute/packaged
+ * `server/src/index.ts`, or a relative `src/index.ts` run through a tsx
+ * loader such as `pnpm start/dev`).
  *
  * Returns `null` when `ps` cannot tell (the pid is gone or `ps` failed): the
  * caller must not signal on `null`.
  */
 export function isHermitServer(pid: number): boolean | null {
-  let command: string;
-  try {
-    command = execFileSync('ps', ['-p', String(pid), '-o', 'command='], {
-      encoding: 'utf8',
-      timeout: 1500,
-    }).trim();
-  } catch {
-    return null;
-  }
-  if (!command) return null;
-  const normalized = command.replace(/\s+/g, ' ');
-  // Both the packaged entry (`…/stage/server/src/index.ts`) and a `pnpm start`
-  // instance (`…/server/src/index.ts`) name a `server/src/index.ts`; a random
-  // `index.ts` under a path that happens to contain "hermit" must not match.
-  const runsServerEntry = /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(normalized);
-  return runsServerEntry && (/hermit/i.test(normalized) || normalized.includes('--import tsx'));
+  const identity = processIdentityOf(pid);
+  if (!identity) return null;
+  return isHermitServerCommand(identity.command);
+}
+
+/** Whether the recorded `server.json` claim still names the live Hermit process. */
+function instanceClaimStatus(instance: InstanceFile): ReturnType<typeof recordedProcessStatus> {
+  return recordedProcessStatus(instance, { requireHermitCommand: true });
 }
 
 function descendantsOf(pid: number): number[] {
@@ -231,6 +235,8 @@ export class LocalServer {
   private child: ChildProcess | null = null;
   private readonly options: LocalServerOptions;
   private adoptedBuildId: string | null = null;
+  /** Identity of the server we adopted, re-checked before `stop()` kills it. */
+  private adoptedRecord: RecordedOwner | null = null;
   /** Set once `start()` confirmed the child we spawned actually answers. */
   private supervised = false;
   /** Set while `stop()` is killing the child on purpose. */
@@ -317,44 +323,65 @@ export class LocalServer {
     const generation = this.generation;
     const instance = readInstance();
     if (instance && isAlive(instance.pid)) {
-      const result = await this.probe(instance.port || PORT);
-      this.assertCurrent(generation);
-      if (result === 'hermit') {
-        this.pid = instance.pid;
-        this.adoptedBuildId = instance.buildId ?? null;
-        this.mode = 'adopted';
-        this.startAdoptedWatch();
-        return 'adopted';
-      }
-      if (result === 'unauthorized') {
-        throw new Error(tr('start.tokenMismatch', { pid: instance.pid }));
-      }
-      if (result === 'foreign') {
-        throw new Error(
-          tr('start.foreignOnRecordedPort', {
-            port: instance.port || PORT,
-            detail: describePortOccupant(),
-          }),
-        );
-      }
-      if (result === 'shuttingDown') {
-        // A previous instance is draining its runs. Wait for it instead of
-        // adopting a dying server or sweeping the children it is still
-        // finishing; the port probe below then finds it down.
-        await waitDead(instance.pid, 8000);
-      } else if (isHermitServer(instance.pid) === true) {
-        // Alive but not answering: a wedged instance. Take the group down, but
-        // only if the recorded pid still belongs to the server — a stale
-        // server.json plus a recycled pid must never cost another app its life.
-        killGroup(instance.pid, 'SIGTERM');
-        if (!(await waitDead(instance.pid, 3000)) && isHermitServer(instance.pid) === true) {
-          killGroup(instance.pid, 'SIGKILL');
+      const claim = instanceClaimStatus(instance);
+      if (claim === 'stale') {
+        // The recorded pid was recycled or belongs to something that is not
+        // this Hermit instance: never probe/adopt/kill it; treat the claim as
+        // stale and clear only a lock whose own identity is also stale.
+        console.warn(`[server] server.json 记录的 pid=${instance.pid} 与进程身份不符，按陈旧声明清理`);
+        try {
+          unlinkSync(INSTANCE_FILE);
+        } catch {
+          /* already gone */
         }
-        await waitDead(instance.pid, 2000);
+        clearStaleInstanceLock(INSTANCE_LOCK_FILE);
       } else {
-        console.warn(`[server] server.json 记录的 pid=${instance.pid} 已不属于 Hermit，忽略并继续启动`);
+        const result = await this.probe(instance.port || PORT);
+        this.assertCurrent(generation);
+        if (result === 'hermit') {
+          this.pid = instance.pid;
+          this.adoptedBuildId = instance.buildId ?? null;
+          this.adoptedRecord = {
+            pid: instance.pid,
+            ...(instance.startedAt ? { startedAt: instance.startedAt } : {}),
+            ...(instance.processStart ? { processStart: instance.processStart } : {}),
+          };
+          this.mode = 'adopted';
+          this.startAdoptedWatch();
+          return 'adopted';
+        }
+        if (result === 'unauthorized') {
+          throw new Error(tr('start.tokenMismatch', { pid: instance.pid }));
+        }
+        if (result === 'foreign') {
+          throw new Error(
+            tr('start.foreignOnRecordedPort', {
+              port: instance.port || PORT,
+              detail: describePortOccupant(),
+            }),
+          );
+        }
+        if (result === 'shuttingDown') {
+          // A previous instance is draining its runs. Wait for it instead of
+          // adopting a dying server or sweeping the children it is still
+          // finishing; the port probe below then finds it down.
+          await waitDead(instance.pid, 8000);
+        } else if (claim === 'live') {
+          // Alive but not answering: a wedged instance whose recorded start
+          // identity still matches. Take the group down, re-checking identity
+          // before escalating so a recycled pid is never killed.
+          killGroup(instance.pid, 'SIGTERM');
+          if (!(await waitDead(instance.pid, 3000)) && instanceClaimStatus(instance) === 'live') {
+            killGroup(instance.pid, 'SIGKILL');
+          }
+          await waitDead(instance.pid, 2000);
+        } else {
+          // `ps` cannot identify the live pid: never signal or clear an owner
+          // we cannot disprove; the spawned server's own guard decides.
+          console.warn(`[server] 无法核对 server.json 记录的 pid=${instance.pid} 的进程身份，保守不终止`);
+        }
+        this.assertCurrent(generation);
       }
-      this.assertCurrent(generation);
     }
 
     let portResult = await this.probe();
@@ -471,6 +498,7 @@ export class LocalServer {
     if (!child.pid) throw new Error(tr('start.spawnFailed'));
     this.child = child;
     this.pid = child.pid;
+    this.adoptedRecord = null;
     this.adoptedBuildId = this.options.buildId;
     // `unref()` only detaches the handle from the event loop; the exit event
     // still fires, and it is the whole basis of supervision.
@@ -588,6 +616,7 @@ export class LocalServer {
       if (isAlive(this.pid)) return;
       const pid = this.pid;
       this.pid = null;
+      this.adoptedRecord = null;
       this.supervised = false;
       this.stopAdoptedWatch();
       this.note(`adopted server pid=${pid} is gone; scheduling restart`);
@@ -738,27 +767,39 @@ export class LocalServer {
       const instance = readInstance();
       const pid = this.pid ?? instance?.pid ?? null;
       const trustedChild = pid !== null && this.child?.pid === pid && childRunning(this.child);
-      const ours = pid !== null && (trustedChild || isHermitServer(pid) === true);
+      const record: RecordedOwner | null =
+        pid === null
+          ? null
+          : this.adoptedRecord?.pid === pid
+            ? this.adoptedRecord
+            : instance?.pid === pid
+              ? instance
+              : null;
+      const recordedOwnerLive = (): boolean =>
+        record
+          ? recordedProcessStatus(record, { requireHermitCommand: true }) === 'live'
+          : pid !== null && isHermitServer(pid) === true;
+      const ours = pid !== null && (trustedChild || recordedOwnerLive());
 
       if (pid && isAlive(pid) && ours) {
         killGroup(pid, 'SIGTERM');
         if (!(await waitDead(pid, 8000))) {
           // Re-check before SIGKILL: eight seconds is ample time for a dead
           // server's pid to be handed to someone else.
-          if (trustedChild ? childRunning(this.child) : isHermitServer(pid) === true) {
+          if (trustedChild ? childRunning(this.child) : recordedOwnerLive()) {
             killGroup(pid, 'SIGKILL');
           }
           await waitDead(pid, 2000);
         }
       } else if (pid && isAlive(pid)) {
-        console.warn(`[server] pid=${pid} 已不属于 Hermit，跳过停止`);
+        console.warn(`[server] pid=${pid} 与记录的本实例进程身份不符，跳过停止`);
       }
       await this.reapRegistered();
 
       // The server normally removes its own claim on the way out; this covers a
-      // server killed before it could.
+      // server killed before it could (or a stale claim naming a mismatched pid).
       const latest = readInstance();
-      if (latest && (!isAlive(latest.pid) || latest.pid === pid)) {
+      if (latest && (!isAlive(latest.pid) || (latest.pid === pid && instanceClaimStatus(latest) === 'stale'))) {
         try {
           unlinkSync(INSTANCE_FILE);
         } catch {
@@ -767,6 +808,7 @@ export class LocalServer {
       }
     } finally {
       this.pid = null;
+      this.adoptedRecord = null;
       this.child = null;
       this.stopping = false;
     }

@@ -10,10 +10,14 @@ const importHome = path.join(root, 'home');
 process.env.HERMIT_DESKTOP_HOME = importHome;
 
 const {
+  abortDesktopSession,
+  beginDesktopSession,
   desktopEventLevel,
   desktopLogLevelFromEnv,
   initDesktopLog,
   logDesktopEvent,
+  markDesktopCleanExit,
+  markDesktopCrash,
   migrateLegacyDesktopLog,
   resetDesktopLogForTests,
 } = await import('../../desktop/electron/log.ts');
@@ -211,13 +215,279 @@ test('rotated generations older than 14 days are pruned on the first write', () 
   assert.equal(existsSync(recent), true);
 });
 
-test('main.ts installs the log only in the lock-held branch', () => {
+function readMarker(file: string): Record<string, unknown> {
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+test('beginDesktopSession migrates, reports the previous exit and writes the new marker in order', () => {
+  const dir = tempDir('session-legacy');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  const at = Date.parse('2026-12-20T01:00:00.000Z');
+  writeFileSync(
+    file,
+    [
+      '2026-12-19T23:00:00.000Z window-created window=1 sinceStartMs=50',
+      '2026-12-19T23:59:00.000Z window-loaded window=1 sinceStartMs=100',
+      '',
+    ].join('\n'),
+  );
+  writeFileSync(
+    markerFile,
+    JSON.stringify({
+      bootId: 'old-boot',
+      pid: 11,
+      startedAt: '2026-12-19T23:00:00.000Z',
+      version: '0.1.0',
+      exitReason: 'uncaught',
+    }),
+  );
+
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 123, bootId: 'new-boot', env: {}, now: () => at });
+
+  assert.equal(existsSync(`${file}.legacy`), true);
+  assert.equal(
+    readFileSync(`${file}.legacy`, 'utf8'),
+    '2026-12-19T23:00:00.000Z window-created window=1 sinceStartMs=50\n' +
+      '2026-12-19T23:59:00.000Z window-loaded window=1 sinceStartMs=100\n',
+  );
+  const lines = readJsonLines(file);
+  assert.deepEqual(
+    lines.map((line) => line.msg),
+    ['desktop_previous_exit', 'desktop_started'],
+  );
+  assert.deepEqual(lines[0], {
+    ts: '2026-12-20T01:00:00.000Z',
+    level: 'warn',
+    msg: 'desktop_previous_exit',
+    bindings: { module: 'desktop' },
+    data: {
+      previous: {
+        bootId: 'old-boot',
+        pid: 11,
+        startedAt: '2026-12-19T23:00:00.000Z',
+        version: '0.1.0',
+        exitReason: 'uncaught',
+        lastDesktopLogTs: '2026-12-19T23:59:00.000Z',
+      },
+    },
+  });
+  assert.deepEqual(lines[1], {
+    ts: '2026-12-20T01:00:00.000Z',
+    level: 'info',
+    msg: 'desktop_started',
+    bindings: { module: 'desktop' },
+    data: { bootId: 'new-boot', pid: 123, version: '0.2.0' },
+  });
+  assert.deepEqual(readMarker(markerFile), {
+    bootId: 'new-boot',
+    pid: 123,
+    startedAt: '2026-12-20T01:00:00.000Z',
+    version: '0.2.0',
+  });
+  assert.equal(statSync(markerFile).mode & 0o777, 0o600);
+});
+
+test('beginDesktopSession keeps an existing JSONL log and reads its last timestamp', () => {
+  const dir = tempDir('session-jsonl');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  const at = Date.parse('2026-12-20T01:00:00.000Z');
+  writeFileSync(
+    file,
+    `${JSON.stringify({
+      ts: '2026-12-19T23:58:00.000Z',
+      level: 'info',
+      msg: 'window_loaded',
+      bindings: { module: 'desktop', windowId: 3 },
+      data: { sinceStartMs: 100 },
+    })}\n`,
+  );
+  writeFileSync(
+    markerFile,
+    JSON.stringify({ bootId: 'old', pid: 1, startedAt: '2026-12-19T23:00:00.000Z', version: '0.1.0' }),
+  );
+
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 2, bootId: 'new', env: {}, now: () => at });
+
+  assert.equal(existsSync(`${file}.legacy`), false);
+  const lines = readJsonLines(file);
+  assert.deepEqual(
+    lines.map((line) => line.msg),
+    ['window_loaded', 'desktop_previous_exit', 'desktop_started'],
+  );
+  const previousData = lines[1]?.data as { previous: { lastDesktopLogTs?: string; exitReason?: string } } | undefined;
+  assert.equal(previousData?.previous.lastDesktopLogTs, '2026-12-19T23:58:00.000Z');
+  assert.equal(previousData?.previous.exitReason, undefined);
+});
+
+test('a clean exit writes desktop_stopped once and removes the marker; the next start has no warning', () => {
+  const dir = tempDir('session-clean');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  let clock = Date.parse('2026-12-20T01:00:00.000Z');
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 5, bootId: 'b1', env: {}, now: () => clock });
+  assert.equal(existsSync(markerFile), true);
+  clock += 1500;
+  markDesktopCleanExit('quit');
+  markDesktopCleanExit('quit');
+  assert.equal(existsSync(markerFile), false);
+  let lines = readJsonLines(file);
+  assert.deepEqual(
+    lines.map((line) => line.msg),
+    ['desktop_started', 'desktop_stopped'],
+  );
+  assert.deepEqual(lines[1]?.data, { reason: 'quit', uptimeMs: 1500 });
+
+  clock += 5000;
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 6, bootId: 'b2', env: {}, now: () => clock });
+  lines = readJsonLines(file);
+  assert.deepEqual(
+    lines.map((line) => line.msg),
+    ['desktop_started', 'desktop_stopped', 'desktop_started'],
+  );
+});
+
+test('an uncaught shell exit keeps the marker and the next start reports it', () => {
+  const dir = tempDir('session-crash');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  const at = Date.parse('2026-12-20T01:00:00.000Z');
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 7, bootId: 'crash-boot', env: {}, now: () => at });
+  markDesktopCrash('uncaught');
+  assert.equal(readMarker(markerFile).exitReason, 'uncaught');
+  assert.equal(
+    readJsonLines(file).some((line) => line.msg === 'desktop_stopped'),
+    false,
+  );
+
+  const later = at + 60_000;
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 8, bootId: 'next-boot', env: {}, now: () => later });
+  const lines = readJsonLines(file);
+  assert.deepEqual(
+    lines.map((line) => line.msg),
+    ['desktop_started', 'desktop_previous_exit', 'desktop_started'],
+  );
+  const previous = (lines[1]?.data as { previous?: Record<string, unknown> } | undefined)?.previous;
+  assert.equal(previous?.bootId, 'crash-boot');
+  assert.equal(previous?.exitReason, 'uncaught');
+  assert.equal(readMarker(markerFile).exitReason, undefined);
+});
+
+test('ending a session before begin (or after a foreign marker) touches no files', () => {
+  const dir = tempDir('session-unbound');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  resetDesktopLogForTests();
+  markDesktopCleanExit('quit');
+  markDesktopCrash('uncaught');
+  abortDesktopSession();
+  assert.equal(existsSync(file), false);
+  assert.equal(existsSync(markerFile), false);
+
+  const at = Date.parse('2026-12-20T01:00:00.000Z');
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 9, bootId: 'ours', env: {}, now: () => at });
+  const foreign = JSON.stringify({ bootId: 'other', pid: 99, startedAt: '2026-12-19T00:00:00.000Z', version: '0.1.0' });
+  writeFileSync(markerFile, foreign);
+  markDesktopCleanExit('quit');
+  markDesktopCrash('uncaught');
+  abortDesktopSession();
+  assert.equal(readFileSync(markerFile, 'utf8'), foreign);
+  assert.equal(
+    readJsonLines(file).some((line) => line.msg === 'desktop_stopped'),
+    false,
+  );
+});
+
+test('abortDesktopSession removes this run marker without desktop_stopped so the next start is clean', () => {
+  const dir = tempDir('session-abort');
+  const file = path.join(dir, 'desktop.log');
+  const markerFile = path.join(dir, 'desktop-run.json');
+  const at = Date.parse('2026-12-20T01:00:00.000Z');
+  beginDesktopSession({ file, markerFile, version: '0.2.0', pid: 12, bootId: 'failed-boot', env: {}, now: () => at });
+  assert.equal(existsSync(markerFile), true);
+
+  abortDesktopSession();
+  abortDesktopSession();
+  assert.equal(existsSync(markerFile), false);
+  assert.deepEqual(
+    readJsonLines(file).map((line) => line.msg),
+    ['desktop_started'],
+  );
+
+  beginDesktopSession({
+    file,
+    markerFile,
+    version: '0.2.0',
+    pid: 13,
+    bootId: 'next-boot',
+    env: {},
+    now: () => at + 5000,
+  });
+  assert.deepEqual(
+    readJsonLines(file).map((line) => line.msg),
+    ['desktop_started', 'desktop_started'],
+  );
+});
+
+test('main.ts installs the session and handlers only in the lock-held branch', () => {
   const main = fs.readFileSync(fileURLToPath(new URL('../../desktop/electron/main.ts', import.meta.url)), 'utf8');
   const notLock = main.indexOf('if (!gotLock)');
   const exitIndex = main.indexOf('app.exit(2)', notLock);
   const elseIndex = main.indexOf('} else {', exitIndex);
-  const initIndex = main.indexOf('initDesktopLog();', elseIndex);
-  assert.ok(notLock >= 0 && exitIndex > notLock && elseIndex > exitIndex && initIndex > elseIndex);
+  assert.ok(notLock >= 0 && exitIndex > notLock && elseIndex > exitIndex);
+  const lostBranch = main.slice(notLock, elseIndex);
+  for (const forbidden of [
+    'beginDesktopSession',
+    'initDesktopLog',
+    'logDesktopEvent',
+    'markDesktopCleanExit',
+    'markDesktopCrash',
+  ]) {
+    assert.equal(lostBranch.includes(forbidden), false, forbidden);
+  }
   assert.ok(!main.includes('appendFileSync'));
-  assert.equal((main.match(/^\s*initDesktopLog\(\);/gm) ?? []).length, 1);
+
+  const heldBranch = main.slice(elseIndex);
+  const beginIndex = heldBranch.indexOf('beginDesktopSession(');
+  const crashHandler = heldBranch.indexOf("process.on('uncaughtException'");
+  const crashMark = heldBranch.indexOf("markDesktopCrash('uncaught')");
+  const crashExit = heldBranch.indexOf('process.exit(1)', crashMark);
+  assert.ok(beginIndex >= 0 && crashHandler > beginIndex && crashMark > crashHandler && crashExit > crashMark);
+  assert.equal((main.match(/^\s*beginDesktopSession\(/gm) ?? []).length, 1);
+
+  const beforeQuitStart = heldBranch.indexOf("app.on('before-quit'");
+  const beforeQuit = heldBranch.slice(beforeQuitStart, heldBranch.indexOf('void app.whenReady()', beforeQuitStart));
+  assert.equal((beforeQuit.match(/markDesktopCleanExit\('quit'\)/g) ?? []).length, 3);
+  assert.ok(beforeQuit.includes("if (installDrained) markDesktopCleanExit('quit');"));
+  const externalStart = beforeQuit.indexOf('if (server.external)');
+  const external = beforeQuit.slice(
+    externalStart,
+    beforeQuit.indexOf('event.preventDefault();\n    quitting = true;', externalStart),
+  );
+  assert.ok(external.includes("markDesktopCleanExit('quit')"));
+  const stopIndex = beforeQuit.indexOf('await server.stop()');
+  assert.ok(beforeQuit.lastIndexOf("markDesktopCleanExit('quit')") > stopIndex);
+
+  // A repeated Cmd+Q during the async drain is deferred, not allowed to skip
+  // the clean-exit marker and app.quit().
+  const drainReentry = beforeQuit.indexOf('if (quitDraining) {');
+  const quitDrainingSet = beforeQuit.indexOf('quitDraining = true;');
+  assert.ok(drainReentry >= 0 && drainReentry < beforeQuit.indexOf('if (installDrained) markDesktopCleanExit'));
+  const reentrySlice = beforeQuit.slice(drainReentry, beforeQuit.indexOf('if (installDrained)'));
+  assert.ok(reentrySlice.includes('event.preventDefault();'));
+  assert.ok(quitDrainingSet > beforeQuit.indexOf('event.preventDefault();\n    quitting = true;'));
+  assert.ok(beforeQuit.includes('quitDraining = false;\n      markDesktopCleanExit'));
+  assert.ok(
+    beforeQuit.includes(
+      'quitting = false; // user cancelled: back to a quittable state\n        quitDraining = false;',
+    ),
+  );
+
+  // A failed server.start() clears the run marker before exiting 1 so the next
+  // launch does not report a startup failure as an unclean previous exit.
+  const startCatch = heldBranch.indexOf("dialog.showErrorBox(tr('dialog.cannotStart')");
+  const abortIndex = heldBranch.indexOf('abortDesktopSession();', startCatch);
+  const exitIndex2 = heldBranch.indexOf('app.exit(1)', startCatch);
+  assert.ok(startCatch >= 0 && abortIndex > startCatch && exitIndex2 > abortIndex);
 });

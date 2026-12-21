@@ -13,9 +13,21 @@
  * level config or in-memory override.
  */
 
-import { appendFileSync, closeSync, mkdirSync, openSync, readSync, renameSync, statSync, unlinkSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import {
+  appendFileSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import path from 'node:path';
-import { DESKTOP_LOG_FILE, DESKTOP_LOG_LEGACY_FILE } from './paths.js';
+import { DESKTOP_LOG_FILE, DESKTOP_LOG_LEGACY_FILE, DESKTOP_RUN_MARKER_FILE } from './paths.js';
 import { parseLogLevelSpec, type DesktopLogLevel } from './logLevel.js';
 
 const RANK: Record<DesktopLogLevel, number> = { debug: 10, info: 20, warn: 30, error: 40 };
@@ -24,8 +36,19 @@ const DEFAULT_KEEP = 3;
 const DEFAULT_MAX_AGE_DAYS = 14;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const FIRST_LINE_BYTES = 8192;
+const TAIL_BYTES = 64 * 1024;
 
-export type DesktopLogData = Record<string, string | number | boolean | null | undefined>;
+export type DesktopLogScalar = string | number | boolean | null | undefined;
+export type DesktopLogValue = DesktopLogScalar | Record<string, DesktopLogScalar>;
+export type DesktopLogData = Record<string, DesktopLogValue>;
+
+export interface DesktopRunMarker {
+  bootId: string;
+  pid: number;
+  startedAt: string;
+  version: string;
+  exitReason?: string;
+}
 
 /** Event level mapping; a periodic soak sample is info, a trouble sample warn. */
 export function desktopEventLevel(msg: string, data?: DesktopLogData): DesktopLogLevel {
@@ -221,17 +244,18 @@ export function desktopLogLevelFromEnv(env: NodeJS.ProcessEnv = process.env): De
 
 /**
  * Prepare the shell log: migrate a pre-JSONL file, ensure the directory exists
- * and install the writer. Safe to call again (tests); logging failures never
- * throw.
+ * and install the writer. Returns whether a legacy file was migrated. Safe to
+ * call again (tests); logging failures never throw.
  */
-export function initDesktopLog(options: InitDesktopLogOptions = {}): void {
+export function initDesktopLog(options: InitDesktopLogOptions = {}): boolean {
   const file = options.file ?? DESKTOP_LOG_FILE;
   const legacyFile = options.legacyFile ?? (file === DESKTOP_LOG_FILE ? DESKTOP_LOG_LEGACY_FILE : `${file}.legacy`);
   const env = options.env ?? process.env;
   const now = options.now ?? Date.now;
   const level = desktopLogLevelFromEnv(env);
+  let migrated = false;
   try {
-    migrateLegacyDesktopLog(file, legacyFile);
+    migrated = migrateLegacyDesktopLog(file, legacyFile);
   } catch {
     /* migration is best effort */
   }
@@ -251,6 +275,7 @@ export function initDesktopLog(options: InitDesktopLogOptions = {}): void {
     level,
     now,
   };
+  return migrated;
 }
 
 /**
@@ -269,7 +294,7 @@ export function logDesktopEvent(
   try {
     const level = options.level ?? desktopEventLevel(msg, data);
     if (!options.always && RANK[level] < RANK[state.level]) return;
-    const fields: Record<string, string | number | boolean | null> = {};
+    const fields: Record<string, Exclude<DesktopLogValue, undefined>> = {};
     for (const [key, value] of Object.entries(data)) {
       if (value !== undefined) fields[key] = value;
     }
@@ -291,7 +316,248 @@ export function logDesktopEvent(
   }
 }
 
-/** For tests: clear the active writer without touching files. */
+function parseRunMarker(raw: unknown): DesktopRunMarker | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (
+    typeof record.bootId !== 'string' ||
+    typeof record.pid !== 'number' ||
+    !Number.isFinite(record.pid) ||
+    typeof record.startedAt !== 'string' ||
+    typeof record.version !== 'string'
+  ) {
+    return null;
+  }
+  return {
+    bootId: record.bootId,
+    pid: record.pid,
+    startedAt: record.startedAt,
+    version: record.version,
+    ...(typeof record.exitReason === 'string' ? { exitReason: record.exitReason } : {}),
+  };
+}
+
+function readDesktopRunMarker(file: string): DesktopRunMarker | null {
+  try {
+    return parseRunMarker(JSON.parse(readFileSync(file, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+function writeDesktopRunMarker(file: string, marker: DesktopRunMarker): void {
+  mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    writeFileSync(temp, `${JSON.stringify(marker)}\n`, { mode: 0o600 });
+    renameSync(temp, file);
+  } catch (error) {
+    try {
+      unlinkSync(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+}
+
+/** The newest timestamp found at the tail of a JSONL log or a plain-text legacy log. */
+function readLastDesktopLogTs(file: string): string | undefined {
+  let fd: number;
+  let text: string;
+  try {
+    fd = openSync(file, 'r');
+  } catch {
+    return undefined;
+  }
+  try {
+    const size = statSync(file).size;
+    if (size <= 0) return undefined;
+    const start = Math.max(0, size - TAIL_BYTES);
+    const buffer = Buffer.alloc(size - start);
+    readSync(fd, buffer, 0, buffer.length, start);
+    text = buffer.toString('utf8');
+    if (start > 0) {
+      const newline = text.indexOf('\n');
+      if (newline < 0) return undefined;
+      text = text.slice(newline + 1);
+    }
+  } catch {
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+  const lines = text.split('\n');
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    const line = lines[index]?.trim();
+    if (!line) continue;
+    try {
+      const parsed: unknown = JSON.parse(line);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const ts = (parsed as Record<string, unknown>).ts;
+        if (typeof ts === 'string' && ts) return ts;
+      }
+    } catch {
+      // Legacy plain-text lines start with an ISO timestamp.
+      const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?)\b/.exec(line);
+      if (match?.[1]) return match[1];
+    }
+  }
+  return undefined;
+}
+
+export interface BeginDesktopSessionOptions extends InitDesktopLogOptions {
+  version?: string;
+  pid?: number;
+  bootId?: string;
+  markerFile?: string;
+}
+
+interface ActiveDesktopSession {
+  bootId: string;
+  pid: number;
+  startedAtMs: number;
+  version: string;
+  markerFile: string;
+  now: () => number;
+}
+
+let session: ActiveDesktopSession | null = null;
+let sessionEnded = false;
+
+function defaultMarkerFile(file: string): string {
+  return file === DESKTOP_LOG_FILE ? DESKTOP_RUN_MARKER_FILE : path.join(path.dirname(file), 'desktop-run.json');
+}
+
+/**
+ * Start one shell session in the lock-holding instance. Order is fixed:
+ * migrate/prepare the log -> read the previous marker and the last desktop log
+ * line (the migrated `.legacy` file when just renamed) -> `desktop_previous_exit`
+ * -> new marker -> `desktop_started`. Only call this after
+ * `requestSingleInstanceLock()` returned true.
+ */
+export function beginDesktopSession(options: BeginDesktopSessionOptions = {}): void {
+  const file = options.file ?? DESKTOP_LOG_FILE;
+  const legacyFile = options.legacyFile ?? (file === DESKTOP_LOG_FILE ? DESKTOP_LOG_LEGACY_FILE : `${file}.legacy`);
+  const markerFile = options.markerFile ?? defaultMarkerFile(file);
+  const version = options.version ?? '0.0.0';
+  const pid = options.pid ?? process.pid;
+  const bootId = options.bootId ?? randomBytes(6).toString('hex');
+  const now = options.now ?? Date.now;
+  const startedAtMs = now();
+  const migrated = initDesktopLog(options);
+  const previousMarker = readDesktopRunMarker(markerFile);
+  const lastDesktopLogTs = readLastDesktopLogTs(migrated ? legacyFile : file);
+  session = { bootId, pid, startedAtMs, version, markerFile, now };
+  sessionEnded = false;
+  if (previousMarker) {
+    logDesktopEvent(
+      'desktop_previous_exit',
+      undefined,
+      {
+        previous: {
+          bootId: previousMarker.bootId,
+          pid: previousMarker.pid,
+          startedAt: previousMarker.startedAt,
+          version: previousMarker.version,
+          ...(previousMarker.exitReason ? { exitReason: previousMarker.exitReason } : {}),
+          ...(lastDesktopLogTs ? { lastDesktopLogTs } : {}),
+        },
+      },
+      { always: true, level: 'warn' },
+    );
+  }
+  try {
+    writeDesktopRunMarker(markerFile, {
+      bootId,
+      pid,
+      startedAt: new Date(startedAtMs).toISOString(),
+      version,
+    });
+  } catch (error) {
+    warnDesktopMarker(`写入桌面运行标记失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+  logDesktopEvent('desktop_started', undefined, { bootId, pid, version }, { always: true, level: 'info' });
+}
+
+let desktopMarkerWarned = false;
+function warnDesktopMarker(message: string): void {
+  if (desktopMarkerWarned) return;
+  desktopMarkerWarned = true;
+  try {
+    process.stderr.write(`[hermit] ${message}\n`);
+  } catch {
+    /* stderr may be gone */
+  }
+}
+
+/**
+ * Startup failed before the shell became usable (for example `server.start()`
+ * failed): remove our marker without writing `desktop_stopped`, so the next
+ * launch does not report a startup failure as an unclean previous exit.
+ */
+export function abortDesktopSession(): void {
+  const state = session;
+  if (!state || sessionEnded) return;
+  const marker = readDesktopRunMarker(state.markerFile);
+  if (marker && (marker.bootId !== state.bootId || marker.pid !== state.pid)) {
+    warnDesktopMarker('桌面运行标记属于其他实例，跳过清理');
+    return;
+  }
+  sessionEnded = true;
+  try {
+    unlinkSync(state.markerFile);
+  } catch {
+    /* missing is fine; failures are best effort */
+  }
+}
+
+/** Normal shell exit: write `desktop_stopped` once and remove our marker. */
+export function markDesktopCleanExit(reason: string): void {
+  const state = session;
+  if (!state || sessionEnded) return;
+  const marker = readDesktopRunMarker(state.markerFile);
+  if (marker && (marker.bootId !== state.bootId || marker.pid !== state.pid)) {
+    warnDesktopMarker('桌面运行标记属于其他实例，跳过清理');
+    return;
+  }
+  sessionEnded = true;
+  logDesktopEvent(
+    'desktop_stopped',
+    undefined,
+    { reason, uptimeMs: Math.max(0, Math.round(state.now() - state.startedAtMs)) },
+    { always: true, level: 'info' },
+  );
+  try {
+    unlinkSync(state.markerFile);
+  } catch {
+    /* missing is fine; failures are best effort */
+  }
+}
+
+/** Keep the marker with `exitReason` so the next launch reports the crash. */
+export function markDesktopCrash(reason: string): void {
+  const state = session;
+  if (!state || sessionEnded) return;
+  const marker = readDesktopRunMarker(state.markerFile);
+  if (marker && (marker.bootId !== state.bootId || marker.pid !== state.pid)) return;
+  sessionEnded = true;
+  try {
+    writeDesktopRunMarker(state.markerFile, {
+      bootId: state.bootId,
+      pid: state.pid,
+      startedAt: new Date(state.startedAtMs).toISOString(),
+      version: state.version,
+      exitReason: reason,
+    });
+  } catch (error) {
+    warnDesktopMarker(`写入桌面崩溃标记失败：${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
+/** For tests: clear the active writer and session without touching files. */
 export function resetDesktopLogForTests(): void {
   active = null;
+  session = null;
+  sessionEnded = false;
 }

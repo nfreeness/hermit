@@ -1,10 +1,17 @@
-import { existsSync, readFileSync, unlinkSync } from 'node:fs';
-import { INSTANCE_FILE, PORT, getToken, readJson, writeJsonAtomic } from '../config.js';
-import { isAlive } from '../process/tree.js';
+import { randomBytes } from 'node:crypto';
+import { closeSync, existsSync, linkSync, openSync, readFileSync, renameSync, unlinkSync, writeSync } from 'node:fs';
+import { INSTANCE_FILE, INSTANCE_LOCK_FILE, PORT, getToken, readJson, writeJsonAtomic } from '../config.js';
+import { isHermitServerCommand } from '../process/command.js';
+import { isAlive, parseLstart, processIdentityOf } from '../process/tree.js';
 
 /**
  * `server.json` is the claim on a `STATE_DIR`: one server owns the port and the
  * directory, and the desktop shell reads this file to adopt a running server.
+ *
+ * `instance.lock` is the exclusive ownership established before any marker or
+ * log I/O: a process that wins the atomic create owns the boot until it exits,
+ * so a concurrent start cannot pass the guard while the winner is still
+ * initializing (before listen or before `server.json` exists).
  */
 
 interface InstanceInfo {
@@ -15,6 +22,8 @@ interface InstanceInfo {
   version: string;
   buildId: string;
   startedAt: string;
+  /** `ps -o lstart=` of the server process: detects a recycled pid. */
+  processStart?: string;
   owner: string;
   logFile: string;
 }
@@ -95,26 +104,254 @@ export async function probeInstance(port: number, timeoutMs = 1000): Promise<Pro
  */
 const EXIT_INSTANCE_BUSY = 75;
 
+export interface InstanceLock {
+  pid: number;
+  bootId: string;
+  startedAt: string;
+  /** `ps -o lstart=` of the holder, recorded on acquire; absent on legacy locks. */
+  processStart?: string;
+}
+
+export type InstanceLockReading =
+  | { state: 'missing'; lock: null }
+  | { state: 'live'; lock: InstanceLock }
+  | { state: 'stale'; lock: InstanceLock | null };
+
+/** `lstart` has second precision; `startedAt` is taken slightly after exec. */
+const IDENTITY_START_SLACK_MS = 10_000;
+
+function parseLock(raw: unknown): InstanceLock | null {
+  if (!isRecordValue(raw)) return null;
+  if (typeof raw.pid !== 'number' || !Number.isInteger(raw.pid) || raw.pid <= 0) return null;
+  if (typeof raw.bootId !== 'string' || raw.bootId.length === 0) return null;
+  if (typeof raw.startedAt !== 'string' || Number.isNaN(Date.parse(raw.startedAt))) return null;
+  if (raw.processStart !== undefined && (typeof raw.processStart !== 'string' || raw.processStart.length === 0)) {
+    return null;
+  }
+  return {
+    pid: raw.pid,
+    bootId: raw.bootId,
+    startedAt: raw.startedAt,
+    ...(typeof raw.processStart === 'string' ? { processStart: raw.processStart } : {}),
+  };
+}
+
+function isRecordValue(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+export { isHermitServerCommand };
+
 /**
- * Refuse to start when this `STATE_DIR` or port already has a Hermit server.
- * Must run before `sweepOrphans()`: sweeping the children of a live instance
- * would kill the runs it is serving.
+ * Whether the pid recorded in an ownership file still belongs to that process.
+ *
+ * A live pid whose start time differs from `processStart` was recycled by an
+ * unrelated process, so the claim is stale. Legacy files without
+ * `processStart` fall back to `startedAt` within a small slack; callers that
+ * need a confirmed Hermit server also require the command line to match.
+ * When `ps` cannot tell (unsupported platform or transient failure) the claim
+ * is kept: an unverifiable file must not let a second owner race a live one.
+ */
+function recordedProcessAlive(
+  pid: number,
+  processStart: string | undefined,
+  startedAt: string,
+  options: { requireHermitCommand: boolean },
+): boolean {
+  if (!isAlive(pid)) return false;
+  const live = processIdentityOf(pid);
+  if (!live) return true;
+  if (options.requireHermitCommand && !isHermitServerCommand(live.command)) return false;
+  if (processStart) return live.lstart === processStart;
+  const actual = parseLstart(live.lstart);
+  const recorded = Date.parse(startedAt);
+  if (Number.isNaN(actual) || Number.isNaN(recorded)) return false;
+  return Math.abs(actual - recorded) <= IDENTITY_START_SLACK_MS;
+}
+
+function lockHolderAlive(lock: InstanceLock): boolean {
+  return recordedProcessAlive(lock.pid, lock.processStart, lock.startedAt, {
+    // New locks carry the exact start identity; only legacy locks need the
+    // command line to reject a recycled pid.
+    requireHermitCommand: !lock.processStart,
+  });
+}
+
+/** Classify the current lock: live (holder identity matches), stale, or absent. */
+export function readInstanceLock(): InstanceLockReading {
+  let text: string;
+  try {
+    text = readFileSync(INSTANCE_LOCK_FILE, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT') return { state: 'missing', lock: null };
+    return { state: 'stale', lock: null };
+  }
+  let lock: InstanceLock | null = null;
+  try {
+    lock = parseLock(JSON.parse(text));
+  } catch {
+    lock = null;
+  }
+  if (!lock) return { state: 'stale', lock: null };
+  return lockHolderAlive(lock) ? { state: 'live', lock } : { state: 'stale', lock };
+}
+
+function removeStaleLock(seen: InstanceLock | null): boolean {
+  const current = readInstanceLock();
+  if (current.state === 'missing') return true;
+  if (current.state !== 'stale') return false;
+  if (seen && current.lock && (current.lock.pid !== seen.pid || current.lock.bootId !== seen.bootId)) return false;
+  // Move the stale lock aside atomically, then check what was actually moved:
+  // a concurrent owner that linked a fresh lock in between must not lose it.
+  const quarantine = `${INSTANCE_LOCK_FILE}.stale.${process.pid}.${randomBytes(4).toString('hex')}`;
+  try {
+    renameSync(INSTANCE_LOCK_FILE, quarantine);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException | undefined)?.code === 'ENOENT';
+  }
+  try {
+    let moved: InstanceLock | null = null;
+    try {
+      moved = parseLock(JSON.parse(readFileSync(quarantine, 'utf8')));
+    } catch {
+      moved = null;
+    }
+    if (moved && lockHolderAlive(moved)) {
+      try {
+        linkSync(quarantine, INSTANCE_LOCK_FILE);
+      } catch {
+        /* another owner already took the path */
+      }
+      return false;
+    }
+    return true;
+  } finally {
+    try {
+      unlinkSync(quarantine);
+    } catch {
+      /* already removed */
+    }
+  }
+}
+
+let heldLock: InstanceLock | null = null;
+
+/** True while `instance.lock` still carries this process's identity. */
+export function ownsInstanceLock(identity: InstanceLock): boolean {
+  const current = readInstanceLock();
+  return current.state === 'live' && current.lock.pid === identity.pid && current.lock.bootId === identity.bootId;
+}
+
+/**
+ * Take exclusive ownership of `STATE_DIR` before touching the boot marker.
+ * The lock is published with an atomic hard link from a fully written temp
+ * file, so a concurrent reader never observes an empty lock. A stale lock
+ * (dead pid or unreadable content) is removed and the create retried; a live
+ * lock belongs to another instance and this call returns false.
+ */
+export function acquireInstanceLock(identity: InstanceLock): boolean {
+  if (heldLock) return heldLock.pid === identity.pid && heldLock.bootId === identity.bootId;
+  const processStart = identity.processStart ?? processIdentityOf(identity.pid)?.lstart;
+  const record: InstanceLock = processStart ? { ...identity, processStart } : { ...identity };
+  const temp = `${INSTANCE_LOCK_FILE}.${identity.pid}.${identity.bootId}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      let fd: number;
+      try {
+        fd = openSync(temp, 'wx', 0o600);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'ENOENT') throw error;
+        return false;
+      }
+      try {
+        writeSync(fd, `${JSON.stringify(record)}\n`);
+      } finally {
+        closeSync(fd);
+      }
+      try {
+        linkSync(temp, INSTANCE_LOCK_FILE);
+        heldLock = record;
+        return true;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') throw error;
+      } finally {
+        try {
+          unlinkSync(temp);
+        } catch {
+          /* already removed */
+        }
+      }
+      const current = readInstanceLock();
+      if (current.state === 'live') return false;
+      if (current.state === 'missing') continue;
+      if (!removeStaleLock(current.lock)) return false;
+    }
+    return false;
+  } catch (error) {
+    console.warn(
+      `[hermit] 无法创建实例锁 ${INSTANCE_LOCK_FILE}：${error instanceof Error ? error.message : String(error)}`,
+    );
+    return false;
+  }
+}
+
+/** Remove the lock only when it still carries this process's identity. */
+export function releaseInstanceLock(): void {
+  const held = heldLock;
+  if (!held) return;
+  heldLock = null;
+  const current = readInstanceLock();
+  if (current.state === 'missing' || !current.lock) return;
+  if (current.lock.pid !== held.pid || current.lock.bootId !== held.bootId) return;
+  try {
+    unlinkSync(INSTANCE_LOCK_FILE);
+  } catch {
+    /* best effort on the way out */
+  }
+}
+
+/**
+ * Refuse to start when this `STATE_DIR` or port already has a Hermit server,
+ * then take exclusive ownership of `STATE_DIR`.
+ *
+ * The guard recognises an instance before it listens: a live `instance.lock`
+ * whose holder still matches its recorded start identity, or a `server.json`
+ * whose pid is a live Hermit server with a matching identity, both count as
+ * busy, not only a port that answers as Hermit. A live pid that merely reused
+ * the recorded number (different start time or not a Hermit server) is stale
+ * ownership and is reclaimed/overwritten, never a reason to refuse startup.
+ * Must run before `sweepOrphans()` and before any marker or log I/O: sweeping
+ * the children of a live instance would kill the runs it is serving, and a
+ * boot that never owns the directory must not read or write the previous
+ * run's marker.
  *
  * Exits the process with `EXIT_INSTANCE_BUSY` when another instance owns it.
  */
-export async function assertNoLiveInstance(): Promise<void> {
+export async function assertNoLiveInstance(identity: InstanceLock): Promise<void> {
+  const lock = readInstanceLock();
+  if (lock.state === 'live') {
+    console.error(
+      `[hermit] 已有实例在运行（pid=${lock.lock.pid}）。` +
+        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+    );
+    process.exit(EXIT_INSTANCE_BUSY);
+  }
+
   const existing = readInstance();
-  if (existing && isAlive(existing.pid)) {
+  if (
+    existing &&
+    recordedProcessAlive(existing.pid, existing.processStart, existing.startedAt, {
+      requireHermitCommand: true,
+    })
+  ) {
     const result = await probeInstance(existing.port || PORT);
-    if (result === 'hermit' || result === 'unauthorized' || result === 'shuttingDown') {
-      const state = result === 'shuttingDown' ? '（正在关闭）' : '';
-      console.error(
-        `[hermit] 已有实例在运行${state}（pid=${existing.pid}, port=${existing.port}）。` +
-          `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
-      );
-      process.exit(EXIT_INSTANCE_BUSY);
-    }
-    // Stale file: the recorded pid belongs to something else now.
+    const state = result === 'shuttingDown' ? '（正在关闭）' : '';
+    console.error(
+      `[hermit] 已有实例在运行${state}（pid=${existing.pid}, port=${existing.port}）。` +
+        `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+    );
+    process.exit(EXIT_INSTANCE_BUSY);
   }
 
   // `server.json` may have been deleted while the server kept running.
@@ -123,9 +360,23 @@ export async function assertNoLiveInstance(): Promise<void> {
     console.error(`[hermit] 端口 ${PORT} 上已有 Hermit 实例在运行。先停止它，或换一个 PORT。`);
     process.exit(EXIT_INSTANCE_BUSY);
   }
+
+  if (!acquireInstanceLock(identity)) {
+    const current = readInstanceLock();
+    if (current.state === 'live') {
+      console.error(
+        `[hermit] 已有实例在运行（pid=${current.lock.pid}）。` +
+          `同一个状态目录只能跑一个 server；先停止它，或换一个 HERMIT_STATE_DIR。`,
+      );
+    } else {
+      console.error(`[hermit] 无法取得实例锁 ${INSTANCE_LOCK_FILE}，另一个实例可能正在启动。`);
+    }
+    process.exit(EXIT_INSTANCE_BUSY);
+  }
 }
 
 export function claimInstance(runtime: ServerRuntime): InstanceInfo {
+  const processStart = processIdentityOf(runtime.pid)?.lstart;
   const info: InstanceInfo = {
     app: 'hermit',
     pid: runtime.pid,
@@ -134,6 +385,7 @@ export function claimInstance(runtime: ServerRuntime): InstanceInfo {
     version: runtime.version,
     buildId: runtime.buildId,
     startedAt: runtime.startedAt,
+    ...(processStart ? { processStart } : {}),
     owner: runtime.owner,
     logFile: runtime.logFile,
   };

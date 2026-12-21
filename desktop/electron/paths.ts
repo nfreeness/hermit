@@ -15,8 +15,12 @@ export const LOG_FILE = path.join(LOG_DIR, 'server.log');
 export const DESKTOP_LOG_FILE = path.join(LOG_DIR, 'desktop.log');
 /** A pre-JSONL desktop.log kept aside on the one-time migration. */
 export const DESKTOP_LOG_LEGACY_FILE = path.join(LOG_DIR, 'desktop.log.legacy');
+/** Run marker of the desktop shell; removed on a clean exit. */
+export const DESKTOP_RUN_MARKER_FILE = path.join(LOG_DIR, 'desktop-run.json');
 export const TOKEN_FILE = path.join(HERMIT_HOME, 'token');
 export const INSTANCE_FILE = path.join(HERMIT_HOME, 'server.json');
+/** Exclusive state-dir lock written by the server; `{pid, bootId, startedAt, processStart?}`. */
+export const INSTANCE_LOCK_FILE = path.join(HERMIT_HOME, 'instance.lock');
 export const PROCESSES_FILE = path.join(HERMIT_HOME, 'processes.json');
 export const UPDATE_STATE_FILE = path.join(HERMIT_HOME, 'update-state.json');
 export const PORT = Number(process.env.HERMIT_DESKTOP_PORT) || 8787;

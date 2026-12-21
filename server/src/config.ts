@@ -110,7 +110,11 @@ export const CLIENT_LOG_FILE = path.join(LOGS_DIR, 'client.jsonl');
 export const DESKTOP_LOG_FILE = path.join(LOGS_DIR, 'desktop.log');
 /** Persistent log-level baseline read at startup; edit by hand and restart. */
 export const LOG_CONFIG_FILE = path.join(LOGS_DIR, 'config.json');
+/** Marker of the running server boot; removed on a clean exit. */
+export const LAST_RUN_FILE = path.join(LOGS_DIR, 'last-run.json');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');
+/** Exclusive ownership of `STATE_DIR` held from before boot commit until exit. */
+export const INSTANCE_LOCK_FILE = path.join(STATE_DIR, 'instance.lock');
 export const PROCESSES_FILE = path.join(STATE_DIR, 'processes.json');
 
 export const PORT = Number(process.env.PORT || 8787);

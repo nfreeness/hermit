@@ -99,8 +99,24 @@ test('malformed or field-invalid startup lines are counted; valid lifecycle line
   const parsed = parseStartupEvents(
     [
       'not a log line',
-      logLine('2026-12-16T00:00:00.000Z', 'desktop_stopped', { reason: 'quit' }, null),
-      logLine('2026-12-16T00:00:00.000Z', 'desktop_previous_exit', { unclean: true }, null),
+      logLine('2026-12-16T00:00:00.000Z', 'desktop_started', { bootId: 'b1', pid: 42, version: '0.2.0' }, null),
+      logLine('2026-12-16T00:00:00.000Z', 'desktop_stopped', { reason: 'quit', uptimeMs: 100 }, null),
+      logLine(
+        '2026-12-16T00:00:00.000Z',
+        'desktop_previous_exit',
+        {
+          previous: {
+            bootId: 'b0',
+            pid: 41,
+            startedAt: '2026-12-15T00:00:00.000Z',
+            version: '0.2.0',
+            exitReason: 'uncaught',
+            lastDesktopLogTs: '2026-12-15T23:59:59.000Z',
+          },
+        },
+        null,
+        'warn',
+      ),
       logLine('2026-12-16T00:00:00.000Z', 'skeleton_loaded', { sinceStartMs: 'abc' }),
       logLine('2026-12-16T00:00:00.000Z', 'skeleton_loaded', { sinceStartMs: 10 }, 9),
       logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 10, loadPlan: 'skeleton', show: true }),

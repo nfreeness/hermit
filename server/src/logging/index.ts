@@ -16,7 +16,8 @@
 import { randomBytes } from 'node:crypto';
 import { Logger } from './logger.js';
 import { logLevelController, logLevelInitialWarnings, type LogLevelChangeEvent } from './config.js';
-import { SERVER_LOG_FILE } from '../config.js';
+import { configureBootLifecycle } from './lifecycle.js';
+import { LAST_RUN_FILE, PORT, SERVER_LOG_FILE, STATE_DIR } from '../config.js';
 
 const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
 
@@ -33,6 +34,25 @@ const rootLogger = new Logger(
   { bootId: BOOT_ID },
 );
 
+const OWNER =
+  process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli';
+
+configureBootLifecycle({
+  logger: rootLogger,
+  markerFile: LAST_RUN_FILE,
+  logFile: SERVER_LOG_FILE,
+  bootId: BOOT_ID,
+  pid: process.pid,
+  port: PORT,
+  owner: OWNER,
+  buildId: process.env.HERMIT_BUILD_ID || '',
+  stateDir: STATE_DIR,
+  node: process.version,
+  startedAt: new Date().toISOString(),
+  logConfigWarnings: logLevelInitialWarnings,
+  logConfigSource: logLevelController.base.source === 'env' ? 'env' : 'file',
+});
+
 logLevelController.setOnChange((event: LogLevelChangeEvent) => {
   rootLogger.logAlways('info', 'log_level_changed', {
     reason: event.reason,
@@ -45,43 +65,6 @@ logLevelController.setOnChange((event: LogLevelChangeEvent) => {
 export function createLogger(bindings: Record<string, unknown> = {}, scope = 'server'): Logger {
   if (Object.keys(bindings).length === 0 && scope === 'server') return rootLogger;
   return rootLogger.child(bindings, scope);
-}
-
-export interface ServerBootLogFields {
-  pid: number;
-  port: number;
-  owner: string;
-  buildId: string;
-  stateDir: string;
-  node: string;
-}
-
-/**
- * Startup lifecycle lines. Written past the level floor so an `error`-level
- * instance still records why it started and whether its config was rejected.
- */
-export function logServerBoot(fields: ServerBootLogFields): void {
-  const base = logLevelController.base;
-  if (logLevelInitialWarnings.length > 0) {
-    rootLogger.logAlways('warn', 'log_config_invalid', {
-      source: base.source === 'env' ? 'env' : 'file',
-      warnings: logLevelInitialWarnings.map((warning) => warning.slice(0, 200)),
-    });
-  }
-  rootLogger.logAlways('info', 'server_started', {
-    bootId: BOOT_ID,
-    pid: fields.pid,
-    port: fields.port,
-    owner: fields.owner,
-    buildId: fields.buildId,
-    stateDir: fields.stateDir,
-    node: fields.node,
-  });
-}
-
-/** Normal-exit lifecycle line, kept out of the level filter on purpose. */
-export function logServerStopped(reason: string, uptimeMs: number): void {
-  rootLogger.logAlways('info', 'server_stopped', { reason, uptimeMs });
 }
 
 export { Logger } from './logger.js';

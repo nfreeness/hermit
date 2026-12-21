@@ -43,8 +43,23 @@ function memoryLine(at: string, data: Record<string, unknown>, windowId = 1): st
 }
 
 const sampleLog = [
-  logLine('2026-12-15T23:59:59.000Z', 'desktop_started', { pid: 100 }, null),
-  logLine('2026-12-15T23:59:59.500Z', 'desktop_previous_exit', { unclean: false }, null),
+  logLine('2026-12-15T23:59:59.000Z', 'desktop_started', { bootId: 'b1', pid: 100, version: '0.2.0' }, null),
+  logLine(
+    '2026-12-15T23:59:59.500Z',
+    'desktop_previous_exit',
+    {
+      previous: {
+        bootId: 'b0',
+        pid: 99,
+        startedAt: '2026-12-15T00:00:00.000Z',
+        version: '0.2.0',
+        lastDesktopLogTs: '2026-12-15T23:59:58.000Z',
+      },
+    },
+    null,
+    'warn',
+  ),
+  logLine('2026-12-15T23:59:59.600Z', 'desktop_stopped', { reason: 'quit', uptimeMs: 1000 }, null),
   logLine('2026-12-16T00:00:00.000Z', 'server_ready', { sinceStartMs: 500 }, 1),
   memoryLine('2026-12-16T00:00:00.000Z', { pid: 42, workingSetMb: 1600, peakWorkingSetMb: 1700, heapMb: 400 }),
   memoryLine('2026-12-16T04:00:00.000Z', { pid: 42, workingSetMb: 1700, peakWorkingSetMb: 1900, heapMb: 450 }),

@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync, renameSync, rmSync, statSync } f
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isHermitServerCommand, processIdentityOf, recordedProcessStatus } from '../electron/processIdentity.ts';
 import { argValue, machOFor, resolveTargetArch } from './arch.mjs';
 
 /**
@@ -133,22 +134,28 @@ function isAppMain(pid) {
 
 function isHermitServer(pid) {
   if (!Number.isInteger(pid) || !isAlive(pid)) return false;
-  let command = '';
-  try {
-    command = capture('ps', ['-p', String(pid), '-o', 'command=']).trim();
-  } catch {
-    return false;
-  }
-  return /(?:^|\/)server\/src\/index\.ts(?:\s|$)/.test(command) && /hermit/i.test(command);
+  const identity = processIdentityOf(pid);
+  return identity !== null && isHermitServerCommand(identity.command);
 }
 
-function instancePid() {
+function instanceRecord() {
   try {
     const value = JSON.parse(readFileSync(INSTANCE_FILE, 'utf8'));
-    return Number.isInteger(value?.pid) ? value.pid : null;
+    if (!value || typeof value !== 'object' || value.app !== 'hermit' || typeof value.pid !== 'number') {
+      return null;
+    }
+    return {
+      pid: value.pid,
+      ...(typeof value.startedAt === 'string' ? { startedAt: value.startedAt } : {}),
+      ...(typeof value.processStart === 'string' ? { processStart: value.processStart } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+function instancePid() {
+  return instanceRecord()?.pid ?? null;
 }
 
 /** Who holds the port, if anyone. Foreign listeners are a hard stop. */
@@ -267,10 +274,11 @@ async function reapRegistered() {
 }
 
 async function stopServer() {
-  const pid = instancePid();
-  if (pid === null || !isAlive(pid)) return true;
-  if (!isHermitServer(pid)) {
-    warn(`server.json 记录的 pid=${pid} 已不属于 Hermit，跳过`);
+  const record = instanceRecord();
+  if (!record || !isAlive(record.pid)) return true;
+  const pid = record.pid;
+  if (recordedProcessStatus(record, { requireHermitCommand: true }) !== 'live') {
+    warn(`server.json 记录的 pid=${pid} 与进程身份不符或无法核对，跳过`);
     return true;
   }
   log(`停止 server pid=${pid}`);
@@ -284,8 +292,8 @@ async function stopServer() {
   }
   if (!(await waitGone(pid, 10_000))) {
     // The pid may have exited and been recycled while we waited; never SIGKILL
-    // a number we cannot identify any more.
-    if (!isHermitServer(pid)) return true;
+    // a number whose recorded identity no longer matches.
+    if (recordedProcessStatus(record, { requireHermitCommand: true }) !== 'live') return true;
     warn('server 10s 内没有退出，发送 SIGKILL');
     try {
       process.kill(signalTarget, 'SIGKILL');

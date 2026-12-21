@@ -1,15 +1,19 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { processIdentityOf } from '../process/tree.js';
 
 process.env.HERMIT_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-instance-'));
 process.env.HERMIT_TOKEN = 'instance-test-token';
 
-const { SHUTDOWN_HEADER, probeInstance } = await import('./instance.js');
+const { SHUTDOWN_HEADER, acquireInstanceLock, probeInstance, readInstanceLock, releaseInstanceLock } = await import(
+  './instance.js'
+);
+const lockFile = path.join(process.env.HERMIT_STATE_DIR, 'instance.lock');
 
 async function serve(
   handler: (req: IncomingMessage, res: ServerResponse) => void,
@@ -74,6 +78,78 @@ test('a token rejection still counts as a live Hermit', async () => {
   } finally {
     await instance.close();
   }
+});
+
+test('instance lock is created atomically, rejects a live owner and releases only its own file', () => {
+  const own = processIdentityOf(process.pid);
+  assert.ok(own, 'ps should identify the test process');
+  const mine = { pid: process.pid, bootId: 'boot-own', startedAt: '2026-12-20T00:00:00.000Z' };
+  const recorded = { ...mine, processStart: own.lstart };
+  assert.equal(acquireInstanceLock(mine), true);
+  assert.equal(existsSync(lockFile), true);
+  assert.equal(statSync(lockFile).mode & 0o777, 0o600);
+  assert.deepEqual(readInstanceLock(), { state: 'live', lock: recorded });
+  assert.deepEqual(JSON.parse(readFileSync(lockFile, 'utf8')), recorded);
+
+  releaseInstanceLock();
+  assert.equal(existsSync(lockFile), false);
+  assert.deepEqual(readInstanceLock(), { state: 'missing', lock: null });
+
+  // A lock naming our live pid and start identity belongs to this process
+  // (same pid, different boot): a second owner must not reclaim it.
+  const foreign = {
+    pid: process.pid,
+    bootId: 'boot-other',
+    startedAt: '2026-12-20T00:00:00.000Z',
+    processStart: own.lstart,
+  };
+  writeFileSync(lockFile, `${JSON.stringify(foreign)}\n`);
+  assert.equal(acquireInstanceLock(mine), false);
+  assert.equal(JSON.parse(readFileSync(lockFile, 'utf8')).bootId, 'boot-other');
+  unlinkSync(lockFile);
+  assert.equal(acquireInstanceLock(foreign), true);
+  // Rewritten by someone else: our release must leave the foreign lock alone.
+  const replaced = { pid: 999_999, bootId: 'boot-replaced', startedAt: '2026-12-20T00:00:00.000Z' };
+  writeFileSync(lockFile, `${JSON.stringify(replaced)}\n`);
+  releaseInstanceLock();
+  assert.equal(existsSync(lockFile), true);
+  assert.deepEqual(JSON.parse(readFileSync(lockFile, 'utf8')), replaced);
+  unlinkSync(lockFile);
+});
+
+test('a stale lock (dead pid, recycled pid, legacy non-Hermit or malformed) is reclaimed by the next owner', () => {
+  const own = processIdentityOf(process.pid);
+  assert.ok(own, 'ps should identify the test process');
+  const mine = { pid: process.pid, bootId: 'boot-reclaim', startedAt: '2026-12-20T00:00:00.000Z' };
+  const recorded = { ...mine, processStart: own.lstart };
+  const staleLocks: Array<Record<string, unknown>> = [
+    // Dead pid.
+    { pid: 999_999, bootId: 'boot-dead', startedAt: '2026-12-19T00:00:00.000Z' },
+    // Live pid (this test process) recycled after an older Hermit server: the
+    // recorded start time no longer matches, so the claim is stale.
+    {
+      pid: process.pid,
+      bootId: 'boot-recycled',
+      startedAt: '2026-12-19T00:00:00.000Z',
+      processStart: 'Fri Dec 19 00:00:00 2025',
+    },
+    // Legacy lock without processStart: this pid is alive but not a Hermit server.
+    { pid: process.pid, bootId: 'boot-legacy', startedAt: new Date().toISOString() },
+  ];
+  for (const stale of staleLocks) {
+    writeFileSync(lockFile, `${JSON.stringify(stale)}\n`);
+    assert.equal(readInstanceLock().state, 'stale', JSON.stringify(stale));
+    assert.equal(acquireInstanceLock(mine), true);
+    assert.deepEqual(readInstanceLock(), { state: 'live', lock: recorded });
+    releaseInstanceLock();
+    assert.equal(existsSync(lockFile), false);
+  }
+
+  writeFileSync(lockFile, 'not-json\n');
+  assert.equal(readInstanceLock().state, 'stale');
+  assert.equal(acquireInstanceLock(mine), true);
+  releaseInstanceLock();
+  assert.equal(existsSync(lockFile), false);
 });
 
 test.after(() => {

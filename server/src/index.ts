@@ -104,7 +104,15 @@ import {
 } from './http/auth.js';
 import { staticSourceGuard } from './http/static-guard.js';
 import { requestLogMiddleware } from './http/request-log.js';
-import { logServerBoot, logServerStopped } from './logging/index.js';
+import {
+  abortBoot,
+  commitBoot,
+  inspectPreviousBoot,
+  logUnhandledRejection,
+  markCleanExit,
+  markCrashExit,
+} from './logging/lifecycle.js';
+import { BOOT_ID } from './logging/index.js';
 import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
@@ -116,8 +124,10 @@ import {
   SHUTDOWN_HEADER,
   assertNoLiveInstance,
   claimInstance,
+  ownsInstanceLock,
   packageVersion,
   releaseInstance,
+  releaseInstanceLock,
   type ServerRuntime,
 } from './state/instance.js';
 import { TerminalGateway } from './terminal/gateway.js';
@@ -520,14 +530,14 @@ function revokeDevice(id: string): {
 // start in the window where the old children are still being reaped.
 let shuttingDown = false;
 let exiting = false;
+let listening = false;
 let stopSignal = '';
-let stopLogged = false;
 
-/** The deadline path exits before the graceful one finishes; still record a clean stop. */
+/** The deadline path exits before the graceful one finishes; both go through the ownership gate. */
 function logStopped(exitCode: number): void {
-  if (exitCode !== 0 || stopLogged) return;
-  stopLogged = true;
-  logServerStopped(stopSignal, Math.max(0, Date.now() - startedAtMs));
+  const uptimeMs = Math.max(0, Date.now() - startedAtMs);
+  if (exitCode === 0) markCleanExit(stopSignal || 'shutdown', uptimeMs);
+  else markCrashExit(stopSignal || 'uncaught');
 }
 
 const app = express();
@@ -1249,6 +1259,7 @@ async function hardExit(
   logStopped(exitCode);
   try {
     releaseInstance();
+    releaseInstanceLock();
   } catch {
     /* ignore */
   }
@@ -1340,6 +1351,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
 
   logStopped(exitCode);
   releaseInstance();
+  releaseInstanceLock();
   // Exit through the same audited path: a bare process.exit() here could win
   // the race against a hardExit that is still verifying identities.
   server.close(() => {
@@ -1352,24 +1364,32 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   }, 2000);
 }
 
-process.on('SIGINT', () => void shutdown('SIGINT'));
-process.on('SIGTERM', () => void shutdown('SIGTERM'));
-// The supervising wrapper is gone when its end of the console pipe closes.
-// Shut down instead of letting EPIPE turn into the uncaughtException loop.
-guardStdio([process.stdout, process.stderr], () => void shutdown('stdio'));
-process.on('uncaughtException', (error) => {
-  try {
-    console.error('[uncaught]', error);
-  } catch {
-    /* the console may already be gone; shutdown still has to run */
-  }
-  // Leaving a zombie listener behind is worse than restarting: the dev
-  // supervisor and the desktop shell both treat exit as "start again".
-  void shutdown('uncaught', 1);
-});
-process.on('unhandledRejection', (error) => {
-  console.error('[unhandled]', error);
-});
+// Handlers are registered only after the instance guard and boot commit
+// succeed: a rejected second instance or a process killed before commit must
+// not write `server_stopped` or touch the previous instance's marker.
+function registerProcessHandlers(): void {
+  process.on('SIGINT', () => void shutdown('SIGINT'));
+  process.on('SIGTERM', () => void shutdown('SIGTERM'));
+  // The supervising wrapper is gone when its end of the console pipe closes.
+  // Shut down instead of letting EPIPE turn into the uncaughtException loop.
+  guardStdio([process.stdout, process.stderr], () => void shutdown('stdio'));
+  process.on('uncaughtException', (error) => {
+    try {
+      console.error('[uncaught]', error);
+    } catch {
+      /* the console may already be gone; shutdown still has to run */
+    }
+    // Leaving a zombie listener behind is worse than restarting: the dev
+    // supervisor and the desktop shell both treat exit as "start again".
+    void shutdown('uncaught', 1);
+  });
+  // Deliberately does not exit: this runtime treats an unhandled rejection as
+  // a logged defect, not a reason to stop serving.
+  process.on('unhandledRejection', (error) => {
+    console.error('[unhandled]', error);
+    logUnhandledRejection(error);
+  });
+}
 
 server.on('error', (error: NodeJS.ErrnoException) => {
   if (error.code === 'EADDRINUSE') {
@@ -1379,37 +1399,59 @@ server.on('error', (error: NodeJS.ErrnoException) => {
   } else {
     console.error('[hermit] server 启动失败', error);
   }
+  if (!listening) {
+    // Never became the instance: drop this boot's marker (ownership-gated)
+    // instead of leaving a false unclean record, and release the directory.
+    abortBoot();
+    releaseInstanceLock();
+  }
   process.exit(1);
 });
 
-// One server owns a STATE_DIR. The claim and orphan sweep must both happen
-// before listen: sweeping a live instance's children would kill its runs.
-await assertNoLiveInstance();
+// One server owns a STATE_DIR. The guard also takes the exclusive lock before
+// anything touches the run marker or `server.jsonl`; the claim and orphan
+// sweep must both happen before listen: sweeping a live instance's children
+// would kill its runs. Until the guard passes, nothing reads or writes the run
+// marker, logs, or `server.jsonl`; the rejected second instance exits 75 with
+// all files intact.
+const bootIdentity = { pid: process.pid, bootId: BOOT_ID, startedAt: runtime.startedAt };
+await assertNoLiveInstance(bootIdentity);
 await sweepOrphans();
-logServerBoot({
-  pid: process.pid,
-  port: PORT,
-  owner: runtime.owner,
-  buildId: runtime.buildId,
-  stateDir: STATE_DIR,
-  node: process.version,
-});
-await initializeConfigRecovery();
-watchedConfigSignature = configStateSignature();
+if (!ownsInstanceLock(bootIdentity)) {
+  console.error('[hermit] 已有实例在运行（实例锁已不属于本进程）。同一个状态目录只能跑一个 server。');
+  releaseInstanceLock();
+  process.exit(75);
+}
+// Read the previous run's marker and last log line before this boot writes
+// anything new, then commit: boot_unclean -> log_config_invalid -> new marker
+// -> bootCommitted -> server_started. Only after commit may exit handlers run.
+const previousBoot = inspectPreviousBoot();
+commitBoot(previousBoot);
+registerProcessHandlers();
+try {
+  await initializeConfigRecovery();
+  watchedConfigSignature = configStateSignature();
 
-// Seed the Host/Origin allow-list before the first request can arrive: a phone
-// holding the MagicDNS URL reconnects immediately after a restart, and a
-// missing origin turns a still-valid pairing code into a 403. Bounded, though:
-// a wedged `tailscale` CLI must not hold the port shut — the probe keeps
-// running in the background and the periodic refresh picks its answer up.
-await Promise.race([
-  refreshAllowedOrigins(PORT).catch((error: unknown) => {
-    console.warn('[remote] 启动时探测远程入口失败', error);
-  }),
-  new Promise((resolve) => setTimeout(resolve, 750)),
-]);
+  // Seed the Host/Origin allow-list before the first request can arrive: a phone
+  // holding the MagicDNS URL reconnects immediately after a restart, and a
+  // missing origin turns a still-valid pairing code into a 403. Bounded, though:
+  // a wedged `tailscale` CLI must not hold the port shut — the probe keeps
+  // running in the background and the periodic refresh picks its answer up.
+  await Promise.race([
+    refreshAllowedOrigins(PORT).catch((error: unknown) => {
+      console.warn('[remote] 启动时探测远程入口失败', error);
+    }),
+    new Promise((resolve) => setTimeout(resolve, 750)),
+  ]);
+} catch (error) {
+  console.error('[hermit] server 启动失败', error);
+  abortBoot();
+  releaseInstanceLock();
+  process.exit(1);
+}
 
 server.listen(PORT, HOST, () => {
+  listening = true;
   claimInstance(runtime);
   startKeepAwake();
 

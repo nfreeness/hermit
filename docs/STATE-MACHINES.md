@@ -228,4 +228,4 @@
 
 - `app-state`：整文件 read-modify-write 走文件锁；`clearUnreadIfMatches` 只清窗口看到的那一个标记，避免清掉重连期间的新未读。
 - 外部回合未读：`unreadAt` 与 `waitingAck` / `waitingEpisode` 按 episode 去重；ack 过的等待不再通知。
-- 实例声明：`server.json` 是状态目录/端口的唯一声明；启动先探测已有实例，再 sweep 孤儿进程。极小窗口内两个进程同时 claim 的竞态没有加锁，属于已知边界。
+- 实例声明：`server.json` 是状态目录/端口的唯一声明，`instance.lock` 是启动前取得的独占所有权锁（原子创建，按进程身份判陈旧）；启动先核对已有实例身份再 sweep 孤儿进程，确认存活的 Hermit 才拒绝第二实例，监听成功后写 `server.json`。

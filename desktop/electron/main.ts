@@ -23,7 +23,13 @@ import {
 } from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, type ServerHealth } from './localServer.js';
-import { initDesktopLog, logDesktopEvent } from './log.js';
+import {
+  abortDesktopSession,
+  beginDesktopSession,
+  logDesktopEvent,
+  markDesktopCleanExit,
+  markDesktopCrash,
+} from './log.js';
 import { decideNotification } from './notificationPolicy.js';
 import {
   DESKTOP_LOG_FILE,
@@ -151,6 +157,8 @@ const crashDialogs = new Set<number>();
 const unresponsiveDialogs = new Set<number>();
 
 let quitting = false;
+/** The async quit drain owns the answer; repeated before-quit events must wait for it. */
+let quitDraining = false;
 let tray: Electron.Tray | null = null;
 /** `server.start()` has finished; a window may now be created and loaded. */
 let serverReady = false;
@@ -2182,7 +2190,20 @@ if (!gotLock) {
   app.exit(2);
 } else {
   // Log migration and writes belong to the single primary instance only.
-  initDesktopLog();
+  beginDesktopSession({ version: app.getVersion() });
+
+  // The shell never keeps running after an uncaught exception: record the
+  // crash marker, then exit explicitly (registering a handler would otherwise
+  // replace Node's default terminate behavior).
+  process.on('uncaughtException', (error) => {
+    try {
+      console.error('[uncaught]', error);
+    } catch {
+      /* the console may already be gone */
+    }
+    markDesktopCrash('uncaught');
+    process.exit(1);
+  });
 
   app.on('second-instance', () => showWindow());
 
@@ -2200,7 +2221,18 @@ if (!gotLock) {
   });
 
   app.on('before-quit', (event) => {
-    if (quitting) return;
+    if (quitting) {
+      // A repeated Cmd+Q while the drain is still running must not let the app
+      // exit early: keep deferring until the in-flight handshake finishes.
+      if (quitDraining) {
+        event.preventDefault();
+        return;
+      }
+      // Squirrel's quitAndInstall reaches the normal quit event after the
+      // install path already drained the server.
+      if (installDrained) markDesktopCleanExit('quit');
+      return;
+    }
     // Dev: the server belongs to `pnpm dev`, so there is nothing to stop here
     // and the quit must stay synchronous — an async chain made Cmd+Q and the
     // Dock's quit look unresponsive. Ask the same question the packaged app
@@ -2211,10 +2243,12 @@ if (!gotLock) {
         return;
       }
       quitting = true;
+      markDesktopCleanExit('quit');
       return;
     }
     event.preventDefault();
     quitting = true;
+    quitDraining = true;
     void (async () => {
       let go = true;
       try {
@@ -2224,6 +2258,7 @@ if (!gotLock) {
       }
       if (!go) {
         quitting = false; // user cancelled: back to a quittable state
+        quitDraining = false;
         // A crash during the dialog was not restarted because quitting was
         // in progress; pick it up now that the quit is off.
         server.resumeSupervision();
@@ -2234,6 +2269,8 @@ if (!gotLock) {
       } catch {
         /* best effort; quit anyway */
       }
+      quitDraining = false;
+      markDesktopCleanExit('quit');
       app.quit();
     })();
   });
@@ -2296,6 +2333,7 @@ if (!gotLock) {
       }
     } catch (error) {
       dialog.showErrorBox(tr('dialog.cannotStart'), error instanceof Error ? error.message : String(error));
+      abortDesktopSession();
       app.exit(1);
       return;
     }
