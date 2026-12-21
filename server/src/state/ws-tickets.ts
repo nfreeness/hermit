@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { WS_CLIENT_APPS, type WsClientApp, type WsClientDescriptor } from '@hermit/protocol';
 
 /**
  * Short-lived, single-use credentials for a WebSocket handshake.
@@ -8,9 +9,11 @@ import { randomBytes } from 'node:crypto';
  * screenshots. A ticket is minted over authenticated HTTP, names the identity
  * the handshake will carry, and dies on first use.
  */
-interface WsTicketIdentity {
+export interface WsTicketIdentity {
   deviceId: string;
   legacy: boolean;
+  /** Diagnostics-only description of the window that asked for the ticket. */
+  client?: WsClientDescriptor;
 }
 
 interface Ticket extends WsTicketIdentity {
@@ -22,7 +25,31 @@ const TICKET_TTL_MS = 60_000;
 /** A page holds one chat socket and one terminal socket; a burst is a reload. */
 const MAX_TICKETS = 512;
 
+const CLIENT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
+const APP_VERSION_PATTERN = /^[A-Za-z0-9._+-]{1,64}$/;
+
 const tickets = new Map<string, Ticket>();
+
+/**
+ * Validate the optional `client` body of `POST /api/ws-ticket`. Each field is
+ * checked on its own: a malformed value is dropped without failing the ticket,
+ * and nothing from the body is trusted beyond these fixed shapes.
+ */
+export function sanitizeWsClient(raw: unknown): WsClientDescriptor | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const value = raw as Record<string, unknown>;
+  const client: WsClientDescriptor = {};
+  if (typeof value.clientId === 'string' && CLIENT_ID_PATTERN.test(value.clientId)) {
+    client.clientId = value.clientId;
+  }
+  if (typeof value.app === 'string' && (WS_CLIENT_APPS as readonly string[]).includes(value.app)) {
+    client.app = value.app as WsClientApp;
+  }
+  if (typeof value.appVersion === 'string' && APP_VERSION_PATTERN.test(value.appVersion)) {
+    client.appVersion = value.appVersion;
+  }
+  return Object.keys(client).length > 0 ? client : null;
+}
 
 function prune(now: number): void {
   for (const [ticket, entry] of tickets) {
@@ -51,7 +78,11 @@ export function consumeWsTicket(ticket: unknown): WsTicketIdentity | null {
   if (!entry) return null;
   tickets.delete(ticket);
   if (entry.expiresAt <= Date.now()) return null;
-  return { deviceId: entry.deviceId, legacy: entry.legacy };
+  return {
+    deviceId: entry.deviceId,
+    legacy: entry.legacy,
+    ...(entry.client ? { client: entry.client } : {}),
+  };
 }
 
 /**

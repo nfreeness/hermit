@@ -5,6 +5,13 @@ import type { TermClientMsg, TermErrorCode, TermServerMsg } from '@hermit/protoc
 import { TERMINAL_OWNER_GRACE_MS } from '../config.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
 import { terminalCwd } from '../http/paths.js';
+import { createLogger, type Logger } from '../logging/index.js';
+import {
+  ConnectionEventThrottle,
+  connectionLog,
+  recordConnectionEvent,
+  type ConnectionCloseReason,
+} from '../logging/connection-log.js';
 import {
   closeConnection,
   isLiveConnection,
@@ -45,6 +52,7 @@ interface ClientState {
   record: ConnectionRecord;
   owner: TerminalOwner;
   outbound: OutboundQueue;
+  pendingClose?: { reason: ConnectionCloseReason; code?: number; text?: string };
 }
 
 export interface TerminalGatewayStats {
@@ -91,13 +99,19 @@ export class TerminalGateway {
   /** Terminal id -> connections whose queue is above the high-water mark. */
   private terminalPauses = new Map<string, Set<WebSocket>>();
   private counters = { hardDisconnects: 0, pauses: 0, resumes: 0, sendErrors: 0 };
+  private log: Logger;
+  private connectionThrottle: ConnectionEventThrottle;
 
   constructor(
     options: {
       ownerGraceMs?: number;
       outboundLimits?: Partial<OutboundLimits>;
+      log?: Logger;
+      connectionThrottle?: ConnectionEventThrottle;
     } = {},
   ) {
+    this.log = options.log ? options.log.child({}, 'terminal') : createLogger({}, 'terminal');
+    this.connectionThrottle = options.connectionThrottle ?? new ConnectionEventThrottle();
     this.ownerGraceMs = options.ownerGraceMs ?? TERMINAL_OWNER_GRACE_MS;
     this.outboundLimits = { ...defaultOutboundLimits(), ...options.outboundLimits };
     this.wss = new WebSocketServer({ noServer: true, maxPayload: WS_MAX_PAYLOAD_BYTES });
@@ -142,7 +156,7 @@ export class TerminalGateway {
     let closed = 0;
     for (const [ws, state] of [...this.clients]) {
       if (state.record.deviceId !== deviceId) continue;
-      this.dropClient(ws);
+      this.dropClient(ws, 'revoked', { code, text: reason });
       closed += 1;
       try {
         ws.close(code, reason);
@@ -221,7 +235,7 @@ export class TerminalGateway {
     for (const { timer } of this.viewTimers.values()) clearTimeout(timer);
     this.viewTimers.clear();
     const clients = [...this.clients.keys()];
-    for (const client of clients) this.dropClient(client);
+    for (const client of clients) this.dropClient(client, 'shutdown', { code: 1001, text: 'server shutdown' });
     for (const client of clients) {
       try {
         client.close(1001, 'server shutdown');
@@ -324,13 +338,23 @@ export class TerminalGateway {
   }
 
   private onConnection(ws: WebSocket, req: IncomingMessage): void {
+    const identity = identityOf(req);
     const record = openConnection({
       kind: 'terminal',
-      deviceId: identityOf(req)?.deviceId ?? null,
+      deviceId: identity?.deviceId ?? null,
+      client: identity?.client ?? null,
       address: clientAddress(req) ?? null,
       local: isLocalRequest(req),
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-      close: () => ws.close(1013, 'too many connections'),
+      close: () => {
+        const state = this.clients.get(ws);
+        if (state) state.pendingClose = { reason: 'evicted', code: 1013, text: 'too many connections' };
+        try {
+          ws.close(1013, 'too many connections');
+        } catch {
+          /* ignore */
+        }
+      },
     });
     const owner = this.viewOf(req, record);
     const outbound = new OutboundQueue(
@@ -344,7 +368,14 @@ export class TerminalGateway {
           }
         },
         closeSlow: () => {
-          this.dropClient(ws);
+          const state = this.clients.get(ws);
+          if (state) state.pendingClose = { reason: 'slow_frames', code: 1013, text: 'terminal slow consumer' };
+          try {
+            connectionLog(this.log, record).warn('ws_slow_close', { reason: 'frames' });
+          } catch {
+            /* logging must never fail a request */
+          }
+          this.dropClient(ws, 'slow_frames', { code: 1013, text: 'terminal slow consumer' });
           try {
             ws.close(1013, 'terminal slow consumer');
           } catch {
@@ -361,15 +392,20 @@ export class TerminalGateway {
         },
         onSendError: () => {
           this.counters.sendErrors += 1;
-          this.dropClient(ws);
+          this.dropClient(ws, 'error');
         },
       },
     );
     this.clients.set(ws, { lastSeen: Date.now(), record, owner, outbound });
     this.attached.set(ws, new Set());
+    recordConnectionEvent(this.log, this.connectionThrottle, record, 'connected');
     // A refresh reconnects with the same view id; its shells must survive.
     this.cancelViewTermination(owner);
-    this.send(ws, { type: 'hello', terminals: this.manager.listForView(owner) });
+    this.send(ws, {
+      type: 'hello',
+      terminals: this.manager.listForView(owner),
+      connectionId: record.id,
+    });
 
     ws.on('message', (raw) => {
       const state = this.clients.get(ws);
@@ -388,17 +424,39 @@ export class TerminalGateway {
         touchConnection(state.record);
       }
     });
-    ws.on('close', () => this.dropClient(ws));
-    ws.on('error', () => this.dropClient(ws));
+    ws.on('close', (code, reason) => {
+      const state = this.clients.get(ws);
+      const pending = state?.pendingClose;
+      this.dropClient(
+        ws,
+        pending?.reason ?? 'client',
+        pending ?? { code: code === 1005 ? undefined : code, text: reason.toString() || undefined },
+      );
+    });
+    ws.on('error', () => {
+      const state = this.clients.get(ws);
+      const pending = state?.pendingClose;
+      this.dropClient(ws, pending?.reason ?? 'error', pending);
+    });
   }
 
-  private dropClient(ws: WebSocket): void {
+  private dropClient(
+    ws: WebSocket,
+    reason: ConnectionCloseReason = 'client',
+    close: { code?: number; text?: string } = {},
+  ): void {
     const state = this.clients.get(ws);
     // close and error can both fire; only the first one owns the teardown.
     if (!state) return;
     state.outbound.close();
     this.attached.delete(ws);
     this.clients.delete(ws);
+    recordConnectionEvent(this.log, this.connectionThrottle, state.record, 'closed', {
+      reason,
+      durationMs: Math.max(0, Date.now() - state.record.connectedAt),
+      ...(close.code !== undefined ? { closeCode: close.code } : {}),
+      ...(close.text ? { closeReason: close.text } : {}),
+    });
     closeConnection(state.record);
     // The last socket of a window gets a short reconnect budget. Another
     // socket of the same window (a duplicated tab) keeps the shells alive.
@@ -411,7 +469,7 @@ export class TerminalGateway {
     const now = Date.now();
     for (const [client, state] of this.clients) {
       if (now - state.lastSeen > CLIENT_TIMEOUT_MS) {
-        this.dropClient(client);
+        this.dropClient(client, 'timeout');
         try {
           client.terminate();
         } catch {

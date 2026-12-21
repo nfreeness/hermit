@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TermClientMsg, TermServerMsg } from '@hermit/protocol';
-import { createWsTicket, getToken, setToken, UnauthorizedError } from '../../api';
+import { clientDescriptor, createWsTicket, getToken, setToken, UnauthorizedError } from '../../api';
 import { getViewId } from '../../state/viewId';
 import { CLOSE_DEVICE_REVOKED, CLOSE_TOKEN_ROTATED, reportPageVisibility, tokenAccepted } from '../../ws';
 
@@ -35,6 +35,16 @@ let pingTimer: number | null = null;
 let retryTimer: number | undefined;
 let retry = 0;
 let openedOnce = false;
+/** The terminal socket id the server announced in `hello`; absent on older servers. */
+let terminalConnectionId: string | null = null;
+
+/**
+ * @public The terminal socket id announced in `hello`, for client-side
+ * diagnostics correlation.
+ */
+export function getTerminalConnectionId(): string | null {
+  return terminalConnectionId;
+}
 
 function setStatus(next: TerminalSocketStatus): void {
   if (status === next) return;
@@ -95,7 +105,7 @@ async function connect(): Promise<void> {
   setStatus(openedOnce ? 'reconnecting' : 'connecting');
   let ticket: string;
   try {
-    ticket = await createWsTicket();
+    ticket = await createWsTicket(undefined, clientDescriptor());
   } catch (error) {
     if (halted) return;
     if (error instanceof UnauthorizedError) {
@@ -193,6 +203,9 @@ async function connect(): Promise<void> {
       return;
     }
     if (message.type === 'pong') return;
+    if (message.type === 'hello' && typeof message.connectionId === 'string') {
+      terminalConnectionId = message.connectionId;
+    }
     dispatch(message);
   };
 }

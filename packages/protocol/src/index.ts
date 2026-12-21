@@ -2210,6 +2210,22 @@ export interface InterruptedRun {
   reason: 'server_restart';
 }
 
+/** Which kind of client window opened a socket; diagnostics only. */
+export const WS_CLIENT_APPS = ['desktop', 'web', 'ios', 'android'] as const;
+export type WsClientApp = (typeof WS_CLIENT_APPS)[number];
+
+/**
+ * Optional description of the client window that minted a WebSocket ticket.
+ * `clientId` is the same per-tab id already sent as `X-Hermit-Client`; the
+ * fields are diagnostic only and never take part in authorization.
+ */
+export interface WsClientDescriptor {
+  /** `[A-Za-z0-9_-]{1,64}`; invalid values are dropped by the server. */
+  clientId?: string;
+  app?: WsClientApp;
+  appVersion?: string;
+}
+
 /* ------------------------------- ws messages ----------------------------- */
 
 export type ClientMsg =
@@ -2438,6 +2454,8 @@ export type ServerMsg =
       timeZone?: string;
       /** Protocol capabilities the server supports (new clients negotiate resync). */
       capabilities?: ServerCapability[];
+      /** Per-connection id for log correlation; absent from older servers. */
+      connectionId?: string;
     }
   | RunResyncStartMsg
   | RunResyncChunkMsg
@@ -3245,7 +3263,7 @@ export type TermErrorCode =
 
 export type TermServerMsg =
   /** Terminals owned by this window; another window's list never appears. */
-  | { type: 'hello'; terminals: TerminalInfo[] }
+  | { type: 'hello'; terminals: TerminalInfo[]; connectionId?: string }
   /** Only sent to the owning window. */
   | { type: 'terminal_created'; terminal: TerminalInfo }
   | { type: 'terminal_attached'; terminal: TerminalInfo; data: string }

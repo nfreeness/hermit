@@ -36,6 +36,36 @@ test('runId filters on the binding the run wrote', () => {
   assert.ok(entries.every((entry) => entry.bindings.runId === 'run-a'));
 });
 
+test('id filters on connection, client, device, run and session bindings', () => {
+  const file = path.join(root, 'id.jsonl');
+  const log = new Logger({ file });
+  log.child({ connectionId: 'conn-1', clientId: 'tab-1' }).info('ws_connected');
+  log.child({ deviceId: 'dev-1' }).info('ws_action');
+  log.child({ sessionId: 'session-1', runId: 'run-1' }).warn('ws_rejected');
+
+  assert.deepEqual(
+    readLogs({ file, id: 'conn-1' }).map((entry) => entry.msg),
+    ['ws_connected'],
+  );
+  assert.deepEqual(
+    readLogs({ file, id: 'tab-1' }).map((entry) => entry.msg),
+    ['ws_connected'],
+  );
+  assert.deepEqual(
+    readLogs({ file, id: 'dev-1' }).map((entry) => entry.msg),
+    ['ws_action'],
+  );
+  assert.deepEqual(
+    readLogs({ file, id: 'run-1' }).map((entry) => entry.msg),
+    ['ws_rejected'],
+  );
+  assert.deepEqual(
+    readLogs({ file, id: 'session-1' }).map((entry) => entry.msg),
+    ['ws_rejected'],
+  );
+  assert.deepEqual(readLogs({ file, id: 'nobody' }), []);
+});
+
 test('level is a minimum severity, not an exact match', () => {
   const file = path.join(root, 'level.jsonl');
   const log = new Logger({ file, level: 'debug' });

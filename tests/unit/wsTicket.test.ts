@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { TicketGate, WS_TICKET_STALE_MS, WS_TICKET_TIMEOUT_MS } from '../../web/src/wsTicket.ts';
-import { createWsTicket } from '../../web/src/api.ts';
+import { clientDescriptor, clientId, createWsTicket } from '../../web/src/api.ts';
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -116,6 +116,58 @@ test('createWsTicket passes the abort signal to fetch and rejects when aborted',
     await assert.rejects(pending, /aborted/);
   } finally {
     globalThis.fetch = originalFetch;
+    (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});
+
+test('createWsTicket sends the client descriptor in the ticket body', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  (globalThis as { window?: unknown }).window = {};
+  let seenBody: string | null | undefined;
+  let seenContentType: string | null = null;
+  try {
+    globalThis.fetch = ((_input: RequestInfo | URL, init?: RequestInit) => {
+      seenBody = init?.body as string | null | undefined;
+      seenContentType = new Headers(init?.headers).get('content-type');
+      return Promise.resolve(new Response(JSON.stringify({ ticket: 'ticket-1' }), { status: 200 }));
+    }) as typeof fetch;
+    const descriptor = clientDescriptor();
+    const ticket = await createWsTicket(undefined, descriptor);
+    assert.equal(ticket, 'ticket-1');
+    assert.equal(seenContentType, 'application/json');
+    assert.deepEqual(JSON.parse(seenBody ?? 'null'), { client: descriptor });
+  } finally {
+    globalThis.fetch = originalFetch;
+    (globalThis as { window?: unknown }).window = originalWindow;
+  }
+});
+
+test('clientDescriptor reuses the per-tab clientId and identifies each shell', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  try {
+    assert.match(clientId, /^[A-Za-z0-9_-]{1,64}$/);
+    (globalThis as { window?: unknown }).window = {};
+    assert.deepEqual(clientDescriptor(), { clientId, app: 'web' });
+    assert.equal('appVersion' in clientDescriptor(), false);
+
+    (globalThis as { window?: unknown }).window = { hermitDesktop: { appVersion: '1.2.3' } };
+    assert.deepEqual(clientDescriptor(), { clientId, app: 'desktop', appVersion: '1.2.3' });
+
+    // An older desktop shell has no appVersion field; the descriptor omits it.
+    (globalThis as { window?: unknown }).window = { hermitDesktop: {} };
+    assert.deepEqual(clientDescriptor(), { clientId, app: 'desktop' });
+
+    (globalThis as { window?: unknown }).window = {
+      hermitMobile: { platform: 'ios', appVersion: '2.0.0' },
+    };
+    assert.deepEqual(clientDescriptor(), { clientId, app: 'ios', appVersion: '2.0.0' });
+
+    (globalThis as { window?: unknown }).window = {
+      hermitMobile: { platform: 'android', appVersion: '' },
+    };
+    assert.deepEqual(clientDescriptor(), { clientId, app: 'android' });
+  } finally {
     (globalThis as { window?: unknown }).window = originalWindow;
   }
 });

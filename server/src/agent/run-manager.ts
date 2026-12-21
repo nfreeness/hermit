@@ -27,7 +27,8 @@ import { getCapabilities, setCapabilities } from './capabilities.js';
 import type { PermissionModeAvailability } from '../claude/settings.js';
 import { QUEUE_FILE, isPermissionMode, readJson, writeJsonAtomic } from '../config.js';
 import { CodedError } from '../coded-error.js';
-import { createLogger } from '../logging/index.js';
+import { createLogger, type Logger } from '../logging/index.js';
+import type { ConnectionOrigin } from '../logging/connection-log.js';
 import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
@@ -117,6 +118,8 @@ interface QueuedPromptMessage extends QueuedMessage {
    * new run's frames even when the release happens later.
    */
   newRunId?: string;
+  /** The connection that submitted the item, carried into its eventual run. */
+  origin?: ConnectionOrigin;
 }
 
 interface StartRunInput {
@@ -164,6 +167,8 @@ interface StartRunInput {
   editFromAt?: string;
   /** The key that started this run; revocation aborts every run it owns. */
   deviceId?: string | null;
+  /** The connection that asked for this run; diagnostics only. */
+  origin?: ConnectionOrigin;
 }
 
 export type RunControlGuard =
@@ -342,6 +347,8 @@ interface InterjectInput {
   newRunId?: string;
   /** The key that sent it; a queued message keeps this until it runs. */
   deviceId?: string | null;
+  /** The connection that asked for it; carried into the eventual run's log. */
+  origin?: ConnectionOrigin;
 }
 
 interface PendingGoalState {
@@ -396,6 +403,8 @@ interface RunEntry {
   startedAt: string;
   /** The key that started it, including queued messages it later released. */
   deviceId: string | null;
+  /** The connection that asked for it; diagnostics only. */
+  origin?: ConnectionOrigin;
   /** The turn the run is on now; a "send now" message moves it forward. */
   turnUuid: string;
   /**
@@ -591,6 +600,7 @@ export class RunManager {
   private goalGenerations = new Map<string, number>();
   /** The effort each conversation last ran under, for queued release. */
   private sessionEfforts = new Map<string, string | null>();
+  private baseLog: Logger;
 
   constructor(
     callbacks: RunManagerCallbacks,
@@ -604,8 +614,9 @@ export class RunManager {
      * the runtime's `InputProfile`.
      */
     private lower: (request: LowerInputRequest) => LoweredInput = lowerComposerInput,
-    options: { spool?: RunSpoolOptions } = {},
+    options: { spool?: RunSpoolOptions; log?: Logger } = {},
   ) {
+    this.baseLog = options.log ? options.log.child({}, 'run') : createLogger({}, 'run');
     this.callbacks = callbacks;
     this.spool = new RunSpoolManager({
       ...options.spool,
@@ -649,15 +660,12 @@ export class RunManager {
    * (`?runId=`) can reconstruct the story without joining anything.
    */
   private runLog(entry: RunEntry) {
-    return createLogger(
-      {
-        runId: entry.runId,
-        ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
-        backend: entry.backend,
-        turnId: entry.turnUuid,
-      },
-      'run',
-    );
+    return this.baseLog.child({
+      runId: entry.runId,
+      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+      backend: entry.backend,
+      turnId: entry.turnUuid,
+    });
   }
 
   private queueKey(sessionId: string | null, runId?: string | null): string | null {
@@ -691,15 +699,15 @@ export class RunManager {
       queues.push({
         sessionId: entry.sessionId,
         ...(entry.sessionId ? {} : entry.runId ? { runId: entry.runId } : {}),
-        // The connection-owned reservation does not survive a restart.
-        items: entry.items.map(({ newRunId: _newRunId, ...item }) => item),
+        // The connection-owned reservation and origin do not survive a restart.
+        items: entry.items.map(({ newRunId: _newRunId, origin: _origin, ...item }) => item),
         paused: entry.paused,
       });
     }
     try {
       writeJsonAtomic(QUEUE_FILE, { queues } satisfies QueueFile);
     } catch (error) {
-      createLogger({}, 'run').warn('queue_persist_failed', {
+      this.baseLog.warn('queue_persist_failed', {
         error: error instanceof Error ? error.message : String(error),
       });
     }
@@ -743,8 +751,15 @@ export class RunManager {
       sessionId,
       ...(sessionId ? {} : runId ? { runId } : {}),
       items: entry.items.map(
-        ({ deviceId: _deviceId, prompt: _prompt, parts: _parts, backend: _backend, newRunId: _newRunId, ...item }) =>
-          item,
+        ({
+          deviceId: _deviceId,
+          prompt: _prompt,
+          parts: _parts,
+          backend: _backend,
+          newRunId: _newRunId,
+          origin: _origin,
+          ...item
+        }) => item,
       ),
       paused: entry.paused,
     };
@@ -1011,6 +1026,8 @@ export class RunManager {
     deviceId?: string | null;
     /** Prompt fixed when the item was queued; never re-resolved on release. */
     promptBinding?: SessionPromptBinding;
+    /** The connection that asked for this run; diagnostics only. */
+    origin?: ConnectionOrigin;
   }): { ok: true; runId: string } | { ok: false; error: string; code?: ServerErrorCode } {
     const images: ImageRef[] = [];
     for (const id of input.imageIds) {
@@ -1034,6 +1051,7 @@ export class RunManager {
       ...(input.sessionPreferredEffort !== undefined ? { sessionPreferredEffort: input.sessionPreferredEffort } : {}),
       ...(input.promptBinding ? { promptBinding: input.promptBinding } : {}),
       deviceId: input.deviceId ?? null,
+      ...(input.origin ? { origin: input.origin } : {}),
     });
     if (!result.ok) return result;
     return { ok: true, runId };
@@ -1189,6 +1207,7 @@ export class RunManager {
           turnUuid: itemId,
           ...(inheritedPrompt ? { promptBinding: inheritedPrompt } : {}),
           deviceId: input.deviceId ?? null,
+          ...(input.origin ? { origin: input.origin } : {}),
         });
         return started.ok ? { ok: true, runId: started.runId } : started;
       }
@@ -1213,6 +1232,7 @@ export class RunManager {
       ...(input.newRunId ? { newRunId: input.newRunId } : {}),
       createdAt: new Date().toISOString(),
       deviceId: input.deviceId ?? null,
+      ...(input.origin ? { origin: input.origin } : {}),
     };
     queue.items.push(item);
     this.broadcastQueue(queue);
@@ -1951,6 +1971,7 @@ export class RunManager {
       ...(item.model ? { model: item.model } : {}),
       ...(item.prompt ? { promptBinding: item.prompt } : {}),
       deviceId: item.deviceId ?? null,
+      ...(item.origin ? { origin: item.origin } : {}),
     });
     if (!result.ok) {
       queue.items.unshift(item);
@@ -2146,6 +2167,7 @@ export class RunManager {
         ...(item.model ? { model: item.model } : {}),
         ...(item.prompt ? { promptBinding: item.prompt } : {}),
         deviceId: item.deviceId ?? null,
+        ...(item.origin ? { origin: item.origin } : {}),
       });
       if (!started.ok) {
         queue.items.unshift(item);
@@ -2340,7 +2362,7 @@ export class RunManager {
    */
   async abortAllAndWait(graceMs = 5000): Promise<void> {
     const active = this.openRunCount();
-    if (active > 0) createLogger({}, 'run').warn('abort_all', { reason: 'shutdown', active });
+    if (active > 0) this.baseLog.warn('abort_all', { reason: 'shutdown', active });
     for (const entry of this.runs.values()) {
       this.closeLiveRun(entry);
       try {
@@ -2506,6 +2528,7 @@ export class RunManager {
       cwd: input.cwd,
       startedAt: new Date(now).toISOString(),
       deviceId: input.deviceId ?? null,
+      ...(input.origin ? { origin: input.origin } : {}),
       turnUuid: input.turnUuid ?? randomUUID(),
       clock: startTurnClock(now),
       status: 'running',
@@ -2576,13 +2599,15 @@ export class RunManager {
     // The turn id the harness will stamp on this prompt's user message.
     const turnUuid = entry.turnUuid;
 
-    this.runLog(entry).info('run_created', {
+    const createdLog = entry.origin ? this.runLog(entry).child({ ...entry.origin }) : this.runLog(entry);
+    createdLog.info('run_created', {
       cwd: input.cwd,
       permissionMode: launchMode,
       planBaseMode: launchBase,
       model: input.model,
       resume: Boolean(input.sessionId) && !freshSession,
       deviceId: input.deviceId ?? null,
+      ...(entry.origin ? { origin: entry.origin } : {}),
     });
 
     const handle = this.startRun({
@@ -3718,7 +3743,10 @@ export class RunManager {
    * `hard` closes the process instead, which also takes the tasks down; it is
    * what shutdown, session deletion and "stop then run a command" need.
    */
-  abort(runId: string, options: { hard?: boolean; pauseQueue?: boolean; reason?: string } = {}): boolean {
+  abort(
+    runId: string,
+    options: { hard?: boolean; pauseQueue?: boolean; reason?: string; actor?: ConnectionOrigin } = {},
+  ): boolean {
     const entry = this.runs.get(runId);
     if (!entry) return false;
     // Stop/cancel releases the live copy immediately; late events from the
@@ -3726,11 +3754,13 @@ export class RunManager {
     this.closeLiveRun(entry);
     // Diagnostics only: which path stopped a run, and whether it had already
     // settled. A silent turn end (no error, no answer) needs this line.
-    this.runLog(entry).warn('run_abort', {
+    const abortLog = options.actor ? this.runLog(entry).child({ ...options.actor }) : this.runLog(entry);
+    abortLog.warn('run_abort', {
       hard: options.hard === true,
       reason: options.reason ?? 'unspecified',
       status: entry.status,
       ended: Boolean(entry.endedAt),
+      ...(options.actor ? { actor: options.actor } : {}),
     });
     // Revocation passes `pauseQueue: false`: stopping one key's run must not
     // stall messages another device already queued for the same session.
@@ -3764,7 +3794,7 @@ export class RunManager {
       try {
         if (this.abort(entry.runId, { hard: true, pauseQueue: false, reason: 'device-revoke' })) aborted += 1;
       } catch (error) {
-        createLogger({ runId: entry.runId }, 'run').error('device_abort_failed', { error });
+        this.baseLog.child({ runId: entry.runId }).error('device_abort_failed', { error });
       }
     }
     return aborted;
@@ -4234,7 +4264,7 @@ export class RunManager {
       this.persistQueues();
     }
     const active = this.openRunCount();
-    if (active > 0) createLogger({}, 'run').warn('abort_all', { reason: 'shutdown_sync', active });
+    if (active > 0) this.baseLog.warn('abort_all', { reason: 'shutdown_sync', active });
     for (const entry of this.runs.values()) {
       if (entry.sessionId) this.bumpGoalGeneration(entry.sessionId);
       if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);

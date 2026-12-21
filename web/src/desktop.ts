@@ -145,6 +145,8 @@ interface DesktopWhatsNewBridge {
 interface HermitDesktopBridge {
   /** `process.platform`: 'darwin' | 'win32' | 'linux'. */
   platform: string;
+  /** Optional: the app version, used only to describe the socket in server logs. */
+  appVersion?: string;
   /** False for secondary windows: automatic dialogs stay in the main one. */
   isPrimaryWindow: boolean;
   notify(payload: DesktopNotification): Promise<DesktopNotifyResult>;

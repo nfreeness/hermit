@@ -258,6 +258,23 @@ test('a LAN peer is refused before the token is even considered', () => {
   assert.equal(checkUpgrade(request({ remote: '192.168.3.20' })).status, 403);
 });
 
+test('checkUpgrade carries the ticket client descriptor into the handshake identity', () => {
+  const added = addDevice('ticket client device');
+  assert.ok(added);
+  const client = { clientId: '0123456789abcdef01', app: 'desktop' as const, appVersion: '1.2.3' };
+  const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false, client });
+  const decision = checkUpgrade(upgradeRequest(ticket));
+  assert.equal(decision.status, 200);
+  if (!decision.ok) return;
+  assert.deepEqual(decision.identity, { deviceId: added.device.id, legacy: false, client });
+
+  // A legacy ticket without a descriptor keeps the old shape.
+  const legacy = checkUpgrade(upgradeRequest(issueWsTicket({ deviceId: 'legacy', legacy: true })));
+  assert.equal(legacy.status, 200);
+  if (!legacy.ok) return;
+  assert.deepEqual(legacy.identity, { deviceId: 'legacy', legacy: true });
+});
+
 test('a ticket for a device that was revoked in the meantime no longer upgrades', () => {
   const added = addDevice('revoked ticket device');
   assert.ok(added);

@@ -21,6 +21,7 @@ process.env.HERMIT_STATE_DIR = stateDir;
 process.env.CLAUDE_CONFIG_DIR = path.join(stateDir, 'claude');
 
 const { Hub } = await import('./hub.js');
+const { Logger } = await import('../logging/logger.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const promptStore = new PromptStore();
 const { openConnection } = await import('../state/connections.js');
@@ -67,6 +68,7 @@ function harness(
     sessionBackend?: string | null | (() => string | null);
     ensureSessionMeta?: (id: string) => Promise<void>;
     interactivePool?: unknown;
+    log?: InstanceType<typeof Logger>;
   } = {},
 ) {
   const started: Record<string, unknown>[] = [];
@@ -103,6 +105,7 @@ function harness(
     promptStore,
     undefined,
     options.interactivePool as never,
+    { ...(options.log ? { log: options.log } : {}) },
   );
   const { ws, sent } = fakeSocket();
   const record = openConnection({
@@ -210,29 +213,37 @@ test('a mode the session backend does not offer is refused', async () => {
 });
 
 test('a run for an id nothing owns still reports the session missing', async () => {
-  const warnings: string[] = [];
-  const original = console.warn;
-  console.warn = (message: unknown) => warnings.push(String(message));
-  try {
-    const { sent, started, deliver } = harness();
-    await deliver({
-      type: 'run',
-      runId: 'run-ghost',
-      sessionId: 'ghost',
-      cwd: projectDir,
-      text: 'hi',
-      permissionMode: 'default',
-    });
-    assert.equal(started.length, 0);
-    const error = sent.find((message) => message.type === 'error');
-    assert.equal(error?.code, 'session_missing');
-    assert.equal(error?.runId, 'run-ghost');
-    // The rejected message never reaches the transcript; the log line is the
-    // only record of which id was addressed.
-    assert.ok(warnings.some((line) => line.includes('kind=run') && line.includes('ghost')));
-  } finally {
-    console.warn = original;
-  }
+  const logFile = path.join(stateDir, 'hub-missing-session.jsonl');
+  const log = new Logger({ file: logFile, scope: 'ws', console: false, level: 'debug' });
+  const { sent, started, deliver } = harness({ log });
+  await deliver({
+    type: 'run',
+    runId: 'run-ghost',
+    sessionId: 'ghost',
+    cwd: projectDir,
+    text: 'hi',
+    permissionMode: 'default',
+  });
+  assert.equal(started.length, 0);
+  const error = sent.find((message) => message.type === 'error');
+  assert.equal(error?.code, 'session_missing');
+  assert.equal(error?.runId, 'run-ghost');
+  // The rejected message never reaches the transcript; the structured log
+  // line is the only record of which id was addressed.
+  const lines = fs
+    .readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map(
+      (line) => JSON.parse(line) as { msg: string; bindings: Record<string, unknown>; data?: Record<string, unknown> },
+    );
+  const rejected = lines.filter((line) => line.msg === 'ws_rejected');
+  assert.equal(rejected.length, 1);
+  assert.equal(rejected[0]?.data?.action, 'run');
+  assert.equal(rejected[0]?.data?.code, 'session_missing');
+  assert.equal(rejected[0]?.bindings.sessionId, 'ghost');
+  assert.equal(rejected[0]?.bindings.runId, 'run-ghost');
+  assert.equal(rejected[0]?.bindings.deviceId, 'dev-test');
 });
 
 test('an interject is steered into the live run, not rejected as missing', async () => {

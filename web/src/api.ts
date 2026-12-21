@@ -52,8 +52,9 @@ import type {
   SystemPromptsResponse,
   TaskOutput,
   TurnFileDiff,
+  WsClientDescriptor,
 } from '@hermit/protocol';
-import { clearTokenFromNative, saveTokenToNative } from './mobile';
+import { clearTokenFromNative, getMobileBridge, saveTokenToNative } from './mobile';
 import { t } from '@lingui/core/macro';
 import { errorText } from './i18n/server-errors';
 
@@ -952,7 +953,37 @@ export function imageUrl(image: ImageRef): string {
  * Trade the stored key for a one-shot ticket the WebSocket handshake can
  * carry. The long-lived key never appears in a socket URL.
  */
-export async function createWsTicket(signal?: AbortSignal): Promise<string> {
-  const result = await request<{ ticket: string }>('/api/ws-ticket', { method: 'POST', signal });
+export async function createWsTicket(signal?: AbortSignal, client?: WsClientDescriptor): Promise<string> {
+  const result = await request<{ ticket: string }>('/api/ws-ticket', {
+    method: 'POST',
+    signal,
+    ...(client ? { body: JSON.stringify({ client }) } : {}),
+  });
   return result.ticket;
+}
+
+/**
+ * Which window opened a socket, for server diagnostics only. The `clientId`
+ * is the same per-tab value HTTP requests already carry; the app and version
+ * identify the shell (native mobile or desktop), falling back to a browser.
+ */
+export function clientDescriptor(): WsClientDescriptor {
+  const mobile = getMobileBridge();
+  if (mobile) {
+    const appVersion = typeof mobile.appVersion === 'string' && mobile.appVersion ? mobile.appVersion : undefined;
+    return {
+      clientId,
+      app: mobile.platform === 'ios' ? 'ios' : 'android',
+      ...(appVersion ? { appVersion } : {}),
+    };
+  }
+  const desktop =
+    typeof window !== 'undefined'
+      ? (window as unknown as { hermitDesktop?: { appVersion?: unknown } }).hermitDesktop
+      : undefined;
+  if (desktop) {
+    const appVersion = typeof desktop.appVersion === 'string' && desktop.appVersion ? desktop.appVersion : undefined;
+    return { clientId, app: 'desktop', ...(appVersion ? { appVersion } : {}) };
+  }
+  return { clientId, app: 'web' };
 }

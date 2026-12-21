@@ -86,6 +86,12 @@ mkdirSync(path.dirname(SERVER_LOG_FILE), { recursive: true });
 appendFileSync(
   SERVER_LOG_FILE,
   [
+    `${JSON.stringify({
+      ts: '2026-01-01T00:00:00.000Z',
+      level: 'info',
+      msg: 'ws_connected',
+      bindings: { connectionId: 'conn-1', clientId: 'tab-1' },
+    })}\n`,
     entry('2026-01-01T00:00:01.000Z', 'info', 'run_created', 'run-a'),
     entry('2026-01-01T00:00:02.000Z', 'warn', 'run_error', 'run-a'),
     entry('2026-01-01T00:00:03.000Z', 'info', 'turn_end', 'run-b'),
@@ -119,7 +125,7 @@ test('limit is capped server-side', async () => {
   const response = await get('?limit=999999');
   const body = (await response.json()) as { limit: number; entries: unknown[] };
   assert.equal(body.limit, 1000);
-  assert.equal(body.entries.length, 4);
+  assert.equal(body.entries.length, 5);
 });
 
 test('runId filters to the run that wrote the line', async () => {
@@ -130,6 +136,25 @@ test('runId filters to the run that wrote the line', async () => {
     ['run_error', 'run_created'],
   );
   assert.ok(body.entries.every((line) => line.bindings.runId === 'run-a'));
+});
+
+test('id filters on connection, client and run bindings', async () => {
+  for (const id of ['conn-1', 'tab-1']) {
+    const response = await get(`?id=${id}`);
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { entries: { msg: string }[] };
+    assert.deepEqual(
+      body.entries.map((line) => line.msg),
+      ['ws_connected'],
+      `id=${id}`,
+    );
+  }
+  const byRun = await get('?id=run-a');
+  const body = (await byRun.json()) as { entries: { msg: string }[] };
+  assert.deepEqual(
+    body.entries.map((line) => line.msg),
+    ['run_error', 'run_created'],
+  );
 });
 
 test('level is a minimum severity', async () => {

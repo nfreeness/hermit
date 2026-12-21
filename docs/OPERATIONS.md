@@ -237,8 +237,9 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 {"ts":"2026-01-01T00:00:00.000Z","level":"info","msg":"turn_end","bindings":{"runId":"…","sessionId":"…","backend":"codex","turnId":"…"},"data":{"status":"completed","durationMs":1234}}
 ```
 
-`bindings` 是写日志的上下文（`runId`、`sessionId`、`backend`、`turnId`，HTTP 失败行还有 `requestId`），所以一次运行的全过程可以直接按 `runId` 串起来。每条服务端日志还带 `module`（`server`/`ws`/`http`/`run`/`terminal`/`state`/`costs`/`read-model`/`client`）和每次启动随机生成的 `bootId`，并行实例的日志可据此区分。令牌、`Authorization`、附件签名（URL 里的 `sig=`）和其他常见凭据在落盘前会被替换为 `[redacted]`。
+`bindings` 是写日志的上下文（`runId`、`sessionId`、`backend`、`turnId`，HTTP 失败行还有 `requestId`，WS 连接行还有 `connectionId`/`deviceId`/`clientId`/`app`/`appVersion`），所以一次运行或一次连接的全过程可以直接按这些字段串起来。每条服务端日志还带 `module`（`server`/`ws`/`http`/`run`/`terminal`/`state`/`costs`/`read-model`/`client`）和每次启动随机生成的 `bootId`，并行实例的日志可据此区分。令牌、`Authorization`、附件签名（URL 里的 `sig=`）和其他常见凭据在落盘前会被替换为 `[redacted]`。
 
+- **什么时候值得记**：排障时需要知道、但光看代码或数据看不出来的决策才记——状态变化、触发者（用户/设备/窗口/连接/调度）、失败或拒绝原因、外部输入、生命周期、后台调度与权限判定；例如运行与 WS 控制/拒绝、终端连接、用量与费用、远程/配对、任务/调度/提案、扩展、客户端错误与断线。不记消息正文、工具输入输出、流式增量/逐帧、广播帧和凭据；高频路径按下面的节流约定。新增或修改这类行为时同步补日志：服务端用 `server/src/logging` 的 `createLogger` 并按模块 `scope` 写入，客户端走 `logClientEvent` 白名单，桌面壳记生命周期；`logAlways` 仅限生命周期事件。具体事件与字段见本节表格和 [ARCHITECTURE.md](ARCHITECTURE.md)。
 - **级别**：仅 `debug|info|warn|error`，默认 `info`；文件和控制台同时生效。`level` 查询参数按「不低于」解释。基线优先级：`HERMIT_LOG_LEVEL`（非空时完全忽略文件）> `$STATE_DIR/logs/config.json` > 内置默认；两者启动时读一次，改文件需重启。两种来源语法不同：
   - `HERMIT_LOG_LEVEL` 是逗号分隔的指令串：裸级别设默认级别，`模块=级别` 只覆盖该模块，去首尾空白、大小写不敏感；非法模块或级别的单条指令忽略并告警，最多解析 32 条；无合法指令时回退默认；启动写一条 `log_config_invalid`（`source:'env'`，附拒绝的指令原文，每条 ≤200 字符）。
   - `logs/config.json` 是 JSON 对象：`{"version":1,"default":"info","modules":{"ws":"debug"}}`（`version` 须为 `1`，`default` 必填，`modules` 可省略）；任一字段/模块/级别非法时整份回退默认（不是只忽略那一项，文件里其余合法配置也一并失效）并写 `log_config_invalid`（`source:'file'`）。文件缺失时按内置默认处理且不告警（有意不采用「缺失也告警」：避免每个全新部署每次启动都写一条告警）；文件存在但不可读/不是合法 JSON/字段非法时启动不崩，按整份回退处理。
@@ -246,14 +247,28 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 - **生命周期行保底**：`server_started`（`bootId`/`pid`/`port`/`owner`/`buildId`/`stateDir`/`node`）、`server_stopped`（`reason`/`uptimeMs`）、`log_config_invalid`、`log_level_changed` 等生命周期事件绕过模块级别阈值（仍脱敏、仍受大小约束），级别设为 `error` 时也不会丢失。
 - **轮转**：单个文件超过 10 MiB 时轮转，保留当前文件加 `server.jsonl.1`–`.3` 三份；轮转代中修改时间超过 14 天的在首次写入与每次轮转时清理（按大小与年龄双限，不按天分文件）。更旧的行由轮转丢弃。每个进程只写自己的 `STATE_DIR`。
 - **HTTP 日志**：`http_rejected`（带稳定错误码的 4xx，warn）和 `http_error`（5xx，error）只对已鉴权请求绑定 `deviceId` 与校验后的 `X-Hermit-Client`（`clientId`）；未鉴权响应（401/403 等）两者都不绑定。`data.path` 为完整 `/api/...` 路径且不含 query（截断 200）。成功请求与失败请求在 `debug` 下都会多一条 `http_request`（`method`/`path`/`status`/`durationMs`，同样不含 query）。
-- **按 run 查**：诊断接口需要正常令牌，返回最新的行（`level` 默认按全部级别，`limit` 默认 200、上限 1000）：
+- **WebSocket 日志**：`POST /api/ws-ticket` 接受可选 body `{client:{clientId,app,appVersion}}`（字段各自校验，非法字段静默丢弃，全空等同未带；`clientId` 与 HTTP `X-Hermit-Client` 是同一个 per-tab 值，即 `sessionStorage` 的 `hermit.client-id`）。校验后的描述随票据进入连接记录，聊天 `/ws` 与终端 `/ws/term` 的 `hello` 都返回 `connectionId`，供 `GET /api/diagnostics/logs?id=` 回查。连接生命周期按 `(source, kind)` 每 60 秒窗口节流：同源同 kind 最多 1 条 `ws_connected` + 1 条 `ws_closed` + 1 条 `ws_connection_flutter`（两事件合计被抑制恰达 3 条时写一次冻结快照，之后同窗口不再写）；source 对配对设备是 `device:<deviceId>`，对本机旧令牌是 `legacy:<address>[:<clientId>]`；桶数上限 500，超过按最旧写入淘汰。`ws_action`/`ws_rejected` 与 `run_*` 不受此节流影响，始终带完整连接身份。`run_created` 的 `data.origin` 与 `run_abort` 的 `data.actor`（客户端 abort 时）记录发起/操作的连接，并把连接身份写入 bindings。
+
+  | 事件 | 级别 | data |
+  | --- | --- | --- |
+  | `ws_connected` | info | `kind`（`chat`/`terminal`）、`local`、`address`、`userAgent`；bindings 含 `connectionId`、`deviceId`、`clientId?`、`app?`、`appVersion?` |
+  | `ws_closed` | info | `reason`（`client`/`error`/`timeout`/`revoked`/`evicted`/`too_many`/`shutdown`/`slow_bytes`/`slow_frames`）、`durationMs`、`closeCode?`、`closeReason?`、`viewingSessionId?` |
+  | `ws_connection_flutter` | warn | `kind`、`windowMs`、`suppressed:{connected,closed}`、`totalSuppressed`、`lastEvent`、`lastConnectionId`、`lastClientId?`、`lastReason?`、`address?` |
+  | `ws_action` | info | `action` 及该动作的安全字段（id 与 `permissionMode`/`model`/`effort`/`allow`/`kind`/`mode`/`hard` 等枚举；`itemId` 对应线协议 `clientId`）；`sessionId`/`runId`/`requestId` 同时写 bindings |
+  | `ws_rejected` | warn | `action`、`code`、`sessionId?`、`runId?`、`requestId?`、`itemId?`、`detail?`（≤200）；`sessionId`/`runId`/`requestId` 同时写 bindings；`session_missing`/`session_busy` 等拒绝每个请求只写一条 |
+  | `ws_subscription`、`ws_resync`、`ws_resync_error`、`ws_slow_close` | debug、debug、warn、warn | 仅在订阅字段变化（`viewingSessionId`/`visible`/`viewingOnly`/`capabilities`）或 resync 开始/结束/出错、慢连接关闭时写 |
+
+  连接与控制日志不记录消息正文、`text`、`parts`、`images`、`answers`、`annotations` 或终端输入/输出；`ping`/`pong` 不写日志。旧客户端不带 client 描述时连接行省略 `clientId`/`app`/`appVersion`，其余日志照常。
+- **按 run / 连接查**：诊断接口需要正常令牌，返回最新的行（`level` 默认按全部级别，`limit` 默认 200、上限 1000）；`?id=` 可匹配 `connectionId`/`clientId`/`deviceId`/`runId`/`sessionId` 任一 bindings 值：
 
 ```bash
 curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
   'http://localhost:8787/api/diagnostics/logs?runId=<runId>&level=warn&limit=50' | jq '.entries'
+curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
+  'http://localhost:8787/api/diagnostics/logs?id=<connectionId>&limit=100' | jq '.entries'
 ```
 
-返回按新到旧排列。没有页面入口，先用 `curl` / `jq`；日志行同时可以用 `rg 'run=…'` 在 `server.jsonl` 里直接搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
+返回按新到旧排列。没有页面入口，先用 `curl` / `jq`；日志行同时可以用 `rg 'run=…'` / `rg 'connectionId=…'` 在 `server.jsonl` 里直接搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
 
 桌面壳另写一份 `~/.hermit-ai/logs/desktop.log`，一行一个事件，带 `window` 编号；URL 去掉 token。渲染进程崩溃（`renderer-gone`）、无响应（`renderer-unresponsive`）和内存采样（`renderer-memory`）都会带上最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`）；`renderer-memory` 行的 `pid` 是渲染进程 pid（`webContents.getOSProcessId()`），soak 周期性采样行带 `periodic=true`。启动里程碑也写入同一日志：`window-created`（`loadPlan=skeleton|defer|load`、`show`）、`skeleton-loaded`、`window-ready-to-show`、`server-ready`、`window-loaded`（`deferred`、`shown`、`reason`：`server-ready|show|command|settings|retry|recovery`）、`window-load-deferred`（隐藏窗口保持待加载）、`window-load-retry`（`attempts`、`retryMs`），均带 `sinceStartMs`。
 

@@ -6,7 +6,7 @@ import {
   emptyFrameChunkAssembly,
   isFrameChunkMessage,
 } from '@hermit/protocol';
-import { createWsTicket, getToken, refreshDesktopToken, setToken, UnauthorizedError } from './api';
+import { clientDescriptor, createWsTicket, getToken, refreshDesktopToken, setToken, UnauthorizedError } from './api';
 import { isMobileApp, openMobileConnect } from './mobile';
 import { TicketGate } from './wsTicket';
 
@@ -28,6 +28,17 @@ export const CLOSE_TOKEN_ROTATED = 4001;
 export const CLOSE_DEVICE_REVOKED = 4002;
 /** The server dropped a slow outbound queue; retryable, resync on reconnect. */
 export const CLOSE_OUTBOUND_OVERFLOW = 4003;
+
+/** The chat socket id the server announced in `hello`; absent on older servers. */
+let chatConnectionId: string | null = null;
+
+/**
+ * @public The chat connection id announced in `hello`, for client-side
+ * diagnostics correlation.
+ */
+export function getChatConnectionId(): string | null {
+  return chatConnectionId;
+}
 
 /**
  * A rejected WebSocket upgrade is an HTTP 401 the browser hides behind close
@@ -141,7 +152,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       setStatus(openedOnce ? 'reconnecting' : 'connecting');
       let ticket: string;
       try {
-        ticket = await createWsTicket(request.signal);
+        ticket = await createWsTicket(request.signal, clientDescriptor());
       } catch (error) {
         const current = ticketGate.isCurrent(generation);
         ticketGate.settle(generation);
@@ -327,6 +338,9 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
           return;
         }
         if (message.type === 'pong') return;
+        if (message.type === 'hello' && typeof message.connectionId === 'string') {
+          chatConnectionId = message.connectionId;
+        }
         try {
           handlerRef.current(message);
         } catch (error) {

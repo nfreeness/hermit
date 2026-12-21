@@ -20,6 +20,18 @@ function readToken(refresh = false): string {
 
 let token = readToken();
 
+/** The app version, read synchronously once; empty when the shell cannot tell. */
+function readAppVersion(): string {
+  try {
+    const value = ipcRenderer.sendSync('hermit:app-version');
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+const appVersion = readAppVersion();
+
 /**
  * The renderer's only native surface.
  *
@@ -35,6 +47,8 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
   platform: process.platform,
   /** False for secondary windows: automatic dialogs stay in the main window. */
   isPrimaryWindow: process.argv.includes('--hermit-primary'),
+  /** The app version, reported only to describe sockets and logs. */
+  appVersion,
   /** The current key, from main's view of the server's state file. */
   getToken: (): string => token,
   /** Read the state file again; a token rotation replaced the value there. */

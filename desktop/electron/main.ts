@@ -1671,6 +1671,9 @@ function setupTokenBridge(): void {
     bridgedToken = null;
     event.returnValue = readTokenFile();
   });
+  ipcMain.on('hermit:app-version', (event) => {
+    event.returnValue = tokenBridgeSender(event) ? app.getVersion() : '';
+  });
 }
 
 /**

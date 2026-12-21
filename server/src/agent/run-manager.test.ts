@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test, { mock } from 'node:test';
+import type { Logger as LoggerType } from '../logging/logger.js';
 
 /**
  * A queued message is released into a fresh CLI process, so the mode it starts
@@ -22,6 +23,7 @@ process.env.HERMIT_DATA_DIR = stateDir;
 process.env.HERMIT_CONFIG_FILE = path.join(stateDir, 'config.json');
 
 const { resolveReleaseEffort, resolveReleaseMode, RunManager } = await import('./run-manager.js');
+const { Logger } = await import('../logging/logger.js');
 const { readGoalIncremental } = await import('../claude/parser.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
@@ -1485,7 +1487,7 @@ test('prototype-named session and turn ids do not interrupt turn_end', () => {
 
 type StartInput = Parameters<InstanceType<typeof RunManager>['start']>[0];
 
-function boundaryManager(backend: 'claude-code' | 'codex') {
+function boundaryManager(backend: 'claude-code' | 'codex', options: { log?: LoggerType } = {}) {
   const starts: Record<string, unknown>[] = [];
   const broadcasts: Record<string, unknown>[] = [];
   const startRun = ((options: Record<string, unknown>) => {
@@ -1513,6 +1515,8 @@ function boundaryManager(backend: 'claude-code' | 'codex') {
     } as never,
     startRun,
     promptStore,
+    undefined,
+    { ...(options.log ? { log: options.log } : {}) },
   );
   return { manager, starts, broadcasts };
 }
@@ -3336,4 +3340,97 @@ test('shutdown flushes a debounced queue removal', async () => {
     stored.queues.flatMap((entry) => entry.items).some((entry) => entry.id === itemId),
     false,
   );
+});
+
+test('run_created carries the originating connection in bindings and data', () => {
+  const file = path.join(stateDir, 'run-origin.jsonl');
+  const log = new Logger({ file, console: false, scope: 'run' });
+  const { manager } = boundaryManager('claude-code', { log });
+  const origin = {
+    connectionId: 'conn-origin',
+    deviceId: 'dev-origin',
+    clientId: 'tab-origin',
+    app: 'desktop' as const,
+    appVersion: '1.2.3',
+  };
+  const result = manager.start(runInput({ runId: 'run-origin', sessionId: null, text: 'hi', origin }));
+  assert.equal(result.ok, true);
+  const lines = fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .map(
+      (line) => JSON.parse(line) as { msg: string; bindings: Record<string, unknown>; data?: Record<string, unknown> },
+    );
+  const created = lines.find((line) => line.msg === 'run_created');
+  assert.ok(created);
+  assert.deepEqual(created.data?.origin, origin);
+  assert.equal(created.bindings.connectionId, 'conn-origin');
+  assert.equal(created.bindings.clientId, 'tab-origin');
+  assert.equal(created.bindings.app, 'desktop');
+  assert.equal(created.bindings.appVersion, '1.2.3');
+  assert.equal(created.bindings.deviceId, 'dev-origin');
+  assert.equal(created.bindings.runId, 'run-origin');
+  assert.equal(created.bindings.module, 'run');
+});
+
+test('run_abort carries the acting connection in bindings and data', () => {
+  const file = path.join(stateDir, 'run-abort-actor.jsonl');
+  const log = new Logger({ file, console: false, scope: 'run' });
+  const manager = new RunManager(
+    { broadcast: () => {}, onSessionChanged: () => {} } as never,
+    noHarness,
+    promptStore,
+    undefined,
+    { log },
+  );
+  const calls: string[] = [];
+  const entry = {
+    handle: {
+      runId: 'run-actor',
+      sessionId: 'session-actor',
+      abort: () => calls.push('abort'),
+      interrupt: () => calls.push('interrupt'),
+    },
+    runId: 'run-actor',
+    sessionId: 'session-actor',
+    backend: 'claude-code',
+    cwd: stateDir,
+    startedAt: new Date().toISOString(),
+    deviceId: 'dev-actor',
+    turnUuid: 'turn-actor',
+    status: 'running',
+    paused: false,
+    events: [],
+    seq: 0,
+    approvals: new Map(),
+    questions: new Map(),
+    permissions: new Map(),
+  };
+  (manager as unknown as { runs: Map<string, unknown> }).runs.set('run-actor', entry);
+  (manager as unknown as { runBySession: Map<string, string> }).runBySession.set('session-actor', 'run-actor');
+  const actor = {
+    connectionId: 'conn-actor',
+    deviceId: 'dev-actor',
+    clientId: 'tab-actor',
+    app: 'web' as const,
+  };
+  assert.equal(manager.abort('run-actor', { reason: 'client', actor }), true);
+  assert.deepEqual(calls, ['interrupt']);
+  const lines = fs
+    .readFileSync(file, 'utf8')
+    .trim()
+    .split('\n')
+    .map(
+      (line) => JSON.parse(line) as { msg: string; bindings: Record<string, unknown>; data?: Record<string, unknown> },
+    );
+  const abort = lines.find((line) => line.msg === 'run_abort');
+  assert.ok(abort);
+  assert.deepEqual(abort.data?.actor, actor);
+  assert.equal(abort.data?.reason, 'client');
+  assert.equal(abort.bindings.connectionId, 'conn-actor');
+  assert.equal(abort.bindings.clientId, 'tab-actor');
+  assert.equal(abort.bindings.deviceId, 'dev-actor');
+  assert.equal(abort.bindings.runId, 'run-actor');
+  assert.equal(abort.bindings.module, 'run');
 });

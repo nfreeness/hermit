@@ -164,7 +164,7 @@ import {
   mayRevokeDevice,
   tokenFromRequest,
 } from './auth.js';
-import { issueWsTicket } from '../state/ws-tickets.js';
+import { issueWsTicket, sanitizeWsClient } from '../state/ws-tickets.js';
 import { filesRouter } from './files.js';
 import { gitRouter } from './git.js';
 import { claudeSettingsRouter } from './claude-settings-router.js';
@@ -767,8 +767,9 @@ export function apiRouter(deps: ApiDeps): Router {
       return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
     }
     const runId = typeof req.query.runId === 'string' && req.query.runId ? req.query.runId.slice(0, 200) : undefined;
+    const id = typeof req.query.id === 'string' && req.query.id ? req.query.id.slice(0, 200) : undefined;
     const limit = normalizeLogLimit(req.query.limit);
-    const entries = readLogs({ file: SERVER_LOG_FILE, limit, runId, level: rawLevel });
+    const entries = readLogs({ file: SERVER_LOG_FILE, limit, runId, id, level: rawLevel });
     const payload: ServerLogsResponse = { entries, limit };
     res.json(payload);
   });
@@ -1555,8 +1556,10 @@ export function apiRouter(deps: ApiDeps): Router {
       res.status(401).json({ error: 'unauthorized' });
       return;
     }
+    const rawClient = req.body && typeof req.body === 'object' ? (req.body as { client?: unknown }).client : undefined;
+    const client = sanitizeWsClient(rawClient);
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ ticket: issueWsTicket(identity) });
+    res.json({ ticket: issueWsTicket({ ...identity, ...(client ? { client } : {}) }) });
   });
 
   router.get(

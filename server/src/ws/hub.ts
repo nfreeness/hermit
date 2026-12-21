@@ -59,6 +59,14 @@ import {
   type FragmentAdmission,
   type WsOutboundLimits,
 } from './outbound.js';
+import { createLogger, type Logger } from '../logging/index.js';
+import {
+  ConnectionEventThrottle,
+  connectionLog,
+  connectionOrigin,
+  recordConnectionEvent,
+  type ConnectionCloseReason,
+} from '../logging/connection-log.js';
 
 const HEARTBEAT_MS = 25_000;
 /** Background-step summaries are coalesced per session instead of per token. */
@@ -106,12 +114,17 @@ interface ClientState {
   /** Broadcast frames held while a run resync is in flight on this connection. */
   pendingBroadcast?: PendingBroadcast[];
   pendingBytes?: number;
+  /** Server-initiated close reason, read when the socket's close/error fires. */
+  pendingClose?: { reason: ConnectionCloseReason; code?: number; text?: string };
 }
 
 interface ActiveClientResync {
   resyncId: string;
   runId: string;
   sessionId: string | null;
+  startedAt: number;
+  /** Resync frames handed to the outbound queue for this request. */
+  frames: number;
 }
 
 interface PendingBroadcast {
@@ -147,6 +160,8 @@ export class Hub {
   private interrupted: InterruptedRun[];
   private closed = false;
   private readonly outboundLimits: WsOutboundLimits;
+  private readonly log: Logger;
+  private readonly connectionThrottle: ConnectionEventThrottle;
 
   constructor(
     runManager: RunManager,
@@ -156,11 +171,19 @@ export class Hub {
     // managers must agree on whether a side question owns a session.
     private sideQuestions: SideQuestionManager = new SideQuestionManager(),
     private interactivePool?: InteractivePool,
-    options: { outbound?: Partial<WsOutboundLimits>; maxPayload?: number; controls?: RunManagerControlPort } = {},
+    options: {
+      outbound?: Partial<WsOutboundLimits>;
+      maxPayload?: number;
+      controls?: RunManagerControlPort;
+      log?: Logger;
+      connectionThrottle?: ConnectionEventThrottle;
+    } = {},
   ) {
     this.runManager = runManager;
     this.controls = options.controls ?? null;
     this.outboundLimits = { ...DEFAULT_WS_OUTBOUND_LIMITS, ...options.outbound };
+    this.log = options.log ? options.log.child({}, 'ws') : createLogger({}, 'ws');
+    this.connectionThrottle = options.connectionThrottle ?? new ConnectionEventThrottle();
     this.wss = new WebSocketServer({ noServer: true, maxPayload: options.maxPayload ?? WS_MAX_PAYLOAD_BYTES });
     this.interrupted = takeInterruptedRuns().map((run) => ({
       sessionId: run.sessionId,
@@ -255,7 +278,12 @@ export class Hub {
     const supportsResync = state.capabilities?.has('resync') === true;
     const code = supportsResync ? CLOSE_OUTBOUND_OVERFLOW : 1013;
     const text = reason === 'frames' ? 'outbound frame limit' : 'outbound byte limit';
-    this.dropClient(ws);
+    try {
+      connectionLog(this.log, state.record).warn('ws_slow_close', { reason });
+    } catch {
+      /* diagnostics only */
+    }
+    this.dropClient(ws, reason === 'frames' ? 'slow_frames' : 'slow_bytes', { code, text });
     try {
       ws.close(code, text);
     } catch {
@@ -271,10 +299,16 @@ export class Hub {
 
   private cancelClientResyncs(state: ClientState): void {
     const resyncs = state.resyncs;
-    const ids = resyncs && resyncs.size > 0 ? [...resyncs.keys()] : [];
-    resyncs?.clear();
+    if (resyncs && resyncs.size > 0) {
+      const entries = [...resyncs.values()];
+      resyncs.clear();
+      this.clearPendingBroadcast(state);
+      for (const entry of entries) {
+        this.runManager.cancelRunResync(entry.resyncId);
+        this.logResyncFinished(state, entry, 'cancelled');
+      }
+    }
     this.clearPendingBroadcast(state);
-    for (const id of ids) this.runManager.cancelRunResync(id);
   }
 
   private resyncHoldIds(
@@ -345,9 +379,30 @@ export class Hub {
     }
   }
 
-  private finishResync(ws: WebSocket, state: ClientState, resyncId: string): void {
-    if (!state.resyncs?.delete(resyncId)) return;
+  private finishResync(ws: WebSocket, state: ClientState, resyncId: string, outcome: string): void {
+    const resync = state.resyncs?.get(resyncId);
+    if (!resync || !state.resyncs?.delete(resyncId)) return;
     this.releaseResyncHold(ws, state, resyncId);
+    this.logResyncFinished(state, resync, outcome);
+  }
+
+  private logResyncFinished(
+    state: ClientState,
+    resync: Pick<ActiveClientResync, 'resyncId' | 'runId' | 'sessionId' | 'startedAt' | 'frames'>,
+    outcome: string,
+  ): void {
+    try {
+      this.stateLog(state, { runId: resync.runId, sessionId: resync.sessionId ?? undefined }).debug('ws_resync', {
+        phase: 'finished',
+        resyncId: resync.resyncId,
+        runId: resync.runId,
+        frames: resync.frames,
+        durationMs: Math.max(0, Date.now() - resync.startedAt),
+        outcome,
+      });
+    } catch {
+      /* diagnostics only */
+    }
   }
 
   private releaseResyncHold(ws: WebSocket, state: ClientState, resyncId: string): void {
@@ -359,6 +414,15 @@ export class Hub {
 
   private sendResyncError(ws: WebSocket, resyncId: string, runId: string, code: RunResyncErrorCode): void {
     this.enqueueMessage(ws, { type: 'run_resync_error', resyncId, runId, code });
+    try {
+      this.stateLog(this.clients.get(ws), { runId: runId || undefined }).warn('ws_resync_error', {
+        resyncId,
+        runId,
+        code,
+      });
+    } catch {
+      /* diagnostics only */
+    }
   }
 
   private handleRunResync(ws: WebSocket, message: Extract<ClientMsg, { type: 'run_resync' }>): void {
@@ -381,38 +445,63 @@ export class Hub {
       state.resyncs.delete(existing.resyncId);
       this.runManager.cancelRunResync(existing.resyncId);
       this.releaseResyncHold(ws, state, existing.resyncId);
+      this.logResyncFinished(state, existing, 'superseded');
     }
-    state.resyncs.set(resyncId, {
+    const resync: ActiveClientResync = {
       resyncId,
       runId,
       sessionId: this.runManager.sessionForRun(runId),
-    });
-    const active = (id: string): boolean => this.clients.get(ws) === state && state.resyncs?.get(id) !== undefined;
+      startedAt: Date.now(),
+      frames: 0,
+    };
+    state.resyncs.set(resyncId, resync);
+    const current = (id: string): ActiveClientResync | undefined =>
+      this.clients.get(ws) === state ? state.resyncs?.get(id) : undefined;
     const sink: RunResyncSink = {
       onStart: (frame) => {
-        if (!active(frame.resyncId)) return;
+        const entry = current(frame.resyncId);
+        if (!entry) return;
+        entry.frames += 1;
         this.enqueueMessage(ws, frame, () => this.runManager.ackRunResync(frame.resyncId, -1));
       },
       onChunk: (frame) => {
-        if (!active(frame.resyncId)) return;
+        const entry = current(frame.resyncId);
+        if (!entry) return;
+        entry.frames += 1;
         this.enqueueMessage(ws, frame, () => this.runManager.ackRunResync(frame.resyncId, frame.index));
       },
       onCommit: (frame) => {
-        if (!active(frame.resyncId)) return;
+        const entry = current(frame.resyncId);
+        if (!entry) return;
+        entry.frames += 1;
         this.enqueueMessage(ws, frame);
-        this.finishResync(ws, state, frame.resyncId);
+        this.finishResync(ws, state, frame.resyncId, 'committed');
       },
       onError: (frame) => {
-        if (!active(frame.resyncId)) return;
+        const entry = current(frame.resyncId);
+        if (!entry) return;
+        entry.frames += 1;
         this.enqueueMessage(ws, frame);
-        this.finishResync(ws, state, frame.resyncId);
+        this.finishResync(ws, state, frame.resyncId, 'error');
       },
     };
     const error = this.runManager.startRunResync(runId, resyncId, sink, { flowControl: true });
     if (error) {
+      const removed = state.resyncs.get(resyncId);
       state.resyncs.delete(resyncId);
+      if (removed) this.logResyncFinished(state, removed, 'error');
       this.sendResyncError(ws, resyncId, runId, error);
       this.releaseResyncHold(ws, state, resyncId);
+    } else {
+      try {
+        this.stateLog(state, { runId, sessionId: resync.sessionId ?? undefined }).debug('ws_resync', {
+          phase: 'started',
+          resyncId,
+          runId,
+        });
+      } catch {
+        /* diagnostics only */
+      }
     }
   }
 
@@ -636,7 +725,7 @@ export class Hub {
     this.activitySent.clear();
     this.sideQuestions.close();
     for (const client of [...this.clients.keys()]) {
-      this.dropClient(client);
+      this.dropClient(client, 'shutdown', { code: 1001, text: 'server shutdown' });
       try {
         client.close(1001, 'server shutdown');
       } catch {
@@ -647,13 +736,23 @@ export class Hub {
   }
 
   private onConnection(ws: WebSocket, req: IncomingMessage): void {
+    const identity = identityOf(req);
     const record = openConnection({
       kind: 'chat',
-      deviceId: identityOf(req)?.deviceId ?? null,
+      deviceId: identity?.deviceId ?? null,
+      client: identity?.client ?? null,
       address: clientAddress(req) ?? null,
       local: isLocalRequest(req),
       userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-      close: () => ws.close(1013, 'too many connections'),
+      close: () => {
+        const state = this.clients.get(ws);
+        if (state) state.pendingClose = { reason: 'evicted', code: 1013, text: 'too many connections' };
+        try {
+          ws.close(1013, 'too many connections');
+        } catch {
+          /* ignore */
+        }
+      },
     });
     const capabilities = queryCapabilities(req);
     this.clients.set(ws, {
@@ -664,6 +763,7 @@ export class Hub {
       ...(capabilities.length > 0 ? { capabilities: new Set(capabilities) } : {}),
       fragmentBudget: new FragmentBufferBudget(),
     });
+    recordConnectionEvent(this.log, this.connectionThrottle, record, 'connected');
 
     const pendingGoals = this.runManager.pendingGoalSessionIds();
     const hello: ServerMsg = {
@@ -682,6 +782,7 @@ export class Hub {
       serverTime: serverNow(),
       timeZone: SERVER_TIME_ZONE,
       capabilities: [...SERVER_CAPABILITIES],
+      connectionId: record.id,
     };
     this.send(ws, hello);
 
@@ -695,8 +796,20 @@ export class Hub {
 
     ws.on('pong', () => this.touch(ws));
 
-    ws.on('close', () => this.dropClient(ws));
-    ws.on('error', () => this.dropClient(ws));
+    ws.on('close', (code, reason) => {
+      const state = this.clients.get(ws);
+      const pending = state?.pendingClose;
+      this.dropClient(
+        ws,
+        pending?.reason ?? 'client',
+        pending ?? { code: code === 1005 ? undefined : code, text: reason.toString() || undefined },
+      );
+    });
+    ws.on('error', () => {
+      const state = this.clients.get(ws);
+      const pending = state?.pendingClose;
+      this.dropClient(ws, pending?.reason ?? 'error', pending);
+    });
   }
 
   /**
@@ -721,7 +834,7 @@ export class Hub {
     let closed = 0;
     for (const [ws, state] of [...this.clients]) {
       if (state.record.deviceId !== deviceId) continue;
-      this.dropClient(ws);
+      this.dropClient(ws, 'revoked', { code, text: reason });
       closed += 1;
       try {
         ws.close(code, reason);
@@ -752,13 +865,24 @@ export class Hub {
     this.interactivePool?.cancelSession(sessionId);
   }
 
-  private dropClient(ws: WebSocket): void {
+  private dropClient(
+    ws: WebSocket,
+    reason: ConnectionCloseReason = 'client',
+    close: { code?: number; text?: string } = {},
+  ): void {
     const state = this.clients.get(ws);
     if (!state) return;
     const viewingSessionId = state.record.viewingSessionId;
     this.cancelClientResyncs(state);
     state.outbound?.close();
     this.clients.delete(ws);
+    recordConnectionEvent(this.log, this.connectionThrottle, state.record, 'closed', {
+      reason,
+      durationMs: Math.max(0, Date.now() - state.record.connectedAt),
+      ...(close.code !== undefined ? { closeCode: close.code } : {}),
+      ...(close.text ? { closeReason: close.text } : {}),
+      ...(viewingSessionId ? { viewingSessionId } : {}),
+    });
     closeConnection(state.record);
     this.cancelViewingIfAlone(viewingSessionId);
   }
@@ -767,7 +891,7 @@ export class Hub {
     const now = Date.now();
     for (const [client, state] of this.clients) {
       if (now - state.lastSeen > CLIENT_TIMEOUT_MS) {
-        this.dropClient(client);
+        this.dropClient(client, 'timeout');
         try {
           client.terminate();
         } catch {
@@ -776,6 +900,84 @@ export class Hub {
         continue;
       }
       this.send(client, { type: 'ping', t: now });
+    }
+  }
+
+  private stateLog(state: ClientState | undefined, bindings: Record<string, string | undefined> = {}): Logger {
+    const base = state ? connectionLog(this.log, state.record) : this.log;
+    const extra: Record<string, string> = {};
+    for (const [key, value] of Object.entries(bindings)) {
+      if (value !== undefined && value !== '') extra[key] = value;
+    }
+    return Object.keys(extra).length > 0 ? base.child(extra) : base;
+  }
+
+  private wsLog(ws: WebSocket, bindings: Record<string, string | undefined> = {}): Logger {
+    return this.stateLog(this.clients.get(ws), bindings);
+  }
+  private logAction(ws: WebSocket, action: string, data: Record<string, unknown> = {}): void {
+    try {
+      const state = this.clients.get(ws);
+      const bindings: Record<string, string> = {};
+      const clean: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(data)) {
+        if (value === undefined) continue;
+        if (key === 'sessionId' || key === 'runId') {
+          if (typeof value !== 'string') continue;
+          const clipped = value.slice(0, 200);
+          if (!clipped) continue;
+          bindings[key] = clipped;
+          clean[key] = clipped;
+          continue;
+        }
+        if (key === 'requestId') {
+          if (typeof value !== 'string') continue;
+          const clipped = value.slice(0, 80);
+          if (!clipped) continue;
+          bindings[key] = clipped;
+          clean[key] = clipped;
+          continue;
+        }
+        clean[key] = value;
+      }
+      this.stateLog(state, bindings).info('ws_action', { action, ...clean });
+    } catch {
+      /* logging must never fail a request */
+    }
+  }
+
+  private logRejected(
+    ws: WebSocket,
+    action: string,
+    code: string,
+    fields: { sessionId?: string; runId?: string; requestId?: string; itemId?: string; detail?: string } = {},
+  ): void {
+    try {
+      const state = this.clients.get(ws);
+      const bindings: Record<string, string> = {};
+      const data: Record<string, unknown> = { action, code };
+      const sessionId = typeof fields.sessionId === 'string' ? fields.sessionId.slice(0, 200) : '';
+      const runId = typeof fields.runId === 'string' ? fields.runId.slice(0, 200) : '';
+      const requestId = typeof fields.requestId === 'string' ? fields.requestId.slice(0, 80) : '';
+      const itemId = typeof fields.itemId === 'string' ? fields.itemId.slice(0, 80) : '';
+      const detail = typeof fields.detail === 'string' ? fields.detail.slice(0, 200) : '';
+      if (sessionId) {
+        bindings.sessionId = sessionId;
+        data.sessionId = sessionId;
+      }
+      if (runId) {
+        bindings.runId = runId;
+        data.runId = runId;
+      }
+      if (requestId) {
+        bindings.requestId = requestId;
+        data.requestId = requestId;
+      }
+      if (itemId) data.itemId = itemId;
+      if (detail) data.detail = detail;
+      this.stateLog(state, bindings).warn('ws_rejected', data);
+    } catch {
+      /* logging must never fail a request */
     }
   }
 
@@ -804,21 +1006,9 @@ export class Hub {
   }
 
   /** A run the server never accepted: the client drops it and restores input. */
-  private reject(ws: WebSocket, message: string, runId: string, code?: ServerErrorCode): void {
+  private reject(ws: WebSocket, message: string, runId: string, code?: ServerErrorCode, sessionId?: string): void {
     this.fail(ws, message, { runId, rejected: true, ...(code ? { code } : {}) });
-  }
-
-  /**
-   * A message named a session nothing can resolve. It is rejected before it
-   * reaches the transcript or the run manager, so neither keeps a record; this
-   * line is the only place the next occurrence can be identified from.
-   */
-  private logMissingSession(ws: WebSocket, kind: string, sessionId: string): void {
-    const device = this.clients.get(ws)?.record.deviceId ?? 'unknown';
-    // The id comes from the client: bound it and let JSON escape control
-    // characters so a crafted id cannot forge or bloat the log line.
-    const label = JSON.stringify(sessionId.slice(0, 200));
-    console.warn(`[ws] session_missing kind=${kind} session=${label} device=${device}`);
+    this.logRejected(ws, 'run', code ?? 'run_start_failed', { runId, sessionId, detail: message });
   }
 
   private async onMessage(ws: WebSocket, message: ClientMsg): Promise<void> {
@@ -851,6 +1041,9 @@ export class Hub {
         const state = this.clients.get(ws);
         if (!state) return;
         const previousViewing = state.record.viewingSessionId;
+        const previousVisible = state.record.visible;
+        const previousViewingOnly = state.viewingOnly;
+        const previousCapabilities = [...(state.capabilities ?? [])].sort().join(',');
         setConnectionVisible(state.record, message.visible === true);
         if (typeof message.viewingOnly === 'boolean') state.viewingOnly = message.viewingOnly;
         if (Array.isArray(message.capabilities)) {
@@ -871,10 +1064,25 @@ export class Hub {
         } else if (message.sessionId === null) {
           setConnectionViewing(state.record, null);
         }
+        const viewing = state.record.viewingSessionId;
+        const capabilities = [...(state.capabilities ?? [])].sort();
+        if (
+          state.record.visible !== previousVisible ||
+          state.viewingOnly !== previousViewingOnly ||
+          viewing !== previousViewing ||
+          capabilities.join(',') !== previousCapabilities
+        ) {
+          this.wsLog(ws).debug('ws_subscription', {
+            visible: state.record.visible,
+            viewingOnly: state.viewingOnly,
+            sessionId: viewing,
+            previousSessionId: previousViewing,
+            capabilities,
+          });
+        }
         // A client opting into scoped frames skipped the stream while it was
         // elsewhere (or while hidden); catch it up on the live runs of the
         // session it just opened.
-        const viewing = state.record.viewingSessionId;
         if (previousViewing && previousViewing !== viewing) {
           this.cancelViewingIfAlone(previousViewing);
         }
@@ -894,6 +1102,11 @@ export class Hub {
             runId: message.runId,
             ...(typeof message.sessionId === 'string' ? { sessionId: message.sessionId } : {}),
           });
+          this.logRejected(ws, 'run', 'run_start_failed', {
+            runId: message.runId,
+            sessionId: typeof message.sessionId === 'string' ? message.sessionId : undefined,
+            detail: errorMessage(error),
+          });
         });
         return;
       case 'permission_answer': {
@@ -904,8 +1117,15 @@ export class Hub {
           message.message,
           this.clients.get(ws)?.record.deviceId ?? null,
         );
-        if (!ok)
+        if (!ok) {
           this.fail(ws, '这条权限请求已失效', { requestId: message.requestId, code: 'permission_request_expired' });
+          this.logRejected(ws, 'permission_answer', 'permission_request_expired', {
+            requestId: message.requestId,
+            detail: '这条权限请求已失效',
+          });
+        } else {
+          this.logAction(ws, 'permission_answer', { requestId: message.requestId, allow: message.allow === true });
+        }
         return;
       }
       case 'question_answer': {
@@ -915,7 +1135,15 @@ export class Hub {
           message.annotations,
           this.clients.get(ws)?.record.deviceId ?? null,
         );
-        if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+        if (!ok) {
+          this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+          this.logRejected(ws, 'question_answer', 'question_expired', {
+            requestId: message.requestId,
+            detail: '这个问题已失效',
+          });
+        } else {
+          this.logAction(ws, 'question_answer', { requestId: message.requestId });
+        }
         return;
       }
       case 'question_reject': {
@@ -926,7 +1154,18 @@ export class Hub {
           message.annotations,
           this.clients.get(ws)?.record.deviceId ?? null,
         );
-        if (!ok) this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+        if (!ok) {
+          this.fail(ws, '这个问题已失效', { requestId: message.requestId, code: 'question_expired' });
+          this.logRejected(ws, 'question_reject', 'question_expired', {
+            requestId: message.requestId,
+            detail: '这个问题已失效',
+          });
+        } else {
+          this.logAction(ws, 'question_reject', {
+            requestId: message.requestId,
+            kind: message.kind === 'chat' ? 'chat' : 'cancel',
+          });
+        }
         return;
       }
       case 'approval_answer': {
@@ -937,22 +1176,47 @@ export class Hub {
           message.optionId,
           this.clients.get(ws)?.record.deviceId ?? null,
         );
-        if (!result.ok) this.fail(ws, result.error, { requestId: message.approvalId, code: result.code });
+        if (!result.ok) {
+          this.fail(ws, result.error, { requestId: message.approvalId, code: result.code });
+          this.logRejected(ws, 'approval_answer', result.code, {
+            requestId: message.approvalId,
+            detail: result.error,
+          });
+        } else {
+          this.logAction(ws, 'approval_answer', {
+            requestId: message.approvalId,
+            approved: message.approved === true,
+          });
+        }
         return;
       }
       case 'set_permission_mode': {
         if (!PERMISSION_MODES.has(message.permissionMode)) {
           this.fail(ws, '未知的权限模式', { runId: message.runId, code: 'permission_mode_unknown' });
+          this.logRejected(ws, 'set_permission_mode', 'permission_mode_unknown', { runId: message.runId });
           return;
         }
         try {
           const result = await this.runManager.setPermissionMode(message.runId, message.permissionMode);
           if (!result.ok) {
             this.fail(ws, result.error, { runId: message.runId, code: result.code });
+            this.logRejected(ws, 'set_permission_mode', result.code, {
+              runId: message.runId,
+              detail: result.error,
+            });
+          } else {
+            this.logAction(ws, 'set_permission_mode', {
+              runId: message.runId,
+              permissionMode: message.permissionMode,
+            });
           }
         } catch (error) {
           this.fail(ws, errorMessage(error), {
             runId: message.runId,
+          });
+          this.logRejected(ws, 'set_permission_mode', 'permission_mode_failed', {
+            runId: message.runId,
+            detail: errorMessage(error),
           });
         }
         return;
@@ -960,16 +1224,24 @@ export class Hub {
       case 'set_session_mode': {
         if (typeof message.sessionId !== 'string' || !message.sessionId) {
           this.fail(ws, '会话不存在', { code: 'session_missing' });
+          this.logRejected(ws, 'set_session_mode', 'session_missing', { detail: '会话不存在' });
           return;
         }
         if (!PERMISSION_MODES.has(message.permissionMode)) {
           this.fail(ws, '未知的权限模式', { sessionId: message.sessionId, code: 'permission_mode_unknown' });
+          this.logRejected(ws, 'set_session_mode', 'permission_mode_unknown', {
+            sessionId: message.sessionId,
+          });
           return;
         }
         {
           const guard = await this.controlGuardForWrite(message.sessionId);
           if (!guard.ok) {
             this.fail(ws, guard.message, { sessionId: message.sessionId, code: guard.code });
+            this.logRejected(ws, 'set_session_mode', guard.code, {
+              sessionId: message.sessionId,
+              detail: guard.message,
+            });
             return;
           }
         }
@@ -977,12 +1249,24 @@ export class Hub {
           const result = await this.runManager.setSessionMode(message.sessionId, message.permissionMode);
           if (!result.ok) {
             this.fail(ws, result.error, { sessionId: message.sessionId, code: result.code });
+            this.logRejected(ws, 'set_session_mode', result.code, {
+              sessionId: message.sessionId,
+              detail: result.error,
+            });
             return;
           }
+          this.logAction(ws, 'set_session_mode', {
+            sessionId: message.sessionId,
+            permissionMode: message.permissionMode,
+          });
           this.notifySessionsChanged([message.sessionId]);
         } catch (error) {
           this.fail(ws, errorMessage(error), {
             sessionId: message.sessionId,
+          });
+          this.logRejected(ws, 'set_session_mode', 'session_mode_failed', {
+            sessionId: message.sessionId,
+            detail: errorMessage(error),
           });
         }
         return;
@@ -1001,6 +1285,11 @@ export class Hub {
               sessionId,
               code: guard.code,
             });
+            this.logRejected(ws, 'exit_plan', guard.code, {
+              sessionId,
+              runId: runId ?? undefined,
+              detail: guard.message,
+            });
             return;
           }
         }
@@ -1012,8 +1301,17 @@ export class Hub {
               ...(sessionId ? { sessionId } : {}),
               code: result.code,
             });
+            this.logRejected(ws, 'exit_plan', result.code, {
+              sessionId: sessionId ?? undefined,
+              runId: runId ?? undefined,
+              detail: result.error,
+            });
             return;
           }
+          this.logAction(ws, 'exit_plan', {
+            ...(sessionId ? { sessionId } : {}),
+            ...(runId ? { runId } : {}),
+          });
           const changed = sessionId ?? (runId ? this.runManager.sessionForRun(runId) : null);
           if (changed) this.notifySessionsChanged([changed]);
         } catch (error) {
@@ -1021,21 +1319,39 @@ export class Hub {
             ...(runId ? { runId } : {}),
             ...(sessionId ? { sessionId } : {}),
           });
+          this.logRejected(ws, 'exit_plan', 'exit_plan_failed', {
+            sessionId: sessionId ?? undefined,
+            runId: runId ?? undefined,
+            detail: errorMessage(error),
+          });
         }
         return;
       }
       case 'set_model': {
         if (typeof message.model !== 'string' || !message.model) {
           this.fail(ws, '模型不能为空', { runId: message.runId, code: 'model_required' });
+          this.logRejected(ws, 'set_model', 'model_required', {
+            runId: message.runId,
+            detail: '模型不能为空',
+          });
           return;
         }
         try {
           const ok = await this.runManager.setModel(message.runId, message.model);
           if (!ok) {
             this.fail(ws, '运行已结束，无法切换模型', { runId: message.runId, code: 'run_not_active' });
+            this.logRejected(ws, 'set_model', 'run_not_active', {
+              runId: message.runId,
+              detail: '运行已结束，无法切换模型',
+            });
             return;
           }
           const sessionId = this.runManager.sessionForRun(message.runId);
+          this.logAction(ws, 'set_model', {
+            runId: message.runId,
+            model: message.model.slice(0, 80),
+            ...(sessionId ? { sessionId } : {}),
+          });
           if (sessionId) {
             void setSessionModel(sessionId, message.model).catch((error) => {
               console.warn('[state] 保存会话模型失败', error);
@@ -1045,6 +1361,10 @@ export class Hub {
         } catch (error) {
           this.fail(ws, errorMessage(error), {
             runId: message.runId,
+          });
+          this.logRejected(ws, 'set_model', 'set_model_failed', {
+            runId: message.runId,
+            detail: errorMessage(error),
           });
         }
         return;
@@ -1057,6 +1377,10 @@ export class Hub {
             (runBackend !== null && !effortAllowedForBackend(runBackend, message.effort)))
         ) {
           this.fail(ws, '未知的推理等级', { runId: message.runId, code: 'effort_level_unknown' });
+          this.logRejected(ws, 'set_effort', 'effort_level_unknown', {
+            runId: message.runId,
+            detail: '未知的推理等级',
+          });
           return;
         }
         try {
@@ -1066,14 +1390,26 @@ export class Hub {
               runId: message.runId,
               code: 'run_not_active',
             });
+            this.logRejected(ws, 'set_effort', 'run_not_active', {
+              runId: message.runId,
+              detail: '运行已结束，无法切换推理等级',
+            });
             return;
           }
+          this.logAction(ws, 'set_effort', {
+            runId: message.runId,
+            effort: message.effort,
+          });
           // RunManager persists preferred/applied through onEffortChanged and
           // notifies the read model; a second write here would race that one.
         } catch (error) {
           this.fail(ws, errorMessage(error), {
             runId: message.runId,
             code: 'effort_state_unknown',
+          });
+          this.logRejected(ws, 'set_effort', 'effort_state_unknown', {
+            runId: message.runId,
+            detail: errorMessage(error),
           });
         }
         return;
@@ -1106,8 +1442,12 @@ export class Hub {
         // to run beside.
         const sessionPath = this.sessionDirectory(message.sessionId);
         if (!sessionPath) {
-          this.logMissingSession(ws, 'side_question', message.sessionId);
           this.fail(ws, '会话不存在', { requestId: message.requestId, code: 'session_missing' });
+          this.logRejected(ws, 'side_question', 'session_missing', {
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            detail: '会话不存在',
+          });
           return;
         }
         // Side questions resume the session through the Claude SDK. A session
@@ -1123,6 +1463,11 @@ export class Hub {
             error: '这个运行时不支持侧边提问',
             code: 'side_question_unsupported',
           });
+          this.logRejected(ws, 'side_question', 'side_question_unsupported', {
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            detail: '这个运行时不支持侧边提问',
+          });
           return;
         }
         const cwd = registeredProjectPath(sessionPath || message.cwd, () => this.transcript.knownProjectPaths());
@@ -1131,10 +1476,20 @@ export class Hub {
             requestId: message.requestId,
             code: 'session_project_missing',
           });
+          this.logRejected(ws, 'side_question', 'session_project_missing', {
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            detail: '会话所属项目不在列表中',
+          });
           return;
         }
         if (!message.text.trim()) {
           this.fail(ws, '问题不能为空', { requestId: message.requestId, code: 'question_required' });
+          this.logRejected(ws, 'side_question', 'question_required', {
+            requestId: message.requestId,
+            sessionId: message.sessionId,
+            detail: '问题不能为空',
+          });
           return;
         }
         {
@@ -1147,6 +1502,11 @@ export class Hub {
               error: guard.message,
               code: guard.code,
             });
+            this.logRejected(ws, 'side_question', guard.code, {
+              requestId: message.requestId,
+              sessionId: message.sessionId,
+              detail: guard.message,
+            });
             return;
           }
         }
@@ -1158,16 +1518,26 @@ export class Hub {
           // sent this request. Only `side_done` clears its pending state, so a
           // bare error frame would leave the panel spinning forever.
           const messageText = error instanceof Error ? error.message : '系统提示词不可用';
+          const code = error instanceof PromptStoreError ? error.code : 'system_prompt_unknown';
           this.broadcast({
             type: 'side_done',
             requestId: message.requestId,
             sessionId: message.sessionId,
             error: messageText,
-            code: error instanceof PromptStoreError ? error.code : 'system_prompt_unknown',
+            code,
+            detail: messageText,
+          });
+          this.logRejected(ws, 'side_question', code, {
+            requestId: message.requestId,
+            sessionId: message.sessionId,
             detail: messageText,
           });
           return;
         }
+        this.logAction(ws, 'side_question', {
+          sessionId: message.sessionId,
+          requestId: message.requestId,
+        });
         void this.sideQuestions
           .ask(
             {
@@ -1192,13 +1562,22 @@ export class Hub {
         return;
       }
       case 'abort': {
+        const record = this.clients.get(ws)?.record;
+        const actor = record ? connectionOrigin(record) : undefined;
         if (
           !this.runManager.abort(message.runId, {
             hard: message.hard === true,
             reason: 'client',
+            ...(actor ? { actor } : {}),
           })
         ) {
           this.fail(ws, '运行已结束', { runId: message.runId, code: 'run_not_active' });
+          this.logRejected(ws, 'abort', 'run_not_active', {
+            runId: message.runId,
+            detail: '运行已结束',
+          });
+        } else {
+          this.logAction(ws, 'abort', { runId: message.runId, hard: message.hard === true });
         }
         return;
       }
@@ -1206,27 +1585,48 @@ export class Hub {
         const taskId = typeof message.taskId === 'string' ? message.taskId.trim() : '';
         if (!taskId) {
           this.fail(ws, '无效的任务 id', { runId: message.runId, code: 'task_id_invalid' });
+          this.logRejected(ws, 'stop_task', 'task_id_invalid', {
+            runId: message.runId,
+            detail: '无效的任务 id',
+          });
           return;
         }
         try {
           const outcome = await this.runManager.stopTask(message.runId, taskId);
           if (outcome === 'gone') {
             this.fail(ws, '这个任务已经结束', { runId: message.runId, code: 'task_ended' });
+            this.logRejected(ws, 'stop_task', 'task_ended', {
+              runId: message.runId,
+              detail: '这个任务已经结束',
+            });
           } else if (outcome === 'unsupported') {
             this.fail(ws, '这个运行时不能停止这个任务', {
               runId: message.runId,
               code: 'task_stop_unsupported',
             });
+            this.logRejected(ws, 'stop_task', 'task_stop_unsupported', {
+              runId: message.runId,
+              detail: '这个运行时不能停止这个任务',
+            });
+          } else {
+            this.logAction(ws, 'stop_task', { runId: message.runId, taskId: taskId.slice(0, 80) });
           }
         } catch (error) {
-          this.fail(ws, error instanceof Error ? error.message : '停止任务失败', {
+          const detail = error instanceof Error ? error.message : '停止任务失败';
+          this.fail(ws, detail, {
             runId: message.runId,
             code: 'task_stop_failed',
+          });
+          this.logRejected(ws, 'stop_task', 'task_stop_failed', {
+            runId: message.runId,
+            detail,
           });
         }
         return;
       }
       case 'interject': {
+        const requestedRunId = typeof message.runId === 'string' && message.runId ? message.runId : undefined;
+        const requestedItemId = typeof message.clientId === 'string' && message.clientId ? message.clientId : undefined;
         const ack = (extra: {
           itemId?: string;
           runId?: string;
@@ -1234,13 +1634,22 @@ export class Hub {
           error?: string;
           code?: ServerErrorCode;
           detail?: string;
-        }) => this.send(ws, { type: 'queue_ack', clientId: message.clientId, ...extra });
+        }) => {
+          if (extra.error !== undefined) {
+            this.logRejected(ws, 'interject', extra.code ?? 'interject_failed', {
+              sessionId: extra.sessionId ?? (typeof message.sessionId === 'string' ? message.sessionId : undefined),
+              runId: requestedRunId,
+              itemId: requestedItemId,
+              detail: extra.detail ?? extra.error,
+            });
+          }
+          this.send(ws, { type: 'queue_ack', clientId: message.clientId, ...extra });
+        };
         const sessionId = typeof message.sessionId === 'string' && message.sessionId ? message.sessionId : null;
         // The transcript can lag behind the id a live run or Hermit's origin
         // record already owns; their directory stands in for the transcript's.
         const sessionPath = sessionId ? this.sessionDirectory(sessionId) : null;
         if (sessionId && !sessionPath) {
-          this.logMissingSession(ws, 'interject', sessionId);
           ack({ error: '会话不存在', code: 'session_missing' });
           return;
         }
@@ -1298,6 +1707,7 @@ export class Hub {
         // only kept when interject reports it as the run it actually started.
         const newRunId = sessionId ? null : randomUUID();
         if (newRunId) this.ownRun(ws, newRunId);
+        const interjectRecord = this.clients.get(ws)?.record;
         const result = await this.runManager.interject({
           ...(typeof message.clientId === 'string' && message.clientId ? { clientId: message.clientId } : {}),
           sessionId,
@@ -1315,7 +1725,8 @@ export class Hub {
             ? { systemPromptId: message.systemPromptId }
             : {}),
           mode: message.mode === 'queue' ? 'queue' : 'now',
-          deviceId: this.clients.get(ws)?.record.deviceId ?? null,
+          deviceId: interjectRecord?.deviceId ?? null,
+          ...(interjectRecord ? { origin: connectionOrigin(interjectRecord) } : {}),
         });
         if (!result.ok) {
           if (newRunId) this.clients.get(ws)?.ownedRuns?.delete(newRunId);
@@ -1343,6 +1754,13 @@ export class Hub {
             const runSession = sessionId === null ? null : this.runManager.sessionForRun(result.runId);
             if (sessionId === null || runSession === sessionId) this.ownRun(ws, result.runId);
           }
+          this.logAction(ws, 'interject', {
+            ...(sessionId ? { sessionId } : {}),
+            ...((runId ?? result.runId) ? { runId: runId ?? result.runId } : {}),
+            ...(requestedItemId ? { itemId: requestedItemId } : {}),
+            mode: queueMode ? 'queue' : 'now',
+            startedRun: Boolean(result.runId),
+          });
           ack({
             ...(result.itemId ? { itemId: result.itemId } : {}),
             ...(result.runId ? { runId: result.runId } : {}),
@@ -1353,16 +1771,46 @@ export class Hub {
       case 'queue_edit': {
         if (!message.text.trim()) {
           this.fail(ws, '排队消息不能为空', { code: 'queued_message_required' });
+          this.logRejected(ws, 'queue_edit', 'queued_message_required', {
+            sessionId: message.sessionId ?? undefined,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+            detail: '排队消息不能为空',
+          });
           return;
         }
         if (!this.runManager.queueEdit(message.sessionId, message.runId ?? null, message.itemId, message.text)) {
           this.fail(ws, '这条排队消息已失效', { code: 'queued_message_expired' });
+          this.logRejected(ws, 'queue_edit', 'queued_message_expired', {
+            sessionId: message.sessionId ?? undefined,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+            detail: '这条排队消息已失效',
+          });
+        } else {
+          this.logAction(ws, 'queue_edit', {
+            sessionId: message.sessionId,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+          });
         }
         return;
       }
       case 'queue_remove': {
         if (!this.runManager.queueRemove(message.sessionId, message.runId ?? null, message.itemId)) {
           this.fail(ws, '这条排队消息已失效', { code: 'queued_message_expired' });
+          this.logRejected(ws, 'queue_remove', 'queued_message_expired', {
+            sessionId: message.sessionId ?? undefined,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+            detail: '这条排队消息已失效',
+          });
+        } else {
+          this.logAction(ws, 'queue_remove', {
+            sessionId: message.sessionId,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+          });
         }
         return;
       }
@@ -1374,6 +1822,12 @@ export class Hub {
             this.fail(ws, guard.message, {
               ...(message.sessionId ? { sessionId: message.sessionId } : {}),
               code: guard.code,
+            });
+            this.logRejected(ws, 'queue_send_now', guard.code, {
+              sessionId: message.sessionId ?? undefined,
+              runId: message.runId ?? undefined,
+              itemId: message.itemId,
+              detail: guard.message,
             });
             return;
           }
@@ -1387,10 +1841,24 @@ export class Hub {
               ? { detail: sent.error }
               : {}),
           });
-        } else if (sent.runId) {
-          const runSession = message.sessionId ? this.runManager.sessionForRun(sent.runId) : null;
-          if (message.sessionId && runSession === message.sessionId) this.ownRun(ws, sent.runId);
-          else if (!message.sessionId) this.ownRun(ws, sent.runId);
+          this.logRejected(ws, 'queue_send_now', sent.code, {
+            sessionId: message.sessionId ?? undefined,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+            detail: sent.error,
+          });
+        } else {
+          this.logAction(ws, 'queue_send_now', {
+            sessionId: message.sessionId,
+            runId: message.runId ?? undefined,
+            itemId: message.itemId,
+            startedRunId: sent.runId,
+          });
+          if (sent.runId) {
+            const runSession = message.sessionId ? this.runManager.sessionForRun(sent.runId) : null;
+            if (message.sessionId && runSession === message.sessionId) this.ownRun(ws, sent.runId);
+            else if (!message.sessionId) this.ownRun(ws, sent.runId);
+          }
         }
         return;
       }
@@ -1404,14 +1872,27 @@ export class Hub {
               ...(message.runId ? { runId: message.runId } : {}),
               code: guard.code,
             });
+            this.logRejected(ws, 'queue_resume', guard.code, {
+              sessionId: message.sessionId ?? undefined,
+              runId: message.runId ?? undefined,
+              detail: guard.message,
+            });
             return;
           }
         }
         await this.runManager.queueResume(message.sessionId, message.runId ?? null);
+        this.logAction(ws, 'queue_resume', {
+          sessionId: message.sessionId,
+          runId: message.runId ?? undefined,
+        });
         return;
       }
       case 'queue_clear': {
         this.runManager.queueClear(message.sessionId, message.runId ?? null);
+        this.logAction(ws, 'queue_clear', {
+          sessionId: message.sessionId,
+          runId: message.runId ?? undefined,
+        });
         return;
       }
       default:
@@ -1422,6 +1903,11 @@ export class Hub {
   private async startRun(ws: WebSocket, message: Extract<ClientMsg, { type: 'run' }>): Promise<void> {
     if (typeof message.runId !== 'string' || !message.runId || message.runId.length > 120) {
       this.fail(ws, '无效的运行 id', { code: 'run_id_invalid' });
+      this.logRejected(ws, 'run', 'run_id_invalid', {
+        runId: typeof message.runId === 'string' ? message.runId : undefined,
+        sessionId: typeof message.sessionId === 'string' ? message.sessionId : undefined,
+        detail: '无效的运行 id',
+      });
       return;
     }
     const text = typeof message.text === 'string' ? message.text : '';
@@ -1432,8 +1918,7 @@ export class Hub {
     // message is not for a missing session.
     const sessionPath = sessionId ? this.sessionDirectory(sessionId) : null;
     if (sessionId && !sessionPath) {
-      this.logMissingSession(ws, 'run', sessionId);
-      this.reject(ws, '会话不存在', message.runId, 'session_missing');
+      this.reject(ws, '会话不存在', message.runId, 'session_missing', sessionId);
       return;
     }
     // A session owns its directory: resuming runs where the transcript was
@@ -1446,11 +1931,12 @@ export class Hub {
         sessionId ? '会话所属项目不在列表中' : '请选择一个已添加的项目',
         message.runId,
         sessionId ? 'session_project_missing' : 'project_required',
+        sessionId ?? undefined,
       );
       return;
     }
     if (!PERMISSION_MODES.has(message.permissionMode)) {
-      this.reject(ws, '未知的权限模式', message.runId, 'permission_mode_unknown');
+      this.reject(ws, '未知的权限模式', message.runId, 'permission_mode_unknown', sessionId ?? undefined);
       return;
     }
     // A runtime that has no such mode must not silently run with different
@@ -1460,45 +1946,45 @@ export class Hub {
       ? (this.runManager.sessionBackend(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code')
       : (message.backend ?? 'claude-code');
     if (!permissionModesFor(backend).includes(message.permissionMode)) {
-      this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown');
+      this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown', sessionId ?? undefined);
       return;
     }
 
     const images: ImageRef[] = [];
     const requested = Array.isArray(message.images) ? message.images : [];
     if (requested.length > 10) {
-      this.reject(ws, '一次最多附带 10 张图片', message.runId, 'attachments_limit');
+      this.reject(ws, '一次最多附带 10 张图片', message.runId, 'attachments_limit', sessionId ?? undefined);
       return;
     }
     for (const id of [...new Set(requested)]) {
       if (typeof id !== 'string') {
-        this.reject(ws, '无效的图片引用', message.runId, 'attachment_ref_invalid');
+        this.reject(ws, '无效的图片引用', message.runId, 'attachment_ref_invalid', sessionId ?? undefined);
         return;
       }
       const image = attachmentById(id);
       if (!image) {
-        this.reject(ws, '图片附件不存在，请重新上传', message.runId, 'attachment_missing');
+        this.reject(ws, '图片附件不存在，请重新上传', message.runId, 'attachment_missing', sessionId ?? undefined);
         return;
       }
       images.push(image);
     }
 
     if (!text.trim() && images.length === 0) {
-      this.reject(ws, '消息不能为空', message.runId, 'message_required');
+      this.reject(ws, '消息不能为空', message.runId, 'message_required', sessionId ?? undefined);
       return;
     }
 
     if (sessionId) {
       const guard = await this.controlGuardForWrite(sessionId);
       if (!guard.ok) {
-        this.reject(ws, guard.message, message.runId, guard.code);
+        this.reject(ws, guard.message, message.runId, guard.code, sessionId ?? undefined);
         return;
       }
     }
 
     const model = typeof message.model === 'string' && message.model.trim() ? message.model.trim() : undefined;
     if (message.effort !== undefined && message.effort !== null && !isEffortLevel(message.effort)) {
-      this.reject(ws, '推理等级无效', message.runId, 'effort_level_unknown');
+      this.reject(ws, '推理等级无效', message.runId, 'effort_level_unknown', sessionId ?? undefined);
       return;
     }
 
@@ -1517,25 +2003,24 @@ export class Hub {
     if (sessionId) {
       const freshPath = this.sessionDirectory(sessionId);
       if (!freshPath) {
-        this.logMissingSession(ws, 'run', sessionId);
-        this.reject(ws, '会话不存在', message.runId, 'session_missing');
+        this.reject(ws, '会话不存在', message.runId, 'session_missing', sessionId);
         return;
       }
       const freshCwd = registeredProjectPath(freshPath, () => this.transcript.knownProjectPaths());
       if (!freshCwd) {
-        this.reject(ws, '会话所属项目不在列表中', message.runId, 'session_project_missing');
+        this.reject(ws, '会话所属项目不在列表中', message.runId, 'session_project_missing', sessionId);
         return;
       }
       cwd = freshCwd;
       const freshBackend = this.runManager.sessionBackend(sessionId) ?? backendOfSession(sessionId) ?? 'claude-code';
       if (!permissionModesFor(freshBackend).includes(message.permissionMode)) {
-        this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown');
+        this.reject(ws, '这个运行时不支持该权限模式', message.runId, 'permission_mode_unknown', sessionId ?? undefined);
         return;
       }
       backend = freshBackend;
       const guard = await this.controlGuardForWrite(sessionId);
       if (!guard.ok) {
-        this.reject(ws, guard.message, message.runId, guard.code);
+        this.reject(ws, guard.message, message.runId, guard.code, sessionId ?? undefined);
         return;
       }
     } else {
@@ -1582,15 +2067,16 @@ export class Hub {
             }
           : {}),
         deviceId: this.clients.get(ws)?.record.deviceId ?? null,
+        ...(liveState ? { origin: connectionOrigin(liveState.record) } : {}),
       });
     } catch (error) {
       if (!alreadyOwned) this.clients.get(ws)?.ownedRuns?.delete(message.runId);
-      this.reject(ws, errorMessage(error), message.runId);
+      this.reject(ws, errorMessage(error), message.runId, undefined, sessionId ?? undefined);
       return;
     }
     if (!result.ok) {
       if (!alreadyOwned) this.clients.get(ws)?.ownedRuns?.delete(message.runId);
-      this.reject(ws, result.error, message.runId, result.code);
+      this.reject(ws, result.error, message.runId, result.code, sessionId ?? undefined);
       return;
     }
     this.ownRun(ws, message.runId);

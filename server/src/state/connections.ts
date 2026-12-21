@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import type { WsClientApp, WsClientDescriptor } from '@hermit/protocol';
 import { createSourceThrottle } from './audit.js';
 import {
   LEGACY_DEVICE_ID,
@@ -29,6 +30,10 @@ export interface ConnectionRecord {
   kind: ConnectionKind;
   /** Which key authorized this socket; `legacy` is the owner token. */
   deviceId: string | null;
+  /** Client-supplied diagnostics description from the ticket; never persisted. */
+  clientId: string | null;
+  app: WsClientApp | null;
+  appVersion: string | null;
   address: string | null;
   /** The connection came from this machine. */
   local: boolean;
@@ -69,6 +74,8 @@ export function openConnection(input: {
   kind: ConnectionKind;
   /** Omitted by callers that predate device keys; treated as anonymous. */
   deviceId?: string | null;
+  /** Optional diagnostics description carried by the WebSocket ticket. */
+  client?: WsClientDescriptor | null;
   address: string | null;
   local: boolean;
   userAgent: string | null;
@@ -114,6 +121,9 @@ export function openConnection(input: {
     id: randomBytes(8).toString('hex'),
     kind: input.kind,
     deviceId: input.deviceId ?? null,
+    clientId: input.client?.clientId ?? null,
+    app: input.client?.app ?? null,
+    appVersion: input.client?.appVersion ?? null,
     address: input.address,
     local: input.local,
     userAgent: input.userAgent ? input.userAgent.slice(0, MAX_USER_AGENT) : null,

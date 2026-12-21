@@ -3,6 +3,7 @@ import type { IncomingMessage } from 'node:http';
 import { BlockList, isIP } from 'node:net';
 import { networkInterfaces } from 'node:os';
 import type { Request } from 'express';
+import type { WsClientDescriptor } from '@hermit/protocol';
 import { PORT, getToken, writeTokenFile } from '../config.js';
 import { unmappedAddress } from '../remote/address.js';
 import { createSourceThrottle } from '../state/audit.js';
@@ -195,6 +196,8 @@ export function tokenFromRequest(req: IncomingMessage | Request): string | null 
 interface AuthIdentity {
   deviceId: string;
   legacy: boolean;
+  /** Optional diagnostics description carried by a WebSocket ticket. */
+  client?: WsClientDescriptor;
 }
 
 /** The key-to-identity decision, shared by HTTP and the WebSocket handshake. */
