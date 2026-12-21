@@ -441,6 +441,10 @@ msgstr "{minutes, plural, one {# minute ago} other {# minutes ago}}"
 msgid "{missingNames} 的默认提示词已不存在，将使用内置默认；重新选择即可清除。"
 msgstr "The default prompt for {missingNames} no longer exists; the built-in default will be used. Choose another to clear this."
 
+#: src/components/extensions/HooksPage.tsx
+msgid "{name} 的 Hooks"
+msgstr "Hooks for {name}"
+
 #: src/components/extensions/McpPage.tsx
 msgid "{name} 的工具"
 msgstr "{name} tools"
@@ -2199,16 +2203,16 @@ msgid "停用"
 msgstr "Disable"
 
 #: src/components/extensions/HooksPage.tsx
-msgid "停用全部 Hooks"
-msgstr "Disable all Hooks"
+msgid "停用后，所有项目都不运行任何 Hooks，包括插件提供的 Hooks。"
+msgstr "When off, no project runs any Hooks, including hooks provided by plugins."
+
+#: src/components/extensions/HooksPage.tsx
+msgid "停用后，此项目不运行任何 Hooks，包括全局和插件提供的 Hooks。"
+msgstr "When off, this project runs no Hooks, including global and plugin hooks."
 
 #: src/components/extensions/shared.tsx
 msgid "停用后不再提供给模型"
 msgstr "No longer provided to the model when off"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "停用时，运行时不会运行任何 Hooks，包括来自插件的 Hooks。"
-msgstr "When disabled, the runtime runs no hooks, including hooks from plugins."
 
 #: src/components/extensions/McpPage.tsx
 msgid "允许"
@@ -3560,10 +3564,6 @@ msgstr "Enable Artifact tool"
 msgid "启用 Workflows"
 msgstr "Enable Workflows"
 
-#: src/components/extensions/HooksPage.tsx
-msgid "启用全部 Hooks"
-msgstr "Enable all Hooks"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "启用沙盒"
 msgstr "Enable sandbox"
@@ -4370,7 +4370,6 @@ msgstr "Stopped"
 msgid "已停止后台任务，可以继续输入了"
 msgstr "Background job stopped. You can continue typing here."
 
-#: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已停用"
@@ -4445,7 +4444,6 @@ msgstr "This project already has merged sources; project merges support only one
 msgid "已合并的项目"
 msgstr "Merged projects"
 
-#: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已启用"
@@ -4859,10 +4857,6 @@ msgstr "Breadcrumb"
 msgid "当前使用"
 msgstr "In use"
 
-#: src/components/extensions/HooksPage.tsx
-msgid "当前使用默认值（启用）"
-msgstr "Using the default (enabled)"
-
 #: src/components/remote/connection-state.ts
 msgid "当前只允许本机访问"
 msgstr "Only local access is allowed"
@@ -4894,26 +4888,6 @@ msgstr "No access address is available right now"
 #: src/components/preview/ImageLightbox.tsx
 msgid "当前环境无法复制图片，请另存为"
 msgstr "This environment cannot copy images. Save it instead."
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由上层设置控制"
-msgstr "Controlled by a higher-level setting"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由全局设置控制"
-msgstr "Controlled by the global setting"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由本地设置控制"
-msgstr "Controlled by local settings"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由项目本地设置控制"
-msgstr "Controlled by this project's local settings"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由项目设置控制"
-msgstr "Controlled by project settings"
 
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"

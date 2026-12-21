@@ -3,8 +3,8 @@ import { useEffect, useRef, useState } from 'react';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { ScrollArea } from '../ui/ScrollArea';
-import { Switch } from '../ui/Switch';
 import { CheckIcon, CopyIcon, ZapIcon } from '../Icons';
+import { ExtensionRowCard, ExtensionRowToggle } from './ExtensionRowCard';
 import { t } from '@lingui/core/macro';
 import { copyTextToClipboard } from '../../utils/clipboard';
 import {
@@ -22,14 +22,6 @@ import {
   writableScope,
   type ModulePageProps,
 } from './shared';
-
-function switchScopeLabel(scope: string | null, projectScope: boolean): string {
-  if (scope === null) return t`当前使用默认值（启用）`;
-  if (scope === 'user') return t`当前由全局设置控制`;
-  if (scope === 'local') return projectScope ? t`当前由项目本地设置控制` : t`当前由本地设置控制`;
-  if (scope === 'project') return t`当前由项目设置控制`;
-  return t`当前由上层设置控制`;
-}
 
 function hookMatches(hook: HookInfo, needle: string, plugins: string): boolean {
   if (!needle) return true;
@@ -152,55 +144,43 @@ function HookTable({
   );
 }
 
-function MasterSwitch({
+function HooksSwitchCard({
+  title,
+  description,
   enabled,
-  scope,
   canReset,
   busy,
   readOnly,
-  projectScope,
   onToggle,
   onReset,
 }: {
+  title: string;
+  description: string;
   enabled: boolean;
-  scope: string | null;
   canReset?: boolean;
   busy: boolean;
   readOnly: boolean;
-  projectScope: boolean;
   onToggle: (enabled: boolean) => void;
   onReset?: () => void;
 }) {
-  const scopeText = switchScopeLabel(scope, projectScope);
   return (
-    <section className={`ext-master-card${enabled ? '' : ' is-off'}`}>
-      <span className="ext-master-icon" aria-hidden="true">
-        <ZapIcon size={18} />
-      </span>
-      <div className="ext-master-main">
-        <div className="ext-master-title">
-          <h3>{t`全部 Hooks`}</h3>
-          <Tag soft>{enabled ? t`已启用` : t`已停用`}</Tag>
-        </div>
-        <p>{t`停用时，运行时不会运行任何 Hooks，包括来自插件的 Hooks。`}</p>
-        <span className="ext-master-scope">{scopeText}</span>
-      </div>
-      {!readOnly && (
-        <div className="ext-master-actions">
-          {canReset && onReset && (
-            <Button size="sm" disabled={busy} onClick={onReset}>
-              {t`恢复全局`}
-            </Button>
-          )}
-          <Switch
-            checked={enabled}
-            disabled={busy}
-            label={enabled ? t`停用全部 Hooks` : t`启用全部 Hooks`}
-            onChange={onToggle}
-          />
-        </div>
-      )}
-    </section>
+    <ExtensionRowCard
+      title={title}
+      description={description}
+      glyph={<ZapIcon size={16} />}
+      control={
+        !readOnly && (
+          <>
+            {canReset && onReset && (
+              <Button size="sm" disabled={busy} onClick={onReset}>
+                {t`恢复全局`}
+              </Button>
+            )}
+            <ExtensionRowToggle title={title} enabled={enabled} busy={busy} onToggle={onToggle} />
+          </>
+        )
+      }
+    />
   );
 }
 
@@ -253,14 +233,18 @@ export function HooksPage({ view, modules, readOnly, query, pending, onToggle }:
   return (
     <ExtPageScaffold className="ext-hooks-page">
       {globalSwitchGroup?.switch && (
-        <MasterSwitch
-          enabled={globalSwitchGroup.switch.enabled}
-          scope={globalSwitchGroup.switch.scope}
-          busy={pending.has(switchKey(globalSwitchGroup))}
-          readOnly={!writable}
-          projectScope={false}
-          onToggle={(enabled) => onToggle({ kind: 'hooks', id: 'hooks', enabled, scope: 'user' }, null)}
-        />
+        <section className="ext-section">
+          <div className="ext-row-grid">
+            <HooksSwitchCard
+              title={t`全部 Hooks`}
+              description={t`停用后，所有项目都不运行任何 Hooks，包括插件提供的 Hooks。`}
+              enabled={globalSwitchGroup.switch.enabled}
+              busy={pending.has(switchKey(globalSwitchGroup))}
+              readOnly={!writable}
+              onToggle={(enabled) => onToggle({ kind: 'hooks', id: 'hooks', enabled, scope: 'user' }, null)}
+            />
+          </div>
+        </section>
       )}
 
       {total === 0 ? (
@@ -284,6 +268,7 @@ export function HooksPage({ view, modules, readOnly, query, pending, onToggle }:
 
           {projectGroups.map((group) => {
             const hooks = groupRows(view, group, needle, modules);
+            const name = extensionGroupLabel(group);
             // Match the previous page: an empty project only earns a section
             // when its own local/project switch is in play, not for every
             // project the runtime knows.
@@ -293,37 +278,36 @@ export function HooksPage({ view, modules, readOnly, query, pending, onToggle }:
             if (hooks.length === 0 && !showEmptyHint) return null;
             return (
               <section className="ext-section" key={group.id}>
-                <ExtSectionHead
-                  title={extensionGroupLabel(group)}
-                  count={hooks.length > 0 ? t`${hooks.length} 条` : undefined}
-                />
+                <ExtSectionHead title={name} count={hooks.length > 0 ? t`${hooks.length} 条` : undefined} />
                 {group.switch && (
-                  <MasterSwitch
-                    enabled={group.switch.enabled}
-                    scope={group.switch.scope}
-                    canReset={group.switch.canReset}
-                    busy={pending.has(switchKey(group))}
-                    readOnly={!writable}
-                    projectScope
-                    onToggle={(enabled) =>
-                      onToggle(
-                        { kind: 'hooks', id: 'hooks', enabled, scope: writableScope(group.path ?? null) },
-                        group.path ?? null,
-                      )
-                    }
-                    onReset={() =>
-                      onToggle(
-                        {
-                          kind: 'hooks',
-                          id: 'hooks',
-                          enabled: !group.switch?.enabled,
-                          resetOverride: true,
-                          scope: 'local',
-                        },
-                        group.path ?? null,
-                      )
-                    }
-                  />
+                  <div className="ext-row-grid">
+                    <HooksSwitchCard
+                      title={t`${name} 的 Hooks`}
+                      description={t`停用后，此项目不运行任何 Hooks，包括全局和插件提供的 Hooks。`}
+                      enabled={group.switch.enabled}
+                      canReset={group.switch.canReset}
+                      busy={pending.has(switchKey(group))}
+                      readOnly={!writable}
+                      onToggle={(enabled) =>
+                        onToggle(
+                          { kind: 'hooks', id: 'hooks', enabled, scope: writableScope(group.path ?? null) },
+                          group.path ?? null,
+                        )
+                      }
+                      onReset={() =>
+                        onToggle(
+                          {
+                            kind: 'hooks',
+                            id: 'hooks',
+                            enabled: !group.switch?.enabled,
+                            resetOverride: true,
+                            scope: 'local',
+                          },
+                          group.path ?? null,
+                        )
+                      }
+                    />
+                  </div>
                 )}
                 {hooks.length > 0 && (
                   <HookTable

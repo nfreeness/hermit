@@ -441,6 +441,10 @@ msgstr "{minutes} 分鐘前"
 msgid "{missingNames} 的默认提示词已不存在，将使用内置默认；重新选择即可清除。"
 msgstr "{missingNames} 的預設提示詞已不存在，將使用內建預設；重新選擇即可清除。"
 
+#: src/components/extensions/HooksPage.tsx
+msgid "{name} 的 Hooks"
+msgstr "{name} 的 Hooks"
+
 #: src/components/extensions/McpPage.tsx
 msgid "{name} 的工具"
 msgstr "{name} 的工具"
@@ -2199,16 +2203,16 @@ msgid "停用"
 msgstr "停用"
 
 #: src/components/extensions/HooksPage.tsx
-msgid "停用全部 Hooks"
-msgstr "停用全部 Hooks"
+msgid "停用后，所有项目都不运行任何 Hooks，包括插件提供的 Hooks。"
+msgstr "停用後，所有專案都不執行任何 Hooks，包括外掛提供的 Hooks。"
+
+#: src/components/extensions/HooksPage.tsx
+msgid "停用后，此项目不运行任何 Hooks，包括全局和插件提供的 Hooks。"
+msgstr "停用後，此專案不執行任何 Hooks，包括全域與外掛提供的 Hooks。"
 
 #: src/components/extensions/shared.tsx
 msgid "停用后不再提供给模型"
 msgstr "停用後不再提供給模型"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "停用时，运行时不会运行任何 Hooks，包括来自插件的 Hooks。"
-msgstr "停用時，執行階段不會執行任何 Hooks，包括來自外掛的 Hooks。"
 
 #: src/components/extensions/McpPage.tsx
 msgid "允许"
@@ -3560,10 +3564,6 @@ msgstr "啟用 Artifact 工具"
 msgid "启用 Workflows"
 msgstr "啟用 Workflows"
 
-#: src/components/extensions/HooksPage.tsx
-msgid "启用全部 Hooks"
-msgstr "啟用全部 Hooks"
-
 #: src/components/settings/claude-code/schema.ts
 msgid "启用沙盒"
 msgstr "啟用沙箱"
@@ -4370,7 +4370,6 @@ msgstr "已停止"
 msgid "已停止后台任务，可以继续输入了"
 msgstr "已停止後台任務，可以繼續輸入了"
 
-#: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已停用"
@@ -4445,7 +4444,6 @@ msgstr "已合併其他專案，專案合併只支援一層"
 msgid "已合并的项目"
 msgstr "已合併的專案"
 
-#: src/components/extensions/HooksPage.tsx
 #: src/components/extensions/McpPage.tsx
 #: src/components/extensions/shared.tsx
 msgid "已启用"
@@ -4859,10 +4857,6 @@ msgstr "目前位置"
 msgid "当前使用"
 msgstr "目前使用"
 
-#: src/components/extensions/HooksPage.tsx
-msgid "当前使用默认值（启用）"
-msgstr "目前使用預設值（啟用）"
-
 #: src/components/remote/connection-state.ts
 msgid "当前只允许本机访问"
 msgstr "目前僅允許本機存取"
@@ -4894,26 +4888,6 @@ msgstr "目前沒有可用的存取位址"
 #: src/components/preview/ImageLightbox.tsx
 msgid "当前环境无法复制图片，请另存为"
 msgstr "目前環境無法複製圖片，請另存新檔"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由上层设置控制"
-msgstr "目前由上層設定控制"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由全局设置控制"
-msgstr "目前由全域設定控制"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由本地设置控制"
-msgstr "目前由本機設定控制"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由项目本地设置控制"
-msgstr "目前由專案本機設定控制"
-
-#: src/components/extensions/HooksPage.tsx
-msgid "当前由项目设置控制"
-msgstr "目前由專案設定控制"
 
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
