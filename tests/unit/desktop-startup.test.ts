@@ -15,6 +15,7 @@ import {
   writeStartupCache,
   type StartupCache,
 } from '../../desktop/electron/startupCache.ts';
+import { STARTUP_LOGO_DARK, STARTUP_LOGO_LIGHT } from '../../desktop/electron/startupLogos.ts';
 
 const appearance = { mode: 'dark', family: 'graphite', resolved: 'dark' } as const;
 
@@ -90,6 +91,27 @@ test('skeleton is script-free, network-free and theme-aware', () => {
     assert.match(html, /default-src 'none'/);
   }
   assert.match(skeletonDataUrl(null), /^data:text\/html;charset=utf-8,/);
+});
+
+test('skeleton logo matches the shipped product mark', () => {
+  const decode = (dataUrl: string) => Buffer.from(dataUrl.split(',')[1], 'base64');
+  assert.deepEqual(
+    decode(STARTUP_LOGO_LIGHT),
+    fs.readFileSync(new URL('../../web/public/logo-mark.png', import.meta.url)),
+  );
+  assert.deepEqual(
+    decode(STARTUP_LOGO_DARK),
+    fs.readFileSync(new URL('../../web/public/logo-mark-dark.png', import.meta.url)),
+  );
+  const dark = skeletonHtml({ version: STARTUP_CACHE_VERSION, appearance });
+  const light = skeletonHtml(null);
+  assert.ok(dark.includes(STARTUP_LOGO_DARK));
+  assert.ok(light.includes(STARTUP_LOGO_LIGHT));
+  for (const html of [dark, light]) {
+    assert.match(html, /<img class="logo" src="data:image\/png;base64,/);
+    assert.equal(html.includes('class="card"'), false);
+    assert.equal(html.includes('class="line"'), false);
+  }
 });
 
 test('hidden first window defers loading while a visible one gets the skeleton', () => {

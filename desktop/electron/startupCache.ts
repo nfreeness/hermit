@@ -9,6 +9,7 @@
  */
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { STARTUP_LOGO_DARK, STARTUP_LOGO_LIGHT } from './startupLogos.js';
 
 export const STARTUP_CACHE_VERSION = 1;
 export const STARTUP_CACHE_MAX_BYTES = 4096;
@@ -98,27 +99,23 @@ export function skeletonBackground(resolved: StartupResolvedTheme): string {
 export function skeletonHtml(cache: StartupCache | null): string {
   const resolved = cache?.appearance?.resolved ?? 'light';
   const background = skeletonBackground(resolved);
-  const foreground = resolved === 'dark' ? '#e5e5e5' : '#525252';
-  const line = resolved === 'dark' ? '#2a2a2a' : '#e5e5e5';
-  const card = resolved === 'dark' ? '#1c1c1c' : '#ffffff';
+  const logo = resolved === 'dark' ? STARTUP_LOGO_DARK : STARTUP_LOGO_LIGHT;
   return `<!doctype html>
 <html lang="zh-CN" data-theme="${resolved}">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline'">
 <meta name="color-scheme" content="${resolved}">
 <title>Hermit</title>
 <style>
-html,body{height:100%;margin:0;background:${background};color:${foreground}}
-body{display:grid;place-items:center;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
-main{width:min(420px,72vw);display:grid;gap:14px;justify-items:center}
-.mark{width:40px;height:40px;border-radius:10px;background:${line};color:${background};display:grid;place-items:center;font-weight:600}
-.card{width:100%;height:72px;border-radius:12px;background:${card};box-shadow:0 0 0 1px ${line}}
-.line{width:62%;height:10px;border-radius:6px;background:${line}}
-@media (prefers-reduced-motion: no-preference){.line{animation:hermit-pulse 1.4s ease-in-out infinite}@keyframes hermit-pulse{50%{opacity:.45}}}
+html,body{height:100%;margin:0;background:${background}}
+body{display:grid;place-items:center}
+.logo{display:block;width:64px;height:64px;object-fit:contain;animation:hermit-breathe 2s ease-in-out infinite;transform-origin:center;will-change:transform,opacity}
+@media (prefers-reduced-motion: reduce){.logo{animation:none}}
+@keyframes hermit-breathe{0%,100%{transform:scale(.94);opacity:.55}50%{transform:scale(1.04);opacity:1}}
 </style>
 </head>
-<body><main aria-label="Hermit"><div class="mark">H</div><div class="card"></div><div class="line"></div></main></body>
+<body><img class="logo" src="${logo}" alt="Hermit"></body>
 </html>`;
 }
 
