@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiError, api, type DeviceInfo, type PairingCode, type RemoteStatus } from '../../api';
+import {
+  ApiError,
+  api,
+  getToken,
+  onTokenChange,
+  type DeviceInfo,
+  type PairingCode,
+  type RemoteStatus,
+} from '../../api';
 import { serverNowMs } from '../../state/serverClock';
 import { listJoin } from '../../utils/list-join';
 import { deviceName } from './device-format';
@@ -18,6 +26,31 @@ function reducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
+/** What is safe to paint immediately when the page is opened again. */
+interface RemoteSnapshot {
+  identityKnown: boolean;
+  self: DeviceInfo | null;
+  devices: DeviceInfo[] | null;
+  devicesForbidden: boolean;
+  status: RemoteStatus | null;
+}
+
+let remoteCache: { token: string; snapshot: RemoteSnapshot } | null = null;
+
+onTokenChange(() => {
+  remoteCache = null;
+});
+
+function readRemoteCache(): RemoteSnapshot | null {
+  if (!remoteCache || remoteCache.token !== getToken()) return null;
+  return remoteCache.snapshot;
+}
+
+function writeRemoteCache(token: string, snapshot: RemoteSnapshot): void {
+  if (token !== getToken()) return;
+  remoteCache = { token, snapshot };
+}
+
 /**
  * All remote-page data and actions in one place.
  *
@@ -26,20 +59,23 @@ function reducedMotion(): boolean {
  * sequence guard per request kind lives here, and every card renders a slice.
  */
 export function useRemoteConnection({ devicesRevision = 0, onToast }: Options) {
-  const [status, setStatus] = useState<RemoteStatus | null>(null);
+  const [initial] = useState<RemoteSnapshot | null>(readRemoteCache);
+  const cacheToken = useRef(getToken());
+  const [status, setStatus] = useState<RemoteStatus | null>(initial?.status ?? null);
   const [statusError, setStatusError] = useState<string | null>(null);
   const [busy, setBusy] = useState(true);
-  const [devices, setDevices] = useState<DeviceInfo[] | null>(null);
+  const [devices, setDevices] = useState<DeviceInfo[] | null>(initial?.devices ?? null);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   // Key management is local-only; a phone's page says so instead.
-  const [devicesForbidden, setDevicesForbidden] = useState(false);
+  const [devicesForbidden, setDevicesForbidden] = useState(initial?.devicesForbidden ?? false);
   /**
    * Neither branch renders until a read has told us who we are: a phone must
    * not see the owner's pairing card, and an owner must not see the phone's
-   * "这台设备" card for a round trip.
+   * "这台设备" card for a round trip. A previous visit already answered this,
+   * so that answer paints immediately and the reads below refresh it.
    */
-  const [identityKnown, setIdentityKnown] = useState(false);
-  const [self, setSelf] = useState<DeviceInfo | null>(null);
+  const [identityKnown, setIdentityKnown] = useState(initial?.identityKnown ?? false);
+  const [self, setSelf] = useState<DeviceInfo | null>(initial?.self ?? null);
 
   const [pairingOpen, setPairingOpen] = useState(false);
   const [pairing, setPairing] = useState<PairingCode | null>(null);
@@ -73,15 +109,18 @@ export function useRemoteConnection({ devicesRevision = 0, onToast }: Options) {
   /** Newest pairing-code mint; a slower, older answer must not win. */
   const pairingRequest = useRef(0);
   /** Latest status, so a quiet probe can decide whether an error is new. */
-  const statusRef = useRef<RemoteStatus | null>(null);
+  const statusRef = useRef<RemoteStatus | null>(initial?.status ?? null);
   /**
    * Read results settle independently; whichever proves the client kind wins.
    * Until both have settled a failure defaults to the owner layout, but only
    * after both, so a phone never flashes the owner's「配对设备」while its 403
    * is still in flight.
    */
-  const identityResolved = useRef(false);
-  const readsSettled = useRef({ devices: false, self: false });
+  const identityResolved = useRef(initial?.identityKnown ?? false);
+  const readsSettled = useRef({
+    devices: initial?.identityKnown ?? false,
+    self: initial?.identityKnown ?? false,
+  });
   /** Whether the pairing dialog is on screen right now. */
   const pairingOpenRef = useRef(false);
   /** False after unmount: a mint that lands then must spend its code at once. */
@@ -90,6 +129,16 @@ export function useRemoteConnection({ devicesRevision = 0, onToast }: Options) {
   useEffect(() => {
     statusRef.current = status;
   }, [status]);
+
+  useEffect(() => {
+    writeRemoteCache(cacheToken.current, {
+      identityKnown,
+      self,
+      devices,
+      devicesForbidden,
+      status,
+    });
+  }, [identityKnown, self, devices, devicesForbidden, status]);
 
   const load = useCallback(async (options: { force?: boolean; quiet?: boolean } = {}) => {
     const seq = ++statusRequest.current;

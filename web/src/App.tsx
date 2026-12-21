@@ -102,7 +102,7 @@ import { ExtensionsPageSkeleton } from './components/extensions/ExtensionsSkelet
 import { MobileCostsPageSkeleton } from './components/mobile/MobileCostsSkeleton';
 import { RemotePageSkeleton } from './components/remote/RemotePageSkeleton';
 import { SettingsSkeleton } from './components/settings/SettingsSkeleton';
-import { preloadIdleViews, preloadViewOnIntent, viewChunks, type LazyViewId } from './viewChunks';
+import { preloadIdleViews, preloadedView, preloadViewOnIntent, viewChunks, type LazyViewId } from './viewChunks';
 import { QuestionWizard } from './components/QuestionWizard';
 import { SearchPalette } from './components/SearchPalette';
 import { FindBar } from './components/FindBar';
@@ -355,6 +355,26 @@ const CostsView = lazy(viewChunks.costs);
 const MobileCostsView = lazy(viewChunks.mobileCosts);
 const ExtensionsView = lazy(viewChunks.extensions);
 const RemoteView = lazy(viewChunks.remote);
+
+/** Settings is props-only: once its chunk is warm it renders without the fallback frame. */
+function SettingsEntry(props: ComponentProps<typeof SettingsView>) {
+  // Pick the path once per mount: flipping to the preloaded component after a
+  // lazy mount would replace the root and discard drafts and scroll position.
+  const [Ready] = useState(() => preloadedView('settings'));
+  return (
+    <LazyBoundary
+      fallback={
+        <SettingsSkeleton
+          mobile={props.mobile}
+          page={props.mobile ? (props.mobilePage ?? null) : null}
+          onBack={() => props.onMobilePageChange?.(null)}
+        />
+      }
+    >
+      {Ready ? <Ready {...props} /> : <SettingsView {...props} />}
+    </LazyBoundary>
+  );
+}
 /*
  * The lightbox, file preview and shortcut sheet stay in the main bundle: each
  * is under 2 KB gzipped, and a lazy chunk would make the first open wait a
@@ -998,7 +1018,7 @@ export default function App() {
   useEffect(() => {
     const ids: LazyViewId[] = isMobile
       ? ['settings', 'mobileCosts', 'extensions', 'remote']
-      : ['costs', 'extensions', 'remote'];
+      : ['costs', 'extensions', 'remote', 'settings'];
     return preloadIdleViews(ids);
   }, [isMobile]);
   // Entering a chat page focuses the composer on pointer-driven devices; a
@@ -9398,59 +9418,49 @@ export default function App() {
   );
 
   const settingsNode = (
-    <LazyBoundary
-      fallback={
-        <SettingsSkeleton
-          mobile={isMobile}
-          page={isMobile ? effectiveMobileSettingsPage : null}
-          onBack={() => changeMobileSettingsPage(null)}
-        />
-      }
-    >
-      <SettingsView
-        appearance={appearance.appearance}
-        onThemeFamily={appearance.setFamily}
-        onThemeMode={appearance.setMode}
-        onUiFontSize={appearance.setUiFontSize}
-        onCodeFontSize={appearance.setCodeFontSize}
-        display={displayPreferences}
-        onDisplay={saveDisplay}
-        projectVisibility={projectVisibility}
-        onProjectVisibility={saveProjectVisibility}
-        notifications={notificationPreferences}
-        onNotifications={saveNotifications}
-        shortcuts={shortcutState.overrides}
-        onSetShortcut={(id, combo) => saveShortcut({ set: { [id]: combo } })}
-        onRemoveShortcut={(id) => saveShortcut({ remove: [id] })}
-        onClearShortcuts={() => saveShortcut({ clearAll: true })}
-        shortcutPlatform={shortcutState.platform}
-        primaryNumberTarget={primaryNumberTarget}
-        onPrimaryNumberTarget={saveNumberShortcutTarget}
-        cwd={activeProjectPath ?? sessionDetail?.summary.projectPath ?? null}
-        settingsRevision={settingsRevision}
-        webUpdateAvailable={webUpdateBuild !== null}
-        tab={settingsTab}
-        onTabChange={setSettingsTab}
-        systemPrompts={systemPrompts}
-        backends={backends}
-        defaultSystemPromptIds={preferences?.defaultSystemPromptIds ?? {}}
-        onDefaultSystemPromptChange={saveDefaultSystemPrompt}
-        onRefreshSystemPrompts={() => void refreshSystemPrompts()}
-        onToast={notify}
-        projects={projects}
-        projectMerges={preferences?.projectMerges ?? []}
-        onUnmergeProject={unmergeProject}
-        sessionsLoading={loading}
-        onOpenSession={selectSession}
-        onRestoreSession={(session) => void setSessionArchived(session, false)}
-        onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
-        onBack={closeSettings}
-        mobile={isMobile}
-        mobilePage={effectiveMobileSettingsPage}
-        onMobilePageChange={changeMobileSettingsPage}
-        onOpenRemote={openRemote}
-      />
-    </LazyBoundary>
+    <SettingsEntry
+      appearance={appearance.appearance}
+      onThemeFamily={appearance.setFamily}
+      onThemeMode={appearance.setMode}
+      onUiFontSize={appearance.setUiFontSize}
+      onCodeFontSize={appearance.setCodeFontSize}
+      display={displayPreferences}
+      onDisplay={saveDisplay}
+      projectVisibility={projectVisibility}
+      onProjectVisibility={saveProjectVisibility}
+      notifications={notificationPreferences}
+      onNotifications={saveNotifications}
+      shortcuts={shortcutState.overrides}
+      onSetShortcut={(id, combo) => saveShortcut({ set: { [id]: combo } })}
+      onRemoveShortcut={(id) => saveShortcut({ remove: [id] })}
+      onClearShortcuts={() => saveShortcut({ clearAll: true })}
+      shortcutPlatform={shortcutState.platform}
+      primaryNumberTarget={primaryNumberTarget}
+      onPrimaryNumberTarget={saveNumberShortcutTarget}
+      cwd={activeProjectPath ?? sessionDetail?.summary.projectPath ?? null}
+      settingsRevision={settingsRevision}
+      webUpdateAvailable={webUpdateBuild !== null}
+      tab={settingsTab}
+      onTabChange={setSettingsTab}
+      systemPrompts={systemPrompts}
+      backends={backends}
+      defaultSystemPromptIds={preferences?.defaultSystemPromptIds ?? {}}
+      onDefaultSystemPromptChange={saveDefaultSystemPrompt}
+      onRefreshSystemPrompts={() => void refreshSystemPrompts()}
+      onToast={notify}
+      projects={projects}
+      projectMerges={preferences?.projectMerges ?? []}
+      onUnmergeProject={unmergeProject}
+      sessionsLoading={loading}
+      onOpenSession={selectSession}
+      onRestoreSession={(session) => void setSessionArchived(session, false)}
+      onDeleteSession={(session) => setConfirm({ kind: 'delete-session', session })}
+      onBack={closeSettings}
+      mobile={isMobile}
+      mobilePage={effectiveMobileSettingsPage}
+      onMobilePageChange={changeMobileSettingsPage}
+      onOpenRemote={openRemote}
+    />
   );
 
   if (view === 'chat' && !loading && projects.length === 0 && sessions.length === 0) {

@@ -41,14 +41,16 @@ export function RemoteView({ devicesRevision, onToast, phoneView = false }: Prop
         <div className="remote-page">
           <header className="remote-head">
             <h1 className="remote-title">{t`远程连接`}</h1>
-            {!(conn.identityKnown && (conn.phone || phoneView)) && (
+            {!(phoneView || (conn.identityKnown && conn.phone)) && (
               <p className="remote-subtitle">{t`用手机 App 扫描“配对设备”里的二维码连接。`}</p>
             )}
           </header>
 
-          {!conn.identityKnown ? (
+          {phoneView ? (
+            <PhonePanel self={conn.self} origin={conn.origin} />
+          ) : !conn.identityKnown ? (
             <RemoteBodySkeleton />
-          ) : conn.phone || phoneView ? (
+          ) : conn.phone ? (
             <PhonePanel self={conn.self} origin={conn.origin} />
           ) : (
             <div className="remote-layout">

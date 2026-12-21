@@ -72,6 +72,46 @@ test('desktop settings paints its skeleton while the chunk is delayed', async ({
   expect(unexpected(errors)).toEqual([]);
 });
 
+test('a cold settings open keeps the same mounted view after the chunk lands', async ({ page }) => {
+  const errors = watchErrors(page);
+  await delayModule(page, MODULE.settings, 1_000);
+  await page.goto(`/settings${TOKEN_QUERY}`);
+  await expect(page.locator('.settings-skeleton')).toBeVisible();
+  await expect(page.locator('.settings-view:not(.settings-skeleton)')).toBeVisible({ timeout: 20_000 });
+  await page.waitForLoadState('networkidle');
+
+  await page.evaluate(() => document.querySelector('.settings-view')?.setAttribute('data-e2e-probe', 'same'));
+  await page.locator('.settings-nav-item', { hasText: '外观' }).click();
+  await expect(page.locator('.settings-view[data-e2e-probe="same"]')).toHaveCount(1);
+  expect(unexpected(errors)).toEqual([]);
+});
+
+test('desktop warms settings at idle so opening it paints the real page directly', async ({ page }) => {
+  const errors = watchErrors(page);
+  const settingsChunk = page.waitForResponse((response) => MODULE.settings.test(response.url()));
+  await openApp(page);
+  await settingsChunk;
+  await page.waitForLoadState('networkidle');
+
+  await page.evaluate(() => {
+    const seen = { value: false };
+    (window as Window & { __settingsSkeletonSeen?: { value: boolean } }).__settingsSkeletonSeen = seen;
+    const observer = new MutationObserver(() => {
+      if (document.querySelector('.settings-skeleton')) seen.value = true;
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+  });
+
+  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await expect(page.locator('.settings-view:not(.settings-skeleton)')).toBeVisible();
+  expect(
+    await page.evaluate(
+      () => (window as Window & { __settingsSkeletonSeen?: { value: boolean } }).__settingsSkeletonSeen?.value,
+    ),
+  ).toBe(false);
+  expect(unexpected(errors)).toEqual([]);
+});
+
 test.describe('phone', () => {
   test.use({ hasTouch: true, isMobile: true });
 

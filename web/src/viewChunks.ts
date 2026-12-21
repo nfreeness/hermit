@@ -6,7 +6,8 @@ import { isLoopbackHost, shouldPreloadViewChunks } from './viewPreloadPolicy';
  * asks first fetches the chunk, and the other reuses the module.
  *
  * Preloading is only an optimisation. The lazy fallbacks are the views' own
- * skeletons, so a chunk that is still in flight never shows a spinner.
+ * skeletons, so a chunk that is still in flight never shows a spinner; a
+ * warmed module can also render directly through `preloadedView()`.
  */
 
 export const viewChunks = {
@@ -20,8 +21,20 @@ export const viewChunks = {
 } as const;
 
 export type LazyViewId = keyof typeof viewChunks;
+type ViewComponent<K extends LazyViewId> = Awaited<ReturnType<(typeof viewChunks)[K]>>['default'];
 
 const preloaded = new Set<LazyViewId>();
+const readyComponents = new Map<LazyViewId, unknown>();
+
+/**
+ * A warmed module rendered through `lazy` still suspends for one microtask
+ * (React.lazy has no way to know its import is already cached), which commits
+ * the fallback skeleton for a frame. Views that can render from props alone
+ * check this first so a warmed open paints the real page synchronously.
+ */
+export function preloadedView<K extends LazyViewId>(id: K): ViewComponent<K> | null {
+  return (readyComponents.get(id) as ViewComponent<K> | undefined) ?? null;
+}
 
 /**
  * Start one chunk. The module map and `Set` both dedupe, so a repeated hover
@@ -32,7 +45,11 @@ const preloaded = new Set<LazyViewId>();
 export function preloadView(id: LazyViewId): void {
   if (preloaded.has(id)) return;
   preloaded.add(id);
-  void viewChunks[id]().catch(() => undefined);
+  void viewChunks[id]()
+    .then((module) => {
+      readyComponents.set(id, module.default);
+    })
+    .catch(() => undefined);
 }
 
 /** An explicit user gesture: honour saveData and 2G, but allow any host. */
