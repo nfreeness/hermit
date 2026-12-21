@@ -213,7 +213,7 @@ jobs:
       # Traces and screenshots are the only evidence for a layout failure on a
       # runner we cannot open; flaky.txt names retry-passed tests. Keep both.
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-test-results
           path: test-results
@@ -311,7 +311,7 @@ jobs:
         run: pnpm perf:soak:smoke
 
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perf-observe
           path: |
@@ -439,7 +439,7 @@ jobs:
           } > tmp/perf-soak-host-after.log 2>&1
 
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: perf-soak
           path: |
@@ -494,7 +494,7 @@ jobs:
           --pass-with-no-tests --output test-results/quarantine
 
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: flake-watch-results
           path: test-results
