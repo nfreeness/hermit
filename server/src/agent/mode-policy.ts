@@ -175,7 +175,9 @@ export function sameGoalLifecycle(a: GoalState | null, b: GoalState | null): boo
     Boolean(a.met) === Boolean(b.met) &&
     Boolean(a.failed) === Boolean(b.failed) &&
     Boolean(a.paused) === Boolean(b.paused) &&
-    Boolean(a.blocked) === Boolean(b.blocked)
+    Boolean(a.blocked) === Boolean(b.blocked) &&
+    a.limited === b.limited &&
+    a.tokenBudget === b.tokenBudget
   );
 }
 

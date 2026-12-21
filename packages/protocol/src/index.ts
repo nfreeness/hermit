@@ -146,6 +146,8 @@ export interface AgentInfo {
   source?: string;
 }
 
+export type GoalLimit = 'usage' | 'budget';
+
 export interface GoalState {
   condition: string;
   active: boolean;
@@ -160,6 +162,10 @@ export interface GoalState {
   failed?: boolean;
   /** The runtime reports the goal as blocked rather than an ordinary pause. */
   blocked?: boolean;
+  /** Runtime-enforced limit keeping the goal from starting turns (Codex). `paused` is also true. */
+  limited?: GoalLimit;
+  /** Token budget the runtime enforces; absent means no budget. */
+  tokenBudget?: number;
   reason?: string;
   iterations?: number;
   tokens?: number;
@@ -3080,6 +3086,14 @@ export type ServerErrorCode =
   | 'goal_session_reference_unsupported'
   /** 原生目标的自动回合还在运行，压缩会切断它；先暂停目标再压缩。 */
   | 'goal_compact_busy'
+  /** 目标已达到 token 预算上限，无法继续；清除目标后重新创建。 */
+  | 'goal_budget_limited'
+  /** 目标受使用额度限制，暂时无法继续。 */
+  | 'goal_usage_limited'
+  /** 目标处于受阻状态，运行时没有恢复它。 */
+  | 'goal_blocked'
+  /** 目标未能恢复为进行中状态。 */
+  | 'goal_resume_refused'
   | 'subagent_missing'
   | 'output_missing'
   | 'row_missing'

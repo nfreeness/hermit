@@ -5,6 +5,8 @@ import path from 'node:path';
 import test from 'node:test';
 import type { GoalState } from '@hermit/protocol';
 import type { RunHandle, StartRun } from './harness.js';
+import { mergeGoalState } from './goal-control.js';
+import { sameGoalLifecycle } from './mode-policy.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-run-goal-race-'));
 process.env.HOME = path.join(root, 'home');
@@ -51,24 +53,29 @@ function makeHandle(): RunHandle {
 }
 
 function setup(
-  extra: { readGoal?: (id: string) => Promise<GoalState | null | undefined> } & Record<string, unknown> = {},
+  extra: {
+    readGoal?: (id: string) => Promise<GoalState | null | undefined>;
+    handle?: Partial<RunHandle>;
+  } & Record<string, unknown> = {},
 ) {
   const broadcasts: Record<string, unknown>[] = [];
   const captured: { options?: Record<string, unknown> } = {};
+  const { handle: handleOverride, ...callbacks } = extra;
+  const handle = { ...makeHandle(), ...handleOverride } as RunHandle;
   const manager = new RunManager(
     {
       broadcast: (message: Record<string, unknown>) => broadcasts.push(message),
       onSessionChanged: () => {},
       resolveBackend: () => 'claude-code',
-      ...extra,
+      ...callbacks,
     } as never,
     ((options: Record<string, unknown>) => {
       captured.options = options;
-      return makeHandle();
+      return handle;
     }) as unknown as StartRun,
     new PromptStore(),
   );
-  return { manager, broadcasts, captured };
+  return { manager, broadcasts, captured, handle };
 }
 
 function startRun(manager: InstanceType<typeof RunManager>, sessionId: string, runId = 'run-1') {
@@ -221,4 +228,76 @@ test('a metadata refresh failure does not block a permission write', async () =>
   });
   const result = await manager.setSessionMode('refresh-fail', 'plan');
   assert.deepEqual(result, { ok: true });
+});
+
+test('goal lifecycle equality and merges include the limit kind and token budget', () => {
+  const paused = { ...goal('受限'), paused: true };
+  const usage = { ...paused, limited: 'usage' as const };
+  const budget100 = { ...paused, limited: 'budget' as const, tokenBudget: 100 };
+  const budget200 = { ...paused, limited: 'budget' as const, tokenBudget: 200 };
+
+  assert.equal(sameGoalLifecycle(paused, usage), false);
+  assert.equal(sameGoalLifecycle(usage, budget100), false);
+  assert.equal(sameGoalLifecycle(budget100, budget200), false);
+  assert.equal(sameGoalLifecycle(budget100, { ...budget100 }), true);
+
+  // A non-live snapshot with a different limit or budget is not merged over
+  // the richer live state, so limit transitions are never dropped.
+  assert.equal(mergeGoalState(usage, budget100, false)?.limited, 'budget');
+  assert.equal(mergeGoalState(budget100, budget200, false)?.tokenBudget, 200);
+  assert.equal(mergeGoalState(budget100, usage, false)?.limited, 'usage');
+  // When the lifecycle agrees, the live update still wins.
+  assert.equal(mergeGoalState(budget100, { ...budget100, tokens: 42 }, true)?.tokens, 42);
+});
+
+test('a limited goal does not flush queued messages or steer input', async () => {
+  let steered = 0;
+  const { manager, captured } = setup({
+    resolveBackend: () => 'codex',
+    handle: {
+      steer: () => {
+        steered += 1;
+        return 'turn-new';
+      },
+    },
+  });
+  startRun(manager, 'limited-session');
+  const queued = await manager.interject({
+    sessionId: 'limited-session',
+    cwd: root,
+    text: '排队消息',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(queued.ok, true);
+
+  const onGoal = captured.options?.onGoal as (sessionId: string, next: GoalState) => void;
+  onGoal('limited-session', {
+    ...goal('受限'),
+    paused: true,
+    limited: 'usage',
+  });
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const queues = (manager as unknown as { queues: Map<string, { items: unknown[] }> }).queues;
+  assert.equal(queues.get('s:limited-session')?.items.length, 1);
+  assert.equal(steered, 0);
+  // A limited goal is not a live loop: default-mode interject queues too.
+  const input = await manager.interject({
+    sessionId: 'limited-session',
+    cwd: root,
+    text: '另一条',
+    images: [],
+    permissionMode: 'default',
+    mode: 'queue',
+  });
+  assert.equal(input.ok, true);
+  assert.equal(queues.get('s:limited-session')?.items.length, 2);
+  assert.equal(steered, 0);
+
+  // An ordinary active goal drains the queue through steer again.
+  onGoal('limited-session', goal('进行中'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(steered, 2);
+  assert.equal(queues.get('s:limited-session')?.items.length ?? 0, 0);
 });

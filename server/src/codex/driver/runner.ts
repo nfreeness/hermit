@@ -94,6 +94,31 @@ export function parseCodexGoalCommand(text: string): CodexGoalCommand | null {
   return { kind: 'set', objective: body };
 }
 
+interface AppliedGoalCommand {
+  /** The goal loop should stay alive for this run. */
+  active: boolean;
+  /** The status the runtime answered with (null after clearing). */
+  status: string | null;
+  goal: GoalState | null;
+}
+
+/** Why a resume request left the goal non-active; wording matches the client catalog. */
+function resumeRefusal(status: string | null): { code: ServerErrorCode; message: string } {
+  switch (status) {
+    case 'budgetLimited':
+      return {
+        code: 'goal_budget_limited',
+        message: '目标已达到 token 预算上限，无法继续；请清除目标后重新创建',
+      };
+    case 'usageLimited':
+      return { code: 'goal_usage_limited', message: '目标受使用额度限制，暂时无法继续' };
+    case 'blocked':
+      return { code: 'goal_blocked', message: '目标处于受阻状态，运行时没有恢复它' };
+    default:
+      return { code: 'goal_resume_refused', message: '目标未能恢复为进行中状态' };
+  }
+}
+
 type Dict = Record<string, unknown>;
 
 function asNumber(value: unknown): number | undefined {
@@ -330,6 +355,8 @@ export function startCodexRun(options: RunOptions): RunHandle {
   let stopTimer: NodeJS.Timeout | null = null;
   /** The runtime goal this run is following, once one is set or read back. */
   let activeGoal: GoalState | null = null;
+  /** The runtime's own last reported goal status, tracked for state-change logs. */
+  let goalStatus: string | null = null;
   /**
    * This run is the goal's loop: the runtime starts the next turn itself, so
    * the run stays alive and keeps the thread slot until the goal stops being
@@ -975,14 +1002,15 @@ export function startCodexRun(options: RunOptions): RunHandle {
    * turns. Errors propagate: a failed command is a failed run at the start
    * boundary, and a refused steer for a message sent into a live loop.
    */
-  const applyGoalCommand = async (command: CodexGoalCommand): Promise<boolean> => {
+  const applyGoalCommand = async (command: CodexGoalCommand): Promise<AppliedGoalCommand> => {
     if (!threadId) throw new Error('goal command without a thread');
     if (command.kind === 'clear') {
       await connection.request('thread/goal/clear', { threadId, origin: 'user' }, TURN_TIMEOUT_MS);
       activeGoal = null;
+      goalStatus = null;
       goalLoop = false;
       if (sessionId) options.onGoal(sessionId, null);
-      return false;
+      return { active: false, status: null, goal: null };
     }
     const response = await connection.request<Dict>(
       'thread/goal/set',
@@ -996,13 +1024,27 @@ export function startCodexRun(options: RunOptions): RunHandle {
     );
     const rawGoal = asObject(response?.goal);
     const goal = codexGoalState(rawGoal);
+    const status = asString(rawGoal?.status) ?? null;
     activeGoal = goal;
+    goalStatus = status;
     // Set the loop before notifying: a listener that delivers queued messages
     // asks the driver to steer them, and that path depends on the loop flag.
-    const active = asString(rawGoal?.status) === 'active';
+    const active = status === 'active';
     goalLoop = active;
     if (sessionId && goal) options.onGoal(sessionId, goal);
-    return active;
+    // A set (edit) that lands on a limited or blocked goal still updated the
+    // objective; only resume promises the runtime will start turns again.
+    if (command.kind === 'resume' && status !== 'active') {
+      const refusal = resumeRefusal(status);
+      log('goal_resume_refused', {
+        status,
+        code: refusal.code,
+        tokenBudget: asNumber(rawGoal?.tokenBudget) ?? null,
+        tokensUsed: asNumber(rawGoal?.tokensUsed) ?? null,
+      });
+      throw new CodedError(refusal.code, refusal.message);
+    }
+    return { active, status, goal };
   };
 
   const completeTurn = (params: Dict) => {
@@ -1103,6 +1145,15 @@ export function startCodexRun(options: RunOptions): RunHandle {
       case 'thread/goal/updated': {
         const rawGoal = asObject(frame.goal);
         const status = asString(rawGoal?.status);
+        if (status !== undefined && status !== goalStatus) {
+          log('goal_status_updated', {
+            from: goalStatus,
+            to: status,
+            tokenBudget: asNumber(rawGoal?.tokenBudget) ?? null,
+            tokensUsed: asNumber(rawGoal?.tokensUsed) ?? null,
+          });
+        }
+        if (status !== undefined) goalStatus = status;
         const goal = codexGoalState(rawGoal);
         activeGoal = goal;
         if (sessionId) options.onGoal(sessionId, goal);
@@ -1115,6 +1166,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       }
       case 'thread/goal/cleared':
         activeGoal = null;
+        goalStatus = null;
         if (sessionId) options.onGoal(sessionId, null);
         if (goalLoop) void endGoalLoop('completed');
         return;
@@ -1419,14 +1471,18 @@ export function startCodexRun(options: RunOptions): RunHandle {
     const goalCommand = parseCodexGoalCommand(input.text);
     if (goalCommand) {
       let applied = true;
+      let goalError: unknown;
+      let resultingStatus: string | null = null;
       goalAwaitPending += 1;
       try {
         // The runtime starts the loop's turns itself, so the mode and policy
         // have to be on the thread before a resumed or replaced goal runs.
         if (goalCommand.kind !== 'clear') await syncGoalThreadSettings();
-        await applyGoalCommand(goalCommand);
+        const result = await applyGoalCommand(goalCommand);
+        resultingStatus = result.status;
       } catch (error) {
         applied = false;
+        goalError = error;
         log('goal_command_failed', { action: goalCommand.kind, error: errorMessage(error) });
       } finally {
         goalAwaitPending -= 1;
@@ -1441,6 +1497,16 @@ export function startCodexRun(options: RunOptions): RunHandle {
         return null;
       }
       if (!applied) {
+        // A refusal the runtime answered with a stable reason (for example a
+        // resume of a budget-limited goal) is the client's to see: keep the
+        // current turn and let the manager answer the message with the code.
+        if (goalError instanceof CodedError) {
+          // Between automatic turns there is no turn whose completion can
+          // settle the run after the loop flag dropped, so end it here. A
+          // live turn keeps running and settles on its own completion.
+          if (!currentTurnId) await endGoalLoop('completed');
+          throw goalError;
+        }
         // The message is a runtime mutation and it did not land. Leaving the
         // loop running would queue it behind a `turn_end` that never comes, so
         // pause the goal and end this run; the manager's queue then starts a
@@ -1449,7 +1515,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
         await endGoalLoop('interrupted');
         return null;
       }
-      log('goal_applied', { action: goalCommand.kind, source: 'steer' });
+      log('goal_applied', {
+        action: goalCommand.kind,
+        resultingStatus,
+        source: 'steer',
+      });
       // Between automatic turns nothing else settles the run; a cleared or
       // paused goal ends it here. With a turn in flight, its completion ends
       // the run because the loop flag is already off.
@@ -1872,9 +1942,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
           const rawGoal = asObject(goalResponse?.goal);
           const goal = codexGoalState(rawGoal);
           activeGoal = goal;
-          // Only `active` keeps starting turns on its own. A paused or blocked
-          // goal stays visible but must not hold an ordinary run open.
-          if (asString(rawGoal?.status) === 'active') goalLoop = true;
+          goalStatus = asString(rawGoal?.status) ?? null;
+          // Only `active` keeps starting turns on its own. A paused, blocked
+          // or limited goal stays visible but must not hold an ordinary run
+          // open.
+          if (goalStatus === 'active') goalLoop = true;
           if (sessionId) options.onGoal(sessionId, goal);
         } finally {
           goalAwaitPending -= 1;
@@ -1928,10 +2000,13 @@ export function startCodexRun(options: RunOptions): RunHandle {
         // delivered from the goal update below is the run's only turn.
         startupPending = false;
         let active = false;
+        let resultingStatus: string | null = null;
         let goalError: unknown;
         goalAwaitPending += 1;
         try {
-          active = await applyGoalCommand(goalCommand);
+          const applied = await applyGoalCommand(goalCommand);
+          active = applied.active;
+          resultingStatus = applied.status;
         } catch (error) {
           goalError = error;
         } finally {
@@ -1940,6 +2015,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         if (goalError === undefined) {
           log('goal_applied', {
             action: goalCommand.kind,
+            resultingStatus,
             durationMs: Date.now() - goalStartedAt,
             source: 'run',
           });
@@ -2050,6 +2126,17 @@ export function startCodexRun(options: RunOptions): RunHandle {
           error: errorMessage(error),
           errorCode: code,
           detail: errorMessage(error),
+        });
+      } else if (error instanceof CodedError) {
+        finalStatus = 'failed';
+        finalErrorCode = error.code;
+        emit({
+          type: 'turn_end',
+          runId,
+          sessionId,
+          error: error.message,
+          errorCode: error.code,
+          detail: error.message,
         });
       } else {
         const message = errorMessage(error);

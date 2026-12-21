@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
 import type { GoalState } from '@hermit/protocol';
+import { CodedError } from '../../coded-error.js';
 import { CodexRpcError } from './client.js';
 
 /**
@@ -34,6 +35,11 @@ class FakeConnection {
   closed = false;
   /** A goal the runtime already holds when this run resumes the thread. */
   resumeGoal: Record<string, unknown> | null = null;
+  /** Status and budget the fake goal keeps after `thread/goal/set active`. */
+  goalStatus: string | null = null;
+  goalBudget: number | null = null;
+  goalTokensUsed: number | null = null;
+  goalObjective = '数到 3';
   /** The runtime's own answer to `thread/read`. */
   threadStatus: 'idle' | 'active' = 'idle';
   failTurnStart = false;
@@ -75,9 +81,21 @@ class FakeConnection {
       return { thread: { id: 'thread-1' }, model: 'mock-model' } as T;
     }
     if (method === 'thread/goal/set') {
-      const status = typeof params === 'object' && params !== null ? (params as { status?: string }).status : undefined;
+      const body = typeof params === 'object' && params !== null ? (params as Record<string, unknown>) : {};
+      const requested = typeof body.status === 'string' ? body.status : undefined;
+      const objective = typeof body.objective === 'string' ? body.objective : this.goalObjective;
+      const budget = this.goalBudget === null ? {} : { tokenBudget: this.goalBudget };
+      if (requested === 'paused') {
+        return { goal: { objective, status: 'paused', ...budget } } as T;
+      }
+      this.goalObjective = objective;
       return {
-        goal: { objective: '数到 3', status: status === 'paused' ? 'paused' : 'active' },
+        goal: {
+          objective,
+          status: this.goalStatus ?? 'active',
+          ...budget,
+          ...(this.goalTokensUsed === null ? {} : { tokensUsed: this.goalTokensUsed }),
+        },
       } as T;
     }
     if (method === 'thread/goal/get') {
@@ -138,6 +156,8 @@ const { startCodexRun } = await import('./runner.js');
 interface RunEvent {
   type: string;
   aborted?: boolean;
+  error?: string;
+  errorCode?: string;
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -828,4 +848,173 @@ test('two follow-ups in the same tick open only one gap turn', async () => {
   const starts = fake.calls.filter((call) => call.method === 'turn/start');
   assert.equal(starts.length, 1);
   assert.ok(JSON.stringify(starts[0]?.params).includes('"A"'));
+});
+
+test('resuming a non-active goal is refused with the matching error code', async () => {
+  for (const [status, code, message] of [
+    ['budgetLimited', 'goal_budget_limited', '目标已达到 token 预算上限，无法继续；请清除目标后重新创建'],
+    ['usageLimited', 'goal_usage_limited', '目标受使用额度限制，暂时无法继续'],
+    ['blocked', 'goal_blocked', '目标处于受阻状态，运行时没有恢复它'],
+    ['paused', 'goal_resume_refused', '目标未能恢复为进行中状态'],
+  ] as const) {
+    fake = new FakeConnection();
+    fake.goalStatus = status;
+    if (status === 'budgetLimited') {
+      fake.goalBudget = 250_000;
+      fake.goalTokensUsed = 302_562;
+    }
+    fake.resumeGoal = {
+      objective: '数到 3',
+      status,
+      ...(status === 'budgetLimited' ? { tokenBudget: 250_000, tokensUsed: 302_562 } : {}),
+      createdAt: 1,
+    };
+    const { events, goals } = await startGoalRun('/goal resume');
+    await waitFor(() => events.some((event) => event.type === 'turn_end'));
+    const end = events.find((event) => event.type === 'turn_end');
+    assert.equal(end?.errorCode, code, status);
+    assert.equal(end?.error, message, status);
+    // The real runtime state reaches the client before the refusal surfaces.
+    const last = goals.at(-1);
+    assert.equal(last?.active, true, status);
+    assert.equal(last?.paused, true, status);
+    assert.equal(
+      last?.limited,
+      status === 'budgetLimited' ? 'budget' : status === 'usageLimited' ? 'usage' : undefined,
+    );
+    assert.equal(last?.blocked, status === 'blocked' ? true : undefined);
+    assert.equal(
+      fake.calls.some((call) => call.method === 'turn/start'),
+      false,
+      status,
+    );
+    // A refused resume does not issue a pause: the goal was never active.
+    const statuses = fake.calls
+      .filter((call) => call.method === 'thread/goal/set')
+      .map((call) => (call.params as { status?: string }).status);
+    assert.deepEqual(statuses, ['active'], status);
+  }
+});
+
+test('resuming a blocked or usage-limited goal activates it when the runtime accepts', async () => {
+  for (const status of ['blocked', 'usageLimited'] as const) {
+    fake = new FakeConnection();
+    fake.resumeGoal = { objective: '数到 3', status, createdAt: 1 };
+    const { events, goals, handle } = await startGoalRun('/goal resume');
+    await sleep(20);
+    assert.equal(
+      events.some((event) => event.type === 'turn_end'),
+      false,
+      status,
+    );
+    const last = goals.at(-1);
+    assert.equal(last?.active, true, status);
+    assert.equal(last?.paused, undefined, status);
+    assert.equal(last?.blocked, undefined, status);
+    assert.equal(last?.limited, undefined, status);
+    const set = fake.calls.find((call) => call.method === 'thread/goal/set');
+    assert.equal(set?.params.status, 'active', status);
+    handle.interrupt();
+    await waitFor(() => events.some((event) => event.type === 'turn_end'));
+  }
+});
+
+test('editing a budget-limited goal keeps its budget and does not clear it', async () => {
+  fake = new FakeConnection();
+  fake.goalStatus = 'budgetLimited';
+  fake.goalBudget = 250_000;
+  fake.goalTokensUsed = 302_562;
+  fake.resumeGoal = {
+    objective: '数到 3',
+    status: 'budgetLimited',
+    tokenBudget: 250_000,
+    tokensUsed: 302_562,
+    createdAt: 1,
+  };
+  const { events, goals } = await startGoalRun('/goal 新条件');
+  await waitFor(() => events.some((event) => event.type === 'turn_end'));
+
+  const set = fake.calls.find((call) => call.method === 'thread/goal/set');
+  assert.equal(set?.params.objective, '新条件');
+  assert.equal(set?.params.status, 'active');
+  // Editing must not send `tokenBudget: null` (or any budget) implicitly.
+  assert.equal(Object.hasOwn(set?.params ?? {}, 'tokenBudget'), false);
+
+  const last = goals.at(-1);
+  assert.equal(last?.condition, '新条件');
+  assert.equal(last?.paused, true);
+  assert.equal(last?.limited, 'budget');
+  assert.equal(last?.tokenBudget, 250_000);
+  assert.equal(last?.tokens, 302_562);
+  assert.equal(
+    fake.calls.some((call) => call.method === 'turn/start'),
+    false,
+  );
+  const end = events.find((event) => event.type === 'turn_end');
+  assert.equal(end?.aborted, undefined);
+  assert.equal(end?.error, undefined);
+});
+
+test('a refused goal resume between automatic turns surfaces its code and settles the loop', async () => {
+  fake = new FakeConnection();
+  const { events, goals, handle } = await startGoalRun();
+  notify('turn/started', { threadId: 'thread-1', turnId: 'turn-1' });
+  notify('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
+  await sleep(20);
+
+  fake.goalStatus = 'budgetLimited';
+  fake.goalBudget = 250_000;
+  fake.goalTokensUsed = 302_562;
+  await assert.rejects(
+    async () => {
+      await handle.steer({ text: '/goal resume', images: [], uuid: 'msg-resume' });
+    },
+    (error: unknown) => error instanceof CodedError && error.code === 'goal_budget_limited',
+  );
+  assert.equal(goals.at(-1)?.limited, 'budget');
+  assert.equal(goals.at(-1)?.tokenBudget, 250_000);
+  assert.equal(
+    fake.calls.some(
+      (call) => call.method === 'thread/goal/set' && (call.params as { status?: string }).status === 'paused',
+    ),
+    false,
+  );
+  await waitFor(() => events.some((event) => event.type === 'turn_end'));
+  assert.equal(events.filter((event) => event.type === 'turn_end').length, 1);
+  assert.equal(events.find((event) => event.type === 'turn_end')?.aborted, undefined);
+  assert.equal(
+    fake.calls.some((call) => call.method === 'turn/start'),
+    false,
+  );
+});
+
+test('a refused goal resume during a live turn leaves the turn running', async () => {
+  fake = new FakeConnection();
+  const { events, goals, handle } = await startGoalRun();
+  notify('turn/started', { threadId: 'thread-1', turnId: 'turn-1' });
+  await sleep(10);
+
+  fake.goalStatus = 'budgetLimited';
+  fake.goalBudget = 250_000;
+  fake.goalTokensUsed = 302_562;
+  await assert.rejects(
+    async () => {
+      await handle.steer({ text: '/goal resume', images: [], uuid: 'msg-resume-live' });
+    },
+    (error: unknown) => error instanceof CodedError && error.code === 'goal_budget_limited',
+  );
+  await sleep(20);
+  // The turn already in flight is untouched; only the loop flag dropped.
+  assert.equal(
+    events.some((event) => event.type === 'turn_end'),
+    false,
+  );
+  assert.equal(fake.claimed, true);
+  assert.equal(goals.at(-1)?.limited, 'budget');
+
+  notify('turn/completed', { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } });
+  await waitFor(() => events.some((event) => event.type === 'turn_end'));
+  const end = events.find((event) => event.type === 'turn_end');
+  assert.equal(end?.aborted, undefined);
+  assert.equal(end?.error, undefined);
 });

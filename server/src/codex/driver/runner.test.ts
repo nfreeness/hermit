@@ -178,22 +178,72 @@ test('a runtime goal maps into Hermit goal state', () => {
     met: true,
   });
 
-  // Paused / limited keep the condition but start no turns, so the bar can
-  // offer a resume while the queue keeps its ordinary semantics. Blocked is a
-  // real runtime state and stays distinguishable from a user pause.
-  for (const status of ['paused', 'usageLimited', 'budgetLimited']) {
-    assert.deepEqual(codexGoalState({ objective: '发布 beta', status }), {
+  // An active goal carries its token budget when the runtime has one.
+  assert.deepEqual(
+    codexGoalState({ objective: '发布 beta', status: 'active', tokensUsed: 1000, tokenBudget: 250000 }),
+    {
+      condition: '发布 beta',
+      active: true,
+      tokens: 1000,
+      tokenBudget: 250000,
+    },
+  );
+
+  // Paused keeps the condition but starts no turns, so the bar can offer a
+  // resume while the queue keeps its ordinary semantics.
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'paused' }), {
+    condition: '发布 beta',
+    active: true,
+    paused: true,
+  });
+
+  // The two runtime limits stay distinguishable from an ordinary pause, and a
+  // budget limit carries the budget the runtime answered with.
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'usageLimited', tokensUsed: 500 }), {
+    condition: '发布 beta',
+    active: true,
+    paused: true,
+    limited: 'usage',
+    tokens: 500,
+  });
+  assert.deepEqual(
+    codexGoalState({
+      objective: '发布 beta',
+      status: 'budgetLimited',
+      tokensUsed: 302562,
+      tokenBudget: 250000,
+    }),
+    {
       condition: '发布 beta',
       active: true,
       paused: true,
-    });
-  }
+      limited: 'budget',
+      tokens: 302562,
+      tokenBudget: 250000,
+    },
+  );
+  // A null budget is omitted rather than written as null.
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'budgetLimited', tokenBudget: null }), {
+    condition: '发布 beta',
+    active: true,
+    paused: true,
+    limited: 'budget',
+  });
+
+  // Blocked is a real runtime state and stays distinguishable from a pause;
+  // its reason is kept only when the runtime (or a fixture) supplies one.
   assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'blocked', reason: '审批被拒绝' }), {
     condition: '发布 beta',
     active: true,
     paused: true,
     blocked: true,
     reason: '审批被拒绝',
+  });
+  assert.deepEqual(codexGoalState({ objective: '发布 beta', status: 'blocked' }), {
+    condition: '发布 beta',
+    active: true,
+    paused: true,
+    blocked: true,
   });
 
   assert.equal(codexGoalState(null), null);
