@@ -414,6 +414,12 @@ interface RunEntry {
    * the run's first prompt.
    */
   runtimeTurnId?: string;
+  /**
+   * Turn ids this run has already adopted or seen: a native goal loop's late
+   * automatic turn must not be mistaken for a new one and take the live view
+   * back.
+   */
+  seenTurnIds?: Set<string>;
   /** One goal-queue drain is in flight for this run; see `flushGoalQueue`. */
   goalFlush?: boolean;
   /** A draft's goal command waiting for the runtime to assign its session id. */
@@ -1291,6 +1297,52 @@ export class RunManager {
     );
   }
 
+  /** Whether a native goal automatic turn id has already been seen by this run. */
+  private turnIdSeen(entry: RunEntry, turnId: string): boolean {
+    if (!entry.seenTurnIds) {
+      entry.seenTurnIds = new Set([entry.turnUuid, ...(entry.runtimeTurnId ? [entry.runtimeTurnId] : [])]);
+    }
+    return entry.seenTurnIds.has(turnId);
+  }
+
+  private markTurnSeen(entry: RunEntry, turnId: string): void {
+    this.turnIdSeen(entry, turnId);
+    entry.seenTurnIds!.add(turnId);
+  }
+
+  /** Whether this frame opens a never-seen native goal automatic turn. */
+  private nativeAutoTurnAdvance(entry: RunEntry, turnId: string | undefined): boolean {
+    if (!turnId) return false;
+    if (!this.nativeGoalLoopActive(entry)) return false;
+    if (turnId === entry.runtimeTurnId) return false;
+    return !this.turnIdSeen(entry, turnId);
+  }
+
+  private normalizeEmittedTurn(entry: RunEntry, message: ServerMsg): void {
+    if (message.type === 'user_item') {
+      message.currentTurnId = entry.turnUuid;
+      return;
+    }
+    if (message.type !== 'assistant_started') return;
+    const nativeLoop = this.nativeGoalLoopActive(entry);
+    if (this.nativeAutoTurnAdvance(entry, message.turnId)) {
+      // A never-seen native automatic goal turn keeps its runtime id as the
+      // new UI turn; track adopts it right after this normalization.
+      message.currentTurnId = message.turnId!;
+      return;
+    }
+    if (!nativeLoop && entry.handle.steerOpensTurn !== true) {
+      // A folding runtime (Codex turn/steer): the runner's runtime turn id is
+      // not a UI turn id. Normalize before materialization, spool or replay so
+      // items, events and snapshots all name the same Hermit prompt uuid.
+      message.turnId = entry.turnUuid;
+      message.currentTurnId = entry.turnUuid;
+      return;
+    }
+    if (!message.turnId) message.turnId = entry.turnUuid;
+    message.currentTurnId = entry.turnUuid;
+  }
+
   /**
    * A confirmed, active slash goal loop has no reliable `turn_end` between its
    * automatic turns: user input steers into the live process so it does not
@@ -1659,6 +1711,7 @@ export class RunManager {
     if (wasPaused || entry.handle.steerOpensTurn === true) {
       this.settleAndRecordTurn(entry, now);
       entry.turnUuid = turnId;
+      this.markTurnSeen(entry, turnId);
       beginTurnClock(entry.clock, now);
       return;
     }
@@ -1666,6 +1719,7 @@ export class RunManager {
       this.settleAndRecordTurn(entry, now);
       entry.runtimeTurnId = turnId;
       entry.turnUuid = turnId;
+      this.markTurnSeen(entry, turnId);
       beginTurnClock(entry.clock, now);
       return;
     }
@@ -2518,6 +2572,7 @@ export class RunManager {
     }
 
     const now = Date.now();
+    const initialTurnUuid = input.turnUuid ?? randomUUID();
     const entry: RunEntry = {
       // Assigned right after startRun returns; callbacks cannot fire before
       // the current synchronous block finishes.
@@ -2529,7 +2584,8 @@ export class RunManager {
       startedAt: new Date(now).toISOString(),
       deviceId: input.deviceId ?? null,
       ...(input.origin ? { origin: input.origin } : {}),
-      turnUuid: input.turnUuid ?? randomUUID(),
+      turnUuid: initialTurnUuid,
+      seenTurnIds: new Set([initialTurnUuid]),
       clock: startTurnClock(now),
       status: 'running',
       paused: false,
@@ -2773,6 +2829,7 @@ export class RunManager {
         detail: message.detail,
       });
     }
+    this.normalizeEmittedTurn(entry, message);
     if (message.type !== 'hello') {
       entry.events.push(message);
       entry.seq += 1;
@@ -2780,9 +2837,11 @@ export class RunManager {
         entry.events.splice(0, 1000);
       }
     }
-    applyStepEvent(this.ensureStepState(entry), message);
-    this.applyLiveRunEvent(entry, message);
+    // Track before live materialization: track writes clock/turn fields that
+    // events, spool, accumulator and broadcast must all see identically.
     this.track(entry, message);
+    this.applyLiveRunEvent(entry, message);
+    applyStepEvent(this.ensureStepState(entry), message, entry.turnUuid);
     this.callbacks.broadcast(message);
     this.syncSessionActivity(entry);
     if (message.type === 'turn_end') {
@@ -3074,6 +3133,7 @@ export class RunManager {
   }
 
   private track(entry: RunEntry, message: ServerMsg): void {
+    let assistantStartedCurrent = false;
     switch (message.type) {
       case 'session_started':
         this.adoptSession(entry, message.sessionId);
@@ -3170,12 +3230,25 @@ export class RunManager {
         entry.paused = true;
         entry.aborted = message.aborted === true;
         break;
-      case 'user_item':
-        // A message joins the running turn or opens the next one; either way
-        // the run is working again.
-        resumeTurnClock(entry.clock, Date.now());
-        entry.paused = false;
+      case 'user_item': {
+        const current = message.currentTurnId ?? entry.turnUuid;
+        const itemTurn = message.item.turnId;
+        if (!itemTurn || itemTurn === current) {
+          // A message joining the running turn or opening the next one means
+          // the run is working again. A late repeated item of an old turn
+          // must not touch the clock or clear a pause.
+          resumeTurnClock(entry.clock, Date.now());
+          entry.paused = false;
+        } else {
+          this.runLog(entry).info('late_turn_frame', {
+            kind: 'user_item',
+            frameTurnId: itemTurn,
+            currentTurnId: current,
+            itemId: message.item.id,
+          });
+        }
         break;
+      }
       case 'assistant_started': {
         // A wake-up turn continues the same UI turn, so the clock keeps its
         // origin and only the activity segment restarts. The value is read at
@@ -3185,27 +3258,50 @@ export class RunManager {
         // here, so the value is just the bank.
         const now = Date.now();
         const nativeLoop = this.nativeGoalLoopActive(entry);
-        if (nativeLoop && message.turnId && message.turnId !== entry.runtimeTurnId) {
+        // A late frame of an old turn keeps its old turn id and has no clock,
+        // pause or title side effects; the current turn still shows through
+        // the stamped `currentTurnId`.
+        let currentAssistant = false;
+        if (this.nativeAutoTurnAdvance(entry, message.turnId)) {
           // A new automatic goal turn: give it its own UI turn and clock so
           // the live view matches the transcript's turn boundaries. Settle and
           // record the turn being left before its id is gone.
           this.settleAndRecordTurn(entry, now);
-          entry.runtimeTurnId = message.turnId;
-          entry.turnUuid = message.turnId;
+          entry.runtimeTurnId = message.turnId!;
+          entry.turnUuid = message.turnId!;
+          this.markTurnSeen(entry, message.turnId!);
           beginTurnClock(entry.clock, now);
+          message.currentTurnId = message.turnId;
+          message.turnActiveMs = activeMsAt(entry.clock, now);
+          entry.paused = false;
+          this.requestSessionTitle(entry);
+          currentAssistant = true;
         } else {
-          resumeTurnClock(entry.clock, now);
+          if ((!nativeLoop && entry.handle.steerOpensTurn !== true) || !message.turnId) {
+            message.turnId = entry.turnUuid;
+          }
+          if (message.currentTurnId === undefined) message.currentTurnId = entry.turnUuid;
+          const turn = message.turnId;
+          if (turn != null && turn !== entry.turnUuid) {
+            delete message.turnActiveMs;
+            this.runLog(entry).info('late_turn_frame', {
+              kind: 'assistant_started',
+              frameTurnId: turn,
+              currentTurnId: entry.turnUuid,
+              itemId: message.itemId,
+            });
+            currentAssistant = false;
+          } else {
+            resumeTurnClock(entry.clock, now);
+            message.turnId = entry.turnUuid;
+            message.turnActiveMs = activeMsAt(entry.clock, now);
+            entry.paused = false;
+            this.requestSessionTitle(entry);
+            currentAssistant = true;
+          }
         }
-        message.turnActiveMs = activeMsAt(entry.clock, now);
-        entry.paused = false;
-        // Otherwise the UI turn id is the one this run is on, not the internal
-        // id the runner uses to match results: a message sent mid-turn joins
-        // the transcript turn it was sent into.
-        if (!nativeLoop || !message.turnId) message.turnId = entry.turnUuid;
-        // The first turn is producing output. The title only needs the opening
-        // prompt, so it can run in parallel with the model's answer instead of
-        // waiting for the whole turn to finish.
-        this.requestSessionTitle(entry);
+        if (!currentAssistant) delete message.turnActiveMs;
+        assistantStartedCurrent = currentAssistant;
         break;
       }
       case 'turn_end': {
@@ -3279,7 +3375,7 @@ export class RunManager {
     }
     // A turn just opened (or the start sequence finally issued its prompt):
     // a queue flush refused during startup can be delivered into this turn.
-    if (message.type === 'assistant_started' && entry.sessionId) {
+    if (message.type === 'assistant_started' && entry.sessionId && assistantStartedCurrent) {
       this.flushGoalQueue(entry.sessionId, entry);
     }
     this.recomputeStatus(entry);
@@ -3510,6 +3606,7 @@ export class RunManager {
     this.clearSessionRefresh(entry);
     this.forgetRunSessions(entry.runId);
     this.closeLiveRun(entry);
+    entry.activityState?.itemTurns.clear();
     this.runs.delete(entry.runId);
     this.callbacks.onSessionChanged([sessionId]);
     this.dispatchNext(sessionId, entry.runId);
@@ -3573,6 +3670,7 @@ export class RunManager {
       this.forgetTaskOwner(entry.runId);
       this.clearSessionRefresh(entry);
       this.closeLiveRun(entry);
+      entry.activityState?.itemTurns.clear();
       this.runs.delete(entry.runId);
       this.callbacks.broadcast({
         type: 'run_removed',
@@ -4215,6 +4313,7 @@ export class RunManager {
       startedAt: entry.startedAt,
       turnStartedAt: entry.clock.turnStartedAt,
       turnActiveMs: activeMsAt(entry.clock, Date.now()),
+      currentTurnId: entry.turnUuid,
       status: entry.status,
       ...(entry.paused ? { paused: true } : {}),
       // Pending hides the old goal entirely; otherwise absent means unknown
@@ -4270,6 +4369,7 @@ export class RunManager {
       if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
       this.clearSessionRefresh(entry);
       this.closeLiveRun(entry);
+      entry.activityState?.itemTurns.clear();
       try {
         entry.handle.abort();
       } catch {

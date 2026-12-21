@@ -180,6 +180,7 @@ test('real WebSocket: 4003 overflow closes, reconnect restores the spilled run t
     abort: () => {},
     interrupt: () => {},
     steer: () => 'new-turn',
+    steerOpensTurn: true,
     tasks: {
       snapshot: () => [],
       refresh: async () => [],
@@ -335,6 +336,7 @@ test('default 4 MiB limit: oversized hello is bounded, legacy stays open, resync
     abort: () => {},
     interrupt: () => {},
     steer: () => 'new-turn',
+    steerOpensTurn: true,
     tasks: {
       snapshot: () => [],
       refresh: async () => [],
@@ -523,6 +525,7 @@ test('a real connection accepts two concurrent resyncs and rejects the third wit
         abort: () => {},
         interrupt: () => {},
         steer: () => 'new-turn',
+        steerOpensTurn: true,
         tasks: {
           snapshot: () => [],
           refresh: async () => [],

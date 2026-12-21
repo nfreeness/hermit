@@ -29,6 +29,8 @@ interface StreamBlock {
 
 export interface RunStepState {
   turnId?: string;
+  /** The turn each assistant item was started in, for filtering late frames. */
+  itemTurns: Map<string, string>;
   /** Running tool blocks in start order; `null` means the tool has no label. */
   runningTools: Map<string, SessionActivity | null>;
   lastBlock: StepBlock | null;
@@ -37,7 +39,7 @@ export interface RunStepState {
 }
 
 export function createRunStepState(): RunStepState {
-  return { runningTools: new Map(), lastBlock: null, stream: null, lastConcrete: null };
+  return { itemTurns: new Map(), runningTools: new Map(), lastBlock: null, stream: null, lastConcrete: null };
 }
 
 function resetStep(state: RunStepState, turnId?: string): void {
@@ -57,20 +59,29 @@ function setConcrete(state: RunStepState, blockId: string, activity: SessionActi
   state.lastConcrete = { blockId, activity };
 }
 
-export function applyStepEvent(state: RunStepState, message: ServerMsg): void {
+export function applyStepEvent(state: RunStepState, message: ServerMsg, currentTurnId?: string): void {
+  const activeTurnId = currentTurnId ?? state.turnId;
   switch (message.type) {
     case 'user_item': {
       const turnId = message.item.turnId;
+      // A late item of an old turn must not reset the current step.
+      if (turnId && activeTurnId && turnId !== activeTurnId) return;
       // A message sent after a pause opens a new turn; a steer into a working
       // turn keeps the blocks already on screen.
       if (turnId && state.turnId !== turnId) resetStep(state, turnId);
       return;
     }
     case 'assistant_started': {
-      if (message.turnId && state.turnId !== message.turnId) resetStep(state, message.turnId);
+      if (message.turnId) state.itemTurns.set(message.itemId, message.turnId);
+      const turnId = message.turnId ?? activeTurnId;
+      // An old turn's frame keeps its blocks out of the current step.
+      if (turnId && activeTurnId && turnId !== activeTurnId) return;
+      if (turnId && state.turnId !== turnId) resetStep(state, turnId);
       return;
     }
     case 'block_started': {
+      const owner = state.itemTurns.get(message.itemId);
+      if (owner !== undefined && activeTurnId !== undefined && owner !== activeTurnId) return;
       const block = message.block;
       if (block.kind === 'tool') {
         const activity = activityForBlock(block);
@@ -99,6 +110,8 @@ export function applyStepEvent(state: RunStepState, message: ServerMsg): void {
       return;
     }
     case 'block_delta': {
+      const owner = state.itemTurns.get(message.itemId);
+      if (owner !== undefined && activeTurnId !== undefined && owner !== activeTurnId) return;
       if (state.stream?.blockId !== message.blockId) {
         const last = state.lastBlock;
         if (!last || last.blockId !== message.blockId || last.kind === 'tool') return;
@@ -123,6 +136,8 @@ export function applyStepEvent(state: RunStepState, message: ServerMsg): void {
       return;
     }
     case 'tool_input': {
+      const owner = state.itemTurns.get(message.itemId);
+      if (owner !== undefined && activeTurnId !== undefined && owner !== activeTurnId) return;
       const current = state.runningTools.get(message.blockId);
       if (!current || current.kind !== 'tool') return;
       const next = activityForBlock({
@@ -140,6 +155,8 @@ export function applyStepEvent(state: RunStepState, message: ServerMsg): void {
       return;
     }
     case 'tool_result': {
+      const owner = state.itemTurns.get(message.itemId);
+      if (owner !== undefined && activeTurnId !== undefined && owner !== activeTurnId) return;
       state.runningTools.delete(message.blockId);
       return;
     }

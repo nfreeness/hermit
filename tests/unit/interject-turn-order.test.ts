@@ -26,10 +26,14 @@ import { lastServerRow } from '../../web/src/state/transcriptPage.ts';
 import { awaitsModelResponse, currentStep, latestStep } from '../../web/src/utils/tools.ts';
 
 /**
- * SDK frame-marker constraints for turn attribution:
- * - Each turn carries the top-level `user_message_uuid` only on its first
- *   top-level assistant frame / first non-ping `stream_event`; later frames
- *   have no marker.
+ * SDK frame-marker constraints for turn attribution (checked with the real
+ * CLI): each user prompt turn's first API-request `message_start`, its first
+ * assistant frame and its `result` carry top-level `user_message_uuid` and/or
+ * `user_message_uuids`; repeated `system`/`thinking_tokens` frames carry the
+ * single value, `system`/`init` and `system`/`status` carry the array, and
+ * follow-up requests, block/tool/user frames carry none. A wake-up turn's
+ * first frame has no marker and its result has no uuid
+ * (`origin: task-notification`, `num_turns: 1`).
  * - In a merged batch `user_message_uuid` is the last member and
  *   `user_message_uuids` lists every member; the singular value wins.
  * - Without markers and with out-of-order frames, attribution cannot be

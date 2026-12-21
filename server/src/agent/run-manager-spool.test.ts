@@ -38,6 +38,7 @@ function seeded(options: { spool?: Record<string, unknown>; sessionId?: string |
     abort: () => calls.push('abort'),
     interrupt: () => calls.push('interrupt'),
     steer: () => 'new-turn',
+    steerOpensTurn: true,
     tasks: {
       snapshot: () => [],
       refresh: async () => [],
@@ -364,5 +365,89 @@ test('cancel, session release and shutdown delete spool files; a disconnected cl
     manager.shutdown();
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('events and spilled spool see the same post-track current-turn fields', async () => {
+  const { manager, emit, entry, runId, broadcasts } = seeded();
+  try {
+    entry.handle.steerOpensTurn = true;
+    emit({
+      type: 'assistant_started',
+      runId,
+      itemId: 'a1',
+      turnId: 'turn-1',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    });
+    const broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(typeof broadcast.turnActiveMs, 'number');
+    assert.equal(entry.events.at(-1), broadcast);
+    emit({ type: 'block_started', runId, itemId: 'a1', blockId: 'a1:0', block: { kind: 'text', text: '' } });
+    for (let i = 0; i < 10; i += 1) {
+      emit({ type: 'block_delta', runId, itemId: 'a1', blockId: 'a1:0', channel: 'text', text: 'x'.repeat(80) });
+    }
+    await waitFor(() => manager.runSpoolStats().runs === 1);
+    const { error, done } = collectResync(manager, runId, 'resync-turn-fields');
+    assert.equal(error, null);
+    const payload = await done;
+    assert.equal(payload.run.currentTurnId, 'turn-1');
+    const assistant = payload.items.find((item) => item.kind === 'assistant') as { turnId?: string } | undefined;
+    assert.equal(assistant?.turnId, 'turn-1');
+
+    // A late old-turn frame keeps its old turn id and no clock field in both
+    // the stored events and what is broadcast.
+    emit({
+      type: 'assistant_started',
+      runId,
+      itemId: 'old-item',
+      turnId: 'turn-old',
+      timestamp: '2026-01-01T00:00:02.000Z',
+      turnActiveMs: 99,
+    });
+    const lateBroadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(lateBroadcast.turnId, 'turn-old');
+    assert.equal(lateBroadcast.currentTurnId, 'turn-1');
+    assert.equal('turnActiveMs' in lateBroadcast, false);
+    assert.equal(entry.events.at(-1), lateBroadcast);
+  } finally {
+    manager.shutdown();
+  }
+});
+
+test('a folding runtime materializes its items under the Hermit turn id through spill and resync', async () => {
+  const { manager, emit, entry, runId, broadcasts } = seeded();
+  try {
+    entry.backend = 'codex';
+    entry.handle.steerOpensTurn = false;
+    emit({
+      type: 'assistant_started',
+      runId,
+      itemId: 'a1',
+      turnId: 'codex-runtime-1',
+      timestamp: '2026-01-01T00:00:01.000Z',
+    });
+    const broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(broadcast.turnId, 'turn-1');
+    assert.equal(broadcast.currentTurnId, 'turn-1');
+    assert.equal(entry.events.at(-1), broadcast);
+    emit({
+      type: 'block_started',
+      runId,
+      itemId: 'a1',
+      blockId: 'a1:0',
+      block: { kind: 'text', text: '折叠' },
+    });
+    for (let i = 0; i < 10; i += 1) {
+      emit({ type: 'block_delta', runId, itemId: 'a1', blockId: 'a1:0', channel: 'text', text: 'y'.repeat(80) });
+    }
+    await waitFor(() => manager.runSpoolStats().runs === 1);
+    const { error, done } = collectResync(manager, runId, 'resync-folded');
+    assert.equal(error, null);
+    const payload = await done;
+    assert.equal(payload.run.currentTurnId, 'turn-1');
+    const assistant = payload.items.find((item) => item.kind === 'assistant') as { turnId?: string } | undefined;
+    assert.equal(assistant?.turnId, 'turn-1');
+  } finally {
+    manager.shutdown();
   }
 });

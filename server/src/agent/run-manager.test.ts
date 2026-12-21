@@ -3434,3 +3434,288 @@ test('run_abort carries the acting connection in bindings and data', () => {
   assert.equal(abort.bindings.runId, 'run-actor');
   assert.equal(abort.bindings.module, 'run');
 });
+
+test('an emitted current assistant frame carries post-track clock fields to events and broadcast', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    const { manager, entry, broadcasts } = seededRun();
+    entry.handle.steerOpensTurn = true;
+    (entry as unknown as { titleSeed?: string }).titleSeed = 'hello';
+    const emit = (message: unknown) =>
+      (manager as unknown as { emit: (entry: unknown, message: unknown) => void }).emit(entry, message);
+    emit({ type: 'turn_pause', runId: 'run-1', sessionId: 'session-1', backgroundTasks: 1 });
+    assert.equal(entry.paused, true);
+    t.mock.timers.tick(5_000);
+    emit({
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'new-1',
+      turnId: 'turn-1',
+      timestamp: null,
+    });
+    const current = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(current.type, 'assistant_started');
+    assert.equal(current.turnId, 'turn-1');
+    assert.equal(current.currentTurnId, 'turn-1');
+    assert.equal(typeof current.turnActiveMs, 'number');
+    assert.equal(entry.events.at(-1), current, 'events and broadcast share the post-track message');
+    assert.equal(entry.paused, false);
+    assert.equal((entry as unknown as { titleRequested?: boolean }).titleRequested, true);
+    const snapshot = manager.snapshots()[0]!;
+    assert.equal(snapshot.currentTurnId, 'turn-1');
+    const event = snapshot.events.find((item) => item.type === 'assistant_started');
+    assert.equal((event as unknown as { turnActiveMs?: number }).turnActiveMs, current.turnActiveMs);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('late old-turn Claude frames keep their turn id without touching clock, pause or step', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    const { manager, entry, broadcasts } = seededRun();
+    entry.handle.steerOpensTurn = true;
+    (entry as unknown as { titleSeed?: string }).titleSeed = 'hello';
+    const emit = (message: unknown) =>
+      (manager as unknown as { emit: (entry: unknown, message: unknown) => void }).emit(entry, message);
+    emit({ type: 'turn_pause', runId: 'run-1', sessionId: 'session-1', backgroundTasks: 1 });
+    t.mock.timers.tick(5_000);
+    const pausedActiveMs = entry.clock.activeMs;
+    const late = {
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'old-1',
+      turnId: 'turn-old',
+      timestamp: null,
+      turnActiveMs: 123_456,
+    };
+    emit(late);
+    const broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(broadcast.turnId, 'turn-old');
+    assert.equal(broadcast.currentTurnId, 'turn-1');
+    assert.equal('turnActiveMs' in broadcast, false);
+    assert.equal(entry.events.at(-1), broadcast);
+    assert.equal(entry.paused, true);
+    assert.equal(entry.clock.activeSince, null);
+    assert.equal(entry.clock.activeMs, pausedActiveMs);
+    assert.equal((entry as unknown as { titleRequested?: boolean }).titleRequested, undefined);
+
+    // An old user_item does not resume the clock either.
+    emit({
+      type: 'user_item',
+      runId: 'run-1',
+      item: { kind: 'user', id: 'u-old', turnId: 'turn-old', text: '旧问题', timestamp: null },
+    });
+    const oldUser = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(oldUser.currentTurnId, 'turn-1');
+    assert.equal((oldUser.item as { turnId: string }).turnId, 'turn-old');
+    assert.equal(entry.paused, true);
+    assert.equal(entry.clock.activeSince, null);
+
+    // The current assistant frame recovers the clock and clears the pause.
+    emit({ type: 'assistant_started', runId: 'run-1', itemId: 'new-1', turnId: 'turn-1', timestamp: null });
+    assert.equal(entry.paused, false);
+    assert.notEqual(entry.clock.activeSince, null);
+    assert.equal((entry as unknown as { titleRequested?: boolean }).titleRequested, true);
+
+    // The current turn's step is published; late old items stay out of it.
+    emit({
+      type: 'block_started',
+      runId: 'run-1',
+      itemId: 'new-1',
+      blockId: 'b-new',
+      block: { kind: 'tool', id: 'b-new', name: 'Read', input: { file_path: '/new' }, running: true },
+    });
+    emit({ type: 'assistant_started', runId: 'run-1', itemId: 'old-1', turnId: 'turn-old', timestamp: null });
+    emit({
+      type: 'block_started',
+      runId: 'run-1',
+      itemId: 'old-1',
+      blockId: 'b-old',
+      block: { kind: 'tool', id: 'b-old', name: 'Bash', input: { command: 'rm' }, running: true },
+    });
+    emit({ type: 'tool_result', runId: 'run-1', itemId: 'old-1', blockId: 'b-new', result: 'x', isError: false });
+    assert.deepEqual(manager.sessionActivity('session-1'), {
+      kind: 'tool',
+      name: 'Read',
+      input: { file_path: '/new' },
+    });
+
+    // A late old user_item does not clear an unpaused current turn or touch it.
+    emit({
+      type: 'user_item',
+      runId: 'run-1',
+      item: { kind: 'user', id: 'u-new', turnId: 'turn-1', text: '当前问题', timestamp: null },
+    });
+    assert.equal(entry.paused, false);
+  } finally {
+    t.mock.timers.reset();
+  }
+});
+
+test('a folding runtime assistant frame is normalized to the Hermit turn id before storage', () => {
+  const { manager, entry, broadcasts } = codexActive();
+  const emit = (message: unknown) =>
+    (manager as unknown as { emit: (entry: unknown, message: unknown) => void }).emit(entry, message);
+  emit({
+    type: 'assistant_started',
+    runId: 'run-1',
+    itemId: 'codex-item',
+    turnId: 'codex-runtime-1',
+    timestamp: null,
+  });
+  const broadcast = broadcasts.at(-1) as Record<string, unknown>;
+  assert.equal(broadcast.turnId, 'turn-1');
+  assert.equal(broadcast.currentTurnId, 'turn-1');
+  assert.equal((entry as unknown as { events: unknown[] }).events.at(-1), broadcast);
+  emit({
+    type: 'block_started',
+    runId: 'run-1',
+    itemId: 'codex-item',
+    blockId: 'codex-block',
+    block: { kind: 'text', text: '折叠回复' },
+  });
+  assert.deepEqual(manager.sessionActivity('session-1'), {
+    kind: 'reply',
+    text: '折叠回复',
+  });
+  const snapshot = manager.snapshots().find((item) => item.runId === 'run-1');
+  assert.equal(snapshot?.currentTurnId, 'turn-1');
+  const started = snapshot?.events.find((item) => item.type === 'assistant_started') as unknown as Record<
+    string,
+    unknown
+  >;
+  assert.equal(started.turnId, 'turn-1');
+});
+
+test('a native goal automatic turn advances and a seen late auto turn cannot take over', (t) => {
+  declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES, 'native', true);
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    const { manager, entry, broadcasts } = goalFixture();
+    entry.handle.steerOpensTurn = false;
+    const emit = (message: unknown) =>
+      (manager as unknown as { emit: (entry: unknown, message: unknown) => void }).emit(entry, message);
+    emit({
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'auto-item-1',
+      turnId: 'auto-1',
+      timestamp: null,
+    });
+    assert.equal(entry.turnUuid, 'auto-1');
+    assert.equal((entry as unknown as { runtimeTurnId?: string }).runtimeTurnId, 'auto-1');
+    let broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(broadcast.turnId, 'auto-1');
+    assert.equal(broadcast.currentTurnId, 'auto-1');
+    assert.equal(typeof broadcast.turnActiveMs, 'number');
+    assert.equal(manager.snapshots()[0]?.currentTurnId, 'auto-1');
+
+    t.mock.timers.tick(1_000);
+    emit({
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'auto-item-2',
+      turnId: 'auto-2',
+      timestamp: null,
+    });
+    assert.equal(entry.turnUuid, 'auto-2');
+    broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(broadcast.turnId, 'auto-2');
+    assert.equal(broadcast.currentTurnId, 'auto-2');
+    assert.equal(manager.snapshots()[0]?.currentTurnId, 'auto-2');
+
+    // The same current turn frame resumes the clock without restarting the turn.
+    const turnStartedAt = entry.clock.turnStartedAt;
+    emit({
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'auto-item-3',
+      turnId: 'auto-2',
+      timestamp: null,
+    });
+    assert.equal(entry.clock.turnStartedAt, turnStartedAt);
+
+    // A late frame of an already seen automatic turn stays stale.
+    emit({
+      type: 'assistant_started',
+      runId: 'run-1',
+      itemId: 'old-auto',
+      turnId: 'auto-1',
+      timestamp: null,
+    });
+    assert.equal(entry.turnUuid, 'auto-2');
+    broadcast = broadcasts.at(-1) as Record<string, unknown>;
+    assert.equal(broadcast.turnId, 'auto-1');
+    assert.equal(broadcast.currentTurnId, 'auto-2');
+    assert.equal('turnActiveMs' in broadcast, false);
+    assert.equal(manager.snapshots()[0]?.currentTurnId, 'auto-2');
+    emit({
+      type: 'block_started',
+      runId: 'run-1',
+      itemId: 'old-auto',
+      blockId: 'old-auto-block',
+      block: { kind: 'tool', id: 'old-auto-block', name: 'Bash', input: { command: 'ls' }, running: true },
+    });
+    assert.deepEqual(manager.sessionActivity('session-1'), { kind: 'waiting', reason: 'model' });
+  } finally {
+    t.mock.timers.reset();
+    declareHarness('claude-code', ['editResend', 'compact', 'goal'], ALL_MODES, undefined, true);
+  }
+});
+
+test('run cleanup clears step ownership on snapshot cleanup, rollback and shutdown', () => {
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const fixture = activityFixture();
+    fixture.emit({
+      type: 'assistant_started',
+      runId: 'run-activity',
+      itemId: 'item-1',
+      turnId: 'turn-activity',
+      timestamp: null,
+    });
+    const state = (fixture.entry as unknown as { activityState: { itemTurns: Map<string, string> } }).activityState;
+    assert.equal(state.itemTurns.get('item-1'), 'turn-activity');
+    fixture.emit({ type: 'turn_end', runId: 'run-activity', sessionId: 'session-activity' });
+    assert.equal(state.itemTurns.size, 1, 'turn_end keeps item ownership for late frames');
+    mock.timers.tick(30_000);
+    assert.equal(state.itemTurns.size, 0);
+    assert.equal((fixture.manager as unknown as { runs: Map<string, unknown> }).runs.has('run-activity'), false);
+  } finally {
+    mock.timers.reset();
+  }
+
+  const rolledBack = activityFixture();
+  rolledBack.emit({
+    type: 'assistant_started',
+    runId: 'run-activity',
+    itemId: 'item-rollback',
+    turnId: 'turn-activity',
+    timestamp: null,
+  });
+  const rollbackState = (rolledBack.entry as unknown as { activityState: { itemTurns: Map<string, string> } })
+    .activityState;
+  assert.equal(rollbackState.itemTurns.size, 1);
+  (
+    rolledBack.manager as unknown as {
+      rollbackEditGate: (entry: unknown, gate: unknown, reason: string) => void;
+    }
+  ).rollbackEditGate(rolledBack.entry, { phase: 'waiting' }, 'failed');
+  assert.equal(rollbackState.itemTurns.size, 0);
+  assert.equal((rolledBack.manager as unknown as { runs: Map<string, unknown> }).runs.has('run-activity'), false);
+
+  const shutDown = activityFixture();
+  shutDown.emit({
+    type: 'assistant_started',
+    runId: 'run-activity',
+    itemId: 'item-shutdown',
+    turnId: 'turn-activity',
+    timestamp: null,
+  });
+  const shutdownState = (shutDown.entry as unknown as { activityState: { itemTurns: Map<string, string> } })
+    .activityState;
+  assert.equal(shutdownState.itemTurns.size, 1);
+  shutDown.manager.shutdown();
+  assert.equal(shutdownState.itemTurns.size, 0);
+});

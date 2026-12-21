@@ -65,6 +65,20 @@ interface PendingApproval {
   permissionResolvers: ((result: PermissionResultLike) => void)[];
 }
 
+/** One model turn the CLI has not settled with a result yet. */
+interface TurnSlot {
+  /** UI turn id the frames of this model turn belong to. */
+  turnId: string;
+  /** Client prompt uuid that opened it; `null` for an implicit wake turn. */
+  promptUuid: string | null;
+  /** Client uuids disclosed by a result's `user_message_uuids`. */
+  aliases: Set<string>;
+  /** Monotonic registration order; the cursor only moves forward. */
+  seq: number;
+  /** Closed by a result; kept in `slotByUuid` for late first frames. */
+  closed: boolean;
+}
+
 /**
  * `getSettings()` is a runtime control request the public SDK type does not
  * declare yet. Keep the shape narrow and tolerate a missing method.
@@ -197,6 +211,10 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message = 'get_task_out
 
 function preview(value: string): string {
   return value.length > MAX_RESULT_PREVIEW ? value.slice(0, MAX_RESULT_PREVIEW) + '\n…' : value;
+}
+
+function uniqueValues<T>(values: readonly T[]): T[] {
+  return [...new Set(values)];
 }
 
 function resultToText(content: unknown): string {
@@ -467,11 +485,119 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     turn: options.turnUuid,
   });
   /**
-   * Turns a `now` message opened that have not reported their result yet. The
-   * CLI reports the cut turn first, so a result only ends the run once nothing
-   * is still waiting behind it.
+   * Model turns whose `result` has not settled yet. A `now` steer cuts the
+   * running request into a turn of its own; the CLI reports the cut turn's
+   * result first, so a result is only terminal once no unclosed slot remains.
+   * A closed slot stays reachable through `slotByUuid` so a late first frame
+   * or result still carries its old turn id.
    */
-  const pendingTurns = new Set<string>();
+  let nextSlotSeq = 1;
+  const initialSlot: TurnSlot = {
+    turnId: options.turnUuid,
+    promptUuid: options.turnUuid,
+    aliases: new Set(),
+    seq: 0,
+    closed: false,
+  };
+  let openSlots: TurnSlot[] = [initialSlot];
+  /** Every registered prompt/alias uuid -> slot, closed slots included. */
+  const slotByUuid = new Map<string, TurnSlot>([[options.turnUuid, initialSlot]]);
+  /** Current slot for frames without a uuid marker; forward-only. */
+  let activeSlot: TurnSlot | null = initialSlot;
+
+  const createWakeSlot = (): TurnSlot => {
+    const wakeSlot: TurnSlot = {
+      turnId,
+      promptUuid: null,
+      aliases: new Set(),
+      seq: nextSlotSeq++,
+      closed: false,
+    };
+    openSlots.push(wakeSlot);
+    return wakeSlot;
+  };
+
+  const claimSlot = (slot: TurnSlot, frameType: string, uuid: string): string => {
+    if (slot.closed) {
+      // A closed slot whose UI turn id still equals the current one is the
+      // wake-up turn that shares the paused UI turn: reuse or open an implicit
+      // wake slot so its first frame (and the result that settles it) has a
+      // slot again. A closed slot of an earlier UI turn is a late frame: only
+      // report its old turn id and leave the cursor untouched.
+      if (slot.turnId !== turnId) {
+        log('turn_attribution', {
+          kind: 'frame_stale_slot',
+          frameType,
+          turnId: slot.turnId,
+          uuid,
+          remaining: openSlots.length,
+        });
+        return slot.turnId;
+      }
+      const existing = openSlots.find(
+        (candidate) => candidate.promptUuid === null && !candidate.closed && candidate.turnId === turnId,
+      );
+      const wakeSlot = existing ?? createWakeSlot();
+      activeSlot = wakeSlot;
+      log('turn_attribution', {
+        kind: existing ? 'wake_slot_reused' : 'wake_slot_created',
+        frameType,
+        turnId: wakeSlot.turnId,
+        uuid,
+        remaining: openSlots.length,
+      });
+      return wakeSlot.turnId;
+    }
+    // The cursor only moves forward: an older still-open slot reports its own
+    // turn id but never pulls the cursor back from a newer slot.
+    if (!activeSlot || slot.seq >= activeSlot.seq) activeSlot = slot;
+    if (openSlots[0] !== slot) {
+      log('turn_attribution', {
+        kind: 'frame_later_slot',
+        frameType,
+        turnId: slot.turnId,
+        uuid,
+        remaining: openSlots.length,
+      });
+    }
+    return slot.turnId;
+  };
+
+  /**
+   * Attribute a frame with the SDK's turn markers: the top-level single
+   * `user_message_uuid` names the message being answered (the last member of a
+   * batched turn); only when it is absent or unknown fall back to
+   * `user_message_uuids`, scanning from the end. Unmarked frames follow the
+   * active cursor, then the oldest open slot, then an implicit wake slot for
+   * the current UI turn. Called only for `message_start`, a deduplicated
+   * fallback `assistant`, and a synthetic `assistant`.
+   */
+  const frameTurnId = (msg: Record<string, any>, frameType: string): string => {
+    const single =
+      typeof msg.user_message_uuid === 'string' && msg.user_message_uuid.length > 0 ? msg.user_message_uuid : null;
+    if (single) {
+      const slot = slotByUuid.get(single);
+      if (slot) return claimSlot(slot, frameType, single);
+    }
+    const list = Array.isArray(msg.user_message_uuids)
+      ? msg.user_message_uuids.filter(
+          (value: unknown): value is string => typeof value === 'string' && value.length > 0,
+        )
+      : [];
+    for (let index = list.length - 1; index >= 0; index -= 1) {
+      const uuid = list[index]!;
+      const slot = slotByUuid.get(uuid);
+      if (slot) return claimSlot(slot, frameType, uuid);
+    }
+    if (activeSlot && !activeSlot.closed) return activeSlot.turnId;
+    if (openSlots.length > 0) {
+      activeSlot = openSlots[0]!;
+      return activeSlot.turnId;
+    }
+    const wakeSlot = createWakeSlot();
+    activeSlot = wakeSlot;
+    return wakeSlot.turnId;
+  };
   /**
    * Background work this CLI process still owns. Claude Code runs agents in the
    * background by default, so a turn's `result` no longer means the work is
@@ -897,7 +1023,19 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       interruptPending = false;
       beginTurn();
       aborted = false;
-      pendingTurns.add(uuid);
+      const slot: TurnSlot = {
+        turnId: uuid,
+        promptUuid: uuid,
+        aliases: new Set(),
+        seq: nextSlotSeq++,
+        closed: false,
+      };
+      openSlots.push(slot);
+      slotByUuid.set(uuid, slot);
+      // Registering a steered slot does not move an open cursor or close the
+      // cut turn's slot: that slot's result has not arrived yet. When the
+      // cursor is empty (a paused run cleared its slots) this slot becomes it.
+      if (!activeSlot || activeSlot.closed) activeSlot = slot;
       return turnId;
     },
     setPermissionMode: async (mode) => {
@@ -1807,9 +1945,13 @@ export function startClaudeRun(options: RunOptions): RunHandle {
 
           if (event.type === 'message_start') {
             const itemId = String(event.message?.id ?? randomUUID());
+            const attributed = frameTurnId(msg, 'message_start');
             // A new model turn is answering whatever notification was queued,
-            // and it also ends any pause the previous turn left behind.
-            beginTurn();
+            // and it also ends any pause the previous turn left behind. Only
+            // the current UI turn's first frame may clear that state; a late
+            // frame of an older turn keeps its own attribution and touches
+            // nothing.
+            if (attributed === turnId) beginTurn();
             streamedMessageIds.add(itemId);
             currentItemId = itemId;
             blockIdsByIndex.clear();
@@ -1818,7 +1960,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               runId,
               itemId,
               timestamp: new Date().toISOString(),
-              turnId,
+              turnId: attributed,
             });
             continue;
           }
@@ -1950,13 +2092,16 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // model output to render (the transcript parser skips it too).
           if (message?.model === '<synthetic>') {
             // It still answers the queued notification, so the wake timer is
-            // moot and the pause it belonged to is over.
-            beginTurn();
+            // moot and the pause it belonged to is over — provided the frame
+            // is attributed to the current UI turn.
+            const attributed = frameTurnId(msg, 'synthetic');
+            if (attributed === turnId) beginTurn();
             continue;
           }
           const itemId = String(message?.id ?? '');
           if (itemId && streamedMessageIds.has(itemId)) continue;
-          beginTurn();
+          const attributed = frameTurnId(msg, 'assistant');
+          if (attributed === turnId) beginTurn();
           const fallbackId = itemId || randomUUID();
           currentItemId = fallbackId;
           emit({
@@ -1964,7 +2109,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             runId,
             itemId: fallbackId,
             timestamp: msg.timestamp ?? null,
-            turnId,
+            turnId: attributed,
           });
           const content = message?.content;
           if (Array.isArray(content)) {
@@ -2073,32 +2218,229 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         }
 
         if (msg.type === 'result') {
-          // The CLI answered an interrupt with this turn's result; the stop
-          // went through, so the watchdog must not close a run that is now
-          // legitimately waiting on background work.
+          // Read everything first; no state changes yet. A result from an older
+          // turn (cut by a `now` steer, or a late wake-up result whose closed
+          // prompt slot belongs to an earlier UI turn) must not clear the stop
+          // watchdog, consume a compact outcome, close a slot or touch the
+          // pause/wake debt of the current turn.
+          const localCommand =
+            typeof msg.local_command === 'string' && msg.local_command.length > 0 ? msg.local_command : null;
+          const compactForTurn = localCommand === 'compact' ? compactOutcome : null;
+          // A `now` message cut the running request, so this result belongs to
+          // the turn that was cut and the message that cut it still has to run.
+          // Ending the run here would strand that turn in a finished run.
+          const finished =
+            typeof msg.user_message_uuid === 'string' && msg.user_message_uuid.length > 0
+              ? msg.user_message_uuid
+              : null;
+          const consumed = uniqueValues([
+            ...(Array.isArray(msg.user_message_uuids)
+              ? msg.user_message_uuids.filter(
+                  (value: unknown): value is string => typeof value === 'string' && value.length > 0,
+                )
+              : []),
+            ...(finished ? [finished] : []),
+          ]);
+          // A resumed CLI answers the notifications the previous process saved
+          // (a background task that outlived it) with a result of their own:
+          // no model round-trip, no API time and no user message behind it.
+          // The turn the reader sent is still in flight — ending the run here
+          // closes the process and leaves that message with no answer.
+          // `origin` names the notification; its absence keeps older CLIs on
+          // the shape-only check.
+          const origin = (msg as { origin?: { kind?: string } | null }).origin;
+          const notification = origin === undefined || (origin !== null && origin.kind === 'task-notification');
+          const isZeroTurnNotification =
+            !localCommand &&
+            !finished &&
+            msg.subtype === 'success' &&
+            msg.is_error !== true &&
+            Number(msg.num_turns ?? 0) === 0 &&
+            Number(msg.duration_api_ms ?? 0) === 0 &&
+            notification;
+          const localCommandResult = localCommand !== null;
+          const finishedSlot = finished ? slotByUuid.get(finished) : undefined;
+          const consumedSlots = uniqueValues(
+            consumed.map((uuid) => slotByUuid.get(uuid)).filter((slot): slot is TurnSlot => slot !== undefined),
+          );
+          const openConsumed = consumedSlots.filter((slot) => !slot.closed);
+          const closedConsumed = consumedSlots.filter((slot) => slot.closed);
+          // Closed slots hit by this result (a wake-up result may echo the
+          // already-closed prompt uuid of the UI turn it shares).
+          const hitClosedSlots = uniqueValues([...(finishedSlot?.closed ? [finishedSlot] : []), ...closedConsumed]);
+          const oldestOpenWake = openSlots.find((slot) => slot.promptUuid === null);
+          const hasOpenWakeSlot = oldestOpenWake !== undefined;
+          const closedCurrentHit = hitClosedSlots.some((slot) => slot.turnId === turnId);
+          // A frame-less wake result (success or failure) echoes the closed
+          // prompt uuid of the current UI turn while no wake slot exists.
+          const frameLessWakeReady = turnPaused && wake.pending() && openSlots.length === 0;
+          let staleResult = false;
+          if (isZeroTurnNotification) {
+            // No model turn behind this result: with an open slot it answers
+            // the queued wake; with all slots cleared it is a late saved
+            // notification that must not clear the current wake debt.
+            staleResult = openSlots.length === 0;
+          } else if (!localCommandResult) {
+            if (openConsumed.length > 0) {
+              staleResult = false;
+            } else if (closedCurrentHit && (hasOpenWakeSlot || frameLessWakeReady)) {
+              staleResult = false;
+            } else if (finishedSlot?.closed === true) {
+              staleResult = true;
+            } else if (closedConsumed.length > 0) {
+              staleResult = true;
+            } else if (consumedSlots.length === 0) {
+              if (hasOpenWakeSlot) {
+                staleResult = false;
+              } else if (origin?.kind === 'task-notification') {
+                staleResult = !(turnPaused && wake.pending());
+              } else if (
+                finished !== null &&
+                finishedSlot === undefined &&
+                openSlots.length === 0 &&
+                turnPaused &&
+                !wake.pending() &&
+                tasks.size === 0
+              ) {
+                // An unregistered uuid result while paused with no slot, no
+                // queued wake and no live task settles the pause as its own
+                // outcome instead of waiting for the 3s settle.
+                staleResult = false;
+              } else {
+                staleResult = openSlots.length === 0 && !(turnPaused && wake.pending());
+              }
+            } else {
+              staleResult = !(turnPaused && wake.pending());
+            }
+          }
+          // local_command results never go stale: a repeated compact result
+          // still has to update pendingCompactFailure.
+          if (staleResult) {
+            log('sdk_result', {
+              subtype: msg.subtype,
+              isError: msg.is_error === true,
+              turns: msg.num_turns,
+              localCommand: localCommand ?? undefined,
+              duration: msg.duration_ms,
+              apiDuration: msg.duration_api_ms,
+              originKind: origin?.kind ?? null,
+              staleResult: true,
+              finishedPresent: finished !== null,
+              consumedCount: consumed.length,
+              openSlots: openSlots.length,
+            });
+            log('turn_attribution', {
+              kind: 'stale_result',
+              finishedPresent: finished !== null,
+              consumedCount: consumed.length,
+              originKind: origin?.kind ?? null,
+              openSlots: openSlots.length,
+            });
+            continue;
+          }
+          // From here on the result belongs to this run's outcome path.
           clearStopTimer();
           // The CLI reports a compact's outcome on the status channel and
           // names the command in its result. A paused run can receive that
           // result while background tasks keep it open, so read it before the
           // branches that hold or swallow the result; otherwise a failed
           // compact disappears with the pause.
-          const localCommand =
-            typeof msg.local_command === 'string' && msg.local_command.length > 0 ? msg.local_command : null;
-          const compactForTurn = localCommand === 'compact' ? compactOutcome : null;
           if (localCommand === 'compact') compactOutcome = null;
-          // A `now` message cut the running request, so this result belongs to
-          // the turn that was cut and the message that cut it still has to run.
-          // Ending the run here would strand that turn in a finished run.
-          const finished = typeof msg.user_message_uuid === 'string' ? msg.user_message_uuid : null;
-          if (finished) pendingTurns.delete(finished);
-          // A result for an older turn (a cut turn replaced by `now`, or a
-          // steered turn still awaiting its own result) does not answer the
-          // current turn, so it must not consume the current turn's stop
-          // state. The result that settles the interrupted turn carries the
-          // abort attribution for itself; the stop is cleared as that result is
-          // consumed (pause branches below) so a later wake-up turn reports its
-          // own failure instead of inheriting the prior stop.
-          const ownsCurrentTurn = finished === null || finished === turnId || pendingTurns.size === 0;
+          if (isZeroTurnNotification && !aborted) {
+            // The CLI settled the notification without a model turn, so the
+            // wake it queued is already answered; holding the guard would keep
+            // a process waiting for a turn that will never come.
+            wake.clear();
+            continue;
+          }
+          // Close the slots this result settles (batch turns close every
+          // member), falling back to the oldest open wake slot, no slot for a
+          // notification, or the oldest open slot for old producers. A closed
+          // current-turn slot is never closed twice.
+          let closed: TurnSlot[];
+          if (openConsumed.length > 0) closed = uniqueValues(openConsumed);
+          else if (localCommandResult && finishedSlot?.closed === true) closed = [];
+          else if (hasOpenWakeSlot) closed = [oldestOpenWake!];
+          else if (origin?.kind === 'task-notification') closed = [];
+          else if (openSlots.length > 0) closed = [openSlots[0]!];
+          else closed = [];
+          // Register only previously unknown uuids as aliases of the settled
+          // slot; existing mappings (including a closed prompt slot) stay.
+          let aliasTarget: TurnSlot | undefined;
+          if (closed.length > 0) {
+            aliasTarget = finishedSlot && closed.includes(finishedSlot) ? finishedSlot : closed[closed.length - 1]!;
+          } else if (finishedSlot) {
+            aliasTarget = finishedSlot;
+          }
+          if (aliasTarget) {
+            for (const uuid of consumed) {
+              if (slotByUuid.has(uuid)) continue;
+              slotByUuid.set(uuid, aliasTarget);
+              aliasTarget.aliases.add(uuid);
+            }
+          }
+          const closedWakeSlot = closed.some((slot) => slot.promptUuid === null);
+          const closedFifoFallback = !localCommandResult && consumedSlots.length === 0 && closed.length > 0;
+          for (const slot of closed) slot.closed = true;
+          openSlots = openSlots.filter((slot) => !closed.includes(slot));
+          const closedActive: TurnSlot | null = activeSlot && closed.includes(activeSlot) ? activeSlot : null;
+          if (closedActive) {
+            const nextActive: TurnSlot | null = openSlots.find((slot) => slot.seq > closedActive.seq) ?? null;
+            activeSlot = nextActive;
+            log('turn_attribution', {
+              kind: 'active_slot_shift',
+              turnId: nextActive?.turnId ?? null,
+              remaining: openSlots.length,
+            });
+          }
+          if (closed.some((slot) => slot.turnId === turnId)) {
+            // The current UI turn settled: no older cut turn still waiting for
+            // a result may decide this run's outcome later.
+            for (const slot of openSlots) slot.closed = true;
+            openSlots = [];
+            activeSlot = null;
+          }
+          if (closedWakeSlot) {
+            log('turn_attribution', {
+              kind: closedFifoFallback && closed.length === 1 ? 'result_fallback_wake' : 'result_closed_wake_slot',
+              turnId,
+              originKind: origin?.kind ?? null,
+              remaining: openSlots.length,
+            });
+          } else if (closedFifoFallback) {
+            log('turn_attribution', {
+              kind: 'result_fallback_fifo',
+              turnId,
+              originKind: origin?.kind ?? null,
+              remaining: openSlots.length,
+            });
+          }
+          if (closed.length > 1) {
+            log('turn_attribution', {
+              kind: 'result_multi_close',
+              count: closed.length,
+              turnId,
+              originKind: origin?.kind ?? null,
+              remaining: openSlots.length,
+            });
+          }
+          const closedCurrent = closed.some((slot) => slot.turnId === turnId);
+          const localCommandOwnsCurrent =
+            localCommandResult &&
+            (closedCurrent || finished === null || finished === turnId || finishedSlot?.turnId === turnId);
+          const frameLessWakeOutcome =
+            !localCommandResult && closed.length === 0 && openSlots.length === 0 && turnPaused && wake.pending();
+          const pausedNoDebtOutcome =
+            !localCommandResult &&
+            closed.length === 0 &&
+            openSlots.length === 0 &&
+            turnPaused &&
+            !wake.pending() &&
+            tasks.size === 0 &&
+            finished !== null &&
+            finishedSlot === undefined;
+          const ownsCurrentTurn =
+            closedCurrent || localCommandOwnsCurrent || frameLessWakeOutcome || pausedNoDebtOutcome;
           const turnAborted = ownsCurrentTurn && aborted;
           if (ownsCurrentTurn) interruptPending = false;
           const compactFailure =
@@ -2108,33 +2450,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // The latest compact decides: a later success clears an earlier
           // failure, so the run does not report a stale error.
           if (localCommand === 'compact') pendingCompactFailure = compactFailure;
-          if (pendingTurns.size > 0) {
+          if (openSlots.length > 0) {
             if (compactFailure) pausedFailure = compactFailure;
             if (ownsCurrentTurn) aborted = false;
-            continue;
-          }
-          // A resumed CLI answers the notifications the previous process
-          // saved (a background task that outlived it) with a result of their
-          // own: no model round-trip, no API time and no user message behind
-          // it. The turn the reader sent is still in flight — ending the run
-          // here closes the process and leaves that message with no answer.
-          // `origin` names the notification; its absence keeps older CLIs on
-          // the shape-only check.
-          const origin = (msg as { origin?: { kind?: string } | null }).origin;
-          const notification = origin === undefined || (origin !== null && origin.kind === 'task-notification');
-          if (
-            !turnAborted &&
-            !finished &&
-            msg.subtype === 'success' &&
-            msg.is_error !== true &&
-            Number(msg.num_turns ?? 0) === 0 &&
-            Number(msg.duration_api_ms ?? 0) === 0 &&
-            notification
-          ) {
-            // The CLI settled the notification without a model turn, so the
-            // wake it queued is already answered; holding the guard would keep
-            // a process waiting for a turn that will never come.
-            wake.clear();
             continue;
           }
           let usage: ContextUsage | null = null;
@@ -2180,7 +2498,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // failure mid-turn must keep the debt, because the CLI still owes
           // the wake-up turn the settled notification queued.
           const wakeFailed = turnPaused && failure !== null;
-          if (wake.pending() && wakeFailed) wake.clear();
+          if (wake.pending() && (wakeFailed || frameLessWakeOutcome)) {
+            wake.clear();
+            clearWakeTimer();
+          }
           // The last task settled as this turn ran out: its notification is
           // queued and the wake-up turn is still to come. Stay open for it;
           // the guard only releases a CLI that never produces a frame.
@@ -2254,6 +2575,11 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             localCommand: localCommand ?? undefined,
             duration: msg.duration_ms,
             apiDuration: msg.duration_api_ms,
+            originKind: origin?.kind ?? null,
+            finished: finished ?? undefined,
+            consumed,
+            openSlots: openSlots.length,
+            closedSlots: closed.length,
             usage: msg.usage,
             result: typeof msg.result === 'string' ? clip(msg.result, 500) : undefined,
             errors: Array.isArray(msg.errors) ? msg.errors : undefined,

@@ -12,6 +12,35 @@ import type { ServerMsg } from '@hermit/protocol';
  * The runner reaches the SDK through a bare import, so the whole run is driven
  * with a fake `query` that yields frames. `--experimental-test-module-mocks`
  * (enabled in the server test script) makes the mock possible.
+ *
+ * Frame markers observed with the installed Claude Code CLI (real probe):
+ * - Every user prompt turn's first API request `stream_event`/`message_start`
+ *   carries top-level `user_message_uuid` (single) and `user_message_uuids`
+ *   (array); its first assistant response carries the same single value; its
+ *   `result` carries the single value plus the array. A resume/wake-up first
+ *   frame carries no top-level uuid (the wake-up result has no uuid either,
+ *   with `origin:{kind:'task-notification'}` and `num_turns:1`).
+ * - Repeated `system`/`thinking_tokens` frames carry the single value;
+ *   `system`/`init` and `system`/`status` carry the array. Follow-up API
+ *   requests within one prompt turn (`message_start`), block/tool frames, the
+ *   `user` frame and `result` otherwise carry no marker; only `message_start`,
+ *   a deduplicated fallback `assistant` and synthetic `assistant` are used for
+ *   slot attribution.
+ * - A batched turn's first frame carries the last member as the single value
+ *   and every member in the array; its result closes every member slot.
+ * - Two consecutive `now` steers merge into one model turn (single value is
+ *   the last steer, array lists both, `num_turns:1`); only the final result
+ *   settles both.
+ * - A paused turn's wake first frame has no marker; a `steer` that arrives
+ *   before that wake frame makes the old unmarked wake frame follow the
+ *   steered open slot (known boundary). When a steer arrives after the wake
+ *   slot exists, the old wake slot stays the unmarked cursor.
+ * - A `steer` before the initial prompt's first frame can cause the initial
+ *   prompt prompt result to be discarded; the current result drains any
+ *   remaining slots. Defensive branches not observed by the probe (multi-slot
+ *   alias close, zero-turn saved-notification versus live prompt, empty
+ *   `user_message_uuid`, stale result timing under `tasks.size > 0` pauses)
+ *   are covered by fake frames built to the same marker contract.
  */
 
 type Frame = Record<string, any>;
@@ -1227,4 +1256,667 @@ test('a level frame does not consume the kill marker', async (t) => {
   const end = await turnEnd;
 
   assert.ok(!('errorCode' in end));
+});
+
+/* ------------------- turn slots, attribution and stale results ------------------- */
+
+function startFrame(id: string, extra: Frame = {}): Frame {
+  return { type: 'stream_event', ...extra, event: { type: 'message_start', message: { id } } };
+}
+
+function fallbackAssistant(id?: string, extra: Frame = {}): Frame {
+  return {
+    type: 'assistant',
+    ...extra,
+    message: {
+      ...(id ? { id } : {}),
+      role: 'assistant',
+      content: [{ type: 'text', text: 'fallback' }],
+    },
+  };
+}
+
+function resultWithoutUuid(extra: Frame = {}): Frame {
+  const frame = successResult(extra);
+  delete frame.user_message_uuid;
+  return frame;
+}
+
+function listOnlyResult(list: string[], extra: Frame = {}): Frame {
+  const frame = resultWithoutUuid(extra);
+  frame.user_message_uuids = list;
+  return frame;
+}
+
+function within<T>(promise: Promise<T>, ms = 1500): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('timed out waiting for turn_end')), ms);
+    timer.unref?.();
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
+function lastStarted(record: { emitted: Array<Record<string, any>> }): Record<string, any> {
+  const started = record.emitted.filter((msg) => msg.type === 'assistant_started');
+  const last = started.at(-1);
+  assert.ok(last);
+  return last;
+}
+
+test('a now steer advances the cursor forward and old frames keep their own turn', async () => {
+  const record = run([], true);
+  await flush();
+  pushFrames([startFrame('msg-1')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  assert.equal(record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' }), 'turn-2');
+
+  // Before the new turn's first frame, unmarked frames still follow the old slot.
+  pushFrames([fallbackAssistant('old-note')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+
+  // The new turn's first frame moves the cursor; follow-up unmarked frames use it.
+  pushFrames([startFrame('msg-2', { user_message_uuid: 'turn-2' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([fallbackAssistant('new-note')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // A late first frame for the old turn reports its own id but cannot pull the
+  // cursor back; following unmarked frames stay on the new turn.
+  pushFrames([startFrame('msg-old-first', { user_message_uuid: 'turn-1' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  pushFrames([fallbackAssistant('after-old-first')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // The old turn's result closes only its own slot and does not end the run.
+  pushFrames([{ ...failedResult('旧回合失败'), user_message_uuid: 'turn-1' }]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  pushFrames([fallbackAssistant('after-old-result')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+  assert.ok(!('errorCode' in end));
+  assert.ok(!('aborted' in end));
+});
+
+test('closing the active steering slot shifts the cursor to a newer open slot', async () => {
+  const record = run([], true);
+  await flush();
+  pushFrames([startFrame('msg-1')]);
+  await flush();
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([successResult({ user_message_uuid: 'turn-1', num_turns: 1 })]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  pushFrames([fallbackAssistant('next-after-old-result')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a paused wake-up frame can be steered while preserving the old wake turn attribution', async () => {
+  const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+  await flush();
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_pause'));
+  assert.ok(!record.emitted.some((msg) => msg.type === 'assistant_started'));
+
+  // Unmarked wake-up first frame opens an implicit wake slot for this UI turn.
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }, wakeTurnStarted]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  pushFrames([fallbackAssistant('wake-next')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+
+  // A steer registers a new slot but the open wake slot remains the cursor.
+  assert.equal(record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' }), 'turn-2');
+  pushFrames([fallbackAssistant('wake-after-steer')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+
+  pushFrames([startFrame('msg-steer', { user_message_uuid: 'turn-2' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([fallbackAssistant('steer-next')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // The wake result closes only the wake slot; the steered slot stays open.
+  pushFrames([resultWithoutUuid({ origin: { kind: 'task-notification' }, num_turns: 1, duration_ms: 100 })]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+  assert.ok(!('errorCode' in end));
+});
+
+test('an interrupted steer-first pause attributes an unmarked wake frame to the steered slot', async () => {
+  const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+  await flush();
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+  assert.equal(record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' }), 'turn-2');
+
+  // The wake slot was never created; the old unmarked wake frame follows the
+  // currently open steered slot (recorded real-probe boundary).
+  pushFrames([startFrame('msg-wake-old')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // A first frame echoing the closed old prompt uuid reports only the old id
+  // and neither creates a wake slot nor moves the cursor.
+  pushFrames([startFrame('msg-old-echo', { user_message_uuid: 'turn-1' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  pushFrames([fallbackAssistant('still-steered')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  pushFrames([startFrame('msg-steer-first', { user_message_uuid: 'turn-2' })]);
+  await flush();
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a late saved-notification zero-turn result keeps open slots and the cursor intact', async () => {
+  const record = run([], true);
+  await flush();
+  pushFrames([startFrame('msg-1')]);
+  await flush();
+  pushFrames([
+    resultWithoutUuid({
+      subtype: 'success',
+      is_error: false,
+      num_turns: 0,
+      duration_api_ms: 0,
+      origin: { kind: 'task-notification' },
+    }),
+  ]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  pushFrames([fallbackAssistant('still-initial')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([startFrame('msg-2', { user_message_uuid: 'turn-2' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // The initial prompt has no uuid marker on its result: the oldest open slot
+  // settles first, leaving the steered slot open.
+  pushFrames([resultWithoutUuid({ num_turns: 1 })]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a batched turn frame attributes to the last member and the result closes every slot', async () => {
+  const record = run([], true);
+  await flush();
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([
+    startFrame('msg-batch', {
+      user_message_uuid: 'turn-2',
+      user_message_uuids: ['turn-1', 'turn-2'],
+    }),
+  ]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([fallbackAssistant('batch-next')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  // A known list with an unknown single value falls back to the list's end.
+  pushFrames([
+    startFrame('msg-batch-list', {
+      user_message_uuid: 'turn-unknown',
+      user_message_uuids: ['turn-1', 'turn-2'],
+    }),
+  ]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  pushFrames([
+    successResult({
+      user_message_uuid: 'turn-2',
+      user_message_uuids: ['turn-1', 'turn-2'],
+      num_turns: 1,
+    }),
+  ]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+  assert.ok(!('errorCode' in end));
+});
+
+test('list-only frame and result markers select the last registered uuid', async () => {
+  const record = run([], true);
+  await flush();
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([startFrame('msg-list', { user_message_uuids: ['turn-1', 'turn-2'] })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([fallbackAssistant('list-next')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([listOnlyResult(['turn-1', 'turn-2'], { num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a multi-slot alias close registers only unknown uuids and keeps the later slot', async () => {
+  const record = run([], true);
+  await flush();
+  record.handle.steer({ text: 'two', images: [], uuid: 'turn-2' });
+  record.handle.steer({ text: 'three', images: [], uuid: 'turn-3' });
+  // Closes the early slots (not the current turn-3) and registers alias-x.
+  pushFrames([
+    successResult({
+      user_message_uuid: 'turn-1',
+      user_message_uuids: ['turn-1', 'turn-2', 'alias-x'],
+      num_turns: 1,
+    }),
+  ]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+
+  pushFrames([startFrame('msg-alias', { user_message_uuid: 'alias-x' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  pushFrames([fallbackAssistant('after-alias')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-3');
+
+  pushFrames([successResult({ user_message_uuid: 'turn-3', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a wake result echoing the closed current prompt uuid still ends as the wake outcome', async () => {
+  for (const failure of [false, true]) {
+    for (const form of ['single', 'list'] as const) {
+      const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+      await flush();
+      pushFrames([
+        {
+          type: 'system',
+          subtype: 'task_notification',
+          task_id: 't1',
+          status: 'completed',
+        },
+        wakeTurnStarted,
+      ]);
+      await flush();
+      const echo =
+        form === 'single'
+          ? { user_message_uuid: 'turn-1' }
+          : { user_message_uuid: undefined, user_message_uuids: ['turn-1'] };
+      const result = failure
+        ? { ...failedResult('唤醒回合失败'), ...echo }
+        : successResult({ duration_ms: 11_000, num_turns: 1, ...echo });
+      pushFrames([result]);
+      const end = await within(record.turnEnd);
+      const pauses = record.emitted.filter((msg) => msg.type === 'turn_pause');
+      assert.equal(pauses.length, 1, `${failure}/${form}: no second pause`);
+      assert.ok(!('errorCode' in end));
+      assert.ok(!('aborted' in end));
+      if (failure) assert.equal(end.error, '唤醒回合失败');
+      else assert.ok(!('error' in end));
+    }
+  }
+});
+
+test('a frame-less wake result echoing the closed current prompt uuid settles immediately', async () => {
+  for (const failure of [false, true]) {
+    for (const form of ['single', 'list'] as const) {
+      const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+      await flush();
+      pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+      await flush();
+      const echo =
+        form === 'single'
+          ? { user_message_uuid: 'turn-1' }
+          : { user_message_uuid: undefined, user_message_uuids: ['turn-1'] };
+      const result = failure
+        ? { ...failedResult('唤醒回合失败'), ...echo }
+        : successResult({ duration_ms: 11_000, num_turns: 1, ...echo });
+      pushFrames([result]);
+      const end = await within(record.turnEnd);
+      const pauses = record.emitted.filter((msg) => msg.type === 'turn_pause');
+      assert.equal(pauses.length, 1, `${failure}/${form}: no second pause`);
+      assert.ok(!record.emitted.some((msg) => msg.type === 'assistant_started'));
+      assert.ok(!('errorCode' in end));
+      assert.ok(!('aborted' in end));
+      if (failure) assert.equal(end.error, '唤醒回合失败');
+      else assert.ok(!('error' in end));
+    }
+  }
+});
+
+test('a wake first frame echoing the closed current prompt uuid builds or reuses a wake slot', async () => {
+  // Single-value message_start form.
+  {
+    const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+    await flush();
+    pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+    pushFrames([startFrame('msg-wake-echo', { user_message_uuid: 'turn-1' })]);
+    await flush();
+    assert.equal(lastStarted(record).turnId, 'turn-1');
+    pushFrames([successResult({ duration_ms: 11_000, num_turns: 1, user_message_uuid: 'turn-1' })]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+    assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+  }
+  // List-only form and a fallback assistant frame.
+  {
+    const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+    await flush();
+    pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+    pushFrames([fallbackAssistant(undefined, { user_message_uuids: ['turn-1'] })]);
+    await flush();
+    assert.equal(lastStarted(record).turnId, 'turn-1');
+    pushFrames([listOnlyResult(['turn-1'], { num_turns: 1 })]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+  }
+  // Reusing an existing wake slot: if the second frame created another slot the
+  // result would leave the first wake slot open and never end.
+  {
+    const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+    await flush();
+    pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+    pushFrames([wakeTurnStarted]);
+    await flush();
+    pushFrames([startFrame('msg-wake-echo-2', { user_message_uuid: 'turn-1' })]);
+    await flush();
+    pushFrames([successResult({ duration_ms: 11_000, num_turns: 1, user_message_uuid: 'turn-1' })]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+  }
+});
+
+test('an earlier closed prompt echo during a wake is stale, while the current wake echo ends', async () => {
+  for (const form of ['single', 'list'] as const) {
+    const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+    await flush();
+    // Steer to turn-2; finish it while the background task still pauses the run.
+    record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+    pushFrames([backgroundTask, successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+    await flush();
+    assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 2);
+    pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+    pushFrames([wakeTurnStarted]);
+    await flush();
+    assert.equal(lastStarted(record).turnId, 'turn-2');
+
+    // Old closed turn-1 results must be stale and leave the wake debt alone.
+    pushFrames([
+      {
+        ...successResult({ user_message_uuid: undefined, user_message_uuids: ['turn-1'], num_turns: 1 }),
+        ...(form === 'single' ? { user_message_uuid: 'turn-1', user_message_uuids: undefined } : {}),
+      },
+      {
+        ...failedResult('旧回合失败'),
+        ...(form === 'single' ? { user_message_uuid: 'turn-1' } : { user_message_uuids: ['turn-1'] }),
+      },
+    ]);
+    await flush();
+    assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+    assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 2);
+
+    // The current wake result ends cleanly.
+    pushFrames([
+      form === 'single'
+        ? successResult({ user_message_uuid: 'turn-2', num_turns: 1 })
+        : listOnlyResult(['turn-2'], { num_turns: 1 }),
+    ]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+    assert.ok(!('errorCode' in end));
+  }
+});
+
+test('an earlier closed prompt echo on a wake first frame only reports the old turn', async () => {
+  const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+  await flush();
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([backgroundTask, successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  await flush();
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+
+  // Echo of the closed turn-1 prompt while the current UI turn is turn-2.
+  pushFrames([startFrame('msg-old-echo', { user_message_uuid: 'turn-1' })]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-1');
+  pushFrames([fallbackAssistant('still-wake-turn-2')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+
+  pushFrames([listOnlyResult(['turn-2'], { num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a worker_restart kill settles immediately on the unregistered result without waiting for the settle timer', async () => {
+  const record = run(
+    [
+      bashCall,
+      bashStart,
+      successResult(),
+      bashKilledPatch,
+      { ...bashStopped, reason: 'worker_restart' },
+      tasksCleared,
+      successResult({ user_message_uuid: 'turn-2', num_turns: 1 }),
+    ],
+    true,
+  );
+  const end = await within(record.turnEnd);
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_end'));
+  assert.ok(!('errorCode' in end));
+  assert.ok(!('error' in end));
+});
+
+test('a model-asked kill settles immediately on the unregistered result without waiting for the settle timer', async () => {
+  const stopBashCall: Frame = {
+    type: 'assistant',
+    message: {
+      role: 'assistant',
+      content: [{ type: 'tool_use', id: 'tu-stop', name: 'TaskStop', input: { task_id: 'b1' } }],
+    },
+  };
+  const record = run(
+    [
+      bashCall,
+      bashStart,
+      successResult(),
+      stopBashCall,
+      bashKilledPatch,
+      bashStopped,
+      tasksCleared,
+      successResult({ user_message_uuid: 'turn-2', num_turns: 1 }),
+    ],
+    true,
+  );
+  const end = await within(record.turnEnd);
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_end'));
+  assert.ok(!('errorCode' in end));
+  assert.ok(!('error' in end));
+});
+
+test('an unregistered result while a task still lives is stale, not a paused no-debt settlement', async () => {
+  const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+  await flush();
+  assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+  // The background inventory still owns a live task: this unregistered result
+  // must not settle the pause.
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+  // Once the task settles, the same wake result ends the run.
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('a duplicate fallback assistant and isolated non-start frames do not create a wake slot', async () => {
+  const record = run(
+    [startFrame('msg-dup'), backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })],
+    true,
+  );
+  await flush();
+  assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+  assert.equal(record.emitted.filter((msg) => msg.type === 'assistant_started').length, 1);
+
+  pushFrames([
+    // Deduplicated fallback: its message id was already streamed.
+    fallbackAssistant('msg-dup'),
+    { type: 'user', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'nope', content: 'x' }] } },
+    { type: 'system', subtype: 'init' },
+    {
+      type: 'stream_event',
+      event: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'x' } },
+    },
+  ]);
+  await flush();
+  assert.equal(record.emitted.filter((msg) => msg.type === 'assistant_started').length, 1);
+
+  // No wake slot was created, so this closed current-prompt result is stale
+  // (not a frame-less wake outcome: wake.pending() is false).
+  pushFrames([failedResult('迟旧失败')]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+  pushFrames([successResult({ duration_ms: 11_000, num_turns: 1, user_message_uuid: 'turn-1' })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('an old no-uuid result closes the oldest open slot and leaves the current turn to decide', async () => {
+  const record = run([], true);
+  await flush();
+  pushFrames([startFrame('msg-1')]);
+  await flush();
+  record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' });
+  pushFrames([failedResult('旧无uuid失败')]);
+  await flush();
+  assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+  pushFrames([fallbackAssistant('still-turn-2')]);
+  await flush();
+  assert.equal(lastStarted(record).turnId, 'turn-2');
+  pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+  const end = await within(record.turnEnd);
+  assert.ok(!('error' in end));
+});
+
+test('no-debt and stale boundaries treat empty finished strings and zero-turn saved notifications consistently', async () => {
+  // State: paused with closed slot, no live task, no wake debt.
+  {
+    const record = run(
+      [
+        bashCall,
+        bashStart,
+        successResult(),
+        bashKilledPatch,
+        { ...bashStopped, reason: 'worker_restart' },
+        tasksCleared,
+      ],
+      true,
+    );
+    await flush();
+    pushFrames([failedResult()]);
+    await flush();
+    assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+    pushFrames([resultWithoutUuid({ origin: { kind: 'task-notification' }, num_turns: 1 })]);
+    await flush();
+    assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+    // An empty finished string is not a finished uuid; a saved-notification
+    // zero-turn result with cleared slots is stale and must not clear wake.
+    pushFrames([
+      resultWithoutUuid({
+        subtype: 'success',
+        is_error: false,
+        num_turns: 0,
+        duration_api_ms: 0,
+        origin: { kind: 'task-notification' },
+        user_message_uuid: '',
+      }),
+    ]);
+    await flush();
+    assert.ok(!record.emitted.some((msg) => msg.type === 'turn_end'));
+    pushFrames([successResult({ user_message_uuid: 'turn-2', num_turns: 1 })]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+  }
+
+  // State: paused with wake debt and no slots. An empty user_message_uuid is
+  // treated as absent, so this frame-less wake result settles and clears wake.
+  {
+    const record = run([backgroundTask, successResult({ duration_ms: 5_000, num_turns: 1 })], true);
+    await flush();
+    pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+    pushFrames([
+      resultWithoutUuid({
+        num_turns: 1,
+        duration_ms: 11_000,
+        user_message_uuid: '',
+        origin: { kind: 'task-notification' },
+      }),
+    ]);
+    const end = await within(record.turnEnd);
+    assert.ok(!('error' in end));
+    assert.equal(record.emitted.filter((msg) => msg.type === 'turn_pause').length, 1);
+  }
+});
+
+test('a repeated local_command compact result is never stale and still updates pending compact failure', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  try {
+    const { emitted, turnEnd } = run(
+      [
+        { type: 'system', subtype: 'status', status: null, compact_result: 'failed', compact_error: '模型不可用' },
+        backgroundTask,
+        successResult({ local_command: 'compact' }),
+        { type: 'system', subtype: 'status', status: null, compact_result: 'success' },
+        successResult({ local_command: 'compact' }),
+        { type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' },
+      ],
+      true,
+    );
+    await flush();
+    t.mock.timers.tick(15 * 60_000 + 1);
+    const end = await turnEnd;
+    assert.equal(end.errorCode, 'wake_timeout');
+    assert.notEqual(end.error, '压缩上下文失败');
+    assert.ok(emitted.some((msg) => msg.type === 'turn_pause'));
+  } finally {
+    t.mock.timers.reset();
+  }
 });
