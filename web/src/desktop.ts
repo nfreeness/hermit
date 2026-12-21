@@ -173,6 +173,8 @@ interface HermitDesktopBridge {
   setTitleBarOverlay(options: { color: string; symbolColor: string }): Promise<boolean>;
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */
   pickDirectory(): Promise<string | null>;
+  /** Optional: open the local logs directory; older packaged shells do not know this channel. */
+  openLogDirectory?(): Promise<boolean>;
   /** Optional: the absolute path of a file dropped from the OS. */
   pathForFile?(file: File): string;
   /** Optional: older packaged shells do not know this channel. */

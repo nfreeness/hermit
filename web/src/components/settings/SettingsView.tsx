@@ -23,6 +23,7 @@ import {
   MonitorSmartphoneIcon,
   ScrollTextIcon,
   SettingsIcon,
+  SquareActivityIcon,
 } from '../Icons';
 import { hasAvailableBackend } from '../../utils/backend-tabs';
 import { MobileDetailHeader, MobileRootHeader } from '../mobile/MobileShell';
@@ -32,6 +33,7 @@ import { AppearanceSection } from './AppearanceSection';
 import { ArchivedSection } from './ArchivedSection';
 import { ClaudeCodeSection } from './ClaudeCodeSection';
 import { CodexSection } from './CodexSection';
+import { DiagnosticsSection } from './DiagnosticsSection';
 import { GeneralSection } from './GeneralSection';
 import { NotificationsSection } from './NotificationsSection';
 import { ShortcutsSection } from './ShortcutsSection';
@@ -47,6 +49,7 @@ export type SettingsTab =
   | 'shortcuts'
   | 'prompts'
   | 'archived'
+  | 'diagnostics'
   | 'claude'
   | 'codex'
   | 'about';
@@ -151,7 +154,10 @@ function buildTabGroups(): SettingsTabGroup[] {
     {
       id: 'data',
       label: t`数据`,
-      items: [{ id: 'archived', label: t`归档`, icon: ArchiveIcon }],
+      items: [
+        { id: 'archived', label: t`归档`, icon: ArchiveIcon },
+        { id: 'diagnostics', label: t`诊断`, icon: SquareActivityIcon },
+      ],
     },
     {
       id: 'about-group',
@@ -316,6 +322,7 @@ export function SettingsView({
           onDelete={onDeleteSession}
         />
       )}
+      {activeTab === 'diagnostics' && <DiagnosticsSection onToast={onToast} />}
       {activeTab === 'claude' && <ClaudeCodeSection cwd={cwd} revision={settingsRevision} />}
       {activeTab === 'codex' && <CodexSection cwd={cwd} revision={settingsRevision} />}
       {activeTab === 'about' && <AboutSection webUpdateAvailable={webUpdateAvailable} />}

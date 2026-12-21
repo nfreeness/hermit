@@ -1409,6 +1409,10 @@ msgstr "下移專案"
 msgid "下载中…"
 msgstr "下載中…"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "下载已脱敏的日志压缩包，包含服务端、客户端与桌面壳日志。"
+msgstr "下載已脫敏的日誌壓縮包，包含伺服器端、用戶端與桌面殼日誌。"
+
 #: src/i18n/desktop-update.ts
 msgid "下载更新"
 msgstr "下載更新"
@@ -1542,6 +1546,11 @@ msgstr "中性黑白"
 msgid "中间内容未保留"
 msgstr "中間內容未保留"
 
+#. placeholder {0}: formatCountdown(remainingMs)
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "临时诊断模式：剩余 {0}"
+msgstr "臨時診斷模式：剩餘 {0}"
+
 #: src/shortcuts/registry.ts
 msgid "主侧栏"
 msgstr "主側邊欄"
@@ -1663,6 +1672,10 @@ msgstr "僅託管"
 #: src/components/remote/NetworkPanel.tsx
 msgid "仅本机"
 msgstr "僅本機"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "仅运行 Hermit 的本机所有者可操作"
+msgstr "僅運行 Hermit 的本機所有者可操作"
 
 #: src/components/extensions/shared.tsx
 msgid "仅这台电脑"
@@ -2170,6 +2183,10 @@ msgstr "停止任務失敗"
 msgid "停止当前运行"
 msgstr "停止目前執行"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "停止诊断日志"
+msgstr "停止診斷日誌"
+
 #: src/components/Composer.tsx
 msgid "停止运行"
 msgstr "停止執行"
@@ -2351,6 +2368,7 @@ msgstr "全螢幕"
 #: src/components/costs/options.ts
 #: src/components/extensions/HooksPage.tsx
 #: src/components/settings/claude-code/schema.ts
+#: src/components/settings/DiagnosticsSection.tsx
 msgid "全部"
 msgstr "全部"
 
@@ -2618,6 +2636,10 @@ msgstr "再選一天作為結束"
 msgid "最低版本"
 msgstr "最低版本"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "最低级别"
+msgstr "最低等級"
+
 #: src/components/costs/options.ts
 #: src/components/costs/tables.tsx
 msgid "最后活动"
@@ -2861,6 +2883,7 @@ msgstr "刪除這個環境變數"
 #: src/components/RightSidebar/FilesTab.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
 #: src/components/settings/CodexSection.tsx
+#: src/components/settings/DiagnosticsSection.tsx
 msgid "刷新"
 msgstr "重新整理"
 
@@ -3772,6 +3795,10 @@ msgstr "在目前專案中開始新的工作階段"
 msgid "在文件管理器中打开"
 msgstr "在檔案管理員中開啟"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "在文件管理器中打开日志目录。"
+msgstr "在檔案管理器中開啟日誌目錄。"
+
 #: src/utils/file-manager.ts
 msgid "在文件管理器中显示"
 msgstr "在檔案管理員中顯示"
@@ -3861,6 +3888,12 @@ msgstr "在專案檢視與最近活動之間切換"
 #: src/components/settings/GeneralSection.tsx
 msgid "在项目菜单中合并项目。"
 msgstr "在專案選單中合併專案。"
+
+#. placeholder {0}: status.logLevel.base.default
+#. placeholder {1}: sourceLabel(status.logLevel.base.source)
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "基线：{0}（{1}）"
+msgstr "基準：{0}（{1}）"
 
 #: src/utils/sessionControl.ts
 msgid "处理中"
@@ -4149,6 +4182,10 @@ msgstr "審批策略"
 msgid "审查模型"
 msgstr "審查模型"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "客户端"
+msgstr "用戶端"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "对应 /output-style，例如 Explanatory、Learning"
 msgstr "對應 /output-style，例如 Explanatory、Learning"
@@ -4165,6 +4202,10 @@ msgstr "對話回顧"
 msgid "导出"
 msgstr "匯出"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "导出与目录"
+msgstr "匯出與目錄"
+
 #: src/App.tsx
 #: src/i18n/server-errors.ts
 msgid "导出失败"
@@ -4173,6 +4214,14 @@ msgstr "匯出失敗"
 #: src/export/session-export.ts
 msgid "导出文件过大，当前浏览器无法流式保存到磁盘，请使用桌面应用或支持文件流式保存的浏览器"
 msgstr "匯出檔案過大，目前瀏覽器無法串流儲存到磁碟，請使用桌面應用或支援串流儲存檔案的瀏覽器"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "导出诊断包"
+msgstr "匯出診斷包"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "导出诊断包失败"
+msgstr "匯出診斷包失敗"
 
 #. placeholder {0}: source.name
 #: src/components/MergeProjectDialog.tsx
@@ -4717,6 +4766,10 @@ msgstr "開啟"
 msgid "开启 HTTPS"
 msgstr "開啟 HTTPS"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "开启后 15 分钟自动恢复，记录连接、控制动作与客户端错误，不记录消息正文。"
+msgstr "開啟後 15 分鐘自動恢復，記錄連線、控制動作與用戶端錯誤，不記錄訊息正文。"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "开启后 Claude 会一直做到 PR 可合并或留好自包含的下一步"
 msgstr "開啟後，Claude 會一直做到 PR 可合併，或留下可獨立接續的下一步。"
@@ -4724,6 +4777,10 @@ msgstr "開啟後，Claude 會一直做到 PR 可合併，或留下可獨立接�
 #: src/components/settings/claude-code/schema.ts
 msgid "开启后本次会话始终按动态工作流调度。交互开关不会写回 settings"
 msgstr "開啟後，本次工作階段一律依動態工作流程調度。介面上的開關不會寫回 settings。"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "开启诊断日志"
+msgstr "開啟診斷日誌"
 
 #: src/App.tsx
 msgid "开始使用"
@@ -5078,6 +5135,10 @@ msgstr "開啟或收合底部終端機面板"
 msgid "打开扫码连接"
 msgstr "開啟掃碼連線"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "打开日志目录"
+msgstr "開啟日誌目錄"
+
 #: src/components/settings/NotificationsSection.tsx
 msgid "打开系统设置"
 msgstr "開啟系統設定"
@@ -5301,6 +5362,10 @@ msgstr "按下快速鍵"
 #: src/components/settings/ShortcutsSection.tsx
 msgid "按下快捷键搜索"
 msgstr "按下快速鍵搜尋"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "按会话、运行或连接 ID"
+msgstr "按工作階段、執行或連線 ID"
 
 #: src/shortcuts/registry.ts
 msgid "按侧栏顺序跳到上一个会话"
@@ -5621,6 +5686,10 @@ msgstr "搜尋設定"
 msgid "撤销"
 msgstr "復原"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "操作失败"
+msgstr "操作失敗"
+
 #: src/i18n/server-errors.ts
 #: src/utils/sessionControl.ts
 msgid "操作没有完成，请稍后重试。"
@@ -5918,6 +5987,10 @@ msgstr "無法開啟檔案"
 msgid "无法打开新窗口"
 msgstr "無法開啟新視窗"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "无法打开日志目录"
+msgstr "無法開啟日誌目錄"
+
 #: src/i18n/server-errors.ts
 msgid "无法探测远程入口"
 msgstr "無法偵測遠端入口"
@@ -5991,6 +6064,18 @@ msgstr "無預覽"
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "日常项；搜索可找到全部。"
 msgstr "日常項目；搜尋可找到全部。"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "日志"
+msgstr "日誌"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "日志来源"
+msgstr "日誌來源"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "日志目录"
+msgstr "日誌目錄"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
@@ -6371,6 +6456,10 @@ msgstr "伺服器位址"
 #: src/i18n/server-errors.ts
 msgid "服务正在关闭，无法新建终端"
 msgstr "服務正在關閉，無法新增終端機"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "服务端"
+msgstr "伺服器端"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "服务端 advisor 工具使用的模型，留空则不启用"
@@ -6756,6 +6845,10 @@ msgstr "檢視工作區"
 msgid "查看待处理的会话"
 msgstr "檢視待處理的工作階段"
 
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "查看日志、临时开启详细日志，或导出诊断包。"
+msgstr "查看日誌、臨時開啟詳細日誌，或匯出診斷包。"
+
 #: src/components/costs/charts.tsx
 msgid "柱状图"
 msgstr "長條圖"
@@ -6780,6 +6873,18 @@ msgstr "標題不能為空"
 #: src/i18n/desktop-update.ts
 msgid "校验中…"
 msgstr "校驗中…"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "桌面壳"
+msgstr "桌面殼"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "桌面壳日志不可用：还没有桌面壳日志文件"
+msgstr "桌面殼日誌不可用：還沒有桌面殼日誌檔案"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "桌面壳日志级别由启动环境决定，不随此开关变化。"
+msgstr "桌面殼日誌等級由啟動環境決定，不隨此開關變化。"
 
 #: src/components/settings/AboutSection.tsx
 msgid "桌面应用"
@@ -6812,6 +6917,10 @@ msgstr "偵測中…"
 #: src/components/settings/claude-code/schema.ts
 msgid "概率"
 msgstr "機率"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "模块：{moduleSummary}"
+msgstr "模組：{moduleSummary}"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
@@ -6913,6 +7022,7 @@ msgstr "正在載入 SKILL.md…"
 
 #: src/components/BootSplash.tsx
 #: src/components/SearchPalette.tsx
+#: src/components/settings/DiagnosticsSection.tsx
 msgid "正在加载…"
 msgstr "載入中…"
 
@@ -6960,6 +7070,10 @@ msgstr "正在匯出 HTML…"
 #: src/App.tsx
 msgid "正在导出 Markdown…"
 msgstr "正在匯出 Markdown…"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "正在导出…"
+msgstr "匯出中…"
 
 #: src/components/message/blocks.tsx
 #: src/utils/processActivity.ts
@@ -7575,6 +7689,7 @@ msgstr "環境上下文"
 
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/components/settings/DiagnosticsSection.tsx
 msgid "环境变量"
 msgstr "環境變數"
 
@@ -8645,6 +8760,19 @@ msgstr "設定範圍"
 msgid "设置范围无效"
 msgstr "設定範圍無效"
 
+#: src/components/settings/DiagnosticsSection.tsx
+#: src/components/settings/SettingsView.tsx
+msgid "诊断"
+msgstr "診斷"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "诊断功能不可用，当前服务端可能不支持诊断设置。"
+msgstr "診斷功能不可用，目前伺服器端可能不支援診斷設定。"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "诊断日志"
+msgstr "診斷日誌"
+
 #: src/components/Composer.tsx
 msgid "该会话已在引用中"
 msgstr "該工作階段已在引用中"
@@ -8712,6 +8840,10 @@ msgstr "請到底部終端機執行 /cd；Hermit 會依新目錄自動歸類工�
 #: src/components/process/QuestionRow.tsx
 msgid "请在外部会话中回答；这里只显示问题，不会代替输入。"
 msgstr "請在外部工作階段中回答；這裡只顯示問題，不會代替輸入。"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "请在文件管理器中打开上面的日志目录。"
+msgstr "請在檔案管理器中開啟上面的日誌目錄。"
 
 #: src/App.tsx
 #: src/i18n/server-errors.ts
@@ -9072,6 +9204,10 @@ msgstr "還有"
 #: src/components/costs/charts.tsx
 msgid "还有 {more} 个"
 msgstr "還有 {more} 個"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "还没有匹配的日志"
+msgstr "還沒有符合的日誌"
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "还没有自定义提示词。"
@@ -9485,6 +9621,10 @@ msgstr "設定已恢復"
 #: src/i18n/server-errors.ts
 msgid "配置已被外部修改，请先处理配置恢复"
 msgstr "設定已被外部修改，請先處理設定恢復"
+
+#: src/components/settings/DiagnosticsSection.tsx
+msgid "配置文件"
+msgstr "設定檔"
 
 #: src/i18n/server-errors.ts
 msgid "配置文件已被外部修改，刷新后再试；这次写入没有覆盖它"
@@ -9946,6 +10086,7 @@ msgid "高于该版本直接拒绝启动。"
 msgstr "高於此版本直接拒絕啟動。"
 
 #: src/components/ModelSelector.tsx
+#: src/components/settings/DiagnosticsSection.tsx
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "默认"
 msgstr "預設"

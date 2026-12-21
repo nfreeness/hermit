@@ -270,6 +270,8 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 
   连接与控制日志不记录消息正文、`text`、`parts`、`images`、`answers`、`annotations` 或终端输入/输出；`ping`/`pong` 不写日志。旧客户端不带 client 描述时连接行省略 `clientId`/`app`/`appVersion`，其余日志照常。
 - **按 run / 连接查**：诊断接口需要正常令牌，返回最新的行（`level` 默认按全部级别，`limit` 默认 200、上限 1000）；`source` 选择 `server`（默认）/`client`/`desktop`，响应带 `source`，每条结果带 `source`；`sessionId`/`connectionId`/`clientId`/`deviceId`/`runId` 精确匹配 bindings，`id` 匹配其中任一，`msg` 精确匹配事件名，`since`/`until` 为闭区间 ISO 8601 时间，`level` 仍为最低严重度，条件之间 AND；非法参数返回 400 `request_malformed`。`GET /api/diagnostics/status` 的 `sources` 反映各来源可用性（`server`/`client` 恒为 true，`desktop` 按 `desktop.log` 是否存在）。`desktop.log` 里的非 JSON 行（旧格式）读取时跳过；轮转代 `.1`–`.3` 一并读取。
+- **权限边界（读 vs 控/导出）**：`GET /api/diagnostics/status` 与 `GET /api/diagnostics/logs` 对任意已鉴权设备开放（读）；`POST /api/diagnostics/log-level` 与 `GET /api/diagnostics/export` 仅本机 + owner 令牌（`isOwnerRequest`）可调用（控与导出），配对设备、远程入口、本机配对设备返回 403 `local_only`。设置页「诊断」按状态接口的 `canControl` 呈现：任意已鉴权设备都能进入查看状态与日志列表；`canControl=false` 时隐藏「开启诊断日志 / 停止诊断日志」与「导出诊断包」，并提示「仅运行 Hermit 的本机所有者可操作」；状态接口 404 或失败时显示不可用提示并隐藏控制入口。日志列表在页面可见时每 3 秒自动刷新，页面隐藏或切走设置分区即停止；状态接口的 `expiresAt` 到期后重新拉取状态。移动端 WebView 不显示导出按钮；桌面壳桥接提供 `openLogDirectory` 时显示「打开日志目录」，否则显示日志目录路径与提示。
+- **导出诊断包**：`GET /api/diagnostics/export?sources=server,client,desktop&since=&until=` 仅 owner 可访问；`sources` 默认三个来源，逗号分隔且每项必须是 `server`/`client`/`desktop`，`since`/`until` 为闭区间 ISO 8601，非法参数返回 400 `request_malformed`。响应 `application/gzip` NDJSON，`Content-Disposition: attachment; filename="hermit-diagnostics-<YYYYMMDD-HHmmss>.jsonl.gz"`：首行 manifest `{kind:'manifest', formatVersion:1, generatedAt, instance:{port,pid,owner,buildId,bootId,appVersion?,stateDir}, logLevel:{base,override}, sources:{server|client|desktop:{entries,truncated,available}}, notes:['credentials redacted']}`，后续每行 `{source, ts, level, msg, bindings, data?}`，按 `ts` 跨来源与轮转代升序归并（同时间按 `server`/`client`/`desktop` 顺序稳定排列）。每条输出前再次经 `redact` 二次脱敏（字段名密钥与文本凭据模式替换为 `[redacted]`）；坏行、非 JSON 行与 `desktop.log` 旧格式行跳过。每来源最多读取最新 20 MiB 原始字节、整次导出原始总量上限 60 MiB，超限从最旧数据截断并置 `truncated:true`；未选中或不存在的来源在 manifest 中 `available:false`、`entries:0`（不报错）。导出按两遍有界扫描 + k 路流式归并 + 边写边 `createGzip()` 管道完成，不整包解析、不做全局排序，内存只保留每路当前行与小缓冲；客户端断开即停止读取并销毁流；全程不访问网络。成功导出写一条 `diagnostics_export`（info，scope `http`，含 `sources`/`entries`/`truncated`/`durationMs`，不含日志内容）。
 
 ```bash
 curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
@@ -278,9 +280,13 @@ curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
   'http://localhost:8787/api/diagnostics/logs?source=client&clientId=<clientId>&since=2026-12-20T00:00:00Z' | jq '.entries'
 curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
   'http://localhost:8787/api/diagnostics/logs?source=desktop&msg=renderer_gone' | jq '.entries'
+curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
+  -o hermit-diagnostics.jsonl.gz \
+  'http://localhost:8787/api/diagnostics/export?sources=server,client,desktop'
+gunzip -c hermit-diagnostics.jsonl.gz | head -1 | jq .
 ```
 
-返回按新到旧排列。没有页面入口，先用 `curl` / `jq`；日志行同时可以用 `rg` 在各 `*.jsonl` / `desktop.log` 里直接搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
+返回按新到旧排列。页面入口在 **设置 → 诊断**（状态与临时诊断开关、三来源日志列表、导出诊断包与打开日志目录）；脚本化查询仍用上面的 `curl` / `jq`，日志行也可以直接用 `rg` 在各 `*.jsonl` / `desktop.log` 里搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
 
 桌面壳把结构化事件写入 `~/.hermit-ai/logs/desktop.log`（JSON lines，字段同 `server.jsonl`，`bindings:{module:'desktop', windowId}`，URL 去掉 token）；级别只由桌面进程启动时的 `HERMIT_LOG_LEVEL` 决定（模块 `desktop`，默认 `info`，不读 `logs/config.json`，不受服务端临时覆盖影响），`renderer_gone` 为 error、`renderer_unresponsive` 为 warn、`renderer_memory` 阈值采样 warn / `periodic=true` info、其余 info。事件名为 snake_case：渲染进程崩溃 `renderer_gone`、无响应 `renderer_unresponsive`/`renderer_responsive`、内存采样 `renderer_memory`、堆快照 `renderer_heap_snapshot`；崩溃/无响应/内存采样带最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`），`renderer_memory` 的 `pid` 是渲染进程 pid（`webContents.getOSProcessId()`），soak 周期性采样行带 `periodic:true`。启动里程碑也写入同一日志：`window_created`（`loadPlan:skeleton|defer|load`、`show`）、`skeleton_loaded`、`window_ready_to_show`、`server_ready`、`window_loaded`（`deferred`、`shown`、`reason`：`server-ready|show|command|settings|retry|recovery`）、`window_load_deferred`（隐藏窗口保持待加载）、`window_load_retry`（`attempts`、`retryMs`），均带 `sinceStartMs`。旧纯文本格式的 `desktop.log` 在升级后首次获得单实例锁启动时改名为 `desktop.log.legacy`（拿不到锁的第二实例不迁移、不读写日志），新日志从空 JSONL 开始。
 

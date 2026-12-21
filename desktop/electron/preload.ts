@@ -75,6 +75,8 @@ contextBridge.exposeInMainWorld('hermitDesktop', {
   setTitleBarOverlay: (options: unknown) => ipcRenderer.invoke('hermit:set-titlebar-overlay', options),
   /** Native folder chooser; resolves the absolute path, or null if cancelled. */
   pickDirectory: (): Promise<string | null> => ipcRenderer.invoke('hermit:pick-directory'),
+  /** Open the logs directory in the OS file manager; false when it cannot be shown. */
+  openLogDirectory: (): Promise<boolean> => ipcRenderer.invoke('hermit:open-log-dir'),
   /**
    * The absolute path of a file dropped from the OS. Only files Chromium
    * handed to the page resolve; an unreadable one answers with an empty

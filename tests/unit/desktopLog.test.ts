@@ -491,3 +491,12 @@ test('main.ts installs the session and handlers only in the lock-held branch', (
   const exitIndex2 = heldBranch.indexOf('app.exit(1)', startCatch);
   assert.ok(startCatch >= 0 && abortIndex > startCatch && exitIndex2 > abortIndex);
 });
+
+test('preload exposes openLogDirectory and main opens LOG_DIR through its own channel', () => {
+  const preload = fs.readFileSync(fileURLToPath(new URL('../../desktop/electron/preload.ts', import.meta.url)), 'utf8');
+  assert.ok(preload.includes("openLogDirectory: (): Promise<boolean> => ipcRenderer.invoke('hermit:open-log-dir')"));
+  const main = fs.readFileSync(fileURLToPath(new URL('../../desktop/electron/main.ts', import.meta.url)), 'utf8');
+  assert.ok(main.includes("ipcMain.handle('hermit:open-log-dir'"));
+  assert.ok(main.includes('await shell.openPath(LOG_DIR)'));
+  assert.ok(main.includes('setupLogDirectoryOpener();'));
+});

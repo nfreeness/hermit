@@ -2080,3 +2080,153 @@
   border-top: var(--line-width) solid var(--border-default);
   background: var(--surface-elevated);
 }
+
+/* ---------------------------- diagnostics ---------------------------- */
+
+.diagnostics-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 16px;
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.diagnostics-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.diagnostics-filter {
+  width: 220px;
+  max-width: 100%;
+}
+
+.diagnostics-empty {
+  padding: 28px 16px;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  text-align: center;
+}
+
+.diagnostics-log-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.diagnostics-log-item {
+  border-bottom: var(--line-width) solid var(--border-default);
+}
+
+.diagnostics-log-item:last-child {
+  border-bottom: 0;
+}
+
+.diagnostics-log-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  width: 100%;
+  padding: 8px 16px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+}
+
+.diagnostics-log-row:hover {
+  background: var(--surface-hover);
+}
+
+.diagnostics-log-row:active {
+  background: var(--surface-hover-soft);
+}
+
+.diagnostics-log-time,
+.diagnostics-log-level,
+.diagnostics-log-id {
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  white-space: nowrap;
+}
+
+.diagnostics-log-time {
+  color: var(--text-tertiary);
+}
+
+.diagnostics-log-level {
+  font-weight: 600;
+}
+
+.diagnostics-log-level.is-debug {
+  color: var(--text-tertiary);
+}
+
+.diagnostics-log-level.is-info {
+  color: var(--text-secondary);
+}
+
+.diagnostics-log-level.is-warn {
+  color: var(--warning);
+}
+
+.diagnostics-log-level.is-error {
+  color: var(--danger);
+}
+
+.diagnostics-log-module {
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  white-space: nowrap;
+}
+
+.diagnostics-log-msg {
+  flex: 1 1 160px;
+  min-width: 0;
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+
+.diagnostics-log-id {
+  color: var(--text-tertiary);
+}
+
+.diagnostics-log-detail {
+  margin: 0;
+  padding: 0 16px 12px;
+  overflow-x: auto;
+  color: var(--text-secondary);
+  font-family: var(--mono);
+  font-size: calc(11px * var(--code-scale));
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diagnostics-path {
+  font-family: var(--mono);
+  font-size: calc(12px * var(--code-scale));
+  overflow-wrap: anywhere;
+}
+
+.mobile-settings-content .diagnostics-toolbar {
+  padding: 12px 2px;
+}
+
+.mobile-settings-content .diagnostics-empty {
+  padding: 24px 2px;
+}
+
+.mobile-settings-content .diagnostics-log-row {
+  padding: 8px 2px;
+}
+
+.mobile-settings-content .diagnostics-log-detail {
+  padding: 0 2px 12px;
+}

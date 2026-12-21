@@ -10,6 +10,7 @@ import type {
   CostSortOrder,
   CostStatus,
   CostSummary,
+  DiagnosticsStatus,
   ExtensionConfigSnapshot,
   ExtensionConfigWriteRequest,
   ExtensionConfigWriteResult,
@@ -42,6 +43,7 @@ import type {
   SessionDetailDelta,
   SessionSearchResponse,
   SessionSummary,
+  SetLogLevelRequest,
   ShortcutPatch,
   SidebarCommand,
   SkillContent,
@@ -52,6 +54,9 @@ import type {
   SystemPromptsResponse,
   TaskOutput,
   TurnFileDiff,
+  ServerLogLevel,
+  ServerLogsResponse,
+  ServerLogSource,
   WsClientDescriptor,
 } from '@hermit/protocol';
 import { clearTokenFromNative, getMobileBridge, saveTokenToNative } from './mobile';
@@ -944,6 +949,95 @@ export const api = {
       `/api/git/diff?cwd=${encodeURIComponent(cwd)}${filePath ? `&path=${encodeURIComponent(filePath)}` : ''}`,
     ),
 };
+
+export interface DiagnosticsLogsParams {
+  source?: ServerLogSource;
+  /** Minimum severity. */
+  level?: ServerLogLevel;
+  /** Matches any of runId / sessionId / connectionId / clientId / deviceId. */
+  id?: string;
+  runId?: string;
+  sessionId?: string;
+  connectionId?: string;
+  clientId?: string;
+  deviceId?: string;
+  msg?: string;
+  since?: string;
+  until?: string;
+  limit?: number;
+  signal?: AbortSignal;
+}
+
+export interface DiagnosticsExportParams {
+  sources?: readonly ServerLogSource[];
+  since?: string;
+  until?: string;
+  signal?: AbortSignal;
+}
+
+export interface DiagnosticsExportFile {
+  blob: Blob;
+  filename: string;
+}
+
+/** Status of the log level, log directory and owner controls. Any device may read. */
+export function getDiagnosticsStatus(): Promise<DiagnosticsStatus> {
+  return request<DiagnosticsStatus>('/api/diagnostics/status');
+}
+
+/** Owner-only: start the temporary diagnostic override or restore the baseline. */
+export function setLogLevel(body: SetLogLevelRequest): Promise<DiagnosticsStatus> {
+  return request<DiagnosticsStatus>('/api/diagnostics/log-level', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+}
+
+/** Recent log lines from one source, newest first. Any device may read. */
+export function getDiagnosticsLogs(params: DiagnosticsLogsParams = {}): Promise<ServerLogsResponse> {
+  const query = new URLSearchParams();
+  if (params.source) query.set('source', params.source);
+  if (params.level) query.set('level', params.level);
+  if (params.id) query.set('id', params.id);
+  if (params.runId) query.set('runId', params.runId);
+  if (params.sessionId) query.set('sessionId', params.sessionId);
+  if (params.connectionId) query.set('connectionId', params.connectionId);
+  if (params.clientId) query.set('clientId', params.clientId);
+  if (params.deviceId) query.set('deviceId', params.deviceId);
+  if (params.msg) query.set('msg', params.msg);
+  if (params.since) query.set('since', params.since);
+  if (params.until) query.set('until', params.until);
+  if (params.limit != null) query.set('limit', String(params.limit));
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  return request<ServerLogsResponse>(`/api/diagnostics/logs${suffix}`, { signal: params.signal });
+}
+
+function exportFilename(disposition: string | null): string {
+  const match = disposition ? /filename="?([^";]+)"?/i.exec(disposition) : null;
+  return match?.[1] ?? 'hermit-diagnostics.jsonl.gz';
+}
+
+/**
+ * Owner-only: download the redacted gzip NDJSON bundle. The token stays in the
+ * request header; the response's filename comes from Content-Disposition.
+ */
+export async function exportDiagnostics(params: DiagnosticsExportParams = {}): Promise<DiagnosticsExportFile> {
+  const query = new URLSearchParams();
+  if (params.sources && params.sources.length > 0) query.set('sources', params.sources.join(','));
+  if (params.since) query.set('since', params.since);
+  if (params.until) query.set('until', params.until);
+  const token = getToken();
+  const headers = new Headers();
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  headers.set('X-Hermit-Client', clientId);
+  const suffix = query.toString() ? `?${query.toString()}` : '';
+  const response = await fetch(`/api/diagnostics/export${suffix}`, { headers, signal: params.signal });
+  if (!response.ok) await parseError(response);
+  return {
+    blob: await response.blob(),
+    filename: exportFilename(response.headers.get('content-disposition')),
+  };
+}
 
 export function imageUrl(image: ImageRef): string {
   return image.url;

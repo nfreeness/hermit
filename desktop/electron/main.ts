@@ -1750,6 +1750,23 @@ function setupDirectoryPicker(): void {
 }
 
 /**
+ * Open the structured-log directory in the OS file manager. The renderer
+ * never passes a path: the target is always the shell's own LOG_DIR. An empty
+ * result means success; any failure message or exception becomes false.
+ */
+function setupLogDirectoryOpener(): void {
+  ipcMain.handle('hermit:open-log-dir', async (event): Promise<boolean> => {
+    if (!trustedSender(event)) return false;
+    try {
+      const result = await shell.openPath(LOG_DIR);
+      return result === '';
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Native notifications live in main, not the page: they survive a hidden
  * window, carry the app's identity, focus the right window on click and can
  * route straight to the conversation that finished. A browser build keeps
@@ -2286,6 +2303,7 @@ if (!gotLock) {
     setupUpdateBridge();
     setupTitleBarOverlay();
     setupDirectoryPicker();
+    setupLogDirectoryOpener();
     installDockIcon(isDev);
 
     // Watch renderer growth for the whole app life; the first pass runs after
