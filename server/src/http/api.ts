@@ -1,5 +1,6 @@
 import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
+import { createGzip } from 'node:zlib';
 import express, { Router } from 'express';
 import type { Request, Response } from 'express';
 import type {
@@ -25,7 +26,7 @@ import type {
   SidebarCommand,
   TaskInventory,
 } from '@hermit/protocol';
-import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel, LOG_SCOPES } from '@hermit/protocol';
+import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel, LOG_SCOPES, SERVER_LOG_SOURCES } from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
@@ -33,13 +34,16 @@ import { sendError } from './errors.js';
 import { waitForDrain } from './backpressure.js';
 import {
   BOOT_ID,
+  CLIENT_LOG_FILE,
   DESKTOP_LOG_FILE,
+  SERVER_LOG_FILE,
   createLogger,
   isServerLogLevel,
   isServerLogSource,
   normalizeLogLimit,
   readLogs,
 } from '../logging/index.js';
+import { runDiagnosticsExport } from '../logging/diagnostics-export.js';
 import { LOG_LEVELS, type Logger } from '../logging/logger.js';
 import {
   ClientLogRateLimiter,
@@ -94,6 +98,7 @@ import {
   HOME,
   LOGS_DIR,
   PORT,
+  STATE_DIR,
   ConfigBackupUnavailableError,
   ConfigRecoveryPendingError,
   applyConfigRecovery,
@@ -583,6 +588,20 @@ function asyncRoute<P = Record<string, string>>(
   };
 }
 
+/** One query parameter: undefined when absent/empty, null when repeated. */
+function singleQueryValue(req: Request, name: string): string | undefined | null {
+  const value = req.query[name];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string') return null;
+  return value === '' ? undefined : value;
+}
+
+/** ISO 8601 with offset; matches the diagnostics log query's accepted shape. */
+function parseIsoQueryTime(value: string): string | null {
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+  return Number.isNaN(Date.parse(value)) ? null : value;
+}
+
 type SetLogLevelParseResult = { ok: true; request: SetLogLevelRequest } | { ok: false; error: string };
 
 function parseSetLogLevelRequest(body: unknown): SetLogLevelParseResult {
@@ -666,6 +685,7 @@ export function apiRouter(deps: ApiDeps): Router {
   });
   const clientLogLimiter = new ClientLogRateLimiter();
   const clientLogAudit = deps.clientLogAudit ?? createLogger({}, 'http');
+  const diagnosticsLog = createLogger({}, 'http');
   const auditClientLog = (
     deviceId: string,
     clientId: string | undefined,
@@ -804,23 +824,17 @@ export function apiRouter(deps: ApiDeps): Router {
    * is clamped server-side, and every other filter is ANDed.
    */
   router.get('/diagnostics/logs', (req, res) => {
-    const single = (name: string): string | undefined | null => {
-      const value = req.query[name];
-      if (value === undefined) return undefined;
-      if (typeof value !== 'string') return null;
-      return value === '' ? undefined : value;
-    };
-    const rawSource = single('source');
+    const rawSource = singleQueryValue(req, 'source');
     if (rawSource === null || (rawSource !== undefined && !isServerLogSource(rawSource))) {
       return sendError(res, 400, 'request_malformed', 'source 必须是 server、client 或 desktop');
     }
     const source: ServerLogSource = rawSource ?? 'server';
-    const rawLevel = single('level');
+    const rawLevel = singleQueryValue(req, 'level');
     if (rawLevel === null || (rawLevel !== undefined && !isServerLogLevel(rawLevel))) {
       return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
     }
     const idLike = (name: string, maxLength = 200): string | undefined | null => {
-      const value = single(name);
+      const value = singleQueryValue(req, name);
       if (value === undefined || value === null) return value;
       if (value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) return null;
       return value;
@@ -834,15 +848,14 @@ export function apiRouter(deps: ApiDeps): Router {
     if (clientId && !/^[A-Za-z0-9_-]{1,64}$/.test(clientId)) {
       return sendError(res, 400, 'request_malformed', 'clientId 格式非法');
     }
-    const msg = single('msg');
+    const msg = singleQueryValue(req, 'msg');
     if (msg === null || (msg !== undefined && !/^[a-z][a-z0-9_]{0,63}$/.test(msg))) {
       return sendError(res, 400, 'request_malformed', 'msg 必须是 snake_case 事件名');
     }
     const isoTime = (name: string): string | undefined | null => {
-      const value = single(name);
+      const value = singleQueryValue(req, name);
       if (value === undefined || value === null) return value;
-      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
-      return Number.isNaN(Date.parse(value)) ? null : value;
+      return parseIsoQueryTime(value);
     };
     const since = isoTime('since');
     const until = isoTime('until');
@@ -875,6 +888,162 @@ export function apiRouter(deps: ApiDeps): Router {
     });
     const payload: ServerLogsResponse = { entries, limit, source };
     res.json(payload);
+  });
+
+  /**
+   * Redacted diagnostics archive for a bug report. Owner-only (this machine +
+   * owner token): paired devices and remote browsers can read lines through
+   * `/diagnostics/logs` but cannot pull a bundle off the machine. The body is
+   * gzip NDJSON written as a stream: a manifest line followed by entries
+   * merged by timestamp across sources and rotation generations.
+   */
+  router.get('/diagnostics/export', (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在本机导出诊断日志');
+    }
+    const rawSources = singleQueryValue(req, 'sources');
+    const sourceError = 'sources 必须是 server、client、desktop 的逗号分隔列表';
+    if (rawSources === null) return sendError(res, 400, 'request_malformed', sourceError);
+    let selectedSources: ServerLogSource[] = [...SERVER_LOG_SOURCES];
+    if (rawSources !== undefined) {
+      const parts = rawSources.split(',').map((value) => value.trim());
+      if (parts.some((value) => !isServerLogSource(value))) {
+        return sendError(res, 400, 'request_malformed', sourceError);
+      }
+      selectedSources = [...new Set(parts as ServerLogSource[])];
+    }
+    const timeParam = (name: string): { ok: true; value?: string } | { ok: false } => {
+      const raw = singleQueryValue(req, name);
+      if (raw === undefined) return { ok: true };
+      if (raw === null) return { ok: false };
+      const parsed = parseIsoQueryTime(raw);
+      return parsed === null ? { ok: false } : { ok: true, value: parsed };
+    };
+    const sinceParam = timeParam('since');
+    const untilParam = timeParam('until');
+    if (!sinceParam.ok || !untilParam.ok) {
+      return sendError(res, 400, 'request_malformed', 'since/until 必须是 ISO 8601 时间');
+    }
+
+    const generatedAt = new Date().toISOString();
+    const stamp = generatedAt.slice(0, 19).replace(/[-:]/g, '').replace('T', '-');
+    const status = getLogLevelStatus();
+    const owner =
+      deps.runtime.owner ||
+      (process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli');
+    const gzip = createGzip();
+    const abort = new AbortController();
+    let started = false;
+
+    const onReqAborted = (): void => {
+      if (!res.writableEnded) abort.abort();
+    };
+    const cleanup = (): void => {
+      res.off('close', onClose);
+      res.off('finish', cleanup);
+      req.off('aborted', onReqAborted);
+    };
+    const onClose = (): void => {
+      cleanup();
+      if (res.writableEnded) return;
+      abort.abort();
+      if (!gzip.destroyed) gzip.destroy();
+    };
+    res.once('close', onClose);
+    res.on('finish', cleanup);
+    req.on('aborted', onReqAborted);
+    gzip.on('error', () => {
+      if (!abort.signal.aborted) abort.abort();
+      if (!res.destroyed) res.destroy();
+    });
+
+    const writeChunk = (chunk: string): Promise<void> => {
+      if (abort.signal.aborted || gzip.destroyed) {
+        return Promise.reject(new Error('diagnostics export aborted'));
+      }
+      if (!started) {
+        started = true;
+        res.status(200);
+        res.setHeader('Content-Type', 'application/gzip');
+        res.setHeader('Content-Disposition', `attachment; filename="hermit-diagnostics-${stamp}.jsonl.gz"`);
+        res.setHeader('Cache-Control', 'no-store');
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        gzip.pipe(res);
+      }
+      return new Promise<void>((resolve, reject) => {
+        const settle = (error?: Error): void => {
+          gzip.off('drain', onDrain);
+          gzip.off('error', onError);
+          abort.signal.removeEventListener('abort', onAbort);
+          if (error) reject(error);
+          else resolve();
+        };
+        const onDrain = (): void => settle();
+        const onAbort = (): void => settle(new Error('diagnostics export aborted'));
+        const onError = (error: Error): void => settle(error);
+        abort.signal.addEventListener('abort', onAbort, { once: true });
+        gzip.once('error', onError);
+        if (gzip.write(chunk, 'utf8')) {
+          settle();
+          return;
+        }
+        gzip.once('drain', onDrain);
+      });
+    };
+
+    void (async () => {
+      const startedAt = Date.now();
+      try {
+        const manifest = await runDiagnosticsExport({
+          sources: selectedSources,
+          since: sinceParam.value,
+          until: untilParam.value,
+          files: { server: SERVER_LOG_FILE, client: CLIENT_LOG_FILE, desktop: DESKTOP_LOG_FILE },
+          generatedAt,
+          signal: abort.signal,
+          instance: {
+            port: deps.runtime.port ?? PORT,
+            pid: deps.runtime.pid ?? process.pid,
+            owner,
+            buildId: deps.runtime.buildId ?? '',
+            bootId: BOOT_ID,
+            ...(typeof deps.runtime.version === 'string' && deps.runtime.version
+              ? { appVersion: deps.runtime.version }
+              : {}),
+            stateDir: STATE_DIR,
+          },
+          logLevel: { base: status.base, override: status.override },
+          write: writeChunk,
+        });
+        if (abort.signal.aborted || res.destroyed) {
+          cleanup();
+          return;
+        }
+        gzip.end();
+        diagnosticsLog.info('diagnostics_export', {
+          sources: selectedSources,
+          ...(sinceParam.value !== undefined ? { since: sinceParam.value } : {}),
+          ...(untilParam.value !== undefined ? { until: untilParam.value } : {}),
+          entries: {
+            server: manifest.sources.server.entries,
+            client: manifest.sources.client.entries,
+            desktop: manifest.sources.desktop.entries,
+          },
+          truncated: SERVER_LOG_SOURCES.filter((source) => manifest.sources[source].truncated),
+          durationMs: Date.now() - startedAt,
+        });
+      } catch (error) {
+        cleanup();
+        if (!started && !res.headersSent && !res.destroyed) {
+          gzip.unpipe(res);
+          gzip.destroy();
+          sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+          return;
+        }
+        if (!gzip.destroyed) gzip.destroy();
+        if (!res.destroyed) res.destroy();
+      }
+    })();
   });
 
   /**
