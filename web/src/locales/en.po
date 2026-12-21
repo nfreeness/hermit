@@ -4591,10 +4591,13 @@ msgstr "Sound played. System notifications are off, so nothing will pop up."
 msgid "已是最新版本。"
 msgstr "You're up to date."
 
-#: src/components/InteractionBars.tsx
 #: src/components/QueuePanel.tsx
 msgid "已暂停"
 msgstr "Paused"
+
+#: src/components/InteractionBars.tsx
+msgid "已暂停的目标"
+msgstr "Paused goal"
 
 #: src/components/SectionNameDialog.tsx
 #: src/i18n/server-errors.ts
@@ -7813,8 +7816,32 @@ msgid "目标"
 msgstr "Goal"
 
 #: src/components/InteractionBars.tsx
-msgid "目标受阻"
-msgstr "Goal blocked"
+msgid "目标使用受限"
+msgstr "Goal usage limited"
+
+#: src/i18n/server-errors.ts
+msgid "目标受使用额度限制，暂时无法继续"
+msgstr "The goal is limited by usage and can't continue right now"
+
+#: src/components/InteractionBars.tsx
+msgid "目标受限"
+msgstr "Goal limited"
+
+#: src/i18n/server-errors.ts
+msgid "目标处于受阻状态，运行时没有恢复它"
+msgstr "The goal is blocked and the runtime didn't resume it"
+
+#: src/components/InteractionBars.tsx
+msgid "目标已停滞"
+msgstr "Goal stalled"
+
+#: src/i18n/server-errors.ts
+msgid "目标已达到 token 预算上限，无法继续；请清除目标后重新创建"
+msgstr "The goal reached its token budget and can't continue; clear it and create a new goal to lift the budget"
+
+#: src/components/InteractionBars.tsx
+msgid "目标已达到 token 预算上限；清除目标后重新创建可解除预算"
+msgstr "The goal reached its token budget; clear it and create a new goal to lift the budget"
 
 #: src/i18n/server-errors.ts
 msgid "目标已达成"
@@ -7828,6 +7855,10 @@ msgstr "Goal met: {detail}"
 #: src/i18n/server-errors.ts
 msgid "目标是完成条件，只接受文字；请先移除图片"
 msgstr "A goal is a completion condition and takes text only; remove the images first"
+
+#: src/i18n/server-errors.ts
+msgid "目标未能恢复为进行中状态"
+msgstr "The goal didn't resume to an active state"
 
 #: src/i18n/server-errors.ts
 msgid "目标未达成"
@@ -7849,10 +7880,6 @@ msgstr "A goal condition is limited to 4000 characters"
 #: src/i18n/server-errors.ts
 msgid "目标正在运行，等当前回合结束后再压缩，或先暂停目标"
 msgstr "The goal is running. Compact after the current turn ends, or pause the goal first."
-
-#: src/components/InteractionBars.tsx
-msgid "目标运行中"
-msgstr "Goal running"
 
 #: src/components/MergeProjectDialog.tsx
 msgid "目标项目"
@@ -9388,6 +9415,10 @@ msgstr "Process launch wrapper"
 #: src/components/terminal/TerminalPane.tsx
 msgid "进程已退出"
 msgstr "Process exited"
+
+#: src/components/InteractionBars.tsx
+msgid "进行中的目标"
+msgstr "Pursuing goal"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "远程弹窗超时"

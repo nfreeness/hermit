@@ -1881,6 +1881,21 @@
   white-space: nowrap;
 }
 
+/* Token progress is a fixed-width readout: it must never wrap or shrink
+   while the condition next to it gives up width. */
+.goal-tokens {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
+
+.goal-progress {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
 .goal-sep {
   color: var(--text-tertiary);
   font-size: var(--text-sm);
@@ -1893,7 +1908,19 @@
   font-variant-numeric: tabular-nums;
 }
 
-.goal-blocked-icon {
+.goal-reason {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  border-bottom: 1px dotted var(--border-default);
+  cursor: help;
+}
+
+.goal-warning-icon {
   color: var(--warning);
 }
 

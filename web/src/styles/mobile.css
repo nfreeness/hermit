@@ -372,17 +372,39 @@
     padding: 0 6px;
   }
 
-  /* The chip stays one line on phones: only the condition shrinks
-     and is truncated rather than wrapped. */
   .interaction-bar {
     gap: 8px;
     padding: 0 6px 0 10px;
   }
 
-  /* A phone keeps only the goal itself and its controls. The status word and
-     the clock would leave the condition almost no width; the play/pause
-     button already says whether the goal is moving. */
-  .goal-bar .interaction-title,
+  /* The goal chip wraps to two rows on phones: the status, its reason and the
+     controls stay on the first row; the condition and token progress move to
+     the second. Only the secondary duration clock is hidden. */
+  .goal-bar {
+    flex-wrap: wrap;
+    row-gap: 2px;
+    padding-block: 4px;
+  }
+
+  .goal-bar .interaction-title {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .goal-bar .goal-reason {
+    flex: 1 1 0;
+    min-width: 0;
+  }
+
+  .goal-bar .goal-line {
+    order: 5;
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+
   .goal-bar .goal-clock {
     display: none;
   }

@@ -9,7 +9,7 @@ export type ComposerSendMode = 'send' | 'queue' | 'now';
  * goal keeps the ordinary queue rules.
  */
 export function goalLoopTakesInputNow(goal: GoalState | null): boolean {
-  return Boolean(goal?.active && !goal.paused && !goal.blocked);
+  return Boolean(goal?.active && !goal.paused && !goal.blocked && !goal.limited);
 }
 
 /**

@@ -5,8 +5,10 @@ import { Tip } from './ui/Tooltip';
 import { formatDuration as formatElapsed } from '../utils/duration';
 import { serverNowMs } from '../state/serverClock';
 import { activityIsWork, type RunActivity } from '../utils/runActivity';
-import { goalBarView } from '../utils/goalBar';
+import { formatTokenProgress, goalBarView } from '../utils/goalBar';
 import { controlGoalTitle } from '../utils/sessionControl';
+import { getLocale } from '../i18n/core';
+import { useOptionalLocale } from '../i18n/LocaleProvider';
 import { t } from '@lingui/core/macro';
 
 /**
@@ -82,41 +84,85 @@ export function GoalBar({
 }) {
   const working = activityIsWork(activity);
   const view = goalBarView({ goal, activity, editing, canCancelEdit: Boolean(onCancelEdit), control });
-  const blocked = view.blocked;
+  const locale = useOptionalLocale()?.locale ?? getLocale();
   const title =
     view.controlled && control
       ? controlGoalTitle(control)
       : view.titleKey === 'blocked'
-        ? t`目标受阻`
-        : view.titleKey === 'generating'
-          ? t`目标运行中`
-          : view.titleKey === 'waiting-background'
-            ? t`后台任务运行中`
-            : view.titleKey === 'external'
-              ? t`在别处运行中`
-              : t`已暂停`;
+        ? t`目标已停滞`
+        : view.titleKey === 'limited-budget'
+          ? t`目标受限`
+          : view.titleKey === 'limited-usage'
+            ? t`目标使用受限`
+            : view.titleKey === 'generating'
+              ? t`进行中的目标`
+              : view.titleKey === 'waiting-background'
+                ? t`后台任务运行中`
+                : view.titleKey === 'external'
+                  ? t`在别处运行中`
+                  : t`已暂停的目标`;
+  const iconLabel =
+    view.icon.ariaLabelKey === 'blocked'
+      ? t`目标已停滞`
+      : view.icon.ariaLabelKey === 'usageLimited'
+        ? t`目标使用受限`
+        : view.icon.ariaLabelKey === 'budgetLimited'
+          ? t`目标受限`
+          : null;
+  const budgetHint = t`目标已达到 token 预算上限；清除目标后重新创建可解除预算`;
   const elapsed = useElapsed(goal.setAt, working, goal.durationMs);
+  const progress =
+    view.showTokenProgress && goal.tokenBudget != null
+      ? formatTokenProgress(goal.tokens, goal.tokenBudget, locale)
+      : null;
+  let progressTip = '';
+  if (progress && goal.tokenBudget != null) {
+    const full = new Intl.NumberFormat(locale);
+    const fullProgress = `${full.format(Math.max(0, goal.tokens ?? 0))} / ${full.format(goal.tokenBudget)}`;
+    progressTip = view.limited === 'budget' ? `${fullProgress} · ${budgetHint}` : fullProgress;
+  }
+  const titleNode = <span className="interaction-title">{title}</span>;
   return (
     // `goal-paused` marks the resting state for tests and future styling; the
     // chip itself stays neutral.
     <div className={view.className}>
       <span
         className={view.icon.className}
-        {...(blocked && view.icon.role === 'img'
-          ? { role: 'img', 'aria-label': t`目标受阻` }
-          : { 'aria-hidden': true })}
+        {...(iconLabel ? { role: 'img', 'aria-label': iconLabel } : { 'aria-hidden': true })}
       >
         <TargetIcon size={14} strokeWidth={2} />
       </span>
-      <span className="interaction-title">{title}</span>
-      {/* The clock sits against the condition, not at the far edge: the eye
-          reads it as part of the goal, and the actions keep the free width.
-          The condition is the only part that truncates. */}
+      {view.titleKey === 'limited-budget' ? (
+        <Tip text={budgetHint} side="top" wide touch>
+          {titleNode}
+        </Tip>
+      ) : (
+        titleNode
+      )}
+      {view.showReason && goal.reason ? (
+        <Tip text={goal.reason} side="top" wide touch>
+          <span className="goal-reason" tabIndex={0}>
+            {goal.reason}
+          </span>
+        </Tip>
+      ) : null}
+      {/* The condition and clock sit against each other, not at the far edge:
+          the eye reads them as part of the goal, and the actions keep the free
+          width. The condition is the only part that truncates. */}
       <span className="goal-line">
         <Tip text={goal.condition} side="top" wide>
           <span className="goal-condition">{goal.condition}</span>
         </Tip>
-        {elapsed !== null && (
+        {progress ? (
+          <span className="goal-tokens">
+            <span className="goal-sep" aria-hidden>
+              ·
+            </span>
+            <Tip text={progressTip} side="top" wide touch>
+              <span className="goal-meta goal-progress">{progress}</span>
+            </Tip>
+          </span>
+        ) : elapsed !== null ? (
           <span className="goal-clock">
             <span className="goal-sep" aria-hidden>
               ·
@@ -125,7 +171,7 @@ export function GoalBar({
               <span className="goal-meta goal-elapsed">{formatElapsed(elapsed)}</span>
             </Tip>
           </span>
-        )}
+        ) : null}
       </span>
       {view.showEditMark ? <span className="goal-meta goal-edit-mark">{t`正在编辑`}</span> : null}
       {/* A process that is not this one owns the session: every action here

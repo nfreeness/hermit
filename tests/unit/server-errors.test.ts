@@ -21,6 +21,13 @@ test('a capability the runtime does not declare reads as a sentence, not the ser
   assert.equal(errorText('compact_unsupported', 'compact unsupported'), '这个运行时不支持压缩上下文');
   assert.equal(errorText('goal_unsupported', 'goal unsupported'), '这个运行时不支持目标');
   assert.equal(errorText('goal_condition_missing', 'goal condition missing'), '请填写目标条件');
+  assert.equal(
+    errorText('goal_budget_limited', 'goal budget limited'),
+    '目标已达到 token 预算上限，无法继续；请清除目标后重新创建',
+  );
+  assert.equal(errorText('goal_usage_limited', 'goal usage limited'), '目标受使用额度限制，暂时无法继续');
+  assert.equal(errorText('goal_blocked', 'goal blocked'), '目标处于受阻状态，运行时没有恢复它');
+  assert.equal(errorText('goal_resume_refused', 'goal resume refused'), '目标未能恢复为进行中状态');
   assert.equal(errorText('edit_resend_unsupported', 'edit resend unsupported'), '这个运行时不支持编辑重发');
   assert.equal(errorText('session_backend_unsupported', 'backend unsupported'), '当前会话的运行时不支持此操作');
 });

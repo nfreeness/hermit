@@ -4591,10 +4591,13 @@ msgstr "已播放提示音。系統通知已關閉，不會彈出。"
 msgid "已是最新版本。"
 msgstr "已是最新版本。"
 
-#: src/components/InteractionBars.tsx
 #: src/components/QueuePanel.tsx
 msgid "已暂停"
 msgstr "已暫停"
+
+#: src/components/InteractionBars.tsx
+msgid "已暂停的目标"
+msgstr "已暫停的目標"
 
 #: src/components/SectionNameDialog.tsx
 #: src/i18n/server-errors.ts
@@ -7813,8 +7816,32 @@ msgid "目标"
 msgstr "目標"
 
 #: src/components/InteractionBars.tsx
-msgid "目标受阻"
-msgstr "目標受阻"
+msgid "目标使用受限"
+msgstr "目標使用受限"
+
+#: src/i18n/server-errors.ts
+msgid "目标受使用额度限制，暂时无法继续"
+msgstr "目標受使用額度限制，暫時無法繼續"
+
+#: src/components/InteractionBars.tsx
+msgid "目标受限"
+msgstr "目標受限"
+
+#: src/i18n/server-errors.ts
+msgid "目标处于受阻状态，运行时没有恢复它"
+msgstr "目標處於受阻狀態，執行環境沒有恢復它"
+
+#: src/components/InteractionBars.tsx
+msgid "目标已停滞"
+msgstr "目標已停滯"
+
+#: src/i18n/server-errors.ts
+msgid "目标已达到 token 预算上限，无法继续；请清除目标后重新创建"
+msgstr "目標已達到 token 預算上限，無法繼續；請清除目標後重新建立"
+
+#: src/components/InteractionBars.tsx
+msgid "目标已达到 token 预算上限；清除目标后重新创建可解除预算"
+msgstr "目標已達到 token 預算上限；清除目標後重新建立可解除預算"
 
 #: src/i18n/server-errors.ts
 msgid "目标已达成"
@@ -7828,6 +7855,10 @@ msgstr "目標已達成：{detail}"
 #: src/i18n/server-errors.ts
 msgid "目标是完成条件，只接受文字；请先移除图片"
 msgstr "目標是完成條件，只接受文字；請先移除圖片"
+
+#: src/i18n/server-errors.ts
+msgid "目标未能恢复为进行中状态"
+msgstr "目標未能恢復為進行中狀態"
 
 #: src/i18n/server-errors.ts
 msgid "目标未达成"
@@ -7849,10 +7880,6 @@ msgstr "目標條件最多 4000 個字元"
 #: src/i18n/server-errors.ts
 msgid "目标正在运行，等当前回合结束后再压缩，或先暂停目标"
 msgstr "目標正在執行，等目前回合結束後再壓縮，或先暫停目標。"
-
-#: src/components/InteractionBars.tsx
-msgid "目标运行中"
-msgstr "目標執行中"
 
 #: src/components/MergeProjectDialog.tsx
 msgid "目标项目"
@@ -9388,6 +9415,10 @@ msgstr "程序啟動包裝器"
 #: src/components/terminal/TerminalPane.tsx
 msgid "进程已退出"
 msgstr "處理程序已結束"
+
+#: src/components/InteractionBars.tsx
+msgid "进行中的目标"
+msgstr "進行中的目標"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "远程弹窗超时"

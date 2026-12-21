@@ -1,4 +1,4 @@
-import { test, expect } from '@playwright/test';
+import { test, expect, type Page } from '@playwright/test';
 import type { GoalState, SessionDetail, SessionSummary } from '@hermit/protocol';
 import { readToken } from './token';
 import { SESSION_IDS } from './corpus';
@@ -125,14 +125,10 @@ test('a bare /goal with no condition is refused before sending and keeps the dra
 
 /**
  * Serve a goal through the session detail read model without touching the
- * fixture transcript. Pair with `mockBlockedGoalFrames` when the live viewing
+ * fixture transcript. Pair with `mockGoalFrames` when the live viewing
  * channel also reports that session, so both paths agree on the mocked value.
  */
-async function mockSessionGoal(
-  page: import('@playwright/test').Page,
-  sessionId: string,
-  goal: GoalState,
-): Promise<void> {
+async function mockSessionGoal(page: Page, sessionId: string, goal: GoalState): Promise<void> {
   await page.route(
     (url) => url.pathname === `/api/sessions/${sessionId}`,
     async (route) => {
@@ -162,11 +158,7 @@ async function mockSessionGoal(
  * the mocked detail. Without this, the server's real `goal_state` frame bumps
  * the client epoch and discards the mocked fresh detail.
  */
-async function mockBlockedGoalFrames(
-  page: import('@playwright/test').Page,
-  sessionId: string,
-  goal: GoalState,
-): Promise<void> {
+async function mockGoalFrames(page: Page, sessionId: string, goal: GoalState): Promise<void> {
   const rewrite = (raw: string): string => {
     let message: Record<string, unknown>;
     try {
@@ -236,6 +228,81 @@ async function clearComposer(
   await page.keyboard.press('ControlOrMeta+a');
   await page.keyboard.press('Backspace');
   await expect(input).toHaveText('');
+}
+
+/**
+ * Constructed reason text for mock/constructed GoalState cases only. Real
+ * Codex ThreadGoal / goals_1.sqlite / rollouts carry no `reason` field, so
+ * these scenarios test the reserved reason rendering without claiming it is
+ * real Codex session evidence.
+ */
+const MOCK_GOAL_REASON =
+  '审批被拒绝：等待外部依赖恢复后再继续这个目标。这是一段很长的运行时原因说明，用来验证桌面端和手机端的单行截断、悬停或点按展开完整内容，以及点外部和 Escape 关闭提示（mock 构造数据，真实 Codex 目标不返回 reason）。';
+const BUDGET_HINT = '目标已达到 token 预算上限；清除目标后重新创建可解除预算';
+
+async function openMockedGoal(
+  page: Page,
+  goal: GoalState,
+  viewport?: { width: number; height: number },
+): Promise<void> {
+  const sessionId = SESSION_IDS.activeGoal;
+  if (viewport) await page.setViewportSize(viewport);
+  await mockSessionGoal(page, sessionId, goal);
+  await mockGoalFrames(page, sessionId, goal);
+  await page.goto(`/session/${sessionId}${TOKEN_QUERY}`);
+  await expect(page.locator('.goal-bar')).toBeVisible();
+}
+
+async function expectGoalBarFits(page: Page) {
+  const layout = await page.locator('.goal-bar').evaluate((bar) => {
+    const rect = bar.getBoundingClientRect();
+    const title = bar.querySelector('.interaction-title');
+    const actions = bar.querySelector('.goal-actions');
+    const condition = bar.querySelector('.goal-condition');
+    const reason = bar.querySelector('.goal-reason');
+    return {
+      left: rect.left,
+      right: rect.right,
+      viewport: window.innerWidth,
+      scrollWidth: bar.scrollWidth,
+      clientWidth: bar.clientWidth,
+      conditionWidth: condition?.getBoundingClientRect().width ?? 0,
+      actionsWidth: actions?.getBoundingClientRect().width ?? 0,
+      reasonWidth: reason?.getBoundingClientRect().width ?? 0,
+      titleDisplay: title ? getComputedStyle(title).display : null,
+      documentScrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(layout.left).toBeGreaterThanOrEqual(0);
+  expect(layout.right).toBeLessThanOrEqual(layout.viewport + 1);
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
+  expect(layout.documentScrollWidth).toBeLessThanOrEqual(layout.viewport + 1);
+  expect(layout.conditionWidth).toBeGreaterThan(20);
+  expect(layout.actionsWidth).toBeGreaterThan(0);
+  expect(layout.titleDisplay).not.toBe('none');
+  return layout;
+}
+
+async function expectGoalReasonTruncated(page: Page, value: string) {
+  const reason = page.locator('.goal-bar .goal-reason');
+  await expect(reason).toBeVisible();
+  await expect(reason).toHaveText(value);
+  await expect(reason).toHaveAttribute('tabindex', '0');
+  const style = await reason.evaluate((element) => {
+    const computed = getComputedStyle(element);
+    return {
+      overflow: computed.overflow,
+      textOverflow: computed.textOverflow,
+      whiteSpace: computed.whiteSpace,
+      scrollWidth: element.scrollWidth,
+      clientWidth: element.clientWidth,
+    };
+  });
+  expect(style.whiteSpace).toBe('nowrap');
+  expect(style.textOverflow).toBe('ellipsis');
+  expect(style.overflow).toBe('hidden');
+  expect(style.scrollWidth).toBeGreaterThan(style.clientWidth);
+  return reason;
 }
 
 test('editing a goal protects drafts, pre-fills, and cancel/clear stay local', async ({ page }) => {
@@ -351,57 +418,358 @@ test('mobile edit mode protects drafts, cancels locally, and keeps the chip insi
   expect(layout.conditionWidth).toBeGreaterThan(20);
 });
 
-test('a blocked goal shows its desktop title and a phone-accessible marker without breaking layout', async ({
+test('mock: a blocked goal with a reason shows title, reason and resume controls on desktop and phone', async ({
   page,
 }) => {
-  const sessionId = SESSION_IDS.activeGoal;
   const blockedGoal: GoalState = {
     condition: '等外部依赖恢复',
     active: true,
     paused: true,
     blocked: true,
+    reason: MOCK_GOAL_REASON,
     setAt: Date.now(),
   };
-  await mockSessionGoal(page, sessionId, blockedGoal);
-  await mockBlockedGoalFrames(page, sessionId, blockedGoal);
-  await page.setViewportSize({ width: 1440, height: 900 });
-  await page.goto(`/session/${sessionId}${TOKEN_QUERY}`);
-  await expect(page.locator('.sidebar')).toBeVisible();
+  await openMockedGoal(page, blockedGoal, { width: 1440, height: 900 });
   const bar = page.locator('.goal-bar');
-  await expect(bar).toBeVisible();
   await expect(bar).toHaveClass(/goal-blocked/);
-  await expect(bar.locator('.interaction-title')).toBeVisible();
-  await expect(bar.locator('.interaction-title')).toHaveText('目标受阻');
-  const icon = bar.locator('.goal-blocked-icon');
+  await expect(bar.locator('.interaction-title')).toHaveText('目标已停滞');
+  const icon = bar.locator('.goal-warning-icon');
   await expect(icon).toHaveAttribute('role', 'img');
-  await expect(icon).toHaveAttribute('aria-label', '目标受阻');
+  await expect(icon).toHaveAttribute('aria-label', '目标已停滞');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="编辑目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
 
-  // At ≤560px the title is hidden, the accessible icon remains visible, and
-  // the chip stays within the viewport with room for the condition.
+  // Mock/constructed reason only: real Codex goals do not carry `reason`.
+  const reason = await expectGoalReasonTruncated(page, MOCK_GOAL_REASON);
+  await reason.hover();
+  const tip = page.locator('.ui-tip');
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText(MOCK_GOAL_REASON);
+  await page.keyboard.press('Escape');
+  await expect(tip).toHaveCount(0);
+
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(bar.locator('.interaction-title')).toBeHidden();
+  await expect(bar.locator('.interaction-title')).toBeVisible();
+  await expect(bar.locator('.interaction-title')).toHaveText('目标已停滞');
   await expect(icon).toBeVisible();
+  await expect(bar.locator('.goal-reason')).toBeVisible();
   await expect(bar.locator('.goal-condition')).toBeVisible();
-  const layout = await bar.evaluate((element) => {
-    const rect = element.getBoundingClientRect();
-    const actions = element.querySelector('.goal-actions')?.getBoundingClientRect();
-    return {
-      left: rect.left,
-      right: rect.right,
-      viewport: window.innerWidth,
-      scrollWidth: element.scrollWidth,
-      clientWidth: element.clientWidth,
-      conditionWidth: element.querySelector('.goal-condition')?.getBoundingClientRect().width ?? 0,
-      actionsWidth: actions?.width ?? 0,
-      documentScrollWidth: document.documentElement.scrollWidth,
-    };
+  const layout = await expectGoalBarFits(page);
+  expect(layout.reasonWidth).toBeGreaterThan(20);
+});
+
+test('mock: a usage-limited goal warns, keeps resume and shows its reason on desktop and phone', async ({ page }) => {
+  const usageGoal: GoalState = {
+    condition: '检查今日用量',
+    active: true,
+    paused: true,
+    limited: 'usage',
+    reason: MOCK_GOAL_REASON,
+    setAt: Date.now(),
+  };
+  await openMockedGoal(page, usageGoal, { width: 1440, height: 900 });
+  const bar = page.locator('.goal-bar');
+  await expect(bar).toHaveClass(/goal-limited/);
+  await expect(bar).toHaveClass(/goal-limited-usage/);
+  await expect(bar).not.toHaveClass(/goal-blocked/);
+  await expect(bar.locator('.interaction-title')).toHaveText('目标使用受限');
+  const icon = bar.locator('.goal-warning-icon');
+  await expect(icon).toHaveAttribute('role', 'img');
+  await expect(icon).toHaveAttribute('aria-label', '目标使用受限');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="编辑目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
+  const reason = await expectGoalReasonTruncated(page, MOCK_GOAL_REASON);
+  await reason.hover();
+  await expect(page.locator('.ui-tip')).toContainText(MOCK_GOAL_REASON);
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.ui-tip')).toHaveCount(0);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(bar.locator('.interaction-title')).toBeVisible();
+  await expect(bar.locator('.interaction-title')).toHaveText('目标使用受限');
+  await expect(icon).toBeVisible();
+  await expect(bar.locator('.goal-reason')).toBeVisible();
+  const layout = await expectGoalBarFits(page);
+  expect(layout.reasonWidth).toBeGreaterThan(20);
+});
+
+test('mock: a paused goal with a reason shows title, reason and resume controls on desktop and phone', async ({
+  page,
+}) => {
+  const pausedGoal: GoalState = {
+    condition: '整理发布说明',
+    active: true,
+    paused: true,
+    reason: MOCK_GOAL_REASON,
+    setAt: Date.now(),
+  };
+  await openMockedGoal(page, pausedGoal, { width: 1440, height: 900 });
+  const bar = page.locator('.goal-bar');
+  await expect(bar.locator('.interaction-title')).toHaveText('已暂停的目标');
+  await expect(bar.locator('.goal-warning-icon')).toHaveCount(0);
+  await expect(bar.locator('.interaction-icon')).toHaveAttribute('aria-hidden', 'true');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="编辑目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
+  await expectGoalReasonTruncated(page, MOCK_GOAL_REASON);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(bar.locator('.interaction-title')).toBeVisible();
+  await expect(bar.locator('.interaction-title')).toHaveText('已暂停的目标');
+  await expect(bar.locator('.goal-reason')).toBeVisible();
+  const layout = await expectGoalBarFits(page);
+  expect(layout.reasonWidth).toBeGreaterThan(20);
+});
+
+test('mock: a budget-limited goal shows token progress, warns and hides resume on desktop and phone', async ({
+  page,
+}) => {
+  const budgetGoal: GoalState = {
+    condition: '优化构建速度',
+    active: true,
+    paused: true,
+    limited: 'budget',
+    tokenBudget: 250_000,
+    tokens: 302_562,
+    setAt: Date.now(),
+  };
+  await openMockedGoal(page, budgetGoal, { width: 1440, height: 900 });
+  const bar = page.locator('.goal-bar');
+  await expect(bar).toHaveClass(/goal-limited/);
+  await expect(bar).toHaveClass(/goal-limited-budget/);
+  await expect(bar.locator('.interaction-title')).toHaveText('目标受限');
+  const icon = bar.locator('.goal-warning-icon');
+  await expect(icon).toHaveAttribute('role', 'img');
+  await expect(icon).toHaveAttribute('aria-label', '目标受限');
+  const progress = bar.locator('.goal-progress');
+  await expect(progress).toBeVisible();
+  await expect(progress).toHaveText('30.3万 / 25万');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toHaveCount(0);
+  await expect(bar.locator('button[aria-label="编辑目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
+  await expect(bar.locator('.goal-reason')).toHaveCount(0);
+
+  // The title and progress both explain the budget dead end (the UI does not
+  // fabricate a reason for real Codex goals, which carry none).
+  const tip = page.locator('.ui-tip');
+  await bar.locator('.interaction-title').hover();
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText(BUDGET_HINT);
+  await page.keyboard.press('Escape');
+  await expect(tip).toHaveCount(0);
+  await progress.hover();
+  await expect(tip).toBeVisible();
+  await expect(tip).toContainText('302,562 / 250,000');
+  await expect(tip).toContainText(BUDGET_HINT);
+  await page.keyboard.press('Escape');
+  await expect(tip).toHaveCount(0);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(bar.locator('.interaction-title')).toBeVisible();
+  await expect(bar.locator('.interaction-title')).toHaveText('目标受限');
+  await expect(icon).toBeVisible();
+  await expect(bar.locator('.goal-progress')).toBeVisible();
+  await expect(bar.locator('.goal-progress')).toHaveText('30.3万 / 25万');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toHaveCount(0);
+  await expectGoalBarFits(page);
+});
+
+test('mock: a budget-limited goal with a long condition keeps token progress on one line on desktop and phone', async ({
+  page,
+}) => {
+  const longCondition =
+    '持续优化 codex goal 受限状态在桌面与手机端的完整布局与 token 进度展示，确保长目标条件在可用宽度内正确截断，同时让 token 进度始终保持单行可读且不产生横向溢出';
+  const budgetGoal: GoalState = {
+    condition: longCondition,
+    active: true,
+    paused: true,
+    limited: 'budget',
+    tokenBudget: 250_000,
+    tokens: 302_562,
+    setAt: Date.now(),
+  };
+  await openMockedGoal(page, budgetGoal, { width: 1440, height: 900 });
+  const bar = page.locator('.goal-bar');
+  await expect(bar.locator('.goal-condition')).toHaveText(longCondition);
+  await expect(bar.locator('.goal-progress')).toHaveText('30.3万 / 25万');
+
+  const measure = async () =>
+    bar.evaluate((node) => {
+      const rect = node.getBoundingClientRect();
+      const condition = node.querySelector('.goal-condition') as HTMLElement | null;
+      const tokens = node.querySelector('.goal-tokens') as HTMLElement | null;
+      const progress = node.querySelector('.goal-progress') as HTMLElement | null;
+      const progressStyle = progress ? getComputedStyle(progress) : null;
+      const tokensStyle = tokens ? getComputedStyle(tokens) : null;
+      const progressRect = progress?.getBoundingClientRect();
+      return {
+        height: rect.height,
+        left: rect.left,
+        right: rect.right,
+        scrollWidth: node.scrollWidth,
+        clientWidth: node.clientWidth,
+        documentScrollWidth: document.documentElement.scrollWidth,
+        viewport: window.innerWidth,
+        conditionWidth: condition?.getBoundingClientRect().width ?? 0,
+        conditionScrollWidth: condition?.scrollWidth ?? 0,
+        conditionClientWidth: condition?.clientWidth ?? 0,
+        tokensWidth: tokens?.getBoundingClientRect().width ?? 0,
+        tokensHeight: tokens?.getBoundingClientRect().height ?? 0,
+        tokensWhiteSpace: tokensStyle?.whiteSpace ?? null,
+        progressHeight: progressRect?.height ?? 0,
+        progressLineHeight: progressStyle ? Number.parseFloat(progressStyle.lineHeight) : 0,
+        progressWhiteSpace: progressStyle?.whiteSpace ?? null,
+        progressScrollWidth: progress?.scrollWidth ?? 0,
+        progressClientWidth: progress?.clientWidth ?? 0,
+      };
+    });
+
+  const desktop = await measure();
+  expect(desktop.left).toBeGreaterThanOrEqual(0);
+  expect(desktop.right).toBeLessThanOrEqual(desktop.viewport + 1);
+  expect(desktop.scrollWidth).toBeLessThanOrEqual(desktop.clientWidth + 1);
+  expect(desktop.documentScrollWidth).toBeLessThanOrEqual(desktop.viewport + 1);
+  expect(desktop.height).toBeLessThanOrEqual(44);
+  expect(desktop.conditionWidth).toBeGreaterThan(20);
+  expect(desktop.conditionScrollWidth).toBeGreaterThan(desktop.conditionClientWidth);
+  expect(desktop.tokensWidth).toBeGreaterThan(70);
+  expect(desktop.tokensWhiteSpace).toBe('nowrap');
+  expect(desktop.progressWhiteSpace).toBe('nowrap');
+  expect(desktop.progressHeight).toBeLessThanOrEqual(desktop.progressLineHeight * 1.5);
+  expect(desktop.progressScrollWidth).toBeLessThanOrEqual(desktop.progressClientWidth + 1);
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(bar.locator('.goal-progress')).toBeVisible();
+  const mobile = await measure();
+  expect(mobile.left).toBeGreaterThanOrEqual(0);
+  expect(mobile.right).toBeLessThanOrEqual(mobile.viewport + 1);
+  expect(mobile.scrollWidth).toBeLessThanOrEqual(mobile.clientWidth + 1);
+  expect(mobile.documentScrollWidth).toBeLessThanOrEqual(mobile.viewport + 1);
+  // Two rows (title row + condition/progress row), not three wrapped lines.
+  expect(mobile.height).toBeLessThanOrEqual(80);
+  expect(mobile.conditionWidth).toBeGreaterThan(20);
+  expect(mobile.conditionScrollWidth).toBeGreaterThan(mobile.conditionClientWidth);
+  expect(mobile.tokensWidth).toBeGreaterThan(70);
+  expect(mobile.tokensWhiteSpace).toBe('nowrap');
+  expect(mobile.progressWhiteSpace).toBe('nowrap');
+  expect(mobile.progressHeight).toBeLessThanOrEqual(mobile.progressLineHeight * 1.5);
+  expect(mobile.progressScrollWidth).toBeLessThanOrEqual(mobile.progressClientWidth + 1);
+});
+
+/**
+ * Mock/constructed reason states: real Codex ThreadGoal / goals_1.sqlite /
+ * rollouts carry no `reason` field, so tap-to-expand is verified with
+ * explicitly constructed GoalState data, not real Codex session evidence.
+ */
+test.describe('mock goal reason touch interactions', () => {
+  test.use({ hasTouch: true, isMobile: true, viewport: { width: 390, height: 844 } });
+
+  test('mock touch: tapping a blocked goal reason opens the full text; outside tap and Escape close it', async ({
+    page,
+  }) => {
+    await openMockedGoal(page, {
+      condition: '等外部依赖恢复',
+      active: true,
+      paused: true,
+      blocked: true,
+      reason: MOCK_GOAL_REASON,
+      setAt: Date.now(),
+    });
+    const bar = page.locator('.goal-bar');
+    await expect(bar.locator('.interaction-title')).toBeVisible();
+    await expect(bar.locator('.goal-reason')).toBeVisible();
+    await expectGoalBarFits(page);
+
+    const tip = page.locator('.ui-tip');
+    await bar.locator('.goal-reason').tap();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(MOCK_GOAL_REASON);
+    await bar.tap({ position: { x: 2, y: 2 } });
+    await expect(tip).toHaveCount(0);
+
+    await bar.locator('.goal-reason').tap();
+    await expect(tip).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(tip).toHaveCount(0);
+
+    // The tip never blocks reaching the edit action.
+    await bar.locator('button[aria-label="编辑目标"]').tap();
+    await expect(bar).toHaveClass(/goal-editing/);
   });
-  expect(layout.left).toBeGreaterThanOrEqual(0);
-  expect(layout.right).toBeLessThanOrEqual(layout.viewport + 1);
-  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.clientWidth + 1);
-  expect(layout.documentScrollWidth).toBeLessThanOrEqual(layout.viewport + 1);
-  expect(layout.conditionWidth).toBeGreaterThan(20);
-  expect(layout.actionsWidth).toBeGreaterThan(0);
+
+  test('mock touch: tapping a usage-limited goal reason opens the full text and outside tap closes it', async ({
+    page,
+  }) => {
+    await openMockedGoal(page, {
+      condition: '检查今日用量',
+      active: true,
+      paused: true,
+      limited: 'usage',
+      reason: MOCK_GOAL_REASON,
+      setAt: Date.now(),
+    });
+    const bar = page.locator('.goal-bar');
+    await expect(bar.locator('.interaction-title')).toHaveText('目标使用受限');
+    await expect(bar.locator('.goal-reason')).toBeVisible();
+    const tip = page.locator('.ui-tip');
+    await bar.locator('.goal-reason').tap();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(MOCK_GOAL_REASON);
+    await bar.tap({ position: { x: 2, y: 2 } });
+    await expect(tip).toHaveCount(0);
+  });
+
+  test('mock touch: tapping a paused goal reason opens the full text and Escape closes it', async ({ page }) => {
+    await openMockedGoal(page, {
+      condition: '整理发布说明',
+      active: true,
+      paused: true,
+      reason: MOCK_GOAL_REASON,
+      setAt: Date.now(),
+    });
+    const bar = page.locator('.goal-bar');
+    await expect(bar.locator('.interaction-title')).toHaveText('已暂停的目标');
+    await expect(bar.locator('.goal-reason')).toBeVisible();
+    const tip = page.locator('.ui-tip');
+    await bar.locator('.goal-reason').tap();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(MOCK_GOAL_REASON);
+    await page.keyboard.press('Escape');
+    await expect(tip).toHaveCount(0);
+  });
+
+  test('mock touch: budget-limited goal opens budget hint from title and token progress', async ({ page }) => {
+    await openMockedGoal(page, {
+      condition: '优化构建速度',
+      active: true,
+      paused: true,
+      limited: 'budget',
+      tokenBudget: 250_000,
+      tokens: 302_562,
+      setAt: Date.now(),
+    });
+    const bar = page.locator('.goal-bar');
+    await expect(bar.locator('.interaction-title')).toHaveText('目标受限');
+    await expect(bar.locator('.goal-progress')).toHaveText('30.3万 / 25万');
+    await expect(bar.locator('button[aria-label="继续目标"]')).toHaveCount(0);
+    await expectGoalBarFits(page);
+
+    const tip = page.locator('.ui-tip');
+    await bar.locator('.goal-progress').tap();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText('302,562 / 250,000');
+    await expect(tip).toContainText(BUDGET_HINT);
+    await bar.tap({ position: { x: 2, y: 2 } });
+    await expect(tip).toHaveCount(0);
+
+    await bar.locator('.interaction-title').tap();
+    await expect(tip).toBeVisible();
+    await expect(tip).toContainText(BUDGET_HINT);
+    await page.keyboard.press('Escape');
+    await expect(tip).toHaveCount(0);
+  });
 });
 
 /**
@@ -455,7 +823,35 @@ test('a native Codex blocked goal appears on the first open of a fresh context',
   await expect(bar).toBeVisible({ timeout: 15_000 });
   await expect(bar).toHaveClass(/goal-blocked/);
   await expect(bar.locator('.goal-condition')).toHaveText('等外部依赖恢复');
-  await expect(bar.locator('.interaction-title')).toHaveText('目标受阻');
+  await expect(bar.locator('.interaction-title')).toHaveText('目标已停滞');
+  const icon = bar.locator('.goal-warning-icon');
+  await expect(icon).toHaveAttribute('role', 'img');
+  await expect(icon).toHaveAttribute('aria-label', '目标已停滞');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toBeVisible();
+});
+
+test('a native Codex budget-limited goal shows token progress on first open without resume', async ({ page }) => {
+  const budgetGoal: GoalState = {
+    condition: '优化构建速度',
+    active: true,
+    paused: true,
+    limited: 'budget',
+    tokenBudget: 250_000,
+    tokens: 302_562,
+    setAt: Date.now(),
+  };
+  await openNativeCodexGoal(page, budgetGoal);
+  const bar = page.locator('.goal-bar');
+  await expect(bar).toBeVisible({ timeout: 15_000 });
+  await expect(bar).toHaveClass(/goal-limited-budget/);
+  await expect(bar.locator('.interaction-title')).toHaveText('目标受限');
+  const icon = bar.locator('.goal-warning-icon');
+  await expect(icon).toHaveAttribute('role', 'img');
+  await expect(icon).toHaveAttribute('aria-label', '目标受限');
+  await expect(bar.locator('.goal-progress')).toHaveText('30.3万 / 25万');
+  await expect(bar.locator('button[aria-label="继续目标"]')).toHaveCount(0);
+  await expect(bar.locator('button[aria-label="编辑目标"]')).toBeVisible();
+  await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
 });
 
 test('a native Codex active goal appears on the first open of a fresh context', async ({ page }) => {

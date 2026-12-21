@@ -118,6 +118,10 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   goal_attachments_unsupported: () => t`目标是完成条件，只接受文字；请先移除图片`,
   goal_session_reference_unsupported: () => t`目标条件不能引用其他会话，请改为文字描述`,
   goal_compact_busy: () => t`目标正在运行，等当前回合结束后再压缩，或先暂停目标`,
+  goal_budget_limited: () => t`目标已达到 token 预算上限，无法继续；请清除目标后重新创建`,
+  goal_usage_limited: () => t`目标受使用额度限制，暂时无法继续`,
+  goal_blocked: () => t`目标处于受阻状态，运行时没有恢复它`,
+  goal_resume_refused: () => t`目标未能恢复为进行中状态`,
 
   // HTTP-level failures.
   body_empty: () => t`空的请求体`,
