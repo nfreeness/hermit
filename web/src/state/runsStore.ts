@@ -19,7 +19,7 @@ import {
   type StoreStats,
 } from './clientStore';
 import { descFromItem, sameRowDesc, type RowDesc } from './rowDesc';
-import { emptyRuns, runsReducer, type RunsAction, type RunsState, type RunView } from './runs';
+import { emptyRuns, runsReducer, settleStaleItemBlocks, type RunsAction, type RunsState, type RunView } from './runs';
 import { awaitsModelResponse, latestStep } from '../utils/tools';
 
 /** Structural run snapshot: row descriptors and their order only. */
@@ -73,6 +73,8 @@ interface RunRecord {
   metaVersion: number;
   view: RunView | null;
   rowDescs: Map<string, RowDesc>;
+  /** Assistant item ids per turn id, in insertion order. */
+  assistantTurnIds: Map<string, string[]>;
   structureVersion: number;
   structureSnapshot: RunStructure | null;
   structureDirty: boolean;
@@ -315,8 +317,9 @@ export class RunsStore {
     } else if (meta.permissions.length > 0 || meta.questions.length > 0 || meta.approvals.length > 0) {
       text = t`等待你处理`;
     } else {
+      const turnId = meta.currentTurnId;
       const items = this.currentTurnAssistants(record);
-      text = awaitsModelResponse(items) ? t`等待模型响应` : latestStep(items);
+      text = awaitsModelResponse(items, turnId) ? t`等待模型响应` : latestStep(items, turnId);
     }
     record.activityCache = { contentVersion, metaVersion: record.metaVersion, text };
     return text;
@@ -667,12 +670,48 @@ export class RunsStore {
     this.stateSnapshot = null;
   }
 
-  private onRecordEntityChange(record: RunRecord, id: string, next: Item | undefined): void {
-    if (next === undefined) {
+  private assistantTurnIdOf(item: Item | undefined): string | undefined {
+    return item?.kind === 'assistant' && typeof item.turnId === 'string' && item.turnId.length > 0
+      ? item.turnId
+      : undefined;
+  }
+
+  private syncAssistantTurnIndex(
+    record: RunRecord,
+    id: string,
+    previousTurnId: string | undefined,
+    nextTurnId: string | undefined,
+  ): void {
+    if (previousTurnId === nextTurnId) return;
+    if (previousTurnId !== undefined) {
+      const ids = record.assistantTurnIds.get(previousTurnId);
+      if (ids) {
+        const at = ids.indexOf(id);
+        if (at !== -1) ids.splice(at, 1);
+        if (ids.length === 0) record.assistantTurnIds.delete(previousTurnId);
+      }
+    }
+    if (nextTurnId !== undefined) {
+      const ids = record.assistantTurnIds.get(nextTurnId) ?? [];
+      if (!ids.includes(id)) ids.push(id);
+      record.assistantTurnIds.set(nextTurnId, ids);
+    }
+  }
+
+  private onRecordEntityChange(
+    record: RunRecord,
+    id: string,
+    previousItem: Item | undefined,
+    nextItem: Item | undefined,
+  ): void {
+    if (previousItem !== nextItem) {
+      this.syncAssistantTurnIndex(record, id, this.assistantTurnIdOf(previousItem), this.assistantTurnIdOf(nextItem));
+    }
+    if (nextItem === undefined) {
       if (record.rowDescs.delete(id)) record.structureDirty = true;
       return;
     }
-    const desc = descFromItem(next);
+    const desc = descFromItem(nextItem);
     const previous = record.rowDescs.get(id);
     if (previous && sameRowDesc(previous, desc)) return;
     record.rowDescs.set(id, desc);
@@ -686,6 +725,18 @@ export class RunsStore {
   }
 
   private currentTurnAssistants(record: RunRecord): Item[] {
+    const currentTurnId = record.meta.currentTurnId;
+    if (currentTurnId) {
+      const ids = record.assistantTurnIds.get(currentTurnId) ?? [];
+      const out: Item[] = [];
+      for (const id of ids) {
+        const item = record.items.get(id);
+        // Recheck the item itself so a stale index entry can never select a
+        // row of another turn.
+        if (item?.kind === 'assistant' && item.turnId === currentTurnId) out.push(item);
+      }
+      return out;
+    }
     const ids = record.items.getOrder();
     let turnId: string | undefined;
     for (let i = ids.length - 1; i >= 0; i -= 1) {
@@ -730,7 +781,7 @@ export class RunsStore {
       stats: this.stats,
       instrumentation: this.instrumentation,
       same: sameValue,
-      onEntityChange: (id, _previous, next) => this.onRecordEntityChange(record, id, next),
+      onEntityChange: (id, previous, next) => this.onRecordEntityChange(record, id, previous, next),
     });
     record = {
       runId,
@@ -739,6 +790,7 @@ export class RunsStore {
       metaVersion: 1,
       view: null,
       rowDescs: new Map(),
+      assistantTurnIds: new Map(),
       structureVersion: 0,
       structureSnapshot: null,
       structureDirty: false,
@@ -860,6 +912,7 @@ export class RunsStore {
     }
 
     record.structureDirty = false;
+    nextItem = settleStaleItemBlocks(nextItem, record.meta.currentTurnId);
     const result = record.items.upsertMany([nextItem], { appendUnknown: false });
     if (result.changedIds.length === 0) return true;
     record.view = null;

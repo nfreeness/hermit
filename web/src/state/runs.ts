@@ -47,6 +47,13 @@ export interface RunView {
   turnActiveMs?: number;
   /** Local time the current segment resumed; absent while paused on tasks. */
   turnActiveAt?: number;
+  /**
+   * Current UI turn id the run is on (authoritative server mirror when the
+   * server sends it; derived from events' own turn ids for older servers).
+   * Late frames and leftover items from an older turn carry a different turn
+   * id and must not drive the current turn's clock, pause, blocks or activity.
+   */
+  currentTurnId?: string;
   status: 'running' | 'requires_action' | 'idle';
   items: Item[];
   permissions: PendingPermission[];
@@ -228,22 +235,60 @@ function baseRun(input: {
   };
 }
 
+/** Settle one assistant item's unfinished blocks; an unchanged item keeps its reference. */
+export function settleItemBlocks(item: Item): Item {
+  if (item.kind !== 'assistant') return item;
+  let changed = false;
+  const blocks = item.blocks.map((block) => {
+    if (block.kind === 'tool' && block.running) {
+      changed = true;
+      return { ...block, running: false };
+    }
+    if (block.kind === 'thinking' && !block.done) {
+      changed = true;
+      return { ...block, done: true };
+    }
+    return block;
+  });
+  return changed ? { ...item, blocks } : item;
+}
+
+/**
+ * Settle one late block update of an older turn. Only items whose own turn id
+ * is known to differ from the run's current turn are settled; the current
+ * turn, the event's own turn and untagged items keep their blocks as-is.
+ * Shared by the reducer and the live `RunsStore.applyStreaming` path.
+ */
+export function settleStaleItemBlocks(item: Item, currentTurnId: string | undefined): Item {
+  if (item.kind !== 'assistant' || item.turnId == null || currentTurnId == null) return item;
+  if (item.turnId === currentTurnId) return item;
+  return settleItemBlocks(item);
+}
+
 /** Close whatever the model had open when its reply for this segment stopped. */
 function settleBlocks(run: RunView): RunView {
   return {
     ...run,
-    items: run.items.map((item) => {
-      if (item.kind !== 'assistant') return item;
-      return {
-        ...item,
-        blocks: item.blocks.map((block) => {
-          if (block.kind === 'tool' && block.running) return { ...block, running: false };
-          if (block.kind === 'thinking' && !block.done) return { ...block, done: true };
-          return block;
-        }),
-      };
-    }),
+    items: run.items.map((item) => settleItemBlocks(item)),
   };
+}
+
+/** Settle stale unfinished blocks across items; an unchanged list keeps its reference. */
+function settleStaleItems(items: Item[], currentTurnId: string | undefined): Item[] {
+  if (!currentTurnId) return items;
+  let changed = false;
+  const next = items.map((item) => {
+    const settled = settleStaleItemBlocks(item, currentTurnId);
+    if (settled !== item) changed = true;
+    return settled;
+  });
+  return changed ? next : items;
+}
+
+/** Settle only items of turns older than the run's current UI turn. */
+function settleBlocksOutsideTurn(run: RunView, currentTurnId: string | undefined): RunView {
+  const items = settleStaleItems(run.items, currentTurnId);
+  return items === run.items ? run : { ...run, items };
 }
 
 function addNotice(
@@ -344,22 +389,60 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // this window sent is already on screen, but this echo is the first
       // event that carries the turn's origin — keep its clock fields instead
       // of dropping the whole event with the duplicate row.
+      const eventTurn =
+        typeof message.item.turnId === 'string' && message.item.turnId.length > 0 ? message.item.turnId : null;
+      const serverCurrent =
+        typeof message.currentTurnId === 'string' && message.currentTurnId.length > 0
+          ? message.currentTurnId
+          : undefined;
+      const hasServerCurrent = serverCurrent !== undefined;
+      const nextCurrent = serverCurrent ?? eventTurn ?? run.currentTurnId;
+      // An event naming another turn than the server's current UI turn is a
+      // late echo from an older turn: keep its row (if new) but never touch
+      // the current turn's clock, pause state or blocks.
+      const stale = hasServerCurrent && eventTurn != null && eventTurn !== serverCurrent;
+      const currentPatch =
+        nextCurrent !== undefined && nextCurrent !== run.currentTurnId ? { currentTurnId: nextCurrent } : {};
       const effect = computeRunItemEffect(runItemLookup(run), message);
+      if (stale) {
+        const items = applyItemEffect(run, effect);
+        if (items) return { ...run, ...currentPatch, items };
+        return Object.keys(currentPatch).length > 0 ? { ...run, ...currentPatch } : run;
+      }
       const next: RunView = {
         ...run,
+        ...currentPatch,
         paused: false,
         ...(message.turnStartedAt ? { turnStartedAt: Date.parse(message.turnStartedAt) } : {}),
         ...(message.turnActiveMs !== undefined ? { turnActiveMs: message.turnActiveMs, turnActiveAt: Date.now() } : {}),
       };
       const items = applyItemEffect(run, effect);
-      return items ? { ...next, items } : next;
+      const base = items ? { ...next, items } : next;
+      return settleBlocksOutsideTurn(base, nextCurrent);
     }
     case 'assistant_started': {
+      const eventTurn = typeof message.turnId === 'string' && message.turnId.length > 0 ? message.turnId : null;
+      const serverCurrent =
+        typeof message.currentTurnId === 'string' && message.currentTurnId.length > 0
+          ? message.currentTurnId
+          : undefined;
+      const hasServerCurrent = serverCurrent !== undefined;
+      const nextCurrent = serverCurrent ?? eventTurn ?? run.currentTurnId;
+      const stale = hasServerCurrent && eventTurn != null && eventTurn !== serverCurrent;
+      const currentPatch =
+        nextCurrent !== undefined && nextCurrent !== run.currentTurnId ? { currentTurnId: nextCurrent } : {};
       const effect = computeRunItemEffect(runItemLookup(run), message);
       const items = applyItemEffect(run, effect);
-      if (!items) return run;
-      return {
+      if (stale) {
+        if (items) return { ...run, ...currentPatch, items };
+        return Object.keys(currentPatch).length > 0 ? { ...run, ...currentPatch } : run;
+      }
+      if (!items) {
+        return Object.keys(currentPatch).length > 0 ? { ...run, ...currentPatch } : run;
+      }
+      const next: RunView = {
         ...run,
+        ...currentPatch,
         // The CLI woke the session: background work it was waiting on has a
         // wake-up turn now, so the run is working again. Other tasks may still
         // be live, so the count comes from the set, not a reset.
@@ -368,6 +451,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
         backgroundTasks: runningTaskCount(run.tasks),
         items,
       };
+      return settleBlocksOutsideTurn(next, nextCurrent);
     }
     case 'block_started':
     case 'block_delta':
@@ -375,7 +459,18 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
     case 'tool_result': {
       const effect = computeRunItemEffect(runItemLookup(run), message);
       const items = applyItemEffect(run, effect);
-      return items ? { ...run, items } : run;
+      if (!items) return run;
+      // A late block/tool update of an older turn changes only that item's own
+      // content and settles its unfinished blocks immediately; the current
+      // turn's clock, pause and blocks stay exactly as they are.
+      if (effect.kind === 'replace') {
+        const touched = items[effect.index];
+        if (touched) {
+          const settled = settleStaleItemBlocks(touched, run.currentTurnId);
+          if (settled !== touched) items[effect.index] = settled;
+        }
+      }
+      return { ...run, items };
     }
     case 'permission_request': {
       if (run.permissions.some((item) => item.requestId === message.requestId)) return run;
@@ -587,6 +682,14 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
     run.items = [...run.items, item];
   }
   for (const event of snapshot.events) run = applyRunEvent(run, event);
+  // The snapshot names the current turn authoritatively (a truncated event
+  // log can miss the `user_item`/`assistant_started` that would derive it).
+  // Absent on older servers: keep the value derived by the replay, and never
+  // write an explicit `undefined` key that would erase an existing value when
+  // a snapshot is merged into a known run.
+  if (typeof snapshot.currentTurnId === 'string' && snapshot.currentTurnId.length > 0) {
+    run = { ...run, currentTurnId: snapshot.currentTurnId };
+  }
   // The snapshot is the run's current state, not its launch state: a mode or
   // model switched while it was live reaches clients as a broadcast only, so
   // the events alone still carry the values from start.
@@ -620,6 +723,11 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
   return {
     ...run,
     status: snapshot.status,
+    // A snapshot taken mid-interject can carry an older turn's unfinished
+    // blocks (the server accumulator keeps them as they were). Settle the
+    // turns other than the final current one; an older server with no
+    // current turn id leaves them untouched.
+    items: settleStaleItems(run.items, run.currentTurnId),
     // Older servers do not send the flag; the replayed turn_pause still has it.
     paused,
     ended: snapshot.status === 'idle',
@@ -662,7 +770,11 @@ function mergeSnapshotItems(existing: Item[], replayed: Item[]): Item[] {
  * keep the live state we already have instead of letting the replay erase it.
  */
 function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSnapshot): RunView {
-  return {
+  // `replayed.currentTurnId` comes from the snapshot field or from replayed
+  // event ids; when present it overrides the existing value (server
+  // authority). When the snapshot is from an older server and neither source
+  // exists, `replaySnapshot` leaves the key out and the spread keeps existing.
+  const merged: RunView = {
     ...existing,
     ...replayed,
     items: mergeSnapshotItems(existing.items, replayed.items),
@@ -676,6 +788,10 @@ function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSna
     ...(snapshot.approvals === undefined ? { approvals: existing.approvals } : {}),
     ...(snapshot.aborted === undefined ? { aborted: existing.aborted } : {}),
   };
+  // Existing rows the replay did not carry can still hold an older turn's
+  // unfinished blocks; settle against the merged run's final current turn.
+  const items = settleStaleItems(merged.items, merged.currentTurnId);
+  return items === merged.items ? merged : { ...merged, items };
 }
 
 /**
@@ -729,6 +845,12 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
   // already reflects what the runtime owns.
   const tasks = snapshot.tasks ?? [];
   const turnStartedAt = snapshot.turnStartedAt ? Date.parse(snapshot.turnStartedAt) : undefined;
+  // Older servers omit the field and resync has no event log to derive it
+  // from; leave the key absent so the view takes the legacy path.
+  const currentTurnId =
+    typeof snapshot.currentTurnId === 'string' && snapshot.currentTurnId.length > 0
+      ? snapshot.currentTurnId
+      : undefined;
   return {
     ...base,
     ...(turnStartedAt !== undefined && Number.isFinite(turnStartedAt) ? { turnStartedAt } : {}),
@@ -740,7 +862,10 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(snapshot.planBaseMode !== undefined ? { planBaseMode: snapshot.planBaseMode } : {}),
     ...(snapshot.model ? { model: snapshot.model } : {}),
     ...(snapshot.effort !== undefined ? { effort: snapshot.effort } : {}),
-    items: keepLocalNotices(existing?.items ?? [], payload.items),
+    // The payload's items come from the server accumulator, which keeps an
+    // older turn's blocks as they were when a steer cut it. Settle those
+    // turns against the payload's current turn; keep local notices as-is.
+    items: settleStaleItems(keepLocalNotices(existing?.items ?? [], payload.items), currentTurnId),
     permissions: snapshot.permissions ?? [],
     questions: snapshot.questions ?? [],
     approvals: snapshot.approvals ?? [],
@@ -754,6 +879,7 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(snapshot.error !== undefined ? { error: snapshot.error } : {}),
     ...(snapshot.errorCode !== undefined ? { errorCode: snapshot.errorCode } : {}),
     ...(snapshot.errorDetail !== undefined ? { errorDetail: snapshot.errorDetail } : {}),
+    ...(currentTurnId ? { currentTurnId } : {}),
   };
 }
 
@@ -870,12 +996,26 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         // existing whole-snapshot replacement.
         const merged =
           snapshot.truncated === true && existing
-            ? { ...replayed, items: mergeSnapshotItems(existing.items, replayed.items) }
+            ? {
+                ...replayed,
+                // An older server's truncated replay may carry neither the
+                // field nor an event that derives the current turn; keep the
+                // one this window already knows instead of dropping it.
+                ...(replayed.currentTurnId === undefined && existing.currentTurnId !== undefined
+                  ? { currentTurnId: existing.currentTurnId }
+                  : {}),
+                items: mergeSnapshotItems(existing.items, replayed.items),
+              }
             : replayed;
+        // Existing rows the truncated replay did not carry can still hold an
+        // older turn's unfinished blocks; settle against the merged run's
+        // final current turn (an older server without one leaves them as-is).
+        const items = settleStaleItems(merged.items, merged.currentTurnId);
+        const settled = items === merged.items ? merged : { ...merged, items };
         // `local` is client-only and absent from the wire snapshot. A
         // reconnect must not turn the window that sent an edit into a
         // bystander before a failure can restore its text.
-        runs[snapshot.runId] = existing?.local ? { ...merged, local: true } : merged;
+        runs[snapshot.runId] = existing?.local ? { ...settled, local: true } : settled;
         order.push(snapshot.runId);
       }
       // Approvals/questions in hello may arrive separately from snapshot
@@ -978,6 +1118,7 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         local: true,
         streaming: true,
       });
+      run.currentTurnId = action.uuid;
       run.items = [
         {
           kind: 'user',
@@ -1345,6 +1486,7 @@ interface ActivityRun {
   paused: boolean;
   ended: boolean;
   items: Item[];
+  currentTurnId?: string;
   permissions: readonly unknown[];
   questions: readonly unknown[];
   approvals: readonly unknown[];
@@ -1374,8 +1516,11 @@ function activityTextForRun(run: ActivityRun): string | null {
     // The list's second line names what the turn is doing now: the concrete
     // step while there is one, and the wait for the model's next message when
     // the last step has already settled. `currentStep` stays the compact
-    // in-turn digest.
-    text = awaitsModelResponse(run.items) ? t`等待模型响应` : latestStep(run.items);
+    // in-turn digest. Filter to the run's current turn so late rows appended
+    // from an older turn are never read as the live step.
+    text = awaitsModelResponse(run.items, run.currentTurnId)
+      ? t`等待模型响应`
+      : latestStep(run.items, run.currentTurnId);
   }
   activityByRun.set(run, text);
   return text;
@@ -1385,7 +1530,8 @@ function activityTextForRun(run: ActivityRun): string | null {
  * Live step text per session for the phone list's second line. Only Hermit
  * runs have this data; an external terminal/Desktop turn falls back to the
  * server's `preview`. Derived on the client so no token-level list refresh or
- * protocol message is added.
+ * protocol message is added. Currently a reserved/test-only entry point (no
+ * production caller); kept as the pure derivation the phone list can share.
  */
 export function sessionActivities(
   state: {
@@ -1607,6 +1753,12 @@ export function mergeAssistantItem(
   };
 }
 
+/**
+ * Test mirror of the item-level merge; not the production merge path (the
+ * view merges through `mergeViewRows`). Its behavior may and now does differ
+ * from `mergeViewRows` (no current-turn anchoring); kept for tests that pin
+ * item-level content dedupe rules.
+ */
 export function mergeItems(
   detail: Item[],
   live: Item[],

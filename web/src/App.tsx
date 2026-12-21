@@ -189,6 +189,7 @@ import {
   useViewRowItems,
 } from './state/clientStoreHooks';
 import {
+  currentTurnEntryIndexFor,
   groupRowTurns,
   lastOpenQuestionDesc,
   mergeViewRows,
@@ -3622,7 +3623,7 @@ export default function App() {
       const run = clientStores.runs.getRun(runId);
       if (!run) continue;
       if (!run.items.some((item) => isLocalRow(item))) continue;
-      const last = lastServerRow(run.items);
+      const last = lastServerRow(run.items, run.currentTurnId);
       if (!last || !transcript.has(last.id)) continue;
       keepRunNotices(activeSessionId, run.items);
       dispatch({ type: 'drop-run', runId });
@@ -3956,11 +3957,20 @@ export default function App() {
         ? new Set([opening.id])
         : undefined;
     };
-    if (!editAnchor) return mergeViewRows(detailRows, liveRows, { leadUserIds: leadUserIds(liveRows) });
+    if (!editAnchor) {
+      return mergeViewRows(detailRows, liveRows, {
+        leadUserIds: leadUserIds(liveRows),
+        currentTurnId: viewRun?.currentTurnId,
+      });
+    }
     // Same text, different row: during an anchor only the id distinguishes
     // the replacement prompt from the one it replaced.
-    return mergeViewRows(baseRows, liveRows, { userDedupe: 'id', leadUserIds: leadUserIds(liveRows) });
-  }, [detailRows, baseRows, liveRows, editAnchor, backends, capabilitiesBackend]);
+    return mergeViewRows(baseRows, liveRows, {
+      userDedupe: 'id',
+      leadUserIds: leadUserIds(liveRows),
+      currentTurnId: viewRun?.currentTurnId,
+    });
+  }, [detailRows, baseRows, liveRows, editAnchor, backends, capabilitiesBackend, viewRun?.currentTurnId]);
 
   // A native goal *control* (`resume`/`clear`) is a runtime mutation with no
   // transcript row and no message of its own, so it stays out of the live
@@ -3989,12 +3999,14 @@ export default function App() {
   const turnsById = useMemo(() => {
     const map = new Map<string, TurnInfo>();
     for (const turn of sessionDetailRef.current?.turns ?? []) map.set(turn.id, turn);
-    let liveId: string | undefined;
-    for (let index = runLiveRows.length - 1; index >= 0; index -= 1) {
-      const desc = runLiveRows[index]?.desc;
-      if (desc?.kind === 'user' && desc.turnId) {
-        liveId = desc.turnId;
-        break;
+    let liveId: string | undefined = viewRun?.currentTurnId;
+    if (!liveId) {
+      for (let index = runLiveRows.length - 1; index >= 0; index -= 1) {
+        const desc = runLiveRows[index]?.desc;
+        if (desc?.kind === 'user' && desc.turnId) {
+          liveId = desc.turnId;
+          break;
+        }
       }
     }
     if (viewRun && liveId) {
@@ -4151,6 +4163,13 @@ export default function App() {
   }, [openRight, rightVisible]);
 
   const renderEntries = useMemo(() => groupRowTurns(visibleRows, turnsById), [visibleRows, turnsById]);
+  // The running turn is identified by the run's current turn id, not by the
+  // last rendered group: a trailing CLI notice or optimistic question without
+  // a turn id must not demote the live turn to a completed summary.
+  const currentTurnEntryIndex = useMemo(
+    () => currentTurnEntryIndexFor(renderEntries, viewRun?.currentTurnId),
+    [renderEntries, viewRun?.currentTurnId],
+  );
 
   // The user's next prompt tells a wrap-up card whether its question was
   // answered (and which option was chosen).
@@ -4474,7 +4493,7 @@ export default function App() {
   // The one question the external CLI is blocked on. Only the last question
   // counts: an older unanswered call (interrupted before its result landed)
   // must not borrow the current wait. TurnView further limits it to the live
-  // turn; standalone rows limit it to the last rendered entry.
+  // turn; standalone rows bind it by row identity.
   const pendingQuestionRow = useMemo(
     () => (externalWaiting ? lastOpenQuestionDesc(visibleRows) : null),
     [externalWaiting, visibleRows],
@@ -4492,13 +4511,12 @@ export default function App() {
   // the mounted transcript uses.
   const liveRowKey = useMemo(() => {
     if (!turnLive) return null;
-    const lastIndex = renderEntries.length - 1;
-    if (lastIndex < 0) return null;
+    if (currentTurnEntryIndex < 0) return null;
     for (const row of renderRows) {
-      if (row.kind === 'entry' && row.index === lastIndex && row.entry.kind === 'turn') return row.key;
+      if (row.kind === 'entry' && row.index === currentTurnEntryIndex && row.entry.kind === 'turn') return row.key;
     }
     return null;
-  }, [turnLive, renderEntries, renderRows]);
+  }, [turnLive, currentTurnEntryIndex, renderRows]);
   const abortedTurnIds = useMemo(() => {
     const ids = new Set<string>();
     for (const turn of turnsById.values()) if (turn.aborted) ids.add(turn.id);
@@ -4510,8 +4528,8 @@ export default function App() {
   // A run that has not produced an assistant row yet has no turn to render,
   // so the transcript would show nothing while the model is thinking. Give
   // that gap its own status line; once rows arrive the turn owns it.
-  const lastRenderedEntry = renderEntries[renderEntries.length - 1];
-  const showRunningIndicator = (running || externalBusy || externalWaiting) && lastRenderedEntry?.kind !== 'turn';
+  const hasCurrentTurnEntry = currentTurnEntryIndex >= 0 && renderEntries[currentTurnEntryIndex]?.kind === 'turn';
+  const showRunningIndicator = (running || externalBusy || externalWaiting) && !hasCurrentTurnEntry;
 
   const pendingControlEntry = activeSessionId ? pendingControl[activeSessionId] : undefined;
 
@@ -6142,7 +6160,7 @@ export default function App() {
                 if (run.error) return;
                 // A turn may end on a client-only notice (a codex runtime
                 // row), so the gate is the last row the transcript writes.
-                const last = lastServerRow(run.items);
+                const last = lastServerRow(run.items, run.currentTurnId);
                 if (!last) return;
                 const nextRows = clientStores.transcript.getStructure()?.rows ?? [];
                 if (nextRows.some((row) => row.id === last.id)) {
@@ -6150,12 +6168,14 @@ export default function App() {
                   // ids are final: if the live turn is still missing, a harness
                   // failed to alias its runtime id and the turn rendered twice
                   // until this refresh landed.
-                  let liveTurnId: string | undefined;
-                  for (let i = run.items.length - 1; i >= 0; i -= 1) {
-                    const item = run.items[i];
-                    if (item.kind === 'assistant' && item.turnId) {
-                      liveTurnId = item.turnId;
-                      break;
+                  let liveTurnId: string | undefined = run.currentTurnId;
+                  if (!liveTurnId) {
+                    for (let i = run.items.length - 1; i >= 0; i -= 1) {
+                      const item = run.items[i];
+                      if (item.kind === 'assistant' && item.turnId) {
+                        liveTurnId = item.turnId;
+                        break;
+                      }
                     }
                   }
                   if (isDevBuild && liveTurnId && !nextRows.some((row) => row.turnId === liveTurnId)) {
@@ -10032,10 +10052,10 @@ export default function App() {
                   }
                   const entry = row.entry;
                   const entryIndex = row.index;
-                  // The turn in progress is always the last rendered group; live
+                  // The turn in progress is the run's current turn entry; live
                   // rows merge into on-disk rows, so comparing item ids is not
                   // reliable while streaming.
-                  const isCurrentTurn = entryIndex === renderEntries.length - 1;
+                  const isCurrentTurn = entry.kind === 'turn' && entryIndex === currentTurnEntryIndex;
                   // Only the turn the session is still working on bypasses the
                   // level's default. `turnLive` is stable for the whole turn — a
                   // paused run or a CLI waiting on a prompt keeps it true — so the
@@ -10048,7 +10068,9 @@ export default function App() {
                       timeline,
                       foldedReplies: displayPreferences.foldedReplies,
                       active: isLiveTurn,
-                      streaming: working,
+                      // Only the live turn may render run state: an older turn
+                      // can still hold a snapshot block marked unfinished.
+                      streaming: isLiveTurn ? working : false,
                       activeSource: externalHeld ? externalSourceName : undefined,
                       externalWaiting,
                       externalBusy,
@@ -10098,7 +10120,7 @@ export default function App() {
                       rowKey={row.key}
                       shared={rowShared}
                       followUpText={followUpByEntry.get(entryIndex) ?? null}
-                      pendingQuestionId={entryIndex === renderEntries.length - 1 ? pendingQuestionId : null}
+                      pendingQuestionId={single.desc.id === pendingQuestionRow?.desc.id ? pendingQuestionId : null}
                       cancelled={cancelledHere}
                     />
                   );

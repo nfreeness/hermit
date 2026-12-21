@@ -694,3 +694,62 @@ test('client store channels bound inactive per-entity cache and release on dispo
   stores.dispose();
   assert.notEqual(sessionEntityChannel(stores.sessions, 'x'), cached, 'store dispose clears channels');
 });
+
+test('currentTurnId changes notify run meta and activity channels and settle the old item', () => {
+  const store = new RunsStore();
+  store.dispatch({
+    type: 'local-run',
+    runId: 'r1',
+    uuid: 'T_old',
+    sessionId: 's1',
+    cwd: '/repo',
+    text: 'old',
+    images: [],
+    permissionMode: 'default',
+  } as RunsAction);
+  store.dispatch({
+    type: 'event',
+    message: msg('assistant_started', { runId: 'r1', itemId: 'a-old', timestamp: null, turnId: 'T_old' }),
+  });
+  store.dispatch({
+    type: 'event',
+    message: msg('block_started', {
+      runId: 'r1',
+      itemId: 'a-old',
+      blockId: 'a-old:0',
+      block: { kind: 'tool', id: 'tool-old', name: 'Read', input: { file_path: '/tmp/old.ts' }, running: true },
+    }),
+  });
+  const meta = runMetaChannel(store, 'r1');
+  const activity = runActivityChannel(store, 'r1');
+  const item = runItemChannel(store, 'r1', 'a-old');
+  assert.equal(activity.getSnapshot(), '读取 old.ts');
+  assert.equal(meta.getSnapshot()?.currentTurnId, 'T_old');
+  let metaCalls = 0;
+  let activityCalls = 0;
+  const offMeta = meta.subscribe(() => {
+    metaCalls += 1;
+  });
+  const offActivity = activity.subscribe(() => {
+    activityCalls += 1;
+  });
+
+  store.dispatch({
+    type: 'event',
+    message: msg('user_item', {
+      runId: 'r1',
+      turnStartedAt: '2026-01-01T00:00:01.000Z',
+      turnActiveMs: 0,
+      item: { kind: 'user', id: 'T_new', turnId: 'T_new', text: 'new', timestamp: null },
+    }),
+  });
+  assert.equal(meta.getSnapshot()?.currentTurnId, 'T_new');
+  assert.equal(metaCalls, 1);
+  assert.equal(activity.getSnapshot(), '等待模型响应');
+  assert.ok(activityCalls >= 1, 'the activity channel woke for the turn change');
+  const old = item.getSnapshot();
+  assert.equal(old?.kind === 'assistant' && old.blocks[0]?.kind === 'tool' && old.blocks[0].running, false);
+  offMeta();
+  offActivity();
+  store.dispose();
+});

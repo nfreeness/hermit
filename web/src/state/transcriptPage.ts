@@ -85,11 +85,19 @@ export function isLocalRow(item: Item): item is Extract<Item, { kind: 'notice' }
   return item.kind === 'notice' && item.local === true;
 }
 
-/** The last row a delta cursor can name: the server does not know local rows. */
-export function lastServerRow(items: Item[]): Item | undefined {
+/**
+ * The last row a delta cursor can name: the server does not know local rows.
+ * When the current turn is known, late rows carrying another turn id are
+ * skipped so an old turn's residue cannot keep the run from being released;
+ * rows without a turn id (state notices) are still candidates — the protocol
+ * gives them no turn, an existing limitation.
+ */
+export function lastServerRow(items: Item[], currentTurnId?: string): Item | undefined {
   for (let at = items.length - 1; at >= 0; at -= 1) {
     const item = items[at];
-    if (item && !isLocalRow(item)) return item;
+    if (!item || isLocalRow(item)) continue;
+    if (currentTurnId && item.turnId != null && item.turnId !== currentTurnId) continue;
+    return item;
   }
   return undefined;
 }

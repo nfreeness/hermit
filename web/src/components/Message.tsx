@@ -1216,12 +1216,14 @@ function TurnViewImpl({
   // Only the live tail of a Hermit run is still receiving tokens. A blank tail
   // renders no row, so it must not lend its running state to an earlier block.
   const liveThinking = useMemo(() => {
-    if (!streaming) return null;
+    // Only the live turn can be receiving tokens; a finished turn keeps a
+    // snapshot's unfinished block frozen as it was.
+    if (!active || !streaming) return null;
     const last = nodes[nodes.length - 1];
     if (last?.kind !== 'thinking') return null;
     const block = last.blocks[last.blocks.length - 1];
     return block && block.done !== true ? block : null;
-  }, [nodes, streaming]);
+  }, [nodes, active, streaming]);
   const wrapUps = useMemo(
     () => parts.flatMap((part) => (part.kind === 'divider' && part.item.kind === 'wrap_up' ? [part.item] : [])),
     [parts],
@@ -1386,8 +1388,8 @@ function TurnViewImpl({
   // finished rows, so its summary's `busy` flag is what makes the same gap
   // readable there: the turn is being worked on and no call is in flight.
   const awaitingModel = useMemo(
-    () => (streaming || externalBusy) && awaitsModelResponse(items),
-    [streaming, externalBusy, items],
+    () => active && (streaming || externalBusy) && awaitsModelResponse(items),
+    [active, streaming, externalBusy, items],
   );
   // A paused run's turn stays open (header, fold control) but the model is
   // not working: process groups read as settled while `frozen` is set.
@@ -1514,7 +1516,7 @@ function TurnViewImpl({
             holdRows={modelWorking && policy.liveGroupBodiesOnly}
             nodes={group.nodes}
             live={live}
-            animate={streaming || externalReplying}
+            animate={active && (streaming || externalReplying)}
             externalState={externalState}
             // Standard opens the live body while running and every body once
             // the turn is open for reading; concise keeps them closed so an

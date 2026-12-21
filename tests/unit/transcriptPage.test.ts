@@ -325,6 +325,25 @@ test('the delta cursor skips a trailing client-only notice', () => {
   assert.equal(lastServerRow(items)?.id, 'u1');
 });
 
+test('the delta cursor skips a late row of an older turn when the current turn is known', () => {
+  const current: Item = { kind: 'assistant', id: 'a1', turnId: 'T1', timestamp: null, blocks: [] };
+  const oldLate: Item = { kind: 'assistant', id: 'a-old', turnId: 'T_old', timestamp: null, blocks: [] };
+  assert.equal(lastServerRow([user('u1', 'a'), current, oldLate], 'T1')?.id, 'a1');
+  // Without the current turn id the old tail behavior is unchanged.
+  assert.equal(lastServerRow([user('u1', 'a'), current, oldLate])?.id, 'a-old');
+  // Current turn has no row in the window: no cursor to release the run.
+  assert.equal(lastServerRow([oldLate], 'T1'), undefined);
+});
+
+test('an untagged notice is still a cursor candidate even while filtering old turn rows', () => {
+  // Existing limitation: notices carry no turn id, so an old turn's untagged
+  // notice can still sit at the tail until the current turn lands.
+  const oldLate: Item = { kind: 'assistant', id: 'a-old', turnId: 'T_old', timestamp: null, blocks: [] };
+  const trailingNotice = notice('notice-no-turn', '状态', false);
+  assert.equal(lastServerRow([user('u1', 'a'), oldLate, trailingNotice], 'T1')?.id, 'notice-no-turn');
+  assert.equal(lastServerRow([user('u1', 'a'), oldLate, notice('local-old', 'local', true)], 'T1')?.id, 'u1');
+});
+
 test('a window of only client-only notices has no server cursor', () => {
   assert.equal(lastServerRow([notice('notice-1', '失败'), notice('notice-2', '失败')]), undefined);
   assert.equal(lastServerRow([]), undefined);

@@ -170,18 +170,45 @@ export function viewRowQuestionTools(rows: readonly ViewRow[]): Set<string> {
   return tools;
 }
 
+type AnchorZone = 'old' | 'current' | 'untagged';
+
+interface RowBucket {
+  old: ViewRow[];
+  current: ViewRow[];
+  untagged: ViewRow[];
+}
+
 /**
  * Merge live run rows into the transcript window, mirroring `mergeItems` at
  * descriptor granularity. Content merging (assistant blocks, question answers)
  * happens later in `resolveViewRowItem` for the single affected row.
+ *
+ * When `currentTurnId` is known, unmatched live rows are anchored by turn id
+ * instead of appended to the tail. Each run's live turn can carry leftovers
+ * from an older turn (a request cut by a `now` steer), and appending those
+ * orphans would split the current turn's transcript rows from its live rows
+ * into extra "completed" turn groups.
  */
 export function mergeViewRows(
   detailRows: readonly RowDesc[],
   liveRows: readonly LiveRowRef[],
-  options: { userDedupe?: 'content' | 'id'; leadUserIds?: ReadonlySet<string> } = {},
+  options: {
+    userDedupe?: 'content' | 'id';
+    leadUserIds?: ReadonlySet<string>;
+    /**
+     * Current UI turn id of the run view. Omitted when there is no run view or
+     * no source for the current turn (detail-only rendering, a resync without
+     * the optional field or events, direct callers); those keep the legacy
+     * tail-append order. Older servers' event streams still pass a value
+     * derived from the events' own turn ids, so they take the anchored path.
+     */
+    currentTurnId?: string;
+  } = {},
 ): ViewRow[] {
   if (liveRows.length === 0) return detailRows.map(detailRow);
   const userDedupe = options.userDedupe ?? 'content';
+  const current =
+    typeof options.currentTurnId === 'string' && options.currentTurnId.length > 0 ? options.currentTurnId : undefined;
   const ids = new Set(detailRows.map((row) => row.id));
   const detailUserIds = new Set(detailRows.filter((row) => row.kind === 'user').map((row) => row.id));
   const assistantPositions = new Map<string, number>();
@@ -233,8 +260,59 @@ export function mergeViewRows(
     }
   }
 
+  // One pass over the detail rows records the span of every turn id (any row
+  // kind). An unmatched live row then finds its anchor in O(1).
+  const detailRange = new Map<string, { first: number; last: number }>();
+  if (current) {
+    detailRows.forEach((row, index) => {
+      const turnId = row.turnId;
+      if (!turnId) return;
+      const range = detailRange.get(turnId);
+      if (range) range.last = index;
+      else detailRange.set(turnId, { first: index, last: index });
+    });
+  }
+  const detailCount = detailRows.length;
+  const anchorFor = (desc: RowDesc): { anchor: number; zone: AnchorZone } => {
+    const turnId = desc.turnId;
+    if (!turnId) return { anchor: detailCount, zone: 'untagged' };
+    const opener = desc.kind === 'user' && desc.id === turnId;
+    if (turnId === current) {
+      const range = detailRange.get(turnId);
+      // Current prompt not on disk yet while rows of its turn are.
+      if (opener && range) return { anchor: range.first, zone: 'current' };
+      return { anchor: detailCount, zone: 'current' };
+    }
+    const range = detailRange.get(turnId);
+    if (range) {
+      // An old prompt missing from the window stays in front of its old block.
+      if (opener) return { anchor: range.first, zone: 'old' };
+      return { anchor: range.last + 1, zone: 'old' };
+    }
+    const curRange = current ? detailRange.get(current) : undefined;
+    // Old residue of a turn outside the window goes before the current detail
+    // block, never between the current prompt and its live tail.
+    if (curRange) return { anchor: curRange.first, zone: 'old' };
+    return { anchor: detailCount, zone: 'old' };
+  };
+
   const merged: ViewRow[] = detailRows.map(detailRow);
   const leads: ViewRow[] = [];
+  const buckets = current ? new Map<number, RowBucket>() : null;
+  const appendLive = (ref: LiveRowRef) => {
+    const row = liveRow(ref);
+    if (!buckets) {
+      merged.push(row);
+      return;
+    }
+    const { anchor, zone } = anchorFor(ref.desc);
+    let bucket = buckets.get(anchor);
+    if (!bucket) {
+      bucket = { old: [], current: [], untagged: [] };
+      buckets.set(anchor, bucket);
+    }
+    bucket[zone].push(row);
+  };
   for (const ref of liveRows) {
     const desc = ref.desc;
     if (desc.kind === 'user') {
@@ -265,7 +343,7 @@ export function mergeViewRows(
       if (onlyQuestionTools) continue;
       if (ids.has(desc.id)) continue;
       ids.add(desc.id);
-      merged.push(liveRow(ref));
+      appendLive(ref);
       continue;
     }
     if (desc.kind === 'question') {
@@ -289,15 +367,30 @@ export function mergeViewRows(
       }
       if (ids.has(desc.id)) continue;
       ids.add(desc.id);
-      merged.push(liveRow(ref));
+      appendLive(ref);
       continue;
     }
     if (ids.has(desc.id)) continue;
     ids.add(desc.id);
-    merged.push(liveRow(ref));
+    appendLive(ref);
   }
-  if (leadPosition !== undefined && leads.length > 0) merged.splice(leadPosition, 0, ...leads);
-  return merged;
+  if (!buckets) {
+    if (leadPosition !== undefined && leads.length > 0) merged.splice(leadPosition, 0, ...leads);
+    return merged;
+  }
+  // Same-anchor order is fixed (old -> leads -> current -> untagged) so old
+  // residue stays ahead of current-turn rows regardless of live arrival order.
+  const out: ViewRow[] = [];
+  for (let index = 0; index < detailCount; index += 1) {
+    const bucket = buckets.get(index);
+    if (bucket) out.push(...bucket.old);
+    if (leads.length > 0 && index === leadPosition) out.push(...leads);
+    if (bucket) out.push(...bucket.current, ...bucket.untagged);
+    out.push(merged[index]!);
+  }
+  const tail = buckets.get(detailCount);
+  if (tail) out.push(...tail.old, ...tail.current, ...tail.untagged);
+  return out;
 }
 
 /** Trim descriptors at an edit anchor, mirroring `trimFromEdit`. */
@@ -438,6 +531,25 @@ export function rowRenderKey(entry: RowRenderEntry, turnCounts: ReadonlyMap<stri
   if (entry.kind === 'single') return entry.row.key;
   if (entry.turnId && turnCounts.get(entry.turnId) === 1) return `turn:${entry.turnId}`;
   return entry.id;
+}
+
+/**
+ * Index of the running turn's entry in `groupRowTurns` output.
+ * When `currentTurnId` is known, only `entry.kind === 'turn'` with that turn
+ * id counts; -1 when the current turn has no assistant row yet (or the turn is
+ * only transcript history). Without a value, keep the legacy last-entry
+ * fallback so views with no run still behave as before.
+ */
+export function currentTurnEntryIndexFor(
+  entries: readonly RowRenderEntry[],
+  currentTurnId: string | undefined,
+): number {
+  if (!currentTurnId) return entries.length - 1;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry?.kind === 'turn' && entry.turnId === currentTurnId) return i;
+  }
+  return -1;
 }
 
 export function lastOpenQuestionDesc(rows: readonly ViewRow[]): ViewRow | null {

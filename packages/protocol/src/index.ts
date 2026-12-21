@@ -1362,6 +1362,14 @@ export interface RunSnapshot {
   turnStartedAt?: string;
   /** Working time the current turn has accumulated, including its open segment. */
   turnActiveMs?: number;
+  /**
+   * Current UI turn id the server's run view is on (authoritative mirror of
+   * the run's active turn). Optional: older servers omit it, and a client then
+   * derives the value from the events' own turn ids. With `user_item` and
+   * `assistant_started` it lets a late event from an older turn be told apart
+   * from a new turn of the same run (event turn id different from this value).
+   */
+  currentTurnId?: string;
   status: 'running' | 'requires_action' | 'idle';
   /**
    * The turn is over but the run is still open on background work. The model
@@ -2486,6 +2494,14 @@ export type ServerMsg =
        * can keep counting without losing the part that already ran.
        */
       turnActiveMs?: number;
+      /**
+       * Current UI turn id the server is on after applying this event. Optional
+       * for older servers; absent clients derive it from `item.turnId`. An
+       * event whose own `item.turnId` differs from this value is a late or
+       * duplicate frame from an older turn: it is kept as a row of its own
+       * turn and does not reset the current turn's clock, pause or blocks.
+       */
+      currentTurnId?: string;
     }
   | {
       type: 'assistant_started';
@@ -2494,6 +2510,12 @@ export type ServerMsg =
       timestamp: string | null;
       /** Turn the item belongs to; mirrors `Item.turnId` on the transcript. */
       turnId?: string;
+      /**
+       * Current UI turn id the server is on after applying this event. Optional
+       * for older servers; absent clients derive it from `turnId`. Differs
+       * from `turnId` only for a late frame of an older turn.
+       */
+      currentTurnId?: string;
       /** Mirrors `Item.phase` for a runtime that labels assistant messages. */
       phase?: AssistantPhase;
       /**

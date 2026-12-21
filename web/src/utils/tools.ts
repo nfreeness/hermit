@@ -258,29 +258,34 @@ function assistantItems(items: Item[]): Extract<Item, { kind: 'assistant' }>[] {
 }
 
 /**
- * Assistant items of the newest turn. The trailing run stops at the first
- * non-assistant item, which is wrong once the turn holds anything else — a
- * steered message lands mid-turn, a compact marker can sit inside it, and a
- * notice anywhere near the end blanks the indicator entirely. `turnId` is the
- * authority when the transcript has it; the trailing run stays as the fallback
- * for live items that predate a transcript refresh.
+ * Assistant items of a turn. When `turnId` is given (the run's current turn),
+ * only assistant items of that exact turn qualify — never a trailing guess:
+ * a new turn before its first assistant row yields an empty list (the model
+ * is still being awaited), and late items of an older turn appended at the
+ * tail cannot displace the current turn. Without `turnId`, keep the trailing
+ * run fallback for single-turn callers and pre-turn-id data.
  */
-function currentTurnAssistants(items: Item[]): Extract<Item, { kind: 'assistant' }>[] {
-  let turnId: string | undefined;
+function currentTurnAssistants(items: Item[], turnId?: string): Extract<Item, { kind: 'assistant' }>[] {
+  if (turnId !== undefined) {
+    return items.filter(
+      (item): item is Extract<Item, { kind: 'assistant' }> => item.kind === 'assistant' && item.turnId === turnId,
+    );
+  }
+  let inferred: string | undefined;
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
     if (item.kind === 'assistant') {
-      if (item.turnId) turnId = item.turnId;
+      if (item.turnId) inferred = item.turnId;
       break;
     }
     if (item.turnId) {
-      turnId = item.turnId;
+      inferred = item.turnId;
       break;
     }
   }
-  if (!turnId) return assistantItems(items);
+  if (!inferred) return assistantItems(items);
   return items.filter(
-    (item): item is Extract<Item, { kind: 'assistant' }> => item.kind === 'assistant' && item.turnId === turnId,
+    (item): item is Extract<Item, { kind: 'assistant' }> => item.kind === 'assistant' && item.turnId === inferred,
   );
 }
 
@@ -310,8 +315,8 @@ function stepForBlock(block: Block): string | null {
  * Those gaps are why the digest used to fall back to a generic label: the last
  * block is a finished tool with nothing after it yet.
  */
-export function currentStep(items: Item[]): string | null {
-  const assistants = currentTurnAssistants(items);
+export function currentStep(items: Item[], turnId?: string): string | null {
+  const assistants = currentTurnAssistants(items, turnId);
   if (assistants.length === 0) return null;
   const blocks: Block[] = assistants.flatMap((item) => item.blocks);
   for (let i = blocks.length - 1; i >= 0; i -= 1) {
@@ -347,8 +352,8 @@ function excerpt(text: string, max = 90): string {
  * there. Callers gate this on the turn actually being worked on — a finished
  * turn whose last call was interrupted also lacks a result.
  */
-export function awaitsModelResponse(items: Item[]): boolean {
-  const assistants = currentTurnAssistants(items);
+export function awaitsModelResponse(items: Item[], turnId?: string): boolean {
+  const assistants = currentTurnAssistants(items, turnId);
   const blocks = assistants.flatMap((item) => item.blocks);
   // Parallel calls return in any order: a settled last block does not mean the
   // turn is between steps while an earlier call is still running.
@@ -370,8 +375,8 @@ export function awaitsModelResponse(items: Item[]): boolean {
  * with a static label. A running tool still wins: with parallel calls or a
  * streamed text block before the call, the call is what is happening now.
  */
-export function latestStep(items: Item[]): string | null {
-  const assistants = currentTurnAssistants(items);
+export function latestStep(items: Item[], turnId?: string): string | null {
+  const assistants = currentTurnAssistants(items, turnId);
   if (assistants.length === 0) return null;
   const blocks: Block[] = assistants.flatMap((item) => item.blocks);
   for (let i = blocks.length - 1; i >= 0; i -= 1) {

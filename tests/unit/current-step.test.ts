@@ -92,6 +92,26 @@ test('the newest turn wins, not an older running tool', () => {
   assert.equal(currentStep(items), '正在思考');
 });
 
+test('an explicit turn id ignores a late older assistant appended at the tail', () => {
+  const current: Assistant = {
+    ...assistant([{ kind: 'thinking', text: '新的思路' }], 'a2'),
+    turnId: 'turn-2',
+  };
+  const oldTail = assistant([tool({ file_path: '/tmp/a/old.tsx' }, { running: true })], 'a1');
+  const items = [current, oldTail];
+  assert.equal(currentStep(items, 'turn-2'), '正在思考');
+  assert.equal(latestStep(items, 'turn-2'), '思考：新的思路');
+  // Without the turn id the trailing assistant still wins by inference.
+  assert.equal(currentStep(items), '读取 old.tsx');
+
+  const settled: Assistant = {
+    ...assistant([tool({ file_path: '/tmp/a/new.tsx' }, { result: 'ok' })], 'a3'),
+    turnId: 'turn-3',
+  };
+  assert.equal(awaitsModelResponse([settled, oldTail], 'turn-3'), true);
+  assert.equal(awaitsModelResponse([settled, oldTail]), false);
+});
+
 /* --------------------------- awaitsModelResponse --------------------------- */
 
 test('a settled call with nothing new reads as waiting for the model', () => {

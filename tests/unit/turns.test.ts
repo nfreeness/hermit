@@ -79,6 +79,16 @@ test('assistant rows without a turn id stay with the current turn', () => {
   assert.equal(turn.kind === 'turn' && turn.parts[0].kind === 'items' ? turn.parts[0].items.length : 0, 2);
 });
 
+test('an old late assistant before a new prompt forms the old group, not a split current group', () => {
+  const entries = groupTurns([assistant('a_old_late', 'T_old'), user('u_new', 'T_new'), assistant('a_new', 'T_new')]);
+  assert.deepEqual(
+    entries.map((entry) => entry.kind),
+    ['turn', 'single', 'turn'],
+  );
+  assert.equal(entries[0]?.kind === 'turn' && entries[0].turnId, 'T_old');
+  assert.equal(entries[2]?.kind === 'turn' && entries[2].turnId, 'T_new');
+});
+
 test('a turn-level notice is a divider; a session-level notice is not', () => {
   const entries = groupTurns([
     user('u1', 't1'),

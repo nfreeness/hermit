@@ -29,6 +29,7 @@ interface TestRun {
   paused: boolean;
   ended: boolean;
   items: Item[];
+  currentTurnId?: string;
   permissions: unknown[];
   questions: unknown[];
   approvals: unknown[];
@@ -156,6 +157,32 @@ test('a run before its first assistant row is waiting for the model', () => {
 test('visible thinking is still the step, not a wait', () => {
   const map = sessionActivities(state([run({ items: [assistant([{ kind: 'thinking', text: '先看调用方' }])] })]));
   assert.equal(map.get('s1'), '思考：先看调用方');
+});
+
+test('a late assistant from an older turn at the tail does not drive the current activity', () => {
+  const current: Assistant = {
+    ...assistant([{ kind: 'text', text: '新的回复' }], 'a-new'),
+    turnId: 'T_new',
+  };
+  const oldTail: Assistant = {
+    ...assistant([tool({ file_path: '/tmp/a/old.tsx' }, { running: true })], 'a-old'),
+    turnId: 'T_old',
+  };
+  const map = sessionActivities(state([run({ currentTurnId: 'T_new', items: [current, oldTail] })]));
+  assert.equal(map.get('s1'), '回复：新的回复');
+
+  const waiting: Assistant = {
+    ...assistant([tool({ file_path: '/tmp/a/new.tsx' }, { result: 'ok' })], 'a-new-2'),
+    turnId: 'T_new',
+  };
+  assert.equal(
+    sessionActivities(state([run({ currentTurnId: 'T_new', items: [waiting, oldTail] })])).get('s1'),
+    '等待模型响应',
+  );
+  assert.equal(
+    sessionActivities(state([run({ currentTurnId: 'T_old', items: [current, oldTail] })])).get('s1'),
+    '读取 old.tsx',
+  );
 });
 
 test('activity maps compare by content, not identity', () => {

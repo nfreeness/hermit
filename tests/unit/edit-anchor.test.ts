@@ -9,6 +9,7 @@ import {
   runsReducer,
   trimFromEdit,
 } from '../../web/src/state/runs.ts';
+import { descFromItem, mergeViewRows } from '../../web/src/state/rowDesc.ts';
 
 function user(id: string, text = 'hi', extra: Record<string, unknown> = {}): Item {
   return {
@@ -170,6 +171,25 @@ test('mergeItems still drops the same row by id under either mode', () => {
   const live = [user('row', 'same words', { timestamp: '2026-01-01T00:01:00.000Z' })];
   assert.equal(mergeItems(detail, live).length, 1);
   assert.equal(mergeItems(detail, live, { userDedupe: 'id' }).length, 1);
+});
+
+test('mergeViewRows keeps a same-text prompt under a different id while anchored', () => {
+  const oldDetail = { ...user('old-row', 'same words'), turnId: 'T_old' };
+  const newPrompt = { ...user('new-row', 'same words'), turnId: 'T_new' };
+  const detailRows = [oldDetail].map((entry) => descFromItem(entry));
+  const liveRows = [{ runId: 'r1', desc: descFromItem(newPrompt) }];
+  assert.deepEqual(
+    mergeViewRows(detailRows, liveRows, { currentTurnId: 'T_new', userDedupe: 'id' }).map((row) => row.key),
+    ['old-row', 'new-row'],
+  );
+  // The anchored path still honors the dedupe mode for same-content prompts.
+  assert.deepEqual(
+    mergeViewRows([descFromItem(user('T_old', 'same words'))], liveRows, {
+      currentTurnId: 'T_new',
+      userDedupe: 'content',
+    }).map((row) => row.key),
+    ['T_old'],
+  );
 });
 
 test('hello replays seedItems when the event log no longer has the prompt', () => {
