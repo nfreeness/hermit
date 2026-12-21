@@ -3020,6 +3020,7 @@ export type ServerErrorCode =
   | 'dir_read_failed'
   | 'file_missing'
   | 'file_ambiguous'
+  | 'file_search_busy'
   | 'file_unreadable'
   | 'open_failed'
   | 'diff_missing'

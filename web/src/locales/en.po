@@ -5789,6 +5789,10 @@ msgstr "File not created yet"
 msgid "文件已存在"
 msgstr "File exists"
 
+#: src/i18n/server-errors.ts
+msgid "文件搜索繁忙，请稍后重试"
+msgstr "File search is busy, please retry later"
+
 #: src/components/FileLinkMenu.tsx
 msgid "文件操作"
 msgstr "File actions"

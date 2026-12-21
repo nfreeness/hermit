@@ -5789,6 +5789,10 @@ msgstr "文件尚未创建"
 msgid "文件已存在"
 msgstr "文件已存在"
 
+#: src/i18n/server-errors.ts
+msgid "文件搜索繁忙，请稍后重试"
+msgstr "文件搜索繁忙，请稍后重试"
+
 #: src/components/FileLinkMenu.tsx
 msgid "文件操作"
 msgstr "文件操作"

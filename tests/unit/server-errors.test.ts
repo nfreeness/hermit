@@ -66,3 +66,17 @@ test('server-worded notices translate from their code', () => {
   // The detail is optional; the sentence stays complete without it.
   assert.equal(errorText('goal_met', 'fallback'), '目标已达成');
 });
+
+test('file_search_busy is a known code and follows the active locale', () => {
+  assert.equal(errorText('file_search_busy', 'fallback'), '文件搜索繁忙，请稍后重试');
+  const scope = globalThis as typeof globalThis & { __linguiTestTranslate?: (message: string) => string };
+  const previous = scope.__linguiTestTranslate;
+  try {
+    scope.__linguiTestTranslate = (message) =>
+      message === '文件搜索繁忙，请稍后重试' ? 'File search is busy, please retry later' : message;
+    assert.equal(errorText('file_search_busy', 'fallback'), 'File search is busy, please retry later');
+  } finally {
+    if (previous === undefined) delete scope.__linguiTestTranslate;
+    else scope.__linguiTestTranslate = previous;
+  }
+});

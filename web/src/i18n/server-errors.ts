@@ -155,6 +155,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   dir_read_failed: () => t`无法读取目录`,
   file_missing: () => t`文件不存在`,
   file_ambiguous: () => t`有多个同名文件，请用完整路径`,
+  file_search_busy: () => t`文件搜索繁忙，请稍后重试`,
   open_failed: () => t`无法打开或定位文件`,
   diff_missing: () => t`该回合没有这个文件的 diff`,
   not_file: () => t`不是文件`,
