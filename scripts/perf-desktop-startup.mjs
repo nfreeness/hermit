@@ -1,13 +1,13 @@
 /**
  * Desktop startup timing gate.
  *
- * The shell writes startup milestones to `logs/desktop.log`:
- * `window-created` (load plan: skeleton/defer/load), `skeleton-loaded`,
- * `window-ready-to-show`, `server-ready` and `window-loaded`, each with
- * `sinceStartMs`. This turns a real desktop launch's log into a budget-checked
- * report, so a regression in parallel startup, the cached skeleton or the
- * hidden-window deferral is caught without timing an interactive session by
- * hand.
+ * The shell writes startup milestones as JSONL to `logs/desktop.log`:
+ * `window_created` (load plan: skeleton/defer/load), `skeleton_loaded`,
+ * `window_ready_to_show`, `server_ready` and `window_loaded`, each with
+ * `sinceStartMs` in `data`. This turns a real desktop launch's log into a
+ * budget-checked report, so a regression in parallel startup, the cached
+ * skeleton or the hidden-window deferral is caught without timing an
+ * interactive session by hand.
  *
  * Usage:
  *   node scripts/perf-desktop-startup.mjs --check --mode ci --log <desktop.log>
@@ -26,11 +26,11 @@ import { parseDesktopLogLine } from './perf-desktop-memory.mjs';
 const repoRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
 
 const STARTUP_EVENTS = new Set([
-  'window-created',
-  'skeleton-loaded',
-  'window-ready-to-show',
-  'server-ready',
-  'window-loaded',
+  'window_created',
+  'skeleton_loaded',
+  'window_ready_to_show',
+  'server_ready',
+  'window_loaded',
 ]);
 
 function finiteNonNegative(value) {
@@ -57,18 +57,22 @@ export function parseStartupEvents(text) {
       malformedLines += 1;
       continue;
     }
-    if (!STARTUP_EVENTS.has(entry.event)) continue;
-    const sinceStartMs = finiteNonNegative(entry.fields.sinceStartMs);
+    if (!STARTUP_EVENTS.has(entry.msg)) continue;
+    if (entry.window === null) {
+      invalidStartupLines += 1;
+      continue;
+    }
+    const sinceStartMs = finiteNonNegative(entry.data.sinceStartMs);
     if (sinceStartMs === null) {
       invalidStartupLines += 1;
       continue;
     }
-    if (entry.event === 'window-created') {
+    if (entry.msg === 'window_created') {
       const segment = {
         window: entry.window,
         at: entry.at,
-        loadPlan: typeof entry.fields.loadPlan === 'string' ? entry.fields.loadPlan : null,
-        show: entry.fields.show === 'true' || entry.fields.show === true,
+        loadPlan: typeof entry.data.loadPlan === 'string' ? entry.data.loadPlan : null,
+        show: entry.data.show === true || entry.data.show === 'true',
         createdAtMs: sinceStartMs,
         skeletonLoadedMs: null,
         readyToShowMs: null,
@@ -86,17 +90,17 @@ export function parseStartupEvents(text) {
       invalidStartupLines += 1;
       continue;
     }
-    if (entry.event === 'skeleton-loaded') {
+    if (entry.msg === 'skeleton_loaded') {
       segment.skeletonLoadedMs = sinceStartMs;
-    } else if (entry.event === 'window-ready-to-show') {
+    } else if (entry.msg === 'window_ready_to_show') {
       segment.readyToShowMs = sinceStartMs;
-    } else if (entry.event === 'server-ready') {
+    } else if (entry.msg === 'server_ready') {
       segment.serverReadyMs = sinceStartMs;
-    } else if (entry.event === 'window-loaded') {
+    } else if (entry.msg === 'window_loaded') {
       segment.windowLoadedMs = sinceStartMs;
-      segment.loadedDeferred = entry.fields.deferred === 'true' || entry.fields.deferred === true;
-      segment.loadedShown = entry.fields.shown === 'true' || entry.fields.shown === true;
-      const serverReadyMs = finiteNonNegative(entry.fields.serverReadyMs);
+      segment.loadedDeferred = entry.data.deferred === true || entry.data.deferred === 'true';
+      segment.loadedShown = entry.data.shown === true || entry.data.shown === 'true';
+      const serverReadyMs = finiteNonNegative(entry.data.serverReadyMs);
       if (serverReadyMs !== null && segment.serverReadyMs === null) segment.serverReadyMs = serverReadyMs;
     }
   }
@@ -225,7 +229,7 @@ async function main() {
       actionableFailure(
         report,
         `desktop.log 中没有有效的启动里程碑（总行数 ${parsed.totalLines}，损坏行 ${parsed.malformedLines}，字段无效 ${parsed.invalidStartupLines}）。` +
-          '需要 window-created 以及 skeleton-loaded 或 window-loaded 行；请确认桌面壳版本包含启动计时日志。',
+          '需要 window_created 以及 skeleton_loaded 或 window_loaded 行；请确认桌面壳版本包含启动计时日志。',
         'desktopStartupSamples',
       );
       report.parse = {

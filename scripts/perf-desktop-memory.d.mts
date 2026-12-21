@@ -1,9 +1,11 @@
 export interface DesktopLogEntry {
   at: string;
   atMs: number;
-  event: string;
-  window: number;
-  fields: Record<string, unknown>;
+  level: string;
+  msg: string;
+  window: number | null;
+  bindings: Record<string, unknown>;
+  data: Record<string, unknown>;
 }
 
 export interface DesktopMemorySample {
@@ -60,7 +62,6 @@ export const RENDERER_MEMORY_EVENT: string;
 export const MEMORY_LOG_THRESHOLD_KB: number;
 export const MEMORY_LOG_COOLDOWN_MS: number;
 
-export function parseLogFields(rest: string): Record<string, unknown> | null;
 export function parseDesktopLogLine(line: string): DesktopLogEntry | null;
 export function parseDesktopLog(text: string): DesktopMemoryParse;
 export function finiteNonNegative(value: unknown): number | null;

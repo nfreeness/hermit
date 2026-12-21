@@ -3109,6 +3109,11 @@ export type ServerLogLevel = (typeof SERVER_LOG_LEVELS)[number];
 
 export type ServerLogValue = string | number | boolean | null | ServerLogValue[] | { [key: string]: ServerLogValue };
 
+/** The three log files the diagnostics reader can query. */
+export const SERVER_LOG_SOURCES = ['server', 'client', 'desktop'] as const;
+
+export type ServerLogSource = (typeof SERVER_LOG_SOURCES)[number];
+
 export interface ServerLogEntry {
   /** ISO timestamp written when the line was produced. */
   ts: string;
@@ -3116,6 +3121,8 @@ export interface ServerLogEntry {
   msg: string;
   bindings: Record<string, ServerLogValue>;
   data?: Record<string, ServerLogValue>;
+  /** Which source file the entry came from. */
+  source?: ServerLogSource;
 }
 
 /** `GET /api/diagnostics/logs`: newest first, already filtered by the server. */
@@ -3123,7 +3130,87 @@ export interface ServerLogsResponse {
   entries: ServerLogEntry[];
   /** The effective limit, after the server's cap. */
   limit: number;
+  /** The log source that was read. */
+  source: ServerLogSource;
 }
+
+/**
+ * Client-reported events accepted by `POST /api/diagnostics/client-log`.
+ * The level is fixed per event so a client cannot promote a debug line past
+ * the server's `client` module threshold.
+ */
+export const CLIENT_LOG_EVENT_LEVELS = {
+  uncaught_error: 'error',
+  unhandled_rejection: 'error',
+  console_error: 'warn',
+  console_warn: 'debug',
+  ws_open: 'info',
+  ws_closed: 'info',
+  ws_ticket_failed: 'warn',
+  ws_reconnect: 'debug',
+  ws_resync_rejected: 'warn',
+  ws_handler_failed: 'error',
+} as const satisfies Record<string, ServerLogLevel>;
+
+export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;
+
+/** Flat scalar values a client event may carry. */
+export type ClientLogDataValue = string | number | boolean | null;
+
+export interface ClientLogEvent {
+  msg: ClientLogMsg;
+  /** Fixed per msg; validated against `CLIENT_LOG_EVENT_LEVELS`. */
+  level?: ServerLogLevel;
+  /** Client wall clock at capture time (ISO 8601); stored as `data.clientTs`. */
+  ts?: string;
+  /** Socket id from `hello`, promoted to bindings on the server. */
+  connectionId?: string;
+  /** Session currently shown, promoted to bindings on the server. */
+  sessionId?: string;
+  data?: Record<string, ClientLogDataValue>;
+}
+
+export interface ClientLogRequest {
+  client: WsClientDescriptor;
+  events: ClientLogEvent[];
+}
+
+export interface ClientLogResponse {
+  accepted: number;
+  dropped: number;
+}
+
+export const MAX_CLIENT_LOG_EVENTS = 32;
+export const MAX_CLIENT_LOG_BATCH_BYTES = 64 * 1024;
+export const MAX_CLIENT_LOG_EVENT_BYTES = 4 * 1024;
+export const MAX_CLIENT_LOG_DATA_KEYS = 12;
+export const MAX_CLIENT_LOG_STRING = 1000;
+export const MAX_CLIENT_LOG_STACK = 2000;
+export const MAX_CLIENT_LOG_LABEL = 200;
+
+/** Data keys a client event may carry; anything else drops the event. */
+export const CLIENT_LOG_DATA_KEYS = [
+  'label',
+  'name',
+  'code',
+  'message',
+  'stack',
+  'source',
+  'line',
+  'col',
+  'openedOnce',
+  'attempt',
+  'channel',
+  'wasClean',
+  'opened',
+  'retryAttempt',
+  'reason',
+  'suppressed',
+  'kind',
+  'delayMs',
+] as const;
+
+export type ClientLogDataKey = (typeof CLIENT_LOG_DATA_KEYS)[number];
 
 /**
  * Modules whose log level can be configured in the server and client logs.

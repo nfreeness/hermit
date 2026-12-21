@@ -24,10 +24,12 @@ import {
 import { installVisualViewportMetrics } from './utils/viewport';
 import './focus-modality';
 import { installPerfObserver } from './perf/observe';
+import { installClientLog } from './diagnostics/clientLog';
 import './styles/index.css';
 
 // Keep the shell sized to the visible area while a phone keyboard is open.
 installVisualViewportMetrics();
+installClientLog();
 
 if (__HERMIT_PERF_OBSERVE__) installPerfObserver();
 

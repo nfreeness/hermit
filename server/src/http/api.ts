@@ -8,10 +8,12 @@ import type {
   BackendSelection,
   BackgroundTaskInfo,
   Capabilities,
+  ClientLogResponse,
   DiagnosticsStatus,
   Preferences,
   ServerLogLevel,
   ServerLogsResponse,
+  ServerLogSource,
   ServerMsg,
   SessionActivity,
   SessionChanges,
@@ -29,13 +31,30 @@ import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
 import { sendError } from './errors.js';
 import { waitForDrain } from './backpressure.js';
-import { SERVER_LOG_FILE, isServerLogLevel, normalizeLogLimit, readLogs } from '../logging/index.js';
+import {
+  BOOT_ID,
+  DESKTOP_LOG_FILE,
+  createLogger,
+  isServerLogLevel,
+  isServerLogSource,
+  normalizeLogLimit,
+  readLogs,
+} from '../logging/index.js';
+import { LOG_LEVELS, type Logger } from '../logging/logger.js';
+import {
+  ClientLogRateLimiter,
+  ClientLogWriter,
+  defaultClientLogFile,
+  validateClientLogEvent,
+  validateClientLogRequest,
+} from '../logging/client-log.js';
 import {
   DEFAULT_DIAGNOSTIC_MODULES,
   MAX_OVERRIDE_TTL_SECONDS,
   MIN_OVERRIDE_TTL_SECONDS,
   clearLogLevelOverride,
   getLogLevelStatus,
+  logLevelController,
   setLogLevelOverride,
 } from '../logging/config.js';
 import { CodedError, errorMessage } from '../coded-error.js';
@@ -240,6 +259,10 @@ interface ApiDeps {
   interactivePool?: InteractivePool;
   /** Unified session occupancy service; absent only in legacy tests. */
   controls?: SessionControlService;
+  /** Test seam: override the client log file (`null` disables the sink). */
+  clientLogFile?: string | null;
+  /** Test seam: logger that receives `client_log_rejected` audit lines. */
+  clientLogAudit?: Logger;
 }
 
 function peerOf(address: string | null, peers: TailscalePeer[]): TailscalePeer | null {
@@ -626,9 +649,10 @@ function diagnosticsStatus(req: Request): DiagnosticsStatus {
     logLevel: getLogLevelStatus(),
     logDir: LOGS_DIR,
     canControl: isOwnerRequest(req),
-    // B1 writes only the server log; client and desktop sources arrive in
-    // later batches and will turn their flags on there.
-    sources: { server: true, client: false, desktop: false },
+    // Client events are accepted by this server and written to client.jsonl;
+    // the desktop shell writes desktop.log independently, so it is available
+    // once that file exists.
+    sources: { server: true, client: true, desktop: existsSync(DESKTOP_LOG_FILE) },
   };
 }
 
@@ -636,6 +660,23 @@ export function apiRouter(deps: ApiDeps): Router {
   const router = Router();
   const { prompts } = deps;
   const knownProjects = () => deps.transcript.knownProjectPaths();
+  const clientLogWriter = new ClientLogWriter({
+    file: deps.clientLogFile !== undefined ? deps.clientLogFile : defaultClientLogFile(),
+    bootId: BOOT_ID,
+  });
+  const clientLogLimiter = new ClientLogRateLimiter();
+  const clientLogAudit = deps.clientLogAudit ?? createLogger({}, 'http');
+  const auditClientLog = (
+    deviceId: string,
+    clientId: string | undefined,
+    reason: 'malformed' | 'rate_limited',
+    extra: Record<string, unknown> = {},
+  ): void => {
+    if (!clientLogLimiter.shouldAudit(deviceId)) return;
+    const bindings: Record<string, unknown> = { deviceId };
+    if (clientId) bindings.clientId = clientId;
+    clientLogAudit.child(bindings).warn('client_log_rejected', { reason, ...extra });
+  };
 
   const sendUnknown = (res: Response): void => {
     res.setHeader('Retry-After', '1');
@@ -757,21 +798,135 @@ export function apiRouter(deps: ApiDeps): Router {
   });
 
   /**
-   * Recent structured log lines, for "what happened in this run". The file is
-   * the same one `logging/` writes; the token gate already authorized this
-   * request. `level` is a minimum severity, `limit` is clamped server-side.
+   * Recent structured log lines, for "what happened in this run". The source
+   * files are written by `logging/` and the desktop shell; the token gate
+   * already authorized this request. `level` is a minimum severity, `limit`
+   * is clamped server-side, and every other filter is ANDed.
    */
   router.get('/diagnostics/logs', (req, res) => {
-    const rawLevel = typeof req.query.level === 'string' && req.query.level ? req.query.level : undefined;
-    if (rawLevel !== undefined && !isServerLogLevel(rawLevel)) {
+    const single = (name: string): string | undefined | null => {
+      const value = req.query[name];
+      if (value === undefined) return undefined;
+      if (typeof value !== 'string') return null;
+      return value === '' ? undefined : value;
+    };
+    const rawSource = single('source');
+    if (rawSource === null || (rawSource !== undefined && !isServerLogSource(rawSource))) {
+      return sendError(res, 400, 'request_malformed', 'source 必须是 server、client 或 desktop');
+    }
+    const source: ServerLogSource = rawSource ?? 'server';
+    const rawLevel = single('level');
+    if (rawLevel === null || (rawLevel !== undefined && !isServerLogLevel(rawLevel))) {
       return sendError(res, 400, 'request_malformed', 'level 必须是 debug、info、warn 或 error');
     }
-    const runId = typeof req.query.runId === 'string' && req.query.runId ? req.query.runId.slice(0, 200) : undefined;
-    const id = typeof req.query.id === 'string' && req.query.id ? req.query.id.slice(0, 200) : undefined;
+    const idLike = (name: string, maxLength = 200): string | undefined | null => {
+      const value = single(name);
+      if (value === undefined || value === null) return value;
+      if (value.length > maxLength || /[\u0000-\u001f\u007f]/.test(value)) return null;
+      return value;
+    };
+    const runId = idLike('runId');
+    const id = idLike('id');
+    const sessionId = idLike('sessionId');
+    const connectionId = idLike('connectionId');
+    const deviceId = idLike('deviceId');
+    const clientId = idLike('clientId', 64);
+    if (clientId && !/^[A-Za-z0-9_-]{1,64}$/.test(clientId)) {
+      return sendError(res, 400, 'request_malformed', 'clientId 格式非法');
+    }
+    const msg = single('msg');
+    if (msg === null || (msg !== undefined && !/^[a-z][a-z0-9_]{0,63}$/.test(msg))) {
+      return sendError(res, 400, 'request_malformed', 'msg 必须是 snake_case 事件名');
+    }
+    const isoTime = (name: string): string | undefined | null => {
+      const value = single(name);
+      if (value === undefined || value === null) return value;
+      if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(value)) return null;
+      return Number.isNaN(Date.parse(value)) ? null : value;
+    };
+    const since = isoTime('since');
+    const until = isoTime('until');
+    if (
+      runId === null ||
+      id === null ||
+      sessionId === null ||
+      connectionId === null ||
+      deviceId === null ||
+      clientId === null ||
+      since === null ||
+      until === null
+    ) {
+      return sendError(res, 400, 'request_malformed', '日志查询参数格式非法');
+    }
     const limit = normalizeLogLimit(req.query.limit);
-    const entries = readLogs({ file: SERVER_LOG_FILE, limit, runId, id, level: rawLevel });
-    const payload: ServerLogsResponse = { entries, limit };
+    const entries = readLogs({
+      source,
+      limit,
+      runId,
+      id,
+      sessionId,
+      connectionId,
+      clientId,
+      deviceId,
+      msg,
+      since,
+      until,
+      level: rawLevel,
+    });
+    const payload: ServerLogsResponse = { entries, limit, source };
     res.json(payload);
+  });
+
+  /**
+   * Renderer events (uncaught errors, console warnings/errors, socket
+   * lifecycle). Validated against the fixed event table, filtered by the
+   * `client` module level, rate-limited per device, and stored in
+   * `client.jsonl`. A malformed envelope is a 400; individual bad events are
+   * dropped and counted.
+   */
+  router.post('/diagnostics/client-log', (req, res) => {
+    const identity = identityOf(req);
+    const deviceId = identity?.deviceId ?? 'legacy';
+    const parsed = validateClientLogRequest(req.body);
+    if (!parsed.ok) {
+      const rawClient =
+        req.body && typeof req.body === 'object' && !Array.isArray(req.body)
+          ? (req.body as Record<string, unknown>).client
+          : undefined;
+      const clientId =
+        rawClient && typeof rawClient === 'object' && !Array.isArray(rawClient)
+          ? (rawClient as Record<string, unknown>).clientId
+          : undefined;
+      auditClientLog(deviceId, typeof clientId === 'string' ? clientId.slice(0, 64) : undefined, 'malformed');
+      return sendError(res, 400, 'request_malformed', parsed.error);
+    }
+    const { client, events } = parsed.request;
+    const floor = logLevelController.effective('client');
+    const floorRank = LOG_LEVELS.indexOf(floor);
+    let accepted = 0;
+    let dropped = 0;
+    let rateLimited = 0;
+    for (const raw of events) {
+      const event = validateClientLogEvent(raw);
+      if (!event) {
+        dropped += 1;
+        continue;
+      }
+      if (LOG_LEVELS.indexOf(event.level) < floorRank) {
+        dropped += 1;
+        continue;
+      }
+      if (!clientLogLimiter.consume(deviceId)) {
+        dropped += 1;
+        rateLimited += 1;
+        continue;
+      }
+      clientLogWriter.write(deviceId, client, event);
+      accepted += 1;
+    }
+    if (rateLimited > 0) auditClientLog(deviceId, client.clientId, 'rate_limited', { dropped: rateLimited });
+    const payload: ClientLogResponse = { accepted, dropped };
+    res.status(202).json(payload);
   });
 
   router.get('/diagnostics/status', (req, res) => {

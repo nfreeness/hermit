@@ -325,6 +325,7 @@ import { resolvePermissionMode } from './utils/permissionModes';
 import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } from './utils/composerTyping';
 import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
 import { isOpenQuestion } from './utils/questions';
+import { logClientEvent, setClientSessionId } from './diagnostics/clientLog';
 import { useSocket } from './ws';
 import {
   ArrowDownIcon,
@@ -2606,6 +2607,9 @@ export default function App() {
 
   activeSessionRef.current = activeSessionId;
   activeProjectRef.current = activeProjectPath;
+  useEffect(() => {
+    setClientSessionId(activeSessionId);
+  }, [activeSessionId]);
   const runsRef = useRef(runsState);
   runsRef.current = runsState;
   const inputRef = useRef(initialDraft.current.text);
@@ -5757,7 +5761,7 @@ export default function App() {
           const cleared = clearResync(message.resyncId);
           if (message.type !== 'run_resync_error') {
             sendRef.current({ type: 'run_resync_cancel', resyncId: message.resyncId });
-            console.warn('[ws] run resync rejected', result.code);
+            logClientEvent('warn', 'ws_resync_rejected', { code: result.code });
           }
           const release = cleared ?? runId ?? undefined;
           if (release) {

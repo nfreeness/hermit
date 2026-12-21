@@ -54,15 +54,26 @@ const log = path.join(home, 'logs', 'desktop.log');
 fs.mkdirSync(path.dirname(log), { recursive: true });
 const now = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
+function logLine(at, msg, data = {}, windowId = 1, level = 'info') {
+  return JSON.stringify({
+    ts: iso(at),
+    level,
+    msg,
+    bindings: { module: 'desktop', ...(windowId === null ? {} : { windowId }) },
+    ...(Object.keys(data).length > 0 ? { data } : {}),
+  });
+}
 const startup = [
-  iso(now - 5000) + ' window-created window=1 sinceStartMs=50 loadPlan="skeleton" show=true',
-  iso(now - 4950) + ' skeleton-loaded window=1 sinceStartMs=100',
-  iso(now - 4900) + ' window-ready-to-show window=1 sinceStartMs=150 skeleton=true',
-  iso(now - 4500) + ' server-ready window=1 sinceStartMs=550',
-  iso(now - 4400) + ' window-loaded window=1 sinceStartMs=650 deferred=true loaded=true shown=false reason="server-ready" serverReadyMs=550',
+  logLine(now - 5000, 'desktop_started', { pid: 1 }, null),
+  logLine(now - 5000, 'desktop_previous_exit', { unclean: false }, null),
+  logLine(now - 5000, 'window_created', { sinceStartMs: 50, loadPlan: 'skeleton', show: true }),
+  logLine(now - 4950, 'skeleton_loaded', { sinceStartMs: 100 }),
+  logLine(now - 4900, 'window_ready_to_show', { sinceStartMs: 150, skeleton: true }),
+  logLine(now - 4500, 'server_ready', { sinceStartMs: 550 }),
+  logLine(now - 4400, 'window_loaded', { sinceStartMs: 650, deferred: true, loaded: true, shown: false, reason: 'server-ready', serverReadyMs: 550 }),
 ];
 function mem(at, working, peak, heap) {
-  return iso(at) + ' renderer-memory window=1 pid=4242 workingSetMb=' + working + ' peakWorkingSetMb=' + peak + ' heapMb=' + heap + ' periodic=true';
+  return logLine(at, 'renderer_memory', { pid: 4242, workingSetMb: working, peakWorkingSetMb: peak, heapMb: heap, periodic: true });
 }
 fs.writeFileSync(log, startup.join('\\n') + '\\n' + mem(now, 300, 320, 200) + '\\n');
 fs.writeFileSync(path.join(home, 'fake.pid'), String(process.pid));
@@ -120,18 +131,28 @@ const log = path.join(home, 'logs', 'desktop.log');
 fs.mkdirSync(path.dirname(log), { recursive: true });
 const now = Date.now();
 const iso = (ms) => new Date(ms).toISOString();
+function logLine(at, msg, data = {}, windowId = 1, level = 'info') {
+  return JSON.stringify({
+    ts: iso(at),
+    level,
+    msg,
+    bindings: { module: 'desktop', ...(windowId === null ? {} : { windowId }) },
+    ...(Object.keys(data).length > 0 ? { data } : {}),
+  });
+}
 const bad = process.env.FAKE_DESKTOP_BAD === '1';
 const memory = bad
-  ? 'pid=4242 workingSetMb=4096 peakWorkingSetMb=5000 heapMb=4096 periodic=true'
-  : 'pid=4242 workingSetMb=300 peakWorkingSetMb=320 heapMb=200 periodic=true';
+  ? { pid: 4242, workingSetMb: 4096, peakWorkingSetMb: 5000, heapMb: 4096, periodic: true }
+  : { pid: 4242, workingSetMb: 300, peakWorkingSetMb: 320, heapMb: 200, periodic: true };
 const lines = [
-  iso(now - 61000) + ' renderer-memory window=1 ' + memory,
-  iso(now - 5000) + ' window-created window=1 sinceStartMs=50 loadPlan="skeleton" show=true',
-  iso(now - 4950) + ' skeleton-loaded window=1 sinceStartMs=100',
-  iso(now - 4900) + ' window-ready-to-show window=1 sinceStartMs=150 skeleton=true',
-  iso(now - 4500) + ' server-ready window=1 sinceStartMs=550',
-  iso(now - 4400) + ' window-loaded window=1 sinceStartMs=650 deferred=true loaded=true shown=false reason="server-ready" serverReadyMs=550',
-  iso(now) + ' renderer-memory window=1 ' + memory,
+  logLine(now - 61000, 'renderer_memory', memory),
+  logLine(now - 5000, 'desktop_started', { pid: 1 }, null),
+  logLine(now - 5000, 'window_created', { sinceStartMs: 50, loadPlan: 'skeleton', show: true }),
+  logLine(now - 4950, 'skeleton_loaded', { sinceStartMs: 100 }),
+  logLine(now - 4900, 'window_ready_to_show', { sinceStartMs: 150, skeleton: true }),
+  logLine(now - 4500, 'server_ready', { sinceStartMs: 550 }),
+  logLine(now - 4400, 'window_loaded', { sinceStartMs: 650, deferred: true, loaded: true, shown: false, reason: 'server-ready', serverReadyMs: 550 }),
+  logLine(now, 'renderer_memory', memory),
 ];
 fs.writeFileSync(log, lines.join('\\n') + '\\n');
 process.on('SIGTERM', () => process.exit(0));
@@ -193,7 +214,8 @@ test('launches the shell, archives desktop.log and runs both gates', () => {
     assert.ok(report.elapsedMs >= 200);
     assert.ok(fs.existsSync(report.archivedLog), 'desktop.log archived next to the report');
     const log = fs.readFileSync(report.archivedLog, 'utf8');
-    assert.match(log, /renderer-memory window=1 pid=4242/);
+    assert.match(log, /"msg":"renderer_memory"/);
+    assert.match(log, /"windowId":1/);
     assert.equal(report.memory.report.summary['desktop.rendererPeriodicSamples'].max, 2);
     assert.equal(report.startup.report.summary['desktopStartup.hiddenEarlyLoads'].max, 0);
   } finally {
@@ -267,7 +289,7 @@ test('soak hard renderer event appends stop immediately with a partial report', 
   try {
     const fake = writeProgrammableElectron(
       dir,
-      'append(iso(now + 1000) + \' renderer-gone window=1 reason="crashed"\\n\');',
+      "append(logLine(now + 1000, 'renderer_gone', { reason: 'crashed' }, 1, 'error') + '\\n');",
     );
     const out = path.join(dir, 'run.json');
     const result = run([
@@ -288,7 +310,7 @@ test('soak hard renderer event appends stop immediately with a partial report', 
     assert.equal(report.stoppedEarly, true);
     assert.equal(report.partial, true);
     assert.equal(report.stop.kind, 'hard');
-    assert.equal(report.stop.reason, 'renderer-gone');
+    assert.equal(report.stop.reason, 'renderer_gone');
     assert.equal(report.stop.metric, 'desktopRendererEvents');
     assert.ok(
       report.failures.some((item: { metric: string }) => item.metric === 'desktopEarlyStop'),
@@ -475,12 +497,12 @@ test('soak transient spike does not trigger drift early stop', () => {
   }
 });
 
-test('soak final log gate still scans renderer events left as a partial trailing line', () => {
+test('soak final log gate still scans a complete JSONL renderer event without a trailing newline', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-final-scan-'));
   try {
     const fake = writeProgrammableElectron(
       dir,
-      'append(iso(now + 1000) + \' renderer-gone window=1 reason="crashed"\');',
+      "append(logLine(now + 1000, 'renderer_gone', { reason: 'crashed' }, 1, 'error'));",
     );
     const out = path.join(dir, 'run.json');
     const result = run([
@@ -632,6 +654,26 @@ fs.writeFileSync(path.join(process.env.FAKE_PID_DIR, 'server.pid'), String(serve
   } finally {
     forceKill(serverPid);
     forceKill(electronPid);
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('the isolated runner pins HERMIT_LOG_LEVEL=info even when the host is quieter', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-desktop-run-level-'));
+  try {
+    const fake = writeProgrammableElectron(
+      dir,
+      "fs.writeFileSync(path.join(home, 'env-level.txt'), String(process.env.HERMIT_LOG_LEVEL));",
+    );
+    const home = path.join(dir, 'home');
+    const out = path.join(dir, 'run.json');
+    const result = run(
+      ['--mode', 'nightly', '--electron-bin', fake, '--home', home, '--duration-ms', '200', '--out', out],
+      { HERMIT_LOG_LEVEL: 'warn' },
+    );
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(path.join(home, 'env-level.txt'), 'utf8'), 'info');
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

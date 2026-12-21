@@ -188,7 +188,17 @@ function logText(file, maxChars = 4000) {
 function logReady(logFile) {
   try {
     const text = readFileSync(logFile, 'utf8');
-    return / server-ready window=/.test(text) && / window-loaded window=/.test(text);
+    let serverReady = false;
+    let windowLoaded = false;
+    for (const line of text.split(/\r?\n/)) {
+      if (!line.trim()) continue;
+      const entry = parseDesktopLogLine(line);
+      if (!entry) continue;
+      if (entry.msg === 'server_ready') serverReady = true;
+      else if (entry.msg === 'window_loaded') windowLoaded = true;
+      if (serverReady && windowLoaded) return true;
+    }
+    return false;
   } catch {
     return false;
   }
@@ -325,6 +335,9 @@ async function main() {
       HERMIT_DESKTOP_USER_DATA: userData,
       HERMIT_DESKTOP_APP_NAME: 'Hermit Soak',
       HERMIT_DESKTOP_STAGE_DIR: path.join(desktopDir, 'stage', 'server'),
+      // Gate milestones must not disappear when the host runs at a higher
+      // level; the isolated run pins the shell to info.
+      HERMIT_LOG_LEVEL: 'info',
       // Periodic renderer-memory lines so the soak/nightly gate has a series.
       HERMIT_MEMORY_SOAK: '1',
       HERMIT_MEMORY_SAMPLE_INTERVAL_MS: String(sampleIntervalMs),
@@ -380,7 +393,7 @@ async function main() {
     if (!ready && !stop) {
       fail(
         'desktopReady',
-        `${readyTimeoutMs}ms 内未在 desktop.log 看到 server-ready 与 window-loaded；日志尾部：\n${logText(stderrFile, 1500)}`,
+        `${readyTimeoutMs}ms 内未在 desktop.log 看到 server_ready 与 window_loaded；日志尾部：\n${logText(stderrFile, 1500)}`,
       );
       return report;
     }
@@ -434,18 +447,19 @@ async function main() {
           const lines = tail.read(logFile);
           const newSamples = [];
           for (const line of lines) {
-            if (/\brenderer-(gone|unresponsive)\b/.test(line)) {
+            const entry = parseDesktopLogLine(line);
+            if (!entry) continue;
+            if (entry.msg === 'renderer_gone' || entry.msg === 'renderer_unresponsive') {
               stop = {
                 kind: 'hard',
-                reason: line.includes('renderer-gone') ? 'renderer-gone' : 'renderer-unresponsive',
+                reason: entry.msg,
                 detail: line.trim(),
                 metric: 'desktopRendererEvents',
                 atMs: Date.now(),
               };
               break;
             }
-            const entry = parseDesktopLogLine(line);
-            if (!entry || entry.event !== RENDERER_MEMORY_EVENT) continue;
+            if (entry.msg !== RENDERER_MEMORY_EVENT) continue;
             const sample = memorySampleFromEntry(entry);
             if (!sample) continue;
             if (sample.periodic !== true) {
@@ -580,7 +594,10 @@ async function main() {
   }
   if (mode === 'soak' && !report.stoppedEarly) {
     const fullLog = readFileSync(logFileForGate, 'utf8');
-    const eventLine = fullLog.split(/\r?\n/).find((line) => /\brenderer-(gone|unresponsive)\b/.test(line));
+    const eventLine = fullLog.split(/\r?\n/).find((line) => {
+      const entry = parseDesktopLogLine(line);
+      return entry?.msg === 'renderer_gone' || entry?.msg === 'renderer_unresponsive';
+    });
     if (eventLine) {
       fail('desktopRendererEvents', `日志出现渲染器异常事件：${eventLine.trim()}`);
     }

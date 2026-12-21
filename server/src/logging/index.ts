@@ -21,7 +21,7 @@ import { SERVER_LOG_FILE } from '../config.js';
 const RUNNING_TESTS = process.env.NODE_TEST_CONTEXT !== undefined;
 
 /** Random per-process id so two instances' lines cannot be confused. */
-const BOOT_ID = randomBytes(6).toString('hex');
+export const BOOT_ID = randomBytes(6).toString('hex');
 
 const rootLogger = new Logger(
   {
@@ -85,9 +85,5 @@ export function logServerStopped(reason: string, uptimeMs: number): void {
 }
 
 export { Logger } from './logger.js';
-export {
-  isServerLogLevel,
-  normalizeLogLimit,
-  readLogs,
-} from './read.js';
-export { SERVER_LOG_FILE } from '../config.js';
+export { isServerLogLevel, isServerLogSource, normalizeLogLimit, readLogs } from './read.js';
+export { CLIENT_LOG_FILE, DESKTOP_LOG_FILE, SERVER_LOG_FILE } from '../config.js';

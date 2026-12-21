@@ -1,8 +1,8 @@
 /**
  * Desktop renderer-memory gate.
  *
- * The desktop shell samples each renderer once a minute and writes a
- * `renderer-memory` line to `logs/desktop.log` only when the working set is in
+ * The desktop shell samples each renderer once a minute and writes a JSONL
+ * `renderer_memory` line to `logs/desktop.log` only when the working set is in
  * the trouble zone (>= 1.5 GiB), at most once per 10-minute cooldown. This
  * script turns that existing log into a budget-checked report so a long soak or
  * a nightly desktop run fails loudly instead of hiding a growing renderer.
@@ -20,7 +20,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export const RENDERER_MEMORY_EVENT = 'renderer-memory';
+export const RENDERER_MEMORY_EVENT = 'renderer_memory';
 /** Mirrors desktop/electron/crashRecovery.ts; duplicated to keep this script standalone. */
 export const MEMORY_LOG_THRESHOLD_KB = 1_572_864;
 export const MEMORY_LOG_COOLDOWN_MS = 10 * 60_000;
@@ -36,88 +36,63 @@ export function finiteNonNegative(value) {
   return null;
 }
 
-/** Parse `key=value` pairs; JSON values may contain spaces. */
-export function parseLogFields(rest) {
-  const fields = {};
-  let index = 0;
-  while (index < rest.length) {
-    while (index < rest.length && /\s/.test(rest[index])) index += 1;
-    if (index >= rest.length) break;
-    const keyMatch = /^([A-Za-z0-9_.-]+)=/.exec(rest.slice(index));
-    if (!keyMatch) return null;
-    const key = keyMatch[1];
-    index += keyMatch[0].length;
-    let raw;
-    if (rest[index] === '"') {
-      const start = index;
-      index += 1;
-      let escaped = false;
-      while (index < rest.length) {
-        const ch = rest[index];
-        if (escaped) {
-          escaped = false;
-          index += 1;
-          continue;
-        }
-        if (ch === '\\') {
-          escaped = true;
-          index += 1;
-          continue;
-        }
-        if (ch === '"') {
-          index += 1;
-          break;
-        }
-        index += 1;
-      }
-      const token = rest.slice(start, index);
-      try {
-        raw = JSON.parse(token);
-      } catch {
-        raw = token.slice(1, -1);
-      }
-    } else {
-      const start = index;
-      while (index < rest.length && !/\s/.test(rest[index])) index += 1;
-      raw = rest.slice(start, index);
-    }
-    fields[key] = raw;
-  }
-  return fields;
+const LOG_LEVELS = new Set(['debug', 'info', 'warn', 'error']);
+
+function isPlainObject(value) {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
 /**
- * Parse one `desktop.log` line:
- *   <ISO time> <event> window=<id> key=<value> ...
- * Returns null for a malformed line.
+ * Parse one `desktop.log` JSONL line:
+ *   {"ts":"...","level":"info","msg":"server_ready","bindings":{"module":"desktop","windowId":1},"data":{...}}
+ * Returns null for a malformed line. A valid lifecycle line without a
+ * `windowId` parses with `window: null`; callers ignore events they do not
+ * gate on instead of counting them as malformed.
  */
 export function parseDesktopLogLine(line) {
   const trimmed = String(line).trim();
   if (!trimmed) return null;
-  const match = /^(\d{4}-\d{2}-\d{2}T\S+)\s+(\S+)\s+window=(\d+)(?:\s+(.*))?$/.exec(trimmed);
-  if (!match) return null;
-  const at = match[1];
-  const atMs = Date.parse(at);
-  if (!Number.isFinite(atMs)) return null;
-  const fields = parseLogFields(match[4] ?? '');
-  if (!fields) return null;
-  return { at, atMs, event: match[2], window: Number(match[3]), fields };
-}
-
-/** Convert one parsed `renderer-memory` log entry into a valid sample, or null. */
-export function memorySampleFromEntry(entry) {
-  if (!entry || entry.event !== RENDERER_MEMORY_EVENT) return null;
-  const workingSetMb = finiteNonNegative(entry.fields.workingSetMb);
-  const peakWorkingSetMb = finiteNonNegative(entry.fields.peakWorkingSetMb);
-  const heapMb = entry.fields.heapMb === undefined ? undefined : finiteNonNegative(entry.fields.heapMb);
-  if (workingSetMb === null || peakWorkingSetMb === null || (entry.fields.heapMb !== undefined && heapMb === null)) {
+  let raw;
+  try {
+    raw = JSON.parse(trimmed);
+  } catch {
     return null;
   }
-  const pid = finiteNonNegative(entry.fields.pid);
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.ts !== 'string') return null;
+  const atMs = Date.parse(raw.ts);
+  if (!Number.isFinite(atMs)) return null;
+  if (typeof raw.level !== 'string' || !LOG_LEVELS.has(raw.level)) return null;
+  if (typeof raw.msg !== 'string' || raw.msg === '') return null;
+  if (raw.bindings !== undefined && !isPlainObject(raw.bindings)) return null;
+  if (raw.data !== undefined && !isPlainObject(raw.data)) return null;
+  const bindings = raw.bindings ?? {};
+  const data = raw.data ?? {};
+  let window = null;
+  if (bindings.windowId !== undefined && bindings.windowId !== null) {
+    if (typeof bindings.windowId !== 'number' || !Number.isInteger(bindings.windowId) || bindings.windowId < 0) {
+      return null;
+    }
+    window = bindings.windowId;
+  }
+  return { at: raw.ts, atMs, level: raw.level, msg: raw.msg, window, bindings, data };
+}
+
+/** Convert one parsed `renderer_memory` log entry into a valid sample, or null. */
+export function memorySampleFromEntry(entry) {
+  if (!entry || entry.msg !== RENDERER_MEMORY_EVENT || typeof entry.window !== 'number') return null;
+  const fields = entry.data;
+  const workingSetMb = finiteNonNegative(fields.workingSetMb);
+  const peakWorkingSetMb = finiteNonNegative(fields.peakWorkingSetMb);
+  const heapMb = fields.heapMb === undefined ? undefined : finiteNonNegative(fields.heapMb);
+  if (workingSetMb === null || peakWorkingSetMb === null || (fields.heapMb !== undefined && heapMb === null)) {
+    return null;
+  }
+  const pid = finiteNonNegative(fields.pid);
   // `periodic=true` marks a soak sample written on every sample interval
   // (`HERMIT_MEMORY_SOAK=1`); it feeds the series/drift stats but is not a
   // trouble-zone line, so it does not count toward the cooldown.
-  const periodic = entry.fields.periodic === 'true' || entry.fields.periodic === true;
+  const periodic = fields.periodic === true || fields.periodic === 'true';
   return {
     at: entry.at,
     atMs: entry.atMs,
@@ -144,7 +119,7 @@ export function parseDesktopLog(text) {
       malformedLines += 1;
       continue;
     }
-    if (entry.event !== RENDERER_MEMORY_EVENT) continue;
+    if (entry.msg !== RENDERER_MEMORY_EVENT) continue;
     const sample = memorySampleFromEntry(entry);
     if (!sample) {
       invalidMemoryLines += 1;
@@ -428,7 +403,7 @@ async function main() {
   if (!existsSync(logFile)) {
     actionableFailure(
       report,
-      `desktop.log 不存在：${logFile}。请先运行桌面壳产生日志，或用 --log 指定包含 renderer-memory 行的日志文件。`,
+      `desktop.log 不存在：${logFile}。请先运行桌面壳产生日志，或用 --log 指定包含 renderer_memory 行的日志文件。`,
       'desktopLogPresent',
     );
   } else {
@@ -436,7 +411,7 @@ async function main() {
     if (parsed.memory.length === 0) {
       actionableFailure(
         report,
-        `desktop.log 中没有有效的 renderer-memory 行（总行数 ${parsed.totalLines}，损坏行 ${parsed.malformedLines}，字段无效 ${parsed.invalidMemoryLines}）。` +
+        `desktop.log 中没有有效的 renderer_memory 行（总行数 ${parsed.totalLines}，损坏行 ${parsed.malformedLines}，字段无效 ${parsed.invalidMemoryLines}）。` +
           '桌面壳只在工作集达到 1.5 GiB 时写该行；请提供包含样本的日志，或确认采样链路是否正常。',
         'desktopRendererMemorySamples',
       );

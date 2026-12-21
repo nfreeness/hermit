@@ -104,6 +104,10 @@ const TOKEN_FILE = path.join(STATE_DIR, 'token');
 export const LOGS_DIR = path.join(STATE_DIR, 'logs');
 /** Structured server log (JSON lines); see `logging/`. */
 export const SERVER_LOG_FILE = path.join(LOGS_DIR, 'server.jsonl');
+/** Client-reported events accepted from the web renderer (JSON lines). */
+export const CLIENT_LOG_FILE = path.join(LOGS_DIR, 'client.jsonl');
+/** Desktop shell events (JSON lines, written by the shell process). */
+export const DESKTOP_LOG_FILE = path.join(LOGS_DIR, 'desktop.log');
 /** Persistent log-level baseline read at startup; edit by hand and restart. */
 export const LOG_CONFIG_FILE = path.join(LOGS_DIR, 'config.json');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');

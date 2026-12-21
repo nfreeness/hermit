@@ -10,12 +10,34 @@ import { checkPerfBudgets } from '../../scripts/perf-budget.mjs';
 
 const script = fileURLToPath(new URL('../../scripts/perf-desktop-startup.mjs', import.meta.url));
 
+function logLine(
+  at: string,
+  msg: string,
+  data: Record<string, unknown> = {},
+  windowId: number | null = 1,
+  level = 'info',
+): string {
+  return JSON.stringify({
+    ts: at,
+    level,
+    msg,
+    bindings: { module: 'desktop', ...(windowId === null ? {} : { windowId }) },
+    ...(Object.keys(data).length > 0 ? { data } : {}),
+  });
+}
+
 const startupLog = [
-  '2026-12-16T00:00:00.000Z window-created window=1 sinceStartMs=50 loadPlan="skeleton" show=true',
-  '2026-12-16T00:00:00.070Z skeleton-loaded window=1 sinceStartMs=120',
-  '2026-12-16T00:00:00.080Z window-ready-to-show window=1 sinceStartMs=130 skeleton=true',
-  '2026-12-16T00:00:00.750Z server-ready window=1 sinceStartMs=800',
-  '2026-12-16T00:00:01.150Z window-loaded window=1 sinceStartMs=1200 deferred=true loaded=true serverReadyMs=800',
+  logLine('2026-12-16T00:00:00.000Z', 'desktop_started', { pid: 42 }, null),
+  logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 50, loadPlan: 'skeleton', show: true }),
+  logLine('2026-12-16T00:00:00.070Z', 'skeleton_loaded', { sinceStartMs: 120 }),
+  logLine('2026-12-16T00:00:00.080Z', 'window_ready_to_show', { sinceStartMs: 130, skeleton: true }),
+  logLine('2026-12-16T00:00:00.750Z', 'server_ready', { sinceStartMs: 800 }),
+  logLine('2026-12-16T00:00:01.150Z', 'window_loaded', {
+    sinceStartMs: 1200,
+    deferred: true,
+    loaded: true,
+    serverReadyMs: 800,
+  }),
 ].join('\n');
 
 test('parses startup milestones and reports skeleton/server/loaded timings', () => {
@@ -35,12 +57,19 @@ test('parses startup milestones and reports skeleton/server/loaded timings', () 
 test('a hidden login-item window records the defer plan and later deferred load', () => {
   const parsed = parseStartupEvents(
     [
-      '2026-12-16T00:00:00.000Z window-created window=2 sinceStartMs=40 loadPlan="defer" show=false',
-      '2026-12-16T00:00:02.000Z server-ready window=2 sinceStartMs=900',
-      '2026-12-16T00:00:05.000Z window-loaded window=2 sinceStartMs=3000 deferred=true loaded=true shown=true reason="show" serverReadyMs=900',
+      logLine('2026-12-16T00:00:00.000Z', 'desktop_previous_exit', { unclean: false }, null),
+      logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 40, loadPlan: 'defer', show: false }, 2),
+      logLine('2026-12-16T00:00:02.000Z', 'server_ready', { sinceStartMs: 900 }, 2),
+      logLine(
+        '2026-12-16T00:00:05.000Z',
+        'window_loaded',
+        { sinceStartMs: 3000, deferred: true, loaded: true, shown: true, reason: 'show', serverReadyMs: 900 },
+        2,
+      ),
     ].join('\n'),
   );
   const report = buildDesktopStartupReport({ logFile: 'fixture.log', parsed });
+  assert.equal(parsed.malformedLines, 0);
   assert.equal(report.summary['desktopStartup.hiddenDeferredWindows'].max, 1);
   assert.equal(report.summary['desktopStartup.hiddenEarlyLoads'].max, 0);
   assert.equal(report.summary['desktopStartup.windowLoadedMs'].max, 3000);
@@ -50,10 +79,15 @@ test('a hidden login-item window records the defer plan and later deferred load'
 test('a hidden window loaded before its first show is flagged as an early load', () => {
   const parsed = parseStartupEvents(
     [
-      '2026-12-16T00:00:00.000Z window-created window=2 sinceStartMs=40 loadPlan="defer" show=false',
-      '2026-12-16T00:00:02.000Z server-ready window=2 sinceStartMs=900',
+      logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 40, loadPlan: 'defer', show: false }, 2),
+      logLine('2026-12-16T00:00:02.000Z', 'server_ready', { sinceStartMs: 900 }, 2),
       // The old bug: server-ready loaded the full app with shown=false.
-      '2026-12-16T00:00:02.500Z window-loaded window=2 sinceStartMs=950 deferred=true loaded=true shown=false reason="server-ready" serverReadyMs=900',
+      logLine(
+        '2026-12-16T00:00:02.500Z',
+        'window_loaded',
+        { sinceStartMs: 950, deferred: true, loaded: true, shown: false, reason: 'server-ready', serverReadyMs: 900 },
+        2,
+      ),
     ].join('\n'),
   );
   const report = buildDesktopStartupReport({ logFile: 'fixture.log', parsed });
@@ -61,14 +95,16 @@ test('a hidden window loaded before its first show is flagged as an early load',
   assert.deepEqual(report.hiddenEarlyLoads, [{ window: 2, loadPlan: 'defer', windowLoadedMs: 950 }]);
 });
 
-test('malformed or field-invalid startup lines are counted', () => {
+test('malformed or field-invalid startup lines are counted; valid lifecycle lines are ignored', () => {
   const parsed = parseStartupEvents(
     [
       'not a log line',
-      '2026-12-16T00:00:00.000Z skeleton-loaded window=1 sinceStartMs=abc',
-      '2026-12-16T00:00:00.000Z skeleton-loaded window=9 sinceStartMs=10',
-      '2026-12-16T00:00:00.000Z window-created window=1 sinceStartMs=10 loadPlan="skeleton" show=true',
-      '2026-12-16T00:00:00.020Z skeleton-loaded window=1 sinceStartMs=30',
+      logLine('2026-12-16T00:00:00.000Z', 'desktop_stopped', { reason: 'quit' }, null),
+      logLine('2026-12-16T00:00:00.000Z', 'desktop_previous_exit', { unclean: true }, null),
+      logLine('2026-12-16T00:00:00.000Z', 'skeleton_loaded', { sinceStartMs: 'abc' }),
+      logLine('2026-12-16T00:00:00.000Z', 'skeleton_loaded', { sinceStartMs: 10 }, 9),
+      logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 10, loadPlan: 'skeleton', show: true }),
+      logLine('2026-12-16T00:00:00.020Z', 'skeleton_loaded', { sinceStartMs: 30 }),
     ].join('\n'),
   );
   assert.equal(parsed.malformedLines, 1);
@@ -79,9 +115,9 @@ test('malformed or field-invalid startup lines are counted', () => {
 test('startup budget rejects a slow skeleton or real load with the exact metric', () => {
   const parsed = parseStartupEvents(
     [
-      '2026-12-16T00:00:00.000Z window-created window=1 sinceStartMs=50 loadPlan="skeleton" show=true',
-      '2026-12-16T00:00:04.000Z skeleton-loaded window=1 sinceStartMs=4000',
-      '2026-12-16T00:00:40.000Z window-loaded window=1 sinceStartMs=40000 deferred=true loaded=true',
+      logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 50, loadPlan: 'skeleton', show: true }),
+      logLine('2026-12-16T00:00:04.000Z', 'skeleton_loaded', { sinceStartMs: 4000 }),
+      logLine('2026-12-16T00:00:40.000Z', 'window_loaded', { sinceStartMs: 40000, deferred: true, loaded: true }),
     ].join('\n'),
   );
   const report = buildDesktopStartupReport({ logFile: 'fixture.log', parsed });
@@ -110,7 +146,7 @@ test('CLI fails on missing/empty log and passes on a valid startup log', () => {
     );
 
     const emptyLog = path.join(dir, 'empty.log');
-    fs.writeFileSync(emptyLog, '2026-12-16T00:00:00.000Z renderer-gone window=1 reason="crashed"\n');
+    fs.writeFileSync(emptyLog, `${logLine('2026-12-16T00:00:00.000Z', 'renderer_gone', { reason: 'crashed' })}\n`);
     const empty = spawnSync(
       process.execPath,
       [script, '--check', '--mode', 'ci', '--log', emptyLog, '--out', path.join(dir, 'e.json')],
@@ -137,9 +173,16 @@ test('CLI fails on missing/empty log and passes on a valid startup log', () => {
     fs.writeFileSync(
       earlyLog,
       [
-        '2026-12-16T00:00:00.000Z window-created window=1 sinceStartMs=50 loadPlan="defer" show=false',
-        '2026-12-16T00:00:00.750Z server-ready window=1 sinceStartMs=800',
-        '2026-12-16T00:00:00.900Z window-loaded window=1 sinceStartMs=950 deferred=true loaded=true shown=false reason="server-ready" serverReadyMs=800',
+        logLine('2026-12-16T00:00:00.000Z', 'window_created', { sinceStartMs: 50, loadPlan: 'defer', show: false }),
+        logLine('2026-12-16T00:00:00.750Z', 'server_ready', { sinceStartMs: 800 }),
+        logLine('2026-12-16T00:00:00.900Z', 'window_loaded', {
+          sinceStartMs: 950,
+          deferred: true,
+          loaded: true,
+          shown: false,
+          reason: 'server-ready',
+          serverReadyMs: 800,
+        }),
       ].join('\n'),
     );
     const earlyOut = path.join(dir, 'early.json');

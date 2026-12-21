@@ -7,6 +7,7 @@ import {
   isFrameChunkMessage,
 } from '@hermit/protocol';
 import { clientDescriptor, createWsTicket, getToken, refreshDesktopToken, setToken, UnauthorizedError } from './api';
+import { clientErrorData, logClientEvent, setClientConnectionId } from './diagnostics/clientLog';
 import { isMobileApp, openMobileConnect } from './mobile';
 import { TicketGate } from './wsTicket';
 
@@ -158,6 +159,9 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         ticketGate.settle(generation);
         if (!current) return;
         if (disposed || revoked) return;
+        logClientEvent('warn', 'ws_ticket_failed', {
+          kind: error instanceof UnauthorizedError ? 'unauthorized' : 'network',
+        });
         if (error instanceof UnauthorizedError) {
           // The key is the problem; a ticket request cannot fix it.
           revoked = true;
@@ -198,11 +202,18 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       }
       socketRef.current = socket;
       lastSeenRef.current = Date.now();
+      let socketOpened = false;
+      let openLogged = false;
+      let pendingOpen: { openedOnce: boolean; attempt: number } | null = null;
 
       socket.onopen = () => {
         if (disposed || socketRef.current !== socket) return;
+        socketOpened = true;
+        const wasOpened = openedOnce;
+        const openAttempt = retry;
         retry = 0;
         openedOnce = true;
+        pendingOpen = { openedOnce: wasOpened, attempt: openAttempt };
         lastSeenRef.current = Date.now();
         setStatus('open');
         reportPageVisibility(socket);
@@ -234,6 +245,15 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         // A socket that reconnect() already replaced is stale: its close says
         // nothing about the token the new one is using.
         if (!current) return;
+        logClientEvent('info', 'ws_closed', {
+          code: event.code,
+          wasClean: event.wasClean,
+          opened: socketOpened,
+          retryAttempt: retry,
+          reason: event.reason,
+        });
+        chatConnectionId = null;
+        setClientConnectionId('chat', null);
         if (event.code === CLOSE_TOKEN_ROTATED) {
           // The desktop shell already owns the replacement key on disk; a
           // browser has to have it pasted in.
@@ -340,11 +360,16 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         if (message.type === 'pong') return;
         if (message.type === 'hello' && typeof message.connectionId === 'string') {
           chatConnectionId = message.connectionId;
+          setClientConnectionId('chat', message.connectionId);
+          if (!openLogged && pendingOpen) {
+            openLogged = true;
+            logClientEvent('info', 'ws_open', pendingOpen);
+          }
         }
         try {
           handlerRef.current(message);
         } catch (error) {
-          console.error('[ws] handler failed', error);
+          logClientEvent('error', 'ws_handler_failed', clientErrorData(error, '[ws] handler failed'));
         }
       };
     };
@@ -366,6 +391,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
       // still backing off on a genuinely unreachable server.
       const delay = Math.min(800 * 2 ** retry, 5_000);
       retry += 1;
+      logClientEvent('debug', 'ws_reconnect', { attempt: retry, delayMs: delay });
       retryTimer = window.setTimeout(() => {
         retryTimer = undefined;
         void connect();

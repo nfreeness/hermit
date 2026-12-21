@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -45,7 +45,7 @@ writeFileSync(
 const { apiRouter } = await import('./api.js');
 const { checkHttpAccess } = await import('./auth.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
-const { SERVER_LOG_FILE } = await import('../logging/index.js');
+const { CLIENT_LOG_FILE, DESKTOP_LOG_FILE, SERVER_LOG_FILE } = await import('../logging/index.js');
 
 const deps = {
   runManager: {},
@@ -98,6 +98,23 @@ appendFileSync(
     entry('2026-01-01T00:00:04.000Z', 'error', 'http_error', 'run-b'),
   ].join(''),
 );
+writeFileSync(
+  CLIENT_LOG_FILE,
+  `${JSON.stringify({
+    ts: '2026-01-01T00:00:05.000Z',
+    level: 'warn',
+    msg: 'console_error',
+    bindings: {
+      module: 'client',
+      bootId: 'boot-1',
+      deviceId: 'dev_abc123',
+      clientId: 'tab-1',
+      sessionId: 'sess-1',
+      connectionId: 'conn-1',
+    },
+    data: { label: 'boom' },
+  })}\n`,
+);
 
 async function get(query: string, authorized = true): Promise<Response> {
   return fetch(`${base}/diagnostics/logs${query}`, {
@@ -113,8 +130,14 @@ test('the endpoint requires the owner token', async () => {
 test('an authorized read returns newest first with the effective limit', async () => {
   const response = await get('?limit=2');
   assert.equal(response.status, 200);
-  const body = (await response.json()) as { entries: { msg: string }[]; limit: number };
+  const body = (await response.json()) as {
+    entries: { msg: string; source?: string }[];
+    limit: number;
+    source: string;
+  };
   assert.equal(body.limit, 2);
+  assert.equal(body.source, 'server');
+  assert.ok(body.entries.every((line) => line.source === 'server'));
   assert.deepEqual(
     body.entries.map((line) => line.msg),
     ['http_error', 'turn_end'],
@@ -173,6 +196,92 @@ test('an unknown level is a coded 4xx, not a silently empty answer', async () =>
   assert.equal(body.code, 'request_malformed');
 });
 
+test('source=client reads client.jsonl and filters on client bindings and time', async () => {
+  const response = await get(
+    '?source=client&clientId=tab-1&sessionId=sess-1&connectionId=conn-1&deviceId=dev_abc123&msg=console_error' +
+      '&since=2026-01-01T00:00:05.000Z&until=2026-01-01T00:00:05.000Z',
+  );
+  assert.equal(response.status, 200);
+  const body = (await response.json()) as {
+    source: string;
+    entries: { msg: string; source: string; bindings: { clientId: string }; data: { label: string } }[];
+  };
+  assert.equal(body.source, 'client');
+  assert.equal(body.entries.length, 1);
+  assert.equal(body.entries[0]?.msg, 'console_error');
+  assert.equal(body.entries[0]?.source, 'client');
+  assert.equal(body.entries[0]?.bindings.clientId, 'tab-1');
+  assert.equal(body.entries[0]?.data.label, 'boom');
+
+  const idRead = await get('?source=client&id=tab-1');
+  const idBody = (await idRead.json()) as { entries: { msg: string }[] };
+  assert.deepEqual(
+    idBody.entries.map((line) => line.msg),
+    ['console_error'],
+  );
+});
+
+test('source=desktop reads JSONL desktop.log, skips legacy lines and flips status availability', async () => {
+  writeFileSync(
+    DESKTOP_LOG_FILE,
+    [
+      '2026-01-01T00:00:00.000Z window-created window=1 sinceStartMs=50',
+      JSON.stringify({
+        ts: '2026-01-01T00:00:01.000Z',
+        level: 'info',
+        msg: 'window_created',
+        bindings: { module: 'desktop', windowId: 1 },
+        data: { sinceStartMs: 50 },
+      }),
+    ].join('\n') + '\n',
+  );
+  try {
+    const status = await jsonRequest('/diagnostics/status');
+    assert.deepEqual(status.body.sources, { server: true, client: true, desktop: true });
+
+    const response = await get('?source=desktop&msg=window_created');
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      source: string;
+      entries: { msg: string; source: string; bindings: { windowId: number } }[];
+    };
+    assert.equal(body.source, 'desktop');
+    assert.equal(body.entries.length, 1);
+    assert.equal(body.entries[0]?.source, 'desktop');
+    assert.equal(body.entries[0]?.bindings.windowId, 1);
+  } finally {
+    unlinkSync(DESKTOP_LOG_FILE);
+  }
+  const after = await jsonRequest('/diagnostics/status');
+  assert.deepEqual(after.body.sources, { server: true, client: true, desktop: false });
+});
+
+test('malformed query parameters are rejected with request_malformed', async () => {
+  const queries = [
+    '?source=elsewhere',
+    '?msg=Bad-Name',
+    '?msg=' + 'a'.repeat(65),
+    '?since=yesterday',
+    '?until=2026-01-01',
+    '?clientId=bad%20id',
+    '?clientId=' + 'a'.repeat(65),
+    '?id=' + 'a'.repeat(201),
+    '?id=bad%00id',
+    '?sessionId=bad%01id',
+    '?connectionId=' + 'a'.repeat(201),
+    '?deviceId=bad%7fid',
+    '?runId=' + 'a'.repeat(201),
+    '?msg=alpha&msg=beta',
+    '?source=server&source=client',
+  ];
+  for (const query of queries) {
+    const response = await get(query);
+    assert.equal(response.status, 400, query);
+    const body = (await response.json()) as { code?: string };
+    assert.equal(body.code, 'request_malformed', query);
+  }
+});
+
 type StatusBody = {
   logLevel: {
     base: { source: string; default: string; modules: Record<string, string> };
@@ -211,7 +320,7 @@ test('owner status reports the baseline, override, effective state and canContro
   assert.equal(status, 200);
   assert.equal(body.canControl, true);
   assert.equal(body.logDir, path.join(stateDir, 'logs'));
-  assert.deepEqual(body.sources, { server: true, client: false, desktop: false });
+  assert.deepEqual(body.sources, { server: true, client: true, desktop: false });
   assert.deepEqual(body.logLevel.base, { source: 'default', default: 'info', modules: {} });
   assert.equal(body.logLevel.override, null);
   assert.deepEqual(body.logLevel.effective, { default: 'info', modules: {} });

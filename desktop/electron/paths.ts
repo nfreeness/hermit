@@ -13,6 +13,8 @@ export const LOG_DIR = path.join(HERMIT_HOME, 'logs');
 export const LOG_FILE = path.join(LOG_DIR, 'server.log');
 /** Native-shell events (renderer crashes, unresponsive windows); never the token. */
 export const DESKTOP_LOG_FILE = path.join(LOG_DIR, 'desktop.log');
+/** A pre-JSONL desktop.log kept aside on the one-time migration. */
+export const DESKTOP_LOG_LEGACY_FILE = path.join(LOG_DIR, 'desktop.log.legacy');
 export const TOKEN_FILE = path.join(HERMIT_HOME, 'token');
 export const INSTANCE_FILE = path.join(HERMIT_HOME, 'server.json');
 export const PROCESSES_FILE = path.join(HERMIT_HOME, 'processes.json');

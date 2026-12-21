@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { TermClientMsg, TermServerMsg } from '@hermit/protocol';
 import { clientDescriptor, createWsTicket, getToken, setToken, UnauthorizedError } from '../../api';
+import { clientErrorData, logClientEvent, setClientConnectionId } from '../../diagnostics/clientLog';
 import { getViewId } from '../../state/viewId';
 import { CLOSE_DEVICE_REVOKED, CLOSE_TOKEN_ROTATED, reportPageVisibility, tokenAccepted } from '../../ws';
 
@@ -84,6 +85,7 @@ function schedule(): void {
   if (retryTimer) window.clearTimeout(retryTimer);
   const delay = Math.min(800 * 2 ** retry, 8000);
   retry += 1;
+  logClientEvent('debug', 'ws_reconnect', { attempt: retry, delayMs: delay, channel: 'terminal' });
   retryTimer = window.setTimeout(() => {
     retryTimer = undefined;
     void connect();
@@ -95,7 +97,10 @@ function dispatch(message: TermServerMsg): void {
     try {
       listener(message);
     } catch (error) {
-      console.error('[term] handler failed', error);
+      logClientEvent('error', 'ws_handler_failed', {
+        ...clientErrorData(error, '[term] handler failed'),
+        channel: 'terminal',
+      });
     }
   }
 }
@@ -108,6 +113,10 @@ async function connect(): Promise<void> {
     ticket = await createWsTicket(undefined, clientDescriptor());
   } catch (error) {
     if (halted) return;
+    logClientEvent('warn', 'ws_ticket_failed', {
+      kind: error instanceof UnauthorizedError ? 'unauthorized' : 'network',
+      channel: 'terminal',
+    });
     if (error instanceof UnauthorizedError) {
       setToken('');
       halt();
@@ -130,11 +139,18 @@ async function connect(): Promise<void> {
   }
   socket = ws;
   lastSeenAt = Date.now();
+  let socketOpened = false;
+  let openLogged = false;
+  let pendingOpen: { openedOnce: boolean; attempt: number; channel: 'terminal' } | null = null;
 
   ws.onopen = () => {
     if (socket !== ws) return;
+    socketOpened = true;
+    const wasOpened = openedOnce;
+    const openAttempt = retry;
     retry = 0;
     openedOnce = true;
+    pendingOpen = { openedOnce: wasOpened, attempt: openAttempt, channel: 'terminal' };
     lastSeenAt = Date.now();
     setStatus('open');
     reportPageVisibility(ws);
@@ -145,6 +161,16 @@ async function connect(): Promise<void> {
     if (socket !== ws) return;
     socket = null;
     clearPing();
+    logClientEvent('info', 'ws_closed', {
+      code: event.code,
+      wasClean: event.wasClean,
+      opened: socketOpened,
+      retryAttempt: retry,
+      reason: event.reason,
+      channel: 'terminal',
+    });
+    terminalConnectionId = null;
+    setClientConnectionId('terminal', null);
     if (event.code === CLOSE_TOKEN_ROTATED) {
       halt();
       return;
@@ -205,6 +231,11 @@ async function connect(): Promise<void> {
     if (message.type === 'pong') return;
     if (message.type === 'hello' && typeof message.connectionId === 'string') {
       terminalConnectionId = message.connectionId;
+      setClientConnectionId('terminal', message.connectionId);
+      if (!openLogged && pendingOpen) {
+        openLogged = true;
+        logClientEvent('info', 'ws_open', pendingOpen);
+      }
     }
     dispatch(message);
   };

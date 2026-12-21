@@ -10,7 +10,7 @@ import {
   session,
   shell,
 } from 'electron';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   CrashLoopGuard,
@@ -23,6 +23,7 @@ import {
 } from './crashRecovery.js';
 import { installDockIcon } from './dock-icon.js';
 import { LocalServer, type ServerHealth } from './localServer.js';
+import { initDesktopLog, logDesktopEvent } from './log.js';
 import { decideNotification } from './notificationPolicy.js';
 import {
   DESKTOP_LOG_FILE,
@@ -408,7 +409,7 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
   // Register before load: `ready-to-show` can fire as soon as the page paints.
   if (options.show) {
     win.once('ready-to-show', () => {
-      logShell('window-ready-to-show', win, {
+      logShell('window_ready_to_show', win, {
         sinceStartMs: Date.now() - shellStartedAt,
         skeleton: deferredLoads.has(win.id),
       });
@@ -419,7 +420,7 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
   }
 
   const loadPlan = windowLoadOnCreate({ serverReady, showOnStart: options.show === true });
-  logShell('window-created', win, {
+  logShell('window_created', win, {
     sinceStartMs: Date.now() - shellStartedAt,
     loadPlan,
     show: options.show === true,
@@ -436,7 +437,7 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
     if (options.show && loadPlan === 'skeleton') {
       try {
         await win.loadURL(skeletonDataUrl(startupCache));
-        logShell('skeleton-loaded', win, { sinceStartMs: Date.now() - shellStartedAt });
+        logShell('skeleton_loaded', win, { sinceStartMs: Date.now() - shellStartedAt });
       } catch (error) {
         console.warn('[hermit] 启动骨架加载失败', error);
       }
@@ -446,7 +447,7 @@ async function createWindow(options: CreateWindowOptions = {}): Promise<BrowserW
 
   try {
     await loadWindow(win, await windowUrl(options.sessionId ?? null, options.fresh === true, options.focused === true));
-    logShell('window-loaded', win, {
+    logShell('window_loaded', win, {
       sinceStartMs: Date.now() - shellStartedAt,
       deferred: false,
       ...(serverReadyAt === null ? {} : { serverReadyMs: serverReadyAt - shellStartedAt }),
@@ -584,11 +585,11 @@ function attachWindowEvents(win: BrowserWindow, primary: boolean): void {
   // A hung page still holds the window. Waiting sometimes recovers; otherwise
   // the hung renderer is replaced and the crash path above loads a fresh page.
   win.webContents.on('unresponsive', () => {
-    logShell('renderer-unresponsive', win, memoryFields(win));
+    logShell('renderer_unresponsive', win, memoryFields(win));
     void askAboutUnresponsive(win);
   });
   win.webContents.on('responsive', () => {
-    logShell('renderer-responsive', win);
+    logShell('renderer_responsive', win);
   });
 }
 
@@ -642,7 +643,7 @@ async function loadDeferredWindow(
     pageLoadFailed.add(win);
     console.warn('[hermit] 初始页面加载失败', error);
   }
-  logShell('window-loaded', win, {
+  logShell('window_loaded', win, {
     sinceStartMs: Date.now() - shellStartedAt,
     deferred: true,
     loaded,
@@ -652,7 +653,7 @@ async function loadDeferredWindow(
   });
   if (!loaded) {
     const retry = deferredLoads.fail(win.id);
-    logShell('window-load-retry', win, {
+    logShell('window_load_retry', win, {
       reason: options.reason,
       attempts: retry.attempts,
       retryMs: retry.retryDelayMs ?? -1,
@@ -790,7 +791,7 @@ async function recoverCrashedRenderer(win: BrowserWindow, reason: string, exitCo
   if (!alive(win)) return;
   const target = windowTargets.get(win.id) ?? win.webContents.getURL();
   if (quitting || !shouldReloadAfterCrash(reason)) return;
-  logShell('renderer-gone', win, { reason, exitCode, url: loggedUrl(target), ...memoryFields(win) });
+  logShell('renderer_gone', win, { reason, exitCode, url: loggedUrl(target), ...memoryFields(win) });
   // A window still waiting for the server reloads through the normal startup
   // path once the server is ready; reloading the skeleton URL would be wrong.
   if (deferredLoads.has(win.id)) return;
@@ -853,19 +854,13 @@ async function askAboutUnresponsive(win: BrowserWindow): Promise<void> {
 }
 
 /**
- * One line per native-shell event in `logs/desktop.log`. macOS writes its own
- * crash report, but nothing there says which window and URL were lost.
+ * One structured JSONL event per native-shell event in `logs/desktop.log`.
+ * macOS writes its own crash report, but nothing there says which window and
+ * URL were lost. The writer is installed by `initDesktopLog()` after the
+ * single-instance lock is held.
  */
 function logShell(event: string, win: BrowserWindow, fields: Record<string, string | number | boolean> = {}): void {
-  const details = Object.entries(fields).map(([key, value]) => `${key}=${JSON.stringify(value)}`);
-  const line = `${new Date().toISOString()} ${event} window=${win.id} ${details.join(' ')}`.trimEnd();
-  console.warn(`[hermit] ${line}`);
-  try {
-    mkdirSync(LOG_DIR, { recursive: true });
-    appendFileSync(DESKTOP_LOG_FILE, `${line}\n`);
-  } catch {
-    /* A log that cannot be written must not break the window. */
-  }
+  logDesktopEvent(event, win.id, fields);
 }
 
 /** The last sample per window, kept so a crash can say how large the page was. */
@@ -965,7 +960,7 @@ async function sampleWindowMemory(win: BrowserWindow, metrics: ReturnType<typeof
     if (troubleDue) memoryLoggedAt.set(win.id, at);
     if (periodicDue) memoryPeriodicAt.set(win.id, at);
     const periodic = !troubleDue;
-    logShell('renderer-memory', win, {
+    logShell('renderer_memory', win, {
       // The renderer's own pid: the memory figure belongs to that process.
       pid,
       workingSetMb: Math.round(workingSetKb / 1024),
@@ -990,7 +985,7 @@ async function writeHeapSnapshot(win: BrowserWindow): Promise<void> {
     mkdirSync(LOG_DIR, { recursive: true });
     const file = path.join(LOG_DIR, `heap-window${win.id}-${Date.now()}.heapsnapshot`);
     await win.webContents.takeHeapSnapshot(file);
-    logShell('renderer-heap-snapshot', win, { file });
+    logShell('renderer_heap_snapshot', win, { file });
   } catch (error) {
     console.warn('[hermit] 堆快照写入失败', error);
   }
@@ -2186,6 +2181,9 @@ if (!gotLock) {
   // user quitting: the instance already running still owns the environment.
   app.exit(2);
 } else {
+  // Log migration and writes belong to the single primary instance only.
+  initDesktopLog();
+
   app.on('second-instance', () => showWindow());
 
   app.on('activate', () => showWindow());
@@ -2308,7 +2306,7 @@ if (!gotLock) {
     // never compete with the first window's boot.
     setupUpdater();
     const primary = await primaryPromise;
-    logShell('server-ready', primary, { sinceStartMs: serverReadyAt - shellStartedAt });
+    logShell('server_ready', primary, { sinceStartMs: serverReadyAt - shellStartedAt });
     if (pendingShow) {
       pendingShow = false;
       if (deferredLoads.has(primary.id)) {
@@ -2326,7 +2324,7 @@ if (!gotLock) {
         // A hidden login-item window stays unloaded until the user first
         // shows it; loading the full app here would defeat the whole point.
         primaryLoaded = false;
-        logShell('window-load-deferred', primary, { sinceStartMs: Date.now() - shellStartedAt });
+        logShell('window_load_deferred', primary, { sinceStartMs: Date.now() - shellStartedAt });
       } else {
         primaryLoaded = await loadDeferredWindow(primary, {
           show: action === 'load-and-show',

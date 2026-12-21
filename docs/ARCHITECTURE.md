@@ -187,7 +187,7 @@ app
 
 `~/.hermit-ai/`（`HERMIT_STATE_DIR` 可覆盖）的完整文件清单见 [OPERATIONS.md](OPERATIONS.md#2-数据位置)。`HERMIT_DATA_DIR` 可以单独把「用户数据」（项目、偏好、会话状态、附件）指到别处（如隔离测试）；实例身份与运行状态仍留在 `STATE_DIR`。
 
-服务端日志分两层：控制台（桌面壳落到 `logs/server.log`）保持人类可读，`logs/server.jsonl` 是结构化 JSON lines，由 `server/src/logging/` 写入并在 10 MiB 处轮转。run 生命周期、两个 runner、权限/提问回答、HTTP 5xx 与带错误码的 4xx、费用索引器、终端进程的启停，以及 WS/终端连接生命周期（节流）、控制动作与拒绝都写结构化日志，行上带 `runId` / `sessionId` / `backend` / `turnId` / `requestId` 或连接身份（`connectionId` / `deviceId` / `clientId`），诊断接口 `GET /api/diagnostics/logs` 按 `runId` 或 `id`（连接/客户端/设备/run/会话任一 bindings 值）回查。凭据在落盘前脱敏；日志失败只告警一次，不改变请求结果。日志不是安全审计：后者仍是 `audit.log`。
+日志分三层：控制台（桌面壳落到 `logs/server.log`）保持人类可读；三份结构化 JSON lines 共用 `ts`/`level`/`msg`/`bindings`/`data` 格式并在 10 MiB 处轮转——服务端的 `logs/server.jsonl` 由 `server/src/logging/` 写入，Web 渲染层（浏览器、桌面壳渲染层、手机 WebView 共用 `web/`）采集的错误与 WS 生命周期事件经 HTTP `POST /api/diagnostics/client-log` 回传、由服务端校验/限流/脱敏后写入 `logs/client.jsonl`，桌面壳自己把启动里程碑、崩溃/无响应与内存采样写成 `logs/desktop.log`（`bindings.module:'desktop'`）。run 生命周期、两个 runner、权限/提问回答、HTTP 5xx 与带错误码的 4xx、费用索引器、终端进程的启停，以及 WS/终端连接生命周期（节流）、控制动作与拒绝都写结构化日志，行上带 `runId` / `sessionId` / `backend` / `turnId` / `requestId` 或连接身份（`connectionId` / `deviceId` / `clientId`），客户端行复用同一 per-tab `clientId`；诊断接口 `GET /api/diagnostics/logs` 用 `source` 选 `server`/`client`/`desktop`，按 `runId`、`id`（连接/客户端/设备/run/会话任一 bindings 值）、各身份键、`msg` 与 `since`/`until` 回查。凭据在落盘前脱敏；日志失败只告警一次，不改变请求结果。日志不是安全审计：后者仍是 `audit.log`。
 
 `run-spool/` 是 W4 活跃 run 的溢写临时目录（0700，文件 0600）：只含当前活动 run 的 append-only 增量，不是用户数据；run 结束/取消/会话删除/关闭时删除，进程启动时清理孤立或不完整尾部文件。`HERMIT_STATE_DIR` 指向隔离目录时 spool 一并隔离。
 
