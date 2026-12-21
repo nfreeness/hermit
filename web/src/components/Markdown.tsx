@@ -6,8 +6,17 @@ import { SESSION_REFERENCE_SCHEME } from '@hermit/protocol/session-reference';
 import { remarkCjkSoftBreaks } from '@hermit/protocol/cjk-soft-breaks';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { parseFileLink, remarkLocalFileLinks } from '../utils/file-links';
+import { localDestination } from '../utils/markdown-images';
+import { rehypeGroupMarkdownImages } from '../utils/markdown-gallery';
 import { sessionHrefTarget, remarkSessionReferenceMentions } from '../utils/session-links';
 import { CheckIcon, CopyIcon } from './Icons';
+import {
+  MarkdownImage,
+  MarkdownImageCwdContext,
+  MarkdownImageOpenContext,
+  MarkdownLinkContext,
+  type ImageGalleryHandler,
+} from './MarkdownImage';
 import { SessionReferenceChip, type SessionOpenHandler } from './ui/SessionReference';
 import { Tip } from './ui/Tooltip';
 import { t } from '@lingui/core/macro';
@@ -47,20 +56,82 @@ export function ProseLinkProvider({
   onFile,
   onFileMenu,
   onSession,
+  imageCwd,
+  onOpenImages,
   children,
 }: {
   onFile: FileLinkHandler;
   onFileMenu?: FileMenuHandler;
   onSession?: SessionOpenHandler;
+  /** `undefined` means this surface does not offer local images; `null`/`''` is no project. */
+  imageCwd?: string | null;
+  onOpenImages?: ImageGalleryHandler;
   children: ReactNode;
 }) {
   return (
     <FileLinkContext.Provider value={onFile}>
       <FileMenuContext.Provider value={onFileMenu ?? null}>
-        <SessionLinkContext.Provider value={onSession ?? null}>{children}</SessionLinkContext.Provider>
+        <SessionLinkContext.Provider value={onSession ?? null}>
+          <MarkdownImageCwdContext.Provider value={imageCwd === undefined ? undefined : imageCwd || null}>
+            <MarkdownImageOpenContext.Provider value={onOpenImages}>{children}</MarkdownImageOpenContext.Provider>
+          </MarkdownImageCwdContext.Provider>
+        </SessionLinkContext.Provider>
       </FileMenuContext.Provider>
     </FileLinkContext.Provider>
   );
+}
+
+const SKIPPED_CELL_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+const BLOCK_CELL_TAGS = new Set([
+  'P',
+  'DIV',
+  'LI',
+  'UL',
+  'OL',
+  'PRE',
+  'BLOCKQUOTE',
+  'H1',
+  'H2',
+  'H3',
+  'H4',
+  'H5',
+  'H6',
+  'TABLE',
+  'TR',
+  'TD',
+  'TH',
+]);
+
+/**
+ * Visible text of a table cell, following `innerText`'s reading order and
+ * whitespace collapsing. Image placeholders (and their retry buttons) are
+ * skipped as a whole, hidden chrome is ignored, and generic buttons keep their
+ * visible text so a session reference chip still copies its title.
+ */
+function visibleCellText(cell: HTMLElement): string {
+  let out = '';
+  const visit = (node: Node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      out += node.nodeValue ?? '';
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const element = node as HTMLElement;
+    if (element.hidden) return;
+    if (element.getAttribute('aria-hidden') === 'true') return;
+    if (element.classList.contains('md-image-state')) return;
+    if (SKIPPED_CELL_TAGS.has(element.tagName)) return;
+    if (element.tagName === 'BR') {
+      out += '\n';
+      return;
+    }
+    const block = BLOCK_CELL_TAGS.has(element.tagName);
+    if (block) out += '\n';
+    for (const child of element.childNodes) visit(child);
+    if (block) out += '\n';
+  };
+  for (const child of cell.childNodes) visit(child);
+  return out.replace(/\s+/g, ' ').trim();
 }
 
 /**
@@ -74,10 +145,7 @@ function tableToTsv(table: HTMLTableElement): string {
   return rows
     .map((row) =>
       Array.from(row.querySelectorAll('th, td'))
-        .map((cell) => {
-          const node = cell as HTMLElement;
-          return (node.innerText || node.textContent || '').replace(/\s*\n\s*/g, ' ').trim();
-        })
+        .map((cell) => visibleCellText(cell as HTMLElement))
         .join('\t'),
     )
     .join('\n');
@@ -216,21 +284,16 @@ function useHighlightPlugins(): RehypePlugins | undefined {
  * Windows drive paths before the click handler could parse them. Markdown
  * percent-encodes backslashes (`C:%5CUsers%5Cme`), so a decoded second look
  * is what recognizes a Windows path; the decoded spelling is returned so the
- * click handler receives the path the server can resolve.
+ * click handler receives the path the server can resolve. Image sources follow
+ * the same rule so the custom renderer can distinguish local paths.
  */
 function urlTransform(url: string, key: string): string {
+  if (key === 'src') return localDestination(url) ?? defaultUrlTransform(url);
   if (key !== 'href') return defaultUrlTransform(url);
   // Our own mention URI is a destination the transcript renders itself, not a
   // protocol the browser should ever see.
   if (url.startsWith(SESSION_REFERENCE_SCHEME)) return url;
-  if (parseFileLink(url)) return url;
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(url);
-  } catch {
-    return defaultUrlTransform(url);
-  }
-  return parseFileLink(decoded) ? decoded : defaultUrlTransform(url);
+  return localDestination(url) ?? defaultUrlTransform(url);
 }
 
 /** Link text, which names the conversation a mention points at. */
@@ -364,13 +427,21 @@ export const Markdown = memo(function Markdown({
   /** The text is still arriving: render it at stream pace. */
   streaming?: boolean;
 }) {
-  const rehypePlugins = useHighlightPlugins();
+  const highlightPlugins = useHighlightPlugins();
+  const hasImageSurface = useContext(MarkdownImageCwdContext) !== undefined;
+  const rehypePlugins = useMemo<RehypePlugins | undefined>(
+    () => (hasImageSurface ? [rehypeGroupMarkdownImages, ...(highlightPlugins ?? [])] : highlightPlugins),
+    [hasImageSurface, highlightPlugins],
+  );
   const onFileLink = useContext(FileLinkContext);
   const onFileMenu = useContext(FileMenuContext);
   const onSessionLink = useContext(SessionLinkContext);
   const components = useMemo<Components>(() => {
     const next: Components = {
       a: ({ node: _node, href, onClick, children, ...props }) => {
+        // Images inside a link render without their own button or lightbox:
+        // the anchor owns the click, and <a> cannot contain a <button>.
+        const linkedChildren = <MarkdownLinkContext.Provider value={true}>{children}</MarkdownLinkContext.Provider>;
         // A `/session/<id>` path also looks like an absolute file path, so the
         // conversation destinations are classified before file links.
         const session = sessionHrefTarget(href);
@@ -402,7 +473,7 @@ export const Markdown = memo(function Markdown({
                 open(session.sessionId);
               }}
             >
-              {children}
+              {linkedChildren}
             </a>
           );
         }
@@ -432,16 +503,17 @@ export const Markdown = memo(function Markdown({
                   : undefined
               }
             >
-              {children}
+              {linkedChildren}
             </a>
           );
         }
         return (
           <a {...props} href={href} target="_blank" rel="noreferrer noopener">
-            {children}
+            {linkedChildren}
           </a>
         );
       },
+      img: MarkdownImage,
     };
     if (copyBlocks) {
       next.pre = CopyablePre;
@@ -465,7 +537,8 @@ export const Markdown = memo(function Markdown({
     onFileLink ? contextId(onFileLink) : 0,
     onFileMenu ? contextId(onFileMenu) : 0,
     onSessionLink ? contextId(onSessionLink) : 0,
-    rehypePlugins ? 'highlight' : 'nohighlight',
+    highlightPlugins ? 'highlight' : 'nohighlight',
+    hasImageSurface ? 'gallery' : 'nogallery',
   ].join(':');
   return (
     <div className="markdown">

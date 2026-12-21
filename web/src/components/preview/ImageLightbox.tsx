@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import { createPortal } from 'react-dom';
+import { imageSaveMode, swipeDirection } from '../../utils/image-gallery';
 import { useOverlayBack } from '../../utils/overlayBack';
 import { ChevronDown, CopyIcon, DownloadIcon, RotateCcwIcon, XIcon, ZoomInIcon, ZoomOutIcon } from '../Icons';
 import { Tip } from '../ui/Tooltip';
@@ -9,6 +11,10 @@ export interface LightboxState {
   sources: string[];
   index: number;
   name?: string;
+  /** Per-image titles; when present they take precedence over `name`. */
+  names?: string[];
+  /** The control that opened the preview; focus returns to it on close. */
+  opener?: HTMLElement | null;
 }
 
 interface Props {
@@ -93,30 +99,59 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
   const [zoom, setZoom] = useState(1);
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const dragRef = useRef<{ x: number; y: number; ox: number; oy: number } | null>(null);
+  const swipeRef = useRef<{
+    pointerId: number;
+    pointerType: string;
+    startX: number;
+    startY: number;
+    lastX: number;
+    lastY: number;
+  } | null>(null);
   const closeRef = useRef<HTMLButtonElement | null>(null);
+  const openerRef = useRef<HTMLElement | null>(null);
 
   const source = state ? state.sources[state.index] : null;
   const many = (state?.sources.length ?? 0) > 1;
+  const open = Boolean(state);
 
   // A phone's back gesture closes the preview instead of walking the page
   // underneath it.
-  useOverlayBack(Boolean(state), onClose);
+  useOverlayBack(open, onClose);
 
   const reset = useCallback(() => {
     setZoom(1);
     setOffset({ x: 0, y: 0 });
   }, []);
 
+  // Opening owns the page lock, initial focus and focus restoration. Moving
+  // between images inside an open preview must not re-run any of these.
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    if (!openerRef.current) {
+      const active =
+        document.activeElement instanceof HTMLElement && document.activeElement !== document.body
+          ? document.activeElement
+          : null;
+      openerRef.current = state?.opener ?? active;
+    }
+    const timer = window.setTimeout(() => closeRef.current?.focus(), 20);
+    return () => {
+      window.clearTimeout(timer);
+      document.body.style.overflow = previous;
+      const opener = openerRef.current;
+      openerRef.current = null;
+      if (opener?.isConnected) opener.focus();
+    };
+  }, [open, state?.opener]);
+
+  // Switching image or opening a different gallery at the same index starts
+  // unzoomed.
   useEffect(() => {
     if (!state) return;
     reset();
-    const previous = document.body.style.overflow;
-    document.body.style.overflow = 'hidden';
-    window.setTimeout(() => closeRef.current?.focus(), 20);
-    return () => {
-      document.body.style.overflow = previous;
-    };
-  }, [state, reset]);
+  }, [reset, state?.sources, state?.index]);
 
   const step = useCallback((delta: number, origin?: { x: number; y: number }) => {
     setZoom((current) => {
@@ -202,7 +237,23 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
     }
   };
 
-  const name = state.name || `image-${state.index + 1}`;
+  const name = state.names?.[state.index]?.trim() || state.name || `image-${state.index + 1}`;
+  const saveMode = imageSaveMode(source, window.location.href);
+
+  const endPointer = (event: ReactPointerEvent<HTMLDivElement>, cancelled: boolean) => {
+    dragRef.current = null;
+    const swipe = swipeRef.current;
+    if (!swipe || swipe.pointerId !== event.pointerId) return;
+    swipeRef.current = null;
+    if (cancelled) return;
+    const direction = swipeDirection({
+      dx: swipe.lastX - swipe.startX,
+      dy: swipe.lastY - swipe.startY,
+      zoom,
+      pointerType: swipe.pointerType,
+    });
+    if (direction !== 0) go(direction);
+  };
 
   return createPortal(
     <div
@@ -215,7 +266,7 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
       }}
     >
       <div className="lightbox-top">
-        <span className="lightbox-title">
+        <span className="lightbox-title" aria-live="polite">
           {name}
           {many && (
             <span className="lightbox-count">
@@ -240,21 +291,38 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
         }}
         onDoubleClick={() => (zoom === 1 ? setZoom(2) : reset())}
         onPointerDown={(event) => {
-          if (zoom <= 1) return;
-          dragRef.current = { x: event.clientX, y: event.clientY, ox: offset.x, oy: offset.y };
-          (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+          if (zoom > 1) {
+            dragRef.current = { x: event.clientX, y: event.clientY, ox: offset.x, oy: offset.y };
+            (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
+            return;
+          }
+          if (!many || event.pointerType === 'mouse' || !event.isPrimary || swipeRef.current) return;
+          swipeRef.current = {
+            pointerId: event.pointerId,
+            pointerType: event.pointerType,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastX: event.clientX,
+            lastY: event.clientY,
+          };
         }}
         onPointerMove={(event) => {
           const drag = dragRef.current;
-          if (!drag) return;
-          setOffset({
-            x: drag.ox + event.clientX - drag.x,
-            y: drag.oy + event.clientY - drag.y,
-          });
+          if (drag) {
+            setOffset({
+              x: drag.ox + event.clientX - drag.x,
+              y: drag.oy + event.clientY - drag.y,
+            });
+            return;
+          }
+          const swipe = swipeRef.current;
+          if (swipe && swipe.pointerId === event.pointerId) {
+            swipe.lastX = event.clientX;
+            swipe.lastY = event.clientY;
+          }
         }}
-        onPointerUp={() => {
-          dragRef.current = null;
-        }}
+        onPointerUp={(event) => endPointer(event, false)}
+        onPointerCancel={(event) => endPointer(event, true)}
       >
         <img
           src={source}
@@ -305,9 +373,15 @@ export function ImageLightbox({ state, onClose, onIndexChange, onToast }: Props)
           </button>
         </Tip>
         <Tip text={t`另存为`} side="top">
-          <a href={source} download={name} aria-label={t`另存为`}>
-            <DownloadIcon size={15} />
-          </a>
+          {saveMode === 'download' ? (
+            <a href={source} download={name} aria-label={t`另存为`}>
+              <DownloadIcon size={15} />
+            </a>
+          ) : (
+            <a href={source} target="_blank" rel="noreferrer noopener" aria-label={t`另存为`}>
+              <DownloadIcon size={15} />
+            </a>
+          )}
         </Tip>
       </div>
     </div>,

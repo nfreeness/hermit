@@ -408,6 +408,10 @@ msgstr "{0}新增於 {1}"
 msgid "{0}秒"
 msgstr "{0} 秒"
 
+#: src/utils/markdown-images.ts
+msgid "{altLabel}：{reason}"
+msgstr "{altLabel}：{reason}"
+
 #: src/components/remote/DevicePanel.tsx
 msgid "{count} 台"
 msgstr "{count} 台"
@@ -2331,6 +2335,7 @@ msgstr "先選擇工作階段"
 #: src/components/RightSidebar/ChangesTab.tsx
 #: src/components/RightSidebar/FilesTab.tsx
 #: src/components/RightSidebar/RightSidebar.tsx
+#: src/utils/markdown-images.ts
 msgid "先选择一个项目"
 msgstr "先選擇專案"
 
@@ -2925,6 +2930,7 @@ msgstr "剩餘 Token 預算"
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/utils/markdown-images.ts
 msgid "加载中…"
 msgstr "載入中…"
 
@@ -2950,6 +2956,7 @@ msgstr "載入動詞"
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/ui/LazyBoundary.tsx
+#: src/utils/markdown-images.ts
 msgid "加载失败"
 msgstr "載入失敗"
 
@@ -3691,6 +3698,10 @@ msgstr "圖片為空"
 #: src/components/preview/ImageLightbox.tsx
 msgid "图片已复制"
 msgstr "圖片已複製"
+
+#: src/utils/markdown-images.ts
+msgid "图片无法显示"
+msgstr "圖片無法顯示"
 
 #: src/components/preview/ImageLightbox.tsx
 msgid "图片无法解码，请另存为"
@@ -5723,6 +5734,7 @@ msgstr "修改快速鍵"
 msgid "放大"
 msgstr "放大"
 
+#: src/components/MarkdownImage.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "放大图片"
 msgstr "放大圖片"
@@ -5825,6 +5837,7 @@ msgstr "檔案較長，只顯示前 512 KB。"
 
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/RightSidebar/FilesTab.tsx
+#: src/utils/markdown-images.ts
 msgid "文件过大，无法预览"
 msgstr "檔案過大，無法預覽"
 
@@ -7172,6 +7185,10 @@ msgstr "正文索引準備中 {0}/{1}"
 #: src/components/SearchPalette.tsx
 msgid "正文索引补齐中 {0}/{1}"
 msgstr "正文索引補齊中 {0}/{1}"
+
+#: src/utils/markdown-images.ts
+msgid "此处不显示本地图片"
+msgstr "此處不顯示本地圖片"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
@@ -9752,6 +9769,7 @@ msgstr "重設縮放"
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/ExtensionsView.tsx
+#: src/components/MarkdownImage.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/i18n/desktop-update.ts

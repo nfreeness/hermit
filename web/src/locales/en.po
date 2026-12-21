@@ -408,6 +408,10 @@ msgstr "{0}Added {1}"
 msgid "{0}秒"
 msgstr "{0}s"
 
+#: src/utils/markdown-images.ts
+msgid "{altLabel}：{reason}"
+msgstr "{altLabel}: {reason}"
+
 #: src/components/remote/DevicePanel.tsx
 msgid "{count} 台"
 msgstr "{count, plural, one {# device} other {# devices}}"
@@ -2331,6 +2335,7 @@ msgstr "Select a session first"
 #: src/components/RightSidebar/ChangesTab.tsx
 #: src/components/RightSidebar/FilesTab.tsx
 #: src/components/RightSidebar/RightSidebar.tsx
+#: src/utils/markdown-images.ts
 msgid "先选择一个项目"
 msgstr "Select a project first"
 
@@ -2925,6 +2930,7 @@ msgstr "Remaining Token budget"
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/settings/ClaudeCodeSection.tsx
+#: src/utils/markdown-images.ts
 msgid "加载中…"
 msgstr "Loading…"
 
@@ -2950,6 +2956,7 @@ msgstr "Loading verb"
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/NetworkPanel.tsx
 #: src/components/ui/LazyBoundary.tsx
+#: src/utils/markdown-images.ts
 msgid "加载失败"
 msgstr "Load failed"
 
@@ -3691,6 +3698,10 @@ msgstr "The image is empty"
 #: src/components/preview/ImageLightbox.tsx
 msgid "图片已复制"
 msgstr "Image copied"
+
+#: src/utils/markdown-images.ts
+msgid "图片无法显示"
+msgstr "Image cannot be displayed"
 
 #: src/components/preview/ImageLightbox.tsx
 msgid "图片无法解码，请另存为"
@@ -5723,6 +5734,7 @@ msgstr "Change shortcuts"
 msgid "放大"
 msgstr "Zoom in"
 
+#: src/components/MarkdownImage.tsx
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "放大图片"
 msgstr "Enlarge image"
@@ -5825,6 +5837,7 @@ msgstr "The file is long; only the first 512 KB is shown."
 
 #: src/components/preview/FilePreviewOverlay.tsx
 #: src/components/RightSidebar/FilesTab.tsx
+#: src/utils/markdown-images.ts
 msgid "文件过大，无法预览"
 msgstr "File is too large to preview"
 
@@ -7172,6 +7185,10 @@ msgstr "Building content index {0}/{1}"
 #: src/components/SearchPalette.tsx
 msgid "正文索引补齐中 {0}/{1}"
 msgstr "Completing content index {0}/{1}"
+
+#: src/utils/markdown-images.ts
+msgid "此处不显示本地图片"
+msgstr "Local images are not shown here"
 
 #: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
@@ -9752,6 +9769,7 @@ msgstr "Reset zoom"
 #: src/components/extensions/CodexMcpDialog.tsx
 #: src/components/extensions/CodexPluginDetail.tsx
 #: src/components/extensions/ExtensionsView.tsx
+#: src/components/MarkdownImage.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/remote/DevicePanel.tsx
 #: src/i18n/desktop-update.ts

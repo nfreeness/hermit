@@ -215,6 +215,129 @@
   border-radius: var(--radius-control);
 }
 
+/*
+ * Conversation Markdown image grid. Only the conversation renderer adds
+ * `.md-image-thumb` / `.md-image-open` / `.md-image-gallery`; document
+ * previews and the static export keep the plain `.markdown img` rule above.
+ */
+.md-image-gallery {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: var(--md-image-gap);
+  margin: 0 0 var(--md-paragraph-gap);
+}
+
+.md-image-gallery > * {
+  margin: 0;
+}
+
+/* Two classes + element outranks `.markdown img`, so the fixed square holds
+   inside narrow columns instead of shrinking with `max-width: 100%`. */
+.markdown .md-image-thumb {
+  display: inline-block;
+  width: var(--md-image-size);
+  height: var(--md-image-size);
+  max-width: none;
+  object-fit: cover;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  vertical-align: middle;
+}
+
+.md-image-open {
+  display: inline-flex;
+  flex: 0 0 auto;
+  width: var(--md-image-size);
+  height: var(--md-image-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  overflow: hidden;
+  vertical-align: middle;
+  cursor: zoom-in;
+}
+
+/* Same specificity as the base thumbnail rule, so it is declared after it:
+   the button owns the square and the image fills it. */
+.md-image-open .md-image-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  transition: opacity var(--motion-fast);
+}
+
+.md-image-open:hover .md-image-thumb {
+  opacity: 0.94;
+}
+
+.md-image-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375em;
+  max-width: 100%;
+  padding: 0.125em 0.5em;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  vertical-align: middle;
+}
+
+.md-image-state-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.375em;
+  min-width: 0;
+}
+
+.md-image-state-label {
+  overflow: hidden;
+  max-width: 16em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.md-image-state-reason {
+  color: var(--text-tertiary);
+}
+
+/* Conversation placeholders sit in the same square cell as a thumbnail:
+   fixed width, thumbnail height by default, free to grow vertically when the
+   reason wraps or the UI font is enlarged. */
+.md-image-state.md-image-state-tile {
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: var(--md-image-size);
+  max-width: none;
+  min-height: var(--md-image-size);
+  flex: 0 0 auto;
+  padding: 6px;
+  border: var(--line-width) solid var(--border);
+  border-radius: var(--radius-control);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+  line-height: 1.35;
+  text-align: center;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+}
+
+.md-image-state-tile .md-image-state-body {
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+
 /* Syntax colours are family × mode tokens (`--syntax-*`); no dark override
    block is needed because the tokens already switch with the theme. */
 .hljs-comment,

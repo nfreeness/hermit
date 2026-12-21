@@ -266,6 +266,7 @@ import {
 import { useAppearance } from './theme/useAppearance';
 import { useDesktopTitleBar } from './theme/useDesktopTitleBar';
 import { copyTextToClipboard } from './utils/clipboard';
+import { gallerySelection, type GalleryItem } from './utils/image-gallery';
 import { fileManagerActionLabel, fileManagerRevealedToast } from './utils/file-manager';
 import {
   pushSessionPath as pushSessionPathRaw,
@@ -3591,6 +3592,10 @@ export default function App() {
   const focusSessionId = activeSessionId ?? viewRun?.sessionId ?? null;
   const cwd = activeProjectPath ?? sessionDetail?.summary.projectPath ?? null;
   const detail = activeSessionId ? sessionDetail : null;
+  // A deep link briefly fills `activeProjectPath` with the default project
+  // before the session summary arrives; the session's own root is stable and
+  // authoritative once loaded, so images do not reload across that switch.
+  const imageCwd = activeSessionId && detail?.summary.id === activeSessionId ? detail.summary.projectPath : cwd;
   const detailRows = transcriptStructure?.rows ?? EMPTY_ROWS;
   /**
    * A live edit-and-resend run owns the tail of the conversation: the old
@@ -8760,6 +8765,19 @@ export default function App() {
     setLightbox({ sources, index, ...(name ? { name } : {}) });
   }, []);
 
+  const openImageLightbox = useCallback((url: string, name: string) => previewImages([url], 0, name), [previewImages]);
+
+  const previewGallery = useCallback((items: GalleryItem[], index: number, opener?: HTMLElement) => {
+    const selection = gallerySelection(items, index);
+    if (!selection) return;
+    setLightbox({
+      sources: selection.items.map((item) => item.url),
+      index: selection.index,
+      names: selection.items.map((item) => item.name ?? ''),
+      ...(opener ? { opener } : {}),
+    });
+  }, []);
+
   const previewFile = useCallback((path: string) => {
     const base = activeProjectRef.current;
     if (!base) {
@@ -9765,6 +9783,8 @@ export default function App() {
         onFile={openFileLink}
         onFileMenu={isMobile ? undefined : openFileMenu}
         onSession={openSessionLink}
+        imageCwd={imageCwd || null}
+        onOpenImages={previewGallery}
       >
         <div
           className={`chat-pane-inner ${draftMode ? 'draft' : ''}${!draftMode && moreBelow ? ' more-below' : ''}`}
@@ -10536,7 +10556,7 @@ export default function App() {
             onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
             filePreview={filePreview}
             onCloseFilePreview={() => setFilePreview(null)}
-            onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+            onOpenImage={openImageLightbox}
             onOpenInRightBar={() => {
               openRight();
               setRsbIntent({ kind: 'files', nonce: Date.now() });
@@ -10773,7 +10793,7 @@ export default function App() {
           onLightboxIndex={(index) => setLightbox((current) => (current ? { ...current, index } : current))}
           filePreview={filePreview}
           onCloseFilePreview={() => setFilePreview(null)}
-          onOpenImage={(url, name) => setLightbox({ sources: [url], index: 0, name })}
+          onOpenImage={openImageLightbox}
           onOpenInRightBar={(path) => {
             openRight();
             setRsbIntent({ kind: 'files', nonce: Date.now(), filePath: path, line: filePreview?.line });

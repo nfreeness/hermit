@@ -132,6 +132,16 @@ export function getToken(): string {
  */
 const tokenListeners = new Set<() => void>();
 
+function notifyTokenChange(): void {
+  for (const listener of tokenListeners) {
+    try {
+      listener();
+    } catch {
+      // A listener must never break pairing, which is the only way back in.
+    }
+  }
+}
+
 /**
  * Ask the desktop shell to read its key file again. A rotation writes a new
  * key and closes the socket with 4001; without this the window would sit on
@@ -140,9 +150,11 @@ const tokenListeners = new Set<() => void>();
 export function refreshDesktopToken(): string | null {
   const bridge = (window as unknown as { hermitDesktop?: DesktopTokenBridge }).hermitDesktop;
   if (!bridge || typeof bridge.refreshToken !== 'function') return null;
+  const previous = getToken();
   try {
     const token = bridge.refreshToken() || '';
     desktopTokenOverride = null;
+    if (token !== previous) notifyTokenChange();
     return token || null;
   } catch {
     return null;
@@ -180,13 +192,7 @@ export function setToken(token: string): boolean {
       if (token) saveTokenToNative(location.origin, token);
       else clearTokenFromNative(location.origin);
     }
-    for (const listener of tokenListeners) {
-      try {
-        listener();
-      } catch {
-        // A listener must never break pairing, which is the only way back in.
-      }
-    }
+    notifyTokenChange();
   }
   return true;
 }

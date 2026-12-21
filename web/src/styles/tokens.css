@@ -170,6 +170,10 @@
   --md-font-size: calc(14.5px * var(--ui-scale));
   --md-line-height: 1.68;
   --md-paragraph-gap: 10px;
+  /* Conversation image thumbnails: fixed pixels, not scaled by --ui-scale, so
+     a row keeps a predictable number of square cells. */
+  --md-image-size: 96px;
+  --md-image-gap: 6px;
   --md-heading-weight: 600;
   --md-strong-weight: 700;
   --md-heading-line-height: 1.35;
