@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -141,6 +141,66 @@ test('build-assets --check fails when copy.ts adds an unextracted message or cat
     assert.equal(extra.status, 1);
     assert.match(extra.stderr, /多余文案/);
   } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+function runNodeAsync(
+  script: string,
+  args: string[],
+  cwd: string,
+): Promise<{ status: number; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [script, ...args], { cwd, env });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => (stdout += chunk));
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => (stderr += chunk));
+    child.on('error', () => resolve({ status: 1, stdout, stderr }));
+    child.on('close', (code) => resolve({ status: code ?? 1, stdout, stderr }));
+  });
+}
+
+test('build-assets does not write locales.ts when catalog validation fails', () => {
+  const { tmp, tmpPackage, script } = copyExportRepo();
+  try {
+    const generated = path.join(tmpPackage, 'src/generated/locales.ts');
+    const before = fs.readFileSync(generated, 'utf8');
+    const enPath = path.join(tmpPackage, 'locales/en.po');
+    const originalEn = fs.readFileSync(enPath, 'utf8');
+    fs.writeFileSync(enPath, originalEn.replace(/msgstr "[^"]+"/, 'msgstr ""'));
+    const failed = runNode(script, ['--root', tmpPackage], path.dirname(tmp));
+    assert.equal(failed.status, 1);
+    assert.match(failed.stderr, /译文为空/);
+    assert.equal(fs.readFileSync(generated, 'utf8'), before);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('build-assets --check is read-only and safe to run concurrently', async () => {
+  const { tmp, tmpPackage, script } = copyExportRepo();
+  const localesDir = path.join(tmpPackage, 'locales');
+  const originalMode = fs.statSync(localesDir).mode & 0o777;
+  try {
+    const before = fs.readdirSync(localesDir).sort();
+    // A read-only catalog directory catches temp `.mjs` writes; parallel runs
+    // catch shared intermediate files being deleted under a sibling process.
+    fs.chmodSync(localesDir, 0o555);
+    const runs = await Promise.all(
+      Array.from({ length: 4 }, () => runNodeAsync(script, ['--check', '--root', tmpPackage], path.dirname(tmp))),
+    );
+    for (const run of runs) {
+      assert.equal(run.status, 0, run.stderr);
+      assert.match(run.stdout, /已校验 copy\/locales\/styles/);
+    }
+    assert.deepEqual(fs.readdirSync(localesDir).sort(), before);
+    assert.deepEqual(
+      fs.readdirSync(localesDir).filter((name) => name.endsWith('.mjs')),
+      [],
+    );
+  } finally {
+    fs.chmodSync(localesDir, originalMode);
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

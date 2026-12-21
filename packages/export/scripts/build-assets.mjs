@@ -8,14 +8,16 @@
  *
  * `--check` verifies the generated files match the current sources instead of
  * writing them; the web build and desktop `--skip-web-build` path both run it
- * so a stale or missing module fails loudly.
+ * so a stale or missing module fails loudly. It is read-only and safe to run
+ * concurrently: catalogs are compiled in memory, never through shared temp
+ * files in the source tree.
  */
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { transformAsync } from '@babel/core';
 import macro from '@lingui/babel-plugin-lingui-macro';
+import { createCompiledCatalog } from '@lingui/cli/api';
 import { formatter } from '@lingui/format-po';
 
 const args = process.argv.slice(2);
@@ -25,8 +27,8 @@ const root =
     ? path.resolve(args[rootFlag + 1])
     : path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const repoRoot = path.resolve(root, '../..');
-// Babel's macro plugin and the Lingui CLI both look for lingui.config.ts in
-// process.cwd(), so run from the package root regardless of the caller's cwd.
+// Babel's macro plugin resolves its config relative to process.cwd(), so run
+// from the package root regardless of the caller's cwd.
 process.chdir(root);
 const check = process.argv.includes('--check');
 const webTokens = path.join(repoRoot, 'web', 'tokens');
@@ -74,7 +76,7 @@ function readCatalog(locale) {
   const file = path.join(root, 'locales', `${locale}.po`);
   const text = fs.readFileSync(file, 'utf8');
   const catalog = formatter({ lineNumbers: false, origins: true }).parse(text, `${locale}.po`);
-  return Object.values(catalog).filter((entry) => entry.message);
+  return Object.fromEntries(Object.entries(catalog).filter(([, entry]) => entry.message));
 }
 
 /**
@@ -83,11 +85,11 @@ function readCatalog(locale) {
  * messages the source no longer has. `lingui extract` creates the msgids; this
  * gate catches a copy change that skipped extraction or translation.
  */
-function validateCatalogs() {
+function validateCatalogs(catalogs) {
   const expectedMessages = new Set(copyEntries.map((entry) => entry.message));
   const errors = [];
   for (const locale of LOCALES) {
-    const entries = readCatalog(locale);
+    const entries = Object.values(catalogs[locale]);
     const byMessage = new Map();
     for (const entry of entries) {
       if (byMessage.has(entry.message)) errors.push(`${locale}: 重复文案 ${JSON.stringify(entry.message)}`);
@@ -118,7 +120,9 @@ function validateCatalogs() {
     for (const error of errors) console.error(`  - ${error}`);
     console.error('  请运行 pnpm -C packages/export extract:clean 并补齐三份 po，再运行 build:assets');
     process.exitCode = 1;
+    return false;
   }
+  return true;
 }
 
 function compiledText(value) {
@@ -147,24 +151,36 @@ function validateCompiled(messages) {
   }
 }
 
-function buildLocales() {
-  const linguiBin = path.join(root, 'node_modules', '.bin', 'lingui');
-  try {
-    execFileSync(linguiBin, ['compile', '--namespace', 'es', '--strict'], { cwd: root, stdio: 'pipe' });
-  } catch (error) {
-    console.error('[export:assets] Lingui 编译失败：', error?.stderr?.toString?.() ?? error?.message ?? error);
-    process.exitCode = 1;
-    return;
-  }
-  const locales = LOCALES;
+function localeMessages(catalogs, locale) {
+  const own = catalogs[locale] ?? {};
+  const source = catalogs[LOCALES[0]] ?? {};
   const messages = {};
-  for (const locale of locales) {
-    const file = path.join(root, 'locales', `${locale}.mjs`);
-    const code = fs.readFileSync(file, 'utf8');
-    fs.rmSync(file, { force: true });
-    const match = /JSON\.parse\((".*")\)\s*;?\s*$/.exec(code.trim());
-    if (!match) throw new Error(`无法解析编译 catalog：${locale}`);
-    messages[locale] = JSON.parse(JSON.parse(match[1]));
+  for (const id of new Set([...Object.keys(own), ...Object.keys(source)])) {
+    const ownEntry = own[id];
+    const sourceEntry = source[id];
+    messages[id] =
+      (String(ownEntry?.translation ?? '').trim() ? ownEntry.translation : null) ??
+      (String(sourceEntry?.translation ?? '').trim() ? sourceEntry.translation : null) ??
+      ownEntry?.message ??
+      sourceEntry?.message ??
+      id;
+  }
+  return messages;
+}
+
+function buildLocales(catalogs) {
+  const messages = {};
+  for (const locale of LOCALES) {
+    const { source, errors } = createCompiledCatalog(locale, localeMessages(catalogs, locale), {
+      namespace: 'json',
+    });
+    if (errors.length > 0) {
+      console.error('[export:assets] Lingui 编译失败：');
+      for (const { id, error } of errors) console.error(`  - ${locale} ${id}: ${error.message}`);
+      process.exitCode = 1;
+      return;
+    }
+    messages[locale] = JSON.parse(source).messages;
   }
   validateCompiled(messages);
   writeOrCheck(
@@ -228,8 +244,8 @@ export const EXPORT_COMPONENT_CSS = ${JSON.stringify(buildComponentCss())};
 }
 
 await buildCopy();
-validateCatalogs();
-buildLocales();
+const catalogs = Object.fromEntries(LOCALES.map((locale) => [locale, readCatalog(locale)]));
+if (validateCatalogs(catalogs)) buildLocales(catalogs);
 buildStyles();
 if (process.exitCode) process.exit(process.exitCode);
 console.log(`[export:assets] ${check ? '已校验' : '已生成'} copy/locales/styles`);
