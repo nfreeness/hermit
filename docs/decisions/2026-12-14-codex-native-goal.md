@@ -48,6 +48,14 @@ Codex 的目标由运行时自己驱动：`thread/goal/set` 之后，运行时�
   不加载 thread、不占 writer lock）；live `goal_update` 优先于这个快照。rollout 的
   `readGoal` 返回 `undefined`，只把完成快照用于「目标已达成」notice 和会话标题，
   不拿最后一条目标行推断当前状态。
+- 运行时目标状态按原值保留：`paused` / `blocked` / `usageLimited` / `budgetLimited`
+  都是 `paused: true`，并分别带 `blocked: true`、`limited: "usage" | "budget"` 与
+  `tokenBudget`，不与普通暂停混同。受阻与受限不是活跃循环，不占循环、不提升输入为
+  立即送入、不释放队列；预算受限不提供继续按钮，只能清除后新建。`/goal resume`
+  返回非 active 时先更新真实目标状态，再以 `goal_budget_limited` /
+  `goal_usage_limited` / `goal_blocked` / `goal_resume_refused` 拒绝，不发起新回合；
+  编辑条件只发 objective、不隐式清预算。运行时协议不提供原因文案，真实受阻 / 受限
+  会话没有 `reason`，界面以状态标题与 token 进度（`budgetLimited`）呈现。
 
 ## 考虑过的方案
 
@@ -66,6 +74,8 @@ Codex 的目标由运行时自己驱动：`thread/goal/set` 之后，运行时�
   不能接管同一 thread。
 - 「停止」在目标循环里表示暂停目标并结束循环，不等同于普通回合的「只中断当前回合」。
 - 循环间隙没有活动回合，空闲回收、队列派发与状态展示都要显式识别这个状态。
+- 预算受限目标无法直接恢复：编辑条件不会清除运行时预算，解除预算需要清除目标后重新
+  新建；界面不显示无效的继续按钮。
 - 运行时若在 Hermit 不知情时结束目标，仍要靠 `thread/goal/updated` / `turn/completed`
   收尾。连接崩溃时无法再补发暂停：目标留在运行时侧，按普通 run 崩溃结算；下一条消息
   `thread/resume` 读回后仍为 active 时，新的 run 继续持有这个目标循环。
@@ -73,7 +83,9 @@ Codex 的目标由运行时自己驱动：`thread/goal/set` 之后，运行时�
 ## 验证
 
 - `server/src/codex/driver/runner.goal-loop.test.ts`：自动回合不让 run 结束、间隙停止保留
-  进程与后台终端、清除/暂停/完成后只发一次 `turn_end`、循环中插话与设置变更、失败收尾。
+  进程与后台终端、清除/暂停/完成后只发一次 `turn_end`、循环中插话与设置变更、失败收尾；
+  `budgetLimited` / `usageLimited` / `blocked` resume 拒绝与恢复、编辑保留预算、steer 拒绝
+  透传错误码且不影响当前回合。
 - `server/src/codex/driver/runner.test.ts`、`server/src/codex/rollout/rollout.test.ts`：
   `/goal` 命令转 RPC、目标状态映射、完成 notice 与读回。
 - `tests/e2e/goal-mode.spec.ts`：输入框创建目标、目标条、发送边界拒绝图片/会话引用。
