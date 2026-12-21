@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useLayoutEffect } from 'react';
 import type {
   AgentBackend,
   AgentBackendInfo,
@@ -227,7 +227,9 @@ export function SettingsView({
   onMobilePageChange,
   onOpenRemote,
 }: Props) {
-  useEffect(() => {
+  // Layout effect: the page is visible to the user (and to automation) as soon
+  // as it commits; a passive effect can leave a frame where Escape is lost.
+  useLayoutEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
       event.preventDefault();

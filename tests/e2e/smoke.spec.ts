@@ -165,13 +165,16 @@ test('a shell view owns the address bar until it is left', async ({ page }) => {
   await expect.poll(pathname).toBe('/costs');
 
   await page.locator('.app-rail button[aria-label="设置"]').click();
-  await expect(page.locator('.settings-view')).toBeVisible();
+  // The lazy-load skeleton shares `.settings-view`; wait for the real page so
+  // Escape lands on a mounted listener rather than on the loading placeholder.
+  const settingsView = page.locator('.settings-view:not(.settings-skeleton)');
+  await expect(settingsView).toBeVisible();
   await expect.poll(pathname).toBe('/settings');
 
   // The path is the serialized view: a reload must not drop back to the
   // conversation while the settings page is the thing on screen.
   await page.reload();
-  await expect(page.locator('.settings-view')).toBeVisible();
+  await expect(settingsView).toBeVisible();
 
   // Escape returns to the conversation and takes the address bar with it.
   await page.keyboard.press('Escape');
