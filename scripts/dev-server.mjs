@@ -170,6 +170,9 @@ const env = {
   // this instance's port. An isolated window gets its own single-instance
   // lock, so worktrees do not fight the primary checkout's dev window.
   HERMIT_DESKTOP_DEV_HOME: STATE_DIR,
+  // Desktop-shell logs and markers follow the dev state dir, not the packaged
+  // app's ~/.hermit-ai; the diagnostics page reads desktop logs from STATE_DIR.
+  HERMIT_DESKTOP_HOME: STATE_DIR,
   HERMIT_DESKTOP_DEV_PORT: String(PORT),
   ...(ISOLATED_DESKTOP ? { HERMIT_DESKTOP_USER_DATA: DESKTOP_USER_DATA } : {}),
 };

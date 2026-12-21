@@ -462,6 +462,9 @@ export class LocalServer {
       'HERMIT_BUILD_ID',
       'HERMIT_KEEP_AWAKE',
       'HERMIT_LOG_FILE',
+      // The shell reads HERMIT_LOG_LEVEL for its own log; the formal server
+      // takes its level from its own config at launch, not a stale export.
+      'HERMIT_LOG_LEVEL',
       'PORT',
       'HOST',
     ]) {

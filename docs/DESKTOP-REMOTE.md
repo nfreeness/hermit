@@ -137,7 +137,7 @@ Codex 的后台任务是 app-server 的线程级终端，复用同一份「后�
 | 变量 | 说明 |
 | --- | --- |
 | `HERMIT_DESKTOP_HOME` / `HERMIT_DESKTOP_PORT` | 桌面壳的隔离验收用状态目录与端口 |
-| `HERMIT_DESKTOP_DEV_HOME` / `HERMIT_DESKTOP_DEV_PORT` | dev 壳读取令牌与托盘端口的位置（默认 `~/.hermit-ai-dev` / 8788） |
+| `HERMIT_DESKTOP_DEV_HOME` / `HERMIT_DESKTOP_DEV_PORT` | dev 壳读取令牌与托盘端口的位置（默认 `~/.hermit-ai-dev` / 8788）；`pnpm dev` 同时把 `HERMIT_DESKTOP_HOME` 指到 dev 状态目录，桌面壳日志与运行标记不写正式 `~/.hermit-ai` |
 | `HERMIT_DESKTOP_URL` | 开发壳加载的 Vite 地址（`pnpm dev` 按实际 `HERMIT_WEB_PORT` 传入，默认 `http://localhost:5173`） |
 | `HERMIT_NO_DESKTOP` | `pnpm dev` 设为 `1` 时不拉起桌面窗口 |
 
