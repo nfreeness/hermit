@@ -26,15 +26,6 @@ export function isLogLevel(value: unknown): value is LogLevel {
   return typeof value === 'string' && (LOG_LEVELS as readonly string[]).includes(value);
 }
 
-export function normalizeLogLevel(value: unknown, fallback: LogLevel = 'info'): LogLevel {
-  if (isLogLevel(value)) return value;
-  if (typeof value === 'string') {
-    const lowered = value.trim().toLowerCase();
-    if (isLogLevel(lowered)) return lowered;
-  }
-  return fallback;
-}
-
 /** Identity fields a line inherits from the run/session that wrote it. */
 export type LogBindings = Record<string, unknown>;
 
@@ -44,31 +35,45 @@ export interface LoggerOptions {
   /** JSON-lines destination; `null` disables the file sink. */
   file?: string | null;
   level?: LogLevel;
+  /** Module stamped into `bindings.module`, and the scope looked up in `levelFor`. */
+  scope?: string;
+  /** Resolved on every write, so a runtime override applies without rebuilding loggers. */
+  levelFor?: (scope: string) => LogLevel;
   /** Human-readable mirror on stdout/stderr. */
   console?: boolean;
   /** Rotate once the active file would exceed this size. */
   maxBytes?: number;
   /** Rotated generations kept next to the active file (`.1` newest). */
   keep?: number;
+  /** Rotated generations older than this are removed; default 14 days. */
+  maxAgeDays?: number;
+  /** Clock injection for tests. */
+  now?: () => number;
 }
 
 /** ~10 MiB per file, four files per process: a bounded, greppable window. */
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_KEEP = 3;
+export const DEFAULT_MAX_AGE_DAYS = 14;
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * One writer per process, shared by every child logger. Rotation renames the
  * active file aside and shifts older generations down; a log line lost during
- * a failed rotation is preferable to an ever-growing file.
+ * a failed rotation is preferable to an ever-growing file. Rotated generations
+ * past `maxAgeDays` are removed on first write and on every rotation.
  */
 class FileSink {
   private dirReady = false;
+  private pruned = false;
   private warned = false;
 
   constructor(
     private readonly file: string,
     private readonly maxBytes: number,
     private readonly keep: number,
+    private readonly maxAgeDays: number,
+    private readonly now: () => number,
   ) {}
 
   write(line: string): void {
@@ -78,10 +83,27 @@ class FileSink {
         mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
         this.dirReady = true;
       }
+      if (!this.pruned) {
+        this.pruned = true;
+        this.pruneExpired();
+      }
       this.rotateIfNeeded(Buffer.byteLength(payload));
       appendFileSync(this.file, payload, { mode: 0o600 });
     } catch (error) {
       this.warnOnce(error);
+    }
+  }
+
+  private pruneExpired(): void {
+    if (!(this.maxAgeDays > 0) || this.keep <= 0) return;
+    const cutoff = this.now() - this.maxAgeDays * DAY_MS;
+    for (let generation = 1; generation <= this.keep; generation += 1) {
+      const target = `${this.file}.${generation}`;
+      try {
+        if (statSync(target).mtimeMs < cutoff) unlinkSync(target);
+      } catch {
+        /* missing or unreadable generation */
+      }
     }
   }
 
@@ -118,6 +140,7 @@ class FileSink {
     } catch {
       /* keep appending to the current file rather than lose the line */
     }
+    this.pruneExpired();
   }
 
   private warnOnce(error: unknown): void {
@@ -151,26 +174,43 @@ function formatFields(fields: LogBindings): string {
 
 export class Logger {
   private readonly level: LogLevel;
+  private readonly scope: string | undefined;
+  private readonly levelFor: ((scope: string) => LogLevel) | undefined;
   private readonly bindings: LogBindings;
   private readonly sink: FileSink | null;
   private readonly toConsole: boolean;
+  private readonly now: () => number;
 
   constructor(options: LoggerOptions = {}, bindings: LogBindings = {}, sink?: FileSink | null) {
     this.level = options.level ?? 'info';
-    this.bindings = bindings;
+    this.scope = options.scope;
+    this.levelFor = options.levelFor;
+    this.now = options.now ?? Date.now;
+    this.bindings = options.scope ? { ...bindings, module: options.scope } : bindings;
     this.toConsole = options.console ?? false;
     if (sink !== undefined) {
       this.sink = sink;
     } else if (options.file) {
-      this.sink = new FileSink(options.file, options.maxBytes ?? DEFAULT_MAX_BYTES, options.keep ?? DEFAULT_KEEP);
+      this.sink = new FileSink(
+        options.file,
+        options.maxBytes ?? DEFAULT_MAX_BYTES,
+        options.keep ?? DEFAULT_KEEP,
+        options.maxAgeDays ?? DEFAULT_MAX_AGE_DAYS,
+        this.now,
+      );
     } else {
       this.sink = null;
     }
   }
 
-  /** A logger that stamps every line with these fields. */
-  child(bindings: LogBindings): Logger {
-    return new Logger({ level: this.level, console: this.toConsole }, { ...this.bindings, ...bindings }, this.sink);
+  /** A logger that stamps every line with these fields; scope can change the module. */
+  child(bindings: LogBindings, scope?: string): Logger {
+    const nextScope = scope ?? this.scope;
+    return new Logger(
+      { level: this.level, scope: nextScope, levelFor: this.levelFor, console: this.toConsole, now: this.now },
+      { ...this.bindings, ...bindings },
+      this.sink,
+    );
   }
 
   debug(message: string, data?: LogData): void {
@@ -190,8 +230,22 @@ export class Logger {
   }
 
   log(level: LogLevel, message: string, data?: LogData): void {
-    if (RANK[level] < RANK[this.level]) return;
-    const ts = new Date().toISOString();
+    const floor = this.levelFor ? this.levelFor(this.scope ?? 'server') : this.level;
+    if (RANK[level] < RANK[floor]) return;
+    this.write(level, message, data);
+  }
+
+  /**
+   * Write a lifecycle line past the level floor. Redaction and size bounds
+   * still apply; only the module threshold is bypassed so a level switch or
+   * an abnormal-exit clue is never filtered out by the level it changed.
+   */
+  logAlways(level: LogLevel, message: string, data?: LogData): void {
+    this.write(level, message, data);
+  }
+
+  private write(level: LogLevel, message: string, data?: LogData): void {
+    const ts = new Date(this.now()).toISOString();
     const msg = redactText(message);
     const bindings = redactRecord(this.bindings);
     const detail = data ? redactRecord(data) : undefined;

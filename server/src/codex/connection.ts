@@ -287,7 +287,7 @@ export class CodexConnection {
     this.idleMs = options.idleMs ?? CODEX_IDLE_MS;
     this.onDisposed = options.onDisposed;
     this.spawn = options.spawn ?? realSpawner;
-    this.log = createLogger({ codexConnection: options.key, backend: 'codex' });
+    this.log = createLogger({ codexConnection: options.key, backend: 'codex' }, 'run');
     this.configFingerprint = fileFingerprint(configPath());
   }
 
@@ -319,7 +319,7 @@ export class CodexConnection {
 
   /** Re-key the log identity once the runtime names the session. */
   relabel(key: string): void {
-    this.log = createLogger({ codexConnection: key, backend: 'codex' });
+    this.log = createLogger({ codexConnection: key, backend: 'codex' }, 'run');
   }
 
   /** Whether a turn of this connection is in flight. */

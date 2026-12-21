@@ -104,6 +104,8 @@ const TOKEN_FILE = path.join(STATE_DIR, 'token');
 export const LOGS_DIR = path.join(STATE_DIR, 'logs');
 /** Structured server log (JSON lines); see `logging/`. */
 export const SERVER_LOG_FILE = path.join(LOGS_DIR, 'server.jsonl');
+/** Persistent log-level baseline read at startup; edit by hand and restart. */
+export const LOG_CONFIG_FILE = path.join(LOGS_DIR, 'config.json');
 export const INSTANCE_FILE = path.join(STATE_DIR, 'server.json');
 export const PROCESSES_FILE = path.join(STATE_DIR, 'processes.json');
 

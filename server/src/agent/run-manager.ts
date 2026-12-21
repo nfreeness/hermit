@@ -649,12 +649,15 @@ export class RunManager {
    * (`?runId=`) can reconstruct the story without joining anything.
    */
   private runLog(entry: RunEntry) {
-    return createLogger({
-      runId: entry.runId,
-      ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
-      backend: entry.backend,
-      turnId: entry.turnUuid,
-    });
+    return createLogger(
+      {
+        runId: entry.runId,
+        ...(entry.sessionId ? { sessionId: entry.sessionId } : {}),
+        backend: entry.backend,
+        turnId: entry.turnUuid,
+      },
+      'run',
+    );
   }
 
   private queueKey(sessionId: string | null, runId?: string | null): string | null {
@@ -696,7 +699,9 @@ export class RunManager {
     try {
       writeJsonAtomic(QUEUE_FILE, { queues } satisfies QueueFile);
     } catch (error) {
-      createLogger().warn('queue_persist_failed', { error: error instanceof Error ? error.message : String(error) });
+      createLogger({}, 'run').warn('queue_persist_failed', {
+        error: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
@@ -2335,7 +2340,7 @@ export class RunManager {
    */
   async abortAllAndWait(graceMs = 5000): Promise<void> {
     const active = this.openRunCount();
-    if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown', active });
+    if (active > 0) createLogger({}, 'run').warn('abort_all', { reason: 'shutdown', active });
     for (const entry of this.runs.values()) {
       this.closeLiveRun(entry);
       try {
@@ -3759,7 +3764,7 @@ export class RunManager {
       try {
         if (this.abort(entry.runId, { hard: true, pauseQueue: false, reason: 'device-revoke' })) aborted += 1;
       } catch (error) {
-        createLogger({ runId: entry.runId }).error('device_abort_failed', { error });
+        createLogger({ runId: entry.runId }, 'run').error('device_abort_failed', { error });
       }
     }
     return aborted;
@@ -4229,7 +4234,7 @@ export class RunManager {
       this.persistQueues();
     }
     const active = this.openRunCount();
-    if (active > 0) createLogger().warn('abort_all', { reason: 'shutdown_sync', active });
+    if (active > 0) createLogger({}, 'run').warn('abort_all', { reason: 'shutdown_sync', active });
     for (const entry of this.runs.values()) {
       if (entry.sessionId) this.bumpGoalGeneration(entry.sessionId);
       if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);

@@ -3107,6 +3107,129 @@ export interface ServerLogsResponse {
   limit: number;
 }
 
+/**
+ * Modules whose log level can be configured in the server and client logs.
+ * The desktop shell is a separate process with its own parser; it is not a
+ * server scope and cannot be overridden through the diagnostics API.
+ */
+export const LOG_SCOPES = [
+  'server',
+  'ws',
+  'http',
+  'run',
+  'terminal',
+  'state',
+  'costs',
+  'read-model',
+  'client',
+] as const;
+
+export const MAX_LOG_LEVEL_DIRECTIVES = 32;
+
+export interface LogLevelState {
+  default: ServerLogLevel;
+  modules: Record<string, ServerLogLevel>;
+}
+
+export type LogLevelSource = 'env' | 'file' | 'default';
+
+export interface LogLevelBase extends LogLevelState {
+  source: LogLevelSource;
+}
+
+export interface LogLevelOverride {
+  default?: ServerLogLevel;
+  modules: Record<string, ServerLogLevel>;
+  expiresAt: string;
+}
+
+export interface LogLevelStatus {
+  base: LogLevelBase;
+  override: LogLevelOverride | null;
+  effective: LogLevelState;
+}
+
+export interface DiagnosticsSources {
+  server: boolean;
+  client: boolean;
+  desktop: boolean;
+}
+
+export interface DiagnosticsStatus {
+  logLevel: LogLevelStatus;
+  logDir: string;
+  canControl: boolean;
+  sources: DiagnosticsSources;
+}
+
+export interface SetLogLevelRequest {
+  mode: 'diagnostic' | 'base';
+  ttlSeconds?: number;
+  default?: ServerLogLevel;
+  modules?: Record<string, ServerLogLevel>;
+}
+
+export interface ParsedLogLevelSpec {
+  config: LogLevelState;
+  warnings: string[];
+}
+
+function isServerLogLevelValue(value: string): value is ServerLogLevel {
+  return (SERVER_LOG_LEVELS as readonly string[]).includes(value);
+}
+
+function clipLogWarning(text: string): string {
+  return text.length > 200 ? text.slice(0, 200) : text;
+}
+
+/**
+ * Parse `level` / `module=level` directives, comma separated and
+ * case-insensitive. Invalid modules or levels and directives past the cap are
+ * ignored and reported in `warnings`; with nothing valid the built-in default
+ * remains.
+ */
+export function parseLogLevelSpec(raw: string): ParsedLogLevelSpec {
+  const config: LogLevelState = { default: 'info', modules: {} };
+  const warnings: string[] = [];
+  let counted = 0;
+  let dropped = 0;
+  for (const part of raw.split(',')) {
+    const directive = part.trim();
+    if (!directive) continue;
+    if (counted >= MAX_LOG_LEVEL_DIRECTIVES) {
+      dropped += 1;
+      continue;
+    }
+    counted += 1;
+    const shown = clipLogWarning(directive);
+    const equals = directive.indexOf('=');
+    if (equals < 0) {
+      const level = directive.toLowerCase();
+      if (isServerLogLevelValue(level)) config.default = level;
+      else warnings.push(clipLogWarning(`忽略日志指令 "${shown}"：无效级别`));
+      continue;
+    }
+    const scope = directive.slice(0, equals).trim().toLowerCase();
+    const level = directive
+      .slice(equals + 1)
+      .trim()
+      .toLowerCase();
+    if (!(LOG_SCOPES as readonly string[]).includes(scope)) {
+      warnings.push(clipLogWarning(`忽略日志指令 "${shown}"：未知模块`));
+      continue;
+    }
+    if (!isServerLogLevelValue(level)) {
+      warnings.push(clipLogWarning(`忽略日志指令 "${shown}"：无效级别`));
+      continue;
+    }
+    config.modules[scope] = level;
+  }
+  if (dropped > 0) {
+    warnings.push(clipLogWarning(`日志指令超过 ${MAX_LOG_LEVEL_DIRECTIVES} 条，忽略其余 ${dropped} 条`));
+  }
+  return { config, warnings };
+}
+
 /** Programmatic reason for a terminal error; the message is for display. */
 export type TermErrorCode =
   | 'terminal_forbidden'

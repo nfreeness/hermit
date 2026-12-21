@@ -20,7 +20,7 @@ import type {
   CostSummary,
 } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
-import { logger } from '../logging/index.js';
+import { createLogger } from '../logging/index.js';
 import { SERVER_TIME_ZONE } from '../time.js';
 import { makePeriod, periodBounds } from './aggregate.js';
 import { ensureCostsDir, openReader, SCHEMA_VERSION } from './store/schema.js';
@@ -57,6 +57,7 @@ interface CostQuery {
 
 const START_TIMEOUT_MS = 10_000;
 const FORCE_WAIT_MS = 5_000;
+const logger = createLogger({}, 'costs');
 
 let worker: Worker | null = null;
 let reader: DatabaseSync | null = null;

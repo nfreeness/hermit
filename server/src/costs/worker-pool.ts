@@ -27,9 +27,12 @@ import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import type { ReadModelProfile } from '@hermit/protocol';
 import type { IndexParseOutcome } from '../claude/parser.js';
-import { logger } from '../logging/index.js';
+import { createLogger } from '../logging/index.js';
 import { sourceById } from './sources/index.js';
 import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
+
+const logger = createLogger({}, 'costs');
+const readModelLogger = createLogger({}, 'read-model');
 
 type JobKind = 'cost' | 'index';
 
@@ -472,7 +475,7 @@ class WorkerLane {
     if (jobStats) {
       this.recordJobStats(jobStats);
       if (entry.job.kind === 'index') {
-        logger.debug('read_model_index_job', {
+        readModelLogger.debug('read_model_index_job', {
           sessionId: entry.job.sessionId,
           ms: jobStats.ms,
           heapUsedMB: jobStats.heapUsedMB,

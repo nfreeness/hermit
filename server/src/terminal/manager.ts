@@ -214,7 +214,7 @@ export class TerminalManager {
     const cols = clampSize(input.cols, 80);
     const rows = clampSize(input.rows, 24);
     const shell = process.env.SHELL || '/bin/bash';
-    const log = createLogger({ terminalId: input.terminalId });
+    const log = createLogger({ terminalId: input.terminalId }, 'terminal');
     let term: IPty;
     try {
       term = pty.spawn(shell, ['-l'], {

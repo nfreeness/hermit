@@ -307,7 +307,7 @@ export async function generateCodexSessionTitle(
 
   const connection = dependencies.connection ?? codexOpsConnection();
   const writeName = dependencies.writeName ?? setCodexThreadName;
-  const log = createLogger({ backend: 'codex', codexTitleSession: input.sessionId });
+  const log = createLogger({ backend: 'codex', codexTitleSession: input.sessionId }, 'run');
 
   let threadId: string | null = null;
   let threadUsable = false;

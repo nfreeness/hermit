@@ -19,7 +19,7 @@
 | `HERMIT_OWNER` | 未设置 | 实例归属：`desktop` / `dev` / 未设置（cli） |
 | `HERMIT_BUILD_ID` | 空 | 构建标识，桌面壳用来判断实例版本 |
 | `HERMIT_LOG_FILE` | 空 | server 进程的 stdout/stderr 落盘路径（桌面壳写入 `~/.hermit-ai/logs/server.log`） |
-| `HERMIT_LOG_LEVEL` | `info` | 结构化日志级别：`debug` / `info` / `warn` / `error`，只落盘不低于该级别的行 |
+| `HERMIT_LOG_LEVEL` | `info` | 结构化日志级别。逗号分隔、大小写不敏感：裸级别设默认级别，`模块=级别` 只改该模块（如 `info,ws=debug`）；非法模块/级别忽略并告警。非空时作为启动基线并完全忽略 `$STATE_DIR/logs/config.json` |
 | `HERMIT_KEEP_AWAKE` | 未设置 | 设为 `1` 时在 macOS 上阻止空闲睡眠 |
 | `HERMIT_TERMINAL_DISABLED` | 未设置 | 设为 `1` 关闭终端 |
 | `HERMIT_TERMINAL_OWNER_GRACE_MS` | `30000` | 窗口断线后保留其终端的宽限毫秒数 |
@@ -90,6 +90,7 @@
 | `settings-backups/` | Claude 设置写入前备份 |
 | `logs/server.log` | 桌面壳启动的 server 进程输出（人类可读） |
 | `logs/server.jsonl` | 结构化日志（JSON lines，0600）；轮转见「日志」 |
+| `logs/config.json` | 日志级别持久基线（手改、重启生效）：`{"version":1,"default":"info","modules":{"ws":"debug"}}`；文件缺失时回退默认且不告警；文件损坏或 JSON/字段非法时整份回退默认并写 `log_config_invalid` |
 | `logs/desktop.log` | 桌面壳的崩溃、无响应与渲染进程内存采样（URL 去掉 token；采样说明见「日志」） |
 | `token` | 本机令牌（0600） |
 | `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
@@ -236,10 +237,15 @@ pnpm desktop:dist --no-notarize  # 出 dmg，但不签名、不公证
 {"ts":"2026-01-01T00:00:00.000Z","level":"info","msg":"turn_end","bindings":{"runId":"…","sessionId":"…","backend":"codex","turnId":"…"},"data":{"status":"completed","durationMs":1234}}
 ```
 
-`bindings` 是写日志的上下文（`runId`、`sessionId`、`backend`、`turnId`，HTTP 失败行还有 `requestId`），所以一次运行的全过程可以直接按 `runId` 串起来。令牌、`Authorization`、附件签名（URL 里的 `sig=`）和其他常见凭据在落盘前会被替换为 `[redacted]`。
+`bindings` 是写日志的上下文（`runId`、`sessionId`、`backend`、`turnId`，HTTP 失败行还有 `requestId`），所以一次运行的全过程可以直接按 `runId` 串起来。每条服务端日志还带 `module`（`server`/`ws`/`http`/`run`/`terminal`/`state`/`costs`/`read-model`/`client`）和每次启动随机生成的 `bootId`，并行实例的日志可据此区分。令牌、`Authorization`、附件签名（URL 里的 `sig=`）和其他常见凭据在落盘前会被替换为 `[redacted]`。
 
-- **级别**：`HERMIT_LOG_LEVEL=debug|info|warn|error`，默认 `info`；文件和控制台同时生效。`level` 查询参数按「不低于」解释。
-- **轮转**：单个文件超过 10 MiB 时轮转，保留当前文件加 `server.jsonl.1`–`.3` 三份；更旧的行由轮转丢弃。每个进程只写自己的 `STATE_DIR`。
+- **级别**：仅 `debug|info|warn|error`，默认 `info`；文件和控制台同时生效。`level` 查询参数按「不低于」解释。基线优先级：`HERMIT_LOG_LEVEL`（非空时完全忽略文件）> `$STATE_DIR/logs/config.json` > 内置默认；两者启动时读一次，改文件需重启。两种来源语法不同：
+  - `HERMIT_LOG_LEVEL` 是逗号分隔的指令串：裸级别设默认级别，`模块=级别` 只覆盖该模块，去首尾空白、大小写不敏感；非法模块或级别的单条指令忽略并告警，最多解析 32 条；无合法指令时回退默认；启动写一条 `log_config_invalid`（`source:'env'`，附拒绝的指令原文，每条 ≤200 字符）。
+  - `logs/config.json` 是 JSON 对象：`{"version":1,"default":"info","modules":{"ws":"debug"}}`（`version` 须为 `1`，`default` 必填，`modules` 可省略）；任一字段/模块/级别非法时整份回退默认（不是只忽略那一项，文件里其余合法配置也一并失效）并写 `log_config_invalid`（`source:'file'`）。文件缺失时按内置默认处理且不告警（有意不采用「缺失也告警」：避免每个全新部署每次启动都写一条告警）；文件存在但不可读/不是合法 JSON/字段非法时启动不崩，按整份回退处理。
+- **临时诊断覆盖**：`POST /api/diagnostics/log-level`（仅本机 + owner 令牌；配对设备/远程返回 403 `local_only`）可在内存层临时覆盖部分模块及/或默认级别，默认 TTL 900 秒、允许 30–3600 秒整数，到期自动回落并写 `log_level_changed`（`reason` 为 `diagnostic`/`reset`/`expired`）；优先级 临时覆盖 > 环境变量 > 配置文件 > 默认。`{"mode":"diagnostic"}` 省略 `default` 与 `modules` 时使用 `{ws:'debug',run:'debug',client:'debug'}` 预设；`{"mode":"base"}` 立即清除覆盖；非法字段/值或包含 `desktop` 模块返回 400 `request_malformed`。`GET /api/diagnostics/status`（任意已鉴权设备可读）返回 `logLevel`（`base`/`override`/`effective`）、`logDir`、`canControl` 与各来源可用性。桌面壳是独立进程，只由启动时的 `HERMIT_LOG_LEVEL`（模块 `desktop`）决定，不属于服务端作用域、不受该开关影响。
+- **生命周期行保底**：`server_started`（`bootId`/`pid`/`port`/`owner`/`buildId`/`stateDir`/`node`）、`server_stopped`（`reason`/`uptimeMs`）、`log_config_invalid`、`log_level_changed` 等生命周期事件绕过模块级别阈值（仍脱敏、仍受大小约束），级别设为 `error` 时也不会丢失。
+- **轮转**：单个文件超过 10 MiB 时轮转，保留当前文件加 `server.jsonl.1`–`.3` 三份；轮转代中修改时间超过 14 天的在首次写入与每次轮转时清理（按大小与年龄双限，不按天分文件）。更旧的行由轮转丢弃。每个进程只写自己的 `STATE_DIR`。
+- **HTTP 日志**：`http_rejected`（带稳定错误码的 4xx，warn）和 `http_error`（5xx，error）只对已鉴权请求绑定 `deviceId` 与校验后的 `X-Hermit-Client`（`clientId`）；未鉴权响应（401/403 等）两者都不绑定。`data.path` 为完整 `/api/...` 路径且不含 query（截断 200）。成功请求与失败请求在 `debug` 下都会多一条 `http_request`（`method`/`path`/`status`/`durationMs`，同样不含 query）。
 - **按 run 查**：诊断接口需要正常令牌，返回最新的行（`level` 默认按全部级别，`limit` 默认 200、上限 1000）：
 
 ```bash

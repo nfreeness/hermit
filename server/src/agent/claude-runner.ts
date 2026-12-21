@@ -311,7 +311,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * The session id arrives with `init` and a steer moves the turn, so the
    * child logger is rebuilt when either changes.
    */
-  const logBase = createLogger({ runId, backend: 'claude-code' });
+  const logBase = createLogger({ runId, backend: 'claude-code' }, 'run');
   let boundKey = '';
   let boundLog = logBase;
   const log = (event: string, detail?: Record<string, unknown>) => {

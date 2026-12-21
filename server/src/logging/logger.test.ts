@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { Logger } from './logger.js';
+import { Logger, type LogLevel } from './logger.js';
 
 const root = mkdtempSync(path.join(os.tmpdir(), 'hermit-logger-'));
 test.after(() => rmSync(root, { recursive: true, force: true }));
@@ -42,16 +42,6 @@ test('the level floor drops quieter lines from the file', () => {
   assert.deepEqual(
     lines(file).map((line) => line.msg),
     ['warn-line', 'error-line'],
-  );
-});
-
-test('HERMIT_LOG_LEVEL spelling is case-insensitive when normalized by the caller', () => {
-  const file = path.join(root, 'normalize.jsonl');
-  const log = new Logger({ file, level: 'debug' });
-  log.debug('kept');
-  assert.deepEqual(
-    lines(file).map((line) => line.msg),
-    ['kept'],
   );
 });
 
@@ -134,4 +124,123 @@ test('an unserializable value still produces a line', () => {
   const [line] = lines(file);
   assert.equal(line.msg, 'circular');
   assert.equal(line.data.circular.self, '[circular]');
+});
+
+test('scope stamps module and child can override the scope', () => {
+  const file = path.join(root, 'scope.jsonl');
+  const log = new Logger({ file, scope: 'run' }, { runId: 'r1' });
+  log.info('parent');
+  log.child({ turnId: 't1' }).info('child-inherited');
+  log.child({}, 'ws').info('child-overridden');
+  const entries = lines(file);
+  assert.deepEqual(entries[0].bindings, { runId: 'r1', module: 'run' });
+  assert.deepEqual(entries[1].bindings, { runId: 'r1', module: 'run', turnId: 't1' });
+  assert.deepEqual(entries[2].bindings, { runId: 'r1', module: 'ws' });
+});
+
+test('levelFor resolves per module on every write and children inherit it', () => {
+  const file = path.join(root, 'dynamic.jsonl');
+  const levels: Record<string, LogLevel> = { run: 'info', ws: 'debug' };
+  const log = new Logger({ file, levelFor: (scope) => levels[scope] ?? 'info' });
+  const runLog = log.child({ runId: 'r1' }, 'run');
+  const wsLog = log.child({ connectionId: 'c1' }, 'ws');
+  runLog.debug('run-debug-dropped');
+  wsLog.debug('ws-debug-kept');
+  levels.run = 'debug';
+  levels.ws = 'error';
+  runLog.debug('run-debug-now-kept');
+  wsLog.debug('ws-debug-now-dropped');
+  const entries = lines(file);
+  assert.deepEqual(
+    entries.map((line) => line.msg),
+    ['ws-debug-kept', 'run-debug-now-kept'],
+  );
+  assert.deepEqual(entries[0].bindings, { connectionId: 'c1', module: 'ws' });
+  assert.deepEqual(entries[1].bindings, { runId: 'r1', module: 'run' });
+});
+
+test('console mirror follows the dynamic level', () => {
+  const file = path.join(root, 'mirror.jsonl');
+  const mirrored: string[] = [];
+  const originalLog = console.log;
+  const originalWarn = console.warn;
+  console.log = (chunk: unknown) => {
+    mirrored.push(String(chunk));
+  };
+  console.warn = (chunk: unknown) => {
+    mirrored.push(String(chunk));
+  };
+  try {
+    let floor: LogLevel = 'info';
+    const log = new Logger({ file, console: true, levelFor: () => floor });
+    log.debug('dropped');
+    log.info('kept-info');
+    floor = 'warn';
+    log.info('dropped-info');
+    log.warn('kept-warn');
+  } finally {
+    console.log = originalLog;
+    console.warn = originalWarn;
+  }
+  assert.deepEqual(
+    lines(file).map((line) => line.msg),
+    ['kept-info', 'kept-warn'],
+  );
+  assert.equal(mirrored.length, 2);
+  assert.match(mirrored[0] ?? '', /kept-info/);
+  assert.match(mirrored[1] ?? '', /kept-warn/);
+});
+
+test('logAlways bypasses the threshold, still redacts and mirrors', () => {
+  const file = path.join(root, 'always.jsonl');
+  const mirrored: string[] = [];
+  const originalLog = console.log;
+  console.log = (chunk: unknown) => {
+    mirrored.push(String(chunk));
+  };
+  try {
+    const log = new Logger({ file, level: 'error', console: true, levelFor: () => 'error' });
+    log.info('filtered');
+    log.logAlways('info', 'log_level_changed', { reason: 'reset', token: 'secret-token-value' });
+  } finally {
+    console.log = originalLog;
+  }
+  const entries = lines(file);
+  assert.deepEqual(
+    entries.map((line) => line.msg),
+    ['log_level_changed'],
+  );
+  assert.equal(readFileSync(file, 'utf8').includes('secret-token-value'), false);
+  assert.equal(entries[0].data.token, '[redacted]');
+  assert.equal(mirrored.length, 1);
+  assert.match(mirrored[0] ?? '', /log_level_changed/);
+});
+
+test('rotated generations older than maxAgeDays are removed on the first write', () => {
+  const file = path.join(root, 'age.jsonl');
+  const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+  const recent = new Date(Date.now() - 13 * 24 * 60 * 60 * 1000);
+  writeFileSync(`${file}.1`, '{"old":1}\n');
+  writeFileSync(`${file}.2`, '{"fresh":1}\n');
+  utimesSync(`${file}.1`, old, old);
+  utimesSync(`${file}.2`, recent, recent);
+  const log = new Logger({ file, keep: 3, maxAgeDays: 14 });
+  log.info('hello');
+  assert.equal(existsSync(`${file}.1`), false);
+  assert.equal(existsSync(`${file}.2`), true);
+});
+
+test('rotation also prunes expired generations', () => {
+  const file = path.join(root, 'rotate-age.jsonl');
+  writeFileSync(file, `{"seed":"${'x'.repeat(80)}"}\n`);
+  writeFileSync(`${file}.1`, '{"generation":1}\n');
+  const log = new Logger({ file, maxBytes: 300, keep: 3, maxAgeDays: 14 });
+  log.info('first', { pad: 'a'.repeat(30) });
+  assert.equal(existsSync(`${file}.1`), true);
+  const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
+  utimesSync(`${file}.1`, old, old);
+  log.info('second', { pad: 'b'.repeat(30) });
+  assert.equal(existsSync(`${file}.2`), false);
+  assert.equal(existsSync(`${file}.1`), true);
+  assert.equal(existsSync(file), true);
 });

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,6 +16,31 @@ import express from 'express';
 const stateDir = mkdtempSync(path.join(os.tmpdir(), 'hermit-diagnostics-logs-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_TOKEN = 'diagnostics-owner-token';
+delete process.env.HERMIT_LOG_LEVEL;
+const pairedToken = 'diagnostics-paired-device-token';
+writeFileSync(
+  path.join(stateDir, 'devices.json'),
+  JSON.stringify({
+    version: 1,
+    devices: [
+      {
+        id: 'dev_abc123',
+        label: '配对设备',
+        hash: createHash('sha256').update(pairedToken).digest('hex'),
+        createdAt: '2026-01-01T00:00:00.000Z',
+        lastSeenAt: null,
+        address: null,
+        platform: null,
+        browser: null,
+        userAgent: null,
+        autoLabel: null,
+        renamed: false,
+        local: false,
+      },
+    ],
+  }),
+  { mode: 0o600 },
+);
 
 const { apiRouter } = await import('./api.js');
 const { checkHttpAccess } = await import('./auth.js');
@@ -120,4 +146,152 @@ test('an unknown level is a coded 4xx, not a silently empty answer', async () =>
   assert.equal(response.status, 400);
   const body = (await response.json()) as { code?: string };
   assert.equal(body.code, 'request_malformed');
+});
+
+type StatusBody = {
+  logLevel: {
+    base: { source: string; default: string; modules: Record<string, string> };
+    override: { default?: string; modules: Record<string, string>; expiresAt: string } | null;
+    effective: { default: string; modules: Record<string, string> };
+  };
+  logDir: string;
+  canControl: boolean;
+  sources: { server: boolean; client: boolean; desktop: boolean };
+  code?: string;
+};
+
+async function jsonRequest(
+  route: string,
+  options: { method?: string; body?: unknown; token?: string | null } = {},
+): Promise<{ status: number; body: StatusBody }> {
+  const headers: Record<string, string> = {};
+  if (options.token !== null) headers.authorization = `Bearer ${options.token ?? 'diagnostics-owner-token'}`;
+  if (options.body !== undefined) headers['content-type'] = 'application/json';
+  const response = await fetch(`${base}${route}`, {
+    method: options.method ?? 'GET',
+    headers,
+    ...(options.body !== undefined ? { body: JSON.stringify(options.body) } : {}),
+  });
+  return { status: response.status, body: (await response.json()) as StatusBody };
+}
+
+test('status requires a token', async () => {
+  const response = await jsonRequest('/diagnostics/status', { token: null });
+  assert.equal(response.status, 401);
+});
+
+test('owner status reports the baseline, override, effective state and canControl', async () => {
+  await jsonRequest('/diagnostics/log-level', { method: 'POST', body: { mode: 'base' } });
+  const { status, body } = await jsonRequest('/diagnostics/status');
+  assert.equal(status, 200);
+  assert.equal(body.canControl, true);
+  assert.equal(body.logDir, path.join(stateDir, 'logs'));
+  assert.deepEqual(body.sources, { server: true, client: false, desktop: false });
+  assert.deepEqual(body.logLevel.base, { source: 'default', default: 'info', modules: {} });
+  assert.equal(body.logLevel.override, null);
+  assert.deepEqual(body.logLevel.effective, { default: 'info', modules: {} });
+});
+
+test('a paired device can read status but cannot change the log level', async () => {
+  await jsonRequest('/diagnostics/log-level', { method: 'POST', body: { mode: 'base' } });
+  const status = await jsonRequest('/diagnostics/status', { token: pairedToken });
+  assert.equal(status.status, 200);
+  assert.equal(status.body.canControl, false);
+
+  const post = await jsonRequest('/diagnostics/log-level', {
+    method: 'POST',
+    token: pairedToken,
+    body: { mode: 'diagnostic', ttlSeconds: 30, default: 'debug' },
+  });
+  assert.equal(post.status, 403);
+  assert.equal(post.body.code, 'local_only');
+
+  const after = await jsonRequest('/diagnostics/status');
+  assert.equal(after.body.logLevel.override, null);
+});
+
+test('diagnostic mode applies the preset, a custom override and resets to base', async () => {
+  const before = Date.now();
+  const preset = await jsonRequest('/diagnostics/log-level', {
+    method: 'POST',
+    body: { mode: 'diagnostic' },
+  });
+  assert.equal(preset.status, 200);
+  assert.equal(preset.body.canControl, true);
+  assert.deepEqual(preset.body.logLevel.override?.modules, { ws: 'debug', run: 'debug', client: 'debug' });
+  assert.equal(preset.body.logLevel.override?.default, undefined);
+  const expiresAt = Date.parse(preset.body.logLevel.override?.expiresAt ?? '');
+  assert.ok(expiresAt >= before + 895_000 && expiresAt <= Date.now() + 905_000);
+  assert.deepEqual(preset.body.logLevel.effective, {
+    default: 'info',
+    modules: { ws: 'debug', run: 'debug', client: 'debug' },
+  });
+
+  const current = await jsonRequest('/diagnostics/status');
+  assert.deepEqual(current.body.logLevel, preset.body.logLevel);
+
+  const custom = await jsonRequest('/diagnostics/log-level', {
+    method: 'POST',
+    body: { mode: 'diagnostic', ttlSeconds: 30, default: 'debug', modules: { ws: 'warn' } },
+  });
+  assert.equal(custom.status, 200);
+  assert.equal(custom.body.logLevel.override?.default, 'debug');
+  assert.deepEqual(custom.body.logLevel.override?.modules, { ws: 'warn' });
+  assert.deepEqual(custom.body.logLevel.effective, { default: 'debug', modules: { ws: 'warn' } });
+
+  const reset = await jsonRequest('/diagnostics/log-level', { method: 'POST', body: { mode: 'base' } });
+  assert.equal(reset.status, 200);
+  assert.equal(reset.body.logLevel.override, null);
+  assert.deepEqual(reset.body.logLevel.effective, { default: 'info', modules: {} });
+});
+
+test('log-level validation rejects malformed requests with request_malformed', async () => {
+  await jsonRequest('/diagnostics/log-level', { method: 'POST', body: { mode: 'base' } });
+  const invalidBodies: unknown[] = [
+    { mode: 'other' },
+    { mode: 'diagnostic', ttlSeconds: 29 },
+    { mode: 'diagnostic', ttlSeconds: 3601 },
+    { mode: 'diagnostic', ttlSeconds: 1.5 },
+    { mode: 'diagnostic', ttlSeconds: '30' },
+    { mode: 'diagnostic', default: 'loud' },
+    { mode: 'diagnostic', modules: { desktop: 'debug' } },
+    { mode: 'diagnostic', modules: { unknown: 'debug' } },
+    { mode: 'diagnostic', modules: { ws: 'loud' } },
+    { mode: 'diagnostic', modules: [] },
+    { mode: 'diagnostic', extra: true },
+    { mode: 'base', ttlSeconds: 30 },
+    ['mode', 'diagnostic'],
+  ];
+  for (const body of invalidBodies) {
+    const response = await jsonRequest('/diagnostics/log-level', { method: 'POST', body });
+    assert.equal(response.status, 400, JSON.stringify(body));
+    assert.equal(response.body.code, 'request_malformed', JSON.stringify(body));
+  }
+  const bare = await fetch(`${base}/diagnostics/log-level`, {
+    method: 'POST',
+    headers: { authorization: 'Bearer diagnostics-owner-token' },
+  });
+  assert.equal(bare.status, 400);
+  assert.equal(((await bare.json()) as { code?: string }).code, 'request_malformed');
+
+  const status = await jsonRequest('/diagnostics/status');
+  assert.equal(status.body.logLevel.override, null);
+});
+
+test('an override expires back to the baseline', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  try {
+    const set = await jsonRequest('/diagnostics/log-level', {
+      method: 'POST',
+      body: { mode: 'diagnostic', ttlSeconds: 30, default: 'debug' },
+    });
+    assert.equal(set.status, 200);
+    assert.equal(set.body.logLevel.override?.default, 'debug');
+    t.mock.timers.tick(30_000);
+    const after = await jsonRequest('/diagnostics/status');
+    assert.equal(after.body.logLevel.override, null);
+    assert.deepEqual(after.body.logLevel.effective, { default: 'info', modules: {} });
+  } finally {
+    t.mock.timers.reset();
+  }
 });

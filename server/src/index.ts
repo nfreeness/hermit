@@ -104,6 +104,7 @@ import {
 } from './http/auth.js';
 import { staticSourceGuard } from './http/static-guard.js';
 import { requestLogMiddleware } from './http/request-log.js';
+import { logServerBoot, logServerStopped } from './logging/index.js';
 import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
@@ -153,6 +154,7 @@ const runtime: ServerRuntime = {
     process.env.HERMIT_OWNER === 'desktop' || process.env.HERMIT_OWNER === 'dev' ? process.env.HERMIT_OWNER : 'cli',
   logFile: LOG_FILE,
 };
+const startedAtMs = Date.parse(runtime.startedAt);
 
 // Tailscale / serve origins are added in a later stage; the hook exists now so
 // the Origin allow-list has one owner.
@@ -518,6 +520,15 @@ function revokeDevice(id: string): {
 // start in the window where the old children are still being reaped.
 let shuttingDown = false;
 let exiting = false;
+let stopSignal = '';
+let stopLogged = false;
+
+/** The deadline path exits before the graceful one finishes; still record a clean stop. */
+function logStopped(exitCode: number): void {
+  if (exitCode !== 0 || stopLogged) return;
+  stopLogged = true;
+  logServerStopped(stopSignal, Math.max(0, Date.now() - startedAtMs));
+}
 
 const app = express();
 app.disable('x-powered-by');
@@ -1235,6 +1246,7 @@ async function hardExit(
   } catch {
     /* exit anyway */
   }
+  logStopped(exitCode);
   try {
     releaseInstance();
   } catch {
@@ -1246,6 +1258,7 @@ async function hardExit(
 async function shutdown(signal: string, exitCode = 0): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  stopSignal = signal;
   console.log(`\n[${signal}] 正在关闭…`);
 
   // In-memory copies for the deadline path: the registry may be cleared while
@@ -1325,6 +1338,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
     /* the deadline path still runs */
   }
 
+  logStopped(exitCode);
   releaseInstance();
   // Exit through the same audited path: a bare process.exit() here could win
   // the race against a hardExit that is still verifying identities.
@@ -1372,6 +1386,14 @@ server.on('error', (error: NodeJS.ErrnoException) => {
 // before listen: sweeping a live instance's children would kill its runs.
 await assertNoLiveInstance();
 await sweepOrphans();
+logServerBoot({
+  pid: process.pid,
+  port: PORT,
+  owner: runtime.owner,
+  buildId: runtime.buildId,
+  stateDir: STATE_DIR,
+  node: process.version,
+});
 await initializeConfigRecovery();
 watchedConfigSignature = configStateSignature();
 

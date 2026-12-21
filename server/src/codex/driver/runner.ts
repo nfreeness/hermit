@@ -380,7 +380,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
     phaseStartedAt = Date.now();
   };
 
-  const logBase = createLogger({ runId, backend: options.backend });
+  const logBase = createLogger({ runId, backend: options.backend }, 'run');
   let boundKey = '';
   let boundLog = logBase;
   const log = (event: string, detail?: Record<string, unknown>) => {

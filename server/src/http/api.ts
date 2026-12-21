@@ -8,7 +8,9 @@ import type {
   BackendSelection,
   BackgroundTaskInfo,
   Capabilities,
+  DiagnosticsStatus,
   Preferences,
+  ServerLogLevel,
   ServerLogsResponse,
   ServerMsg,
   SessionActivity,
@@ -17,16 +19,25 @@ import type {
   SessionDetailDelta,
   SessionSummary,
   ServerErrorCode,
+  SetLogLevelRequest,
   SidebarCommand,
   TaskInventory,
 } from '@hermit/protocol';
-import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel } from '@hermit/protocol';
+import { AGENT_BACKENDS, isEffortLevel, isKnownEffortLevel, LOG_SCOPES } from '@hermit/protocol';
 import { MAX_SEARCH_PAGE_SIZE } from '@hermit/protocol/search';
 import { SIDEBAR_LIMITS } from '@hermit/protocol';
 import { markPendingToolsRunning } from './pending-tools.js';
 import { sendError } from './errors.js';
 import { waitForDrain } from './backpressure.js';
 import { SERVER_LOG_FILE, isServerLogLevel, normalizeLogLimit, readLogs } from '../logging/index.js';
+import {
+  DEFAULT_DIAGNOSTIC_MODULES,
+  MAX_OVERRIDE_TTL_SECONDS,
+  MIN_OVERRIDE_TTL_SECONDS,
+  clearLogLevelOverride,
+  getLogLevelStatus,
+  setLogLevelOverride,
+} from '../logging/config.js';
 import { CodedError, errorMessage } from '../coded-error.js';
 import type { RunManager } from '../agent/run-manager.js';
 import {
@@ -62,6 +73,7 @@ import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
 import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
 import {
   HOME,
+  LOGS_DIR,
   PORT,
   ConfigBackupUnavailableError,
   ConfigRecoveryPendingError,
@@ -548,6 +560,78 @@ function asyncRoute<P = Record<string, string>>(
   };
 }
 
+type SetLogLevelParseResult = { ok: true; request: SetLogLevelRequest } | { ok: false; error: string };
+
+function parseSetLogLevelRequest(body: unknown): SetLogLevelParseResult {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return { ok: false, error: '请求体必须是 JSON 对象' };
+  }
+  const record = body as Record<string, unknown>;
+  if (record.mode === 'base') {
+    const extras = Object.keys(record).filter((key) => key !== 'mode');
+    if (extras.length > 0) return { ok: false, error: `mode=base 不接受其他字段：${extras.join(', ')}` };
+    return { ok: true, request: { mode: 'base' } };
+  }
+  if (record.mode !== 'diagnostic') {
+    return { ok: false, error: 'mode 必须是 diagnostic 或 base' };
+  }
+  const extras = Object.keys(record).filter(
+    (key) => key !== 'mode' && key !== 'ttlSeconds' && key !== 'default' && key !== 'modules',
+  );
+  if (extras.length > 0) return { ok: false, error: `未知字段：${extras.join(', ')}` };
+
+  const request: SetLogLevelRequest = { mode: 'diagnostic' };
+  if (record.ttlSeconds !== undefined) {
+    const ttl = record.ttlSeconds;
+    if (
+      typeof ttl !== 'number' ||
+      !Number.isInteger(ttl) ||
+      ttl < MIN_OVERRIDE_TTL_SECONDS ||
+      ttl > MAX_OVERRIDE_TTL_SECONDS
+    ) {
+      return {
+        ok: false,
+        error: `ttlSeconds 必须是 ${MIN_OVERRIDE_TTL_SECONDS}–${MAX_OVERRIDE_TTL_SECONDS} 之间的整数`,
+      };
+    }
+    request.ttlSeconds = ttl;
+  }
+  if (record.default !== undefined) {
+    if (typeof record.default !== 'string' || !isServerLogLevel(record.default)) {
+      return { ok: false, error: 'default 必须是 debug、info、warn 或 error' };
+    }
+    request.default = record.default;
+  }
+  if (record.modules !== undefined) {
+    if (!record.modules || typeof record.modules !== 'object' || Array.isArray(record.modules)) {
+      return { ok: false, error: 'modules 必须是对象' };
+    }
+    const modules: Record<string, ServerLogLevel> = {};
+    for (const [scope, level] of Object.entries(record.modules as Record<string, unknown>)) {
+      if (!(LOG_SCOPES as readonly string[]).includes(scope)) {
+        return { ok: false, error: `未知日志模块：${scope}` };
+      }
+      if (typeof level !== 'string' || !isServerLogLevel(level)) {
+        return { ok: false, error: `模块 ${scope} 的日志级别无效` };
+      }
+      modules[scope] = level;
+    }
+    request.modules = modules;
+  }
+  return { ok: true, request };
+}
+
+function diagnosticsStatus(req: Request): DiagnosticsStatus {
+  return {
+    logLevel: getLogLevelStatus(),
+    logDir: LOGS_DIR,
+    canControl: isOwnerRequest(req),
+    // B1 writes only the server log; client and desktop sources arrive in
+    // later batches and will turn their flags on there.
+    sources: { server: true, client: false, desktop: false },
+  };
+}
+
 export function apiRouter(deps: ApiDeps): Router {
   const router = Router();
   const { prompts } = deps;
@@ -687,6 +771,30 @@ export function apiRouter(deps: ApiDeps): Router {
     const entries = readLogs({ file: SERVER_LOG_FILE, limit, runId, level: rawLevel });
     const payload: ServerLogsResponse = { entries, limit };
     res.json(payload);
+  });
+
+  router.get('/diagnostics/status', (req, res) => {
+    res.json(diagnosticsStatus(req));
+  });
+
+  router.post('/diagnostics/log-level', (req, res) => {
+    if (!isOwnerRequest(req)) {
+      return sendError(res, 403, 'local_only', '只能在本机修改日志级别');
+    }
+    const parsed = parseSetLogLevelRequest(req.body);
+    if (!parsed.ok) return sendError(res, 400, 'request_malformed', parsed.error);
+    if (parsed.request.mode === 'base') {
+      clearLogLevelOverride();
+    } else {
+      const modules =
+        parsed.request.modules ?? (parsed.request.default === undefined ? { ...DEFAULT_DIAGNOSTIC_MODULES } : {});
+      setLogLevelOverride({
+        ...(parsed.request.default !== undefined ? { default: parsed.request.default } : {}),
+        modules,
+        ...(parsed.request.ttlSeconds !== undefined ? { ttlSeconds: parsed.request.ttlSeconds } : {}),
+      });
+    }
+    res.json(diagnosticsStatus(req));
   });
 
   if (deps.perfSnapshot) {
