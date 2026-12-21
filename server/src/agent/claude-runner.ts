@@ -274,6 +274,12 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /** A fresh conversation under a stale origin record's id: adopt on first init. */
   let freshSessionPending = options.freshSession === true;
   let aborted = false;
+  /**
+   * An interrupt was issued and the cut turn's `result` has not been consumed.
+   * Late model frames from that turn must not clear `aborted` before the
+   * result settles the turn's attribution.
+   */
+  let interruptPending = false;
   let ended = false;
   let sawResult = false;
   /** Last successful reply in this run, carried to the closing turn_end. */
@@ -342,13 +348,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /**
    * The failure a `result` reported, in the shape `turn_end` carries. The same
    * result can either end the run or pause it on background work; both must
-   * read the failure the same way. An interrupt's non-success result is not a
-   * failure.
+   * read the failure the same way. `interrupted` says whether that result
+   * belongs to the turn an interrupt cut; its non-success result is not a
+   * failure. A later turn's result is not suppressed by that earlier stop.
    */
   const resultFailure = (
     msg: Record<string, any>,
+    interrupted: boolean,
   ): { error: string; errorCode?: ServerErrorCode; detail?: string } | null => {
-    if (aborted || (msg.subtype === 'success' && msg.is_error !== true)) return null;
+    if (interrupted || (msg.subtype === 'success' && msg.is_error !== true)) return null;
     const sdkError =
       msg.result !== undefined && msg.result !== null && String(msg.result).trim()
         ? String(msg.result)
@@ -485,6 +493,13 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /** A turn waited on background work, so its span, not one segment, is the duration. */
   let turnPaused = false;
   /**
+   * Whether the paused stretch was entered by an interrupted turn. The cut
+   * result's stop state is consumed with that result so a later wake-up turn
+   * owns its own outcome; the pause keeps the attribution so a run that ends
+   * while still paused (settle timer, stream close) keeps reporting the stop.
+   */
+  let pausedAborted = false;
+  /**
    * The failure the paused turn reported. Background tasks keep the run open
    * past the turn that failed, and the CLI may never send the wake-up turn
    * that would answer the error. Hold it here so a run that closes without
@@ -567,12 +582,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     wake.clear();
     turnActive = true;
     turnPaused = false;
+    pausedAborted = false;
     // A real turn is running again; a failure held from the paused segment has
     // been superseded, whether this turn answers it or fails on its own.
     pausedFailure = null;
     // Any model output starts a new turn. A stop belongs to the stretch it
-    // cut, so it must not leak into a steered or wake-up turn that follows.
-    aborted = false;
+    // cut, so it must not leak into a steered or wake-up turn that follows —
+    // but a late model frame from the interrupted turn itself must not clear
+    // the stop before that turn's result settles its attribution.
+    if (!interruptPending) aborted = false;
     // A TaskStop recorded in the previous turn never ran if its call was cut
     // with that turn; keeping it would suppress that task's later expiry. A
     // late successful receipt still lands in `stoppedTasks`.
@@ -598,7 +616,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // work had finished. A held failure still wins — it names the real cause.
     // A prior interrupt does not suppress it: the stop only owns the stretch
     // it cut, while the expiry is a separate turn the CLI failed to start.
-    const interrupted = aborted;
+    const interrupted = pausedAborted;
     const timedOut = reason === 'wake_released';
     const reported =
       (interrupted ? null : (pausedFailure ?? pendingCompactFailure)) ??
@@ -770,6 +788,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       return;
     }
     aborted = true;
+    interruptPending = true;
     // The cut turn takes any TaskStop call it had not answered with it; the
     // call frame alone must not keep suppressing that task's later expiry.
     modelStopRequests.clear();
@@ -875,6 +894,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // A `now` message opens a turn of its own even when the run was paused on
       // background work, so the pause, its settle timer and any earlier stop
       // no longer describe this run.
+      interruptPending = false;
       beginTurn();
       aborted = false;
       pendingTurns.add(uuid);
@@ -2066,20 +2086,31 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             typeof msg.local_command === 'string' && msg.local_command.length > 0 ? msg.local_command : null;
           const compactForTurn = localCommand === 'compact' ? compactOutcome : null;
           if (localCommand === 'compact') compactOutcome = null;
-          const compactFailure =
-            !aborted && compactForTurn?.result === 'failed'
-              ? { error: '压缩上下文失败', errorCode: 'compact_failed' as const, detail: compactForTurn.error }
-              : null;
-          // The latest compact decides: a later success clears an earlier
-          // failure, so the run does not report a stale error.
-          if (localCommand === 'compact') pendingCompactFailure = compactFailure;
           // A `now` message cut the running request, so this result belongs to
           // the turn that was cut and the message that cut it still has to run.
           // Ending the run here would strand that turn in a finished run.
           const finished = typeof msg.user_message_uuid === 'string' ? msg.user_message_uuid : null;
           if (finished) pendingTurns.delete(finished);
+          // A result for an older turn (a cut turn replaced by `now`, or a
+          // steered turn still awaiting its own result) does not answer the
+          // current turn, so it must not consume the current turn's stop
+          // state. The result that settles the interrupted turn carries the
+          // abort attribution for itself; the stop is cleared as that result is
+          // consumed (pause branches below) so a later wake-up turn reports its
+          // own failure instead of inheriting the prior stop.
+          const ownsCurrentTurn = finished === null || finished === turnId || pendingTurns.size === 0;
+          const turnAborted = ownsCurrentTurn && aborted;
+          if (ownsCurrentTurn) interruptPending = false;
+          const compactFailure =
+            !turnAborted && compactForTurn?.result === 'failed'
+              ? { error: '压缩上下文失败', errorCode: 'compact_failed' as const, detail: compactForTurn.error }
+              : null;
+          // The latest compact decides: a later success clears an earlier
+          // failure, so the run does not report a stale error.
+          if (localCommand === 'compact') pendingCompactFailure = compactFailure;
           if (pendingTurns.size > 0) {
             if (compactFailure) pausedFailure = compactFailure;
+            if (ownsCurrentTurn) aborted = false;
             continue;
           }
           // A resumed CLI answers the notifications the previous process
@@ -2092,7 +2123,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           const origin = (msg as { origin?: { kind?: string } | null }).origin;
           const notification = origin === undefined || (origin !== null && origin.kind === 'task-notification');
           if (
-            !aborted &&
+            !turnAborted &&
             !finished &&
             msg.subtype === 'success' &&
             msg.is_error !== true &&
@@ -2117,8 +2148,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
 
           // Read the outcome once: the pause branch below needs it too, or a
           // failed turn would be forgotten while its tasks keep the run open.
-          const failure = resultFailure(msg);
-          const replyPreview = failure || aborted || localCommand ? undefined : notificationPreview(msg.result);
+          const failure = resultFailure(msg, turnAborted);
+          const replyPreview = failure || turnAborted || localCommand ? undefined : notificationPreview(msg.result);
           if (replyPreview) lastReplyPreview = replyPreview;
 
           // Background work outlives the turn that started it. Keep the
@@ -2126,6 +2157,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // let the CLI wake this run when they settle.
           if (tasks.size > 0) {
             pausedFailure = failure ?? compactFailure;
+            pausedAborted = turnAborted;
+            aborted = false;
             turnPaused = true;
             turnActive = false;
             waitedOnBackground = true;
@@ -2135,7 +2168,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               sessionId,
               backgroundTasks: tasks.runningCount(),
               ...(typeof msg.total_cost_usd === 'number' ? { costUsd: msg.total_cost_usd } : {}),
-              ...(aborted ? { aborted: true } : {}),
+              ...(turnAborted ? { aborted: true } : {}),
             });
             continue;
           }
@@ -2159,6 +2192,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             // a failure held from an earlier pause.
             if (compactFailure) pausedFailure = compactFailure;
             else if (!turnPaused) pausedFailure = failure;
+            pausedAborted = turnAborted;
+            aborted = false;
             turnPaused = true;
             turnActive = false;
             waitedOnBackground = true;
@@ -2167,7 +2202,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               runId,
               sessionId,
               backgroundTasks: 0,
-              ...(aborted ? { aborted: true } : {}),
+              ...(turnAborted ? { aborted: true } : {}),
             });
             armWakeTimer();
             continue;
@@ -2176,6 +2211,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // This result decides the run's outcome; a failure held from an
           // earlier pause has no later turn_end to wait for.
           pausedFailure = null;
+          pausedAborted = false;
           // A local command (`/compact`, `/cost`, `/goal clear`, ...) is
           // executed by the CLI without a model round-trip; that is how it
           // succeeds, not a sign the request was cut. The result names the
@@ -2183,7 +2219,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // (`/goal <condition>` looks like a command but is a model turn).
           // A failed compact outlives the pause that held it, but an interrupt
           // still suppresses it like any other error.
-          const errorSource = failure ?? (aborted ? null : pendingCompactFailure);
+          const errorSource = failure ?? (turnAborted ? null : pendingCompactFailure);
           pendingCompactFailure = null;
           const error = errorSource?.error;
           let errorCode: ServerErrorCode | undefined = errorSource?.errorCode;
@@ -2191,7 +2227,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // A prompt turn that produced no model round-trip was cut. A local
           // command turn is complete as soon as the CLI executed it.
           const cut =
-            !aborted &&
+            !turnAborted &&
             !error &&
             !localCommand &&
             msg.subtype === 'success' &&
@@ -2222,7 +2258,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             result: typeof msg.result === 'string' ? clip(msg.result, 500) : undefined,
             errors: Array.isArray(msg.errors) ? msg.errors : undefined,
           });
-          logTurnEnd({ reason: 'result', aborted, error: reported });
+          logTurnEnd({ reason: 'result', aborted: turnAborted, error: reported });
           // A user-typed `/effort` changes the CLI state without a control
           // response; reconcile it before the turn closes.
           publishEffort(await readEffortState(stream));
@@ -2238,8 +2274,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             ...(reported ? { error: reported } : {}),
             ...(errorCode ? { errorCode } : {}),
             ...(errorDetail ? { detail: errorDetail } : {}),
-            ...(!reported && !aborted && lastReplyPreview ? { preview: lastReplyPreview } : {}),
-            ...(aborted ? { aborted: true } : {}),
+            ...(!reported && !turnAborted && lastReplyPreview ? { preview: lastReplyPreview } : {}),
+            ...(turnAborted ? { aborted: true } : {}),
           });
           break;
         }
@@ -2248,10 +2284,11 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // The normal case is already in `turn_end`; this line adds the exit and
       // stderr context only when the stream closed without a result or a stop
       // ended it.
-      if (!sawResult || aborted) {
+      const stopped = aborted || pausedAborted || hardAborted;
+      if (!sawResult || stopped) {
         log('stream_end', {
           sawResult,
-          aborted,
+          aborted: stopped,
           exit: exitInfo,
           // A plain stop is routine; keep its stderr out of the log.
           ...(!sawResult ? { stderr: tail() } : {}),
@@ -2266,19 +2303,19 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         // the wake-up turn it owed. The failure that paused the run is then
         // the only error left to report; a failed compact outlives that
         // wake-up turn, and an interrupt still reports nothing.
-        const lost = aborted ? null : (pausedFailure ?? pendingCompactFailure);
+        const lost = stopped ? null : (pausedFailure ?? pendingCompactFailure);
         pendingCompactFailure = null;
         const closedError =
           lost?.error ??
-          (aborted || sawResult
+          (stopped || sawResult
             ? undefined
             : 'Claude Code 进程意外结束（未返回结果），本轮可能被中断。重新发送即可继续');
-        logTurnEnd({ reason: 'stream_closed', aborted, ...(closedError ? { error: closedError } : {}) });
+        logTurnEnd({ reason: 'stream_closed', aborted: stopped, ...(closedError ? { error: closedError } : {}) });
         emit({
           type: 'turn_end',
           runId,
           sessionId,
-          ...(aborted
+          ...(stopped
             ? { aborted: true }
             : lost
               ? {
@@ -2296,14 +2333,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         const message = errorMessage(error);
         ended = true;
         finishTasks();
-        logTurnEnd({ reason: 'stream_error', aborted, error: aborted ? undefined : message });
+        const stopped = aborted || pausedAborted || hardAborted;
+        logTurnEnd({ reason: 'stream_error', aborted: stopped, error: stopped ? undefined : message });
         emit({
           type: 'turn_end',
           runId,
           sessionId,
-          error: aborted ? undefined : message,
-          ...(aborted ? {} : { errorCode: 'run_crashed' as const, detail: message }),
-          ...(aborted ? { aborted: true } : {}),
+          error: stopped ? undefined : message,
+          ...(stopped ? {} : { errorCode: 'run_crashed' as const, detail: message }),
+          ...(stopped ? { aborted: true } : {}),
         });
       }
     } finally {

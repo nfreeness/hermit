@@ -1040,6 +1040,173 @@ test('a kill settlement without run_id wakes nothing', async (t) => {
   assert.ok(!('errorCode' in end));
 });
 
+test('a late stream frame after an interrupt does not turn its error result into a failure', async () => {
+  // The CLI can keep emitting model frames after the stop request while it
+  // unwinds the cut request. The error result that follows is still the
+  // interrupt's, not a failed turn.
+  const record = run([{ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } }], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-late' } } },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  const end = await record.turnEnd;
+
+  assert.equal(end.aborted, true);
+  assert.ok(!('error' in end), 'an interrupted turn reports no failure');
+  assert.ok(!('errorCode' in end));
+});
+
+test('a late assistant frame after an interrupt keeps the aborted attribution', async () => {
+  const record = run([{ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } }], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    {
+      type: 'assistant',
+      message: { role: 'assistant', content: [{ type: 'text', text: '[ede_diagnostic] model frame' }] },
+    },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  const end = await record.turnEnd;
+
+  assert.equal(end.aborted, true);
+  assert.ok(!('error' in end), 'an interrupted turn reports no failure');
+  assert.ok(!('errorCode' in end));
+});
+
+test('a steered turn after an interrupt ends normally', async () => {
+  const record = run([{ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1' } } }], true);
+  await flush();
+
+  record.handle.interrupt();
+  assert.equal(record.handle.steer({ text: 'next', images: [], uuid: 'turn-2' }), 'turn-2');
+  pushFrames([
+    // The cut turn reports its result first; the steered turn still has to run.
+    { ...failedResult('[ede_diagnostic] request interrupted'), user_message_uuid: 'turn-1' },
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-2' } } },
+    successResult({ user_message_uuid: 'turn-2', num_turns: 1 }),
+  ]);
+  const end = await record.turnEnd;
+
+  assert.ok(!('aborted' in end));
+  assert.ok(!('error' in end));
+  assert.ok(!('errorCode' in end));
+});
+
+test('a wake-up turn after an interrupted pause reports its own failure', async () => {
+  // The stop belongs to the stretch it cut; once the cut result has been
+  // consumed, a later wake-up turn owns its own outcome.
+  const record = run([backgroundTask], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-late' } } },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  await flush();
+  const paused = record.emitted.find((msg) => msg.type === 'turn_pause');
+  assert.equal(paused?.aborted, true, 'the cut turn pauses as aborted');
+
+  pushFrames([
+    { type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' },
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-wake' } } },
+    failedResult('唤醒回合失败'),
+  ]);
+  const end = await record.turnEnd;
+
+  assert.equal(end.error, '唤醒回合失败');
+  assert.ok(!('aborted' in end), 'the earlier stop must not suppress the wake-up failure');
+});
+
+test('a frame-less wake-up failure after an interrupted pause is reported immediately', async () => {
+  // The wake-up turn can fail (API/network error) before emitting any model
+  // frame. The stop that cut the earlier turn must not suppress it and leave
+  // the run waiting on the 15-minute guard with the real error hidden.
+  const record = run([backgroundTask], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-late' } } },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  await flush();
+  const pauses = record.emitted.filter((msg) => msg.type === 'turn_pause');
+  assert.equal(pauses.length, 1);
+  assert.equal(pauses[0]?.aborted, true, 'the cut turn pauses as aborted');
+
+  pushFrames([
+    { type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' },
+    // No model frame before the result: the wake-up turn fails outright.
+    failedResult('唤醒回合失败'),
+  ]);
+  await flush();
+  const end = record.emitted.find((msg) => msg.type === 'turn_end');
+  assert.ok(end, 'the wake-up failure must be reported without waiting for the wake guard');
+  assert.equal(end.error, '唤醒回合失败');
+  assert.ok(!('errorCode' in end));
+  assert.ok(!('aborted' in end), 'the earlier stop must not suppress the wake-up failure');
+  assert.equal(
+    record.emitted.filter((msg) => msg.type === 'turn_pause').length,
+    1,
+    'the wake-up failure must not open another pause',
+  );
+});
+
+test('a successful wake-up turn after an interrupted pause ends without an error', async () => {
+  const record = run([backgroundTask], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-late' } } },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  await flush();
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_pause' && msg.aborted === true));
+
+  pushFrames([
+    { type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' },
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-wake' } } },
+    successResult({ user_message_uuid: 'wake-1', num_turns: 1 }),
+  ]);
+  const end = await record.turnEnd;
+
+  assert.ok(!('error' in end));
+  assert.ok(!('errorCode' in end));
+  assert.ok(!('aborted' in end), 'the wake-up turn succeeded; the earlier stop is spent');
+});
+
+test('an interrupted turn that pauses still reports a wake-up timeout', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const record = run([backgroundTask], true);
+  await flush();
+
+  record.handle.interrupt();
+  pushFrames([
+    { type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-late' } } },
+    failedResult('[ede_diagnostic] request interrupted'),
+  ]);
+  await flush();
+  assert.ok(record.emitted.some((msg) => msg.type === 'turn_pause' && msg.aborted === true));
+
+  pushFrames([{ type: 'system', subtype: 'task_notification', task_id: 't1', status: 'completed' }]);
+  await flush();
+
+  // The CLI never starts the wake-up turn; the guard reports the timeout
+  // instead of hiding it behind the earlier stop.
+  t.mock.timers.tick(15 * 60_000 + 1);
+  const end = await record.turnEnd;
+
+  assert.equal(end.errorCode, 'wake_timeout');
+  assert.ok(!('aborted' in end), 'the timeout must not be hidden behind the earlier stop');
+});
+
 test('a level frame does not consume the kill marker', async (t) => {
   // The level stream's ordering against the edges is unspecified, so it must
   // not decide whether a mark still counts; only the settlement does.

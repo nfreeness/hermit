@@ -49,7 +49,7 @@
 
 回合的展示契约跨运行时统一：同一套回合状态（工作中 / 等待中 / 已完成 / 已取消 / 已中断 / 失败）与同一个标题行；时长事实按运行时提供，不把某个运行时的墙钟算法强加给另一个。一个 run 可以包含多个回合，起点由服务端在回合开启时记录并随运行状态下发，不借用 run 的启动时间；拿不到起点时顶部不显示时长。Claude 的用时是 Hermit 活动时钟：暂停等后台任务时冻结；唤醒（任务通知）不恢复计时，首个模型流帧 `message_start`（或非 synthetic `assistant`）到来才恢复并上报 `assistant_started`，首帧前的唤醒准备与重试等待不计，首帧后活动段保持打开到再次暂停或结束，期间的重试计入。唤醒不切 UI 回合（带新 `promptId` 的 `<task-notification>` 行仍归原回合）；切回合（暂停后插话、`now` 立即发送、原生目标循环自动回合）前先结算并记录旧回合。Hermit 在 `turn_end` 或切回合时把最终 `workedMs` 记录到 Hermit 状态目录的 `turn-durations.json`（Claude 声明 `workedTime: 'hermit'`，Codex 声明 `workedTime: 'native'` 不写记录）；读侧在共享详情读管线（worker 的 full/compact/Codex/emptyBase 出口与 `store.getSession` 回退）按 `turn.id` 叠加记录，优先级 Hermit 记录 > 原生 `turn_duration` > 行跨度，返回新对象且不改 `TurnInfo.source` 枚举；记录摘要进入详情 ETag 与 worker 任务去重，记录变化即让旧 304/旧任务失效。这是有意的口径偏离：CLI 的 turn 墙钟/原生 `turn_duration` 会把唤醒等待与首帧前重试算进去，且不跨暂停合并；记录优先保证 live 与刷新/重启后的同一回合给出同一个数。外部 CLI / Desktop 会话和没有记录的旧会话仍按原生 `turn_duration`（同回合多段相加、超墙钟跨度不采信）优先、再回退 span。理由见 [决策](decisions/2026-11-27-turn-clock.md) 与 [决策](decisions/2026-12-17-turn-timing.md)。
 
-暂停中的回合标题行显示「等待后台任务」或「继续处理中」加冻结的已工作时长（`paused && aborted` 显示已取消/已中断加冻结时长），不再显示「已完成」或「工作中」；收到首个模型帧后从冻结值转回「工作中」续算，`run.aborted` 不压制后续输出。
+暂停中的回合标题行显示「等待后台任务」或「继续处理中」加冻结的已工作时长（`paused && aborted` 显示已取消/已中断加冻结时长），不再显示「已完成」或「工作中」；收到首个模型帧后从冻结值转回「工作中」续算，`run.aborted` 不压制后续输出。打断回合内迟到的模型帧不改变该回合的打断归因：被中断回合的 `turn_end` 仍为 `aborted: true`，不报失败。打断归因只属于被切回合：其 `result` 被消费后，唤醒回合以自身结果为准（无模型帧即以错误 result 失败时立即上报失败，不沿用先前的打断）；后台任务结算后 CLI 未启动唤醒回合的 15 分钟守卫超时仍报 `wake_timeout`。
 
 会话的权限模式由 Hermit 的 `app-state` 保存，作为服务端启动下一次运行、计算计划批准目标和刷新后恢复 UI 的唯一权威；transcript 里的 `permission-mode` / prompt 字段只在会话还没有 Hermit 记录时兜底。计划批准使用 SDK 的会话级 `setMode`，不写用户或项目 settings。CLI 的 `manual` 是 `default` 的别名，Hermit 内部仍用 `default`。
 
