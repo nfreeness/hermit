@@ -567,6 +567,28 @@ test('a signed file preview image is readable without a header', async () => {
     query,
   } as unknown as Request);
   assert.equal(access.ok, true);
+
+  fs.writeFileSync(file, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(file, future, future);
+  const changed = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/files/image',
+    query,
+  } as unknown as Request);
+  assert.equal(changed.ok, false);
+  assert.equal(changed.status, 401);
+
+  fs.rmSync(file);
+  const deleted = checkHttpAccess({
+    ...request({}),
+    method: 'GET',
+    path: '/files/image',
+    query,
+  } as unknown as Request);
+  assert.equal(deleted.ok, false);
+  assert.equal(deleted.status, 401);
 });
 
 test('a forged file preview image query is refused', () => {

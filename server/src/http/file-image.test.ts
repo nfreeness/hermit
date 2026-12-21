@@ -79,7 +79,9 @@ test('the signed URL serves the bytes without a token', async () => {
   const response = await fetch(`${origin}${body.url}`);
   assert.equal(response.status, 200);
   assert.equal(response.headers.get('content-type'), 'image/png');
-  assert.equal(response.headers.get('cache-control'), 'private, max-age=86400, immutable');
+  assert.equal(response.headers.get('cache-control'), 'private, no-cache');
+  assert.ok(response.headers.get('etag'));
+  assert.ok(response.headers.get('last-modified'));
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), PNG);
 
   // Range stays available: the route streams, it does not load the file into
@@ -109,5 +111,56 @@ test('text files keep the 1 MB preview path', async () => {
   const body = await readFile('notes.txt');
   assert.equal(body.kind, 'text');
   assert.equal(body.content, 'hello');
+  assert.equal(body.url, undefined);
+});
+
+test('an unchanged signed URL revalidates with a 304', async () => {
+  const body = await readFile('shot.png');
+  const first = await fetch(`${origin}${body.url}`);
+  assert.equal(first.status, 200);
+  const etag = first.headers.get('etag');
+  assert.ok(etag);
+  const second = await fetch(`${origin}${body.url}`, {
+    headers: { 'If-None-Match': etag, 'Cache-Control': 'max-age=0' },
+  });
+  assert.equal(second.status, 304);
+});
+
+test('replacing or deleting the file invalidates an old signed URL', async () => {
+  const file = path.join(project, 'mutable.png');
+  fs.writeFileSync(file, PNG);
+  const oldUrl = String((await readFile('mutable.png')).url);
+
+  const replacement = Buffer.concat([PNG, Buffer.from('changed')]);
+  fs.writeFileSync(file, replacement);
+  const future = new Date(Date.now() + 5000);
+  fs.utimesSync(file, future, future);
+
+  const directOld = await fetch(`${origin}${oldUrl}`);
+  assert.equal(directOld.status, 404);
+
+  const fresh = await readFile('mutable.png');
+  assert.equal(fresh.size, replacement.length);
+  assert.notEqual(fresh.url, oldUrl);
+  const oldViaRead = await fetch(`${base}/files/image?${new URL(oldUrl, origin).searchParams}`);
+  assert.equal(oldViaRead.status, 404);
+
+  const freshBytes = await fetch(`${origin}${fresh.url}`);
+  assert.equal(freshBytes.status, 200);
+  assert.deepEqual(Buffer.from(await freshBytes.arrayBuffer()), replacement);
+
+  fs.rmSync(file);
+  assert.equal((await fetch(`${origin}${fresh.url}`)).status, 404);
+  const missing = await fetch(
+    `${base}/files/read?cwd=${encodeURIComponent(project)}&path=${encodeURIComponent('mutable.png')}`,
+  );
+  assert.equal(missing.status, 404);
+  assert.equal(((await missing.json()) as { code?: string }).code, 'file_missing');
+});
+
+test('a zero-byte file is not classified as an image', async () => {
+  fs.writeFileSync(path.join(project, 'empty.png'), '');
+  const body = await readFile('empty.png');
+  assert.equal(body.kind, 'text');
   assert.equal(body.url, undefined);
 });

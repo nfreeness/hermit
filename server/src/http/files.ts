@@ -813,14 +813,16 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * The bytes behind an image preview URL. `checkHttpAccess` already accepted
    * the signature, but the route verifies it again so the file cannot be read
    * by reaching the handler another way. `sendFile` supplies Range, ETag and
-   * Last-Modified; the signature pins path, size and mtime, so caching the
-   * response for a day is safe.
+   * Last-Modified; the signature pins path, size and mtime, so a changed or
+   * deleted file fails verification. `no-cache` makes a browser holding the URL
+   * revalidate instead of serving the old bytes for a day: unchanged files
+   * answer a cheap 304, replaced or removed ones fail verification.
    */
   router.get('/files/image', (req, res) => {
     const ref = fileImageRef(req.query as Record<string, unknown>);
     if (!ref) return sendError(res, 404, 'file_missing', '文件不存在');
     res.setHeader('Content-Type', ref.mediaType);
-    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+    res.setHeader('Cache-Control', 'private, no-cache');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.sendFile(ref.path, { dotfiles: 'allow' }, (error) => {
       if (!error || res.headersSent) return;

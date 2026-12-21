@@ -34,7 +34,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 ## 4. Origin / Host
 
 - 所有 `/api` 与 WebSocket（含本机）都要鉴权。HTTP 用 `Authorization: Bearer <token>`；浏览器无法给 WebSocket 设头，改为先用 Bearer 换一次性 ticket（`POST /api/ws-ticket`，60 秒、用后即焚），再带 `?ticket=` 升级。WebSocket 不再接受 `?token=`。ticket 只记录签发时的身份：花费时设备票会复核设备是否仍存在（撤销后立即失效），令牌轮换会清掉未用的 owner 票。
-- 图片等 `<img>` 无法带头，服务端按附件 id 或文件 realpath/大小/mtime 生成 HMAC 签名 URL（密钥由令牌派生）。签名只对应那一个不可变附件或文件版本，轮换令牌时一并失效；请求仍过来源/Origin/Host 检查。
+- 图片等 `<img>` 无法带头，服务端按附件 id 或文件 realpath/大小/mtime 生成 HMAC 签名 URL（密钥由令牌派生）。签名只对应那一个不可变附件或文件版本，轮换令牌时一并失效；请求仍过来源校验与（带 Origin 时的）Origin/Host 匹配。
 - Origin/Host 走允许列表；公网域名 Origin 一律拒绝，防 DNS rebinding。
 - Tailscale / serve 入口变化时允许列表自动刷新；被拒的浏览器 Origin 会触发一次即时刷新，已打开页面可以自愈。
 - 反向代理必须保留 `Origin` 和 `Host`，并允许 WebSocket upgrade；额外域名用 `HERMIT_ALLOWED_ORIGINS` 显式加入。
@@ -51,7 +51,7 @@ Hermit 的资产是「以运行 server 的用户身份执行命令」的能力�
 ## 6. 文件、Git 与 Claude 设置
 
 - 文件/Git 接口只读：目录列表与 Git 的 cwd 必须属于已注册项目，路径 realpath 后必须仍在项目内；文本与 Markdown 预览上限 1MB，图片走签名只读 URL（上限 32MB），diff 上限 1MB。
-- 图片预览的字节由 `/api/files/image` 直接返回，URL 按 realpath、文件大小与 mtime 签名：`<img>` 不必携带长期令牌，URL 也不能改成别的文件；签名在每次读取时重新校验，文件变了就失效。文件上限 32MB，超过时预览只返回占位，不以截断图冒充完整图片。
+- 图片预览的字节由 `/api/files/image` 直接返回，URL 按 realpath、文件大小与 mtime 签名：`<img>` 不必携带长期令牌，URL 也不能改成别的文件；签名在每次读取时重新校验，文件变了就失效。文件上限 32MB，超过时预览只返回占位，不以截断图冒充完整图片。响应头为 `Cache-Control: private, no-cache`（保留 ETag/Last-Modified、304 与 Range），同一 URL 重新请求时会重新校验：未变化走 304，文件覆盖或删除后旧签名在真实入口重新校验失败返回 401，页面重取元数据得到新 URL 或失败占位。
 - 文件预览与打开接受项目内相对路径、`~/`（Windows 也接受 `~\`）和绝对路径（正文里的产物常在项目外），但 realpath 后必须存在，且不得落在受保护根内：系统目录（`/etc`、`/System`、`/Library`、`/usr` 及 Windows 的 `%SystemRoot%`、`Program Files`、`ProgramData` 等）、凭据目录与文件（`~/.ssh`、`~/.aws`、`~/.config/gh`、`~/.npmrc`、`~/.claude/.credentials.json` 等）、浏览器配置与钥匙串、Hermit 状态目录。Windows 的管理共享（`\\localhost\C$\…`）和设备命名空间按盘符归一化后再比对，无法归一化的设备路径直接拒绝。命中时返回 `path_forbidden`，预览与打开共用同一套判断。会话在 linked worktree 里时，项目内相对路径先在 worktree 解析，找不到再按同一相对路径在主 checkout 解析（被 ignore 的 `artifacts/` 只写进主 checkout）。仍找不到且引用带文件扩展名时，按路径后缀在项目内搜索（worktree 连主 checkout 一起搜，跳过 `.git`、`node_modules`、`.claude` 等目录，被 gitignore 的产物也算候选）；唯一命中才打开，多个同名返回 `file_ambiguous`，不替用户猜。回退结果同样经过受保护根判断。
 - 正文里的文件引用可以交给系统默认应用打开（`POST /api/files/open`）：服务端只按主机平台调 `open` / `xdg-open` / `explorer.exe`，不经 shell、不读文件内容。可执行与安装类不会启动——应用 bundle、安装包、脚本宿主、带执行位的文件，以及该平台默认关联会执行脚本的扩展名（如 Windows 的 `.js`、macOS 的 `.py`）改为在文件管理器中定位。HTML / SVG 及其同类文档（`.mhtml`、`.svgz` 等）会由浏览器执行其中的脚本，因此第一次请求只返回 `needsConfirmation`，确认后带 `confirmed` 再调用才真正打开。打开动作发生在运行 server 的这台主机上，与其他文件接口一致。
 - 会话菜单的定位动作（`POST /api/sessions/:id/reveal`）只接受会话 id：服务端自己把 id 解析为当前会话的 jsonl 路径，再按平台调 `open -R` / `explorer.exe /select,` / `xdg-open <父目录>`，不接受客户端路径、不读文件内容。该菜单项只在桌面壳渲染，浏览器与手机壳不显示。
