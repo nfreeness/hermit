@@ -155,6 +155,11 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await pausedRow.hover();
   const card = page.locator('.ui-hover-card');
   await expect(card).toBeVisible();
+  // Pin / archive carry aria-labels only; hovering them must not pop a tip.
+  await pausedRow.locator('xpath=..').locator('button[aria-label^="置顶："]').hover();
+  await expect(page.locator('.ui-tip-group[data-show="true"]')).toHaveCount(0);
+  await pausedRow.hover();
+  await expect(card).toBeVisible();
   await expect(card).toHaveAttribute('role', 'tooltip');
   await expect(card.locator('.session-card-title')).toHaveText(TITLES.group);
   await expect(card.locator('.session-card-project')).toHaveText('Hermit');

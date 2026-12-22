@@ -1520,9 +1520,9 @@ export function Sidebar({
     // The server leaves the title empty when a transcript has no user text;
     // the placeholder is interface copy, so it follows the current language.
     const title = session.title || t`未命名会话`;
-    // The activity view shows the project as a trailing label and the hover
-    // card names it on every row, always without the path. The server already
-    // dropped sessions whose project is unknown; the basename is defensive.
+    // The hover card names the project on every row, always without the path.
+    // The server already dropped sessions whose project is unknown; the
+    // basename is defensive.
     const projectName =
       projectNames.get(session.projectPath)?.name ?? session.projectPath.split(/[\\/]/).filter(Boolean).pop() ?? '';
 
@@ -1580,15 +1580,6 @@ export function Sidebar({
         )}
       </span>
     );
-    // The activity view has no project heading above the row, so the project
-    // name rides along as a muted trailing label; the phone keeps the default
-    // two-line row and therefore shows the latest message instead.
-    const projectLabel =
-      activity && !page ? (
-        <Tip text={projectName} wide>
-          <span className="session-project">{projectName}</span>
-        </Tip>
-      ) : null;
     const cardContent = (
       <SessionHoverCard
         title={title}
@@ -1626,8 +1617,8 @@ export function Sidebar({
     );
 
     // Renaming replaces only the title cell: the phone's second line stays the
-    // same, and the desktop activity row keeps its trailing project label, so
-    // the row geometry does not change while the text is edited.
+    // same, and the desktop activity row keeps its status slot, so the row
+    // geometry does not change while the text is edited.
     if (renameId === session.id) {
       if (page) {
         return (
@@ -1652,7 +1643,6 @@ export function Sidebar({
           <div key={session.id} className="session-row-wrap renaming activity">
             <SessionEngineMark backend={session.backend} running={running} />
             {renameField}
-            {projectLabel}
             {statusSlot}
           </div>
         );
@@ -1719,7 +1709,6 @@ export function Sidebar({
         ) : (
           <>
             <span className="session-title">{titleSlot}</span>
-            {projectLabel}
             {statusSlot}
             {shortcut ? (
               <span className="session-shortcut" aria-hidden="true">
@@ -1778,41 +1767,35 @@ export function Sidebar({
         {page ? (
           sessionButton
         ) : (
-          <HoverCard className="session-card-shell" content={cardContent}>
+          <HoverCard className="session-card-shell" content={cardContent} delayMs={0}>
             {sessionButton}
           </HoverCard>
         )}
         {sessionPending && <span className="session-op-dot" aria-hidden="true" />}
         {!page && (
           <div className="session-actions">
-            <TipGroup>
-              {!session.archivedAt && (
-                <TipItem text={sessionPinned ? t`取消置顶` : t`置顶`} side="top">
-                  <button
-                    className="session-action"
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onTogglePin(session);
-                    }}
-                    aria-label={sessionPinned ? t`取消置顶：${title}` : t`置顶：${title}`}
-                  >
-                    {sessionPinned ? <PinOffIcon size={14} /> : <PinIcon size={14} />}
-                  </button>
-                </TipItem>
-              )}
-              <TipItem text={session.archivedAt ? t`取消归档` : t`归档`} side="top">
-                <button
-                  className="session-action"
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onToggleArchive(session);
-                  }}
-                  aria-label={session.archivedAt ? t`取消归档：${title}` : t`归档：${title}`}
-                >
-                  {session.archivedAt ? <ArchiveRestoreIcon size={14} /> : <ArchiveIcon size={14} />}
-                </button>
-              </TipItem>
-            </TipGroup>
+            {!session.archivedAt && (
+              <button
+                className="session-action"
+                onClick={(event) => {
+                  event.stopPropagation();
+                  onTogglePin(session);
+                }}
+                aria-label={sessionPinned ? t`取消置顶：${title}` : t`置顶：${title}`}
+              >
+                {sessionPinned ? <PinOffIcon size={14} /> : <PinIcon size={14} />}
+              </button>
+            )}
+            <button
+              className="session-action"
+              onClick={(event) => {
+                event.stopPropagation();
+                onToggleArchive(session);
+              }}
+              aria-label={session.archivedAt ? t`取消归档：${title}` : t`归档：${title}`}
+            >
+              {session.archivedAt ? <ArchiveRestoreIcon size={14} /> : <ArchiveIcon size={14} />}
+            </button>
           </div>
         )}
       </div>

@@ -133,6 +133,8 @@ test('dragging an activity row inserts a reference without reordering', async ({
 
   await page.locator('.view-toggle').click();
   await expect(page.locator('.sidebar-section').first()).toBeVisible();
+  // The project name lives in the hover card; activity rows stay single-line.
+  await expect(page.locator('.sidebar-scroll .session-project')).toHaveCount(0);
   const collapsed = page.locator('.section-toggle[aria-expanded="false"]');
   while ((await collapsed.count()) > 0) await collapsed.first().click();
 

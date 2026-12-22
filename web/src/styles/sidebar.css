@@ -932,46 +932,6 @@ img.brand-mark {
   color: var(--sidebar-item-active-fg);
 }
 
-/* An activity row has no project heading above it, so the project name rides
-   as a muted trailing label. It hugs the title: the title takes only its
-   content width (rule below), and this label never shrinks away from it. */
-.session-project {
-  flex: 0 0 auto;
-  min-width: 0;
-  max-width: 45%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  color: var(--sidebar-list-muted);
-  font-size: calc(12px * var(--ui-scale));
-  line-height: 1.3;
-}
-
-/* The activity row's title gives way to the trailing project label instead of
-   stretching to fill the row; the status slot keeps the right edge with its
-   own auto margin. Direct-child selectors leave the phone row (title inside
-   .session-main) on its existing layout. */
-.session-row-wrap.activity .session-row > .session-title {
-  flex: 0 1 auto;
-}
-
-.session-row-wrap.activity .session-row > .session-slot {
-  margin-left: auto;
-}
-
-/* Hover hands the trailing strip to pin/archive: the project label yields so
-   only the actions show. Renaming has no actions and keeps its own layout. */
-.session-row-wrap.activity:not(.renaming):hover .session-project,
-.session-row-wrap.activity:not(.renaming):has(:focus-visible) .session-project {
-  display: none;
-}
-
-/* The active surface is darker/lighter than the list: keep the project label
-   readable instead of leaving it on the list-muted token. */
-.session-row-wrap.active .session-project {
-  color: color-mix(in srgb, var(--sidebar-item-active-fg) 65%, transparent);
-}
-
 .session-title {
   flex: 1;
   min-width: 0;
@@ -1475,16 +1435,11 @@ img.brand-mark {
 }
 
 /* Editing an activity row keeps the same single line: the input takes the
-   title column and the status slot keeps the right edge. The project label
-   steps aside — it cannot hug a title that is now an editable field. */
+   title column and the status slot keeps the right edge. */
 .session-row-wrap.renaming.activity {
   display: flex;
   align-items: center;
   gap: 8px;
-}
-
-.session-row-wrap.renaming.activity .session-project {
-  display: none;
 }
 
 /* The input fills the title column instead of the whole row. */
@@ -1774,11 +1729,6 @@ img.brand-mark {
 
 .sidebar.dragging .session-row-wrap:hover .session-slot:empty {
   display: none;
-}
-
-.sidebar.dragging .session-row-wrap.activity:not(.renaming):hover .session-project,
-.sidebar.dragging .session-row-wrap.activity:not(.renaming):has(:focus-visible) .session-project {
-  display: block;
 }
 
 .sidebar.dragging .project-row:not(.renaming):not(.menu-open):hover {
