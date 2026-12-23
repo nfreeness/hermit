@@ -1,6 +1,7 @@
 // Shared wire types between server and web.
 
 import type { SearchRange } from './search.js';
+import type { ContentOrder, Order, StateOrder } from './order.js';
 import type {
   ClientCapability,
   RunResyncCancelMsg,
@@ -549,6 +550,14 @@ export interface SessionSummary {
    * and device agrees.
    */
   unreadAt?: string;
+  /**
+   * Content order of the transcript tail at the moment the unread flag was
+   * exposed. Clients gate the unread marker on a confirmed tail or skip at or
+   * after this order; absent for legacy unread records.
+   */
+  unreadContentOrder?: ContentOrder;
+  /** Clock epoch of `unreadContentOrder` when present. */
+  unreadEpoch?: string;
   goal?: GoalState | null;
   context?: ContextUsage | null;
 }
@@ -929,6 +938,22 @@ export interface SessionDetail {
   historyTruncated?: boolean;
   /** The requested page cursor is gone; the caller must reload from the tail. */
   reset?: boolean;
+  /** Content version this response was produced from. */
+  metaVersion?: string;
+  /** Immutable content order assigned when the version was registered. */
+  contentOrder?: ContentOrder;
+  /** Per-response order for dynamic fields only; never used for content CAS. */
+  stateOrder?: StateOrder;
+  /** True when turns/branches/tasks are complete for this content version. */
+  metadataComplete?: boolean;
+  /** True when metadata arrays were truncated to the partial budget. */
+  metadataPartial?: boolean;
+  /** Omitted counts when `metadataPartial` is true. */
+  metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+  /** Rows before the cursor that changed in place (tail-first standard page). */
+  updatedItems?: Item[];
+  /** False when the projection could not prove `updatedItems`; absence is not "no change". */
+  updatedItemsComplete?: boolean;
 }
 
 /** A terminal branch that diverged from the selected chain. */
@@ -990,6 +1015,62 @@ export interface SessionDetailDelta {
   /** Branches of the selected view; the badge follows this without a reload. */
   branches?: Branch[];
   reset?: boolean;
+  /** Content version this delta was produced from. */
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  stateOrder?: StateOrder;
+  metadataComplete?: boolean;
+  metadataPartial?: boolean;
+  metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+}
+
+/**
+ * Bounded tail projection carried by `session_tail`. It uses the same
+ * converters/overlays as a full detail response, scoped to the newest page.
+ */
+export interface SessionTailData {
+  /** Transcript-derived summary fields; dynamic app-state fields come from the list. */
+  summary?: SessionSummary;
+  items: Item[];
+  turns?: TurnInfo[];
+  branches?: Branch[];
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  hasMoreBefore?: boolean;
+  before?: string | null;
+  historyTruncated?: boolean;
+  /**
+   * Rows before the cursor that changed in place. Absent when
+   * `updatedItemsComplete` is false; absence does not mean no change.
+   */
+  updatedItems?: Item[];
+}
+
+export type SessionTailSkipReason =
+  | 'none'
+  | 'budget'
+  | 'incomplete'
+  | 'uncertified'
+  | 'parse-failed'
+  | 'timeout'
+  | 'oversized'
+  | 'hidden';
+
+export interface SessionTailAckEntry {
+  id: string;
+  status: 'current' | 'sending' | 'skipped';
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  stateOrder: StateOrder;
+  /** Current content order (or state order when none) used to release gating. */
+  releaseOrder: Order;
+  reason?: SessionTailSkipReason;
+}
+
+export interface SessionWatchKnown {
+  id: string;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
 }
 
 /* ------------------------------ session search --------------------------- */
@@ -2431,6 +2512,21 @@ export type ClientMsg =
        */
       capabilities?: ClientCapability[];
     }
+  /**
+   * Subscribe the connection to bounded tail projections of listed sessions.
+   * `known` carries the client's current version so the server can answer
+   * `current` without resending unchanged content. `acceptMetadataPartial`
+   * explicitly opts into frames whose metadata arrays were truncated; older
+   * clients never set it and receive complete metadata or a skip.
+   */
+  | {
+      type: 'session_watch';
+      ids: string[];
+      known?: SessionWatchKnown[];
+      acceptMetadataPartial?: boolean;
+      limit?: number;
+      maxBytes?: number;
+    }
   | RunResyncRequestMsg
   | RunResyncCancelMsg
   | { type: 'ping'; t?: number }
@@ -2470,6 +2566,33 @@ export type ServerMsg =
       capabilities?: ServerCapability[];
       /** Per-connection id for log correlation; absent from older servers. */
       connectionId?: string;
+      /** Clock epoch of this server instance; absent from older servers. */
+      orderEpoch?: string;
+    }
+  | { type: 'session_tail_ack'; epoch: string; batch: { index: number; total: number }; entries: SessionTailAckEntry[] }
+  | {
+      type: 'session_tail';
+      sessionId: string;
+      epoch: string;
+      metaVersion: string;
+      contentOrder: ContentOrder;
+      stateOrder: StateOrder;
+      metadataComplete: boolean;
+      metadataPartial?: boolean;
+      metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+      updatedItemsComplete: boolean;
+      tail: SessionTailData;
+    }
+  | {
+      type: 'session_tail_skip';
+      sessionId: string;
+      epoch: string;
+      reason: SessionTailSkipReason;
+      detail?: string;
+      metaVersion?: string;
+      contentOrder?: ContentOrder;
+      stateOrder: StateOrder;
+      releaseOrder: Order;
     }
   | RunResyncStartMsg
   | RunResyncChunkMsg
@@ -3485,6 +3608,7 @@ export type {
 /* ----------------------------- extensions -------------------------------- */
 
 export * from './frame-chunks.js';
+export * from './order.js';
 export * from './run-resync.js';
 export { EXTENSION_MODULE_ORDER } from './extensions.js';
 export { MCP_REDACTED_VALUE } from './extensions.js';

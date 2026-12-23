@@ -256,10 +256,20 @@ export const RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION = 2;
 /** Application close code: retryable, the server dropped a slow outbound queue. */
 export const CLOSE_OUTBOUND_OVERFLOW = 4003;
 
-export type ClientCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY;
-export type ServerCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY;
-export const CLIENT_CAPABILITIES: readonly ClientCapability[] = ['resync', FRAME_CHUNKS_CAPABILITY];
-export const SERVER_CAPABILITIES: readonly ServerCapability[] = ['resync', FRAME_CHUNKS_CAPABILITY];
+export const SESSION_TAIL_CAPABILITY = 'session_tail';
+
+export type ClientCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY | typeof SESSION_TAIL_CAPABILITY;
+export type ServerCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY | typeof SESSION_TAIL_CAPABILITY;
+export const CLIENT_CAPABILITIES: readonly ClientCapability[] = [
+  'resync',
+  FRAME_CHUNKS_CAPABILITY,
+  SESSION_TAIL_CAPABILITY,
+];
+export const SERVER_CAPABILITIES: readonly ServerCapability[] = [
+  'resync',
+  FRAME_CHUNKS_CAPABILITY,
+  SESSION_TAIL_CAPABILITY,
+];
 
 export type RunResyncErrorCode =
   | 'run_not_active'
