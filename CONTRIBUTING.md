@@ -67,21 +67,13 @@ pnpm build                       # 只构建 web
 
 ### 使用其他 agent
 
-自动门禁只在 Claude Code 里生效：`.claude/settings.json` 挂了 Stop（回合结束检查未验证的代码改动）和 PreToolUse（提交前检查提交信息与密钥）。其他 agent 不会自动触发这两项，**改动完成后要自己跑 `pnpm verify`**，不要留到提交时。
+自动检查只在 Claude Code 里生效：`.claude/settings.json` 只挂了 Stop（回合结束检查未验证的代码改动），不做 Git 命令静态拦截。其他 agent 不会自动触发，**改动完成后要自己跑 `pnpm verify`**。提交信息格式、线性历史和密钥文件由合并门禁与 review 检查。
 
-需要自动化时，直接调用门禁的中立事件协议。回合结束传本轮改动和命令结果（`ok` 必须显式为 `true` 才算验证成功）：
+需要接入自动化时，调用门禁的中立事件协议。回合结束传本轮改动和命令结果（`ok` 必须显式为 `true` 才算验证成功）：
 
 ```bash
 node scripts/verify-gate.mjs --host generic <<'JSON'
 {"event":"turn_end","cwd":"/path/to/Hermit","edits":[{"path":"server/src/x.ts"}],"commands":[{"command":"pnpm verify","ok":true}]}
-JSON
-```
-
-提交前传命令本身：
-
-```bash
-node scripts/verify-gate.mjs --host generic <<'JSON'
-{"event":"before_command","cwd":"/path/to/Hermit","command":"git commit -m \"fix(server): 修复示例\""}
 JSON
 ```
 

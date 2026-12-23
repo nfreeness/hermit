@@ -112,9 +112,9 @@ pnpm merge:main
 - 改 `web/**`、`packages/protocol/**`：加 web 构建、i18n catalog 检查和全量 e2e
 - 根配置、锁文件、CI、scripts、认不出的路径：全量
 
-默认全量，只有能明确归类的改动才缩小范围；`--force` 只给手动 dispatch 调试用。耗时大致是：文档约 3 分钟，只改 server 约 4 分钟，改 web 约 14 分钟（其中全量 e2e 约 13 分钟）。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。`--dry-run` 只打印写操作，`--skip-ci` 用于已在本地跑过全量的情况。
+默认全量，只有能明确归类的改动才缩小范围；`--force` 只给手动 dispatch 调试用。耗时大致是：文档约 3 分钟，只改 server 约 4 分钟，改 web 约 14 分钟（其中全量 e2e 约 13 分钟）。main 不在每次 push 时重复跑 CI：ff 合并后 main 就是分支验证过的同一个 commit；每天 18:00 UTC 对 main 跑一次全量，兜住分层漏检和绕过门禁的直接推送。合并前会检查分支内没有 merge commit，且提交信息符合 `type(scope): 描述`；不符合直接拒绝。`--dry-run` 只打印写操作，`--skip-ci` 用于已在本地跑过全量的情况。
 
-直接推 main 会被 Claude Code 的 PreToolUse 拦下（其他 agent 走 `--host generic` 的 `before_command` 同样生效）；`HERMIT_ALLOW_MAIN_PUSH=1` 只留给明确要求的手动操作。
+不直接推 main：合并走 `pnpm merge:main`，它在推分支前检查线性历史与提交信息格式，CI 通过后才 ff 合并。
 
 布局相关的失败先按环境时序判断：本地通过不代表修好。可先用 CDP `Emulation.setCPUThrottlingRate` 节流 4–6 倍并 `--repeat-each` 在本机尝试复现；复现不了就以 CI 慢机为准。断言阅读位置时比较视口顶部那一行，不要比较 `scrollTop`——上方占位行晚测量会改变滚动偏移，而阅读位置不变。
 
@@ -138,7 +138,7 @@ pnpm merge:main
 - 命令通过不等于交互正确。UI、桌面壳、原生壳改动按 `docs/VERIFY.md` 在真实运行的应用上走一遍，截图和关键响应放 `artifacts/`。
 - 属性测试用 fast-check（`server/src/claude/view.property.test.ts`、`tests/unit/` 里的 `property:` 用例）。生成式用例限制 `numRuns`，失败时保留 fast-check 打印的 seed。
 - 解析器改动跑 `pnpm -C server view:corpus`：把本机真实会话截成前缀 + 追加，比较增量解析与全量重读的 items、turns、branches 与 summary。改行为前先 `--dump tmp/view-baseline.json`，改完 `--compare tmp/view-baseline.json`；只比较字节内容未变的会话。它读 `~/.claude/projects`，只写临时目录；dump 含会话原文，只放 `tmp/`，不进 CI。
-- 工作流门禁在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 调用，其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
+- 本地提醒在 `scripts/verify-gate.mjs`：Claude Code 通过 `.claude/settings.json` 的 Stop 调用，检查本轮改过代码后是否跑过验证；`docs/` 与 `tmp/` 不在检查范围，不做 shell / Git 命令静态拦截。其他 agent 可用 `--host generic` 按脚本头部的中立事件格式接入。验证基础设施规则默认 observe，只提醒不阻断；`HERMIT_INFRA_GATE=off|observe|enforce` 切换，误报清零后再 enforce。Hermit 会把 CLI 的 `system/informational` 反馈显示为 notice，提醒在终端和 Hermit 里都可见。
 - e2e 的固定等待只用于动画/防抖窗口；新用例优先条件断言。用例不稳定先找根因，不要靠 sleep、重试或 skip 变绿；确实修不了就删除并写明原因。
 - flake 处理：CI 的 e2e 重试一次，首次失败、重试后通过的用例由 `tests/e2e/flaky-reporter.ts` 记入 `test-results/flaky.txt`，并在日志和 GitHub 注解里点名；它仍是 flake，按根因排期修，不算已修复。同一条用例一周内 flake 两次，就加 `@quarantine` 标签（`test('…', { tag: '@quarantine' }, …)`）：阻塞的 e2e 用 `--grep-invert @quarantine` 排除它，每天一次的 `flake-watch` 仍会重复跑。隔离要带原因和负责人，修好或删除后再摘标签。
 

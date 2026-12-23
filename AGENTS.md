@@ -47,7 +47,7 @@
 - 不写正式状态（`~/.hermit-ai`），不手动改运行时存储（`~/.claude`、`~/.codex`）；验证用隔离状态目录或 e2e 语料，见 [`docs/VERIFY.md`](docs/VERIFY.md)。
 - 不按进程名批量杀进程，不抢其他会话正在跑的 dev 端口或状态目录；先读实例的 `instance.json` 确认 pid 与目录。
 - `pnpm desktop:install` 会替换已安装应用；先确认没有运行中的会话。发布与公证见 [`docs/OPERATIONS.md`](docs/OPERATIONS.md)。
-- 真实 Claude Code / Codex 会话验证会消耗用户账号额度，只在需要时跑，不反复试探。
+- 真实模型回合会消耗用户账号额度：任务书一次列全必须真实跑的路径与回合次数上限，按 [`docs/VERIFY.md`](docs/VERIFY.md#真实模型回合) 执行；隔离语料、回放、app-server 探针和纯 UI / 主题 / 语言检查不算，不应省略。
 
 ## 文案与多语言
 
@@ -66,7 +66,7 @@
 3. 「提交」只做提交：看清改动范围、按逻辑拆分、写 `type(scope): 中文描述`；不改代码、不补验证，合并、推送、修问题只在明确要求时做。改动没有验证证据时在汇报里写明「未验证」。
 4. 同一次提交更新受影响文档，归属见「文档」。
 
-`scripts/verify-gate.mjs` 兜底（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：Stop 拦代码改动后的未验证，`git commit` 拦不符合 `type(scope): 中文描述` 的信息和密钥文件；`docs/` 与 `tmp/` 不在 Stop 检查范围。
+`scripts/verify-gate.mjs` 仅作本地 Stop 提醒（Claude Code 由 `.claude/settings.json` 调用，其他 agent 可走 `--host generic`）：检查代码改动后是否运行过验证，`docs/` 与 `tmp/` 不在范围；不做 shell / Git 命令静态拦截。合并门禁 `pnpm merge:main` 检查线性提交和提交信息格式。
 
 ## UI
 

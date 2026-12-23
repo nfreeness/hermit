@@ -41,6 +41,7 @@ function main() {
   }
 
   printScope(branch);
+  checkHistory(branch);
 
   if (!skipCi) {
     step(`推送分支 ${branch}`);
@@ -80,6 +81,28 @@ function main() {
   step('完成。收尾建议：');
   console.log(`  git -C ${mainWorktree} worktree remove ${git(['rev-parse', '--show-toplevel'])}`);
   console.log(`  git -C ${mainWorktree} branch -d ${branch}`);
+}
+
+/** 合并前检查线性历史与提交信息；只依赖 git，不解析命令行。 */
+function checkHistory(branch) {
+  const commits = git(['log', '--format=%h%x00%s', `main..${branch}`])
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      const [hash, subject] = line.split('\0');
+      return { hash, subject };
+    });
+  if (commits.length === 0) fail(`${branch} 没有待合并提交。`);
+  if (git(['rev-list', '--merges', `main..${branch}`])) {
+    fail(`${branch} 包含 merge commit；先 rebase 整理成线性历史。`);
+  }
+  const conventional = /^(feat|fix|docs|refactor|test|chore|perf|build|ci|style|revert)(\([^)]+\))?!?: .+/;
+  const invalid = commits.filter((commit) => !conventional.test(commit.subject));
+  if (invalid.length > 0) {
+    fail(
+      `提交信息不符合 type(scope): 描述：\n${invalid.map((commit) => `  ${commit.hash} ${commit.subject}`).join('\n')}`,
+    );
+  }
 }
 
 /** 只作提示；CI 会按 origin/main 的实际 diff 重新计算。 */
