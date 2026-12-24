@@ -478,15 +478,77 @@
   white-space: nowrap;
 }
 
-/* Follows the completion text. The 18px slot matches the tool caret and
-   thinking toggle. */
-.turn-digest-caret {
+/* The running and completed rows share one 33px shell while their content
+   layers cross-fade in place. Both layers stay mounted from the first render
+   so the opacity transition has a previous value to leave from. The layer for
+   the current state stays in flow and sets the shared caret's position; the
+   other is an absolute overlay, so a wider leaving snapshot never pushes the
+   caret or the row's width. */
+.turn-head-layers {
+  position: relative;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: 24px;
+  display: flex;
+  align-items: center;
+}
+
+.turn-head-layer {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  height: 100%;
+  overflow: hidden;
+  transition: opacity var(--motion-fast) var(--motion-ease-out);
+}
+
+.turn-running .turn-digest-layer,
+.turn-digest .turn-running-layer {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  max-width: 100%;
+  pointer-events: none;
+}
+
+.turn-running-layer {
+  opacity: 1;
+}
+
+.turn-running-layer.is-leaving,
+.turn-running-layer[aria-hidden='true'] {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.turn-digest-layer {
+  opacity: 0;
+}
+
+.turn-digest-layer.is-active {
+  opacity: 1;
+}
+
+/* Both states share the same caret and rotate it from the button's expanded
+   state, so the control keeps one node across the transition. */
+.turn-head-caret {
   flex: 0 0 18px;
   width: 18px;
   height: 18px;
   display: grid;
   place-items: center;
   color: inherit;
+  transform: rotate(-90deg);
+  transform-origin: center;
+  transition: transform var(--motion-fast) var(--motion-ease-move);
+}
+
+.turn-running[aria-expanded='true'] .turn-head-caret,
+.turn-digest[aria-expanded='true'] .turn-head-caret {
+  transform: rotate(0deg);
 }
 
 /* Both states live in the same wrapper so the button element survives the
@@ -552,16 +614,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-/* Follows the status text. The 18px slot matches the digest and tool carets. */
-.turn-running-caret {
-  flex: 0 0 18px;
-  width: 18px;
-  height: 18px;
-  display: grid;
-  place-items: center;
-  color: inherit;
 }
 
 /* Who started the turn, when it is not Hermit. It rides the status row after
@@ -1321,6 +1373,8 @@
   .turn-segment-caret,
   .turn-digest,
   .turn-running,
+  .turn-head-layer,
+  .turn-head-caret,
   .tool-head,
   .tool-caret,
   .activity-head,

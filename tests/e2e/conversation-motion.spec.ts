@@ -1,7 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { test, expect, type Page } from '@playwright/test';
-import type { BackgroundTaskInfo, RunSnapshot, ServerMsg } from '@hermit/protocol';
+import { test, expect, type Locator, type Page, type Route } from '@playwright/test';
+import type {
+  BackgroundTaskInfo,
+  RunSnapshot,
+  ServerMsg,
+  SessionChanges,
+  SessionControl,
+  SessionDetail,
+  SessionSummary,
+} from '@hermit/protocol';
 import { SESSION_IDS } from './corpus';
 import { readToken } from './token';
 import { setCompact } from './display';
@@ -87,6 +95,8 @@ function liveSnapshot(
     events?: ServerMsg[];
     tasks?: BackgroundTaskInfo[];
     status?: RunSnapshot['status'];
+    paused?: boolean;
+    turnActiveMs?: number;
   } = {},
 ): RunSnapshot {
   const now = isoNow();
@@ -96,9 +106,10 @@ function liveSnapshot(
     cwd: CWD,
     startedAt: now,
     turnStartedAt: now,
-    turnActiveMs: 1200,
+    turnActiveMs: options.turnActiveMs ?? 1200,
     currentTurnId: options.turnId ?? TURN_ID,
     status: options.status ?? 'running',
+    paused: options.paused,
     events: options.events ?? initialLiveEvents(options.turnId),
     tasks: options.tasks ?? [],
     seq: 1,
@@ -161,6 +172,76 @@ async function installSocket(page: Page, helloRuns: RunSnapshot[] = []): Promise
   };
 }
 
+function externalControl(
+  phase: 'running' | 'waiting' | 'background' | 'idle' = 'running',
+  revision = 'e2e-control-1',
+): SessionControl {
+  return { holder: 'external', phase, revision };
+}
+
+async function mockExternalControl(
+  page: Page,
+  sessionId: string,
+  initial: SessionControl | null,
+): Promise<{ control: SessionControl | null }> {
+  const mock: { control: SessionControl | null } = { control: initial };
+  const patchSummary = <T extends Pick<SessionSummary, 'control'>>(summary: T): T => {
+    const next = { ...summary };
+    if (mock.control) next.control = mock.control;
+    else delete next.control;
+    return next;
+  };
+  const fulfillJson = async (route: Route, response: Awaited<ReturnType<Route['fetch']>>, body: unknown) => {
+    const headers: Record<string, string> = { ...response.headers(), 'content-type': 'application/json' };
+    delete headers['content-length'];
+    delete headers.etag;
+    delete headers['content-encoding'];
+    await route.fulfill({ status: response.status(), headers, body: JSON.stringify(body) });
+  };
+  await page.route(
+    (url) =>
+      url.pathname === '/api/sessions' ||
+      url.pathname === '/api/sessions/changes' ||
+      url.pathname === `/api/sessions/${sessionId}`,
+    async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (request.method() === 'POST' && url.pathname === '/api/sessions/changes') {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const changes = (await response.json()) as SessionChanges;
+        changes.sessions = changes.sessions.map((session) =>
+          session.id === sessionId ? patchSummary(session) : session,
+        );
+        await fulfillJson(route, response, changes);
+        return;
+      }
+      if (request.method() !== 'GET') return route.continue();
+      if (url.pathname === '/api/sessions') {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const sessions = (await response.json()) as SessionSummary[];
+        await fulfillJson(
+          route,
+          response,
+          sessions.map((session) => (session.id === sessionId ? patchSummary(session) : session)),
+        );
+        return;
+      }
+      if (url.pathname === `/api/sessions/${sessionId}`) {
+        const response = await route.fetch();
+        if (!response.ok()) return route.fulfill({ response });
+        const detail = (await response.json()) as SessionDetail;
+        detail.summary = patchSummary(detail.summary);
+        await fulfillJson(route, response, detail);
+        return;
+      }
+      return route.continue();
+    },
+  );
+  return mock;
+}
+
 interface MotionTarget {
   tag: string;
   className: string;
@@ -197,6 +278,34 @@ interface GlyphSnapshot {
   animations: string[];
 }
 
+interface HeaderLayoutMetrics {
+  layerClass: string | null;
+  textRight: number;
+  caretLeft: number | null;
+  caretGap: number | null;
+  layersGap: number | null;
+  rowGap: number | null;
+  height: number;
+  layersWidth: number | null;
+  runningWidth: number | null;
+  runningRight: number | null;
+  runningPosition: string | null;
+  runningOverflow: string | null;
+  runningScrollWidth: number | null;
+  runningClientWidth: number | null;
+  digestWidth: number | null;
+  digestPosition: string | null;
+  digestOverflow: string | null;
+  digestScrollWidth: number | null;
+  digestClientWidth: number | null;
+  buttonWidth: number;
+  buttonClientWidth: number;
+  buttonScrollWidth: number;
+  viewportWidth: number;
+  docScrollWidth: number;
+  caretWithinButton: boolean;
+}
+
 interface MotionStore {
   events: MotionEvent[];
   mutations: MotionMutation[];
@@ -216,6 +325,8 @@ interface MotionStore {
     sameLayers: boolean;
     focused: boolean;
     ariaExpanded: string | null;
+    liveRegions: number;
+    layout: HeaderLayoutMetrics;
   };
   headerCleared?: {
     ts: number;
@@ -228,6 +339,8 @@ interface MotionStore {
     sameLayers: boolean;
     focused: boolean;
     ariaExpanded: string | null;
+    liveRegions: number;
+    layout: HeaderLayoutMetrics;
   };
   stopLeave?: {
     ts: number;
@@ -327,6 +440,65 @@ async function installMotionRecorder(page: Page): Promise<void> {
       true,
     );
 
+    const measureHeaderLayout = (button: HTMLElement): HeaderLayoutMetrics => {
+      const caret = button.querySelector<HTMLElement>('.turn-head-caret');
+      const layers = button.querySelector<HTMLElement>('.turn-head-layers');
+      const runningLayer = button.querySelector<HTMLElement>('.turn-running-layer');
+      const digestLayer = button.querySelector<HTMLElement>('.turn-digest-layer');
+      const visible =
+        [...button.querySelectorAll<HTMLElement>('.turn-head-layer')].find(
+          (layer) => layer.getAttribute('aria-hidden') !== 'true',
+        ) ?? null;
+      let textRight = -Infinity;
+      if (visible) {
+        const walker = document.createTreeWalker(visible, NodeFilter.SHOW_TEXT);
+        let current = walker.nextNode();
+        while (current) {
+          if (current.textContent?.trim()) {
+            const range = document.createRange();
+            range.selectNodeContents(current);
+            const rect = range.getBoundingClientRect();
+            if (rect.width > 0) textRight = Math.max(textRight, rect.right);
+          }
+          current = walker.nextNode();
+        }
+      }
+      const buttonRect = button.getBoundingClientRect();
+      const caretRect = caret?.getBoundingClientRect() ?? null;
+      const layersRect = layers?.getBoundingClientRect() ?? null;
+      const runningRect = runningLayer?.getBoundingClientRect() ?? null;
+      const digestRect = digestLayer?.getBoundingClientRect() ?? null;
+      return {
+        layerClass: visible?.className ?? null,
+        textRight,
+        caretLeft: caretRect?.left ?? null,
+        caretGap: caretRect ? caretRect.left - textRight : null,
+        layersGap: caretRect && layersRect ? caretRect.left - layersRect.right : null,
+        rowGap: caretRect ? buttonRect.right - caretRect.right : null,
+        height: buttonRect.height,
+        layersWidth: layersRect?.width ?? null,
+        runningWidth: runningRect?.width ?? null,
+        runningRight: runningRect?.right ?? null,
+        runningPosition: runningLayer ? getComputedStyle(runningLayer).position : null,
+        runningOverflow: runningLayer ? getComputedStyle(runningLayer).overflow : null,
+        runningScrollWidth: runningLayer?.scrollWidth ?? null,
+        runningClientWidth: runningLayer?.clientWidth ?? null,
+        digestWidth: digestRect?.width ?? null,
+        digestPosition: digestLayer ? getComputedStyle(digestLayer).position : null,
+        digestOverflow: digestLayer ? getComputedStyle(digestLayer).overflow : null,
+        digestScrollWidth: digestLayer?.scrollWidth ?? null,
+        digestClientWidth: digestLayer?.clientWidth ?? null,
+        buttonWidth: buttonRect.width,
+        buttonClientWidth: button.clientWidth,
+        buttonScrollWidth: button.scrollWidth,
+        viewportWidth: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        caretWithinButton: caretRect
+          ? caretRect.left >= buttonRect.left - 0.5 && caretRect.right <= buttonRect.right + 0.5
+          : true,
+      };
+    };
+
     const snapshotLeaving = () => {
       const refs = store.refs;
       if (!refs) return;
@@ -356,6 +528,8 @@ async function installMotionRecorder(page: Page): Promise<void> {
             sameLayers: running === refs.runningLayer && digest === refs.digestLayer,
             focused: document.activeElement === button,
             ariaExpanded: button.getAttribute('aria-expanded'),
+            liveRegions: button.querySelectorAll('[role="status"]').length,
+            layout: measureHeaderLayout(button),
           };
         }
         if (store.leave && !store.headerCleared && !running.classList.contains('is-leaving')) {
@@ -370,6 +544,8 @@ async function installMotionRecorder(page: Page): Promise<void> {
             sameLayers: running === refs.runningLayer && digest === refs.digestLayer,
             focused: document.activeElement === button,
             ariaExpanded: button.getAttribute('aria-expanded'),
+            liveRegions: button.querySelectorAll('[role="status"]').length,
+            layout: measureHeaderLayout(button),
           };
         }
       }
@@ -535,7 +711,7 @@ async function motionState(page: Page): Promise<MotionStore> {
   });
 }
 
-async function openSession(page: Page, sessionId = SESSION_ID): Promise<void> {
+async function openSession(page: Page, sessionId: string = SESSION_ID): Promise<void> {
   await page.goto(`/session/${sessionId}${TOKEN_QUERY}`);
   await expect(page.locator('.messages')).toBeVisible();
 }
@@ -552,43 +728,72 @@ async function transcriptMetrics(page: Page) {
   }));
 }
 
-async function headerLayout(page: Page) {
-  return page.locator(`${focusGroup()} .turn-running-block > button`).evaluate((node) => {
-    const button = node as HTMLElement;
-    const caret = button.querySelector<HTMLElement>('.turn-head-caret');
-    const layers = button.querySelector<HTMLElement>('.turn-head-layers');
-    if (!caret || !layers) throw new Error('header layers missing');
-    const visible =
-      [...button.querySelectorAll<HTMLElement>('.turn-head-layer')].find(
-        (layer) => layer.getAttribute('aria-hidden') !== 'true',
-      ) ?? null;
-    let textRight = -Infinity;
-    if (visible) {
-      const walker = document.createTreeWalker(visible, NodeFilter.SHOW_TEXT);
-      let current = walker.nextNode();
-      while (current) {
-        if (current.textContent?.trim()) {
-          const range = document.createRange();
-          range.selectNodeContents(current);
-          const rect = range.getBoundingClientRect();
-          if (rect.width > 0) textRight = Math.max(textRight, rect.right);
+async function headerLayout(page: Page): Promise<HeaderLayoutMetrics> {
+  return headerLayoutFor(page.locator(focusGroup()));
+}
+
+async function headerLayoutFor(group: Locator): Promise<HeaderLayoutMetrics> {
+  return group
+    .locator('.turn-running-block > button')
+    .first()
+    .evaluate((node) => {
+      const button = node as HTMLElement;
+      const caret = button.querySelector<HTMLElement>('.turn-head-caret');
+      const layers = button.querySelector<HTMLElement>('.turn-head-layers');
+      if (!caret || !layers) throw new Error('header layers missing');
+      const runningLayer = button.querySelector<HTMLElement>('.turn-running-layer');
+      const digestLayer = button.querySelector<HTMLElement>('.turn-digest-layer');
+      const visible =
+        [...button.querySelectorAll<HTMLElement>('.turn-head-layer')].find(
+          (layer) => layer.getAttribute('aria-hidden') !== 'true',
+        ) ?? null;
+      let textRight = -Infinity;
+      if (visible) {
+        const walker = document.createTreeWalker(visible, NodeFilter.SHOW_TEXT);
+        let current = walker.nextNode();
+        while (current) {
+          if (current.textContent?.trim()) {
+            const range = document.createRange();
+            range.selectNodeContents(current);
+            const rect = range.getBoundingClientRect();
+            if (rect.width > 0) textRight = Math.max(textRight, rect.right);
+          }
+          current = walker.nextNode();
         }
-        current = walker.nextNode();
       }
-    }
-    const buttonRect = button.getBoundingClientRect();
-    const caretRect = caret.getBoundingClientRect();
-    const layersRect = layers.getBoundingClientRect();
-    return {
-      layerClass: visible?.className ?? null,
-      textRight,
-      caretLeft: caretRect.left,
-      caretGap: caretRect.left - textRight,
-      layersGap: caretRect.left - layersRect.right,
-      rowGap: buttonRect.right - caretRect.right,
-      height: buttonRect.height,
-    };
-  });
+      const buttonRect = button.getBoundingClientRect();
+      const caretRect = caret.getBoundingClientRect();
+      const layersRect = layers.getBoundingClientRect();
+      const runningRect = runningLayer?.getBoundingClientRect() ?? null;
+      const digestRect = digestLayer?.getBoundingClientRect() ?? null;
+      return {
+        layerClass: visible?.className ?? null,
+        textRight,
+        caretLeft: caretRect.left,
+        caretGap: caretRect.left - textRight,
+        layersGap: caretRect.left - layersRect.right,
+        rowGap: buttonRect.right - caretRect.right,
+        height: buttonRect.height,
+        layersWidth: layersRect.width,
+        runningWidth: runningRect?.width ?? null,
+        runningRight: runningRect?.right ?? null,
+        runningPosition: runningLayer ? getComputedStyle(runningLayer).position : null,
+        runningOverflow: runningLayer ? getComputedStyle(runningLayer).overflow : null,
+        runningScrollWidth: runningLayer?.scrollWidth ?? null,
+        runningClientWidth: runningLayer?.clientWidth ?? null,
+        digestWidth: digestRect?.width ?? null,
+        digestPosition: digestLayer ? getComputedStyle(digestLayer).position : null,
+        digestOverflow: digestLayer ? getComputedStyle(digestLayer).overflow : null,
+        digestScrollWidth: digestLayer?.scrollWidth ?? null,
+        digestClientWidth: digestLayer?.clientWidth ?? null,
+        buttonWidth: buttonRect.width,
+        buttonClientWidth: button.clientWidth,
+        buttonScrollWidth: button.scrollWidth,
+        viewportWidth: window.innerWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        caretWithinButton: caretRect.left >= buttonRect.left - 0.5 && caretRect.right <= buttonRect.right + 0.5,
+      };
+    });
 }
 
 test.describe('with motion', () => {
@@ -741,5 +946,625 @@ test.describe('with motion', () => {
 
     await page.screenshot({ path: path.join(artifacts, 'conversation-motion-stream.png') });
     expect(errors).toEqual([]);
+  });
+
+  test('the running header hands off to the digest in the same 33px node', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const mock = await installSocket(page, [liveSnapshot()]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toBeVisible();
+    await expect(button).toContainText('工作中');
+    const before = await button.evaluate((node) => {
+      const buttonElement = node as HTMLButtonElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = {
+        headButton: buttonElement,
+        runningLayer: running,
+        digestLayer: digest,
+      };
+      buttonElement.focus();
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        text: running?.textContent ?? '',
+        ariaExpanded: buttonElement.getAttribute('aria-expanded'),
+        focused: document.activeElement === buttonElement,
+        runningHidden: running?.getAttribute('aria-hidden'),
+        digestHidden: digest?.getAttribute('aria-hidden'),
+        digestActive: digest?.classList.contains('is-active'),
+        runningOpacity: getComputedStyle(running as Element).opacity,
+        digestOpacity: getComputedStyle(digest as Element).opacity,
+        runningRole: running?.querySelector('.turn-running-label')?.getAttribute('role'),
+        runningLive: running?.querySelector('.turn-running-label')?.getAttribute('aria-live'),
+        digestRole: digest?.querySelector('[role="status"]')?.getAttribute('role') ?? null,
+      };
+    });
+    expect(before.height).toBe(33);
+    expect(before.text).toContain('工作中');
+    expect(before.focused).toBe(true);
+    expect(before.runningHidden).toBeNull();
+    expect(before.digestHidden).toBe('true');
+    expect(before.digestActive).toBe(false);
+    expect(before.runningOpacity).toBe('1');
+    expect(before.digestOpacity).toBe('0');
+    expect(before.runningRole).toBe('status');
+    expect(before.runningLive).toBe('polite');
+    expect(before.digestRole).toBeNull();
+    const runningLayout = await headerLayout(page);
+    expect(runningLayout.height).toBe(33);
+    expect(runningLayout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(runningLayout.caretGap).toBeLessThanOrEqual(24);
+    expect(runningLayout.rowGap).toBeGreaterThan(120);
+    expect(runningLayout.buttonScrollWidth).toBeLessThanOrEqual(runningLayout.buttonClientWidth);
+    expect(runningLayout.docScrollWidth).toBeLessThanOrEqual(runningLayout.viewportWidth);
+    expect(runningLayout.caretWithinButton).toBe(true);
+
+    await resetMotion(page);
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 4200 });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+
+    // The leaving snapshot is taken by the mutation observer in the commit
+    // that starts the handoff, before the 150ms timer clears it.
+    await expect.poll(async () => (await motionState(page)).leave !== undefined, { timeout: 2_000 }).toBe(true);
+    const during = await motionState(page);
+    expect(during.leave).toBeDefined();
+    const leave = during.leave!;
+    expect(leave.sameButton).toBe(true);
+    expect(leave.sameLayers).toBe(true);
+    expect(leave.text.trim().length).toBeGreaterThan(0);
+    expect(leave.text).toContain('工作中');
+    expect(leave.runningAriaHidden).toBe('true');
+    expect(leave.digestAriaHidden).toBeNull();
+    expect(leave.digestActive).toBe(true);
+    expect(leave.liveRegions).toBe(0);
+    expect(leave.height).toBe(33);
+    expect(leave.focused).toBe(true);
+    expect(leave.runningAnimations).toContain('opacity');
+    expect(leave.digestAnimations).toContain('opacity');
+    // Transition may start at 1 or 0 and progress; either way it is a real
+    // in-flight opacity transition, not a missing style.
+    expect([leave.runningOpacity, leave.digestOpacity].every((value) => value !== '')).toBe(true);
+    expect(leave.layout.layerClass).toContain('turn-digest-layer');
+    expect(leave.layout.height).toBe(33);
+    expect(leave.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(leave.layout.rowGap).toBeGreaterThan(120);
+    expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
+    expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+    expect(leave.layout.caretWithinButton).toBe(true);
+    expect(leave.text).not.toBe('');
+
+    // The same button, layers and caret survive; the timer clears leaving and
+    // the running content but leaves the digest in place.
+    await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
+    const after = await motionState(page);
+    const cleared = after.headerCleared!;
+    expect(cleared.sameButton).toBe(true);
+    expect(cleared.sameLayers).toBe(true);
+    expect(cleared.runningText).toBe('');
+    expect(cleared.runningAriaHidden).toBe('true');
+    expect(cleared.digestAriaHidden).toBeNull();
+    expect(cleared.digestActive).toBe(true);
+    expect(cleared.liveRegions).toBe(0);
+    expect(cleared.height).toBe(33);
+    expect(cleared.focused).toBe(true);
+    expect(cleared.ts - leave.ts).toBeGreaterThanOrEqual(100);
+    expect(cleared.layout.layerClass).toContain('turn-digest-layer');
+    expect(cleared.layout.height).toBe(33);
+    expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(cleared.layout.rowGap).toBeGreaterThan(120);
+    expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
+    expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
+    expect(cleared.layout.caretWithinButton).toBe(true);
+    // The handoff window and the cleaned-up digest share the same geometry;
+    // clearing the running snapshot must not move the caret.
+    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
+    await expect(button).toContainText('已完成');
+    await expect(button).toBeFocused();
+    await expect(button).toHaveAttribute('aria-expanded', 'false');
+    const digestLayout = await headerLayout(page);
+    for (const [state, layout] of [
+      ['running', runningLayout],
+      ['digest', digestLayout],
+    ] as const) {
+      expect(layout.height, state).toBe(33);
+      // The shared caret follows the visible status text (the button's 6px
+      // gap), rather than being pushed to the far right of the whole row.
+      expect(layout.caretGap, state).toBeGreaterThanOrEqual(4);
+      expect(layout.caretGap, state).toBeLessThanOrEqual(24);
+      expect(layout.rowGap, state).toBeGreaterThan(120);
+      expect(layout.buttonScrollWidth, state).toBeLessThanOrEqual(layout.buttonClientWidth);
+      expect(layout.docScrollWidth, state).toBeLessThanOrEqual(layout.viewportWidth);
+      expect(layout.caretWithinButton, state).toBe(true);
+    }
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-digest.png') });
+  });
+
+  test('the header caret follows the digest while an external-source snapshot fades', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const sessionId = SESSION_IDS.group;
+    const control = await mockExternalControl(page, sessionId, externalControl('running'));
+    const mock = await installSocket(page, []);
+    await openSession(page, sessionId);
+    const group = page
+      .locator('.focus-group')
+      .filter({ has: page.locator('.turn-running-block') })
+      .last();
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toBeVisible();
+    await expect(button).toHaveClass(/turn-running/);
+    await expect(button).toContainText('工作中');
+    await expect(button.locator('.turn-running-source')).toHaveText('由 外部会话 发起');
+    const before = await button.evaluate((node) => {
+      const buttonElement = node as HTMLButtonElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = { headButton: buttonElement, runningLayer: running, digestLayer: digest };
+      buttonElement.focus();
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        focused: document.activeElement === buttonElement,
+        runningHidden: running?.getAttribute('aria-hidden'),
+        digestHidden: digest?.getAttribute('aria-hidden'),
+        runningRole: running?.querySelector('.turn-running-label')?.getAttribute('role') ?? null,
+      };
+    });
+    expect(before.height).toBe(33);
+    expect(before.focused).toBe(true);
+    expect(before.runningHidden).toBeNull();
+    expect(before.digestHidden).toBe('true');
+    expect(before.runningRole).toBe('status');
+    const runningLayout = await headerLayoutFor(group);
+    expect(runningLayout.height).toBe(33);
+    expect(runningLayout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(runningLayout.caretGap).toBeLessThanOrEqual(24);
+    expect(runningLayout.rowGap).toBeGreaterThan(100);
+    expect(runningLayout.buttonScrollWidth).toBeLessThanOrEqual(runningLayout.buttonClientWidth);
+    expect(runningLayout.docScrollWidth).toBeLessThanOrEqual(runningLayout.viewportWidth);
+
+    await resetMotion(page);
+    // The external writer lets go of its active turn but still holds the
+    // session (idle); the composer stays absent, so the focused header control
+    // is the only interaction and must keep focus across the handoff.
+    control.control = externalControl('idle', 'e2e-control-2');
+    mock.send({ type: 'sessions_changed', revision: 0, ids: [sessionId] });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+    await expect.poll(async () => (await motionState(page)).leave !== undefined, { timeout: 2_000 }).toBe(true);
+    const during = await motionState(page);
+    const leave = during.leave!;
+    expect(leave.sameButton).toBe(true);
+    expect(leave.sameLayers).toBe(true);
+    expect(leave.text.trim().length).toBeGreaterThan(0);
+    expect(leave.text).toContain('由 外部会话 发起');
+    expect(leave.runningAriaHidden).toBe('true');
+    expect(leave.digestAriaHidden).toBeNull();
+    expect(leave.digestActive).toBe(true);
+    expect(leave.liveRegions).toBe(0);
+    expect(leave.height).toBe(33);
+    expect(leave.focused).toBe(true);
+    expect(leave.layout.layerClass).toContain('turn-digest-layer');
+    expect(leave.layout.height).toBe(33);
+    // The digest is visible now; the fading running snapshot is wider, so the
+    // caret must already sit beside the digest rather than the old width.
+    expect(leave.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(leave.layout.rowGap).toBeGreaterThan(100);
+    expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
+    expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+    expect(leave.layout.runningRight).toBeLessThanOrEqual(leave.layout.caretLeft ?? Number.POSITIVE_INFINITY);
+    expect(leave.layout.runningWidth ?? 0).toBeLessThanOrEqual((leave.layout.layersWidth ?? 0) + 0.5);
+    await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
+    const after = await motionState(page);
+    const cleared = after.headerCleared!;
+    expect(cleared.sameButton).toBe(true);
+    expect(cleared.sameLayers).toBe(true);
+    expect(cleared.runningText).toBe('');
+    expect(cleared.height).toBe(33);
+    expect(cleared.focused).toBe(true);
+    expect(cleared.ts - leave.ts).toBeGreaterThanOrEqual(100);
+    expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(cleared.layout.rowGap).toBeGreaterThan(100);
+    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(0.5);
+    expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
+    expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
+    await expect(button).toBeFocused();
+    await expect(button).toContainText('已完成');
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-source-digest.png') });
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+
+  test('a frozen waiting header hands off to the digest without moving the caret', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const frozenTasks = [makeTask('task-frozen', 'running', '等待中的后台任务')];
+    const mock = await installSocket(page, [liveSnapshot({ paused: true, tasks: frozenTasks, turnActiveMs: 62_000 })]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toBeVisible();
+    await expect(button).toHaveClass(/turn-running/);
+    await expect(button).toContainText('等待后台任务');
+    await expect(button).toContainText('已工作 1分02秒');
+    const before = await button.evaluate((node) => {
+      const buttonElement = node as HTMLButtonElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = { headButton: buttonElement, runningLayer: running, digestLayer: digest };
+      buttonElement.focus();
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        focused: document.activeElement === buttonElement,
+        runningHidden: running?.getAttribute('aria-hidden'),
+        digestHidden: digest?.getAttribute('aria-hidden'),
+        digestActive: digest?.classList.contains('is-active'),
+        runningRole: running?.querySelector('.turn-running-label')?.getAttribute('role') ?? null,
+        workedRole: running?.querySelector('.message-worked')?.getAttribute('role') ?? null,
+      };
+    });
+    expect(before.height).toBe(33);
+    expect(before.focused).toBe(true);
+    expect(before.runningHidden).toBeNull();
+    expect(before.digestHidden).toBe('true');
+    expect(before.digestActive).toBe(false);
+    expect(before.runningRole).toBe('status');
+    expect(before.workedRole).toBeNull();
+    const runningLayout = await headerLayout(page);
+    expect(runningLayout.height).toBe(33);
+    expect(runningLayout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(runningLayout.caretGap).toBeLessThanOrEqual(24);
+    expect(runningLayout.rowGap).toBeGreaterThan(100);
+    expect(runningLayout.buttonScrollWidth).toBeLessThanOrEqual(runningLayout.buttonClientWidth);
+    expect(runningLayout.docScrollWidth).toBeLessThanOrEqual(runningLayout.viewportWidth);
+
+    await resetMotion(page);
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 62_000 });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+    await expect.poll(async () => (await motionState(page)).leave !== undefined, { timeout: 2_000 }).toBe(true);
+    const during = await motionState(page);
+    const leave = during.leave!;
+    expect(leave.sameButton).toBe(true);
+    expect(leave.sameLayers).toBe(true);
+    expect(leave.text.trim().length).toBeGreaterThan(0);
+    expect(leave.text).toContain('等待后台任务');
+    expect(leave.text).toContain('已工作 1分02秒');
+    expect(leave.runningAriaHidden).toBe('true');
+    expect(leave.digestAriaHidden).toBeNull();
+    expect(leave.digestActive).toBe(true);
+    expect(leave.liveRegions).toBe(0);
+    expect(leave.height).toBe(33);
+    expect(leave.focused).toBe(true);
+    expect(leave.runningAnimations).toContain('opacity');
+    expect(leave.digestAnimations).toContain('opacity');
+    expect(leave.layout.layerClass).toContain('turn-digest-layer');
+    expect(leave.layout.height).toBe(33);
+    expect(leave.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(leave.layout.rowGap).toBeGreaterThan(100);
+    expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
+    expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+    expect(leave.layout.caretWithinButton).toBe(true);
+    expect(leave.layout.runningRight).toBeLessThanOrEqual(leave.layout.caretLeft ?? Number.POSITIVE_INFINITY);
+    expect(leave.layout.runningWidth ?? 0).toBeLessThanOrEqual((leave.layout.layersWidth ?? 0) + 0.5);
+
+    await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
+    const after = await motionState(page);
+    const cleared = after.headerCleared!;
+    expect(cleared.sameButton).toBe(true);
+    expect(cleared.sameLayers).toBe(true);
+    expect(cleared.runningText).toBe('');
+    expect(cleared.runningAriaHidden).toBe('true');
+    expect(cleared.digestAriaHidden).toBeNull();
+    expect(cleared.digestActive).toBe(true);
+    expect(cleared.liveRegions).toBe(0);
+    expect(cleared.height).toBe(33);
+    expect(cleared.focused).toBe(true);
+    expect(cleared.ts - leave.ts).toBeGreaterThanOrEqual(100);
+    expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
+    expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
+    expect(cleared.layout.rowGap).toBeGreaterThan(100);
+    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
+    expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
+    expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
+    await expect(button).toBeFocused();
+    await expect(button).toContainText('已完成 1分02秒');
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-frozen-digest.png') });
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+
+  test('narrow headers truncate long status text and the leaving layer stays inside', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const sessionId = SESSION_IDS.group;
+    const control = await mockExternalControl(page, sessionId, externalControl('running'));
+    const mock = await installSocket(page, []);
+    await page.setViewportSize({ width: 390, height: 800 });
+    await openSession(page, sessionId);
+    const group = page
+      .locator('.focus-group')
+      .filter({ has: page.locator('.turn-running-block') })
+      .last();
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toHaveClass(/turn-running/);
+    await expect(button).toContainText('工作中');
+    await expect(button.locator('.turn-running-source')).toHaveText('由 外部会话 发起');
+
+    const textClipping = (target: typeof button) =>
+      target.evaluate((node) => {
+        const elements = [
+          ...node.querySelectorAll<HTMLElement>(
+            '.turn-running-label, .turn-running-source, .message-worked, .turn-digest-label',
+          ),
+        ];
+        return elements
+          .filter((element) => element.getClientRects().length > 0 && element.clientWidth > 0)
+          .map((element) => ({
+            className: element.className,
+            text: element.textContent ?? '',
+            scrollWidth: element.scrollWidth,
+            clientWidth: element.clientWidth,
+          }));
+      });
+
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 800 });
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
+      const layout = await headerLayoutFor(group);
+      expect(layout.height, String(width)).toBe(33);
+      expect(layout.runningPosition, String(width)).toBe('static');
+      expect(layout.digestPosition, String(width)).toBe('absolute');
+      expect(layout.layersGap, String(width)).toBeGreaterThanOrEqual(4);
+      expect(layout.layersGap, String(width)).toBeLessThanOrEqual(24);
+      expect(layout.rowGap, String(width)).toBeGreaterThanOrEqual(0);
+      expect(layout.caretWithinButton, String(width)).toBe(true);
+      expect(layout.buttonScrollWidth, String(width)).toBeLessThanOrEqual(layout.buttonClientWidth);
+      expect(layout.docScrollWidth, String(width)).toBeLessThanOrEqual(layout.viewportWidth);
+      const clipped = await textClipping(button);
+      expect(
+        clipped.some((entry) => entry.scrollWidth > entry.clientWidth + 0.5),
+        `width ${width} should truncate at least one status segment`,
+      ).toBe(true);
+    }
+
+    await button.evaluate((node) => {
+      const buttonElement = node as HTMLButtonElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = { headButton: buttonElement, runningLayer: running, digestLayer: digest };
+      buttonElement.focus();
+    });
+    expect(await button.evaluate((node) => document.activeElement === node)).toBe(true);
+    await resetMotion(page);
+    control.control = externalControl('idle', 'e2e-control-2');
+    mock.send({ type: 'sessions_changed', revision: 0, ids: [sessionId] });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+    await expect.poll(async () => (await motionState(page)).leave !== undefined, { timeout: 2_000 }).toBe(true);
+    const during = await motionState(page);
+    const leave = during.leave!;
+    expect(leave.sameButton).toBe(true);
+    expect(leave.sameLayers).toBe(true);
+    expect(leave.focused).toBe(true);
+    expect(leave.layout.height).toBe(33);
+    expect(leave.layout.layerClass).toContain('turn-digest-layer');
+    expect(leave.layout.digestPosition).toBe('static');
+    expect(leave.layout.runningPosition).toBe('absolute');
+    expect(leave.layout.runningOverflow).toBe('hidden');
+    expect(leave.layout.digestOverflow).toBe('hidden');
+    expect(leave.layout.runningWidth ?? 0).toBeLessThanOrEqual((leave.layout.layersWidth ?? 0) + 0.5);
+    expect(leave.layout.runningRight ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
+      leave.layout.caretLeft ?? Number.NEGATIVE_INFINITY,
+    );
+    expect(leave.layout.runningScrollWidth ?? 0).toBeGreaterThan(leave.layout.runningClientWidth ?? 0);
+    expect(leave.layout.layersGap ?? Number.POSITIVE_INFINITY).toBeGreaterThanOrEqual(4);
+    expect(leave.layout.layersGap ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(24);
+    expect(leave.layout.caretWithinButton).toBe(true);
+    expect(leave.layout.buttonScrollWidth).toBeLessThanOrEqual(leave.layout.buttonClientWidth);
+    expect(leave.layout.docScrollWidth).toBeLessThanOrEqual(leave.layout.viewportWidth);
+
+    await expect.poll(async () => (await motionState(page)).headerCleared !== undefined, { timeout: 2_000 }).toBe(true);
+    const after = await motionState(page);
+    const cleared = after.headerCleared!;
+    expect(cleared.layout.height).toBe(33);
+    expect(cleared.layout.caretWithinButton).toBe(true);
+    expect(cleared.layout.layerClass).toContain('turn-digest-layer');
+    expect(cleared.layout.digestPosition).toBe('static');
+    expect(cleared.layout.runningPosition).toBe('absolute');
+    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(0.5);
+    expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
+    expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
+    expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
+    await expect(button).toBeFocused();
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+
+  test('an aborted turn renders one static 33px digest row without a caret', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const mock = await installSocket(page, [liveSnapshot()]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toContainText('工作中');
+    expect(await button.evaluate((node) => node.getBoundingClientRect().height)).toBe(33);
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 4200, aborted: true });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button).toHaveClass(/static/);
+    await expect(button).toContainText('已取消 4秒');
+    const staticDigest = await button.evaluate((node) => {
+      const buttonElement = node as HTMLElement;
+      const style = getComputedStyle(buttonElement);
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        caret: buttonElement.querySelector('.turn-head-caret') !== null,
+        ariaExpanded: buttonElement.getAttribute('aria-expanded'),
+        tabIndex: buttonElement.getAttribute('tabindex'),
+        scrollWidth: buttonElement.scrollWidth,
+        clientWidth: buttonElement.clientWidth,
+        cursor: style.cursor,
+      };
+    });
+    expect(staticDigest.height).toBe(33);
+    expect(staticDigest.caret).toBe(false);
+    expect(staticDigest.ariaExpanded).toBeNull();
+    expect(staticDigest.tabIndex).toBe('-1');
+    expect(staticDigest.scrollWidth).toBeLessThanOrEqual(staticDigest.clientWidth);
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+
+  test('a plain external reply renders a static 33px running row without a caret', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    const external = SESSION_IDS.pinnedOne;
+    await mockExternalControl(page, external, externalControl('running'));
+    await installSocket(page, []);
+    await openSession(page, external);
+    const group = page.locator('.focus-group.live').last();
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toHaveClass(/turn-running/);
+    await expect(button).toHaveClass(/static/);
+    await expect(button).toContainText('工作中');
+    await expect(button.locator('.turn-running-source')).toHaveText('由 外部会话 发起');
+    const staticRunning = await button.evaluate((node) => {
+      const buttonElement = node as HTMLElement;
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        caret: buttonElement.querySelector('.turn-head-caret') !== null,
+        ariaExpanded: buttonElement.getAttribute('aria-expanded'),
+        tabIndex: buttonElement.getAttribute('tabindex'),
+        scrollWidth: buttonElement.scrollWidth,
+        clientWidth: buttonElement.clientWidth,
+        docScrollWidth: document.documentElement.scrollWidth,
+        viewportWidth: window.innerWidth,
+      };
+    });
+    expect(staticRunning.height).toBe(33);
+    expect(staticRunning.caret).toBe(false);
+    expect(staticRunning.ariaExpanded).toBeNull();
+    expect(staticRunning.tabIndex).toBe('-1');
+    expect(staticRunning.scrollWidth).toBeLessThanOrEqual(staticRunning.clientWidth);
+    expect(staticRunning.docScrollWidth).toBeLessThanOrEqual(staticRunning.viewportWidth);
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+
+  test('the header flips to digest without a leaving frame under reduced motion', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await installMotionRecorder(page);
+    const mock = await installSocket(page, [liveSnapshot()]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    const button = group.locator('.turn-running-block > button');
+    await expect(button).toContainText('工作中');
+    const before = await button.evaluate((node) => {
+      const buttonElement = node as HTMLButtonElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = { headButton: buttonElement, runningLayer: running, digestLayer: digest };
+      buttonElement.focus();
+      return {
+        height: buttonElement.getBoundingClientRect().height,
+        focused: document.activeElement === buttonElement,
+        runningTransition: running ? getComputedStyle(running).transitionDuration : null,
+        digestTransition: digest ? getComputedStyle(digest).transitionDuration : null,
+      };
+    });
+    expect(before.height).toBe(33);
+    expect(before.focused).toBe(true);
+    expect(before.runningTransition).toBe('0s');
+    expect(before.digestTransition).toBe('0s');
+    await resetMotion(page);
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 4200 });
+    await expect(button).toHaveClass(/turn-digest/);
+    await expect(button.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+    const after = await button.evaluate((node) => {
+      const buttonElement = node as HTMLElement;
+      const running = buttonElement.querySelector('.turn-running-layer');
+      const digest = buttonElement.querySelector('.turn-digest-layer');
+      return {
+        runningText: running?.textContent ?? '',
+        leaving: running?.classList.contains('is-leaving') ?? false,
+        height: buttonElement.getBoundingClientRect().height,
+        focused: document.activeElement === buttonElement,
+        runningHidden: running?.getAttribute('aria-hidden') ?? null,
+        digestHidden: digest?.getAttribute('aria-hidden') ?? null,
+        runningOpacity: running ? getComputedStyle(running).opacity : null,
+        digestOpacity: digest ? getComputedStyle(digest).opacity : null,
+      };
+    });
+    expect(after.runningText).toBe('');
+    expect(after.leaving).toBe(false);
+    expect(after.height).toBe(33);
+    expect(after.focused).toBe(true);
+    expect(after.runningHidden).toBe('true');
+    expect(after.digestHidden).toBeNull();
+    expect(after.runningOpacity).toBe('0');
+    expect(after.digestOpacity).toBe('1');
+    await expect(button).toContainText('已完成');
+    await page.waitForTimeout(220);
+    const state = await motionState(page);
+    expect(state.leave).toBeUndefined();
+    expect(state.headerCleared).toBeUndefined();
+    expect(
+      state.events.filter((event) => /turn-head|turn-running-layer|turn-digest-layer/.test(event.target.className)),
+    ).toEqual([]);
+    expect(
+      state.mutations.filter(
+        (mutation) => mutation.className?.includes('is-leaving') || mutation.oldValue?.includes('is-leaving'),
+      ),
+    ).toEqual([]);
+    expect((await button.evaluate((node) => node.querySelector('.turn-running-layer')?.textContent ?? '')).trim()).toBe(
+      '',
+    );
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
   });
 });

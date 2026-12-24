@@ -39,7 +39,7 @@ import {
   toolRowKey,
   useTurnViewStore,
 } from '../state/turnView';
-import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn } from '../utils/turns';
+import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn, type TurnHeaderStatus } from '../utils/turns';
 import { liveFeedFor, stepLiveEnter, type LiveEnterGroup, type LiveEnterState } from '../utils/liveEnter';
 import {
   processGroupLive,
@@ -88,9 +88,63 @@ function scrollParent(node: HTMLElement | null): HTMLElement | null {
 
 /** One live-row entrance; short enough to read as the row arriving, not a transition. */
 const LIVE_ENTER_MS = 140;
+/** The header's running content fades out while the digest fades in, in place. */
+const HEADER_HANDOFF_MS = 150;
 
 function prefersReducedMotion(): boolean {
   return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+}
+
+type RunningHeaderKind = Exclude<TurnHeaderStatus['kind'], 'digest'>;
+
+/** What the running header layer showed when the turn ended, kept for its exit. */
+interface RunningHeaderSnapshot {
+  externalWaiting: boolean;
+  kind: RunningHeaderKind;
+  label: string;
+  text: string;
+  workedText: string;
+  activeSource?: string;
+}
+
+function runningHeaderSnapshot(
+  header: TurnHeaderStatus,
+  externalWaiting: boolean,
+  activeSource?: string,
+): RunningHeaderSnapshot | null {
+  if (header.kind === 'digest') return null;
+  if (header.kind === 'frozen-waiting') {
+    return {
+      externalWaiting,
+      kind: header.kind,
+      label: header.label,
+      text: '',
+      workedText: header.workedText,
+      activeSource,
+    };
+  }
+  if (header.kind === 'frozen-cancelled') {
+    return {
+      externalWaiting,
+      kind: header.kind,
+      label: '',
+      text: header.text,
+      workedText: '',
+      activeSource,
+    };
+  }
+  return {
+    externalWaiting,
+    kind: header.kind,
+    label: header.label,
+    text: '',
+    workedText: '',
+    activeSource,
+  };
+}
+
+function runningLayerClass(extra = ''): string {
+  return `turn-head-layer turn-running-layer${extra ? ` ${extra}` : ''}`;
 }
 
 /**
@@ -1042,6 +1096,7 @@ function Elapsed({
   activeMs,
   activeAt,
   fallbackMs,
+  onLabel,
 }: {
   active: boolean;
   startMs: number | null;
@@ -1050,6 +1105,8 @@ function Elapsed({
   /** When the open segment resumed, in local time. Absent while paused. */
   activeAt?: number;
   fallbackMs: number;
+  /** Reports the shown text so a handoff snapshot freezes the last value. */
+  onLabel?: (label: string) => void;
 }) {
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -1069,6 +1126,9 @@ function Elapsed({
   // whose start the server never named stays blank rather than inventing one.
   const known = activeMs !== undefined || startMs !== null;
   const label = formatWorked(active && known ? Math.max(1, ms) : ms);
+  useLayoutEffect(() => {
+    onLabel?.(label);
+  }, [label, onLabel]);
   if (!label) return null;
   return <span className="message-worked">{label}</span>;
 }
@@ -1503,6 +1563,47 @@ function TurnViewImpl({
   // even one whose runtime reports a duration, stays a plain reply.
   const showControl = active || canToggle || hasActivity || aborted || shutdown;
 
+  // The running header layer and the digest layer are both mounted for the
+  // life of the turn, so the handoff is a transition on existing nodes rather
+  // than a new node fading in with no opacity to start from. The snapshot of
+  // the running content is taken on every active commit; the flip to digest
+  // reads it in the same render that starts the exit.
+  const elapsedLabelRef = useRef('');
+  const handleElapsedLabel = useCallback((label: string) => {
+    elapsedLabelRef.current = label;
+  }, []);
+  const runningSnapshotRef = useRef<RunningHeaderSnapshot | null>(null);
+  const handoffTimerRef = useRef<number | null>(null);
+  const [handoffLeaving, setHandoffLeaving] = useState(false);
+  const [wasActive, setWasActive] = useState(active);
+  if (active !== wasActive) {
+    setWasActive(active);
+    const hasSnapshot = runningSnapshotRef.current !== null;
+    setHandoffLeaving(!active && wasActive && hasSnapshot && !prefersReducedMotion());
+  }
+  useLayoutEffect(() => {
+    if (active) {
+      runningSnapshotRef.current = prefersReducedMotion()
+        ? null
+        : runningHeaderSnapshot(header, externalWaiting, activeSource);
+      return;
+    }
+    if (!handoffLeaving) runningSnapshotRef.current = null;
+  }, [active, handoffLeaving, header, externalWaiting, activeSource]);
+  useLayoutEffect(() => {
+    if (!handoffLeaving) return;
+    const timer = window.setTimeout(() => {
+      handoffTimerRef.current = null;
+      runningSnapshotRef.current = null;
+      setHandoffLeaving(false);
+    }, HEADER_HANDOFF_MS);
+    handoffTimerRef.current = timer;
+    return () => {
+      window.clearTimeout(timer);
+      if (handoffTimerRef.current === timer) handoffTimerRef.current = null;
+    };
+  }, [handoffLeaving]);
+
   const fork = async () => {
     if (!forkPoint || !onFork || forking) return;
     setForking(true);
@@ -1716,6 +1817,9 @@ function TurnViewImpl({
       }),
     [timelineRuns, renderTimelineGroup],
   );
+  const headerLeaving = handoffLeaving && !active && runningSnapshotRef.current !== null;
+  const headerSnapshot = runningSnapshotRef.current;
+  const snapshotElapsed = elapsedLabelRef.current;
 
   return (
     <div
@@ -1737,53 +1841,86 @@ function TurnViewImpl({
               tabIndex={canToggle ? 0 : -1}
               onClick={canToggle ? toggle : undefined}
             >
-              {active ? (
-                <>
-                  {externalWaiting && (
-                    <span className="turn-running-status" aria-hidden>
-                      <QuestionIcon size={13} className="focus-waiting" />
-                    </span>
-                  )}
-                  {header.kind === 'frozen-waiting' ? (
+              <span className="turn-head-layers">
+                <span
+                  className={runningLayerClass(headerLeaving ? 'is-leaving' : '')}
+                  aria-hidden={active ? undefined : true}
+                >
+                  {active ? (
                     <>
-                      <span className="turn-running-label" role="status" aria-live="polite">
-                        {header.label}
-                      </span>
-                      {header.workedText && <span className="message-worked">{header.workedText}</span>}
+                      {externalWaiting && (
+                        <span className="turn-running-status" aria-hidden>
+                          <QuestionIcon size={13} className="focus-waiting" />
+                        </span>
+                      )}
+                      {header.kind === 'frozen-waiting' ? (
+                        <>
+                          <span className="turn-running-label" role="status" aria-live="polite">
+                            {header.label}
+                          </span>
+                          {header.workedText && <span className="message-worked">{header.workedText}</span>}
+                        </>
+                      ) : header.kind === 'frozen-cancelled' ? (
+                        <span className="turn-running-label" role="status" aria-live="polite">
+                          {header.text}
+                        </span>
+                      ) : (
+                        <>
+                          <span className="turn-running-label" role="status" aria-live="polite">
+                            {header.kind === 'working' ? header.label : ''}
+                          </span>
+                          <Elapsed
+                            active
+                            startMs={startNumber}
+                            activeMs={turnActiveMs}
+                            activeAt={turnActiveAt}
+                            fallbackMs={0}
+                            onLabel={handleElapsedLabel}
+                          />
+                        </>
+                      )}
+                      {activeSource && <span className="turn-running-source">{t`由 ${activeSource} 发起`}</span>}
                     </>
-                  ) : header.kind === 'frozen-cancelled' ? (
-                    <span className="turn-running-label" role="status" aria-live="polite">
-                      {header.text}
-                    </span>
-                  ) : (
+                  ) : headerLeaving && headerSnapshot ? (
                     <>
-                      <span className="turn-running-label" role="status" aria-live="polite">
-                        {header.kind === 'working' ? header.label : ''}
-                      </span>
-                      <Elapsed
-                        active
-                        startMs={startNumber}
-                        activeMs={turnActiveMs}
-                        activeAt={turnActiveAt}
-                        fallbackMs={0}
-                      />
+                      {headerSnapshot.externalWaiting && (
+                        <span className="turn-running-status" aria-hidden>
+                          <QuestionIcon size={13} className="focus-waiting" />
+                        </span>
+                      )}
+                      {headerSnapshot.kind === 'frozen-waiting' ? (
+                        <>
+                          <span className="turn-running-label">{headerSnapshot.label}</span>
+                          {headerSnapshot.workedText && (
+                            <span className="message-worked">{headerSnapshot.workedText}</span>
+                          )}
+                        </>
+                      ) : headerSnapshot.kind === 'frozen-cancelled' ? (
+                        <span className="turn-running-label">{headerSnapshot.text}</span>
+                      ) : (
+                        <>
+                          <span className="turn-running-label">{headerSnapshot.label}</span>
+                          {snapshotElapsed && <span className="message-worked">{snapshotElapsed}</span>}
+                        </>
+                      )}
+                      {headerSnapshot.activeSource && (
+                        <span className="turn-running-source">{t`由 ${headerSnapshot.activeSource} 发起`}</span>
+                      )}
                     </>
-                  )}
-                  {activeSource && <span className="turn-running-source">{t`由 ${activeSource} 发起`}</span>}
-                  {canToggle && (
-                    <span className="turn-running-caret" aria-hidden>
-                      {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    </span>
-                  )}
-                </>
-              ) : (
-                <span className="turn-digest-status">
-                  <span className="turn-digest-label">{digestText}</span>
-                  {canToggle && (
-                    <span className="turn-digest-caret">
-                      {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                    </span>
-                  )}
+                  ) : null}
+                </span>
+                <span
+                  className={`turn-head-layer turn-digest-layer${active ? '' : ' is-active'}`}
+                  aria-hidden={active ? true : undefined}
+                >
+                  <span className="turn-digest-status">
+                    <span className="turn-digest-label">{digestText}</span>
+                  </span>
+                </span>
+              </span>
+              {canToggle && (
+                <span className="turn-head-caret" aria-hidden>
+                  <ChevronDown size={13} />
                 </span>
               )}
             </button>
