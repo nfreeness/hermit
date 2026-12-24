@@ -2,6 +2,7 @@ import { test, expect, type APIRequestContext, type Page } from '@playwright/tes
 import type { Block, Item, SessionDetail, TurnInfo } from '@hermit/protocol';
 import { readToken } from './token';
 import { withCompact } from './display';
+import { disableTailCapability } from './tail';
 import { SESSION_IDS } from './corpus';
 
 const token = readToken();
@@ -105,6 +106,7 @@ async function mockTranscript(
   options: SyntheticOptions,
 ): Promise<{ olderRequests: () => number }> {
   const { turns, olderTurns = 0 } = options;
+  await disableTailCapability(page);
   const pageStart = options.pageStart ?? olderTurns;
   const initial = makeSyntheticDetail(base, options, { start: pageStart, end: turns }, pageStart > 0);
   const older = olderTurns > 0 ? makeSyntheticDetail(base, options, { start: 0, end: olderTurns }, false) : null;

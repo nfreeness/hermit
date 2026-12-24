@@ -7,6 +7,7 @@ import { encodeSessionReferenceUri } from '@hermit/protocol/session-reference';
 import { readToken } from './token';
 import { SESSION_IDS } from './corpus';
 import { withCompact } from './display';
+import { disableTailCapability } from './tail';
 
 /**
  * Session Markdown images: the real `/api/files/read` and `/api/files/image`
@@ -86,6 +87,7 @@ async function baseDetail(request: APIRequestContext): Promise<SessionDetail> {
 }
 
 async function mockDetail(page: Page, detail: SessionDetail): Promise<void> {
+  await disableTailCapability(page);
   await page.route(`**/api/sessions/${SESSION}**`, async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname !== `/api/sessions/${SESSION}`) {
