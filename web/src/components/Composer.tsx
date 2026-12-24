@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import type {
   AgentBackend,
   AgentBackendInfo,
@@ -32,6 +32,8 @@ import { PaletteRow } from './ui/PaletteRow';
 import { SlashPalette } from './SlashPalette';
 import { Tip } from './ui/Tooltip';
 import { PopoverLayer } from './ui/PopoverLayer';
+import { ghostMotionAllowed, mountFrozenGhost, visibleGhostRect, type MountedFrozenGhost } from './ui/overlayGhost';
+import { addEnteringKeys, createAttachmentKey, MAX_IMAGES, retainEnteringKeys } from '../state/attachments';
 import { isInsideFloatingLayer } from './ui/floatingLayers';
 import { usePointerMoved } from './ui/usePointerMoved';
 import { useOverlayBack } from '../utils/overlayBack';
@@ -73,9 +75,19 @@ import { i18n } from '../i18n/core';
  */
 export type ChatMode = 'normal' | 'plan';
 
-const MAX_IMAGES = 6;
 const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_BATCH_BYTES = 20 * 1024 * 1024;
+const ENTER_ANIMATION_MS = 140;
+const ENTER_FALLBACK_MS = 80;
+const ENTER_ANIMATION_NAME = 'image-chip-in';
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
 /** One row of the `@` panel, in display order. */
 type MentionItem = { kind: 'session'; session: SessionSummary } | { kind: 'file'; file: FileSearchItem };
 
@@ -136,7 +148,16 @@ interface Props {
    */
   textRequest?: number;
   images: ImageRef[];
-  onImagesChange: (images: ImageRef[]) => void;
+  /** One unique instance key per image, parallel to `images`. */
+  imageKeys: string[];
+  /** Conversation id, or `new:<projectPath>` for a fresh chat. */
+  attachmentScope: string;
+  /** Bumped when the draft's images are truly cleared (send / fork). */
+  imagesClearRequest: number;
+  /** Append newly uploaded images to the latest list; returns keys that fit. */
+  onAddImages: (incoming: { image: ImageRef; key: string }[]) => string[];
+  /** Remove one image by instance key from the latest list. */
+  onRemoveImage: (key: string) => void;
   onSend: () => void;
   onStop: () => void;
   onInterject: (mode: 'now' | 'queue') => void;
@@ -223,7 +244,11 @@ export function Composer({
   onChange,
   textRequest,
   images,
-  onImagesChange,
+  imageKeys,
+  attachmentScope,
+  imagesClearRequest,
+  onAddImages,
+  onRemoveImage,
   onSend,
   onStop,
   onInterject,
@@ -323,6 +348,111 @@ export function Composer({
   useOverlayBack(plusOpen, () => setPlusOpen(false));
   useOverlayBack(permissionOpen, () => setPermissionOpen(false));
   const [uploading, setUploading] = useState(0);
+  const [enteringKeys, setEnteringKeys] = useState<Set<string>>(() => new Set());
+  const enteringTimersRef = useRef(new Map<string, number>());
+  const deleteGhostRef = useRef<MountedFrozenGhost | null>(null);
+  const mountedRef = useRef(true);
+  const scopeRef = useRef(attachmentScope);
+  scopeRef.current = attachmentScope;
+  const previousScopeRef = useRef(attachmentScope);
+  const previousClearRequestRef = useRef(imagesClearRequest);
+
+  const clearDeleteGhost = () => {
+    const ghost = deleteGhostRef.current;
+    deleteGhostRef.current = null;
+    ghost?.dispose();
+  };
+
+  const clearEnteringTimers = () => {
+    for (const timer of enteringTimersRef.current.values()) window.clearTimeout(timer);
+    enteringTimersRef.current.clear();
+  };
+
+  const resetEntering = () => {
+    clearEnteringTimers();
+    setEnteringKeys((current) => (current.size > 0 ? new Set() : current));
+  };
+
+  const dropEnteringKey = (key: string) => {
+    const timer = enteringTimersRef.current.get(key);
+    if (timer !== undefined) {
+      window.clearTimeout(timer);
+      enteringTimersRef.current.delete(key);
+    }
+    setEnteringKeys((current) => {
+      if (!current.has(key)) return current;
+      const next = new Set(current);
+      next.delete(key);
+      return next;
+    });
+  };
+
+  /** Only keys returned by this mount's uploads animate in; reduced motion skips. */
+  const markEntering = (addedKeys: string[]) => {
+    if (addedKeys.length === 0 || prefersReducedMotion()) return;
+    setEnteringKeys((current) => addEnteringKeys(current, addedKeys, false));
+    for (const key of addedKeys) {
+      const existing = enteringTimersRef.current.get(key);
+      if (existing !== undefined) window.clearTimeout(existing);
+      const timer = window.setTimeout(() => {
+        enteringTimersRef.current.delete(key);
+        setEnteringKeys((current) => {
+          if (!current.has(key)) return current;
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
+      }, ENTER_ANIMATION_MS + ENTER_FALLBACK_MS);
+      enteringTimersRef.current.set(key, timer);
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      clearEnteringTimers();
+      clearDeleteGhost();
+    };
+  }, []);
+
+  // Attachment ghosts end only on explicit lifecycle events, never just because
+  // the list became empty: deleting the last image must still fade its ghost.
+  useEffect(() => {
+    if (previousScopeRef.current === attachmentScope) return;
+    previousScopeRef.current = attachmentScope;
+    resetEntering();
+    clearDeleteGhost();
+  }, [attachmentScope]);
+
+  useEffect(() => {
+    if (previousClearRequestRef.current === imagesClearRequest) return;
+    previousClearRequestRef.current = imagesClearRequest;
+    resetEntering();
+    clearDeleteGhost();
+  }, [imagesClearRequest]);
+
+  useEffect(() => {
+    setEnteringKeys((current) => retainEnteringKeys(current, imageKeys));
+  }, [imageKeys]);
+
+  const removeChipImage = (event: ReactMouseEvent<HTMLButtonElement>, key: string) => {
+    const chip = event.currentTarget.closest<HTMLElement>('.image-chip');
+    clearDeleteGhost();
+    if (chip && ghostMotionAllowed()) {
+      const rect = visibleGhostRect(chip);
+      if (rect) {
+        const ghost = mountFrozenGhost({
+          root: { source: chip, rect, motion: 'scale', scaleTo: 0.92 },
+          zSource: chip,
+          className: 'image-chip-ghost',
+        });
+        if (ghost) deleteGhostRef.current = ghost;
+      }
+    }
+    dropEnteringKey(key);
+    onRemoveImage(key);
+  };
   // Stop stays mounted through its short exit so the same button can fade
   // out; only the phase is kept here, content comes from the live turn.
   const [stopPhase, setStopPhase] = useState<'hidden' | 'shown' | 'leaving'>(() => (running ? 'shown' : 'hidden'));
@@ -664,24 +794,24 @@ export function Composer({
   const uploadFiles = async (files: File[]) => {
     const candidates = files.filter((file) => file.type.startsWith('image/'));
     if (candidates.length === 0) return;
-    const room = MAX_IMAGES - images.length;
-    if (room <= 0) {
-      onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
-      return;
-    }
-    const chosen = candidates.slice(0, room);
-    if (candidates.length > room) onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
-    const tooLarge = chosen.filter((file) => file.size > MAX_IMAGE_BYTES);
+    const tooLarge = candidates.filter((file) => file.size > MAX_IMAGE_BYTES);
     if (tooLarge.length > 0) onToast(t`单张图片不能超过 10 MB`);
-    const accepted = chosen.filter((file) => file.size <= MAX_IMAGE_BYTES);
+    const accepted = candidates.filter((file) => file.size <= MAX_IMAGE_BYTES);
     const acceptedBytes = accepted.reduce((sum, file) => sum + file.size, 0);
     const batch = acceptedBytes > MAX_BATCH_BYTES;
     const usable = batch ? accepted.slice(0, 1) : accepted;
     if (batch) onToast(t`一次最多上传 20 MB 图片`);
     if (usable.length === 0) return;
 
+    const scope = scopeRef.current;
     setUploading((count) => count + usable.length);
     const results = await Promise.allSettled(usable.map((file) => api.uploadAttachment(file, file.name)));
+    // A switch or unmount while the upload was in flight belongs to another
+    // draft: drop the results instead of writing them into a new conversation.
+    if (!mountedRef.current || scopeRef.current !== scope) {
+      if (mountedRef.current) setUploading((count) => Math.max(0, count - usable.length));
+      return;
+    }
     setUploading((count) => Math.max(0, count - usable.length));
     const uploaded: ImageRef[] = [];
     let failure: string | null = null;
@@ -689,7 +819,11 @@ export function Composer({
       if (result.status === 'fulfilled') uploaded.push(result.value.image);
       else failure = result.reason instanceof Error ? result.reason.message : String(result.reason);
     }
-    if (uploaded.length > 0) onImagesChange([...images, ...uploaded].slice(0, MAX_IMAGES));
+    if (uploaded.length > 0) {
+      const addedKeys = onAddImages(uploaded.map((image) => ({ image, key: createAttachmentKey() })));
+      if (addedKeys.length > 0) markEntering(addedKeys);
+      if (addedKeys.length < uploaded.length) onToast(t`最多同时附带 ${MAX_IMAGES} 张图片`);
+    }
     if (failure) onToast(failure);
   };
 
@@ -847,8 +981,16 @@ export function Composer({
         <div className="attachment-strip">
           {images.map((image, index) => {
             const sources = images.map((entry) => imageUrl(entry));
+            const key = imageKeys[index] ?? `${image.id}:${index}`;
+            const entering = enteringKeys.has(key);
             return (
-              <div className="image-chip" key={`${image.id}:${index}`}>
+              <div
+                className={`image-chip${entering ? ' is-entering' : ''}`}
+                key={key}
+                onAnimationEnd={(event) => {
+                  if (event.animationName === ENTER_ANIMATION_NAME) dropEnteringKey(key);
+                }}
+              >
                 <button
                   className="image-preview-btn"
                   onClick={() => onPreviewImage(sources, index, image.name)}
@@ -858,7 +1000,7 @@ export function Composer({
                 </button>
                 <button
                   className="image-remove"
-                  onClick={() => onImagesChange(images.filter((_, keep) => keep !== index))}
+                  onClick={(event) => removeChipImage(event, key)}
                   aria-label={t`移除图片`}
                 >
                   <XIcon size={11} />

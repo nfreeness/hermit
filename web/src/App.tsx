@@ -214,6 +214,14 @@ import {
   isDraftStorageKey,
   saveComposerDraft,
 } from './state/drafts';
+import {
+  appendAttachments,
+  MAX_IMAGES,
+  reconcileAttachments,
+  removeAttachment,
+  type AttachmentState,
+  type IncomingAttachment,
+} from './state/attachments';
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
@@ -852,6 +860,7 @@ function loadActive(): { projectPath: string | null; sessionId: string | null } 
 interface Draft {
   text: string;
   images: ImageRef[];
+  imageKeys: string[];
 }
 
 function isImageRef(value: unknown): value is ImageRef {
@@ -868,14 +877,26 @@ function isImageRef(value: unknown): value is ImageRef {
 function loadDraft(): Draft {
   try {
     const raw = localStorage.getItem(DRAFT_KEY);
-    if (!raw) return { text: '', images: [] };
-    const value = JSON.parse(raw) as { text?: unknown; images?: unknown };
+    if (!raw) return { text: '', images: [], imageKeys: [] };
+    const value = JSON.parse(raw) as { text?: unknown; images?: unknown; imageKeys?: unknown };
+    const rawImages: unknown[] = Array.isArray(value.images) ? value.images : [];
+    const rawKeys: unknown[] = Array.isArray(value.imageKeys) ? value.imageKeys : [];
+    const images: ImageRef[] = [];
+    const keys: unknown[] = [];
+    for (let index = 0; index < rawImages.length; index += 1) {
+      const image = rawImages[index];
+      if (!isImageRef(image)) continue;
+      images.push(image);
+      keys.push(rawKeys[index]);
+    }
+    const reconciled = reconcileAttachments(images, keys);
     return {
       text: typeof value.text === 'string' ? value.text : '',
-      images: Array.isArray(value.images) ? value.images.filter(isImageRef) : [],
+      images: reconciled.images,
+      imageKeys: reconciled.imageKeys,
     };
   } catch {
-    return { text: '', images: [] };
+    return { text: '', images: [], imageKeys: [] };
   }
 }
 
@@ -1080,7 +1101,13 @@ export default function App() {
   const [goalEditing, setGoalEditing] = useState(false);
   /** The editor actions the page-level goal bar calls while the composer is mounted. */
   const composerGoalActionsRef = useRef<ComposerGoalActions | null>(null);
-  const [images, setImages] = useState<ImageRef[]>(initialDraft.current.images);
+  const [attachments, setAttachments] = useState<AttachmentState>(() =>
+    reconcileAttachments(initialDraft.current.images, initialDraft.current.imageKeys),
+  );
+  const attachmentsRef = useRef(attachments);
+  const images = attachments.images;
+  const imageKeys = attachments.imageKeys;
+  const [imagesClearRequest, setImagesClearRequest] = useState(0);
   /**
    * Whether the composer holds input this window actually produced. Loading a
    * conversation fills the composer from storage; without this flag, switching
@@ -2012,7 +2039,7 @@ export default function App() {
   });
   const sendRef = useRef<(message: ClientMsg) => boolean>(() => false);
   const sendChatRef = useRef<(text: string, options?: SendChatOptions) => boolean>(() => false);
-  const pendingInterjects = useRef(new Map<string, { text: string; images: ImageRef[] }>());
+  const pendingInterjects = useRef(new Map<string, { text: string; attachments: AttachmentState }>());
   const goalClearPendingRef = useRef<{ clientId: string; sessionId: string } | null>(null);
   const forkRef = useRef<(title?: string) => void>(() => {});
   const scrollRef = useRef<HTMLDivElement | null>(null);
@@ -2629,11 +2656,10 @@ export default function App() {
   const runsRef = useRef(runsState);
   runsRef.current = runsState;
   const inputRef = useRef(initialDraft.current.text);
-  const imagesRef = useRef(images);
   // Typing only updates `inputRef`; the state above is the app's last fill, so
-  // a keystroke never re-renders the workbench. `images` is rare enough to
-  // keep as state and mirror here.
-  imagesRef.current = images;
+  // a keystroke never re-renders the workbench. Attachments change rarely and
+  // stay in state; `attachmentsRef` is written synchronously by every update
+  // so overlapping async uploads build on the latest list.
 
   // Apply a mode change to the current conversation only. Without a session
   // (a fresh chat) the value lives in component state until the transcript
@@ -2687,9 +2713,9 @@ export default function App() {
    * composer is dirty, so an empty value means the user cleared it and the
    * stored draft should go away. An unedited window never reaches here.
    */
-  const persistSessionDraft = useCallback((sessionId: string, text: string, images: ImageRef[]) => {
-    if (!text && images.length === 0) clearComposerDraft(sessionId);
-    else saveComposerDraft(sessionId, { text, images });
+  const persistSessionDraft = useCallback((sessionId: string, text: string, state: AttachmentState) => {
+    if (!text && state.images.length === 0) clearComposerDraft(sessionId);
+    else saveComposerDraft(sessionId, { text, images: state.images, imageKeys: state.imageKeys });
   }, []);
 
   const draftWriteTimer = useRef<number | null>(null);
@@ -2699,10 +2725,10 @@ export default function App() {
     if (!composerDirtyRef.current) return;
     const sessionId = activeSessionRef.current;
     if (sessionId) {
-      persistSessionDraft(sessionId, inputRef.current, imagesRef.current);
+      persistSessionDraft(sessionId, inputRef.current, attachmentsRef.current);
       syncDraftPresence(sessionId);
     } else if (!draftRef.current) {
-      saveDraft({ text: inputRef.current, images: imagesRef.current });
+      saveDraft({ text: inputRef.current, ...attachmentsRef.current });
     }
   }, [persistSessionDraft, syncDraftPresence]);
 
@@ -2741,11 +2767,42 @@ export default function App() {
     [scheduleDraftWrite],
   );
 
-  const changeImages = useCallback((next: ImageRef[]) => {
-    composerDirtyRef.current = true;
-    imagesRef.current = next;
-    setImages(next);
+  /**
+   * Every attachment write goes through here: compute from the synchronously
+   * updated ref, then store the same value. Overlapping upload callbacks apply
+   * in arrival order instead of overwriting each other with a stale closure.
+   */
+  const updateAttachments = useCallback((update: (current: AttachmentState) => AttachmentState) => {
+    const current = attachmentsRef.current;
+    const next = update(current);
+    if (next === current) return;
+    attachmentsRef.current = next;
+    setAttachments(next);
   }, []);
+
+  const addImages = useCallback((incoming: IncomingAttachment[]): string[] => {
+    const { state, addedKeys } = appendAttachments(attachmentsRef.current, incoming, MAX_IMAGES);
+    if (addedKeys.length > 0) {
+      composerDirtyRef.current = true;
+      attachmentsRef.current = state;
+      setAttachments(state);
+    }
+    return addedKeys;
+  }, []);
+
+  const removeImage = useCallback((key: string) => {
+    const next = removeAttachment(attachmentsRef.current, key);
+    if (next === attachmentsRef.current) return;
+    composerDirtyRef.current = true;
+    attachmentsRef.current = next;
+    setAttachments(next);
+  }, []);
+
+  /** Drop every attachment and tell the composer this was a real clear (not a delete). */
+  const clearImages = useCallback(() => {
+    updateAttachments(() => ({ images: [], imageKeys: [] }));
+    setImagesClearRequest((value) => value + 1);
+  }, [updateAttachments]);
 
   /**
    * Fill the editor from the app: a loaded draft, a rejected run, a prompt.
@@ -2814,10 +2871,11 @@ export default function App() {
       const retry = missingRetryRef.current;
       if (retry.timer) window.clearTimeout(retry.timer);
       missingRetryRef.current = { id: '', attempt: 0, timer: null };
-      if (inputRef.current || imagesRef.current.length > 0) {
+      if (inputRef.current || attachmentsRef.current.images.length > 0) {
         saveComposerDraft(sessionId, {
           text: inputRef.current,
-          images: imagesRef.current,
+          images: attachmentsRef.current.images,
+          imageKeys: attachmentsRef.current.imageKeys,
         });
         syncDraftPresence(sessionId);
       }
@@ -2848,7 +2906,7 @@ export default function App() {
   useEffect(() => {
     if (!composerDirtyRef.current) return;
     persistComposerDraft();
-  }, [images, persistComposerDraft]);
+  }, [attachments, persistComposerDraft]);
 
   // A tab that closes inside the debounce window must still keep its draft.
   useEffect(() => {
@@ -5357,14 +5415,14 @@ export default function App() {
    * user may already have switched conversations, and the draft that belongs
    * to the old session is the one to clear.
    */
-  const settleDraftAfterSend = (sessionId: string | null, compactTurn: boolean, images: ImageRef[]) => {
-    const keptImages = compactTurn && images.length > 0;
+  const settleDraftAfterSend = (sessionId: string | null, compactTurn: boolean, sent: AttachmentState) => {
+    const keptImages = compactTurn && sent.images.length > 0;
     if (keptImages) {
       // An images-only draft remains; the sync effect persists it for an
       // open session, and a new draft has no run-bound effect to do that.
-      if (!sessionId) saveDraft({ text: '', images });
+      if (!sessionId) saveDraft({ text: '', images: sent.images, imageKeys: sent.imageKeys });
     } else {
-      setImages([]);
+      clearImages();
       if (sessionId) {
         clearComposerDraft(sessionId);
         syncDraftPresence(sessionId);
@@ -5434,6 +5492,8 @@ export default function App() {
   const sendChat = useCallback(
     (text: string, options?: SendChatOptions) => {
       const trimmed = text.trim();
+      const sentAttachments = attachmentsRef.current;
+      const sentImages = sentAttachments.images;
       // A compact turn is the command alone. The draft's images stay in the
       // composer: sending the command does not consume them.
       const compactTurn = COMPACT_COMMAND.test(trimmed);
@@ -5442,13 +5502,13 @@ export default function App() {
       // is sent and leave the draft intact.
       const goalTurn = isGoalTurn(trimmed);
       if (goalTurn && !options?.command) {
-        const problem = goalDraftError(trimmed, images.length > 0);
+        const problem = goalDraftError(trimmed, sentImages.length > 0);
         if (problem) {
           setToast(problem);
           return false;
         }
       }
-      const attachments = options?.command || compactTurn ? [] : images;
+      const attachments = options?.command || compactTurn ? [] : sentImages;
       if (!trimmed && attachments.length === 0) return false;
       const projectPath = activeProjectRef.current;
       const sessionId = activeSessionRef.current;
@@ -5468,7 +5528,7 @@ export default function App() {
         const title = trimmed.replace(/^\/branch\s*/, '').trim();
         if (!options?.preserveInput) {
           clearComposerInput();
-          settleDraftAfterSend(sessionId, false, []);
+          settleDraftAfterSend(sessionId, false, { images: [], imageKeys: [] });
         }
         forkRef.current(title || undefined);
         return true;
@@ -5532,7 +5592,7 @@ export default function App() {
       if (!options?.preserveInput) {
         clearComposerInput();
         // A compact turn carried no attachments, so the draft keeps its images.
-        settleDraftAfterSend(sessionId, compactTurn, images);
+        settleDraftAfterSend(sessionId, compactTurn, sentAttachments);
       }
       return true;
     },
@@ -5542,7 +5602,6 @@ export default function App() {
       selectedModel,
       selectedEffort,
       draftBackend,
-      images,
       // Only an explicit pick that belongs to this runtime rides with the
       // send; without one the server resolves the current new-conversation
       // default when the run starts.
@@ -5577,12 +5636,14 @@ export default function App() {
       // composer no longer means the draft changed after sending. Restore the
       // text unless the rejected item carried images that are already back.
       const sentImages = sent?.images ?? [];
-      const canRestore = imagesRef.current.length === 0 || sentImages.length === 0;
+      const canRestore = attachmentsRef.current.images.length === 0 || sentImages.length === 0;
       const isGoalClear = sent?.text.trim() === '/goal clear';
       if (run?.local && sent && stillViewing && !inputRef.current.trim() && canRestore && !isGoalClear) {
         composerDirtyRef.current = true;
         applyComposerText(sent.text);
-        if (sentImages.length > 0 && imagesRef.current.length === 0) setImages(sentImages);
+        if (sentImages.length > 0 && attachmentsRef.current.images.length === 0) {
+          updateAttachments(() => reconcileAttachments(sentImages));
+        }
       }
       if (draftRef.current?.runId === runId) {
         draftRef.current = null;
@@ -5956,7 +6017,7 @@ export default function App() {
           if (pending) {
             composerDirtyRef.current = true;
             applyComposerText(pending.text);
-            setImages(pending.images);
+            updateAttachments(() => pending.attachments);
           }
           const actions = promptRepairActions(message.code, message.sessionId);
           setToast({
@@ -6964,11 +7025,11 @@ export default function App() {
     const previousId = activeSessionRef.current;
     if (previousId) {
       if (composerDirtyRef.current) {
-        persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+        persistSessionDraft(previousId, inputRef.current, attachmentsRef.current);
         syncDraftPresence(previousId);
       }
-    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
-      saveDraft({ text: inputRef.current, images: imagesRef.current });
+    } else if (composerDirtyRef.current && (inputRef.current || attachmentsRef.current.images.length > 0)) {
+      saveDraft({ text: inputRef.current, ...attachmentsRef.current });
     }
     const draft = getComposerDraft(session.id);
     // Choosing another conversation abandons a first turn that has not been
@@ -6982,7 +7043,7 @@ export default function App() {
     setActiveProjectPath(session.projectPath);
     setDraftRunId(null);
     applyComposerText(draft.text);
-    setImages(draft.images);
+    updateAttachments(() => reconcileAttachments(draft.images, draft.imageKeys));
     composerDirtyRef.current = false;
     setView('chat');
     stickRef.current = true;
@@ -7010,10 +7071,10 @@ export default function App() {
     // the conversation it leaves, and show what the target already holds.
     const previousId = activeSessionRef.current;
     if (previousId && composerDirtyRef.current) {
-      persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+      persistSessionDraft(previousId, inputRef.current, attachmentsRef.current);
       syncDraftPresence(previousId);
-    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
-      saveDraft({ text: inputRef.current, images: imagesRef.current });
+    } else if (composerDirtyRef.current && (inputRef.current || attachmentsRef.current.images.length > 0)) {
+      saveDraft({ text: inputRef.current, ...attachmentsRef.current });
     }
     const draft = getComposerDraft(id);
     clearAbandonedDraftPrompt();
@@ -7024,7 +7085,7 @@ export default function App() {
     setActiveSessionId(id);
     setDraftRunId(null);
     applyComposerText(draft.text);
-    setImages(draft.images);
+    updateAttachments(() => reconcileAttachments(draft.images, draft.imageKeys));
     composerDirtyRef.current = false;
   };
 
@@ -7377,12 +7438,12 @@ export default function App() {
     setNewChatFallback(path ? (options.fallback ?? null) : null);
     const previousId = activeSessionRef.current;
     if (previousId && composerDirtyRef.current) {
-      persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+      persistSessionDraft(previousId, inputRef.current, attachmentsRef.current);
       syncDraftPresence(previousId);
-    } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+    } else if (composerDirtyRef.current && (inputRef.current || attachmentsRef.current.images.length > 0)) {
       // Restarting from a new-chat draft reloads the global draft below; the
       // last keystrokes must land there before the debounce is canceled.
-      saveDraft({ text: inputRef.current, images: imagesRef.current });
+      saveDraft({ text: inputRef.current, ...attachmentsRef.current });
     }
     // The text just written belongs to the conversation being left; a pending
     // debounce must not fire after the composer has no session.
@@ -7424,7 +7485,7 @@ export default function App() {
     if (restoreDraft) {
       const draft = loadDraft();
       applyComposerText(draft.text);
-      setImages(draft.images);
+      updateAttachments(() => reconcileAttachments(draft.images, draft.imageKeys));
       composerDirtyRef.current = false;
     }
     setView('chat');
@@ -7650,12 +7711,12 @@ export default function App() {
       // loader resolve it, and surface 404 through missingSessionId.
       const previousId = activeSessionRef.current;
       if (previousId && composerDirtyRef.current) {
-        persistSessionDraft(previousId, inputRef.current, imagesRef.current);
+        persistSessionDraft(previousId, inputRef.current, attachmentsRef.current);
         syncDraftPresence(previousId);
-      } else if (composerDirtyRef.current && (inputRef.current || imagesRef.current.length > 0)) {
+      } else if (composerDirtyRef.current && (inputRef.current || attachmentsRef.current.images.length > 0)) {
         // Leaving a not-yet-promoted new chat: keep its unpersisted text in the
         // global draft instead of letting the fill below cancel the write.
-        saveDraft({ text: inputRef.current, images: imagesRef.current });
+        saveDraft({ text: inputRef.current, ...attachmentsRef.current });
       }
       const draft = getComposerDraft(id);
       clearAbandonedDraftPrompt();
@@ -7664,7 +7725,7 @@ export default function App() {
       activeSessionRef.current = id;
       setActiveSessionId(id);
       applyComposerText(draft.text);
-      setImages(draft.images);
+      updateAttachments(() => reconcileAttachments(draft.images, draft.imageKeys));
       composerDirtyRef.current = false;
       stickRef.current = true;
       pendingBottomRef.current = true;
@@ -8113,7 +8174,7 @@ export default function App() {
         setActiveProjectPath(result.projectPath);
         setDraftRunId(null);
         clearComposerInput();
-        setImages([]);
+        clearImages();
         composerDirtyRef.current = false;
         setView('chat');
         stickRef.current = true;
@@ -8672,6 +8733,8 @@ export default function App() {
 
   const interject = (mode: 'now' | 'queue', options: { forceQueue?: boolean } = {}) => {
     const trimmed = inputRef.current.trim();
+    const sentAttachments = attachmentsRef.current;
+    const sentImages = sentAttachments.images;
     // The CLI only reads `/compact` as a command when the message is plain
     // text; one attachment makes it an ordinary prompt. Send the command alone
     // and leave the draft's images in the composer.
@@ -8679,13 +8742,13 @@ export default function App() {
     // The same boundary applies to a native goal: its condition is text.
     const goalTurn = isGoalTurn(trimmed);
     if (goalTurn) {
-      const problem = goalDraftError(trimmed, images.length > 0);
+      const problem = goalDraftError(trimmed, sentImages.length > 0);
       if (problem) {
         setToast(problem);
         return;
       }
     }
-    const attachments = compactTurn ? [] : images;
+    const attachments = compactTurn ? [] : sentImages;
     if (!trimmed && attachments.length === 0) return;
     const projectPath = activeProjectRef.current;
     if (!projectPath) {
@@ -8698,9 +8761,9 @@ export default function App() {
     const settleSent = (clientId: string) => {
       // A rejected enqueue restores the draft, including images a compact
       // turn deliberately kept out of the message.
-      pendingInterjects.current.set(clientId, { text: trimmed, images: compactTurn ? images : attachments });
+      pendingInterjects.current.set(clientId, { text: trimmed, attachments: sentAttachments });
       clearComposerInput();
-      settleDraftAfterSend(sessionId, compactTurn, images);
+      settleDraftAfterSend(sessionId, compactTurn, sentAttachments);
     };
     if ((!current || current.ended) && !options.forceQueue) {
       sendChat(inputRef.current);
@@ -10370,7 +10433,11 @@ export default function App() {
                   onChange={changeInput}
                   textRequest={composerTextRequest}
                   images={images}
-                  onImagesChange={changeImages}
+                  imageKeys={imageKeys}
+                  attachmentScope={activeSessionId ?? `new:${activeProjectPath ?? ''}`}
+                  imagesClearRequest={imagesClearRequest}
+                  onAddImages={addImages}
+                  onRemoveImage={removeImage}
                   onSend={() => sendChat(inputRef.current)}
                   onStop={stopRun}
                   onInterject={(mode) => interject(mode)}

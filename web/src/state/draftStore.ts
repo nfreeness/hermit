@@ -1,5 +1,6 @@
 import type { ImageRef } from '@hermit/protocol';
 import type { StorageLike } from './viewStorage.ts';
+import { reconcileAttachments } from './attachments.ts';
 
 /**
  * Per-conversation composer drafts (text + images). A draft belongs to one
@@ -13,11 +14,14 @@ import type { StorageLike } from './viewStorage.ts';
  * that failure mode without making drafts live across windows — a window sees
  * another window's draft when it opens that conversation.
  *
- * Image refs only carry ids/urls, so the payload stays small.
+ * Image refs only carry ids/urls, so the payload stays small. `imageKeys` is
+ * the same length as `images`: unique per attachment instance, because two
+ * uploads of the same file share the same content `id`.
  */
 export interface ComposerDraft {
   text: string;
   images: ImageRef[];
+  imageKeys: string[];
 }
 
 /** The single table used before drafts became per-session keys. */
@@ -41,10 +45,22 @@ function isEmpty(draft: ComposerDraft): boolean {
 
 export function parseDraft(value: unknown): ComposerDraft | null {
   if (!value || typeof value !== 'object') return null;
-  const draft = value as { text?: unknown; images?: unknown };
+  const draft = value as { text?: unknown; images?: unknown; imageKeys?: unknown };
   const text = typeof draft.text === 'string' ? draft.text : '';
-  const images = Array.isArray(draft.images) ? draft.images.filter(isImageRef) : [];
-  const parsed = { text, images };
+  // Pair by raw index first, then drop invalid images: filtering afterwards
+  // shifts the remaining key positions onto the wrong images.
+  const rawImages: unknown[] = Array.isArray(draft.images) ? draft.images : [];
+  const rawKeys: unknown[] = Array.isArray(draft.imageKeys) ? draft.imageKeys : [];
+  const validImages: ImageRef[] = [];
+  const validKeys: unknown[] = [];
+  for (let index = 0; index < rawImages.length; index += 1) {
+    const image = rawImages[index];
+    if (!isImageRef(image)) continue;
+    validImages.push(image);
+    validKeys.push(rawKeys[index]);
+  }
+  const { images, imageKeys } = reconcileAttachments(validImages, validKeys);
+  const parsed = { text, images, imageKeys };
   return isEmpty(parsed) ? null : parsed;
 }
 
@@ -103,14 +119,15 @@ export function migrateDrafts(storage: StorageLike | null): void {
 }
 
 export function readDraft(storage: StorageLike | null, sessionId: string): ComposerDraft {
-  if (!storage) return { text: '', images: [] };
-  return parseDraft(readJson(storage, draftKey(sessionId))) ?? { text: '', images: [] };
+  if (!storage) return { text: '', images: [], imageKeys: [] };
+  return parseDraft(readJson(storage, draftKey(sessionId))) ?? { text: '', images: [], imageKeys: [] };
 }
 
 export function writeDraft(storage: StorageLike | null, sessionId: string, draft: ComposerDraft): void {
   if (!storage || isEmpty(draft)) return;
+  const { images, imageKeys } = reconcileAttachments(draft.images, draft.imageKeys);
   try {
-    storage.setItem(draftKey(sessionId), JSON.stringify({ text: draft.text, images: draft.images.slice() }));
+    storage.setItem(draftKey(sessionId), JSON.stringify({ text: draft.text, images, imageKeys }));
   } catch {
     /* best effort */
   }

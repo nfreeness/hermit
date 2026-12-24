@@ -313,6 +313,14 @@ CSS 约定：
   `initialFocus` 指定安全默认项（确认框给「取消」，分区命名框给名称输入框）。
 - 多个弹窗可叠放：非栈顶弹窗标 `aria-hidden`，只有栈顶能关；标题 id 用 `useId`，
   不允许写死（页面上可能同时挂两个 `ConfirmDialog`）。
+- 退场视觉走 `components/ui/overlayGhost.ts`：`Dialog`、`PopoverLayer`、`Sheet` 在
+  layout cleanup 中把当前节点克隆为冻结快照（固定 rect、复制表单值与滚动位置、去掉 id、
+  禁用继承动画），挂到 `body` 的 `inert` / `aria-hidden` 容器里做 140ms 的 WAAPI 淡出。
+  关闭瞬间语义已清，ghost 只负责视觉；按 kind 的注册表让快速重开只清同类旧 ghost。
+  `prefers-reduced-motion`、`document.hidden` 或零尺寸/不相交的源不生成 ghost；Sheet
+  下拉超过阈值时已由滑出承担退场，不再生成 ghost。附件删除 ghost 复用同一冻结机制，
+  只在发送清空、切会话或组件卸载时立即清理；图片 chip 的新增进场动画由
+  `composer.css` 的 `.image-chip.is-entering` 负责，reduced-motion 下关闭。
 
 提示（Toast）现状：
 
