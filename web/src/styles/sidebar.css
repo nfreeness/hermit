@@ -396,14 +396,22 @@ img.brand-mark {
 }
 
 
+/* 展开/收起时项目高度与相邻项目组的间距共享同一档时长，组收起结束不会跳 13px。 */
 .project-group + .project-group {
   margin-top: var(--sidebar-project-gap);
+  transition: margin-top var(--motion-base) var(--motion-ease-out);
 }
 
 /* 展开的项目组把会话列表收在组内：列表最后一行与下一个项目名之间留出组间距，
    收起时项目仍按紧凑的单行排列。 */
 .project-group:has(> .collapse.open) + .project-group {
   margin-top: var(--sidebar-group-gap);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .project-group + .project-group {
+    transition: none;
+  }
 }
 
 /* Dragging only moves the floating copy and the insertion line; the list
@@ -1768,8 +1776,9 @@ img.brand-mark {
 /*
  * Section disclosure for the sidebar: a grid row that opens from 0fr to 1fr.
  * The component mounts children a frame before flipping `.open`, so the first
- * animated frame already has its subtree laid out; closing drops the children
- * at once, and `hidden` keeps a closed section out of layout and focus order.
+ * animated frame already has its subtree laid out; closing keeps the last
+ * open subtree mounted and inert while it shrinks to 0fr, then unmounts it,
+ * and `hidden` keeps a closed section out of layout and focus order.
  */
 .collapse {
   display: grid;
@@ -1784,6 +1793,11 @@ img.brand-mark {
 
 .collapse.open {
   grid-template-rows: 1fr;
+}
+
+/* 收起的子树在绘制前就不可点击、不可聚焦。 */
+.collapse.closing {
+  pointer-events: none;
 }
 
 .collapse-inner {
