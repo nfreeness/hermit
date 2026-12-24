@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import {
   reorderSubsequence,
@@ -61,6 +61,14 @@ import {
   type SidebarBlock,
 } from './sidebar/grouping';
 import { insertAtAnchor } from './sidebar/order';
+import {
+  arrivalStateMatches,
+  newSessionIds,
+  planSidebarAction,
+  resolveArrivalTarget,
+  type SidebarArrivalTarget,
+  type SidebarMotionAction,
+} from './sidebar/motion';
 import { hasMergedSources, projectForPath, projectMembership } from '../utils/projectPaths';
 import type { SidebarMode } from './sidebar/mode';
 import { Brand } from './Brand';
@@ -227,6 +235,45 @@ const PLUS_MENU_WIDTH = 208;
  * deliberate hold still feels immediate.
  */
 const HINT_REVEAL_DELAY_MS = 500;
+
+/* Sidebar motion timings: the fade is fixed at 140ms; arrival cues match the
+   row/title animation lengths plus a small timeout margin. */
+const LEAVE_GHOST_FADE_MS = 140;
+const LEAVE_GHOST_FALLBACK_MS = 80;
+const ARRIVAL_PENDING_TIMEOUT_MS = 500;
+const ROW_ARRIVING_TIMEOUT_MS = 260;
+const TITLE_ARRIVING_TIMEOUT_MS = 600;
+const ROW_ARRIVING_CLASS = 'sidebar-row-arriving';
+const TITLE_ARRIVING_CLASS = 'sidebar-title-arriving';
+const ROW_ARRIVING_ANIMATION = 'sidebar-row-in';
+const TITLE_ARRIVING_ANIMATION = 'sidebar-title-in';
+
+interface TransientVisual {
+  cleanup: () => void;
+}
+
+interface PendingArrival {
+  sessionId: string;
+  action: 'pin' | 'unpin';
+  timer: number;
+}
+
+interface PendingShowAll {
+  path: string;
+  previousIds: Set<string>;
+}
+
+function reducedMotionRequested(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
+}
+
+function rectsIntersect(a: DOMRect, b: { left: number; top: number; right: number; bottom: number }): boolean {
+  return a.right > b.left && a.left < b.right && a.bottom > b.top && a.top < b.bottom;
+}
 
 /**
  * The runtime mark sits in the project row's 15px folder box. The slot stays
@@ -537,6 +584,330 @@ export function Sidebar({
   const [scrolled, setScrolled] = useState(false);
   // Same fade at the other end while rows still continue under the footer.
   const [moreBelow, setMoreBelow] = useState(false);
+
+  const arrivalAnimationsRef = useRef<TransientVisual[]>([]);
+  const showAllAnimationsRef = useRef<TransientVisual[]>([]);
+  const leaveGhostsRef = useRef<TransientVisual[]>([]);
+  const pendingArrivalRef = useRef<PendingArrival | null>(null);
+  const pendingShowAllRef = useRef<PendingShowAll | null>(null);
+
+  const clearVisualList = (list: TransientVisual[]) => {
+    for (const entry of [...list]) entry.cleanup();
+  };
+
+  const clearPendingArrival = () => {
+    const pending = pendingArrivalRef.current;
+    if (!pending) return;
+    window.clearTimeout(pending.timer);
+    pendingArrivalRef.current = null;
+  };
+
+  const clearLeaveGhosts = () => {
+    clearVisualList(leaveGhostsRef.current);
+  };
+
+  const startTransient = (
+    list: TransientVisual[],
+    element: HTMLElement,
+    className: string,
+    animationName: string,
+    timeoutMs: number,
+  ) => {
+    element.classList.remove(className);
+    // Re-adding the same class in one task would not restart the keyframes.
+    void element.offsetWidth;
+    element.classList.add(className);
+    let timer = 0;
+    let entry: TransientVisual;
+    const cleanup = () => {
+      element.classList.remove(className);
+      element.removeEventListener('animationend', onAnimationEnd);
+      window.clearTimeout(timer);
+      const index = list.indexOf(entry);
+      if (index >= 0) list.splice(index, 1);
+    };
+    const onAnimationEnd = (event: Event) => {
+      if ((event as AnimationEvent).animationName !== animationName) return;
+      cleanup();
+    };
+    timer = window.setTimeout(cleanup, timeoutMs);
+    element.addEventListener('animationend', onAnimationEnd);
+    entry = { cleanup };
+    list.push(entry);
+  };
+
+  const isMotionVisible = (element: HTMLElement): boolean => {
+    const scroller = scrollRef.current;
+    if (!scroller?.contains(element)) return false;
+    const sidebar = element.closest<HTMLElement>('.sidebar');
+    if (!sidebar) return false;
+    const rect = element.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (!rectsIntersect(rect, sidebar.getBoundingClientRect())) return false;
+    if (!rectsIntersect(rect, scroller.getBoundingClientRect())) return false;
+    if (!rectsIntersect(rect, { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight })) return false;
+    if (element.closest('[inert], [hidden], [aria-hidden="true"]')) return false;
+    return window.getComputedStyle(element).visibility !== 'hidden';
+  };
+
+  const isArrivingRowVisible = (wrap: HTMLElement): boolean => {
+    if (!isMotionVisible(wrap)) return false;
+    const collapse = wrap.closest('.collapse');
+    return !collapse?.classList.contains('closing') && !collapse?.hasAttribute('hidden');
+  };
+
+  const resolveRowWrap = (sessionId: string, rowEl?: HTMLElement | null): HTMLElement | null => {
+    const scroller = scrollRef.current;
+    if (!scroller) return null;
+    if (rowEl && scroller.contains(rowEl)) {
+      const row = rowEl.querySelector<HTMLElement>('.session-row[data-session-id]');
+      if (row?.dataset.sessionId === sessionId) return rowEl;
+    }
+    const selector = `.session-row[data-session-id="${CSS.escape(sessionId)}"]`;
+    const wrap = scroller.querySelector<HTMLElement>(selector)?.closest<HTMLElement>('.session-row-wrap') ?? null;
+    return wrap && scroller.contains(wrap) ? wrap : null;
+  };
+
+  const captureLeaveGhost = (sessionId: string, rowEl?: HTMLElement | null) => {
+    if (reducedMotionRequested()) return;
+    const wrap = resolveRowWrap(sessionId, rowEl);
+    if (!wrap || !isMotionVisible(wrap)) return;
+    const rect = wrap.getBoundingClientRect();
+    clearLeaveGhosts();
+    const ghost = document.createElement('div');
+    ghost.className = 'sidebar-leave-ghost';
+    ghost.setAttribute('aria-hidden', 'true');
+    ghost.setAttribute('inert', '');
+    ghost.style.left = `${rect.left}px`;
+    ghost.style.top = `${rect.top}px`;
+    ghost.style.width = `${rect.width}px`;
+    ghost.style.height = `${rect.height}px`;
+    const clone = wrap.cloneNode(true) as HTMLElement;
+    const nodes: Element[] = [clone, ...Array.from(clone.querySelectorAll('*'))];
+    for (const node of nodes) {
+      const style = (node as HTMLElement).style;
+      if (style) {
+        style.setProperty('animation', 'none');
+        style.setProperty('transition', 'none');
+      }
+      node.removeAttribute('data-session-id');
+      node.removeAttribute('id');
+      node.removeAttribute('draggable');
+    }
+    ghost.appendChild(clone);
+    document.body.appendChild(ghost);
+    let timer = 0;
+    let entry: TransientVisual;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      ghost.removeEventListener('animationend', onAnimationEnd);
+      ghost.remove();
+      const index = leaveGhostsRef.current.indexOf(entry);
+      if (index >= 0) leaveGhostsRef.current.splice(index, 1);
+    };
+    const onAnimationEnd = (event: Event) => {
+      if (event.target !== ghost) return;
+      cleanup();
+    };
+    timer = window.setTimeout(cleanup, LEAVE_GHOST_FADE_MS + LEAVE_GHOST_FALLBACK_MS);
+    ghost.addEventListener('animationend', onAnimationEnd);
+    entry = { cleanup };
+    leaveGhostsRef.current.push(entry);
+  };
+
+  const scheduleArrival = (sessionId: string, action: 'pin' | 'unpin') => {
+    clearPendingArrival();
+    clearVisualList(arrivalAnimationsRef.current);
+    const timer = window.setTimeout(() => {
+      if (pendingArrivalRef.current?.timer === timer) pendingArrivalRef.current = null;
+    }, ARRIVAL_PENDING_TIMEOUT_MS);
+    pendingArrivalRef.current = { sessionId, action, timer };
+  };
+
+  /**
+   * Wrap a sidebar row action: pre-check against the newest structure snapshot,
+   * clone the row into a fading ghost, record the arrival target for the next
+   * structure commit, then run the original callback. A no-op just runs it.
+   */
+  const runSidebarAction = (
+    session: SessionSummary,
+    action: SidebarMotionAction,
+    rowEl: HTMLElement | null | undefined,
+    run: () => void,
+  ) => {
+    const latest = sessionsRef.current.find((item) => item.id === session.id) ?? session;
+    const plan = planSidebarAction(latest, action, mode);
+    if (!plan.valid) {
+      run();
+      return;
+    }
+    if (!reducedMotionRequested()) {
+      if (plan.leave) captureLeaveGhost(latest.id, rowEl);
+      if (plan.arrival && action !== 'archive') scheduleArrival(latest.id, action);
+    }
+    run();
+  };
+
+  const arrivalRowWrap = (scope: ParentNode | null, sessionId: string): HTMLElement | null => {
+    if (!scope) return null;
+    const selector = `.session-row[data-session-id="${CSS.escape(sessionId)}"]`;
+    const wrap = scope.querySelector<HTMLElement>(selector)?.closest<HTMLElement>('.session-row-wrap') ?? null;
+    const scroller = scrollRef.current;
+    return wrap && scroller?.contains(wrap) ? wrap : null;
+  };
+
+  const resolveArrivalElements = (
+    target: SidebarArrivalTarget,
+    sessionId: string,
+  ): { row: HTMLElement | null; head: HTMLElement | null } => {
+    const scroller = scrollRef.current;
+    if (!scroller || !target) return { row: null, head: null };
+    if (target.kind === 'pinned') {
+      const section = scroller.querySelector<HTMLElement>('.sidebar-section[data-block-id="@pinned"]');
+      return {
+        row: arrivalRowWrap(section, sessionId),
+        head: section?.querySelector<HTMLElement>(':scope > .section-head') ?? null,
+      };
+    }
+    if (target.kind === 'section') {
+      const section = scroller.querySelector<HTMLElement>(
+        `.sidebar-section.custom-section[data-block-id="${CSS.escape(target.id)}"]`,
+      );
+      return {
+        row: arrivalRowWrap(section, sessionId),
+        head: section?.querySelector<HTMLElement>(':scope > .section-head') ?? null,
+      };
+    }
+    if (target.kind === 'projects') {
+      return {
+        row: null,
+        head: scroller.querySelector<HTMLElement>('.sidebar-section[data-block-id="@projects"] > .section-head'),
+      };
+    }
+    const group = scroller.querySelector<HTMLElement>(`.project-group[data-project-path="${CSS.escape(target.path)}"]`);
+    if (group) {
+      return {
+        row: arrivalRowWrap(group, sessionId),
+        head: group.querySelector<HTMLElement>(':scope > .project-row'),
+      };
+    }
+    // The project group is unmounted while the projects block is closed; the
+    // projects section head is still the visible container.
+    return {
+      row: null,
+      head: scroller.querySelector<HTMLElement>('.sidebar-section[data-block-id="@projects"] > .section-head'),
+    };
+  };
+
+  // Structure commits run optimistically before the response; consume the
+  // single pending arrival once and highlight only what the DOM actually has.
+  useLayoutEffect(() => {
+    const pending = pendingArrivalRef.current;
+    if (!pending) return;
+    clearPendingArrival();
+    if (reducedMotionRequested()) return;
+    const latest = sessionsRef.current.find((item) => item.id === pending.sessionId);
+    if (!latest || !arrivalStateMatches(latest, pending.action)) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const target = resolveArrivalTarget({
+      mode,
+      action: pending.action,
+      session: latest,
+      sections: sidebarSections,
+      projects,
+      projectsMounted: Boolean(scroller.querySelector('.project-group')),
+    });
+    if (!target) return;
+    clearVisualList(arrivalAnimationsRef.current);
+    const { row, head } = resolveArrivalElements(target, pending.sessionId);
+    if (row && isArrivingRowVisible(row)) {
+      startTransient(
+        arrivalAnimationsRef.current,
+        row,
+        ROW_ARRIVING_CLASS,
+        ROW_ARRIVING_ANIMATION,
+        ROW_ARRIVING_TIMEOUT_MS,
+      );
+    }
+    if (head && isMotionVisible(head)) {
+      startTransient(
+        arrivalAnimationsRef.current,
+        head,
+        TITLE_ARRIVING_CLASS,
+        TITLE_ARRIVING_ANIMATION,
+        TITLE_ARRIVING_TIMEOUT_MS,
+      );
+    }
+  }, [structureVersion]);
+
+  // "显示全部" mounts more rows; only the newly rendered visible ones enter.
+  useLayoutEffect(() => {
+    const pending = pendingShowAllRef.current;
+    if (!pending) return;
+    pendingShowAllRef.current = null;
+    if (reducedMotionRequested()) return;
+    const scroller = scrollRef.current;
+    if (!scroller) return;
+    const group = scroller.querySelector<HTMLElement>(
+      `.project-group[data-project-path="${CSS.escape(pending.path)}"]`,
+    );
+    if (!group) return;
+    const collapse = group.querySelector<HTMLElement>(':scope > .collapse');
+    if (
+      !collapse?.classList.contains('open') ||
+      collapse.classList.contains('closing') ||
+      collapse.hasAttribute('hidden')
+    ) {
+      return;
+    }
+    const rows = Array.from(group.querySelectorAll<HTMLElement>('.session-row[data-session-id]'));
+    const byId = new Map<string, HTMLElement>();
+    const ids: string[] = [];
+    for (const row of rows) {
+      const id = row.dataset.sessionId;
+      if (!id || byId.has(id)) continue;
+      byId.set(id, row);
+      ids.push(id);
+    }
+    const added = newSessionIds(pending.previousIds, ids);
+    clearVisualList(showAllAnimationsRef.current);
+    for (const id of added) {
+      const wrap = byId.get(id)?.closest<HTMLElement>('.session-row-wrap') ?? null;
+      if (!wrap || !isArrivingRowVisible(wrap)) continue;
+      startTransient(
+        showAllAnimationsRef.current,
+        wrap,
+        ROW_ARRIVING_CLASS,
+        ROW_ARRIVING_ANIMATION,
+        ROW_ARRIVING_TIMEOUT_MS,
+      );
+    }
+  }, [showAll]);
+
+  // A ghost or cue belongs to the surface that started it; leaving it behind
+  // would fade over a different view or a freshly mounted sidebar.
+  useEffect(() => {
+    clearLeaveGhosts();
+  }, [mode, page, open, activeSessionId]);
+
+  useEffect(() => {
+    clearVisualList(arrivalAnimationsRef.current);
+    clearVisualList(showAllAnimationsRef.current);
+    clearPendingArrival();
+    pendingShowAllRef.current = null;
+  }, [mode]);
+
+  useEffect(
+    () => () => {
+      clearLeaveGhosts();
+      clearVisualList(arrivalAnimationsRef.current);
+      clearVisualList(showAllAnimationsRef.current);
+      clearPendingArrival();
+      pendingShowAllRef.current = null;
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!plusMenu) return;
@@ -882,6 +1253,7 @@ export function Sidebar({
   };
 
   const applyDrag = (next: DragState | null) => {
+    clearLeaveGhosts();
     dragRef.current = next;
     setDrag(next);
     if (!next) {
@@ -1678,6 +2050,7 @@ export function Sidebar({
             : undefined
         }
         onClick={() => {
+          clearLeaveGhosts();
           onSelectSession(session);
           onClose();
         }}
@@ -1779,7 +2152,9 @@ export function Sidebar({
                 className="session-action"
                 onClick={(event) => {
                   event.stopPropagation();
-                  onTogglePin(session);
+                  const rowEl = event.currentTarget.closest<HTMLElement>('.session-row-wrap');
+                  const action: SidebarMotionAction = sessionPinned ? 'unpin' : 'pin';
+                  runSidebarAction(session, action, rowEl, () => onTogglePin(session));
                 }}
                 aria-label={sessionPinned ? t`取消置顶：${title}` : t`置顶：${title}`}
               >
@@ -1790,7 +2165,8 @@ export function Sidebar({
               className="session-action"
               onClick={(event) => {
                 event.stopPropagation();
-                onToggleArchive(session);
+                const rowEl = event.currentTarget.closest<HTMLElement>('.session-row-wrap');
+                runSidebarAction(session, 'archive', rowEl, () => onToggleArchive(session));
               }}
               aria-label={session.archivedAt ? t`取消归档：${title}` : t`归档：${title}`}
             >
@@ -1990,13 +2366,22 @@ export function Sidebar({
             {compact && (
               <button
                 className="session-show-all"
-                onClick={() =>
+                onClick={() => {
+                  if (reducedMotionRequested()) {
+                    pendingShowAllRef.current = null;
+                  } else {
+                    clearVisualList(showAllAnimationsRef.current);
+                    pendingShowAllRef.current = {
+                      path: project.path,
+                      previousIds: new Set(visible.map((session) => session.id)),
+                    };
+                  }
                   setShowAll((prev) => {
                     const next = new Set(prev);
                     next.add(project.path);
                     return next;
-                  })
-                }
+                  });
+                }}
               >
                 {t`显示全部`} {list.length} {t`项`}
                 {attentionDot(overflowAttention)}
@@ -2648,7 +3033,8 @@ export function Sidebar({
             setMenu(null);
           }}
           onTogglePin={() => {
-            onTogglePin(menu.session);
+            const action: SidebarMotionAction = menu.session.pinnedAt ? 'unpin' : 'pin';
+            runSidebarAction(menu.session, action, null, () => onTogglePin(menu.session));
             setMenu(null);
           }}
           onToggleUnread={() => {
@@ -2656,7 +3042,7 @@ export function Sidebar({
             setMenu(null);
           }}
           onToggleArchive={() => {
-            onToggleArchive(menu.session);
+            runSidebarAction(menu.session, 'archive', null, () => onToggleArchive(menu.session));
             setMenu(null);
           }}
           onDelete={() => {

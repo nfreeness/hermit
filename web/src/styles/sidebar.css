@@ -424,11 +424,12 @@ img.brand-mark {
   cursor: grabbing;
 }
 
-/* Floating copy under the pointer. `setDragImage` snapshots this offscreen
-   clone so the row keeps an opaque surface in both themes. */
-.sidebar-drag-ghost {
+/* Floating copies: the drag image snapshot under the pointer and the short
+   fade of a row leaving the sidebar. Both keep an opaque surface in both
+   themes and clip to the row's rounded shape. */
+.sidebar-drag-ghost,
+.sidebar-leave-ghost {
   position: fixed;
-  top: 0;
   pointer-events: none;
   overflow: hidden;
   border-radius: var(--sidebar-row-radius);
@@ -436,9 +437,28 @@ img.brand-mark {
   box-shadow: 0 12px 28px rgb(0 0 0 / 22%);
 }
 
-.sidebar-drag-ghost > * {
+.sidebar-drag-ghost {
+  top: 0;
+}
+
+.sidebar-drag-ghost > *,
+.sidebar-leave-ghost > * {
   width: 100%;
   height: 100%;
+}
+
+/* The wrapper carries the fade; the cloned subtree stays frozen so only this
+   layer translates and fades. */
+@keyframes sidebar-leave-fade {
+  to {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+}
+
+.sidebar-leave-ghost {
+  z-index: 70;
+  animation: sidebar-leave-fade 140ms var(--motion-ease-out) forwards;
 }
 
 /* Drop insertion line: an outlined dot joined to a 2px accent rule. It spans
@@ -1833,4 +1853,49 @@ img.brand-mark {
 
 .project-group {
   margin-bottom: 1px;
+}
+
+/* --------------------------- sidebar motion ------------------------------ */
+/* Arrival cues are one-shot classes removed on `animationend` (or a fallback
+   timeout): a row entering its new container fades up a few pixels, and the
+   destination head carries a soft text/surface highlight. The resting styles
+   stay visible; without the class nothing changes. */
+@keyframes sidebar-row-in {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes sidebar-title-in {
+  from {
+    background-color: var(--sidebar-item-hover);
+    color: var(--sidebar-nav-text);
+  }
+  to {
+    background-color: transparent;
+  }
+}
+
+.session-row-wrap.sidebar-row-arriving {
+  animation: sidebar-row-in 180ms var(--motion-ease-out);
+}
+
+.section-head.sidebar-title-arriving .section-label,
+.project-row.sidebar-title-arriving .project-name {
+  border-radius: var(--radius-control);
+  animation: sidebar-title-in 500ms var(--motion-ease-out);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-leave-ghost,
+  .session-row-wrap.sidebar-row-arriving,
+  .section-head.sidebar-title-arriving .section-label,
+  .project-row.sidebar-title-arriving .project-name {
+    animation: none;
+  }
 }
