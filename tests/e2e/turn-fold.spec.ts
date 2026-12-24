@@ -1,4 +1,4 @@
-import { test, expect, type APIRequestContext } from '@playwright/test';
+import { test, expect, type APIRequestContext, type ElementHandle, type Page } from '@playwright/test';
 import type { Block, SessionDetail } from '@hermit/protocol';
 import { readToken } from './token';
 import { withCompact } from './display';
@@ -167,6 +167,50 @@ test('opening a turn at the bottom grows it downward from the header', async ({ 
   }
 });
 
+/**
+ * Scrolling a thinking row into view can reach the older edge, and the
+ * transcript then prefetches the previous page in the background. Wait for
+ * that page to land and the row to hold still before hovering. The target is
+ * pinned to the DOM node selected before the scroll: `.thinking-head` `.first()`
+ * resolves by DOM order, so once an older page is prepended the locator names
+ * an offscreen row above the viewport instead of the one being hovered.
+ */
+async function settleOlderLoad(page: Page, row: ElementHandle<Element>): Promise<void> {
+  let previous = '';
+  let still = 0;
+  let loadingSeen = false;
+  await expect
+    .poll(
+      async () => {
+        const [list, target] = await Promise.all([
+          page.locator('.message-list').evaluate((node) => ({
+            hasMore: node.getAttribute('data-has-more-before'),
+            loading: node.getAttribute('data-loading-older'),
+            rows: node.querySelectorAll('[data-transcript-row]').length,
+          })),
+          row.evaluate((node) => {
+            const box = node.getBoundingClientRect();
+            return {
+              connected: node.isConnected,
+              key: node.closest('[data-transcript-row]')?.getAttribute('data-transcript-row') ?? '',
+              top: Math.round(box.top),
+              height: Math.round(box.height),
+            };
+          }),
+        ]);
+        const loading = list.loading === 'true';
+        if (loading) loadingSeen = true;
+        const ready = !loading && (list.hasMore === 'false' || loadingSeen);
+        const sample = `${list.hasMore}:${list.rows}:${target.key}:${target.top}:${target.height}`;
+        still = ready && sample === previous ? still + 1 : 0;
+        previous = sample;
+        return still;
+      },
+      { timeout: 15_000, intervals: [100] },
+    )
+    .toBeGreaterThanOrEqual(3);
+}
+
 /** Thinking rows behave like tool rows: text only, never a hover surface. */
 test('thinking row hover deepens text without a surface', async ({ page, request }) => {
   const detail = await loadDetail(request);
@@ -180,13 +224,96 @@ test('thinking row hover deepens text without a surface', async ({ page, request
     await openAllProcessGroups(page);
     const head = page.locator('.thinking-head').first();
     await expect(head).toBeVisible();
-    await head.scrollIntoViewIfNeeded();
-    const color = () => head.locator('.thinking-title').evaluate((node) => getComputedStyle(node).color);
+    // Pin before scrolling can prefetch an older page above it.
+    const target = await head.elementHandle();
+    expect(target).not.toBeNull();
+    if (!target) return;
+    await target.scrollIntoViewIfNeeded();
+    await settleOlderLoad(page, target);
+    const color = () =>
+      target.evaluate((node) => {
+        const title = node.querySelector('.thinking-title');
+        return title ? getComputedStyle(title).color : null;
+      });
     const resting = await color();
-    await head.hover();
+    await target.hover();
     await expect.poll(color).not.toBe(resting);
-    expect(await head.evaluate((node) => getComputedStyle(node).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
+    expect(await target.evaluate((node) => getComputedStyle(node).backgroundColor)).toBe('rgba(0, 0, 0, 0)');
   } finally {
+    await restore();
+  }
+});
+
+/**
+ * A background older page prepended while the pointer rests on a thinking row
+ * must keep that row (same DOM node, same viewport position) and its hover
+ * under the pointer. The `before` response is held so the prepend lands at a
+ * known moment instead of racing the hover action.
+ */
+test('an older page prepended while hovering keeps the thinking row and its hover', async ({ page, request }) => {
+  const detail = await loadDetail(request);
+  test.skip(!detail, 'timeline sample session not present');
+
+  const restore = await withCompact(page, false);
+  let releaseGate!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  try {
+    let beforeRequests = 0;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${detail!.summary.id}`,
+      async (route) => {
+        const requestUrl = new URL(route.request().url());
+        if (requestUrl.searchParams.has('before')) {
+          beforeRequests += 1;
+          await gate;
+        }
+        await route.continue();
+      },
+    );
+    await page.goto(`/session/${detail!.summary.id}${TOKEN_QUERY}`);
+    await page.locator('.messages').waitFor();
+    await openAllTurns(page);
+    await openAllProcessGroups(page);
+    const head = page.locator('.thinking-head').first();
+    await expect(head).toBeVisible();
+    await head.scrollIntoViewIfNeeded();
+    await expect.poll(() => beforeRequests, { timeout: 10_000 }).toBe(1);
+
+    const target = await head.elementHandle();
+    expect(target).not.toBeNull();
+    if (!target) return;
+    const read = () =>
+      target.evaluate((node) => {
+        const box = node.getBoundingClientRect();
+        const title = node.querySelector('.thinking-title');
+        const scroller = node.closest('.messages');
+        return {
+          top: Math.round(box.top),
+          height: Math.round(box.height),
+          color: title ? getComputedStyle(title).color : null,
+          background: getComputedStyle(node).backgroundColor,
+          scrollHeight: scroller?.scrollHeight ?? 0,
+        };
+      });
+    const resting = (await read()).color;
+    await target.hover();
+    await expect.poll(async () => (await read()).color).not.toBe(resting);
+    const hovered = await read();
+
+    releaseGate();
+    await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
+    await expect
+      .poll(async () => (await read()).scrollHeight, { timeout: 10_000 })
+      .toBeGreaterThan(hovered.scrollHeight);
+    const after = await read();
+    expect(Math.abs(after.top - hovered.top)).toBeLessThanOrEqual(2);
+    expect(after.height).toBe(hovered.height);
+    expect(after.color).toBe(hovered.color);
+    expect(after.background).toBe('rgba(0, 0, 0, 0)');
+  } finally {
+    releaseGate();
     await restore();
   }
 });
