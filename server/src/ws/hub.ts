@@ -755,8 +755,10 @@ export class Hub {
         controlOutstandingBytes += state.tailControl.outstandingBytes;
       }
       if (state.watch) {
-        watchers += 1;
-        watchedSessions += state.watch.ids.length;
+        if (this.activeWatch(state)) {
+          watchers += 1;
+          watchedSessions += state.watch.ids.length;
+        }
         pendingRefs += state.watch.pending.size;
         pendingBytes += state.watch.pendingBytes;
       }
@@ -784,13 +786,27 @@ export class Hub {
     this.tailWatcherIdleListener = listener;
   }
 
+  /** Capability check shared by delivery, counting and exposure decisions. */
+  private negotiatesTail(state: ClientState): boolean {
+    return state.capabilities?.has(SESSION_TAIL_CAPABILITY) === true;
+  }
+
+  /** A connection counts as a live tail watcher only while visible and subscribed. */
+  private activeWatch(state: ClientState): WatchState | null {
+    if (!state.record.visible || !this.negotiatesTail(state)) return null;
+    return state.watch ?? null;
+  }
+
+  private activeWatchFor(state: ClientState, sessionId: string): WatchState | null {
+    const watch = this.activeWatch(state);
+    return watch?.ids.includes(sessionId) ? watch : null;
+  }
+
   /** Number of active connections watching this session's tail. */
   tailWatcherCount(sessionId: string): number {
     let count = 0;
     for (const state of this.clients.values()) {
-      if (state.watch?.ids.includes(sessionId) && state.capabilities?.has(SESSION_TAIL_CAPABILITY) === true) {
-        count += 1;
-      }
+      if (this.activeWatchFor(state, sessionId)) count += 1;
     }
     return count;
   }
@@ -806,14 +822,16 @@ export class Hub {
   ): Promise<void> {
     const targets: Array<{ ws: WebSocket; state: ClientState; watch: WatchState }> = [];
     for (const [ws, state] of [...this.clients]) {
-      if (state.watch?.ids.includes(sessionId) && ws.readyState === WebSocket.OPEN) {
-        targets.push({ ws, state, watch: state.watch });
+      const watch = this.activeWatchFor(state, sessionId);
+      if (watch && ws.readyState === WebSocket.OPEN) {
+        targets.push({ ws, state, watch });
       }
     }
     if (targets.length === 0) return;
     for (const { ws, state, watch } of targets) {
       const result = await fetchSessionTail(sessionId, this.tailOptionsFor(sessionId, watch));
       if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) continue;
+      if (!state.record.visible) continue;
       if (!options.forceSkip && result.kind === 'tail') {
         const message = tailFrameMessage(sessionId, result.frame);
         const bytes = Buffer.byteLength(JSON.stringify(message));
@@ -1133,8 +1151,8 @@ export class Hub {
   private handleSessionWatch(ws: WebSocket, message: Extract<ClientMsg, { type: 'session_watch' }>): void {
     const state = this.clients.get(ws);
     if (!state) return;
-    const epoch = currentDetailEpoch();
-    if (!epoch) return;
+    if (!this.negotiatesTail(state)) return;
+    if (!currentDetailEpoch()) return;
     const previous = state.watch;
     if (previous?.flushTimer) clearTimeout(previous.flushTimer);
     // Only listable projection ids enter the watch set; invalid/hidden ids are
@@ -1160,26 +1178,47 @@ export class Hub {
     };
     state.watch = watch;
     this.reportIdleWatchers(previousIds.filter((id) => !ids.includes(id)));
+    this.startWatchFetch(ws, state, watch, known);
+  }
+
+  /**
+   * Fetch every watched session's current tail, then send one ack plus the
+   * tail/skip frames. A hidden connection gets no frames: the fetch is dropped
+   * and the resume path starts a fresh confirmation when visibility returns.
+   */
+  private startWatchFetch(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    known: Map<string, { metaVersion?: string; contentOrder?: Order }>,
+  ): void {
+    const epoch = currentDetailEpoch();
+    if (!epoch) return;
+    if (!state.record.visible) return;
     const generation = watch.generation;
     void (async () => {
       const results = await Promise.all(
-        ids.map(async (id) => ({
-          id,
-          result: await fetchSessionTail(id, {
-            ...this.tailOptionsFor(id, watch),
-            ...(known.has(id)
-              ? {
-                  known: {
-                    ...(known.get(id)!.metaVersion ? { metaVersion: known.get(id)!.metaVersion } : {}),
-                    ...(known.get(id)!.contentOrder ? { contentOrder: known.get(id)!.contentOrder } : {}),
-                  },
-                }
-              : {}),
-          }),
-        })),
+        watch.ids.map(async (id) => {
+          const knownEntry = known.get(id);
+          return {
+            id,
+            result: await fetchSessionTail(id, {
+              ...this.tailOptionsFor(id, watch),
+              ...(knownEntry
+                ? {
+                    known: {
+                      ...(knownEntry.metaVersion ? { metaVersion: knownEntry.metaVersion } : {}),
+                      ...(knownEntry.contentOrder ? { contentOrder: knownEntry.contentOrder } : {}),
+                    },
+                  }
+                : {}),
+            }),
+          };
+        }),
       );
       if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) return;
       if (ws.readyState !== WebSocket.OPEN) return;
+      if (!state.record.visible) return;
       const entries: SessionTailAckEntry[] = [];
       const frames: ServerMsg[] = [];
       for (const { id, result } of results) {
@@ -1208,6 +1247,23 @@ export class Hub {
       this.enqueueTailAck(ws, state, epoch, entries);
       for (const frame of frames) if (ws.readyState === WebSocket.OPEN) this.deliverTailFrame(ws, state, frame);
     })();
+  }
+
+  /**
+   * Visibility returned to a watched connection: drop pending references and
+   * re-confirm the current version with a fresh ack plus tail/skip frames.
+   */
+  private confirmVisibleWatch(ws: WebSocket, state: ClientState, watch: WatchState): void {
+    if (!state.record.visible || !this.negotiatesTail(state)) return;
+    // Invalidate any fetch started while hidden or in flight before the resume.
+    watch.generation += 1;
+    if (watch.flushTimer) {
+      clearTimeout(watch.flushTimer);
+      watch.flushTimer = null;
+    }
+    watch.pending.clear();
+    watch.pendingBytes = 0;
+    this.startWatchFetch(ws, state, watch, new Map());
   }
 
   private ackEntryFor(id: string, result: TailFetchResult): SessionTailAckEntry {
@@ -1600,6 +1656,9 @@ export class Hub {
   private deliverTailFrame(ws: WebSocket, state: ClientState, message: ServerMsg): void {
     const outbound = state.outbound;
     if (outbound?.isClosed) return;
+    // Hidden pages keep only pending references; they receive no tail/skip
+    // frames and consume none of the connection's data budget.
+    if (!state.record.visible) return;
     if (message.type === 'session_tail_skip') {
       if (state.watch) this.removePendingTail(state.watch, message.sessionId);
       this.enqueueTailControl(state, ws, message);
@@ -1625,15 +1684,16 @@ export class Hub {
   private async flushPendingTails(ws: WebSocket): Promise<void> {
     const state = this.clients.get(ws);
     const watch = state?.watch;
-    if (!state || !watch || watch.flushing) return;
+    if (!state || !watch || watch.flushing || !state.record.visible) return;
     watch.flushing = true;
     try {
       while (ws.readyState === WebSocket.OPEN) {
+        if (!state.record.visible) return;
         const entries = [...watch.pending.values()].sort((a, b) => a.createdAt - b.createdAt);
         let progressed = false;
         for (const ref of entries) {
           if (this.clients.get(ws) !== state || state.watch !== watch) return;
-          if (ws.readyState !== WebSocket.OPEN) return;
+          if (ws.readyState !== WebSocket.OPEN || !state.record.visible) return;
           if (!watch.pending.has(ref.sessionId) || watch.pending.get(ref.sessionId) !== ref) continue;
           if (Date.now() - ref.createdAt > TAIL_PENDING_MAX_AGE_MS) {
             this.removePendingTail(watch, ref.sessionId);
@@ -1650,6 +1710,7 @@ export class Hub {
             acceptMetadataPartial: ref.acceptMetadataPartial,
           });
           if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) return;
+          if (!state.record.visible) return;
           if (watch.pending.get(ref.sessionId) !== ref) continue;
           if (result.kind === 'skip') {
             this.removePendingTail(watch, ref.sessionId);
@@ -1679,7 +1740,9 @@ export class Hub {
     } finally {
       watch.flushing = false;
     }
-    if (watch.pending.size > 0 && ws.readyState === WebSocket.OPEN) this.schedulePendingFlush(ws, watch);
+    if (watch.pending.size > 0 && ws.readyState === WebSocket.OPEN && state.record.visible) {
+      this.schedulePendingFlush(ws, watch);
+    }
   }
 
   private async pushWatchedTails(ids: string[]): Promise<void> {
@@ -1688,6 +1751,7 @@ export class Hub {
       const watch = state.watch;
       if (!watch || watch.ids.length === 0) continue;
       if (ws.readyState !== WebSocket.OPEN) continue;
+      if (!state.record.visible || !this.negotiatesTail(state)) continue;
       const targets = (ids.length > 0 ? watch.ids.filter((id) => ids.includes(id)) : watch.ids).filter((id) =>
         isTailListable(id),
       );
@@ -1700,8 +1764,9 @@ export class Hub {
         })),
       );
       if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) continue;
+      if (!state.record.visible) continue;
       for (const { id, result } of results) {
-        if (ws.readyState !== WebSocket.OPEN) break;
+        if (ws.readyState !== WebSocket.OPEN || !state.record.visible) break;
         if (result.kind === 'current') continue;
         const message = result.kind === 'tail' ? tailFrameMessage(id, result.frame) : tailSkipMessage(id, result);
         const key = this.tailKey(message);
@@ -1868,6 +1933,8 @@ export class Hub {
         const previousViewing = state.record.viewingSessionId;
         const previousVisible = state.record.visible;
         const previousViewingOnly = state.viewingOnly;
+        const becameHidden = previousVisible && message.visible !== true;
+        const becameVisible = !previousVisible && message.visible === true;
         const previousCapabilities = [...(state.capabilities ?? [])].sort().join(',');
         setConnectionVisible(state.record, message.visible === true);
         if (typeof message.viewingOnly === 'boolean') state.viewingOnly = message.viewingOnly;
@@ -1932,6 +1999,13 @@ export class Hub {
               console.warn('[unread] 取消待暴露未读失败', error);
             });
         }
+        // Hidden connections stop being active watchers: when the last visible
+        // watcher goes away, expose pending unread immediately instead of
+        // waiting for the ready deadline.
+        if (becameHidden && state.watch) this.reportIdleWatchers(state.watch.ids);
+        // Re-confirm with a fresh ack + current tail when a hidden page comes
+        // back; the visibilitychange ordering may deliver session_watch first.
+        if (becameVisible && state.watch) this.confirmVisibleWatch(ws, state, state.watch);
         return;
       }
       case 'session_watch':
