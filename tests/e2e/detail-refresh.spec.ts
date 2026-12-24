@@ -7,6 +7,7 @@ import type { SessionDetail, SessionDetailDelta } from '@hermit/protocol';
 import { withCompact } from './display';
 import { SESSION_IDS } from './corpus';
 import { E2E_SANDBOX_DIR } from './sandbox';
+import { disableTailCapability } from './tail';
 import { readToken } from './token';
 
 /**
@@ -313,6 +314,35 @@ async function fetchDelta(request: APIRequestContext, id: string, after: string)
 
 function watchWebSocket(page: Page): string[] {
   const frames: string[] = [];
+  void page.addInitScript(() => {
+    const scope = window as unknown as { __hermitWsPatched?: boolean; __hermitWsProcessedRevisions?: number[] };
+    if (scope.__hermitWsPatched) return;
+    scope.__hermitWsPatched = true;
+    scope.__hermitWsProcessedRevisions = [];
+    const Native = window.WebSocket;
+    window.WebSocket = class extends Native {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        super(url, protocols);
+        this.addEventListener('message', (event) => {
+          const data = event.data;
+          if (typeof data !== 'string' || !data.includes('"sessions_changed"')) return;
+          let revision: number | null = null;
+          try {
+            const message = JSON.parse(data) as { type?: unknown; revision?: unknown };
+            if (message.type === 'sessions_changed' && typeof message.revision === 'number')
+              revision = message.revision;
+          } catch {
+            /* chunked or non-JSON frame */
+          }
+          if (revision === null) return;
+          const processed = revision;
+          window.setTimeout(() => {
+            scope.__hermitWsProcessedRevisions?.push(processed);
+          }, 0);
+        });
+      }
+    };
+  });
   page.on('websocket', (socket) => {
     socket.on('framereceived', (event) => {
       const payload = event.payload;
@@ -322,34 +352,36 @@ function watchWebSocket(page: Page): string[] {
   return frames;
 }
 
-/**
- * Present the connection as an older server without the `session_tail`
- * capability so this spec keeps covering the HTTP page/delta fallback path.
- * Tail-enabled behavior is covered by the session-tail spec.
- */
-async function disableTailCapability(page: Page): Promise<void> {
-  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
-    const server = ws.connectToServer();
-    ws.onMessage((message) => server.send(message));
-    server.onMessage((message) => {
-      const text = typeof message === 'string' ? message : message.toString('utf8');
-      try {
-        const frame = JSON.parse(text);
-        if (frame?.type === 'hello' && Array.isArray(frame.capabilities)) {
-          frame.capabilities = frame.capabilities.filter((capability: unknown) => capability !== 'session_tail');
-          ws.send(JSON.stringify(frame));
-          return;
-        }
-      } catch {
-        /* forward as-is */
-      }
-      ws.send(message);
-    });
-  });
-}
-
 function sessionsChangedCount(frames: string[], id: string): number {
   return frames.filter((frame) => frame.includes('"sessions_changed"') && frame.includes(id)).length;
+}
+
+function sessionsChangedRevision(frame: string): number | null {
+  if (!frame.includes('"sessions_changed"')) return null;
+  try {
+    const message = JSON.parse(frame) as { type?: unknown; revision?: unknown };
+    if (message.type === 'sessions_changed' && typeof message.revision === 'number') return message.revision;
+  } catch {
+    /* chunked or non-JSON frame */
+  }
+  return null;
+}
+
+function latestSessionsChangedRevision(frames: string[], id: string): number {
+  let latest = 0;
+  for (const frame of frames) {
+    if (!frame.includes(id)) continue;
+    const revision = sessionsChangedRevision(frame);
+    if (revision !== null && revision > latest) latest = revision;
+  }
+  return latest;
+}
+
+async function processedRevisions(page: Page): Promise<number[]> {
+  return page.evaluate(() => {
+    const scope = window as unknown as { __hermitWsProcessedRevisions?: number[] };
+    return scope.__hermitWsProcessedRevisions ?? [];
+  });
 }
 
 async function appendAndWaitBroadcast(page: Page, frames: string[], fixture: Fixture, rows: Row[]): Promise<void> {
@@ -358,10 +390,20 @@ async function appendAndWaitBroadcast(page: Page, frames: string[], fixture: Fix
   await expect
     .poll(() => sessionsChangedCount(frames, fixture.id), { timeout: 20_000, intervals: [100, 200, 300] })
     .toBeGreaterThan(before);
-  // Let the WebSocket handler run its refreshDetail/reloadDetail join before
-  // the test releases any held response.
-  await page.evaluate(() => new Promise<void>((resolve) => requestAnimationFrame(() => resolve())));
-  await page.waitForTimeout(100);
+  const targetRevision = latestSessionsChangedRevision(frames, fixture.id);
+  // Receiving the frame at the test's socket only proves the browser's
+  // network stack got it. Wait for the page's own message task to finish a
+  // `sessions_changed` at least as new, so its refreshDetail/reloadDetail join
+  // has run before a caller releases a held response.
+  await expect
+    .poll(
+      async () => {
+        const revisions = await processedRevisions(page);
+        return revisions.reduce((last, revision) => Math.max(last, revision), 0);
+      },
+      { timeout: 20_000, intervals: [25, 50, 100] },
+    )
+    .toBeGreaterThanOrEqual(targetRevision);
 }
 
 async function openFixture(page: Page, fixture: Fixture): Promise<void> {
@@ -548,6 +590,76 @@ test.describe('detail refresh catch-up', () => {
     expect(deltaRequests).toBe(3);
     expect(errors).toEqual([]);
     await page.screenshot({ path: path.join(artifacts, 'detail-refresh-delta-catchup.png') });
+  });
+
+  test('a broadcast joining a stale delta response still gets a catch-up round', async ({ page, request }) => {
+    await disableTailCapability(page);
+    const fixture = makeFixture('旧响应补跑');
+    await waitIndexed(request, fixture.id);
+    const initial = await fetchDetail(request, fixture.id);
+    const cursor = initial.items[initial.items.length - 1]!.id;
+    const stale0 = await fetchDelta(request, fixture.id, cursor);
+    const frames = watchWebSocket(page);
+    const errors = watchConsole(page);
+    await openFixture(page, fixture);
+    await expect(page.locator('.markdown', { hasText: '首轮旧回复：旧响应补跑' })).toBeVisible();
+
+    const staleGate = gate();
+    let holdStale = false;
+    let staleHeld = false;
+    let requestsAfterStale = 0;
+    let broadcastsDuringCatchup = 0;
+    let broadcastsAtRelease = 0;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${fixture.id}`,
+      async (route) => {
+        const requestUrl = new URL(route.request().url());
+        if (route.request().method() !== 'GET' || !requestUrl.searchParams.has('after')) return route.continue();
+        if (holdStale && !staleHeld) {
+          staleHeld = true;
+          await staleGate.promise;
+          await fulfillJson(route, 200, stale0);
+          return;
+        }
+        if (staleHeld) {
+          requestsAfterStale += 1;
+          broadcastsDuringCatchup = sessionsChangedCount(frames, fixture.id) - broadcastsAtRelease;
+        }
+        await fulfillFresh(route);
+      },
+    );
+
+    // Wave A brings the window to a version newer than the replayed `stale0`.
+    await appendAndWaitBroadcast(page, frames, fixture, [
+      assistantRow(fixture, '最终回复：先到的新内容', `${fixture.id}-msg-a`),
+      titleRow(fixture, '旧响应波次一'),
+    ]);
+    await expect(page.locator('.markdown', { hasText: '最终回复：先到的新内容' })).toBeVisible({ timeout: 20_000 });
+
+    // The next delta request is answered with the older snapshot. Waves B and
+    // C both join that held flight.
+    holdStale = true;
+    await appendAndWaitBroadcast(page, frames, fixture, [
+      userRow(fixture, '追问：旧响应第二波'),
+      assistantRow(fixture, '最终回复：旧响应第二波', `${fixture.id}-msg-old-b`),
+      titleRow(fixture, '旧响应波次二'),
+    ]);
+    await expect.poll(() => staleHeld).toBe(true);
+    await appendAndWaitBroadcast(page, frames, fixture, [
+      userRow(fixture, '追问：旧响应第三波'),
+      assistantRow(fixture, '最终回复：旧响应第三波', `${fixture.id}-msg-old-c`),
+      titleRow(fixture, '旧响应波次三'),
+    ]);
+    broadcastsAtRelease = sessionsChangedCount(frames, fixture.id);
+    staleGate.release();
+
+    // The stale snapshot is discarded, but the joined waves still get a
+    // catch-up round from the same flight, before any later broadcast.
+    await expect.poll(() => requestsAfterStale, { timeout: 5_000, intervals: [25, 50, 100] }).toBeGreaterThan(0);
+    expect(broadcastsDuringCatchup).toBe(0);
+    await expect(page.locator('.markdown', { hasText: '最终回复：旧响应第三波' })).toBeVisible({ timeout: 20_000 });
+    await expect(page.locator('.markdown', { hasText: '最终回复：旧响应第二波' })).toBeVisible();
+    expect(errors).toEqual([]);
   });
 
   test('a reset during catch-up forces a page reload and does not loop delta', async ({ page, request }) => {

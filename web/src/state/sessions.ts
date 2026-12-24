@@ -1279,7 +1279,9 @@ export function useSessionsData(
                 metaBefore?.metaVersion !== undefined &&
                 page.metaVersion !== metaBefore.metaVersion;
               if ((cmp !== null && cmp > 0) || sameVersionConflict) {
-                return { value: metaBefore, rerunAllowed: false };
+                // Keep the newer window, but still run the catch-up round a
+                // join asked for: the response may predate that broadcast.
+                return { value: metaBefore, rerunAllowed: true };
               }
             }
             if (runtime?.active && page.metaVersion && page.contentOrder) {
@@ -1391,7 +1393,9 @@ export function useSessionsData(
             if (delta.contentOrder && knownOrder) {
               const cmp = compareOrder(knownOrder, delta.contentOrder);
               if (cmp !== null && cmp > 0) {
-                return { value: metaBefore, rerunAllowed: false };
+                // Keep the newer window, but still run the catch-up round a
+                // join asked for: the window may predate that broadcast.
+                return { value: metaBefore, rerunAllowed: true };
               }
               if (
                 cmp === 0 &&
@@ -1399,7 +1403,7 @@ export function useSessionsData(
                 metaBefore?.metaVersion &&
                 delta.metaVersion !== metaBefore.metaVersion
               ) {
-                return { value: metaBefore, rerunAllowed: false };
+                return { value: metaBefore, rerunAllowed: true };
               }
             }
             if (delta.metaVersion && delta.contentOrder) {
