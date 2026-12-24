@@ -58,6 +58,7 @@ const {
   clearModelTail,
   ensureModelTail,
   loadModelTail,
+  modelTailVersion,
   readModelStatus,
   readModelStoreDiagnostics,
   readModelTail,
@@ -940,4 +941,113 @@ test('P1-2: startup restores over-budget current projections within the memory b
   } finally {
     await shutdownReadModel();
   }
+});
+
+test('a persisted projection is not served as current after the file changed on disk', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('tail-inmemory', 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-inmemory');
+  const session = getSnapshot().sessions.get('tail-inmemory');
+  assert.ok(session?.tail);
+  const storedMeta = session.tailMetaVersion;
+  fs.appendFileSync(
+    file,
+    `${JSON.stringify({
+      type: 'user',
+      sessionId: 'tail-inmemory',
+      cwd: projectPath,
+      uuid: 'u-late',
+      parentUuid: 'assistant-3',
+      timestamp: '2026-01-02T00:00:00.000Z',
+      message: { role: 'user', content: 'newer question' },
+    })}\n`,
+  );
+  // The file identity moved before the watcher reparsed: the in-memory
+  // projection keeps its old bytes but must no longer answer as current.
+  assert.equal(readModelTail('tail-inmemory'), null);
+  assert.equal(modelTailVersion('tail-inmemory'), null);
+  const first = await fetchSessionTail('tail-inmemory', { acceptMetadataPartial: true });
+  assert.equal(first.kind, 'tail');
+  if (first.kind !== 'tail') return;
+  assert.notEqual(first.frame.metaVersion, storedMeta);
+});
+
+test('a persisted projection that fell behind while stopped is not served first after restart', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('tail-restart', 600);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-restart');
+  const session = getSnapshot().sessions.get('tail-restart');
+  assert.ok(session?.tail);
+  const storedMeta = session.tailMetaVersion;
+  assert.ok(storedMeta);
+  await __flushReadModelPersistForTests();
+  await shutdownReadModel();
+
+  const rows = [
+    {
+      type: 'user',
+      sessionId: 'tail-restart',
+      cwd: projectPath,
+      uuid: 'u-restart',
+      parentUuid: 'assistant-599',
+      timestamp: '2026-01-02T00:00:00.000Z',
+      message: { role: 'user', content: 'question after restart' },
+    },
+    {
+      type: 'assistant',
+      sessionId: 'tail-restart',
+      cwd: projectPath,
+      uuid: 'a-restart',
+      parentUuid: 'u-restart',
+      timestamp: '2026-01-02T00:00:01.000Z',
+      message: {
+        id: 'm-restart',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'BRAND-NEW reply after restart' }],
+      },
+    },
+    { type: 'last-prompt', sessionId: 'tail-restart', lastPrompt: 'x', leafUuid: 'a-restart' },
+  ];
+  fs.appendFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitFor(() => Boolean(getSnapshot().sessions.get('tail-restart')), 10_000);
+  const immediate = readModelTail('tail-restart');
+  assert.ok(
+    immediate === null || immediate.metaVersion !== storedMeta,
+    'the first current tail after boot must not be the stale persisted projection',
+  );
+  const first = await fetchSessionTail('tail-restart', { acceptMetadataPartial: true });
+  assert.equal(first.kind, 'tail');
+  if (first.kind !== 'tail') return;
+  assert.notEqual(first.frame.metaVersion, storedMeta);
+  assert.ok(JSON.stringify(first.frame.tail.items).includes('BRAND-NEW'));
+  // Let the boot finish before the next test shuts the model down; cancelling
+  // mid-load would leave the stale-row deletion queued for a non-ready store.
+  await waitReady();
+});
+
+test('a persisted projection matching the current file is restored after restart', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('tail-restored', 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-restored');
+  const storedMeta = getSnapshot().sessions.get('tail-restored')?.tailMetaVersion;
+  await __flushReadModelPersistForTests();
+  await shutdownReadModel();
+
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitFor(() => Boolean(getSnapshot().sessions.get('tail-restored')), 10_000);
+  const restored = readModelTail('tail-restored');
+  assert.ok(restored);
+  assert.equal(restored?.metaVersion, storedMeta);
 });
