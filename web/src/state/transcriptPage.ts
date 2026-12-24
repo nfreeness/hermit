@@ -185,3 +185,57 @@ export function mergeOlderPage(current: SessionDetail, page: SessionDetail, curs
     prepended: true,
   };
 }
+
+/**
+ * Merge a freshly confirmed tail window into the active transcript.
+ *
+ * A tail update must not throw away already loaded older history (when the
+ * server cursor still anchors it), local notices, or the renderer-owned live
+ * run. Branch resets / truncated history replace the window instead.
+ */
+export function mergeTailWindow(current: SessionDetail | null, incoming: SessionDetail): SessionDetail {
+  if (!current || current.summary.id !== incoming.summary.id) return incoming;
+  const localNotices = current.items.filter(
+    (item) => isLocalRow(item) && !incoming.items.some((next) => next.id === item.id),
+  );
+  const withoutLocal = current.historyTruncated === true ? [] : current.items.filter((item) => !isLocalRow(item));
+  let prefix: Item[] = [];
+  let before = incoming.before ?? null;
+  let hasMoreBefore = incoming.hasMoreBefore === true;
+  if (!incoming.historyTruncated && incoming.before && withoutLocal.some((item) => item.id === incoming.before)) {
+    const at = withoutLocal.findIndex((item) => item.id === incoming.before);
+    prefix = withoutLocal.slice(0, at);
+    hasMoreBefore = current.hasMoreBefore === true;
+    before = current.before ?? prefix[0]?.id ?? null;
+  }
+  const incomingIds = new Set(incoming.items.map((item) => item.id));
+  const items = [...prefix.filter((item) => !incomingIds.has(item.id)), ...incoming.items];
+  if (localNotices.length > 0) {
+    const positions = new Map(items.map((item, index) => [item.id, index]));
+    for (const notice of localNotices) {
+      const oldIndex = current.items.findIndex((item) => item.id === notice.id);
+      let anchor = -1;
+      for (let i = oldIndex - 1; i >= 0; i -= 1) {
+        const previous = current.items[i];
+        const found = previous ? positions.get(previous.id) : undefined;
+        if (found !== undefined) {
+          anchor = found;
+          break;
+        }
+      }
+      const insertAt = anchor + 1 > 0 && anchor + 1 <= items.length ? anchor + 1 : items.length;
+      items.splice(insertAt, 0, notice);
+      positions.clear();
+      for (let index = 0; index < items.length; index += 1) {
+        const item = items[index];
+        if (item) positions.set(item.id, index);
+      }
+    }
+  }
+  return {
+    ...incoming,
+    items,
+    before,
+    ...(hasMoreBefore ? { hasMoreBefore: true } : { hasMoreBefore: false }),
+  };
+}

@@ -15,6 +15,7 @@ import {
   DEFAULT_NOTIFICATIONS,
   SIDEBAR_BLOCK_PINNED,
   SIDEBAR_BLOCK_PROJECTS,
+  SESSION_TAIL_CAPABILITY,
   applyShortcutPatch,
   mergeProjectOrder,
   mergeSectionOrder,
@@ -1663,6 +1664,7 @@ export default function App() {
   /** Bumped when a paired device appeared, left, or changed its name. */
   const [devicesRevision, setDevicesRevision] = useState(0);
   const [sessionsRevision, setSessionsRevision] = useState(0);
+  const [tailHelloVersion, setTailHelloVersion] = useState(0);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const [filePreview, setFilePreview] = useState<FileTarget | null>(null);
   const [fileLinkMenu, setFileLinkMenu] = useState<{
@@ -1766,6 +1768,16 @@ export default function App() {
     enqueueSessionMutation,
     clearMissing,
     setUnauthorized,
+    tailConnection,
+    setTailConnection,
+    applyTailAck,
+    applyTailFrame,
+    applyTailSkip,
+    buildTailWatch,
+    isTailConfirmed,
+    isTailActive,
+    isUnreadVisible,
+    unreadGateVersion,
   } = sessionsData;
   if (__HERMIT_PERF_OBSERVE__) observeRenderSnapshot(sessionsData);
   const clientStores = useClientStores();
@@ -5277,8 +5289,13 @@ export default function App() {
 
   // The server owns the mark; every window and device derives the same set.
   const unreadSessionIds = useMemo(
-    () => new Set(sessionsRef.current.filter((session) => session.unreadAt).map((session) => session.id)),
-    [structureVersion],
+    () =>
+      new Set(
+        sessionsRef.current
+          .filter((session) => session.unreadAt && isUnreadVisible(session))
+          .map((session) => session.id),
+      ),
+    [structureVersion, isUnreadVisible, tailConnection, unreadGateVersion],
   );
 
   // Attention = conversations waiting for an answer + conversations that
@@ -5693,6 +5710,7 @@ export default function App() {
   const resyncAssemblies = useRef(new Map<string, { state: RunResyncAssembly; timer: number | null }>());
   const resyncByRun = useRef(new Map<string, string>());
   const serverSupportsResync = useRef(false);
+  const serverSupportsTailRef = useRef(false);
   const resyncQueueRef = useRef<RunResyncQueue | null>(null);
 
   const clearResync = useCallback((resyncId: string): string | undefined => {
@@ -5775,6 +5793,18 @@ export default function App() {
         return;
       }
       flushBlockDeltas();
+      if (message.type === 'session_tail_ack') {
+        applyTailAck(message);
+        return;
+      }
+      if (message.type === 'session_tail') {
+        applyTailFrame(message);
+        return;
+      }
+      if (message.type === 'session_tail_skip') {
+        applyTailSkip(message);
+        return;
+      }
       if (isRunResyncServerFrame(message)) {
         const entry = resyncAssemblies.current.get(message.resyncId);
         if (!entry) return;
@@ -5821,6 +5851,15 @@ export default function App() {
         for (const id of [...resyncAssemblies.current.keys()]) clearResync(id);
         resyncByRun.current.clear();
         serverSupportsResync.current = Array.isArray(message.capabilities) && message.capabilities.includes('resync');
+        const tailEpoch =
+          typeof message.orderEpoch === 'string' && message.orderEpoch.length > 0 ? message.orderEpoch : null;
+        const tailSupported =
+          tailEpoch !== null &&
+          Array.isArray(message.capabilities) &&
+          message.capabilities.includes(SESSION_TAIL_CAPABILITY);
+        serverSupportsTailRef.current = tailSupported;
+        setTailConnection({ epoch: tailEpoch, supported: tailSupported, online: true });
+        setTailHelloVersion((value) => value + 1);
         syncServerClock(message.serverTime, message.timeZone);
         dispatch({ type: 'hello', message });
         observeServerHello(message.revision);
@@ -5964,7 +6003,11 @@ export default function App() {
         // Empty ids mean the server saw an external write it cannot attribute
         // to one session (a terminal CLI): refresh whatever is open. Otherwise
         // only the listed sessions changed, and only the open one is displayed.
-        if (active && (message.ids.length === 0 || message.ids.includes(active))) {
+        if (
+          active &&
+          (message.ids.length === 0 || message.ids.includes(active)) &&
+          !(isTailActive() && isTailConfirmed(active))
+        ) {
           void refreshDetail(active);
         }
         return;
@@ -6318,6 +6361,51 @@ export default function App() {
   const socket = useSocket(handleServerMessage, () => setUnauthorized(true));
   sendRef.current = socket.send;
 
+  // Tail capability is tied to one connection's hello epoch. A dropped socket
+  // clears confirmations and returns the open view to the legacy cache path.
+  useEffect(() => {
+    if (socket.connected) return;
+    serverSupportsTailRef.current = false;
+    setTailConnection({ supported: false, online: false });
+  }, [socket.connected, setTailConnection]);
+
+  const tailWatchMembership = `${activeSessionId ?? ''}|${sessions
+    .map(
+      (session) =>
+        `${session.id}:${session.archivedAt ? 1 : 0}:${session.messageCount}:${session.unreadAt ?? ''}:${session.unreadContentOrder ? `${session.unreadContentOrder.epoch}/${session.unreadContentOrder.ms}/${session.unreadContentOrder.seq}` : ''}:${session.pinnedAt ?? ''}:${session.updatedAt}`,
+    )
+    .join(',')}`;
+  useEffect(() => {
+    if (!socket.connected) return;
+    const sendWatch = () => {
+      if (!serverSupportsTailRef.current) return;
+      const watch = buildTailWatch(activeSessionRef.current);
+      if (watch.ids.length === 0) return;
+      socket.send({
+        type: 'session_watch',
+        ids: watch.ids,
+        ...(watch.known.length > 0 ? { known: watch.known } : {}),
+        acceptMetadataPartial: true,
+      });
+    };
+    const timer = window.setTimeout(sendWatch, 50);
+    const onResume = () => {
+      if (document.visibilityState === 'hidden') return;
+      sendWatch();
+    };
+    document.addEventListener('visibilitychange', onResume);
+    window.addEventListener('focus', onResume);
+    window.addEventListener('online', onResume);
+    window.addEventListener('hermit:resume', onResume);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', onResume);
+      window.removeEventListener('focus', onResume);
+      window.removeEventListener('online', onResume);
+      window.removeEventListener('hermit:resume', onResume);
+    };
+  }, [socket.connected, socket.send, tailWatchMembership, tailHelloVersion, buildTailWatch]);
+
   // `/api/backends` may fail while the server is still starting, and the first
   // request is the only one that ever runs otherwise. The socket coming back
   // is the cheapest signal that the server is now reachable; ask once more and
@@ -6405,7 +6493,7 @@ export default function App() {
         visible,
         sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
         viewingOnly: true,
-        capabilities: ['resync'],
+        capabilities: ['resync', 'frame_chunks', 'session_tail'],
       });
     };
     const onPageHide = () => {
@@ -6414,7 +6502,7 @@ export default function App() {
         visible: false,
         sessionId: null,
         viewingOnly: true,
-        capabilities: ['resync'],
+        capabilities: ['resync', 'frame_chunks', 'session_tail'],
       });
     };
     let blurTimer: number | undefined;

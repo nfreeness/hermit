@@ -1,4 +1,14 @@
-import type { Branch, Item, ProjectInfo, SessionDetail, SessionSummary, TurnInfo } from '@hermit/protocol';
+import type {
+  BackgroundTaskInfo,
+  Branch,
+  ContentOrder,
+  Item,
+  ProjectInfo,
+  SessionDetail,
+  SessionSummary,
+  TurnInfo,
+} from '@hermit/protocol';
+import { compareOrder } from '@hermit/protocol';
 import { weighValue } from '@hermit/protocol/weigh';
 
 /**
@@ -24,8 +34,15 @@ import { weighValue } from '@hermit/protocol/weigh';
 // 6: rows cached before the parser kept the parallel tool calls that lost the
 // branch chain are missing an async agent (and its capsule); drop them once so
 // every transcript is rebuilt by the current parser.
-const SCHEMA = 6;
-const DB_VERSION = 6;
+// 7: versioned tail segments live beside the legacy history transcript cache.
+// Schema 6 records stay readable as `legacy` history and are never treated as
+// an online current tail.
+const SCHEMA = 7;
+const LEGACY_SCHEMA = 6;
+const DB_VERSION = 7;
+export const TAIL_SEGMENT_MAX_SESSIONS = 80;
+export const TAIL_SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
+const TAIL_SEGMENT_SINGLE_BYTES = 768 * 1024;
 // The list cache changed from "live state stripped but full-body ETag kept"
 // (which made a 304 paint without spinners) to "live state kept while the
 // snapshot is fresh, then stripped together with the ETag". A dedicated
@@ -37,6 +54,9 @@ const STORE_TRANSCRIPTS = 'transcripts';
 const STORE_CHUNKS = 'transcript-chunks';
 const STORE_LISTS = 'lists';
 const STORE_INDEX = 'transcript-index';
+const STORE_TAILS = 'tail-segments';
+const STORE_TAIL_INDEX = 'tail-index';
+const STORE_TAIL_STATE = 'tail-state';
 
 export const MAX_TRANSCRIPTS = 10;
 const MAX_TOTAL_BYTES = 80 * 1024 * 1024;
@@ -58,6 +78,48 @@ export interface CachedTranscript {
   savedAt: number;
   /** True when `detail.items` is only the newest chunk. */
   partial: boolean;
+  /** A schema-6 record kept only as offline/history fallback, never current. */
+  legacy?: boolean;
+}
+
+/** One versioned newest-page segment, persisted separately from history. */
+export interface CachedTailRecord {
+  sessionId: string;
+  schema: number;
+  currentEpoch: string;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  metadataComplete: boolean;
+  metadataPartial?: boolean;
+  metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+  updatedItemsComplete: boolean;
+  summary: SessionSummary;
+  items: Item[];
+  turns?: TurnInfo[];
+  branches?: Branch[];
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  hasMoreBefore?: boolean;
+  before?: string | null;
+  historyTruncated?: boolean;
+  updatedItems?: Item[];
+  savedAt: number;
+  bytes: number;
+  usedAt: number;
+}
+
+export type TailSegmentInput = Omit<CachedTailRecord, 'schema' | 'savedAt' | 'bytes' | 'usedAt'>;
+
+export interface TailSegmentWriteResult {
+  accepted: boolean;
+  reason?: 'epoch' | 'order' | 'partial' | 'oversized' | 'error';
+  evicted?: string[];
+}
+
+interface StoredTailIndexRow {
+  id: string;
+  bytes: number;
+  usedAt: number;
 }
 
 interface StoredMeta {
@@ -112,7 +174,7 @@ function openDatabase(name: string): Promise<IDBDatabase | null> {
         return;
       }
       const request = indexedDB.open(name, DB_VERSION);
-      request.onupgradeneeded = () => {
+      request.onupgradeneeded = (event) => {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE_TRANSCRIPTS)) {
           db.createObjectStore(STORE_TRANSCRIPTS, { keyPath: 'id' });
@@ -126,10 +188,20 @@ function openDatabase(name: string): Promise<IDBDatabase | null> {
         if (!db.objectStoreNames.contains(STORE_INDEX)) {
           db.createObjectStore(STORE_INDEX, { keyPath: 'id' });
         }
-        // Older versions stored a different shape (JSON strings, then one
-        // object per transcript). Nothing here can read them, so drop them
-        // instead of carrying dead weight for a month.
-        if (request.transaction) {
+        if (!db.objectStoreNames.contains(STORE_TAILS)) {
+          db.createObjectStore(STORE_TAILS, { keyPath: 'sessionId' });
+        }
+        if (!db.objectStoreNames.contains(STORE_TAIL_INDEX)) {
+          db.createObjectStore(STORE_TAIL_INDEX, { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains(STORE_TAIL_STATE)) {
+          db.createObjectStore(STORE_TAIL_STATE, { keyPath: 'key' });
+        }
+        // Only pre-6 shapes (JSON strings, then one object per transcript)
+        // are unreadable. A 6 -> 7 upgrade preserves history records and keeps
+        // them readable as legacy entries.
+        const oldVersion = event.oldVersion ?? (event as unknown as { oldVersion?: number }).oldVersion ?? 0;
+        if (oldVersion > 0 && oldVersion < LEGACY_SCHEMA && request.transaction) {
           for (const store of [STORE_TRANSCRIPTS, STORE_CHUNKS, STORE_LISTS, STORE_INDEX]) {
             if (db.objectStoreNames.contains(store)) {
               request.transaction.objectStore(store).clear();
@@ -290,6 +362,7 @@ function weightOf(detail: SessionDetail): number {
 }
 
 function assemble(meta: StoredMeta, items: Item[], partial: boolean): CachedTranscript {
+  const legacy = meta.schema < SCHEMA;
   return {
     detail: {
       summary: stripLiveState(meta.summary),
@@ -312,6 +385,7 @@ function assemble(meta: StoredMeta, items: Item[], partial: boolean): CachedTran
     etag: typeof meta.etag === 'string' ? meta.etag : null,
     savedAt: meta.savedAt,
     partial,
+    ...(legacy ? { legacy: true } : {}),
   };
 }
 
@@ -323,7 +397,7 @@ function assemble(meta: StoredMeta, items: Item[], partial: boolean): CachedTran
 async function readMeta(db: IDBDatabase, id: string, transaction?: IDBTransaction): Promise<StoredMeta | null> {
   const tx = transaction ?? db.transaction(STORE_TRANSCRIPTS, 'readonly');
   const meta = (await readRequest(tx.objectStore(STORE_TRANSCRIPTS).get(id))) as StoredMeta | undefined;
-  if (!meta || meta.schema !== SCHEMA) return null;
+  if (!meta || (meta.schema !== SCHEMA && meta.schema !== LEGACY_SCHEMA)) return null;
   if (!meta.summary || meta.summary.id !== id || !Array.isArray(meta.turns)) return null;
   if (Date.now() - meta.savedAt > MAX_AGE_MS) {
     // A caller holding its own transaction cannot open another one yet.
@@ -489,6 +563,242 @@ export async function writeTranscript(
   } catch {
     // Quota or a blocked store: the network path still works.
     return false;
+  }
+}
+
+function tailBytes(record: TailSegmentInput): number {
+  return weighValue(record);
+}
+
+function normalizeTailInput(input: TailSegmentInput): TailSegmentInput {
+  return {
+    sessionId: input.sessionId,
+    currentEpoch: input.currentEpoch,
+    metaVersion: input.metaVersion,
+    contentOrder: input.contentOrder,
+    metadataComplete: input.metadataComplete,
+    ...(input.metadataPartial ? { metadataPartial: true } : {}),
+    ...(input.metadataOmitted ? { metadataOmitted: input.metadataOmitted } : {}),
+    updatedItemsComplete: input.updatedItemsComplete,
+    summary: input.summary,
+    items: input.items,
+    ...(input.turns ? { turns: input.turns } : {}),
+    ...(input.branches ? { branches: input.branches } : {}),
+    ...(input.tasks ? { tasks: input.tasks } : {}),
+    ...(input.tasksStale ? { tasksStale: true } : {}),
+    ...(input.hasMoreBefore ? { hasMoreBefore: true } : {}),
+    ...(input.before !== undefined ? { before: input.before } : {}),
+    ...(input.historyTruncated ? { historyTruncated: true } : {}),
+    ...(input.updatedItems ? { updatedItems: input.updatedItems } : {}),
+  };
+}
+
+/**
+ * Persist the newest tail segment with cross-tab CAS:
+ * - old-epoch records are superseded only by a write in the current epoch;
+ * - same version allows only partial -> complete upgrades (or duplicates);
+ * - a different version needs a strictly greater content order.
+ * Tail and history budgets are evicted independently.
+ */
+interface StoredTailState {
+  key: 'currentEpoch';
+  epoch: string;
+}
+
+/**
+ * Record the connection's authoritative order epoch before any tail write in
+ * that epoch. A stale tab still on an older epoch is then rejected inside its
+ * IndexedDB transaction instead of overwriting newer-epoch content.
+ */
+export async function setTailCurrentEpoch(name: string, epoch: string): Promise<boolean> {
+  try {
+    if (!epoch) return false;
+    const db = await openDatabase(name);
+    if (!db) return false;
+    const transaction = db.transaction(STORE_TAIL_STATE, 'readwrite');
+    const store = transaction.objectStore(STORE_TAIL_STATE);
+    const previous = (await readRequest(store.get('currentEpoch'))) as StoredTailState | undefined;
+    if (previous?.epoch === epoch) {
+      await transactionDone(transaction);
+      return true;
+    }
+    store.put({ key: 'currentEpoch', epoch } satisfies StoredTailState);
+    await transactionDone(transaction);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function readTailCurrentEpoch(name: string): Promise<string | null> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return null;
+    const row = (await readRequest(
+      db.transaction(STORE_TAIL_STATE, 'readonly').objectStore(STORE_TAIL_STATE).get('currentEpoch'),
+    )) as StoredTailState | undefined;
+    return row?.epoch ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export async function writeTailSegment(
+  name: string,
+  input: TailSegmentInput,
+  expectedEpoch?: string,
+): Promise<TailSegmentWriteResult> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return { accepted: false, reason: 'error' };
+    const epoch = expectedEpoch ?? input.currentEpoch;
+    if (!epoch || input.contentOrder.epoch !== epoch || input.currentEpoch !== epoch) {
+      return { accepted: false, reason: 'epoch' };
+    }
+    const bytes = tailBytes(input);
+    if (bytes > TAIL_SEGMENT_SINGLE_BYTES) return { accepted: false, reason: 'oversized' };
+    const transaction = db.transaction([STORE_TAILS, STORE_TAIL_INDEX, STORE_TAIL_STATE], 'readwrite');
+    const store = transaction.objectStore(STORE_TAILS);
+    const indexStore = transaction.objectStore(STORE_TAIL_INDEX);
+    const stateStore = transaction.objectStore(STORE_TAIL_STATE);
+    const state = (await readRequest(stateStore.get('currentEpoch'))) as StoredTailState | undefined;
+    if (state?.epoch && state.epoch !== epoch) return { accepted: false, reason: 'epoch' };
+    if (!state?.epoch) stateStore.put({ key: 'currentEpoch', epoch } satisfies StoredTailState);
+    const existing = (await readRequest(store.get(input.sessionId))) as CachedTailRecord | undefined;
+    const now = Date.now();
+    let next: CachedTailRecord;
+    if (existing && existing.schema === SCHEMA) {
+      if (existing.currentEpoch === epoch) {
+        if (existing.metaVersion === input.metaVersion) {
+          if (existing.metadataComplete && !input.metadataComplete) {
+            return { accepted: false, reason: 'partial' };
+          }
+          const cmp = compareOrder(existing.contentOrder, input.contentOrder);
+          if (cmp === null || cmp > 0) return { accepted: false, reason: 'order' };
+          if (existing.metadataComplete && input.metadataComplete) {
+            // Duplicate complete content: keep the existing payload/order and
+            // only refresh locality.
+            next = {
+              ...existing,
+              contentOrder: input.contentOrder,
+              usedAt: now,
+              savedAt: existing.savedAt,
+              metadataComplete: true,
+            };
+          } else if (existing.metadataComplete && !input.metadataComplete) {
+            return { accepted: false, reason: 'partial' };
+          } else {
+            next = {
+              ...normalizeTailInput(input),
+              schema: SCHEMA,
+              currentEpoch: epoch,
+              metadataComplete: input.metadataComplete,
+              savedAt: now,
+              bytes,
+              usedAt: now,
+            };
+          }
+        } else {
+          const cmp = compareOrder(existing.contentOrder, input.contentOrder);
+          if (cmp === null || cmp >= 0) return { accepted: false, reason: 'order' };
+          next = {
+            ...normalizeTailInput(input),
+            schema: SCHEMA,
+            currentEpoch: epoch,
+            metadataComplete: input.metadataComplete,
+            savedAt: now,
+            bytes,
+            usedAt: now,
+          };
+        }
+      } else {
+        // The transaction's current epoch is this write's epoch, so a row
+        // stamped with any other epoch is stale and is replaced.
+        next = {
+          ...normalizeTailInput(input),
+          schema: SCHEMA,
+          currentEpoch: epoch,
+          metadataComplete: input.metadataComplete,
+          savedAt: now,
+          bytes,
+          usedAt: now,
+        };
+      }
+    } else {
+      next = {
+        ...normalizeTailInput(input),
+        schema: SCHEMA,
+        currentEpoch: epoch,
+        metadataComplete: input.metadataComplete,
+        savedAt: now,
+        bytes,
+        usedAt: now,
+      };
+    }
+    store.put(next);
+    indexStore.put({ id: input.sessionId, bytes: next.bytes, usedAt: next.usedAt } satisfies StoredTailIndexRow);
+    // Tail-only eviction: oldest usedAt beyond 80 sessions or 16 MiB.
+    const rows = (await readRequest(indexStore.getAll())) as StoredTailIndexRow[];
+    rows.sort((a, b) => a.usedAt - b.usedAt);
+    let total = 0;
+    const remove: string[] = [];
+    const newestFirst = [...rows].reverse();
+    newestFirst.forEach((row, position) => {
+      total += row.bytes;
+      if (position >= TAIL_SEGMENT_MAX_SESSIONS || total > TAIL_SEGMENT_MAX_BYTES) {
+        if (row.id !== input.sessionId) remove.push(row.id);
+      }
+    });
+    for (const id of remove) {
+      store.delete(id);
+      indexStore.delete(id);
+    }
+    await transactionDone(transaction);
+    return { accepted: true, ...(remove.length > 0 ? { evicted: remove } : {}) };
+  } catch {
+    return { accepted: false, reason: 'error' };
+  }
+}
+
+export async function readTailSegment(name: string, id: string): Promise<CachedTailRecord | null> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return null;
+    const record = (await readRequest(db.transaction(STORE_TAILS, 'readonly').objectStore(STORE_TAILS).get(id))) as
+      | CachedTailRecord
+      | undefined;
+    if (!record || record.schema !== SCHEMA || !record.summary || record.summary.id !== id) return null;
+    if (!Array.isArray(record.items)) return null;
+    if (Date.now() - record.savedAt > MAX_AGE_MS) return null;
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteTailSegment(name: string, id: string): Promise<void> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return;
+    const transaction = db.transaction([STORE_TAILS, STORE_TAIL_INDEX], 'readwrite');
+    transaction.objectStore(STORE_TAILS).delete(id);
+    transaction.objectStore(STORE_TAIL_INDEX).delete(id);
+    await transactionDone(transaction);
+  } catch {
+    // best effort
+  }
+}
+
+/** Test/debug view of tail records in one database. */
+export async function readTailIndex(name: string): Promise<StoredTailIndexRow[]> {
+  try {
+    const db = await openDatabase(name);
+    if (!db) return [];
+    return (await readRequest(
+      db.transaction(STORE_TAIL_INDEX, 'readonly').objectStore(STORE_TAIL_INDEX).getAll(),
+    )) as StoredTailIndexRow[];
+  } catch {
+    return [];
   }
 }
 

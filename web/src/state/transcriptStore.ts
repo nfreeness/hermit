@@ -1,4 +1,12 @@
-import type { BackgroundTaskInfo, Branch, Item, SessionDetail, SessionSummary, TurnInfo } from '@hermit/protocol';
+import type {
+  BackgroundTaskInfo,
+  Branch,
+  ContentOrder,
+  Item,
+  SessionDetail,
+  SessionSummary,
+  TurnInfo,
+} from '@hermit/protocol';
 import {
   EntityTable,
   SelectorCache,
@@ -31,6 +39,12 @@ export interface TranscriptDeltaInput {
   branches?: Branch[];
   /** Tail-window cap applied after the delta (same rules as `trimTailWindow`). */
   trim?: { maxRows: number; pinned?: ReadonlySet<string> | null } | null;
+  /** Versioned response fields carried on a delta. */
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+  stateOrder?: SessionDetail['stateOrder'];
+  metadataComplete?: boolean;
+  updatedItemsComplete?: boolean;
 }
 
 export interface TranscriptDeltaResult {
@@ -266,6 +280,11 @@ export class TranscriptStore {
         ...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
         ...(input.tasksStale !== undefined ? { tasksStale: input.tasksStale } : {}),
         ...(input.branches !== undefined ? { branches: input.branches } : {}),
+        ...(input.metaVersion !== undefined ? { metaVersion: input.metaVersion } : {}),
+        ...(input.contentOrder !== undefined ? { contentOrder: input.contentOrder } : {}),
+        ...(input.stateOrder !== undefined ? { stateOrder: input.stateOrder } : {}),
+        ...(input.metadataComplete !== undefined ? { metadataComplete: input.metadataComplete } : {}),
+        ...(input.updatedItemsComplete !== undefined ? { updatedItemsComplete: input.updatedItemsComplete } : {}),
       };
       metaChanged = !sameValue(previousMeta, nextMeta);
 

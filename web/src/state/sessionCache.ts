@@ -3,14 +3,21 @@ import { getToken, onTokenChange } from '../api';
 import {
   MAX_TRANSCRIPT_BYTES,
   clearScope,
+  deleteTailSegment,
   deleteTranscript,
   readList,
+  readTailSegment,
+  setTailCurrentEpoch,
   readTranscript,
   readTranscriptTail,
   writeList,
+  writeTailSegment,
   writeTranscript,
   type CachedList,
+  type CachedTailRecord,
   type CachedTranscript,
+  type TailSegmentInput,
+  type TailSegmentWriteResult,
 } from './sessionCacheCore';
 import type { CacheRequest, CacheResponse } from './sessionCacheWorker';
 
@@ -44,6 +51,10 @@ let listCached = false;
 let lastWriteAt = 0;
 const pendingWrites = new Map<string, { detail: SessionDetail | (() => SessionDetail | null); etag: string | null }>();
 let flushTimer: ReturnType<typeof setTimeout> | null = null;
+/** Coalesced tail segment writes (~200ms micro-batch); one newest per session. */
+const TAIL_WRITE_INTERVAL_MS = 200;
+const pendingTailWrites = new Map<string, { input: TailSegmentInput; expectedEpoch?: string }>();
+let tailFlushTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingList: CachedList | (() => CachedList | null) | null = null;
 let listTimer: ReturnType<typeof setTimeout> | null = null;
 let lastListWriteAt = 0;
@@ -152,6 +163,19 @@ async function onMainThread<T>(request: CacheRequest): Promise<T | null> {
       return (await writeTranscript(request.name, request.key, request.detail, request.etag)) as T | null;
     case 'deleteTranscript':
       await deleteTranscript(request.name, request.key);
+      return null;
+    case 'readTailSegment':
+      return (await readTailSegment(request.name, request.key)) as T | null;
+    case 'writeTailSegment':
+      return (await writeTailSegment(
+        request.name,
+        { ...request.input, sessionId: request.key },
+        request.expectedEpoch,
+      )) as T | null;
+    case 'setTailCurrentEpoch':
+      return (await setTailCurrentEpoch(request.name, request.epoch)) as T | null;
+    case 'deleteTailSegment':
+      await deleteTailSegment(request.name, request.key);
       return null;
     case 'clearScope':
       await clearScope(request.prefix);
@@ -325,19 +349,73 @@ if (typeof window !== 'undefined') {
   window.addEventListener('pagehide', () => {
     void flushScheduledTranscripts();
     void flushScheduledList();
+    void flushScheduledTailWrites();
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       void flushScheduledTranscripts();
       void flushScheduledList();
+      void flushScheduledTailWrites();
     }
   });
+}
+
+/** Update the persisted current order epoch for cross-tab write CAS. */
+export async function setCachedTailEpoch(epoch: string | null): Promise<void> {
+  if (!epoch) return;
+  try {
+    await dispatch<boolean>({ op: 'setTailCurrentEpoch', name: databaseName(), epoch });
+  } catch {
+    // Quota/unavailable IDB: the in-memory runtime still enforces epochs.
+  }
+}
+
+export async function readCachedTailSegment(id: string): Promise<CachedTailRecord | null> {
+  return dispatch<CachedTailRecord>({ op: 'readTailSegment', name: databaseName(), key: id });
+}
+
+/**
+ * Coalesce tail segment writes per session; the last version input for an id
+ * wins inside the ~200ms window. The store itself enforces epoch/order CAS.
+ */
+export function scheduleCachedTailSegment(id: string, input: TailSegmentInput, expectedEpoch?: string): void {
+  pendingTailWrites.set(id, { input, ...(expectedEpoch ? { expectedEpoch } : {}) });
+  if (tailFlushTimer !== null) return;
+  tailFlushTimer = setTimeout(() => {
+    tailFlushTimer = null;
+    void flushScheduledTailWrites();
+  }, TAIL_WRITE_INTERVAL_MS);
+}
+
+async function flushScheduledTailWrites(): Promise<void> {
+  if (tailFlushTimer !== null) {
+    clearTimeout(tailFlushTimer);
+    tailFlushTimer = null;
+  }
+  if (pendingTailWrites.size === 0) return;
+  const batch = [...pendingTailWrites];
+  pendingTailWrites.clear();
+  for (const [id, value] of batch) {
+    await dispatch<TailSegmentWriteResult>({
+      op: 'writeTailSegment',
+      name: databaseName(),
+      key: id,
+      input: value.input,
+      ...(value.expectedEpoch ? { expectedEpoch: value.expectedEpoch } : {}),
+    });
+  }
+}
+
+export async function deleteCachedTailSegment(id: string): Promise<void> {
+  pendingTailWrites.delete(id);
+  await dispatch({ op: 'deleteTailSegment', name: databaseName(), key: id });
 }
 
 export async function deleteCachedTranscript(id: string): Promise<void> {
   cachedTranscripts.delete(id);
   pendingWrites.delete(id);
   oversized.delete(id);
+  void deleteCachedTailSegment(id);
   await dispatch({ op: 'deleteTranscript', name: databaseName(), key: id });
 }
 
@@ -345,11 +423,16 @@ export async function deleteCachedTranscript(id: string): Promise<void> {
 async function clearSessionCache(): Promise<void> {
   cachedTranscripts.clear();
   pendingWrites.clear();
+  pendingTailWrites.clear();
   oversized.clear();
   listCached = false;
   if (flushTimer !== null) {
     clearTimeout(flushTimer);
     flushTimer = null;
+  }
+  if (tailFlushTimer !== null) {
+    clearTimeout(tailFlushTimer);
+    tailFlushTimer = null;
   }
   cacheEpoch += 1;
   cancelScheduledList();

@@ -1,0 +1,585 @@
+import type {
+  Branch,
+  ContentOrder,
+  Order,
+  SessionDetail,
+  SessionSummary,
+  SessionTailAckEntry,
+  SessionTailData,
+  SessionTailSkipReason,
+  TurnInfo,
+} from '@hermit/protocol';
+import { compareOrder, orderEquals } from '@hermit/protocol';
+import { weighValue } from '@hermit/protocol/weigh';
+import type { CachedTailRecord, TailSegmentInput } from './sessionCacheCore';
+
+export const TAIL_GATE_TIMEOUT_MS = 2000;
+export const TAIL_WATCH_MAX_IDS = 60;
+
+/**
+ * Session-tail runtime state shared by the WebSocket handler and the transcript
+ * view:
+ * - versioned tail records plus their current-epoch confirmations;
+ * - skip/release orders used to unblock the unread gate;
+ * - per-session gate timeout bookkeeping for the fallback HTTP path.
+ *
+ * Pure enough to unit-test without React or a socket. The network/cache side
+ * effects live in `sessions.ts` / `App.tsx`.
+ */
+
+export interface TailFrameMessage {
+  sessionId: string;
+  epoch: string;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  stateOrder?: Order;
+  metadataComplete: boolean;
+  metadataPartial?: boolean;
+  metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+  updatedItemsComplete: boolean;
+  tail: SessionTailData;
+}
+
+export interface TailAckMessage {
+  epoch: string;
+  entries: SessionTailAckEntry[];
+}
+
+export interface TailSkipMessage {
+  sessionId: string;
+  epoch: string;
+  reason: SessionTailSkipReason;
+  releaseOrder: Order;
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+}
+
+export interface TailConfirmResult {
+  /** Sessions whose confirmation state became current. */
+  confirmed: string[];
+  /** Sessions that received an explicit skip/release for the current epoch. */
+  skipped: string[];
+}
+
+export interface TailFrameResult {
+  accepted: boolean;
+  reason?: 'epoch' | 'partial' | 'order';
+  record?: CachedTailRecord;
+  completeUpgrade?: boolean;
+}
+
+export interface TailSnapshotSummary {
+  id: string;
+  unreadAt?: string;
+  unreadContentOrder?: ContentOrder;
+  unreadEpoch?: string;
+}
+
+function orderKey(order: ContentOrder | Order): string {
+  return `${order.epoch}:${order.ms}:${order.seq}`;
+}
+
+function isSameOrAfter(actual: Order | undefined, target: Order): boolean {
+  if (!actual) return false;
+  const cmp = compareOrder(actual, target);
+  return cmp !== null && cmp >= 0;
+}
+
+/** Parsed summary fields stay from the versioned tail; live/app-state fields keep the row. */
+const DYNAMIC_SUMMARY_KEYS = [
+  'running',
+  'held',
+  'runningSource',
+  'heldBy',
+  'backgroundOwned',
+  'activity',
+  'turnEnded',
+  'waitingEpisode',
+  'waitingAcked',
+  'control',
+  'permissionMode',
+  'planBaseMode',
+  'bypassAvailable',
+  'preferredModel',
+  'effort',
+  'preferredEffort',
+  'systemPrompt',
+  'context',
+  'goal',
+  'unreadAt',
+  'unreadContentOrder',
+  'unreadEpoch',
+  'pinnedAt',
+  'archivedAt',
+] as const;
+
+export function mergeTailSummary(
+  tailSummary: SessionSummary | undefined,
+  current: SessionSummary | undefined,
+): SessionSummary | undefined {
+  if (!tailSummary) return current;
+  if (!current || current.id !== tailSummary.id) return tailSummary;
+  const merged = { ...tailSummary } as SessionSummary;
+  // Dynamic/app-state fields are owned by the list/runtime overlay: stale
+  // transcript-derived values must not leak back into the row.
+  for (const key of DYNAMIC_SUMMARY_KEYS) {
+    delete (merged as unknown as Record<string, unknown>)[key];
+    const value = current[key];
+    if (value !== undefined) {
+      (merged as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
+  return merged;
+}
+
+export function tailRecordBytes(input: TailSegmentInput): number {
+  return weighValue(input);
+}
+
+export function recordToInput(record: CachedTailRecord): TailSegmentInput {
+  const { schema: _schema, savedAt: _savedAt, bytes: _bytes, usedAt: _usedAt, ...input } = record;
+  return input;
+}
+
+export function tailRecordToDetail(record: CachedTailRecord): SessionDetail {
+  return {
+    summary: record.summary,
+    items: record.items,
+    ...(record.turns ? { turns: record.turns } : {}),
+    ...(record.branches ? { branches: record.branches } : {}),
+    ...(record.tasks ? { tasks: record.tasks } : {}),
+    ...(record.tasksStale ? { tasksStale: true } : {}),
+    ...(record.hasMoreBefore ? { hasMoreBefore: true } : {}),
+    before: record.before ?? null,
+    ...(record.historyTruncated ? { historyTruncated: true } : {}),
+    metaVersion: record.metaVersion,
+    contentOrder: record.contentOrder,
+    metadataComplete: record.metadataComplete,
+    ...(record.metadataPartial ? { metadataPartial: true } : {}),
+    ...(record.metadataOmitted ? { metadataOmitted: record.metadataOmitted } : {}),
+    ...(record.updatedItems ? { updatedItems: record.updatedItems } : {}),
+    updatedItemsComplete: record.updatedItemsComplete,
+  };
+}
+
+export class SessionTailRuntime {
+  /** Server clock epoch advertised by the current connection's hello. */
+  epoch: string | null = null;
+  /** The server advertised the session_tail capability on this connection. */
+  supported = false;
+  /** The chat socket is currently open. */
+  online = false;
+  private readonly records = new Map<string, CachedTailRecord>();
+  private readonly confirmations = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
+  private readonly releases = new Map<string, Order>();
+  private readonly gateSeen = new Map<string, { key: string; since: number }>();
+  private fallbackAttempts = new Set<string>();
+  /** Highest content version observed from any current-epoch response/HTTP body. */
+  private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
+
+  setConnection(next: { epoch?: string | null; supported: boolean; online: boolean }): {
+    changed: boolean;
+    epochChanged: boolean;
+  } {
+    const epochChanged = next.epoch !== undefined && next.epoch !== this.epoch;
+    const changed = epochChanged || next.supported !== this.supported || next.online !== this.online;
+    if (!next.online) {
+      // Confirmations/releases are per connection: after a drop the client
+      // must get a fresh ack/frame/skip before gating or painting a tail again.
+      this.confirmations.clear();
+      this.releases.clear();
+      this.fallbackAttempts.clear();
+    }
+    if (epochChanged) {
+      this.epoch = next.epoch ?? null;
+      // Old-epoch confirmations and skip releases cannot validate the new epoch.
+      this.confirmations.clear();
+      this.releases.clear();
+      this.fallbackAttempts.clear();
+      this.gateSeen.clear();
+      this.versionFloors.clear();
+    } else if (next.epoch === null && this.epoch !== null) {
+      this.epoch = null;
+    }
+    this.supported = next.supported;
+    this.online = next.online;
+    return { changed, epochChanged };
+  }
+
+  get active(): boolean {
+    return this.supported && this.online && this.epoch !== null;
+  }
+
+  reset(): void {
+    this.records.clear();
+    this.confirmations.clear();
+    this.releases.clear();
+    this.gateSeen.clear();
+    this.fallbackAttempts.clear();
+    this.versionFloors.clear();
+    this.epoch = null;
+    this.supported = false;
+    this.online = false;
+  }
+
+  /** Load a persisted record for offline/history paint; runtimes keep the newest. */
+  loadRecord(record: CachedTailRecord): void {
+    const existing = this.records.get(record.sessionId);
+    if (!existing) {
+      this.records.set(record.sessionId, record);
+      return;
+    }
+    if (existing.metaVersion === record.metaVersion) {
+      if (!existing.metadataComplete && record.metadataComplete) {
+        this.records.set(record.sessionId, record);
+      }
+      return;
+    }
+    const cmp = compareOrder(existing.contentOrder, record.contentOrder);
+    if (cmp === null || cmp < 0) {
+      this.records.set(record.sessionId, record);
+    }
+  }
+
+  getRecord(id: string): CachedTailRecord | null {
+    return this.records.get(id) ?? null;
+  }
+
+  /**
+   * A local record is current only when the server confirmed the exact
+   * metaVersion + contentOrder in the current epoch (ack current or a frame).
+   */
+  isConfirmed(id: string): boolean {
+    if (!this.active) return false;
+    const record = this.records.get(id);
+    if (!record || !this.epoch) return false;
+    if (record.contentOrder.epoch !== this.epoch) return false;
+    const confirmed = this.confirmations.get(id);
+    return (
+      confirmed !== undefined &&
+      confirmed.metaVersion === record.metaVersion &&
+      orderEquals(confirmed.contentOrder, record.contentOrder)
+    );
+  }
+
+  getConfirmedRecord(id: string): CachedTailRecord | null {
+    return this.isConfirmed(id) ? (this.records.get(id) ?? null) : null;
+  }
+
+  knownEntries(ids: readonly string[]): Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> {
+    if (!this.active) return [];
+    const known: Array<{ id: string; metaVersion?: string; contentOrder?: ContentOrder }> = [];
+    for (const id of ids) {
+      const record = this.records.get(id);
+      if (!record || !this.epoch || record.contentOrder.epoch !== this.epoch) continue;
+      known.push({ id, metaVersion: record.metaVersion, contentOrder: record.contentOrder });
+    }
+    return known;
+  }
+
+  applyAck(message: TailAckMessage): TailConfirmResult {
+    const result: TailConfirmResult = { confirmed: [], skipped: [] };
+    if (!this.epoch || message.epoch !== this.epoch) return result;
+    for (const entry of message.entries) {
+      if (entry.releaseOrder.epoch !== this.epoch) continue;
+      if (entry.status === 'skipped') {
+        this.noteRelease(entry.id, entry.releaseOrder);
+        result.skipped.push(entry.id);
+        continue;
+      }
+      if (entry.status === 'current') {
+        const record = this.records.get(entry.id);
+        if (
+          record &&
+          entry.metaVersion === record.metaVersion &&
+          entry.contentOrder !== undefined &&
+          orderEquals(entry.contentOrder, record.contentOrder) &&
+          record.contentOrder.epoch === this.epoch
+        ) {
+          this.confirmations.set(entry.id, {
+            metaVersion: entry.metaVersion,
+            contentOrder: entry.contentOrder,
+          });
+          this.noteRelease(entry.id, entry.releaseOrder);
+          this.fallbackAttempts.delete(entry.id);
+          result.confirmed.push(entry.id);
+        }
+      }
+    }
+    return result;
+  }
+
+  /**
+   * Apply a `session_tail` frame through the same content CAS as IndexedDB:
+   * same version only upgrades partial -> complete, different versions only a
+   * strictly greater content order replaces the record.
+   */
+  acceptFrame(message: TailFrameMessage, fallbackSummary?: SessionSummary | null): TailFrameResult {
+    if (!this.epoch || message.epoch !== this.epoch || message.contentOrder.epoch !== this.epoch) {
+      return { accepted: false, reason: 'epoch' };
+    }
+    const baseSummary = message.tail.summary ?? fallbackSummary ?? undefined;
+    if (!baseSummary) return { accepted: false, reason: 'order' };
+    const existing = this.records.get(message.sessionId);
+    const floor = this.versionFloors.get(message.sessionId);
+    if (floor) {
+      const floorCmp = compareOrder(floor.contentOrder, message.contentOrder);
+      if (floorCmp !== null && floorCmp > 0) return { accepted: false, reason: 'order' };
+      if (floorCmp === 0 && floor.metaVersion !== message.metaVersion) {
+        return { accepted: false, reason: 'order' };
+      }
+    }
+    const summary = mergeTailSummary(message.tail.summary, baseSummary) ?? baseSummary;
+    const candidate: CachedTailRecord = {
+      sessionId: message.sessionId,
+      schema: 7,
+      currentEpoch: this.epoch,
+      metaVersion: message.metaVersion,
+      contentOrder: message.contentOrder,
+      metadataComplete: message.metadataComplete,
+      ...(message.metadataPartial ? { metadataPartial: true } : {}),
+      ...(message.metadataOmitted ? { metadataOmitted: message.metadataOmitted } : {}),
+      updatedItemsComplete: message.updatedItemsComplete,
+      summary,
+      items: message.tail.items,
+      ...(message.tail.turns ? { turns: message.tail.turns } : {}),
+      ...(message.tail.branches ? { branches: message.tail.branches } : {}),
+      ...(message.tail.tasks ? { tasks: message.tail.tasks } : {}),
+      ...(message.tail.tasksStale ? { tasksStale: true } : {}),
+      ...(message.tail.hasMoreBefore ? { hasMoreBefore: true } : {}),
+      ...(message.tail.before !== undefined ? { before: message.tail.before } : {}),
+      ...(message.tail.historyTruncated ? { historyTruncated: true } : {}),
+      ...(message.tail.updatedItems ? { updatedItems: message.tail.updatedItems } : {}),
+      savedAt: Date.now(),
+      bytes: 0,
+      usedAt: Date.now(),
+    };
+    candidate.bytes = tailRecordBytes(recordToInput(candidate));
+    let completeUpgrade = false;
+    if (existing && existing.contentOrder.epoch === this.epoch) {
+      if (existing.metaVersion === message.metaVersion) {
+        if (existing.metadataComplete && !candidate.metadataComplete) {
+          return { accepted: false, reason: 'partial' };
+        }
+        const cmp = compareOrder(existing.contentOrder, candidate.contentOrder);
+        if (cmp === null || cmp > 0) return { accepted: false, reason: 'order' };
+        if (existing.metadataComplete && candidate.metadataComplete) {
+          // Duplicate complete frame: keep the already verified window, but
+          // still confirm the version for this connection and record a larger
+          // same-version order (re-registration in the same epoch).
+          const orderAdvanced = compareOrder(existing.contentOrder, candidate.contentOrder) === -1;
+          const record = orderAdvanced ? { ...existing, contentOrder: candidate.contentOrder } : existing;
+          if (orderAdvanced) this.records.set(message.sessionId, record);
+          this.confirmations.set(message.sessionId, {
+            metaVersion: existing.metaVersion,
+            contentOrder: record.contentOrder,
+          });
+          this.noteRelease(message.sessionId, record.contentOrder);
+          this.fallbackAttempts.delete(message.sessionId);
+          return { accepted: true, record };
+        }
+        completeUpgrade = !existing.metadataComplete && candidate.metadataComplete;
+      } else {
+        const cmp = compareOrder(existing.contentOrder, candidate.contentOrder);
+        if (cmp === null || cmp >= 0) return { accepted: false, reason: 'order' };
+      }
+    }
+    this.records.set(message.sessionId, candidate);
+    this.versionFloors.set(message.sessionId, {
+      metaVersion: candidate.metaVersion,
+      contentOrder: candidate.contentOrder,
+    });
+    this.confirmations.set(message.sessionId, {
+      metaVersion: candidate.metaVersion,
+      contentOrder: candidate.contentOrder,
+    });
+    this.noteRelease(message.sessionId, candidate.contentOrder);
+    this.fallbackAttempts.delete(message.sessionId);
+    return { accepted: true, record: candidate, ...(completeUpgrade ? { completeUpgrade: true } : {}) };
+  }
+
+  acceptSkip(message: TailSkipMessage): { releaseOrder?: Order; epochMismatch: boolean } {
+    if (!this.epoch || message.epoch !== this.epoch) return { epochMismatch: true };
+    if (message.releaseOrder.epoch !== this.epoch) return { epochMismatch: true };
+    // A skip is for the current state; never leave a prior confirmation
+    // pretending the local window is still current.
+    this.confirmations.delete(message.sessionId);
+    this.noteRelease(message.sessionId, message.releaseOrder);
+    return { releaseOrder: message.releaseOrder, epochMismatch: false };
+  }
+
+  /**
+   * Record the version carried by a current-epoch HTTP detail/delta response.
+   * It never replaces the confirmed tail window, but a later tail frame with
+   * a smaller content order (or a different version at the same order) is
+   * stale and must not overwrite what HTTP just delivered.
+   */
+  observeDetailVersion(id: string, metaVersion: string | undefined, contentOrder: ContentOrder | undefined): boolean {
+    if (!this.epoch || !metaVersion || !contentOrder || contentOrder.epoch !== this.epoch) return false;
+    const existing = this.versionFloors.get(id);
+    if (existing) {
+      const cmp = compareOrder(existing.contentOrder, contentOrder);
+      if (cmp !== null && cmp >= 0) return false;
+    }
+    this.versionFloors.set(id, { metaVersion, contentOrder });
+    return true;
+  }
+
+  /** Merge a complete metadata response into a same-version record. */
+  acceptCompleteMetadata(
+    id: string,
+    metaVersion: string,
+    metadata: { turns?: unknown[]; branches?: unknown[]; tasks?: unknown[] },
+  ): CachedTailRecord | null {
+    const record = this.records.get(id);
+    if (!record || record.metaVersion !== metaVersion || !this.epoch || record.contentOrder.epoch !== this.epoch) {
+      return null;
+    }
+    if (record.metadataComplete) return record;
+    const next: CachedTailRecord = {
+      ...record,
+      metadataComplete: true,
+      turns: (metadata.turns ?? []) as TurnInfo[],
+      branches: (metadata.branches ?? []) as Branch[],
+      ...(metadata.tasks !== undefined ? { tasks: metadata.tasks as NonNullable<CachedTailRecord['tasks']> } : {}),
+      savedAt: Date.now(),
+      usedAt: Date.now(),
+    };
+    delete next.metadataPartial;
+    delete next.metadataOmitted;
+    if (metadata.tasks === undefined) delete next.tasks;
+    next.bytes = tailRecordBytes(recordToInput(next));
+    this.records.set(id, next);
+    return next;
+  }
+
+  /**
+   * Accept a HTTP tail=1 response as a current frame for the current epoch if
+   * it carries a version/order; returns null for old servers/full legacy pages.
+   */
+  acceptDetail(
+    detail: SessionDetail,
+    epoch: string | null,
+    metadata: { metadataPartial?: boolean; metadataOmitted?: CachedTailRecord['metadataOmitted'] } = {},
+  ): CachedTailRecord | null {
+    if (!detail.metaVersion || !detail.contentOrder || !epoch || detail.contentOrder.epoch !== epoch) return null;
+    if (!detail.summary) return null;
+    const result = this.acceptFrame(
+      {
+        sessionId: detail.summary.id,
+        epoch,
+        metaVersion: detail.metaVersion,
+        contentOrder: detail.contentOrder,
+        ...(detail.stateOrder ? { stateOrder: detail.stateOrder } : {}),
+        metadataComplete:
+          detail.metadataComplete !== undefined
+            ? detail.metadataComplete
+            : !(metadata.metadataPartial || detail.metadataPartial),
+        ...(metadata.metadataPartial || detail.metadataPartial ? { metadataPartial: true } : {}),
+        ...(metadata.metadataOmitted || detail.metadataOmitted
+          ? { metadataOmitted: metadata.metadataOmitted ?? detail.metadataOmitted }
+          : {}),
+        updatedItemsComplete: detail.updatedItemsComplete !== false,
+        tail: {
+          summary: detail.summary,
+          items: detail.items,
+          ...(detail.turns ? { turns: detail.turns } : {}),
+          ...(detail.branches ? { branches: detail.branches } : {}),
+          ...(detail.tasks ? { tasks: detail.tasks } : {}),
+          ...(detail.tasksStale ? { tasksStale: true } : {}),
+          ...(detail.hasMoreBefore ? { hasMoreBefore: true } : {}),
+          before: detail.before ?? null,
+          ...(detail.historyTruncated ? { historyTruncated: true } : {}),
+          ...(detail.updatedItems ? { updatedItems: detail.updatedItems } : {}),
+        },
+      },
+      detail.summary,
+    );
+    return result.record ?? null;
+  }
+
+  private noteRelease(id: string, order: Order): void {
+    const previous = this.releases.get(id);
+    if (!previous) {
+      this.releases.set(id, order);
+      return;
+    }
+    const cmp = compareOrder(previous, order);
+    if (cmp !== null && cmp < 0) this.releases.set(id, order);
+  }
+
+  releaseOrderFor(id: string): Order | null {
+    return this.releases.get(id) ?? null;
+  }
+
+  /** Register/refresh gate timeout observations for unread rows. */
+  observeUnreadGates(sessions: readonly TailSnapshotSummary[], now: number): number | null {
+    const live = new Set<string>();
+    let nextDeadline: number | null = null;
+    for (const session of sessions) {
+      const target = session.unreadContentOrder;
+      if (!session.unreadAt || !target) continue;
+      live.add(session.id);
+      const key = orderKey(target);
+      const seen = this.gateSeen.get(session.id);
+      if (!seen || seen.key !== key) {
+        this.gateSeen.set(session.id, { key, since: now });
+        const deadline = now + TAIL_GATE_TIMEOUT_MS;
+        nextDeadline = nextDeadline === null ? deadline : Math.min(nextDeadline, deadline);
+      } else if (now - seen.since < TAIL_GATE_TIMEOUT_MS) {
+        const deadline = seen.since + TAIL_GATE_TIMEOUT_MS;
+        nextDeadline = nextDeadline === null ? deadline : Math.min(nextDeadline, deadline);
+      }
+    }
+    for (const id of [...this.gateSeen.keys()]) {
+      if (!live.has(id)) this.gateSeen.delete(id);
+    }
+    return nextDeadline;
+  }
+
+  /**
+   * Whether an unread row may show its marker. Legacy rows without a content
+   * order or an old server/offline connection never gate; otherwise the local
+   * confirmed tail or a same-epoch skip release at/after the unread order (or
+   * the gate timeout) is required.
+   */
+  isUnreadVisible(
+    summary: Pick<SessionSummary, 'id' | 'unreadAt' | 'unreadContentOrder' | 'unreadEpoch'>,
+    now = Date.now(),
+  ): boolean {
+    if (!summary.unreadAt) return true;
+    const target = summary.unreadContentOrder;
+    if (!target) return true;
+    if (!this.active) return true;
+    if (this.epoch && target.epoch !== this.epoch) {
+      // Old-epoch order: server startup reconciliation will refresh it. Gate
+      // until that list update or release timeout, never compare across epochs.
+    } else {
+      const record = this.getConfirmedRecord(summary.id);
+      if (record && isSameOrAfter(record.contentOrder, target)) return true;
+      const release = this.releases.get(summary.id);
+      if (release && isSameOrAfter(release, target)) return true;
+    }
+    const seen = this.gateSeen.get(summary.id);
+    if (seen && seen.key === orderKey(target) && now - seen.since >= TAIL_GATE_TIMEOUT_MS) return true;
+    return false;
+  }
+
+  /** One fallback attempt per session/episode for a waiting active open. */
+  claimFallback(id: string, reason: string): boolean {
+    const key = `${id}:${reason}`;
+    if (this.fallbackAttempts.has(key)) return false;
+    this.fallbackAttempts.add(key);
+    return true;
+  }
+
+  clearFallback(id: string): void {
+    for (const key of [...this.fallbackAttempts]) {
+      if (key.startsWith(`${id}:`)) this.fallbackAttempts.delete(key);
+    }
+  }
+
+  recordsSnapshot(): CachedTailRecord[] {
+    return [...this.records.values()];
+  }
+}

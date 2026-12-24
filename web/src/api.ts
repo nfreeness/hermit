@@ -41,6 +41,10 @@ import type {
   SessionControl,
   SessionDetail,
   SessionDetailDelta,
+  ContentOrder,
+  BackgroundTaskInfo,
+  Branch,
+  TurnInfo,
   SessionSearchResponse,
   SessionSummary,
   SetLogLevelRequest,
@@ -552,6 +556,32 @@ export const api = {
       signal: options.signal,
     });
   },
+  /**
+   * Standard newest-page tail (`tail=1`, 80 rows / 128 KiB). New clients opt
+   * into partial metadata explicitly; older servers ignore the unknown params
+   * and return a normal page.
+   */
+  sessionTail: (id: string, options: { acceptMetadataPartial?: boolean; signal?: AbortSignal } = {}) => {
+    const params = new URLSearchParams({ tail: '1' });
+    if (options.acceptMetadataPartial !== false) params.set('acceptMetadataPartial', '1');
+    return request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}?${params.toString()}`, {
+      signal: options.signal,
+    });
+  },
+  /** Complete metadata backfill for a partial tail version. */
+  sessionMetadataComplete: (id: string, version: string, signal?: AbortSignal) =>
+    request<{
+      sessionId: string;
+      metaVersion: string;
+      contentOrder?: ContentOrder;
+      stateOrder?: unknown;
+      metadataComplete: true;
+      turns?: TurnInfo[];
+      branches?: Branch[];
+      tasks?: BackgroundTaskInfo[];
+      tasksStale?: boolean;
+      metadataUncached?: boolean;
+    }>(`/api/sessions/${encodeURIComponent(id)}?metadata=complete&version=${encodeURIComponent(version)}`, { signal }),
   /** Only the rows written after `after`; see SessionDetailDelta. */
   sessionDelta: (id: string, after: string, signal?: AbortSignal) =>
     request<SessionDetailDelta>(`/api/sessions/${encodeURIComponent(id)}?after=${encodeURIComponent(after)}`, {

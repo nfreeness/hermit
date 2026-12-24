@@ -1,13 +1,18 @@
 import type { SessionDetail } from '@hermit/protocol';
 import {
   clearScope,
+  deleteTailSegment,
   deleteTranscript,
   readList,
+  readTailSegment,
   readTranscript,
   readTranscriptTail,
+  setTailCurrentEpoch,
   writeList,
+  writeTailSegment,
   writeTranscript,
   type CachedList,
+  type TailSegmentInput,
 } from './sessionCacheCore';
 
 /**
@@ -24,6 +29,10 @@ export type CacheRequest =
   | { op: 'readTranscriptTail'; name: string; key: string }
   | { op: 'writeTranscript'; name: string; key: string; detail: SessionDetail; etag: string | null }
   | { op: 'deleteTranscript'; name: string; key: string }
+  | { op: 'readTailSegment'; name: string; key: string }
+  | { op: 'writeTailSegment'; name: string; key: string; input: TailSegmentInput; expectedEpoch?: string }
+  | { op: 'setTailCurrentEpoch'; name: string; epoch: string }
+  | { op: 'deleteTailSegment'; name: string; key: string }
   | { op: 'clearScope'; prefix: string };
 
 export type CacheResponse = { id: number; ok: true; value: unknown } | { id: number; ok: false; error: string };
@@ -48,6 +57,15 @@ async function run(request: CacheRequest): Promise<unknown> {
       return writeTranscript(request.name, request.key, request.detail, request.etag);
     case 'deleteTranscript':
       await deleteTranscript(request.name, request.key);
+      return null;
+    case 'readTailSegment':
+      return readTailSegment(request.name, request.key);
+    case 'writeTailSegment':
+      return writeTailSegment(request.name, { ...request.input, sessionId: request.key }, request.expectedEpoch);
+    case 'setTailCurrentEpoch':
+      return setTailCurrentEpoch(request.name, request.epoch);
+    case 'deleteTailSegment':
+      await deleteTailSegment(request.name, request.key);
       return null;
     case 'clearScope':
       await clearScope(request.prefix);

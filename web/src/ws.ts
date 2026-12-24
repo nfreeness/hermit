@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClientMsg, ServerMsg } from '@hermit/protocol';
 import {
   FRAME_CHUNKS_CAPABILITY,
+  SESSION_TAIL_CAPABILITY,
   applyFrameChunkFrame,
   emptyFrameChunkAssembly,
   isFrameChunkMessage,
@@ -184,7 +185,7 @@ export function useSocket(onMessage: (message: ServerMsg) => void, onAuthFailure
         return;
       }
       const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-      const url = `${protocol}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}&capabilities=${encodeURIComponent(FRAME_CHUNKS_CAPABILITY)}`;
+      const url = `${protocol}://${location.host}/ws?ticket=${encodeURIComponent(ticket)}&capabilities=${encodeURIComponent(`${FRAME_CHUNKS_CAPABILITY},${SESSION_TAIL_CAPABILITY}`)}`;
       let frameChunkAssembly = emptyFrameChunkAssembly();
       let warnedFrameChunk = false;
       const dropFrameChunk = () => {
