@@ -2798,96 +2798,133 @@ export function apiRouter(deps: ApiDeps): Router {
   });
 
   /** Complete metadata backfill for a partial tail of one content version. */
-  // Deterministic single-slot scheduler with per-key jobs.
+  // Deterministic single-slot scheduler with per-key jobs. A waiter is counted
+  // before the queue is pumped, and jobs leave the slot map only by identity,
+  // so a fresh job is never discarded before its first caller starts waiting
+  // and an abandoned job can never drop its successor.
   interface MetadataSlotJob {
     key: string;
     controller: AbortController;
     waiters: number;
     started: boolean;
+    settled: boolean;
     canceled: boolean;
     work: (signal: AbortSignal) => Promise<DetailPipelineResponse | null>;
     promise: Promise<DetailPipelineResponse | null>;
     resolve: (value: DetailPipelineResponse | null) => void;
     reject: (error: unknown) => void;
-    scheduled?: () => void;
   }
   const metadataSlots = new Map<string, MetadataSlotJob>();
   const metadataPendingQueue: MetadataSlotJob[] = [];
   let metadataBusy = false;
+  const removeMetadataJob = (job: MetadataSlotJob): void => {
+    if (metadataSlots.get(job.key) === job) metadataSlots.delete(job.key);
+    const index = metadataPendingQueue.indexOf(job);
+    if (index >= 0) metadataPendingQueue.splice(index, 1);
+  };
   const pumpMetadata = (): void => {
     if (metadataBusy) return;
-    const job = metadataPendingQueue.shift();
-    if (!job) return;
-    if (job.canceled || job.waiters <= 0) {
-      job.resolve(null);
-      metadataSlots.delete(job.key);
-      pumpMetadata();
+    for (;;) {
+      const job = metadataPendingQueue.shift();
+      if (!job) return;
+      if (job.canceled || job.settled || job.waiters <= 0) {
+        if (!job.settled) {
+          job.settled = true;
+          job.resolve(null);
+        }
+        if (metadataSlots.get(job.key) === job) metadataSlots.delete(job.key);
+        continue;
+      }
+      metadataBusy = true;
+      job.started = true;
+      void Promise.resolve()
+        .then(() => job.work(job.controller.signal))
+        .then(
+          (value) => {
+            job.settled = true;
+            job.resolve(value);
+          },
+          (error) => {
+            job.settled = true;
+            job.reject(error);
+          },
+        )
+        .finally(() => {
+          if (metadataSlots.get(job.key) === job) metadataSlots.delete(job.key);
+          metadataBusy = false;
+          pumpMetadata();
+        });
       return;
     }
-    metadataBusy = true;
-    job.started = true;
-    void Promise.resolve()
-      .then(() => job.work(job.controller.signal))
-      .then(
-        (value) => job.resolve(value),
-        (error) => job.reject(error),
-      )
-      .finally(() => {
-        metadataSlots.delete(job.key);
-        metadataBusy = false;
-        pumpMetadata();
-      });
   };
-  const getMetadataJob = (
+  const acquireMetadataJob = (
     key: string,
     work: (signal: AbortSignal) => Promise<DetailPipelineResponse | null>,
   ): MetadataSlotJob => {
-    const existing = metadataSlots.get(key);
-    if (existing) return existing;
-    const controller = new AbortController();
-    let resolve!: (value: DetailPipelineResponse | null) => void;
-    let reject!: (error: unknown) => void;
-    const promise = new Promise<DetailPipelineResponse | null>((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    const job: MetadataSlotJob = {
-      key,
-      controller,
-      waiters: 0,
-      started: false,
-      canceled: false,
-      work,
-      promise,
-      resolve,
-      reject,
-    };
-    metadataSlots.set(key, job);
-    metadataPendingQueue.push(job);
+    let job = metadataSlots.get(key);
+    if (!job) {
+      const controller = new AbortController();
+      let resolve!: (value: DetailPipelineResponse | null) => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<DetailPipelineResponse | null>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      // Every waiter can leave before the work fails; keep that rejection
+      // observed so an abandoned request never becomes an unhandled rejection.
+      void promise.catch(() => {});
+      job = {
+        key,
+        controller,
+        waiters: 0,
+        started: false,
+        settled: false,
+        canceled: false,
+        work,
+        promise,
+        resolve,
+        reject,
+      };
+      metadataSlots.set(key, job);
+      metadataPendingQueue.push(job);
+    }
+    job.waiters += 1;
+    pumpMetadata();
     return job;
   };
   const awaitMetadataJob = async (
     job: MetadataSlotJob,
     signal: AbortSignal,
-    abandon: () => void,
   ): Promise<DetailPipelineResponse | null> => {
+    let released = false;
+    const release = (abandoned: boolean): void => {
+      if (released) return;
+      released = true;
+      job.waiters = Math.max(0, job.waiters - 1);
+      if (!abandoned || job.settled || job.canceled || job.waiters > 0) return;
+      job.canceled = true;
+      removeMetadataJob(job);
+      if (job.started) job.controller.abort();
+    };
     if (signal.aborted) {
-      abandon();
+      release(true);
       return null;
     }
     return await new Promise<DetailPipelineResponse | null>((resolve, reject) => {
       const onAbort = (): void => {
-        abandon();
+        release(true);
         resolve(null);
       };
       signal.addEventListener('abort', onAbort, { once: true });
       job.promise.then(
         (value) => {
           signal.removeEventListener('abort', onAbort);
+          release(false);
           resolve(value);
         },
         (error) => {
           signal.removeEventListener('abort', onAbort);
+          release(false);
           reject(error);
         },
       );
@@ -2947,6 +2984,7 @@ export function apiRouter(deps: ApiDeps): Router {
         });
         return;
       }
+      if (res.headersSent || res.writableEnded || res.destroyed) return;
       const abort = new AbortController();
       const onAbort = (): void => {
         if (!res.writableEnded) abort.abort();
@@ -2958,7 +2996,7 @@ export function apiRouter(deps: ApiDeps): Router {
         res.off('close', onAbort);
       };
       const jobKey = `${id}\u0000${view.metaVersion}`;
-      const job = getMetadataJob(jobKey, async (signal) => {
+      const job = acquireMetadataJob(jobKey, async (signal) => {
         const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
         const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
         const turnDurations = readTurnDurations(id);
@@ -2973,27 +3011,16 @@ export function apiRouter(deps: ApiDeps): Router {
           signal,
         });
       });
-      job.waiters += 1;
-      pumpMetadata();
-      let counted = true;
-      const abandon = (): void => {
-        if (!counted) return;
-        counted = false;
-        job.waiters = Math.max(0, job.waiters - 1);
-        if (job.waiters === 0) {
-          job.canceled = true;
-          if (job.started) job.controller.abort();
-          metadataSlots.delete(job.key);
-        }
-      };
       try {
-        const detail = await awaitMetadataJob(job, abort.signal, abandon);
+        const detail = await awaitMetadataJob(job, abort.signal);
         cleanup();
-        if (!detail || res.headersSent || res.writableEnded) {
-          if (!counted && job.canceled) metadataSlots.delete(job.key);
+        if (res.headersSent || res.writableEnded || res.destroyed || abort.signal.aborted) return;
+        if (!detail) {
+          sendError(res, 409, 'transcript_job_canceled', 'metadata completion was canceled');
           return;
         }
         const current = await loadModelTail(id);
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
         if (!current || current.metaVersion !== view.metaVersion) {
           res.status(409).json({
             error: 'stale',
@@ -3034,8 +3061,7 @@ export function apiRouter(deps: ApiDeps): Router {
         });
       } catch (error) {
         cleanup();
-        if (error instanceof InteractiveCanceledError || job.canceled) return;
-        if (res.headersSent || res.writableEnded) return;
+        if (res.headersSent || res.writableEnded || res.destroyed || abort.signal.aborted) return;
         if (sendInteractiveError(res, error)) return;
         sendError(res, 500, 'transcript_read_failed', error instanceof Error ? error.message : 'metadata failed');
       }

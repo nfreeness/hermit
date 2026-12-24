@@ -2600,6 +2600,7 @@ export function storeModelTailMeta(id: string, metaVersion: string, meta: TailMe
   enforceTailMetaMemoryBudget();
   if (persist) {
     dirtyTailMetaKeys.add(key);
+    schedulePersist();
   }
   return true;
 }
