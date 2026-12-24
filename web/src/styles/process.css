@@ -79,6 +79,28 @@
   color: var(--text-tertiary);
 }
 
+/* A task that was seen running lands once when it reaches a terminal state.
+   A clean finish is already carried by the section, so it settles the leading
+   kind mark instead of adding a status mark. */
+@keyframes task-settle {
+  from {
+    opacity: 0;
+    transform: scale(0.85);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.process-row.is-settling .process-status {
+  animation: task-settle 150ms var(--motion-ease-out);
+}
+
+.process-row.is-settling[data-process-status='completed'] .process-kind {
+  animation: task-settle 150ms var(--motion-ease-out);
+}
+
 .process-body {
   display: flex;
   align-items: baseline;
@@ -1384,7 +1406,9 @@
     transition: none;
   }
 
-  .turn-enter {
+  .turn-enter,
+  .process-row.is-settling .process-status,
+  .process-row.is-settling[data-process-status='completed'] .process-kind {
     animation: none;
   }
 }

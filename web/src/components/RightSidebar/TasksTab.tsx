@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { BackgroundTaskInfo, SubagentDetail, SubagentInfo } from '@hermit/protocol';
 import { api } from '../../api';
 import { groupTurns } from '../../utils/turns';
@@ -6,6 +6,7 @@ import { statusLabel } from '../../utils/status';
 import { formatDuration } from '../../utils/duration';
 import { compactNumber } from '../../utils/compact-number';
 import { buildProcessItems, sortProcessItems, type ProcessItem } from '../../utils/process';
+import { stepTaskSettle, type TaskSettleState } from '../../utils/taskSettle';
 import { ArrowLeftIcon, SquareActivityIcon, SquareIcon } from '../Icons';
 import { MessageItem, TurnView } from '../Message';
 import { Tip } from '../ui/Tooltip';
@@ -80,6 +81,59 @@ export function TasksTab({
   const visible = items.filter((item) => !item.ambient);
   const running = sortProcessItems(visible.filter((item) => item.status === 'running'));
   const settled = sortProcessItems(visible.filter((item) => item.status !== 'running'));
+
+  const [settling, setSettling] = useState<ReadonlySet<string>>(() => new Set());
+  const settleStateRef = useRef<TaskSettleState | null>(null);
+  const settleTimersRef = useRef<Map<string, number>>(new Map());
+
+  // Settle marks are applied in a layout effect so the freshly mounted row
+  // has its class before the first paint. Only a session switch resets the
+  // pending timers; ordinary item updates must not cancel another task's
+  // landing timer.
+  useLayoutEffect(() => {
+    const result = stepTaskSettle(settleStateRef.current, {
+      sessionId,
+      items: items.map((item) => ({ id: item.id, status: item.status })),
+    });
+    settleStateRef.current = result.state;
+    if (result.reset) {
+      for (const timer of settleTimersRef.current.values()) window.clearTimeout(timer);
+      settleTimersRef.current.clear();
+      setSettling((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
+    if (result.settle.length === 0) return;
+    if (typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      return;
+    }
+    for (const id of result.settle) {
+      const previous = settleTimersRef.current.get(id);
+      if (previous !== undefined) window.clearTimeout(previous);
+      const timer = window.setTimeout(() => {
+        settleTimersRef.current.delete(id);
+        setSettling((current) => {
+          if (!current.has(id)) return current;
+          const next = new Set(current);
+          next.delete(id);
+          return next;
+        });
+      }, 150);
+      settleTimersRef.current.set(id, timer);
+    }
+    setSettling((current) => {
+      const next = new Set(current);
+      for (const id of result.settle) next.add(id);
+      return next;
+    });
+  }, [sessionId, items]);
+
+  useEffect(
+    () => () => {
+      for (const timer of settleTimersRef.current.values()) window.clearTimeout(timer);
+      settleTimersRef.current.clear();
+    },
+    [],
+  );
 
   const selectedItem = useMemo(() => items.find((item) => item.id === selected) ?? null, [items, selected]);
 
@@ -201,6 +255,7 @@ export function TasksTab({
               item={item}
               expanded={expanded === item.id}
               focused={focused === item.id}
+              settling={settling.has(item.id)}
               version={version}
               runId={runId}
               onActivate={activate}
@@ -220,6 +275,7 @@ export function TasksTab({
               item={item}
               expanded={expanded === item.id}
               focused={focused === item.id}
+              settling={settling.has(item.id)}
               version={version}
               runId={runId}
               onActivate={activate}
@@ -243,6 +299,7 @@ function ProcessListRow({
   item,
   expanded,
   focused,
+  settling,
   version,
   runId,
   onActivate,
@@ -253,6 +310,7 @@ function ProcessListRow({
   item: ProcessItem;
   expanded: boolean;
   focused: boolean;
+  settling: boolean;
   version: number;
   runId: string | null;
   onActivate: (item: ProcessItem) => void;
@@ -288,7 +346,7 @@ function ProcessListRow({
             </Tip>
           ) : undefined
         }
-        className={focused ? 'focused' : ''}
+        className={`${focused ? 'focused' : ''}${settling ? ' is-settling' : ''}`.trim()}
       />
       {expanded && item.task && (
         <TaskInline sessionId={sessionId} task={item.task} version={version} onToast={onToast} />

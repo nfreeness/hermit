@@ -1567,4 +1567,219 @@ test.describe('with motion', () => {
     );
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
   });
+
+  test('tasks that were seen running settle once and only once', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    const tasks = [makeTask('task-fail', 'running', '失败命令'), makeTask('task-done', 'running', '完成命令')];
+    await installMotionRecorder(page);
+    const mock = await installSocket(page, [liveSnapshot({ tasks })]);
+    await openSession(page);
+    await expect(page.locator('.task-pill')).toHaveText('2');
+    await page.locator('.task-pill').click();
+    const sidebar = page.locator('.right-sidebar');
+    await expect(sidebar).toContainText('失败命令');
+    await expect(sidebar).toContainText('完成命令');
+    await expect(sidebar.locator('.process-row.is-settling')).toHaveCount(0);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }),
+    );
+    let state = await motionState(page);
+    expect(state.events.filter((event) => event.kind === 'animationstart' && event.name === 'task-settle')).toEqual([]);
+    expect(state.mutations.filter((mutation) => mutation.className?.includes('is-settling'))).toEqual([]);
+
+    // Catch the first painted frame of the settled rows as well as the exact
+    // animation starts; the row must already carry its class and animation.
+    await page.evaluate(() => {
+      const w = window as unknown as {
+        __taskFirstFrame?: Promise<unknown>;
+      };
+      const started = performance.now();
+      w.__taskFirstFrame = new Promise((resolve) => {
+        const tick = () => {
+          const rows = [...document.querySelectorAll<HTMLElement>('.process-list .process-row')];
+          const settled = rows.filter((row) => row.dataset.processStatus !== 'running');
+          if (settled.length >= 2) {
+            resolve({
+              ts: performance.now(),
+              rows: rows.map((row) => {
+                const status = row.querySelector<HTMLElement>('.process-status');
+                const kind = row.querySelector<HTMLElement>('.process-kind');
+                return {
+                  taskId: row.closest<HTMLElement>('[data-task-id]')?.dataset.taskId ?? null,
+                  className: row.className,
+                  status: row.dataset.processStatus,
+                  statusAnimation: status ? getComputedStyle(status).animationName : null,
+                  kindAnimation: kind ? getComputedStyle(kind).animationName : null,
+                };
+              }),
+            });
+            return;
+          }
+          if (performance.now() - started > 3_000) {
+            resolve({ timeout: true });
+            return;
+          }
+          requestAnimationFrame(tick);
+        };
+        requestAnimationFrame(tick);
+      });
+    });
+    await resetMotion(page);
+    const terminal = tasks.map((task) =>
+      task.taskId === 'task-fail'
+        ? { ...task, status: 'failed' as const, exitCode: 1, endedAt: isoNow() }
+        : { ...task, status: 'completed' as const, exitCode: 0, endedAt: isoNow() },
+    );
+    mock.send({ type: 'background_tasks', runId: RUN_ID, sessionId: SESSION_ID, tasks: terminal });
+    // An unrelated inventory update arrives while the 150ms timers are pending;
+    // it must not cancel them and leave the settle class behind.
+    mock.send({
+      type: 'background_tasks',
+      runId: RUN_ID,
+      sessionId: SESSION_ID,
+      tasks: [...terminal, makeTask('task-other', 'running', '另一个命令')],
+    });
+    const firstFrame = (await page.evaluate(
+      () => (window as unknown as { __taskFirstFrame: Promise<unknown> }).__taskFirstFrame,
+    )) as {
+      timeout?: true;
+      ts: number;
+      rows: Array<{
+        taskId: string | null;
+        className: string;
+        status: string;
+        statusAnimation: string | null;
+        kindAnimation: string | null;
+      }>;
+    };
+    expect(firstFrame.timeout).toBeUndefined();
+    const failedRow = firstFrame.rows.find((row) => row.taskId === 'task-fail');
+    const doneRow = firstFrame.rows.find((row) => row.taskId === 'task-done');
+    expect(failedRow).toMatchObject({ status: 'failed', statusAnimation: 'task-settle' });
+    expect(failedRow?.className).toContain('is-settling');
+    expect(doneRow).toMatchObject({ status: 'completed', kindAnimation: 'task-settle' });
+    expect(doneRow?.className).toContain('is-settling');
+
+    await expect
+      .poll(
+        async () => {
+          const current = await motionState(page);
+          return current.events.filter((event) => event.kind === 'animationstart' && event.name === 'task-settle');
+        },
+        { timeout: 2_000 },
+      )
+      .toHaveLength(2);
+    state = await motionState(page);
+    const starts = state.events.filter((event) => event.kind === 'animationstart' && event.name === 'task-settle');
+    expect(starts).toHaveLength(2);
+    expect(starts.map((event) => `${event.target.taskId}:${event.target.className}`).sort()).toEqual([
+      'task-done:process-kind',
+      'task-fail:process-status failed',
+    ]);
+    // The timers clear both classes despite the unrelated update.
+    await expect(sidebar.locator('.process-row.is-settling')).toHaveCount(0, { timeout: 2_000 });
+    await expect(sidebar.locator('.process-row[data-process-status="failed"]')).toBeVisible();
+    await expect(sidebar.locator('.process-row[data-process-status="completed"]')).toBeVisible();
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-tasks.png') });
+  });
+
+  test('tasks already terminal never settle across remounts or session switches', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    const shortTasks = [
+      makeTask('task-old-fail', 'failed', '旧失败命令'),
+      makeTask('task-old-done', 'completed', '旧完成命令'),
+      makeTask('task-old-running', 'running', '仍在运行命令'),
+    ];
+    const pinnedTasks = [
+      makeTask('task-pin-fail', 'failed', '置顶失败命令'),
+      makeTask('task-pin-done', 'completed', '置顶完成命令'),
+      makeTask('task-pin-running', 'running', '置顶运行命令'),
+    ];
+    await installMotionRecorder(page);
+    await installSocket(page, [
+      liveSnapshot({ events: [], tasks: shortTasks }),
+      liveSnapshot({
+        runId: 'e2e-motion-pin-run',
+        sessionId: SESSION_IDS.pinnedOne,
+        events: [],
+        tasks: pinnedTasks,
+      }),
+    ]);
+    await openSession(page);
+    await expect(page.locator('.task-pill')).toHaveText('1');
+    await page.locator('.task-pill').click();
+    const sidebar = page.locator('.right-sidebar');
+    await expect(sidebar).toContainText('旧失败命令');
+    await expect(sidebar).toContainText('旧完成命令');
+
+    const expectStill = async (label: string) => {
+      await page.evaluate(
+        () =>
+          new Promise<void>((resolve) => {
+            requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+          }),
+      );
+      const state = await motionState(page);
+      expect(
+        state.events.filter((event) => event.kind === 'animationstart' && event.name === 'task-settle'),
+        label,
+      ).toEqual([]);
+      expect(
+        state.mutations.filter((mutation) => mutation.className?.includes('is-settling')),
+        label,
+      ).toEqual([]);
+      await expect(sidebar.locator('.process-row.is-settling'), label).toHaveCount(0);
+    };
+
+    // Initial mount seeds already terminal tasks without playing the settle.
+    await expectStill('initial mount');
+
+    // Switching to another right-sidebar tab unmounts TasksTab; switching back
+    // mounts it again and must not replay settle on the same terminal rows.
+    await resetMotion(page);
+    const tabStrip = page.locator('.app-titlebar-panel .rsb-tabbar');
+    await tabStrip.getByRole('button', { name: '新建标签页' }).click();
+    await page.locator('.rsb-new-item').filter({ hasText: '变更' }).click();
+    await expect(tabStrip.locator('.rsb-tab.active')).toContainText('变更');
+    await expect(sidebar).not.toContainText('旧失败命令');
+    await tabStrip.locator('.rsb-tab', { hasText: '后台任务' }).click();
+    await expect(sidebar).toContainText('旧失败命令');
+    await expectStill('tab remount');
+
+    // A session switch feeds a different terminal list into the same tab.
+    await resetMotion(page);
+    await page.getByRole('button', { name: '置顶样本一', exact: true }).click();
+    await expect(page).toHaveURL(new RegExp(SESSION_IDS.pinnedOne));
+    await expect(page.locator('.task-pill')).toHaveText('1');
+    if (!(await sidebar.isVisible()) || !(await sidebar.textContent())?.includes('置顶失败命令')) {
+      await page.locator('.task-pill').click();
+    }
+    await expect(sidebar).toContainText('置顶失败命令');
+    await expect(sidebar).toContainText('置顶完成命令');
+    await expectStill('session switch');
+
+    // A full reload remounts the panel with the same already terminal tasks.
+    await resetMotion(page);
+    await page.reload();
+    await expect(page.locator('.messages')).toBeVisible();
+    await expect(page.locator('.task-pill')).toHaveText('1');
+    if (!(await sidebar.isVisible()) || !(await sidebar.textContent())?.includes('置顶失败命令')) {
+      await page.locator('.task-pill').click();
+    }
+    await expect(sidebar).toContainText('置顶失败命令');
+    await expectStill('reload remount');
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
 });
