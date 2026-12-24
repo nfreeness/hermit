@@ -221,7 +221,7 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
   const missing = [];
   const sections = mode === 'all' ? ['ci', 'nightly', 'soak'] : [mode];
   const baseline = budgets.baseline?.[kind] ?? {};
-  const strict = kind === 'workload' || kind === 'export';
+  const strict = kind === 'workload' || kind === 'export' || kind === 'mobile';
   const soakLedger = kind === 'ledger' && mode === 'soak';
   const sustainedWindowSamples =
     Number.isInteger(budgets?.protocol?.earlyStop?.ledger?.absoluteConsecutiveSamples) &&
@@ -257,7 +257,7 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
       }
     }
   }
-  if (strict && report?.ok !== true) {
+  if ((kind === 'workload' || kind === 'export') && report?.ok !== true) {
     failures.push({ tier: mode, metric: 'report.ok', actual: report?.ok, allowed: true, kind: 'report' });
   }
 
@@ -271,6 +271,20 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
     const relative = section.relative ?? {};
     const relativeMin = section.relativeMin ?? {};
     const absolute = section.absolute ?? {};
+    for (const [bucket, entries] of Object.entries({ relative, relativeMin, absolute })) {
+      for (const [metric, value] of Object.entries(entries)) {
+        if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) {
+          failures.push({
+            tier,
+            metric,
+            actual: value ?? null,
+            allowed: 'non-negative finite number',
+            kind: 'budget',
+            reason: `invalid${bucket[0].toUpperCase()}${bucket.slice(1)}Value`,
+          });
+        }
+      }
+    }
     const sustainedAbsolute = new Set(
       tier === 'soak' && kind === 'ledger' && Array.isArray(section.sustainedAbsolute) ? section.sustainedAbsolute : [],
     );
