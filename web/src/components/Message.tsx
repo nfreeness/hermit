@@ -40,6 +40,7 @@ import {
   useTurnViewStore,
 } from '../state/turnView';
 import { formatWorked, sameTurnParts, turnHeaderStatus, type FrozenTurn } from '../utils/turns';
+import { liveFeedFor, stepLiveEnter, type LiveEnterGroup, type LiveEnterState } from '../utils/liveEnter';
 import {
   processGroupLive,
   summarizeProcess,
@@ -83,6 +84,13 @@ function scrollParent(node: HTMLElement | null): HTMLElement | null {
     element = element.parentElement;
   }
   return null;
+}
+
+/** One live-row entrance; short enough to read as the row arriving, not a transition. */
+const LIVE_ENTER_MS = 140;
+
+function prefersReducedMotion(): boolean {
+  return typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 }
 
 /**
@@ -653,6 +661,7 @@ function useStableLiveSummary(desired: ProcessSummary, active: boolean): Process
 /** One timeline row: prose, a thinking excerpt, a tool card, or a divider. */
 function TimelineNodeView({
   node,
+  enter = false,
   waiting = false,
   liveThinking = null,
   streaming = false,
@@ -665,6 +674,8 @@ function TimelineNodeView({
   onOpenSession,
 }: {
   node: TimelineNode;
+  /** This row first appeared during the live feed. */
+  enter?: boolean;
   /** This tool call is what the external writer is blocked on. */
   waiting?: boolean;
   /** The thinking block still receiving Hermit-run tokens, if this turn has one. */
@@ -679,13 +690,14 @@ function TimelineNodeView({
   pendingQuestionId?: string | null;
   onOpenSession?: SessionOpenHandler;
 } & MessagePreviewHandlers) {
+  const enterClass = enter ? ' turn-enter' : '';
   if (node.kind === 'divider') {
     return (
       // Dividers can be user messages (a steer folded into the running turn),
       // so they need the same anchor as a standalone row: the nav rail queries
       // `data-item-id` to measure and jump. `data-timeline-key` is the same row
       // for the scroll anchor, which needs a row that moves with the body.
-      <div className="turn-divider" data-item-id={node.item.id} data-timeline-key={node.key}>
+      <div className={`turn-divider${enterClass}`} data-item-id={node.item.id} data-timeline-key={node.key}>
         <MessageItem
           item={node.item}
           onPreviewFile={onPreviewFile}
@@ -700,12 +712,18 @@ function TimelineNodeView({
   }
   if (node.kind === 'activity') {
     return (
-      <ActivityRow activity={node.activity} sessionId={sessionId} onOpen={onOpenActivity} timelineKey={node.key} />
+      <ActivityRow
+        activity={node.activity}
+        sessionId={sessionId}
+        onOpen={onOpenActivity}
+        timelineKey={node.key}
+        className={enterClass.trim()}
+      />
     );
   }
   if (node.kind === 'thinking') {
     return (
-      <div className="turn-thinking" data-timeline-key={node.key}>
+      <div className={`turn-thinking${enterClass}`} data-timeline-key={node.key}>
         {node.blocks.map((block, index) => (
           <ThinkingBlock
             key={index}
@@ -719,20 +737,20 @@ function TimelineNodeView({
   }
   if (node.kind === 'text') {
     return (
-      <div className="turn-text" data-timeline-key={node.key}>
+      <div className={`turn-text${enterClass}`} data-timeline-key={node.key}>
         <Markdown copyBlocks streaming={streaming} text={node.text.text} />
       </div>
     );
   }
   if (node.kind === 'question') {
     return (
-      <div className="turn-question" data-timeline-key={node.key}>
+      <div className={`turn-question${enterClass}`} data-timeline-key={node.key}>
         <QuestionRow item={node.item} pending={pendingQuestionId === node.item.id} />
       </div>
     );
   }
   return (
-    <div className="turn-tool" data-timeline-key={node.key}>
+    <div className={`turn-tool${enterClass}`} data-timeline-key={node.key}>
       <AssistantBlock
         block={node.block}
         waiting={waiting}
@@ -775,8 +793,11 @@ function TurnSegment({
   sessionId = null,
   pendingQuestionId = null,
   onManualToggle,
+  entering,
 }: {
   nodes: ProcessNode[];
+  /** Fresh group/row keys from the live feed; each plays the entrance once. */
+  entering: ReadonlySet<string>;
   /** Stable identity of this group inside its turn, for the reader's choices. */
   choiceKey: string;
   /** The standard level's live-only rule applies: a row the reader opened keeps this group open. */
@@ -922,10 +943,12 @@ function TurnSegment({
     const delta = node.getBoundingClientRect().top - anchor.top;
     if (Math.abs(delta) > 1) anchor.scroller.scrollTop += delta;
   }, [open]);
+  const enterClass = (key: string) => (entering.has(key) ? ' turn-enter' : '');
   const rows = nodes.map((node) => {
+    const enter = enterClass(node.key);
     if (node.kind === 'thinking') {
       return (
-        <div className="turn-thinking" key={node.key} data-timeline-key={node.key}>
+        <div className={`turn-thinking${enter}`} key={node.key} data-timeline-key={node.key}>
           {node.blocks.map((block, index) => (
             <ThinkingBlock
               key={index}
@@ -946,18 +969,19 @@ function TurnSegment({
           sessionId={sessionId}
           onOpen={onOpenActivity}
           timelineKey={node.key}
+          className={enter.trim()}
         />
       );
     }
     if (node.kind === 'question') {
       return (
-        <div className="turn-question" key={node.key} data-timeline-key={node.key}>
+        <div className={`turn-question${enter}`} key={node.key} data-timeline-key={node.key}>
           <QuestionRow item={node.item} pending={node.item.id === pendingQuestionId} />
         </div>
       );
     }
     return (
-      <div className="turn-tool" key={node.key} data-timeline-key={node.key}>
+      <div className={`turn-tool${enter}`} key={node.key} data-timeline-key={node.key}>
         <AssistantBlock
           block={node.block}
           waiting={waitingToolIds?.has(node.block.id) === true}
@@ -973,7 +997,7 @@ function TurnSegment({
   // answer; a prepend before the run keeps the key and moves it.
   const timelineKey = `p:${nodes[0]!.key}`;
   return (
-    <div className={`turn-segment ${open ? 'open' : ''}`} data-timeline-key={timelineKey}>
+    <div className={`turn-segment ${open ? 'open' : ''}${enterClass(timelineKey)}`} data-timeline-key={timelineKey}>
       <button
         ref={headRef}
         type="button"
@@ -1210,6 +1234,75 @@ function TurnViewImpl({
     [parts, activities, pendingQuestionId],
   );
   const groups = useMemo(() => groupTimeline(nodes), [nodes]);
+  // Only rows that first appear while the live feed is already running enter.
+  // A live turn can also re-mount old rows (open a group, change the detail
+  // level, reconnect, prepend history); the key set remembers those.
+  const liveFeed = liveFeedFor({
+    active,
+    frozen: Boolean(frozen),
+    streaming,
+    externalBusy,
+  });
+  const liveGroups = useMemo<LiveEnterGroup[]>(
+    () =>
+      groups.map((group) => {
+        if (group.kind === 'process') {
+          return { key: group.key, rows: group.nodes.map((node) => node.key) };
+        }
+        if (group.kind === 'internal') {
+          return {
+            key: group.key,
+            rows: group.items.map((item) => `${item.id}:${item.line ?? 'raw'}`),
+          };
+        }
+        return { key: group.key, rows: [group.node.key] };
+      }),
+    [groups],
+  );
+  const [entering, setEntering] = useState<ReadonlySet<string>>(() => new Set());
+  const liveEnterStateRef = useRef<LiveEnterState | null>(null);
+  const enterTimersRef = useRef<Map<string, number>>(new Map());
+  useLayoutEffect(() => {
+    const result = stepLiveEnter(liveEnterStateRef.current, {
+      sessionId,
+      live: liveFeed,
+      groups: liveGroups,
+    });
+    liveEnterStateRef.current = result.state;
+    if (result.reset || prefersReducedMotion()) {
+      for (const timer of enterTimersRef.current.values()) window.clearTimeout(timer);
+      enterTimersRef.current.clear();
+      setEntering((current) => (current.size === 0 ? current : new Set()));
+      return;
+    }
+    if (result.enter.length === 0) return;
+    for (const key of result.enter) {
+      const previous = enterTimersRef.current.get(key);
+      if (previous !== undefined) window.clearTimeout(previous);
+      const timer = window.setTimeout(() => {
+        enterTimersRef.current.delete(key);
+        setEntering((current) => {
+          if (!current.has(key)) return current;
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
+      }, LIVE_ENTER_MS);
+      enterTimersRef.current.set(key, timer);
+    }
+    setEntering((current) => {
+      const next = new Set(current);
+      for (const key of result.enter) next.add(key);
+      return next;
+    });
+  }, [sessionId, liveFeed, liveGroups]);
+  useEffect(
+    () => () => {
+      for (const timer of enterTimersRef.current.values()) window.clearTimeout(timer);
+      enterTimersRef.current.clear();
+    },
+    [],
+  );
   // The last group the reader can see, ignoring bookkeeping rows. A process
   // group at that position is the turn's current activity even between calls.
   const lastVisibleGroupIndex = groups.reduce((last, group, index) => (group.kind === 'internal' ? last : index), -1);
@@ -1528,6 +1621,7 @@ function TurnViewImpl({
             liveDetail={policy.liveDetail}
             awaitingModel={awaitingModel}
             liveThinking={liveThinking}
+            entering={entering}
             onPreviewFile={onPreviewFile}
             onPreviewImage={onPreviewImage}
             waitingToolIds={pendingToolIds}
@@ -1543,13 +1637,15 @@ function TurnViewImpl({
       // fold like every other piece of process — the card is inside what the
       // digest hides.
       if (group.kind === 'node' && group.node.kind === 'divider' && group.node.item.kind === 'plan') {
-        return <PlanCard key={group.key} item={group.node.item} />;
+        return (
+          <PlanCard key={group.key} item={group.node.item} className={entering.has(group.key) ? 'turn-enter' : ''} />
+        );
       }
       // Bookkeeping follows the turn's fold; the display preference still
       // reveals it once the turn is open.
       if (group.kind === 'internal') {
         return (
-          <div className="internal-group" key={group.key}>
+          <div className={`internal-group${entering.has(group.key) ? ' turn-enter' : ''}`} key={group.key}>
             {group.items.map((item) => (
               <InternalItem
                 key={`${sessionId ?? ''}:${item.id}:${item.line ?? 'raw'}`}
@@ -1564,6 +1660,7 @@ function TurnViewImpl({
         <TimelineNodeView
           key={group.key}
           node={group.node}
+          enter={entering.has(group.key)}
           liveThinking={liveThinking}
           streaming={streaming}
           waiting={group.node.kind === 'tool' && pendingToolIds.has(group.node.block.id)}
@@ -1592,6 +1689,7 @@ function TurnViewImpl({
       policy.liveDetail,
       awaitingModel,
       liveThinking,
+      entering,
       pendingToolIds,
       onPreviewFile,
       onPreviewImage,

@@ -1299,6 +1299,23 @@
   outline-offset: 2px;
 }
 
+/* A row or group that arrives during a live turn enters once. Only opacity
+   and transform move, so the timeline's height and scroll position stay put. */
+@keyframes turn-enter {
+  from {
+    opacity: 0;
+    transform: translateY(2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.turn-enter {
+  animation: turn-enter 140ms var(--motion-ease-out);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .turn-segment-head,
   .turn-segment-caret,
@@ -1311,6 +1328,10 @@
   .activity-link,
   .swap-line {
     transition: none;
+  }
+
+  .turn-enter {
+    animation: none;
   }
 }
 

@@ -470,11 +470,18 @@ export function RecapItem({ item }: { item: Extract<Item, { kind: 'recap' }> }) 
  * incremental and survives turns; the server folds it into one card per turn,
  * so this only renders the snapshot.
  */
-export function PlanCard({ item }: { item: Extract<Item, { kind: 'plan' }> }) {
+export function PlanCard({
+  item,
+  className,
+}: {
+  item: Extract<Item, { kind: 'plan' }>;
+  /** Extra card state, e.g. the live entrance mark. */
+  className?: string;
+}) {
   const total = item.plan.items.length;
   const done = item.plan.items.filter((entry) => entry.status === 'completed').length;
   return (
-    <div className="plan-card">
+    <div className={`plan-card${className ? ` ${className}` : ''}`}>
       <div className="plan-head">
         <ProcessIcon kind="plan" />
         <span className="plan-title">{t`计划`}</span>

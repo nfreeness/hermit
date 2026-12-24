@@ -51,12 +51,15 @@ export function ActivityRow({
   sessionId = null,
   onOpen,
   timelineKey,
+  className,
 }: {
   activity: TurnActivity;
   /** The session the task output is read from; null keeps the command only. */
   sessionId?: string | null;
   onOpen?: (activity: TurnActivity) => void;
   timelineKey?: string;
+  /** Extra row state, e.g. the live entrance mark. */
+  className?: string;
 }) {
   const [open, setOpen] = useState(false);
   const running = activity.status === 'running';
@@ -80,7 +83,9 @@ export function ActivityRow({
   const label = t`${PROCESS_KIND_LABEL[kind]}：${activity.label}`;
   return (
     <div
-      className={`activity-row ${activity.status} kind-${kind}${open ? ' open' : ''}`}
+      className={`activity-row ${activity.status} kind-${kind}${open ? ' open' : ''}${
+        className ? ` ${className}` : ''
+      }`}
       data-process-kind={kind}
       data-process-status={activity.status}
       data-timeline-key={timelineKey}
