@@ -123,14 +123,20 @@ const DYNAMIC_SUMMARY_KEYS = [
   'effort',
   'preferredEffort',
   'systemPrompt',
-  'context',
-  'goal',
   'unreadAt',
   'unreadContentOrder',
   'unreadEpoch',
   'pinnedAt',
   'archivedAt',
 ] as const;
+
+/**
+ * Detail-only fields the compact sidebar list strips before it reaches the
+ * client, so an absent row field means "not sent", not "cleared". The
+ * versioned tail already carries the merged snapshot value for them; the row
+ * still wins whenever it provides one (including an explicit null clear).
+ */
+const COMPACT_OMITTED_SUMMARY_KEYS = ['lastTurnId', 'context', 'goal'] as const;
 
 export function mergeTailSummary(
   tailSummary: SessionSummary | undefined,
@@ -139,13 +145,20 @@ export function mergeTailSummary(
   if (!tailSummary) return current;
   if (!current || current.id !== tailSummary.id) return tailSummary;
   const merged = { ...tailSummary } as SessionSummary;
+  const fields = merged as unknown as Record<string, unknown>;
   // Dynamic/app-state fields are owned by the list/runtime overlay: stale
   // transcript-derived values must not leak back into the row.
   for (const key of DYNAMIC_SUMMARY_KEYS) {
-    delete (merged as unknown as Record<string, unknown>)[key];
+    delete fields[key];
     const value = current[key];
     if (value !== undefined) {
-      (merged as unknown as Record<string, unknown>)[key] = value;
+      fields[key] = value;
+    }
+  }
+  for (const key of COMPACT_OMITTED_SUMMARY_KEYS) {
+    const value = current[key];
+    if (value !== undefined) {
+      fields[key] = value;
     }
   }
   return merged;

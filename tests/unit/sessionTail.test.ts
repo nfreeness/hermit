@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ContentOrder, Item, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type { ContentOrder, GoalState, Item, SessionDetail, SessionSummary } from '@hermit/protocol';
 import {
   BASE_CLIENT_CAPABILITIES,
   SessionTailRuntime,
@@ -296,6 +296,56 @@ test('mergeTailSummary keeps live/app-state fields and drops stale ones', () => 
   assert.equal(merged.preferredEffort, 'low');
   assert.equal(merged.heldBy, 'terminal');
   assert.deepEqual(merged.context, current.context);
+});
+
+test('mergeTailSummary keeps compact-omitted details the list row leaves out', () => {
+  const tailContext = { usedTokens: 1200, maxTokens: 200000, model: 'claude-sonnet-5-5', percentage: 0.006 };
+  const tailGoal: GoalState = { condition: '所有测试通过', active: true };
+  const tail: SessionSummary = {
+    ...summary('s1'),
+    title: 'tail title',
+    lastTurnId: 't-tail',
+    context: tailContext,
+    goal: tailGoal,
+    unreadAt: '2026-01-01T00:00:01.000Z',
+  };
+  // The compact sidebar list omits detail-only fields and never carries them.
+  const compactRow: SessionSummary = { ...summary('s1'), title: 'row title' };
+  assert.equal('context' in compactRow, false);
+  assert.equal('goal' in compactRow, false);
+  assert.equal('lastTurnId' in compactRow, false);
+
+  const merged = mergeTailSummary(tail, compactRow)!;
+  assert.equal(merged.title, 'tail title');
+  assert.deepEqual(merged.context, tailContext);
+  assert.deepEqual(merged.goal, tailGoal);
+  assert.equal(merged.lastTurnId, 't-tail');
+  // App-state fields still follow the row: absent there means cleared.
+  assert.equal(merged.unreadAt, undefined);
+});
+
+test('mergeTailSummary lets the row override or clear compact-omitted details', () => {
+  const rowContext = { usedTokens: 10, maxTokens: 200000, model: 'claude-sonnet-5-5', percentage: 0.00005 };
+  const tail: SessionSummary = {
+    ...summary('s1'),
+    lastTurnId: 't-tail',
+    context: { usedTokens: 999, maxTokens: 200000, model: 'claude-sonnet-5-5', percentage: 0.005 },
+    goal: { condition: 'tail goal', active: true },
+  };
+  const overridden = mergeTailSummary(tail, {
+    ...summary('s1'),
+    lastTurnId: 't-row',
+    context: rowContext,
+    goal: { condition: 'row goal', active: false },
+  })!;
+  assert.equal(overridden.lastTurnId, 't-row');
+  assert.deepEqual(overridden.context, rowContext);
+  assert.deepEqual(overridden.goal, { condition: 'row goal', active: false });
+
+  // An explicit null on the row is a known cleared value and wins over the tail.
+  const cleared = mergeTailSummary(tail, { ...summary('s1'), context: null, goal: null })!;
+  assert.equal(cleared.context, null);
+  assert.equal(cleared.goal, null);
 });
 
 test('a server without the session_tail capability keeps the tail path inactive', () => {
