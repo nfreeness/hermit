@@ -1782,4 +1782,380 @@ test.describe('with motion', () => {
     await expectStill('reload remount');
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
   });
+
+  test('composer Stop exits in place while Send and the upload glyph cross-fade', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    // Hold the attachment upload so the spinner state stays observable while
+    // the transition events are recorded.
+    let releaseUpload: (() => void) | null = null;
+    const uploadGate = new Promise<void>((resolve) => {
+      releaseUpload = resolve;
+    });
+    await page.route('**/api/attachments*', async (route) => {
+      await uploadGate;
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          image: { id: 'e2e-upload', url: '/api/attachments/e2e-upload', mediaType: 'image/png', byteLength: 12 },
+        }),
+      });
+    });
+    const mock = await installSocket(page);
+    await openSession(page);
+    const input = page.locator('.composer-input');
+    await input.fill('排队消息');
+    await expect(input).toContainText('排队消息');
+    await expect(page.locator('.composer-right .send-btn:not(.stop)')).toBeVisible();
+    await expect(page.locator('.send-btn.stop')).toHaveCount(0);
+
+    // Start a synthetic run: Stop mounts and animates in as its own node.
+    await resetMotion(page);
+    mock.send({ type: 'run_snapshot', runs: [liveSnapshot({ events: [], tasks: [] })] });
+    const stop = page.locator('.send-btn.stop');
+    const send = page.locator('.composer-right .send-btn:not(.stop)');
+    await expect(stop).toBeVisible();
+    await expect(send).toBeVisible();
+    await expect
+      .poll(async () => {
+        const current = await motionState(page);
+        return current.events.filter((event) => event.kind === 'animationstart' && event.name === 'send-stop-in')
+          .length;
+      })
+      .toBe(1);
+
+    // Upload turns the single Send button into its spinner layer through CSS
+    // opacity transitions only.
+    const fileInput = page.locator('.composer input[type="file"]');
+    await resetMotion(page);
+    await fileInput.setInputFiles([{ name: 'draft.png', mimeType: 'image/png', buffer: Buffer.alloc(12, 1) }]);
+    await expect(page.locator('.send-glyph')).toHaveClass(/is-uploading/);
+    await expect
+      .poll(async () => {
+        const current = await motionState(page);
+        return current.glyphLog.filter((entry) => entry.uploading).length;
+      })
+      .toBe(1);
+    await expect
+      .poll(async () => {
+        const current = await motionState(page);
+        const entry = current.glyphLog.find((item) => item.uploading);
+        return entry?.animations.length ?? 0;
+      })
+      .toBe(2);
+    let state = await motionState(page);
+    const toSpinner = state.glyphLog.find((item) => item.uploading)!;
+    expect(toSpinner.svgTransition).toContain('opacity');
+    expect(toSpinner.spinnerTransition).toContain('opacity');
+    expect(toSpinner.animations).toEqual(['opacity', 'opacity']);
+    const glyphState = await page.locator('.send-glyph').evaluate((node) => {
+      const arrow = node.querySelector('svg');
+      const spinner = node.querySelector('.spinner');
+      return {
+        arrowOpacity: arrow ? getComputedStyle(arrow).opacity : null,
+        spinnerOpacity: spinner ? getComputedStyle(spinner).opacity : null,
+        spinnerAnimation: spinner ? getComputedStyle(spinner).animationName : null,
+      };
+    });
+    await expect(page.locator('.send-glyph > svg')).toHaveCSS('opacity', '0');
+    await expect(page.locator('.send-glyph > .spinner')).toHaveCSS('opacity', '1');
+    expect(glyphState.spinnerAnimation).not.toBe('none');
+    if (releaseUpload) (releaseUpload as () => void)();
+    await expect(page.locator('.send-glyph')).not.toHaveClass(/is-uploading/);
+    await expect
+      .poll(async () => {
+        const current = await motionState(page);
+        return current.glyphLog.filter((entry) => !entry.uploading).length;
+      })
+      .toBe(1);
+    await expect
+      .poll(async () => {
+        const current = await motionState(page);
+        const entry = current.glyphLog.find((item) => !item.uploading);
+        return entry?.animations.length ?? 0;
+      })
+      .toBe(2);
+    await expect(page.locator('.send-glyph > svg')).toHaveCSS('opacity', '1');
+    await expect(page.locator('.send-glyph > .spinner')).toHaveCSS('opacity', '0');
+    state = await motionState(page);
+    const toArrow = state.glyphLog.find((entry) => !entry.uploading)!;
+    expect(toArrow.animations).toEqual(['opacity', 'opacity']);
+
+    // Stop and Send are distinct nodes; focus Stop before the turn ends so the
+    // leaving commit must blur it before it becomes aria-hidden.
+    const refs = await page.evaluate(() => {
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      const stopButton = document.querySelector('.send-btn.stop');
+      const sendButton = document.querySelector('.composer-right .send-btn:not(.stop)');
+      store.refs = { ...store.refs, stopButton, sendButton };
+      (stopButton as HTMLElement | null)?.focus();
+      return {
+        distinct: stopButton !== sendButton,
+        stopTag: stopButton?.tagName,
+        sendTag: sendButton?.tagName,
+        stopFocused: document.activeElement === stopButton,
+        stopClosestTipAnchor: stopButton?.closest('.ui-tip-anchor') !== null,
+        stopHasDisabled: stopButton?.hasAttribute('disabled') ?? null,
+      };
+    });
+    expect(refs).toMatchObject({
+      distinct: true,
+      stopTag: 'BUTTON',
+      sendTag: 'BUTTON',
+      stopFocused: true,
+      stopClosestTipAnchor: false,
+      stopHasDisabled: false,
+    });
+
+    await resetMotion(page);
+    const sentBefore = mock.sent.length;
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID });
+    await expect.poll(async () => (await motionState(page)).stopLeave !== undefined, { timeout: 2_000 }).toBe(true);
+    const during = (await motionState(page)).stopLeave!;
+    expect(during.sameNode).toBe(true);
+    expect(during.isLeaving).toBe(true);
+    expect(during.disabledAttr).toBeNull();
+    expect(during.ariaDisabled).toBe('true');
+    expect(during.ariaHidden).toBe('true');
+    expect(during.tabIndex).toBe('-1');
+    expect(during.pointerEvents).toBe('none');
+    expect(during.activeIsStop).toBe(false);
+    expect(during.animations).toContain('send-stop-out');
+    // Remove the native disabled prop's absence and same tip anchor requirement.
+    expect(refs.stopClosestTipAnchor).toBe(false);
+
+    // Clicking the leaving node (programmatically, since pointer events are
+    // off) must not invoke onStop and must not send an abort frame.
+    await page.evaluate(() => {
+      (document.querySelector('.send-btn.stop') as HTMLElement | null)?.click();
+    });
+    expect(mock.sent.filter((frame) => frame.type === 'abort')).toEqual([]);
+    expect(mock.sent.length).toBe(sentBefore);
+    // Send survives the Stop swap as the same node and never inherits the
+    // leaving state.
+    expect(
+      await page.evaluate(() => {
+        const store = (window as unknown as { __motion: MotionStore }).__motion;
+        const currentSend = document.querySelector('.composer-right .send-btn:not(.stop)');
+        const currentStop = document.querySelector('.send-btn.stop');
+        return {
+          sameSend: currentSend !== null && currentSend === store.refs?.sendButton,
+          sendLeaving: currentSend?.classList.contains('is-leaving') ?? false,
+          sameStop: currentStop !== null && currentStop === store.refs?.stopButton,
+        };
+      }),
+    ).toEqual({ sameSend: true, sendLeaving: false, sameStop: true });
+
+    await expect.poll(async () => (await motionState(page)).stopRemoved !== undefined, { timeout: 2_000 }).toBe(true);
+    const removed = (await motionState(page)).stopRemoved!;
+    expect(removed.connected).toBe(false);
+    await expect(page.locator('.send-btn.stop')).toHaveCount(0);
+    await expect(send).toBeVisible();
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-composer.png') });
+  });
+});
+
+test.describe('with reduced motion', () => {
+  test.use({ reducedMotion: 'reduce' });
+
+  test('no enter, header exit, settle, or stop animation runs under reduced motion', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    const tasks = [makeTask('task-reduce-fail', 'running', '减少动效命令')];
+    await installMotionRecorder(page);
+    const mock = await installSocket(page, [liveSnapshot({ tasks })]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group.locator('.turn-running')).toBeVisible();
+    await expect(group.locator('.turn-segment .turn-tool').first()).toBeVisible();
+
+    // Streaming: a new row arrives without a class, animation start, or any
+    // transition.
+    mock.send({
+      type: 'block_started',
+      runId: RUN_ID,
+      itemId: 'e2e-live-a1',
+      blockId: 'e2e-live-a1:1',
+      block: toolBlock('tool-live-reduce', 'echo reduced'),
+    });
+    const newRow = group.locator('.turn-tool[data-timeline-key="t:e2e-live-a1:1"]');
+    await expect(newRow).toBeVisible();
+    await expect(newRow).not.toHaveClass(/turn-enter/);
+    await page.evaluate(
+      () =>
+        new Promise<void>((resolve) => {
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+        }),
+    );
+    let state = await motionState(page);
+    expect(state.events.filter((event) => event.name === 'turn-enter')).toEqual([]);
+    expect(state.mutations.filter((mutation) => mutation.className?.includes('turn-enter'))).toEqual([]);
+
+    // Tasks: terminal transition carries no class or animation; a mounted
+    // panel never replays it.
+    await page.locator('.task-pill').click();
+    const sidebar = page.locator('.right-sidebar');
+    await expect(sidebar).toContainText('减少动效命令');
+    await resetMotion(page);
+    mock.send({
+      type: 'background_tasks',
+      runId: RUN_ID,
+      sessionId: SESSION_ID,
+      tasks: [{ ...tasks[0]!, status: 'completed', exitCode: 0, endedAt: isoNow() }],
+    });
+    await expect(sidebar.locator('.process-row[data-process-status="completed"]')).toBeVisible();
+    await expect(sidebar.locator('.process-row.is-settling')).toHaveCount(0);
+    await page.waitForTimeout(220);
+    await expect(sidebar.locator('.process-row.is-settling')).toHaveCount(0);
+    state = await motionState(page);
+    expect(state.events.filter((event) => event.name === 'task-settle')).toEqual([]);
+    expect(state.mutations.filter((mutation) => mutation.className?.includes('is-settling'))).toEqual([]);
+    await page.getByRole('button', { name: '收起辅助侧栏' }).click();
+
+    // Header and composer both end with the same turn_end. The glyph's
+    // transition duration is zero and there is no leaving phase at all.
+    const header = await group.locator('.turn-running-block > button').evaluate((node) => {
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      const running = node.querySelector('.turn-running-layer');
+      const digest = node.querySelector('.turn-digest-layer');
+      store.refs = { ...store.refs, headButton: node, runningLayer: running, digestLayer: digest };
+      return {
+        runningLayerConnected: running?.isConnected ?? false,
+        transition: getComputedStyle(running as Element).transitionDuration,
+      };
+    });
+    expect(header.runningLayerConnected).toBe(true);
+    expect(header.transition).toBe('0s');
+    const input = page.locator('.composer-input');
+    await input.fill('减少动效');
+    await expect(input).toContainText('减少动效');
+    await expect(page.locator('.send-btn.stop')).toBeVisible();
+    await expect(page.locator('.composer-right .send-btn:not(.stop)')).toBeVisible();
+    const glyphTransition = await page.locator('.send-glyph').evaluate((node) => {
+      const child = node.querySelector('svg') ?? node.firstElementChild;
+      return child ? getComputedStyle(child).transitionDuration : null;
+    });
+    expect(glyphTransition).toBe('0s');
+    await page.evaluate(() => {
+      const stopButton = document.querySelector('.send-btn.stop');
+      (stopButton as HTMLElement | null)?.focus();
+      const store = (window as unknown as { __motion: MotionStore }).__motion;
+      store.refs = { ...store.refs, stopButton };
+    });
+    await resetMotion(page);
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID, durationMs: 1500 });
+    await expect(group.locator('.turn-running-block > button')).toHaveClass(/turn-digest/);
+    await expect(page.locator('.send-btn.stop')).toHaveCount(0);
+    state = await motionState(page);
+    expect(state.leave).toBeUndefined();
+    expect(state.stopLeave).toBeUndefined();
+    expect(state.events.filter((event) => event.name === 'send-stop-out')).toEqual([]);
+    expect(state.mutations.filter((mutation) => mutation.className?.includes('is-leaving'))).toEqual([]);
+    await expect(group.locator('.turn-running-layer')).toHaveText('');
+    await expect(group.locator('.turn-digest-layer')).toHaveClass(/is-active/);
+    await page.waitForTimeout(220);
+    await expect(group.locator('.turn-running-layer')).toHaveText('');
+    await expect(group.locator('.turn-running-layer')).not.toHaveClass(/is-leaving/);
+    const runningHidden = await group.locator('.turn-running-layer').getAttribute('aria-hidden');
+    expect(runningHidden).toBe('true');
+    await expect(page.locator('.send-btn.stop')).toHaveCount(0);
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+});
+
+test.describe('dark narrow desktop motion layout', () => {
+  test.use({
+    colorScheme: 'dark',
+    reducedMotion: 'no-preference',
+    viewport: { width: 960, height: 900 },
+  });
+
+  test('the live header and Stop/Send pair stay in place at 960px and 720px', async ({ page, request }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    const headers = { authorization: `Bearer ${token}` };
+    const before = (await (await request.get('/api/preferences', { headers })).json()) as {
+      appearance?: Record<string, unknown>;
+    };
+    const original = before.appearance;
+    try {
+      await request.patch('/api/preferences', {
+        headers,
+        data: { appearance: { ...(original ?? {}), themeMode: 'dark' } },
+      });
+      await page.addInitScript(() => {
+        localStorage.removeItem('hermit.prefs.v1');
+        localStorage.removeItem('hermit.appearance.v1');
+        localStorage.removeItem('hermit.theme');
+      });
+      await installMotionRecorder(page);
+      await installSocket(page, [liveSnapshot()]);
+      await openSession(page);
+      await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+      const headerButton = page.locator(`${focusGroup()} .turn-running-block > button`);
+      await expect(headerButton).toBeVisible();
+      await page.locator('.composer-input').fill('窄屏排队');
+      const stop = page.locator('.send-btn.stop');
+      const send = page.locator('.composer-right .send-btn:not(.stop)');
+      await expect(stop).toBeVisible();
+      await expect(send).toBeVisible();
+      for (const width of [960, 720]) {
+        await page.setViewportSize({ width, height: 900 });
+        await expect(headerButton).toBeVisible();
+        await expect(stop).toBeVisible();
+        await expect(send).toBeVisible();
+        expect(await headerButton.evaluate((node) => node.getBoundingClientRect().height)).toBe(33);
+        expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+        await page.screenshot({ path: path.join(artifacts, `conversation-motion-dark-${width}.png`) });
+      }
+      expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+    } finally {
+      await request.patch('/api/preferences', {
+        headers,
+        data: { appearance: original ?? { themeMode: 'system' } },
+      });
+    }
+  });
+});
+
+test.describe('phone shell motion layout', () => {
+  test.use({
+    hasTouch: true,
+    isMobile: true,
+    reducedMotion: 'no-preference',
+    viewport: { width: 390, height: 844 },
+  });
+
+  test('the phone shell shows the live header and Stop/Send controls', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await installMotionRecorder(page);
+    await installSocket(page, [liveSnapshot()]);
+    await openSession(page);
+    await expect(page.locator('.mobile-shell')).toBeVisible();
+    const headerButton = page.locator(`${focusGroup()} .turn-running-block > button`);
+    await expect(headerButton).toBeVisible();
+    expect(await headerButton.evaluate((node) => node.getBoundingClientRect().height)).toBe(33);
+    await page.locator('.composer-input').fill('手机排队');
+    await expect(page.locator('.send-btn.stop')).toBeVisible();
+    await expect(page.locator('.composer-right .send-btn:not(.stop)')).toBeVisible();
+    await expect(page.locator('.composer-right .send-btn:not(.stop)')).toBeInViewport();
+    await page.screenshot({ path: path.join(artifacts, 'conversation-motion-mobile.png') });
+    expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
 });

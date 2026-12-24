@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type {
   AgentBackend,
@@ -323,6 +323,24 @@ export function Composer({
   useOverlayBack(plusOpen, () => setPlusOpen(false));
   useOverlayBack(permissionOpen, () => setPermissionOpen(false));
   const [uploading, setUploading] = useState(0);
+  // Stop stays mounted through its short exit so the same button can fade
+  // out; only the phase is kept here, content comes from the live turn.
+  const [stopPhase, setStopPhase] = useState<'hidden' | 'shown' | 'leaving'>(() => (running ? 'shown' : 'hidden'));
+  const stopRef = useRef<HTMLButtonElement | null>(null);
+  if (running && stopPhase !== 'shown') {
+    setStopPhase('shown');
+  } else if (!running && stopPhase === 'shown') {
+    const reduced = typeof window !== 'undefined' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    setStopPhase(reduced ? 'hidden' : 'leaving');
+  }
+  useLayoutEffect(() => {
+    if (stopPhase !== 'leaving') return;
+    if (document.activeElement === stopRef.current) stopRef.current?.blur();
+    const timer = window.setTimeout(() => {
+      setStopPhase((current) => (current === 'leaving' ? 'hidden' : current));
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [stopPhase]);
   const [dragOver, setDragOver] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
   // The `@` panel is driven by the editor's caret, not by scanning the whole
@@ -1241,31 +1259,46 @@ export function Composer({
             onEffortChange={onEffortChange}
             onRefresh={onRefreshModels}
           />
-          {running && (
-            <>
-              <Tip text={t`停止当前运行`} side="top">
-                <button className="send-btn stop" onClick={onStop} aria-label={t`停止运行`}>
-                  <span className="stop-glyph" />
-                </button>
-              </Tip>
-              {hasContent && (
-                <Tip text={sendNowInLoop ? t`立即发送（目标循环中）` : t`排队发送（Ctrl+Enter 立即发送）`} side="top">
-                  <button
-                    className="send-btn"
-                    onClick={() => submit(sendNowInLoop ? 'now' : 'queue')}
-                    disabled={!canSend}
-                    aria-label={sendNowInLoop ? t`立即发送` : t`排队发送`}
-                  >
-                    {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
-                  </button>
-                </Tip>
-              )}
-            </>
+          {stopPhase !== 'hidden' && (
+            <Tip key="stop" text={t`停止当前运行`} side="top">
+              <button
+                ref={stopRef}
+                className={`send-btn stop${stopPhase === 'leaving' ? ' is-leaving' : ''}`}
+                onClick={() => {
+                  if (stopPhase !== 'leaving') onStop();
+                }}
+                aria-disabled={stopPhase === 'leaving' ? true : undefined}
+                aria-hidden={stopPhase === 'leaving' ? true : undefined}
+                aria-label={t`停止运行`}
+                tabIndex={stopPhase === 'leaving' ? -1 : undefined}
+              >
+                <span className="stop-glyph" />
+              </button>
+            </Tip>
           )}
-          {!running && (
-            <Tip text={t`发送`} side="top">
-              <button className="send-btn" onClick={() => submit()} disabled={!canSend} aria-label={t`发送`}>
-                {uploading > 0 ? <span className="spinner" /> : <ArrowUpIcon size={15} />}
+          {(running ? hasContent : true) && (
+            <Tip
+              key="send"
+              text={
+                running ? (sendNowInLoop ? t`立即发送（目标循环中）` : t`排队发送（Ctrl+Enter 立即发送）`) : t`发送`
+              }
+              side="top"
+            >
+              <button
+                className="send-btn"
+                onClick={
+                  canSend ? (running ? () => submit(sendNowInLoop ? 'now' : 'queue') : () => submit()) : undefined
+                }
+                // A native disabled prop makes Tip swap in its disabled wrapper
+                // and remount this button; the upload spinner lives inside it.
+                aria-disabled={!canSend ? true : undefined}
+                tabIndex={!canSend ? -1 : undefined}
+                aria-label={running ? (sendNowInLoop ? t`立即发送` : t`排队发送`) : t`发送`}
+              >
+                <span className={`send-glyph${uploading > 0 ? ' is-uploading' : ''}`} aria-hidden>
+                  <ArrowUpIcon size={15} />
+                  <span className="spinner" />
+                </span>
               </button>
             </Tip>
           )}
