@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -11,6 +12,7 @@ import { createPortal } from 'react-dom';
 import { holdModalOpen } from './Dialog';
 import { Tip } from './Tooltip';
 import { useOverlayBack } from '../../utils/overlayBack';
+import { captureSheetGhost, createGhostSlot, overlayGhostRegistry, type GhostSlot } from './overlayGhost';
 import { t } from '@lingui/core/macro';
 
 interface Props {
@@ -31,6 +33,8 @@ interface Props {
  */
 export function Sheet({ title, label, listRole = 'menu', onClose, children }: Props) {
   const ref = useRef<HTMLDivElement | null>(null);
+  const layerRef = useRef<HTMLDivElement | null>(null);
+  const scrimRef = useRef<HTMLDivElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     pointerId: number;
@@ -41,6 +45,12 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
   const dragYRef = useRef(0);
   const closeTimerRef = useRef<number | undefined>(undefined);
   const suppressClickRef = useRef(false);
+  // A pull-down past the threshold already animated the sheet off screen, so
+  // its unmount must not leave a second visual exit behind. Escape, cancel,
+  // scrim and back still take the normal closing path.
+  const skipGhostRef = useRef(false);
+  const closedRef = useRef(false);
+  const ghostSlot = useRef<GhostSlot | null>(null);
   // A long-press opens the sheet with the finger still down. The compatibility
   // click that follows touchend lands on the scrim, and must not dismiss the
   // sheet that gesture just opened. Only a press that started on the scrim
@@ -50,8 +60,36 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
   const [dragging, setDragging] = useState(false);
   const [scrollable, setScrollable] = useState(false);
 
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const requestClose = useCallback((skipGhost: boolean) => {
+    if (closedRef.current) return;
+    closedRef.current = true;
+    skipGhostRef.current = skipGhost;
+    if (closeTimerRef.current !== undefined) {
+      window.clearTimeout(closeTimerRef.current);
+      closeTimerRef.current = undefined;
+    }
+    onCloseRef.current();
+  }, []);
+
+  // Capture the visual exit before React detaches the portal; the drag path
+  // sets skipGhostRef so its already-visible slide-out is not repeated.
+  useLayoutEffect(() => {
+    const slot = createGhostSlot(overlayGhostRegistry, 'sheet');
+    ghostSlot.current = slot;
+    slot.reset();
+    return () => {
+      if (!skipGhostRef.current) {
+        slot.attach(captureSheetGhost(layerRef.current, scrimRef.current, ref.current));
+      }
+      ghostSlot.current = null;
+    };
+  }, []);
+
   // The system back gesture closes the sheet, like Escape and the scrim.
-  useOverlayBack(true, onClose);
+  useOverlayBack(true, () => requestClose(false));
 
   useEffect(() => holdModalOpen(), []);
 
@@ -70,7 +108,7 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
       if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
-        onClose();
+        requestClose(false);
       }
     };
     document.addEventListener('keydown', onKey, true);
@@ -85,7 +123,7 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
       document.removeEventListener('pointerdown', clearScrimPress, true);
       document.removeEventListener('keydown', onKey, true);
     };
-  }, [onClose]);
+  }, [requestClose]);
 
   useEffect(() => {
     ref.current?.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true });
@@ -122,12 +160,17 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
     dragRef.current = null;
     if (!state?.started) return;
     setDragging(false);
-    if (!cancelled && dragYRef.current > 80) {
-      // Let the sheet finish its downward motion before unmounting it.
+    if (!cancelled && dragYRef.current > 80 && !closedRef.current) {
+      // Let the sheet finish its downward motion before unmounting it. The
+      // already-animated slide-out replaces the shared exit ghost.
+      skipGhostRef.current = true;
       const height = ref.current?.offsetHeight ?? 0;
       dragYRef.current = height;
       setDragY(height);
-      closeTimerRef.current = window.setTimeout(() => onClose(), 200);
+      closeTimerRef.current = window.setTimeout(() => {
+        closeTimerRef.current = undefined;
+        requestClose(true);
+      }, 200);
       return;
     }
     dragYRef.current = 0;
@@ -197,12 +240,13 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
   const onScrimClick = () => {
     if (!scrimPressRef.current) return;
     scrimPressRef.current = false;
-    onClose();
+    requestClose(false);
   };
 
   return createPortal(
-    <div className="session-sheet-layer">
+    <div ref={layerRef} className="session-sheet-layer">
       <div
+        ref={scrimRef}
         className="session-sheet-scrim"
         aria-hidden="true"
         style={dragY ? { opacity: Math.max(0, 1 - dragY / 320) } : undefined}
@@ -239,7 +283,7 @@ export function Sheet({ title, label, listRole = 'menu', onClose, children }: Pr
         >
           {children}
         </div>
-        <button type="button" className="session-sheet-cancel" onClick={onClose}>
+        <button type="button" className="session-sheet-cancel" onClick={() => requestClose(false)}>
           {t`取消`}
         </button>
       </div>

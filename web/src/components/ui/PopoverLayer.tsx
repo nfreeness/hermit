@@ -10,6 +10,7 @@ import {
 } from '@floating-ui/react-dom';
 import {
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   type CSSProperties,
@@ -20,6 +21,7 @@ import {
 import { createPortal } from 'react-dom';
 import { isPhoneLayout } from '../../utils/media';
 import { registerFloatingLayer } from './floatingLayers';
+import { capturePopoverGhost, createGhostSlot, overlayGhostRegistry, type GhostSlot } from './overlayGhost';
 
 type PopoverPlacement =
   | 'top'
@@ -104,7 +106,21 @@ export function PopoverLayer({
   children,
   ...rest
 }: Props) {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const ghostSlot = useRef<GhostSlot | null>(null);
   const cssOnPhone = phonePlacement === 'css' && isPhoneLayout();
+
+  // A popover unmounts the moment its owner closes; leave a frozen clone so
+  // the exit does not depend on the anchor staying where it was.
+  useLayoutEffect(() => {
+    const slot = createGhostSlot(overlayGhostRegistry, 'popover');
+    ghostSlot.current = slot;
+    slot.reset();
+    return () => {
+      slot.attach(capturePopoverGhost(rootRef.current));
+      ghostSlot.current = null;
+    };
+  }, []);
   const boundary = useMemo(
     () =>
       typeof document === 'undefined'
@@ -190,6 +206,7 @@ export function PopoverLayer({
 
   const setPanel = (node: HTMLDivElement | null) => {
     refs.setFloating(node);
+    rootRef.current = node;
     if (panelRef) panelRef.current = node;
   };
 

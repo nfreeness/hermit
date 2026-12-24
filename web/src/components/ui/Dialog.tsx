@@ -1,7 +1,8 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { ComponentProps, RefObject } from 'react';
 import { useOverlayBack } from '../../utils/overlayBack';
+import { captureDialogGhost, createGhostSlot, overlayGhostRegistry, type GhostSlot } from './overlayGhost';
 
 interface Props extends Omit<ComponentProps<'div'>, 'role'> {
   /** Accessible name. Omit when the panel labels itself with `aria-labelledby`. */
@@ -88,7 +89,22 @@ export function Dialog({
   ...rest
 }: Props) {
   const panelRef = useRef<HTMLDivElement>(null);
+  const scrimRef = useRef<HTMLDivElement>(null);
+  const ghostSlot = useRef<GhostSlot | null>(null);
   const [token] = useState(() => Symbol('dialog'));
+
+  // Capture the visual exit before React detaches the portal. Real behaviour
+  // (modal stack, focus, Escape/Tab, outside press) is already cleaned up by
+  // the effects below; the ghost only fades what was on screen for a moment.
+  useLayoutEffect(() => {
+    const slot = createGhostSlot(overlayGhostRegistry, 'dialog');
+    ghostSlot.current = slot;
+    slot.reset();
+    return () => {
+      slot.attach(captureDialogGhost(scrimRef.current, panelRef.current));
+      ghostSlot.current = null;
+    };
+  }, []);
   // The phone's system back dismisses the top dialog before it touches the
   // page underneath. Search owns an entry of its own and opts out.
   useOverlayBack(backGuard, onClose);
@@ -177,6 +193,7 @@ export function Dialog({
   // `position: fixed` means what it says on every shell.
   return createPortal(
     <div
+      ref={scrimRef}
       className={scrimClassName ? `modal-scrim ${scrimClassName}` : 'modal-scrim'}
       onMouseDown={(event) => {
         if (top && event.target === event.currentTarget) onClose();
