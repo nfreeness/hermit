@@ -216,6 +216,7 @@ import {
 } from './state/drafts';
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
+import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -5711,6 +5712,7 @@ export default function App() {
   const resyncByRun = useRef(new Map<string, string>());
   const serverSupportsResync = useRef(false);
   const serverSupportsTailRef = useRef(false);
+  const clientCapabilitiesRef = useRef(BASE_CLIENT_CAPABILITIES);
   const resyncQueueRef = useRef<RunResyncQueue | null>(null);
 
   const clearResync = useCallback((resyncId: string): string | undefined => {
@@ -5858,6 +5860,7 @@ export default function App() {
           Array.isArray(message.capabilities) &&
           message.capabilities.includes(SESSION_TAIL_CAPABILITY);
         serverSupportsTailRef.current = tailSupported;
+        clientCapabilitiesRef.current = negotiatedClientCapabilities(message.capabilities);
         setTailConnection({ epoch: tailEpoch, supported: tailSupported, online: true });
         setTailHelloVersion((value) => value + 1);
         syncServerClock(message.serverTime, message.timeZone);
@@ -6366,6 +6369,7 @@ export default function App() {
   useEffect(() => {
     if (socket.connected) return;
     serverSupportsTailRef.current = false;
+    clientCapabilitiesRef.current = BASE_CLIENT_CAPABILITIES;
     setTailConnection({ supported: false, online: false });
   }, [socket.connected, setTailConnection]);
 
@@ -6493,7 +6497,7 @@ export default function App() {
         visible,
         sessionId: transcriptVisible && visible && focused ? activeSessionId : null,
         viewingOnly: true,
-        capabilities: ['resync', 'frame_chunks', 'session_tail'],
+        capabilities: clientCapabilitiesRef.current,
       });
     };
     const onPageHide = () => {
@@ -6502,7 +6506,7 @@ export default function App() {
         visible: false,
         sessionId: null,
         viewingOnly: true,
-        capabilities: ['resync', 'frame_chunks', 'session_tail'],
+        capabilities: clientCapabilitiesRef.current,
       });
     };
     let blurTimer: number | undefined;
@@ -6525,7 +6529,7 @@ export default function App() {
       window.removeEventListener('pagehide', onPageHide);
       window.removeEventListener('pageshow', report);
     };
-  }, [socket.connected, socket.send, activeSessionId, transcriptVisible]);
+  }, [socket.connected, socket.send, activeSessionId, transcriptVisible, tailHelloVersion]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;

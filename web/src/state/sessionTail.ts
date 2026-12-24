@@ -9,12 +9,31 @@ import type {
   SessionTailSkipReason,
   TurnInfo,
 } from '@hermit/protocol';
-import { compareOrder, orderEquals } from '@hermit/protocol';
+import { CLIENT_CAPABILITIES, SESSION_TAIL_CAPABILITY, compareOrder, orderEquals } from '@hermit/protocol';
 import { weighValue } from '@hermit/protocol/weigh';
 import type { CachedTailRecord, TailSegmentInput } from './sessionCacheCore';
 
 export const TAIL_GATE_TIMEOUT_MS = 2000;
 export const TAIL_WATCH_MAX_IDS = 60;
+
+/** Capabilities an older server still understands without negotiating them. */
+export const BASE_CLIENT_CAPABILITIES: (typeof CLIENT_CAPABILITIES)[number][] = CLIENT_CAPABILITIES.filter(
+  (capability) => capability !== SESSION_TAIL_CAPABILITY,
+);
+
+/**
+ * Capabilities this client may declare in `client_state`: only what the
+ * connected server advertised in `hello`. Older servers reject a capability
+ * outside their whitelist and drop the whole frame, losing visibility,
+ * viewing session and base capabilities.
+ */
+export function negotiatedClientCapabilities(
+  serverCapabilities: readonly string[] | undefined,
+): (typeof CLIENT_CAPABILITIES)[number][] {
+  if (!Array.isArray(serverCapabilities)) return [];
+  const supported = new Set(serverCapabilities);
+  return CLIENT_CAPABILITIES.filter((capability) => supported.has(capability));
+}
 
 /**
  * Session-tail runtime state shared by the WebSocket handler and the transcript

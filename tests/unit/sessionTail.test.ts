@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ContentOrder, Item, SessionDetail, SessionSummary } from '@hermit/protocol';
 import {
+  BASE_CLIENT_CAPABILITIES,
   SessionTailRuntime,
   TAIL_GATE_TIMEOUT_MS,
   mergeTailSummary,
+  negotiatedClientCapabilities,
   type TailFrameMessage,
 } from '../../web/src/state/sessionTail.ts';
 import { mergeTailWindow } from '../../web/src/state/transcriptPage.ts';
@@ -380,4 +382,18 @@ test('a new clock epoch clears the observed version floor', () => {
   assert.equal(runtime.observeDetailVersion('s1', 'm1', order(10, 1, 'E2')), true);
   const accepted = runtime.acceptFrame(frame('s1', order(11, 1, 'E2'), 'm1'));
   assert.equal(accepted.accepted, true);
+});
+
+test('client_state capabilities are limited to what the connected server advertised', () => {
+  // An older server whitelists only resync/frame_chunks; declaring session_tail
+  // makes it drop the whole client_state frame (visibility, viewing session).
+  assert.deepEqual(negotiatedClientCapabilities(['resync', 'frame_chunks']), ['resync', 'frame_chunks']);
+  assert.deepEqual(negotiatedClientCapabilities(['resync', 'frame_chunks', 'session_tail']), [
+    'resync',
+    'frame_chunks',
+    'session_tail',
+  ]);
+  assert.deepEqual(negotiatedClientCapabilities(['session_tail', 'unknown']), ['session_tail']);
+  assert.deepEqual(negotiatedClientCapabilities(undefined), []);
+  assert.deepEqual(BASE_CLIENT_CAPABILITIES, ['resync', 'frame_chunks']);
 });
