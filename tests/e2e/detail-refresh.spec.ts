@@ -1014,4 +1014,69 @@ test.describe('detail refresh catch-up', () => {
     await page.waitForTimeout(500);
     expect(detailRequests).toBe(0);
   });
+
+  test('an unread historical session shows its latest reply first and acknowledges the mark without HTTP detail', async ({
+    page,
+    request,
+  }) => {
+    const fixture = makeFixture('未读首帧');
+    appendRows(fixture, [
+      userRow(fixture, '未读追问：未读首帧'),
+      assistantRow(fixture, '最新未读回复：未读首帧无需等待 HTTP', `${fixture.id}-msg-unread-latest`),
+      titleRow(fixture, '未读首帧完成'),
+    ]);
+    await waitIndexed(request, fixture.id);
+    const marked = await request.post(`/api/sessions/${fixture.id}/unread`, {
+      headers,
+      data: { unread: true },
+    });
+    expect(marked.ok()).toBe(true);
+
+    let detailRequests = 0;
+    const hold = gate();
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${fixture.id}`,
+      async (route) => {
+        const requestUrl = new URL(route.request().url());
+        if (route.request().method() !== 'GET' || requestUrl.searchParams.has('after')) {
+          await route.continue();
+          return;
+        }
+        detailRequests += 1;
+        await hold.promise;
+        await fulfillFresh(route).catch(() => {});
+      },
+    );
+    const errors = watchConsole(page);
+    try {
+      await withCompact(page, false);
+      await page.goto(`/${TOKEN_QUERY}`);
+      await expect(page.locator('.sidebar')).toBeVisible();
+      await expandProjects(page);
+      const row = page.locator(`.session-row[data-session-id="${fixture.id}"]`).first();
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      const dot = row.locator('.session-unread');
+      await expect(dot).toBeVisible({ timeout: 15_000 });
+
+      await row.click();
+      await expect(page).toHaveURL(new RegExp(`/session/${fixture.id}`));
+      await expect(page.locator('.markdown', { hasText: '最新未读回复：未读首帧无需等待 HTTP' })).toBeVisible({
+        timeout: 15_000,
+      });
+      await expect(page.locator('.markdown', { hasText: '首轮旧回复：未读首帧' })).toBeVisible();
+      await expect(dot).toHaveCount(0);
+      expect(errors).toEqual([]);
+    } finally {
+      hold.release();
+      await request
+        .post(`/api/sessions/${fixture.id}/unread`, {
+          headers,
+          data: { unread: false },
+        })
+        .catch(() => {});
+    }
+    await page.waitForTimeout(500);
+    await expect(page.locator('.markdown', { hasText: '最新未读回复：未读首帧无需等待 HTTP' })).toBeVisible();
+    expect(detailRequests).toBe(0);
+  });
 });
