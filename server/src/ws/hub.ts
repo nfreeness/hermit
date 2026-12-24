@@ -58,6 +58,7 @@ import type { TranscriptDynamicSnapshot } from '../transcript/detail-merge.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
+import { noteSessionViewed } from '../state/unread-tail.js';
 import { attachmentById } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
@@ -1917,6 +1918,19 @@ export class Hub {
           if (runs.length > 0) this.send(ws, { type: 'run_snapshot', runs });
           const goalFrames = this.runManager.viewingGoalFrames?.(viewing) ?? [];
           for (const frame of goalFrames) this.send(ws, frame);
+        }
+        // A visible window looking at this conversation cancels a pending
+        // unread by epoch. Visibility changes alone never clear an exposed
+        // mark: a manual "mark unread" must survive blur/focus and hide/show,
+        // and the explicit read path remains the only way to clear it.
+        if (typeof viewing === 'string' && state.record.visible) {
+          void noteSessionViewed(viewing)
+            .then((changed) => {
+              if (changed) this.notifySessionsChanged([viewing]);
+            })
+            .catch((error) => {
+              console.warn('[unread] 取消待暴露未读失败', error);
+            });
         }
         return;
       }

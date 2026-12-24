@@ -439,6 +439,7 @@ const runManager = new RunManager(
 hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
 initUnreadTail({
   hasTailWatchers: (sessionId) => hub.tailWatcherCount(sessionId) > 0,
+  hasVisibleViewer,
   deliverExposure: (sessionId, options) => hub.deliverExposure(sessionId, options),
   notifyChanged: (sessionId) => hub.notifySessionsChanged([sessionId]),
 });

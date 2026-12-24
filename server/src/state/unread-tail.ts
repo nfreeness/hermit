@@ -13,6 +13,7 @@ import {
   backfillUnreadPendingTurn,
   cancelUnreadPending,
   clearRewoundUnread,
+  clearUnreadIfMatches,
   getSessionState,
   markUnreadPending,
   refreshUnreadOrder,
@@ -34,6 +35,7 @@ import { TAIL_READY_DEADLINE_MS, tailTargetPresence } from '../transcript/tail-p
 
 export interface UnreadTailDeps {
   hasTailWatchers(sessionId: string): boolean;
+  hasVisibleViewer(sessionId: string): boolean;
   deliverExposure(sessionId: string, options: { releaseOrder: Order; forceSkip?: boolean }): Promise<void>;
   notifyChanged(sessionId: string): void;
 }
@@ -119,6 +121,37 @@ async function tryFastSettle(sessionId: string, epoch: string): Promise<void> {
   await settleTailReady(sessionId, epoch, view.contentOrder, view.tail.lastTurnId);
 }
 
+/**
+ * Cancel the pending unread while a visible window is reading the session,
+ * matched by pending epoch so a replaced pending survives. Cancelling only a
+ * pending exposes nothing and needs no broadcast. When a concurrent settle
+ * wins the CAS and exposes the mark we tried to cancel, clear only that new
+ * mark; an unread that already existed (a manual "mark unread") is never
+ * touched here.
+ */
+async function cancelPendingForViewer(sessionId: string, epoch?: string): Promise<boolean> {
+  if (!deps?.hasVisibleViewer(sessionId)) return false;
+  const before = getSessionState(sessionId);
+  const pending = before.unreadPending;
+  if (!pending || (epoch !== undefined && pending.epoch !== epoch)) return false;
+  clearTimer(sessionId, pending.epoch);
+  const cancelled = await cancelUnreadPending(sessionId, { epoch: pending.epoch });
+  if (cancelled) return false;
+  const after = getSessionState(sessionId);
+  if (after.unreadAt && after.unreadAt !== before.unreadAt) {
+    return clearUnreadIfMatches(sessionId, after.unreadAt);
+  }
+  return false;
+}
+
+/** A visible window reports it is reading this session. */
+export async function noteSessionViewed(sessionId: string): Promise<boolean> {
+  if (!deps) return false;
+  const changed = await cancelPendingForViewer(sessionId);
+  if (changed) deps.notifyChanged(sessionId);
+  return changed;
+}
+
 async function settleTailReady(
   sessionId: string,
   epoch: string,
@@ -134,7 +167,15 @@ async function settleTailReady(
     if (!pending || pending.epoch !== epoch) return;
     if (!orderSatisfies(contentOrder, pending.targetContentOrder)) return;
     clearTimer(sessionId, epoch);
+    if (deps.hasVisibleViewer(sessionId)) {
+      if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
+      return;
+    }
     await deps.deliverExposure(sessionId, { releaseOrder: contentOrder });
+    if (deps.hasVisibleViewer(sessionId)) {
+      if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
+      return;
+    }
     const current = getSessionState(sessionId).unreadPending;
     if (!current || current.epoch !== epoch) return;
     const settled = await settleUnreadPending(
@@ -161,8 +202,16 @@ async function settleNoTail(sessionId: string, epoch: string): Promise<void> {
   const pending = getSessionState(sessionId).unreadPending;
   if (!pending || pending.epoch !== epoch) return;
   clearTimer(sessionId, epoch);
+  if (deps.hasVisibleViewer(sessionId)) {
+    if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
+    return;
+  }
   const releaseOrder = currentReleaseOrder(sessionId);
   await deps.deliverExposure(sessionId, { releaseOrder, forceSkip: true });
+  if (deps.hasVisibleViewer(sessionId)) {
+    if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
+    return;
+  }
   const current = getSessionState(sessionId).unreadPending;
   if (!current || current.epoch !== epoch) return;
   const settled = await settleUnreadPending(
@@ -220,11 +269,17 @@ async function onTailSettled(sessionId: string, info: TailSettledInfo): Promise<
   await settleTailReady(sessionId, pending.epoch, info.contentOrder, info.lastTurnId);
 }
 
-/** Last tail-capable watcher left while a pending existed: expose immediately. */
+/**
+ * Last tail-capable watcher left while a pending existed: expose immediately.
+ * Defer one microtask so a disconnecting client's visible record is removed
+ * before `settleNoTail` checks whether anyone is still viewing.
+ */
 export function noteTailWatchersIdle(sessionId: string): void {
-  const pending = getSessionState(sessionId).unreadPending;
-  if (!pending) return;
-  void settleNoTail(sessionId, pending.epoch);
+  queueMicrotask(() => {
+    const pending = getSessionState(sessionId).unreadPending;
+    if (!pending) return;
+    void settleNoTail(sessionId, pending.epoch);
+  });
 }
 
 export function noteUnreadCancelled(sessionId: string): void {

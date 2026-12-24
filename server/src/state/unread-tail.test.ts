@@ -40,6 +40,7 @@ const delivered: Array<{ id: string; options: { releaseOrder: unknown; forceSkip
 const watchers = new Set<string>();
 unreadTail.initUnreadTail({
   hasTailWatchers: (id) => watchers.has(id),
+  hasVisibleViewer: () => false,
   deliverExposure: async (id, options) => {
     delivered.push({ id, options });
   },
