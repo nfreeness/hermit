@@ -1,0 +1,206 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import type { SessionSummary } from '@hermit/protocol';
+import { parseClaudeBoundedTail } from '../claude/parser.js';
+import { parseCodexBoundedTail } from '../codex/rollout/parse.js';
+import { projectTail } from './tail-projection.js';
+
+const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bounded-tail-'));
+process.env.HERMIT_STATE_DIR = stateDir;
+test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+const CWD = '/private/tmp/hermit-bounded-tail';
+
+function summary(id: string): SessionSummary {
+  return {
+    id,
+    projectId: 'p',
+    projectPath: CWD,
+    title: id,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    messageCount: 1,
+    model: 'claude-sonnet-5-5',
+    permissionMode: null,
+    costUsd: null,
+    size: 1024,
+  };
+}
+
+function claudeLines(turns: number, opts: { tailPromptAtEnd?: boolean } = {}): string {
+  const lines: string[] = [];
+  let parent: string | null = null;
+  for (let i = 0; i < turns; i += 1) {
+    const u = `u${i}`;
+    const a = `a${i}`;
+    lines.push(
+      JSON.stringify({
+        sessionId: 'claude-bounded',
+        cwd: CWD,
+        isSidechain: false,
+        isMeta: false,
+        type: 'user',
+        uuid: u,
+        promptId: `prompt-${u}`,
+        ...(parent ? { parentUuid: parent } : {}),
+        timestamp: `2026-01-01T00:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        message: { role: 'user', content: `question ${i} ${'q'.repeat(2048)}` },
+      }),
+    );
+    lines.push(
+      JSON.stringify({
+        sessionId: 'claude-bounded',
+        cwd: CWD,
+        isSidechain: false,
+        isMeta: false,
+        type: 'assistant',
+        uuid: a,
+        parentUuid: u,
+        timestamp: `2026-01-01T01:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        message: {
+          id: `m${i}`,
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: `answer ${i} ${'r'.repeat(6144)}` }],
+        },
+      }),
+    );
+    if (opts.tailPromptAtEnd !== false || i === 0) {
+      lines.push(
+        JSON.stringify({
+          sessionId: 'claude-bounded',
+          type: 'last-prompt',
+          lastPrompt: 'x',
+          leafUuid: a,
+        }),
+      );
+    }
+    parent = a;
+  }
+  return `${lines.join('\n')}\n`;
+}
+
+function write(name: string, text: string): string {
+  const file = path.join(stateDir, name);
+  fs.writeFileSync(file, text);
+  return file;
+}
+
+test('a bounded Claude tail read matches the full parse window for a >4 MiB transcript', () => {
+  const file = write('claude-large.jsonl', claudeLines(600));
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  const full = parseClaudeBoundedTail(file, 'claude-bounded', 64 * 1024 * 1024);
+  assert.equal(full.ok, true);
+  if (!full.ok) return;
+  assert.equal(full.truncated, false);
+  const bounded = parseClaudeBoundedTail(file, 'claude-bounded');
+  assert.equal(bounded.ok, true);
+  if (!bounded.ok) return;
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.metadataIncomplete, true);
+  assert.ok(bounded.bytesRead <= 4 * 1024 * 1024);
+  assert.ok(bounded.tail.ringTruncated);
+  const fullProjected = projectTail({ summary: summary('claude-bounded'), tail: full.tail });
+  const boundedProjected = projectTail({
+    summary: summary('claude-bounded'),
+    tail: bounded.tail,
+    metadataIncomplete: true,
+  });
+  assert.equal(fullProjected.ok, true);
+  assert.equal(boundedProjected.ok, true);
+  if (!fullProjected.ok || !boundedProjected.ok) return;
+  assert.deepEqual(
+    boundedProjected.tail.items.map((item) => item.id),
+    fullProjected.tail.items.map((item) => item.id),
+  );
+  assert.deepEqual(boundedProjected.tail.items, fullProjected.tail.items);
+  assert.equal(boundedProjected.tail.before, fullProjected.tail.before);
+  assert.equal(boundedProjected.tail.hasMoreBefore, fullProjected.tail.hasMoreBefore);
+});
+
+test('a bounded Claude read without a checkpoint or with a compaction seam is uncertified', () => {
+  const noCheckpoint = write('claude-no-checkpoint.jsonl', claudeLines(600, { tailPromptAtEnd: false }));
+  const first = parseClaudeBoundedTail(noCheckpoint, 'claude-bounded');
+  assert.equal(first.ok, false);
+  if (!first.ok) assert.equal(first.detail, 'checkpoint-outside-window');
+
+  const seamFile = write(
+    'claude-seam.jsonl',
+    `${claudeLines(600).trimEnd()}\n${JSON.stringify({
+      sessionId: 'claude-bounded',
+      type: 'system',
+      subtype: 'compact_boundary',
+      uuid: 'seam',
+      timestamp: '2026-01-01T02:00:00.000Z',
+      compactMetadata: {},
+    })}\n`,
+  );
+  const seam = parseClaudeBoundedTail(seamFile, 'claude-bounded');
+  assert.equal(seam.ok, false);
+  if (!seam.ok) assert.equal(seam.detail, 'compaction-seam');
+});
+
+function codexLines(turns: number, opts: { turnContext?: boolean } = {}): string {
+  const rows: unknown[] = [
+    {
+      timestamp: '2026-01-01T00:00:00.000Z',
+      type: 'session_meta',
+      payload: { id: 'codex-bounded', cwd: CWD, timestamp: '2026-01-01T00:00:00.000Z' },
+    },
+  ];
+  for (let i = 0; i < turns; i += 1) {
+    if (opts.turnContext !== false) {
+      rows.push({
+        timestamp: '2026-01-01T00:00:01.000Z',
+        type: 'turn_context',
+        payload: { turn_id: `turn-${i}`, cwd: CWD, model: 'gpt-test' },
+      });
+    }
+    rows.push({
+      timestamp: '2026-01-01T00:00:02.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        turn_id: `turn-${i}`,
+        item: {
+          type: 'UserMessage',
+          id: `u${i}`,
+          content: [{ type: 'text', text: `question ${i} ${'q'.repeat(1024)}` }],
+        },
+      },
+    });
+    rows.push({
+      timestamp: '2026-01-01T00:00:03.000Z',
+      type: 'event_msg',
+      payload: {
+        type: 'item_completed',
+        turn_id: `turn-${i}`,
+        item: { type: 'AgentMessage', id: `a${i}`, text: `answer ${i} ${'r'.repeat(3072)}` },
+      },
+    });
+  }
+  return `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`;
+}
+
+test('a bounded Codex tail read certifies a large rollout suffix and rejects missing turn context', async () => {
+  const file = write('codex-large.jsonl', codexLines(1300));
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  const bounded = await parseCodexBoundedTail(file, 'codex-bounded');
+  assert.equal(bounded.ok, true);
+  if (!bounded.ok) return;
+  assert.equal(bounded.truncated, true);
+  assert.equal(bounded.metadataIncomplete, true);
+  assert.ok(bounded.tail.ringTruncated);
+  assert.ok(bounded.tail.visibleCount >= 244);
+  const projected = projectTail({ summary: summary('codex-bounded'), tail: bounded.tail });
+  assert.equal(projected.ok, true);
+  if (projected.ok) assert.ok(projected.tail.items.length > 0);
+
+  const noContext = write('codex-no-context.jsonl', codexLines(1300, { turnContext: false }));
+  const uncertified = await parseCodexBoundedTail(noContext, 'codex-bounded');
+  assert.equal(uncertified.ok, false);
+  if (!uncertified.ok) assert.equal(uncertified.detail, 'turn-context-outside-window');
+});

@@ -436,6 +436,23 @@ test('worker exit during runtime falls back to JSON with diagnostics, degraded s
         bufferedAmountBytes: 0,
         maxBufferedAmountBytes: 0,
       }),
+      tailStats: () => ({
+        framesSent: 0,
+        frameBytes: 0,
+        skipsSent: 0,
+        controlFrames: 0,
+        controlBytes: 0,
+        controlMerged: 0,
+        controlDropped: 0,
+        controlPendingBytes: 0,
+        controlOutstandingBytes: 0,
+        maxControlOutstandingBytes: 0,
+        pendingRefs: 0,
+        pendingBytes: 0,
+        maxPendingRefs: 0,
+        watchers: 0,
+        watchedSessions: 0,
+      }),
     },
   } as unknown as Parameters<typeof createPerfObserver>[0]);
   try {

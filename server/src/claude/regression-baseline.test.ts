@@ -36,10 +36,17 @@ const titleApi = { parseSkillInvocation, skillTitleSeed };
 
 function transcriptCase(session: 'basic' | 'compact', id: string): void {
   const file = path.join(fixtureDir, 'input/transcript', `${session}.jsonl`);
-  assert.deepStrictEqual(
-    normalizeSnapshot(transcriptSnapshot(parseApi, file, id)),
-    readJson(`expected/transcript/${session}.json`),
-  );
+  const actual = normalizeSnapshot(transcriptSnapshot(parseApi, file, id)) as {
+    detail: { pulse?: { lastTurnEnd?: { turnId?: string } } };
+    index: { pulse?: { lastTurnEnd?: { turnId?: string } } };
+  };
+  // Positive improvement: TurnEndPulse now carries the transcript turn id so
+  // pending unread terminal targets use the active turn (not the marker row).
+  // Check the new field explicitly, then compare every baseline-era field.
+  assert.equal(typeof actual.index.pulse?.lastTurnEnd?.turnId, 'string');
+  delete actual.detail.pulse?.lastTurnEnd?.turnId;
+  delete actual.index.pulse?.lastTurnEnd?.turnId;
+  assert.deepStrictEqual(actual, readJson(`expected/transcript/${session}.json`));
 }
 
 test('transcript: a plain session parses like main', () => {

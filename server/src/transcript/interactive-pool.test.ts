@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import fs, { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
+import express from 'express';
 import type { SessionDetail, SessionDetailDelta } from '@hermit/protocol';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import {
@@ -2164,5 +2166,247 @@ test('repeated export reuses rendered body chunks, refreshes only the header and
     assert.notEqual(stripExportLine(changed.text), stripExportLine(first.text));
   } finally {
     await pool.close();
+  }
+});
+
+// --- P1-3: snapshot-aware detail dedupe through the HTTP detail path ---
+const dedupeStateDir = path.join(root, 'state');
+const dedupeDataDir = path.join(root, 'data');
+fs.mkdirSync(dedupeStateDir, { recursive: true });
+fs.mkdirSync(dedupeDataDir, { recursive: true });
+process.env.HERMIT_STATE_DIR = dedupeStateDir;
+process.env.HERMIT_DATA_DIR = dedupeDataDir;
+process.env.HERMIT_CONFIG_FILE = path.join(root, 'config.json');
+process.env.HERMIT_TOKEN = 'tail-zyskocgk-dedupe-token';
+const { apiRouter } = await import('../http/api.js');
+const { PromptStore } = await import('../agent/system-prompts.js');
+const { projectIdFor } = await import('../claude/project-id.js');
+const { readTurnDurations } = await import('../state/turn-durations.js');
+const { getDetailVersions, transcriptVersionInputs, versionIdentityFor } = await import('./detail-version.js');
+const dedupePromptStore = new PromptStore();
+const dedupeFiles = new Map<string, string>();
+const dedupeSessions = new Map<string, Record<string, unknown>>();
+
+const dedupeRunManager = {
+  isWorking: () => false,
+  isRunning: () => false,
+  sessionActivity: () => null,
+  taskSnapshot: () => null,
+  runStartedAt: () => null,
+  refreshTasks: async () => null,
+};
+
+function dedupeSummary(id: string, projectPath: string): Record<string, unknown> {
+  return {
+    id,
+    projectId: projectIdFor(projectPath),
+    projectPath,
+    backend: 'claude-code',
+    title: id,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    messageCount: 2,
+    model: 'claude-sonnet-5-5',
+    permissionMode: null,
+    costUsd: null,
+    size: 200,
+  };
+}
+
+function dedupeExpectedMetaVersion(id: string, file: string): string {
+  return versionIdentityFor(
+    transcriptVersionInputs({ file, sessionId: id, parserVersion: 2, turnDurations: readTurnDurations(id) }),
+  ).metaVersion;
+}
+
+function fakeConsistencyWorker(): URL {
+  const file = path.join(root, 'consistency-worker.mjs');
+  writeFileSync(
+    file,
+    `import { parentPort } from 'node:worker_threads';
+import fs from 'node:fs';
+import path from 'node:path';
+parentPort.postMessage({ type: 'ready' });
+parentPort.on('message', async (m) => {
+  if (m.type !== 'run' || m.kind !== 'detail') return;
+  try { fs.appendFileSync(m.file + '.runs', 'x'); } catch {}
+  let content = '';
+  try { content = fs.readFileSync(m.file, 'utf8'); } catch {}
+  let marker = '';
+  try {
+    marker = fs.readFileSync(path.join(path.dirname(m.file), m.sessionId, 'subagents', 'marker.txt'), 'utf8');
+  } catch {}
+  if (m.sessionId.startsWith('gate-')) {
+    const started = m.file + '.started';
+    if (!fs.existsSync(started)) {
+      try { fs.writeFileSync(started, content + '|' + marker); } catch {}
+      while (!fs.existsSync(m.file + '.release')) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  }
+  if (m.sessionId === 'share-dedupe') {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  const data = {
+    summary: { id: m.sessionId, projectPath: '/repo/fake', backend: 'claude-code', title: 't' },
+    items: [],
+    turns: [{ id: 'turn-1', durationMs: m.turnDurations?.['turn-1'], source: 'native' }],
+    branches: [],
+    debug: { content, marker, includeSubagents: m.includeSubagents === true },
+  };
+  parentPort.postMessage({
+    type: 'result',
+    id: m.id,
+    ok: true,
+    data,
+    stats: {
+      ms: 1,
+      heapUsedMB: 1,
+      rssMB: 2,
+      peakHeapUsedMB: 10,
+      peakRssMB: 20,
+      cache: { transcript: { entries: 1, bytes: 100 }, compact: { entries: 0, bytes: 0, oversized: 0 } },
+    },
+  });
+});
+`,
+  );
+  return pathToFileURL(file);
+}
+
+async function waitForDedupeFile(file: string, timeoutMs = 5000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!fs.existsSync(file)) {
+    if (Date.now() > deadline) throw new Error(`file not found in time: ${file}`);
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+function fetchWithDedupeDeadline(url: string, timeoutMs: number): Promise<Response> {
+  return Promise.race([
+    fetch(url),
+    new Promise<Response>((_, reject) => {
+      const timer = setTimeout(() => reject(new Error(`request did not finish within ${timeoutMs}ms`)), timeoutMs);
+      timer.unref?.();
+    }),
+  ]);
+}
+
+async function startDedupeApp(detailPool: InteractivePool): Promise<{ base: string; close: () => Promise<void> }> {
+  const dedupeDeps = {
+    runManager: dedupeRunManager,
+    transcript: {
+      listSessions: () => [...dedupeSessions.values()],
+      listedSummary: (id: string) => dedupeSessions.get(id) ?? null,
+      getSession: () => {
+        throw new Error('main-thread parse must not run on the worker detail path');
+      },
+      hasSession: (id: string) => dedupeFiles.has(id) || dedupeSessions.has(id),
+      transcriptFile: (id: string) => dedupeFiles.get(id) ?? null,
+      sessionsForProject: () => [],
+      projectIdFor,
+      projectPathFromId: () => null,
+      listProjects: () => [],
+      knownProjectPaths: () => new Set(),
+    },
+    prompts: dedupePromptStore,
+    broadcast: () => {},
+    notifySessionsChanged: () => {},
+    runtime: {},
+    rotateAccessToken: async () => ({ token: '' }),
+    revokeDevice: () => null,
+    refreshPublicMode: async () => {},
+    interactivePool: detailPool,
+  };
+  const app = express();
+  app.use(express.json());
+  app.use('/api', apiRouter(dedupeDeps as unknown as Parameters<typeof apiRouter>[0]));
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+  return {
+    base,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+test('P1-3: concurrent detail dedupe includes file and subagent identity; changed snapshots run separately and only new versions register', async () => {
+  const detailPool = new InteractivePool({
+    workerCount: 2,
+    route: () => 0,
+    workerModule: fakeConsistencyWorker(),
+  });
+  const projectPath = '/repo/concurrency';
+  function makeSession(id: string, fileContent: string, marker: string): string {
+    const file = path.join(root, 'files', `${id}.jsonl`);
+    fs.mkdirSync(path.join(root, 'files'), { recursive: true });
+    fs.writeFileSync(file, fileContent);
+    const subDir = path.join(root, 'files', id, 'subagents');
+    fs.mkdirSync(subDir, { recursive: true });
+    fs.writeFileSync(path.join(subDir, 'marker.txt'), marker);
+    dedupeFiles.set(id, file);
+    dedupeSessions.set(id, dedupeSummary(id, projectPath));
+    return file;
+  }
+  const app = await startDedupeApp(detailPool);
+  try {
+    const shareFile = makeSession('share-dedupe', 'share', 'share-sub');
+    const [shareA, shareB] = await Promise.all([
+      fetch(`${app.base}/sessions/share-dedupe?limit=10`),
+      fetch(`${app.base}/sessions/share-dedupe?limit=10`),
+    ]);
+    assert.equal(shareA.status, 200);
+    assert.equal(shareB.status, 200);
+    const shareABody = (await shareA.json()) as { debug?: { content?: string } };
+    const shareBBody = (await shareB.json()) as { debug?: { content?: string } };
+    assert.equal(shareABody.debug?.content, 'share');
+    assert.equal(shareBBody.debug?.content, 'share');
+    assert.equal(
+      fs.existsSync(`${shareFile}.runs`) ? fs.readFileSync(`${shareFile}.runs`, 'utf8').length : 0,
+      1,
+      'identical concurrent detail requests share a single worker job',
+    );
+
+    const fileScenario = makeSession('gate-file', 'old-file', 'old-sub');
+    const fileA = fetch(`${app.base}/sessions/gate-file?limit=10`);
+    await waitForDedupeFile(`${fileScenario}.started`);
+    fs.writeFileSync(fileScenario, 'new-file-content');
+    const fileB = await fetchWithDedupeDeadline(`${app.base}/sessions/gate-file?limit=10`, 1500);
+    assert.equal(fileB.status, 200, 'B must not attach to A’s paused old-file job');
+    const fileBBody = (await fileB.json()) as { debug?: { content?: string }; metaVersion?: string };
+    assert.equal(fileBBody.debug?.content, 'new-file-content');
+    fs.writeFileSync(`${fileScenario}.release`, '1');
+    const fileARes = await fileA;
+    assert.equal(fileARes.status, 200);
+    const fileABody = (await fileARes.json()) as { debug?: { content?: string }; metaVersion?: string };
+    assert.equal(fileABody.debug?.content, 'new-file-content', 'A retries after the file identity changed');
+    const expectedFileMeta = dedupeExpectedMetaVersion('gate-file', fileScenario);
+    assert.equal(fileABody.metaVersion, expectedFileMeta);
+    assert.equal(fileBBody.metaVersion, expectedFileMeta);
+    assert.equal(getDetailVersions().currentFor('gate-file')?.metaVersion, expectedFileMeta);
+
+    const subScenario = makeSession('gate-sub', 'stable-file', 'old-sub');
+    const subA = fetch(`${app.base}/sessions/gate-sub?limit=10`);
+    await waitForDedupeFile(`${subScenario}.started`);
+    fs.writeFileSync(path.join(root, 'files', 'gate-sub', 'subagents', 'marker.txt'), 'new-sub-longer');
+    const subB = await fetchWithDedupeDeadline(`${app.base}/sessions/gate-sub?limit=10`, 1500);
+    assert.equal(subB.status, 200, 'B must not attach to A’s paused old-subagent job');
+    const subBBody = (await subB.json()) as { debug?: { marker?: string }; metaVersion?: string };
+    assert.equal(subBBody.debug?.marker, 'new-sub-longer');
+    fs.writeFileSync(`${subScenario}.release`, '1');
+    const subARes = await subA;
+    assert.equal(subARes.status, 200);
+    const subABody = (await subARes.json()) as { debug?: { marker?: string }; metaVersion?: string };
+    assert.equal(subABody.debug?.marker, 'new-sub-longer', 'A retries after the subagent digest changed');
+    const expectedSubMeta = dedupeExpectedMetaVersion('gate-sub', subScenario);
+    assert.equal(subABody.metaVersion, expectedSubMeta);
+    assert.equal(subBBody.metaVersion, expectedSubMeta);
+    assert.equal(getDetailVersions().currentFor('gate-sub')?.metaVersion, expectedSubMeta);
+  } finally {
+    fs.writeFileSync(path.join(root, 'files', 'gate-file.jsonl.release'), '1');
+    fs.writeFileSync(path.join(root, 'files', 'gate-sub.jsonl.release'), '1');
+    await app.close();
+    await detailPool.close();
   }
 });

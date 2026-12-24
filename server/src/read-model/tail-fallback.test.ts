@@ -1,0 +1,943 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import test from 'node:test';
+import express from 'express';
+import type { Item, SessionSummary, TurnInfo } from '@hermit/protocol';
+import type { StoreWriteBatch } from './store.js';
+
+/**
+ * Tail projection lifecycle: persisted SQLite rows survive memory eviction,
+ * stale rows are dropped and rebuilt through the bounded tail read (never a
+ * full index parse), and an uncertified bounded suffix falls back to a full
+ * parse only when the bounded read cannot certify the window.
+ *
+ * Storage boundaries: `session_tails` keeps only fitted partial metadata and
+ * its exact serialized bytes; complete metadata is backfilled into
+ * `session_tail_meta`; old schema rows and corrupt/oversized current rows are
+ * removed on boot; startup restores within the 16 MiB memory budget.
+ */
+const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-tail-fallback-'));
+const projectsDir = path.join(root, 'claude', 'projects');
+const projectPath = path.join(root, 'proj-a');
+const hiddenPath = path.join(root, 'proj-hidden');
+const configFile = path.join(root, 'config.json');
+const stateDir = path.join(root, 'state');
+const dataDir = path.join(root, 'data');
+process.env.HOME = path.join(root, 'home');
+process.env.HERMIT_STATE_DIR = stateDir;
+process.env.HERMIT_DATA_DIR = dataDir;
+process.env.HERMIT_CONFIG_FILE = configFile;
+process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
+process.env.HERMIT_TOKEN = 'tail--fawozemv-jvg';
+fs.mkdirSync(projectsDir, { recursive: true });
+fs.mkdirSync(projectPath, { recursive: true });
+fs.mkdirSync(hiddenPath, { recursive: true });
+fs.mkdirSync(stateDir, { recursive: true });
+fs.mkdirSync(dataDir, { recursive: true });
+
+const readModel = await import('./index.js');
+await import('../claude/backend.js');
+const model = await import('./model.js');
+const { getSnapshot } = model;
+const { READ_MODEL_FILE, READ_MODEL_VERSION } = await import('./persist.js');
+const { READ_MODEL_DB_FILE, STORE_SCHEMA_VERSION, ReadModelSqliteStore } = await import('./store.js');
+const { fetchSessionTail } = await import('../transcript/tail-service.js');
+const { projectIdFor } = await import('../claude/project-id.js');
+const { apiRouter } = await import('../http/api.js');
+const { PromptStore } = await import('../agent/system-prompts.js');
+const { getDetailVersions, transcriptVersionInputs, versionIdentityFor, TAIL_PROJECTION_SCHEMA_VERSION } = await import(
+  '../transcript/detail-version.js'
+);
+const {
+  __flushReadModelPersistForTests,
+  __resetReadModelForTests,
+  clearModelTail,
+  ensureModelTail,
+  loadModelTail,
+  readModelStatus,
+  readModelStoreDiagnostics,
+  readModelTail,
+  readModelTailDiagnostics,
+  shutdownReadModel,
+  startReadModel,
+} = readModel;
+
+function removeStoreFiles(): void {
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
+}
+
+test.after(async () => {
+  await shutdownReadModel();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function writeConfig(hidden = false): void {
+  fs.writeFileSync(
+    configFile,
+    JSON.stringify({
+      projects: [
+        { path: projectPath, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' },
+        ...(hidden ? [{ path: hiddenPath, name: 'Hidden', addedAt: '2026-01-01T00:00:00.000Z' }] : []),
+      ],
+      projectVisibility: 'manual',
+      hiddenProjects: hidden ? [hiddenPath] : [],
+    }),
+  );
+}
+
+function summary(id: string, pathValue = projectPath): SessionSummary {
+  return {
+    id,
+    projectId: projectIdFor(pathValue),
+    projectPath: pathValue,
+    title: id,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: '2026-01-01T00:00:00.000Z',
+    messageCount: 4,
+    model: 'claude-sonnet-5-5',
+    permissionMode: null,
+    costUsd: null,
+    size: 1024,
+  };
+}
+
+function transcript(id: string, turns: number, options: { lastPrompt?: boolean; projectPath?: string } = {}): string {
+  const projectValue = options.projectPath ?? projectPath;
+  const dir = path.join(projectsDir, `-tmp-${path.basename(projectValue)}`);
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.jsonl`);
+  const rows: unknown[] = [];
+  let parent: string | null = null;
+  for (let i = 0; i < turns; i += 1) {
+    const u = `${id.slice(0, 8)}-${String(i).padStart(4, '0')}-${'a'.repeat(24)}`;
+    const a = `assistant-${i}`;
+    const pad = options.lastPrompt === false ? 'q'.repeat(2048) : '';
+    rows.push({
+      type: 'user',
+      sessionId: id,
+      cwd: projectValue,
+      uuid: u,
+      ...(parent ? { parentUuid: parent } : {}),
+      timestamp: `2026-01-01T00:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+      message: { role: 'user', content: `question ${i} ${pad}` },
+    });
+    rows.push({
+      type: 'assistant',
+      sessionId: id,
+      cwd: projectValue,
+      uuid: a,
+      parentUuid: u,
+      timestamp: `2026-01-01T01:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+      message: {
+        id: `m${i}`,
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: `answer ${i} ${options.lastPrompt === false ? 'r'.repeat(6144) : ''}` }],
+      },
+    });
+    if (options.lastPrompt !== false) {
+      rows.push({ type: 'last-prompt', sessionId: id, lastPrompt: 'x', leafUuid: a });
+    }
+    parent = a;
+  }
+  fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  return file;
+}
+
+async function waitFor(predicate: () => boolean, timeoutMs = 30_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    if (Date.now() > deadline) throw new Error('condition not met in time');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function freshCorpus(hidden = false): Promise<void> {
+  await shutdownReadModel();
+  __resetReadModelForTests();
+  fs.rmSync(READ_MODEL_FILE, { force: true });
+  removeStoreFiles();
+  fs.rmSync(projectsDir, { recursive: true, force: true });
+  fs.mkdirSync(projectsDir, { recursive: true });
+  writeConfig(hidden);
+}
+
+async function waitReady(): Promise<void> {
+  await waitFor(() => {
+    const status = readModelStatus();
+    return status.ready && !status.building && !status.textBuilding;
+  });
+}
+
+async function waitTail(id: string): Promise<void> {
+  await waitFor(() => Boolean(getSnapshot().sessions.get(id)?.tail));
+}
+
+function queryRows<T>(sql: string, ...params: Array<string | number>): T[] {
+  const db = new DatabaseSync(READ_MODEL_DB_FILE, { readOnly: true });
+  try {
+    return db.prepare(sql).all(...params) as T[];
+  } finally {
+    db.close();
+  }
+}
+
+const LEGACY_DDL = `
+CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
+CREATE TABLE sessions (
+  id TEXT PRIMARY KEY, backend TEXT NOT NULL, file TEXT NOT NULL, key TEXT NOT NULL,
+  parser_version INTEGER NOT NULL, summary_json TEXT NOT NULL, substantive INTEGER NOT NULL,
+  has_units INTEGER NOT NULL, units_truncated INTEGER, units_dropped INTEGER
+) STRICT, WITHOUT ROWID;
+CREATE TABLE units (
+  session_id TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, item_id TEXT NOT NULL,
+  role TEXT NOT NULL, timestamp TEXT, turn_id TEXT, text TEXT NOT NULL,
+  PRIMARY KEY (session_id, position), FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+) STRICT;
+CREATE TABLE ignored (
+  id TEXT PRIMARY KEY, key TEXT NOT NULL, file TEXT NOT NULL, backend TEXT NOT NULL, parser_version INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE discovered_paths (path TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+CREATE TABLE session_tails (
+  session_id TEXT PRIMARY KEY, meta_version TEXT NOT NULL, content_order_json TEXT NOT NULL,
+  tail_json TEXT NOT NULL, tail_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE TABLE session_tail_meta (
+  session_id TEXT NOT NULL, meta_version TEXT NOT NULL, chunk INTEGER NOT NULL, data TEXT NOT NULL,
+  bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, meta_version, chunk)
+) STRICT, WITHOUT ROWID;
+CREATE INDEX idx_session_tails_updated ON session_tails(updated_at);
+CREATE INDEX idx_session_tail_meta_updated ON session_tail_meta(updated_at);
+`;
+
+function seedDatabase(
+  version: number,
+  rows: {
+    sessions: Array<{ id: string; file: string; summary: SessionSummary; parserVersion?: number }>;
+    tails: Array<{
+      id: string;
+      metaVersion: string;
+      order: unknown;
+      tailJson: string;
+      tailBytes?: number;
+      updatedAt?: number;
+      meta?: string;
+    }>;
+  },
+): void {
+  removeStoreFiles();
+  const db = new DatabaseSync(READ_MODEL_DB_FILE);
+  try {
+    db.exec(LEGACY_DDL);
+    db.exec(`PRAGMA user_version = ${version}`);
+    const insertMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
+    insertMeta.run('read_model_version', String(READ_MODEL_VERSION));
+    insertMeta.run('built_at', '2026-01-01T00:00:00.000Z');
+    const insertSession = db.prepare(`
+      INSERT INTO sessions (id, backend, file, key, parser_version, summary_json, substantive, has_units, units_truncated, units_dropped)
+      VALUES (?, 'claude-code', ?, ?, ?, ?, 1, 1, NULL, NULL)
+    `);
+    for (const session of rows.sessions) {
+      const stat = fs.statSync(session.file);
+      insertSession.run(
+        session.id,
+        session.file,
+        `${stat.mtimeMs}:${stat.size}`,
+        session.parserVersion ?? 2,
+        JSON.stringify(session.summary),
+      );
+    }
+    const insertTail = db.prepare(`
+      INSERT INTO session_tails (session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    for (const tail of rows.tails) {
+      insertTail.run(
+        tail.id,
+        tail.metaVersion,
+        JSON.stringify(tail.order),
+        tail.tailJson,
+        tail.tailBytes ?? Buffer.byteLength(tail.tailJson),
+        tail.updatedAt ?? 1,
+      );
+      if (tail.meta !== undefined) {
+        db.prepare(
+          'INSERT INTO session_tail_meta (session_id, meta_version, chunk, data, bytes, updated_at) VALUES (?, ?, 0, ?, ?, ?)',
+        ).run(tail.id, tail.metaVersion, tail.meta, Buffer.byteLength(tail.meta), tail.updatedAt ?? 1);
+      }
+    }
+  } finally {
+    db.close();
+  }
+}
+
+function staticBytesOf(tail: Record<string, unknown>): number {
+  tail.staticBytes = 0;
+  let bytes = Buffer.byteLength(JSON.stringify({ ...tail, staticBytes: 0 }));
+  for (;;) {
+    tail.staticBytes = bytes;
+    const next = Buffer.byteLength(JSON.stringify(tail));
+    if (next === bytes) return bytes;
+    bytes = next;
+  }
+}
+
+test('an evicted projection reloads from SQLite without a full parse', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('tail-reload', 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-reload');
+  await __flushReadModelPersistForTests();
+  const stored = readModelStoreDiagnostics().stats;
+  assert.ok((stored?.tailStoredRows ?? 0) >= 1);
+  assert.ok((stored?.tailStoredBytes ?? 0) > 0);
+
+  const before = readModelTailDiagnostics().metrics;
+  const session = getSnapshot().sessions.get('tail-reload');
+  assert.ok(session?.tail);
+  delete session.tail;
+  delete session.tailUsedAt;
+
+  const loaded = await loadModelTail('tail-reload');
+  assert.ok(loaded);
+  const after = readModelTailDiagnostics().metrics;
+  assert.equal(after.sqliteTailLoads, before.sqliteTailLoads + 1);
+  assert.equal(after.fullIndexParses, before.fullIndexParses);
+});
+
+test('a missing projection is rebuilt by the bounded tail read without full parse', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('tail-missing', 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-missing');
+  await __flushReadModelPersistForTests();
+  clearModelTail('tail-missing');
+  await __flushReadModelPersistForTests();
+  assert.equal(getSnapshot().sessions.get('tail-missing')?.tail, undefined);
+
+  const before = readModelTailDiagnostics().metrics;
+  const ok = await ensureModelTail('tail-missing');
+  assert.equal(ok, true);
+  const after = readModelTailDiagnostics().metrics;
+  assert.ok(after.boundedReads >= before.boundedReads + 1);
+  assert.ok(after.boundedOk >= before.boundedOk + 1);
+  assert.equal(after.fullIndexParses, before.fullIndexParses);
+  assert.ok(getSnapshot().sessions.get('tail-missing')?.tail);
+});
+
+test('a stale persisted projection is dropped and rebuilt from the bounded suffix', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('tail-stale', 3);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-stale');
+  await __flushReadModelPersistForTests();
+
+  const session = getSnapshot().sessions.get('tail-stale');
+  assert.ok(session?.tail);
+  delete session.tail;
+  delete session.tailUsedAt;
+  fs.appendFileSync(
+    file,
+    `${JSON.stringify({
+      type: 'user',
+      sessionId: 'tail-stale',
+      cwd: projectPath,
+      uuid: 'u-new',
+      parentUuid: 'assistant-2',
+      timestamp: '2026-01-02T00:00:00.000Z',
+      message: { role: 'user', content: 'newer question' },
+    })}\n`,
+  );
+
+  const before = readModelTailDiagnostics().metrics;
+  const stale = await loadModelTail('tail-stale');
+  assert.equal(stale, null);
+  const afterDrop = readModelTailDiagnostics().metrics;
+  assert.equal(afterDrop.staleTailDrops, before.staleTailDrops + 1);
+  assert.equal(getSnapshot().sessions.get('tail-stale')?.tail, undefined);
+
+  const ok = await ensureModelTail('tail-stale');
+  assert.equal(ok, true);
+  const after = readModelTailDiagnostics().metrics;
+  assert.ok(after.boundedReads >= before.boundedReads + 1);
+  assert.equal(after.fullIndexParses, before.fullIndexParses);
+  assert.ok(getSnapshot().sessions.get('tail-stale')?.tail);
+});
+
+test('an uncertified bounded suffix falls back to a full parse and still publishes the tail', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('tail-uncertified', 500, { lastPrompt: false });
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-uncertified');
+  await __flushReadModelPersistForTests();
+  clearModelTail('tail-uncertified');
+  await __flushReadModelPersistForTests();
+  assert.equal(getSnapshot().sessions.get('tail-uncertified')?.tail, undefined);
+
+  const before = readModelTailDiagnostics().metrics;
+  const ok = await ensureModelTail('tail-uncertified');
+  assert.equal(ok, true);
+  const after = readModelTailDiagnostics().metrics;
+  assert.ok(after.boundedReads >= before.boundedReads + 1);
+  assert.ok(after.boundedUncertified >= before.boundedUncertified + 1);
+  assert.ok(after.boundedFallbacks >= before.boundedFallbacks + 1);
+  assert.ok(after.fullIndexParses >= before.fullIndexParses + 1);
+  assert.ok(getSnapshot().sessions.get('tail-uncertified')?.tail);
+});
+
+test('tail frames overlay dynamic summary fields and stale task status without re-parsing', async () => {
+  await freshCorpus();
+  writeConfig();
+  transcript('tail-dynamic', 3);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail('tail-dynamic');
+  const session = getSnapshot().sessions.get('tail-dynamic');
+  assert.ok(session);
+  const before = readModelTailDiagnostics().metrics;
+  const result = await fetchSessionTail('tail-dynamic', {
+    acceptMetadataPartial: true,
+    snapshot: {
+      state: { permissionMode: 'plan', planBaseMode: 'default', bypassAvailable: true },
+      external: null,
+      run: {
+        isWorking: false,
+        isRunning: false,
+        runStartedAt: null,
+        sessionActivity: null,
+        taskSnapshot: null,
+      },
+      promptBinding: null,
+      liveActivity: null,
+      taskInventory: {
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        tasks: [
+          {
+            taskId: 'bg-1',
+            taskType: 'local_agent',
+            description: 'background',
+            status: 'running',
+            startedAt: '2026-01-01T00:00:00.000Z',
+          },
+        ],
+      },
+      projectionListed: true,
+      originSummary: null,
+      live: false,
+      ownerStartedAt: null,
+      recordedBackend: 'claude-code',
+    },
+  });
+  assert.equal(result.kind, 'tail');
+  if (result.kind !== 'tail') return;
+  assert.equal(result.frame.tail.summary?.permissionMode, 'plan');
+  assert.equal(result.frame.tail.summary?.planBaseMode, 'default');
+  assert.equal(result.frame.tail.summary?.bypassAvailable, true);
+  assert.equal(result.frame.tail.tasksStale, true);
+  assert.equal(result.frame.tail.tasks?.[0]?.status, 'unknown');
+  const after = readModelTailDiagnostics().metrics;
+  assert.equal(after.fullIndexParses, before.fullIndexParses);
+});
+
+test('P1-1: stored tail keeps fitted partial metadata and exact bytes until metadata=complete fills session_tail_meta', async () => {
+  await freshCorpus();
+  const id = 'tail-store-partial';
+  const file = transcript(id, 500);
+  assert.ok(file);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitFor(() => Boolean(readModelTail(id)));
+    await __flushReadModelPersistForTests();
+
+    const view = readModelTail(id);
+    assert.ok(view);
+    const tail = view.tail as unknown as Record<string, unknown>;
+    assert.equal('turnIds' in tail, false);
+    assert.equal(tail.metadataPartial, true);
+    assert.equal(tail.metadataComplete, false);
+    const omittedTurns = (tail.metadataOmitted as { turns?: number } | undefined)?.turns;
+    assert.ok(omittedTurns !== undefined && omittedTurns > 0);
+    assert.equal(typeof tail.turnIdDigests, 'string');
+    assert.equal(tail.turnIdsComplete, true);
+    assert.equal(tail.staticBytes, Buffer.byteLength(JSON.stringify(tail)));
+    assert.ok((tail.staticBytes as number) <= 704 * 1024);
+    const fittedTurns = tail.turns as TurnInfo[] | undefined;
+    assert.ok(fittedTurns && fittedTurns.length > 0 && fittedTurns.length < 500);
+
+    const rows = queryRows<{ tail_json: string; tail_bytes: number }>(
+      'SELECT tail_json, tail_bytes FROM session_tails WHERE session_id = ?',
+      id,
+    );
+    assert.equal(rows.length, 1);
+    const storedJson = rows[0]!.tail_json;
+    const stored = JSON.parse(storedJson) as Record<string, unknown>;
+    assert.equal(rows[0]!.tail_bytes, stored.staticBytes);
+    assert.equal(rows[0]!.tail_bytes, Buffer.byteLength(storedJson));
+    assert.equal(stored.staticBytes, tail.staticBytes);
+    assert.equal('turnIds' in stored, false);
+    const storedTurns = (stored.turns as TurnInfo[] | undefined)?.length;
+    assert.ok(storedTurns !== undefined && storedTurns < 500);
+    assert.equal(
+      queryRows<{ count: number }>('SELECT COUNT(*) AS count FROM session_tail_meta WHERE session_id = ?', id)[0]!
+        .count,
+      0,
+    );
+    assert.equal(readModelStoreDiagnostics().stats?.tailMetaStoredRows ?? 0, 0);
+
+    const fullTurns: TurnInfo[] = Array.from({ length: 500 }, (_, i) => ({
+      id: `full-${String(i).padStart(4, '0')}-${'z'.repeat(36)}`,
+      startedAt: null,
+      endedAt: null,
+      source: 'span',
+    }));
+    const fakePool = {
+      detail: async (input: { sessionId: string }) => ({
+        summary: model.listedSessionSummary(input.sessionId) ?? summary(input.sessionId),
+        items: view.tail.items as Item[],
+        turns: fullTurns,
+        branches: [],
+      }),
+    };
+    const transcriptSource = {
+      listSessions: () => model.listSessions(),
+      listedSummary: (sessionId: string) => model.listedSessionSummary(sessionId),
+      getSession: () => {
+        throw new Error('main-thread parse must not run on the metadata completion path');
+      },
+      hasSession: (sessionId: string) => model.hasSession(sessionId),
+      transcriptFile: (sessionId: string) => model.sessionFilePath(sessionId),
+      sessionsForProject: (pathValue: string) =>
+        model.listSessions().filter((session) => session.projectPath === pathValue),
+      projectIdFor,
+      projectPathFromId: () => null,
+      listProjects: () => [],
+      knownProjectPaths: () => new Set([projectPath]),
+    };
+    const deps = {
+      runManager: {
+        isWorking: () => false,
+        isRunning: () => false,
+        sessionActivity: () => null,
+        taskSnapshot: () => null,
+        runStartedAt: () => null,
+        refreshTasks: async () => null,
+      },
+      transcript: transcriptSource,
+      prompts: new PromptStore(),
+      broadcast: () => {},
+      notifySessionsChanged: () => {},
+      runtime: {},
+      rotateAccessToken: async () => ({ token: '' }),
+      revokeDevice: () => null,
+      refreshPublicMode: async () => {},
+      interactivePool: fakePool,
+    };
+    const app = express();
+    app.use(express.json());
+    app.use('/api', apiRouter(deps as unknown as Parameters<typeof apiRouter>[0]));
+    const server = app.listen(0, '127.0.0.1');
+    await new Promise<void>((resolve) => server.once('listening', resolve));
+    const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/api`;
+    try {
+      const res = await fetch(
+        `${base}/sessions/${id}?metadata=complete&version=${encodeURIComponent(view.metaVersion)}`,
+      );
+      assert.equal(res.status, 200);
+      const body = (await res.json()) as {
+        metaVersion: string;
+        metadataComplete: boolean;
+        turns?: TurnInfo[];
+      };
+      assert.equal(body.metaVersion, view.metaVersion);
+      assert.equal(body.metadataComplete, true);
+      assert.equal(body.turns?.length, 500);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+
+    await __flushReadModelPersistForTests();
+    const metaRows = queryRows<{ chunk: number; data: string }>(
+      'SELECT chunk, data FROM session_tail_meta WHERE session_id = ? ORDER BY chunk',
+      id,
+    );
+    assert.ok(metaRows.length > 0);
+    const fullMeta = JSON.parse(metaRows.map((row) => row.data).join('')) as { turns?: TurnInfo[] };
+    assert.equal(fullMeta.turns?.length, 500);
+    const afterRows = queryRows<{ tail_json: string }>('SELECT tail_json FROM session_tails WHERE session_id = ?', id);
+    assert.equal(afterRows.length, 1);
+    const afterTail = JSON.parse(afterRows[0]!.tail_json) as { turns?: TurnInfo[] };
+    assert.ok((afterTail.turns?.length ?? 0) < 500, 'session_tails must stay partial after completion');
+
+    const frame = await fetchSessionTail(id, { acceptMetadataPartial: true });
+    assert.equal(frame.kind, 'tail');
+    if (frame.kind !== 'tail') return;
+    assert.equal(frame.frame.metadataComplete, true);
+    assert.equal(frame.frame.metadataPartial, undefined);
+    assert.equal(frame.frame.tail.turns?.length, 500);
+    assert.ok(JSON.stringify(frame.frame).includes('turnIdsComplete') === false);
+    assert.ok(JSON.stringify(frame.frame).includes('turnIdDigests') === false);
+  } finally {
+    await shutdownReadModel();
+  }
+});
+
+test('P1-1: session_tail_meta chunks keep surrogate pairs intact across the 128 KiB boundary', () => {
+  const dbPath = path.join(root, 'tail-meta-surrogate.sqlite');
+  const id = 'tail-meta-surrogate';
+  const metaVersion = 'meta-surrogate-v1';
+  const chunkChars = 128 * 1024;
+  const prefix = '{"branches":[{"preview":"';
+  const emojiIndex = chunkChars - 1;
+  const preview = `${'a'.repeat(emojiIndex - prefix.length)}😀${'b'.repeat(200)}`;
+  const meta = { branches: [{ preview }] };
+  const metaJson = JSON.stringify(meta);
+  assert.equal(metaJson.charCodeAt(emojiIndex), 0xd83d, 'fixture must place a high surrogate at the chunk boundary');
+  assert.ok(metaJson.length > chunkChars);
+  assert.ok(Buffer.byteLength(metaJson) <= 1024 * 1024);
+
+  const store = new ReadModelSqliteStore(dbPath);
+  store.open();
+  try {
+    store.applyBatch({
+      sessions: [],
+      tailMetas: [{ id, metaVersion, meta }],
+    });
+  } finally {
+    store.close();
+  }
+
+  const raw = new DatabaseSync(dbPath);
+  try {
+    const rows = raw
+      .prepare(
+        'SELECT chunk, data, bytes FROM session_tail_meta WHERE session_id = ? AND meta_version = ? ORDER BY chunk',
+      )
+      .all(id, metaVersion) as Array<{ chunk: number; data: string; bytes: number }>;
+    assert.ok(rows.length >= 2);
+    for (const row of rows) {
+      assert.ok(row.data.length <= chunkChars, 'each chunk stays within the 128 KiB code-unit bound');
+      assert.equal(row.bytes, Buffer.byteLength(row.data), 'chunk byte count matches stored data');
+    }
+    assert.equal(rows.map((row) => row.data).join(''), metaJson, 'stored chunks reassemble the exact JSON');
+  } finally {
+    raw.close();
+  }
+
+  const reopened = new ReadModelSqliteStore(dbPath);
+  reopened.open();
+  try {
+    const read = reopened.readTailMeta(id, metaVersion);
+    assert.ok(read, 'reopened store must read the persisted metadata');
+    assert.equal((read.branches?.[0] as { preview?: string } | undefined)?.preview, preview);
+    assert.deepEqual(read, meta);
+  } finally {
+    reopened.close();
+  }
+});
+
+test('P1-1: old schema tail/meta rows, including hidden and orphan rows, are cleared on open while sessions remain', async () => {
+  await freshCorpus(true);
+  const id = 'legacy-hidden';
+  const file = transcript(id, 4, { projectPath: hiddenPath });
+  const legacyTail = {
+    schemaVersion: 1,
+    summary: summary(id, hiddenPath),
+    items: [{ id: 'item-1', kind: 'user', text: 'old', timestamp: null }],
+    turns: [],
+    branches: [],
+    turnIds: ['t1'],
+    hasMoreBefore: false,
+    before: null,
+    updatedItemsComplete: true,
+    ringTruncated: false,
+    visibleCount: 1,
+    staticBytes: 100,
+    ringRows: 1,
+  };
+  seedDatabase(3, {
+    sessions: [{ id, file, summary: summary(id, hiddenPath) }],
+    tails: [
+      {
+        id,
+        metaVersion: 'legacy-meta',
+        order: { epoch: 'legacy-epoch', ms: 1, seq: 1 },
+        tailJson: JSON.stringify(legacyTail),
+        meta: JSON.stringify({ turns: [{ id: 't1' }] }),
+      },
+      {
+        id: 'orphan-session',
+        metaVersion: 'orphan-meta',
+        order: { epoch: 'legacy-epoch', ms: 1, seq: 2 },
+        tailJson: JSON.stringify(legacyTail),
+        meta: JSON.stringify({ turns: [] }),
+      },
+    ],
+  });
+
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await __flushReadModelPersistForTests();
+    assert.equal(
+      queryRows<{ count: number }>('SELECT COUNT(*) AS count FROM session_tails')[0]!.count,
+      0,
+      'legacy tail rows must be removed by the schema migration',
+    );
+    assert.equal(
+      queryRows<{ count: number }>('SELECT COUNT(*) AS count FROM session_tail_meta')[0]!.count,
+      0,
+      'legacy metadata rows must be removed by the schema migration',
+    );
+    assert.equal(
+      queryRows<{ count: number }>('SELECT COUNT(*) AS count FROM sessions WHERE id = ?', id)[0]!.count,
+      1,
+      'migration keeps the session projection',
+    );
+  } finally {
+    await shutdownReadModel();
+  }
+});
+
+test('P1-1: current-schema corrupt and oversized tail rows with metadata are removed on boot', async () => {
+  await freshCorpus(false);
+  const ids = ['corrupt-json', 'corrupt-meta', 'corrupt-bytes'];
+  const files = ids.map((id) => transcript(id, 2, { projectPath }));
+  const versions = ids.map((id, index) => ({
+    metaVersion: versionIdentityFor(
+      transcriptVersionInputs({ file: files[index]!, sessionId: id, parserVersion: 2, turnDurations: {} }),
+    ).metaVersion,
+    order: getDetailVersions().nextStateOrder(),
+  }));
+  const bigTurns = Array.from({ length: 500 }, (_, i) => ({
+    id: `meta-${i}-${'m'.repeat(120)}`,
+    startedAt: null,
+    endedAt: null,
+    source: 'span',
+  }));
+  const makeTail = (id: string, overrides: Record<string, unknown> = {}) => {
+    const tail: Record<string, unknown> = {
+      schemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
+      summary: summary(id, hiddenPath),
+      items: [],
+      metadataComplete: false,
+      metadataPartial: true,
+      branches: [],
+      hasMoreBefore: false,
+      before: null,
+      updatedItemsComplete: true,
+      turnIdDigests: '',
+      turnIdsComplete: true,
+      ringTruncated: false,
+      visibleCount: 0,
+      ringRows: 0,
+      staticBytes: 0,
+      ...overrides,
+    };
+    staticBytesOf(tail);
+    return tail;
+  };
+  const metaTail = makeTail('corrupt-meta', { turns: bigTurns, metadataOmitted: { turns: 0 } });
+  const bytesTail = makeTail('corrupt-bytes');
+  bytesTail.staticBytes = (bytesTail.staticBytes as number) - 1;
+  seedDatabase(STORE_SCHEMA_VERSION, {
+    sessions: ids.map((id, index) => ({ id, file: files[index]!, summary: summary(id, projectPath) })),
+    tails: [
+      {
+        id: 'corrupt-json',
+        metaVersion: versions[0]!.metaVersion,
+        order: versions[0]!.order,
+        tailJson: '{broken',
+        tailBytes: 7,
+        meta: JSON.stringify({ turns: [] }),
+      },
+      {
+        id: 'corrupt-meta',
+        metaVersion: versions[1]!.metaVersion,
+        order: versions[1]!.order,
+        tailJson: JSON.stringify(metaTail),
+        meta: JSON.stringify({ turns: [] }),
+      },
+      {
+        id: 'corrupt-bytes',
+        metaVersion: versions[2]!.metaVersion,
+        order: versions[2]!.order,
+        tailJson: JSON.stringify(bytesTail),
+        meta: JSON.stringify({ turns: [] }),
+      },
+    ],
+  });
+
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await __flushReadModelPersistForTests();
+    assert.equal(
+      queryRows<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM session_tails WHERE session_id IN (${ids.map(() => '?').join(',')})`,
+        ...ids,
+      )[0]!.count,
+      0,
+      'corrupt or oversized current-schema tail rows must be deleted',
+    );
+    assert.equal(
+      queryRows<{ count: number }>(
+        `SELECT COUNT(*) AS count FROM session_tail_meta WHERE session_id IN (${ids.map(() => '?').join(',')})`,
+        ...ids,
+      )[0]!.count,
+      0,
+      'metadata for stale tail rows must be deleted with them',
+    );
+  } finally {
+    await shutdownReadModel();
+  }
+});
+
+test('P1-2: startup restores over-budget current projections within the memory budget and reloads evicted rows from SQLite', async () => {
+  await freshCorpus(false);
+  const count = 30;
+  const baseUpdatedAt = 1_700_000_000_000;
+  const sessions: StoreWriteBatch['sessions'] = [];
+  const tails: NonNullable<StoreWriteBatch['tails']> = [];
+  let seededBytes = 0;
+  const fileDir = path.join(projectsDir, '-tmp-proj-a');
+  fs.mkdirSync(fileDir, { recursive: true });
+
+  for (let i = 0; i < count; i += 1) {
+    const id = `startup-budget-${String(i).padStart(3, '0')}`;
+    const file = path.join(fileDir, `${id}.jsonl`);
+    fs.writeFileSync(
+      file,
+      `${JSON.stringify({
+        type: 'user',
+        sessionId: id,
+        cwd: projectPath,
+        uuid: `u-${i}`,
+        message: { role: 'user', content: `hi ${i}` },
+      })}\n`,
+    );
+    const stat = fs.statSync(file);
+    const sessionSummary = summary(id);
+    const order = getDetailVersions().nextStateOrder();
+    const metaVersion = versionIdentityFor(
+      transcriptVersionInputs({ file, sessionId: id, parserVersion: 2, turnDurations: {} }),
+    ).metaVersion;
+    const item: Item = {
+      id: `item-${i}`,
+      kind: 'assistant',
+      timestamp: null,
+      blocks: [{ kind: 'text', text: `${'x'.repeat(600 * 1024)}` }],
+    } as unknown as Item;
+    const tail: Record<string, unknown> = {
+      schemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
+      summary: sessionSummary,
+      items: [item],
+      metadataComplete: true,
+      metadataPartial: false,
+      metadataOmitted: undefined,
+      branches: [],
+      hasMoreBefore: false,
+      before: null,
+      updatedItemsComplete: true,
+      turnIdDigests: '',
+      turnIdsComplete: true,
+      ringTruncated: false,
+      visibleCount: 1,
+      ringRows: 1,
+      staticBytes: 0,
+    };
+    const bytes = staticBytesOf(tail);
+    seededBytes += bytes;
+    // Oldest updated_at is at the end of the insertion order so a boot that
+    // stamps restored rows with Date.now() evicts the wrong sessions.
+    const updatedAt = baseUpdatedAt + (count - 1 - i) * 1_000;
+    sessions.push({
+      id,
+      record: {
+        id,
+        backend: 'claude-code',
+        file,
+        key: `${stat.mtimeMs}:${stat.size}`,
+        parserVersion: 2,
+        summary: sessionSummary,
+        substantive: true,
+        units: [],
+        tail: tail as never,
+        tailMetaVersion: metaVersion,
+        tailContentOrder: order,
+      },
+    });
+    tails.push({
+      id,
+      record: { metaVersion, contentOrder: order, tail: tail as never, updatedAt },
+    });
+  }
+  assert.ok(seededBytes > 16 * 1024 * 1024, 'fixture must exceed the in-memory tail budget');
+  assert.ok(seededBytes < 64 * 1024 * 1024, 'fixture must stay within the SQLite tail budget');
+
+  const store = new ReadModelSqliteStore(READ_MODEL_DB_FILE);
+  store.open();
+  try {
+    store.applyBatch({
+      sessions,
+      tails,
+      discoveredPaths: [projectPath],
+      builtAt: '2026-01-01T00:00:00.000Z',
+    });
+  } finally {
+    store.close();
+  }
+
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    assert.equal(readModelStatus().ready, true);
+
+    const diagnostics = readModelTailDiagnostics();
+    assert.ok(
+      diagnostics.memoryBytes <= diagnostics.budgets.memoryBytes,
+      `memory bytes ${diagnostics.memoryBytes} must fit ${diagnostics.budgets.memoryBytes}`,
+    );
+    assert.ok(diagnostics.metrics.tailMemoryEvictions >= 1, 'boot must evict over-budget tails from memory');
+    assert.ok(diagnostics.memorySessions < count, 'not every persisted projection can remain in memory');
+
+    // Newest updated_at is index 0; oldest is the last inserted row.
+    const newest = readModelTail('startup-budget-000');
+    assert.ok(newest, 'newest restored projection stays in memory');
+    const oldest = readModelTail(`startup-budget-${String(count - 1).padStart(3, '0')}`);
+    assert.equal(oldest, null, 'oldest updated_at projection was evicted from memory');
+
+    const beforeLoad = readModelStoreDiagnostics().stats;
+    assert.ok(beforeLoad);
+    assert.equal(beforeLoad.tailStoredRows, count, 'memory eviction must not delete persisted tails');
+
+    const loadId = `startup-budget-${String(count - 1).padStart(3, '0')}`;
+    const loaded = await loadModelTail(loadId);
+    assert.ok(loaded, 'evicted projection can be loaded back from SQLite');
+    assert.equal(loaded.id, loadId);
+    assert.ok(loaded.tail.staticBytes > 500 * 1024);
+
+    const after = readModelTailDiagnostics();
+    assert.ok(after.metrics.sqliteTailLoads >= 1, 'SQLite tail load is accounted');
+    assert.ok(after.memoryBytes <= after.budgets.memoryBytes, 'reload keeps memory within budget');
+    assert.ok(readModelTail(loadId), 'reloaded projection is back in memory');
+    const afterLoadStats = readModelStoreDiagnostics().stats;
+    assert.ok(afterLoadStats);
+    assert.equal(afterLoadStats.tailStoredRows, count, 'reloading and memory eviction keep SQLite rows');
+  } finally {
+    await shutdownReadModel();
+  }
+});

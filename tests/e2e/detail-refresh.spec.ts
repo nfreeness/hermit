@@ -322,6 +322,32 @@ function watchWebSocket(page: Page): string[] {
   return frames;
 }
 
+/**
+ * Present the connection as an older server without the `session_tail`
+ * capability so this spec keeps covering the HTTP page/delta fallback path.
+ * Tail-enabled behavior is covered by the session-tail spec.
+ */
+async function disableTailCapability(page: Page): Promise<void> {
+  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((message) => server.send(message));
+    server.onMessage((message) => {
+      const text = typeof message === 'string' ? message : message.toString('utf8');
+      try {
+        const frame = JSON.parse(text);
+        if (frame?.type === 'hello' && Array.isArray(frame.capabilities)) {
+          frame.capabilities = frame.capabilities.filter((capability: unknown) => capability !== 'session_tail');
+          ws.send(JSON.stringify(frame));
+          return;
+        }
+      } catch {
+        /* forward as-is */
+      }
+      ws.send(message);
+    });
+  });
+}
+
 function sessionsChangedCount(frames: string[], id: string): number {
   return frames.filter((frame) => frame.includes('"sessions_changed"') && frame.includes(id)).length;
 }
@@ -397,6 +423,7 @@ function gate(): { promise: Promise<void>; release: () => void } {
 
 test.describe('detail refresh catch-up', () => {
   test('an in-flight page request catches up after a late write broadcast', async ({ page, request }) => {
+    await disableTailCapability(page);
     const fixture = makeFixture('页面补跑');
     const indexed = await waitIndexed(request, fixture.id);
     const staleDetail = await fetchDetail(request, fixture.id);
@@ -448,6 +475,7 @@ test.describe('detail refresh catch-up', () => {
   });
 
   test('consecutive broadcasts during a delta flight add one catch-up round each', async ({ page, request }) => {
+    await disableTailCapability(page);
     const fixture = makeFixture('增量补跑');
     await waitIndexed(request, fixture.id);
     const initial = await fetchDetail(request, fixture.id);
@@ -523,6 +551,7 @@ test.describe('detail refresh catch-up', () => {
   });
 
   test('a reset during catch-up forces a page reload and does not loop delta', async ({ page, request }) => {
+    await disableTailCapability(page);
     const fixture = makeFixture('重置补跑');
     const indexed = await waitIndexed(request, fixture.id);
     const frames = watchWebSocket(page);
@@ -569,6 +598,7 @@ test.describe('detail refresh catch-up', () => {
   });
 
   test('a 404 on the catch-up keeps the existing missing-session cleanup', async ({ page, request }) => {
+    await disableTailCapability(page);
     const fixture = makeFixture('补跑丢失');
     await waitIndexed(request, fixture.id);
     const initial = await fetchDetail(request, fixture.id);
@@ -621,6 +651,7 @@ test.describe('detail refresh catch-up', () => {
     page,
     request,
   }) => {
+    await disableTailCapability(page);
     const first = makeFixture('切换源会话');
     const second = makeFixture('切换目标会话');
     await waitIndexed(request, first.id);
@@ -705,6 +736,7 @@ test.describe('detail refresh catch-up', () => {
     page,
     request,
   }) => {
+    await disableTailCapability(page);
     const marker = `定位词${randomUUID().slice(0, 8)}`;
     const fixture = makeLongFixture('搜索跳转', marker);
     await waitIndexed(request, fixture.id);
@@ -937,5 +969,49 @@ test.describe('detail refresh catch-up', () => {
     await expect(page.locator('.turn-digest').first()).toContainText('已完成 41秒', { timeout: 20_000 });
     await expect(page.locator('.turn-digest').first()).not.toContainText('28秒');
     expect(errors).toEqual([]);
+  });
+
+  test('a never-opened historical session shows its newest reply from the tail without waiting for HTTP detail', async ({
+    page,
+    request,
+  }) => {
+    const fixture = makeFixture('历史首帧');
+    appendRows(fixture, [
+      userRow(fixture, '最后追问：历史首帧'),
+      assistantRow(fixture, '最新回复：历史首帧无需等待 HTTP', `${fixture.id}-msg-latest`),
+      titleRow(fixture, '历史首帧完成'),
+    ]);
+    await waitIndexed(request, fixture.id);
+    let detailRequests = 0;
+    const hold = gate();
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${fixture.id}`,
+      async (route) => {
+        const requestUrl = new URL(route.request().url());
+        if (route.request().method() !== 'GET' || requestUrl.searchParams.has('after')) {
+          await route.continue();
+          return;
+        }
+        detailRequests += 1;
+        await hold.promise;
+        await fulfillFresh(route).catch(() => {});
+      },
+    );
+    const errors = watchConsole(page);
+    await withCompact(page, false);
+    await page.goto(`/${TOKEN_QUERY}`);
+    await expect(page.locator('.sidebar')).toBeVisible();
+    await expandProjects(page);
+    const row = page.locator(`.session-row[data-session-id="${fixture.id}"]`).first();
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await row.click();
+    await expect(page).toHaveURL(new RegExp(`/session/${fixture.id}`));
+    await expect(page.locator('.markdown', { hasText: '最新回复：历史首帧无需等待 HTTP' })).toBeVisible({
+      timeout: 15_000,
+    });
+    expect(errors).toEqual([]);
+    hold.release();
+    await page.waitForTimeout(500);
+    expect(detailRequests).toBe(0);
   });
 });
