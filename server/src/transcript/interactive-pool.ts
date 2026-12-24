@@ -5,6 +5,7 @@ import type { DetailPipelineResponse, DetailQueryInput, ParsedDetailBase } from 
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
 import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
+import { subagentDirectoryVersion, transcriptFileVersion } from './detail-etag.js';
 import {
   DEFAULT_DETAIL_CACHE_BYTES,
   MAX_INTERACTIVE_WORKERS,
@@ -1205,13 +1206,18 @@ export class InteractivePool {
     turnDurations?: RecordedTurnDurations;
     signal?: AbortSignal;
   }): Promise<DetailPipelineResponse | null> {
+    const fileIdentity = input.file ? transcriptFileVersion(input.file) : '';
+    const subagentsDigest =
+      input.includeSubagents === true && input.file ? subagentDirectoryVersion(input.file, input.sessionId) : '';
     const dedupeKey = contentKey('detail', {
       sessionId: input.sessionId,
       file: input.file,
+      fileIdentity,
       backend: input.backend ?? null,
       query: input.query ?? {},
       emptyBase: input.emptyBase ?? null,
       includeSubagents: input.includeSubagents === true,
+      subagentsDigest,
       snapshot: input.snapshot,
       turnDurations: turnDurationsDigest(input.turnDurations),
     });

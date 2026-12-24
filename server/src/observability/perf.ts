@@ -14,7 +14,12 @@ import { parserCacheStats } from '../claude/parser.js';
 import { poolDisabled, poolLaneStats, poolSize, poolStats } from '../costs/worker-pool.js';
 import { COST_MMAP_SIZE_BYTES, COST_READER_CACHE_KIB, COST_WRITER_CACHE_KIB, DB_PATH } from '../costs/store/schema.js';
 import { costQueryStats } from '../costs/store/read.js';
-import { loadedReadModelVersion, readModelStatus, readModelStoreDiagnostics } from '../read-model/index.js';
+import {
+  loadedReadModelVersion,
+  readModelStatus,
+  readModelStoreDiagnostics,
+  readModelTailDiagnostics,
+} from '../read-model/index.js';
 import { projectionCacheStats } from '../read-model/model.js';
 import { READ_MODEL_FILE, READ_MODEL_VERSION, readModelWriteStats } from '../read-model/persist.js';
 import { STORE_SCHEMA_VERSION, storeFileSizes } from '../read-model/store.js';
@@ -45,6 +50,24 @@ const EMPTY_RUN_SPOOL_STATS: RunSpoolStats = {
   resyncStarted: 0,
   resyncCompleted: 0,
   resyncFailed: 0,
+};
+
+const EMPTY_HUB_TAIL_STATS: ReturnType<Hub['tailStats']> = {
+  framesSent: 0,
+  frameBytes: 0,
+  skipsSent: 0,
+  controlFrames: 0,
+  controlBytes: 0,
+  controlMerged: 0,
+  controlDropped: 0,
+  controlPendingBytes: 0,
+  controlOutstandingBytes: 0,
+  maxControlOutstandingBytes: 0,
+  pendingRefs: 0,
+  pendingBytes: 0,
+  maxPendingRefs: 0,
+  watchers: 0,
+  watchedSessions: 0,
 };
 
 export interface ServerPerfSnapshot {
@@ -112,6 +135,17 @@ export interface ServerPerfSnapshot {
   };
   /** `/sessions/changes` request/build counters: multi-window coalescing. */
   sessionsChanges: SessionsChangesStats;
+  /** Session-tail projection caches, bounded reads, control queues and pending refs. */
+  tail: {
+    projection: ReturnType<typeof readModelTailDiagnostics>;
+    store: {
+      tailStoredRows: number;
+      tailStoredBytes: number;
+      tailMetaStoredRows: number;
+      tailMetaStoredBytes: number;
+    };
+    hub: ReturnType<Hub['tailStats']>;
+  };
   /** Read-model SQLite store: files, bounded caches, write counters and queues. */
   readModelStore: {
     schemaVersion: number;
@@ -331,6 +365,16 @@ export function createPerfObserver(deps: {
         runSpool: deps.runManager.runSpoolStats?.() ?? EMPTY_RUN_SPOOL_STATS,
       },
       sessionsChanges: sessionsChangesStats(),
+      tail: {
+        projection: readModelTailDiagnostics(),
+        store: {
+          tailStoredRows: storeStats?.tailStoredRows ?? 0,
+          tailStoredBytes: storeStats?.tailStoredBytes ?? 0,
+          tailMetaStoredRows: storeStats?.tailMetaStoredRows ?? 0,
+          tailMetaStoredBytes: storeStats?.tailMetaStoredBytes ?? 0,
+        },
+        hub: deps.hub.tailStats?.() ?? EMPTY_HUB_TAIL_STATS,
+      },
       readModelStore: {
         schemaVersion: STORE_SCHEMA_VERSION,
         projectionVersion: READ_MODEL_VERSION,

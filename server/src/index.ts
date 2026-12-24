@@ -78,6 +78,13 @@ import {
   setSessionEffort,
   setUnread,
 } from './state/app-state.js';
+import { setTurnDurationListener } from './state/turn-durations.js';
+import {
+  initUnreadTail,
+  noteTailWatchersIdle,
+  noteTurnEndUnread,
+  reconcileUnreadOnStartup,
+} from './state/unread-tail.js';
 import { hasVisibleViewer } from './state/connections.js';
 import { notifyCostsChanged, scheduleCostsWarmStart, shutdownCosts, warmPricing } from './costs/index.js';
 import { invalidateExtensionCache } from './extensions/cache.js';
@@ -91,6 +98,8 @@ import { classifyAppend } from './read-model/freshness.js';
 import { getSnapshot, knownProjectPaths } from './read-model/model.js';
 import { createPerfObserver } from './observability/perf.js';
 import { getInteractivePool } from './transcript/interactive-pool.js';
+import { initDetailClock } from './transcript/detail-clock.js';
+import { initDetailVersions } from './transcript/detail-version.js';
 import { shutdownScanPool, trimIdleScanPool } from './costs/worker-pool.js';
 import { apiRouter } from './http/api.js';
 import {
@@ -317,7 +326,7 @@ const runManager = new RunManager(
         if (hasVisibleViewer(sessionId)) return;
         const state = getSessionState(sessionId);
         if (state.unreadAt || state.archivedAt) return;
-        void setUnread(sessionId, true).catch((error) => {
+        void noteTurnEndUnread(sessionId, info.turnId ? { turnId: info.turnId } : {}).catch((error) => {
           console.error('[unread] 标记失败', error);
         });
       } catch (error) {
@@ -428,6 +437,12 @@ const runManager = new RunManager(
   promptStore,
 );
 hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
+initUnreadTail({
+  hasTailWatchers: (sessionId) => hub.tailWatcherCount(sessionId) > 0,
+  deliverExposure: (sessionId, options) => hub.deliverExposure(sessionId, options),
+  notifyChanged: (sessionId) => hub.notifySessionsChanged([sessionId]),
+});
+hub.setTailWatcherIdleListener(noteTailWatchersIdle);
 const controls = new SessionControlService({
   localHold: (sessionId) => runManager.isLocallyHeld(sessionId),
   emitChanged: (ids) => hub?.notifySessionsChanged(ids),
@@ -462,7 +477,7 @@ const externalTracker = new ExternalTurnTracker({
     ),
   hasVisibleViewer,
   getSessionState,
-  setUnread: (sessionId, unread) => setUnread(sessionId, unread),
+  setUnread: (sessionId, unread, info) => (unread ? noteTurnEndUnread(sessionId, info) : setUnread(sessionId, false)),
   notifyReadModel: (ids) => notifyReadModel(ids, { reparse: true }),
   broadcast: (message) => hub.broadcast(message),
   log: (message, error) => console.warn(`[attention] ${message}`, error ?? ''),
@@ -839,7 +854,12 @@ function scheduleSubagentNotify(): void {
     subagentWatchTimer = null;
     const ids = [...pendingSubagentIds];
     pendingSubagentIds.clear();
-    for (const id of ids) hub.notifySubagentsChanged(id);
+    for (const id of ids) {
+      hub.notifySubagentsChanged(id);
+      // Subagent files version the parent's metadata; reparse proves whether
+      // its tail projection needs a new metaVersion/contentOrder.
+      notifyReadModel([id], { reparse: true });
+    }
   }, 800);
   subagentWatchTimer.unref?.();
 }
@@ -1429,6 +1449,11 @@ const previousBoot = inspectPreviousBoot();
 commitBoot(previousBoot);
 registerProcessHandlers();
 try {
+  // The persistent HLC clock and version registry must be usable before any
+  // connection can be served; a clock failure fails boot instead of serving
+  // with an in-memory-only order clock.
+  initDetailClock();
+  initDetailVersions();
   await initializeConfigRecovery();
   watchedConfigSignature = configStateSignature();
 
@@ -1467,6 +1492,7 @@ server.listen(PORT, HOST, () => {
       void inspectConfigFromWatch();
     },
   });
+  setTurnDurationListener((id) => notifyReadModel([id], { reparse: true }));
 
   // Keep one interactive worker warm so the first session detail read does not
   // pay the isolate startup (transpile + parser module graph) on the UI path.
@@ -1479,6 +1505,9 @@ server.listen(PORT, HOST, () => {
     .then(async () => {
       await trimIdleScanPool();
       scheduleCostsWarmStart(0);
+      await reconcileUnreadOnStartup().catch((error: unknown) => {
+        console.warn('[unread] 启动对账失败', error);
+      });
     })
     .catch(() => undefined);
 

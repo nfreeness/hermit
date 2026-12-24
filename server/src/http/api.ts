@@ -90,6 +90,7 @@ import {
 import type { TranscriptSource } from '../agent/transcript.js';
 import { invalidateSession, sessionFilePath } from '../claude/store.js';
 import { readTurnDurations } from '../state/turn-durations.js';
+import { parserVersionFor } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
@@ -125,6 +126,7 @@ import {
 import type { PreferencesPatch, SidebarCommandError } from '../config.js';
 import {
   allSessionStates,
+  clearRewoundUnread,
   clearUnreadForSessions,
   clearUnreadIfMatches,
   clearWaitingAckForSessions,
@@ -176,7 +178,28 @@ import { markProbeFailed, publicMode } from '../state/public-access.js';
 import { costsRouter } from '../costs/router.js';
 import { usageRouter } from '../usage/router.js';
 import { searchSessions } from '../search/session-index.js';
-import { indexHeader, readModelStatus } from '../read-model/index.js';
+import {
+  captureSessionContentOrder,
+  clearModelTail,
+  ensureModelTail,
+  indexHeader,
+  loadModelTail,
+  loadModelTailMeta,
+  isTailListable,
+  readModelTail,
+  readModelStatus,
+  storeModelTailMeta,
+} from '../read-model/index.js';
+import { currentDetailEpoch, fetchSessionTail } from '../transcript/tail-service.js';
+import {
+  buildDetailResponse,
+  transformDetailItem,
+  type DetailPipelineResponse,
+} from '../transcript/detail-pipeline.js';
+import { getDetailVersions, transcriptVersionInputs } from '../transcript/detail-version.js';
+import { noteUnreadCancelled } from '../state/unread-tail.js';
+import { TAIL_FRAME_MAX_BYTES } from '../transcript/tail-projection.js';
+import { TAIL_LIMIT, TAIL_MAX_BYTES } from '../transcript/tail-ring.js';
 import { extensionsRouter } from '../claude/extensions-router.js';
 import {
   authenticate,
@@ -214,6 +237,7 @@ import { settleStaleTasks, writerStartedAt } from './stale-tasks.js';
 import {
   mergeSummaryFromSnapshot,
   sessionTaskViewFromSnapshot,
+  settleSnapshotTasks,
   snapshotOwnerStartedAt,
   type TranscriptDynamicSnapshot,
 } from '../transcript/detail-merge.js';
@@ -2321,6 +2345,8 @@ export function apiRouter(deps: ApiDeps): Router {
     'pinnedAt',
     'archivedAt',
     'unreadAt',
+    'unreadContentOrder',
+    'unreadEpoch',
     'waitingEpisode',
     'waitingAcked',
     'effort',
@@ -2771,6 +2797,356 @@ export function apiRouter(deps: ApiDeps): Router {
     })();
   });
 
+  /** Complete metadata backfill for a partial tail of one content version. */
+  // Deterministic single-slot scheduler with per-key jobs.
+  interface MetadataSlotJob {
+    key: string;
+    controller: AbortController;
+    waiters: number;
+    started: boolean;
+    canceled: boolean;
+    work: (signal: AbortSignal) => Promise<DetailPipelineResponse | null>;
+    promise: Promise<DetailPipelineResponse | null>;
+    resolve: (value: DetailPipelineResponse | null) => void;
+    reject: (error: unknown) => void;
+    scheduled?: () => void;
+  }
+  const metadataSlots = new Map<string, MetadataSlotJob>();
+  const metadataPendingQueue: MetadataSlotJob[] = [];
+  let metadataBusy = false;
+  const pumpMetadata = (): void => {
+    if (metadataBusy) return;
+    const job = metadataPendingQueue.shift();
+    if (!job) return;
+    if (job.canceled || job.waiters <= 0) {
+      job.resolve(null);
+      metadataSlots.delete(job.key);
+      pumpMetadata();
+      return;
+    }
+    metadataBusy = true;
+    job.started = true;
+    void Promise.resolve()
+      .then(() => job.work(job.controller.signal))
+      .then(
+        (value) => job.resolve(value),
+        (error) => job.reject(error),
+      )
+      .finally(() => {
+        metadataSlots.delete(job.key);
+        metadataBusy = false;
+        pumpMetadata();
+      });
+  };
+  const getMetadataJob = (
+    key: string,
+    work: (signal: AbortSignal) => Promise<DetailPipelineResponse | null>,
+  ): MetadataSlotJob => {
+    const existing = metadataSlots.get(key);
+    if (existing) return existing;
+    const controller = new AbortController();
+    let resolve!: (value: DetailPipelineResponse | null) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<DetailPipelineResponse | null>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    const job: MetadataSlotJob = {
+      key,
+      controller,
+      waiters: 0,
+      started: false,
+      canceled: false,
+      work,
+      promise,
+      resolve,
+      reject,
+    };
+    metadataSlots.set(key, job);
+    metadataPendingQueue.push(job);
+    return job;
+  };
+  const awaitMetadataJob = async (
+    job: MetadataSlotJob,
+    signal: AbortSignal,
+    abandon: () => void,
+  ): Promise<DetailPipelineResponse | null> => {
+    if (signal.aborted) {
+      abandon();
+      return null;
+    }
+    return await new Promise<DetailPipelineResponse | null>((resolve, reject) => {
+      const onAbort = (): void => {
+        abandon();
+        resolve(null);
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      job.promise.then(
+        (value) => {
+          signal.removeEventListener('abort', onAbort);
+          resolve(value);
+        },
+        (error) => {
+          signal.removeEventListener('abort', onAbort);
+          reject(error);
+        },
+      );
+    });
+  };
+
+  router.get('/sessions/:id', (req, res, next) => {
+    if (req.query.metadata !== 'complete') return next();
+    const id = req.params.id;
+    const pool = deps.interactivePool;
+    if (!pool) return next();
+    const requested = typeof req.query.version === 'string' ? req.query.version : null;
+    void (async () => {
+      const state = getSessionState(id);
+      const listed = listedTranscript(id) !== null;
+      const file = deps.transcript.transcriptFile?.(id) ?? null;
+      if (!file && state.origin !== 'run') {
+        return sendError(res, 404, 'session_missing', 'session not found');
+      }
+      const view = readModelTail(id) ?? (await loadModelTail(id));
+      if (!view) return next();
+      const epoch = currentDetailEpoch();
+      if (requested && requested !== view.metaVersion) {
+        res.status(409).json({
+          error: 'stale',
+          code: 'stale',
+          metaVersion: view.metaVersion,
+          contentOrder: view.contentOrder,
+          ...(epoch ? { epoch } : {}),
+        });
+        return;
+      }
+      const cached = await loadModelTailMeta(id, view.metaVersion);
+      if (cached) {
+        const taskSnapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+        const cachedTasks = Array.isArray(cached.tasks) ? (cached.tasks as BackgroundTaskInfo[]) : undefined;
+        const needsResumes =
+          cachedTasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
+        const settledTasks = settleSnapshotTasks(
+          cachedTasks,
+          taskSnapshot,
+          needsResumes ? sessionResumeTimes(id) : undefined,
+        );
+        const taskView = sessionTaskViewFromSnapshot(settledTasks, taskSnapshot);
+        const stateOrder = getDetailVersions().nextStateOrder();
+        res.json({
+          sessionId: id,
+          metaVersion: view.metaVersion,
+          contentOrder: view.contentOrder,
+          stateOrder,
+          metadataComplete: true,
+          ...(epoch ? { epoch } : {}),
+          ...(Array.isArray(cached.turns) ? { turns: cached.turns } : {}),
+          ...(Array.isArray(cached.branches) ? { branches: cached.branches } : {}),
+          ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
+          ...(taskView.tasksStale ? { tasksStale: true } : {}),
+        });
+        return;
+      }
+      const abort = new AbortController();
+      const onAbort = (): void => {
+        if (!res.writableEnded) abort.abort();
+      };
+      req.on('aborted', onAbort);
+      res.on('close', onAbort);
+      const cleanup = (): void => {
+        req.off('aborted', onAbort);
+        res.off('close', onAbort);
+      };
+      const jobKey = `${id}\u0000${view.metaVersion}`;
+      const job = getMetadataJob(jobKey, async (signal) => {
+        const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+        const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
+        const turnDurations = readTurnDurations(id);
+        return await pool.detail({
+          sessionId: id,
+          file,
+          backend,
+          snapshot,
+          query: {},
+          includeSubagents: backend === 'claude-code',
+          turnDurations,
+          signal,
+        });
+      });
+      job.waiters += 1;
+      pumpMetadata();
+      let counted = true;
+      const abandon = (): void => {
+        if (!counted) return;
+        counted = false;
+        job.waiters = Math.max(0, job.waiters - 1);
+        if (job.waiters === 0) {
+          job.canceled = true;
+          if (job.started) job.controller.abort();
+          metadataSlots.delete(job.key);
+        }
+      };
+      try {
+        const detail = await awaitMetadataJob(job, abort.signal, abandon);
+        cleanup();
+        if (!detail || res.headersSent || res.writableEnded) {
+          if (!counted && job.canceled) metadataSlots.delete(job.key);
+          return;
+        }
+        const current = await loadModelTail(id);
+        if (!current || current.metaVersion !== view.metaVersion) {
+          res.status(409).json({
+            error: 'stale',
+            code: 'stale',
+            ...(current ? { metaVersion: current.metaVersion, contentOrder: current.contentOrder } : {}),
+          });
+          return;
+        }
+        const meta = {
+          ...(detail.turns ? { turns: detail.turns } : {}),
+          ...(detail.branches ? { branches: detail.branches } : {}),
+          ...(detail.tasks ? { tasks: detail.tasks } : {}),
+        };
+        const cachedOk = storeModelTailMeta(id, view.metaVersion, meta);
+        const responseSnapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+        const detailTasks = detail.tasks as BackgroundTaskInfo[] | undefined;
+        const needsResumes =
+          detailTasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
+        const settledTasks = settleSnapshotTasks(
+          detailTasks,
+          responseSnapshot,
+          needsResumes ? sessionResumeTimes(id) : undefined,
+        );
+        const taskView = sessionTaskViewFromSnapshot(settledTasks, responseSnapshot);
+        const stateOrder = getDetailVersions().nextStateOrder();
+        res.json({
+          sessionId: id,
+          metaVersion: view.metaVersion,
+          contentOrder: view.contentOrder,
+          stateOrder,
+          metadataComplete: true,
+          ...(epoch ? { epoch } : {}),
+          ...(detail.turns ? { turns: detail.turns } : {}),
+          ...(detail.branches ? { branches: detail.branches } : {}),
+          ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
+          ...(taskView.tasksStale || detail.tasksStale ? { tasksStale: true } : {}),
+          ...(cachedOk ? {} : { metadataUncached: true }),
+        });
+      } catch (error) {
+        cleanup();
+        if (error instanceof InteractiveCanceledError || job.canceled) return;
+        if (res.headersSent || res.writableEnded) return;
+        if (sendInteractiveError(res, error)) return;
+        sendError(res, 500, 'transcript_read_failed', error instanceof Error ? error.message : 'metadata failed');
+      }
+    })();
+  });
+
+  /**
+   * Tail-first standard page. Only an explicit `tail=1` (or the exact legacy
+   * mobile standard window) may use the versioned projection; partial
+   * metadata additionally requires `tail=1&acceptMetadataPartial=1`.
+   */
+  router.get('/sessions/:id', (req, res, next) => {
+    const id = req.params.id;
+    const pool = deps.interactivePool;
+    if (!pool) return next();
+    const after = typeof req.query.after === 'string' && req.query.after ? req.query.after : null;
+    const before = typeof req.query.before === 'string' ? req.query.before : null;
+    const around = typeof req.query.around === 'string' && req.query.around ? req.query.around : null;
+    if (after || before || around) return next();
+    const limitRaw = typeof req.query.limit === 'string' ? req.query.limit : null;
+    const maxBytesRaw = typeof req.query.maxBytes === 'string' ? req.query.maxBytes : null;
+    const limit = limitRaw !== null && Number.isFinite(Number(limitRaw)) ? Math.trunc(Number(limitRaw)) : null;
+    const maxBytes =
+      maxBytesRaw !== null && Number.isFinite(Number(maxBytesRaw)) ? Math.trunc(Number(maxBytesRaw)) : null;
+    const explicitTail = req.query.tail === '1';
+    const standardWindow =
+      (limit === null || limit === TAIL_LIMIT) && (maxBytes === null || maxBytes === TAIL_MAX_BYTES);
+    const legacyMobileWindow = limit === TAIL_LIMIT && maxBytes === TAIL_MAX_BYTES;
+    if (!explicitTail && !legacyMobileWindow) return next();
+    if (explicitTail && !standardWindow) return next();
+    if (!explicitTail && maxBytes === null) return next();
+    if (!explicitTail && maxBytes !== null && maxBytes !== TAIL_MAX_BYTES) return next();
+    const acceptMetadataPartial = explicitTail && req.query.acceptMetadataPartial === '1';
+    void (async () => {
+      const state = getSessionState(id);
+      const listed = listedTranscript(id) !== null;
+      const file = deps.transcript.transcriptFile?.(id) ?? null;
+      if (!file && state.origin !== 'run') return next();
+      let result;
+      try {
+        result = await fetchSessionTail(id, { acceptMetadataPartial });
+        if (result.kind !== 'tail' && isTailListable(id)) {
+          await ensureModelTail(id);
+          result = await fetchSessionTail(id, { acceptMetadataPartial });
+        }
+      } catch {
+        return next();
+      }
+      if (result.kind !== 'tail') return next();
+      const frame = result.frame;
+      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+      const base = {
+        summary: frame.tail.summary ?? listedTranscript(id) ?? sessionOriginSummary(id, snapshot.state)!,
+        turns: frame.tail.turns,
+        branches: frame.tail.branches,
+        tasks: frame.tail.tasks,
+        historyTruncated: frame.tail.historyTruncated === true,
+      };
+      const needsResumes =
+        base.tasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
+      const built = buildDetailResponse(
+        {
+          summary: base.summary,
+          ...(base.turns ? { turns: base.turns } : {}),
+          ...(base.branches ? { branches: base.branches } : {}),
+          ...(base.tasks ? { tasks: base.tasks } : {}),
+          ...(base.historyTruncated ? { historyTruncated: true } : {}),
+          items: frame.tail.items,
+        },
+        snapshot,
+        {},
+        needsResumes ? sessionResumeTimes(id) : undefined,
+      ) as Extract<ReturnType<typeof buildDetailResponse>, { summary: unknown }>;
+      const detailSummary = built.summary;
+      const external = detailSummary.running === true && detailSummary.runningSource !== 'hermit';
+      let lastTurnId: string | null = null;
+      if (external) {
+        for (let i = frame.tail.items.length - 1; i >= 0; i -= 1) {
+          const tid = (frame.tail.items[i] as { turnId?: unknown }).turnId;
+          if (typeof tid === 'string' && tid) {
+            lastTurnId = tid;
+            break;
+          }
+        }
+      }
+      const updatedItems = frame.tail.updatedItems?.map((item) => transformDetailItem(item, external, lastTurnId));
+      const payload: Record<string, unknown> = {
+        summary: detailSummary,
+        items: built.items,
+        ...(frame.tail.turns ? { turns: frame.tail.turns } : {}),
+        ...(frame.tail.branches ? { branches: frame.tail.branches } : {}),
+        ...(built.tasks ? { tasks: built.tasks } : {}),
+        ...(built.tasksStale ? { tasksStale: true } : {}),
+        hasMoreBefore: frame.tail.hasMoreBefore === true,
+        before: frame.tail.before ?? null,
+        ...(frame.tail.historyTruncated ? { historyTruncated: true } : {}),
+        ...(updatedItems && updatedItems.length > 0 && frame.updatedItemsComplete ? { updatedItems } : {}),
+        updatedItemsComplete: frame.updatedItemsComplete,
+        ...(frame.metaVersion ? { metaVersion: frame.metaVersion } : {}),
+        contentOrder: frame.contentOrder,
+        stateOrder: frame.stateOrder,
+        metadataComplete: frame.metadataComplete,
+        ...(frame.metadataPartial ? { metadataPartial: true } : {}),
+        ...(frame.metadataOmitted ? { metadataOmitted: frame.metadataOmitted } : {}),
+      };
+      if (Buffer.byteLength(JSON.stringify(payload)) > TAIL_FRAME_MAX_BYTES) return next();
+      if (res.headersSent || res.writableEnded) return;
+      await sendJson(req, res, payload);
+    })();
+  });
+
   /**
    * Production detail path: the request-start dynamic snapshot and query go to
    * the interactive worker, which parses/merges/paginates and returns only the
@@ -2807,12 +3183,23 @@ export function apiRouter(deps: ApiDeps): Router {
       // One authoritative read for this request: the pre-parse ETag check and
       // the worker payload (and its final ETag) share this same map.
       const turnDurations = readTurnDurations(id);
+      const explicitTailFallback = req.query.tail === '1';
       const query = {
         after: typeof req.query.after === 'string' && req.query.after ? req.query.after : null,
         before: typeof req.query.before === 'string' ? req.query.before : null,
         around: typeof req.query.around === 'string' ? req.query.around : null,
-        limit: typeof req.query.limit === 'string' ? req.query.limit : null,
-        maxBytes: typeof req.query.maxBytes === 'string' ? req.query.maxBytes : null,
+        limit:
+          explicitTailFallback && typeof req.query.limit !== 'string'
+            ? String(TAIL_LIMIT)
+            : typeof req.query.limit === 'string'
+              ? req.query.limit
+              : null,
+        maxBytes:
+          explicitTailFallback && typeof req.query.maxBytes !== 'string'
+            ? String(TAIL_MAX_BYTES)
+            : typeof req.query.maxBytes === 'string'
+              ? req.query.maxBytes
+              : null,
       };
       const pageQuery = resolvePageQuery(query as Record<string, unknown>);
       const fullLegacy =
@@ -2899,12 +3286,54 @@ export function apiRouter(deps: ApiDeps): Router {
           return;
         }
         let response: unknown = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
           try {
-            response = await pool.detail(input);
+            const attemptDurations = readTurnDurations(id);
+            const attemptInput = { ...input, turnDurations: attemptDurations };
+            const beforeInputs =
+              !originNotListed && file
+                ? transcriptVersionInputs({
+                    file,
+                    sessionId: id,
+                    parserVersion: parserVersionFor(backend),
+                    turnDurations: attemptDurations,
+                  })
+                : null;
+            const candidate = await pool.detail(attemptInput);
+            if (!candidate) {
+              response = null;
+              break;
+            }
+            if (beforeInputs) {
+              const afterInputs = transcriptVersionInputs({
+                file,
+                sessionId: id,
+                parserVersion: parserVersionFor(backend),
+                turnDurations: readTurnDurations(id),
+              });
+              if (
+                afterInputs.fileIdentity !== beforeInputs.fileIdentity ||
+                afterInputs.subagentsDigest !== beforeInputs.subagentsDigest ||
+                afterInputs.turnDurationsDigest !== beforeInputs.turnDurationsDigest
+              ) {
+                if (attempt < 2) continue;
+                sendError(res, 409, 'transcript_changed', 'transcript changed while reading detail');
+                return;
+              }
+              const version = getDetailVersions().registerCurrent(id, beforeInputs);
+              response = {
+                ...(candidate as Record<string, unknown>),
+                metaVersion: version.metaVersion,
+                contentOrder: version.contentOrder,
+                stateOrder: getDetailVersions().nextStateOrder(),
+                metadataComplete: true,
+              };
+            } else {
+              response = candidate;
+            }
             break;
           } catch (error) {
-            if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt === 0) continue;
+            if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt < 2) continue;
             throw error;
           }
         }
@@ -3547,6 +3976,9 @@ export function apiRouter(deps: ApiDeps): Router {
         else await deleteSessionRecord(sessionId, prompts, actionDeps);
         clearTaskInventory(sessionId);
         deps.runManager.releaseLiveRun?.(sessionId);
+        noteUnreadCancelled(sessionId);
+        clearModelTail(sessionId);
+        await clearRewoundUnread(sessionId);
         // Sidebar cleanup is a config write and therefore a best-effort
         // follow-up: while config recovery is pending the transcript/record is
         // still deleted, and the stale order ids are ignored by the UI.
@@ -3637,14 +4069,50 @@ export function apiRouter(deps: ApiDeps): Router {
         // always answer with the current row, never the pre-await summary.
         return res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
       }
-      // Already in the requested state: no write, no broadcast. Opening a
-      // conversation that was read must not wake every other window.
-      if (unread === !!getSessionState(id).unreadAt) {
+      const current = getSessionState(id);
+      const pendingEpoch =
+        typeof (req.body as { pendingEpoch?: unknown } | undefined)?.pendingEpoch === 'string'
+          ? (req.body as { pendingEpoch: string }).pendingEpoch
+          : undefined;
+      if (!unread && pendingEpoch && (await clearUnreadIfMatches(id, at ?? '', pendingEpoch))) {
+        noteUnreadCancelled(id);
+        deps.notifySessionsChanged([id], { reparse: false });
         return res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
       }
-      await setUnread(id, unread);
+      // Already in the requested state (pending counts as unread): no write,
+      // no broadcast. Opening a read conversation must not wake every window.
+      const alreadyUnread = !!current.unreadAt || current.unreadPending !== undefined;
+      if (unread === alreadyUnread) {
+        return res.json({
+          ok: true,
+          session: mergeSessionDynamic(resolved.base, id, resolved.listed),
+          ...(current.unreadPending ? { pending: current.unreadPending } : {}),
+        });
+      }
+      if (!unread) {
+        noteUnreadCancelled(id);
+        await setUnread(id, false);
+      } else {
+        // Manual mark: canonical content order when the session has one, else
+        // a fresh state order that every subsequent response stays >= to.
+        const order =
+          readModelTail(id)?.contentOrder ?? captureSessionContentOrder(id) ?? getDetailVersions().nextStateOrder();
+        const view = readModelTail(id) ?? (await loadModelTail(id));
+        const turnId = view?.tail.lastTurnId ?? resolved.base.lastTurnId ?? null;
+        await setUnread(id, true, {
+          contentOrder: order,
+          turnId,
+          unreadEpoch: order.epoch,
+        });
+      }
       deps.notifySessionsChanged([id], { reparse: false });
-      res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
+      const after = getSessionState(id);
+      res.json({
+        ok: true,
+        session: mergeSessionDynamic(resolved.base, id, resolved.listed),
+        ...(after.unreadPending ? { pending: after.unreadPending } : {}),
+        ...(after.unreadContentOrder ? { unreadContentOrder: after.unreadContentOrder } : {}),
+      });
     }),
   );
 
@@ -3679,7 +4147,9 @@ export function apiRouter(deps: ApiDeps): Router {
       if (!resolved) return sendError(res, 404, 'session_missing', 'session not found');
       const archived = req.body?.archived !== false;
       await setArchived(id, archived);
-      deps.notifySessionsChanged([id], { reparse: false });
+      noteUnreadCancelled(id);
+      if (archived) clearModelTail(id);
+      deps.notifySessionsChanged([id], { reparse: !archived });
       res.json({ ok: true, session: mergeSessionDynamic(resolved.base, id, resolved.listed) });
     }),
   );

@@ -6,17 +6,20 @@ import type {
   ClientMsg,
   ImageRef,
   InterruptedRun,
+  Order,
   PermissionMode,
   ServerErrorCode,
   ServerMsg,
   SessionActivity,
+  SessionTailAckEntry,
 } from '@hermit/protocol';
-import { isEffortLevel } from '@hermit/protocol';
+import { compareOrder, isEffortLevel } from '@hermit/protocol';
 import {
   CLIENT_CAPABILITIES,
   CLOSE_OUTBOUND_OVERFLOW,
   FRAME_CHUNKS_CAPABILITY,
   RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION,
+  SESSION_TAIL_CAPABILITY,
   SERVER_CAPABILITIES,
   type RunResyncErrorCode,
 } from '@hermit/protocol';
@@ -29,6 +32,29 @@ import type { TranscriptSource } from '../agent/transcript.js';
 import { backendOfSession, effortAllowedForBackend, permissionModesFor, supportsFeature } from '../agent/registry.js';
 import { getCapabilities, allModelCaches } from '../agent/capabilities.js';
 import type { InteractivePool } from '../transcript/interactive-pool.js';
+import { getDetailClock, hasDetailClock } from '../transcript/detail-clock.js';
+import {
+  currentDetailEpoch,
+  fetchSessionTail,
+  tailFrameMessage,
+  tailSkipMessage,
+  type TailFetchResult,
+  type TailFrameOptions,
+} from '../transcript/tail-service.js';
+import {
+  TAIL_CONN_DATA_LIMIT_BYTES,
+  TAIL_CONTROL_FRAME_MAX_BYTES,
+  TAIL_CONTROL_QUEUE_MAX_BYTES,
+  TAIL_PENDING_MAX,
+  TAIL_PENDING_MAX_BYTES,
+} from '../transcript/tail-projection.js';
+import { captureSessionContentOrder, isTailListable, modelTailVersion } from '../read-model/index.js';
+import { getDetailVersions } from '../transcript/detail-version.js';
+import { externalSessions } from '../claude/session-registry.js';
+import { sessionResumeTimes } from '../claude/subagents.js';
+import { writerStartedAt } from '../http/stale-tasks.js';
+import { readTaskInventory } from '../state/task-inventory.js';
+import type { TranscriptDynamicSnapshot } from '../transcript/detail-merge.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
@@ -116,7 +142,58 @@ interface ClientState {
   pendingBytes?: number;
   /** Server-initiated close reason, read when the socket's close/error fires. */
   pendingClose?: { reason: ConnectionCloseReason; code?: number; text?: string };
+  /** Bounded tail watch subscription for this connection. */
+  watch?: WatchState;
+  /** Per-connection bounded control queue for tail acks/skips. */
+  tailControl?: TailControlQueue;
 }
+
+interface TailControlAckItem {
+  kind: 'ack';
+  epoch: string;
+  entry: SessionTailAckEntry;
+  bytes: number;
+}
+
+interface TailControlSkipItem {
+  kind: 'skip';
+  message: Extract<ServerMsg, { type: 'session_tail_skip' }>;
+  bytes: number;
+}
+
+type TailControlItem = TailControlAckItem | TailControlSkipItem;
+
+interface TailControlQueue {
+  /** Latest ack/skip per session id (insertion order preserved). */
+  pending: Map<string, TailControlItem>;
+  pendingBytes: number;
+  /** Bytes handed to the outbound queue and not yet sent. */
+  outstandingBytes: number;
+  flushing: boolean;
+}
+
+interface PendingTailRef {
+  sessionId: string;
+  acceptMetadataPartial: boolean;
+  createdAt: number;
+  /** Estimated reference bytes, not the parked payload. */
+  bytes: number;
+}
+
+interface WatchState {
+  ids: string[];
+  acceptMetadataPartial: boolean;
+  generation: number;
+  /** Last version delivered per session so unchanged updates are not resent. */
+  sent: Map<string, string>;
+  /** Session references waiting for the connection's data byte budget. */
+  pending: Map<string, PendingTailRef>;
+  pendingBytes: number;
+  flushTimer: NodeJS.Timeout | null;
+  flushing?: boolean;
+}
+
+const TAIL_PENDING_MAX_AGE_MS = 5_000;
 
 interface ActiveClientResync {
   resyncId: string;
@@ -152,6 +229,17 @@ export class Hub {
   private broadcastCount = 0;
   private broadcastFrameCount = 0;
   private broadcastBytes = 0;
+  private tailStats_ = {
+    framesSent: 0,
+    frameBytes: 0,
+    skipsSent: 0,
+    controlFrames: 0,
+    controlBytes: 0,
+    controlMerged: 0,
+    controlDropped: 0,
+    maxControlOutstandingBytes: 0,
+    maxPendingRefs: 0,
+  };
   private activityTimers = new Map<string, NodeJS.Timeout>();
   private activityPending = new Map<string, SessionActivity | null>();
   private activitySent = new Map<string, SessionActivity>();
@@ -162,6 +250,7 @@ export class Hub {
   private readonly outboundLimits: WsOutboundLimits;
   private readonly log: Logger;
   private readonly connectionThrottle: ConnectionEventThrottle;
+  private tailWatcherIdleListener: ((sessionId: string) => void) | null = null;
 
   constructor(
     runManager: RunManager,
@@ -635,13 +724,157 @@ export class Hub {
     this.enqueueMessage(client, message);
   }
 
+  /** Tail delivery, control-queue and pending-reference diagnostics. */
+  tailStats(): {
+    framesSent: number;
+    frameBytes: number;
+    skipsSent: number;
+    controlFrames: number;
+    controlBytes: number;
+    controlMerged: number;
+    controlDropped: number;
+    controlPendingBytes: number;
+    controlOutstandingBytes: number;
+    maxControlOutstandingBytes: number;
+    pendingRefs: number;
+    pendingBytes: number;
+    maxPendingRefs: number;
+    watchers: number;
+    watchedSessions: number;
+  } {
+    let controlPendingBytes = 0;
+    let controlOutstandingBytes = 0;
+    let pendingRefs = 0;
+    let pendingBytes = 0;
+    let watchers = 0;
+    let watchedSessions = 0;
+    for (const state of this.clients.values()) {
+      if (state.tailControl) {
+        controlPendingBytes += state.tailControl.pendingBytes;
+        controlOutstandingBytes += state.tailControl.outstandingBytes;
+      }
+      if (state.watch) {
+        watchers += 1;
+        watchedSessions += state.watch.ids.length;
+        pendingRefs += state.watch.pending.size;
+        pendingBytes += state.watch.pendingBytes;
+      }
+    }
+    return {
+      framesSent: this.tailStats_.framesSent,
+      frameBytes: this.tailStats_.frameBytes,
+      skipsSent: this.tailStats_.skipsSent,
+      controlFrames: this.tailStats_.controlFrames,
+      controlBytes: this.tailStats_.controlBytes,
+      controlMerged: this.tailStats_.controlMerged,
+      controlDropped: this.tailStats_.controlDropped,
+      controlPendingBytes,
+      controlOutstandingBytes,
+      maxControlOutstandingBytes: this.tailStats_.maxControlOutstandingBytes,
+      pendingRefs,
+      pendingBytes,
+      maxPendingRefs: this.tailStats_.maxPendingRefs,
+      watchers,
+      watchedSessions,
+    };
+  }
+
+  setTailWatcherIdleListener(listener: ((sessionId: string) => void) | null): void {
+    this.tailWatcherIdleListener = listener;
+  }
+
+  /** Number of active connections watching this session's tail. */
+  tailWatcherCount(sessionId: string): number {
+    let count = 0;
+    for (const state of this.clients.values()) {
+      if (state.watch?.ids.includes(sessionId) && state.capabilities?.has(SESSION_TAIL_CAPABILITY) === true) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  /**
+   * Deliver the current tail (or a skip with the given release order) to every
+   * watcher before an unread exposure writes the list mark. Callers use this
+   * to preserve tail-before-list ordering on each connection.
+   */
+  async deliverExposure(
+    sessionId: string,
+    options: { releaseOrder: Order; forceSkip?: boolean; reason?: string },
+  ): Promise<void> {
+    const targets: Array<{ ws: WebSocket; state: ClientState; watch: WatchState }> = [];
+    for (const [ws, state] of [...this.clients]) {
+      if (state.watch?.ids.includes(sessionId) && ws.readyState === WebSocket.OPEN) {
+        targets.push({ ws, state, watch: state.watch });
+      }
+    }
+    if (targets.length === 0) return;
+    for (const { ws, state, watch } of targets) {
+      const result = await fetchSessionTail(sessionId, this.tailOptionsFor(sessionId, watch));
+      if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) continue;
+      if (!options.forceSkip && result.kind === 'tail') {
+        const message = tailFrameMessage(sessionId, result.frame);
+        const bytes = Buffer.byteLength(JSON.stringify(message));
+        if (this.tailDataUsed(ws, state.outbound) + bytes <= TAIL_CONN_DATA_LIMIT_BYTES) {
+          this.removePendingTail(watch, sessionId);
+          watch.sent.set(sessionId, this.tailKey(message));
+          this.tailStats_.framesSent += 1;
+          this.tailStats_.frameBytes += bytes;
+          this.enqueueMessage(ws, message);
+          continue;
+        }
+        // Exposure requires tail-before-list on this connection. When data
+        // budget is exhausted, release with a control skip instead of holding
+        // the frame behind a list update that is about to be queued.
+      }
+      const reason = result.kind === 'skip' ? result.reason : options.forceSkip ? 'budget' : 'incomplete';
+      const skipResult: Extract<TailFetchResult, { kind: 'skip' }> = {
+        kind: 'skip',
+        reason: options.forceSkip ? (result.kind === 'skip' ? result.reason : 'budget') : reason,
+        ...(result.kind === 'skip' && result.detail ? { detail: result.detail } : {}),
+        ...(result.kind === 'tail' && !options.forceSkip
+          ? {
+              detail: 'exposure-budget',
+              metaVersion: result.frame.metaVersion,
+              contentOrder: result.frame.contentOrder,
+            }
+          : result.kind === 'tail'
+            ? { metaVersion: result.frame.metaVersion, contentOrder: result.frame.contentOrder }
+            : result.kind === 'skip' && result.metaVersion
+              ? { metaVersion: result.metaVersion }
+              : {}),
+        stateOrder: options.releaseOrder,
+        releaseOrder: options.releaseOrder,
+      };
+      const message = tailSkipMessage(sessionId, skipResult);
+      this.removePendingTail(watch, sessionId);
+      watch.sent.set(
+        sessionId,
+        `skip:${skipResult.reason}:${options.releaseOrder.epoch}:${options.releaseOrder.ms}:${options.releaseOrder.seq}`,
+      );
+      // Control skip frames are tiny; enqueue directly so list updates queued
+      // after this call cannot overtake them on the same connection.
+      this.enqueueTailControl(state, ws, message);
+    }
+  }
+
+  private reportIdleWatchers(ids: Iterable<string>): void {
+    if (!this.tailWatcherIdleListener) return;
+    for (const id of new Set(ids)) {
+      if (this.tailWatcherCount(id) === 0) this.tailWatcherIdleListener(id);
+    }
+  }
+
   notifySessionsChanged(ids: string[]): void {
     this.revision += 1;
+    const unique = [...new Set(ids)];
     this.broadcast({
       type: 'sessions_changed',
       revision: this.revision,
-      ids: [...new Set(ids)],
+      ids: unique,
     });
+    void this.pushWatchedTails(unique);
   }
 
   /** A subagent transcript appeared or grew; only its session's list changes. */
@@ -766,6 +999,7 @@ export class Hub {
     recordConnectionEvent(this.log, this.connectionThrottle, record, 'connected');
 
     const pendingGoals = this.runManager.pendingGoalSessionIds();
+    const orderEpoch = hasDetailClock() ? getDetailClock().epoch : undefined;
     const hello: ServerMsg = {
       type: 'hello',
       tokenRequired: true,
@@ -783,6 +1017,7 @@ export class Hub {
       timeZone: SERVER_TIME_ZONE,
       capabilities: [...SERVER_CAPABILITIES],
       connectionId: record.id,
+      ...(orderEpoch ? { orderEpoch } : {}),
     };
     this.send(ws, hello);
 
@@ -873,9 +1108,16 @@ export class Hub {
     const state = this.clients.get(ws);
     if (!state) return;
     const viewingSessionId = state.record.viewingSessionId;
+    if (state.watch?.flushTimer) clearTimeout(state.watch.flushTimer);
+    const watchedIds = state.watch?.ids ?? [];
+    if (state.watch) {
+      state.watch.pending.clear();
+      state.watch.pendingBytes = 0;
+    }
     this.cancelClientResyncs(state);
     state.outbound?.close();
     this.clients.delete(ws);
+    this.reportIdleWatchers(watchedIds);
     recordConnectionEvent(this.log, this.connectionThrottle, state.record, 'closed', {
       reason,
       durationMs: Math.max(0, Date.now() - state.record.connectedAt),
@@ -885,6 +1127,588 @@ export class Hub {
     });
     closeConnection(state.record);
     this.cancelViewingIfAlone(viewingSessionId);
+  }
+
+  private handleSessionWatch(ws: WebSocket, message: Extract<ClientMsg, { type: 'session_watch' }>): void {
+    const state = this.clients.get(ws);
+    if (!state) return;
+    const epoch = currentDetailEpoch();
+    if (!epoch) return;
+    const previous = state.watch;
+    if (previous?.flushTimer) clearTimeout(previous.flushTimer);
+    // Only listable projection ids enter the watch set; invalid/hidden ids are
+    // ignored without revealing whether a file exists.
+    const ids = [...new Set(message.ids)].filter((id) => isTailListable(id)).slice(0, 60);
+    const idSet = new Set(ids);
+    const previousIds = previous?.ids ?? [];
+    const known = new Map(
+      (message.known ?? []).filter((entry) => typeof entry.id === 'string').map((entry) => [entry.id, entry] as const),
+    );
+    const sent = new Map<string, string>();
+    for (const [id, key] of previous?.sent ?? []) {
+      if (idSet.has(id)) sent.set(id, key);
+    }
+    const watch: WatchState = {
+      ids,
+      acceptMetadataPartial: message.acceptMetadataPartial === true,
+      generation: (previous?.generation ?? 0) + 1,
+      sent,
+      pending: new Map(),
+      pendingBytes: 0,
+      flushTimer: null,
+    };
+    state.watch = watch;
+    this.reportIdleWatchers(previousIds.filter((id) => !ids.includes(id)));
+    const generation = watch.generation;
+    void (async () => {
+      const results = await Promise.all(
+        ids.map(async (id) => ({
+          id,
+          result: await fetchSessionTail(id, {
+            ...this.tailOptionsFor(id, watch),
+            ...(known.has(id)
+              ? {
+                  known: {
+                    ...(known.get(id)!.metaVersion ? { metaVersion: known.get(id)!.metaVersion } : {}),
+                    ...(known.get(id)!.contentOrder ? { contentOrder: known.get(id)!.contentOrder } : {}),
+                  },
+                }
+              : {}),
+          }),
+        })),
+      );
+      if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) return;
+      if (ws.readyState !== WebSocket.OPEN) return;
+      const entries: SessionTailAckEntry[] = [];
+      const frames: ServerMsg[] = [];
+      for (const { id, result } of results) {
+        entries.push(this.ackEntryFor(id, result));
+        let frame: ServerMsg | null = null;
+        if (result.kind === 'tail') {
+          frame = tailFrameMessage(id, result.frame);
+          watch.sent.set(
+            id,
+            `${result.frame.metaVersion}:${result.frame.contentOrder.epoch}:${result.frame.contentOrder.ms}:${result.frame.contentOrder.seq}`,
+          );
+        } else if (result.kind === 'skip') {
+          frame = tailSkipMessage(id, result);
+          watch.sent.set(
+            id,
+            `skip:${result.reason}:${result.stateOrder.epoch}:${result.stateOrder.ms}:${result.stateOrder.seq}`,
+          );
+        } else {
+          watch.sent.set(
+            id,
+            `${result.metaVersion}:${result.contentOrder.epoch}:${result.contentOrder.ms}:${result.contentOrder.seq}`,
+          );
+        }
+        if (frame && ws.readyState === WebSocket.OPEN) frames.push(frame);
+      }
+      this.enqueueTailAck(ws, state, epoch, entries);
+      for (const frame of frames) if (ws.readyState === WebSocket.OPEN) this.deliverTailFrame(ws, state, frame);
+    })();
+  }
+
+  private ackEntryFor(id: string, result: TailFetchResult): SessionTailAckEntry {
+    if (result.kind === 'tail') {
+      return {
+        id,
+        status: 'sending',
+        metaVersion: result.frame.metaVersion,
+        contentOrder: result.frame.contentOrder,
+        stateOrder: result.frame.stateOrder,
+        releaseOrder: result.frame.releaseOrder,
+      };
+    }
+    if (result.kind === 'current') {
+      return {
+        id,
+        status: 'current',
+        metaVersion: result.metaVersion,
+        contentOrder: result.contentOrder,
+        stateOrder: result.stateOrder,
+        releaseOrder: result.releaseOrder,
+      };
+    }
+    return {
+      id,
+      status: 'skipped',
+      ...(result.metaVersion ? { metaVersion: result.metaVersion } : {}),
+      ...(result.contentOrder ? { contentOrder: result.contentOrder } : {}),
+      reason: result.reason,
+      stateOrder: result.stateOrder,
+      releaseOrder: result.releaseOrder,
+    };
+  }
+
+  private tailKey(message: ServerMsg): string {
+    if (message.type === 'session_tail') {
+      const c = message.contentOrder;
+      return `${message.metaVersion}:${c.epoch}:${c.ms}:${c.seq}`;
+    }
+    if (message.type === 'session_tail_skip') {
+      return `skip:${message.reason}:${message.stateOrder.epoch}:${message.stateOrder.ms}:${message.stateOrder.seq}`;
+    }
+    return '';
+  }
+
+  /** Dynamic facts every tail frame overlays, captured lazily per fetch. */
+  private tailSnapshotFor(id: string): TranscriptDynamicSnapshot {
+    const state = getSessionState(id);
+    const externalRow = externalSessions().get(id) ?? null;
+    const external = externalRow
+      ? {
+          alive: externalRow.alive,
+          busy: externalRow.busy,
+          held: externalRow.held,
+          source: externalRow.source,
+          pid: externalRow.pid,
+          statusUpdatedAt: externalRow.statusUpdatedAt,
+          waitingFor: externalRow.waitingFor,
+          startedAt: externalRow.startedAt,
+        }
+      : null;
+    const runStartedAt = this.runManager.runStartedAt(id);
+    const held = this.runManager.isRunning(id);
+    return {
+      state,
+      external,
+      run: {
+        isWorking: this.runManager.isWorking(id),
+        isRunning: held,
+        runStartedAt,
+        sessionActivity: this.runManager.sessionActivity(id),
+        taskSnapshot: this.runManager.taskSnapshot(id),
+      },
+      promptBinding: null,
+      liveActivity: null,
+      taskInventory: readTaskInventory(id) ?? null,
+      projectionListed: isTailListable(id),
+      originSummary: null,
+      live: held || externalRow?.alive === true,
+      ownerStartedAt: writerStartedAt(runStartedAt, externalRow),
+      recordedBackend: state.backend ?? null,
+    };
+  }
+
+  private tailOptionsFor(id: string, watch: WatchState): TailFrameOptions {
+    return {
+      acceptMetadataPartial: watch.acceptMetadataPartial,
+      snapshot: () => this.tailSnapshotFor(id),
+      resumedAt: () => sessionResumeTimes(id),
+    };
+  }
+
+  private tailDataUsed(ws: WebSocket, outbound: { stats(): { queuedBytes: number } } | undefined): number {
+    const queued = outbound?.stats().queuedBytes ?? 0;
+    const buffered = typeof ws.bufferedAmount === 'number' ? ws.bufferedAmount : 0;
+    return queued + buffered;
+  }
+
+  private currentTailReleaseOrder(sessionId: string): Order {
+    return (
+      modelTailVersion(sessionId)?.contentOrder ??
+      captureSessionContentOrder(sessionId) ??
+      getDetailVersions().nextStateOrder()
+    );
+  }
+
+  private removePendingTail(watch: WatchState, sessionId: string): void {
+    const pending = watch.pending.get(sessionId);
+    if (!pending) return;
+    watch.pending.delete(sessionId);
+    watch.pendingBytes = Math.max(0, watch.pendingBytes - pending.bytes);
+  }
+
+  private pendingSkipMessage(sessionId: string, detail: string): Extract<ServerMsg, { type: 'session_tail_skip' }> {
+    const order = this.currentTailReleaseOrder(sessionId);
+    return tailSkipMessage(sessionId, {
+      kind: 'skip',
+      reason: 'budget',
+      detail,
+      stateOrder: order,
+      releaseOrder: order,
+    });
+  }
+
+  private tailControlQueue(state: ClientState): TailControlQueue {
+    state.tailControl ??= { pending: new Map(), pendingBytes: 0, outstandingBytes: 0, flushing: false };
+    return state.tailControl;
+  }
+
+  private shouldReplaceTailControl(previous: TailControlItem, next: TailControlItem): boolean {
+    if (previous.kind === 'skip') {
+      if (next.kind === 'skip') {
+        const cmp = compareOrder(next.message.releaseOrder, previous.message.releaseOrder);
+        return cmp === null || cmp >= 0;
+      }
+      const cmp = compareOrder(next.entry.releaseOrder, previous.message.releaseOrder);
+      return cmp !== null && cmp > 0;
+    }
+    if (next.kind === 'skip') return true;
+    const cmp = compareOrder(next.entry.releaseOrder, previous.entry.releaseOrder);
+    if (cmp === null) return true;
+    if (cmp > 0) return true;
+    if (cmp < 0) return false;
+    if (previous.entry.status === 'skipped' && next.entry.status !== 'skipped') return false;
+    return next.entry.status === 'skipped' || previous.entry.status !== 'skipped';
+  }
+
+  private offerTailControl(state: ClientState, key: string, item: TailControlItem): void {
+    const q = this.tailControlQueue(state);
+    const previous = q.pending.get(key);
+    if (previous) {
+      if (!this.shouldReplaceTailControl(previous, item)) {
+        this.tailStats_.controlMerged += 1;
+        return;
+      }
+      q.pendingBytes = Math.max(0, q.pendingBytes - previous.bytes);
+      q.pending.delete(key);
+      this.tailStats_.controlMerged += 1;
+    }
+    q.pending.set(key, item);
+    q.pendingBytes += item.bytes;
+    while (q.pendingBytes > TAIL_CONTROL_QUEUE_MAX_BYTES) {
+      let victimKey: string | null = null;
+      for (const [pendingKey, pending] of q.pending) {
+        if (pending.kind === 'ack') {
+          victimKey = pendingKey;
+          break;
+        }
+      }
+      if (victimKey === null) {
+        // Only skips remain: keep the newest ones within the budget.
+        for (const pendingKey of q.pending.keys()) {
+          if (q.pending.size <= 1) break;
+          victimKey = pendingKey;
+          break;
+        }
+      }
+      if (victimKey === null) break;
+      const victim = q.pending.get(victimKey);
+      if (!victim) break;
+      q.pending.delete(victimKey);
+      q.pendingBytes = Math.max(0, q.pendingBytes - victim.bytes);
+      this.tailStats_.controlDropped += 1;
+    }
+  }
+
+  private trySendTailControl(ws: WebSocket, state: ClientState, message: ServerMsg, bytes: number): boolean {
+    if (ws.readyState !== WebSocket.OPEN || state.outbound?.isClosed) return false;
+    const q = this.tailControlQueue(state);
+    if (q.outstandingBytes + bytes > TAIL_CONTROL_QUEUE_MAX_BYTES) return false;
+    q.outstandingBytes += bytes;
+    if (q.outstandingBytes > this.tailStats_.maxControlOutstandingBytes) {
+      this.tailStats_.maxControlOutstandingBytes = q.outstandingBytes;
+    }
+    this.tailStats_.controlFrames += 1;
+    this.tailStats_.controlBytes += bytes;
+    this.enqueueMessage(ws, message, () => {
+      q.outstandingBytes = Math.max(0, q.outstandingBytes - bytes);
+      this.flushTailControl(ws, state);
+    });
+    return true;
+  }
+
+  /** Split ack entries by actual serialized size (≤4 KiB) and ≤12 per frame. */
+  private buildAckBatches(epoch: string, entries: SessionTailAckEntry[]): ServerMsg[] {
+    const batches: SessionTailAckEntry[][] = [];
+    let current: SessionTailAckEntry[] = [];
+    let currentBytes = Buffer.byteLength(
+      JSON.stringify({ type: 'session_tail_ack', epoch, batch: { index: 999, total: 999 }, entries: [] }),
+    );
+    for (const entry of entries) {
+      const entryBytes = Buffer.byteLength(JSON.stringify(entry)) + 1;
+      if (current.length > 0 && (current.length >= 12 || currentBytes + entryBytes > TAIL_CONTROL_FRAME_MAX_BYTES)) {
+        batches.push(current);
+        current = [];
+        currentBytes = Buffer.byteLength(
+          JSON.stringify({ type: 'session_tail_ack', epoch, batch: { index: 999, total: 999 }, entries: [] }),
+        );
+      }
+      current.push(entry);
+      currentBytes += entryBytes;
+    }
+    if (current.length > 0) batches.push(current);
+    const total = batches.length;
+    return batches.map((batch, index) => ({
+      type: 'session_tail_ack',
+      epoch,
+      batch: { index, total },
+      entries: batch,
+    }));
+  }
+
+  private flushTailControl(ws: WebSocket, state: ClientState): void {
+    const q = state.tailControl;
+    if (!q || q.flushing || q.pending.size === 0) return;
+    if (ws.readyState !== WebSocket.OPEN || state.outbound?.isClosed) return;
+    q.flushing = true;
+    try {
+      for (const [key, item] of [...q.pending]) {
+        if (item.kind !== 'skip') continue;
+        if (!this.trySendTailControl(ws, state, item.message, item.bytes)) continue;
+        q.pending.delete(key);
+        q.pendingBytes = Math.max(0, q.pendingBytes - item.bytes);
+      }
+      const acksByEpoch = new Map<string, Array<{ key: string; item: TailControlAckItem }>>();
+      for (const [key, item] of q.pending) {
+        if (item.kind !== 'ack') continue;
+        const list = acksByEpoch.get(item.epoch) ?? [];
+        list.push({ key, item });
+        acksByEpoch.set(item.epoch, list);
+      }
+      for (const [epoch, list] of acksByEpoch) {
+        const batches = this.buildAckBatches(
+          epoch,
+          list.map((entry) => entry.item.entry),
+        );
+        let offset = 0;
+        for (const batch of batches) {
+          const count = (batch as Extract<ServerMsg, { type: 'session_tail_ack' }>).entries.length;
+          const bytes = Buffer.byteLength(JSON.stringify(batch));
+          if (bytes > TAIL_CONTROL_FRAME_MAX_BYTES) {
+            offset += count;
+            continue;
+          }
+          if (!this.trySendTailControl(ws, state, batch, bytes)) {
+            offset += count;
+            continue;
+          }
+          for (let i = offset; i < offset + count; i += 1) {
+            const entry = list[i];
+            if (!entry) continue;
+            const pending = q.pending.get(entry.key);
+            if (pending === entry.item) {
+              q.pending.delete(entry.key);
+              q.pendingBytes = Math.max(0, q.pendingBytes - pending.bytes);
+            }
+          }
+          offset += count;
+        }
+      }
+    } finally {
+      q.flushing = false;
+    }
+  }
+
+  private enqueueTailAck(ws: WebSocket, state: ClientState, epoch: string, entries: SessionTailAckEntry[]): void {
+    if (ws.readyState !== WebSocket.OPEN || state.outbound?.isClosed) return;
+    for (const entry of entries) {
+      const item: TailControlAckItem = {
+        kind: 'ack',
+        epoch,
+        entry,
+        bytes: Buffer.byteLength(JSON.stringify(entry)) + 64,
+      };
+      this.offerTailControl(state, entry.id, item);
+    }
+    this.flushTailControl(ws, state);
+  }
+
+  private enqueueTailControl(state: ClientState, ws: WebSocket, message: ServerMsg): void {
+    if (ws.readyState !== WebSocket.OPEN || state.outbound?.isClosed) return;
+    let frame = message;
+    let payload = JSON.stringify(frame);
+    if (Buffer.byteLength(payload) > TAIL_CONTROL_FRAME_MAX_BYTES) {
+      if (frame.type === 'session_tail_skip') {
+        frame = tailSkipMessage(frame.sessionId, {
+          kind: 'skip',
+          reason: frame.reason,
+          stateOrder: frame.stateOrder,
+          releaseOrder: frame.releaseOrder,
+        });
+        payload = JSON.stringify(frame);
+        if (Buffer.byteLength(payload) > TAIL_CONTROL_FRAME_MAX_BYTES) return;
+      } else {
+        return;
+      }
+    }
+    if (frame.type === 'session_tail_skip') {
+      const item: TailControlSkipItem = { kind: 'skip', message: frame, bytes: Buffer.byteLength(payload) };
+      this.offerTailControl(state, frame.sessionId, item);
+      this.tailStats_.skipsSent += 1;
+      this.flushTailControl(ws, state);
+      return;
+    }
+    if (frame.type === 'session_tail_ack') {
+      this.enqueueTailAck(ws, state, frame.epoch, frame.entries);
+    }
+  }
+
+  private schedulePendingFlush(ws: WebSocket, watch: WatchState): void {
+    if (watch.flushTimer) return;
+    const timer = setTimeout(() => {
+      watch.flushTimer = null;
+      void this.flushPendingTails(ws);
+    }, 150);
+    timer.unref?.();
+    watch.flushTimer = timer;
+  }
+
+  /**
+   * Park a session reference under the bounded pending budget. The payload is
+   * not retained: the flush rebuilds the latest current version when the
+   * connection has data budget again. Oldest references are released with a
+   * control skip once either pending bound is crossed.
+   */
+  private parkPendingTail(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    sessionId: string,
+    bytes: number,
+  ): void {
+    this.removePendingTail(watch, sessionId);
+    const ref: PendingTailRef = {
+      sessionId,
+      acceptMetadataPartial: watch.acceptMetadataPartial,
+      createdAt: Date.now(),
+      bytes,
+    };
+    watch.pending.set(sessionId, ref);
+    watch.pendingBytes += bytes;
+    if (watch.pending.size > this.tailStats_.maxPendingRefs) this.tailStats_.maxPendingRefs = watch.pending.size;
+    while (watch.pending.size > TAIL_PENDING_MAX || watch.pendingBytes > TAIL_PENDING_MAX_BYTES) {
+      let oldest: PendingTailRef | null = null;
+      for (const entry of watch.pending.values()) {
+        if (entry.sessionId === sessionId) continue;
+        if (!oldest || entry.createdAt < oldest.createdAt) oldest = entry;
+      }
+      if (!oldest) {
+        const current = watch.pending.get(sessionId);
+        if (current && watch.pending.size > TAIL_PENDING_MAX) {
+          watch.pending.delete(sessionId);
+          watch.pendingBytes = Math.max(0, watch.pendingBytes - current.bytes);
+        }
+        break;
+      }
+      this.removePendingTail(watch, oldest.sessionId);
+      const skip = this.pendingSkipMessage(oldest.sessionId, 'pending-budget');
+      watch.sent.set(oldest.sessionId, this.tailKey(skip));
+      this.enqueueTailControl(state, ws, skip);
+    }
+    this.schedulePendingFlush(ws, watch);
+  }
+
+  /**
+   * Queue a tail frame under this connection's data budget. A legal frame
+   * always fits an empty queue; otherwise the latest frame per session waits
+   * by reference and is rebuilt as the queue drains.
+   */
+  private deliverTailFrame(ws: WebSocket, state: ClientState, message: ServerMsg): void {
+    const outbound = state.outbound;
+    if (outbound?.isClosed) return;
+    if (message.type === 'session_tail_skip') {
+      if (state.watch) this.removePendingTail(state.watch, message.sessionId);
+      this.enqueueTailControl(state, ws, message);
+      return;
+    }
+    if (message.type !== 'session_tail') return;
+    const payloadBytes = Buffer.byteLength(JSON.stringify(message));
+    if (this.tailDataUsed(ws, outbound) + payloadBytes <= TAIL_CONN_DATA_LIMIT_BYTES) {
+      this.tailStats_.framesSent += 1;
+      this.tailStats_.frameBytes += payloadBytes;
+      this.enqueueMessage(ws, message);
+      return;
+    }
+    const watch = state.watch;
+    if (!watch) return;
+    const refBytes =
+      Buffer.byteLength(
+        JSON.stringify({ sessionId: message.sessionId, acceptMetadataPartial: watch.acceptMetadataPartial }),
+      ) + 64;
+    this.parkPendingTail(ws, state, watch, message.sessionId, refBytes);
+  }
+
+  private async flushPendingTails(ws: WebSocket): Promise<void> {
+    const state = this.clients.get(ws);
+    const watch = state?.watch;
+    if (!state || !watch || watch.flushing) return;
+    watch.flushing = true;
+    try {
+      while (ws.readyState === WebSocket.OPEN) {
+        const entries = [...watch.pending.values()].sort((a, b) => a.createdAt - b.createdAt);
+        let progressed = false;
+        for (const ref of entries) {
+          if (this.clients.get(ws) !== state || state.watch !== watch) return;
+          if (ws.readyState !== WebSocket.OPEN) return;
+          if (!watch.pending.has(ref.sessionId) || watch.pending.get(ref.sessionId) !== ref) continue;
+          if (Date.now() - ref.createdAt > TAIL_PENDING_MAX_AGE_MS) {
+            this.removePendingTail(watch, ref.sessionId);
+            const skip = this.pendingSkipMessage(ref.sessionId, 'pending-age');
+            watch.sent.set(ref.sessionId, this.tailKey(skip));
+            this.enqueueTailControl(state, ws, skip);
+            progressed = true;
+            continue;
+          }
+          const used = this.tailDataUsed(ws, state.outbound);
+          if (used >= TAIL_CONN_DATA_LIMIT_BYTES) break;
+          const result = await fetchSessionTail(ref.sessionId, {
+            ...this.tailOptionsFor(ref.sessionId, watch),
+            acceptMetadataPartial: ref.acceptMetadataPartial,
+          });
+          if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) return;
+          if (watch.pending.get(ref.sessionId) !== ref) continue;
+          if (result.kind === 'skip') {
+            this.removePendingTail(watch, ref.sessionId);
+            const message = tailSkipMessage(ref.sessionId, result);
+            watch.sent.set(ref.sessionId, this.tailKey(message));
+            this.enqueueTailControl(state, ws, message);
+            progressed = true;
+            continue;
+          }
+          if (result.kind !== 'tail') {
+            this.removePendingTail(watch, ref.sessionId);
+            progressed = true;
+            continue;
+          }
+          const message = tailFrameMessage(ref.sessionId, result.frame);
+          const bytes = Buffer.byteLength(JSON.stringify(message));
+          if (this.tailDataUsed(ws, state.outbound) + bytes > TAIL_CONN_DATA_LIMIT_BYTES) break;
+          this.removePendingTail(watch, ref.sessionId);
+          watch.sent.set(ref.sessionId, this.tailKey(message));
+          this.tailStats_.framesSent += 1;
+          this.tailStats_.frameBytes += bytes;
+          this.enqueueMessage(ws, message);
+          progressed = true;
+        }
+        if (!progressed || watch.pending.size === 0) break;
+      }
+    } finally {
+      watch.flushing = false;
+    }
+    if (watch.pending.size > 0 && ws.readyState === WebSocket.OPEN) this.schedulePendingFlush(ws, watch);
+  }
+
+  private async pushWatchedTails(ids: string[]): Promise<void> {
+    if (this.closed) return;
+    for (const [ws, state] of [...this.clients]) {
+      const watch = state.watch;
+      if (!watch || watch.ids.length === 0) continue;
+      if (ws.readyState !== WebSocket.OPEN) continue;
+      const targets = (ids.length > 0 ? watch.ids.filter((id) => ids.includes(id)) : watch.ids).filter((id) =>
+        isTailListable(id),
+      );
+      if (targets.length === 0) continue;
+      const generation = watch.generation;
+      const results = await Promise.all(
+        targets.map(async (id) => ({
+          id,
+          result: await fetchSessionTail(id, this.tailOptionsFor(id, watch)),
+        })),
+      );
+      if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) continue;
+      for (const { id, result } of results) {
+        if (ws.readyState !== WebSocket.OPEN) break;
+        if (result.kind === 'current') continue;
+        const message = result.kind === 'tail' ? tailFrameMessage(id, result.frame) : tailSkipMessage(id, result);
+        const key = this.tailKey(message);
+        if (key && watch.sent.get(id) === key) continue;
+        if (key) watch.sent.set(id, key);
+        this.deliverTailFrame(ws, state, message);
+      }
+    }
   }
 
   private tick(): void {
@@ -1096,6 +1920,9 @@ export class Hub {
         }
         return;
       }
+      case 'session_watch':
+        this.handleSessionWatch(ws, message);
+        return;
       case 'run':
         await this.startRun(ws, message).catch((error: unknown) => {
           this.fail(ws, errorMessage(error), {
