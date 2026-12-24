@@ -1,8 +1,8 @@
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, watch, type FSWatcher } from 'node:fs';
 import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentBackend, ContextUsage, PermissionMode } from '@hermit/protocol';
+import type { AgentBackend, ContentOrder, ContextUsage, PermissionMode } from '@hermit/protocol';
 import { summarizeSessionTitle } from '../agent/session-title.js';
 import { STATE_FILE, withFileLock } from '../config.js';
 
@@ -30,6 +30,22 @@ export interface SessionState {
   createdAt?: string;
   /** Present means the session has something the reader has not acknowledged. */
   unreadAt?: string;
+  /** Content order that must be confirmed before the unread mark is shown. */
+  unreadContentOrder?: ContentOrder;
+  /** Transcript turn id of the exposed unread (absent when unknown). */
+  unreadTurnId?: string | null;
+  /** Epoch of `unreadContentOrder`, kept explicit for diagnostics/migration. */
+  unreadEpoch?: string;
+  /**
+   * A turn ended while tail-capable watchers were connected. Exposure waits
+   * for the ready/no-tail terminal state instead of writing unreadAt at once.
+   */
+  unreadPending?: {
+    epoch: string;
+    targetTurnId?: string;
+    targetContentOrder: ContentOrder;
+    createdAt: string;
+  };
   /**
    * The external waiting episode a visible window has already shown. The
    * reminder (sidebar dot, Dock badge, notification) is suppressed for exactly
@@ -488,6 +504,10 @@ async function update(
     if (patch.pinnedAt === undefined && 'pinnedAt' in patch) delete next.pinnedAt;
     if (patch.archivedAt === undefined && 'archivedAt' in patch) delete next.archivedAt;
     if (patch.unreadAt === undefined && 'unreadAt' in patch) delete next.unreadAt;
+    if (patch.unreadContentOrder === undefined && 'unreadContentOrder' in patch) delete next.unreadContentOrder;
+    if (patch.unreadTurnId === undefined && 'unreadTurnId' in patch) delete next.unreadTurnId;
+    if (patch.unreadEpoch === undefined && 'unreadEpoch' in patch) delete next.unreadEpoch;
+    if (patch.unreadPending === undefined && 'unreadPending' in patch) delete next.unreadPending;
     if (patch.waitingAck === undefined && 'waitingAck' in patch) delete next.waitingAck;
     sessions[sessionId] = next;
     return { result: next, changed: true };
@@ -509,21 +529,203 @@ export async function setArchived(sessionId: string, archived: boolean): Promise
     {
       archivedAt: archived ? new Date().toISOString() : undefined,
       // An archived conversation is out of the sidebar; a badge for it would
-      // come back the moment it is restored. Archive clears the mark.
-      ...(archived ? { unreadAt: undefined, waitingAck: undefined } : {}),
+      // come back the moment it is restored. Archive clears the mark and any
+      // pending exposure terminal.
+      ...(archived
+        ? {
+            unreadAt: undefined,
+            unreadContentOrder: undefined,
+            unreadTurnId: undefined,
+            unreadEpoch: undefined,
+            unreadPending: undefined,
+            waitingAck: undefined,
+          }
+        : {}),
     },
     undefined,
     archived ? undefined : (current) => !current.archivedAt,
   );
 }
 
-export async function setUnread(sessionId: string, unread: boolean): Promise<SessionState> {
+export async function setUnread(
+  sessionId: string,
+  unread: boolean,
+  options: {
+    at?: string;
+    contentOrder?: ContentOrder;
+    turnId?: string | null;
+    unreadEpoch?: string;
+  } = {},
+): Promise<SessionState> {
+  if (unread) {
+    const at = options.at ?? new Date().toISOString();
+    return update(
+      sessionId,
+      {
+        unreadAt: at,
+        unreadContentOrder: options.contentOrder,
+        unreadTurnId: options.turnId ?? undefined,
+        unreadEpoch: options.unreadEpoch ?? options.contentOrder?.epoch,
+        unreadPending: undefined,
+      },
+      undefined,
+      (current) =>
+        current.unreadAt === at &&
+        !current.unreadPending &&
+        ((options.contentOrder === undefined && !current.unreadContentOrder) ||
+          (options.contentOrder !== undefined &&
+            current.unreadContentOrder?.epoch === options.contentOrder.epoch &&
+            current.unreadContentOrder?.ms === options.contentOrder.ms &&
+            current.unreadContentOrder?.seq === options.contentOrder.seq)),
+    );
+  }
   return update(
     sessionId,
-    { unreadAt: unread ? new Date().toISOString() : undefined },
+    {
+      unreadAt: undefined,
+      unreadContentOrder: undefined,
+      unreadTurnId: undefined,
+      unreadEpoch: undefined,
+      unreadPending: undefined,
+    },
     undefined,
-    unread ? undefined : (current) => !current.unreadAt,
+    (current) =>
+      !current.unreadAt &&
+      !current.unreadContentOrder &&
+      current.unreadTurnId === undefined &&
+      !current.unreadEpoch &&
+      !current.unreadPending &&
+      !('unreadTurnId' in current),
   );
+}
+
+/** Register or replace the single pending terminal for a session. */
+export async function markUnreadPending(
+  sessionId: string,
+  input: { targetContentOrder: ContentOrder; targetTurnId?: string; epoch?: string; createdAt?: string },
+): Promise<SessionState> {
+  const pending = {
+    epoch: input.epoch ?? randomUUID(),
+    ...(input.targetTurnId ? { targetTurnId: input.targetTurnId } : {}),
+    targetContentOrder: input.targetContentOrder,
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+  return update(sessionId, { unreadPending: pending });
+}
+
+/** CAS a pending terminal into the exposed unread state. */
+export async function settleUnreadPending(
+  sessionId: string,
+  match: { epoch: string; targetTurnId?: string | null },
+  result: { at?: string; contentOrder: ContentOrder; turnId?: string | null },
+): Promise<boolean> {
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    const pending = entry?.unreadPending;
+    if (!entry || !pending) return { result: false, changed: false };
+    if (pending.epoch !== match.epoch) return { result: false, changed: false };
+    const expectedTurn = match.targetTurnId ?? undefined;
+    if ((pending.targetTurnId ?? undefined) !== expectedTurn) return { result: false, changed: false };
+    const at = result.at ?? new Date().toISOString();
+    const turnId = pending.targetTurnId ?? result.turnId ?? null;
+    delete entry.unreadPending;
+    entry.unreadAt = at;
+    entry.unreadContentOrder = result.contentOrder;
+    entry.unreadEpoch = result.contentOrder.epoch;
+    if (turnId) entry.unreadTurnId = turnId;
+    else delete entry.unreadTurnId;
+    entry.updatedAt = at;
+    return { result: true, changed: true };
+  });
+}
+
+/** Cancel a pending terminal (optionally only a specific epoch/turn target). */
+export async function cancelUnreadPending(
+  sessionId: string,
+  match?: { epoch?: string; targetTurnId?: string | null },
+): Promise<boolean> {
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    const pending = entry?.unreadPending;
+    if (!entry || !pending) return { result: false, changed: false };
+    if (match?.epoch !== undefined && pending.epoch !== match.epoch) return { result: false, changed: false };
+    if (match && match.targetTurnId !== undefined) {
+      if ((pending.targetTurnId ?? undefined) !== (match.targetTurnId ?? undefined)) {
+        return { result: false, changed: false };
+      }
+    }
+    delete entry.unreadPending;
+    entry.updatedAt = new Date().toISOString();
+    return { result: true, changed: true };
+  });
+}
+
+/**
+ * Fill an unknown target turn id once a later parse knows the active turn.
+ * Only the still-open pending with no target may be filled: a replaced
+ * pending epoch or an already resolved turn target is never overwritten.
+ */
+export async function backfillUnreadPendingTurn(sessionId: string, epoch: string, turnId: string): Promise<boolean> {
+  if (!turnId) return false;
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    const pending = entry?.unreadPending;
+    if (!entry || !pending || pending.epoch !== epoch || pending.targetTurnId) {
+      return { result: false, changed: false };
+    }
+    pending.targetTurnId = turnId;
+    entry.updatedAt = new Date().toISOString();
+    return { result: true, changed: true };
+  });
+}
+
+/** Rewind proved the exposed unread target removed; clear the whole mark. */
+export async function clearRewoundUnread(sessionId: string): Promise<boolean> {
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    if (!entry) return { result: false, changed: false };
+    const had =
+      entry.unreadAt !== undefined ||
+      entry.unreadContentOrder !== undefined ||
+      entry.unreadTurnId !== undefined ||
+      entry.unreadEpoch !== undefined ||
+      entry.unreadPending !== undefined;
+    if (!had) return { result: false, changed: false };
+    delete entry.unreadAt;
+    delete entry.unreadContentOrder;
+    delete entry.unreadTurnId;
+    delete entry.unreadEpoch;
+    delete entry.unreadPending;
+    entry.updatedAt = new Date().toISOString();
+    return { result: true, changed: true };
+  });
+}
+
+/** Refresh an exposed unread's order after startup reconciliation. */
+export async function refreshUnreadOrder(
+  sessionId: string,
+  contentOrder: ContentOrder,
+  turnId?: string | null,
+): Promise<boolean> {
+  return enqueueMutation<boolean>((sessions) => {
+    const entry = sessions[sessionId];
+    if (!entry?.unreadAt) return { result: false, changed: false };
+    const sameOrder =
+      entry.unreadContentOrder !== undefined &&
+      entry.unreadContentOrder.epoch === contentOrder.epoch &&
+      entry.unreadContentOrder.ms === contentOrder.ms &&
+      entry.unreadContentOrder.seq === contentOrder.seq;
+    const nextTurn = turnId === undefined ? entry.unreadTurnId : (turnId ?? undefined);
+    if (sameOrder && entry.unreadEpoch === contentOrder.epoch && nextTurn === entry.unreadTurnId) {
+      return { result: false, changed: false };
+    }
+    entry.unreadContentOrder = contentOrder;
+    entry.unreadEpoch = contentOrder.epoch;
+    if (nextTurn) entry.unreadTurnId = nextTurn;
+    else delete entry.unreadTurnId;
+    entry.updatedAt = new Date().toISOString();
+    return { result: true, changed: true };
+  });
 }
 
 /**
@@ -545,11 +747,21 @@ export async function setWaitingAck(sessionId: string, episode: string | null): 
  * while a newer turn lands; clearing unconditionally would drop that turn.
  * Returns whether the stored mark was the expected one.
  */
-export async function clearUnreadIfMatches(sessionId: string, at: string): Promise<boolean> {
+export async function clearUnreadIfMatches(sessionId: string, at: string, pendingEpoch?: string): Promise<boolean> {
   return enqueueMutation<boolean>((sessions) => {
     const entry = sessions[sessionId];
-    if (!entry?.unreadAt || entry.unreadAt !== at) return { result: false, changed: false };
+    if (!entry) return { result: false, changed: false };
+    if (pendingEpoch && entry.unreadPending?.epoch === pendingEpoch) {
+      delete entry.unreadPending;
+      entry.updatedAt = new Date().toISOString();
+      return { result: true, changed: true };
+    }
+    if (!entry.unreadAt || entry.unreadAt !== at) return { result: false, changed: false };
     delete entry.unreadAt;
+    delete entry.unreadContentOrder;
+    delete entry.unreadTurnId;
+    delete entry.unreadEpoch;
+    delete entry.unreadPending;
     entry.updatedAt = new Date().toISOString();
     return { result: true, changed: true };
   });
@@ -562,8 +774,21 @@ export async function clearUnreadForSessions(sessionIds: readonly string[]): Pro
     let changed = false;
     for (const sessionId of sessionIds) {
       const entry = sessions[sessionId];
-      if (!entry?.unreadAt) continue;
+      if (
+        !entry ||
+        (entry.unreadAt === undefined &&
+          entry.unreadContentOrder === undefined &&
+          entry.unreadTurnId === undefined &&
+          entry.unreadEpoch === undefined &&
+          entry.unreadPending === undefined)
+      ) {
+        continue;
+      }
       delete entry.unreadAt;
+      delete entry.unreadContentOrder;
+      delete entry.unreadTurnId;
+      delete entry.unreadEpoch;
+      delete entry.unreadPending;
       entry.updatedAt = new Date().toISOString();
       changed = true;
     }

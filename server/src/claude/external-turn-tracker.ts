@@ -77,7 +77,7 @@ interface ExternalTurnTrackerDeps {
     archivedAt?: string;
     waitingAck?: string;
   };
-  setUnread(sessionId: string, unread: boolean): Promise<unknown> | unknown;
+  setUnread(sessionId: string, unread: boolean, info?: { turnId?: string }): Promise<unknown> | unknown;
   notifyReadModel(ids: string[]): void;
   broadcast(message: ServerMsg): void;
   now?: () => number;
@@ -470,7 +470,7 @@ export class ExternalTurnTracker {
     this.deps.notifyReadModel([id]);
     const state = this.deps.getSessionState(id);
     if (!state.unreadAt) {
-      await this.deps.setUnread(id, true);
+      await this.deps.setUnread(id, true, candidate.turnId ? { turnId: candidate.turnId } : {});
     }
     this.deps.broadcast({
       type: 'session_attention',

@@ -176,6 +176,10 @@ export class UnitCollector {
   private tailHead = 0;
   private tailChars = 0;
   private dropped = 0;
+  /** Item creation order for callers whose items receive text after later items. */
+  private itemSeq = new Map<string, number>();
+  private nextItemSeq = 0;
+  private unitOrder = new WeakMap<SearchUnit, number>();
 
   private get tailCount(): number {
     return this.tail.length - this.tailHead;
@@ -254,6 +258,11 @@ export class UnitCollector {
     this.compactTail();
   }
 
+  /** Reserve the item's position before any of its text arrives. */
+  noteItem(itemId: string): void {
+    if (!this.itemSeq.has(itemId)) this.itemSeq.set(itemId, this.nextItemSeq++);
+  }
+
   add(
     id: string,
     itemId: string,
@@ -263,7 +272,10 @@ export class UnitCollector {
     raw: string,
   ): void {
     const unit = makeUnit(id, itemId, turnId, role, timestamp, raw);
-    if (unit) this.push(unit);
+    if (!unit) return;
+    const order = this.itemSeq.get(itemId);
+    if (order !== undefined) this.unitOrder.set(unit, order);
+    this.push(unit);
   }
 
   addAssistantText(
@@ -286,10 +298,38 @@ export class UnitCollector {
     this.add(`recap:${id}`, itemId, turnId, 'recap', timestamp, raw);
   }
 
+  /** Rewrite turn ids on retained units after a backend aliases its turns. */
+  remapTurnIds(aliases: Map<string, string>): void {
+    if (aliases.size === 0) return;
+    const remap = (unit: SearchUnit): void => {
+      if (!unit.turnId) return;
+      const alias = aliases.get(unit.turnId);
+      if (alias) unit.turnId = alias;
+    };
+    for (const unit of this.all) remap(unit);
+    if (this.head) for (const unit of this.head) remap(unit);
+    for (let index = this.tailHead; index < this.tail.length; index += 1) {
+      const unit = this.tail[index];
+      if (unit) remap(unit);
+    }
+  }
+
+  private inItemOrder(units: SearchUnit[]): SearchUnit[] {
+    if (this.itemSeq.size === 0) return units;
+    // Stable by item creation position; blocks of one item keep arrival order.
+    const indexed = units.map((unit, index) => ({
+      unit,
+      order: this.unitOrder.get(unit) ?? Number.MAX_SAFE_INTEGER,
+      index,
+    }));
+    indexed.sort((a, b) => a.order - b.order || a.index - b.index);
+    return indexed.map((entry) => entry.unit);
+  }
+
   result(): CollectedUnits {
-    if (!this.head) return { units: this.all.slice(), truncated: false, dropped: 0 };
+    if (!this.head) return { units: this.inItemOrder(this.all.slice()), truncated: false, dropped: 0 };
     return {
-      units: this.head.concat(this.tail.slice(this.tailHead)),
+      units: this.inItemOrder(this.head.concat(this.tail.slice(this.tailHead))),
       truncated: this.dropped > 0,
       dropped: this.dropped,
     };

@@ -73,6 +73,9 @@ const FRAME_SCOPE: Record<ServerMsg['type'], FrameScopeKind> = {
   claude_settings_changed: 'global',
   extensions_changed: 'global',
   session_deleted: 'global',
+  session_tail_ack: 'global',
+  session_tail: 'global',
+  session_tail_skip: 'global',
   ping: 'global',
   pong: 'global',
 };

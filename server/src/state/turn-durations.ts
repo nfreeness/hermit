@@ -166,6 +166,13 @@ function trimSessions(file: StoredFile, now: number): void {
   }
 }
 
+let turnDurationListener: ((sessionId: string) => void) | null = null;
+
+/** Notified after a changed duration lands so derived projections can refresh. */
+export function setTurnDurationListener(listener: ((sessionId: string) => void) | null): void {
+  turnDurationListener = listener;
+}
+
 /**
  * Remember the final worked time of one UI turn. Overwriting the same turn
  * keeps the write idempotent; the newest value wins.
@@ -187,9 +194,11 @@ export function recordTurnDuration(
     // their own clock; the write path must apply it too, or writing one new
     // turn would revive an expired session's old turns with a fresh updatedAt.
     const existing = stored && now - stored.updatedAt <= MAX_AGE_MS ? stored : undefined;
+    const previous = existing?.turns[turnId];
+    const rounded = Math.round(workedMs);
     const session = existing ?? { turns: Object.create(null) as Record<string, number>, updatedAt: now };
     delete session.turns[turnId];
-    session.turns[turnId] = Math.round(workedMs);
+    session.turns[turnId] = rounded;
     while (Object.keys(session.turns).length > MAX_TURNS_PER_SESSION) {
       const oldest = Object.keys(session.turns)[0];
       if (oldest === undefined) break;
@@ -201,6 +210,13 @@ export function recordTurnDuration(
     writeJsonAtomic(FILE, file);
     // The write landed; the old parse must not survive a same-tick stat match.
     readCache = null;
+    if (previous !== rounded) {
+      try {
+        turnDurationListener?.(sessionId);
+      } catch {
+        /* listener failures must not break the duration write */
+      }
+    }
   } catch {
     // Best effort: the cache stays as it was so readers keep the last value
     // that actually reached disk, and the next read falls back to the

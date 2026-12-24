@@ -59,6 +59,12 @@ interface IndexJob {
   collectText: boolean;
   /** The runtime's read declaration decides the parser and title source. */
   profile: ReadModelProfile;
+  /** Read-model projection wants a bounded tail ring from the same parse. */
+  wantTail?: boolean;
+  /** Bounded newest-tail read instead of a full transcript parse. */
+  boundedTail?: boolean;
+  /** User-visible open: jump queued background jobs in the same slot. */
+  priority?: boolean;
 }
 
 type PoolJob = CostJob | IndexJob;
@@ -395,7 +401,14 @@ class WorkerLane {
       entry.reject(new WorkerQueueFullError(this.kind));
       return;
     }
-    this.queues[entry.slot]!.push(entry);
+    const queue = this.queues[entry.slot]!;
+    if (entry.job.kind === 'index' && entry.job.priority) {
+      const firstNormal = queue.findIndex((queued) => !(queued.job.kind === 'index' && queued.job.priority));
+      if (firstNormal < 0) queue.push(entry);
+      else queue.splice(firstNormal, 0, entry);
+    } else {
+      queue.push(entry);
+    }
     this.queuedCount += 1;
   }
 
@@ -415,6 +428,8 @@ class WorkerLane {
       file: job.file,
       sessionId: job.sessionId,
       collectText: job.collectText,
+      wantTail: job.wantTail === true,
+      boundedTail: job.boundedTail === true,
       // 解析器由运行时声明决定；漏传会让非 jsonl 文件按 Claude 解析。
       profile: job.profile,
     });
@@ -473,7 +488,11 @@ class WorkerLane {
     this.active.delete(worker);
     const jobStats = message.stats;
     if (jobStats) {
-      this.recordJobStats(jobStats);
+      // Bounded tail reads have their own projection metrics; `index.count`
+      // tracks full summary/text parse jobs only (background-parse-baseline).
+      if (!(entry.job.kind === 'index' && entry.job.boundedTail === true)) {
+        this.recordJobStats(jobStats);
+      }
       if (entry.job.kind === 'index') {
         readModelLogger.debug('read_model_index_job', {
           sessionId: entry.job.sessionId,
@@ -690,6 +709,8 @@ export function indexInPool(job: {
   file: string;
   sessionId: string;
   collectText: boolean;
+  /** Read-model projection asks for the bounded tail ring in the same parse. */
+  wantTail?: boolean;
   /** The runtime's read declaration; absent reads as Claude Code's jsonl. */
   profile?: ReadModelProfile;
 }): Promise<IndexParseOutcome | null> {
@@ -697,6 +718,31 @@ export function indexInPool(job: {
   // declaration rather than a mis-routed parser.
   const profile = job.profile ?? LEGACY_INDEX_PROFILE;
   return indexLane.submit<IndexParseOutcome | null>({ kind: 'index', ...job, profile });
+}
+
+/**
+ * Bounded newest-tail read in the existing index lane (no extra worker
+ * threads). Priority lets an interactive open jump queued background passes;
+ * callers cancel a stale full backfill for the same session first.
+ */
+export function boundedTailInPool(job: {
+  file: string;
+  sessionId: string;
+  profile?: ReadModelProfile;
+  /** Interaction opens jump the index queue; background backfill stays in order. */
+  priority?: boolean;
+}): Promise<import('../transcript/bounded-read.js').BoundedTailResult | null> {
+  const profile = job.profile ?? LEGACY_INDEX_PROFILE;
+  return indexLane.submit<import('../transcript/bounded-read.js').BoundedTailResult | null>({
+    kind: 'index',
+    file: job.file,
+    sessionId: job.sessionId,
+    collectText: false,
+    wantTail: false,
+    boundedTail: true,
+    priority: job.priority !== false,
+    profile,
+  });
 }
 
 /**

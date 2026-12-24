@@ -15,6 +15,7 @@ import type {
   UserQuestion,
 } from '@hermit/protocol';
 import { isSessionReferenceContext } from '@hermit/protocol/session-reference';
+import { weighValue } from '@hermit/protocol/weigh';
 import { notificationPreview } from '../../agent/notification-preview.js';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
 import { summarizeSessionTitle } from '../../agent/session-title.js';
@@ -22,6 +23,15 @@ import { projectIdFor } from '../../claude/project-id.js';
 import { saveAttachmentBase64, saveAttachmentBuffer } from '../../state/attachments.js';
 import { codexGoalState } from '../goal-state.js';
 import { readRolloutRows, type RolloutRow } from './io.js';
+import { UnitCollector, type CollectedUnits } from '../../search/extract.js';
+import {
+  createRingState,
+  finalizeTailRing,
+  pushTailRingItem,
+  tailSection,
+  trimTailRing,
+  type TailParseSection,
+} from '../../transcript/tail-ring.js';
 import { parentThreadIdOf } from './meta.js';
 
 /**
@@ -78,11 +88,17 @@ interface CodexFold {
   items: Item[];
   turns: TurnInfo[];
   truncated: boolean;
+  units?: CollectedUnits | null;
+  tail?: TailParseSection;
 }
 
 interface FoldOptions {
   /** Build items for a detail read; the index pass only needs the aggregates. */
   items: boolean;
+  /** Keep a bounded newest-item ring while building items for index/projection. */
+  wantTail?: boolean;
+  /** Collect search units inline without retaining a full item array. */
+  collectUnits?: boolean;
 }
 
 export function foldRollout(rows: RolloutRow[], truncated: boolean, options: FoldOptions): CodexFold {
@@ -109,6 +125,52 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     goal: null,
   };
   const items: Item[] = [];
+  const build = options.items || options.wantTail === true || options.collectUnits === true;
+  const tailRing = options.wantTail === true ? createRingState() : null;
+  const tailItems = new Set<Item>();
+  const blockOwners = new WeakMap<Block, Item>();
+  const unitCollector = options.collectUnits === true ? new UnitCollector() : null;
+  const ringDrop = (dropped: Item): void => {
+    tailItems.delete(dropped);
+    if (dropped.kind === 'assistant') {
+      if (assistantItems.get(dropped.id) === dropped) assistantItems.delete(dropped.id);
+      for (const block of dropped.blocks) {
+        if (block.kind === 'tool' && callBlocks.get(block.id) === block) callBlocks.delete(block.id);
+      }
+    } else if (dropped.kind === 'question') {
+      if (dropped.toolUseId) {
+        if (questionItems.get(dropped.toolUseId) === dropped) questionItems.delete(dropped.toolUseId);
+        questionTexts.delete(dropped.toolUseId);
+      }
+    }
+  };
+  const pushItem = (item: Item): void => {
+    if (tailRing) {
+      tailItems.add(item);
+      pushTailRingItem(tailRing, items, item, ringDrop);
+      return;
+    }
+    items.push(item);
+  };
+  const mutateOwner = <T extends Item>(item: T, mutate: () => void): void => {
+    const tracked = tailRing !== null && tailItems.has(item);
+    const before = tracked ? weighValue(item) : 0;
+    mutate();
+    if (tracked && tailRing) {
+      tailRing.bytes += weighValue(item) - before;
+      trimTailRing(tailRing, items, ringDrop);
+    }
+  };
+  const mutateBlock = (block: Block, mutate: () => void): void => {
+    const owner = blockOwners.get(block);
+    if (owner) mutateOwner(owner, mutate);
+    else mutate();
+  };
+  const setBlockResult = (block: ToolBlock, output: string): void => {
+    mutateBlock(block, () => {
+      block.result = output;
+    });
+  };
   const turns = new Map<string, TurnInfo>();
   const seen = new Set<string>();
   const callBlocks = new Map<string, ToolBlock>();
@@ -174,7 +236,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     clientId: string | undefined,
     images?: ImageRef[],
   ): void => {
-    if (!options.items) return;
+    if (!build) return;
     const editTurnId = turnId && !editCutTurns.has(turnId) ? turnId : undefined;
     if (editTurnId) editCutTurns.add(editTurnId);
     // The prompt's id is the one Hermit minted and sent as the runtime's
@@ -184,7 +246,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     // runtime recorded client ids keep the timestamp fallback.
     const id = clientId && !userIds.has(clientId) ? clientId : `user:${timestamp ?? synthetic++}`;
     userIds.add(id);
-    items.push({
+    const item: Item = {
       kind: 'user',
       id,
       text,
@@ -192,7 +254,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       ...(images && images.length > 0 ? { images } : {}),
       ...(turnId ? { turnId } : {}),
       ...(editTurnId ? { editTurnId } : {}),
-    });
+    };
+    pushItem(item);
+    unitCollector?.noteItem(id);
+    unitCollector?.add(`user:${id}`, id, turnId, 'user', timestamp, text);
   };
 
   const pushAssistant = (
@@ -202,10 +267,18 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     turnId: string | undefined,
     phase?: AssistantPhase,
   ): void => {
-    if (!options.items) return;
+    if (!build) return;
     const existing = assistantItems.get(id);
     if (existing) {
-      existing.blocks.push(block);
+      let textIndex = 0;
+      if (block.kind === 'text') {
+        for (const current of existing.blocks) if (current.kind === 'text') textIndex += 1;
+      }
+      mutateOwner(existing, () => existing.blocks.push(block));
+      blockOwners.set(block, existing);
+      if (block.kind === 'text') {
+        unitCollector?.addAssistantText(existing.id, textIndex, existing.turnId, existing.timestamp, block.text);
+      }
       return;
     }
     const item: AssistantItem = {
@@ -217,7 +290,12 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       ...(phase ? { phase } : {}),
     };
     assistantItems.set(id, item);
-    items.push(item);
+    blockOwners.set(block, item);
+    pushItem(item);
+    unitCollector?.noteItem(id);
+    if (block.kind === 'text') {
+      unitCollector?.addAssistantText(item.id, 0, item.turnId, item.timestamp, block.text);
+    }
   };
 
   const pushTool = (block: ToolBlock, id: string, timestamp: string | null, turnId: string | undefined): ToolBlock => {
@@ -257,7 +335,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
   };
 
   const rememberResponseImages = (payload: Record_, turnId: string | undefined): void => {
-    if (!options.items) return;
+    if (!build) return;
     if (str(payload.type) !== 'message' || str(payload.role) !== 'user') return;
     const parsed = userContentOf(payload.content ?? payload.text, true);
     if (parsed.images.length === 0) return;
@@ -302,8 +380,8 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     if (!goal) return;
     const wasMet = stats.goal?.met === true;
     stats.goal = goal;
-    if (!goal.met || wasMet || !options.items) return;
-    items.push({
+    if (!goal.met || wasMet || !build) return;
+    pushItem({
       kind: 'notice',
       // One goal completes once; the start time keeps a later goal's notice
       // from reusing the id when both happened in the same turn.
@@ -404,7 +482,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
 
     switch (kind) {
       case 'usermessage': {
-        const parsed = userContentOf(item.content ?? item.message ?? item.text, options.items);
+        const parsed = userContentOf(item.content ?? item.message ?? item.text, build);
         const fallbackImages = takeResponseImages(turnId, parsed.text);
         const images = parsed.images.length > 0 ? parsed.images : fallbackImages;
         const goalObjective = goalObjectiveOf(parsed.text);
@@ -484,15 +562,15 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       }
       case 'plan': {
         const plan = planOf(item);
-        if (options.items && plan) {
-          items.push({ kind: 'plan', id: itemId, timestamp, plan, ...(turnId ? { turnId } : {}) });
+        if (build && plan) {
+          pushItem({ kind: 'plan', id: itemId, timestamp, plan, ...(turnId ? { turnId } : {}) });
         }
         return;
       }
       case 'contextcompaction': {
-        if (!options.items || (turnId && compactedTurns.has(turnId))) return;
+        if (!build || (turnId && compactedTurns.has(turnId))) return;
         const trigger = str(item.trigger) === 'manual' ? 'manual' : 'auto';
-        items.push({ kind: 'compact', id: itemId, timestamp, trigger, ...(turnId ? { turnId } : {}) });
+        pushItem({ kind: 'compact', id: itemId, timestamp, trigger, ...(turnId ? { turnId } : {}) });
         return;
       }
       default:
@@ -508,8 +586,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     if (callId) {
       const block = callBlocks.get(callId);
       if (block) {
-        block.result = output;
-        if (isFailed(item)) block.isError = true;
+        mutateBlock(block, () => {
+          block.result = output;
+          if (isFailed(item)) block.isError = true;
+        });
         return;
       }
     }
@@ -539,7 +619,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         if (role === 'user') {
           if (seen.has(itemId)) return;
           seen.add(itemId);
-          const { text, images, hasImage } = userContentOf(content, options.items);
+          const { text, images, hasImage } = userContentOf(content, build);
           const goalObjective = goalObjectiveOf(text);
           if (goalObjective) {
             noteGoalContext(goalObjective, timestamp);
@@ -594,7 +674,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         const output = clip(resultText(payload.output), MAX_TOOL_RESULT);
         const block = callBlocks.get(callId);
         if (block) {
-          block.result = output;
+          setBlockResult(block, output);
           return;
         }
         pushTool(
@@ -624,7 +704,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     if (kind === 'function_call') {
       if (seen.has(callId)) return;
       seen.add(callId);
-      if (!options.items) return;
+      if (!build) return;
       const args = rec(parseArguments(payload.arguments));
       const texts = new Map<string, string>();
       const questions: UserQuestion[] = [];
@@ -654,7 +734,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       };
       questionItems.set(callId, item);
       questionTexts.set(callId, texts);
-      items.push(item);
+      pushItem(item);
       return;
     }
     if (kind === 'function_call_output') {
@@ -671,8 +751,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         if (!text || values.length === 0) continue;
         answers[text] = values.join(', ');
       }
-      if (Object.keys(answers).length > 0) item.answers = answers;
-      else item.skipped = true;
+      mutateOwner(item, () => {
+        if (Object.keys(answers).length > 0) item.answers = answers;
+        else item.skipped = true;
+      });
     }
   };
 
@@ -740,6 +822,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         if (durationMs !== undefined) turn.durationMs = durationMs;
         const end: TurnEndPulse = {
           key: turnId,
+          turnId,
           at: timestamp,
           ...(durationMs !== undefined ? { durationMs } : {}),
           pendingAgents: 0,
@@ -764,6 +847,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
         if (durationMs !== undefined) turn.durationMs = durationMs;
         stats.lastTurnEnd = {
           key: turnId,
+          turnId,
           at: timestamp,
           ...(durationMs !== undefined ? { durationMs } : {}),
           pendingAgents: 0,
@@ -791,9 +875,9 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       // marker is keyed by the row's ordinal and defaults to automatic; the
       // runtime does not record whether the user asked for it.
       if (currentTurnId) compactedTurns.add(currentTurnId);
-      if (options.items) {
+      if (build) {
         const ordinal = typeof row.ordinal === 'number' ? row.ordinal : synthetic++;
-        items.push({
+        pushItem({
           kind: 'compact',
           id: `compact:${ordinal}`,
           timestamp,
@@ -834,7 +918,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
   // The runtime's turn ids are internal; every item and turn leaves this fold
   // named by the UI turn id the live stream uses.
   const aliasedTurns = applyTurnAliases(turns, turnAliases);
-  if (options.items) {
+  if (build) {
     applyItemTurnAliases(items, turnAliases);
     // A goal completion is the turn's outcome, not a step inside it. The
     // runtime records it when the model calls `tools.update_goal`, often
@@ -844,10 +928,35 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     placeGoalNoticesAtTurnEnd(items);
   }
   if (stats.lastTurnEnd) {
-    stats.lastTurnEnd.key = turnAliases.get(stats.lastTurnEnd.key) ?? stats.lastTurnEnd.key;
+    const alias = turnAliases.get(stats.lastTurnEnd.key);
+    if (alias) stats.lastTurnEnd.key = alias;
+    if (stats.lastTurnEnd.turnId) {
+      stats.lastTurnEnd.turnId = turnAliases.get(stats.lastTurnEnd.turnId) ?? stats.lastTurnEnd.turnId;
+    }
+  }
+  unitCollector?.remapTurnIds(turnAliases);
+  let tail: TailParseSection | undefined;
+  if (tailRing) {
+    // A truncated read is already a suffix of the file; even if the ring kept
+    // every row it saw, it never reached the true file start.
+    if (truncated) tailRing.dropped = true;
+    finalizeTailRing(tailRing, items, (item) => tailItems.delete(item));
+    const lastTurnId = stats.lastTurnEnd?.turnId ?? aliasedTurns[aliasedTurns.length - 1]?.id;
+    tail = tailSection(items, aliasedTurns, [], tailRing, {
+      ...(truncated ? { historyTruncated: true } : {}),
+      ...(lastTurnId ? { lastTurnId } : {}),
+    });
   }
 
-  return { meta, stats, items, turns: aliasedTurns, truncated };
+  return {
+    meta,
+    stats,
+    items,
+    turns: aliasedTurns,
+    truncated,
+    ...(unitCollector ? { units: unitCollector.result() } : {}),
+    ...(tail ? { tail } : {}),
+  };
 }
 
 /**

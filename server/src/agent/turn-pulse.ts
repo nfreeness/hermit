@@ -9,6 +9,8 @@
 
 export interface TurnEndPulse {
   key: string;
+  /** Transcript turn id of the turn that ended (not the marker row id). */
+  turnId?: string;
   at: string | null;
   durationMs?: number;
   pendingAgents: number;

@@ -1,7 +1,8 @@
 import { existsSync } from 'node:fs';
 import { stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
-import type { AgentBackend, ProjectInfo, SessionSummary } from '@hermit/protocol';
+import type { AgentBackend, ContentOrder, ProjectInfo, SessionSummary } from '@hermit/protocol';
+import type { ProjectedTail } from '../transcript/tail-projection.js';
 import {
   getConfigCommitRevision,
   loadConfig,
@@ -65,6 +66,13 @@ export interface ReadModelSession {
   unitsTruncated?: boolean;
   /** Number of search units not retained because of those caps. */
   unitsDropped?: number;
+  /** Versioned newest-page projection; kept only for visible/live rows. */
+  tail?: ProjectedTail;
+  /** Metadata/content version of `tail` in the current clock epoch. */
+  tailMetaVersion?: string;
+  tailContentOrder?: ContentOrder;
+  /** LRU stamp for the bounded in-memory tail projection cache. */
+  tailUsedAt?: number;
 }
 
 export interface ReadModelSnapshot {

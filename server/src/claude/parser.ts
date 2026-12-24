@@ -44,6 +44,17 @@ import { plainText, type SearchUnit } from '../search/session-search.js';
 import { projectIdFor } from './project-id.js';
 import { parseQuestionAnswers } from './question-answers.js';
 import { normalizeQuestions } from './questions.js';
+import {
+  createRingState,
+  finalizeTailRing,
+  pushTailRingItem,
+  tailSection,
+  trimTailRing,
+  TAIL_RING_HORIZON_VISIBLE,
+  type TailParseSection,
+  type TailRingState,
+} from '../transcript/tail-ring.js';
+import { readBoundedTailText, TAIL_READ_MAX_BYTES, type BoundedTailResult } from '../transcript/bounded-read.js';
 import { readPreserved, resolveView, type ResolvedView, type ViewGraph } from './view.js';
 import { CompactViewRows } from './view-rows.js';
 import {
@@ -128,6 +139,8 @@ interface ParsedSession {
   historyTruncated?: boolean;
   /** False when the transcript holds only local slash commands (e.g. /context). */
   substantive: boolean;
+  /** Bounded newest-item ring when the caller asked for a tail projection. */
+  tail?: TailParseSection;
 }
 
 interface CacheEntry<T> {
@@ -933,6 +946,10 @@ interface ParseState {
    */
   indexOnly: boolean;
   items: Item[];
+  /** Bounded item ring kept when wantTail is set; items is then the ring array. */
+  tailRing: TailRingState | null;
+  tailItems: Set<Item>;
+  tailMutated: Map<object, number> | null;
   toolBlocks: Map<string, Extract<Block, { kind: 'tool' }>>;
   questionItems: Map<string, Extract<Item, { kind: 'question' }>>;
   assistantMessageIds: Set<string>;
@@ -1090,6 +1107,7 @@ function createParseState(
   includeSidechain: boolean,
   unitsOnly = false,
   indexOnly = false,
+  wantTail = false,
 ): ParseState {
   return {
     collectItems,
@@ -1099,6 +1117,9 @@ function createParseState(
     unitTail: null,
     indexOnly,
     items: [],
+    tailRing: wantTail && collectItems ? createRingState() : null,
+    tailItems: new Set(),
+    tailMutated: wantTail && collectItems ? new Map() : null,
     toolBlocks: new Map(),
     questionItems: new Map(),
     assistantMessageIds: new Set(),
@@ -1332,13 +1353,36 @@ function storeUnitItem(state: ParseState, item: Item): void {
   state.unitTail = { kind: item.kind };
 }
 
+function tailDropItem(state: ParseState, item: Item): void {
+  state.tailItems.delete(item);
+  if (item.kind === 'assistant') {
+    for (const block of item.blocks) {
+      if (block.kind === 'tool' && state.toolBlocks.get(block.id) === block) {
+        state.toolBlocks.delete(block.id);
+      }
+    }
+  } else if (item.kind === 'question' && item.toolUseId) {
+    if (state.questionItems.get(item.toolUseId) === item) state.questionItems.delete(item.toolUseId);
+  } else if (item.kind === 'recap') {
+    const index = state.recaps.indexOf(item);
+    if (index >= 0) state.recaps.splice(index, 1);
+  }
+}
+
+function pushTailItem<T extends Item>(state: ParseState, item: T): void {
+  const ring = state.tailRing!;
+  state.tailItems.add(item);
+  pushTailRingItem(ring, state.items, item, (dropped) => tailDropItem(state, dropped));
+}
+
 function storeItem<T extends Item>(state: ParseState, item: T): void {
   if (!state.collectItems) return;
-  if (state.unitsOnly) {
-    storeUnitItem(state, item);
+  if (state.unitsOnly) storeUnitItem(state, item);
+  if (state.tailRing) {
+    pushTailItem(state, item);
     return;
   }
-  state.items.push(item);
+  if (!state.unitsOnly) state.items.push(item);
 }
 
 /** Appends a visible item, filing a waiting compaction marker before it. */
@@ -1363,6 +1407,9 @@ function pushCompactCommandItem(state: ParseState, item: Extract<Item, { kind: '
  * (the full path weighs the whole state once it is done).
  */
 function touchWeight(state: ParseState, value: object): void {
+  if (state.tailRing && state.tailMutated && state.tailItems.has(value as Item) && !state.tailMutated.has(value)) {
+    state.tailMutated.set(value, weighValue(value));
+  }
   if (!state.pendingWeights || state.pendingWeights.has(value)) return;
   state.pendingWeights.set(value, weighValue(value));
 }
@@ -1560,7 +1607,7 @@ function pushNotice(
  */
 function pushInternal(state: ParseState, row: Record<string, unknown>, seed: string, line: number): void {
   if (!state.collectItems) return;
-  const event = internalEvent(row, `${seed}-${state.index}`, line, !state.unitsOnly);
+  const event = internalEvent(row, `${seed}-${state.index}`, line, !state.unitsOnly || state.tailRing !== null);
   if (!event) return;
   // A state row rewritten with the same value on a later turn says nothing new;
   // the first value and every change are enough. Action rows never collapse:
@@ -1571,7 +1618,7 @@ function pushInternal(state: ParseState, row: Record<string, unknown>, seed: str
   }
   // A run of identical action rows is still one line; the CLI can write the
   // same queue or file-history row twice in a row.
-  const last = state.unitsOnly ? state.unitTail : state.items[state.items.length - 1];
+  const last = state.unitsOnly && !state.tailRing ? state.unitTail : state.items[state.items.length - 1];
   if (last?.kind === 'internal' && last.type === event.type && last.text === event.text) {
     return;
   }
@@ -1891,6 +1938,19 @@ function liveTaskPulse(state: ParseState): LiveTaskPulse[] {
 
 /** Feed one transcript row into the running parse. */
 function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): void {
+  consumeEntryInner(state, entry, view);
+  const mutated = state.tailMutated;
+  const ring = state.tailRing;
+  if (mutated && ring && mutated.size > 0) {
+    for (const [value, before] of mutated) {
+      if (state.tailItems.has(value as Item)) ring.bytes += weighValue(value) - before;
+    }
+    mutated.clear();
+    trimTailRing(ring, state.items, (dropped) => tailDropItem(state, dropped));
+  }
+}
+
+function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedView): void {
   const row = entry.row;
   const type = row.type as string | undefined;
   const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
@@ -2058,7 +2118,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
           timestamp,
           text,
         };
-        if (!state.unitsOnly) state.recaps.push(recap);
+        if (!state.unitsOnly || state.tailRing) state.recaps.push(recap);
         if (state.collectItems) pushItem(state, recap);
         state.index++;
       }
@@ -2099,6 +2159,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       const open = pendingAgents > 0 || pendingWorkflows > 0;
       state.pulse.lastTurnEnd = {
         key: typeof row.uuid === 'string' && row.uuid ? row.uuid : (timestamp ?? `idx:${state.index}`),
+        ...(state.turnState.current?.id ? { turnId: state.turnState.current.id } : {}),
         at: timestamp,
         ...(durationMs !== undefined ? { durationMs } : {}),
         pendingAgents,
@@ -2233,7 +2294,7 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       if (blocks.length === 0) return;
       state.messageCount++;
       if (state.collectItems) {
-        if (state.unitsOnly) {
+        if (state.unitsOnly && !state.tailRing) {
           const tail = state.unitTail;
           if (messageId && tail?.kind === 'assistant' && tail.messageId === messageId) {
             // The transcript splits one API message into multiple rows.
@@ -2278,6 +2339,25 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
             // (thinking / text / tool_use). Keep them as one item so live
             // SDK items and on-disk items share a stable identity.
             touchWeight(state, last);
+            if (state.unitsOnly) {
+              // Tail ring in index mode: append only the new text units.
+              const tail = state.unitTail;
+              if (tail?.kind === 'assistant' && tail.messageId === messageId && tail.assistantItemId === last.id) {
+                let blockIndex = tail.assistantTextBlocks ?? 0;
+                for (const block of blocks) {
+                  if (block.kind !== 'text') continue;
+                  state.unitCollector?.addAssistantText(
+                    last.id,
+                    blockIndex,
+                    last.turnId,
+                    last.timestamp ?? null,
+                    block.text,
+                  );
+                  blockIndex += 1;
+                }
+                tail.assistantTextBlocks = blockIndex;
+              }
+            }
             last.blocks.push(...blocks.splice(0));
             if (rowUuid) last.chainUuid = rowUuid;
           } else {
@@ -2475,10 +2555,10 @@ function consumeEntry(state: ParseState, entry: RowEntry, view: ResolvedView): v
       const target = state.toolBlocks.get(toolUseId);
       if (target) {
         touchWeight(state, target);
-        if (!state.indexOnly) target.result = clipMiddle(contentToText(block.content), 20000);
+        if (!state.indexOnly || state.tailRing) target.result = clipMiddle(contentToText(block.content), 20000);
         target.isError = block.is_error === true;
         target.running = false;
-        if (!state.indexOnly && Array.isArray(block.content)) {
+        if ((!state.indexOnly || state.tailRing) && Array.isArray(block.content)) {
           const resultImages: ImageRef[] = [];
           for (const part of block.content) {
             if (!part || typeof part !== 'object') continue;
@@ -2799,11 +2879,14 @@ function finishParse(
   }
 
   // Claude Code only shows the newest recap; older ones remain in the file.
-  if (!state.unitsOnly && state.recaps.length > 1) {
+  if ((!state.unitsOnly || state.tailRing) && state.recaps.length > 1) {
     const keep = state.recaps[state.recaps.length - 1]?.id;
     for (let i = state.items.length - 1; i >= 0; i--) {
       const item = state.items[i];
-      if (item.kind === 'recap' && item.id !== keep) state.items.splice(i, 1);
+      if (item.kind === 'recap' && item.id !== keep) {
+        state.items.splice(i, 1);
+        state.tailItems.delete(item);
+      }
     }
   }
   const contextDerived = state.lastUsage
@@ -2864,6 +2947,16 @@ function finishParse(
   }
 
   const tasks = taskSnapshot(state);
+  let tail: TailParseSection | undefined;
+  if (state.tailRing) {
+    finalizeTailRing(state.tailRing, state.items, (item) => state.tailItems.delete(item));
+    const lastTurnId = state.pulse.lastTurnEnd?.turnId ?? lastTurn?.id;
+    tail = tailSection(state.items, state.turns, view.branches, state.tailRing, {
+      ...(tasks ? { tasks } : {}),
+      ...(view.historyTruncated ? { historyTruncated: true } : {}),
+      ...(lastTurnId ? { lastTurnId } : {}),
+    });
+  }
   const liveTasks = liveTaskPulse(state);
   const pulse: TurnPulse = {
     ...state.pulse,
@@ -2880,6 +2973,7 @@ function finishParse(
     forkAnalysis: forkAnalysisSnapshot(state, view),
     historyTruncated: view.historyTruncated,
     substantive: state.hasRealUserContent || state.hasAssistantContent,
+    ...(tail ? { tail } : {}),
   };
 }
 
@@ -4335,6 +4429,7 @@ function parseFresh(
     unitsOnly?: boolean;
     indexOnly?: boolean;
     assistantPreview?: boolean;
+    wantTail?: boolean;
   } = {},
 ): {
   parsed: ParsedSession;
@@ -4358,6 +4453,7 @@ function parseFresh(
       options.unitsOnly === true,
       options.indexOnly === true,
       options.assistantPreview === true,
+      options.wantTail === true,
     );
   }
   const raw = readFileSync(file, 'utf8');
@@ -4391,6 +4487,7 @@ function parseFresh(
     includeSidechain,
     options.unitsOnly === true,
     options.indexOnly === true,
+    options.wantTail === true,
   );
   for (const entry of rows) {
     consumeEntry(state, entry, view);
@@ -4449,6 +4546,7 @@ function parseFreshStreamed(
   unitsOnly: boolean,
   indexOnly: boolean,
   assistantPreview: boolean,
+  wantTail: boolean,
 ): {
   parsed: ParsedSession;
   weight: number;
@@ -4486,7 +4584,7 @@ function parseFreshStreamed(
       throw new TranscriptChangedError('transcript changed between passes');
     }
     const view = resolveView(graph, { agent: includeSidechain });
-    const state = createParseState(collectItems, includeSidechain, unitsOnly, indexOnly);
+    const state = createParseState(collectItems, includeSidechain, unitsOnly, indexOnly, wantTail);
     let pass2Rows = 0;
     const checkpoints: LineCheckpoint[] = [];
     const pass2 = streamFdLinesSync(
@@ -4576,6 +4674,8 @@ export interface IndexParseResult {
   unitsTruncated?: boolean;
   /** Number of search units not retained because of the caps. */
   unitsDropped?: number;
+  /** Bounded newest-item ring emitted when the caller set wantTail. */
+  tail?: TailParseSection;
 }
 
 /**
@@ -4590,6 +4690,185 @@ export interface IndexIgnoredResult {
 
 export type IndexParseOutcome = IndexParseResult | IndexIgnoredResult;
 
+function rowsFromTranscriptText(text: string): { rows: RowEntry[]; bytes: number } {
+  const rows: RowEntry[] = [];
+  let bytePos = 0;
+  for (const line of text.split('\n')) {
+    const lineStart = bytePos;
+    const lineBytes = Buffer.byteLength(line, 'utf8');
+    bytePos += lineBytes + 1;
+    const row = parseValidTranscriptRow(line);
+    if (!row) continue;
+    rows.push({ row, line: rows.length, endOffset: Math.min(bytePos, lineStart + lineBytes) });
+  }
+  return { rows, bytes: bytePos };
+}
+
+function parseTailFromRows(
+  rows: readonly RowEntry[],
+  view: ResolvedView,
+  file: string,
+  id: string,
+  bytes: number,
+  truncated: boolean,
+  startIndex = 0,
+): ParsedSession {
+  const state = createParseState(true, false, false, true, true);
+  if (truncated) state.tailRing!.dropped = true;
+  for (let i = startIndex; i < rows.length; i += 1) consumeEntry(state, rows[i]!, view);
+  return finishParse(state, { size: bytes, mtimeMs: Date.now() }, file, id, view, 'appended-line', false);
+}
+
+function hasUnpairedToolResults(rows: readonly RowEntry[]): boolean {
+  const uses = new Set<string>();
+  const results: string[] = [];
+  for (const entry of rows) {
+    const row = entry.row;
+    const message = row.message as Record<string, unknown> | undefined;
+    const content = message?.content;
+    if (!Array.isArray(content)) continue;
+    for (const raw of content) {
+      if (!raw || typeof raw !== 'object') continue;
+      const block = raw as Record<string, unknown>;
+      if (row.type === 'assistant' && block.type === 'tool_use' && typeof block.id === 'string') {
+        uses.add(block.id);
+      } else if (row.type === 'user' && block.type === 'tool_result' && typeof block.tool_use_id === 'string') {
+        results.push(block.tool_use_id);
+      }
+    }
+  }
+  return results.some((id) => !uses.has(id));
+}
+
+/**
+ * Bounded newest-tail read for one Claude transcript. A small file is parsed
+ * exactly like an index pass. For a larger file only the last 4 MiB are read
+ * and the result is certified only when no compaction seam, missing checkpoint
+ * target, unpaired tool result or insufficient visible horizon can make the
+ * tail window differ from a full parse; anything else falls back to the full
+ * worker instead of returning truncated content.
+ */
+export function parseClaudeBoundedTail(file: string, id: string, maxBytes = TAIL_READ_MAX_BYTES): BoundedTailResult {
+  const outcome = readBoundedTailText(file, maxBytes);
+  if (!outcome.ok) {
+    return {
+      ok: false,
+      reason: outcome.reason === 'missing' ? 'missing' : outcome.reason === 'changed' ? 'changed' : 'unreadable',
+      ...(outcome.fileIdentity ? { fileIdentity: outcome.fileIdentity } : {}),
+    };
+  }
+  const read = outcome.read;
+  const { rows, bytes } = rowsFromTranscriptText(read.text);
+  if (!read.truncated) {
+    const graph = buildViewGraph(rows);
+    const view = resolveView(graph, { agent: false });
+    const parsed = parseTailFromRows(rows, view, file, id, bytes, false);
+    if (!parsed.tail) {
+      return {
+        ok: false,
+        reason: 'uncertified',
+        detail: 'no-tail',
+        fileIdentity: read.fileIdentity,
+        bytesRead: read.bytesRead,
+      };
+    }
+    return {
+      ok: true,
+      tail: parsed.tail,
+      metadataIncomplete: false,
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+      startOffset: 0,
+      truncated: false,
+    };
+  }
+  const graph = buildViewGraph(rows);
+  if (graph.boundaries.length > 0) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'compaction-seam',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  const checkpoint = graph.checkpoints[graph.checkpoints.length - 1];
+  if (!checkpoint || checkpoint.leafUuid === null || !graph.rows.has(checkpoint.leafUuid)) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'checkpoint-outside-window',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  const view = resolveView(graph, { agent: false });
+  if (!view.leaf || view.cleared) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'no-active-leaf',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  let startIndex = -1;
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i]!.row;
+    if (!isPromptRow(row) || row.isSidechain === true) continue;
+    const uuid = typeof row.uuid === 'string' ? row.uuid : null;
+    if (!uuid || (!view.chain.has(uuid) && !view.history.has(uuid))) continue;
+    startIndex = i;
+    break;
+  }
+  if (startIndex < 0) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'no-prompt-start',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  if (hasUnpairedToolResults(rows.slice(startIndex))) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'tool-pairing',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  const parsed = parseTailFromRows(rows, view, file, id, bytes, true, startIndex);
+  if (!parsed.tail) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'no-tail',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  if (parsed.tail.visibleCount < TAIL_RING_HORIZON_VISIBLE) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'ring-horizon',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
+  return {
+    ok: true,
+    tail: parsed.tail,
+    metadataIncomplete: true,
+    fileIdentity: read.fileIdentity,
+    bytesRead: read.bytesRead,
+    startOffset: read.startOffset,
+    truncated: true,
+  };
+}
+
 export function parseForIndex(
   file: string,
   id: string,
@@ -4597,6 +4876,7 @@ export function parseForIndex(
   includeSidechain = false,
   titleSource: ReadModelProfile['title']['source'] = 'appended-line',
   assistantPreview = false,
+  wantTail = false,
 ): IndexParseResult {
   const stat = statSync(file);
   const { parsed, key, skippedLongLines, units, unitsTruncated, unitsDropped } = parseFresh(
@@ -4607,7 +4887,7 @@ export function parseForIndex(
     includeSidechain,
     false,
     titleSource,
-    { strictSnapshot: true, unitsOnly: collectText, indexOnly: true, assistantPreview },
+    { strictSnapshot: true, unitsOnly: collectText, indexOnly: true, assistantPreview, wantTail },
   );
   return {
     summary: parsed.summary,
@@ -4618,6 +4898,7 @@ export function parseForIndex(
     ...(skippedLongLines ? { skippedLongLines } : {}),
     ...(unitsTruncated ? { unitsTruncated: true } : {}),
     ...(unitsDropped ? { unitsDropped } : {}),
+    ...(parsed.tail ? { tail: parsed.tail } : {}),
   };
 }
 

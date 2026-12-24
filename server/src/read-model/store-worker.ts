@@ -36,6 +36,8 @@ type WorkerRequest =
   | { type: 'checkpoint'; seq: number; mode?: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' }
   | { type: 'vacuum'; seq: number; steps?: number }
   | { type: 'stats'; seq: number }
+  | { type: 'read-tail'; seq: number; sessionId: string }
+  | { type: 'read-tail-meta'; seq: number; sessionId: string; metaVersion: string }
   | { type: 'close'; seq: number };
 
 type ControlMessage = { type: 'load-ack'; seq: number } | { type: 'cancel-load'; seq?: number };
@@ -460,6 +462,16 @@ async function handleRequest(request: WorkerRequest): Promise<void> {
       const current = requireStore();
       const stats: StoreStats = current.stats();
       replyOk(request.seq, stats);
+      return;
+    }
+    case 'read-tail': {
+      const current = requireStore();
+      replyOk(request.seq, current.readTailRecord(request.sessionId));
+      return;
+    }
+    case 'read-tail-meta': {
+      const current = requireStore();
+      replyOk(request.seq, current.readTailMeta(request.sessionId, request.metaVersion));
       return;
     }
     case 'close': {

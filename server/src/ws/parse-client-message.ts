@@ -1,5 +1,5 @@
 import type { ClientMsg, PermissionMode, TermClientMsg } from '@hermit/protocol';
-import { CLIENT_CAPABILITIES, isEffortLevel } from '@hermit/protocol';
+import { CLIENT_CAPABILITIES, isEffortLevel, isOrder } from '@hermit/protocol';
 
 /**
  * Runtime validation for frames arriving on a WebSocket.
@@ -182,6 +182,20 @@ function isClientCapabilities(value: unknown): boolean {
   return value.every((entry) => typeof entry === 'string' && CLIENT_CAPABILITY_SET.has(entry));
 }
 
+const WATCH_IDS_MAX = 60;
+
+function isWatchKnown(ctx: ValidateContext, value: unknown): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value) || value.length > WATCH_IDS_MAX) return false;
+  return value.every(
+    (entry) =>
+      isObj(entry) &&
+      isId(ctx, entry.id) &&
+      isOptStr(ctx, entry.metaVersion, ID_MAX) &&
+      (entry.contentOrder === undefined || isOrder(entry.contentOrder)),
+  );
+}
+
 function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
   switch (message.type) {
     case 'run':
@@ -300,6 +314,21 @@ function isClientMessageBody(message: Obj, ctx: ValidateContext): boolean {
         isOptBool(message.viewingOnly) &&
         (message.sessionId === undefined || isSessionRef(ctx, message.sessionId)) &&
         isClientCapabilities(message.capabilities)
+      );
+    case 'session_watch':
+      return (
+        Array.isArray(message.ids) &&
+        message.ids.length <= WATCH_IDS_MAX &&
+        message.ids.every((id) => isId(ctx, id)) &&
+        isWatchKnown(ctx, message.known) &&
+        isOptBool(message.acceptMetadataPartial) &&
+        (message.limit === undefined ||
+          (isNum(message.limit) && Number.isInteger(message.limit) && message.limit > 0 && message.limit <= 400)) &&
+        (message.maxBytes === undefined ||
+          (isNum(message.maxBytes) &&
+            Number.isInteger(message.maxBytes) &&
+            message.maxBytes > 0 &&
+            message.maxBytes <= 4 * 1024 * 1024))
       );
     case 'ping':
     case 'pong':

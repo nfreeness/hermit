@@ -7,6 +7,7 @@ import type {
   SessionControl,
   SessionPromptSummary,
   SessionSummary,
+  ContentOrder,
 } from '@hermit/protocol';
 import { settleStaleTasks, writerStartedAt } from '../http/stale-tasks.js';
 import { mergeRunStatus, mergeWaitingState } from '../http/summary-status.js';
@@ -46,6 +47,8 @@ export interface SnapshotSessionState {
   titleSeed?: string;
   createdAt?: string;
   unreadAt?: string;
+  unreadContentOrder?: ContentOrder;
+  unreadEpoch?: string;
   waitingAck?: string;
   model?: string | null;
   effort?: string | null;
@@ -213,6 +216,8 @@ export function mergeSummaryFromSnapshot(
     ...(state.pinnedAt ? { pinnedAt: state.pinnedAt } : {}),
     ...(state.archivedAt ? { archivedAt: state.archivedAt } : {}),
     ...(state.unreadAt ? { unreadAt: state.unreadAt } : {}),
+    ...(state.unreadContentOrder ? { unreadContentOrder: state.unreadContentOrder } : {}),
+    ...(state.unreadEpoch ? { unreadEpoch: state.unreadEpoch } : {}),
     preferredModel: state.model ?? null,
     ...(state.effort !== undefined ? { effort: state.effort } : {}),
     ...(state.preferredEffort !== undefined ? { preferredEffort: state.preferredEffort } : {}),

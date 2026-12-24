@@ -1,7 +1,13 @@
 import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { AgentBackend, IndexStatus } from '@hermit/protocol';
+import {
+  orderEquals,
+  type AgentBackend,
+  type ContentOrder,
+  type IndexStatus,
+  type SessionSummary,
+} from '@hermit/protocol';
 import { CONFIG_FILE, noteExternalConfigChange } from '../config.js';
 import {
   anyRootReadable,
@@ -12,11 +18,65 @@ import {
   scanTranscripts,
   type ScannedTranscript,
 } from '../agent/registry.js';
-import { indexInPool, isContentLimitError, poolSize, poolDisabled } from '../costs/worker-pool.js';
+import {
+  boundedTailInPool,
+  cancelIndexSession,
+  indexInPool,
+  isCanceledError,
+  isContentLimitError,
+  poolSize,
+  poolDisabled,
+} from '../costs/worker-pool.js';
+import type { BoundedTailResult } from '../transcript/bounded-read.js';
+import { TAIL_READ_MAX_BYTES } from '../transcript/bounded-read.js';
+import { TAIL_RING_MAX_BYTES, TAIL_RING_MAX_ROWS } from '../transcript/tail-ring.js';
 import { __resetSkippedLongLinesForTests, noteSkippedLongLines, skippedLongLinesCount } from '../transcript/read.js';
 import { buildPersisted, loadPersisted, savePersisted, type PersistedIgnored } from './persist.js';
-import { ReadModelStoreClient, type StoreLoadStartInfo, type StoreLoadSummary } from './store-client.js';
-import { READ_MODEL_DB_FILE, READ_MODEL_LEGACY_FILE, type StoreLoadBatch, type StoreWriteBatch } from './store.js';
+import {
+  ReadModelStoreClient,
+  type StoreLoadStartInfo,
+  type StoreLoadSummary,
+  type TailMetaData,
+} from './store-client.js';
+import {
+  projectTail,
+  TAIL_FRAME_MAX_BYTES,
+  TAIL_MEMORY_CACHE_MAX_BYTES,
+  TAIL_META_MEMORY_CACHE_MAX_BYTES,
+  TAIL_METADATA_MAX_BYTES,
+  TAIL_PROJECTION_MAX_BYTES,
+  type ProjectedTail,
+} from '../transcript/tail-projection.js';
+import { subagentDirectoryVersion, transcriptFileVersion } from '../transcript/detail-etag.js';
+import {
+  getDetailVersions,
+  initDetailVersions,
+  TAIL_PARSER_VERSION,
+  TAIL_PROJECTION_SCHEMA_VERSION,
+  versionIdentityFor,
+  type VersionInputs,
+} from '../transcript/detail-version.js';
+import { turnDurationsDigest } from '../transcript/turn-duration-overlay.js';
+import { readTurnDurations } from '../state/turn-durations.js';
+import { initDetailClock } from '../transcript/detail-clock.js';
+import { getSessionState } from '../state/app-state.js';
+
+function detailVersions() {
+  try {
+    return getDetailVersions();
+  } catch {
+    const clock = initDetailClock();
+    return initDetailVersions(clock);
+  }
+}
+import {
+  READ_MODEL_DB_FILE,
+  READ_MODEL_LEGACY_FILE,
+  STORE_TAIL_BUDGET_BYTES,
+  STORE_TAIL_META_BUDGET_BYTES,
+  type StoreLoadBatch,
+  type StoreWriteBatch,
+} from './store.js';
 import { forgetAppendCursor, noteParsedSize } from './freshness.js';
 import {
   getSnapshot,
@@ -90,6 +150,15 @@ let projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJEC
 /** Running totals of units attached to snapshot sessions. */
 let projectionUnitChars = 0;
 let projectionUnitCount = 0;
+/** Retained in-memory tail projection bytes (bounded separately from SQLite). */
+let tailMemoryBytes = 0;
+/** Full-metadata cache, sorted by LRU without touching SQLite. */
+const tailMetaMemory = new Map<
+  string,
+  { metaVersion: string; meta: { turns?: unknown[]; branches?: unknown[]; tasks?: unknown[] }; usedAt: number }
+>();
+let tailMetaBytes = 0;
+const tailMetaSizes = new Map<string, number>();
 
 function unitTotals(units: readonly SearchUnit[] | undefined): { chars: number; count: number } {
   if (!units) return { chars: 0, count: 0 };
@@ -106,6 +175,30 @@ function addProjectionUnits(units: readonly SearchUnit[]): void {
 function removeProjectionUnits(units: readonly SearchUnit[]): void {
   projectionUnitChars -= unitTotals(units).chars;
   projectionUnitCount -= units.length;
+}
+
+/** Evict in-memory tails only; SQLite keeps them for a later lazy load. */
+function enforceTailMemoryBudget(keepId?: string): void {
+  if (tailMemoryBytes <= TAIL_MEMORY_CACHE_MAX_BYTES) return;
+  const candidates: { id: string; usedAt: number; bytes: number }[] = [];
+  for (const session of getSnapshot().sessions.values()) {
+    if (!session.tail) continue;
+    candidates.push({ id: session.id, usedAt: session.tailUsedAt ?? 0, bytes: session.tail.staticBytes });
+  }
+  candidates.sort((a, b) => a.usedAt - b.usedAt);
+  for (const candidate of candidates) {
+    if (tailMemoryBytes <= TAIL_MEMORY_CACHE_MAX_BYTES) break;
+    if (candidate.id === keepId) continue;
+    const session = getSnapshot().sessions.get(candidate.id);
+    if (!session) continue;
+    delete session.tail;
+    delete session.tailUsedAt;
+    tailMetrics.tailMemoryEvictions += 1;
+    // Keep version fields so a lazy read knows what belongs on disk; only the
+    // projection object is evicted from memory.
+    tailMemoryBytes -= candidate.bytes;
+  }
+  if (tailMemoryBytes < 0) tailMemoryBytes = 0;
 }
 
 function recountProjectionUnits(): void {
@@ -166,6 +259,35 @@ const dirty = new Map<string, string | undefined>();
 const ignored = new Map<string, PersistedIgnored>();
 /** Visible sessions that still need search text. */
 const pendingText = new Set<string>();
+/** Visible sessions whose tail projection is missing (low-priority backfill). */
+const pendingTail = new Set<string>();
+/** Session file key for which a tail backfill already failed/settled. */
+const tailAttempted = new Map<string, string>();
+let tailPassPromise: Promise<void> | null = null;
+const tailReads = new Map<string, Promise<boolean>>();
+/** Tail projection/backfill counters exposed on `/api/diagnostics/perf`. */
+const tailMetrics = {
+  boundedReads: 0,
+  boundedOk: 0,
+  boundedUncertified: 0,
+  boundedFailed: 0,
+  boundedChanged: 0,
+  boundedTruncated: 0,
+  boundedBytesRead: 0,
+  boundedFallbacks: 0,
+  fullIndexParses: 0,
+  projectedTails: 0,
+  ringTruncatedTails: 0,
+  metadataIncompleteTails: 0,
+  oversizedTails: 0,
+  incompleteTails: 0,
+  tailMemoryEvictions: 0,
+  tailMetaMemoryEvictions: 0,
+  sqliteTailLoads: 0,
+  sqliteTailLoadMisses: 0,
+  staleTailDrops: 0,
+};
+export type TailMetricCounters = typeof tailMetrics;
 /** Ids whose summary actually changed, for the next broadcast. */
 const changedIds = new Set<string>();
 const retries = new Map<string, { attempts: number; timer: NodeJS.Timeout | null }>();
@@ -180,6 +302,45 @@ let reconcileTimer: NodeJS.Timeout | null = null;
 /** Fine-grained pending state for incremental SQLite writes. */
 const dirtySessionIds = new Set<string>();
 const dirtyIgnoredIds = new Set<string>();
+/** Tail projections whose SQLite row changed since the last write. */
+const dirtyTailIds = new Set<string>();
+/** (sessionId\0metaVersion) metadata rows written since the last batch. */
+const dirtyTailMetaKeys = new Set<string>();
+export type TailSettledInfo =
+  | {
+      ok: true;
+      metaVersion: string;
+      contentOrder: ContentOrder;
+      turnIdDigests?: string;
+      turnIdsComplete: boolean;
+      metadataIncomplete?: boolean;
+      lastTurnId?: string;
+      chainId?: string;
+      ringTruncated: boolean;
+    }
+  | { ok: false; reason: 'incomplete' | 'oversized' | 'parse-failed'; detail?: string };
+
+export function tailSettledInfoFor(
+  tail: ProjectedTail,
+  metaVersion: string,
+  contentOrder: ContentOrder,
+): TailSettledInfo {
+  return {
+    ok: true,
+    metaVersion,
+    contentOrder,
+    ...(tail.turnIdDigests !== undefined ? { turnIdDigests: tail.turnIdDigests } : {}),
+    turnIdsComplete: tail.turnIdsComplete === true,
+    ...(tail.metadataIncomplete === true ? { metadataIncomplete: true } : {}),
+    ...(tail.lastTurnId ? { lastTurnId: tail.lastTurnId } : {}),
+    ...(tail.chainId ? { chainId: tail.chainId } : {}),
+    ringTruncated: tail.ringTruncated,
+  };
+}
+let tailSettledListener: ((id: string, info: TailSettledInfo) => void) | null = null;
+export function setTailSettledListener(listener: ((id: string, info: TailSettledInfo) => void) | null): void {
+  tailSettledListener = listener;
+}
 let dirtyPaths = false;
 let dirtyTouch = false;
 let persistRunning: Promise<void> | null = null;
@@ -220,12 +381,62 @@ function markPathsDirty(): void {
   dirtyPaths = true;
 }
 
+function markTailDirty(id: string): void {
+  dirtyTailIds.add(id);
+}
+
+/** Drop all complete-metadata cache entries for one session (all versions). */
+function clearTailMetaMemoryForSession(id: string): void {
+  const prefix = `${id}\u0000`;
+  for (const key of [...tailMetaMemory.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    tailMetaMemory.delete(key);
+    tailMetaBytes -= tailMetaSizes.get(key) ?? 0;
+    tailMetaSizes.delete(key);
+  }
+  if (tailMetaBytes < 0) tailMetaBytes = 0;
+}
+
+function clearSessionTail(id: string, markDirty = true): boolean {
+  const session = getSnapshot().sessions.get(id);
+  if (!session) return false;
+  const had =
+    session.tail !== undefined || session.tailMetaVersion !== undefined || session.tailContentOrder !== undefined;
+  if (session.tail) {
+    tailMemoryBytes -= session.tail.staticBytes;
+    if (tailMemoryBytes < 0) tailMemoryBytes = 0;
+  }
+  delete session.tail;
+  delete session.tailMetaVersion;
+  delete session.tailContentOrder;
+  delete session.tailUsedAt;
+  tailAttempted.delete(id);
+  clearTailMetaMemoryForSession(id);
+  const keyPrefix = `${id}\u0000`;
+  for (const key of [...dirtyTailMetaKeys]) if (key.startsWith(keyPrefix)) dirtyTailMetaKeys.delete(key);
+  if (!markDirty) return had;
+  if (had) {
+    markTailDirty(id);
+    dirtyTailMetaKeys.add(`${id}\u0000*`);
+  } else {
+    markTailDirty(id);
+  }
+  return had;
+}
+
 function touchPersist(): void {
   dirtyTouch = true;
 }
 
 function hasPendingPersist(): boolean {
-  return dirtySessionIds.size > 0 || dirtyIgnoredIds.size > 0 || dirtyPaths || dirtyTouch;
+  return (
+    dirtySessionIds.size > 0 ||
+    dirtyIgnoredIds.size > 0 ||
+    dirtyTailIds.size > 0 ||
+    dirtyTailMetaKeys.size > 0 ||
+    dirtyPaths ||
+    dirtyTouch
+  );
 }
 
 function collectDiscoveredPaths(): string[] {
@@ -407,9 +618,13 @@ function restoreDirty(
   ignoredIds: readonly string[],
   paths: boolean,
   touch: boolean,
+  tailIds: readonly string[] = [],
+  tailMetaKeys: readonly string[] = [],
 ): void {
   for (const id of sessionIds) dirtySessionIds.add(id);
   for (const id of ignoredIds) dirtyIgnoredIds.add(id);
+  for (const id of tailIds) dirtyTailIds.add(id);
+  for (const key of tailMetaKeys) dirtyTailMetaKeys.add(key);
   if (paths) dirtyPaths = true;
   if (touch) dirtyTouch = true;
 }
@@ -419,18 +634,31 @@ async function persistLegacyJsonOnce(): Promise<boolean> {
   dirtySessionIds.clear();
   const ignoredIds = [...dirtyIgnoredIds];
   dirtyIgnoredIds.clear();
+  const tailIds = [...dirtyTailIds];
+  dirtyTailIds.clear();
+  const tailMetaKeys = [...dirtyTailMetaKeys];
+  dirtyTailMetaKeys.clear();
   const paths = dirtyPaths;
   dirtyPaths = false;
   const touch = dirtyTouch;
   dirtyTouch = false;
-  if (sessionIds.length === 0 && ignoredIds.length === 0 && !paths && !touch) return true;
+  if (
+    sessionIds.length === 0 &&
+    ignoredIds.length === 0 &&
+    tailIds.length === 0 &&
+    tailMetaKeys.length === 0 &&
+    !paths &&
+    !touch
+  ) {
+    return true;
+  }
   const payload = buildPersisted(getSnapshot(), ignored);
   const ok = await savePersisted(payload);
   if (ok) {
     builtAt = payload.builtAt;
     return true;
   }
-  restoreDirty(sessionIds, ignoredIds, paths, touch);
+  restoreDirty(sessionIds, ignoredIds, paths, touch, tailIds, tailMetaKeys);
   schedulePersist();
   return false;
 }
@@ -478,11 +706,24 @@ async function persistSqliteOnce(client: ReadModelStoreClient): Promise<boolean>
   dirtySessionIds.clear();
   const ignoredIds = [...dirtyIgnoredIds];
   dirtyIgnoredIds.clear();
+  const tailIds = [...dirtyTailIds];
+  dirtyTailIds.clear();
+  const tailMetaKeys = [...dirtyTailMetaKeys];
+  dirtyTailMetaKeys.clear();
   const paths = dirtyPaths;
   dirtyPaths = false;
   const touch = dirtyTouch;
   dirtyTouch = false;
-  if (sessionIds.length === 0 && ignoredIds.length === 0 && !paths && !touch) return true;
+  if (
+    sessionIds.length === 0 &&
+    ignoredIds.length === 0 &&
+    tailIds.length === 0 &&
+    tailMetaKeys.length === 0 &&
+    !paths &&
+    !touch
+  ) {
+    return true;
+  }
   const builtAtValue = new Date().toISOString();
   const snap = getSnapshot();
   // Capture only the dirty rows: a commit never serializes the whole corpus.
@@ -490,16 +731,61 @@ async function persistSqliteOnce(client: ReadModelStoreClient): Promise<boolean>
   const batch: StoreWriteBatch = {
     sessions: sessionIds.map((id) => ({ id, record: snap.sessions.get(id) ?? null })),
     ignored: ignoredIds.map((id) => ({ id, record: ignored.get(id) ?? null })),
+    tails: tailIds.map((id) => {
+      const session = snap.sessions.get(id);
+      if (!session?.tail || !session.tailMetaVersion || !session.tailContentOrder) {
+        return { id, record: null };
+      }
+      return {
+        id,
+        record: {
+          metaVersion: session.tailMetaVersion,
+          contentOrder: session.tailContentOrder,
+          tail: session.tail,
+          updatedAt: session.tailUsedAt ?? Date.now(),
+        },
+      };
+    }),
+    ...(tailMetaKeys.length > 0
+      ? {
+          tailMetas: tailMetaKeys.map((key) => {
+            const separator = key.indexOf('\u0000');
+            const id = separator >= 0 ? key.slice(0, separator) : key;
+            const metaVersion = separator >= 0 ? key.slice(separator + 1) : '*';
+            if (metaVersion === '*') return { id, metaVersion: '', meta: null };
+            const meta = tailMetaMemory.get(key);
+            return {
+              id,
+              metaVersion,
+              meta: meta && meta.metaVersion === metaVersion ? meta.meta : null,
+            };
+          }),
+        }
+      : {}),
     ...(paths || sessionIds.length > 0 ? { discoveredPaths: collectDiscoveredPaths() } : {}),
     builtAt: builtAtValue,
   };
   try {
-    await client.writeBatch(batch);
+    const result = await client.writeBatch(batch);
     storeWriteFailures = 0;
     builtAt = builtAtValue;
+    // SQLite budget eviction must also drop the corresponding memory caches.
+    for (const id of result.evictedTailIds ?? []) {
+      const session = snap.sessions.get(id);
+      if (!session) continue;
+      if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
+      delete session.tail;
+      delete session.tailUsedAt;
+    }
+    for (const key of result.evictedTailMetaKeys ?? []) {
+      tailMetaMemory.delete(key);
+      tailMetaBytes -= tailMetaSizes.get(key) ?? 0;
+      tailMetaSizes.delete(key);
+    }
+    if (tailMetaBytes < 0) tailMetaBytes = 0;
     return true;
   } catch (error) {
-    restoreDirty(sessionIds, ignoredIds, paths, touch);
+    restoreDirty(sessionIds, ignoredIds, paths, touch, tailIds, tailMetaKeys);
     if (!client.isAvailable()) {
       console.warn('[read-model] SQLite 存储不可用，回退到旧 JSON 投影', error);
       await fallbackToLegacyJson('worker-exited', error);
@@ -607,6 +893,13 @@ async function fallbackToLegacyJson(code: string, error: unknown): Promise<void>
 
 function removeSession(id: string): boolean {
   pendingText.delete(id);
+  pendingTail.delete(id);
+  tailAttempted.delete(id);
+  const hadTail = clearSessionTail(id, false);
+  if (hadTail || dirtyTailIds.has(id)) {
+    markTailDirty(id);
+    dirtyTailMetaKeys.add(`${id}\u0000*`);
+  }
   abandoned.delete(id);
   forgetAppendCursor(id);
   // A retry can exist without a snapshot row (the first parse never
@@ -712,6 +1005,21 @@ function refreshVisibility(): boolean {
       markSessionDirty(id);
     }
     if (
+      (session.tail || session.tailMetaVersion || session.tailContentOrder) &&
+      !visible.has(session.summary.projectPath)
+    ) {
+      if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
+      delete session.tail;
+      delete session.tailMetaVersion;
+      delete session.tailContentOrder;
+      delete session.tailUsedAt;
+      clearTailMetaMemoryForSession(id);
+      markTailDirty(id);
+      dirtyTailMetaKeys.add(`${id}\u0000*`);
+      detailVersions().forget(id);
+      changed = true;
+    }
+    if (
       rootReadable &&
       !hasFreshUnits(session) &&
       session.summary.messageCount > 0 &&
@@ -730,12 +1038,221 @@ function refreshVisibility(): boolean {
       pendingText.add(id);
     }
   }
+  for (const session of getSnapshot().sessions.values()) {
+    const id = session.id;
+    const needsTail =
+      !hasCurrentTail(session) &&
+      visible.has(session.summary.projectPath) &&
+      rootReadable &&
+      hasFreshUnits(session) &&
+      session.summary.messageCount > 0 &&
+      session.substantive &&
+      !retries.has(id) &&
+      existsSync(session.file) &&
+      tailAttempted.get(id) !== session.key &&
+      (!abandoned.has(id) || abandoned.get(id) !== session.key);
+    if (needsTail) pendingTail.add(id);
+    else pendingTail.delete(id);
+  }
   prunePendingText();
   if (rootReadable && ready && !building && pendingText.size > 0) {
     void startTextPass();
   }
+  if (rootReadable && ready && !building && pendingTail.size > 0) {
+    void startTailPass();
+  }
   if (changed) schedulePersist();
   return changed;
+}
+
+function startTailPass(): Promise<void> {
+  if (tailPassPromise) return tailPassPromise;
+  const run = (async () => {
+    if (building) return;
+    // One low-priority job at a time, most recently updated first.
+    const candidates = [...pendingTail]
+      .map((id) => getSnapshot().sessions.get(id))
+      .filter((session): session is ReadModelSession => !!session && !hasCurrentTail(session))
+      .filter((session) => !tailReads.has(session.id))
+      .sort((a, b) => (b.summary.updatedAt ?? '').localeCompare(a.summary.updatedAt ?? ''));
+    pendingTail.clear();
+    for (const session of candidates) {
+      if (building) {
+        pendingTail.add(session.id);
+        break;
+      }
+      const current = getSnapshot().sessions.get(session.id);
+      if (!current || hasCurrentTail(current)) continue;
+      if (tailAttempted.get(session.id) === current.key) continue;
+      await ensureModelTail(session.id, { background: true });
+      const after = getSnapshot().sessions.get(session.id);
+      if (after && hasCurrentTail(after)) {
+        tailAttempted.delete(session.id);
+      } else if (after && !tailReads.has(session.id)) {
+        tailAttempted.set(session.id, after.key);
+      }
+    }
+  })()
+    .catch((error: unknown) => {
+      console.warn('[read-model] 尾投影回填失败', error);
+    })
+    .finally(() => {
+      tailPassPromise = null;
+      scheduleBroadcast();
+      schedulePersist();
+    });
+  tailPassPromise = run;
+  return run;
+}
+
+/**
+ * Apply one certified bounded tail parse to the in-memory projection. The
+ * file identity must still match the version registered here; a result from a
+ * superseded snapshot is dropped rather than published under a newer order.
+ */
+function applyBoundedTailResult(id: string, result: Extract<BoundedTailResult, { ok: true }>): boolean {
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session)) return false;
+  if (transcriptFileVersion(session.file) !== result.fileIdentity) return false;
+  const parserVersion = parserVersionFor(session.backend);
+  const inputs = tailVersionInputsFor(session, parserVersion);
+  if (!inputs) return false;
+  const version = detailVersions().registerCurrent(id, inputs);
+  const projected = projectTail({
+    summary: session.summary,
+    tail: result.tail,
+    ...(result.metadataIncomplete ? { metadataIncomplete: true } : {}),
+  });
+  if (!projected.ok) {
+    if (projected.reason === 'oversized') tailMetrics.oversizedTails += 1;
+    else tailMetrics.incompleteTails += 1;
+    return false;
+  }
+  const tail = projected.tail;
+  tailMetrics.projectedTails += 1;
+  if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
+  if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
+  if (session.tail) {
+    tailMemoryBytes -= session.tail.staticBytes;
+    if (tailMemoryBytes < 0) tailMemoryBytes = 0;
+  }
+  session.tail = tail;
+  session.tailMetaVersion = version.metaVersion;
+  session.tailContentOrder = version.contentOrder;
+  session.tailUsedAt = Date.now();
+  tailMemoryBytes += tail.staticBytes;
+  enforceTailMemoryBudget(id);
+  tailAttempted.delete(id);
+  markTailDirty(id);
+  markSessionDirty(id);
+  changedIds.add(id);
+  if (tailSettledListener) {
+    tailSettledListener(id, tailSettledInfoFor(tail, version.metaVersion, version.contentOrder));
+  }
+  return true;
+}
+
+/**
+ * Interaction-driven tail read: one shared bounded suffix read per session,
+ * writing the certified versioned projection back. It never waits on the
+ * low-priority full backfill pass; a full backfill job for this session is
+ * canceled first so this open gets a worker immediately. Only an uncertified
+ * suffix falls back to the existing full index parse.
+ */
+export function ensureModelTail(id: string, options: { background?: boolean } = {}): Promise<boolean> {
+  const existing = tailReads.get(id);
+  if (existing) return existing;
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session)) return Promise.resolve(false);
+  if (hasCurrentTail(session)) return Promise.resolve(true);
+  pendingTail.delete(id);
+  const background = options.background === true;
+  if (!background) cancelIndexSession(id);
+  const run = (async () => {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const current = getSnapshot().sessions.get(id);
+      if (!current || !isListableTail(current)) return false;
+      let bounded: BoundedTailResult | null = null;
+      try {
+        bounded = await boundedTailInPool({
+          file: current.file,
+          sessionId: id,
+          profile: readModelProfileFor(current.backend),
+          priority: !background,
+        });
+      } catch {
+        bounded = null;
+      }
+      if (!bounded) {
+        tailMetrics.boundedFailed += 1;
+        break;
+      }
+      tailMetrics.boundedReads += 1;
+      tailMetrics.boundedBytesRead += bounded.bytesRead ?? 0;
+      if (bounded.ok) {
+        tailMetrics.boundedOk += 1;
+        if (bounded.truncated) tailMetrics.boundedTruncated += 1;
+        if (applyBoundedTailResult(id, bounded)) {
+          if (!background) {
+            scheduleBroadcast(true);
+            schedulePersist();
+          }
+          return true;
+        }
+        // The file changed after the read started; try once more with the
+        // newer snapshot before spending a full parse on the fallback path.
+        continue;
+      }
+      if (bounded.reason === 'changed') {
+        tailMetrics.boundedChanged += 1;
+        continue;
+      }
+      if (bounded.reason === 'missing') {
+        tailMetrics.boundedFailed += 1;
+        return false;
+      }
+      if (bounded.reason === 'uncertified') tailMetrics.boundedUncertified += 1;
+      else tailMetrics.boundedFailed += 1;
+      break;
+    }
+    const current = getSnapshot().sessions.get(id);
+    if (!current) return false;
+    let stat;
+    try {
+      stat = statSync(current.file);
+    } catch {
+      return false;
+    }
+    tailMetrics.boundedFallbacks += 1;
+    try {
+      await indexFile(
+        { file: current.file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend: current.backend },
+        true,
+        undefined,
+        true,
+      );
+    } catch {
+      return false;
+    }
+    const after = getSnapshot().sessions.get(id);
+    if (after && hasCurrentTail(after)) {
+      tailAttempted.delete(id);
+      if (!background) {
+        scheduleBroadcast(true);
+        schedulePersist();
+      }
+      return true;
+    }
+    if (after) tailAttempted.set(id, after.key);
+    return false;
+  })();
+  tailReads.set(id, run);
+  void run.finally(() => {
+    if (tailReads.get(id) === run) tailReads.delete(id);
+    // A failed or evicted attempt may become eligible after a file change.
+    refreshVisibility();
+  });
+  return run;
 }
 
 /* ------------------------------- indexing -------------------------------- */
@@ -744,6 +1261,7 @@ async function indexFile(
   entry: ScannedTranscript,
   collectText: boolean,
   unreadable?: UnreadableDirsSource,
+  requireTail = false,
 ): Promise<boolean> {
   const key = fileKey(entry.mtimeMs, entry.size);
   // The watcher starts judging appends from the bytes this scan saw, whether
@@ -761,9 +1279,21 @@ async function indexFile(
       existing.file = entry.file;
       markSessionDirty(existing.id);
     }
-    // Unchanged bytes and parser version: only a missing text body can still
-    // need work. A stale parser version falls through and reparses once.
-    if (existing.parserVersion === parserVersion && (!collectText || existing.units)) return false;
+    // Unchanged bytes and parser version: only a missing text body or a tail
+    // whose content/metadata version no longer matches the current inputs can
+    // still need work. A stale parser version falls through and reparses once.
+    const expectedMeta = existing.tail === undefined ? null : expectedMetaVersionFor(existing, parserVersion);
+    const metadataFresh =
+      existing.tail === undefined ||
+      (hasCurrentTail(existing) && expectedMeta !== null && existing.tailMetaVersion === expectedMeta);
+    if (
+      existing.parserVersion === parserVersion &&
+      (!collectText || existing.units) &&
+      metadataFresh &&
+      (!requireTail || existing.tail !== undefined)
+    ) {
+      return false;
+    }
   }
   if (ignored.has(entry.id)) {
     const record = ignored.get(entry.id)!;
@@ -776,10 +1306,12 @@ async function indexFile(
 
   let result;
   try {
+    tailMetrics.fullIndexParses += 1;
     result = await indexInPool({
       file: entry.file,
       sessionId: entry.id,
       collectText,
+      wantTail: collectText,
       profile: readModelProfileFor(entry.backend),
     });
   } catch (error) {
@@ -796,6 +1328,9 @@ async function indexFile(
       forgetIgnored(entry.id);
       return removed;
     }
+    // A background job canceled by an interactive bounded tail read is not a
+    // failed file: leave it for the tail pass / later open, never retry-loop.
+    if (isCanceledError(error)) return false;
     scheduleRetry(entry.id, entry.file, key);
     return false;
   }
@@ -884,27 +1419,103 @@ async function indexFile(
     });
   }
   if (previous?.units) removeProjectionUnits(previous.units);
+  // Tail projection is only collected for visible projects; hidden ones clear
+  // any previously persisted tail before writing the summary back.
+  // A tail-only backfill for already fresh bytes must not rewrite the
+  // persisted summary (app-state/list overlays may have moved it since).
+  const keepSummary =
+    requireTail === true &&
+    previous !== undefined &&
+    previous.key === parsedKey &&
+    previous.parserVersion === parserVersion;
+  const effectiveSummary = keepSummary ? previous.summary : result.summary;
+  const effectiveSubstantive = keepSummary ? previous.substantive : result.substantive;
+  let tail: ProjectedTail | undefined;
+  let tailMetaVersion: string | undefined;
+  let tailContentOrder: ContentOrder | undefined;
+  let tailFailure: TailSettledInfo | null = null;
+  if (collectText) {
+    if (result.tail) {
+      const inputs = tailVersionInputsFor(
+        { id: entry.id, backend: entry.backend, file: entry.file } as ReadModelSession,
+        parserVersion,
+      );
+      if (inputs) {
+        const version = detailVersions().registerCurrent(entry.id, inputs);
+        const projected = projectTail({ summary: effectiveSummary, tail: result.tail });
+        if (projected.ok) {
+          tail = projected.tail;
+          tailMetaVersion = version.metaVersion;
+          tailContentOrder = version.contentOrder;
+          tailMetrics.projectedTails += 1;
+          if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
+          if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
+        } else {
+          if (projected.reason === 'oversized') tailMetrics.oversizedTails += 1;
+          else tailMetrics.incompleteTails += 1;
+          tailFailure = { ok: false, reason: projected.reason, detail: projected.detail };
+          tailAttempted.set(entry.id, parsedKey);
+        }
+      } else {
+        tailFailure = { ok: false, reason: 'parse-failed', detail: 'file-identity-missing' };
+        tailAttempted.set(entry.id, parsedKey);
+      }
+    } else {
+      tailFailure = { ok: false, reason: 'parse-failed', detail: 'no-tail-section' };
+      tailAttempted.set(entry.id, parsedKey);
+    }
+  }
   const next: ReadModelSession = {
     id: entry.id,
     backend: entry.backend,
     file: entry.file,
     key: parsedKey,
     parserVersion,
-    summary: result.summary,
-    substantive: result.substantive,
+    summary: effectiveSummary,
+    substantive: effectiveSubstantive,
     ...(units ? { units, ...(unitsTruncated ? { unitsTruncated: true } : {}) } : {}),
     ...(units && unitsDropped > 0 ? { unitsDropped } : {}),
+    ...(tail && tailMetaVersion && tailContentOrder
+      ? { tail, tailMetaVersion, tailContentOrder, tailUsedAt: Date.now() }
+      : {}),
   };
   if (next.units) addProjectionUnits(next.units);
+  if (previous?.tail) tailMemoryBytes -= previous.tail.staticBytes;
+  if (next.tail) {
+    tailMemoryBytes += next.tail.staticBytes;
+    tailAttempted.delete(entry.id);
+    enforceTailMemoryBudget(next.id);
+  }
   getSnapshot().sessions.set(entry.id, next);
+  markTailDirty(entry.id);
+  if (previous?.tailMetaVersion !== tailMetaVersion || !tail) {
+    dirtyTailMetaKeys.add(`${entry.id}\u0000*`);
+  }
+  if (collectText && tailSettledListener) {
+    if (tail && tailMetaVersion && tailContentOrder) {
+      tailSettledListener(entry.id, tailSettledInfoFor(tail, tailMetaVersion, tailContentOrder));
+    } else if (tailFailure) {
+      tailSettledListener(entry.id, tailFailure);
+    }
+  }
   getSnapshot().discoveredPaths.add(result.summary.projectPath);
   markPathsDirty();
   if (units) pendingText.delete(entry.id);
   markSessionDirty(entry.id);
+  const versionChanged =
+    previous !== undefined &&
+    (previous.tailMetaVersion !== tailMetaVersion ||
+      (!(previous.tail === undefined && tail === undefined) &&
+        (previous.tail === undefined ||
+          tail === undefined ||
+          !previous.tailContentOrder ||
+          !tailContentOrder ||
+          !orderEquals(previous.tailContentOrder, tailContentOrder))));
   const changed =
     !previous ||
     previous.key !== parsedKey ||
     previous.parserVersion !== parserVersion ||
+    versionChanged ||
     summarySignature(previous) !== summarySignature(next);
   if (changed) changedIds.add(entry.id);
   return changed;
@@ -1281,6 +1892,49 @@ export function loadedReadModelVersion(): number | null {
 }
 
 /** Store state for the performance observer; never includes filesystem paths. */
+/** Tail projection cache, backfill and bounded-read diagnostics for perf probes. */
+export function readModelTailDiagnostics(): {
+  memoryBytes: number;
+  metaMemoryBytes: number;
+  memorySessions: number;
+  metaEntries: number;
+  metrics: TailMetricCounters;
+  budgets: {
+    memoryBytes: number;
+    metaMemoryBytes: number;
+    sqliteTailBytes: number;
+    sqliteMetaBytes: number;
+    ringRows: number;
+    ringBytes: number;
+    boundedReadBytes: number;
+    projectionBytes: number;
+    frameBytes: number;
+    metadataBytes: number;
+  };
+} {
+  let memorySessions = 0;
+  for (const session of getSnapshot().sessions.values()) if (session.tail) memorySessions += 1;
+  return {
+    memoryBytes: tailMemoryBytes,
+    metaMemoryBytes: tailMetaBytes,
+    memorySessions,
+    metaEntries: tailMetaMemory.size,
+    metrics: { ...tailMetrics },
+    budgets: {
+      memoryBytes: TAIL_MEMORY_CACHE_MAX_BYTES,
+      metaMemoryBytes: TAIL_META_MEMORY_CACHE_MAX_BYTES,
+      sqliteTailBytes: STORE_TAIL_BUDGET_BYTES,
+      sqliteMetaBytes: STORE_TAIL_META_BUDGET_BYTES,
+      ringRows: TAIL_RING_MAX_ROWS,
+      ringBytes: TAIL_RING_MAX_BYTES,
+      boundedReadBytes: TAIL_READ_MAX_BYTES,
+      projectionBytes: TAIL_PROJECTION_MAX_BYTES,
+      frameBytes: TAIL_FRAME_MAX_BYTES,
+      metadataBytes: TAIL_METADATA_MAX_BYTES,
+    },
+  };
+}
+
 export function readModelStoreDiagnostics(): {
   mode: 'sqlite' | 'json';
   available: boolean;
@@ -1404,6 +2058,7 @@ function installLegacyPersisted(): void {
   if (truncatedLoaded > 0) {
     console.warn('[read-model] 已加载的会话搜索文本被截断', { sessions: truncatedLoaded });
   }
+  tailMemoryBytes = 0;
   ready = true;
   builtAt = loaded.builtAt;
 }
@@ -1500,6 +2155,17 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
   if (truncatedLoaded > 0) {
     console.warn('[read-model] 已加载的会话搜索文本被截断', { sessions: truncatedLoaded });
   }
+  // Loaded tails are valid only for still-visible, listable sessions. Clear
+  // hidden/archived rows from memory and queue SQLite deletion.
+  for (const session of loadedSessions.values()) {
+    if (!session.tail && !session.tailMetaVersion && !session.tailContentOrder) continue;
+    if (!isListableTail(session)) {
+      clearSessionTail(session.id, true);
+      dirtyTailMetaKeys.add(`${session.id}\u0000*`);
+      detailVersions().forget(session.id);
+    }
+  }
+  enforceTailMemoryBudget();
   if (hasPendingPersist()) schedulePersist();
 }
 
@@ -1508,6 +2174,12 @@ function resetLoadedProjectionState(): void {
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   ignored.clear();
+  dirtyTailIds.clear();
+  dirtyTailMetaKeys.clear();
+  tailMemoryBytes = 0;
+  tailMetaMemory.clear();
+  tailMetaSizes.clear();
+  tailMetaBytes = 0;
   loadedPersistedVersion = null;
   builtAt = null;
   ready = false;
@@ -1549,6 +2221,47 @@ async function bootSqliteStore(): Promise<void> {
           const session = snapshot.sessions.get(id);
           if (session) session.units = units;
         }
+        for (const [id, stored] of batch.tails ?? []) {
+          const session = snapshot.sessions.get(id);
+          if (!session) continue;
+          const inputs = tailVersionInputsFor(session);
+          if (!inputs || stored.metaVersion !== versionIdentityFor(inputs).metaVersion) {
+            markTailDirty(id);
+            dirtyTailMetaKeys.add(`${id}\u0000*`);
+            clearTailMetaMemoryForSession(id);
+            continue;
+          }
+          const existing = detailVersions().currentFor(id);
+          if (
+            existing &&
+            existing.metaVersion === stored.metaVersion &&
+            orderEquals(existing.contentOrder, stored.contentOrder)
+          ) {
+            // Same current version already registered (in-process reset or a
+            // duplicate batch): the persisted projection is still valid.
+          } else {
+            const restored = detailVersions().restoreCurrent(id, {
+              metaVersion: stored.metaVersion,
+              contentOrder: stored.contentOrder,
+              fileIdentity: inputs.fileIdentity,
+              backend: session.backend,
+            });
+            // An order from an older epoch is not reusable as-is; leave the
+            // row persisted so a read re-registers it in the current epoch.
+            if (!restored) continue;
+          }
+          session.tail = stored.tail;
+          session.tailMetaVersion = stored.metaVersion;
+          session.tailContentOrder = stored.contentOrder;
+          session.tailUsedAt = stored.updatedAt ?? Date.now();
+          tailMemoryBytes += stored.tail.staticBytes;
+        }
+        for (const id of batch.staleTailIds ?? []) {
+          markTailDirty(id);
+          dirtyTailMetaKeys.add(`${id}\u0000*`);
+          clearTailMetaMemoryForSession(id);
+        }
+        enforceTailMemoryBudget();
         if (batch.droppedUnitSessions) droppedUnitSessions.push(...batch.droppedUnitSessions);
       },
     });
@@ -1728,6 +2441,299 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
 }
 
 /** Stop timers; used by tests and a clean shutdown. */
+/** Register the transcript's current file identity and return its content order. */
+export function captureSessionContentOrder(id: string): ContentOrder | null {
+  const session = getSnapshot().sessions.get(id);
+  if (!session) return null;
+  const inputs = tailVersionInputsFor(session);
+  if (!inputs) return null;
+  const version = detailVersions().registerCurrent(id, inputs);
+  return version.contentOrder;
+}
+
+export interface ReadModelTailView {
+  id: string;
+  summary: SessionSummary;
+  backend: AgentBackend;
+  file: string;
+  tail: ProjectedTail;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+}
+
+/** Tail projection currently registered for a visible, listable session. */
+export function readModelTail(id: string): ReadModelTailView | null {
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !hasCurrentTail(session)) return null;
+  if (!isListableTail(session)) return null;
+  session.tailUsedAt = Date.now();
+  return {
+    id,
+    summary: session.summary,
+    backend: session.backend,
+    file: session.file,
+    tail: session.tail!,
+    metaVersion: session.tailMetaVersion!,
+    contentOrder: session.tailContentOrder!,
+  };
+}
+
+function isListableTail(session: ReadModelSession): boolean {
+  if (session.summary.messageCount <= 0 || !session.substantive) return false;
+  if (!knownProjectPaths().has(session.summary.projectPath)) return false;
+  if (getSessionState(session.id).archivedAt) return false;
+  return true;
+}
+
+/** Whether a session may be named in `session_watch` / tail APIs. */
+export function isTailListable(id: string): boolean {
+  const session = getSnapshot().sessions.get(id);
+  return session ? isListableTail(session) : false;
+}
+
+/** Populate the in-memory tail from the store when an LRU eviction dropped it. */
+const tailLoads = new Map<string, Promise<ReadModelTailView | null>>();
+export function loadModelTail(id: string): Promise<ReadModelTailView | null> {
+  const cached = readModelTail(id);
+  if (cached) return Promise.resolve(cached);
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session) || storeMode !== 'sqlite' || !storeClient?.isAvailable()) {
+    return Promise.resolve(null);
+  }
+  const running = tailLoads.get(id);
+  if (running) return running;
+  const load = (async () => {
+    try {
+      const stored = await storeClient!.readTail(id);
+      if (!stored) {
+        tailMetrics.sqliteTailLoadMisses += 1;
+        return null;
+      }
+      const current = getSnapshot().sessions.get(id);
+      if (!current || !isListableTail(current)) return null;
+      // Restored tails are only usable when their deterministic version
+      // matches the current file/metadata inputs. A newer registered version
+      // also makes any stored row stale; never pair old content with it.
+      const inputs = tailVersionInputsFor(current);
+      if (!inputs) return null;
+      const expectedMeta = versionIdentityFor(inputs).metaVersion;
+      if (stored.metaVersion !== expectedMeta) {
+        dropStaleTail(current);
+        markTailDirty(id);
+        dirtyTailMetaKeys.add(`${id}\u0000*`);
+        return null;
+      }
+      let registered = detailVersions().currentFor(id);
+      if (registered && registered.metaVersion !== expectedMeta) return null;
+      if (!registered) {
+        // A restarted clock or unregistered row gets a fresh current order
+        // for the same content before any frame can use it.
+        registered = detailVersions().registerCurrent(id, inputs);
+      }
+      const contentOrder = registered.contentOrder;
+      const metaVersion = registered.metaVersion;
+      if (current.tail && current.tail !== stored.tail) {
+        tailMemoryBytes -= current.tail.staticBytes;
+      }
+      current.tail = stored.tail;
+      current.tailMetaVersion = metaVersion;
+      current.tailContentOrder = contentOrder;
+      current.tailUsedAt = Date.now();
+      tailMetrics.sqliteTailLoads += 1;
+      tailMemoryBytes += stored.tail.staticBytes;
+      if (tailMemoryBytes < 0) tailMemoryBytes = 0;
+      enforceTailMemoryBudget(id);
+      if (!orderEquals(contentOrder, stored.contentOrder) || metaVersion !== stored.metaVersion) {
+        markTailDirty(id);
+      }
+      return readModelTail(id);
+    } catch {
+      return null;
+    }
+  })();
+  tailLoads.set(id, load);
+  void load.finally(() => {
+    if (tailLoads.get(id) === load) tailLoads.delete(id);
+  });
+  return load;
+}
+
+/** Cached complete metadata for a content version; memory only (SQLite fallback is async). */
+export function readModelTailMeta(id: string, metaVersion: string): TailMetaData | null {
+  const key = `${id}\u0000${metaVersion}`;
+  const hit = tailMetaMemory.get(key);
+  if (!hit) return null;
+  hit.usedAt = Date.now();
+  // Refresh LRU order.
+  tailMetaMemory.delete(key);
+  tailMetaMemory.set(key, hit);
+  return hit.meta as TailMetaData;
+}
+
+export async function loadModelTailMeta(id: string, metaVersion: string): Promise<TailMetaData | null> {
+  const memory = readModelTailMeta(id, metaVersion);
+  if (memory) return memory;
+  if (storeMode !== 'sqlite' || !storeClient?.isAvailable()) return null;
+  try {
+    const stored = await storeClient.readTailMeta(id, metaVersion);
+    if (!stored) return null;
+    storeModelTailMeta(id, metaVersion, stored, false);
+    return stored;
+  } catch {
+    return null;
+  }
+}
+
+/** Cache complete metadata (≤1 MiB) and mark it for durable storage. */
+export function storeModelTailMeta(id: string, metaVersion: string, meta: TailMetaData, persist = true): boolean {
+  const key = `${id}\u0000${metaVersion}`;
+  const bytes = Buffer.byteLength(JSON.stringify(meta));
+  if (bytes > 1024 * 1024) return false;
+  const previous = tailMetaSizes.get(key);
+  if (previous !== undefined) {
+    tailMetaBytes -= previous;
+    tailMetaSizes.delete(key);
+  }
+  tailMetaMemory.set(key, { metaVersion, meta, usedAt: Date.now() });
+  tailMetaSizes.set(key, bytes);
+  tailMetaBytes += bytes;
+  enforceTailMetaMemoryBudget();
+  if (persist) {
+    dirtyTailMetaKeys.add(key);
+  }
+  return true;
+}
+
+function enforceTailMetaMemoryBudget(keepKey?: string): void {
+  if (tailMetaBytes <= TAIL_META_MEMORY_CACHE_MAX_BYTES) return;
+  const candidates = [...tailMetaMemory.entries()]
+    .filter(([key]) => key !== keepKey)
+    .sort((a, b) => a[1].usedAt - b[1].usedAt);
+  for (const [key] of candidates) {
+    if (tailMetaBytes <= TAIL_META_MEMORY_CACHE_MAX_BYTES) break;
+    tailMetaMemory.delete(key);
+    tailMetaBytes -= tailMetaSizes.get(key) ?? 0;
+    tailMetaSizes.delete(key);
+    tailMetrics.tailMetaMemoryEvictions += 1;
+  }
+  if (tailMetaBytes < 0) tailMetaBytes = 0;
+}
+
+/** Remove a session's projection and metadata now; persistence follows as deletes. */
+export function clearModelTail(id: string): void {
+  const session = getSnapshot().sessions.get(id);
+  if (session) {
+    if (session.tail) {
+      tailMemoryBytes -= session.tail.staticBytes;
+      if (tailMemoryBytes < 0) tailMemoryBytes = 0;
+    }
+    delete session.tail;
+    delete session.tailMetaVersion;
+    delete session.tailContentOrder;
+    delete session.tailUsedAt;
+  }
+  const prefix = `${id}\u0000`;
+  for (const key of [...tailMetaMemory.keys()]) {
+    if (!key.startsWith(prefix)) continue;
+    tailMetaMemory.delete(key);
+    tailMetaBytes -= tailMetaSizes.get(key) ?? 0;
+    tailMetaSizes.delete(key);
+  }
+  if (tailMetaBytes < 0) tailMetaBytes = 0;
+  detailVersions().forget(id);
+  markTailDirty(id);
+  dirtyTailMetaKeys.add(`${id}\u0000*`);
+  schedulePersist();
+}
+
+/** Version inputs for a tail projection, or null when the file is gone. */
+function tailVersionInputsFor(
+  session: ReadModelSession,
+  parserVersion = parserVersionFor(session.backend),
+): VersionInputs | null {
+  const fileIdentity = transcriptFileVersion(session.file);
+  if (fileIdentity === 'missing') return null;
+  return {
+    fileIdentity,
+    parserVersion,
+    tailParserVersion: TAIL_PARSER_VERSION,
+    projectionSchemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
+    ...metaVersionInputsFor(session),
+  };
+}
+
+function expectedMetaVersionFor(
+  session: ReadModelSession,
+  parserVersion = parserVersionFor(session.backend),
+): string | null {
+  const inputs = tailVersionInputsFor(session, parserVersion);
+  return inputs ? versionIdentityFor(inputs).metaVersion : null;
+}
+
+/** Whether the in-memory tail matches the registry's current version. */
+function hasCurrentTail(session: ReadModelSession): boolean {
+  if (!session.tail || !session.tailMetaVersion || !session.tailContentOrder) return false;
+  const registered = detailVersions().currentFor(session.id);
+  if (
+    registered === null ||
+    registered.metaVersion !== session.tailMetaVersion ||
+    !orderEquals(registered.contentOrder, session.tailContentOrder)
+  ) {
+    return false;
+  }
+  // The registry can lag behind the file (watcher not yet reparsed) and a
+  // restored row can predate a restart append. Only a projection whose
+  // deterministic version still matches the current file/metadata is current.
+  const expectedMeta = expectedMetaVersionFor(session);
+  return expectedMeta !== null && session.tailMetaVersion === expectedMeta;
+}
+
+function dropStaleTail(session: ReadModelSession): void {
+  if (!session.tail && !session.tailMetaVersion && !session.tailContentOrder) return;
+  tailMetrics.staleTailDrops += 1;
+  if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
+  if (tailMemoryBytes < 0) tailMemoryBytes = 0;
+  delete session.tail;
+  delete session.tailMetaVersion;
+  delete session.tailContentOrder;
+  delete session.tailUsedAt;
+  clearTailMetaMemoryForSession(session.id);
+  markTailDirty(session.id);
+  dirtyTailMetaKeys.add(`${session.id}\u0000*`);
+}
+
+/** Metadata inputs that may change without touching the parent file. */
+function metaVersionInputsFor(session: ReadModelSession): {
+  subagentsDigest?: string;
+  turnDurationsDigest?: string;
+  extraMetaDigest?: string;
+} {
+  const subagentsDigest = subagentDirectoryVersion(session.file, session.id);
+  try {
+    const durations = readTurnDurations(session.id);
+    const digest = turnDurationsDigest(durations);
+    return {
+      ...(subagentsDigest ? { subagentsDigest } : {}),
+      ...(digest ? { turnDurationsDigest: digest } : {}),
+    };
+  } catch {
+    return subagentsDigest ? { subagentsDigest } : {};
+  }
+}
+
+/** Hash the transcript's current file identity for version-aware callers. */
+export function modelTailVersion(
+  id: string,
+): { metaVersion: string; contentOrder: ContentOrder; epoch: string } | null {
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !hasCurrentTail(session)) return null;
+  return {
+    metaVersion: session.tailMetaVersion!,
+    contentOrder: session.tailContentOrder!,
+    epoch: session.tailContentOrder!.epoch,
+  };
+}
+
 export async function shutdownReadModel(): Promise<void> {
   if (dirtyTimer) clearTimeout(dirtyTimer);
   if (broadcastTimer) clearTimeout(broadcastTimer);
@@ -1812,6 +2818,12 @@ export function __resetReadModelForTests(): void {
   dirty.clear();
   ignored.clear();
   pendingText.clear();
+  pendingTail.clear();
+  tailAttempted.clear();
+  tailReads.clear();
+  for (const key of Object.keys(tailMetrics) as Array<keyof typeof tailMetrics>) {
+    tailMetrics[key] = 0;
+  }
   changedIds.clear();
   abandoned.clear();
   for (const retry of retries.values()) {

@@ -3,6 +3,13 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { STATE_DIR } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
+import type { ContentOrder } from '@hermit/protocol';
+import {
+  TAIL_METADATA_MAX_BYTES,
+  TAIL_PROJECTION_MAX_BYTES,
+  type ProjectedTail,
+} from '../transcript/tail-projection.js';
+import { TAIL_PROJECTION_SCHEMA_VERSION } from '../transcript/detail-version.js';
 import type { ReadModelSession } from './model.js';
 import {
   READ_MODEL_FILE,
@@ -31,7 +38,9 @@ import {
  * the original (`*.bak-<stamp>`) and rebuilt.
  */
 
-export const STORE_SCHEMA_VERSION = 2;
+export const STORE_SCHEMA_VERSION = 4;
+export const STORE_TAIL_BUDGET_BYTES = 64 * 1024 * 1024;
+export const STORE_TAIL_META_BUDGET_BYTES = 16 * 1024 * 1024;
 export const READ_MODEL_DB_FILE = path.join(STATE_DIR, 'read-model.sqlite');
 export const READ_MODEL_LEGACY_FILE = READ_MODEL_FILE;
 
@@ -92,7 +101,89 @@ CREATE TABLE ignored (
 CREATE TABLE discovered_paths (
   path TEXT PRIMARY KEY
 ) STRICT, WITHOUT ROWID;
+
+-- Schema 3: bounded tail projections and full metadata are separate from the
+-- list summary so they can be budgeted and evicted independently.
+CREATE TABLE session_tails (
+  session_id TEXT PRIMARY KEY,
+  meta_version TEXT NOT NULL,
+  content_order_json TEXT NOT NULL,
+  tail_json TEXT NOT NULL,
+  tail_bytes INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE session_tail_meta (
+  session_id TEXT NOT NULL,
+  meta_version TEXT NOT NULL,
+  chunk INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, meta_version, chunk)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX idx_session_tails_updated ON session_tails(updated_at);
+CREATE INDEX idx_session_tail_meta_updated ON session_tail_meta(updated_at);
 `;
+
+/** Schema additions applied in place when opening a schema 2 store. */
+const TAIL_SCHEMA_DDL = `
+CREATE TABLE IF NOT EXISTS session_tails (
+  session_id TEXT PRIMARY KEY,
+  meta_version TEXT NOT NULL,
+  content_order_json TEXT NOT NULL,
+  tail_json TEXT NOT NULL,
+  tail_bytes INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS session_tail_meta (
+  session_id TEXT NOT NULL,
+  meta_version TEXT NOT NULL,
+  chunk INTEGER NOT NULL,
+  data TEXT NOT NULL,
+  bytes INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY (session_id, meta_version, chunk)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_session_tails_updated ON session_tails(updated_at);
+CREATE INDEX IF NOT EXISTS idx_session_tail_meta_updated ON session_tail_meta(updated_at);
+`;
+
+/** One versioned tail projection row. */
+export interface StoredTailRecord {
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  tail: ProjectedTail;
+  /** Persisted LRU stamp restored as `tailUsedAt` on boot. */
+  updatedAt: number;
+}
+
+export interface StoreTailWrite {
+  id: string;
+  /** `null` deletes the projection row. */
+  record: StoredTailRecord | null;
+}
+
+export interface TailMetaData {
+  turns?: unknown[];
+  branches?: unknown[];
+  tasks?: unknown[];
+}
+
+export interface StoreTailMetaWrite {
+  id: string;
+  metaVersion: string;
+  /** `null` deletes every stored metadata version for this session. */
+  meta: TailMetaData | null;
+}
+
+export interface StoreWriteBatchExtras {
+  tails?: StoreTailWrite[];
+  tailMetas?: StoreTailMetaWrite[];
+}
 
 export interface StoreSessionWrite {
   id: string;
@@ -106,7 +197,7 @@ export interface StoreIgnoredWrite {
   record: PersistedIgnored | null;
 }
 
-export interface StoreWriteBatch {
+export interface StoreWriteBatch extends StoreWriteBatchExtras {
   sessions: StoreSessionWrite[];
   ignored?: StoreIgnoredWrite[];
   /** Full replacement when present (a small set of project roots). */
@@ -121,6 +212,12 @@ export interface StoreWriteResult {
   sessionsDeleted: number;
   ignoredUpserted: number;
   ignoredDeleted: number;
+  tailsUpserted?: number;
+  tailsDeleted?: number;
+  tailMetasUpserted?: number;
+  tailMetasDeleted?: number;
+  evictedTailIds?: string[];
+  evictedTailMetaKeys?: string[];
   dbBytes: number;
   walBytes: number;
   shmBytes: number;
@@ -162,11 +259,20 @@ export interface StoreStats {
   checkpoints: number;
   checkpointTruncates: number;
   vacuumPagesFreed: number;
+  /** Persisted tail projections and complete metadata payload bytes. */
+  tailStoredRows: number;
+  tailStoredBytes: number;
+  tailMetaStoredRows: number;
+  tailMetaStoredBytes: number;
 }
 
 export interface StoreLoadBatch {
   sessions: ReadModelSession[];
   units: Array<[string, SearchUnit[]]>;
+  /** Versioned tail projections attached to sessions in this batch. */
+  tails?: Array<[string, StoredTailRecord]>;
+  /** Persisted tail rows that were corrupt, invalid or over budget; clear both tables on boot. */
+  staleTailIds?: string[];
   /** Sessions whose stored units were invalid and were dropped during load. */
   droppedUnitSessions?: string[];
 }
@@ -433,6 +539,49 @@ function decodeSessionRow(row: DecodedSessionRow): ReadModelSession | null {
   };
 }
 
+function decodeTailRecord(
+  metaVersion: string,
+  contentOrderJson: unknown,
+  tailJson: string,
+  updatedAt: number = Date.now(),
+): StoredTailRecord | null {
+  try {
+    const contentOrder = JSON.parse(String(contentOrderJson)) as ContentOrder;
+    const order = contentOrder as { epoch?: unknown; ms?: unknown; seq?: unknown };
+    if (
+      typeof order.epoch !== 'string' ||
+      typeof order.ms !== 'number' ||
+      typeof order.seq !== 'number' ||
+      !Number.isFinite(order.ms) ||
+      !Number.isFinite(order.seq)
+    ) {
+      return null;
+    }
+    const tail = JSON.parse(tailJson) as ProjectedTail;
+    if (!tail || typeof tail !== 'object' || !Array.isArray(tail.items)) return null;
+    if (!tail.summary || typeof tail.summary !== 'object') return null;
+    if (tail.schemaVersion !== TAIL_PROJECTION_SCHEMA_VERSION) return null;
+    if (typeof tail.staticBytes !== 'number' || !Number.isFinite(tail.staticBytes)) return null;
+    const actualBytes = Buffer.byteLength(tailJson);
+    if (tail.staticBytes !== actualBytes || actualBytes > TAIL_PROJECTION_MAX_BYTES) return null;
+    const metadata = {
+      ...(tail.turns ? { turns: tail.turns } : {}),
+      ...(tail.branches ? { branches: tail.branches } : {}),
+      ...(tail.tasks ? { tasks: tail.tasks } : {}),
+      ...(tail.metadataOmitted ? { metadataOmitted: tail.metadataOmitted } : {}),
+    };
+    if (Buffer.byteLength(JSON.stringify(metadata)) > TAIL_METADATA_MAX_BYTES) return null;
+    return {
+      metaVersion,
+      contentOrder,
+      tail,
+      updatedAt: typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? updatedAt : Date.now(),
+    };
+  } catch {
+    return null;
+  }
+}
+
 interface DecodedUnitRow {
   id?: string;
   item_id?: string;
@@ -473,6 +622,13 @@ export class ReadModelSqliteStore {
   private deleteIgnoredStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   private insertPathStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   private deletePathsStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private upsertTailStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private deleteTailStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private selectTailStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private deleteTailMetaStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private deleteTailMetaVersionStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private insertTailMetaStmt: ReturnType<DatabaseSync['prepare']> | null = null;
+  private selectTailMetaStmt: ReturnType<DatabaseSync['prepare']> | null = null;
   private writes = 0;
   private writeBytes = 0;
   private checkpoints = 0;
@@ -497,6 +653,61 @@ export class ReadModelSqliteStore {
         const ok = quickCheckOk(db);
         if (!ok) {
           throw new Error('quick_check failed');
+        }
+        if (version === 2) {
+          // Schema 2 -> 4 in place keeps summary/units/ignored/paths and the
+          // read-model version intact; no transcript is reparsed. The new tail
+          // tables start empty so no legacy tail rows survive.
+          const metaVersion = readMeta(db, 'read_model_version');
+          if (metaVersion !== String(READ_MODEL_VERSION)) {
+            throw new Error(`unsupported projection version ${String(metaVersion)}`);
+          }
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.exec(TAIL_SCHEMA_DDL);
+            db.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+            db.exec('COMMIT');
+          } catch (error) {
+            try {
+              db.exec('ROLLBACK');
+            } catch {
+              /* keep original error */
+            }
+            throw error;
+          }
+          configureConnection(db, false);
+          this.db = db;
+          this.openState = { status: 'existing', hasProjection: true, backupFiles: [] };
+          secureStoreFiles(this.dbPath);
+          return this.openState;
+        }
+        if (version === 3) {
+          // Schema 3 stored pre-redesign projections (full turn arrays and
+          // metadata in tail_json). Clear both tail tables in the same
+          // transaction so orphaned and hidden rows cannot survive, keeping
+          // sessions/units/ignored/paths intact.
+          const metaVersion = readMeta(db, 'read_model_version');
+          if (metaVersion !== String(READ_MODEL_VERSION)) {
+            throw new Error(`unsupported projection version ${String(metaVersion)}`);
+          }
+          db.exec('BEGIN IMMEDIATE');
+          try {
+            db.exec('DELETE FROM session_tails; DELETE FROM session_tail_meta;');
+            db.exec(`PRAGMA user_version = ${STORE_SCHEMA_VERSION}`);
+            db.exec('COMMIT');
+          } catch (error) {
+            try {
+              db.exec('ROLLBACK');
+            } catch {
+              /* keep original error */
+            }
+            throw error;
+          }
+          configureConnection(db, false);
+          this.db = db;
+          this.openState = { status: 'existing', hasProjection: true, backupFiles: [] };
+          secureStoreFiles(this.dbPath);
+          return this.openState;
         }
         if (version === STORE_SCHEMA_VERSION) {
           const metaVersion = readMeta(db, 'read_model_version');
@@ -629,6 +840,31 @@ export class ReadModelSqliteStore {
     this.deleteIgnoredStmt ??= db.prepare('DELETE FROM ignored WHERE id = ?');
     this.insertPathStmt ??= db.prepare('INSERT OR IGNORE INTO discovered_paths (path) VALUES (?)');
     this.deletePathsStmt ??= db.prepare('DELETE FROM discovered_paths');
+    this.upsertTailStmt ??= db.prepare(`
+      INSERT INTO session_tails (session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(session_id) DO UPDATE SET
+        meta_version = excluded.meta_version,
+        content_order_json = excluded.content_order_json,
+        tail_json = excluded.tail_json,
+        tail_bytes = excluded.tail_bytes,
+        updated_at = excluded.updated_at
+    `);
+    this.deleteTailStmt ??= db.prepare('DELETE FROM session_tails WHERE session_id = ?');
+    this.selectTailStmt ??= db.prepare(
+      'SELECT session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at FROM session_tails WHERE session_id = ?',
+    );
+    this.deleteTailMetaStmt ??= db.prepare('DELETE FROM session_tail_meta WHERE session_id = ?');
+    this.deleteTailMetaVersionStmt ??= db.prepare(
+      'DELETE FROM session_tail_meta WHERE session_id = ? AND meta_version = ?',
+    );
+    this.insertTailMetaStmt ??= db.prepare(`
+      INSERT INTO session_tail_meta (session_id, meta_version, chunk, data, bytes, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `);
+    this.selectTailMetaStmt ??= db.prepare(
+      'SELECT chunk, data FROM session_tail_meta WHERE session_id = ? AND meta_version = ? ORDER BY chunk',
+    );
   }
 
   private insertSessionRecord(record: ReadModelSession, summaryJson: string): number {
@@ -686,7 +922,12 @@ export class ReadModelSqliteStore {
     let sessionsDeleted = 0;
     let ignoredUpserted = 0;
     let ignoredDeleted = 0;
+    let tailsUpserted = 0;
+    let tailsDeleted = 0;
+    let tailMetasUpserted = 0;
+    let tailMetasDeleted = 0;
     const encoded: Array<{ record: ReadModelSession; summaryJson: string }> = [];
+    let evicted: { tailIds: string[]; metaKeys: string[] } = { tailIds: [], metaKeys: [] };
     // Encode and validate before opening the transaction so a malformed record
     // cannot leave a half-written batch even before rollback.
     for (const write of batch.sessions) {
@@ -706,6 +947,8 @@ export class ReadModelSqliteStore {
           this.deleteUnitsStmt!.run(write.id);
           const result = this.deleteSessionStmt!.run(write.id) as { changes?: number };
           if ((result.changes ?? 0) > 0) sessionsDeleted += 1;
+          this.deleteTailStmt!.run(write.id);
+          this.deleteTailMetaStmt!.run(write.id);
           bytes += bytesOf(write.id);
           continue;
         }
@@ -734,6 +977,61 @@ export class ReadModelSqliteStore {
           bytes += bytesOf(candidate);
         }
       }
+      for (const write of batch.tails ?? []) {
+        if (write.record === null) {
+          const result = this.deleteTailStmt!.run(write.id) as { changes?: number };
+          if ((result.changes ?? 0) > 0) tailsDeleted += 1;
+          bytes += bytesOf(write.id);
+          continue;
+        }
+        const record = write.record;
+        const tailJson = JSON.stringify(record.tail);
+        const tailBytes = Buffer.byteLength(tailJson);
+        this.upsertTailStmt!.run(
+          write.id,
+          record.metaVersion,
+          JSON.stringify(record.contentOrder),
+          tailJson,
+          tailBytes,
+          typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now(),
+        );
+        bytes += bytesOf(write.id) + tailBytes;
+        tailsUpserted += 1;
+      }
+      for (const write of batch.tailMetas ?? []) {
+        if (write.meta === null) {
+          const result = this.deleteTailMetaStmt!.run(write.id) as { changes?: number };
+          if ((result.changes ?? 0) > 0) tailMetasDeleted += 1;
+          bytes += bytesOf(write.id);
+          continue;
+        }
+        const metaJson = JSON.stringify(write.meta);
+        const metaBytes = Buffer.byteLength(metaJson);
+        this.deleteTailMetaVersionStmt!.run(write.id, write.metaVersion);
+        if (metaBytes <= 1024 * 1024) {
+          const chunkChars = 128 * 1024;
+          const now = Date.now();
+          let chunk = 0;
+          let offset = 0;
+          while (offset < metaJson.length) {
+            let end = Math.min(offset + chunkChars, metaJson.length);
+            // SQLite TEXT stores UTF-8: never split a surrogate pair across
+            // chunks, or each half becomes U+FFFD once persisted.
+            if (end < metaJson.length && end > offset + 1) {
+              const code = metaJson.charCodeAt(end - 1);
+              if (code >= 0xd800 && code <= 0xdbff) end -= 1;
+            }
+            const data = metaJson.slice(offset, end);
+            this.insertTailMetaStmt!.run(write.id, write.metaVersion, chunk, data, Buffer.byteLength(data), now);
+            chunk += 1;
+            offset = end;
+          }
+          bytes += metaBytes + bytesOf(write.id);
+          tailMetasUpserted += 1;
+        } else {
+          tailMetasDeleted += 1;
+        }
+      }
       if (batch.builtAt !== undefined) {
         writeMeta(db, 'built_at', batch.builtAt ?? '');
         bytes += bytesOf(batch.builtAt ?? '');
@@ -741,6 +1039,7 @@ export class ReadModelSqliteStore {
       writeMeta(db, 'read_model_version', String(READ_MODEL_VERSION));
       writeMeta(db, 'updated_at', String(Date.now()));
       bytes += 24;
+      evicted = this.enforceTailBudgets(db);
       db.exec('COMMIT');
     } catch (error) {
       try {
@@ -768,10 +1067,103 @@ export class ReadModelSqliteStore {
       sessionsDeleted,
       ignoredUpserted,
       ignoredDeleted,
+      tailsUpserted,
+      tailsDeleted,
+      tailMetasUpserted,
+      tailMetasDeleted,
+      ...(evicted.tailIds.length > 0 ? { evictedTailIds: evicted.tailIds } : {}),
+      ...(evicted.metaKeys.length > 0 ? { evictedTailMetaKeys: evicted.metaKeys } : {}),
       dbBytes: fileBytes(this.dbPath),
       walBytes: fileBytes(`${this.dbPath}-wal`),
       shmBytes: fileBytes(`${this.dbPath}-shm`),
     };
+  }
+
+  /**
+   * Enforce the two independent SQLite budgets. Only the oldest rows on disk
+   * are dropped (callers evict the matching memory entries from the returned
+   * ids); a projection never disappears from disk just because memory is full.
+   */
+  private enforceTailBudgets(db: DatabaseSync): { tailIds: string[]; metaKeys: string[] } {
+    const tailIds: string[] = [];
+    const metaKeys: string[] = [];
+    const tailBudget = STORE_TAIL_BUDGET_BYTES;
+    let tailBytes = Number(
+      (db.prepare('SELECT COALESCE(SUM(tail_bytes), 0) AS total FROM session_tails').get() as { total?: number })
+        ?.total ?? 0,
+    );
+    if (tailBytes > tailBudget) {
+      const rows = db
+        .prepare('SELECT session_id, tail_bytes FROM session_tails ORDER BY updated_at ASC, session_id ASC')
+        .all() as Array<{ session_id?: string; tail_bytes?: number }>;
+      const del = db.prepare('DELETE FROM session_tails WHERE session_id = ?');
+      for (const row of rows) {
+        if (tailBytes <= tailBudget || typeof row.session_id !== 'string') break;
+        del.run(row.session_id);
+        tailBytes -= Number(row.tail_bytes ?? 0);
+        tailIds.push(row.session_id);
+      }
+    }
+    const metaBudget = STORE_TAIL_META_BUDGET_BYTES;
+    let metaBytes = Number(
+      (db.prepare('SELECT COALESCE(SUM(bytes), 0) AS total FROM session_tail_meta').get() as { total?: number })
+        ?.total ?? 0,
+    );
+    if (metaBytes > metaBudget) {
+      const groups = db
+        .prepare(
+          `SELECT session_id, meta_version, SUM(bytes) AS bytes, MAX(updated_at) AS updated_at
+           FROM session_tail_meta GROUP BY session_id, meta_version ORDER BY updated_at ASC`,
+        )
+        .all() as Array<{ session_id?: string; meta_version?: string; bytes?: number }>;
+      const del = db.prepare('DELETE FROM session_tail_meta WHERE session_id = ? AND meta_version = ?');
+      for (const group of groups) {
+        if (metaBytes <= metaBudget || typeof group.session_id !== 'string' || typeof group.meta_version !== 'string') {
+          break;
+        }
+        del.run(group.session_id, group.meta_version);
+        metaBytes -= Number(group.bytes ?? 0);
+        metaKeys.push(`${group.session_id}\u0000${group.meta_version}`);
+      }
+    }
+    return { tailIds, metaKeys };
+  }
+
+  /** Read one complete metadata version's reassembled JSON. */
+  readTailMeta(sessionId: string, metaVersion: string): TailMetaData | null {
+    this.requireDb();
+    this.prepareStatements();
+    const rows = this.selectTailMetaStmt!.all(sessionId, metaVersion) as Array<{ chunk?: number; data?: string }>;
+    if (rows.length === 0) return null;
+    try {
+      return JSON.parse(rows.map((row) => row.data ?? '').join('')) as TailMetaData;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Read one stored tail projection row. */
+  readTailRecord(sessionId: string): StoredTailRecord | null {
+    this.requireDb();
+    this.prepareStatements();
+    const row = this.selectTailStmt!.get(sessionId) as
+      | {
+          session_id?: string;
+          meta_version?: string;
+          content_order_json?: string;
+          tail_json?: string;
+          tail_bytes?: number;
+          updated_at?: number;
+        }
+      | undefined;
+    if (!row || typeof row.tail_json !== 'string' || typeof row.meta_version !== 'string') return null;
+    if (typeof row.tail_bytes === 'number' && row.tail_bytes !== Buffer.byteLength(row.tail_json)) return null;
+    return decodeTailRecord(
+      row.meta_version,
+      row.content_order_json,
+      row.tail_json,
+      typeof row.updated_at === 'number' ? row.updated_at : Date.now(),
+    );
   }
 
   checkpoint(mode: 'PASSIVE' | 'FULL' | 'RESTART' | 'TRUNCATE' = 'TRUNCATE'): StoreCheckpointResult {
@@ -843,6 +1235,14 @@ export class ReadModelSqliteStore {
 
   stats(): StoreStats {
     const db = this.requireDb();
+    const tailRow = db
+      .prepare('SELECT COUNT(*) AS rows, COALESCE(SUM(tail_bytes), 0) AS bytes FROM session_tails')
+      .get() as { rows?: number; bytes?: number } | undefined;
+    const metaRow = db
+      .prepare(
+        'SELECT COUNT(DISTINCT session_id || char(0) || meta_version) AS rows, COALESCE(SUM(bytes), 0) AS bytes FROM session_tail_meta',
+      )
+      .get() as { rows?: number; bytes?: number } | undefined;
     return {
       dbBytes: fileBytes(this.dbPath),
       walBytes: fileBytes(`${this.dbPath}-wal`),
@@ -861,6 +1261,10 @@ export class ReadModelSqliteStore {
       checkpoints: this.checkpoints,
       checkpointTruncates: this.checkpointTruncates,
       vacuumPagesFreed: this.vacuumPagesFreed,
+      tailStoredRows: tailRow?.rows ?? 0,
+      tailStoredBytes: tailRow?.bytes ?? 0,
+      tailMetaStoredRows: metaRow?.rows ?? 0,
+      tailMetaStoredBytes: metaRow?.bytes ?? 0,
     };
   }
 
@@ -924,8 +1328,54 @@ export class ReadModelSqliteStore {
         }
       }
     }
+    const tailsOut: Array<[string, StoredTailRecord]> = [];
+    const staleTailIds: string[] = [];
+    if (valid.length > 0) {
+      const ids = valid.map((record) => record.id);
+      const placeholders = ids.map(() => '?').join(',');
+      const tailRows = db
+        .prepare(
+          `SELECT session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at FROM session_tails WHERE session_id IN (${placeholders})`,
+        )
+        .all(...ids) as Array<{
+        session_id?: string;
+        meta_version?: string;
+        content_order_json?: string;
+        tail_json?: string;
+        tail_bytes?: number;
+        updated_at?: number;
+      }>;
+      for (const row of tailRows) {
+        if (
+          typeof row.session_id !== 'string' ||
+          typeof row.meta_version !== 'string' ||
+          typeof row.tail_json !== 'string'
+        ) {
+          if (typeof row.session_id === 'string') staleTailIds.push(row.session_id);
+          continue;
+        }
+        if (typeof row.tail_bytes !== 'number' || row.tail_bytes !== Buffer.byteLength(row.tail_json)) {
+          staleTailIds.push(row.session_id);
+          continue;
+        }
+        const record = decodeTailRecord(
+          row.meta_version,
+          row.content_order_json,
+          row.tail_json,
+          typeof row.updated_at === 'number' ? row.updated_at : Date.now(),
+        );
+        if (record) tailsOut.push([row.session_id, record]);
+        else staleTailIds.push(row.session_id);
+      }
+    }
     return {
-      batch: { sessions: valid, units: unitsOut, ...(droppedUnitSessions.length > 0 ? { droppedUnitSessions } : {}) },
+      batch: {
+        sessions: valid,
+        units: unitsOut,
+        ...(tailsOut.length > 0 ? { tails: tailsOut } : {}),
+        ...(staleTailIds.length > 0 ? { staleTailIds } : {}),
+        ...(droppedUnitSessions.length > 0 ? { droppedUnitSessions } : {}),
+      },
       droppedSessions,
       droppedUnits,
     };

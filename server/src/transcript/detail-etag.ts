@@ -33,13 +33,18 @@ export interface DetailEtagSnapshot {
   subagentsVersion: string;
 }
 
-function fileVersion(file: string): string {
+export function transcriptFileVersion(file: string): string {
   try {
     const stat = statSync(file, { bigint: true });
     return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
   } catch {
     return 'missing';
   }
+}
+
+export function subagentDirectoryVersion(file: string | null | undefined, sessionId: string): string {
+  if (!file) return '';
+  return directoryVersion(path.join(path.dirname(file), sessionId, 'subagents'));
 }
 
 function directoryVersion(dir: string): string {
@@ -67,11 +72,8 @@ function directoryVersion(dir: string): string {
 export function captureDetailEtagSnapshot(input: DetailEtagInput): DetailEtagSnapshot {
   const file = input.file;
   return {
-    fileVersion: file ? fileVersion(file) : '',
-    subagentsVersion:
-      input.includeSubagents === true && file
-        ? directoryVersion(path.join(path.dirname(file), input.sessionId, 'subagents'))
-        : '',
+    fileVersion: file ? transcriptFileVersion(file) : '',
+    subagentsVersion: input.includeSubagents === true ? subagentDirectoryVersion(file, input.sessionId) : '',
   };
 }
 

@@ -8,6 +8,12 @@ import {
   readPackedTranscriptWindow,
 } from '../../transcript/read.js';
 import { transcriptFormat, type TranscriptFormat } from '../../transcript/format.js';
+import {
+  boundedFileIdentity,
+  readBoundedTailText,
+  TAIL_READ_MAX_BYTES,
+  type BoundedTailText,
+} from '../../transcript/bounded-read.js';
 
 /**
  * Disk access shared by the Codex rollout reader.
@@ -124,6 +130,72 @@ export function readRolloutRows(file: string): RolloutRead {
  */
 export async function readRolloutRowsAsync(file: string): Promise<RolloutRead> {
   return readRolloutRowsAsyncRecursive(file, new Set());
+}
+
+/** Parse rollout JSONL text exactly as the reader does. */
+export function parseRolloutRowsText(raw: string): RolloutRow[] {
+  return parseRows(raw);
+}
+
+/**
+ * Read the newest ≤ `maxBytes` of one rollout for a bounded tail parse.
+ * Plain files seek to a line boundary; packed archives stream head+tail
+ * within the same cap before the leading partial line is dropped.
+ */
+export async function readRolloutTailText(
+  file: string,
+  maxBytes = TAIL_READ_MAX_BYTES,
+): Promise<
+  { ok: true; read: BoundedTailText } | { ok: false; reason: 'missing' | 'changed' | 'unreadable' | 'line-boundary' }
+> {
+  const format = transcriptFormat(file);
+  if (format === 'plain') {
+    const outcome = readBoundedTailText(file, maxBytes);
+    if (outcome.ok) return outcome;
+    return {
+      ok: false,
+      reason:
+        outcome.reason === 'line-boundary'
+          ? 'line-boundary'
+          : outcome.reason === 'missing'
+            ? 'missing'
+            : outcome.reason === 'changed'
+              ? 'changed'
+              : 'unreadable',
+    };
+  }
+  const before = boundedFileIdentity(file);
+  if (before === 'missing') return { ok: false, reason: 'missing' };
+  let packed: { text: string; truncated: boolean };
+  try {
+    packed = await readPackedTranscriptWindow(file, format, {
+      maxBytes,
+      headBytes: 0,
+      tailBytes: maxBytes,
+    });
+  } catch {
+    return { ok: false, reason: 'unreadable' };
+  }
+  const after = boundedFileIdentity(file);
+  if (after !== before) return { ok: false, reason: 'changed' };
+  let text = packed.text;
+  let startOffset = 0;
+  if (packed.truncated) {
+    const newline = text.indexOf('\n');
+    if (newline < 0 || newline + 1 >= text.length) return { ok: false, reason: 'line-boundary' };
+    startOffset = newline + 1;
+    text = text.slice(newline + 1);
+  }
+  return {
+    ok: true,
+    read: {
+      text,
+      startOffset,
+      truncated: packed.truncated,
+      fileIdentity: before,
+      bytesRead: Buffer.byteLength(text, 'utf8'),
+    },
+  };
 }
 
 async function readRolloutRowsAsyncRecursive(file: string, visited: Set<string>): Promise<RolloutRead> {

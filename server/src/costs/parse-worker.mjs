@@ -4,7 +4,7 @@ import { register } from 'tsx/esm/api';
 register();
 
 const { sourceById } = await import('./sources/index.ts');
-const { parseIndexForBackend } = await import('../agent/index-parse.ts');
+const { parseIndexForBackend, parseBoundedTailForBackend } = await import('../agent/index-parse.ts');
 
 function mb(bytes) {
   return Math.round((bytes / (1024 * 1024)) * 10) / 10;
@@ -28,7 +28,16 @@ parentPort.on('message', async (message) => {
     if (message.kind === 'index') {
       // Each parser never touches another session's caches, so one file's
       // parsed objects are released when this handler returns.
-      data = await parseIndexForBackend(message.profile, message.file, message.sessionId, message.collectText === true);
+      data =
+        message.boundedTail === true
+          ? await parseBoundedTailForBackend(message.profile, message.file, message.sessionId)
+          : await parseIndexForBackend(
+              message.profile,
+              message.file,
+              message.sessionId,
+              message.collectText === true,
+              message.wantTail === true,
+            );
     } else {
       const source = sourceById(message.source);
       data = source ? await source.parseFile(message.file, message.options) : null;

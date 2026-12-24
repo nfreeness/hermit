@@ -8,6 +8,8 @@ import type {
   StoreVacuumResult,
   StoreWriteBatch,
   StoreWriteResult,
+  StoredTailRecord,
+  TailMetaData,
 } from './store.js';
 
 /**
@@ -45,6 +47,8 @@ export interface StoreLoadSummary extends Omit<StoreLoadResult, 'source'> {
 }
 
 export type StoreLoadOutcome = { canceled: true } | { canceled: false; result: StoreLoadSummary };
+
+export type { StoredTailRecord, TailMetaData } from './store.js';
 
 /**
  * Rebuild a worker error while keeping SQLite's structured failure fields:
@@ -252,6 +256,14 @@ export class ReadModelStoreClient {
     const stats = await this.request<StoreStats>({ type: 'stats' });
     this.latestStats = stats;
     return stats;
+  }
+
+  async readTail(sessionId: string): Promise<StoredTailRecord | null> {
+    return this.request<StoredTailRecord | null>({ type: 'read-tail', sessionId });
+  }
+
+  async readTailMeta(sessionId: string, metaVersion: string): Promise<TailMetaData | null> {
+    return this.request<TailMetaData | null>({ type: 'read-tail-meta', sessionId, metaVersion });
   }
 
   async close(): Promise<void> {

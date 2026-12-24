@@ -94,6 +94,27 @@ export function buildDetailResponse(
   );
 }
 
+/** Apply the dynamic pending-tool overlay and static internal-raw stripping. */
+export function transformDetailItem(raw: Item, external: boolean, lastTurnId: string | null): Item {
+  let item = raw;
+  if (external && lastTurnId && item.kind === 'assistant' && item.turnId === lastTurnId) {
+    const pending = item.blocks.some((block) => block.kind === 'tool' && !('result' in block));
+    if (pending) {
+      item = {
+        ...item,
+        blocks: item.blocks.map((block) =>
+          block.kind === 'tool' && !('result' in block) ? ({ ...block, running: true } as typeof block) : block,
+        ),
+      };
+    }
+  }
+  if (item.kind === 'internal' && item.raw !== undefined) {
+    const { raw: _raw, ...rest } = item;
+    item = rest as Item;
+  }
+  return item;
+}
+
 /** Source-based detail pipeline used by both full arrays and compact indexes. */
 export function buildDetailResponseFromSource(
   base: Omit<ParsedDetailBase, 'items'>,
@@ -118,25 +139,7 @@ export function buildDetailResponseFromSource(
       }
     }
   }
-  const transform = (raw: Item): Item => {
-    let item = raw;
-    if (external && lastTurnId && item.kind === 'assistant' && item.turnId === lastTurnId) {
-      const pending = item.blocks.some((block) => block.kind === 'tool' && !('result' in block));
-      if (pending) {
-        item = {
-          ...item,
-          blocks: item.blocks.map((block) =>
-            block.kind === 'tool' && !('result' in block) ? ({ ...block, running: true } as typeof block) : block,
-          ),
-        };
-      }
-    }
-    if (item.kind === 'internal' && item.raw !== undefined) {
-      const { raw: _raw, ...rest } = item;
-      item = rest as Item;
-    }
-    return item;
-  };
+  const transform = (raw: Item): Item => transformDetailItem(raw, external, lastTurnId);
   const transformedSlice = (start: number, end: number): Item[] => source.rawSlice(start, end).map(transform);
   const mayTransform = (index: number): boolean => {
     const kind = source.kindAt(index);
