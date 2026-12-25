@@ -348,6 +348,15 @@ import { clearComposerTyping, isComposerTypingRecently, markComposerTyping } fro
 import { frozenTurnForRun, liveTurnStartedAt } from './utils/turns';
 import { isOpenQuestion } from './utils/questions';
 import { logClientEvent, setClientSessionId } from './diagnostics/clientLog';
+import {
+  INITIAL_OLDER_PREFETCH,
+  OLDER_SHORT_PAGE_SLACK_PX,
+  olderPrefetchOrderKey,
+  reduceOlderPrefetch,
+  shouldPrefetchOlder,
+  type OlderPrefetchEvent,
+  type OlderPrefetchState,
+} from './state/olderPrefetch';
 import { useSocket } from './ws';
 import {
   ArrowDownIcon,
@@ -2133,10 +2142,34 @@ export default function App() {
   const windowEpochRef = useRef(windowEpoch);
   windowEpochRef.current = windowEpoch;
   const olderAnchorEpochRef = useRef(-1);
-  /** The last automatic fill attempt; keyed so a failed one is not retried in a loop. */
-  const autoOlderKeyRef = useRef<string | null>(null);
-  /** The last upward-buffer fill attempt, keyed like the short-window one. */
-  const olderFillKeyRef = useRef<string | null>(null);
+  /** Episode state for silent older-history prefetch; see `state/olderPrefetch.ts`. */
+  const [olderPrefetch, setOlderPrefetch] = useState<OlderPrefetchState>(INITIAL_OLDER_PREFETCH);
+  const olderPrefetchRef = useRef(olderPrefetch);
+  /** Invalidates an in-flight `loadOlder` result across resets and session switches. */
+  const olderRequestSeqRef = useRef(0);
+  const dispatchOlderPrefetch = useCallback((event: OlderPrefetchEvent) => {
+    const next = reduceOlderPrefetch(olderPrefetchRef.current, event);
+    if (next === olderPrefetchRef.current) return;
+    olderPrefetchRef.current = next;
+    setOlderPrefetch(next);
+  }, []);
+  const olderOrderKeyNow = useCallback(
+    () =>
+      olderPrefetchOrderKey(
+        activeSessionRef.current,
+        sessionDetailRef.current?.before ?? null,
+        transcriptStructureRef.current?.rows.length ?? 0,
+      ),
+    [],
+  );
+  const resetOlderPrefetch = useCallback(() => {
+    olderRequestSeqRef.current += 1;
+    dispatchOlderPrefetch({
+      type: 'reset',
+      sessionId: activeSessionRef.current,
+      orderKey: olderOrderKeyNow(),
+    });
+  }, [dispatchOlderPrefetch, olderOrderKeyNow]);
   // The transcript on screen belongs to this session. `activeSessionRef` moves
   // before the previous transcript is replaced, so writes need both.
   const detailIdRef = useRef<string | null>(null);
@@ -2645,23 +2678,6 @@ export default function App() {
       window.removeEventListener('blur', endDrag);
     };
   }, [pinToBottom]);
-
-  /**
-   * Ask for the page above the loaded window. The page is fetched here and
-   * prepended as soon as no finger or scrollbar drag owns the scroller; the
-   * anchor correction keeps the reading position across the insert.
-   */
-  const requestOlder = useCallback(
-    (source: OlderPageSource = 'reader') => {
-      const element = scrollRef.current;
-      if (!element) return;
-      const view = sessionDetailRef.current;
-      if (!view || view.summary.id !== activeSessionRef.current || !view.hasMoreBefore) return;
-      if (loadingOlder || pendingOlder) return;
-      void loadOlder(source);
-    },
-    [sessionDetail, loadOlder, loadingOlder, pendingOlder],
-  );
 
   activeSessionRef.current = activeSessionId;
   activeProjectRef.current = activeProjectPath;
@@ -4076,6 +4092,134 @@ export default function App() {
     );
   }, [mergedRows, backends, capabilitiesBackend]);
 
+  const evaluateOlderRef = useRef<() => void>(() => {});
+
+  /** Start one page request if the episode and transcript allow it. */
+  const beginOlderFetch = useCallback(
+    (sessionId: string, source: OlderPageSource): boolean => {
+      const view = sessionDetailRef.current;
+      if (!view || view.summary.id !== sessionId || !view.hasMoreBefore) return false;
+      const before = olderPrefetchRef.current;
+      if (before.sessionId !== sessionId || before.requesting) return false;
+      dispatchOlderPrefetch({ type: 'start', sessionId, orderKey: olderOrderKeyNow() });
+      if (!olderPrefetchRef.current.requesting) return false;
+      const seq = ++olderRequestSeqRef.current;
+      const settle = (result: { ok: boolean; added: number; empty: boolean; hasMoreBefore: boolean }) => {
+        if (seq !== olderRequestSeqRef.current) return;
+        dispatchOlderPrefetch({
+          type: 'result',
+          sessionId,
+          ok: result.ok,
+          added: result.added,
+          empty: result.empty,
+          hasMoreBefore: result.hasMoreBefore,
+        });
+      };
+      void loadOlder(source).then(settle, () => settle({ ok: false, added: 0, empty: false, hasMoreBefore: true }));
+      return true;
+    },
+    [dispatchOlderPrefetch, loadOlder, olderOrderKeyNow],
+  );
+
+  /**
+   * The one automatic evaluator. Short windows pinned to the newest row fill
+   * until content is scrollable or the tail runs out; longer windows fetch one
+   * page ahead once the reader comes within a screen and a half of the loaded
+   * top. An episode only starts on confirmed content, and programmatic scrolls
+   * never clear a stopped episode.
+   */
+  const evaluateOlder = useCallback(() => {
+    const id = activeSessionId;
+    if (!id || !transcriptVisible) return;
+    const element = scrollRef.current;
+    const view = sessionDetailRef.current;
+    if (!element || !view || view.summary.id !== id) return;
+    if (loading || loadingDetail || loadingOlder || pendingOlder) return;
+    if (restoreRef.current || pendingBottomRef.current) return;
+    if (openState.sessionId !== id || openState.phase !== 'paintable' || openState.unconfirmed === true) return;
+    const stick = stickRef.current;
+    const short = element.scrollHeight <= element.clientHeight + OLDER_SHORT_PAGE_SLACK_PX;
+    const metrics = viewportMetrics(element);
+    const nearEdge = metrics.floor > 240 && nearOlderEdge(metrics);
+    if (
+      !shouldPrefetchOlder({
+        state: olderPrefetchRef.current,
+        sessionId: id,
+        contentReady: true,
+        hasMoreBefore: view.hasMoreBefore === true,
+        rows: rows.length,
+        stick,
+        short,
+        nearEdge,
+      })
+    ) {
+      return;
+    }
+    beginOlderFetch(id, stick && short ? 'auto' : 'reader');
+  }, [
+    activeSessionId,
+    beginOlderFetch,
+    loading,
+    loadingDetail,
+    loadingOlder,
+    openState.phase,
+    openState.sessionId,
+    openState.unconfirmed,
+    pendingOlder,
+    rows.length,
+    transcriptVisible,
+  ]);
+  evaluateOlderRef.current = evaluateOlder;
+
+  /** An upward reader gesture may reopen a budget stop, never a failure. */
+  const noteOlderGesture = useCallback(
+    (sessionId: string | null = activeSessionRef.current) => {
+      if (!sessionId) return;
+      dispatchOlderPrefetch({ type: 'gesture', sessionId });
+    },
+    [dispatchOlderPrefetch],
+  );
+  const triggerOlderGesture = useCallback(() => {
+    noteOlderGesture();
+    evaluateOlderRef.current();
+  }, [noteOlderGesture]);
+
+  /** Manual entry: explicitly reopen the stopped episode once and fetch. */
+  const retryOlder = useCallback(() => {
+    const id = activeSessionRef.current;
+    if (!id) return;
+    dispatchOlderPrefetch({ type: 'manual', sessionId: id });
+    beginOlderFetch(id, 'reader');
+  }, [beginOlderFetch, dispatchOlderPrefetch]);
+
+  // A new window (reload, branch switch) and a session switch dispose of the
+  // previous episode before any layout callback can evaluate the new window.
+  useEffect(() => {
+    resetOlderPrefetch();
+  }, [activeSessionId, windowEpoch, resetOlderPrefetch]);
+  useEffect(() => {
+    dispatchOlderPrefetch({
+      type: 'sync',
+      sessionId: activeSessionId,
+      orderKey: olderPrefetchOrderKey(activeSessionId, detail?.before ?? null, rows.length),
+    });
+  }, [activeSessionId, detail?.before, dispatchOlderPrefetch, rows.length]);
+  // Content and layout commits are the automatic trigger; `pendingOlder`
+  // keeps a fetched page from starting the next one before it is consumed.
+  useEffect(() => {
+    evaluateOlder();
+  }, [evaluateOlder]);
+
+  const showOlderEntry =
+    activeSessionId !== null &&
+    detail?.summary.id === activeSessionId &&
+    detail.hasMoreBefore === true &&
+    openState.sessionId === activeSessionId &&
+    openState.phase === 'paintable' &&
+    openState.unconfirmed !== true &&
+    olderPrefetch.sessionId === activeSessionId &&
+    (olderPrefetch.stopReason === 'budget' || olderPrefetch.stopReason === 'failure');
+
   const questionTools = useMemo(() => viewRowQuestionTools(mergedRows), [mergedRows]);
 
   // The rows `items` still merges live must not be trimmed: the merge appends
@@ -4137,8 +4281,7 @@ export default function App() {
     // An anchor from a request that was in flight belongs to the old mount and
     // must not drag the re-opened transcript back to it.
     releaseOlderAnchor();
-    olderFillKeyRef.current = null;
-    autoOlderKeyRef.current = null;
+    resetOlderPrefetch();
     // A destination belongs to the transcript being replaced.
     cancelDestination();
     if (isMobile && !mobileChatOpen) return;
@@ -4167,7 +4310,15 @@ export default function App() {
     rememberedTopRef.current = 0;
     // Switching tabs unmounts the scroller without changing the session, so
     // the remembered row has to be read again when the transcript comes back.
-  }, [activeSessionId, isMobile, mobileChatOpen, transcriptVisible, releaseOlderAnchor, cancelDestination]);
+  }, [
+    activeSessionId,
+    isMobile,
+    mobileChatOpen,
+    transcriptVisible,
+    releaseOlderAnchor,
+    resetOlderPrefetch,
+    cancelDestination,
+  ]);
 
   const timeline = displayPreferences.timeline;
   // Internal events are transcript bookkeeping, not conversation. They are
@@ -4412,8 +4563,7 @@ export default function App() {
       discardOlder();
       // A fill dropped by the jump must be allowed to start again once the
       // destination is reached and the window still lacks a buffer.
-      autoOlderKeyRef.current = null;
-      olderFillKeyRef.current = null;
+      resetOlderPrefetch();
 
       const selector = `[data-item-id="${CSS.escape(itemId)}"]`;
       // A user divider inside a folded turn still renders (foldableGroup never
@@ -4558,6 +4708,7 @@ export default function App() {
       ownsDestination,
       releaseOlderAnchor,
       discardOlder,
+      resetOlderPrefetch,
       writeViewport,
     ],
   );
@@ -5500,13 +5651,6 @@ export default function App() {
     const awayGlobal = away && !(sessionId && isSessionWatchedNow(sessionId));
     return { title, prefs, hidden, awayGlobal };
   };
-
-  /**
-   * A wheel or touch gesture pulling earlier rows into view. A reader still
-   * following the tail is not reading history; the short-page fill owns that.
-   */
-  const shouldRequestOlderOnGesture = (element: HTMLElement) =>
-    !stickRef.current && nearOlderEdge(viewportMetrics(element)) && !pendingBottomRef.current && !restoreRef.current;
 
   /**
    * A `/goal` the runtime consumes itself. The declaration from `/api/backends`
@@ -6798,7 +6942,7 @@ export default function App() {
           frame = requestAnimationFrame(apply);
         } else if (restoreRef.current === saved) {
           restoreRef.current = null;
-          if (nearOlderEdge(viewportMetrics(element))) requestOlder();
+          if (nearOlderEdge(viewportMetrics(element))) evaluateOlderRef.current();
         }
         return;
       } else if (pass < 5) {
@@ -6829,7 +6973,7 @@ export default function App() {
         // The remembered row lives above the loaded page: fetch it rather
         // than leaving the reader at the top of a window that ends there.
         if (nearOlderEdge(viewportMetrics(element))) {
-          requestOlder();
+          evaluateOlderRef.current();
         } else {
           // Rows above the reader can finish measuring after the anchor was
           // reapplied for the last frame. Keep correcting their growth the
@@ -6848,7 +6992,6 @@ export default function App() {
     rowKeyByItemId,
     turnKeyByTurnId,
     detail?.summary.id,
-    requestOlder,
     mobileChatOpen,
     transcriptVisible,
     pinToBottom,
@@ -6937,90 +7080,6 @@ export default function App() {
     };
   }, [pendingOlder, discardOlder, commitOlder, releaseOlderAnchor]);
 
-  // A short page (or a tall window) leaves nothing to scroll, so the scroll
-  // handler above can never ask for the rows above it. Keep filling until the
-  // transcript is taller than the viewport, with no "load earlier" control.
-  useEffect(() => {
-    // A detail arrival can commit `items` one frame before the rows measure
-    // their real height. Reading the scroller in that gap looks like an empty
-    // page and asks for older rows, which then pulls the reader away from the
-    // bottom. Wait for layout to settle, then re-check every guard.
-    const timer = window.setTimeout(() => {
-      const element = scrollRef.current;
-      if (!element || !activeSessionId || rows.length === 0) return;
-      if (sessionDetailRef.current?.summary.id !== activeSessionId || !sessionDetailRef.current.hasMoreBefore) return;
-      // The transcript is not on screen yet; an empty measurement here says
-      // nothing about whether the loaded page is short.
-      if (loading) return;
-      if (loadingDetail) return;
-      if (loadingOlder || restoreRef.current || pendingBottomRef.current) return;
-      if (element.scrollHeight > element.clientHeight + 240) return;
-      // Keyed so a failed request is not retried in a tight loop; a new page or
-      // a refreshed cursor starts a new attempt.
-      const key = `${activeSessionId}:${sessionDetailRef.current.before ?? ''}:${rows.length}`;
-      if (autoOlderKeyRef.current === key) return;
-      autoOlderKeyRef.current = key;
-      requestOlder('auto');
-    }, 50);
-    return () => window.clearTimeout(timer);
-  }, [
-    activeSessionId,
-    rows.length,
-    detail?.summary.id,
-    detail?.hasMoreBefore,
-    detail?.before,
-    loading,
-    loadingDetail,
-    loadingOlder,
-    requestOlder,
-    mobileChatOpen,
-  ]);
-
-  /**
-   * Keep a screen and a half of loaded history above the viewport. A page is
-   * measured in transcript rows, not in rendered height: a folded turn can
-   * swallow hundreds of rows and add a single line, so one page per gesture
-   * leaves the reader waiting at the top over and over. Filling in the
-   * background makes the history arrive as one continuous load and stops as
-   * soon as the buffer is deep enough or the transcript reaches its start.
-   */
-  useEffect(() => {
-    if (!activeSessionId || !sessionDetailRef.current || sessionDetailRef.current.summary.id !== activeSessionId)
-      return;
-    if (!sessionDetailRef.current.hasMoreBefore || rows.length === 0) return;
-    if (loading || loadingDetail) return;
-    if (loadingOlder || pendingOlder) return;
-    if (restoreRef.current || pendingBottomRef.current) return;
-    if (touchActiveRef.current || scrollbarDragRef.current) return;
-    // A reader still following the tail has no history to fill ahead of them;
-    // the gesture that leaves the bottom asks for the first page.
-    if (stickRef.current) return;
-    const element = scrollRef.current;
-    if (!element) return;
-    const metrics = viewportMetrics(element);
-    // A window too short to scroll belongs to the short-page fill above; it
-    // follows the tail instead of keeping a reading position.
-    if (metrics.floor <= 240) return;
-    if (!nearOlderEdge(metrics)) return;
-    // Keyed so a failed request is not retried in a loop; a new page or cursor
-    // starts a new attempt, and a reader gesture asks directly.
-    const key = `${activeSessionId}:${sessionDetailRef.current.before ?? ''}:${rows.length}`;
-    if (olderFillKeyRef.current === key) return;
-    olderFillKeyRef.current = key;
-    requestOlder();
-  }, [
-    activeSessionId,
-    rows.length,
-    detail?.summary.id,
-    detail?.hasMoreBefore,
-    detail?.before,
-    loading,
-    loadingDetail,
-    loadingOlder,
-    pendingOlder,
-    requestOlder,
-  ]);
-
   // On a phone the keyboard shrinks the shell rather than overlaying it (see
   // utils/viewport.ts). A transcript that was pinned to the bottom has to stay
   // pinned as the visible height changes, or the newest row slides out below.
@@ -7033,6 +7092,7 @@ export default function App() {
         frame = 0;
         const element = scrollRef.current;
         if (element && stickRef.current) pinToBottom(element);
+        evaluateOlderRef.current();
       });
     };
     window.addEventListener('resize', pin);
@@ -7085,6 +7145,7 @@ export default function App() {
       // fade state without a scroll event.
       syncFades();
       syncVirtualViewport();
+      evaluateOlderRef.current();
     });
     observer.observe(list);
     observer.observe(element);
@@ -9314,10 +9375,9 @@ export default function App() {
       releaseOlderAnchor();
       discardOlder();
       // A fill dropped with the page must be allowed to start over.
-      autoOlderKeyRef.current = null;
-      olderFillKeyRef.current = null;
+      resetOlderPrefetch();
     },
-    [beginDestination, endDestination, releaseOlderAnchor, discardOlder, stopFollowing],
+    [beginDestination, endDestination, releaseOlderAnchor, discardOlder, resetOlderPrefetch, stopFollowing],
   );
 
   useAppShortcut('find-in-conversation', (event) => {
@@ -10134,13 +10194,10 @@ export default function App() {
               if (shouldDetachOnWheel(event.deltaX, event.deltaY, viewportMetrics(element))) {
                 stopFollowing();
               }
-              // A prepended page can leave the reader near the start; a wheel
-              // there produces no scroll event, so the scroll handler alone
-              // would never ask for the next page. The threshold is a screen and
-              // a half, not the edge: the request should land before the reader
-              // reaches the loaded window's first row. A reader still following
-              // the tail is not reading history; the short-page fill owns that.
-              if (shouldRequestOlderOnGesture(element)) requestOlder();
+              // An upward wheel is a real reader gesture: it may reopen a
+              // budget stop, and near the loaded top it asks for the next page
+              // even when the transcript cannot scroll further.
+              triggerOlderGesture();
             }}
             onKeyDown={(event) => {
               if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -10158,6 +10215,7 @@ export default function App() {
               // Only keys pressed inside the transcript scroll this scrollport.
               if (!(target instanceof Node) || !element.contains(target)) return;
               if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
+              triggerOlderGesture();
             }}
             onTouchStart={(event) => {
               touchActiveRef.current = true;
@@ -10171,7 +10229,7 @@ export default function App() {
               const element = event.currentTarget;
               if (scrollsNestedElement(event.target, element)) return;
               if (shouldDetachOnUpIntent(viewportMetrics(element))) stopFollowing();
-              if (shouldRequestOlderOnGesture(element)) requestOlder();
+              triggerOlderGesture();
             }}
             onTouchEnd={() => {
               touchActiveRef.current = false;
@@ -10217,6 +10275,7 @@ export default function App() {
               // A scrollbar drag is the only upward gesture without a wheel/touch
               // event of its own. Releasing the pointer resumes the pin above.
               const drag = scrollbarDragRef.current;
+              if (drag && metrics.top < drag.startTop) noteOlderGesture(id);
               if (
                 drag &&
                 shouldDetachOnScrollbarDrag({
@@ -10250,19 +10309,9 @@ export default function App() {
               // a single jump from the bottom to the top (Home key, scrollbar
               // drag, programmatic scroll) both detaches and asks for history
               // instead of dropping the request with the stale follow flag.
-              // A reader still following the tail is not reading history:
-              // opening a short page must not prefetch behind them. The ref
-              // guards inside `loadOlder` already keep one request in flight,
-              // so the scroll a prepend causes can safely ask for the next page.
-              if (
-                !pendingBottomRef.current &&
-                !restoreRef.current &&
-                !stickRef.current &&
-                metrics.floor > 240 &&
-                nearOlderEdge(metrics)
-              ) {
-                requestOlder();
-              }
+              // The scheduler never resets an episode here, so a failure is
+              // not retried by programmatic scrolls.
+              evaluateOlder();
             }}
           >
             {loading ? null : openState.phase === 'reading-cache' ? (
@@ -10473,13 +10522,20 @@ export default function App() {
             )}
           </ScrollArea>
 
-          {/* On a slow link an older page takes seconds; without this chip the
-          top of the transcript looks stuck rather than busy. It sits outside
-          the scroll content, so showing it never changes the list's height. */}
-          {loadingOlder && detail?.hasMoreBefore && (
-            <div className="older-loading" role="status" aria-live="polite">
-              <LoaderCircleIcon size={14} className="focus-spinner" />
-              <span>{t`正在加载更早的消息…`}</span>
+          {/* The manual history entry replaces the old in-flow loading chip.
+          It overlays the top of the pane, pointer events only on the button,
+          and appears only after automatic prefetch stopped on a budget or a
+          failure. */}
+          {showOlderEntry && (
+            <div className="older-entry">
+              <button
+                type="button"
+                className="btn-ghost small"
+                aria-label={olderPrefetch.stopReason === 'failure' ? t`加载失败，重试` : t`加载更早消息`}
+                onClick={retryOlder}
+              >
+                {olderPrefetch.stopReason === 'failure' ? t`加载失败，重试` : t`加载更早消息`}
+              </button>
             </div>
           )}
 

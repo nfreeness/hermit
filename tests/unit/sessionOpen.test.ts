@@ -95,12 +95,13 @@ test('T20: switching from content or failure starts in reading-cache and ignores
   assert.equal(switched.cacheSeq, content.cacheSeq + 1);
 
   // Results from the old session (including failures) cannot change the new open.
-  const stale: SessionOpenState = [
+  const staleEvents: SessionOpenEvent[] = [
     { type: 'cache-hit', sessionId: 's1' },
     { type: 'missing', sessionId: 's1' },
     { type: 'failed', sessionId: 's1', error: 'http_500' },
     { type: 'offline', sessionId: 's1' },
-  ].reduce((state, event) => reduceSessionOpen(state, event), switched);
+  ];
+  const stale = staleEvents.reduce(reduceSessionOpen, switched);
   assert.equal(stale, switched);
 
   // A remembered switch paints immediately; without memory the next id waits

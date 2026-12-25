@@ -171,6 +171,13 @@ export interface ListRefreshOptions {
  */
 export type OlderPageSource = 'reader' | 'auto';
 
+export interface OlderLoadResult {
+  ok: boolean;
+  added: number;
+  empty: boolean;
+  hasMoreBefore: boolean;
+}
+
 /** Metadata half of a transcript window (no item array). */
 function metaOfDetail(detail: SessionDetail): TranscriptMeta {
   const { items: _items, ...meta } = detail;
@@ -286,7 +293,7 @@ interface SessionsData {
    * Fetch the page in front of `detail.before` and hold it for
    * `consumeOlder`; no-op at the start or while another page is pending.
    */
-  loadOlder: (source?: OlderPageSource) => Promise<void>;
+  loadOlder: (source?: OlderPageSource) => Promise<OlderLoadResult>;
   /**
    * Prepend the page fetched by `loadOlder` to the window as it stands now.
    * Returns whether rows were actually added; false when the cursor is gone or
@@ -1712,25 +1719,35 @@ export function useSessionsData(
   }, [apply, followTail, liveRowIds, materializeCurrent]);
 
   const loadOlder = useCallback(
-    async (source: OlderPageSource = 'reader') => {
+    async (source: OlderPageSource = 'reader'): Promise<OlderLoadResult> => {
       const target = activeRef.current;
       const base = detailRef.current;
-      if (!target || !base || base.summary.id !== target) return;
+      if (!target || !base || base.summary.id !== target) {
+        return { ok: false, added: 0, empty: false, hasMoreBefore: false };
+      }
+      const hasMore = base.hasMoreBefore === true;
       // The guard reads the ref, not React state: two scroll events in the same
       // frame both see the state from before the first request set it.
-      if (pendingOlderRef.current || olderInFlight.current) return;
-      if (!base.hasMoreBefore) return;
-      if (Date.now() < olderRetryAt.current) return;
+      if (pendingOlderRef.current || olderInFlight.current) {
+        return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
+      }
+      if (!base.hasMoreBefore) return { ok: true, added: 0, empty: true, hasMoreBefore: false };
+      if (Date.now() < olderRetryAt.current) {
+        return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
+      }
       // An empty tail chunk has no row to use as a cursor. Reloading the page
       // gives the window one; joining a reload already on the wire keeps a
       // slow link from restarting the only request that can make progress.
       if (!base.before) {
-        const reload = reloadDetail(target);
         setLoadingOlder(true);
-        void reload.finally(() => {
-          if (!olderInFlight.current && !pendingOlderRef.current) setLoadingOlder(false);
-        });
-        return;
+        const meta = await reloadDetail(target);
+        if (!olderInFlight.current && !pendingOlderRef.current) setLoadingOlder(false);
+        return {
+          ok: meta !== null,
+          added: 0,
+          empty: false,
+          hasMoreBefore: meta?.hasMoreBefore ?? hasMore,
+        };
       }
       const cursor = base.before;
       const seq = ++olderReq.current;
@@ -1746,12 +1763,14 @@ export function useSessionsData(
           maxBytes: budget.maxBytes,
           signal: controller.signal,
         });
-        if (seq !== olderReq.current || activeRef.current !== target) return;
+        if (seq !== olderReq.current || activeRef.current !== target) {
+          return { ok: false, added: 0, empty: false, hasMoreBefore: false };
+        }
         if (page.reset) {
           // The cursor no longer exists (a branch switch or rewind); a fresh
           // tail page is the only way to re-anchor the window.
           void reloadDetail(target, true);
-          return;
+          return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
         }
         if (page.items.length === 0) {
           // Nothing older on the server. It says nothing about what lies above
@@ -1769,17 +1788,29 @@ export function useSessionsData(
             const cached = memoryRef.current.get(target);
             if (cached) remember({ ...cached, hasMoreBefore: false, before: cached.before ?? null });
           }
-          return;
+          return {
+            ok: true,
+            added: 0,
+            empty: true,
+            hasMoreBefore: page.hasMoreBefore === true,
+          };
         }
         // Hand the page to the app; it applies it as soon as no finger or
         // scrollbar drag owns the scroller. Whether it still connects to the
         // window is decided then, against the window as it stands.
         pendingOlderRef.current = { id: target, page, cursor, source };
         setPendingOlder({ source });
+        return {
+          ok: true,
+          added: page.items.filter((item) => item.kind !== 'internal').length,
+          empty: false,
+          hasMoreBefore: page.hasMoreBefore === true,
+        };
       } catch {
         // Keep the page on screen; the reader can scroll again to retry, but
         // not on the next scroll event of the same gesture.
         if (!controller.signal.aborted) olderRetryAt.current = Date.now() + 2000;
+        return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
       } finally {
         // A reload that started meanwhile owns the flags now; clearing them
         // here would let a second page request through.

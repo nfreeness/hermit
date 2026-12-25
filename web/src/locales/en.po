@@ -2964,6 +2964,10 @@ msgstr "Loading verb"
 msgid "加载失败"
 msgstr "Load failed"
 
+#: src/App.tsx
+msgid "加载失败，重试"
+msgstr "Retry loading earlier messages"
+
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
 msgstr "Loading subagent…"
@@ -2979,6 +2983,10 @@ msgstr "Couldn't load subagent details"
 #: src/components/settings/claude-code/schema.ts
 msgid "加载提示"
 msgstr "Loading hint"
+
+#: src/App.tsx
+msgid "加载更早消息"
+msgstr "Load earlier messages"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "加载磁盘版本"
@@ -7036,10 +7044,6 @@ msgstr "Loading extensions…"
 #: src/components/extensions/CodexPluginDetail.tsx
 msgid "正在加载插件详情…"
 msgstr "Loading plugin details…"
-
-#: src/App.tsx
-msgid "正在加载更早的消息…"
-msgstr "Loading earlier messages…"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "正在加载设置…"

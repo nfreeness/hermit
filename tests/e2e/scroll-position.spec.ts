@@ -570,31 +570,32 @@ test('closing a folded turn at the bottom keeps following', async ({ page }) => 
 });
 
 /**
- * The page loader used to be the first row of `.message-list`: inserting it
- * pushed every loaded row down, and removing it pulled them back. It is now a
- * chip over the pane, outside the scroll content, so it cannot move the reader.
+ * Older pages load silently: no flow row and no loading chip changes the
+ * transcript layout while a page is on the wire. The list exposes only the
+ * data attribute for tests.
  */
-test('the older-page indicator does not change the transcript layout', async ({ page }) => {
+test('the older-page loading state does not change the transcript layout', async ({ page }) => {
   const held = await holdOlderPages(page);
   await openLongSession(page);
   await skipWithoutOlderPages(page);
 
   const listHeight = () => page.locator('.message-list').evaluate((node) => (node as HTMLElement).offsetHeight);
+  const list = page.locator('.message-list');
 
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(list).toHaveAttribute('data-loading-older', 'true');
   expect(await held.delayed()).toBeGreaterThan(0);
   // Scrolling to the older edge lays out rows that were never in view, which
   // changes the list height on its own. Baseline after that settle so only the
-  // indicator is under test.
+  // loading state is under test.
   await page.waitForTimeout(400);
   const before = await listHeight();
-  // One loader, and it is not inside the list whose height it used to change.
-  await expect(page.locator('.message-list .older-loading')).toHaveCount(0);
+  await expect(page.locator('.older-loading')).toHaveCount(0);
+  await expect(page.locator('.older-entry')).toHaveCount(0);
   expect(await listHeight()).toBe(before);
 
   held.release();
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toHaveCount(0, { timeout: 20_000 });
+  await expect(list).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
 });
 
 /**
@@ -609,7 +610,7 @@ test('an older page keeps the reading position', async ({ page }) => {
   const idsBefore = await itemIds(page);
   const firstBefore = await firstItemId(page);
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
@@ -646,7 +647,7 @@ test('an older page inside the same turn keeps the reading position', async ({ p
   await skipWithoutOlderPages(page);
   const idsBefore = await itemIds(page);
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   const firstBefore = await firstItemId(page);
   // Move into the turn body while the page is on the wire; the insert will
   // land above this row.
@@ -688,7 +689,7 @@ test('a second older page also keeps the reading position', async ({ page }) => 
   const held = await holdOlderPages(page);
   const rowsBefore = await timelineRowCount(page);
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   await settleVisibleRows(page);
   const anchor = await visibleRows(page);
   expect(anchor.length).toBeGreaterThan(0);
@@ -725,7 +726,7 @@ test('late layout after a wheel still keeps the reading position', async ({ page
     observer.observe(list, { attributes: true, attributeFilter: ['data-loading-older'] });
   });
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   await settleVisibleRows(page);
   const anchor = await visibleRows(page);
@@ -799,7 +800,7 @@ test('an older page is dropped when the reader returns to the bottom', async ({ 
   const firstBefore = await firstItemId(page);
 
   await requestOlderPage(page);
-  await expect(page.locator('.chat-pane-inner > .older-loading')).toBeVisible();
+  await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'true');
   expect(await held.delayed()).toBeGreaterThan(0);
   // Back to the tail while the response is still on the wire.
   await scrollTranscriptToBottom(page);
@@ -966,13 +967,13 @@ test.describe('phone transcript', () => {
     const held = await holdOlderPages(page);
     const rowsBefore = await timelineRowCount(page);
     await requestOlderPage(page);
-    const chip = page.locator('.chat-pane-inner > .older-loading');
-    await expect(chip).toBeVisible();
+    const list = page.locator('.message-list');
+    await expect(list).toHaveAttribute('data-loading-older', 'true');
     await settleVisibleRows(page);
     const anchor = await visibleRows(page);
     expect(anchor.length).toBeGreaterThan(0);
     held.release();
-    await expect(chip).toHaveCount(0, { timeout: 20_000 });
+    await expect(list).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
 
     await expect.poll(() => timelineRowCount(page), { timeout: 5_000 }).toBeGreaterThan(rowsBefore);
     await expectReadingPositionSettles(page, anchor);

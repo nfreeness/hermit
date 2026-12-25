@@ -2964,6 +2964,10 @@ msgstr "載入動詞"
 msgid "加载失败"
 msgstr "載入失敗"
 
+#: src/App.tsx
+msgid "加载失败，重试"
+msgstr "載入失敗，重試"
+
 #: src/components/RightSidebar/TasksTab.tsx
 msgid "加载子代理…"
 msgstr "載入子代理…"
@@ -2979,6 +2983,10 @@ msgstr "載入子代理詳細資料失敗"
 #: src/components/settings/claude-code/schema.ts
 msgid "加载提示"
 msgstr "載入提示"
+
+#: src/App.tsx
+msgid "加载更早消息"
+msgstr "載入更早訊息"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "加载磁盘版本"
@@ -7036,10 +7044,6 @@ msgstr "正在載入擴充功能…"
 #: src/components/extensions/CodexPluginDetail.tsx
 msgid "正在加载插件详情…"
 msgstr "正在載入插件詳情…"
-
-#: src/App.tsx
-msgid "正在加载更早的消息…"
-msgstr "正在載入更早的訊息…"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "正在加载设置…"

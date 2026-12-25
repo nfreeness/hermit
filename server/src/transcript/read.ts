@@ -521,16 +521,6 @@ export function splitTranscriptWindows(head: Buffer, tail: Buffer): TranscriptWi
   return { headText: headLines.join('\n'), tailText: tailBody };
 }
 
-/**
- * Join the start and the end of a transcript's text, dropping the partial rows
- * a byte cut can leave. A windowed read presents exactly the rows a plain
- * file's head+tail read does.
- */
-export function joinTranscriptWindows(head: Buffer, tail: Buffer): string {
-  const { headText, tailText } = splitTranscriptWindows(head, tail);
-  return `${headText}\n${tailText}`;
-}
-
 function openStream(file: string, format: TranscriptFormat, start: number): Readable {
   const source = createReadStream(file, format === 'plain' ? { start } : undefined);
   if (format === 'plain') return source;
