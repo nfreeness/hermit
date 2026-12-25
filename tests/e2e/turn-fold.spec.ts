@@ -9,6 +9,7 @@ const token = readToken();
 const headers = { authorization: `Bearer ${token}` };
 const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
 const TIMELINE_SESSION = SESSION_IDS.timeline;
+const PAGED_TIMELINE_SESSION = SESSION_IDS.pagedTimeline;
 const NO_TOOL_SESSION = SESSION_IDS.noTool;
 
 async function loadDetail(
@@ -213,8 +214,8 @@ async function settleOlderLoad(page: Page, row: ElementHandle<Element>): Promise
 
 /** Thinking rows behave like tool rows: text only, never a hover surface. */
 test('thinking row hover deepens text without a surface', async ({ page, request }) => {
-  const detail = await loadDetail(request);
-  test.skip(!detail, 'timeline sample session not present');
+  const detail = await loadDetail(request, PAGED_TIMELINE_SESSION);
+  test.skip(!detail, 'paged timeline sample session not present');
 
   const restore = await withCompact(page, false);
   try {
@@ -251,8 +252,8 @@ test('thinking row hover deepens text without a surface', async ({ page, request
  * known moment instead of racing the hover action.
  */
 test('an older page prepended while hovering keeps the thinking row and its hover', async ({ page, request }) => {
-  const detail = await loadDetail(request);
-  test.skip(!detail, 'timeline sample session not present');
+  const detail = await loadDetail(request, PAGED_TIMELINE_SESSION);
+  test.skip(!detail, 'paged timeline sample session not present');
 
   const restore = await withCompact(page, false);
   let releaseGate!: () => void;

@@ -953,6 +953,75 @@ test('a single jump to the top without a wheel loads history to the first marker
   expect(mountedIds.length).toBeLessThan(500);
 });
 
+/**
+ * A failed older page leaves the manual retry entry. Pressing it while the
+ * automatic cooldown is still active is an explicit retry and must reach the
+ * server at once, not disappear into the cooldown guard.
+ */
+const FAILED_RETRY_COPY = [
+  { locale: 'zh-CN', label: '加载失败，重试', action: 'enter' },
+  { locale: 'en', label: 'Retry loading earlier messages', action: 'click' },
+  { locale: 'zh-TW', label: '載入失敗，重試', action: 'enter' },
+] as const;
+
+for (const { locale, label, action } of FAILED_RETRY_COPY) {
+  test(`a failed older page retries immediately (${locale})`, async ({ page }) => {
+    await page.addInitScript(
+      ({ key, locale }) => {
+        localStorage.setItem(
+          key,
+          JSON.stringify({ version: 1, revision: Date.now(), source: 'e2e', values: { locale } }),
+        );
+      },
+      { key: 'hermit.prefs.v1', locale },
+    );
+    await openLongSession(page);
+    await skipWithoutOlderPages(page);
+
+    let beforeRequests = 0;
+    await page.route('**/api/sessions/**', async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname !== `/api/sessions/${LONG_SESSION}` || !url.searchParams.has('before')) {
+        await route.continue();
+        return;
+      }
+      beforeRequests += 1;
+      if (beforeRequests === 1) {
+        await route.fulfill({
+          status: 500,
+          contentType: 'application/json',
+          body: JSON.stringify({ error: 'e2e older page failure' }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    const rowsBefore = await timelineRowCount(page);
+    const firstBefore = await firstItemId(page);
+    await requestOlderPage(page);
+    await expect.poll(() => beforeRequests, { timeout: 10_000 }).toBe(1);
+
+    const entry = page.locator('.older-entry button');
+    await expect(entry).toBeVisible({ timeout: 10_000 });
+    await expect(entry).toHaveText(label);
+    await expect(entry).toHaveAttribute('aria-label', label);
+
+    // The cooldown is 2s; one press right after the failure must still send.
+    await entry.focus();
+    const pressedAt = Date.now();
+    if (action === 'enter') await page.keyboard.press('Enter');
+    else await entry.click();
+    await expect.poll(() => beforeRequests, { timeout: 1_500 }).toBe(2);
+    expect(Date.now() - pressedAt).toBeLessThan(1_500);
+
+    await expect(page.locator('.message-list')).toHaveAttribute('data-loading-older', 'false', { timeout: 20_000 });
+    await expect(entry).toHaveCount(0);
+    await expect.poll(() => timelineRowCount(page), { timeout: 5_000 }).toBeGreaterThan(rowsBefore);
+    expect(await firstItemId(page)).not.toBe(firstBefore);
+  });
+}
+
 test.describe('phone transcript', () => {
   test.use({ hasTouch: true, isMobile: true });
 

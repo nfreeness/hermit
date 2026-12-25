@@ -35,6 +35,8 @@ export const SESSION_IDS = {
   long: '3c4c0413-fd4f-4db6-a7cb-42abd19b21ab',
   /** Three turns: 36 prose blocks, 277 tool cards, 164 thinking blocks. */
   timeline: '5384f0bb-0e39-4848-9841-fa40387cfb61',
+  /** Five thinking-heavy turns, longer than the 400-row tail window so an older page exists. */
+  pagedTimeline: '8a7b6c5d-4e3f-4021-9b8a-7c6d5e4f3a2b',
   /** Long, paged history whose folded turns still fill the viewport. */
   scroll: '5e6f7081-92a3-4b45-c6d7-e8f901234567',
   /** A finished turn whose process is thinking only. */
@@ -91,6 +93,7 @@ export const TITLES = {
   subagent: '子代理样本',
   long: '长消息样本',
   timeline: '时间线样本',
+  pagedTimeline: '分页时间线样本',
   noTool: '无工具思考样本',
   short: '短会话样本',
   activeGoal: '目标进行中样本',
@@ -509,6 +512,26 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
   }
   timeline.recap('这一轮完成了时间线基线的构造。');
   all.push(...timeline.take());
+
+  // Five turns of thinking + tool items: more rows than the 400-row tail
+  // window, so the opening window ends inside the history and carries thinking
+  // rows of its own. The hover/prepend spec needs a real older page to fetch.
+  const pagedTimeline = new Session(SESSION_IDS.pagedTimeline, paths.hermit, Date.UTC(2026, 8, 15, 9, 0));
+  for (let turn = 0; turn < 5; turn += 1) {
+    pagedTimeline.prompt(turn === 0 ? TITLES.pagedTimeline : `分页时间线第 ${turn + 1} 轮`);
+    for (let tool = 0; tool < 92; tool += 1) {
+      const id = `paged-timeline-tool-${turn}-${tool}`;
+      pagedTimeline.assistant([
+        { type: 'thinking', thinking: `分页思考 ${turn}-${tool}` },
+        { type: 'text', text: `分页正文 ${turn + 1}-${tool + 1}：用于验证旧页到达时的阅读位置。` },
+        { type: 'tool_use', id, name: 'Bash', input: { command: `echo paged-${turn}-${tool}` } },
+      ]);
+      pagedTimeline.result(id, `分页结果 ${id}`);
+    }
+    pagedTimeline.endTurn();
+  }
+  pagedTimeline.recap('分页时间线样本结束。');
+  all.push(...pagedTimeline.take());
 
   // A long, paged transcript whose folded turns still fill the viewport: the
   // reading-position specs open it at the concise level, where only each
