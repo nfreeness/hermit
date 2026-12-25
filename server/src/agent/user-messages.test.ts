@@ -1,0 +1,53 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { InputQueue, buildUserMessage } from './user-messages.js';
+
+function message(uuid: string) {
+  return buildUserMessage('hi', [], null, uuid);
+}
+
+test('a held input queue delivers only after release', async () => {
+  const queue = new InputQueue();
+  queue.push(message('m-1'));
+  queue.hold();
+  const iterator = queue[Symbol.asyncIterator]();
+  let settled = false;
+  const next = iterator.next().then((result) => {
+    settled = true;
+    return result;
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(settled, false);
+  queue.release();
+  const result = await next;
+  assert.equal(result.done, false);
+  assert.equal(result.value?.uuid, 'm-1');
+});
+
+test('a closed input queue never hands out its queued prompt, release included', async () => {
+  const queue = new InputQueue();
+  queue.push(message('m-2'));
+  queue.hold();
+  const iterator = queue[Symbol.asyncIterator]();
+  const pending = iterator.next();
+  queue.close();
+  const result = await pending;
+  assert.equal(result.done, true);
+  assert.equal(result.value, undefined);
+  // A later release must not revive the closed queue.
+  queue.release();
+  const after = await iterator.next();
+  assert.equal(after.done, true);
+  assert.equal(after.value, undefined);
+});
+
+test('a closed input queue with an unread prompt stays empty', async () => {
+  const queue = new InputQueue();
+  queue.hold();
+  queue.push(message('m-3'));
+  queue.close();
+  const iterator = queue[Symbol.asyncIterator]();
+  const result = await iterator.next();
+  assert.equal(result.done, true);
+  assert.equal(result.value, undefined);
+});
