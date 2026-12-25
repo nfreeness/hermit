@@ -608,20 +608,30 @@ test('normal startup reports starting, preparing and running with one prompt rel
   assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
 });
 
-// 5/7. MCP single timeout falls back to release; a late resolve is ignored.
-test('an MCP status timeout falls back to releasing the prompt and ignores the late result', async () => {
+// 5/7. A hung first probe times out; the retry within the total budget
+// succeeds before the prompt is handed over and logs mcp_ready.
+test('a hung first MCP probe is retried within the total budget and succeeds before release', async () => {
   let lateResolve!: (value: Array<{ status?: string }>) => void;
-  const pending = new Promise<Array<{ status?: string }>>((resolve) => {
+  const firstPending = new Promise<Array<{ status?: string }>>((resolve) => {
     lateResolve = resolve;
   });
+  let calls = 0;
+  let releaseCallsAtSecond: number | null = null;
   const sc = launch({
-    sessionId: 'sess-mcp-slow',
+    sessionId: 'sess-mcp-retry',
     startupTimeoutMs: 500,
     mcpStatusTimeoutMs: 30,
     mcpTotalTimeoutMs: 400,
-    mcpHandler: () => pending,
+    mcpHandler: () => {
+      calls += 1;
+      if (calls === 1) return firstPending;
+      releaseCallsAtSecond = sc.releaseCalls;
+      return Promise.resolve([]);
+    },
   });
   await sc.waitForStage('running');
+  assert.equal(releaseCallsAtSecond, 0, 'prompt must stay held until the retry succeeds');
+  assert.equal(sc.mcpCalls, 2);
   assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
   assert.equal(sc.releaseCalls, 1);
   assert.equal(sc.promptDelivered, true);
@@ -632,14 +642,21 @@ test('an MCP status timeout falls back to releasing the prompt and ignores the l
   const statusLog = statusLogs[0]!;
   assert.equal(statusLog.bindings.backend, 'claude-code');
   assert.equal(statusLog.data?.stage, 'preparing');
-  assert.equal(typeof statusLog.data?.reason, 'string');
+  assert.equal(statusLog.data?.reason, 'status_timeout');
+  assert.equal(statusLog.data?.timeoutMs, 30);
   assert.equal(typeof statusLog.data?.elapsedMs, 'number');
   assert.ok('exit' in (statusLog.data ?? {}));
+
+  const readyLogs = logsFor(sc, 'mcp_ready');
+  assert.equal(readyLogs.length, 1);
+  assert.equal(typeof readyLogs[0]!.data?.waitedMs, 'number');
+  assert.ok(!JSON.stringify(logsFor(sc)).includes('SECRET_PROMPT_BODY'), 'MCP logs must not include prompt text');
 
   const emittedBefore = sc.emitted.length;
   lateResolve([{ status: 'pending' }]);
   await settle(30);
   assert.equal(sc.emitted.length, emittedBefore);
+  assert.equal(sc.mcpCalls, 2);
   assert.equal(sc.releaseCalls, 1);
   assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
   assert.equal(sc.turnEnds.length, 0);
@@ -647,16 +664,97 @@ test('an MCP status timeout falls back to releasing the prompt and ignores the l
   sc.pushFrame(successResult(sc.turnUuid));
   const end = await sc.waitForTurnEnd();
   assert.equal(end.error, undefined);
-  await settle(20);
-  assert.equal(sc.turnEnds.length, 1);
 });
 
-// 7. Late rejection after the MCP single timeout has no unhandled rejection.
-test('a late MCP status rejection after the single timeout is swallowed', async () => {
-  let rejectLate!: (error: Error) => void;
-  const pending = new Promise<Array<{ status?: string }>>((_, reject) => {
-    rejectLate = reject;
+// 5/7. A first probe resolving past its single timeout is abandoned; the retry
+// succeeds and the late value does not affect state.
+test('a first MCP probe slower than its single timeout is retried and its late result is ignored', async () => {
+  let calls = 0;
+  const sc = launch({
+    sessionId: 'sess-mcp-slow-first',
+    startupTimeoutMs: 500,
+    mcpStatusTimeoutMs: 30,
+    mcpTotalTimeoutMs: 400,
+    mcpHandler: () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise<Array<{ status?: string }>>((resolve) => {
+          setTimeout(() => resolve([{ status: 'pending' }]), 70);
+        });
+      }
+      return Promise.resolve([]);
+    },
   });
+  await sc.waitForStage('running');
+  assert.equal(sc.mcpCalls, 2);
+  assert.equal(sc.releaseCalls, 1);
+  assert.equal(sc.promptDelivered, true);
+  assert.equal(logsFor(sc, 'mcp_status_timeout').length, 1);
+  assert.equal(logsFor(sc, 'mcp_ready').length, 1);
+  assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
+
+  const emittedBefore = sc.emitted.length;
+  await settle(80);
+  assert.equal(sc.emitted.length, emittedBefore);
+  assert.equal(sc.mcpCalls, 2);
+  assert.equal(sc.releaseCalls, 1);
+  assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
+  assert.equal(sc.turnEnds.length, 0);
+
+  sc.pushFrame(successResult(sc.turnUuid));
+  const end = await sc.waitForTurnEnd();
+  assert.equal(end.error, undefined);
+});
+
+// 5/7. When every probe hangs, retries stop at the total budget, each timed-out
+// attempt is logged, and the prompt is released at the budget.
+test('when every MCP probe hangs the run releases at the total budget and logs each attempt', async () => {
+  const sc = launch({
+    sessionId: 'sess-mcp-all-hang',
+    startupTimeoutMs: 1000,
+    mcpStatusTimeoutMs: 40,
+    mcpTotalTimeoutMs: 150,
+    text: 'SECRET_PROMPT_BODY',
+    mcpHandler: neverMcp,
+  });
+  const started = Date.now();
+  await sc.waitForStage('running', 1000);
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed >= 120, `must keep retrying until near the total budget, took ${elapsed}ms`);
+  assert.ok(elapsed < 400, `must not wait far past the total budget, took ${elapsed}ms`);
+  assert.ok(sc.mcpCalls >= 2, 'must retry after a timed-out attempt');
+  assert.equal(sc.releaseCalls, 1);
+  assert.equal(sc.promptDelivered, true);
+  assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
+  assert.equal(logsFor(sc, 'startup_timeout').length, 0);
+
+  const statusLogs = logsFor(sc, 'mcp_status_timeout');
+  assert.equal(statusLogs.length, sc.mcpCalls, 'one timeout log per timed-out attempt');
+  const timeoutSum = statusLogs.reduce((sum, line) => sum + Number(line.data?.timeoutMs ?? 0), 0);
+  assert.ok(timeoutSum <= 150, `attempt timeouts must stay within the total budget (sum ${timeoutSum}ms)`);
+  for (const line of statusLogs) {
+    assert.equal(line.data?.stage, 'preparing');
+    assert.equal(line.data?.reason, 'status_timeout');
+    assert.ok(Number(line.data?.timeoutMs) > 0);
+    assert.equal(typeof line.data?.elapsedMs, 'number');
+    assert.ok('exit' in (line.data ?? {}));
+  }
+  assert.equal(logsFor(sc, 'mcp_wait_timeout').length, 1);
+  assert.equal(logsFor(sc, 'mcp_ready').length, 0);
+  assert.ok(!JSON.stringify(logsFor(sc)).includes('SECRET_PROMPT_BODY'), 'MCP logs must not include prompt text');
+
+  sc.pushFrame(successResult(sc.turnUuid));
+  const end = await sc.waitForTurnEnd();
+  assert.equal(end.error, undefined);
+});
+
+// 7. A late rejection from an abandoned MCP probe is consumed; the retry still succeeds.
+test('a late MCP status rejection after a timed-out attempt is swallowed', async () => {
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<Array<{ status?: string }>>((_, reject) => {
+    rejectFirst = reject;
+  });
+  let calls = 0;
   const unhandled: unknown[] = [];
   const onUnhandled = (reason: unknown) => unhandled.push(reason);
   process.on('unhandledRejection', onUnhandled);
@@ -665,13 +763,19 @@ test('a late MCP status rejection after the single timeout is swallowed', async 
       startupTimeoutMs: 500,
       mcpStatusTimeoutMs: 30,
       mcpTotalTimeoutMs: 400,
-      mcpHandler: () => pending,
+      mcpHandler: () => {
+        calls += 1;
+        return calls === 1 ? first : Promise.resolve([]);
+      },
     });
-    await sc.waitForStage('running');
-    rejectLate(new Error('late mcp status failure'));
+    await sc.waitFor(() => logsFor(sc, 'mcp_status_timeout').length >= 1, 'first MCP timeout');
+    rejectFirst(new Error('late mcp status failure'));
     await settle(30);
+    await sc.waitForStage('running');
     assert.equal(unhandled.length, 0);
+    assert.equal(sc.mcpCalls, 2);
     assert.equal(sc.releaseCalls, 1);
+    assert.equal(logsFor(sc, 'mcp_ready').length, 1);
     assert.deepEqual(sc.stages, ['starting', 'preparing', 'running']);
     assert.equal(sc.turnEnds.length, 0);
     sc.pushFrame(successResult(sc.turnUuid));
@@ -698,6 +802,8 @@ test('the MCP status timeout is capped by the remaining total budget', async () 
   const statusLog = logsFor(sc, 'mcp_status_timeout')[0];
   assert.ok(statusLog);
   assert.ok(Number(statusLog.data?.timeoutMs) <= 60, 'per-call timeout must be truncated to remaining budget');
+  assert.equal(sc.mcpCalls, 1);
+  assert.equal(logsFor(sc, 'mcp_wait_timeout').length, 1);
   assert.equal(logsFor(sc, 'startup_timeout').length, 0);
 });
 

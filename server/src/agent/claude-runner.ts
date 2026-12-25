@@ -595,6 +595,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const waitForMcpReady = async (client: ReturnType<typeof query>): Promise<void> => {
     const started = Date.now();
     const stopped = () => halt.signal.aborted || controller.signal.aborted || ended || clientExited || streamEnded;
+    let timedOutAttempts = 0;
     while (!stopped()) {
       const remaining = mcpTotalTimeoutMs - (Date.now() - started);
       if (remaining <= 0) break;
@@ -610,6 +611,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       if (outcome.kind === 'stopped') return;
       if (outcome.kind === 'error') return;
       if (outcome.kind === 'timeout') {
+        timedOutAttempts += 1;
         log('mcp_status_timeout', {
           stage: reportedStage ?? 'preparing',
           reason: 'status_timeout',
@@ -617,12 +619,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           elapsedMs: Date.now() - runStartedAt,
           exit: exitInfo,
         });
-        return;
+        // A cold CLI control handshake can exceed one probe ceiling. Keep
+        // retrying while the total budget lasts; each attempt is clamped to
+        // the remaining budget, so startup never waits past it.
+        continue;
       }
       const servers = outcome.value;
       if (!servers.some((server) => server.status === 'pending')) {
         const waitedMs = Date.now() - started;
-        if (waitedMs >= 100) log('mcp_ready', { waitedMs, servers: servers.length });
+        if (waitedMs >= 100 || timedOutAttempts > 0) log('mcp_ready', { waitedMs, servers: servers.length });
         return;
       }
       const wait = Math.min(50, mcpTotalTimeoutMs - (Date.now() - started));
