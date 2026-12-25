@@ -1801,7 +1801,6 @@ export default function App() {
     settlePreferenceWrite,
     endPreferenceWrite,
     runPreferenceWrite,
-    pendingSessionOps,
     enqueueSessionMutation,
     clearMissing,
     setUnauthorized,
@@ -9842,7 +9841,6 @@ export default function App() {
       queuedCounts={queuedCounts}
       pendingCounts={pendingCounts}
       unreadSessionIds={unreadSessionIds}
-      pendingSessionOps={pendingSessionOps}
       renameRequest={sidebarRenameRequest}
       page={isMobile}
       open={!isMobile && leftFloating}

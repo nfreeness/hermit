@@ -335,8 +335,6 @@ interface SessionsData {
   endPreferenceWrite: (ticket: number) => void;
   /** Run a preference write with ticket protection, failure refetch and rollback. */
   runPreferenceWrite: (options: PreferenceWriteOptions) => Promise<PreferenceWriteResult>;
-  /** Sessions with optimistic writes in flight or queued, by mutation kind. */
-  pendingSessionOps: ReadonlyMap<string, ReadonlySet<SessionMutationKind>>;
   /** Queue one optimistic session-field write (restore, sticky overlay, rollback). */
   enqueueSessionMutation: (input: EnqueueSessionMutation) => Promise<SessionMutationResult>;
   clearMissing: () => void;
@@ -1115,7 +1113,6 @@ export function useSessionsData(
     queueRef.current = new OptimisticSessionQueue(host);
   }
   const queue = queueRef.current;
-  const pendingSessionOps = useSyncExternalStore(queue.subscribe, queue.getPendingSnapshot, queue.getPendingSnapshot);
   const enqueueSessionMutation = useCallback((input: EnqueueSessionMutation) => queue.enqueue(input), [queue]);
   const overrideProjectName = useCallback(
     (projectId: string, name: string | null) => store.overrideProjectName(projectId, name),
@@ -2413,7 +2410,6 @@ export function useSessionsData(
     settlePreferenceWrite,
     endPreferenceWrite,
     runPreferenceWrite,
-    pendingSessionOps,
     enqueueSessionMutation,
     clearMissing,
     setUnauthorized,

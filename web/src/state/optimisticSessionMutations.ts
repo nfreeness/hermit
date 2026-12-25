@@ -151,29 +151,10 @@ function sameReplaceKey(intent: QueuedSessionIntent, key: string | undefined, ki
 export class OptimisticSessionQueue {
   private readonly host: OptimisticSessionHost;
   private readonly queues = new Map<string, SessionQueue>();
-  private readonly listeners = new Set<() => void>();
   private nextId = 1;
-  private pendingSnapshot: ReadonlyMap<string, ReadonlySet<SessionMutationKind>> = new Map();
 
   constructor(host: OptimisticSessionHost) {
     this.host = host;
-  }
-
-  subscribe = (listener: () => void): (() => void) => {
-    this.listeners.add(listener);
-    return () => {
-      this.listeners.delete(listener);
-    };
-  };
-
-  getPendingSnapshot = (): ReadonlyMap<string, ReadonlySet<SessionMutationKind>> => this.pendingSnapshot;
-
-  hasPending(sessionId: string, kind?: SessionMutationKind): boolean {
-    const state = this.queues.get(sessionId);
-    if (!state) return false;
-    if (!kind) return state.active !== null || state.waiting.length > 0;
-    if (state.active?.kind === kind) return true;
-    return state.waiting.some((intent) => intent.kind === kind);
   }
 
   /** Resolve the base row that rollback values and sticky display build on. */
@@ -242,7 +223,6 @@ export class OptimisticSessionQueue {
     state.waiting.push(intent);
     const allPending = [...(state.active ? [state.active] : []), ...state.waiting];
     this.host.showSticky(sessionId, base, aggregatePatches(allPending));
-    this.updatePending();
     this.startNext(sessionId);
     return promise;
   }
@@ -261,7 +241,6 @@ export class OptimisticSessionQueue {
       intent.resolve({ ok: false, superseded: true });
     }
     state.waiting = [];
-    this.updatePending();
   }
 
   private startNext(sessionId: string): void {
@@ -270,7 +249,6 @@ export class OptimisticSessionQueue {
     const next = state.waiting.shift();
     if (!next) {
       this.queues.delete(sessionId);
-      this.updatePending();
       return;
     }
     state.active = next;
@@ -280,7 +258,6 @@ export class OptimisticSessionQueue {
     if (base) state.baseRow = base;
     next.restore = captureRestore(next.patch, base);
     this.host.showSticky(sessionId, base, aggregatePatches([next, ...state.waiting]));
-    this.updatePending();
     void this.runActive(sessionId, state, next);
   }
 
@@ -360,7 +337,6 @@ export class OptimisticSessionQueue {
       host.showSticky(sessionId, confirmedBase, aggregatePatches(waiting));
       intent.onSuccess?.(response);
       intent.resolve({ ok: true, superseded: false });
-      this.updatePending();
       this.startNext(sessionId);
       return;
     }
@@ -371,7 +347,6 @@ export class OptimisticSessionQueue {
     intent.onSuccess?.(response);
     intent.resolve({ ok: true, superseded: false });
     this.queues.delete(sessionId);
-    this.updatePending();
   }
 
   private handleFailure(sessionId: string, state: SessionQueue, intent: InternalIntent, error: unknown): void {
@@ -392,7 +367,6 @@ export class OptimisticSessionQueue {
       this.queues.delete(sessionId);
       host.onSessionMissing(sessionId);
       intent.resolve({ ok: false, superseded: true });
-      this.updatePending();
       return;
     }
     intent.onFailure?.(error, superseded);
@@ -402,7 +376,6 @@ export class OptimisticSessionQueue {
       host.showSticky(sessionId, base, aggregatePatches(waiting));
       if (!superseded && !intent.silentFailure) host.onError(error, sessionId, intent.kind);
       intent.resolve({ ok: false, superseded });
-      this.updatePending();
       this.startNext(sessionId);
       return;
     }
@@ -413,23 +386,5 @@ export class OptimisticSessionQueue {
     if (!superseded && !intent.silentFailure) host.onError(error, sessionId, intent.kind);
     intent.resolve({ ok: false, superseded });
     this.queues.delete(sessionId);
-    this.updatePending();
-  }
-
-  private updatePending(): void {
-    if (this.queues.size === 0) {
-      if (this.pendingSnapshot.size === 0) return;
-      this.pendingSnapshot = new Map();
-    } else {
-      const next = new Map<string, ReadonlySet<SessionMutationKind>>();
-      for (const [id, state] of this.queues) {
-        const kinds = new Set<SessionMutationKind>();
-        if (state.active) kinds.add(state.active.kind);
-        for (const intent of state.waiting) kinds.add(intent.kind);
-        if (kinds.size > 0) next.set(id, kinds);
-      }
-      this.pendingSnapshot = next;
-    }
-    for (const listener of [...this.listeners]) listener();
   }
 }

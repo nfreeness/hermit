@@ -66,7 +66,7 @@ async function unpin(page: Page, request: APIRequestContext, id: string) {
   await expect(pinnedRow(page, id)).toHaveCount(0);
 }
 
-test('pin is optimistic, shows pending on slow writes, and rolls back on failure', async ({ page, request }) => {
+test('pin is optimistic and rolls back on failure', async ({ page, request }) => {
   await openApp(page);
   await expandProjects(page);
   await expect(unpinnedIdleRows(page).first()).toBeVisible();
@@ -98,12 +98,10 @@ test('pin is optimistic, shows pending on slow writes, and rolls back on failure
     // The row moves into 置顶 before the request answers.
     await expect(pinnedRow(page, target)).toBeVisible();
     await expect.poll(() => intercepted).toBe(1);
-    await expect(row(page, target)).toHaveAttribute('aria-busy', 'true');
 
     release();
-    // Failure rolls pinnedAt back and clears the pending marker.
+    // Failure rolls pinnedAt back.
     await expect(pinnedRow(page, target)).toHaveCount(0);
-    await expect(row(page, target)).not.toHaveAttribute('aria-busy', 'true');
     await expect(page.locator('.hm-toast-message')).toContainText('pin failed for test');
   } finally {
     release();
@@ -196,10 +194,7 @@ test('a sidebar command rolls back when the write and preference refetch both fa
   }
 });
 
-test('unread mark is optimistic, shows pending on slow writes, and rolls back on failure', async ({
-  page,
-  request,
-}) => {
+test('unread mark is optimistic and rolls back on failure', async ({ page, request }) => {
   await openApp(page);
   await expandProjects(page);
   const target = await firstProjectIdleId(page);
@@ -230,25 +225,19 @@ test('unread mark is optimistic, shows pending on slow writes, and rolls back on
   try {
     await targetRow.click({ button: 'right' });
     await page.getByRole('menuitem', { name: '标记为未读' }).click();
-    // The unread dot appears before the request answers, with pending markers.
+    // The unread dot appears before the request answers.
     await expect(dot).toBeVisible();
-    await expect(targetRow).toHaveAttribute('aria-busy', 'true');
-    await expect(rowWrap(page, target)).toHaveAttribute('data-pending', '');
     await expect.poll(() => intercepted).toBe(1);
 
     release();
-    // Failure rolls unreadAt back and clears the pending marker.
+    // Failure rolls unreadAt back.
     await expect(dot).toHaveCount(0);
-    await expect(targetRow).not.toHaveAttribute('aria-busy', 'true');
-    await expect(rowWrap(page, target)).not.toHaveAttribute('data-pending', '');
     await expect(page.locator('.hm-toast-message')).toContainText('unread failed for test');
 
     // Success path: the mark survives the authoritative confirmation.
     await page.unroute(`**/api/sessions/${target}/unread`);
     await targetRow.click({ button: 'right' });
     await page.getByRole('menuitem', { name: '标记为未读' }).click();
-    await expect(dot).toBeVisible();
-    await expect(targetRow).not.toHaveAttribute('aria-busy', 'true');
     await expect(dot).toBeVisible();
     await expect
       .poll(async () => {
@@ -299,7 +288,6 @@ test('archiving removes the row optimistically and restores it when the write fa
     release();
     // Failure rolls archivedAt back and reports the error.
     await expect(targetRow).toBeVisible();
-    await expect(targetRow).not.toHaveAttribute('aria-busy', 'true');
     await expect(page.locator('.hm-toast-message')).toContainText('archive failed for test');
   } finally {
     release();
@@ -370,8 +358,6 @@ test('moving a conversation to a section is optimistic and moves back when the c
     const movedRow = sectionBlock.locator(`.session-row[data-session-id="${target}"]`);
     // The row appears in the target section before the command answers.
     await expect(movedRow).toBeVisible();
-    await expect(movedRow).toHaveAttribute('aria-busy', 'true');
-    await expect(rowWrap(page, target)).toHaveAttribute('data-pending', '');
     await expect(projectGroup.locator(`.session-row[data-session-id="${target}"]`)).toHaveCount(0);
     await expect.poll(() => intercepted).toBe(1);
 
@@ -379,8 +365,6 @@ test('moving a conversation to a section is optimistic and moves back when the c
     // Failure restores the project membership and reports the error.
     await expect(projectGroup.locator(`.session-row[data-session-id="${target}"]`)).toBeVisible();
     await expect(movedRow).toHaveCount(0);
-    await expect(row(page, target)).not.toHaveAttribute('aria-busy', 'true');
-    await expect(rowWrap(page, target)).not.toHaveAttribute('data-pending', '');
     await expect(page.locator('.hm-toast-message')).toContainText('move failed for test');
   } finally {
     release();

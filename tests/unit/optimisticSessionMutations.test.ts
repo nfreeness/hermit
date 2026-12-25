@@ -430,11 +430,9 @@ test('forget drops pending intents, ignores an in-flight response and closes its
     patch: { title: 'new' },
     request: async () => ({ title: 'new' }),
   });
-  assert.equal(queue.getPendingSnapshot().get('s1')?.has('pin'), true);
   assert.equal(host.openTickets.size, 1);
   queue.forget('s1');
   assert.deepEqual(await waiting, { ok: false, superseded: true });
-  assert.equal(queue.getPendingSnapshot().size, 0);
   host.rows.delete('s1');
   response.resolve({ session: summary('s1', { pinnedAt: '2026-02-01T00:00:00.000Z' }) });
   assert.deepEqual(await active, { ok: false, superseded: true });
@@ -643,39 +641,4 @@ test('applySessionPatch deletes keys set to undefined; local overlay helpers pre
     ]),
   );
   assert.deepEqual([...reset.keys()], ['a']);
-});
-
-test('pending snapshot reports active and queued kinds per session', async () => {
-  const host = new FakeHost();
-  host.rows.set('s1', summary('s1'));
-  host.serverRows.set('s1', summary('s1'));
-  const queue = new OptimisticSessionQueue(host);
-  const first = deferred<SessionMutationResponse>();
-  const second = deferred<SessionMutationResponse>();
-  let notifications = 0;
-  queue.subscribe(() => {
-    notifications += 1;
-  });
-  const p1 = queue.enqueue({
-    sessionId: 's1',
-    kind: 'pin',
-    patch: { pinnedAt: '2026-02-01T00:00:00.000Z' },
-    request: () => first.promise,
-  });
-  const p2 = queue.enqueue({
-    sessionId: 's1',
-    kind: 'rename',
-    patch: { title: 'x' },
-    request: () => second.promise,
-  });
-  assert.deepEqual([...(queue.getPendingSnapshot().get('s1') ?? [])].sort(), ['pin', 'rename']);
-  assert.ok(notifications > 0);
-  first.resolve({ session: summary('s1', { pinnedAt: '2026-02-01T00:00:00.000Z' }) });
-  await p1;
-  await flush();
-  assert.deepEqual([...(queue.getPendingSnapshot().get('s1') ?? [])], ['rename']);
-  second.resolve({ title: 'x' });
-  await p2;
-  await flush();
-  assert.equal(queue.getPendingSnapshot().size, 0);
 });
