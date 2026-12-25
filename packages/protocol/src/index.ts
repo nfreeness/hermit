@@ -252,7 +252,31 @@ export type SessionActivity =
   | { kind: 'tool'; name: string; input: Record<string, string> }
   | { kind: 'thinking'; text: string }
   | { kind: 'reply'; text: string }
-  | { kind: 'waiting'; reason: 'user' | 'model' | 'background' | 'resume' };
+  | {
+      kind: 'waiting';
+      reason: 'user' | 'model' | 'background' | 'resume';
+      /**
+       * How far the run got before it started waiting for the model. Only set
+       * by the server on `reason: 'model'`; absent means the stage is unknown
+       * (an older server, an external writer or a harness that reports none).
+       */
+      stage?: RunStage;
+    };
+
+/**
+ * Observable startup progress of a run. Each value states only what Hermit
+ * has seen, not what the runtime or model is doing beyond it:
+ *
+ * - `starting`: the run was accepted; the runtime is not confirmed ready yet.
+ * - `preparing`: the runtime is ready (Claude's `system init` / a ready Codex
+ *   thread), but the prompt has not been handed to it yet.
+ * - `running`: the prompt was handed to the runtime (Claude's input gate is
+ *   open / Codex `turn/start` succeeded). It does not mean the model received
+ *   or started answering it.
+ *
+ * Absent means unknown; clients must not treat it as `running`.
+ */
+export type RunStage = 'starting' | 'preparing' | 'running';
 
 /**
  * 已知的运行时。这是编译期清单，注册表决定当前进程真正驱动哪些运行时；
@@ -1479,6 +1503,8 @@ export interface RunSnapshot {
    * from a new turn of the same run (event turn id different from this value).
    */
   currentTurnId?: string;
+  /** Startup progress. Absent means unknown (older server or no stage reported). */
+  stage?: RunStage;
   status: 'running' | 'requires_action' | 'idle';
   /**
    * The turn is over but the run is still open on background work. The model
@@ -2778,6 +2804,8 @@ export type ServerMsg =
       editFrom?: string;
       /** The replaced row's timestamp, for windows without that row loaded. */
       editFromAt?: string;
+      /** Startup progress; absent means unknown or cleared (pause/end). */
+      stage?: RunStage;
     }
   | {
       /**
@@ -3243,6 +3271,11 @@ export type ServerErrorCode =
   | 'subagent_missing'
   | 'output_missing'
   | 'row_missing'
+  // Run startup.
+  /** Waiting for the runtime to start or become ready timed out; retry. */
+  | 'runtime_start_timeout'
+  /** The runtime could not be started or no usable connection was available. */
+  | 'runtime_start_failed'
   // System prompts.
   | 'system_prompt_unknown'
   | 'system_prompt_builtin'

@@ -103,6 +103,8 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   extension_icon_missing: () => t`插件图标不存在`,
 
   // Runs that ended without usable text.
+  runtime_start_timeout: () => t`等待运行时启动超时，请稍后重试`,
+  runtime_start_failed: () => t`无法启动运行时，请检查运行时是否可用`,
   execution_failed: (detail) => (detail ? t`执行失败（${detail}）` : t`执行失败`),
   turn_no_reply: () => t`Claude Code 提前结束了请求，重新发送即可继续`,
   compact_failed: (detail) => (detail ? t`压缩上下文失败：${detail}` : t`压缩上下文失败`),

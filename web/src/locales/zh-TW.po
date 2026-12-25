@@ -3216,7 +3216,6 @@ msgstr "取消釘選"
 
 #: src/components/SessionMenu.tsx
 #: src/components/settings/ArchivedSection.tsx
-#: src/components/Sidebar.tsx
 msgid "取消归档"
 msgstr "取消封存"
 
@@ -3237,7 +3236,6 @@ msgid "取消编辑"
 msgstr "取消編輯"
 
 #: src/components/SessionMenu.tsx
-#: src/components/Sidebar.tsx
 msgid "取消置顶"
 msgstr "取消置頂"
 
@@ -4815,7 +4813,6 @@ msgstr "歸屬專案"
 #: src/components/SessionMenu.tsx
 #: src/components/settings/ArchivedSection.tsx
 #: src/components/settings/SettingsView.tsx
-#: src/components/Sidebar.tsx
 msgid "归档"
 msgstr "封存"
 
@@ -5950,6 +5947,10 @@ msgstr "無法載入裝置清單："
 #: src/i18n/server-errors.ts
 msgid "无法卸载插件"
 msgstr "無法解除安裝插件"
+
+#: src/i18n/server-errors.ts
+msgid "无法启动运行时，请检查运行时是否可用"
+msgstr "無法啟動執行階段，請檢查執行階段是否可用"
 
 #: src/components/Composer.tsx
 msgid "无法引用该路径"
@@ -7738,6 +7739,11 @@ msgstr "用量趨勢"
 msgid "用默认应用打开"
 msgstr "用預設應用程式開啟"
 
+#. placeholder {0}: headerSnapshot.activeSource
+#: src/components/Message.tsx
+msgid "由 {0} 发起"
+msgstr "由 {0} 發起"
+
 #: src/components/Message.tsx
 msgid "由 {activeSource} 发起"
 msgstr "由 {activeSource} 發起"
@@ -8220,6 +8226,10 @@ msgstr "等待確認"
 #: src/components/settings/claude-code/schema.ts
 msgid "等待输入时推送通知"
 msgstr "等待輸入時推送通知"
+
+#: src/i18n/server-errors.ts
+msgid "等待运行时启动超时，请稍后重试"
+msgstr "等待執行階段啟動逾時，請稍後再試"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "简体中文"

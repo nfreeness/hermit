@@ -8,6 +8,7 @@ import type {
   PermissionMode,
   PlanApprovalOption,
   PromptKind,
+  RunStage,
   ServerMsg,
   SkillRef,
 } from '@hermit/protocol';
@@ -117,6 +118,12 @@ export interface RunOptions {
   referenceContext?: (text: string, sessionId: string | null) => Promise<string | null>;
   emit: (msg: ServerMsg) => void;
   onSession: (sessionId: string) => void;
+  /**
+   * The run reached a new observable startup stage. Harnesses report only real
+   * forward progress (no repeats, no going back); a harness that reports
+   * nothing leaves the stage unknown.
+   */
+  onStage?: (stage: RunStage) => void;
   /**
    * The transcript writes of this turn are on disk (including Claude Code's
    * leaf checkpoint). Edit-and-resend uses this to re-read the branch before
