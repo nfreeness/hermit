@@ -1764,7 +1764,7 @@ msgstr "以空白設定繼續"
 msgid "以空配置继续？"
 msgstr "以空白設定繼續？"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "价格表已更新，正在重算费用…"
 msgstr "價格表已更新，正在重算費用…"
 
@@ -7111,7 +7111,11 @@ msgstr "正在整理工作階段…"
 msgid "正在更新计划"
 msgstr "正在更新計畫"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
+msgid "正在更新费用摘要…"
+msgstr "正在更新費用摘要…"
+
+#: src/components/costs/costsRead.ts
 msgid "正在更新费用索引…"
 msgstr "正在更新費用索引…"
 
@@ -7132,7 +7136,7 @@ msgid "正在确认上一次编辑生效，请稍后再试"
 msgstr "正在確認上一次編輯生效，請稍後再試"
 
 #. placeholder {0}: coverage.pendingFiles
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "正在索引 {0} 个文件…"
 msgstr "正在索引 {0} 個檔案…"
 
@@ -8958,9 +8962,15 @@ msgstr "呼叫方式"
 msgid "费用"
 msgstr "費用"
 
+#: src/components/costs/useCostsData.ts
 #: src/i18n/server-errors.ts
 msgid "费用摘要暂时不可用，请稍后重试"
 msgstr "費用摘要暫時無法使用，請稍後重試"
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "费用摘要更新失败，显示的是上次结果"
+msgstr "費用摘要更新失敗，顯示的是上次結果"
 
 #: src/components/settings/claude-code/schema.ts
 msgid "超出部分写入文件，改返回预览与路径（4000–128000）"
@@ -9629,7 +9639,7 @@ msgstr "部分工作階段索引失敗，結果可能不完整。"
 msgid "部分内容尚未写入，仅导出已落盘内容"
 msgstr "部分內容尚未寫入，僅匯出已落盤內容"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "部分文件尚未索引"
 msgstr "部分檔案尚未索引"
 

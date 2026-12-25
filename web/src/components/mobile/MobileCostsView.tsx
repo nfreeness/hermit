@@ -33,6 +33,7 @@ import {
   sourceLabel,
 } from '../costs/options';
 import { useCostsData } from '../costs/useCostsData';
+import { coverageStatus } from '../costs/costsRead';
 import { DateRangePicker } from '../ui/DateRangePicker';
 import { ScrollArea } from '../ui/ScrollArea';
 import { SegmentedTabs } from '../ui/SegmentedTabs';
@@ -111,6 +112,10 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
     [summary?.availableSources, summary?.sourceInfo, locale],
   );
   const sourceNotes = summary ? sourceCoverageNotes(summary.sourceInfo) : [];
+  const rawCoverageText = data.coverage ? coverageStatus(data.coverage) : null;
+  // Same rule as the desktop header: a stopped update keeps the stale notice,
+  // not an "updating…" line that implies polling is still running.
+  const coverageText = rawCoverageText && (data.error || data.stale) && rawCoverageText.busy ? null : rawCoverageText;
   const busy = data.loading || data.refreshing || data.planLoading || data.planRefreshing;
   const singleDay = data.period === 'today' || data.period === 'yesterday';
   // The date button carries the period name; a custom range has none, so the
@@ -220,11 +225,36 @@ export function MobileCostsView({ projects, revision, onOpenSession, onToast, ac
             </p>
           )}
 
+          {coverageText && (
+            <p className="mobile-costs-status" role="status">
+              {coverageText.text}
+            </p>
+          )}
+
           {data.error && (
             <div className="mobile-costs-error" role="alert">
               <strong>{t`加载失败`}</strong>
               <span>{data.error}</span>
-              <button type="button" className="mobile-costs-retry" onClick={() => void data.load({ force: true })}>
+              <button
+                type="button"
+                className="mobile-costs-retry"
+                disabled={data.refreshing || data.retryAfterMs > 0}
+                onClick={() => void data.load({ force: true })}
+              >
+                {t`重试`}
+              </button>
+            </div>
+          )}
+
+          {!data.error && data.stale && (
+            <div className="mobile-costs-stale" role="status">
+              <span>{t`费用摘要更新失败，显示的是上次结果`}</span>
+              <button
+                type="button"
+                className="mobile-costs-retry"
+                disabled={data.refreshing || data.retryAfterMs > 0}
+                onClick={() => void data.load({ force: true })}
+              >
                 {t`重试`}
               </button>
             </div>

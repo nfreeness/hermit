@@ -1764,7 +1764,7 @@ msgstr "Continue with empty configuration"
 msgid "以空配置继续？"
 msgstr "Continue with an empty configuration?"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "价格表已更新，正在重算费用…"
 msgstr "Prices updated. Recalculating costs…"
 
@@ -7111,7 +7111,11 @@ msgstr "Preparing sessions…"
 msgid "正在更新计划"
 msgstr "Updating the plan"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
+msgid "正在更新费用摘要…"
+msgstr "Updating the usage summary…"
+
+#: src/components/costs/costsRead.ts
 msgid "正在更新费用索引…"
 msgstr "Updating the cost index…"
 
@@ -7132,7 +7136,7 @@ msgid "正在确认上一次编辑生效，请稍后再试"
 msgstr "Confirming the previous edit. Try again shortly."
 
 #. placeholder {0}: coverage.pendingFiles
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "正在索引 {0} 个文件…"
 msgstr "Indexing {0} files…"
 
@@ -8958,9 +8962,15 @@ msgstr "Invocation"
 msgid "费用"
 msgstr "Cost"
 
+#: src/components/costs/useCostsData.ts
 #: src/i18n/server-errors.ts
 msgid "费用摘要暂时不可用，请稍后重试"
 msgstr "Usage summary is temporarily unavailable. Try again shortly."
+
+#: src/components/costs/CostsView.tsx
+#: src/components/mobile/MobileCostsView.tsx
+msgid "费用摘要更新失败，显示的是上次结果"
+msgstr "Failed to update the usage summary. Showing the last result."
 
 #: src/components/settings/claude-code/schema.ts
 msgid "超出部分写入文件，改返回预览与路径（4000–128000）"
@@ -9629,7 +9639,7 @@ msgstr "Some sessions failed to index. Results may be incomplete."
 msgid "部分内容尚未写入，仅导出已落盘内容"
 msgstr "Some content has not been written yet; exporting persisted content only"
 
-#: src/components/costs/charts.tsx
+#: src/components/costs/costsRead.ts
 msgid "部分文件尚未索引"
 msgstr "Some files are not indexed yet"
 

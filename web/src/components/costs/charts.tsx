@@ -15,22 +15,6 @@ import { compact, dayMonth, exact, money, spansYears, totalTokens } from './form
 import { buildMetrics } from './options';
 
 /**
- * The slot in the header that normally shows "updated at". While the ledger is
- * moving, the status takes it over instead of adding a row that shifts the page
- * on every poll. A persistent incomplete state keeps the timestamp next to it:
- * the numbers are still worth reading, and their age is part of that.
- */
-export function coverageStatus(coverage: CostSummary['coverage']): { text: string; busy: boolean } | null {
-  if (coverage.pricingStale) return { text: t`价格表已更新，正在重算费用…`, busy: true };
-  if (coverage.indexing) {
-    return coverage.pendingFiles > 0
-      ? { text: t`正在索引 ${coverage.pendingFiles} 个文件…`, busy: true }
-      : { text: t`正在更新费用索引…`, busy: true };
-  }
-  return coverage.filesComplete ? null : { text: t`部分文件尚未索引`, busy: false };
-}
-
-/**
  * The four numbers that describe the period, in the same order on every
  * range: money, tokens, sessions, messages. A single day and a month answer
  * the same first questions, so the cards never move around when the period

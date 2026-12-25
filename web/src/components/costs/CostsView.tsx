@@ -24,11 +24,11 @@ import {
   TrendChart,
   TrendControls,
   WindowBars,
-  coverageStatus,
   useHeatmapMetric,
   useTrendView,
   windowHeadText,
 } from './charts';
+import { coverageStatus } from './costsRead';
 import { SessionTable } from './tables';
 import { HarnessLogo } from '../HarnessLogo';
 import { dayRange } from './format';
@@ -83,9 +83,12 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
     source,
     setSource,
     summary,
+    coverage,
     loading,
     refreshing,
     error,
+    stale,
+    retryAfterMs,
     load,
     refreshAll,
     heatmapDays,
@@ -137,8 +140,12 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
 
   const busy = loading || refreshing || planLoading || planRefreshing;
   // The status takes over the timestamp slot while the ledger is moving; a
-  // separate notice row would shift the whole page on every poll.
-  const coverageText = summary ? coverageStatus(summary.coverage) : null;
+  // separate notice row would shift the whole page on every poll. A cold
+  // skeleton still carries coverage, so its update status sits above it.
+  const rawCoverageText = coverage ? coverageStatus(coverage) : null;
+  // A failed update stops polling; keep the last timestamp instead of an
+  // "updating…" line that will never finish.
+  const coverageText = rawCoverageText && (error || stale) && rawCoverageText.busy ? null : rawCoverageText;
   const updatedText = summary ? t`更新于 ${formatDateTime(summary.generatedAt, { seconds: true })}` : '';
   // Until the first quota answer arrives, use the API-safe layout. It is valid
   // for every account and keeps an API user from ever seeing a meaningless
@@ -301,7 +308,9 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
                       ? coverageText.text
                       : `${coverageText.text} · ${updatedText}`
                     : updatedText
-                  : ''}
+                  : coverageText?.busy
+                    ? coverageText.text
+                    : ''}
               </span>
               <Tip text={t`刷新`}>
                 <Button variant="icon" aria-label={t`刷新用量`} disabled={loading || refreshing} onClick={refreshAll}>
@@ -360,7 +369,16 @@ export function CostsView({ projects, revision, onOpenSession, onToast, onMergeP
             <div className="costs-error" role="alert">
               <strong>{t`加载失败`}</strong>
               <span>{error}</span>
-              <Button size="sm" onClick={() => void load({ force: true })}>
+              <Button size="sm" disabled={refreshing || retryAfterMs > 0} onClick={() => void load({ force: true })}>
+                {t`重试`}
+              </Button>
+            </div>
+          )}
+
+          {!error && stale && (
+            <div className="costs-plan-stale" role="status">
+              <span>{t`费用摘要更新失败，显示的是上次结果`}</span>
+              <Button size="sm" disabled={refreshing || retryAfterMs > 0} onClick={() => void load({ force: true })}>
                 {t`重试`}
               </Button>
             </div>

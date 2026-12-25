@@ -1594,6 +1594,21 @@
   color: var(--text-secondary);
 }
 
+.mobile-costs-status {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+}
+
+.mobile-costs-stale {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 0;
+  color: var(--text-secondary);
+  font-size: 13px;
+}
+
 .mobile-costs-range {
   flex: 0 1 auto;
   min-width: 0;
@@ -2032,6 +2047,10 @@
   background: transparent;
   color: var(--text-secondary);
   font-size: 13px;
+}
+
+.mobile-costs-retry:disabled {
+  opacity: 0.5;
 }
 
 /* The first scan's placeholder, in the phone's own order: one big number,

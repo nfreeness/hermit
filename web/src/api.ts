@@ -253,6 +253,8 @@ export class ApiError extends Error {
   status: number;
   /** The server's structured body, which carries versions on a 409. */
   body?: Record<string, unknown>;
+  /** Minimum retry delay from a numeric `Retry-After` header, when present. */
+  retryAfterMs?: number;
   constructor(message: string, status: number, body?: Record<string, unknown>) {
     super(message);
     this.status = status;
@@ -283,6 +285,11 @@ async function parseError(response: Response): Promise<never> {
   }
   if (response.status === 401) throw new UnauthorizedError('unauthorized');
   const error = new ApiError(message, response.status, body);
+  const retryAfter = response.headers.get('retry-after');
+  const retryAfterSeconds = retryAfter === null ? Number.NaN : Number(retryAfter);
+  if (Number.isFinite(retryAfterSeconds) && retryAfterSeconds >= 0) {
+    error.retryAfterMs = Math.min(retryAfterSeconds, 30) * 1000;
+  }
   if (response.status === 409 && body?.code === 'config_recovery_pending') {
     for (const listener of configRecoveryListeners) {
       try {
@@ -946,6 +953,7 @@ export const api = {
     sessionSort?: CostSessionSort,
     sessionOrder?: CostSortOrder,
     source?: string,
+    signal?: AbortSignal,
   ) => {
     const query = new URLSearchParams({ period });
     if (start) query.set('start', start);
@@ -961,7 +969,7 @@ export const api = {
     if (sessionOrder) query.set('order', sessionOrder);
     // Runtime id; omitted means every source in the ledger.
     if (source) query.set('source', source);
-    return request<CostSummary>(`/api/costs/summary?${query.toString()}`);
+    return request<CostSummary>(`/api/costs/summary?${query.toString()}`, signal ? { signal } : undefined);
   },
   costStatus: () => request<CostStatus>('/api/costs/status'),
   planUsage: (force?: boolean) => request<PlanUsageSnapshot>(`/api/usage/plan${force ? '?force=1' : ''}`),

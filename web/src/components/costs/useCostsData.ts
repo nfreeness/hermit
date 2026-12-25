@@ -1,10 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type {
   CostDayPoint,
   CostPeriodKind,
   CostSessionSort,
   CostSortOrder,
-  CostSummary,
   PlanUsageSnapshot,
   ProjectInfo,
 } from '@hermit/protocol';
@@ -12,11 +11,14 @@ import { api, ApiError, UnauthorizedError } from '../../api';
 import { t } from '@lingui/core/macro';
 import { isDayKey, todayKey } from '../../utils/time';
 import type { CostZone } from './options';
+import { CostsReader, SummaryCache, summaryCacheKey, type CostsQuery, type CostsReadEnv } from './costsRead';
 
 /**
  * The cost ledger's data layer, shared by the desktop and the phone view.
  * Everything that shapes a request lives here (period, day boundary, project,
  * session order, paging); each view only decides how to draw the answer.
+ * The answer lifecycle itself lives in `costsRead.ts` so it can be tested
+ * without React.
  */
 
 const ZONE_KEY = 'hermit.costs.zone.v1';
@@ -114,65 +116,11 @@ function readFilterPrefs(): FilterPrefs | null {
 }
 
 /**
- * Reopening 费用 used to start from an empty screen and re-request the same
- * totals, so the skeleton painted even when the filters had not changed. The
- * last answer stays in memory per query: the page paints it at once and the
- * request in flight revalidates it.
- *
- * Entries carry the day they were written. Preset periods resolve their range
- * when asked, so a cached "today" must not survive midnight and pose as the
- * new day's totals.
+ * Settled answers stay in memory per query across visits to the page: reopening
+ * the same view paints what it painted last time and revalidates in place.
+ * Entries expire by day and only settled results are written (see costsRead).
  */
-interface CachedSummary {
-  day: string;
-  summary: CostSummary;
-}
-
-const SUMMARY_CACHE_LIMIT = 8;
-const summaryCache = new Map<string, CachedSummary>();
-
-function summaryCacheKey(query: {
-  period: CostPeriodKind;
-  queryStart: string;
-  queryEnd: string;
-  projectPath: string;
-  zone: CostZone;
-  sessionSort: CostSessionSort;
-  sessionOrder: CostSortOrder;
-  source: string;
-}): string {
-  return [
-    query.period,
-    query.queryStart,
-    query.queryEnd,
-    query.projectPath,
-    query.zone,
-    query.sessionSort,
-    query.sessionOrder,
-    query.source,
-  ].join('\u0000');
-}
-
-function readSummaryCache(key: string): CostSummary | null {
-  const hit = summaryCache.get(key);
-  if (!hit) return null;
-  if (hit.day !== todayKey()) {
-    summaryCache.delete(key);
-    return null;
-  }
-  return hit.summary;
-}
-
-function writeSummaryCache(key: string, summary: CostSummary): void {
-  // Re-insert so the map's order is least- to most-recently used.
-  summaryCache.delete(key);
-  summaryCache.set(key, { day: todayKey(), summary });
-  while (summaryCache.size > SUMMARY_CACHE_LIMIT) {
-    const oldest = summaryCache.keys().next().value;
-    if (oldest === undefined) break;
-    summaryCache.delete(oldest);
-  }
-}
+const summaryCache = new SummaryCache();
 
 /** The heatmap's fixed year is cached the same way, keyed by its own filters. */
 interface CachedHeatmap {
@@ -199,7 +147,7 @@ function readHeatmapCache(key: string): CostDayPoint[] {
 function writeHeatmapCache(key: string, days: CostDayPoint[]): void {
   heatmapCache.delete(key);
   heatmapCache.set(key, { day: todayKey(), days });
-  while (heatmapCache.size > SUMMARY_CACHE_LIMIT) {
+  while (heatmapCache.size > 8) {
     const oldest = heatmapCache.keys().next().value;
     if (oldest === undefined) break;
     heatmapCache.delete(oldest);
@@ -236,10 +184,7 @@ export function useCostsData({
   const queryStart = period === 'custom' && isDayKey(customStart) ? customStart : '';
   const queryEnd = period === 'custom' && isDayKey(customEnd) ? customEnd : '';
 
-  // The query, not the page, owns the cached answer: reopening the same view
-  // paints what it painted last time instead of a skeleton, and the request
-  // below revalidates it in place.
-  const cacheKey = summaryCacheKey({
+  const query: CostsQuery = {
     period,
     queryStart,
     queryEnd,
@@ -248,17 +193,56 @@ export function useCostsData({
     sessionSort,
     sessionOrder,
     source,
+  };
+  const cacheKey = summaryCacheKey(query);
+
+  const [reader] = useState(() => {
+    const env: CostsReadEnv = {
+      fetchSummary: (next, { force, signal }) =>
+        api.costSummary(
+          next.period,
+          next.queryStart || undefined,
+          next.queryEnd || undefined,
+          next.projectPath || undefined,
+          force,
+          next.zone,
+          SESSION_LIMIT,
+          0,
+          next.sessionSort,
+          next.sessionOrder,
+          next.source || undefined,
+          signal,
+        ),
+      now: () => Date.now(),
+      setTimer: (callback, ms) => window.setTimeout(callback, ms),
+      clearTimer: (handle) => window.clearTimeout(handle as number),
+      isVisible: () => document.visibilityState === 'visible',
+      onVisibilityChange: (listener) => {
+        document.addEventListener('visibilitychange', listener);
+        return () => document.removeEventListener('visibilitychange', listener);
+      },
+      todayKey,
+      describeError: (cause) =>
+        cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : t`加载失败`,
+      summaryErrorText: () => t`费用摘要暂时不可用，请稍后重试`,
+      isSourceInvalid: (cause) => cause instanceof ApiError && cause.body?.code === 'costs_source_invalid',
+      retryAfterMs: (cause) => (cause instanceof ApiError ? (cause.retryAfterMs ?? 0) : 0),
+      onSourceInvalid: () => setSource(''),
+    };
+    return new CostsReader({ key: cacheKey, query, env, cache: summaryCache });
   });
-  const [cachedSummary] = useState(() => readSummaryCache(cacheKey));
-  const [summary, setSummary] = useState<CostSummary | null>(cachedSummary);
-  // `load` must not depend on `summary` (its effect would re-run on every
-  // answer), so the "is there something on screen already" question goes
-  // through a ref.
-  const summaryRef = useRef<CostSummary | null>(cachedSummary);
-  const [loading, setLoading] = useState(cachedSummary === null);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const requestSeq = useRef(0);
+  const readState = useSyncExternalStore(reader.subscribe, reader.getState);
+  // Render the skeleton immediately when the query moved ahead of the reader's
+  // state, so the previous query's numbers never appear under the new filter.
+  const matchesQuery = readState.key === cacheKey;
+  const summary = matchesQuery ? readState.summary : null;
+  const coverage = matchesQuery ? readState.coverage : null;
+  const loading = matchesQuery ? readState.loading : true;
+  const refreshing = matchesQuery ? readState.refreshing : false;
+  const error = matchesQuery ? readState.error : null;
+  const stale = matchesQuery ? readState.stale : false;
+  const retryAfterMs = matchesQuery ? readState.retryAfterMs : 0;
+
   // The heatmap covers its own fixed range, so it owns a second request. It
   // refreshes when the filters change or the user refreshes, not on every
   // transcript revision: a year-long ledger pass per write is not worth the
@@ -274,63 +258,13 @@ export function useCostsData({
   const planRef = useRef<PlanUsageSnapshot | null>(null);
   const planSeq = useRef(0);
 
-  const load = useCallback(
-    async (options: { force?: boolean; quiet?: boolean } = {}) => {
-      const seq = ++requestSeq.current;
-      // With a cached answer on screen this is a background revalidation: the
-      // page keeps its numbers and the refresh control stays usable.
-      if (!options.quiet && !summaryRef.current) setLoading(true);
-      setRefreshing(true);
-      try {
-        // Always fetch the one page from the start and replace the result. An
-        // offset page can skip or resurrect rows when a session is deleted or
-        // falls out of a preset period between requests.
-        const next = await api.costSummary(
-          period,
-          queryStart || undefined,
-          queryEnd || undefined,
-          projectPath || undefined,
-          options.force,
-          zone,
-          SESSION_LIMIT,
-          0,
-          sessionSort,
-          sessionOrder,
-          source || undefined,
-        );
-        if (seq !== requestSeq.current) return;
-        writeSummaryCache(cacheKey, next);
-        summaryRef.current = next;
-        setSummary(next);
-        setError(null);
-      } catch (cause) {
-        if (seq !== requestSeq.current) return;
-        // A remembered source can outlive the ledger that knew it. The server
-        // rejects the unknown id before there is a summary to validate
-        // against, so drop the filter and let the dependency reload the page.
-        if (cause instanceof ApiError && cause.body?.code === 'costs_source_invalid') {
-          setSource('');
-          return;
-        }
-        const message =
-          cause instanceof ApiError ? cause.message : cause instanceof Error ? cause.message : t`加载失败`;
-        setError(message);
-      } finally {
-        if (seq === requestSeq.current) {
-          setLoading(false);
-          setRefreshing(false);
-        }
-      }
-    },
-    [cacheKey, period, queryStart, queryEnd, projectPath, zone, sessionSort, sessionOrder, source],
-  );
-
   // The heatmap's request is independent of the period: it always covers the
   // last year, follows the project and zone filters, and is asked for one
   // session row because only `days` is read.
   useEffect(() => {
     if (!active) return;
     const seq = ++heatmapSeq.current;
+    const controller = new AbortController();
     const { start, end } = heatmapRange();
     void api
       .costSummary(
@@ -345,6 +279,7 @@ export function useCostsData({
         undefined,
         undefined,
         source || undefined,
+        controller.signal,
       )
       .then((next) => {
         if (seq !== heatmapSeq.current) return;
@@ -352,13 +287,14 @@ export function useCostsData({
         setHeatmapDays(next.days);
       })
       .catch(() => undefined);
+    return () => controller.abort();
   }, [active, projectPath, zone, source, heatmapNonce]);
 
   // The heatmap answers from the same snapshot as the summary, but it is its
   // own request. While the indexer is still filling the ledger the summary
   // polls; without this the heatmap would keep its first, nearly empty answer
   // until a filter changes. Refetch once the ledger stops moving.
-  const coverageBusy = summary ? summary.coverage.indexing || summary.coverage.pricingStale : false;
+  const coverageBusy = coverage ? coverage.summaryPending || coverage.indexing || coverage.pricingStale : false;
   const wasCoverageBusy = useRef(coverageBusy);
   useEffect(() => {
     if (wasCoverageBusy.current && !coverageBusy) setHeatmapNonce((value) => value + 1);
@@ -435,38 +371,33 @@ export function useCostsData({
     };
   }, [active, loadPlan]);
 
-  // A query with a cached answer paints it before the request goes out, so
-  // switching back to a period returns to its numbers instead of leaving the
-  // previous period's on screen.
-  useEffect(() => {
-    const cached = readSummaryCache(cacheKey);
-    if (cached) {
-      summaryRef.current = cached;
-      setSummary(cached);
-      setLoading(false);
-    }
-    void load();
-  }, [load, revision, cacheKey]);
+  // Layout effect: a cached answer for the new query paints before the frame,
+  // and a miss shows the skeleton instead of the previous query's numbers.
+  useLayoutEffect(() => {
+    reader.setQuery(cacheKey, query);
+  }, [reader, cacheKey]);
 
-  // While the indexer is still writing, the page polls the read-only snapshot.
-  // The server never parses a transcript for this request, so a short poll is
-  // cheaper than a full refresh and the numbers fill in from new to old.
   useEffect(() => {
-    if (!active || !summary || error) return;
-    if (!summary.coverage.indexing && !summary.coverage.pricingStale) return;
-    const refresh = () => {
-      if (document.visibilityState === 'visible') void load({ quiet: true });
-    };
-    // A hidden tab must keep the effect alive: the timer alone would fire,
-    // skip the request, and never schedule another one. The listener resumes
-    // as soon as the tab is visible again.
-    document.addEventListener('visibilitychange', refresh);
-    const timer = window.setTimeout(refresh, 1_500);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', refresh);
-    };
-  }, [active, error, load, summary]);
+    reader.setActive(active);
+  }, [reader, active]);
+
+  const lastRevision = useRef(revision);
+  useEffect(() => {
+    if (lastRevision.current === revision) return;
+    lastRevision.current = revision;
+    reader.notifyRevision();
+  }, [reader, revision]);
+
+  useEffect(() => () => reader.dispose(), [reader]);
+
+  const load = useCallback(
+    (options: { force?: boolean; quiet?: boolean } = {}) => {
+      if (options.force) return reader.refresh();
+      reader.notifyRevision();
+      return Promise.resolve();
+    },
+    [reader],
+  );
 
   // A preset owns the displayed range; write its resolved days back into the
   // inputs without re-querying (the query only carries dates for `custom`).
@@ -548,7 +479,7 @@ export function useCostsData({
     // the old shape on screen; ask it again once the pass is done.
     const ledger = load({ force: true, quiet: true });
     void Promise.allSettled([ledger, loadPlan({ force: true })]);
-    void ledger.finally(() => setHeatmapNonce((value) => value + 1));
+    void ledger.then(() => setHeatmapNonce((value) => value + 1));
   };
 
   return {
@@ -564,9 +495,12 @@ export function useCostsData({
     source,
     setSource,
     summary,
+    coverage,
     loading,
     refreshing,
     error,
+    stale,
+    retryAfterMs,
     load,
     refreshAll,
     heatmapDays,
