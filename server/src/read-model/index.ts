@@ -21,15 +21,25 @@ import {
 import {
   boundedTailInPool,
   cancelIndexSession,
+  cancelTailSession,
   indexInPool,
   isCanceledError,
   isContentLimitError,
+  isQueueFullError,
   poolSize,
   poolDisabled,
 } from '../costs/worker-pool.js';
 import type { BoundedTailResult } from '../transcript/bounded-read.js';
 import { TAIL_READ_MAX_BYTES } from '../transcript/bounded-read.js';
 import { TAIL_RING_MAX_BYTES, TAIL_RING_MAX_ROWS } from '../transcript/tail-ring.js';
+import {
+  TAIL_SINGLE_ROW_MAX_BYTES,
+  TAIL_WINDOW_DEFAULT_LIMIT,
+  TAIL_WINDOW_DEFAULT_MAX_BYTES,
+  TAIL_WINDOW_DESKTOP_LIMIT,
+  TAIL_WINDOW_DESKTOP_MAX_BYTES,
+} from '../transcript/tail-window.js';
+import { createLogger } from '../logging/index.js';
 import { __resetSkippedLongLinesForTests, noteSkippedLongLines, skippedLongLinesCount } from '../transcript/read.js';
 import { buildPersisted, loadPersisted, savePersisted, type PersistedIgnored } from './persist.js';
 import {
@@ -95,6 +105,8 @@ import {
   trimUnitsToBudget,
 } from '../search/extract.js';
 import type { SearchUnit } from '../search/session-search.js';
+
+const logger = createLogger({}, 'read-model');
 
 /**
  * Lifecycle of the read model.
@@ -264,7 +276,31 @@ const pendingTail = new Set<string>();
 /** Session file key for which a tail backfill already failed/settled. */
 const tailAttempted = new Map<string, string>();
 let tailPassPromise: Promise<void> | null = null;
-const tailReads = new Map<string, Promise<boolean>>();
+
+export type TailEnsureOutcome =
+  | { status: 'ready' }
+  | { status: 'busy' }
+  | { status: 'missing' }
+  | {
+      status: 'unavailable';
+      reason: 'oversized' | 'incomplete' | 'uncertified' | 'parse-failed' | 'budget';
+      detail?: string;
+    }
+  | { status: 'superseded' };
+
+interface TailRun {
+  promise: Promise<TailEnsureOutcome>;
+  priority: boolean;
+  background: boolean;
+  cancelled: boolean;
+}
+
+const tailReads = new Map<string, TailRun>();
+/** Deterministic parse outcomes for the current file key: never retried until bytes change. */
+const tailUnavailable = new Map<
+  string,
+  { key: string; reason: 'oversized' | 'incomplete' | 'parse-failed'; detail?: string }
+>();
 /** Tail projection/backfill counters exposed on `/api/diagnostics/perf`. */
 const tailMetrics = {
   boundedReads: 0,
@@ -275,6 +311,12 @@ const tailMetrics = {
   boundedTruncated: 0,
   boundedBytesRead: 0,
   boundedFallbacks: 0,
+  boundedCanceled: 0,
+  boundedBusy: 0,
+  boundedUnavailable: 0,
+  windowTrims: 0,
+  windowOversizedLatest: 0,
+  updatedDropped: 0,
   fullIndexParses: 0,
   projectedTails: 0,
   ringTruncatedTails: 0,
@@ -411,6 +453,7 @@ function clearSessionTail(id: string, markDirty = true): boolean {
   delete session.tailContentOrder;
   delete session.tailUsedAt;
   tailAttempted.delete(id);
+  tailUnavailable.delete(id);
   clearTailMetaMemoryForSession(id);
   const keyPrefix = `${id}\u0000`;
   for (const key of [...dirtyTailMetaKeys]) if (key.startsWith(keyPrefix)) dirtyTailMetaKeys.delete(key);
@@ -895,6 +938,7 @@ function removeSession(id: string): boolean {
   pendingText.delete(id);
   pendingTail.delete(id);
   tailAttempted.delete(id);
+  tailUnavailable.delete(id);
   const hadTail = clearSessionTail(id, false);
   if (hadTail || dirtyTailIds.has(id)) {
     markTailDirty(id);
@@ -1050,9 +1094,14 @@ function refreshVisibility(): boolean {
       !retries.has(id) &&
       existsSync(session.file) &&
       tailAttempted.get(id) !== session.key &&
+      tailUnavailable.get(id)?.key !== session.key &&
       (!abandoned.has(id) || abandoned.get(id) !== session.key);
     if (needsTail) pendingTail.add(id);
     else pendingTail.delete(id);
+  }
+  for (const [id, entry] of tailUnavailable) {
+    const session = getSnapshot().sessions.get(id);
+    if (!session || session.key !== entry.key) tailUnavailable.delete(id);
   }
   prunePendingText();
   if (rootReadable && ready && !building && pendingText.size > 0) {
@@ -1065,7 +1114,13 @@ function refreshVisibility(): boolean {
   return changed;
 }
 
+let tailPassPausedForTests = false;
+export function __setTailPassPausedForTests(paused: boolean): void {
+  tailPassPausedForTests = paused;
+}
+
 function startTailPass(): Promise<void> {
+  if (tailPassPausedForTests) return Promise.resolve();
   if (tailPassPromise) return tailPassPromise;
   const run = (async () => {
     if (building) return;
@@ -1084,13 +1139,14 @@ function startTailPass(): Promise<void> {
       const current = getSnapshot().sessions.get(session.id);
       if (!current || hasCurrentTail(current)) continue;
       if (tailAttempted.get(session.id) === current.key) continue;
-      await ensureModelTail(session.id, { background: true });
+      const outcome = await ensureModelTail(session.id, { background: true });
       const after = getSnapshot().sessions.get(session.id);
-      if (after && hasCurrentTail(after)) {
+      if (outcome.status === 'ready') {
         tailAttempted.delete(session.id);
-      } else if (after && !tailReads.has(session.id)) {
+      } else if (outcome.status === 'unavailable' && after) {
         tailAttempted.set(session.id, after.key);
       }
+      // busy/superseded stay unmarked so a later pass or open retries.
     }
   })()
     .catch((error: unknown) => {
@@ -1105,18 +1161,68 @@ function startTailPass(): Promise<void> {
   return run;
 }
 
+function noteProjectionFailure(reason: 'oversized' | 'incomplete', detail?: string): void {
+  if (reason === 'oversized') {
+    tailMetrics.oversizedTails += 1;
+    if (detail?.startsWith('latest-')) tailMetrics.windowOversizedLatest += 1;
+  } else {
+    tailMetrics.incompleteTails += 1;
+  }
+}
+
+function noteProjectedTail(tail: ProjectedTail): void {
+  tailMetrics.projectedTails += 1;
+  if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
+  if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
+  if (tail.hasMoreBefore) tailMetrics.windowTrims += 1;
+  if (!tail.updatedItemsComplete) tailMetrics.updatedDropped += 1;
+}
+
+function markTailUnavailable(
+  id: string,
+  key: string,
+  reason: 'oversized' | 'incomplete' | 'parse-failed',
+  detail?: string,
+): void {
+  tailUnavailable.set(id, { key, reason, ...(detail ? { detail } : {}) });
+}
+
+function logTailUnavailable(
+  id: string,
+  reason: 'oversized' | 'incomplete' | 'uncertified' | 'parse-failed' | 'budget',
+  detail?: string,
+): void {
+  logger.info('tail_unavailable', {
+    sessionId: id,
+    reason,
+    ...(detail ? { detail } : {}),
+  });
+}
+
+interface ApplyBoundedResult {
+  applied: boolean;
+  superseded?: boolean;
+  absent?: boolean;
+  failure?: { reason: 'oversized' | 'incomplete'; detail?: string };
+}
+
 /**
  * Apply one certified bounded tail parse to the in-memory projection. The
  * file identity must still match the version registered here; a result from a
  * superseded snapshot is dropped rather than published under a newer order.
  */
-function applyBoundedTailResult(id: string, result: Extract<BoundedTailResult, { ok: true }>): boolean {
+function applyBoundedTailResult(
+  id: string,
+  result: Extract<BoundedTailResult, { ok: true }>,
+  isCurrent: () => boolean,
+): ApplyBoundedResult {
+  if (!isCurrent()) return { applied: false, superseded: true };
   const session = getSnapshot().sessions.get(id);
-  if (!session || !isListableTail(session)) return false;
-  if (transcriptFileVersion(session.file) !== result.fileIdentity) return false;
+  if (!session || !isListableTail(session)) return { applied: false, absent: true };
+  if (transcriptFileVersion(session.file) !== result.fileIdentity) return { applied: false };
   const parserVersion = parserVersionFor(session.backend);
   const inputs = tailVersionInputsFor(session, parserVersion);
-  if (!inputs) return false;
+  if (!inputs) return { applied: false };
   const version = detailVersions().registerCurrent(id, inputs);
   const projected = projectTail({
     summary: session.summary,
@@ -1124,14 +1230,14 @@ function applyBoundedTailResult(id: string, result: Extract<BoundedTailResult, {
     ...(result.metadataIncomplete ? { metadataIncomplete: true } : {}),
   });
   if (!projected.ok) {
-    if (projected.reason === 'oversized') tailMetrics.oversizedTails += 1;
-    else tailMetrics.incompleteTails += 1;
-    return false;
+    noteProjectionFailure(projected.reason, projected.detail);
+    return {
+      applied: false,
+      failure: { reason: projected.reason, detail: projected.detail },
+    };
   }
   const tail = projected.tail;
-  tailMetrics.projectedTails += 1;
-  if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
-  if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
+  noteProjectedTail(tail);
   if (session.tail) {
     tailMemoryBytes -= session.tail.staticBytes;
     if (tailMemoryBytes < 0) tailMemoryBytes = 0;
@@ -1143,116 +1249,291 @@ function applyBoundedTailResult(id: string, result: Extract<BoundedTailResult, {
   tailMemoryBytes += tail.staticBytes;
   enforceTailMemoryBudget(id);
   tailAttempted.delete(id);
+  tailUnavailable.delete(id);
   markTailDirty(id);
   markSessionDirty(id);
   changedIds.add(id);
+  if (!isCurrent()) return { applied: false, superseded: true };
   if (tailSettledListener) {
     tailSettledListener(id, tailSettledInfoFor(tail, version.metaVersion, version.contentOrder));
   }
-  return true;
+  return { applied: true };
 }
 
-/**
- * Interaction-driven tail read: one shared bounded suffix read per session,
- * writing the certified versioned projection back. It never waits on the
- * low-priority full backfill pass; a full backfill job for this session is
- * canceled first so this open gets a worker immediately. Only an uncertified
- * suffix falls back to the existing full index parse.
- */
-export function ensureModelTail(id: string, options: { background?: boolean } = {}): Promise<boolean> {
-  const existing = tailReads.get(id);
-  if (existing) return existing;
-  const session = getSnapshot().sessions.get(id);
-  if (!session || !isListableTail(session)) return Promise.resolve(false);
-  if (hasCurrentTail(session)) return Promise.resolve(true);
-  pendingTail.delete(id);
-  const background = options.background === true;
-  if (!background) cancelIndexSession(id);
-  const run = (async () => {
-    for (let attempt = 0; attempt < 2; attempt += 1) {
-      const current = getSnapshot().sessions.get(id);
-      if (!current || !isListableTail(current)) return false;
-      let bounded: BoundedTailResult | null = null;
-      try {
-        bounded = await boundedTailInPool({
-          file: current.file,
-          sessionId: id,
-          profile: readModelProfileFor(current.backend),
-          priority: !background,
-        });
-      } catch {
-        bounded = null;
-      }
-      if (!bounded) {
-        tailMetrics.boundedFailed += 1;
-        break;
-      }
-      tailMetrics.boundedReads += 1;
-      tailMetrics.boundedBytesRead += bounded.bytesRead ?? 0;
-      if (bounded.ok) {
-        tailMetrics.boundedOk += 1;
-        if (bounded.truncated) tailMetrics.boundedTruncated += 1;
-        if (applyBoundedTailResult(id, bounded)) {
-          if (!background) {
-            scheduleBroadcast(true);
-            schedulePersist();
-          }
-          return true;
-        }
-        // The file changed after the read started; try once more with the
-        // newer snapshot before spending a full parse on the fallback path.
-        continue;
-      }
-      if (bounded.reason === 'changed') {
-        tailMetrics.boundedChanged += 1;
-        continue;
-      }
-      if (bounded.reason === 'missing') {
-        tailMetrics.boundedFailed += 1;
-        return false;
-      }
-      if (bounded.reason === 'uncertified') tailMetrics.boundedUncertified += 1;
-      else tailMetrics.boundedFailed += 1;
-      break;
-    }
-    const current = getSnapshot().sessions.get(id);
-    if (!current) return false;
-    let stat;
-    try {
-      stat = statSync(current.file);
-    } catch {
-      return false;
-    }
-    tailMetrics.boundedFallbacks += 1;
-    try {
-      await indexFile(
-        { file: current.file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend: current.backend },
-        true,
-        undefined,
-        true,
-      );
-    } catch {
-      return false;
-    }
-    const after = getSnapshot().sessions.get(id);
-    if (after && hasCurrentTail(after)) {
-      tailAttempted.delete(id);
-      if (!background) {
-        scheduleBroadcast(true);
-        schedulePersist();
-      }
-      return true;
-    }
-    if (after) tailAttempted.set(id, after.key);
-    return false;
-  })();
+function startTailRun(id: string, background: boolean): TailRun {
+  const run: TailRun = {
+    promise: Promise.resolve({ status: 'superseded' }),
+    priority: !background,
+    background,
+    cancelled: false,
+  };
   tailReads.set(id, run);
-  void run.finally(() => {
+  const promise = runTail(id, run, background);
+  run.promise = promise;
+  void promise.finally(() => {
     if (tailReads.get(id) === run) tailReads.delete(id);
     // A failed or evicted attempt may become eligible after a file change.
     refreshVisibility();
   });
   return run;
+}
+
+async function runTail(id: string, run: TailRun, background: boolean): Promise<TailEnsureOutcome> {
+  const isCurrent = (): boolean => !run.cancelled && tailReads.get(id) === run;
+  let fallback: { reason: 'incomplete' | 'uncertified' | 'parse-failed' | 'budget'; detail?: string } | null = null;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (!isCurrent()) return { status: 'superseded' };
+    const current = getSnapshot().sessions.get(id);
+    if (!current || !isListableTail(current)) return { status: 'missing' };
+    if (hasCurrentTail(current)) return { status: 'ready' };
+    let bounded: BoundedTailResult | null = null;
+    try {
+      bounded = await boundedTailInPool({
+        file: current.file,
+        sessionId: id,
+        profile: readModelProfileFor(current.backend),
+        priority: run.priority,
+      });
+    } catch (error) {
+      if (isCanceledError(error)) {
+        tailMetrics.boundedCanceled += 1;
+        logger.info('tail_read_canceled', { sessionId: id, priority: run.priority });
+        return { status: 'superseded' };
+      }
+      if (!isCurrent()) return { status: 'superseded' };
+      if (isQueueFullError(error)) {
+        tailMetrics.boundedBusy += 1;
+        logger.debug('tail_read_busy', { sessionId: id, priority: run.priority });
+        return { status: 'busy' };
+      }
+      tailMetrics.boundedFailed += 1;
+      if (run.priority) {
+        tailMetrics.boundedUnavailable += 1;
+        const detail = 'bounded-worker-failed';
+        logTailUnavailable(id, 'parse-failed', detail);
+        return { status: 'unavailable', reason: 'parse-failed', detail };
+      }
+      fallback = { reason: 'parse-failed', detail: 'bounded-worker-failed' };
+      break;
+    }
+    if (!isCurrent()) return { status: 'superseded' };
+    if (!bounded) {
+      tailMetrics.boundedFailed += 1;
+      if (run.priority) {
+        tailMetrics.boundedUnavailable += 1;
+        const detail = 'bounded-empty';
+        logTailUnavailable(id, 'parse-failed', detail);
+        return { status: 'unavailable', reason: 'parse-failed', detail };
+      }
+      fallback = { reason: 'parse-failed', detail: 'bounded-empty' };
+      break;
+    }
+    tailMetrics.boundedReads += 1;
+    tailMetrics.boundedBytesRead += bounded.bytesRead ?? 0;
+    if (bounded.ok) {
+      tailMetrics.boundedOk += 1;
+      if (bounded.truncated) tailMetrics.boundedTruncated += 1;
+      const applied = applyBoundedTailResult(id, bounded, isCurrent);
+      if (applied.superseded || !isCurrent()) return { status: 'superseded' };
+      if (applied.applied) {
+        if (!background) {
+          scheduleBroadcast(true);
+          schedulePersist();
+        }
+        return { status: 'ready' };
+      }
+      if (applied.absent) return { status: 'missing' };
+      if (applied.failure) {
+        const failure = applied.failure;
+        if (failure.reason === 'oversized') {
+          const after = getSnapshot().sessions.get(id);
+          if (after) markTailUnavailable(id, after.key, 'oversized', failure.detail);
+          if (run.priority) tailMetrics.boundedUnavailable += 1;
+          logTailUnavailable(id, 'oversized', failure.detail);
+          return {
+            status: 'unavailable',
+            reason: 'oversized',
+            ...(failure.detail ? { detail: failure.detail } : {}),
+          };
+        }
+        if (run.priority) {
+          tailMetrics.boundedUnavailable += 1;
+          logTailUnavailable(id, 'incomplete', failure.detail);
+          return {
+            status: 'unavailable',
+            reason: 'incomplete',
+            ...(failure.detail ? { detail: failure.detail } : {}),
+          };
+        }
+        fallback = { reason: 'incomplete', ...(failure.detail ? { detail: failure.detail } : {}) };
+        break;
+      }
+      // The file changed after the read started; retry once with the newer
+      // snapshot before deciding the priority outcome or background fallback.
+      if (attempt === 1) {
+        if (run.priority) {
+          tailMetrics.boundedUnavailable += 1;
+          logTailUnavailable(id, 'budget', 'version-changed');
+          return { status: 'unavailable', reason: 'budget', detail: 'version-changed' };
+        }
+        fallback = { reason: 'budget', detail: 'version-changed' };
+        break;
+      }
+      continue;
+    }
+    if (bounded.reason === 'changed') {
+      tailMetrics.boundedChanged += 1;
+      if (attempt === 1) {
+        if (run.priority) {
+          tailMetrics.boundedUnavailable += 1;
+          logTailUnavailable(id, 'budget', 'version-changed');
+          return { status: 'unavailable', reason: 'budget', detail: 'version-changed' };
+        }
+        fallback = { reason: 'budget', detail: 'version-changed' };
+        break;
+      }
+      continue;
+    }
+    if (bounded.reason === 'missing') {
+      tailMetrics.boundedFailed += 1;
+      return { status: 'missing' };
+    }
+    if (bounded.reason === 'uncertified') {
+      tailMetrics.boundedUncertified += 1;
+      if (run.priority) {
+        tailMetrics.boundedUnavailable += 1;
+        const detail = bounded.detail ?? 'bounded-uncertified';
+        logTailUnavailable(id, 'uncertified', detail);
+        return { status: 'unavailable', reason: 'uncertified', detail };
+      }
+      fallback = { reason: 'uncertified', ...(bounded.detail ? { detail: bounded.detail } : {}) };
+      break;
+    }
+    tailMetrics.boundedFailed += 1;
+    const detail = bounded.detail ?? 'bounded-unreadable';
+    if (run.priority) {
+      tailMetrics.boundedUnavailable += 1;
+      logTailUnavailable(id, 'parse-failed', detail);
+      return { status: 'unavailable', reason: 'parse-failed', detail };
+    }
+    fallback = { reason: 'parse-failed', detail };
+    break;
+  }
+
+  if (!isCurrent()) return { status: 'superseded' };
+  if (run.priority) {
+    const reason = fallback?.reason ?? 'parse-failed';
+    const detail = fallback?.detail ?? 'bounded-exhausted';
+    tailMetrics.boundedUnavailable += 1;
+    logTailUnavailable(id, reason, detail);
+    return { status: 'unavailable', reason, detail };
+  }
+  const current = getSnapshot().sessions.get(id);
+  if (!current || !isListableTail(current)) return { status: 'missing' };
+  if (hasCurrentTail(current)) return { status: 'ready' };
+  let stat;
+  try {
+    stat = statSync(current.file);
+  } catch {
+    return { status: 'missing' };
+  }
+  if (!isCurrent()) return { status: 'superseded' };
+  tailMetrics.boundedFallbacks += 1;
+  try {
+    await indexFile(
+      { file: current.file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend: current.backend },
+      true,
+      undefined,
+      true,
+    );
+  } catch {
+    if (!isCurrent()) return { status: 'superseded' };
+    const detail = 'index-parse-failed';
+    logTailUnavailable(id, 'parse-failed', detail);
+    return { status: 'unavailable', reason: 'parse-failed', detail };
+  }
+  if (!isCurrent()) return { status: 'superseded' };
+  const after = getSnapshot().sessions.get(id);
+  if (after && hasCurrentTail(after)) {
+    tailAttempted.delete(id);
+    return { status: 'ready' };
+  }
+  if (after) tailAttempted.set(id, after.key);
+  const blocked = after ? tailUnavailable.get(id) : undefined;
+  if (after && blocked && blocked.key === after.key) {
+    logTailUnavailable(id, blocked.reason, blocked.detail);
+    return {
+      status: 'unavailable',
+      reason: blocked.reason,
+      ...(blocked.detail ? { detail: blocked.detail } : {}),
+    };
+  }
+  const reason = fallback?.reason ?? 'parse-failed';
+  const detail = fallback?.detail ?? 'index-fallback-failed';
+  logTailUnavailable(id, reason, detail);
+  return { status: 'unavailable', reason, detail };
+}
+
+/**
+ * Interaction-driven tail read: one shared bounded suffix read per session,
+ * writing the certified versioned projection back. A priority request replaces
+ * a background run for the same id synchronously; only background runs fall
+ * back to a full index parse for an uncertified suffix.
+ */
+export function ensureModelTail(id: string, options: { background?: boolean } = {}): Promise<TailEnsureOutcome> {
+  const background = options.background === true;
+  const priority = !background;
+  let replaced = false;
+  const existing = tailReads.get(id);
+  if (existing) {
+    if (background || existing.priority) {
+      logger.info('tail_read_superseded', {
+        sessionId: id,
+        from: priority ? 'priority' : 'background',
+        outcome: 'joined',
+      });
+      return existing.promise;
+    }
+    existing.cancelled = true;
+    if (tailReads.get(id) === existing) tailReads.delete(id);
+    cancelTailSession(id);
+    cancelIndexSession(id);
+    logger.info('tail_read_superseded', { sessionId: id, from: 'background', outcome: 'replaced' });
+    replaced = true;
+  }
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session)) return Promise.resolve({ status: 'missing' });
+  if (hasCurrentTail(session)) return Promise.resolve({ status: 'ready' });
+  const blocked = tailUnavailable.get(id);
+  if (blocked && blocked.key === session.key) {
+    return Promise.resolve({
+      status: 'unavailable',
+      reason: blocked.reason,
+      ...(blocked.detail ? { detail: blocked.detail } : {}),
+    });
+  }
+  if (priority && !replaced) cancelIndexSession(id);
+  pendingTail.delete(id);
+  return startTailRun(id, background).promise;
+}
+
+/**
+ * Promote a background tail run to an active priority run synchronously so a
+ * watch open never waits behind the low-priority backfill for the same id.
+ */
+export function promoteModelTail(id: string): boolean {
+  const existing = tailReads.get(id);
+  if (!existing || existing.priority) return false;
+  existing.cancelled = true;
+  if (tailReads.get(id) === existing) tailReads.delete(id);
+  cancelTailSession(id);
+  cancelIndexSession(id);
+  logger.info('tail_read_superseded', { sessionId: id, from: 'background', outcome: 'cancel-requested' });
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session) || hasCurrentTail(session)) return true;
+  pendingTail.delete(id);
+  startTailRun(id, false);
+  return true;
 }
 
 /* ------------------------------- indexing -------------------------------- */
@@ -1320,6 +1601,7 @@ async function indexFile(
       // would only hit the same limit again. Abandon until the bytes change.
       abandoned.set(entry.id, key);
       contentLimitSkips += 1;
+      if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'content-limit');
       console.warn('[read-model] 解析超出内存限制，跳过该文件', { file: entry.file, sessionId: entry.id });
       return false;
     }
@@ -1331,10 +1613,12 @@ async function indexFile(
     // A background job canceled by an interactive bounded tail read is not a
     // failed file: leave it for the tail pass / later open, never retry-loop.
     if (isCanceledError(error)) return false;
+    if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'index-worker-failed');
     scheduleRetry(entry.id, entry.file, key);
     return false;
   }
   if (!result) {
+    if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'index-empty');
     scheduleRetry(entry.id, entry.file, key);
     return false;
   }
@@ -1447,22 +1731,23 @@ async function indexFile(
           tail = projected.tail;
           tailMetaVersion = version.metaVersion;
           tailContentOrder = version.contentOrder;
-          tailMetrics.projectedTails += 1;
-          if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
-          if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
+          noteProjectedTail(tail);
+          tailUnavailable.delete(entry.id);
         } else {
-          if (projected.reason === 'oversized') tailMetrics.oversizedTails += 1;
-          else tailMetrics.incompleteTails += 1;
+          noteProjectionFailure(projected.reason, projected.detail);
           tailFailure = { ok: false, reason: projected.reason, detail: projected.detail };
           tailAttempted.set(entry.id, parsedKey);
+          markTailUnavailable(entry.id, parsedKey, projected.reason, projected.detail);
         }
       } else {
         tailFailure = { ok: false, reason: 'parse-failed', detail: 'file-identity-missing' };
         tailAttempted.set(entry.id, parsedKey);
+        markTailUnavailable(entry.id, parsedKey, 'parse-failed', 'file-identity-missing');
       }
     } else {
       tailFailure = { ok: false, reason: 'parse-failed', detail: 'no-tail-section' };
       tailAttempted.set(entry.id, parsedKey);
+      markTailUnavailable(entry.id, parsedKey, 'parse-failed', 'no-tail-section');
     }
   }
   const next: ReadModelSession = {
@@ -1910,6 +2195,19 @@ export function readModelTailDiagnostics(): {
     projectionBytes: number;
     frameBytes: number;
     metadataBytes: number;
+    singleRowBytes: number;
+    desktopWindowLimit: number;
+    desktopWindowBytes: number;
+    defaultWindowLimit: number;
+    defaultWindowBytes: number;
+    tailLaneWorkers: number;
+    tailLaneQueue: number;
+    watchActiveSlots: number;
+    watchBackgroundSlots: number;
+    watchInflightPerConnection: number;
+    clientSingleSegmentBytes: number;
+    clientTotalBytes: number;
+    clientMaxSessions: number;
   };
 } {
   let memorySessions = 0;
@@ -1931,6 +2229,19 @@ export function readModelTailDiagnostics(): {
       projectionBytes: TAIL_PROJECTION_MAX_BYTES,
       frameBytes: TAIL_FRAME_MAX_BYTES,
       metadataBytes: TAIL_METADATA_MAX_BYTES,
+      singleRowBytes: TAIL_SINGLE_ROW_MAX_BYTES,
+      desktopWindowLimit: TAIL_WINDOW_DESKTOP_LIMIT,
+      desktopWindowBytes: TAIL_WINDOW_DESKTOP_MAX_BYTES,
+      defaultWindowLimit: TAIL_WINDOW_DEFAULT_LIMIT,
+      defaultWindowBytes: TAIL_WINDOW_DEFAULT_MAX_BYTES,
+      tailLaneWorkers: 2,
+      tailLaneQueue: 64,
+      watchActiveSlots: 1,
+      watchBackgroundSlots: 2,
+      watchInflightPerConnection: 3,
+      clientSingleSegmentBytes: 12 * 1024 * 1024,
+      clientTotalBytes: 16 * 1024 * 1024,
+      clientMaxSessions: 80,
     },
   };
 }
@@ -2571,6 +2882,12 @@ export function readModelTailMeta(id: string, metaVersion: string): TailMetaData
 }
 
 const tailMetaLoads = new Map<string, Promise<TailMetaData | null>>();
+let tailMetaLoadGateForTests: (() => Promise<void>) | null = null;
+
+/** Test hook: hold SQLite metadata loads to observe the active-open wait bound. */
+export function __setTailMetaLoadGateForTests(gate: (() => Promise<void>) | null): void {
+  tailMetaLoadGateForTests = gate;
+}
 
 export async function loadModelTailMeta(id: string, metaVersion: string): Promise<TailMetaData | null> {
   const memory = readModelTailMeta(id, metaVersion);
@@ -2581,6 +2898,8 @@ export async function loadModelTailMeta(id: string, metaVersion: string): Promis
   if (running) return running;
   const load = (async () => {
     try {
+      const gate = tailMetaLoadGateForTests;
+      if (gate) await gate();
       const stored = await storeClient!.readTailMeta(id, metaVersion);
       if (!stored) return null;
       storeModelTailMeta(id, metaVersion, stored, false);
@@ -2666,6 +2985,7 @@ export function clearModelTail(id: string): void {
     delete session.tailContentOrder;
     delete session.tailUsedAt;
   }
+  tailUnavailable.delete(id);
   const prefix = `${id}\u0000`;
   for (const key of [...tailMetaMemory.keys()]) {
     if (!key.startsWith(prefix)) continue;
@@ -2853,8 +3173,18 @@ export function __resetReadModelForTests(): void {
   ignored.clear();
   pendingText.clear();
   pendingTail.clear();
+  tailPassPromise = null;
+  tailPassPausedForTests = false;
   tailAttempted.clear();
+  tailUnavailable.clear();
   tailReads.clear();
+  tailMemoryBytes = 0;
+  tailMetaMemory.clear();
+  tailMetaSizes.clear();
+  tailMetaBytes = 0;
+  tailMetaLoadGateForTests = null;
+  dirtyTailIds.clear();
+  dirtyTailMetaKeys.clear();
   for (const key of Object.keys(tailMetrics) as Array<keyof typeof tailMetrics>) {
     tailMetrics[key] = 0;
   }

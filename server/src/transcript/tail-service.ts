@@ -22,6 +22,7 @@ import {
   readModelTail,
   readModelTailMeta,
   resolveFullTailMeta,
+  type FullTailMetaResult,
   type ReadModelTailView,
 } from '../read-model/index.js';
 import type { TailMetaData } from '../read-model/store.js';
@@ -60,6 +61,10 @@ export interface TailFrameOptions {
   resumedAt?: ReadonlyMap<string, string> | (() => ReadonlyMap<string, string> | undefined);
   /** Client soft window; defaults to the old-client 80 / 128 KiB shape. */
   window?: TailWindowRequest;
+  /** Active/user-visible open: jumps the tail lane and bounds metadata waiting. */
+  priority?: boolean;
+  /** The caller's watch token is no longer current; do not start new tail reads. */
+  stale?: () => boolean;
 }
 
 export interface BuiltTailFrame {
@@ -83,6 +88,7 @@ export interface BuiltTailFrame {
 
 export type TailFetchResult =
   | { kind: 'tail'; frame: BuiltTailFrame }
+  | { kind: 'busy' }
   | { kind: 'current'; metaVersion: string; contentOrder: ContentOrder; stateOrder: StateOrder; releaseOrder: Order }
   | {
       kind: 'skip';
@@ -93,6 +99,9 @@ export type TailFetchResult =
       stateOrder: StateOrder;
       releaseOrder: Order;
     };
+
+/** Longest an active open with partial metadata acceptance waits for full metadata. */
+export const TAIL_ACTIVE_META_GRACE_MS = 150;
 
 export interface BuiltStateFrame {
   epoch: string;
@@ -357,16 +366,45 @@ function solveMetadataFit(context: BuildContext, acceptMetadataPartial: boolean)
 
 type BuildOutcome = { kind: 'result'; result: TailFetchResult } | { kind: 'stale' };
 
+async function resolveTailMetaWithGrace(
+  id: string,
+  metaVersion: string,
+  contentOrder: ContentOrder,
+  graceMs: number,
+): Promise<FullTailMetaResult | 'timeout'> {
+  const pending = resolveFullTailMeta(id, metaVersion, contentOrder);
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<'timeout'>((resolve) => {
+    timer = setTimeout(() => resolve('timeout'), graceMs);
+    timer.unref?.();
+  });
+  try {
+    return await Promise.race([pending, timeout]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function buildFromView(view: ReadModelTailView, options: TailFrameOptions, attempt = 0): Promise<BuildOutcome> {
   const captured = captureNow(options);
   const baseTail = enrichedTailFor(view);
   let fullMeta: TailMetaData | null = null;
+  const active = options.priority !== false;
+  const graceMs = active && options.acceptMetadataPartial ? TAIL_ACTIVE_META_GRACE_MS : null;
   const memory = readModelTailMeta(view.id, view.metaVersion);
   if (memory) {
     fullMeta = memory;
   } else if (!(view.tail.metadataComplete === true && !((view.tail.metadataOmitted?.tasks ?? 0) > 0))) {
-    const resolved = await resolveFullTailMeta(view.id, view.metaVersion, view.contentOrder);
-    if (resolved.stale) {
+    const resolved =
+      graceMs === null
+        ? await resolveFullTailMeta(view.id, view.metaVersion, view.contentOrder)
+        : await resolveTailMetaWithGrace(view.id, view.metaVersion, view.contentOrder, graceMs);
+    if (resolved === 'timeout') {
+      // Active opens fall back to the fitted partial projection after the
+      // bounded wait; the still-pending load caches full metadata for state
+      // frames when it resolves.
+      fullMeta = null;
+    } else if (resolved.stale) {
       if (attempt < 1) {
         const next = readModelTail(view.id) ?? (await loadModelTail(view.id)) ?? readModelTail(view.id);
         if (next) return await buildFromView(next, options, attempt + 1);
@@ -415,54 +453,72 @@ async function buildFromView(view: ReadModelTailView, options: TailFrameOptions,
       }),
     };
   }
-  const tail = overlayTailData(sliced.tail, finalFit, external, {
-    summary,
-    tasksStale: settled.tasksStale,
-  });
   const metadataComplete = finalFit.metadataComplete;
   const sourceComplete =
     fullMeta !== null || (view.tail.metadataComplete === true && !((view.tail.metadataOmitted?.tasks ?? 0) > 0));
-  const frame: BuiltTailFrame = {
-    metaVersion: view.metaVersion,
-    contentOrder: view.contentOrder,
-    metadataComplete,
-    ...(finalFit.metadataPartial ? { metadataPartial: true } : {}),
-    ...(finalFit.metadataOmitted ? { metadataOmitted: finalFit.metadataOmitted } : {}),
-    updatedItemsComplete: sliced.tail.updatedItemsComplete,
-    tail,
-    bytes: 0,
-    stateOrder: order,
-    releaseOrder: view.contentOrder,
-    snapshot,
-    ...(settled.tasks !== undefined ? { tasks: settled.tasks } : {}),
-    tasksStale: settled.tasksStale,
-    tasksComplete:
-      sourceComplete && metadataComplete && !finalFit.metadataPartial && !((finalFit.metadataOmitted?.tasks ?? 0) > 0),
-  };
-  frame.bytes = Buffer.byteLength(
-    JSON.stringify({
-      type: 'session_tail',
-      sessionId: view.id,
-      epoch: view.contentOrder.epoch,
+  const buildFrame = (includeUpdated: boolean): BuiltTailFrame => {
+    let tailSource = sliced.tail;
+    if (!includeUpdated) {
+      tailSource = { ...sliced.tail };
+      delete tailSource.updatedItems;
+    }
+    const tail = overlayTailData(tailSource, finalFit, external, {
+      summary,
+      tasksStale: settled.tasksStale,
+    });
+    const updatedItemsComplete = includeUpdated ? sliced.tail.updatedItemsComplete : false;
+    const frame: BuiltTailFrame = {
       metaVersion: view.metaVersion,
       contentOrder: view.contentOrder,
-      stateOrder: order,
       metadataComplete,
-      ...(frame.metadataPartial ? { metadataPartial: true } : {}),
-      ...(frame.metadataOmitted ? { metadataOmitted: frame.metadataOmitted } : {}),
-      updatedItemsComplete: frame.updatedItemsComplete,
+      ...(finalFit.metadataPartial ? { metadataPartial: true } : {}),
+      ...(finalFit.metadataOmitted ? { metadataOmitted: finalFit.metadataOmitted } : {}),
+      updatedItemsComplete,
       tail,
-    }),
-  );
-  if (frame.bytes > TAIL_FRAME_MAX_BYTES) {
-    return {
-      kind: 'result',
-      result: skip('oversized', order, {
-        detail: 'frame-bytes',
+      bytes: 0,
+      stateOrder: order,
+      releaseOrder: view.contentOrder,
+      snapshot,
+      ...(settled.tasks !== undefined ? { tasks: settled.tasks } : {}),
+      tasksStale: settled.tasksStale,
+      tasksComplete:
+        sourceComplete &&
+        metadataComplete &&
+        !finalFit.metadataPartial &&
+        !((finalFit.metadataOmitted?.tasks ?? 0) > 0),
+    };
+    frame.bytes = Buffer.byteLength(
+      JSON.stringify({
+        type: 'session_tail',
+        sessionId: view.id,
+        epoch: view.contentOrder.epoch,
         metaVersion: view.metaVersion,
         contentOrder: view.contentOrder,
+        stateOrder: order,
+        metadataComplete,
+        ...(frame.metadataPartial ? { metadataPartial: true } : {}),
+        ...(frame.metadataOmitted ? { metadataOmitted: frame.metadataOmitted } : {}),
+        updatedItemsComplete: frame.updatedItemsComplete,
+        tail,
       }),
-    };
+    );
+    return frame;
+  };
+  let frame = buildFrame(true);
+  if (frame.bytes > TAIL_FRAME_MAX_BYTES) {
+    // Optional updated evidence is bounded; drop it once before giving up on
+    // the whole window.
+    frame = buildFrame(false);
+    if (frame.bytes > TAIL_FRAME_MAX_BYTES) {
+      return {
+        kind: 'result',
+        result: skip('oversized', order, {
+          detail: 'frame-bytes',
+          metaVersion: view.metaVersion,
+          contentOrder: view.contentOrder,
+        }),
+      };
+    }
   }
   return { kind: 'result', result: { kind: 'tail', frame } };
 }
@@ -473,16 +529,38 @@ async function buildFromView(view: ReadModelTailView, options: TailFrameOptions,
  * the caller thread.
  */
 export async function fetchSessionTail(sessionId: string, options: TailFrameOptions): Promise<TailFetchResult> {
+  const priority = options.priority !== false;
+  const staleSkip = (): TailFetchResult | null =>
+    options.stale?.() ? skip('budget', getDetailVersions().nextStateOrder(), { detail: 'stale' }) : null;
+  const earlyStale = staleSkip();
+  if (earlyStale) return earlyStale;
   for (let round = 0; round < 2; round += 1) {
     let view = readModelTail(sessionId);
     if (!view) {
       view = await loadModelTail(sessionId);
     }
     if (!view && isTailListable(sessionId)) {
-      // A listable historical session with no persisted projection is filled by
-      // the bounded newest-tail read before falling back to a skip; watch and
-      // HTTP share this single-flight path.
-      await ensureModelTail(sessionId);
+      const staleBeforeRead = staleSkip();
+      if (staleBeforeRead) return staleBeforeRead;
+      // A listable historical session with no persisted projection is filled
+      // by the bounded newest-tail read before falling back to a skip; watch
+      // and HTTP share this single-flight path.
+      const outcome = await ensureModelTail(sessionId, { background: !priority });
+      const staleAfterRead = staleSkip();
+      if (staleAfterRead) return staleAfterRead;
+      if (outcome.status === 'busy') return { kind: 'busy' };
+      if (outcome.status === 'missing') {
+        const order = getDetailVersions().nextStateOrder();
+        return skip(isHiddenSession(sessionId) ? 'hidden' : 'budget', order);
+      }
+      if (outcome.status === 'superseded') {
+        return skip('budget', getDetailVersions().nextStateOrder(), { detail: 'superseded' });
+      }
+      if (outcome.status === 'unavailable') {
+        return skip(outcome.reason, getDetailVersions().nextStateOrder(), {
+          ...(outcome.detail ? { detail: outcome.detail } : {}),
+        });
+      }
       view = readModelTail(sessionId);
     }
     if (!view) {

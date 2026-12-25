@@ -47,6 +47,7 @@ const { getSnapshot } = model;
 const { READ_MODEL_FILE, READ_MODEL_VERSION } = await import('./persist.js');
 const { READ_MODEL_DB_FILE, STORE_SCHEMA_VERSION, ReadModelSqliteStore } = await import('./store.js');
 const { fetchSessionTail } = await import('../transcript/tail-service.js');
+const { TAIL_METADATA_MAX_BYTES } = await import('../transcript/tail-projection.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 const { apiRouter } = await import('../http/api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
@@ -56,17 +57,23 @@ const { getDetailVersions, transcriptVersionInputs, versionIdentityFor, TAIL_PRO
 const {
   __flushReadModelPersistForTests,
   __resetReadModelForTests,
+  __setTailMetaLoadGateForTests,
+  __setTailPassPausedForTests,
   clearModelTail,
   ensureModelTail,
   loadModelTail,
   modelTailVersion,
+  promoteModelTail,
   readModelStatus,
   readModelStoreDiagnostics,
   readModelTail,
   readModelTailDiagnostics,
+  readModelTailMeta,
   shutdownReadModel,
   startReadModel,
+  storeModelTailMeta,
 } = readModel;
+const { boundedTailInPool, cancelTailSession, shutdownScanPool } = await import('../costs/worker-pool.js');
 
 function removeStoreFiles(): void {
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
@@ -365,8 +372,8 @@ test('a missing projection is rebuilt by the bounded tail read without full pars
   assert.equal(getSnapshot().sessions.get('tail-missing')?.tail, undefined);
 
   const before = readModelTailDiagnostics().metrics;
-  const ok = await ensureModelTail('tail-missing');
-  assert.equal(ok, true);
+  const outcome = await ensureModelTail('tail-missing');
+  assert.deepEqual(outcome, { status: 'ready' });
   const after = readModelTailDiagnostics().metrics;
   assert.ok(after.boundedReads >= before.boundedReads + 1);
   assert.ok(after.boundedOk >= before.boundedOk + 1);
@@ -407,8 +414,8 @@ test('a stale persisted projection is dropped and rebuilt from the bounded suffi
   assert.equal(afterDrop.staleTailDrops, before.staleTailDrops + 1);
   assert.equal(getSnapshot().sessions.get('tail-stale')?.tail, undefined);
 
-  const ok = await ensureModelTail('tail-stale');
-  assert.equal(ok, true);
+  const outcome = await ensureModelTail('tail-stale');
+  assert.deepEqual(outcome, { status: 'ready' });
   const after = readModelTailDiagnostics().metrics;
   assert.ok(after.boundedReads >= before.boundedReads + 1);
   assert.equal(after.fullIndexParses, before.fullIndexParses);
@@ -429,8 +436,8 @@ test('an uncertified bounded suffix falls back to a full parse and still publish
   assert.equal(getSnapshot().sessions.get('tail-uncertified')?.tail, undefined);
 
   const before = readModelTailDiagnostics().metrics;
-  const ok = await ensureModelTail('tail-uncertified');
-  assert.equal(ok, true);
+  const outcome = await ensureModelTail('tail-uncertified', { background: true });
+  assert.deepEqual(outcome, { status: 'ready' });
   const after = readModelTailDiagnostics().metrics;
   assert.ok(after.boundedReads >= before.boundedReads + 1);
   assert.ok(after.boundedUncertified >= before.boundedUncertified + 1);
@@ -833,14 +840,36 @@ test('P1-1: current-schema corrupt and oversized tail rows with metadata are rem
   try {
     await waitReady();
     await __flushReadModelPersistForTests();
-    assert.equal(
-      queryRows<{ count: number }>(
-        `SELECT COUNT(*) AS count FROM session_tails WHERE session_id IN (${ids.map(() => '?').join(',')})`,
-        ...ids,
-      )[0]!.count,
-      0,
-      'corrupt or oversized current-schema tail rows must be deleted',
+    const remaining = queryRows<{ session_id: string; tail_data: Uint8Array; tail_bytes: number }>(
+      `SELECT session_id, tail_data, tail_bytes FROM session_tails WHERE session_id IN (${ids.map(() => '?').join(',')})`,
+      ...ids,
     );
+    for (const row of remaining) {
+      const storedJson = zstdDecompressSync(row.tail_data).toString('utf8');
+      assert.equal(Buffer.byteLength(storedJson), row.tail_bytes, `${row.session_id} row bytes must match`);
+      const stored = JSON.parse(storedJson) as {
+        schemaVersion?: number;
+        staticBytes?: number;
+        items?: unknown;
+        turns?: unknown;
+        branches?: unknown;
+        tasks?: unknown;
+        metadataOmitted?: unknown;
+      };
+      assert.equal(stored.schemaVersion, TAIL_PROJECTION_SCHEMA_VERSION);
+      assert.equal(stored.staticBytes, row.tail_bytes);
+      assert.ok(Array.isArray(stored.items));
+      const metadata = {
+        ...(stored.turns ? { turns: stored.turns } : {}),
+        ...(stored.branches ? { branches: stored.branches } : {}),
+        ...(stored.tasks ? { tasks: stored.tasks } : {}),
+        ...(stored.metadataOmitted ? { metadataOmitted: stored.metadataOmitted } : {}),
+      };
+      assert.ok(
+        Buffer.byteLength(JSON.stringify(metadata)) <= TAIL_METADATA_MAX_BYTES,
+        `${row.session_id} regenerated row must keep metadata within budget`,
+      );
+    }
     assert.equal(
       queryRows<{ count: number }>(
         `SELECT COUNT(*) AS count FROM session_tail_meta WHERE session_id IN (${ids.map(() => '?').join(',')})`,
@@ -949,6 +978,9 @@ test('P1-2: startup restores over-budget current projections within the memory b
     store.close();
   }
 
+  // Keep the background backfill from replacing evicted fixtures with cheap
+  // regenerated tails before the restored-state assertions below.
+  __setTailPassPausedForTests(true);
   startReadModel({ notifySessionsChanged: () => {} });
   try {
     await waitReady();
@@ -986,6 +1018,7 @@ test('P1-2: startup restores over-budget current projections within the memory b
     assert.ok(afterLoadStats);
     assert.equal(afterLoadStats.tailStoredRows, count, 'reloading and memory eviction keep SQLite rows');
   } finally {
+    __setTailPassPausedForTests(false);
     await shutdownReadModel();
   }
 });
@@ -1097,4 +1130,271 @@ test('a persisted projection matching the current file is restored after restart
   const restored = readModelTail('tail-restored');
   assert.ok(restored);
   assert.equal(restored?.metaVersion, storedMeta);
+});
+
+test('T17: active open waits at most 150ms for full metadata, paints partial, then uses cached complete metadata', async () => {
+  await freshCorpus();
+  writeConfig();
+  const id = 'tail-meta-grace';
+  transcript(id, 500);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitFor(() => Boolean(readModelTail(id)));
+    const view = readModelTail(id);
+    assert.ok(view);
+    assert.equal(view.tail.metadataPartial, true);
+    const metaVersion = view.metaVersion;
+    const fullMeta = {
+      turns: [{ id: 'full-meta-marker', startedAt: null, endedAt: null, source: 'span' as const }],
+      branches: [],
+    };
+    assert.equal(storeModelTailMeta(id, metaVersion, fullMeta, true), true);
+    await __flushReadModelPersistForTests();
+    await shutdownReadModel();
+    // Drop all in-memory caches while keeping the persisted SQLite row, so the
+    // next active frame must resolve metadata from the store.
+    __resetReadModelForTests();
+    startReadModel({ notifySessionsChanged: () => {} });
+    await waitReady();
+    await waitFor(() => Boolean(readModelTail(id)), 10_000);
+    assert.equal(readModelTailMeta(id, metaVersion), null, 'metadata must start cold in memory');
+
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    __setTailMetaLoadGateForTests(() => gate);
+    try {
+      const started = Date.now();
+      const pending = fetchSessionTail(id, { acceptMetadataPartial: true, priority: true });
+      const outcome = await Promise.race([
+        pending,
+        new Promise<'timeout'>((resolve) => setTimeout(() => resolve('timeout'), 1_500)),
+      ]);
+      const elapsed = Date.now() - started;
+      assert.notEqual(outcome, 'timeout', 'active fetch must not hang on metadata');
+      if (outcome === 'timeout') return;
+      assert.ok(elapsed >= 110, `active fetch should use the grace window, waited ${elapsed}ms`);
+      assert.ok(elapsed < 1_000, `active fetch overran the grace bound (${elapsed}ms)`);
+      assert.equal(outcome.kind, 'tail');
+      if (outcome.kind !== 'tail') return;
+      assert.equal(outcome.frame.metadataComplete, false);
+      assert.equal(outcome.frame.metadataPartial, true);
+      assert.notEqual(outcome.frame.tail.turns?.[0]?.id, 'full-meta-marker');
+    } finally {
+      release();
+      __setTailMetaLoadGateForTests(null);
+    }
+    await waitFor(() => readModelTailMeta(id, metaVersion) !== null, 5_000);
+    const complete = await fetchSessionTail(id, { acceptMetadataPartial: true, priority: true });
+    assert.equal(complete.kind, 'tail');
+    if (complete.kind !== 'tail') return;
+    assert.equal(complete.frame.metadataComplete, true);
+    assert.equal(complete.frame.metadataPartial, undefined);
+    assert.equal(complete.frame.tail.turns?.[0]?.id, 'full-meta-marker');
+  } finally {
+    __setTailMetaLoadGateForTests(null);
+    await shutdownReadModel();
+  }
+});
+
+test('T13: a full tail lane yields busy without fallback or failure counters, and retries cleanly', async () => {
+  await freshCorpus();
+  __setTailPassPausedForTests(true);
+  writeConfig();
+  const fillFile = transcript('tail-busy-fill', 2);
+  const target = 'tail-busy-target';
+  transcript(target, 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitTail(target);
+    clearModelTail(target);
+    const fill = Array.from({ length: 66 }, () =>
+      boundedTailInPool({ file: fillFile, sessionId: 'tail-busy-fill', priority: true }),
+    );
+    const before = readModelTailDiagnostics().metrics;
+    const outcome = await ensureModelTail(target);
+    assert.deepEqual(outcome, { status: 'busy' });
+    const after = readModelTailDiagnostics().metrics;
+    assert.equal(after.boundedBusy, before.boundedBusy + 1);
+    assert.equal(after.boundedFailed, before.boundedFailed);
+    assert.equal(after.boundedFallbacks, before.boundedFallbacks);
+    assert.equal(after.fullIndexParses, before.fullIndexParses);
+    assert.equal(getSnapshot().sessions.get(target)?.tail, undefined);
+
+    cancelTailSession('tail-busy-fill');
+    await Promise.allSettled(fill);
+    const retry = await ensureModelTail(target);
+    assert.deepEqual(retry, { status: 'ready' });
+    assert.ok(getSnapshot().sessions.get(target)?.tail);
+    const afterRetry = readModelTailDiagnostics().metrics;
+    assert.equal(afterRetry.fullIndexParses, before.fullIndexParses);
+    assert.equal(afterRetry.boundedFallbacks, before.boundedFallbacks);
+    assert.ok(afterRetry.boundedReads >= before.boundedReads + 1);
+  } finally {
+    __setTailPassPausedForTests(false);
+    await shutdownReadModel();
+  }
+});
+
+test('T14: promoting background tail work replaces the run, cancels its job and preserves the priority entry', async () => {
+  await freshCorpus();
+  __setTailPassPausedForTests(true);
+  writeConfig();
+  const id = 'tail-promote';
+  transcript(id, 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitTail(id);
+    clearModelTail(id);
+    const before = readModelTailDiagnostics().metrics;
+    const background = ensureModelTail(id, { background: true });
+    assert.equal(promoteModelTail(id), true, 'a background run is replaced synchronously');
+    assert.equal(promoteModelTail(id), false, 'the promoted priority run is already current');
+    const joined = ensureModelTail(id);
+    const joinedBackground = ensureModelTail(id, { background: true });
+    const [backgroundOutcome, readyOutcome, joinedOutcome] = await Promise.all([background, joined, joinedBackground]);
+    assert.deepEqual(backgroundOutcome, { status: 'superseded' });
+    assert.deepEqual(readyOutcome, { status: 'ready' });
+    assert.deepEqual(joinedOutcome, { status: 'ready' });
+    assert.ok(getSnapshot().sessions.get(id)?.tail);
+    const after = readModelTailDiagnostics().metrics;
+    assert.ok(after.boundedCanceled >= before.boundedCanceled + 1, 'the superseded job was canceled');
+    assert.equal(after.boundedFailed, before.boundedFailed);
+    assert.equal(after.boundedFallbacks, before.boundedFallbacks);
+    assert.equal(after.fullIndexParses, before.fullIndexParses);
+    assert.equal(after.boundedUncertified, before.boundedUncertified);
+    assert.ok(after.boundedReads >= before.boundedReads + 1);
+
+    // After cancellation completes, reopening the same id starts a fresh run.
+    clearModelTail(id);
+    const reopened = await ensureModelTail(id);
+    assert.deepEqual(reopened, { status: 'ready' });
+    assert.ok(getSnapshot().sessions.get(id)?.tail);
+    assert.ok(readModelTailDiagnostics().metrics.boundedReads >= after.boundedReads + 1);
+  } finally {
+    __setTailPassPausedForTests(false);
+    await shutdownReadModel();
+  }
+});
+
+test('T13: active priority uncertified suffix skips directly without touching the index lane', async () => {
+  await freshCorpus();
+  __setTailPassPausedForTests(true);
+  writeConfig();
+  const id = 'tail-priority-uncertified';
+  const file = transcript(id, 500, { lastPrompt: false });
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitTail(id);
+    clearModelTail(id);
+    const before = readModelTailDiagnostics().metrics;
+    const outcome = await ensureModelTail(id);
+    assert.equal(outcome.status, 'unavailable');
+    if (outcome.status !== 'unavailable') return;
+    assert.equal(outcome.reason, 'uncertified');
+    assert.equal(getSnapshot().sessions.get(id)?.tail, undefined);
+    const after = readModelTailDiagnostics().metrics;
+    assert.equal(after.boundedUncertified, before.boundedUncertified + 1);
+    assert.equal(after.boundedUnavailable, before.boundedUnavailable + 1);
+    assert.equal(after.boundedFallbacks, before.boundedFallbacks);
+    assert.equal(after.fullIndexParses, before.fullIndexParses);
+  } finally {
+    __setTailPassPausedForTests(false);
+    await shutdownReadModel();
+  }
+});
+
+test('T14: a stale fetch returns the budget skip before starting a tail read', async () => {
+  await freshCorpus();
+  __setTailPassPausedForTests(true);
+  writeConfig();
+  const id = 'tail-stale-skip';
+  transcript(id, 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitTail(id);
+    clearModelTail(id);
+    const before = readModelTailDiagnostics().metrics;
+    const result = await fetchSessionTail(id, {
+      acceptMetadataPartial: true,
+      priority: true,
+      stale: () => true,
+    });
+    assert.equal(result.kind, 'skip');
+    if (result.kind !== 'skip') return;
+    assert.equal(result.reason, 'budget');
+    assert.equal(result.detail, 'stale');
+    const after = readModelTailDiagnostics().metrics;
+    assert.equal(after.boundedReads, before.boundedReads);
+    assert.equal(after.fullIndexParses, before.fullIndexParses);
+  } finally {
+    __setTailPassPausedForTests(false);
+    await shutdownReadModel();
+  }
+});
+
+test('T26: tail diagnostics expose the hard budgets and new counters', () => {
+  const diagnostics = readModelTailDiagnostics();
+  assert.equal(diagnostics.budgets.memoryBytes, 16 * 1024 * 1024);
+  assert.equal(diagnostics.budgets.sqliteTailBytes, 64 * 1024 * 1024);
+  assert.equal(diagnostics.budgets.projectionBytes, 704 * 1024);
+  assert.equal(diagnostics.budgets.frameBytes, 768 * 1024);
+  assert.equal(diagnostics.budgets.singleRowBytes, 512 * 1024);
+  assert.equal(diagnostics.budgets.metadataBytes, 48 * 1024);
+  assert.equal(diagnostics.budgets.desktopWindowLimit, 400);
+  assert.equal(diagnostics.budgets.desktopWindowBytes, 384 * 1024);
+  assert.equal(diagnostics.budgets.defaultWindowLimit, 80);
+  assert.equal(diagnostics.budgets.defaultWindowBytes, 128 * 1024);
+  assert.equal(diagnostics.budgets.tailLaneWorkers, 2);
+  assert.equal(diagnostics.budgets.tailLaneQueue, 64);
+  assert.equal(diagnostics.budgets.watchActiveSlots, 1);
+  assert.equal(diagnostics.budgets.watchBackgroundSlots, 2);
+  assert.equal(diagnostics.budgets.watchInflightPerConnection, 3);
+  assert.equal(diagnostics.budgets.clientSingleSegmentBytes, 12 * 1024 * 1024);
+  assert.equal(diagnostics.budgets.clientTotalBytes, 16 * 1024 * 1024);
+  assert.equal(diagnostics.budgets.clientMaxSessions, 80);
+  for (const key of [
+    'boundedCanceled',
+    'boundedBusy',
+    'boundedUnavailable',
+    'windowTrims',
+    'windowOversizedLatest',
+    'updatedDropped',
+  ] as const) {
+    assert.equal(typeof diagnostics.metrics[key], 'number', `${key} is exposed`);
+  }
+});
+
+test('T13: an active priority worker failure skips without index fallback', async () => {
+  await freshCorpus();
+  __setTailPassPausedForTests(true);
+  writeConfig();
+  const id = 'tail-priority-worker-failed';
+  transcript(id, 4);
+  startReadModel({ notifySessionsChanged: () => {} });
+  try {
+    await waitReady();
+    await waitTail(id);
+    clearModelTail(id);
+    await shutdownScanPool();
+    const before = readModelTailDiagnostics().metrics;
+    const outcome = await ensureModelTail(id);
+    assert.deepEqual(outcome, { status: 'unavailable', reason: 'parse-failed', detail: 'bounded-worker-failed' });
+    assert.equal(getSnapshot().sessions.get(id)?.tail, undefined);
+    const after = readModelTailDiagnostics().metrics;
+    assert.equal(after.boundedFailed, before.boundedFailed + 1);
+    assert.equal(after.boundedUnavailable, before.boundedUnavailable + 1);
+    assert.equal(after.boundedFallbacks, before.boundedFallbacks);
+    assert.equal(after.fullIndexParses, before.fullIndexParses);
+  } finally {
+    __setTailPassPausedForTests(false);
+    await shutdownReadModel();
+  }
 });

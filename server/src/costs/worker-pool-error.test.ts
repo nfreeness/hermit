@@ -34,6 +34,11 @@ test('a posted worker content-limit error is classified, counted and keeps the p
   assert.equal(isContentLimitError(costError), true);
   assert.equal(poolStats().cost.contentLimitFailures, costBefore + 1);
 
+  const tailBefore = poolStats().tail.contentLimitFailures;
+  const tailError = __workerJobErrorForTests('tail', 'Invalid string length');
+  assert.equal(isContentLimitError(tailError), true);
+  assert.equal(poolStats().tail.contentLimitFailures, tailBefore + 1);
+
   const plain = __workerJobErrorForTests('index', 'something unrelated');
   assert.equal(isContentLimitError(plain), false);
   assert.equal(plain.message, 'something unrelated');

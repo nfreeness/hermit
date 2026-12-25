@@ -25,11 +25,11 @@ parentPort.on('message', async (message) => {
   const started = performance.now();
   try {
     let data;
-    if (message.kind === 'index') {
+    if (message.kind === 'index' || message.kind === 'tail') {
       // Each parser never touches another session's caches, so one file's
       // parsed objects are released when this handler returns.
       data =
-        message.boundedTail === true
+        message.kind === 'tail' || message.boundedTail === true
           ? await parseBoundedTailForBackend(message.profile, message.file, message.sessionId)
           : await parseIndexForBackend(
               message.profile,

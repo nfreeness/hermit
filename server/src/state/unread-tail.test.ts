@@ -165,7 +165,7 @@ test('P1-2: long-history rewind clears exposed unread by verified digest absence
     // Rewind the active branch: the last turn disappears from the transcript.
     writeTranscript(id, 450);
     const updated = await readModel.ensureModelTail(id);
-    assert.equal(updated, true);
+    assert.deepEqual(updated, { status: 'ready' });
     await waitFor(() => appState.getSessionState(id).unreadAt === undefined, 5000, 'rewound unread clear');
     const state = appState.getSessionState(id);
     assert.equal(state.unreadTurnId, undefined);
@@ -209,7 +209,7 @@ test('P1-2: pending target omitted by 48 KiB metadata fit settles immediately wh
     const started = Date.now();
     writeTranscript(id, 501);
     const updated = await readModel.ensureModelTail(id);
-    assert.equal(updated, true);
+    assert.deepEqual(updated, { status: 'ready' });
     await waitFor(
       () => {
         const state = appState.getSessionState(id);

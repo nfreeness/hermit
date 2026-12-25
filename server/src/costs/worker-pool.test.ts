@@ -15,7 +15,7 @@ process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.CLAUDE_CONFIG_DIR = path.join(process.env.HOME, '.claude');
 
 const { claudeCodeSource } = await import('./sources/claude-code/index.js');
-const { indexInPool, scanInPool, shutdownScanPool } = await import('./worker-pool.js');
+const { boundedTailInPool, indexInPool, scanInPool, shutdownScanPool } = await import('./worker-pool.js');
 
 test.after(async () => {
   await shutdownScanPool();
@@ -111,6 +111,7 @@ test('an index job rejects instead of parsing on the main thread', async () => {
 
   await shutdownScanPool();
   await assert.rejects(indexInPool({ file, sessionId: 'session-1', collectText: false }), /index worker unavailable/);
+  await assert.rejects(boundedTailInPool({ file, sessionId: 'session-1', priority: true }), /tail worker unavailable/);
 
   // The cost path is allowed to keep working on the main thread.
   const main = await scanInPool('claude-code', refFor(file));

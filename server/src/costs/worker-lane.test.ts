@@ -22,12 +22,15 @@ fs.mkdirSync(projectsDir, { recursive: true });
 
 const { claudeCodeSource } = await import('./sources/claude-code/index.js');
 const {
+  boundedTailInPool,
   cancelBackgroundJobs,
   cancelIndexSession,
+  cancelTailSession,
   indexInPool,
   isCanceledError,
   isQueueFullError,
   poolLaneStats,
+  poolStats,
   scanInPool,
   shutdownScanPool,
   trimIdleScanPool,
@@ -222,6 +225,75 @@ test('a saturated index lane does not block the cost lane or the interactive poo
   cancelIndexSession('busy-index');
   const results = await Promise.all([busySettled, ...queued]);
   assert.ok(results[0] === 'canceled' || results[0] === 'done');
+});
+
+test('a saturated index lane does not block active bounded tail reads on the dedicated tail lane', async () => {
+  await trimIdleScanPool();
+  const stats = poolLaneStats().tail;
+  assert.equal(stats.kind, 'tail');
+  assert.equal(stats.configuredWorkers, 2);
+  assert.equal(stats.maxQueue, 64);
+
+  const big = largeTranscript('tail-behind-index', 24 * 1024 * 1024);
+  const slow = [
+    indexInPool({ file: big, sessionId: 'tail-behind-index', collectText: true }),
+    indexInPool({ file: big, sessionId: 'tail-behind-index', collectText: true }),
+    indexInPool({ file: big, sessionId: 'tail-behind-index', collectText: true }),
+  ];
+  const started = Date.now();
+  const result = await boundedTailInPool({
+    file: writeTranscript('tail-small-behind-index', 'small tail'),
+    sessionId: 'tail-small-behind-index',
+    priority: true,
+  });
+  const elapsed = Date.now() - started;
+  assert.ok(result && result.ok === true, 'active bounded tail read completes');
+  assert.ok(elapsed < 2_000, `active tail read waited ${elapsed}ms behind full index parses`);
+  assert.ok(poolLaneStats().index.active >= 1 || poolLaneStats().index.queued >= 1, 'index lane was busy');
+
+  cancelIndexSession('tail-behind-index');
+  const outcomes = await Promise.allSettled(slow);
+  for (const outcome of outcomes) {
+    assert.ok(
+      outcome.status === 'fulfilled' || (outcome.status === 'rejected' && isCanceledError(outcome.reason)),
+      'slow index jobs settle as completed or canceled',
+    );
+  }
+});
+
+test('canceling a session cancels its queued and active bounded tail jobs and keeps the lane usable', async () => {
+  await trimIdleScanPool();
+  const big = largeTranscript('tail-cancel', 20 * 1024 * 1024);
+  const jobs = Array.from({ length: 3 }, () =>
+    boundedTailInPool({ file: big, sessionId: 'tail-cancel', priority: true }),
+  );
+  assert.equal(cancelTailSession('tail-cancel'), 3);
+  const outcomes = await Promise.allSettled(jobs);
+  for (const outcome of outcomes) {
+    assert.equal(outcome.status, 'rejected');
+    assert.ok(isCanceledError(outcome.reason), `expected cancel error, got ${String(outcome.reason)}`);
+  }
+  const next = await boundedTailInPool({
+    file: writeTranscript('tail-after-cancel', 'tail after cancel'),
+    sessionId: 'tail-after-cancel',
+    priority: true,
+  });
+  assert.ok(next && next.ok === true, 'the replacement tail worker serves the next read');
+});
+
+test('the bounded tail queue rejects with queue-full instead of falling back to the main thread', async () => {
+  await trimIdleScanPool();
+  const file = writeTranscript('tail-queue', 'tail queue');
+  const before = poolStats().tail.queueRejected;
+  // Two active workers plus the 64-slot queue filled synchronously.
+  const jobs = Array.from({ length: 67 }, () => boundedTailInPool({ file, sessionId: 'tail-queue', priority: true }));
+  cancelTailSession('tail-queue');
+  const outcomes = await Promise.allSettled(jobs);
+  const rejected = outcomes[66]!;
+  assert.equal(rejected.status, 'rejected');
+  assert.ok(isQueueFullError(rejected.reason), `expected queue full, got ${String(rejected.reason)}`);
+  assert.ok(poolStats().tail.queueRejected >= before + 1);
+  assert.equal(poolLaneStats().tail.queued, 0);
 });
 
 test('cost queue is bounded without falling back to the main thread', async () => {

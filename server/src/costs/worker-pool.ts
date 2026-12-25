@@ -1,7 +1,7 @@
 /**
  * Background worker lanes for transcript parsing.
  *
- * Two isolated lanes share this module, each with its own workers, bounded
+ * Three isolated lanes share this module, each with its own workers, bounded
  * queue, concurrency quota and failure budget:
  *
  * - `index` is the read-model background lane (`claude/parser.ts`). Jobs are
@@ -9,6 +9,9 @@
  *   worker affinity. It must never fall back to the main thread — that is
  *   exactly the "parse the corpus in the request path" behaviour the read
  *   model removes — so a worker failure rejects and the caller backs off.
+ * - `tail` is the bounded newest-tail lane. Two dedicated workers serve
+ *   priority opens and background backfill without queueing behind full index
+ *   passes; failures reject instead of parsing on the main thread.
  * - `cost` is the usage/cost scan lane (`costs/sources/<source>/`). If a
  *   worker cannot run a job, the main thread takes over: the cost page has a
  *   budget and a slow answer beats an error.
@@ -34,7 +37,7 @@ import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
 const logger = createLogger({}, 'costs');
 const readModelLogger = createLogger({}, 'read-model');
 
-type JobKind = 'cost' | 'index';
+type JobKind = 'cost' | 'index' | 'tail';
 
 /** Absent declarations read as Claude Code, the compatibility default. */
 const LEGACY_INDEX_PROFILE: ReadModelProfile = {
@@ -52,6 +55,16 @@ interface CostJob {
   options?: ParseOptions;
 }
 
+interface TailJob {
+  kind: 'tail';
+  file: string;
+  sessionId: string;
+  /** The runtime's read declaration decides the parser and title source. */
+  profile: ReadModelProfile;
+  /** User-visible open: jump queued tail reads. */
+  priority?: boolean;
+}
+
 interface IndexJob {
   kind: 'index';
   file: string;
@@ -67,7 +80,7 @@ interface IndexJob {
   priority?: boolean;
 }
 
-type PoolJob = CostJob | IndexJob;
+type PoolJob = CostJob | IndexJob | TailJob;
 
 interface QueueEntry {
   id: number;
@@ -109,6 +122,7 @@ export interface PoolJobPerformance {
 export interface PoolStats {
   index: PoolJobPerformance;
   cost: PoolJobPerformance;
+  tail: PoolJobPerformance;
 }
 
 export interface WorkerLaneStats {
@@ -284,8 +298,8 @@ function workerJobError(
 }
 
 /** Test hook: exercise the posted-worker-error classification path. */
-export function __workerJobErrorForTests(kind: 'cost' | 'index', message: string): Error {
-  const lane = kind === 'index' ? indexLane : costLane;
+export function __workerJobErrorForTests(kind: 'cost' | 'index' | 'tail', message: string): Error {
+  const lane = kind === 'index' ? indexLane : kind === 'tail' ? tailLane : costLane;
   return workerJobError(lane, message);
 }
 
@@ -297,7 +311,11 @@ function fallbackOnMain(entry: QueueEntry): void {
     void result.then(entry.resolve, entry.reject);
     return;
   }
-  entry.reject(new Error('index worker unavailable'));
+  entry.reject(new Error(entry.job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
+}
+
+function jobPriority(job: PoolJob): boolean {
+  return (job.kind === 'index' || job.kind === 'tail') && job.priority === true;
 }
 
 class WorkerLane {
@@ -336,7 +354,7 @@ class WorkerLane {
         const source = sourceById(job.source);
         return (source ? source.parseFile(job.file, job.options) : Promise.resolve(null)) as Promise<T>;
       }
-      return Promise.reject(new Error('index worker unavailable'));
+      return Promise.reject(new Error(job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
     }
     const slot = this.slotFor(job);
     return new Promise<T>((resolve, reject) => {
@@ -402,8 +420,8 @@ class WorkerLane {
       return;
     }
     const queue = this.queues[entry.slot]!;
-    if (entry.job.kind === 'index' && entry.job.priority) {
-      const firstNormal = queue.findIndex((queued) => !(queued.job.kind === 'index' && queued.job.priority));
+    if (jobPriority(entry.job)) {
+      const firstNormal = queue.findIndex((queued) => !jobPriority(queued.job));
       if (firstNormal < 0) queue.push(entry);
       else queue.splice(firstNormal, 0, entry);
     } else {
@@ -420,6 +438,16 @@ class WorkerLane {
     const job = entry.job;
     if (job.kind === 'cost') {
       worker.postMessage({ id: entry.id, kind: 'cost', source: job.source, file: job.file, options: job.options });
+      return;
+    }
+    if (job.kind === 'tail') {
+      worker.postMessage({
+        id: entry.id,
+        kind: 'tail',
+        file: job.file,
+        sessionId: job.sessionId,
+        profile: job.profile,
+      });
       return;
     }
     worker.postMessage({
@@ -505,7 +533,10 @@ class WorkerLane {
       }
     }
     if (message.error) {
-      const context = entry.job.kind === 'index' ? { sessionId: entry.job.sessionId } : { source: entry.job.source };
+      const context =
+        entry.job.kind === 'index' || entry.job.kind === 'tail'
+          ? { sessionId: entry.job.sessionId }
+          : { source: entry.job.source };
       entry.reject(workerJobError(this, message.error, context));
     } else {
       entry.resolve(message.data ?? null);
@@ -553,7 +584,7 @@ class WorkerLane {
           this.stats.contentLimitFailures += 1;
           logger.warn('parse_job_content_limit', {
             kind: this.kind,
-            sessionId: entry.job.kind === 'index' ? entry.job.sessionId : undefined,
+            sessionId: entry.job.kind === 'index' || entry.job.kind === 'tail' ? entry.job.sessionId : undefined,
             source: entry.job.kind === 'cost' ? entry.job.source : undefined,
             error: rawError.message,
           });
@@ -676,12 +707,16 @@ class WorkerLane {
 }
 
 function jobInfo(job: PoolJob): BackgroundJobInfo {
-  if (job.kind === 'index') return { kind: 'index', sessionId: job.sessionId, file: job.file };
+  if (job.kind === 'index' || job.kind === 'tail') return { kind: job.kind, sessionId: job.sessionId, file: job.file };
   return { kind: 'cost', source: job.source, file: job.file.path };
 }
 
 const indexLane = new WorkerLane('index', INDEX_LANE_SIZE, INDEX_QUEUE_LIMIT, true);
 const costLane = new WorkerLane('cost', COST_LANE_SIZE, COST_QUEUE_LIMIT, false);
+/** Bounded tail reads have their own small lane so they never queue behind full index passes. */
+const TAIL_LANE_SIZE = 2;
+const TAIL_QUEUE_LIMIT = 64;
+const tailLane = new WorkerLane('tail', TAIL_LANE_SIZE, TAIL_QUEUE_LIMIT, false);
 
 /** V8 heap bounds for every parsing thread, including the costs indexer. */
 export function parseWorkerResourceLimits(): { maxOldGenerationSizeMb: number; maxYoungGenerationSizeMb: number } {
@@ -721,27 +756,25 @@ export function indexInPool(job: {
 }
 
 /**
- * Bounded newest-tail read in the existing index lane (no extra worker
- * threads). Priority lets an interactive open jump queued background passes;
- * callers cancel a stale full backfill for the same session first.
+ * Bounded newest-tail read in its own two-worker lane: priority lets an
+ * interactive open jump queued background tail reads; callers cancel a stale
+ * full backfill for the same session first. A lane failure rejects, never
+ * falls back to main-thread parsing.
  */
 export function boundedTailInPool(job: {
   file: string;
   sessionId: string;
   profile?: ReadModelProfile;
-  /** Interaction opens jump the index queue; background backfill stays in order. */
+  /** Interaction opens jump the tail queue; background backfill stays in order. */
   priority?: boolean;
 }): Promise<import('../transcript/bounded-read.js').BoundedTailResult | null> {
   const profile = job.profile ?? LEGACY_INDEX_PROFILE;
-  return indexLane.submit<import('../transcript/bounded-read.js').BoundedTailResult | null>({
-    kind: 'index',
+  return tailLane.submit<import('../transcript/bounded-read.js').BoundedTailResult | null>({
+    kind: 'tail',
     file: job.file,
     sessionId: job.sessionId,
-    collectText: false,
-    wantTail: false,
-    boundedTail: true,
-    priority: job.priority !== false,
     profile,
+    priority: job.priority !== false,
   });
 }
 
@@ -752,12 +785,17 @@ export function boundedTailInPool(job: {
  * matched. Interactive jobs live in their own pool and are not affected.
  */
 export function cancelBackgroundJobs(match: (info: BackgroundJobInfo) => boolean): number {
-  return indexLane.cancel(match) + costLane.cancel(match);
+  return indexLane.cancel(match) + costLane.cancel(match) + tailLane.cancel(match);
 }
 
 /** Cancel every queued or running read-model job for one session. */
 export function cancelIndexSession(sessionId: string): number {
   return indexLane.cancel((info) => info.kind === 'index' && info.sessionId === sessionId);
+}
+
+/** Cancel every queued or running bounded tail read for one session. */
+export function cancelTailSession(sessionId: string): number {
+  return tailLane.cancel((info) => info.kind === 'tail' && info.sessionId === sessionId);
 }
 
 /** The read-model lane's concurrency budget, for callers that pace submissions. */
@@ -775,14 +813,16 @@ export function poolStats(): PoolStats {
   return {
     index: { ...indexLane.stats },
     cost: { ...costLane.stats },
+    tail: { ...tailLane.stats },
   };
 }
 
 /** Lane occupancy and quota snapshot for diagnostics/perf ledgers. */
-export function poolLaneStats(): { index: WorkerLaneStats; cost: WorkerLaneStats } {
+export function poolLaneStats(): { index: WorkerLaneStats; cost: WorkerLaneStats; tail: WorkerLaneStats } {
   return {
     index: laneStats(indexLane),
     cost: laneStats(costLane),
+    tail: laneStats(tailLane),
   };
 }
 
@@ -804,10 +844,10 @@ function laneStats(lane: WorkerLane): WorkerLaneStats {
  * runs; later jobs spawn fresh workers on demand.
  */
 export async function trimIdleScanPool(): Promise<void> {
-  await Promise.all([indexLane.trimIdle(), costLane.trimIdle()]);
+  await Promise.all([indexLane.trimIdle(), costLane.trimIdle(), tailLane.trimIdle()]);
 }
 
 /** Stops every worker; later cost scans parse on the main thread. */
 export async function shutdownScanPool(): Promise<void> {
-  await Promise.all([indexLane.shutdown(), costLane.shutdown()]);
+  await Promise.all([indexLane.shutdown(), costLane.shutdown(), tailLane.shutdown()]);
 }

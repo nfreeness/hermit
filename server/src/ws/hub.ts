@@ -193,6 +193,12 @@ interface PendingTailRef {
   bytes: number;
 }
 
+/** Fallback skip while the tail lane is saturated (retry scheduling lands with the watch queue). */
+function busyTailSkip(): Extract<TailFetchResult, { kind: 'skip' }> {
+  const order = getDetailVersions().nextStateOrder();
+  return { kind: 'skip', reason: 'budget', detail: 'tail-lane-busy', stateOrder: order, releaseOrder: order };
+}
+
 interface WatchState {
   ids: string[];
   acceptMetadataPartial: boolean;
@@ -914,7 +920,8 @@ export class Hub {
     }
     if (targets.length === 0) return;
     for (const { ws, state, watch } of targets) {
-      const result = await fetchSessionTail(sessionId, this.tailOptionsFor(sessionId, watch));
+      const raw = await fetchSessionTail(sessionId, this.tailOptionsFor(sessionId, watch));
+      const result = raw.kind === 'busy' ? busyTailSkip() : raw;
       if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) continue;
       if (!state.record.visible) continue;
       if (!options.forceSkip && result.kind === 'tail') {
@@ -1343,20 +1350,18 @@ export class Hub {
       const results = await Promise.all(
         watch.ids.map(async (id) => {
           const knownEntry = known.get(id);
-          return {
-            id,
-            result: await fetchSessionTail(id, {
-              ...this.tailOptionsFor(id, watch),
-              ...(knownEntry
-                ? {
-                    known: {
-                      ...(knownEntry.metaVersion ? { metaVersion: knownEntry.metaVersion } : {}),
-                      ...(knownEntry.contentOrder ? { contentOrder: knownEntry.contentOrder } : {}),
-                    },
-                  }
-                : {}),
-            }),
-          };
+          const raw = await fetchSessionTail(id, {
+            ...this.tailOptionsFor(id, watch),
+            ...(knownEntry
+              ? {
+                  known: {
+                    ...(knownEntry.metaVersion ? { metaVersion: knownEntry.metaVersion } : {}),
+                    ...(knownEntry.contentOrder ? { contentOrder: knownEntry.contentOrder } : {}),
+                  },
+                }
+              : {}),
+          });
+          return { id, result: raw.kind === 'busy' ? busyTailSkip() : raw };
         }),
       );
       if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) return;
@@ -1437,6 +1442,16 @@ export class Hub {
         contentOrder: result.contentOrder,
         stateOrder: result.stateOrder,
         releaseOrder: result.releaseOrder,
+      };
+    }
+    if (result.kind === 'busy') {
+      const skip = busyTailSkip();
+      return {
+        id,
+        status: 'skipped',
+        reason: skip.reason,
+        stateOrder: skip.stateOrder,
+        releaseOrder: skip.releaseOrder,
       };
     }
     return {
@@ -1989,10 +2004,11 @@ export class Hub {
           }
           const used = this.tailDataUsed(ws, state.outbound);
           if (used >= TAIL_CONN_DATA_LIMIT_BYTES) break;
-          const result = await fetchSessionTail(ref.sessionId, {
+          const raw = await fetchSessionTail(ref.sessionId, {
             ...this.tailOptionsFor(ref.sessionId, watch),
             acceptMetadataPartial: ref.acceptMetadataPartial,
           });
+          const result = raw.kind === 'busy' ? busyTailSkip() : raw;
           if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) return;
           if (!state.record.visible) return;
           if (watch.pending.get(ref.sessionId) !== ref) continue;
@@ -2110,10 +2126,10 @@ export class Hub {
       if (targets.length === 0) continue;
       const generation = watch.generation;
       const results = await Promise.all(
-        targets.map(async (id) => ({
-          id,
-          result: await fetchSessionTail(id, this.tailOptionsFor(id, watch)),
-        })),
+        targets.map(async (id) => {
+          const raw = await fetchSessionTail(id, this.tailOptionsFor(id, watch));
+          return { id, result: raw.kind === 'busy' ? busyTailSkip() : raw };
+        }),
       );
       if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) continue;
       if (!state.record.visible) continue;

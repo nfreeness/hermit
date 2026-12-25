@@ -181,16 +181,15 @@ import { searchSessions } from '../search/session-index.js';
 import {
   captureSessionContentOrder,
   clearModelTail,
-  ensureModelTail,
   indexHeader,
   loadModelTail,
   resolveFullTailMeta,
-  isTailListable,
   readModelTail,
   readModelStatus,
   storeModelTailMeta,
 } from '../read-model/index.js';
 import { currentDetailEpoch, fetchSessionTail } from '../transcript/tail-service.js';
+import { normalizeTailWindowRequest } from '../transcript/tail-window.js';
 import {
   buildDetailResponse,
   transformDetailItem,
@@ -3036,14 +3035,12 @@ export function apiRouter(deps: ApiDeps): Router {
     const maxBytes =
       maxBytesRaw !== null && Number.isFinite(Number(maxBytesRaw)) ? Math.trunc(Number(maxBytesRaw)) : null;
     const explicitTail = req.query.tail === '1';
-    const standardWindow =
-      (limit === null || limit === TAIL_LIMIT) && (maxBytes === null || maxBytes === TAIL_MAX_BYTES);
     const legacyMobileWindow = limit === TAIL_LIMIT && maxBytes === TAIL_MAX_BYTES;
     if (!explicitTail && !legacyMobileWindow) return next();
-    if (explicitTail && !standardWindow) return next();
     if (!explicitTail && maxBytes === null) return next();
     if (!explicitTail && maxBytes !== null && maxBytes !== TAIL_MAX_BYTES) return next();
     const acceptMetadataPartial = explicitTail && req.query.acceptMetadataPartial === '1';
+    const window = normalizeTailWindowRequest({ limit, maxBytes });
     void (async () => {
       const state = getSessionState(id);
       const listed = listedTranscript(id) !== null;
@@ -3053,11 +3050,7 @@ export function apiRouter(deps: ApiDeps): Router {
       const capture = () =>
         captureDynamicSnapshotWithOrder(id, deps.runManager, prompts, listed, { state }, deps.controls);
       try {
-        result = await fetchSessionTail(id, { acceptMetadataPartial, capture });
-        if (result.kind !== 'tail' && isTailListable(id)) {
-          await ensureModelTail(id);
-          result = await fetchSessionTail(id, { acceptMetadataPartial, capture });
-        }
+        result = await fetchSessionTail(id, { acceptMetadataPartial, capture, window, priority: true });
       } catch {
         return next();
       }

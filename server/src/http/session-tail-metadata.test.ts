@@ -44,6 +44,8 @@ const ERRORS = 'tail-meta-errors';
 const ABORT_ONE = 'tail-meta-abort-one';
 const ABORT_ALL = 'tail-meta-abort-all';
 const OVERSIZED = 'tail-meta-oversized';
+const OVERSIZED_ROW = 'tail-meta-oversized-row';
+const BUSY = 'tail-meta-busy';
 
 function writeTranscript(id: string, turns: number): string {
   const dir = path.join(projectsDir, '-tmp-a');
@@ -90,11 +92,45 @@ function writeTranscript(id: string, turns: number): string {
   return file;
 }
 
+function writeOversizedTranscript(id: string): string {
+  const dir = path.join(projectsDir, '-tmp-a');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, `${id}.jsonl`);
+  const rows = [
+    {
+      type: 'user',
+      sessionId: id,
+      cwd: projectPath,
+      uuid: 'u-oversized-row',
+      timestamp: '2026-01-01T02:00:00.000Z',
+      message: { role: 'user', content: 'huge answer below' },
+    },
+    {
+      type: 'assistant',
+      sessionId: id,
+      cwd: projectPath,
+      uuid: 'a-oversized-row',
+      parentUuid: 'u-oversized-row',
+      timestamp: '2026-01-01T02:00:01.000Z',
+      message: {
+        id: 'm-oversized-row',
+        role: 'assistant',
+        model: 'claude-sonnet-5-5',
+        content: [{ type: 'text', text: 'x'.repeat(800 * 1024) }],
+      },
+    },
+  ];
+  fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  return file;
+}
+
 writeTranscript(MAIN, 500);
 writeTranscript(ERRORS, 2);
 writeTranscript(ABORT_ONE, 2);
 writeTranscript(ABORT_ALL, 2);
 writeTranscript(OVERSIZED, 2);
+writeOversizedTranscript(OVERSIZED_ROW);
+writeTranscript(BUSY, 2);
 
 const readModel = await import('../read-model/index.js');
 await import('../claude/backend.js');
@@ -103,6 +139,7 @@ const { apiRouter } = await import('./api.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 const { InteractiveCanceledError, InteractivePoolUnavailableError } = await import('../transcript/interactive-pool.js');
+const { boundedTailInPool, cancelTailSession } = await import('../costs/worker-pool.js');
 
 function syntheticTurns(count: number, prefix: string): TurnInfo[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -118,6 +155,15 @@ interface DetailInput {
   signal?: AbortSignal;
 }
 
+interface FakeDetail {
+  turns: TurnInfo[];
+  branches: Branch[];
+  summary?: unknown;
+  items?: unknown[];
+  hasMoreBefore?: boolean;
+  before?: unknown;
+}
+
 const expectedTurns = new Map<string, TurnInfo[]>([
   [MAIN, syntheticTurns(500, 'main')],
   [ERRORS, syntheticTurns(2, 'errors')],
@@ -126,9 +172,10 @@ const expectedTurns = new Map<string, TurnInfo[]>([
   [OVERSIZED, syntheticTurns(2, 'oversized')],
 ]);
 const detailInputs: DetailInput[] = [];
-let detailHandler: (input: DetailInput) => Promise<{ turns: TurnInfo[]; branches: Branch[] } | null> = async (
-  input,
-) => ({ turns: expectedTurns.get(input.sessionId) ?? [], branches: [] });
+let detailHandler: (input: DetailInput) => Promise<FakeDetail | null> = async (input) => ({
+  turns: expectedTurns.get(input.sessionId) ?? [],
+  branches: [],
+});
 
 const fakePool = {
   detail: (input: DetailInput) => {
@@ -486,4 +533,132 @@ test('metadata above the 1 MiB single-version cache limit is returned but not pe
   assert.equal(typeof body.stateOrder?.ms, 'number');
   await readModel.__flushReadModelPersistForTests();
   assert.equal(readModel.readModelStoreDiagnostics().stats?.tailMetaStoredRows ?? 0, rowsBefore);
+});
+
+test('T12: HTTP tail=1 honours and clamps limit/maxBytes, and falls back to the generic route on oversize', async () => {
+  const fetchTail = async (query: string) => {
+    const response = await fetch(`${base}/sessions/${MAIN}?${query}`, { signal: AbortSignal.timeout(5000) });
+    assert.equal(response.status, 200);
+    return (await response.json()) as {
+      metaVersion: string;
+      contentOrder?: { epoch?: string };
+      items?: unknown[];
+      updatedItemsComplete?: boolean;
+      hasMoreBefore?: boolean;
+      before?: unknown;
+      summary?: { id?: string };
+      metadataComplete?: boolean;
+    };
+  };
+  const full = await fetchTail('tail=1&acceptMetadataPartial=1&limit=400&maxBytes=393216');
+  const sliced = await fetchTail('tail=1&acceptMetadataPartial=1&limit=3&maxBytes=32768');
+  const clamped = await fetchTail('tail=1&acceptMetadataPartial=1&limit=0&maxBytes=1');
+  for (const body of [full, sliced, clamped]) {
+    assert.equal(typeof body.metaVersion, 'string');
+    assert.equal(typeof body.contentOrder?.epoch, 'string');
+    assert.equal(typeof body.updatedItemsComplete, 'boolean');
+    assert.ok(Array.isArray(body.items));
+  }
+  assert.ok((sliced.items?.length ?? 0) <= (full.items?.length ?? 0), 'limit=3 returns no more rows than limit=400');
+  assert.ok((full.items?.length ?? 0) > (sliced.items?.length ?? 0), 'the requested window slices rows');
+  assert.equal(clamped.hasMoreBefore, true, 'clamped maxBytes still returns the newest tail slice');
+
+  detailHandler = async (input) => ({
+    turns: expectedTurns.get(input.sessionId) ?? [],
+    branches: [],
+    summary: model.listedSessionSummary(input.sessionId) ?? undefined,
+    items: [],
+    hasMoreBefore: false,
+    before: null,
+  });
+  try {
+    const response = await fetch(`${base}/sessions/${OVERSIZED_ROW}?tail=1&acceptMetadataPartial=1`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      metaVersion?: string;
+      contentOrder?: { epoch?: string };
+      stateOrder?: { epoch?: string };
+      summary?: { id?: string };
+      items?: unknown[];
+      metadataComplete?: boolean;
+      updatedItemsComplete?: boolean;
+    };
+    assert.equal(typeof body.metaVersion, 'string', 'fallback is versioned for acceptDetail');
+    assert.equal(typeof body.contentOrder?.epoch, 'string');
+    assert.equal(typeof body.stateOrder?.epoch, 'string');
+    assert.equal(body.summary?.id, OVERSIZED_ROW);
+    assert.ok(Array.isArray(body.items));
+    assert.equal(body.metadataComplete, true);
+    assert.notEqual(body.updatedItemsComplete, true, 'generic fallback defaults updatedItemsComplete to false');
+  } finally {
+    detailHandler = async (input) => ({ turns: expectedTurns.get(input.sessionId) ?? [], branches: [] });
+  }
+});
+
+test('T12: HTTP tail=1 falls back to the generic route when the tail lane is busy', async () => {
+  readModel.__setTailPassPausedForTests(true);
+  const fill = [] as Promise<unknown>[];
+  detailHandler = async (input) => ({
+    turns: expectedTurns.get(input.sessionId) ?? [],
+    branches: [],
+    summary: model.listedSessionSummary(input.sessionId) ?? undefined,
+    items: [],
+    hasMoreBefore: false,
+    before: null,
+  });
+  try {
+    assert.ok(readModel.readModelTail(BUSY));
+    readModel.clearModelTail(BUSY);
+    await readModel.__flushReadModelPersistForTests();
+    assert.equal(readModel.readModelTail(BUSY), null);
+
+    const fillFile = path.join(projectsDir, '-tmp-a', 'busy-fill.jsonl');
+    const rows: string[] = [];
+    let bytes = 0;
+    for (let i = 0; bytes < 5 * 1024 * 1024; i += 1) {
+      const row = JSON.stringify({
+        type: 'user',
+        sessionId: 'tail-http-busy-fill',
+        cwd: projectPath,
+        uuid: `u-${i}`,
+        timestamp: '2026-01-01T03:00:00.000Z',
+        message: { role: 'user', content: `fill ${i}` },
+      });
+      rows.push(row);
+      bytes += row.length + 1;
+    }
+    fs.writeFileSync(fillFile, `${rows.join('\n')}\n`);
+    for (let i = 0; i < 66; i += 1) {
+      fill.push(
+        boundedTailInPool({
+          file: fillFile,
+          sessionId: 'tail-http-busy-fill',
+          priority: true,
+        }),
+      );
+    }
+    const response = await fetch(`${base}/sessions/${BUSY}?tail=1&acceptMetadataPartial=1`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as {
+      metaVersion?: string;
+      contentOrder?: { epoch?: string };
+      summary?: { id?: string };
+      items?: unknown[];
+      updatedItemsComplete?: boolean;
+    };
+    assert.equal(typeof body.metaVersion, 'string');
+    assert.equal(typeof body.contentOrder?.epoch, 'string');
+    assert.equal(body.summary?.id, BUSY);
+    assert.ok(Array.isArray(body.items));
+    assert.notEqual(body.updatedItemsComplete, true, 'busy fallback uses the generic detail response');
+  } finally {
+    cancelTailSession('tail-http-busy-fill');
+    await Promise.allSettled(fill);
+    readModel.__setTailPassPausedForTests(false);
+    detailHandler = async (input) => ({ turns: expectedTurns.get(input.sessionId) ?? [], branches: [] });
+  }
 });
