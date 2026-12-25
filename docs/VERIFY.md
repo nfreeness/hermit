@@ -50,6 +50,12 @@
 4. 涉及 run / 权限 / 终端时，分别用真实 Claude 与 Codex 会话走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
 5. 解析器改动：`pnpm -C server view:corpus`（本机真实语料，增量 == 全量），再跑 `pnpm test:server`。
 
+### 会话尾窗口与打开流程
+
+1. `pnpm -C server typecheck`、`pnpm -C web exec tsc --noEmit`、`pnpm test:server`、`pnpm test:unit`；尾窗口/截断证据与缓存 schema 8 单测必须覆盖 `server/src/transcript/tail-window.test.ts`、`bounded-tail.test.ts`、`codex/rollout/rollout.test.ts`、`server/src/read-model/tail-fallback.test.ts`、`tail-logging.test.ts`、`server/src/ws/hub-tail-*.test.ts`、`tests/unit/sessionOpen.test.ts`、`olderPrefetch.test.ts`、`sessionCacheTail.test.ts`、`tailInvariants.test.ts`。
+2. 隔离 dev 下取 `instance.json` 的端口与 token，用 `curl` 检查 `GET /api/sessions/:id?tail=1&limit=80&maxBytes=131072` 与 `?tail=1&limit=400&maxBytes=393216`：返回切片 `items`/`turns`/`before`/`hasMoreBefore` 与通用 `?before=` 分页不混用；`?tail=1` 遇 oversized/认证失败/忙碌时回退通用详情且 `acceptDetail` 可接受。检查 `/api/diagnostics/perf` 的 `tail` 段含 `tailLaneWorkers:2`、`tailLaneQueue:64`、`watchActivePriority`/`boundedBusy`/`windowTrims` 等新字段及未变的预算值。
+3. 浏览器走慢缓存/未确认缓存、失败、离线恢复与重试：打开历史会话先看到空容器（不出现「加载会话…」/欢迎页），确认后显示尾窗；未确认缓存不暴露未读也不清未读。短会话自动静默补到可滚动，长会话近顶触发一次；6 页/1200 行后出现手动「加载更早消息」，失败出现「加载失败，重试」，点击重开且不占布局；滚轮/触控/键盘手势只恢复 budget 停，程序化滚动不重试 failure。切 en/zh-TW 看三语与 `aria-label`；桌面/手机窄屏、浅/深色各留截图，console error 为空。
+
 ### web / 交互 / 布局 / CSS
 
 1. `pnpm -C web exec tsc --noEmit`；改 CSS 必须 `pnpm build`。

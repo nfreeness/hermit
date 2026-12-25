@@ -324,6 +324,36 @@ test('events below the client module level are dropped without spending rate lim
   }
 });
 
+test('session open and older prefetch events validate at their fixed levels', async () => {
+  const response = await post(
+    {
+      client: { clientId: 'tab-open', app: 'web' },
+      events: [
+        { msg: 'session_open_failed', data: { code: 'http_500', source: 'http' } },
+        { msg: 'session_open_offline', data: { source: 'http' } },
+        { msg: 'older_prefetch_stopped', data: { reason: 'budget', attempt: 6 } },
+        { msg: 'session_open_failed', level: 'error', data: { code: 'http_500' } },
+      ],
+    },
+    tokens.a,
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(response.body, { accepted: 3, dropped: 1 });
+  const openLines = clientLines()
+    .filter((line) => line.bindings.clientId === 'tab-open')
+    .slice(-3);
+  assert.deepEqual(
+    openLines.map((line) => [line.msg, line.level]),
+    [
+      ['session_open_failed', 'warn'],
+      ['session_open_offline', 'warn'],
+      ['older_prefetch_stopped', 'info'],
+    ],
+  );
+  assert.equal(openLines[0]?.data?.code, 'http_500');
+  assert.equal(openLines[2]?.data?.reason, 'budget');
+});
+
 test('per-device token bucket caps at 60 events per minute and audits once', async () => {
   const events = (count: number) =>
     Array.from({ length: count }, () => ({ msg: 'ws_ticket_failed', data: { kind: 'network' } }));

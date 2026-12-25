@@ -156,4 +156,16 @@ test('T26: new tail read logs carry structured fields and never the transcript b
     'promotion logs its superseded outcome',
   );
   assert.ok(events.get('tail_unavailable')?.some((line) => line.data?.reason === 'uncertified'));
+
+  const windowEntries = events.get('tail_window') ?? [];
+  assert.ok(windowEntries.length > 0, 'tail_window was emitted');
+  for (const line of windowEntries) {
+    assert.equal(line.data?.sessionId, id);
+    for (const key of Object.keys(line.data ?? {})) {
+      assert.ok(
+        ['sessionId', 'reason', 'requested', 'keptRows', 'droppedRows', 'updatedItemsComplete'].includes(key),
+        `tail_window must not log an unexpected payload field: ${key}`,
+      );
+    }
+  }
 });

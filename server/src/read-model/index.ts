@@ -56,6 +56,7 @@ import {
   TAIL_METADATA_MAX_BYTES,
   TAIL_PROJECTION_MAX_BYTES,
   type ProjectedTail,
+  type TailWindowDiagnostics,
 } from '../transcript/tail-projection.js';
 import { subagentDirectoryVersion, transcriptFileVersion } from '../transcript/detail-etag.js';
 import {
@@ -1170,12 +1171,20 @@ function noteProjectionFailure(reason: 'oversized' | 'incomplete', detail?: stri
   }
 }
 
-function noteProjectedTail(tail: ProjectedTail): void {
+function noteProjectedTail(id: string, tail: ProjectedTail, diagnostics: TailWindowDiagnostics): void {
   tailMetrics.projectedTails += 1;
   if (tail.ringTruncated) tailMetrics.ringTruncatedTails += 1;
   if (tail.metadataIncomplete) tailMetrics.metadataIncompleteTails += 1;
   if (tail.hasMoreBefore) tailMetrics.windowTrims += 1;
   if (!tail.updatedItemsComplete) tailMetrics.updatedDropped += 1;
+  logger.debug('tail_window', {
+    sessionId: id,
+    ...(diagnostics.reason ? { reason: diagnostics.reason } : {}),
+    requested: diagnostics.requested,
+    keptRows: diagnostics.keptRows,
+    droppedRows: diagnostics.droppedRows,
+    updatedItemsComplete: diagnostics.updatedItemsComplete,
+  });
 }
 
 function markTailUnavailable(
@@ -1237,7 +1246,7 @@ function applyBoundedTailResult(
     };
   }
   const tail = projected.tail;
-  noteProjectedTail(tail);
+  noteProjectedTail(id, tail, projected.diagnostics);
   if (session.tail) {
     tailMemoryBytes -= session.tail.staticBytes;
     if (tailMemoryBytes < 0) tailMemoryBytes = 0;
@@ -1731,7 +1740,7 @@ async function indexFile(
           tail = projected.tail;
           tailMetaVersion = version.metaVersion;
           tailContentOrder = version.contentOrder;
-          noteProjectedTail(tail);
+          noteProjectedTail(entry.id, tail, projected.diagnostics);
           tailUnavailable.delete(entry.id);
         } else {
           noteProjectionFailure(projected.reason, projected.detail);

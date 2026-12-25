@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import {
   CLIENT_CAPABILITIES,
+  CLIENT_LOG_EVENT_LEVELS,
   FRAME_CHUNKS_CAPABILITY,
   SERVER_CAPABILITIES,
   SESSION_TAIL_CAPABILITY,
@@ -99,4 +100,11 @@ test('T27: single tail variant, no new capability, and internal evidence stays o
     ),
   );
   assert.ok(pipeline.includes('resolvePageWindow(pageSource, pageQuery)'));
+});
+
+test('T26: client log whitelist carries the new open and prefetch events at fixed levels', () => {
+  assert.equal(CLIENT_LOG_EVENT_LEVELS.session_open_failed, 'warn');
+  assert.equal(CLIENT_LOG_EVENT_LEVELS.session_open_offline, 'warn');
+  assert.equal(CLIENT_LOG_EVENT_LEVELS.older_prefetch_stopped, 'info');
+  assert.equal(Object.keys(CLIENT_LOG_EVENT_LEVELS).filter((msg) => msg.startsWith('session_open_')).length, 2);
 });

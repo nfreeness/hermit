@@ -3369,6 +3369,9 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   ws_resync_rejected: 'warn',
   ws_handler_failed: 'error',
   delivery_disconnected: 'info',
+  session_open_failed: 'warn',
+  session_open_offline: 'warn',
+  older_prefetch_stopped: 'info',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;

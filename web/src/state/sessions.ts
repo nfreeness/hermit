@@ -16,6 +16,7 @@ import type {
 } from '@hermit/protocol';
 import { compareOrder } from '@hermit/protocol';
 import { api, ApiError, UnauthorizedError } from '../api';
+import { logClientEvent } from '../diagnostics/clientLog';
 import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from '../prefs/store';
 import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
@@ -438,6 +439,7 @@ export function useSessionsData(
   }, []);
   const reportOpenFailure = useCallback(
     (id: string, error: unknown) => {
+      const previous = openStateRef.current;
       if (error instanceof ApiError && error.status === 404) {
         dispatchOpen({ type: 'missing', sessionId: id });
         return;
@@ -445,10 +447,26 @@ export function useSessionsData(
       const offline = typeof navigator !== 'undefined' && navigator.onLine === false;
       if (offline) {
         dispatchOpen({ type: 'offline', sessionId: id });
+        const next = openStateRef.current;
+        if (
+          next.sessionId === id &&
+          next.phase === 'offline' &&
+          (previous.phase !== 'offline' || previous.sessionId !== id)
+        ) {
+          logClientEvent('warn', 'session_open_offline', { source: 'http' });
+        }
         return;
       }
       const code = error instanceof ApiError ? `http_${error.status}` : 'network';
       dispatchOpen({ type: 'failed', sessionId: id, error: code, retryable: true });
+      const next = openStateRef.current;
+      if (
+        next.sessionId === id &&
+        next.phase === 'failed' &&
+        (previous.phase !== 'failed' || previous.sessionId !== id)
+      ) {
+        logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
+      }
     },
     [dispatchOpen],
   );

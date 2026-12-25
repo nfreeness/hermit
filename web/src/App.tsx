@@ -2148,10 +2148,17 @@ export default function App() {
   /** Invalidates an in-flight `loadOlder` result across resets and session switches. */
   const olderRequestSeqRef = useRef(0);
   const dispatchOlderPrefetch = useCallback((event: OlderPrefetchEvent) => {
-    const next = reduceOlderPrefetch(olderPrefetchRef.current, event);
-    if (next === olderPrefetchRef.current) return;
+    const previous = olderPrefetchRef.current;
+    const next = reduceOlderPrefetch(previous, event);
+    if (next === previous) return;
     olderPrefetchRef.current = next;
     setOlderPrefetch(next);
+    if (previous.stopReason === null && next.stopReason !== null && next.sessionId !== null) {
+      logClientEvent('info', 'older_prefetch_stopped', {
+        reason: next.stopReason,
+        attempt: next.pages,
+      });
+    }
   }, []);
   const olderOrderKeyNow = useCallback(
     () =>

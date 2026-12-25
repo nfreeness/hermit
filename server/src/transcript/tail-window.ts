@@ -157,7 +157,6 @@ export function tailWireItemBytes(item: Item): number {
   return Buffer.byteLength(JSON.stringify(tailWireItem(item)));
 }
 
-
 function jsonArraySizeFor(count: number, sumBytes: number): number {
   return 2 + sumBytes + Math.max(0, count - 1);
 }

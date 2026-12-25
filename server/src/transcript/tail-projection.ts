@@ -98,8 +98,16 @@ export interface ProjectedTail {
   ringRows: number;
 }
 
+export interface TailWindowDiagnostics {
+  reason?: 'unit-budget' | 'barrier' | 'hard-bytes' | 'updated-dropped' | 'metadata-partial';
+  requested: TailWindowRequest;
+  keptRows: number;
+  droppedRows: number;
+  updatedItemsComplete: boolean;
+}
+
 export type TailProjectionOutcome =
-  | { ok: true; tail: ProjectedTail }
+  | { ok: true; tail: ProjectedTail; diagnostics: TailWindowDiagnostics }
   | { ok: false; reason: Extract<SessionTailSkipReason, 'incomplete' | 'oversized'>; detail: string };
 
 function turnDigestBytes(turnId: string): Buffer {
@@ -398,7 +406,24 @@ export function projectTail(input: TailProjectionInput): TailProjectionOutcome {
     dropUpdated: fit.dropUpdated,
     dropDigests: fit.dropDigests,
   });
-  return { ok: true, tail: final.tail };
+  const reason: TailWindowDiagnostics['reason'] = fit.fitReason
+    ? fit.fitReason
+    : !final.tail.updatedItemsComplete
+      ? 'updated-dropped'
+      : metadataFit.metadataPartial || input.metadataIncomplete === true
+        ? 'metadata-partial'
+        : selection.trimReason;
+  return {
+    ok: true,
+    tail: final.tail,
+    diagnostics: {
+      ...(reason ? { reason } : {}),
+      requested: input.request ?? TAIL_CANONICAL_WINDOW,
+      keptRows: final.tail.items.length,
+      droppedRows: section.items.length - final.tail.items.length,
+      updatedItemsComplete: final.tail.updatedItemsComplete,
+    },
+  };
 }
 
 /** Assemble the final tail data applying the live pending-tool overlay. */

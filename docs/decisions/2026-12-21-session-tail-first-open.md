@@ -16,7 +16,7 @@ Status: accepted (2026-12-21)
 - 元数据与正文解耦：首帧只带最新优先的有界 partial（只对显式 opt-in 客户端），完整元数据按版本后台 single-flight 补齐，不阻塞首屏；旧客户端与完整详情契约仍要求完整元数据。
 - HTTP 详情每次重试都按当前 attempt 读取回合用时，前后比较文件、子代理与用时快照后才登记内容版本；worker 详情去重键包含这些快照证据，文件/子代理变化不复用旧快照的在途任务。
 - 未读在尾窗口就绪后暴露；目标回合存在性凭完整 turn id 摘要判三态（`present`/`absent`/`unknown`），48 KiB 省略的回合仍可立即命中，rewind 或重启对账凭摘要证否；可见查看者打开会话按 epoch CAS 取消 pending，隐藏连接不取消也不作为 tail watcher 投递，手动未读不由服务端随可见性清除。客户端未读门控要求已确认同 epoch 内容顺序或 skip 释放，避免「列表有未读、打开却先看到旧消息」。
-- 客户端保留单缓存并增加版本化尾段，按 `contentOrder`/`stateOrder` 调和所有来源；watch 从列表派生，active/未读/置顶/最近优先。
+- 客户端保留单缓存并增加版本化尾段，按 `contentOrder`/`stateOrder` 调和所有来源；watch 从列表派生，active/未读/置顶/最近优先。版本化缓存或内存可先画（未确认标记 `unconfirmed`），未确认时不暴露未读、不清未读也不自动已读，确认后调和；单变体、turn 单元与覆盖式确认的后续取舍见 [2026-12-25-session-tail-single-window.md](2026-12-25-session-tail-single-window.md)。
 
 ## 考虑过的方案
 
