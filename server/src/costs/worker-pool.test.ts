@@ -104,7 +104,7 @@ test('an index job rejects instead of parsing on the main thread', async () => {
 
   // Cold: the summary and text come out of the worker.
   const parsed = await indexInPool({ file, sessionId: 'session-1', collectText: true });
-  assert.ok(parsed && !('ignored' in parsed));
+  assert.ok(parsed && !('ignored' in parsed) && !('missing' in parsed));
   assert.equal(parsed.summary.id, 'session-1');
   assert.ok(parsed.summary.messageCount > 0);
   assert.ok((parsed.units?.length ?? 0) > 0);
@@ -113,7 +113,6 @@ test('an index job rejects instead of parsing on the main thread', async () => {
   await assert.rejects(indexInPool({ file, sessionId: 'session-1', collectText: false }), /index worker unavailable/);
   await assert.rejects(boundedTailInPool({ file, sessionId: 'session-1', priority: true }), /tail worker unavailable/);
 
-  // The cost path is allowed to keep working on the main thread.
-  const main = await scanInPool('claude-code', refFor(file));
-  assert.equal(main?.events.length, 2);
+  // The cost path also rejects; there is no main-thread parse fallback.
+  await assert.rejects(scanInPool('claude-code', refFor(file)), /cost worker unavailable/);
 });

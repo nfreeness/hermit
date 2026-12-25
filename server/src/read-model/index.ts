@@ -1,4 +1,4 @@
-import { existsSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { existsSync, watch, type FSWatcher } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -10,24 +10,25 @@ import {
 } from '@hermit/protocol';
 import { CONFIG_FILE, reloadConfigFromDisk } from '../config.js';
 import {
-  anyRootReadable,
   backendOfSession,
   findTranscriptFile,
   parserVersionFor,
   readModelProfileFor,
   scanTranscripts,
-  type ScannedTranscript,
 } from '../agent/registry.js';
 import {
   boundedTailInPool,
+  cancelBackgroundPassJobs,
   cancelIndexSession,
   cancelTailSession,
+  captureTranscriptMetaInPool,
   indexInPool,
   isCanceledError,
   isContentLimitError,
   isQueueFullError,
   poolSize,
   poolDisabled,
+  type JobTier,
 } from '../costs/worker-pool.js';
 import type { BoundedTailResult } from '../transcript/bounded-read.js';
 import { TAIL_READ_MAX_BYTES } from '../transcript/bounded-read.js';
@@ -58,7 +59,6 @@ import {
   type ProjectedTail,
   type TailWindowDiagnostics,
 } from '../transcript/tail-projection.js';
-import { subagentDirectoryVersion, transcriptFileVersion } from '../transcript/detail-etag.js';
 import {
   getDetailVersions,
   initDetailVersions,
@@ -67,8 +67,7 @@ import {
   versionIdentityFor,
   type VersionInputs,
 } from '../transcript/detail-version.js';
-import { turnDurationsDigest } from '../transcript/turn-duration-overlay.js';
-import { readTurnDurations } from '../state/turn-durations.js';
+import { captureFileMeta, type FileMetaSnapshot } from '../transcript/file-meta.js';
 import { initDetailClock } from '../transcript/detail-clock.js';
 import { getSessionState } from '../state/app-state.js';
 
@@ -93,9 +92,11 @@ import {
   getSnapshot,
   invalidateLayout,
   knownProjectPaths,
+  onLayoutRebuilt,
   refreshLayoutConfig,
   replaceSnapshot,
   resetSnapshot,
+  whenLayoutRebuilt,
   type ReadModelSession,
 } from './model.js';
 import {
@@ -128,10 +129,11 @@ const logger = createLogger({}, 'read-model');
  * HERMIT_COST_WORKERS is respected so operators can still opt into more.
  */
 function indexWorkers(): number {
+  const backgroundLimit = Math.max(1, poolSize() - 1);
   const explicit = Number(process.env.HERMIT_COST_WORKERS);
-  if (Number.isFinite(explicit) && explicit > 0) return Math.max(1, poolSize());
+  if (Number.isFinite(explicit) && explicit > 0) return Math.max(1, Math.min(poolSize(), backgroundLimit));
   const parallel = os.availableParallelism?.() ?? 4;
-  return Math.max(1, Math.min(poolSize(), 4, Math.floor(parallel / 2)));
+  return Math.max(1, Math.min(poolSize(), backgroundLimit, 4, Math.floor(parallel / 2)));
 }
 
 const PASS1_BATCH_BROADCAST_MS = 300;
@@ -333,7 +335,7 @@ const tailMetrics = {
 export type TailMetricCounters = typeof tailMetrics;
 /** Ids whose summary actually changed, for the next broadcast. */
 const changedIds = new Set<string>();
-const retries = new Map<string, { attempts: number; timer: NodeJS.Timeout | null }>();
+const retries = new Map<string, { attempts: number; timer: NodeJS.Timeout | null; key: string }>();
 /** Files that exhausted their retries, keyed by the bytes that failed. */
 const abandoned = new Map<string, string>();
 
@@ -537,26 +539,36 @@ function inUnreadableDir(file: string | undefined, dirs: Set<string>): boolean {
 
 type UnreadableDirsSource = () => Set<string> | null;
 
-/** One scan per failure batch; `null` means every backend root is unreadable. */
+/**
+ * Latest scan result kept in memory. Read-model visibility and failure
+ * handling reuse it instead of re-listing directories on the main thread;
+ * only Pass 1, reconcile and boot scans update it.
+ */
+let lastScanReadable = false;
+let lastScanUnreadableDirs = new Set<string>();
+
+function noteScan(scan: { readable: boolean; unreadableDirs: Set<string> }): void {
+  lastScanReadable = scan.readable;
+  lastScanUnreadableDirs = scan.unreadableDirs;
+}
+
+/** One snapshot per failure batch; `null` means every backend root is unreadable. */
 function makeUnreadableDirsSource(): UnreadableDirsSource {
-  let value: Set<string> | null | undefined;
-  return () => {
-    if (value === undefined) {
-      const scan = scanTranscripts();
-      value = scan.readable ? scan.unreadableDirs : null;
-    }
-    return value;
-  };
+  const value: Set<string> | null = lastScanReadable ? lastScanUnreadableDirs : null;
+  return () => value;
 }
 
 /**
- * A stat/read failure may mean the file was deleted, or that the projects root
+ * A missing result may mean the file was deleted, or that the projects root
  * (or one project directory) is temporarily unreadable. Only the former may
- * remove a session.
+ * remove a session. Uses the cached scan state, never a new walk.
  */
 function canRemoveMissing(file: string, source?: UnreadableDirsSource): boolean {
-  const dirs = source ? source() : scanTranscripts().unreadableDirs;
-  return dirs !== null && !inUnreadableDir(file, dirs);
+  if (source) {
+    const dirs = source();
+    return dirs !== null && !inUnreadableDir(file, dirs);
+  }
+  return lastScanReadable && !inUnreadableDir(file, lastScanUnreadableDirs);
 }
 
 function summarySignature(session: ReadModelSession | undefined): string {
@@ -979,24 +991,25 @@ function scheduleRetry(id: string, file: string, key: string): void {
   // The timer callback keeps the attempt count, so a file that keeps failing
   // actually backs off and reaches the cap instead of restarting at 1.
   const attempts = (previous?.attempts ?? 0) + 1;
+  const retryKey = previous?.key || key;
   if (attempts > MAX_RETRY_ATTEMPTS) {
     // Give up on these exact bytes; reconcile must not requeue them every
     // minute. A changed key (new mtime/size) clears this.
     retries.delete(id);
-    abandoned.set(id, key);
+    abandoned.set(id, retryKey);
     degraded = true;
     return;
   }
   const timer = setTimeout(
     () => {
-      retries.set(id, { attempts, timer: null });
+      retries.set(id, { attempts, timer: null, key: retryKey });
       dirty.set(id, file);
       scheduleDirtyFlush(0);
     },
     Math.min(30_000, retryBaseMs * 2 ** (attempts - 1)),
   );
   timer.unref?.();
-  retries.set(id, { attempts, timer });
+  retries.set(id, { attempts, timer, key: retryKey });
   degraded = true;
 }
 
@@ -1025,94 +1038,128 @@ function scanVisiblePaths(): Set<string> {
   return knownProjectPaths();
 }
 
+/** Update one session's pending text/tail membership from memory only. */
+function updateSessionPending(
+  session: ReadModelSession,
+  visible: Set<string>,
+  rootReadable: boolean,
+): { changed: boolean; queued: boolean } {
+  const id = session.id;
+  let changed = false;
+  if (session.units && !visible.has(session.summary.projectPath)) {
+    removeProjectionUnits(session.units);
+    session.units = undefined;
+    delete session.unitsTruncated;
+    delete session.unitsDropped;
+    pendingText.delete(id);
+    changed = true;
+    markSessionDirty(id);
+  } else if (!session.units && (session.unitsTruncated || session.unitsDropped !== undefined)) {
+    delete session.unitsTruncated;
+    delete session.unitsDropped;
+    changed = true;
+    markSessionDirty(id);
+  }
+  if (
+    (session.tail || session.tailMetaVersion || session.tailContentOrder) &&
+    !visible.has(session.summary.projectPath)
+  ) {
+    if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
+    delete session.tail;
+    delete session.tailMetaVersion;
+    delete session.tailContentOrder;
+    delete session.tailUsedAt;
+    clearTailMetaMemoryForSession(id);
+    markTailDirty(id);
+    dirtyTailMetaKeys.add(`${id}\u0000*`);
+    detailVersions().forget(id);
+    changed = true;
+  }
+  let queued = false;
+  const inLockedDir = lastScanReadable && inUnreadableDir(session.file, lastScanUnreadableDirs);
+  if (
+    rootReadable &&
+    !inLockedDir &&
+    !hasFreshUnits(session) &&
+    session.summary.messageCount > 0 &&
+    session.substantive &&
+    visible.has(session.summary.projectPath) &&
+    !retries.has(id) &&
+    // Abandoned bytes cannot succeed without a new file version; queueing
+    // them again would restart an empty text pass forever. Compare by id,
+    // not snapshot key: the failed bytes may be newer than the last
+    // successful parse.
+    !abandoned.has(id)
+  ) {
+    if (!pendingText.has(id)) queued = true;
+    pendingText.add(id);
+  } else {
+    pendingText.delete(id);
+  }
+  const needsTail =
+    needsTailBackfill(session) &&
+    !inLockedDir &&
+    visible.has(session.summary.projectPath) &&
+    rootReadable &&
+    hasFreshUnits(session) &&
+    session.summary.messageCount > 0 &&
+    session.substantive &&
+    !retries.has(id) &&
+    tailAttempted.get(id) !== session.key &&
+    tailUnavailable.get(id)?.key !== session.key &&
+    (!abandoned.has(id) || abandoned.get(id) !== session.key);
+  if (needsTail) {
+    if (!pendingTail.has(id)) queued = true;
+    pendingTail.add(id);
+  } else {
+    pendingTail.delete(id);
+  }
+  return { changed, queued };
+}
+
+function kickPendingPasses(rootReadable: boolean): void {
+  if (!rootReadable || !ready || building) return;
+  if (pendingText.size > 0) void startTextPass();
+  if (pendingTail.size > 0) void startTailPass();
+}
+
 /**
- * Drop text for projects the config no longer shows and remember which visible
- * sessions still need it. Called after every batch and after a config change.
+ * Global visibility recompute for config/project changes, discovery and
+ * reconcile. Reads only the in-memory layout and scan snapshot; no file probe.
  */
 function refreshVisibility(): boolean {
   refreshLayoutConfig();
   const visible = knownProjectPaths();
-  const rootReadable = anyRootReadable();
+  const rootReadable = lastScanReadable;
   let changed = false;
-  for (const [id, session] of getSnapshot().sessions) {
-    if (session.units && !visible.has(session.summary.projectPath)) {
-      removeProjectionUnits(session.units);
-      session.units = undefined;
-      delete session.unitsTruncated;
-      delete session.unitsDropped;
-      pendingText.delete(id);
-      changed = true;
-      markSessionDirty(id);
-    } else if (!session.units && (session.unitsTruncated || session.unitsDropped !== undefined)) {
-      delete session.unitsTruncated;
-      delete session.unitsDropped;
-      changed = true;
-      markSessionDirty(id);
-    }
-    if (
-      (session.tail || session.tailMetaVersion || session.tailContentOrder) &&
-      !visible.has(session.summary.projectPath)
-    ) {
-      if (session.tail) tailMemoryBytes -= session.tail.staticBytes;
-      delete session.tail;
-      delete session.tailMetaVersion;
-      delete session.tailContentOrder;
-      delete session.tailUsedAt;
-      clearTailMetaMemoryForSession(id);
-      markTailDirty(id);
-      dirtyTailMetaKeys.add(`${id}\u0000*`);
-      detailVersions().forget(id);
-      changed = true;
-    }
-    if (
-      rootReadable &&
-      !hasFreshUnits(session) &&
-      session.summary.messageCount > 0 &&
-      session.substantive &&
-      visible.has(session.summary.projectPath) &&
-      !retries.has(id) &&
-      // Abandoned bytes cannot succeed without a new file version; queueing
-      // them again would restart an empty text pass forever. Compare by id,
-      // not snapshot key: the failed bytes may be newer than the last
-      // successful parse.
-      !abandoned.has(id) &&
-      // A file under an unreadable project directory cannot be read now;
-      // reconcile re-queues it once the directory is readable again.
-      existsSync(session.file)
-    ) {
-      pendingText.add(id);
-    }
-  }
   for (const session of getSnapshot().sessions.values()) {
-    const id = session.id;
-    const needsTail =
-      needsTailBackfill(session) &&
-      visible.has(session.summary.projectPath) &&
-      rootReadable &&
-      hasFreshUnits(session) &&
-      session.summary.messageCount > 0 &&
-      session.substantive &&
-      !retries.has(id) &&
-      tailAttempted.get(id) !== session.key &&
-      tailUnavailable.get(id)?.key !== session.key &&
-      (!abandoned.has(id) || abandoned.get(id) !== session.key) &&
-      (pendingTail.has(id) || existsSync(session.file));
-    if (needsTail) pendingTail.add(id);
-    else pendingTail.delete(id);
+    changed = updateSessionPending(session, visible, rootReadable).changed || changed;
   }
   for (const [id, entry] of tailUnavailable) {
     const session = getSnapshot().sessions.get(id);
     if (!session || session.key !== entry.key) tailUnavailable.delete(id);
   }
   prunePendingText();
-  if (rootReadable && ready && !building && pendingText.size > 0) {
-    void startTextPass();
-  }
-  if (rootReadable && ready && !building && pendingTail.size > 0) {
-    void startTailPass();
-  }
+  kickPendingPasses(rootReadable);
   if (changed) schedulePersist();
   return changed;
+}
+
+/** Incremental visibility update for one session added, changed or removed. */
+function noteSessionVisibility(id: string): void {
+  const session = getSnapshot().sessions.get(id);
+  if (!session) {
+    pendingText.delete(id);
+    pendingTail.delete(id);
+    return;
+  }
+  const visible = knownProjectPaths();
+  const rootReadable = lastScanReadable;
+  const { changed } = updateSessionPending(session, visible, rootReadable);
+  const blocked = tailUnavailable.get(id);
+  if (blocked && session.key !== blocked.key) tailUnavailable.delete(id);
+  if (changed) schedulePersist();
+  kickPendingPasses(rootReadable);
 }
 
 let tailPassPausedForTests = false;
@@ -1167,6 +1214,8 @@ function startTailPass(): Promise<void> {
         } else if (outcome.status === 'unavailable' && after) {
           tailAttempted.set(session.id, after.key);
           unavailable += 1;
+        } else if (outcome.status === 'missing' && after) {
+          tailAttempted.set(session.id, after.key);
         }
         // busy/superseded stay unmarked so a later pass or open retries.
         // Yield between candidates so health checks and detail requests share
@@ -1249,8 +1298,9 @@ interface ApplyBoundedResult {
 
 /**
  * Apply one certified bounded tail parse to the in-memory projection. The
- * file identity must still match the version registered here; a result from a
- * superseded snapshot is dropped rather than published under a newer order.
+ * worker returns the file metadata snapshot captured in the same read; a
+ * result from a superseded snapshot is dropped rather than published under a
+ * newer order. No live stat happens on the main thread.
  */
 function applyBoundedTailResult(
   id: string,
@@ -1260,10 +1310,15 @@ function applyBoundedTailResult(
   if (!isCurrent()) return { applied: false, superseded: true };
   const session = getSnapshot().sessions.get(id);
   if (!session || !isListableTail(session)) return { applied: false, absent: true };
-  if (transcriptFileVersion(session.file) !== result.fileIdentity) return { applied: false };
   const parserVersion = parserVersionFor(session.backend);
-  const inputs = tailVersionInputsFor(session, parserVersion);
+  const inputs = tailVersionInputsForResult(parserVersion, result);
   if (!inputs) return { applied: false };
+  assignFileMeta(session, {
+    fileIdentity: result.fileIdentity,
+    key: session.key,
+    ...(result.subagentsDigest ? { subagentsDigest: result.subagentsDigest } : {}),
+    ...(result.turnDurationsDigest ? { turnDurationsDigest: result.turnDurationsDigest } : {}),
+  });
   const version = detailVersions().registerCurrent(id, inputs);
   const projected = projectTail({
     summary: session.summary,
@@ -1294,6 +1349,7 @@ function applyBoundedTailResult(
   markTailDirty(id);
   markSessionDirty(id);
   changedIds.add(id);
+  noteSessionVisibility(id);
   if (!isCurrent()) return { applied: false, superseded: true };
   if (tailSettledListener) {
     tailSettledListener(id, tailSettledInfoFor(tail, version.metaVersion, version.contentOrder));
@@ -1313,12 +1369,9 @@ function startTailRun(id: string, background: boolean): TailRun {
   run.promise = promise;
   void promise.finally(() => {
     if (tailReads.get(id) === run) tailReads.delete(id);
-    // Background runs are driven by the tail pass, which computes eligibility
-    // once per candidate. A full visibility refresh per run turned a long
-    // backfill into O(N^2) main-thread filesystem probes and re-queued tails
-    // that had just been evicted. Interactive runs still refresh so a newly
-    // opened or changed session enters the queue promptly.
-    if (!background) refreshVisibility();
+    // Only the one finished session can change eligibility here; a global
+    // visibility walk per run turned a long backfill into O(N^2) work.
+    if (!background) noteSessionVisibility(id);
   });
   return run;
 }
@@ -1338,6 +1391,7 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
         sessionId: id,
         profile: readModelProfileFor(current.backend),
         priority: run.priority,
+        tier: run.priority ? 'interactive' : 'background',
       });
     } catch (error) {
       if (isCanceledError(error)) {
@@ -1443,6 +1497,7 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
     }
     if (bounded.reason === 'missing') {
       tailMetrics.boundedFailed += 1;
+      if (canRemoveMissing(current.file)) removeSession(id);
       return { status: 'missing' };
     }
     if (bounded.reason === 'uncertified') {
@@ -1478,12 +1533,6 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
   const current = getSnapshot().sessions.get(id);
   if (!current || !isListableTail(current)) return { status: 'missing' };
   if (hasCurrentTail(current)) return { status: 'ready' };
-  let stat;
-  try {
-    stat = statSync(current.file);
-  } catch {
-    return { status: 'missing' };
-  }
   if (!isCurrent()) return { status: 'superseded' };
   tailMetrics.boundedFallbacks += 1;
   logger.info('tail_fallback', {
@@ -1493,12 +1542,7 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
     action: 'full-parse',
   });
   try {
-    await indexFile(
-      { file: current.file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend: current.backend },
-      true,
-      undefined,
-      true,
-    );
+    await indexFile({ file: current.file, id, backend: current.backend }, true, undefined, true, 'background');
   } catch {
     if (!isCurrent()) return { status: 'superseded' };
     const detail = 'index-parse-failed';
@@ -1533,7 +1577,7 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
  * a background run for the same id synchronously; only background runs fall
  * back to a full index parse for an uncertified suffix.
  */
-export function ensureModelTail(id: string, options: { background?: boolean } = {}): Promise<TailEnsureOutcome> {
+export async function ensureModelTail(id: string, options: { background?: boolean } = {}): Promise<TailEnsureOutcome> {
   const background = options.background === true;
   const priority = !background;
   let replaced = false;
@@ -1554,16 +1598,23 @@ export function ensureModelTail(id: string, options: { background?: boolean } = 
     logger.info('tail_read_superseded', { sessionId: id, from: 'background', outcome: 'replaced' });
     replaced = true;
   }
-  const session = getSnapshot().sessions.get(id);
-  if (!session || !isListableTail(session)) return Promise.resolve({ status: 'missing' });
-  if (hasCurrentTail(session)) return Promise.resolve({ status: 'ready' });
+  let session = getSnapshot().sessions.get(id);
+  if (!session || !isListableTail(session)) return { status: 'missing' };
+  if (priority && session.tail) {
+    // Interactive opens check the stored metadata snapshot inside the tail
+    // worker lane before treating an in-memory projection as current.
+    await validateModelTailForOpen(id);
+    session = getSnapshot().sessions.get(id);
+    if (!session || !isListableTail(session)) return { status: 'missing' };
+  }
+  if (hasCurrentTail(session)) return { status: 'ready' };
   const blocked = tailUnavailable.get(id);
   if (blocked && blocked.key === session.key) {
-    return Promise.resolve({
+    return {
       status: 'unavailable',
       reason: blocked.reason,
       ...(blocked.detail ? { detail: blocked.detail } : {}),
-    });
+    };
   }
   if (priority && !replaced) cancelIndexSession(id);
   pendingTail.delete(id);
@@ -1591,22 +1642,37 @@ export function promoteModelTail(id: string): boolean {
 
 /* ------------------------------- indexing -------------------------------- */
 
+interface IndexEntry {
+  id: string;
+  file: string;
+  backend: AgentBackend;
+  /** Scan-provided stat hint; absent for dirty/text passes where the worker stats. */
+  mtimeMs?: number;
+  size?: number;
+}
+
+function workerErrorMetaKey(error: unknown): string | undefined {
+  const meta = (error as { fileMeta?: { key?: string } } | null)?.fileMeta;
+  return meta && typeof meta.key === 'string' && meta.key.length > 0 ? meta.key : undefined;
+}
+
 async function indexFile(
-  entry: ScannedTranscript,
+  entry: IndexEntry,
   collectText: boolean,
   unreadable?: UnreadableDirsSource,
   requireTail = false,
+  tier: JobTier = 'background',
 ): Promise<boolean> {
-  const key = fileKey(entry.mtimeMs, entry.size);
+  const key = entry.mtimeMs !== undefined && entry.size !== undefined ? fileKey(entry.mtimeMs, entry.size) : undefined;
   // The watcher starts judging appends from the bytes this scan saw, whether
   // or not this attempt parses them; a failed parse is retried in full anyway.
-  noteParsedSize(entry.id, entry.file, entry.size);
+  if (key !== undefined && entry.size !== undefined) noteParsedSize(entry.id, entry.file, entry.size);
   // The same bytes already failed six times; a reconcile must not retry them.
-  if (abandoned.get(entry.id) === key) return false;
+  if (key !== undefined && abandoned.get(entry.id) === key) return false;
   const existing = getSnapshot().sessions.get(entry.id);
   if (abandoned.has(entry.id)) abandoned.delete(entry.id);
   const parserVersion = parserVersionFor(entry.backend);
-  if (existing && existing.key === key) {
+  if (existing && key !== undefined && existing.key === key) {
     // Same bytes, different directory: keep the snapshot's pointer current so
     // detail reads do not keep hitting the old path.
     if (existing.file !== entry.file) {
@@ -1614,8 +1680,8 @@ async function indexFile(
       markSessionDirty(existing.id);
     }
     // Unchanged bytes and parser version: only a missing text body or a tail
-    // whose content/metadata version no longer matches the current inputs can
-    // still need work. A stale parser version falls through and reparses once.
+    // whose content/metadata version no longer matches the stored metadata
+    // inputs can still need work. A stale parser version falls through.
     const expectedMeta = existing.tail === undefined ? null : expectedMetaVersionFor(existing, parserVersion);
     const metadataFresh =
       existing.tail === undefined ||
@@ -1631,7 +1697,7 @@ async function indexFile(
   }
   if (ignored.has(entry.id)) {
     const record = ignored.get(entry.id)!;
-    if (isFreshIgnored(record, key, entry.backend)) return false;
+    if (key !== undefined && isFreshIgnored(record, key, entry.backend)) return false;
     // The file, backend or parser version moved on since this conclusion was
     // recorded; drop it before parsing so a failed parse cannot leave a stale
     // skip behind for the old bytes.
@@ -1647,32 +1713,55 @@ async function indexFile(
       collectText,
       wantTail: collectText,
       profile: readModelProfileFor(entry.backend),
+      tier,
     });
   } catch (error) {
+    const workerKey = workerErrorMetaKey(error);
     if (isContentLimitError(error)) {
       // The file itself exceeds the worker limit; retrying these exact bytes
-      // would only hit the same limit again. Abandon until the bytes change.
-      abandoned.set(entry.id, key);
+      // would only hit the same limit again. Capture its current key in the
+      // worker lane (the index worker may have died without metadata).
+      let metaKey = workerKey;
+      if (!metaKey) {
+        try {
+          const meta = await captureTranscriptMetaInPool({
+            file: entry.file,
+            sessionId: entry.id,
+            profile: readModelProfileFor(entry.backend),
+            tier: 'foreground',
+          });
+          metaKey = meta?.key;
+        } catch {
+          metaKey = undefined;
+        }
+      }
+      const abandonKey = metaKey ?? key ?? existing?.key ?? retries.get(entry.id)?.key ?? entry.file;
+      abandoned.set(entry.id, abandonKey);
       contentLimitSkips += 1;
-      if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'content-limit');
+      if (requireTail) markTailUnavailable(entry.id, abandonKey, 'parse-failed', 'content-limit');
       console.warn('[read-model] 解析超出内存限制，跳过该文件', { file: entry.file, sessionId: entry.id });
       return false;
-    }
-    if (!existsSync(entry.file) && canRemoveMissing(entry.file, unreadable)) {
-      const removed = removeSession(entry.id);
-      forgetIgnored(entry.id);
-      return removed;
     }
     // A background job canceled by an interactive bounded tail read is not a
     // failed file: leave it for the tail pass / later open, never retry-loop.
     if (isCanceledError(error)) return false;
-    if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'index-worker-failed');
-    scheduleRetry(entry.id, entry.file, key);
+    const fallbackKey = workerKey ?? key ?? existing?.key ?? retries.get(entry.id)?.key ?? entry.file;
+    if (requireTail) markTailUnavailable(entry.id, fallbackKey, 'parse-failed', 'index-worker-failed');
+    scheduleRetry(entry.id, entry.file, fallbackKey);
     return false;
   }
-  if (!result) {
-    if (requireTail) markTailUnavailable(entry.id, key, 'parse-failed', 'index-empty');
-    scheduleRetry(entry.id, entry.file, key);
+  if (!result || 'missing' in result) {
+    if (!result) {
+      const fallbackKey = key ?? existing?.key ?? retries.get(entry.id)?.key ?? entry.file;
+      if (requireTail) markTailUnavailable(entry.id, fallbackKey, 'parse-failed', 'index-empty');
+      scheduleRetry(entry.id, entry.file, fallbackKey);
+      return false;
+    }
+    if (canRemoveMissing(entry.file, unreadable)) {
+      const removed = removeSession(entry.id);
+      forgetIgnored(entry.id);
+      return removed;
+    }
     return false;
   }
   clearRetry(entry.id);
@@ -1684,12 +1773,20 @@ async function indexFile(
       skippedLongLines: result.skippedLongLines,
     });
   }
-  const parsedKey = result.key ?? key;
+  const parsedKey = result.key ?? key ?? existing?.key ?? '';
   if (result.key) {
     const separator = result.key.lastIndexOf(':');
     const parsedSize = separator >= 0 ? Number(result.key.slice(separator + 1)) : Number.NaN;
     if (Number.isFinite(parsedSize)) noteParsedSize(entry.id, entry.file, parsedSize);
   }
+  const fileMeta: FileMetaSnapshot | null = result.fileIdentity
+    ? {
+        fileIdentity: result.fileIdentity,
+        key: parsedKey,
+        ...(result.subagentsDigest ? { subagentsDigest: result.subagentsDigest } : {}),
+        ...(result.turnDurationsDigest ? { turnDurationsDigest: result.turnDurationsDigest } : {}),
+      }
+    : null;
 
   if ('ignored' in result) {
     // A readable transcript with no session header is deterministically not a
@@ -1773,10 +1870,7 @@ async function indexFile(
   let tailFailure: TailSettledInfo | null = null;
   if (collectText) {
     if (result.tail) {
-      const inputs = tailVersionInputsFor(
-        { id: entry.id, backend: entry.backend, file: entry.file } as ReadModelSession,
-        parserVersion,
-      );
+      const inputs = fileMeta ? tailVersionInputsForResult(parserVersion, fileMeta) : null;
       if (inputs) {
         const version = detailVersions().registerCurrent(entry.id, inputs);
         const projected = projectTail({ summary: effectiveSummary, tail: result.tail });
@@ -1809,6 +1903,9 @@ async function indexFile(
     file: entry.file,
     key: parsedKey,
     parserVersion,
+    ...(fileMeta?.fileIdentity ? { fileIdentity: fileMeta.fileIdentity } : {}),
+    ...(fileMeta?.subagentsDigest ? { subagentsDigest: fileMeta.subagentsDigest } : {}),
+    ...(fileMeta?.turnDurationsDigest ? { turnDurationsDigest: fileMeta.turnDurationsDigest } : {}),
     summary: effectiveSummary,
     substantive: effectiveSubstantive,
     ...(units ? { units, ...(unitsTruncated ? { unitsTruncated: true } : {}) } : {}),
@@ -1856,6 +1953,7 @@ async function indexFile(
     versionChanged ||
     summarySignature(previous) !== summarySignature(next);
   if (changed) changedIds.add(entry.id);
+  noteSessionVisibility(entry.id);
   return changed;
 }
 
@@ -1893,13 +1991,6 @@ async function flushDirty(): Promise<void> {
         removeSession(id);
         continue;
       }
-      let stat;
-      try {
-        stat = statSync(file);
-      } catch {
-        if (canRemoveMissing(file, unreadable)) removeSession(id);
-        continue;
-      }
       const existing = getSnapshot().sessions.get(id);
       // An unknown file's project is only known after the summary parse. Do
       // not collect text for a project the config may hide; refreshVisibility
@@ -1910,7 +2001,7 @@ async function flushDirty(): Promise<void> {
         removeSession(id);
         continue;
       }
-      await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend }, collectText, unreadable);
+      await indexFile({ file, id, backend }, collectText, unreadable, false, 'background');
     }
   };
   await Promise.all(Array.from({ length: workers }, work));
@@ -1958,21 +2049,13 @@ function startTextPass(): Promise<void> {
           continue;
         }
         pendingText.delete(id);
-        let stat;
-        try {
-          stat = statSync(file);
-        } catch {
-          if (canRemoveMissing(file, unreadable)) removeSession(id);
-          textIndexed += 1;
-          continue;
-        }
         const backend = getSnapshot().sessions.get(id)?.backend ?? backendOfSession(id);
         if (!backend) {
           pendingText.delete(id);
           textIndexed += 1;
           continue;
         }
-        await indexFile({ file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend }, true, unreadable);
+        await indexFile({ file, id, backend }, true, unreadable, false, 'background');
         textIndexed += 1;
       }
     };
@@ -2012,6 +2095,7 @@ async function runPass1(): Promise<void> {
     // backend is judged on its own root, so one missing CLI does not delete
     // the other's conversations.
     const scan = scanTranscripts();
+    noteScan(scan);
     const readable = scan.readable;
     const files = scan.files;
     files.sort((a, b) => b.mtimeMs - a.mtimeMs);
@@ -2019,6 +2103,8 @@ async function runPass1(): Promise<void> {
       total = files.length;
       indexed = 0;
     }
+    void knownProjectPaths();
+    await whenLayoutRebuilt();
     const visible = scanVisiblePaths();
     const seen = new Set<string>();
     // Only rows that existed before this pass can be missing from `seen`; a
@@ -2041,7 +2127,7 @@ async function runPass1(): Promise<void> {
         // unknown project gets its summary first and text in Pass 2 only if
         // the config then makes it visible.
         const collectText = existing ? visible.has(existing.summary.projectPath) : false;
-        await indexFile(entry, collectText, () => scan.unreadableDirs);
+        await indexFile(entry, collectText, () => scan.unreadableDirs, false, 'background');
         indexed += 1;
         if (indexed % 20 === 0) {
           refreshVisibility();
@@ -2098,9 +2184,12 @@ async function reconcile(): Promise<void> {
   // cheap point to forget cached relationships instead of serving a stale main
   // checkout until the next full rebuild.
   invalidateLayout('worktree');
+  void knownProjectPaths();
   if (building) return;
   const scan = scanTranscripts();
+  noteScan(scan);
   if (!scan.readable) return;
+  await whenLayoutRebuilt();
   const files = scan.files;
   const byId = new Map(files.map((entry) => [entry.id, entry]));
   const preexisting = [...getSnapshot().sessions.keys()];
@@ -2358,6 +2447,7 @@ function installLegacyPersisted(): void {
   let repaired = false;
   {
     const scan = scanTranscripts();
+    noteScan(scan);
     const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
     for (const [id, session] of loadedSessions) {
       if (existsSync(session.file)) continue;
@@ -2376,6 +2466,11 @@ function installLegacyPersisted(): void {
     }
   }
   if (repaired) dirtyTouch = true;
+  for (const [id, session] of loadedSessions) {
+    if (session.fileIdentity) continue;
+    const meta = captureFileMeta(session.file, id);
+    if (meta) assignFileMeta(session, meta);
+  }
   for (const [id, record] of loaded.ignored) {
     if (loadedSessions.has(id)) continue;
     ignored.set(id, record);
@@ -2439,6 +2534,7 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
   // and repoint the ones that still exist under another cwd, before serving
   // them: a stale `file` makes every detail read fail.
   const scan = scanTranscripts();
+  noteScan(scan);
   const byId = new Map(scan.files.map((entry) => [entry.id, entry]));
   let processed = 0;
   for (const id of [...loadedSessions.keys()]) {
@@ -2458,6 +2554,10 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
         loadedSessions.delete(id);
         markSessionDirty(id);
       }
+    }
+    if (!session.fileIdentity) {
+      const meta = captureFileMeta(session.file, id);
+      if (meta) assignFileMeta(session, meta);
     }
     processed += 1;
     if (processed % 64 === 0) {
@@ -2588,7 +2688,9 @@ async function bootSqliteStore(): Promise<void> {
         for (const [id, stored] of batch.tails ?? []) {
           const session = snapshot.sessions.get(id);
           if (!session) continue;
-          const inputs = tailVersionInputsFor(session);
+          const liveMeta = captureFileMeta(session.file, id);
+          if (liveMeta) assignFileMeta(session, liveMeta);
+          const inputs = liveMeta ? tailVersionInputsForResult(parserVersionFor(session.backend), liveMeta) : null;
           if (!inputs || stored.metaVersion !== versionIdentityFor(inputs).metaVersion) {
             markTailDirty(id);
             dirtyTailMetaKeys.add(`${id}\u0000*`);
@@ -2748,8 +2850,13 @@ export function startReadModel(options: {
 }): void {
   if (started) return;
   started = true;
+  resetSnapshot();
   notifySessions = options.notifySessionsChanged;
   onConfigExternalChange = options.onConfigExternalChange ?? null;
+  onLayoutRebuilt(() => {
+    refreshVisibility();
+    scheduleBroadcast();
+  });
   startConfigWatch();
   reconcileTimer = setInterval(() => void reconcile(), RECONCILE_MS);
   reconcileTimer.unref?.();
@@ -2799,8 +2906,21 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   // time (list, changes, detail). Still name the ids in the broadcast or clients
   // cannot know which session changed; the projection stays clean, so a metadata
   // toggle no longer dirties a row or schedules a SQLite rewrite.
+  if (ids.length === 0) {
+    // Project/config visibility changed (project add/remove/hide/merge or
+    // config recovery): stop background read-model passes for the old
+    // visibility, refresh once, and let the async layout rebuild notify again
+    // when it lands.
+    cancelBackgroundPassJobs();
+    refreshVisibility();
+    scheduleBroadcast();
+    return;
+  }
+  // Metadata-only changes never touch the transcript or the projected summary:
+  // pin/archive/unread/model/effort live in app-state and are overlaid at read
+  // time (list, changes, detail). Name only the changed ids; no visibility
+  // scan and no file probes.
   for (const id of ids) changedIds.add(id);
-  refreshVisibility();
   scheduleBroadcast();
 }
 
@@ -2876,8 +2996,31 @@ export function loadModelTail(id: string): Promise<ReadModelTailView | null> {
       const current = getSnapshot().sessions.get(id);
       if (!current || !isListableTail(current)) return null;
       // Restored tails are only usable when their deterministic version
-      // matches the current file/metadata inputs. A newer registered version
-      // also makes any stored row stale; never pair old content with it.
+      // matches the live file/metadata snapshot. Capture it in the worker lane
+      // so no synchronous stat/readdir/read runs on the main thread.
+      let liveMeta: FileMetaSnapshot | null = null;
+      try {
+        liveMeta = await captureTranscriptMetaInPool({
+          file: current.file,
+          sessionId: id,
+          profile: readModelProfileFor(current.backend),
+          tier: 'foreground',
+        });
+      } catch {
+        liveMeta = null;
+      }
+      if (!liveMeta) {
+        dropStaleTail(current);
+        return null;
+      }
+      const metaChanged =
+        current.fileIdentity !== liveMeta.fileIdentity ||
+        (current.subagentsDigest ?? '') !== (liveMeta.subagentsDigest ?? '') ||
+        (current.turnDurationsDigest ?? '') !== (liveMeta.turnDurationsDigest ?? '');
+      if (metaChanged) {
+        assignFileMeta(current, liveMeta);
+        markTailDirty(id);
+      }
       const inputs = tailVersionInputsFor(current);
       if (!inputs) return null;
       const expectedMeta = versionIdentityFor(inputs).metaVersion;
@@ -3053,20 +3196,60 @@ export function clearModelTail(id: string): void {
   schedulePersist();
 }
 
-/** Version inputs for a tail projection, or null when the file is gone. */
-function tailVersionInputsFor(
-  session: ReadModelSession,
-  parserVersion = parserVersionFor(session.backend),
-): VersionInputs | null {
-  const fileIdentity = transcriptFileVersion(session.file);
-  if (fileIdentity === 'missing') return null;
+function assignFileMeta(session: ReadModelSession, meta: FileMetaSnapshot): void {
+  session.fileIdentity = meta.fileIdentity;
+  if (meta.subagentsDigest) session.subagentsDigest = meta.subagentsDigest;
+  else delete session.subagentsDigest;
+  if (meta.turnDurationsDigest) session.turnDurationsDigest = meta.turnDurationsDigest;
+  else delete session.turnDurationsDigest;
+}
+
+function versionInputsFromMeta(
+  parserVersion: number,
+  meta: { fileIdentity: string; subagentsDigest?: string; turnDurationsDigest?: string },
+): VersionInputs {
   return {
-    fileIdentity,
+    fileIdentity: meta.fileIdentity,
     parserVersion,
     tailParserVersion: TAIL_PARSER_VERSION,
     projectionSchemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
-    ...metaVersionInputsFor(session),
+    ...(meta.subagentsDigest ? { subagentsDigest: meta.subagentsDigest } : {}),
+    ...(meta.turnDurationsDigest ? { turnDurationsDigest: meta.turnDurationsDigest } : {}),
   };
+}
+
+function tailVersionInputsForResult(
+  parserVersion: number,
+  meta: { fileIdentity?: string; subagentsDigest?: string; turnDurationsDigest?: string },
+): VersionInputs | null {
+  if (!meta.fileIdentity || meta.fileIdentity === 'missing') return null;
+  return versionInputsFromMeta(parserVersion, {
+    fileIdentity: meta.fileIdentity,
+    ...(meta.subagentsDigest ? { subagentsDigest: meta.subagentsDigest } : {}),
+    ...(meta.turnDurationsDigest ? { turnDurationsDigest: meta.turnDurationsDigest } : {}),
+  });
+}
+
+/**
+ * Version inputs for a tail projection from the stored file metadata
+ * snapshot. No live stat/readdir happens here; `live` is only for boot paths
+ * (which may run before a snapshot was captured).
+ */
+function tailVersionInputsFor(
+  session: ReadModelSession,
+  parserVersion = parserVersionFor(session.backend),
+  options: { live?: boolean } = {},
+): VersionInputs | null {
+  if (options.live) {
+    const meta = captureFileMeta(session.file, session.id);
+    return meta ? tailVersionInputsForResult(parserVersion, meta) : null;
+  }
+  if (!session.fileIdentity) return null;
+  return versionInputsFromMeta(parserVersion, {
+    fileIdentity: session.fileIdentity,
+    ...(session.subagentsDigest ? { subagentsDigest: session.subagentsDigest } : {}),
+    ...(session.turnDurationsDigest ? { turnDurationsDigest: session.turnDurationsDigest } : {}),
+  });
 }
 
 function expectedMetaVersionFor(
@@ -3103,12 +3286,9 @@ function needsTailBackfill(session: ReadModelSession): boolean {
   return !(session.tailMetaVersion && session.tailContentOrder);
 }
 
-/** Whether the in-memory tail matches the registry's current version. */
+/** Whether the in-memory tail matches the registry and its metadata snapshot. */
 function hasCurrentTail(session: ReadModelSession): boolean {
   if (!hasRegisteredTail(session)) return false;
-  // The registry can lag behind the file (watcher not yet reparsed) and a
-  // restored row can predate a restart append. Only a projection whose
-  // deterministic version still matches the current file/metadata is current.
   const expectedMeta = expectedMetaVersionFor(session);
   return expectedMeta !== null && session.tailMetaVersion === expectedMeta;
 }
@@ -3127,26 +3307,42 @@ function dropStaleTail(session: ReadModelSession): void {
   dirtyTailMetaKeys.add(`${session.id}\u0000*`);
 }
 
-/** Metadata inputs that may change without touching the parent file. */
-function metaVersionInputsFor(session: ReadModelSession): {
-  subagentsDigest?: string;
-  turnDurationsDigest?: string;
-  extraMetaDigest?: string;
-} {
-  const subagentsDigest = subagentDirectoryVersion(session.file, session.id);
+/**
+ * Interactive open freshness check executed in the tail worker lane. Compares
+ * the worker-captured file metadata snapshot with the stored one and drops a
+ * stale projection; the caller then runs the bounded tail read.
+ */
+export async function validateModelTailForOpen(id: string): Promise<void> {
+  const session = getSnapshot().sessions.get(id);
+  if (!session || !session.tail) return;
+  let meta: FileMetaSnapshot | null;
   try {
-    const durations = readTurnDurations(session.id);
-    const digest = turnDurationsDigest(durations);
-    return {
-      ...(subagentsDigest ? { subagentsDigest } : {}),
-      ...(digest ? { turnDurationsDigest: digest } : {}),
-    };
+    meta = await captureTranscriptMetaInPool({
+      file: session.file,
+      sessionId: id,
+      profile: readModelProfileFor(session.backend),
+      tier: 'interactive',
+    });
   } catch {
-    return subagentsDigest ? { subagentsDigest } : {};
+    return;
   }
+  const current = getSnapshot().sessions.get(id);
+  if (!current || current !== session) return;
+  if (!meta) {
+    dropStaleTail(current);
+    return;
+  }
+  const same =
+    current.fileIdentity === meta.fileIdentity &&
+    (current.subagentsDigest ?? '') === (meta.subagentsDigest ?? '') &&
+    (current.turnDurationsDigest ?? '') === (meta.turnDurationsDigest ?? '');
+  if (same) return;
+  dropStaleTail(current);
+  assignFileMeta(current, meta);
+  markSessionDirty(id);
 }
 
-/** Hash the transcript's current file identity for version-aware callers. */
+/** Hash the transcript's stored metadata snapshot for version-aware callers. */
 export function modelTailVersion(
   id: string,
 ): { metaVersion: string; contentOrder: ContentOrder; epoch: string } | null {
@@ -3160,6 +3356,7 @@ export function modelTailVersion(
 }
 
 export async function shutdownReadModel(): Promise<void> {
+  cancelBackgroundPassJobs();
   if (dirtyTimer) clearTimeout(dirtyTimer);
   if (broadcastTimer) clearTimeout(broadcastTimer);
   if (persistTimer) clearTimeout(persistTimer);

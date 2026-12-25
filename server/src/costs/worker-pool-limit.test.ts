@@ -68,7 +68,7 @@ test('a content OOM rejects only its job and the pool keeps serving', async () =
   assert.equal(poolStats().index.contentLimitFailures, 1);
 
   const next = await indexInPool({ file: small, sessionId: 'small', collectText: true });
-  assert.ok(next && !('ignored' in next));
+  assert.ok(next && !('ignored' in next) && !('missing' in next));
   assert.equal(next.summary.messageCount, 2);
   assert.equal(poolDisabled(), false);
 });
@@ -118,7 +118,7 @@ test('trimming idle workers frees them without disabling the pool', async () => 
   assert.equal(poolDisabled(), false);
   const small = writeTranscript('small-after-trim', 'hello after trim');
   const parsed = await indexInPool({ file: small, sessionId: 'small-after-trim', collectText: true });
-  assert.ok(parsed && !('ignored' in parsed));
+  assert.ok(parsed && !('ignored' in parsed) && !('missing' in parsed));
   assert.equal(parsed.summary.messageCount, 2);
   assert.equal(poolDisabled(), false);
 });

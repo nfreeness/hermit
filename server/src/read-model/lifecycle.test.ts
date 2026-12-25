@@ -226,6 +226,88 @@ test('a metadata-only notification does not dirty the projection or write the st
   assert.equal(readModelWriteStats().writes, writesBefore, 'no projection rewrite for metadata');
 });
 
+test('a metadata-only notification probes no transcript files or directories', async () => {
+  await freshCorpus();
+  writeConfig();
+  for (let index = 0; index < 4; index += 1) transcript(`meta-fs-${index}`, 'metadata fs probes');
+  const notifications: string[][] = [];
+  startReadModel({ notifySessionsChanged: (ids) => notifications.push(ids) });
+  await waitReady();
+  await waitFor(() => notifications.length > 0);
+  await waitFor(() =>
+    Array.from({ length: 4 }, (_, index) => getSnapshot().sessions.get(`meta-fs-${index}`)).every(Boolean),
+  );
+  notifications.length = 0;
+
+  const { syncBuiltinESMExports } = await import('node:module');
+  const mutableFs = fs as unknown as {
+    statSync: typeof fs.statSync;
+    readdirSync: typeof fs.readdirSync;
+    existsSync: typeof fs.existsSync;
+  };
+  const originalStat = mutableFs.statSync;
+  const originalReaddir = mutableFs.readdirSync;
+  const originalExists = mutableFs.existsSync;
+  let probes = 0;
+  const inside = (value: unknown): boolean => typeof value === 'string' && value.startsWith(projectsDir);
+  mutableFs.statSync = ((value: fs.PathLike, ...rest: unknown[]) => {
+    if (inside(value)) probes += 1;
+    return (originalStat as (...args: unknown[]) => unknown)(value, ...rest);
+  }) as typeof fs.statSync;
+  mutableFs.readdirSync = ((value: fs.PathLike, ...rest: unknown[]) => {
+    if (inside(value)) probes += 1;
+    return (originalReaddir as (...args: unknown[]) => unknown)(value, ...rest);
+  }) as typeof fs.readdirSync;
+  mutableFs.existsSync = ((value: fs.PathLike) => {
+    if (inside(value)) probes += 1;
+    return originalExists(value);
+  }) as typeof fs.existsSync;
+  syncBuiltinESMExports();
+  try {
+    const started = performance.now();
+    for (let index = 0; index < 200; index += 1) {
+      notifySessionsChanged([`meta-fs-${index % 4}`], { reparse: false });
+    }
+    await waitFor(() => notifications.some((ids) => ids.length > 0));
+    const elapsed = performance.now() - started;
+    assert.equal(probes, 0, 'metadata-only notifications must not probe the filesystem');
+    assert.ok(elapsed < 1000, `metadata notifications took ${elapsed}ms`);
+    assert.ok(notifications.some((ids) => ids.includes('meta-fs-0')));
+  } finally {
+    mutableFs.statSync = originalStat;
+    mutableFs.readdirSync = originalReaddir;
+    mutableFs.existsSync = originalExists;
+    syncBuiltinESMExports();
+  }
+});
+
+test('a background reparse removes a session whose transcript disappeared', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('gone-file', 'will be deleted');
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitFor(() => getSnapshot().sessions.get('gone-file')?.units !== undefined);
+  fs.rmSync(file);
+  notifySessionsChanged(['gone-file'], { reparse: true });
+  await waitFor(() => !getSnapshot().sessions.has('gone-file'));
+  assert.equal(getSnapshot().sessions.has('gone-file'), false);
+});
+
+test('a disappearing transcript reported by the tail worker removes the session', async () => {
+  await freshCorpus();
+  writeConfig();
+  const file = transcript('gone-tail', 'will be deleted before tail');
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitFor(() => getSnapshot().sessions.has('gone-tail'));
+  fs.rmSync(file);
+  const { ensureModelTail } = await import('./index.js');
+  const outcome = await ensureModelTail('gone-tail');
+  assert.equal(outcome.status, 'missing');
+  await waitFor(() => !getSnapshot().sessions.has('gone-tail'));
+});
+
 test('an incremental reparse does not report a build', async () => {
   await freshCorpus();
   writeConfig();

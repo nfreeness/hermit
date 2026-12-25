@@ -4679,6 +4679,12 @@ export interface IndexParseResult {
   unitsDropped?: number;
   /** Bounded newest-item ring emitted when the caller set wantTail. */
   tail?: TailParseSection;
+  /** Filesystem identity captured by the worker alongside the parse. */
+  fileIdentity?: string;
+  /** Subagent directory digest captured by the worker alongside the parse. */
+  subagentsDigest?: string;
+  /** Recorded turn-duration digest captured by the worker alongside the parse. */
+  turnDurationsDigest?: string;
 }
 
 /**
@@ -4689,9 +4695,19 @@ export interface IndexParseResult {
 export interface IndexIgnoredResult {
   ignored: true;
   key?: string;
+  /** Filesystem identity captured by the worker alongside the outcome. */
+  fileIdentity?: string;
+  subagentsDigest?: string;
+  turnDurationsDigest?: string;
+}
+
+/** The worker observed that the transcript no longer exists. */
+export interface IndexMissingResult {
+  missing: true;
 }
 
 export type IndexParseOutcome = IndexParseResult | IndexIgnoredResult;
+export type IndexPoolOutcome = IndexParseOutcome | IndexMissingResult;
 
 function rowsFromTranscriptText(text: string): { rows: RowEntry[]; bytes: number } {
   const rows: RowEntry[] = [];

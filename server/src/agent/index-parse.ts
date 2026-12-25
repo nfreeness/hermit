@@ -1,6 +1,7 @@
 import type { ReadModelProfile } from '@hermit/protocol';
-import type { IndexParseOutcome } from '../claude/parser.js';
+import type { IndexParseOutcome, IndexPoolOutcome } from '../claude/parser.js';
 import type { BoundedTailResult } from '../transcript/bounded-read.js';
+import { captureFileMeta } from '../transcript/file-meta.js';
 
 /**
  * The one place a transcript file is routed to the parser its runtime
@@ -17,20 +18,39 @@ export async function parseIndexForBackend(
   sessionId: string,
   collectText: boolean,
   wantTail = false,
-): Promise<IndexParseOutcome | null> {
+): Promise<IndexPoolOutcome | null> {
+  if (profile.transcript !== 'rollout' && profile.transcript !== 'native-jsonl') {
+    // `hermit-log` / `replay` have no index parser yet; an undeclared format is
+    // not silently read as some other runtime's jsonl.
+    return null;
+  }
+  // Capture the file metadata before parsing so the result and the version
+  // inputs describe the same file snapshot. The worker does the stat/readdir
+  // that the request path must not do.
+  const meta = captureFileMeta(file, sessionId);
+  if (!meta) return { missing: true };
+  let outcome: IndexParseOutcome | null;
   if (profile.transcript === 'rollout') {
     const { parseCodexIndexOutcome } = await import('../codex/rollout/parse.js');
-    return parseCodexIndexOutcome(file, sessionId, collectText, profile.title.source, wantTail);
-  }
-  if (profile.transcript === 'native-jsonl') {
+    outcome = await parseCodexIndexOutcome(file, sessionId, collectText, profile.title.source, wantTail);
+  } else if (profile.transcript === 'native-jsonl') {
     const { parseForIndex } = await import('../claude/parser.js');
     // The external-turn tracker reads the pulse and attaches the reply preview
     // to its notification; index-only reads carry that one extra field.
-    return parseForIndex(file, sessionId, collectText, false, profile.title.source, true, wantTail);
+    outcome = await parseForIndex(file, sessionId, collectText, false, profile.title.source, true, wantTail);
+  } else {
+    // `hermit-log` / `replay` have no index parser yet; an undeclared format is
+    // not silently read as some other runtime's jsonl.
+    outcome = null;
   }
-  // `hermit-log` / `replay` have no index parser yet; an undeclared format is
-  // not silently read as some other runtime's jsonl.
-  return null;
+  if (!outcome) return null;
+  return {
+    ...outcome,
+    key: outcome.key ?? meta.key,
+    fileIdentity: meta.fileIdentity,
+    ...(meta.subagentsDigest ? { subagentsDigest: meta.subagentsDigest } : {}),
+    ...(meta.turnDurationsDigest ? { turnDurationsDigest: meta.turnDurationsDigest } : {}),
+  };
 }
 
 /** Bounded newest-tail parse routed by the same transcript declaration. */
@@ -39,13 +59,25 @@ export async function parseBoundedTailForBackend(
   file: string,
   sessionId: string,
 ): Promise<BoundedTailResult> {
+  let result: BoundedTailResult;
   if (profile.transcript === 'rollout') {
     const { parseCodexBoundedTail } = await import('../codex/rollout/parse.js');
-    return parseCodexBoundedTail(file, sessionId);
-  }
-  if (profile.transcript === 'native-jsonl') {
+    result = await parseCodexBoundedTail(file, sessionId);
+  } else if (profile.transcript === 'native-jsonl') {
     const { parseClaudeBoundedTail } = await import('../claude/parser.js');
-    return parseClaudeBoundedTail(file, sessionId);
+    result = parseClaudeBoundedTail(file, sessionId);
+  } else {
+    return { ok: false, reason: 'unreadable', detail: 'unsupported-transcript' };
   }
-  return { ok: false, reason: 'unreadable', detail: 'unsupported-transcript' };
+  if (!result.ok) return result;
+  const meta = captureFileMeta(file, sessionId);
+  if (!meta) return { ok: false, reason: 'missing', fileIdentity: result.fileIdentity };
+  if (meta.fileIdentity !== result.fileIdentity) {
+    return { ok: false, reason: 'changed', fileIdentity: result.fileIdentity };
+  }
+  return {
+    ...result,
+    ...(meta.subagentsDigest ? { subagentsDigest: meta.subagentsDigest } : {}),
+    ...(meta.turnDurationsDigest ? { turnDurationsDigest: meta.turnDurationsDigest } : {}),
+  };
 }

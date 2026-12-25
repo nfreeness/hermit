@@ -29,9 +29,8 @@
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import type { ReadModelProfile } from '@hermit/protocol';
-import type { IndexParseOutcome } from '../claude/parser.js';
+import type { IndexPoolOutcome } from '../claude/parser.js';
 import { createLogger } from '../logging/index.js';
-import { sourceById } from './sources/index.js';
 import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
 import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
 
@@ -39,6 +38,19 @@ const logger = createLogger({}, 'costs');
 const readModelLogger = createLogger({}, 'read-model');
 
 type JobKind = 'cost' | 'index' | 'tail';
+
+/**
+ * Scheduling tiers: interactive opens jump foreground work, foreground user
+ * actions jump background passes, and background work shares a per-lane
+ * concurrency budget so it cannot occupy every worker.
+ */
+export type JobTier = 'interactive' | 'foreground' | 'background';
+
+const TIER_RANK: Record<JobTier, number> = {
+  interactive: 3,
+  foreground: 2,
+  background: 1,
+};
 
 /** Absent declarations read as Claude Code, the compatibility default. */
 const LEGACY_INDEX_PROFILE: ReadModelProfile = {
@@ -56,6 +68,7 @@ interface CostJob {
   options?: ParseOptions;
   /** User-visible summary query: jump queued cost scans. */
   priority?: boolean;
+  tier?: JobTier;
 }
 
 interface CostQueryJob {
@@ -63,6 +76,7 @@ interface CostQueryJob {
   request: CostQueryRequest;
   /** User-visible summary query: jump queued background jobs in the lane. */
   priority?: boolean;
+  tier?: JobTier;
 }
 
 interface TailJob {
@@ -73,6 +87,9 @@ interface TailJob {
   profile: ReadModelProfile;
   /** User-visible open: jump queued tail reads. */
   priority?: boolean;
+  tier?: JobTier;
+  /** Only capture the file metadata snapshot, not the bounded tail body. */
+  metaOnly?: boolean;
 }
 
 interface IndexJob {
@@ -88,6 +105,7 @@ interface IndexJob {
   boundedTail?: boolean;
   /** User-visible open: jump queued background jobs in the same slot. */
   priority?: boolean;
+  tier?: JobTier;
 }
 
 type PoolJob = CostJob | CostQueryJob | IndexJob | TailJob;
@@ -95,8 +113,10 @@ type PoolJob = CostJob | CostQueryJob | IndexJob | TailJob;
 interface QueueEntry {
   id: number;
   job: PoolJob;
+  tier: JobTier;
   /** Affinity slot for index jobs; 0 for the cost lane. */
   slot: number;
+  enqueuedAt: number;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   cancelError?: Error;
@@ -112,8 +132,9 @@ interface WorkerJobStats {
 interface WorkerMessage {
   ready?: boolean;
   id?: number;
-  data?: SourceBatch | IndexParseOutcome | CostQueryResponse | null;
+  data?: SourceBatch | IndexPoolOutcome | CostQueryResponse | null;
   error?: string;
+  meta?: { key?: string } | null;
   stats?: WorkerJobStats;
 }
 
@@ -143,6 +164,14 @@ export interface WorkerLaneStats {
   queued: number;
   maxQueue: number;
   disabled: boolean;
+  activeByTier: Record<JobTier, number>;
+  queuedByTier: Record<JobTier, number>;
+  backgroundLimit: number;
+  backgroundActive: number;
+  backgroundDeferred: number;
+  backgroundDeferredMs: number;
+  backgroundWaitMs: number;
+  preemptedBackground: number;
 }
 
 /** A background job was canceled (caller disconnected or no longer wants it). */
@@ -165,6 +194,7 @@ export class WorkerQueueFullError extends Error {
 
 export interface BackgroundJobInfo {
   kind: JobKind;
+  tier: JobTier;
   sessionId?: string;
   source?: string;
   file?: string;
@@ -313,23 +343,29 @@ export function __workerJobErrorForTests(kind: 'cost' | 'index' | 'tail', messag
   return workerJobError(lane, message);
 }
 
-/** Cost scan jobs may finish on the main thread; summary queries and other jobs never may. */
-function fallbackOnMain(entry: QueueEntry): void {
-  if (entry.job.kind === 'cost') {
-    const source = sourceById(entry.job.source);
-    const result = source ? source.parseFile(entry.job.file, entry.job.options) : Promise.resolve(null);
-    void result.then(entry.resolve, entry.reject);
-    return;
-  }
-  if (entry.job.kind === 'costQuery') {
-    entry.reject(new Error('cost query worker unavailable'));
-    return;
-  }
-  entry.reject(new Error(entry.job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
+/** The lane is unavailable: callers back off instead of falling back to the main thread. */
+function unavailableError(kind: JobKind | 'costQuery'): Error {
+  if (kind === 'cost') return new Error('cost worker unavailable');
+  if (kind === 'costQuery') return new Error('cost query worker unavailable');
+  return new Error(kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable');
 }
 
-function jobPriority(job: PoolJob): boolean {
-  return job.priority === true;
+function rejectUnavailable(entry: QueueEntry, error?: Error): void {
+  entry.reject(error ?? unavailableError(entry.job.kind));
+}
+
+function jobTier(job: PoolJob): JobTier {
+  if (job.tier) return job.tier;
+  if (job.kind === 'tail') return job.priority === true ? 'interactive' : 'background';
+  if (job.kind === 'index') return job.priority === true ? 'foreground' : 'background';
+  if (job.kind === 'costQuery') return job.priority === false ? 'background' : 'foreground';
+  // Cost scans are background maintenance; interactive cost queries keep the
+  // reserved slot on the cost lane.
+  return 'background';
+}
+
+function emptyTierCounts(): Record<JobTier, number> {
+  return { interactive: 0, foreground: 0, background: 0 };
 }
 
 class WorkerLane {
@@ -337,6 +373,7 @@ class WorkerLane {
   readonly size: number;
   readonly maxQueue: number;
   readonly affinity: boolean;
+  readonly backgroundLimit: number;
   readonly stats: PoolJobPerformance = emptyPerformance();
   readonly active = new Map<Worker, QueueEntry>();
   workers: Worker[] = [];
@@ -348,13 +385,24 @@ class WorkerLane {
   disabled = false;
   startupFailures = 0;
   runtimeFailures = 0;
+  activeByTier: Record<JobTier, number> = emptyTierCounts();
+  queuedByTier: Record<JobTier, number> = emptyTierCounts();
+  backgroundDeferred = 0;
+  backgroundDeferredMs = 0;
+  backgroundWaitMs = 0;
+  preemptedBackground = 0;
 
   constructor(kind: JobKind, size: number, maxQueue: number, affinity: boolean) {
     this.kind = kind;
     this.size = size;
     this.maxQueue = maxQueue;
     this.affinity = affinity;
+    this.backgroundLimit = kind === 'tail' ? 1 : Math.max(1, size - 1);
     this.queues = Array.from({ length: affinity ? size : 1 }, () => []);
+  }
+
+  get backgroundActive(): number {
+    return this.activeByTier.background;
   }
 
   slotFor(job: PoolJob): number {
@@ -362,21 +410,21 @@ class WorkerLane {
     return sessionSlot(job.sessionId, this.size);
   }
 
+  private canDispatch(entry: QueueEntry): boolean {
+    return entry.tier !== 'background' || this.backgroundActive < this.backgroundLimit;
+  }
+
   submit<T>(job: PoolJob): Promise<T> {
-    if (this.disabled) {
-      if (job.kind === 'cost') {
-        const source = sourceById(job.source);
-        return (source ? source.parseFile(job.file, job.options) : Promise.resolve(null)) as Promise<T>;
-      }
-      if (job.kind === 'costQuery') return Promise.reject(new Error('cost query worker unavailable'));
-      return Promise.reject(new Error(job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
-    }
+    if (this.disabled) return Promise.reject(unavailableError(job.kind));
     const slot = this.slotFor(job);
+    const tier = jobTier(job);
     return new Promise<T>((resolve, reject) => {
       const entry: QueueEntry = {
         id: nextId,
         job,
+        tier,
         slot,
+        enqueuedAt: Date.now(),
         resolve: resolve as (value: unknown) => void,
         reject,
       };
@@ -385,71 +433,87 @@ class WorkerLane {
       if (this.affinity) {
         const worker = this.slots.get(slot);
         if (worker) {
-          if (this.idle.includes(worker)) {
+          if (this.idle.includes(worker) && this.canDispatch(entry)) {
             this.idle.splice(this.idle.indexOf(worker), 1);
             this.dispatch(worker, entry);
-          } else {
-            this.enqueue(entry);
+          } else if (this.enqueue(entry)) {
+            this.pump();
           }
           return;
         }
-        if (this.workers.length < this.size) {
+        if (this.workers.length < this.size && this.queues[slot]!.length === 0 && this.canDispatch(entry)) {
           const spawned = this.spawn(slot);
           if (!spawned) {
             this.disable(new Error('cannot start a parse worker'));
-            fallbackOnMain(entry);
+            rejectUnavailable(entry);
             return;
           }
           this.dispatch(spawned, entry);
           return;
         }
-        // Every slot has a worker but this slot's worker was just dropped; it
-        // is about to be replaced. Queue until the replacement releases.
-        this.enqueue(entry);
+        if (this.enqueue(entry)) this.pump();
         return;
       }
 
       const parked = this.idle.pop();
-      if (parked) {
+      if (parked && this.canDispatch(entry)) {
         this.dispatch(parked, entry);
         return;
       }
-      if (this.workers.length < this.size) {
+      if (parked) this.idle.push(parked);
+      if (this.queues[0]!.length === 0 && this.workers.length < this.size && this.canDispatch(entry)) {
         const spawned = this.spawn();
         if (!spawned) {
           this.disable(new Error('cannot start a parse worker'));
-          fallbackOnMain(entry);
+          rejectUnavailable(entry);
           return;
         }
         this.dispatch(spawned, entry);
         return;
       }
-      this.enqueue(entry);
+      if (this.enqueue(entry)) this.pump();
     });
   }
 
-  private enqueue(entry: QueueEntry): void {
+  private enqueue(entry: QueueEntry): boolean {
     if (this.queuedCount >= this.maxQueue) {
       this.stats.queueRejected += 1;
       entry.reject(new WorkerQueueFullError(this.kind));
-      return;
+      return false;
     }
     const queue = this.queues[entry.slot]!;
-    if (jobPriority(entry.job)) {
-      const firstNormal = queue.findIndex((queued) => !jobPriority(queued.job));
-      if (firstNormal < 0) queue.push(entry);
-      else queue.splice(firstNormal, 0, entry);
-    } else {
-      queue.push(entry);
+    if (entry.tier !== 'background') {
+      if (this.backgroundActive > 0 || queue.some((queued) => queued.tier === 'background')) {
+        this.preemptedBackground += 1;
+      }
     }
+    let insertAt = queue.length;
+    for (let index = 0; index < queue.length; index += 1) {
+      if (TIER_RANK[queue[index]!.tier] < TIER_RANK[entry.tier]) {
+        insertAt = index;
+        break;
+      }
+    }
+    queue.splice(insertAt, 0, entry);
     this.queuedCount += 1;
+    this.queuedByTier[entry.tier] += 1;
+    return true;
   }
 
   private dispatch(worker: Worker, entry: QueueEntry): void {
     // A ref'd worker keeps the loop alive while its parse is in flight, so a
     // caller awaiting one result cannot exit with the job unsettled.
     worker.ref();
+    if (entry.cancelError) {
+      entry.reject(entry.cancelError);
+      this.release(worker);
+      return;
+    }
     this.active.set(worker, entry);
+    this.activeByTier[entry.tier] += 1;
+    if (entry.tier === 'background') {
+      this.backgroundWaitMs += Math.max(0, Date.now() - entry.enqueuedAt);
+    }
     const job = entry.job;
     if (job.kind === 'cost') {
       worker.postMessage({ id: entry.id, kind: 'cost', source: job.source, file: job.file, options: job.options });
@@ -466,6 +530,7 @@ class WorkerLane {
         file: job.file,
         sessionId: job.sessionId,
         profile: job.profile,
+        metaOnly: job.metaOnly === true,
       });
       return;
     }
@@ -482,19 +547,125 @@ class WorkerLane {
     });
   }
 
+  private noteActiveDone(entry: QueueEntry): void {
+    this.activeByTier[entry.tier] = Math.max(0, this.activeByTier[entry.tier] - 1);
+  }
+
+  private noteBackgroundDeferred(entry: QueueEntry): void {
+    this.backgroundDeferred += 1;
+    this.backgroundDeferredMs += Math.max(0, Date.now() - entry.enqueuedAt);
+  }
+
+  private nextEligible(slot: number): QueueEntry | null {
+    const queue = this.queues[slot]!;
+    if (queue.length === 0) return null;
+    const head = queue[0]!;
+    if (!this.canDispatch(head)) {
+      this.noteBackgroundDeferred(head);
+      return null;
+    }
+    return head;
+  }
+
+  private takeHead(slot: number): QueueEntry | null {
+    const entry = this.nextEligible(slot);
+    if (!entry) return null;
+    const queue = this.queues[slot]!;
+    queue.shift();
+    this.queuedCount -= 1;
+    this.queuedByTier[entry.tier] = Math.max(0, this.queuedByTier[entry.tier] - 1);
+    return entry;
+  }
+
+  /** Fill idle workers (and start missing affinity slot workers) within the budget. */
+  private pump(): void {
+    if (this.disabled) return;
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      if (this.affinity) {
+        for (let slot = 0; slot < this.size; slot += 1) {
+          if (this.queues[slot]!.length === 0) continue;
+          const head = this.queues[slot]![0]!;
+          if (!this.canDispatch(head)) {
+            this.noteBackgroundDeferred(head);
+            continue;
+          }
+          const worker = this.slots.get(slot);
+          if (worker) {
+            const idleIndex = this.idle.indexOf(worker);
+            if (idleIndex < 0) continue;
+            const entry = this.takeHead(slot);
+            if (!entry) continue;
+            this.idle.splice(idleIndex, 1);
+            this.dispatch(worker, entry);
+            progressed = true;
+            continue;
+          }
+          if (this.workers.length >= this.size) continue;
+          const spawned = this.spawn(slot);
+          if (!spawned) {
+            this.disable(new Error('cannot start a parse worker'));
+            return;
+          }
+          const entry = this.takeHead(slot);
+          if (!entry) {
+            this.idle.push(spawned);
+            spawned.unref();
+            continue;
+          }
+          this.dispatch(spawned, entry);
+          progressed = true;
+        }
+        continue;
+      }
+      const head = this.queues[0]![0];
+      if (!head) continue;
+      if (!this.canDispatch(head)) {
+        this.noteBackgroundDeferred(head);
+        continue;
+      }
+      const worker = this.idle.pop();
+      if (worker) {
+        const entry = this.takeHead(0);
+        if (!entry) {
+          this.idle.push(worker);
+          continue;
+        }
+        this.dispatch(worker, entry);
+        progressed = true;
+        continue;
+      }
+      if (this.workers.length >= this.size) continue;
+      const spawned = this.spawn();
+      if (!spawned) {
+        this.disable(new Error('cannot start a parse worker'));
+        return;
+      }
+      const entry = this.takeHead(0);
+      if (!entry) {
+        this.idle.push(spawned);
+        spawned.unref();
+        continue;
+      }
+      this.dispatch(spawned, entry);
+      progressed = true;
+    }
+  }
+
   release(worker: Worker): void {
     if (this.disabled) return;
     const slot = workerMeta.get(worker)?.slot ?? 0;
-    const queue = this.queues[slot]!;
-    const entry = queue.shift();
+    const entry = this.takeHead(slot);
     if (entry) {
-      this.queuedCount -= 1;
       this.dispatch(worker, entry);
+      this.pump();
       return;
     }
     // Parked workers must not keep `hermit` (or a test) alive.
     worker.unref();
     if (!this.idle.includes(worker)) this.idle.push(worker);
+    this.pump();
   }
 
   private spawn(slot = 0): Worker | null {
@@ -532,6 +703,7 @@ class WorkerLane {
       this.drop(worker, entry.cancelError);
       return;
     }
+    this.noteActiveDone(entry);
     this.active.delete(worker);
     const jobStats = message.stats;
     if (jobStats) {
@@ -558,7 +730,11 @@ class WorkerLane {
           : entry.job.kind === 'cost'
             ? { source: entry.job.source }
             : {};
-      entry.reject(workerJobError(this, message.error, context));
+      const error = workerJobError(this, message.error, context);
+      if (message.meta?.key) {
+        (error as Error & { fileMeta?: { key: string } }).fileMeta = { key: message.meta.key };
+      }
+      entry.reject(error);
     } else {
       entry.resolve(message.data ?? null);
     }
@@ -587,6 +763,7 @@ class WorkerLane {
     const entry = this.active.get(worker);
     const wasReady = ready.has(worker);
     ready.delete(worker);
+    if (entry) this.noteActiveDone(entry);
     this.active.delete(worker);
     const idleIndex = this.idle.indexOf(worker);
     if (idleIndex >= 0) this.idle.splice(idleIndex, 1);
@@ -644,9 +821,9 @@ class WorkerLane {
   }
 
   /**
-   * Stop using workers in this lane for the rest of the process. Cost jobs
-   * queued behind the failure move to the main thread; index jobs reject so
-   * the read model backs off instead of parsing the corpus on the main thread.
+   * Stop using workers in this lane for the rest of the process. Every queued
+   * job rejects with an unavailable error; nothing moves back to the main
+   * thread. Callers observe the failure and back off.
    */
   disable(error: Error): void {
     if (this.disabled) return;
@@ -657,15 +834,19 @@ class WorkerLane {
     this.slots.clear();
     for (const [worker, entry] of this.active) {
       this.active.delete(worker);
-      entry.reject(entry.cancelError ?? error);
+      this.noteActiveDone(entry);
+      entry.reject(entry.cancelError ?? unavailableError(entry.job.kind));
     }
+    this.activeByTier = emptyTierCounts();
     for (const queue of this.queues) {
       for (const entry of queue.splice(0)) {
         this.queuedCount -= 1;
-        fallbackOnMain(entry);
+        this.queuedByTier[entry.tier] = Math.max(0, this.queuedByTier[entry.tier] - 1);
+        rejectUnavailable(entry, error);
       }
     }
     this.queuedCount = 0;
+    this.queuedByTier = emptyTierCounts();
     for (const worker of workers) void worker.terminate();
   }
 
@@ -675,22 +856,24 @@ class WorkerLane {
     for (const queue of this.queues) {
       for (let index = queue.length - 1; index >= 0; index -= 1) {
         const entry = queue[index]!;
-        if (!match(jobInfo(entry.job))) continue;
+        if (!match(jobInfo(entry.job, entry.tier))) continue;
         queue.splice(index, 1);
         this.queuedCount -= 1;
+        this.queuedByTier[entry.tier] = Math.max(0, this.queuedByTier[entry.tier] - 1);
         this.stats.canceled += 1;
         entry.reject(error);
         canceled += 1;
       }
     }
     for (const [worker, entry] of this.active) {
-      if (entry.cancelError || !match(jobInfo(entry.job))) continue;
+      if (entry.cancelError || !match(jobInfo(entry.job, entry.tier))) continue;
       entry.cancelError = error;
       canceled += 1;
       // Terminating triggers `exit` -> `drop`, which rejects the job with the
       // cancel error and replaces the worker without counting a failure.
       void worker.terminate();
     }
+    if (canceled > 0) this.pump();
     return canceled;
   }
 
@@ -715,22 +898,28 @@ class WorkerLane {
     for (const queue of this.queues) {
       for (const entry of queue.splice(0)) {
         this.queuedCount -= 1;
+        this.queuedByTier[entry.tier] = Math.max(0, this.queuedByTier[entry.tier] - 1);
         entry.reject(entry.cancelError ?? error);
       }
     }
     this.queuedCount = 0;
+    this.queuedByTier = emptyTierCounts();
     for (const [worker, entry] of this.active) {
       this.active.delete(worker);
+      this.noteActiveDone(entry);
       entry.reject(entry.cancelError ?? error);
     }
+    this.activeByTier = emptyTierCounts();
     await Promise.all(workers.map((worker) => worker.terminate()));
   }
 }
 
-function jobInfo(job: PoolJob): BackgroundJobInfo {
-  if (job.kind === 'index' || job.kind === 'tail') return { kind: job.kind, sessionId: job.sessionId, file: job.file };
-  if (job.kind === 'costQuery') return { kind: 'cost' };
-  return { kind: 'cost', source: job.source, file: job.file.path };
+function jobInfo(job: PoolJob, tier: JobTier): BackgroundJobInfo {
+  if (job.kind === 'index' || job.kind === 'tail') {
+    return { kind: job.kind, tier, sessionId: job.sessionId, file: job.file };
+  }
+  if (job.kind === 'costQuery') return { kind: 'cost', tier };
+  return { kind: 'cost', tier, source: job.source, file: job.file.path };
 }
 
 const indexLane = new WorkerLane('index', INDEX_LANE_SIZE, INDEX_QUEUE_LIMIT, true);
@@ -755,21 +944,28 @@ export function parseWorkerResourceLimits(): { maxOldGenerationSizeMb: number; m
 export function queryCostSummaryInPool(job: {
   request: CostQueryRequest;
   priority?: boolean;
+  tier?: JobTier;
 }): Promise<CostQueryResponse> {
   return costLane.submit<CostQueryResponse>({
     kind: 'costQuery',
     request: job.request,
     priority: job.priority !== false,
+    ...(job.tier ? { tier: job.tier } : {}),
   });
 }
 
-export function scanInPool(source: string, file: SourceFileRef, options?: ParseOptions): Promise<SourceBatch | null> {
-  return costLane.submit<SourceBatch | null>({ kind: 'cost', source, file, options }).catch((error: unknown) => {
-    // A worker that died mid-file must not fail the whole cost page; parse
-    // this one on the main thread instead. Content OOM, cancellation and queue
-    // backpressure must never move work to the main thread.
-    if (isContentLimitError(error) || isQueueFullError(error) || isCanceledError(error)) throw error;
-    return sourceById(source)?.parseFile(file, options) ?? Promise.resolve(null);
+export function scanInPool(
+  source: string,
+  file: SourceFileRef,
+  options?: ParseOptions,
+  tier?: JobTier,
+): Promise<SourceBatch | null> {
+  return costLane.submit<SourceBatch | null>({
+    kind: 'cost',
+    source,
+    file,
+    options,
+    ...(tier ? { tier } : {}),
   });
 }
 
@@ -785,18 +981,31 @@ export function indexInPool(job: {
   wantTail?: boolean;
   /** The runtime's read declaration; absent reads as Claude Code's jsonl. */
   profile?: ReadModelProfile;
-}): Promise<IndexParseOutcome | null> {
+  /** Compatibility boolean: true maps to foreground, false/absent background. */
+  priority?: boolean;
+  /** Explicit scheduling tier; takes precedence over `priority`. */
+  tier?: JobTier;
+}): Promise<IndexPoolOutcome | null> {
   // A legacy caller that only knows the file format still gets the baseline
   // declaration rather than a mis-routed parser.
   const profile = job.profile ?? LEGACY_INDEX_PROFILE;
-  return indexLane.submit<IndexParseOutcome | null>({ kind: 'index', ...job, profile });
+  return indexLane.submit<IndexPoolOutcome | null>({
+    kind: 'index',
+    file: job.file,
+    sessionId: job.sessionId,
+    collectText: job.collectText,
+    wantTail: job.wantTail,
+    profile,
+    ...(job.priority !== undefined ? { priority: job.priority } : {}),
+    ...(job.tier ? { tier: job.tier } : {}),
+  });
 }
 
 /**
- * Bounded newest-tail read in its own two-worker lane: priority lets an
- * interactive open jump queued background tail reads; callers cancel a stale
- * full backfill for the same session first. A lane failure rejects, never
- * falls back to main-thread parsing.
+ * Bounded newest-tail read in its own two-worker lane: interactive opens jump
+ * queued background tail reads; callers cancel a stale full backfill for the
+ * same session first. A lane failure rejects, never falls back to main-thread
+ * parsing.
  */
 export function boundedTailInPool(job: {
   file: string;
@@ -804,6 +1013,7 @@ export function boundedTailInPool(job: {
   profile?: ReadModelProfile;
   /** Interaction opens jump the tail queue; background backfill stays in order. */
   priority?: boolean;
+  tier?: JobTier;
 }): Promise<import('../transcript/bounded-read.js').BoundedTailResult | null> {
   const profile = job.profile ?? LEGACY_INDEX_PROFILE;
   return tailLane.submit<import('../transcript/bounded-read.js').BoundedTailResult | null>({
@@ -812,6 +1022,26 @@ export function boundedTailInPool(job: {
     sessionId: job.sessionId,
     profile,
     priority: job.priority !== false,
+    ...(job.tier ? { tier: job.tier } : {}),
+  });
+}
+
+/** Capture the current file metadata snapshot in the tail worker lane. */
+export function captureTranscriptMetaInPool(job: {
+  file: string;
+  sessionId: string;
+  profile?: ReadModelProfile;
+  tier?: JobTier;
+}): Promise<import('../transcript/file-meta.js').FileMetaSnapshot | null> {
+  const profile = job.profile ?? LEGACY_INDEX_PROFILE;
+  return tailLane.submit<import('../transcript/file-meta.js').FileMetaSnapshot | null>({
+    kind: 'tail',
+    file: job.file,
+    sessionId: job.sessionId,
+    profile,
+    tier: job.tier ?? 'interactive',
+    priority: true,
+    metaOnly: true,
   });
 }
 
@@ -823,6 +1053,11 @@ export function boundedTailInPool(job: {
  */
 export function cancelBackgroundJobs(match: (info: BackgroundJobInfo) => boolean): number {
   return indexLane.cancel(match) + costLane.cancel(match) + tailLane.cancel(match);
+}
+
+/** Cancel every queued or running background-tier job. */
+export function cancelBackgroundPassJobs(): number {
+  return cancelBackgroundJobs((info) => info.tier === 'background' && (info.kind === 'index' || info.kind === 'tail'));
 }
 
 /** Cancel every queued or running read-model job for one session. */
@@ -872,6 +1107,14 @@ function laneStats(lane: WorkerLane): WorkerLaneStats {
     queued: lane.queuedCount,
     maxQueue: lane.maxQueue,
     disabled: lane.disabled,
+    activeByTier: { ...lane.activeByTier },
+    queuedByTier: { ...lane.queuedByTier },
+    backgroundLimit: lane.backgroundLimit,
+    backgroundActive: lane.backgroundActive,
+    backgroundDeferred: lane.backgroundDeferred,
+    backgroundDeferredMs: lane.backgroundDeferredMs,
+    backgroundWaitMs: lane.backgroundWaitMs,
+    preemptedBackground: lane.preemptedBackground,
   };
 }
 
@@ -884,7 +1127,7 @@ export async function trimIdleScanPool(): Promise<void> {
   await Promise.all([indexLane.trimIdle(), costLane.trimIdle(), tailLane.trimIdle()]);
 }
 
-/** Stops every worker; later cost scans parse on the main thread. */
+/** Stops every worker; later jobs reject instead of parsing on the main thread. */
 export async function shutdownScanPool(): Promise<void> {
   await Promise.all([indexLane.shutdown(), costLane.shutdown(), tailLane.shutdown()]);
 }

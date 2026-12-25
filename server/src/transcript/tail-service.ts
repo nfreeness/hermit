@@ -22,6 +22,7 @@ import {
   readModelTail,
   readModelTailMeta,
   resolveFullTailMeta,
+  validateModelTailForOpen,
   type FullTailMetaResult,
   type ReadModelTailView,
 } from '../read-model/index.js';
@@ -534,6 +535,12 @@ export async function fetchSessionTail(sessionId: string, options: TailFrameOpti
     options.stale?.() ? skip('budget', getDetailVersions().nextStateOrder(), { detail: 'stale' }) : null;
   const earlyStale = staleSkip();
   if (earlyStale) return earlyStale;
+  // Interactive opens validate the stored metadata snapshot inside the tail
+  // worker lane before serving it; the main thread never stats the file.
+  if (priority) {
+    const current = getSnapshot().sessions.get(sessionId);
+    if (current?.tail) await validateModelTailForOpen(sessionId);
+  }
   for (let round = 0; round < 2; round += 1) {
     let view = readModelTail(sessionId);
     if (!view) {

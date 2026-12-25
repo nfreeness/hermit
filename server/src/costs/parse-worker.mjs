@@ -33,16 +33,21 @@ parentPort.on('message', async (message) => {
     if (message.kind === 'index' || message.kind === 'tail') {
       // Each parser never touches another session's caches, so one file's
       // parsed objects are released when this handler returns.
-      data =
-        message.kind === 'tail' || message.boundedTail === true
-          ? await parseBoundedTailForBackend(message.profile, message.file, message.sessionId)
-          : await parseIndexForBackend(
-              message.profile,
-              message.file,
-              message.sessionId,
-              message.collectText === true,
-              message.wantTail === true,
-            );
+      if (message.kind === 'tail' && message.metaOnly === true) {
+        const { captureFileMeta } = await import('../transcript/file-meta.ts');
+        data = captureFileMeta(message.file, message.sessionId);
+      } else {
+        data =
+          message.kind === 'tail' || message.boundedTail === true
+            ? await parseBoundedTailForBackend(message.profile, message.file, message.sessionId)
+            : await parseIndexForBackend(
+                message.profile,
+                message.file,
+                message.sessionId,
+                message.collectText === true,
+                message.wantTail === true,
+              );
+      }
     } else if (message.kind === 'costQuery') {
       const { readWorkerCostSummary } = await loadQueryWorker();
       data = readWorkerCostSummary(message.request);
@@ -65,8 +70,18 @@ parentPort.on('message', async (message) => {
   } catch (error) {
     const memory = process.memoryUsage();
     const usage = process.resourceUsage();
+    let meta = null;
+    if (message.kind === 'index' || message.kind === 'tail') {
+      try {
+        const { captureFileMeta } = await import('../transcript/file-meta.ts');
+        meta = captureFileMeta(message.file, message.sessionId);
+      } catch {
+        meta = null;
+      }
+    }
     parentPort.postMessage({
       id: message.id,
+      meta,
       error: error instanceof Error ? error.message : String(error),
       stats: {
         ms: Math.round((performance.now() - started) * 10) / 10,

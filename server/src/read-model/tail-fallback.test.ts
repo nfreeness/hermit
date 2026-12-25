@@ -1047,14 +1047,14 @@ test('a persisted projection is not served as current after the file changed on 
       message: { role: 'user', content: 'newer question' },
     })}\n`,
   );
-  // The file identity moved before the watcher reparsed: the in-memory
-  // projection keeps its old bytes but must no longer answer as current.
-  assert.equal(readModelTail('tail-inmemory'), null);
-  assert.equal(modelTailVersion('tail-inmemory'), null);
+  // The file identity moved before the watcher reparsed: an interactive open
+  // validates the stored metadata snapshot in the tail worker lane and must not
+  // serve the stale projection as current.
   const first = await fetchSessionTail('tail-inmemory', { acceptMetadataPartial: true });
   assert.equal(first.kind, 'tail');
   if (first.kind !== 'tail') return;
   assert.notEqual(first.frame.metaVersion, storedMeta);
+  assert.notEqual(modelTailVersion('tail-inmemory'), storedMeta);
 });
 
 test('a persisted projection that fell behind while stopped is not served first after restart', async () => {

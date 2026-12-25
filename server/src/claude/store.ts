@@ -259,8 +259,14 @@ export async function readSessionMessageCount(id: string): Promise<number | null
   const file = sessionFilePath(id);
   if (!file) return null;
   try {
-    const result = await indexInPool({ file, sessionId: id, collectText: false });
-    return result && !('ignored' in result) ? result.summary.messageCount : null;
+    const result = await indexInPool({
+      file,
+      sessionId: id,
+      collectText: false,
+      profile: CLAUDE_READ_MODEL,
+      tier: 'foreground',
+    });
+    return result && !('ignored' in result) && !('missing' in result) ? result.summary.messageCount : null;
   } catch {
     // No main-thread parse fallback: the caller retries while the pool is
     // temporarily unavailable.

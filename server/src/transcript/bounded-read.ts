@@ -29,6 +29,9 @@ export type BoundedTailResult =
       /** Older metadata rows (turns/branches/tasks) may lie before the read window. */
       metadataIncomplete: boolean;
       fileIdentity: string;
+      /** File metadata snapshot captured in the same worker read. */
+      subagentsDigest?: string;
+      turnDurationsDigest?: string;
       bytesRead: number;
       startOffset: number;
       truncated: boolean;
