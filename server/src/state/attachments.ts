@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { mkdir, open, readFile as readFileAsync, realpath, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { ImageMediaType, ImageRef, ServerErrorCode } from '@hermit/protocol';
@@ -125,26 +125,6 @@ export function saveAttachmentBase64(base64: string, mediaTypeHint?: string, nam
   const file = attachmentPath(id);
   if (!existsSync(file)) writeFileSync(file, buffer, { mode: 0o600 });
   return refFor(id, mediaType, buffer.length, name);
-}
-
-export function readAttachment(id: string): { buffer: Buffer; mediaType: ImageMediaType } | null {
-  if (!ID_PATTERN.test(id)) return null;
-  const file = attachmentPath(id);
-  if (!existsSync(file)) return null;
-  try {
-    const buffer = readFileSync(file);
-    const mediaType = sniffImageType(buffer);
-    if (!mediaType) return null;
-    return { buffer, mediaType };
-  } catch {
-    return null;
-  }
-}
-
-export function attachmentById(id: string): ImageRef | null {
-  const read = readAttachment(id);
-  if (!read) return null;
-  return refFor(id, read.mediaType, read.buffer.length);
 }
 
 /**

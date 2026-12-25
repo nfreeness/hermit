@@ -62,22 +62,6 @@ function isInside(root: string, candidate: string): boolean {
  * Resolve `input` under `root` (absolute input is allowed only if it stays
  * inside root). Symlinks are resolved before the containment check.
  */
-export function resolveWithin(root: string, input: string): string | null {
-  const rootReal = realpathSync(root);
-  const candidate = path.resolve(rootReal, input || '.');
-  let real: string;
-  try {
-    real = realpathSync(candidate);
-  } catch {
-    // Missing files can still be requested for diff/preview; fall back to the
-    // lexical path, which is checked below.
-    real = candidate;
-  }
-  if (!isInside(rootReal, real)) return null;
-  return real;
-}
-
-/** Async main-thread counterpart of {@link resolveWithin}. */
 export async function resolveWithinAsync(root: string, input: string): Promise<string | null> {
   let rootReal: string;
   try {
@@ -96,11 +80,7 @@ export async function resolveWithinAsync(root: string, input: string): Promise<s
   return real;
 }
 
-export function projectRoot(raw: unknown, known: () => Set<string>): string | null {
-  return registeredProjectPath(raw, known);
-}
-
-/** Async main-thread counterpart of {@link projectRoot}. */
+/** Async main-thread counterpart of {@link registeredProjectPath}. */
 export async function projectRootAsync(raw: unknown, known: () => Set<string>): Promise<string | null> {
   return registeredProjectPathAsync(raw, known);
 }

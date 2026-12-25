@@ -155,27 +155,6 @@ function parseFileImageQuery(query: Record<string, unknown>): { file: string; si
  * stat checks keep a replaced file from being served under an old signature.
  * The media type is sniffed again, so it always matches the bytes on disk.
  */
-export function fileImageRef(query: Record<string, unknown>): FileImageRef | null {
-  const parsed = parseFileImageQuery(query);
-  if (!parsed) return null;
-  const { file, size, mtime } = parsed;
-  let real: string;
-  let stats;
-  try {
-    real = realpathSync(file);
-    stats = statSync(real);
-  } catch {
-    return null;
-  }
-  if (real !== file) return null;
-  if (!stats.isFile() || stats.size !== size || Math.trunc(stats.mtimeMs) !== mtime) return null;
-
-  const mediaType = sniffImageFile(file);
-  if (!mediaType) return null;
-  return { path: file, mediaType };
-}
-
-/** Async main-thread counterpart of {@link fileImageRef}. */
 export async function fileImageRefAsync(query: Record<string, unknown>): Promise<FileImageRef | null> {
   const parsed = parseFileImageQuery(query);
   if (!parsed) return null;
