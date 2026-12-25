@@ -222,6 +222,15 @@ import {
   type AttachmentState,
   type IncomingAttachment,
 } from './state/attachments';
+import {
+  clearInFlightSends,
+  confirmInFlightSend,
+  mergeRestoredComposer,
+  mergeRestoredDraft,
+  recordInFlightSend,
+  takeInFlightSends,
+  type InFlightSend,
+} from './state/inFlightSends';
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
@@ -2024,6 +2033,8 @@ export default function App() {
   const invisibleIdsRef = useRef<Set<string>>(new Set());
   const sessionTitleRef = useRef('');
   const draftRef = useRef<{ runId: string; cwd: string } | null>(null);
+  /** Ordinary sends this connection has not seen the server confirm yet. */
+  const inFlightSendsRef = useRef(new Map<string, InFlightSend>());
   // The transcript writes question answers back onto an earlier row, which a
   // cursor-based delta cannot see. Reload the whole detail once the turn ends.
   // One slot per answered run: several runs can finish before their reloads.
@@ -5520,6 +5531,10 @@ export default function App() {
       }
       const attachments = options?.command || compactTurn ? [] : sentImages;
       if (!trimmed && attachments.length === 0) return false;
+      // Commands and native goal controls are not ordinary prompts: they
+      // neither show a delivery state nor get put back into the composer.
+      const trackDelivery =
+        !options?.command && !compactTurn && !isNativeGoalControlCommand(backends, capabilitiesBackend, trimmed);
       const projectPath = activeProjectRef.current;
       const sessionId = activeSessionRef.current;
       if (!projectPath) {
@@ -5579,6 +5594,16 @@ export default function App() {
         setToast(t`连接已断开，正在重连，输入已保留`);
         return false;
       }
+      if (trackDelivery) {
+        recordInFlightSend(inFlightSendsRef.current, {
+          runId,
+          itemId: turnUuid,
+          sessionId,
+          text: trimmed,
+          images: sentImages,
+          sentAt: Date.now(),
+        });
+      }
       // The user stopped typing to send: the next frame belongs to the stream.
       clearComposerTyping();
       dispatch({
@@ -5593,6 +5618,7 @@ export default function App() {
         ...(planTurn ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        ...(trackDelivery ? { delivery: 'sending' as const } : {}),
       });
       if (!sessionId) {
         draftRef.current = { runId, cwd: projectPath };
@@ -5848,6 +5874,39 @@ export default function App() {
     else waiter.resolve();
   }, []);
 
+  /**
+   * The connection dropped: put every unconfirmed ordinary send back into the
+   * composer (or the target draft store when the user has since switched
+   * away), release its draft lock and drop the optimistic run. With no
+   * record there is nothing to restore and this does nothing.
+   */
+  const recoverInFlightSends = useCallback(() => {
+    const records = takeInFlightSends(inFlightSendsRef.current);
+    if (records.length === 0) return;
+    for (const record of records) {
+      const activeSessionId = activeSessionRef.current;
+      const isCurrentView = record.sessionId === null ? activeSessionId === null : activeSessionId === record.sessionId;
+      if (isCurrentView) {
+        composerDirtyRef.current = true;
+        const merged = mergeRestoredComposer(inputRef.current, attachmentsRef.current, record);
+        if (merged.text !== inputRef.current) applyComposerText(merged.text);
+        if (merged.attachments !== attachmentsRef.current) updateAttachments(() => merged.attachments);
+      } else if (record.sessionId) {
+        const stored = getComposerDraft(record.sessionId);
+        saveComposerDraft(record.sessionId, mergeRestoredDraft(stored, record));
+        syncDraftPresence(record.sessionId);
+      } else {
+        saveDraft(mergeRestoredDraft(loadDraft(), record));
+      }
+      if (draftRef.current?.runId === record.runId) {
+        draftRef.current = null;
+        setDraftRunId(null);
+      }
+      dispatch({ type: 'drop-run', runId: record.runId });
+    }
+    setToast(t`连接断开，上一条消息状态未确认，已放回输入框`);
+  }, [applyComposerText, dispatch, setToast, syncDraftPresence, updateAttachments]);
+
   const handleServerMessage = useCallback(
     (message: ServerMsg) => {
       // Stream deltas are the only per-token traffic. Fold one frame window
@@ -5867,6 +5926,16 @@ export default function App() {
         return;
       }
       flushBlockDeltas();
+      // In-flight sends belong to one connection: a new hello clears any
+      // leftovers without reconciliation, and a matching echo, any status,
+      // the turn ending or the run leaving confirm/clear the record.
+      if (message.type === 'hello') {
+        clearInFlightSends(inFlightSendsRef.current);
+      } else if (message.type === 'user_item') {
+        confirmInFlightSend(inFlightSendsRef.current, message.runId, message.item.id);
+      } else if (message.type === 'run_status' || message.type === 'turn_end' || message.type === 'run_removed') {
+        confirmInFlightSend(inFlightSendsRef.current, message.runId);
+      }
       if (message.type === 'session_tail_ack') {
         applyTailAck(message);
         return;
@@ -6328,6 +6397,9 @@ export default function App() {
         return;
       }
       if (message.type === 'error' && message.rejected && message.runId) {
+        // The server refused the run: drop its in-flight record before the
+        // existing restore path puts the text back.
+        confirmInFlightSend(inFlightSendsRef.current, message.runId);
         // The run remembers the session it was sent to; the toast may outlive a
         // switch to another conversation, so never repair the one now active.
         const repairTarget = runsRef.current.runs[message.runId]?.sessionId ?? message.sessionId;
@@ -6439,6 +6511,15 @@ export default function App() {
   // one, instead of reconnecting forever with a token that will never work.
   const socket = useSocket(handleServerMessage, () => setUnauthorized(true));
   sendRef.current = socket.send;
+
+  // Only an open connection that drops restores unconfirmed sends; the
+  // initial connecting state and repeated non-open renders do nothing.
+  const previousSocketStatusRef = useRef(socket.status);
+  useEffect(() => {
+    const previous = previousSocketStatusRef.current;
+    previousSocketStatusRef.current = socket.status;
+    if (previous === 'open' && socket.status !== 'open') recoverInFlightSends();
+  }, [socket.status, recoverInFlightSends]);
 
   // Tail capability is tied to one connection's hello epoch. A dropped socket
   // clears confirmations and returns the open view to the legacy cache path.
@@ -8101,6 +8182,14 @@ export default function App() {
         setToast(t`连接已断开，正在重连，编辑内容已保留`);
         return;
       }
+      recordInFlightSend(inFlightSendsRef.current, {
+        runId,
+        itemId: turnUuid,
+        sessionId,
+        text,
+        images,
+        sentAt: Date.now(),
+      });
       dispatch({
         type: 'local-run',
         runId,
@@ -8115,6 +8204,7 @@ export default function App() {
         ...(chatMode === 'plan' ? { planBaseMode: permissionMode } : {}),
         ...(model ? { model } : {}),
         effort: selectedEffort,
+        delivery: 'sending',
       });
       followBottomIntent();
       setToast(t`已从这条消息重新生成`);

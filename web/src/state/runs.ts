@@ -219,7 +219,6 @@ function baseRun(input: {
   turnActiveAt?: number;
   status?: RunView['status'];
   stage?: RunStage;
-  delivery?: 'sending';
   permissionMode?: PermissionMode;
   planBaseMode?: PermissionMode | null;
   model?: string;
@@ -228,6 +227,7 @@ function baseRun(input: {
   editFromAt?: string;
   local?: boolean;
   streaming?: boolean;
+  delivery?: RunView['delivery'];
 }): RunView {
   return {
     runId: input.runId,
@@ -419,6 +419,13 @@ function knownStage(value: unknown): RunStage | undefined {
   return value === 'starting' || value === 'preparing' || value === 'running' ? value : undefined;
 }
 
+function clearDelivery(run: RunView): RunView {
+  if (!Object.hasOwn(run, 'delivery')) return run;
+  const next = { ...run };
+  delete next.delivery;
+  return next;
+}
+
 function applyRunEvent(run: RunView, message: ServerMsg): RunView {
   switch (message.type) {
     case 'user_item': {
@@ -427,6 +434,10 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // this window sent is already on screen, but this echo is the first
       // event that carries the turn's origin — keep its clock fields instead
       // of dropping the whole event with the duplicate row.
+      // The echo of this window's own send confirms it; another turn's item
+      // leaves the delivery mark for `run_status`.
+      const confirmed = message.item.id === run.currentTurnId;
+      if (confirmed) run = clearDelivery(run);
       const eventTurn =
         typeof message.item.turnId === 'string' && message.item.turnId.length > 0 ? message.item.turnId : null;
       const serverCurrent =
@@ -599,6 +610,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       };
     }
     case 'run_status': {
+      run = clearDelivery(run);
       const stage = knownStage(message.stage);
       return {
         ...withoutStage(run),
@@ -658,7 +670,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // The process is gone; keep the task list so the panel can still say what
       // ran and how it ended. A task the server never settled is stopped here.
       const settled: RunView = {
-        ...withoutStage(settleBlocks(run)),
+        ...withoutStage(clearDelivery(settleBlocks(run))),
         status: 'idle',
         ended: true,
         paused: false,
@@ -833,10 +845,13 @@ function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSna
     ...(snapshot.approvals === undefined ? { approvals: existing.approvals } : {}),
     ...(snapshot.aborted === undefined ? { aborted: existing.aborted } : {}),
   };
+  // The snapshot is the server's authoritative view: a local delivery mark
+  // never survives the merge, even though the replay does not carry the field.
+  const base = clearDelivery(merged);
   // Existing rows the replay did not carry can still hold an older turn's
   // unfinished blocks; settle against the merged run's final current turn.
-  const items = settleStaleItems(merged.items, merged.currentTurnId);
-  return items === merged.items ? merged : { ...merged, items };
+  const items = settleStaleItems(base.items, base.currentTurnId);
+  return items === base.items ? base : { ...base, items };
 }
 
 /**
@@ -953,6 +968,7 @@ export type RunsAction =
       effort?: string | null;
       editFrom?: string;
       editFromAt?: string;
+      /** Web-only: ordinary send recorded as in flight on this connection. */
       delivery?: 'sending';
     }
   | {
