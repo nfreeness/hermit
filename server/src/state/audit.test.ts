@@ -8,7 +8,7 @@ import test from 'node:test';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-audit-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { AUDIT_FILE, AUDIT_PREVIOUS, audit, flushAudit } = await import('./audit.js');
+const { AUDIT_FILE, AUDIT_PREVIOUS, audit, createSourceThrottle, flushAudit } = await import('./audit.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
@@ -37,4 +37,34 @@ test('a full log is rotated and keeps recording', async () => {
   const lines = fs.readFileSync(AUDIT_FILE, 'utf8').trim().split('\n');
   assert.equal(lines.length, 1);
   assert.equal((JSON.parse(lines[0] ?? '{}') as { event: string }).event, 'test.after-rotation');
+});
+
+test('the source throttle is fire-and-forget and never leaves an unhandled rejection', async () => {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => {
+    unhandled.push(reason);
+  };
+  process.on('unhandledRejection', onUnhandled);
+  try {
+    const note = createSourceThrottle('test.throttled', 60_000);
+    note('203.0.113.9', { phase: 'first' });
+    note('203.0.113.9', { phase: 'duplicate' });
+    note('203.0.113.10', { phase: 'other' });
+    await flushAudit();
+    await new Promise((resolve) => setImmediate(resolve));
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+
+  assert.deepEqual(unhandled, []);
+  const events = fs
+    .readFileSync(AUDIT_FILE, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line) as { event?: string; address?: string })
+    .filter((line) => line.event === 'test.throttled');
+  assert.deepEqual(
+    events.map((line) => line.address),
+    ['203.0.113.9', '203.0.113.10'],
+  );
 });
