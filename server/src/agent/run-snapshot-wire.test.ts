@@ -511,3 +511,26 @@ test('startRunResync streams complete live items for a run with huge events', as
     fixture.manager.shutdown();
   }
 });
+
+test('wire snapshots and run_resync carry the startup stage, and omit it when unknown', async () => {
+  const fixture = seeded();
+  try {
+    const known = addRun(fixture, { runId: 'run-stage-known', extra: { stage: 'preparing' } });
+    const unknown = addRun(fixture, { runId: 'run-stage-unknown' });
+    const snapshots = fixture.manager.snapshots();
+    assert.equal(snapshots.find((snapshot) => snapshot.runId === known.runId)?.stage, 'preparing');
+    assert.equal(Object.hasOwn(snapshots.find((snapshot) => snapshot.runId === unknown.runId) ?? {}, 'stage'), false);
+
+    const { error, done } = collectResync(fixture.manager, known.runId, 'resync-stage');
+    assert.equal(error, null);
+    const payload = await done;
+    assert.equal(payload.run.stage, 'preparing');
+
+    const absent = collectResync(fixture.manager, unknown.runId, 'resync-stage-absent');
+    assert.equal(absent.error, null);
+    const absentPayload = await absent.done;
+    assert.equal(Object.hasOwn(absentPayload.run, 'stage'), false);
+  } finally {
+    fixture.manager.shutdown();
+  }
+});

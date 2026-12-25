@@ -193,7 +193,7 @@ export function sameSessionActivity(
 ): boolean {
   if (a === b) return true;
   if (!a || !b || a.kind !== b.kind) return false;
-  if (a.kind === 'waiting' && b.kind === 'waiting') return a.reason === b.reason;
+  if (a.kind === 'waiting' && b.kind === 'waiting') return a.reason === b.reason && a.stage === b.stage;
   if (a.kind === 'tool' && b.kind === 'tool') {
     if (a.name !== b.name) return false;
     const aKeys = Object.keys(a.input);

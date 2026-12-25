@@ -231,7 +231,9 @@ interface PendingStateRef {
 
 function activityStableKey(activity: SessionActivity | null): string {
   if (!activity) return 'null';
-  if (activity.kind === 'waiting') return `waiting:${activity.reason}`;
+  if (activity.kind === 'waiting') {
+    return `waiting:${activity.reason}${activity.stage ? `:${activity.stage}` : ''}`;
+  }
   return activity.kind;
 }
 

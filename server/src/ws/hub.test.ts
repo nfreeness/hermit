@@ -950,6 +950,29 @@ test('session activity updates are throttled, deduped, and flush terminal states
   assert.equal(timers.size, 0, 'closing the hub clears pending activity timers');
 });
 
+test('a stage change in waiting activity is broadcast and changes the stable key', () => {
+  const { hub, addClient } = syncHarness();
+  const client = addClient();
+  const frames = () =>
+    client.sent.filter((message) => message.type === 'session_activity' && message.sessionId === 'session-a');
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'model', stage: 'starting' });
+  assert.equal(frames().length, 1);
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'model', stage: 'preparing' });
+  assert.equal(frames().length, 2, 'a stage-only change is not deduped');
+  assert.deepEqual((frames().at(-1) as { activity: unknown }).activity, {
+    kind: 'waiting',
+    reason: 'model',
+    stage: 'preparing',
+  });
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'model', stage: 'preparing' });
+  assert.equal(frames().length, 2, 'the same report is dropped');
+  const keys = (hub as unknown as { activityStateKeys: Map<string, string> }).activityStateKeys;
+  assert.equal(keys.get('session-a'), 'waiting:model:preparing');
+  hub.notifySessionActivity('session-a', { kind: 'waiting', reason: 'model' });
+  assert.equal(keys.get('session-a'), 'waiting:model');
+  hub.close();
+});
+
 test('a run whose metadata refresh races an external holder is rejected without claiming the run', async () => {
   const sessionsDir = path.join(process.env.CLAUDE_CONFIG_DIR!, 'sessions');
   fs.mkdirSync(sessionsDir, { recursive: true });

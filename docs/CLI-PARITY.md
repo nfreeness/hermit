@@ -16,6 +16,7 @@
 | 新建 / 继续 | `query` 带 `resume` 时按会话 id 继续；首轮由 CLI 决定 session id | 新建草稿，init 报出 id 后固定；继续走同一份 jsonl | 一致 |
 | init 后即可见 | CLI 在 init 报出 session id，transcript 在首条 prompt 送达后才写 | run 拿到 id 时在 Hermit 状态里记一条起点（后端、目录、首个提示词的标题、开始时间）；列表、详情、操作响应在 transcript 进入读模型列表前认它，进入后同 id 去重并优先。无 transcript 的残留记录：支持预置 id 的 harness 用同 id 开启新会话，其余清理记录并拒绝续聊。只影响 Hermit 自己的记录，不改写 transcript | 工作台扩展 |
 | 首轮工具集 | CLI 在首个请求前等 MCP server 连接完成，工具进入该轮工具集 | 每个 run 推首条 prompt 前轮询 `mcpServerStatus()` 到无 pending（5 秒封顶），慢 server 也不阻塞回合 | 一致 |
+| 启动阶段 | CLI 在 init 报出 session id 后才接受首条 prompt；各后端 ready 的边界不同 | run 的可选 `stage` 只表示可观测推进：`starting` 已发起启动、`preparing` 运行时进程/连接/会话已就绪并在做启动准备、`running` 首条 prompt 已交给运行时（不代表模型已接收或开始输出）；未知不猜。Claude 在 init 帧处理完进入 `preparing`（继续等 MCP ready），首条 prompt 交给 SDK 后进入 `running`；Codex 在会话公布后进入 `preparing`，`turn/start`、`thread/compact/start` 或 `/goal` 成功后才进入 `running`。启动中止或失败不补报更后阶段 | 一致；只暴露真实可观测边界 |
 | 分叉 | SDK `forkSession` 从指定位置分叉 | 服务端把切点移到回合结束；压缩前的回复也能分叉；会话被后台 job 或外部进程占用时只提供安全分叉（按最后已完成回合/完整快照计划，校验源与新文件内容，漂移返回 `session_fork_changed`） | 一致，切点按回合边界 |
 | 编辑重发 | `resumeSessionAt` 从指定消息前续写 | 在同一文件写兄弟分支；服务端确认新 turn 落地后才放行 | 一致，额外有确认闸门 |
 | 压缩 | CLI `/compact` 重写上下文并留下 boundary | 空闲时直接发送 `/compact`；运行中排队到回合结束（按钮和手输一致），`Ctrl+Enter` / `Cmd+Enter` 则切开当前回合立即执行；命令只发文本，草稿图片保留 | 一致 |
@@ -80,6 +81,7 @@ Codex 是第二个运行时，走 `codex app-server` 的 JSON-RPC，不解析 `c
 | 能力 | Codex app-server 语义 | Hermit | 状态 |
 | --- | --- | --- | --- |
 | 驱动 | `codex app-server` 是常驻进程，stdio 上的 NDJSON，一个进程可以并发承载多个 thread；实验字段要求 `initialize` 声明 `capabilities.experimentalApi` | 每个会话一条执行连接，跨回合常驻；空闲 60 秒且没有进行中的回合与后台终端时才关闭，释放该 thread 的 writer lock。进程崩溃或服务端重启不接管进行中的回合，立即以 `turn_end` 结算，下一条消息用新进程 `thread/resume`。清单、设置与扩展共用另一条常驻操作连接。与 Claude 同一个 `StartRun`，进程归运行管理器；取舍见 [决策](decisions/2026-12-02-codex-resident-connection.md) | 一致；60 秒空闲窗口是有意取舍 |
+| 启动阶段 | app-server 的 `thread/start|resume`、`thread/goal/get`、`turn/start` 等请求各自 await | `starting` 在 run 启动时立即上报；`preparing` 在 `thread/start|resume` 完成并公布 session 后、`refreshModels` 与内联 `thread/goal/get` 之前上报；`running` 在 `turn/start` 成功、`/compact` 的 `thread/compact/start` 成功或 `/goal` 的 `thread/goal/set` 成功后上报；原生目标自动续跑回合不重置阶段，`turn/start` 失败不进入 `running`。已知启动延迟：内联 `thread/goal/get` 等请求在 `preparing` 内 await，没有更细阶段 | 一致；`preparing` 含已知内联等待 |
 | 模型预热 | `model/list` 是 app-server 的一次性请求，不需要先跑一个回合 | harness 声明无回合预热（`warmCapabilities`），服务端启动时按项目依次预热所有已注册运行时，选模型/刷新时再补取；请求走常驻操作连接，不按次启动进程；失败只是没有新列表，不影响其它后端 | 一致 |
 | 会话 | `thread/start` / `thread/resume`；thread id 是会话真相 | 创建时绑定后端，终生不变 | 一致 |
 | 输入 / 技能 | `turn/start` / `turn/steer` 的 `input` 数组接受 `{ type: 'skill', name, path }`、`text`、`localImage`；没有 `@` 内联内容和会话引用 hook | 由 `Harness.input` 声明：`/` 沿用面板语法，技能可出现在任意位置、一条消息可带多个；命中的名字下发成结构化 skill item 并从文本里移除符号，未知名字保持文本。`$name` 是原生效别名，只对清单里的技能生效，`$HOME`、`$5` 等保持文本。`@path` 只传路径、不内联内容。会话引用以 `## Referenced sessions` 开头的上下文块并入用户文本，读回气泡时过滤，技能 item 还原成 `/name` | 一致 |

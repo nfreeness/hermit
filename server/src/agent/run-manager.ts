@@ -16,6 +16,7 @@ import type {
   QueuedMessage,
   QueueState,
   RunSnapshot,
+  RunStage,
   ServerErrorCode,
   ServerMsg,
   SessionActivity,
@@ -433,6 +434,11 @@ interface RunEntry {
    */
   clock: TurnClock;
   status: 'running' | 'requires_action' | 'idle';
+  /**
+   * Observable startup progress reported by the runner. Absent means unknown:
+   * the harness reports nothing, or the stage was cleared by a pause/end.
+   */
+  stage?: RunStage;
   events: ServerMsg[];
   seq: number;
   /**
@@ -1192,6 +1198,7 @@ export class RunManager {
               },
             });
           }
+          if (wasPaused) this.setStage(active, 'running');
           return { ok: true, itemId, runId: active.runId };
         }
         // The stream is already closed and the run is settling: queue it and
@@ -1891,21 +1898,52 @@ export class RunManager {
     return this.sessionModeWrites.get(sessionId) === write;
   }
 
-  /** Tell every window the run's mode moved; the run feed carries the base. */
-  private broadcastRunMode(entry: RunEntry): void {
-    if (!entry.permissionMode) return;
-    this.callbacks.broadcast({
+  /** One run_status shape for every broadcast point; stage rides along when known. */
+  private runStatusMessage(
+    entry: RunEntry,
+    state: RunEntry['status'] = entry.status,
+  ): Extract<ServerMsg, { type: 'run_status' }> {
+    return {
       type: 'run_status',
       runId: entry.runId,
       sessionId: entry.sessionId,
-      state: entry.status,
-      permissionMode: entry.permissionMode,
+      state,
+      ...(entry.permissionMode ? { permissionMode: entry.permissionMode } : {}),
       planBaseMode: entry.planBaseMode ?? null,
       ...(entry.model ? { model: entry.model } : {}),
       ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
       ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
-      ...(entry.sessionId ? { queuedCount: this.queuedCount(entry.sessionId) } : {}),
-    });
+      queuedCount: entry.sessionId ? this.queuedCount(entry.sessionId) : 0,
+      ...(entry.stage ? { stage: entry.stage } : {}),
+    };
+  }
+
+  private broadcastRunStatus(entry: RunEntry, state?: RunEntry['status']): void {
+    this.callbacks.broadcast(this.runStatusMessage(entry, state));
+  }
+
+  /**
+   * A runner reported startup progress. Late callbacks after the run ended or
+   * was removed are dropped: stage belongs to this entry only.
+   */
+  private onRunnerStage(entry: RunEntry, stage: RunStage): void {
+    if (this.runs.get(entry.runId) !== entry || entry.endedAt) return;
+    this.setStage(entry, stage);
+  }
+
+  private setStage(entry: RunEntry, stage: RunStage | undefined): void {
+    if (entry.stage === stage) return;
+    entry.stage = stage;
+    // Before startRun returns (no handle yet) the opening run_status carries it.
+    if (!entry.handle) return;
+    this.broadcastRunStatus(entry);
+    this.syncSessionActivity(entry);
+  }
+
+  /** Tell every window the run's mode moved; the run feed carries the base. */
+  private broadcastRunMode(entry: RunEntry): void {
+    if (!entry.permissionMode) return;
+    this.broadcastRunStatus(entry);
   }
 
   /**
@@ -2201,6 +2239,7 @@ export class RunManager {
             },
           });
         }
+        if (wasPaused) this.setStage(active, 'running');
         this.broadcastQueue(queue);
         return { ok: true, runId: active.runId };
       }
@@ -2695,6 +2734,7 @@ export class RunManager {
         this.callbacks.onSessionChanged([sessionId]);
       },
       onProcessExit: () => this.handleProcessExit(entry),
+      onStage: (stage) => this.onRunnerStage(entry, stage),
       onSessionTitle: (sessionId) => {
         // The harness only calls this after the backend wrote a title itself;
         // re-read that session so the list and header pick it up.
@@ -2805,18 +2845,7 @@ export class RunManager {
       });
     }
     this.runLog(entry).info('turn_start', { source: 'start' });
-    this.callbacks.broadcast({
-      type: 'run_status',
-      runId: input.runId,
-      sessionId: input.sessionId,
-      state: 'running',
-      permissionMode: launchMode,
-      planBaseMode: launchBase,
-      ...(input.model ? { model: input.model } : {}),
-      ...(editFrom ? { editFrom } : {}),
-      ...(editFromAt ? { editFromAt } : {}),
-      queuedCount: input.sessionId ? this.queuedCount(input.sessionId) : 0,
-    });
+    this.broadcastRunStatus(entry, 'running');
 
     return { ok: true };
   }
@@ -3111,7 +3140,13 @@ export class RunManager {
     if (entry.permissions.size > 0 || entry.questions.size > 0 || entry.approvals.size > 0) {
       return { kind: 'waiting', reason: 'user' };
     }
-    return currentStepActivity(this.ensureStepState(entry)) ?? { kind: 'waiting', reason: 'model' };
+    return (
+      currentStepActivity(this.ensureStepState(entry)) ?? {
+        kind: 'waiting',
+        reason: 'model',
+        ...(entry.stage ? { stage: entry.stage } : {}),
+      }
+    );
   }
 
   /**
@@ -3242,6 +3277,7 @@ export class RunManager {
         message.turnActiveMs = entry.clock.activeMs;
         entry.paused = true;
         entry.aborted = message.aborted === true;
+        entry.stage = undefined;
         break;
       case 'user_item': {
         const current = message.currentTurnId ?? entry.turnUuid;
@@ -3326,6 +3362,7 @@ export class RunManager {
         if (message.durationMs === undefined) message.durationMs = workedMs;
         entry.status = 'idle';
         entry.paused = false;
+        entry.stage = undefined;
         entry.aborted = message.aborted === true;
         entry.endedAt = new Date().toISOString();
         entry.costUsd = message.costUsd;
@@ -3431,18 +3468,7 @@ export class RunManager {
         : 'running';
     if (next === entry.status) return;
     entry.status = next;
-    this.callbacks.broadcast({
-      type: 'run_status',
-      runId: entry.runId,
-      sessionId: entry.sessionId,
-      state: next,
-      ...(entry.permissionMode ? { permissionMode: entry.permissionMode } : {}),
-      planBaseMode: entry.planBaseMode ?? null,
-      ...(entry.model ? { model: entry.model } : {}),
-      ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
-      ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
-      ...(entry.sessionId ? { queuedCount: this.queuedCount(entry.sessionId) } : {}),
-    });
+    this.broadcastRunStatus(entry, next);
   }
 
   /**
@@ -4138,16 +4164,7 @@ export class RunManager {
     if (!entry) return false;
     await entry.handle.setModel(model);
     entry.model = model;
-    this.callbacks.broadcast({
-      type: 'run_status',
-      runId,
-      sessionId: entry.sessionId,
-      state: entry.status,
-      ...(entry.permissionMode ? { permissionMode: entry.permissionMode } : {}),
-      model,
-      ...(entry.editFrom ? { editFrom: entry.editFrom } : {}),
-      ...(entry.editFromAt ? { editFromAt: entry.editFromAt } : {}),
-    });
+    this.broadcastRunStatus(entry);
     return true;
   }
 
@@ -4331,6 +4348,7 @@ export class RunManager {
       turnStartedAt: entry.clock.turnStartedAt,
       turnActiveMs: activeMsAt(entry.clock, Date.now()),
       currentTurnId: entry.turnUuid,
+      ...(entry.stage ? { stage: entry.stage } : {}),
       status: entry.status,
       ...(entry.paused ? { paused: true } : {}),
       // Pending hides the old goal entirely; otherwise absent means unknown

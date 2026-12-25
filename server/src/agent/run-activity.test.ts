@@ -365,6 +365,26 @@ test('activity equality compares waiting reasons and tool inputs structurally', 
   assert.equal(sameSessionActivity({ kind: 'waiting', reason: 'user' }, { kind: 'waiting', reason: 'model' }), false);
   assert.equal(
     sameSessionActivity(
+      { kind: 'waiting', reason: 'model', stage: 'starting' },
+      { kind: 'waiting', reason: 'model', stage: 'preparing' },
+    ),
+    false,
+    'a stage change is a new activity',
+  );
+  assert.equal(
+    sameSessionActivity(
+      { kind: 'waiting', reason: 'model', stage: 'running' },
+      { kind: 'waiting', reason: 'model', stage: 'running' },
+    ),
+    true,
+  );
+  assert.equal(
+    sameSessionActivity({ kind: 'waiting', reason: 'model' }, { kind: 'waiting', reason: 'model', stage: 'running' }),
+    false,
+    'an unknown stage differs from a reported one',
+  );
+  assert.equal(
+    sameSessionActivity(
       { kind: 'tool', name: 'Read', input: { file_path: '/a', offset: '1' } },
       { kind: 'tool', name: 'Read', input: { offset: '1', file_path: '/a' } },
     ),

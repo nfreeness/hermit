@@ -25,6 +25,14 @@
 - `abort(hard)` / `abort()`：硬停调 harness `abort()`，软停调 `interrupt()`；运行真正结束仍以 harness 的 `turn_end` 为准。目标循环中先暂停运行时目标，再结算 run，避免 sink 消失后运行时继续开回合。间隙停止同样先用 `thread/read` 确认运行时没有已开的下一回合：有回合但 id 未知就关连接销毁，确认 idle 才本地释放槽位。启动序列里 `thread/resume`、`thread/goal/get`、`thread/goal/set`、`thread/revert` 这些 await 之后都重新检查 `aborted || ended`。停止落在目标读回或目标命令的 await 窗口里时，硬停不立即结算，把 thread 槽位保留到该请求应答；应答后由该调用方暂停运行时可能刚置 active 的目标，再用 `thread/read` 确认有没有已开回合，有就关连接销毁，没有才释放槽位。提前释放会让下一个 run 在旧命令落地前接管同一 thread。
 - 清理：`SNAPSHOT_TTL_MS` 后移除 entry；有活后台任务时延后，最多 `CLEANUP_DEFERRAL_LIMIT` 次。
 
+启动阶段（`RunEntry.stage`）：
+
+- 取值 `starting` / `preparing` / `running`，缺省表示未知；`running` 只表示 prompt 已交给运行时，不代表模型已收到或开始输出。
+- 写入：仅 runner 的 `onStage`（只报真实前进，不重复、不回退）；manager 不预设 `starting`。`startRun` 返回前的回调只写字段，随初始 `run_status` 带出；之后经 `setStage` 广播 `run_status` 并刷新 `SessionActivity`；run 已结束或移除后的迟到回调丢弃。
+- 推进：Claude `starting`（发起）→ `preparing`（init 帧处理完）→ `running`（MCP ready 且首条 prompt 交给 SDK）；Codex `starting` → `preparing`（`thread/start|resume` 完成并公布 session）→ `running`（`turn/start`、`thread/compact/start` 或 `/goal` 的 `thread/goal/set` 成功）；goal 自动回合不改阶段；启动中止或失败停在上一个阶段并照常 `turn_end`。
+- 生命周期：`requires_action` 保留阶段；`turn_pause` / `turn_end` 清空（客户端 reducer 同）；暂停中的 run 接受 steer（`interject mode:'now'` / `queueSendNow`）后恢复 `running`；`local-run` 不设阶段；queued run 在派出启动前没有阶段（`queuedCount` 照常）。
+- 输出：所有 `run_status` 出口（初始、`broadcastRunMode`、`recomputeStatus`、`setModel`、`setStage`）字段集合一致且带 `stage`（有值时）；`RunSnapshot` / resync / hello 带 `stage`，等待模型的 `SessionActivity`（仅 `reason:'model'`）带 `stage`，hub 稳定键为 `waiting:<reason>[:<stage>]`；客户端 `run_status` 与快照为权威，缺省即移除旧值，未知字符串按未知忽略。
+
 不变量：
 
 - 同一会话最多一个未结束 run（`runBySession` + `runs`）。
