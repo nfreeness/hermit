@@ -10,6 +10,7 @@ import type {
   ImageRef,
   InputPart,
   NoticeLevel,
+  RunStage,
   ServerErrorCode,
   UserQuestion,
 } from '@hermit/protocol';
@@ -442,6 +443,19 @@ export function startCodexRun(options: RunOptions): RunHandle {
       stopTimer = null;
     }
   };
+
+  /** Observable startup progress; forward-only and logged once per transition. */
+  const stageOrder: Record<RunStage, number> = { starting: 0, preparing: 1, running: 2 };
+  let reportedStage: RunStage | null = null;
+  const reportStage = (stage: RunStage): void => {
+    if (ended || aborted) return;
+    if (reportedStage !== null && stageOrder[stage] <= stageOrder[reportedStage]) return;
+    const from = reportedStage;
+    reportedStage = stage;
+    log('run_stage', { from, to: stage });
+    options.onStage?.(stage);
+  };
+  reportStage('starting');
 
   const cleanupTemp = () => {
     if (!tempDir) return;
@@ -1926,6 +1940,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         durationMs: Date.now() - threadStartedAt,
       });
       announceSession(reportedModel);
+      reportStage('preparing');
       void refreshModels();
       // The goal lives in the runtime, not the rollout: read it back after the
       // thread loads so a reconnect shows the bar before the next turn ends.
@@ -2031,6 +2046,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
           return;
         }
         if (goalError !== undefined) throw goalError;
+        reportStage('running');
         if (active) {
           // The runtime owns the next turns from here. Keep the thread slot
           // and the sink: releasing either would leave its automatic turns
@@ -2051,6 +2067,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         // path above already tracks the turn id and ends the run.
         await connection.request('thread/compact/start', { threadId: nextThreadId }, TURN_TIMEOUT_MS);
         log('compact_started', { durationMs: Date.now() - turnRequestedAt });
+        reportStage('running');
       } else {
         // The runtime has no prompt hook, so a referenced-session snapshot goes
         // in the user text. The read side recognizes the block and keeps it out
@@ -2066,6 +2083,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         const startedTurnId = turnIdOf(started) ?? asString(asObject(started?.turn)?.id);
         if (startedTurnId) currentTurnId = startedTurnId;
         log('turn_started', { durationMs: Date.now() - turnRequestedAt });
+        reportStage('running');
       }
     } catch (error) {
       if (ended) return;
