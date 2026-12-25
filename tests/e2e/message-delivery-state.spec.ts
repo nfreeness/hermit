@@ -1,0 +1,352 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { test, expect, type Page } from '@playwright/test';
+import type { ServerMsg } from '@hermit/protocol';
+import { SESSION_IDS } from './corpus';
+import { readToken } from './token';
+
+/**
+ * Web-only in-flight delivery state, driven by synthetic websocket frames.
+ * `run` frames are swallowed instead of reaching the sandbox server, so no
+ * model turn is spent and no formal runtime state is written.
+ */
+
+const token = readToken();
+const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
+const artifacts = path.join(process.cwd(), 'artifacts');
+fs.mkdirSync(artifacts, { recursive: true });
+
+const SESSION_ID = SESSION_IDS.short;
+const OTHER_SESSION_ID = SESSION_IDS.duplicate;
+const DRAFT_PREFIX = 'hermit.draft.v1.';
+
+function parseMessage(message: string | Buffer): Record<string, unknown> | null {
+  try {
+    const value: unknown = JSON.parse(typeof message === 'string' ? message : message.toString('utf8'));
+    return value && typeof value === 'object' ? (value as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+interface SocketMock {
+  send(frame: ServerMsg | Record<string, unknown>): void;
+  close(): Promise<void>;
+  sent: Record<string, unknown>[];
+}
+
+async function installSocket(page: Page): Promise<SocketMock> {
+  let sendRaw: ((payload: string) => void) | null = null;
+  let closeRaw: (() => Promise<void>) | null = null;
+  const sent: Record<string, unknown>[] = [];
+  await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+    sendRaw = (payload) => ws.send(payload);
+    closeRaw = () => ws.close();
+    const server = ws.connectToServer();
+    ws.onMessage((message) => {
+      const parsed = parseMessage(message);
+      if (parsed) {
+        sent.push(parsed);
+        // No runtime exists for the synthetic turn: never let its `run`
+        // request reach the sandbox server.
+        if (parsed.type === 'run') return;
+      }
+      server.send(message);
+    });
+    server.onMessage((message) => ws.send(message));
+  });
+  return {
+    send(frame) {
+      if (!sendRaw) throw new Error('websocket mock is not connected');
+      sendRaw(JSON.stringify(frame));
+    },
+    close() {
+      if (!closeRaw) throw new Error('websocket mock is not connected');
+      return closeRaw();
+    },
+    sent,
+  };
+}
+
+interface CapturedRun {
+  runId: string;
+  uuid: string;
+  sessionId: string | null;
+  text?: string;
+}
+
+async function waitForRun(mock: SocketMock, index = 0): Promise<CapturedRun> {
+  await expect
+    .poll(() => mock.sent.filter((frame) => frame.type === 'run').length, { timeout: 8_000 })
+    .toBeGreaterThan(index);
+  return mock.sent.filter((frame) => frame.type === 'run')[index] as unknown as CapturedRun;
+}
+
+async function openSession(page: Page, sessionId: string): Promise<void> {
+  await page.goto(`/session/${sessionId}${TOKEN_QUERY}`);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('.composer-input')).toBeVisible();
+}
+
+async function sendFromComposer(page: Page, text: string): Promise<void> {
+  const input = page.locator('.composer-input');
+  await input.click();
+  await input.fill(text);
+  const send = page.locator('.composer-right .send-btn:not(.stop)');
+  await expect(send).toBeEnabled();
+  await send.click();
+}
+
+async function showAllSessions(page: Page): Promise<void> {
+  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
+  while ((await collapsed.count()) > 0) await collapsed.first().click();
+  const buttons = page.locator('.session-show-all');
+  const count = await buttons.count();
+  for (let index = 0; index < count; index += 1) {
+    const button = buttons.nth(index);
+    if (await button.isVisible().catch(() => false)) await button.click();
+  }
+}
+
+async function clickSidebarSession(page: Page, sessionId: string): Promise<void> {
+  await showAllSessions(page);
+  await page.locator(`.session-row[data-session-id="${sessionId}"]`).click();
+  await expect(page.locator(`.session-row.active[data-session-id="${sessionId}"]`)).toHaveCount(1);
+}
+
+function runCount(mock: SocketMock): number {
+  return mock.sent.filter((frame) => frame.type === 'run').length;
+}
+
+test('normal send is confirmed by a matching user_item and run_status, so a later disconnect restores nothing', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const text = '正常确认路径';
+  await sendFromComposer(page, text);
+  const run = await waitForRun(mock);
+  expect(run.text).toBe(text);
+  expect(run.sessionId).toBe(SESSION_ID);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  mock.send({
+    type: 'user_item',
+    runId: run.runId,
+    item: {
+      kind: 'user',
+      id: run.uuid,
+      turnId: run.uuid,
+      text,
+      timestamp: new Date().toISOString(),
+    },
+    currentTurnId: run.uuid,
+  });
+  mock.send({ type: 'run_status', runId: run.runId, sessionId: SESSION_ID, state: 'running' });
+  mock.send({ type: 'local_output', runId: run.runId, sessionId: SESSION_ID, output: '确认标记' });
+  await expect(page.locator('.message-list')).toContainText('确认标记');
+
+  await mock.close();
+  await page.waitForTimeout(800);
+  await expect(page.locator('.hm-toast')).toHaveCount(0);
+  await expect(page.locator('.composer-input')).toHaveText('');
+  expect(runCount(mock)).toBe(1);
+});
+
+test('a rejected send restores its text through the existing path and clears the in-flight record', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const text = '服务端拒绝路径';
+  await sendFromComposer(page, text);
+  const run = await waitForRun(mock);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  mock.send({
+    type: 'error',
+    runId: run.runId,
+    sessionId: SESSION_ID,
+    rejected: true,
+    message: '服务端拒绝',
+  });
+  await expect(page.locator('.hm-toast')).toContainText('服务端拒绝');
+  await expect(page.locator('.composer-input')).toContainText(text);
+
+  await mock.close();
+  await page.waitForTimeout(800);
+  await expect(page.locator('.hm-toast')).not.toContainText('连接断开');
+  await expect(page.locator('.composer-input')).toContainText(text);
+  expect(runCount(mock)).toBe(1);
+});
+
+test('a disconnect with an empty composer restores the unconfirmed text and does not resend it', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const text = '断线恢复空输入';
+  await sendFromComposer(page, text);
+  const run = await waitForRun(mock);
+  expect(run.text).toBe(text);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  await mock.close();
+  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.composer-input')).toContainText(text);
+  await page.waitForTimeout(1200);
+  expect(runCount(mock)).toBe(1);
+});
+
+test('edit resend confirm clears the in-flight record, while an unconfirmed edit is restored on disconnect', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  mock.send({
+    type: 'user_item',
+    runId: 'edit-seed-run',
+    item: {
+      kind: 'user',
+      id: 'edit-seed-item',
+      turnId: 'edit-seed-turn',
+      parentId: 'edit-seed-parent',
+      text: '原始消息',
+      timestamp: new Date().toISOString(),
+    },
+    currentTurnId: 'edit-seed-turn',
+  });
+  mock.send({ type: 'run_status', runId: 'edit-seed-run', sessionId: SESSION_ID, state: 'idle' });
+  await expect(page.locator('.message-user').filter({ hasText: '原始消息' })).toBeVisible();
+
+  async function startEditResend(text: string) {
+    const editable = page
+      .locator('.message-user')
+      .filter({ has: page.locator('.message-action[aria-label="编辑"]:not([disabled])') })
+      .last();
+    await editable.scrollIntoViewIfNeeded();
+    await editable.hover();
+    await editable.locator('.message-action[aria-label="编辑"]').click();
+    const editor = page.locator('.user-edit textarea');
+    await expect(editor).toBeVisible();
+    await editor.fill(text);
+    await page.locator('.user-edit-btn.cta').click();
+  }
+
+  await startEditResend('编辑后确认');
+  const first = await waitForRun(mock);
+  expect(first.text).toBe('编辑后确认');
+  expect(typeof (first as unknown as { editFrom?: string }).editFrom).toBe('string');
+  mock.send({
+    type: 'user_item',
+    runId: first.runId,
+    item: {
+      kind: 'user',
+      id: first.uuid,
+      turnId: first.uuid,
+      parentId: 'edit-seed-parent',
+      text: '编辑后确认',
+      timestamp: new Date().toISOString(),
+    },
+    currentTurnId: first.uuid,
+  });
+  mock.send({ type: 'run_status', runId: first.runId, sessionId: SESSION_ID, state: 'running' });
+  mock.send({ type: 'local_output', runId: first.runId, sessionId: SESSION_ID, output: '编辑确认标记' });
+  await expect(page.locator('.message-list')).toContainText('编辑确认标记');
+  mock.send({
+    type: 'user_item',
+    runId: first.runId,
+    item: {
+      kind: 'user',
+      id: 'second-editable-item',
+      turnId: first.uuid,
+      parentId: 'edit-seed-parent',
+      text: '可再次编辑',
+      timestamp: new Date().toISOString(),
+    },
+    currentTurnId: first.uuid,
+  });
+  await expect(page.locator('.message-user').filter({ hasText: '可再次编辑' })).toBeVisible();
+
+  await startEditResend('编辑后断线');
+  const second = await waitForRun(mock, 1);
+  expect(second.text).toBe('编辑后断线');
+  await mock.close();
+  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.composer-input')).toContainText('编辑后断线');
+  await expect(page.locator('.composer-input')).not.toContainText('编辑后确认');
+  expect(runCount(mock)).toBe(2);
+});
+
+test('a command turn is not recorded as in flight and a disconnect does not restore or toast it', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  await sendFromComposer(page, '/compact');
+  const run = await waitForRun(mock);
+  expect(run.text).toBe('/compact');
+  await expect(page.locator('.composer-input')).toHaveText('');
+  await mock.close();
+  await page.waitForTimeout(800);
+  await expect(page.locator('.hm-toast')).toHaveCount(0);
+  await expect(page.locator('.composer-input')).toHaveText('');
+  expect(runCount(mock)).toBe(1);
+});
+
+test('a disconnect with a non-empty composer appends the unconfirmed text on a new line', async ({ page }) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const pending = '未确认原文';
+  const typed = '新的草稿';
+  await sendFromComposer(page, pending);
+  await waitForRun(mock);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  const input = page.locator('.composer-input');
+  await input.click();
+  await input.fill(typed);
+  await mock.close();
+  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(input).toContainText(typed);
+  await expect(input).toContainText(pending);
+  const lines = await input.evaluate((element) => (element as HTMLElement).innerText.trim().split('\n'));
+  expect(lines.map((line) => line.trim()).filter(Boolean)).toEqual([typed, pending]);
+  expect(runCount(mock)).toBe(1);
+});
+
+test('a disconnect while viewing another conversation writes the unconfirmed text to the target draft and leaves the current composer alone', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const pending = '目标会话未确认';
+  await sendFromComposer(page, pending);
+  await waitForRun(mock);
+  await expect(page.locator('.composer-input')).toHaveText('');
+
+  // Seed a draft for the conversation we switch to: loading it must stay the
+  // clean composer state, so an erroneous dirty flag would rewrite it later.
+  const otherDraft = '另一个会话的原草稿';
+  await page.evaluate(
+    ([key, text]) => {
+      localStorage.setItem(key, JSON.stringify({ text, images: [], imageKeys: [] }));
+    },
+    [`${DRAFT_PREFIX}${OTHER_SESSION_ID}`, otherDraft],
+  );
+  await clickSidebarSession(page, OTHER_SESSION_ID);
+  await expect(page.locator('.composer-input')).toContainText(otherDraft);
+  await page.evaluate((key) => localStorage.removeItem(key), `${DRAFT_PREFIX}${OTHER_SESSION_ID}`);
+
+  await mock.close();
+  await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
+  await expect(page.locator('.composer-input')).toContainText(otherDraft);
+  await expect(page.locator('.composer-input')).not.toContainText(pending);
+  await expect
+    .poll(() => page.evaluate((key) => localStorage.getItem(key), `${DRAFT_PREFIX}${SESSION_ID}`))
+    .toContain(pending);
+  expect(runCount(mock)).toBe(1);
+
+  await clickSidebarSession(page, SESSION_ID);
+  await expect(page.locator('.composer-input')).toContainText(pending);
+  // Leaving the clean other conversation must not have written its loaded
+  // draft back over the key another window removed.
+  expect(await page.evaluate((key) => localStorage.getItem(key), `${DRAFT_PREFIX}${OTHER_SESSION_ID}`)).toBeNull();
+  await page.screenshot({ path: path.join(artifacts, 'message-delivery-state-restored.png') });
+});
