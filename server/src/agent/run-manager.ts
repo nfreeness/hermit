@@ -1697,8 +1697,13 @@ export class RunManager {
    */
   private settleAndRecordTurn(entry: RunEntry, now: number, overrideMs?: number): number {
     settleTurnClock(entry.clock, now);
-    const workedMs = overrideMs ?? entry.clock.activeMs;
-    if (entry.sessionId && entry.turnUuid && entry.handle.workedTime === 'hermit') {
+    const hermit = entry.handle.workedTime === 'hermit';
+    // Hermit's activity clock is the single measure for a Hermit-clock runtime:
+    // the live clock and the finished line must agree, so a runner-provided
+    // native duration never replaces it. Native-clock runtimes keep their own
+    // duration and write no Hermit record.
+    const workedMs = hermit ? entry.clock.activeMs : (overrideMs ?? entry.clock.activeMs);
+    if (entry.sessionId && entry.turnUuid && hermit) {
       recordTurnDuration(entry.sessionId, entry.turnUuid, workedMs);
     }
     return workedMs;
@@ -3356,10 +3361,12 @@ export class RunManager {
       case 'turn_end': {
         const now = Date.now();
         const workedMs = this.settleAndRecordTurn(entry, now, message.durationMs);
-        // The CLI's own duration is per activity stretch, not wall clock. A
-        // run that paused on background work gets the turn's banked activity
-        // instead, so the finished line matches the live clock.
-        if (message.durationMs === undefined) message.durationMs = workedMs;
+        // A Hermit-clock runtime's finished line is the settled activity time,
+        // matching the live clock; a native-clock runtime keeps its reported
+        // duration and falls back to the clock only when it reported none.
+        if (entry.handle.workedTime === 'hermit' || message.durationMs === undefined) {
+          message.durationMs = workedMs;
+        }
         entry.status = 'idle';
         entry.paused = false;
         entry.stage = undefined;

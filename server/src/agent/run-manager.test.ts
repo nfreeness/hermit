@@ -1311,18 +1311,20 @@ test('turn_end records Hermit worked time before a reader is notified', () => {
   assert.equal(readTurnDurations(sessionId)['turn-1'], durationMs);
 });
 
-test('turn_end records a runner-provided duration verbatim when native time is used', () => {
+test('turn_end uses Hermit activity time over a runner-provided duration for Hermit-clock runtimes', () => {
+  const sessionId = 'record-hermit-duration-session';
   const { manager, entry } = seededRun();
   const track = (manager as unknown as { track: (entry: unknown, message: unknown) => void }).track.bind(manager);
-  entry.sessionId = 'record-native-duration-session';
-  entry.turnUuid = 'turn-native';
+  entry.sessionId = sessionId;
+  entry.turnUuid = 'turn-hermit';
   entry.clock = startTurnClock(Date.now() - 5_000);
 
   const end = { type: 'turn_end', runId: 'run-1', durationMs: 1_234 };
   track(entry, end);
 
-  assert.equal((end as { durationMs?: number }).durationMs, 1_234);
-  assert.equal(readTurnDurations('record-native-duration-session')['turn-native'], 1_234);
+  const durationMs = (end as { durationMs?: number }).durationMs;
+  assert.ok(durationMs !== undefined && durationMs >= 5_000, 'the live clock, not the native duration, decides');
+  assert.equal(readTurnDurations(sessionId)['turn-hermit'], durationMs);
 });
 
 test('a now steer records the old turn before starting the new clock', async () => {

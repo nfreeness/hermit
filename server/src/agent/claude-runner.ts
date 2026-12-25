@@ -102,12 +102,25 @@ interface AppliedEffort {
   ultracodeAvailable?: boolean;
 }
 
-async function readEffortState(stream: ReturnType<typeof query> | null): Promise<AppliedEffort | null> {
+/** A turn-end effort reconciliation must never hold the finished turn open. */
+const EFFORT_READ_TIMEOUT_MS = 500;
+
+async function readEffortState(
+  stream: ReturnType<typeof query> | null,
+  options?: { timeoutMs?: number; onTimeout?: () => void },
+): Promise<AppliedEffort | null> {
   if (!stream) return null;
   const getSettings = (stream as unknown as SettingsCapable).getSettings;
   if (typeof getSettings !== 'function') return null;
   try {
-    const result = await getSettings.call(stream);
+    const pending = getSettings.call(stream);
+    const result =
+      options?.timeoutMs === undefined
+        ? await pending
+        : await withTimeout(pending, options.timeoutMs, 'effort_read_timeout').catch((error: unknown) => {
+            if (error instanceof Error && error.message === 'effort_read_timeout') options.onTimeout?.();
+            throw error;
+          });
     const applied = result?.applied;
     if (!applied || typeof applied !== 'object') return null;
     // The CLI's own report is authoritative for what it applied; a gateway may
@@ -375,6 +388,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    */
   let interruptPending = false;
   let ended = false;
+  /** `turn_end` has been emitted; late background reads must not emit after it. */
+  let turnClosed = false;
   let sawResult = false;
   /** The run was closed by force (stdin closed, process aborted), as opposed to
    * an interrupt that only ends the turn. */
@@ -528,7 +543,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * "no effort". `undefined` means unknown and leaves the last value alone.
    */
   const publishEffort = (state: AppliedEffort | null): void => {
-    if (!state || !('effort' in state)) return;
+    if (turnClosed || !state || !('effort' in state)) return;
     if (state.effort === lastEffort) return;
     lastEffort = state.effort;
     emit({
@@ -930,6 +945,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       ...(!reported && !stopped && lastReplyPreview ? { preview: lastReplyPreview } : {}),
       ...(stopped ? { aborted: true } : {}),
     });
+    turnClosed = true;
     input.close();
     try {
       stream?.close();
@@ -1073,6 +1089,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       errorCode: 'runtime_start_timeout',
       detail,
     });
+    turnClosed = true;
   };
 
   const hardAbort = (source = 'handle') => {
@@ -1096,6 +1113,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       finishTasks();
       logTurnEnd({ reason: source, aborted: true });
       emit({ type: 'turn_end', runId, sessionId, aborted: true });
+      turnClosed = true;
     }
   };
 
@@ -2832,8 +2850,15 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           });
           logTurnEnd({ reason: 'result', aborted: turnAborted, error: reported, errorCode });
           // A user-typed `/effort` changes the CLI state without a control
-          // response; reconcile it before the turn closes.
-          publishEffort(await readEffortState(stream));
+          // response; reconcile it before the turn closes. A slow control
+          // channel gets a short budget so the result still closes promptly;
+          // a late answer is ignored once the turn has ended.
+          publishEffort(
+            await readEffortState(stream, {
+              timeoutMs: EFFORT_READ_TIMEOUT_MS,
+              onTimeout: () => log('effort_read_timeout', { timeoutMs: EFFORT_READ_TIMEOUT_MS }),
+            }),
+          );
           emit({
             type: 'turn_end',
             runId,
@@ -2849,6 +2874,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             ...(!reported && !turnAborted && lastReplyPreview ? { preview: lastReplyPreview } : {}),
             ...(turnAborted ? { aborted: true } : {}),
           });
+          turnClosed = true;
           break;
         }
       }
@@ -2910,6 +2936,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                 ? {}
                 : { error: closedError, errorCode: 'process_ended' }),
         });
+        turnClosed = true;
       }
     } catch (error) {
       markStreamEnded('stream_error');
@@ -2932,6 +2959,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           ...(stopped ? {} : { errorCode: 'run_crashed' as const, detail: message }),
           ...(stopped ? { aborted: true } : {}),
         });
+        turnClosed = true;
       }
     } finally {
       clearStartupTimer();

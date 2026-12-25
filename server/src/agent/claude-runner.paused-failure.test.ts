@@ -49,7 +49,13 @@ type Frame = Record<string, any>;
 const realSetImmediate = globalThis.setImmediate;
 const realConsoleError = console.error;
 
-let fakeRun: { frames: Frame[]; holdOpen: boolean; wake: (() => void) | null } = {
+let fakeRun: {
+  frames: Frame[];
+  holdOpen: boolean;
+  wake: (() => void) | null;
+  getSettings?: () => Promise<unknown>;
+  holdMcp?: boolean;
+} = {
   frames: [],
   holdOpen: false,
   wake: null,
@@ -84,9 +90,10 @@ function fakeStream() {
     setModel: async () => {},
     applyFlagSettings: async () => {},
     getContextUsage: async () => ({}),
-    mcpServerStatus: async () => [],
+    mcpServerStatus: () => (run.holdMcp ? new Promise(() => {}) : Promise.resolve([])),
     initializationResult: async () => ({ models: [], commands: [], agents: [] }),
     reinitialize: async () => null,
+    ...(run.getSettings ? { getSettings: run.getSettings } : {}),
   };
 }
 
@@ -104,8 +111,19 @@ interface RunRecord {
   handle: ReturnType<typeof startClaudeRun>;
 }
 
-function run(frames: Frame[], holdOpen = false): RunRecord {
-  fakeRun = { frames, holdOpen, wake: null };
+function run(
+  frames: Frame[],
+  holdOpen = false,
+  getSettings?: () => Promise<unknown>,
+  options: { holdMcp?: boolean; startupTimeoutMs?: number } = {},
+): RunRecord {
+  fakeRun = {
+    frames,
+    holdOpen,
+    wake: null,
+    ...(getSettings ? { getSettings } : {}),
+    ...(options.holdMcp ? { holdMcp: true } : {}),
+  };
   const emitted: Array<Record<string, any>> = [];
   let settle!: (msg: Record<string, any>) => void;
   const turnEnd = new Promise<Record<string, any>>((resolve) => {
@@ -121,6 +139,7 @@ function run(frames: Frame[], holdOpen = false): RunRecord {
     turnUuid: 'turn-1',
     permissionMode: 'default',
     images: [],
+    ...(options.startupTimeoutMs !== undefined ? { startupTimeoutMs: options.startupTimeoutMs } : {}),
     emit: (msg: ServerMsg) => {
       emitted.push(msg as unknown as Record<string, any>);
       if (msg.type === 'turn_end') settle(msg as unknown as Record<string, any>);
@@ -338,6 +357,117 @@ function successResult(extra: Frame = {}): Frame {
     ...extra,
   };
 }
+
+test('a result reconciles the applied effort before turn_end', async () => {
+  const { emitted, turnEnd } = run([successResult({ num_turns: 1 })], false, async () => ({
+    applied: { effort: 'high' },
+  }));
+  const end = await turnEnd;
+
+  const endIndex = emitted.findIndex((msg) => msg.type === 'turn_end');
+  const effortIndex = emitted.findIndex((msg) => msg.type === 'effort_update');
+  assert.ok(effortIndex >= 0 && effortIndex < endIndex, 'effort_update is published before turn_end');
+  assert.equal(emitted[effortIndex]?.effort, 'high');
+  assert.ok(end);
+});
+
+test('a slow effort read does not hold turn_end and its late answer is ignored', async () => {
+  let resolveSettings!: (value: unknown) => void;
+  const pending = new Promise<unknown>((resolve) => {
+    resolveSettings = resolve;
+  });
+  const started = Date.now();
+  const { emitted, turnEnd } = run([successResult({ num_turns: 1, duration_ms: 1_200 })], false, () => pending);
+  const end = await turnEnd;
+  const elapsed = Date.now() - started;
+
+  assert.ok(elapsed < 2_000, `turn_end waited only for the effort read budget (${elapsed}ms)`);
+  assert.equal(end.durationMs, 1_200);
+  resolveSettings({ applied: { effort: 'high' } });
+  await flush();
+  await flush();
+  assert.ok(
+    !emitted.some((msg) => msg.type === 'effort_update'),
+    'a late effort answer must not reach a run that already ended',
+  );
+});
+
+test('a late effort read after a paused run settles does not publish', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  let resolveSettings!: (value: unknown) => void;
+  const pending = new Promise<unknown>((resolve) => {
+    resolveSettings = resolve;
+  });
+  const { emitted, turnEnd } = run(
+    [
+      backgroundTask,
+      successResult({ num_turns: 1 }),
+      { type: 'system', subtype: 'background_tasks_changed', tasks: [] },
+    ],
+    true,
+    () => pending,
+  );
+  await flush();
+  t.mock.timers.tick(3_000 + 1);
+  const end = await turnEnd;
+
+  assert.ok(end, 'the short settle timer closes the paused run');
+  resolveSettings({ applied: { effort: 'high' } });
+  await flush();
+  await flush();
+  assert.ok(
+    !emitted.some((msg) => msg.type === 'effort_update'),
+    'a late effort answer must not reach a paused run that already settled',
+  );
+});
+
+test('a late effort read after a startup timeout does not publish', async () => {
+  let resolveSettings!: (value: unknown) => void;
+  const pending = new Promise<unknown>((resolve) => {
+    resolveSettings = resolve;
+  });
+  const { emitted, turnEnd, handle } = run([], true, () => pending, {
+    holdMcp: true,
+    startupTimeoutMs: 20,
+  });
+  const setEffort = handle.setEffort;
+  assert.ok(setEffort);
+  const effort = setEffort('high');
+  const end = await turnEnd;
+
+  assert.equal(end.errorCode, 'runtime_start_timeout');
+  resolveSettings({ applied: { effort: 'high' } });
+  await effort;
+  await flush();
+  await flush();
+  assert.ok(
+    !emitted.some((msg) => msg.type === 'effort_update'),
+    'a late effort answer must not reach a run that already timed out',
+  );
+});
+
+test('a late effort read after an abort before the first prompt does not publish', async () => {
+  let resolveSettings!: (value: unknown) => void;
+  const pending = new Promise<unknown>((resolve) => {
+    resolveSettings = resolve;
+  });
+  const { emitted, turnEnd, handle } = run([], true, () => pending, { holdMcp: true });
+  const setEffort = handle.setEffort;
+  assert.ok(setEffort);
+  const effort = setEffort('high');
+  handle.abort();
+  const end = await turnEnd;
+
+  assert.equal(end.aborted, true);
+  resolveSettings({ applied: { effort: 'high' } });
+  await effort;
+  await flush();
+  await flush();
+  assert.ok(
+    !emitted.some((msg) => msg.type === 'effort_update'),
+    'a late effort answer must not reach a run that was aborted before its first prompt',
+  );
+});
 
 test('a local command turn is complete without a model round-trip', async () => {
   // `/compact`, `/cost`, `/goal clear` are executed by the CLI itself. Zero
