@@ -88,6 +88,7 @@ import {
   type SessionOpenMode,
   type SessionOpenState,
 } from './sessionOpen';
+import { OLDER_RETRY_COOLDOWN_MS, olderRetryAllowed } from './olderPrefetch';
 
 /**
  * One page, turn-aligned by the server. A page is sized so the client rarely
@@ -294,7 +295,7 @@ interface SessionsData {
    * Fetch the page in front of `detail.before` and hold it for
    * `consumeOlder`; no-op at the start or while another page is pending.
    */
-  loadOlder: (source?: OlderPageSource) => Promise<OlderLoadResult>;
+  loadOlder: (source?: OlderPageSource, explicit?: boolean) => Promise<OlderLoadResult>;
   /**
    * Prepend the page fetched by `loadOlder` to the window as it stands now.
    * Returns whether rows were actually added; false when the cursor is gone or
@@ -1737,7 +1738,7 @@ export function useSessionsData(
   }, [apply, followTail, liveRowIds, materializeCurrent]);
 
   const loadOlder = useCallback(
-    async (source: OlderPageSource = 'reader'): Promise<OlderLoadResult> => {
+    async (source: OlderPageSource = 'reader', explicit = false): Promise<OlderLoadResult> => {
       const target = activeRef.current;
       const base = detailRef.current;
       if (!target || !base || base.summary.id !== target) {
@@ -1750,9 +1751,13 @@ export function useSessionsData(
         return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
       }
       if (!base.hasMoreBefore) return { ok: true, added: 0, empty: true, hasMoreBefore: false };
-      if (Date.now() < olderRetryAt.current) {
+      // The failure entry is an explicit retry and must not be swallowed by
+      // the cooldown that keeps automatic triggers from hammering a failing
+      // endpoint.
+      if (!olderRetryAllowed(olderRetryAt.current, Date.now(), explicit)) {
         return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
       }
+      if (explicit) olderRetryAt.current = 0;
       // An empty tail chunk has no row to use as a cursor. Reloading the page
       // gives the window one; joining a reload already on the wire keeps a
       // slow link from restarting the only request that can make progress.
@@ -1827,7 +1832,7 @@ export function useSessionsData(
       } catch {
         // Keep the page on screen; the reader can scroll again to retry, but
         // not on the next scroll event of the same gesture.
-        if (!controller.signal.aborted) olderRetryAt.current = Date.now() + 2000;
+        if (!controller.signal.aborted) olderRetryAt.current = Date.now() + OLDER_RETRY_COOLDOWN_MS;
         return { ok: false, added: 0, empty: false, hasMoreBefore: hasMore };
       } finally {
         // A reload that started meanwhile owns the flags now; clearing them
@@ -2300,8 +2305,9 @@ export function useSessionsData(
         setLoadingDetail(true);
       }
       let cancelled = false;
+      let cacheRead: Promise<void> | null = null;
       if (!existing) {
-        void readCachedTailSegment(id)
+        cacheRead = readCachedTailSegment(id)
           .then((cached) => {
             if (cancelled || activeRef.current !== id) return;
             if (!cached) {
@@ -2318,6 +2324,13 @@ export function useSessionsData(
           .catch(() => {
             if (!cancelled && activeRef.current === id) dispatchOpen({ type: 'cache-miss', sessionId: id });
           });
+        // A hello- or broadcast-triggered refresh must wait for this cache
+        // read: reloading while it is pending would flip the open state to
+        // `waiting` and paint the centre loading hint over a hit about to land.
+        paintRef.current = cacheRead;
+        void cacheRead.then(() => {
+          if (paintRef.current === cacheRead) paintRef.current = null;
+        });
       }
       const timer = window.setTimeout(() => {
         if (cancelled || activeRef.current !== id) return;
@@ -2327,6 +2340,7 @@ export function useSessionsData(
       tailWaitRef.current = { id, timer };
       return () => {
         cancelled = true;
+        if (cacheRead && paintRef.current === cacheRead) paintRef.current = null;
         clearTailWait(id);
         const stored = transcript.getMeta();
         if (stored && stored.summary.id === id) {
@@ -2395,6 +2409,7 @@ export function useSessionsData(
     })();
     return () => {
       cancelled = true;
+      if (paintRef.current === paint) paintRef.current = null;
       // A delta updates the store without materializing or remembering the
       // full detail; stash the leaving session once so switching back is
       // instant and shows the latest rows.

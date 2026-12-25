@@ -11,6 +11,10 @@ export const OLDER_PREFETCH_MAX_PAGES = 6;
 export const OLDER_PREFETCH_MAX_ROWS = 1200;
 /** A transcript with at most this much room past the viewport counts as short. */
 export const OLDER_SHORT_PAGE_SLACK_PX = 240;
+/** Automatic near-edge prefetch needs at least this much room past the viewport. */
+export const OLDER_AUTO_FLOOR_PX = 240;
+/** A failed older page stays on cooldown for automatic retries. */
+export const OLDER_RETRY_COOLDOWN_MS = 2000;
 
 export type OlderPrefetchStopReason = 'complete' | 'budget' | 'failure' | null;
 
@@ -112,16 +116,27 @@ export interface OlderPrefetchGateInput {
   stick: boolean;
   short: boolean;
   nearEdge: boolean;
+  /** Room past the viewport (`scrollHeight - clientHeight`). */
+  floor: number;
+  /** A real upward reader gesture: bypasses the automatic floor threshold. */
+  gesture: boolean;
 }
 
-/** Whether the automatic evaluator should start the next page now. */
+/** Whether an older-page request may start now. */
 export function shouldPrefetchOlder(input: OlderPrefetchGateInput): boolean {
   const { state } = input;
   if (!input.sessionId || state.sessionId !== input.sessionId) return false;
   if (!input.contentReady || !input.hasMoreBefore || input.rows <= 0) return false;
   if (state.requesting || state.stopReason !== null) return false;
   if (state.pages >= OLDER_PREFETCH_MAX_PAGES || state.rowsAdded >= OLDER_PREFETCH_MAX_ROWS) return false;
-  return (input.stick && input.short) || (!input.stick && input.nearEdge);
+  if (input.stick) return input.short;
+  if (!input.nearEdge) return false;
+  return input.gesture || input.floor > OLDER_AUTO_FLOOR_PX;
+}
+
+/** Explicit manual retries bypass the cooldown; automatic triggers stay bound. */
+export function olderRetryAllowed(retryAt: number, now: number, explicit: boolean): boolean {
+  return explicit || now >= retryAt;
 }
 
 /** Key stored on the episode so a reader can see which window it belongs to. */

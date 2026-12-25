@@ -3,8 +3,11 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import {
   INITIAL_OLDER_PREFETCH,
+  OLDER_AUTO_FLOOR_PX,
   OLDER_PREFETCH_MAX_PAGES,
   OLDER_PREFETCH_MAX_ROWS,
+  OLDER_RETRY_COOLDOWN_MS,
+  olderRetryAllowed,
   reduceOlderPrefetch,
   shouldPrefetchOlder,
   type OlderPrefetchEvent,
@@ -50,6 +53,8 @@ function gate(state: OlderPrefetchState, patch: Partial<OlderPrefetchGateInput> 
     stick: false,
     short: false,
     nearEdge: true,
+    floor: OLDER_AUTO_FLOOR_PX + 100,
+    gesture: false,
     ...patch,
   });
 }
@@ -182,12 +187,56 @@ test('T22: session switches, resets and stale results discard the old episode', 
   assert.equal(synced.pages, 0);
 });
 
+test('T22: an upward gesture reaches near-edge history even in a short room window', () => {
+  const state = sync('s1');
+  // Automatic prefetch keeps its floor threshold so short windows are filled
+  // by the pinned-short path, not by every scroll near the edge.
+  assert.equal(gate(state, { nearEdge: true, floor: OLDER_AUTO_FLOOR_PX }), false);
+  assert.equal(gate(state, { nearEdge: true, floor: OLDER_AUTO_FLOOR_PX + 1 }), true);
+  assert.equal(gate(state, { nearEdge: false, floor: 10 }), false);
+  // A reader gesture bypasses the automatic floor but still needs near-edge;
+  // a reader still following the tail is owned by the short-page fill.
+  assert.equal(gate(state, { nearEdge: true, floor: 200, gesture: true }), true);
+  assert.equal(gate(state, { nearEdge: false, floor: 10, gesture: true }), false);
+  assert.equal(gate(state, { stick: true, short: false, nearEdge: true, floor: 900, gesture: true }), false);
+  assert.equal(gate(state, { stick: true, short: true, nearEdge: false, floor: 10, gesture: true }), true);
+  // A gesture reopens a budget stop, never a failure.
+  let budget = sync('s1');
+  for (let page = 1; page <= OLDER_PREFETCH_MAX_PAGES; page += 1) {
+    budget = reduceOlderPrefetch(budget, request('s1'));
+    budget = reduceOlderPrefetch(budget, result('s1', { added: 1 }));
+  }
+  assert.equal(budget.stopReason, 'budget');
+  assert.equal(gate(budget, { floor: 200, gesture: true }), false);
+  budget = reduceOlderPrefetch(budget, { type: 'gesture', sessionId: 's1' });
+  assert.equal(gate(budget, { floor: 200, gesture: true }), true);
+
+  let failure = sync('s1');
+  failure = reduceOlderPrefetch(failure, request('s1'));
+  failure = reduceOlderPrefetch(failure, result('s1', { ok: false }));
+  failure = reduceOlderPrefetch(failure, { type: 'gesture', sessionId: 's1' });
+  assert.equal(failure.stopReason, 'failure');
+  assert.equal(gate(failure, { floor: 200, gesture: true }), false);
+  failure = reduceOlderPrefetch(failure, { type: 'manual', sessionId: 's1' });
+  assert.equal(gate(failure, { floor: 200, gesture: true }), true);
+});
+
+test('T23: manual retry bypasses the failure cooldown, automatic retry stays bound', () => {
+  const failedAt = 1_000;
+  const retryAt = failedAt + OLDER_RETRY_COOLDOWN_MS;
+  assert.equal(olderRetryAllowed(retryAt, failedAt + 1, false), false);
+  assert.equal(olderRetryAllowed(retryAt, retryAt - 1, false), false);
+  assert.equal(olderRetryAllowed(retryAt, retryAt, false), true);
+  assert.equal(olderRetryAllowed(retryAt, failedAt + 1, true), true);
+});
+
 test('T23: manual entry copy, accessibility and non-layout overlay are wired', () => {
   const app = readFileSync(new URL('../../web/src/App.tsx', import.meta.url), 'utf8');
   const css = readFileSync(new URL('../../web/src/styles/workspace.css', import.meta.url), 'utf8');
   assert.match(app, /className="older-entry"/);
   assert.match(app, /aria-label=\{[^}]*加载失败，重试[^}]*加载更早消息/);
   assert.match(app, /onClick=\{retryOlder\}/);
+  assert.match(app, /beginOlderFetch\(id, 'reader', true\)/);
   assert.match(app, /type="button"/);
   assert.doesNotMatch(app, /older-loading/);
   assert.doesNotMatch(app, /正在加载更早的消息/);

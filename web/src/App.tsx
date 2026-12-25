@@ -4099,11 +4099,11 @@ export default function App() {
     );
   }, [mergedRows, backends, capabilitiesBackend]);
 
-  const evaluateOlderRef = useRef<() => void>(() => {});
+  const evaluateOlderRef = useRef<(gesture?: boolean) => void>(() => {});
 
   /** Start one page request if the episode and transcript allow it. */
   const beginOlderFetch = useCallback(
-    (sessionId: string, source: OlderPageSource): boolean => {
+    (sessionId: string, source: OlderPageSource, explicit = false): boolean => {
       const view = sessionDetailRef.current;
       if (!view || view.summary.id !== sessionId || !view.hasMoreBefore) return false;
       const before = olderPrefetchRef.current;
@@ -4122,7 +4122,9 @@ export default function App() {
           hasMoreBefore: result.hasMoreBefore,
         });
       };
-      void loadOlder(source).then(settle, () => settle({ ok: false, added: 0, empty: false, hasMoreBefore: true }));
+      void loadOlder(source, explicit).then(settle, () =>
+        settle({ ok: false, added: 0, empty: false, hasMoreBefore: true }),
+      );
       return true;
     },
     [dispatchOlderPrefetch, loadOlder, olderOrderKeyNow],
@@ -4135,47 +4137,51 @@ export default function App() {
    * top. An episode only starts on confirmed content, and programmatic scrolls
    * never clear a stopped episode.
    */
-  const evaluateOlder = useCallback(() => {
-    const id = activeSessionId;
-    if (!id || !transcriptVisible) return;
-    const element = scrollRef.current;
-    const view = sessionDetailRef.current;
-    if (!element || !view || view.summary.id !== id) return;
-    if (loading || loadingDetail || loadingOlder || pendingOlder) return;
-    if (restoreRef.current || pendingBottomRef.current) return;
-    if (openState.sessionId !== id || openState.phase !== 'paintable' || openState.unconfirmed === true) return;
-    const stick = stickRef.current;
-    const short = element.scrollHeight <= element.clientHeight + OLDER_SHORT_PAGE_SLACK_PX;
-    const metrics = viewportMetrics(element);
-    const nearEdge = metrics.floor > 240 && nearOlderEdge(metrics);
-    if (
-      !shouldPrefetchOlder({
-        state: olderPrefetchRef.current,
-        sessionId: id,
-        contentReady: true,
-        hasMoreBefore: view.hasMoreBefore === true,
-        rows: rows.length,
-        stick,
-        short,
-        nearEdge,
-      })
-    ) {
-      return;
-    }
-    beginOlderFetch(id, stick && short ? 'auto' : 'reader');
-  }, [
-    activeSessionId,
-    beginOlderFetch,
-    loading,
-    loadingDetail,
-    loadingOlder,
-    openState.phase,
-    openState.sessionId,
-    openState.unconfirmed,
-    pendingOlder,
-    rows.length,
-    transcriptVisible,
-  ]);
+  const evaluateOlder = useCallback(
+    (gesture = false) => {
+      const id = activeSessionId;
+      if (!id || !transcriptVisible) return;
+      const element = scrollRef.current;
+      const view = sessionDetailRef.current;
+      if (!element || !view || view.summary.id !== id) return;
+      if (loading || loadingDetail || loadingOlder || pendingOlder) return;
+      if (restoreRef.current || pendingBottomRef.current) return;
+      if (openState.sessionId !== id || openState.phase !== 'paintable' || openState.unconfirmed === true) return;
+      const stick = stickRef.current;
+      const short = element.scrollHeight <= element.clientHeight + OLDER_SHORT_PAGE_SLACK_PX;
+      const metrics = viewportMetrics(element);
+      if (
+        !shouldPrefetchOlder({
+          state: olderPrefetchRef.current,
+          sessionId: id,
+          contentReady: true,
+          hasMoreBefore: view.hasMoreBefore === true,
+          rows: rows.length,
+          stick,
+          short,
+          nearEdge: nearOlderEdge(metrics),
+          floor: metrics.floor,
+          gesture,
+        })
+      ) {
+        return;
+      }
+      beginOlderFetch(id, stick && short ? 'auto' : 'reader');
+    },
+    [
+      activeSessionId,
+      beginOlderFetch,
+      loading,
+      loadingDetail,
+      loadingOlder,
+      openState.phase,
+      openState.sessionId,
+      openState.unconfirmed,
+      pendingOlder,
+      rows.length,
+      transcriptVisible,
+    ],
+  );
   evaluateOlderRef.current = evaluateOlder;
 
   /** An upward reader gesture may reopen a budget stop, never a failure. */
@@ -4188,7 +4194,7 @@ export default function App() {
   );
   const triggerOlderGesture = useCallback(() => {
     noteOlderGesture();
-    evaluateOlderRef.current();
+    evaluateOlderRef.current(true);
   }, [noteOlderGesture]);
 
   /** Manual entry: explicitly reopen the stopped episode once and fetch. */
@@ -4196,7 +4202,7 @@ export default function App() {
     const id = activeSessionRef.current;
     if (!id) return;
     dispatchOlderPrefetch({ type: 'manual', sessionId: id });
-    beginOlderFetch(id, 'reader');
+    beginOlderFetch(id, 'reader', true);
   }, [beginOlderFetch, dispatchOlderPrefetch]);
 
   // A new window (reload, branch switch) and a session switch dispose of the
@@ -4208,9 +4214,9 @@ export default function App() {
     dispatchOlderPrefetch({
       type: 'sync',
       sessionId: activeSessionId,
-      orderKey: olderPrefetchOrderKey(activeSessionId, detail?.before ?? null, rows.length),
+      orderKey: olderOrderKeyNow(),
     });
-  }, [activeSessionId, detail?.before, dispatchOlderPrefetch, rows.length]);
+  }, [activeSessionId, detail?.before, dispatchOlderPrefetch, olderOrderKeyNow, rows.length]);
   // Content and layout commits are the automatic trigger; `pendingOlder`
   // keeps a fetched page from starting the next one before it is consumed.
   useEffect(() => {
@@ -10282,7 +10288,8 @@ export default function App() {
               // A scrollbar drag is the only upward gesture without a wheel/touch
               // event of its own. Releasing the pointer resumes the pin above.
               const drag = scrollbarDragRef.current;
-              if (drag && metrics.top < drag.startTop) noteOlderGesture(id);
+              const upwardDrag = Boolean(drag && metrics.top < drag.startTop);
+              if (upwardDrag) noteOlderGesture(id);
               if (
                 drag &&
                 shouldDetachOnScrollbarDrag({
@@ -10317,8 +10324,10 @@ export default function App() {
               // drag, programmatic scroll) both detaches and asks for history
               // instead of dropping the request with the stale follow flag.
               // The scheduler never resets an episode here, so a failure is
-              // not retried by programmatic scrolls.
-              evaluateOlder();
+              // not retried by programmatic scrolls. An upward scrollbar drag
+              // is a reader gesture and gets the same near-edge treatment as a
+              // wheel; programmatic scrolls stay on the automatic floor rule.
+              evaluateOlder(upwardDrag);
             }}
           >
             {loading ? null : openState.phase === 'reading-cache' ? (
