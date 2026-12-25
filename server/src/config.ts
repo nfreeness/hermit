@@ -12,6 +12,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
+import { mkdir as mkdirAsync, rename as renameAsync, unlink as unlinkAsync, writeFile as writeFileAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';
@@ -311,6 +312,23 @@ export function writeJsonAtomic(file: string, value: unknown): void {
   } catch (error) {
     try {
       unlinkSync(temp);
+    } catch {
+      /* ignore */
+    }
+    throw error;
+  }
+}
+
+/** Async counterpart of `writeJsonAtomic` for request/background write paths. */
+export async function writeJsonAtomicAsync(file: string, value: unknown): Promise<void> {
+  await mkdirAsync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temp = `${file}.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await writeFileAsync(temp, JSON.stringify(value, null, 2) + '\n', { mode: 0o600 });
+    await renameAsync(temp, file);
+  } catch (error) {
+    try {
+      await unlinkAsync(temp);
     } catch {
       /* ignore */
     }

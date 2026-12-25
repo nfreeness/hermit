@@ -18,6 +18,7 @@ export async function parseIndexForBackend(
   sessionId: string,
   collectText: boolean,
   wantTail = false,
+  turnDurationsDigest?: string,
 ): Promise<IndexPoolOutcome | null> {
   if (profile.transcript !== 'rollout' && profile.transcript !== 'native-jsonl') {
     // `hermit-log` / `replay` have no index parser yet; an undeclared format is
@@ -27,7 +28,7 @@ export async function parseIndexForBackend(
   // Capture the file metadata before parsing so the result and the version
   // inputs describe the same file snapshot. The worker does the stat/readdir
   // that the request path must not do.
-  const meta = captureFileMeta(file, sessionId);
+  const meta = captureFileMeta(file, sessionId, { turnDurationsDigest });
   if (!meta) return { missing: true };
   let outcome: IndexParseOutcome | null;
   if (profile.transcript === 'rollout') {
@@ -58,6 +59,7 @@ export async function parseBoundedTailForBackend(
   profile: ReadModelProfile,
   file: string,
   sessionId: string,
+  turnDurationsDigest?: string,
 ): Promise<BoundedTailResult> {
   let result: BoundedTailResult;
   if (profile.transcript === 'rollout') {
@@ -70,7 +72,7 @@ export async function parseBoundedTailForBackend(
     return { ok: false, reason: 'unreadable', detail: 'unsupported-transcript' };
   }
   if (!result.ok) return result;
-  const meta = captureFileMeta(file, sessionId);
+  const meta = captureFileMeta(file, sessionId, { turnDurationsDigest });
   if (!meta) return { ok: false, reason: 'missing', fileIdentity: result.fileIdentity };
   if (meta.fileIdentity !== result.fileIdentity) {
     return { ok: false, reason: 'changed', fileIdentity: result.fileIdentity };

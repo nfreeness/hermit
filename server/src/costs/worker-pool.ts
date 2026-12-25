@@ -31,6 +31,8 @@ import { Worker } from 'node:worker_threads';
 import type { ReadModelProfile } from '@hermit/protocol';
 import type { IndexPoolOutcome } from '../claude/parser.js';
 import { createLogger } from '../logging/index.js';
+import { readTurnDurations } from '../state/turn-durations.js';
+import { turnDurationsDigest } from '../transcript/turn-duration-overlay.js';
 import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
 import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
 
@@ -273,6 +275,18 @@ function emptyPerformance(): PoolJobPerformance {
 
 function workerModule(): URL {
   return new URL('./parse-worker.mjs', import.meta.url);
+}
+
+/**
+ * The turn-duration snapshot lives in main-process memory; workers get the
+ * digest with each job instead of reading the file themselves.
+ */
+function turnDurationsDigestFor(sessionId: string): string {
+  try {
+    return turnDurationsDigest(readTurnDurations(sessionId));
+  } catch {
+    return '';
+  }
 }
 
 /** Stable session -> worker slot mapping (FNV-1a), so same-session jobs agree. */
@@ -531,6 +545,7 @@ class WorkerLane {
         sessionId: job.sessionId,
         profile: job.profile,
         metaOnly: job.metaOnly === true,
+        turnDurationsDigest: turnDurationsDigestFor(job.sessionId),
       });
       return;
     }
@@ -544,6 +559,7 @@ class WorkerLane {
       boundedTail: job.boundedTail === true,
       // 解析器由运行时声明决定；漏传会让非 jsonl 文件按 Claude 解析。
       profile: job.profile,
+      turnDurationsDigest: turnDurationsDigestFor(job.sessionId),
     });
   }
 

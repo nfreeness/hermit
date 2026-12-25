@@ -35,17 +35,25 @@ parentPort.on('message', async (message) => {
       // parsed objects are released when this handler returns.
       if (message.kind === 'tail' && message.metaOnly === true) {
         const { captureFileMeta } = await import('../transcript/file-meta.ts');
-        data = captureFileMeta(message.file, message.sessionId);
+        data = captureFileMeta(message.file, message.sessionId, {
+          turnDurationsDigest: message.turnDurationsDigest ?? '',
+        });
       } else {
         data =
           message.kind === 'tail' || message.boundedTail === true
-            ? await parseBoundedTailForBackend(message.profile, message.file, message.sessionId)
+            ? await parseBoundedTailForBackend(
+                message.profile,
+                message.file,
+                message.sessionId,
+                message.turnDurationsDigest ?? '',
+              )
             : await parseIndexForBackend(
                 message.profile,
                 message.file,
                 message.sessionId,
                 message.collectText === true,
                 message.wantTail === true,
+                message.turnDurationsDigest ?? '',
               );
       }
     } else if (message.kind === 'costQuery') {
@@ -74,7 +82,9 @@ parentPort.on('message', async (message) => {
     if (message.kind === 'index' || message.kind === 'tail') {
       try {
         const { captureFileMeta } = await import('../transcript/file-meta.ts');
-        meta = captureFileMeta(message.file, message.sessionId);
+        meta = captureFileMeta(message.file, message.sessionId, {
+          turnDurationsDigest: message.turnDurationsDigest ?? '',
+        });
       } catch {
         meta = null;
       }

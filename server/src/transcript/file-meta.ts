@@ -21,8 +21,16 @@ export interface FileMetaSnapshot {
  * Capture the snapshot. Returns null when the file is missing or stat fails;
  * callers inside workers treat that as a missing result, boot callers as an
  * absent identity.
+ *
+ * Workers receive the turn-duration digest from the main thread (the snapshot
+ * lives in the main process memory), so `options.turnDurationsDigest` takes
+ * precedence over the local snapshot there.
  */
-export function captureFileMeta(file: string, sessionId: string): FileMetaSnapshot | null {
+export function captureFileMeta(
+  file: string,
+  sessionId: string,
+  options: { turnDurationsDigest?: string } = {},
+): FileMetaSnapshot | null {
   let stat;
   try {
     stat = statSync(file);
@@ -34,7 +42,10 @@ export function captureFileMeta(file: string, sessionId: string): FileMetaSnapsh
   const subagentsDigest = subagentDirectoryVersion(file, sessionId);
   let durationsDigest: string | undefined;
   try {
-    const digest = turnDurationsDigest(readTurnDurations(sessionId));
+    const digest =
+      options.turnDurationsDigest !== undefined
+        ? options.turnDurationsDigest
+        : turnDurationsDigest(readTurnDurations(sessionId));
     if (digest) durationsDigest = digest;
   } catch {
     /* turn durations are optional metadata */

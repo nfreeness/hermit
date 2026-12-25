@@ -1,6 +1,6 @@
-import { readFileSync, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
-import { DATA_DIR, readJson, writeJsonAtomic } from '../config.js';
+import { DATA_DIR, writeJsonAtomicAsync } from '../config.js';
 
 /**
  * Final worked time per UI turn, kept outside the runtime transcript.
@@ -15,6 +15,13 @@ import { DATA_DIR, readJson, writeJsonAtomic } from '../config.js';
  * This is Hermit's own bookkeeping: it never touches `~/.claude`, and a failed
  * write (read-only directory, full disk) is silently dropped so a turn can
  * still end normally.
+ *
+ * Request paths read an in-memory snapshot and never touch the filesystem.
+ * The snapshot is loaded at boot (`loadTurnDurations`), updated synchronously
+ * by a record, and persisted asynchronously in call order. Each write reads
+ * the file fresh so records written by another process survive; if a write
+ * fails, the optimistic in-memory value is rolled back so a failed write
+ * leaves no ghost record.
  */
 interface StoredSession {
   /** Insertion order is recency: recording again moves a turn to the end. */
@@ -25,6 +32,15 @@ interface StoredSession {
 interface StoredFile {
   version: 1;
   sessions: Record<string, StoredSession>;
+}
+
+interface PendingWrite {
+  sessionId: string;
+  turnId: string;
+  workedMs: number;
+  at: number;
+  /** Whether the record changed the visible value (drives listener notice). */
+  changed: boolean;
 }
 
 const FILE = path.join(DATA_DIR, 'turn-durations.json');
@@ -48,7 +64,7 @@ function isSafeKey(key: string): boolean {
 
 /**
  * Parse and validate the raw file shape. The age filter is deliberately not
- * applied here: the read cache keeps only this parsed file, and the 180-day
+ * applied here: the snapshot keeps the parsed file as stored, and the 180-day
  * cutoff is evaluated against the caller's current clock on every read.
  */
 function parseStoredFile(raw: unknown): StoredFile {
@@ -72,86 +88,25 @@ function parseStoredFile(raw: unknown): StoredFile {
   return result;
 }
 
-/** Same version shape as the detail file fingerprint; absent/unreadable is its own value. */
-function fileSignature(file: string): string {
+function cloneStoredFile(file: StoredFile): StoredFile {
+  const copy = emptyFile();
+  for (const [sessionId, session] of Object.entries(file.sessions)) {
+    const turns = Object.create(null) as Record<string, number>;
+    for (const [turnId, workedMs] of Object.entries(session.turns)) turns[turnId] = workedMs;
+    copy.sessions[sessionId] = { turns, updatedAt: session.updatedAt };
+  }
+  return copy;
+}
+
+async function loadFromDisk(): Promise<StoredFile> {
   try {
-    const stat = statSync(file, { bigint: true });
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+    const raw: unknown = JSON.parse(await readFile(FILE, 'utf8'));
+    return parseStoredFile(raw);
   } catch {
-    return `missing:${file}`;
+    // Missing, unreadable or corrupt: report empty rather than keeping stale
+    // data; a later successful write or reload repairs the snapshot.
+    return emptyFile();
   }
-}
-
-/**
- * In-process cache of the parsed file keyed by its file version. Detail reads
- * hit this on every request instead of re-parsing the whole JSON each time.
- * The cached value is never mutated: callers get filtered copies, and writes
- * parse an independent copy from disk.
- */
-let readCache: { signature: string; parsed: StoredFile } | null = null;
-let readHookForTests: (() => void) | null = null;
-const readStats = { parses: 0, hits: 0 };
-
-/** Test hook: drop the read cache, stats and read hook without touching the file. */
-export function __resetTurnDurationsCacheForTests(): void {
-  readCache = null;
-  readHookForTests = null;
-  readStats.parses = 0;
-  readStats.hits = 0;
-}
-
-/** Test hook: observe cache hits and disk parses. */
-export function __turnDurationsReadStatsForTests(): { parses: number; hits: number } {
-  return { ...readStats };
-}
-
-/** Test hook: run between the first stat and the read to simulate a concurrent rewrite. */
-export function __setTurnDurationsReadHookForTests(hook: (() => void) | null): void {
-  readHookForTests = hook;
-}
-
-function loadForRead(): StoredFile {
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const before = fileSignature(FILE);
-    const cached = readCache;
-    if (cached && cached.signature === before) {
-      readStats.hits += 1;
-      return cached.parsed;
-    }
-    readHookForTests?.();
-    let raw: unknown;
-    try {
-      raw = JSON.parse(readFileSync(FILE, 'utf8'));
-    } catch {
-      // Missing, unreadable or corrupt: report empty and do not cache the
-      // failure. If the file later appears or is repaired, the next read
-      // stats and parses it.
-      readCache = null;
-      return emptyFile();
-    }
-    readStats.parses += 1;
-    const parsed = parseStoredFile(raw);
-    const after = fileSignature(FILE);
-    if (before === after) {
-      readCache = { signature: after, parsed };
-      return parsed;
-    }
-    // The file changed while being read: retry so old content is never paired
-    // with a newer signature. A second mismatch still returns this parse but
-    // leaves the cache untouched.
-    if (attempt === 1) return parsed;
-  }
-  return emptyFile();
-}
-
-/**
- * Independent parse straight from disk for the write path. It deliberately
- * never reads or copies the read cache: a cached parse may predate another
- * writer's atomic replacement, and using it as the base for a whole-file write
- * would erase records Hermit did not read yet.
- */
-function loadForWrite(): StoredFile {
-  return parseStoredFile(readJson<unknown>(FILE, null));
 }
 
 function trimSessions(file: StoredFile, now: number): void {
@@ -166,16 +121,135 @@ function trimSessions(file: StoredFile, now: number): void {
   }
 }
 
+/** Apply one record with the old read-modify-write rules (recency, caps, expiry). */
+function applyCommand(file: StoredFile, command: PendingWrite): void {
+  const { sessionId, turnId, workedMs, at: now } = command;
+  const stored = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
+  // The snapshot keeps the raw file so readers can apply the age cutoff
+  // against their own clock; the write path must apply it too, or writing one
+  // new turn would revive an expired session's old turns with a fresh updatedAt.
+  const existing = stored && now - stored.updatedAt <= MAX_AGE_MS ? stored : undefined;
+  const session = existing ?? { turns: Object.create(null) as Record<string, number>, updatedAt: now };
+  delete session.turns[turnId];
+  session.turns[turnId] = workedMs;
+  while (Object.keys(session.turns).length > MAX_TURNS_PER_SESSION) {
+    const oldest = Object.keys(session.turns)[0];
+    if (oldest === undefined) break;
+    delete session.turns[oldest];
+  }
+  session.updatedAt = now;
+  file.sessions[sessionId] = session;
+  trimSessions(file, now);
+}
+
+/** Value a turn would have before applying a new record at `now`. */
+function visibleTurnValue(file: StoredFile, sessionId: string, turnId: string, now: number): number | undefined {
+  const stored = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
+  if (!stored || now - stored.updatedAt > MAX_AGE_MS) return undefined;
+  return stored.turns[turnId];
+}
+
+/**
+ * `committed` mirrors the last state known to be on disk; `view` is
+ * `committed` plus every not-yet-persisted record, so synchronous reads see a
+ * record immediately. Pending records are re-applied to whatever base the
+ * writer last read, which also picks up records written by another process.
+ */
+let committed: StoredFile = emptyFile();
+let view: StoredFile = emptyFile();
+let pending: PendingWrite[] = [];
+let flushing: Promise<void> | null = null;
+let ioChain: Promise<unknown> = Promise.resolve();
+
+function serialize<T>(fn: () => Promise<T>): Promise<T> {
+  const result = ioChain.then(fn, fn);
+  ioChain = result.then(
+    () => undefined,
+    () => undefined,
+  );
+  return result;
+}
+
+function rebuildView(): void {
+  const next = cloneStoredFile(committed);
+  for (const command of pending) applyCommand(next, command);
+  view = next;
+}
+
+function notifyListener(sessionId: string): void {
+  try {
+    turnDurationListener?.(sessionId);
+  } catch {
+    /* listener failures must not break the duration write */
+  }
+}
+
+async function drain(): Promise<void> {
+  while (pending.length > 0) {
+    const batchSize = pending.length;
+    let batch: PendingWrite[] = [];
+    let failed = false;
+    await serialize(async () => {
+      batch = pending.slice(0, batchSize);
+      try {
+        const file = await loadFromDisk();
+        for (const command of batch) applyCommand(file, command);
+        await writeJsonAtomicAsync(FILE, file);
+        committed = file;
+      } catch {
+        failed = true;
+      }
+      pending.splice(0, batch.length);
+      rebuildView();
+    });
+    if (failed) {
+      const changedSessions = new Set<string>();
+      for (const command of batch) {
+        if (command.changed) changedSessions.add(command.sessionId);
+      }
+      for (const sessionId of changedSessions) notifyListener(sessionId);
+    }
+  }
+}
+
+function scheduleDrain(): void {
+  if (flushing) return;
+  flushing = drain()
+    .catch(() => undefined)
+    .finally(() => {
+      flushing = null;
+    });
+}
+
+/**
+ * Load (or reload) the snapshot from disk. Called once at boot so request
+ * reads have data before the first turn settles; tests call it after rewriting
+ * the file externally.
+ */
+export function loadTurnDurations(): Promise<void> {
+  return serialize(async () => {
+    committed = await loadFromDisk();
+    rebuildView();
+  });
+}
+
+/** Resolve once every record queued so far has settled (written or rolled back). */
+export async function flushTurnDurations(): Promise<void> {
+  if (pending.length > 0) scheduleDrain();
+  while (flushing) await flushing;
+}
+
 let turnDurationListener: ((sessionId: string) => void) | null = null;
 
-/** Notified after a changed duration lands so derived projections can refresh. */
+/** Notified when a recorded value changes (including rollback after a failed write). */
 export function setTurnDurationListener(listener: ((sessionId: string) => void) | null): void {
   turnDurationListener = listener;
 }
 
 /**
  * Remember the final worked time of one UI turn. Overwriting the same turn
- * keeps the write idempotent; the newest value wins.
+ * keeps the record idempotent; the newest value wins. The in-memory snapshot
+ * updates synchronously and the file write lands asynchronously in call order.
  */
 export function recordTurnDuration(
   sessionId: string | null | undefined,
@@ -184,50 +258,25 @@ export function recordTurnDuration(
 ): void {
   if (!sessionId || !turnId || !isSafeKey(sessionId) || !isSafeKey(turnId)) return;
   if (typeof workedMs !== 'number' || !Number.isFinite(workedMs) || workedMs < 0) return;
-  // Best effort throughout: a read or write failure (malformed state, full
-  // disk, permissions) must never escape into the run's turn-end handling.
   try {
     const now = Date.now();
-    const file = loadForWrite();
-    const stored = Object.hasOwn(file.sessions, sessionId) ? file.sessions[sessionId] : undefined;
-    // The parse keeps the raw file so readers can apply the age cutoff against
-    // their own clock; the write path must apply it too, or writing one new
-    // turn would revive an expired session's old turns with a fresh updatedAt.
-    const existing = stored && now - stored.updatedAt <= MAX_AGE_MS ? stored : undefined;
-    const previous = existing?.turns[turnId];
     const rounded = Math.round(workedMs);
-    const session = existing ?? { turns: Object.create(null) as Record<string, number>, updatedAt: now };
-    delete session.turns[turnId];
-    session.turns[turnId] = rounded;
-    while (Object.keys(session.turns).length > MAX_TURNS_PER_SESSION) {
-      const oldest = Object.keys(session.turns)[0];
-      if (oldest === undefined) break;
-      delete session.turns[oldest];
-    }
-    session.updatedAt = now;
-    file.sessions[sessionId] = session;
-    trimSessions(file, now);
-    writeJsonAtomic(FILE, file);
-    // The write landed; the old parse must not survive a same-tick stat match.
-    readCache = null;
-    if (previous !== rounded) {
-      try {
-        turnDurationListener?.(sessionId);
-      } catch {
-        /* listener failures must not break the duration write */
-      }
-    }
+    const previous = visibleTurnValue(view, sessionId, turnId, now);
+    const command: PendingWrite = { sessionId, turnId, workedMs: rounded, at: now, changed: previous !== rounded };
+    applyCommand(view, command);
+    pending.push(command);
+    if (command.changed) notifyListener(sessionId);
+    scheduleDrain();
   } catch {
-    // Best effort: the cache stays as it was so readers keep the last value
-    // that actually reached disk, and the next read falls back to the
-    // transcript's own duration.
+    // Best effort: a malformed state or listener failure must never escape
+    // into the run's turn-end handling.
   }
 }
 
 /** Recorded worked time by UI turn id; empty when none is stored. */
 export function readTurnDurations(sessionId: string | null | undefined): Record<string, number> {
   if (!sessionId || !isSafeKey(sessionId)) return {};
-  const sessions = loadForRead().sessions;
+  const sessions = view.sessions;
   if (!Object.hasOwn(sessions, sessionId)) return {};
   const session = sessions[sessionId];
   if (!session) return {};

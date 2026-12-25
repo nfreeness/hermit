@@ -78,7 +78,7 @@ import {
   setSessionEffort,
   setUnread,
 } from './state/app-state.js';
-import { setTurnDurationListener } from './state/turn-durations.js';
+import { flushTurnDurations, loadTurnDurations, setTurnDurationListener } from './state/turn-durations.js';
 import { setTaskInventoryChangeListener } from './state/task-inventory.js';
 import {
   initUnreadTail,
@@ -1237,7 +1237,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
 
 /** Let queued log/audit lines land before an explicit process exit. */
 async function flushDiagnostics(): Promise<void> {
-  await Promise.allSettled([withTimeout(flushLogs(), 500), withTimeout(flushAudit(), 500)]);
+  await Promise.allSettled([
+    withTimeout(flushLogs(), 500),
+    withTimeout(flushAudit(), 500),
+    withTimeout(flushTurnDurations(), 500),
+  ]);
 }
 
 /**
@@ -1465,6 +1469,7 @@ try {
   // with an in-memory-only order clock.
   initDetailClock();
   initDetailVersions();
+  await loadTurnDurations();
   await initializeConfigRecovery();
   watchedConfigSignature = configStateSignature();
 

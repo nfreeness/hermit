@@ -28,7 +28,7 @@ const { readGoalIncremental } = await import('../claude/parser.js');
 const { startTurnClock } = await import('./turn-clock.js');
 const { PromptStore } = await import('./system-prompts.js');
 const { getSessionState, recordSessionOrigin, setSessionModeState } = await import('../state/app-state.js');
-const { readTurnDurations } = await import('../state/turn-durations.js');
+const { readTurnDurations, flushTurnDurations, loadTurnDurations } = await import('../state/turn-durations.js');
 const { createTurnEndRefreshWindow, fileSignature, markTurnEndBaseline } = await import(
   '../claude/turn-end-refresh.js'
 );
@@ -1451,12 +1451,13 @@ test('a native-time runtime keeps its own duration and writes no Hermit record',
   assert.deepEqual(readTurnDurations(sessionId), {});
 });
 
-test('a failed duration write does not escape turn_end', () => {
+test('a failed duration write does not escape turn_end', async () => {
   const file = path.join(stateDir, 'turn-durations.json');
   const backup = fs.existsSync(file) ? fs.readFileSync(file) : null;
   fs.rmSync(file, { recursive: true, force: true });
   fs.mkdirSync(file);
   try {
+    await loadTurnDurations();
     const sessionId = 'record-readonly-session';
     const { manager, entry } = seededRun();
     entry.sessionId = sessionId;
@@ -1466,10 +1467,12 @@ test('a failed duration write does not escape turn_end', () => {
     const end = { type: 'turn_end', runId: 'run-1' };
     assert.doesNotThrow(() => track(entry, end));
     assert.ok((end as { durationMs?: number }).durationMs! >= 2_000);
+    await flushTurnDurations();
     assert.deepEqual(readTurnDurations(sessionId), {});
   } finally {
     fs.rmSync(file, { recursive: true, force: true });
     if (backup) fs.writeFileSync(file, backup);
+    await loadTurnDurations();
   }
 });
 
