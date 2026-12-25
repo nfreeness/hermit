@@ -84,7 +84,17 @@
 
 `CostSummary.sourceInfo` 与 `CostStatus.sources` 按来源报告 `files` / `indexedFiles` / `pendingFiles` / `unreadableFiles` / `retainedFiles` / `lastError`。解析内容超限的文件在索引器进程内按 `source+path+mtime/ctime/size/ino/schemaVersion` 跳过，直到文件签名变化才重试；期间不计入 `pendingFiles`/`indexedFiles`，计入 `unreadableFiles`，`lastError.code` 为 `costs_source_content_limit`。`availableSources` 仍是来源筛选的权威集合：只有已索引数据里出现过的来源才可选，`sourceInfo` 用来补标签和覆盖提示，不能反过来扩大筛选。有不可读或保留文件时，费用页在筛选区下方提示「来源 X 有 N 个文件未计入」，待解析数量仍只看 `coverage`。
 
-`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。摘要查询不可用且无旧快照时返回 503 `costs_summary_unavailable`（前端按错误码翻译，见 `web/src/i18n/server-errors.ts`），携带 `Retry-After: 2`。
+`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。摘要查询不可用且无旧快照时返回 503 `costs_summary_unavailable`（前端按错误码翻译，见 `web/src/i18n/server-errors.ts`），携带 `Retry-After: 2`。
+
+### Web 读取状态机
+
+桌面与手机共用 `web/src/components/costs/costsRead.ts`（不依赖 React 的状态机）与 `useCostsData`，把「用户切 query」和「后台有新数据」分开：
+
+- **query 切换**：key 含 `period`、自定义起止（仅 `custom` 且为合法日键时参与）、项目、时区、会话排序与方向、来源。切 query 立即换目标并 abort 旧请求；旧响应、错误与被抢占请求一律不改状态、不提示；无缓存立即显示骨架，不残留上一 query 的数字；骨架的 `availableSources` 含已注册来源与当前筛选，不误清来源记忆；`400 costs_source_invalid` 清空 `source` 后按新 key 重载且不显示错误。
+- **缓存**：同 query 的已结算结果放模块级 LRU（8 条），只写 `summaryPending=false && summaryError=false` 的结果；冷启动骨架、pending 快照与失败结果不写。条目带写入日，跨午夜即失效，命中后先显示再后台校验；服务端返回更早 `generatedAt` 的 pending 快照不覆盖已显示的较新数据。冷启动骨架（`summaryPending=true` 且无会话、项目、模型，各天桶均为零；服务端会为周期内每天预置零值桶，因此不能按 `days.length === 0` 判断）继续显示骨架并轮询，不显示成 `$0.00` 卡片。
+- **后台触发与合并**：`sessionsRevision`、页面重新 active、标签页恢复可见只触发后台校验：debounce 1.5s 合并 burst，同 query 两次 tick 最小间隔 5s；同 query 同时至多一个请求（single-flight），在途期间到达的触发只记 dirty/trailing，settle 后补一次，在途结果仍正常应用。隐藏或非 active 时只置 dirty 并清掉计时器，恢复后补一次。手动刷新/重试（`force`）立即发出并 abort 同 key 在途后台请求；被 abort/被取代请求的响应、错误与 finally 都不改状态。
+- **轮询与失败**：`summaryPending || indexing || pricingStale` 时每 1.5s 走同一单飞，不受 5s tick 节流约束；三者皆 false 即停。503 `costs_summary_unavailable`、网络错误或 `summaryError` 失败后有数据则保留数据并给出「费用摘要更新失败，显示的是上次结果」提示与重试，无数据则显示错误块与重试，同时停止自动轮询（状态栏回到上次更新时间，不再显示进行中文案），直到手动重试或下一次 revision；旧服务端缺 `summaryPending`/`summaryError` 按 `false` 处理。`Retry-After: 2` 解析进 `ApiError.retryAfterMs`，重试按钮在该时段禁用，不另造自动重试定时器。
+- **状态文案**：`coverageStatus` 统一桌面头部与手机筛选区下方，优先级为 `pricingStale` → `indexing && pendingFiles>0` → `summaryPending` → `indexing` → `!filesComplete`。
 
 ## 2. 事件与事实
 

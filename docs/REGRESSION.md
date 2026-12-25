@@ -16,7 +16,7 @@ open "http://127.0.0.1:5173/?token=$(cat ~/.hermit-ai-dev/token)"
 | Claude 会话主路径 | `pnpm test:e2e tests/e2e/fourth-version.spec.ts tests/e2e/smoke.spec.ts` | 打开任一 Claude 会话发一轮；运行结束后回答只出现一次，刷新后仍在，压缩边界只出现一次。 |
 | 权限卡 | `pnpm test:e2e tests/e2e/fourth-version.spec.ts`；`pnpm -C server test`（`agent/run-manager.test.ts`、`claude/session-mode.test.ts`） | 把会话切到「手动」，让模型执行一条需要确认的命令；确认权限卡出现，放行和拒绝都生效，切换会话后模式不串。 |
 | 提问卡 | `pnpm test:e2e tests/e2e/codex.spec.ts`；`pnpm test:unit`（`question-flow`、`question-reply`、`open-question`）；`pnpm -C server test`（`claude/question-answers.test.ts`、`codex/driver/runner.test.ts`） | 让 Claude 用 AskUserQuestion 提一个问题并回答；历史里问题与答案可见。Codex 外部会话的提问只显示问题，不出现「和助手讨论」。 |
-| 费用页 | `pnpm test:e2e tests/e2e/smoke.spec.ts`；`pnpm -C server test`（`costs/*.test.ts`） | 打开 `/costs` 切换时段；Claude 与 Codex 会话都计入，分叉只计一次，切换来源筛选不报错。 |
+| 费用页 | `pnpm test:e2e tests/e2e/costs-view.spec.ts tests/e2e/smoke.spec.ts`；`pnpm test:unit`（`costsRead`）；`pnpm -C server test`（`costs/*.test.ts`） | 打开 `/costs` 切换时段；Claude 与 Codex 会话都计入，分叉只计一次，切换来源筛选不报错；切时段先见骨架不串上一时段数字，刷新失败保留旧数据并给重试。 |
 | 扩展页 | `pnpm test:e2e tests/e2e/features.spec.ts`；`pnpm -C server test`（`claude/extensions.test.ts`、`codex/extensions.test.ts`） | 打开 `/extensions`；切换运行时后条目随之变化，只读运行时没有写操作入口。 |
 | 设置页 | `pnpm test:e2e tests/e2e/smoke.spec.ts tests/e2e/settings-robustness.spec.ts` | 打开 `/settings`，切一次外观与语言再切回；页面不报错，配置写回后刷新仍在。 |
 | 日志接口 | `pnpm -C server test`（`http/diagnostics-logs.test.ts`）；`curl -H "Authorization: Bearer $(cat ~/.hermit-ai-dev/token)" 'http://127.0.0.1:8788/api/diagnostics/logs?limit=5'` | 响应含 `entries` 与 `limit`，行上带 `runId` / `sessionId` / `backend`；不带令牌返回 401。 |
