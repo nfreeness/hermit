@@ -1304,8 +1304,8 @@ function revisionBaselineHash(raw: RawConfigFile, config: AppConfig, hash: strin
 /**
  * Monotonic in-process config commit counter. Read-model layout caches use it
  * as an in-memory invalidation signal without touching the config file; direct
- * file edits are also caught by the model's signature check or the watcher's
- * `noteExternalConfigChange()`.
+ * file edits are caught by the model's signature check or the watcher, which
+ * republishes the config snapshot and advances this counter.
  */
 let configCommitRevision = 0;
 
@@ -1314,11 +1314,6 @@ export function getConfigCommitRevision(): number {
 }
 
 export function noteConfigCommit(): void {
-  configCommitRevision += 1;
-}
-
-/** Record an external config file change detected by a watcher. */
-export function noteExternalConfigChange(): void {
   configCommitRevision += 1;
 }
 

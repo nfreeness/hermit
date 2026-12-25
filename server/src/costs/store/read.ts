@@ -35,7 +35,6 @@ export const COST_SUMMARY_LIMIT_MAX = 500;
 export const COST_QUERY_DAY_SPAN_MAX = 7_300;
 export const COST_QUERY_WINDOW_MAX_MS = WINDOW_QUERY_MS;
 
-export type { CostQueryStats } from '../query-stats.js';
 export { costQueryStats, __resetCostQueryStatsForTests } from '../query-stats.js';
 
 export interface StoreQuery {

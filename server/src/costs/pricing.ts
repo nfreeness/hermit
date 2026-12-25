@@ -15,7 +15,7 @@ export {
   refreshPricing,
   reloadPricingIfChanged,
   startPricingWatch,
-  stopPricingWatchForTests,
+  stopPricingWatch,
   pricingFilePath,
   getPricingFingerprint,
   __setRemotePricesForTests,

@@ -448,14 +448,6 @@ export async function readPulseForSession(id: string, recorded?: AgentBackend | 
   return readPulse ? readPulse(id) : null;
 }
 
-/** Whether at least one backend can be listed right now. */
-export function anyRootReadable(): boolean {
-  for (const harness of harnesses.values()) {
-    if (harness.rootReadable()) return true;
-  }
-  return false;
-}
-
 /**
  * Start one turn on the backend the run is bound to. The run manager is
  * constructed with this and never imports a backend runner itself.

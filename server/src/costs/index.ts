@@ -24,7 +24,7 @@ import { dayKey, SERVER_TIME_ZONE, resolveTimeZone } from '../time.js';
 import { makePeriod, periodBounds, summarizeAggregates } from './aggregate.js';
 import { ensureCostsDir, SCHEMA_VERSION } from './store/schema.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
-import { getPricingFingerprint, refreshPricing, startPricingWatch } from './pricing.js';
+import { getPricingFingerprint, refreshPricing, startPricingWatch, stopPricingWatch } from './pricing.js';
 import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
 import { SOURCES } from './sources/index.js';
 import { getLayoutVersion } from '../read-model/model.js';
@@ -785,6 +785,7 @@ export async function shutdownCosts(): Promise<void> {
   notifyTimer = null;
   if (warmTimer) clearTimeout(warmTimer);
   warmTimer = null;
+  stopPricingWatch();
   summaryCache.clear();
   latestSummaryKey.clear();
   failedQueries.clear();

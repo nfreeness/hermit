@@ -506,8 +506,8 @@ export function startPricingWatch(onChanged: () => void): void {
   }
 }
 
-/** Test hook: stop watching and clear the pending debounce. */
-export function stopPricingWatchForTests(): void {
+/** Stop watching and clear the pending debounce (server shutdown / tests). */
+export function stopPricingWatch(): void {
   if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
   pricingWatchTimer = null;
   pricingWatcher?.close();
