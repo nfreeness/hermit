@@ -30,6 +30,7 @@ import {
   listSessions,
   sessionFilePath,
   sessionsForProject,
+  sessionsForProjectAsync,
 } from '../read-model/model.js';
 import { getSnapshot } from '../read-model/model.js';
 import { backendOfSession } from '../agent/registry.js';
@@ -307,6 +308,7 @@ export const claudeTranscript: TranscriptSource = {
   listProjects: () => listProjects(loadConfig(), 'claude-code'),
   listProjectsAsync: () => listProjectsAsync(loadConfig(), 'claude-code'),
   sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'claude-code'),
+  sessionsForProjectAsync: (projectPath) => sessionsForProjectAsync(projectPath, 'claude-code'),
   projectIdFor,
   projectPathFromId,
   knownProjectPaths: () => knownProjectPathsForBackend('claude-code'),

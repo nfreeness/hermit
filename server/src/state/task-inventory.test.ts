@@ -16,6 +16,7 @@ const {
   flushTaskInventory,
   markStaleTasks,
   mergeTaskLists,
+  preloadTaskInventory,
   readTaskInventory,
   recordTaskInventory,
   setTaskInventoryChangeListener,
@@ -46,6 +47,22 @@ test('a written inventory comes back after the writer is gone', () => {
   assert.ok(Date.parse(stored.updatedAt));
   clearTaskInventory('session-a');
   assert.equal(readTaskInventory('session-a'), null);
+});
+
+test('startup preload fills the memory cache from disk; requests never read files', async () => {
+  const dir = path.join(stateDir, 'task-inventory');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'session-preloaded.json'), JSON.stringify({ tasks: [task('p1')], updatedAt: T0 }));
+  fs.writeFileSync(path.join(dir, 'session-corrupt.json'), '{not json');
+  // A fresh process sees nothing until startup preloads the persisted files.
+  assert.equal(readTaskInventory('session-preloaded'), null);
+  await preloadTaskInventory();
+  assert.deepEqual(
+    readTaskInventory('session-preloaded')?.tasks.map((item) => item.taskId),
+    ['p1'],
+  );
+  assert.equal(readTaskInventory('session-corrupt'), null);
+  clearTaskInventory('session-preloaded');
 });
 
 test('an id that could escape the inventory directory is refused', () => {

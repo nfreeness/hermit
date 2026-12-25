@@ -8,8 +8,14 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-turn-durations-')
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_DATA_DIR = stateDir;
 
-const { readTurnDurations, recordTurnDuration, loadTurnDurations, flushTurnDurations, setTurnDurationListener } =
-  await import('./turn-durations.js');
+const {
+  readTurnDurations,
+  recordTurnDuration,
+  loadTurnDurations,
+  refreshTurnDurations,
+  flushTurnDurations,
+  setTurnDurationListener,
+} = await import('./turn-durations.js');
 
 const file = path.join(stateDir, 'turn-durations.json');
 
@@ -343,6 +349,30 @@ test('the write path reads disk fresh so another writer’s record survives', as
   assert.deepEqual(stored.sessions.external?.turns, { 'ext-turn': 200 }, 'external record survives the write');
   assert.deepEqual(stored.sessions.added?.turns, { 'turn-1': 300 });
   assert.deepEqual(readTurnDurations('external'), { 'ext-turn': 200 }, 'the snapshot catches up with the write base');
+});
+
+test('refreshTurnDurations picks up an external rewrite without dropping optimistic records', async () => {
+  const now = Date.now();
+  fs.writeFileSync(
+    file,
+    JSON.stringify({ version: 1, sessions: { before: { turns: { 'turn-1': 100 }, updatedAt: now } } }),
+  );
+  await loadTurnDurations();
+  recordTurnDuration('pending', 'turn-1', 250);
+  fs.writeFileSync(
+    file,
+    JSON.stringify({
+      version: 1,
+      sessions: {
+        before: { turns: { 'turn-1': 100 }, updatedAt: now },
+        external: { turns: { 'turn-2': 200 }, updatedAt: now },
+      },
+    }),
+  );
+  await refreshTurnDurations();
+  assert.deepEqual(readTurnDurations('external'), { 'turn-2': 200 });
+  assert.deepEqual(readTurnDurations('pending'), { 'turn-1': 250 });
+  await flushTurnDurations();
 });
 
 test('a record made while a reload is queued is persisted and not lost', async () => {

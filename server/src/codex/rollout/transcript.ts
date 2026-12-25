@@ -10,6 +10,7 @@ import {
   listProjectsAsync,
   listSessions,
   sessionsForProject,
+  sessionsForProjectAsync,
 } from '../../read-model/model.js';
 import type { TranscriptSource } from '../../agent/transcript.js';
 import { readTranscriptPulse } from '../../agent/transcript-pulse.js';
@@ -62,6 +63,8 @@ const transcript: TranscriptSource = {
   transcriptFile: codexTranscriptFile,
   listProjects: () => listProjects(loadConfig(), 'codex'),
   listProjectsAsync: () => listProjectsAsync(loadConfig(), 'codex'),
+  sessionsForProjectAsync: (projectPath) =>
+    sessionsForProjectAsync(projectPath, 'codex').then((list) => list.map(withNativeName)),
   sessionsForProject: (projectPath) => sessionsForProject(projectPath, 'codex').map(withNativeName),
   projectIdFor,
   projectPathFromId,

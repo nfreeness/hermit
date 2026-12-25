@@ -72,6 +72,7 @@ import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-gu
 import {
   clearSessionOrigin,
   getSessionState,
+  initializeAppState,
   recordSessionOrigin,
   setSessionAppliedEffort,
   setSessionBackend,
@@ -79,7 +80,7 @@ import {
   setUnread,
 } from './state/app-state.js';
 import { flushTurnDurations, loadTurnDurations, setTurnDurationListener } from './state/turn-durations.js';
-import { setTaskInventoryChangeListener } from './state/task-inventory.js';
+import { preloadTaskInventory, setTaskInventoryChangeListener } from './state/task-inventory.js';
 import {
   initUnreadTail,
   noteTailWatchersIdle,
@@ -1494,6 +1495,8 @@ try {
   initDetailVersions();
   await loadTurnDurations();
   await initializeConfigRecovery();
+  await preloadTaskInventory();
+  initializeAppState();
   watchedConfigSignature = configStateSignature();
 
   // Seed the Host/Origin allow-list before the first request can arrive: a phone

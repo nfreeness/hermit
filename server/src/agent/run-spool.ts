@@ -553,7 +553,7 @@ export class RunSpoolManager {
   private recoverRuns(): void {
     // Any file the new worker does not know about belongs to a run that was
     // closed/failed while the previous worker was unavailable.
-    this.cleanupStaleSpoolFiles();
+    void this.cleanupStaleSpoolFiles();
     if (this.runs.size === 0) return;
     this.onLog?.('spool_worker_recovering', { runs: this.runs.size });
     for (const run of this.runs.values()) {
@@ -630,10 +630,10 @@ export class RunSpoolManager {
   }
 
   /** Remove spool files (and temp files) that no live run owns. */
-  private cleanupStaleSpoolFiles(): void {
+  private async cleanupStaleSpoolFiles(): Promise<void> {
     let entries: string[];
     try {
-      entries = fs.readdirSync(this.spoolDir);
+      entries = await fs.promises.readdir(this.spoolDir);
     } catch {
       return;
     }

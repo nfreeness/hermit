@@ -39,9 +39,11 @@ const {
   knownProjectPaths,
   listProjects,
   listSessions,
+  projectGroupPathsAsync,
   replaceSnapshot,
   sessionFilePath,
   sessionsForProject,
+  sessionsForProjectAsync,
 } = await import('./model.js');
 // The registry resolves a session's file through its backend, so the Claude
 // harness must be registered here exactly as the server registers it at boot.
@@ -269,6 +271,24 @@ test('sessionsForProject falls back to canonical matching', () => {
     sessionsForProject(projA).map((item) => item.id),
     ['s1'],
   );
+});
+
+test('the async project filter matches merged and symlinked grouping', async () => {
+  setConfig({
+    projects: [{ path: projA, name: 'A', addedAt: '2026-01-01T00:00:00.000Z' }],
+    projectVisibility: 'manual',
+    hiddenProjects: [],
+    projectMerges: [{ from: projWt, to: projA }],
+  });
+  install([summary('a1', projA), summary('w1', projWt), summary('b1', projB)]);
+  const syncIds = sessionsForProject(projA)
+    .map((item) => item.id)
+    .sort();
+  assert.deepEqual((await sessionsForProjectAsync(projA)).map((item) => item.id).sort(), syncIds);
+  assert.deepEqual(syncIds, ['a1', 'w1']);
+  assert.deepEqual((await sessionsForProjectAsync(projLink)).map((item) => item.id).sort(), ['a1', 'w1']);
+  const matching = await projectGroupPathsAsync(projA, [projWt, projLink, projB]);
+  assert.deepEqual([...matching].sort(), [projA, projWt, projLink].sort());
 });
 
 test('a merged source disappears as a project but its sessions join the target', () => {

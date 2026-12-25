@@ -2221,10 +2221,14 @@ export async function pruneSessionFromSidebar(sessionId: string): Promise<boolea
   });
 }
 
+/** Token the file-backed instance currently uses; requests read it from memory. */
+let cachedToken: string | null = null;
+
 /** Replace the token file with restrictive permissions. */
 export function writeTokenFile(token: string): void {
   ensureStateDir();
   writeFileSync(TOKEN_FILE, token + '\n', { mode: 0o600 });
+  cachedToken = token;
   try {
     chmodSync(TOKEN_FILE, 0o600);
   } catch {
@@ -2234,10 +2238,14 @@ export function writeTokenFile(token: string): void {
 
 export function getToken(): string {
   if (process.env.HERMIT_TOKEN) return process.env.HERMIT_TOKEN;
+  if (cachedToken) return cachedToken;
   ensureStateDir();
   if (existsSync(TOKEN_FILE)) {
     const existing = readFileSync(TOKEN_FILE, 'utf8').trim();
-    if (existing) return existing;
+    if (existing) {
+      cachedToken = existing;
+      return existing;
+    }
   }
   const token = randomBytes(24).toString('base64url');
   writeTokenFile(token);

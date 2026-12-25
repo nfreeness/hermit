@@ -82,6 +82,7 @@ const transcript = {
     return model.listProjectsAsync();
   },
   sessionsForProject: (projectPath: string) => model.sessionsForProject(projectPath),
+  sessionsForProjectAsync: (projectPath: string) => model.sessionsForProjectAsync(projectPath),
   projectIdFor,
   projectPathFromId,
   knownProjectPaths: () => model.knownProjectPaths(),

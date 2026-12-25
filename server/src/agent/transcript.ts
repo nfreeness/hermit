@@ -53,6 +53,8 @@ export interface TranscriptSource {
    */
   listProjectsAsync?(): Promise<ProjectInfo[]>;
   sessionsForProject(projectPath: string): SessionSummary[];
+  /** Async main-thread counterpart used by HTTP list filtering. */
+  sessionsForProjectAsync?(projectPath: string): Promise<SessionSummary[]>;
   /** Stable id for a project directory, as used in HTTP routes. */
   projectIdFor(projectPath: string): string;
   projectPathFromId(id: string): string | null;

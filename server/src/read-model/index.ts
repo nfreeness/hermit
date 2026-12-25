@@ -3232,18 +3232,13 @@ function tailVersionInputsForResult(
 
 /**
  * Version inputs for a tail projection from the stored file metadata
- * snapshot. No live stat/readdir happens here; `live` is only for boot paths
- * (which may run before a snapshot was captured).
+ * snapshot. No live stat/readdir happens here; boot paths that need live
+ * metadata capture it through the worker/pool before calling this.
  */
 function tailVersionInputsFor(
   session: ReadModelSession,
   parserVersion = parserVersionFor(session.backend),
-  options: { live?: boolean } = {},
 ): VersionInputs | null {
-  if (options.live) {
-    const meta = captureFileMeta(session.file, session.id);
-    return meta ? tailVersionInputsForResult(parserVersion, meta) : null;
-  }
   if (!session.fileIdentity) return null;
   return versionInputsFromMeta(parserVersion, {
     fileIdentity: session.fileIdentity,

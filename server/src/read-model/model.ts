@@ -11,9 +11,9 @@ import {
 } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
 import { findTranscriptFile } from '../agent/registry.js';
-import { canonicalPath, directoryExists } from '../claude/fsutil.js';
+import { canonicalPath, canonicalPathAsync, directoryExists } from '../claude/fsutil.js';
 import { projectIdFor } from '../claude/project-id.js';
-import { createProjectResolver } from '../claude/project-merge.js';
+import { createProjectResolver, createProjectResolverAsync } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { resolveVisibleProjects } from '../claude/project-visibility.js';
 
@@ -1175,6 +1175,32 @@ export function sessionsForProject(projectPath: string, backend?: AgentBackend):
     return groups.groupOfCanonical(canonicalValue);
   };
   return sessions.filter((session) => grouped(session.projectPath) === target);
+}
+
+/**
+ * Async project-group membership: returns the candidates that resolve to the
+ * same merged/worktree group as `projectPath`. Every canonicalization and
+ * worktree probe runs through async fs before the sync index lookup.
+ */
+export async function projectGroupPathsAsync(projectPath: string, candidates: Iterable<string>): Promise<Set<string>> {
+  const paths = [...new Set([projectPath, ...candidates])];
+  const canonical = new Map<string, string>();
+  await Promise.all(paths.map(async (value) => canonical.set(value, await canonicalPathAsync(value))));
+  const canonicals = [...new Set(canonical.values())];
+  await Promise.all(canonicals.map((value) => worktrees.rootOfCanonicalAsync(value)));
+  const groups = await createProjectResolverAsync(loadConfig().projectMerges, worktrees);
+  const target = groups.groupOfCanonical(canonical.get(projectPath)!);
+  return new Set(paths.filter((value) => groups.groupOfCanonical(canonical.get(value)!) === target));
+}
+
+/** Async `sessionsForProject` for the HTTP list filter. */
+export async function sessionsForProjectAsync(projectPath: string, backend?: AgentBackend): Promise<SessionSummary[]> {
+  const sessions = listSessions(backend);
+  const matching = await projectGroupPathsAsync(
+    projectPath,
+    sessions.map((session) => session.projectPath),
+  );
+  return sessions.filter((session) => matching.has(session.projectPath));
 }
 
 /**

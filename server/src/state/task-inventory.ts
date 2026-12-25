@@ -1,7 +1,8 @@
 import { rmSync } from 'node:fs';
+import { readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import type { BackgroundTaskInfo } from '@hermit/protocol';
-import { DATA_DIR, readJson, writeJsonAtomic } from '../config.js';
+import { DATA_DIR, writeJsonAtomic } from '../config.js';
 
 /**
  * The last task inventory each session reported, kept outside the transcript
@@ -25,6 +26,8 @@ const WRITE_THROTTLE_MS = 500;
 const lastWriteAt = new Map<string, number>();
 const lastWrittenKeys = new Map<string, string>();
 const pendingWrite = new Map<string, { tasks: BackgroundTaskInfo[]; timer: NodeJS.Timeout }>();
+/** Last known inventory per session; request paths read only this cache. */
+const cache = new Map<string, StoredTaskInventory>();
 let changeListener: ((sessionId: string) => void) | null = null;
 
 /** The structural/status shape of a task list; progress counters do not count. */
@@ -92,7 +95,9 @@ function writeNow(sessionId: string, tasks: BackgroundTaskInfo[], notify = true)
   // with every session it is running. The next frame tries again.
   try {
     const boundedTasks = bounded(tasks);
-    writeJsonAtomic(file, { tasks: boundedTasks, updatedAt: new Date().toISOString() });
+    const stored: StoredTaskInventory = { tasks: boundedTasks, updatedAt: new Date().toISOString() };
+    writeJsonAtomic(file, stored);
+    cache.set(sessionId, stored);
     lastWriteAt.set(sessionId, Date.now());
     const key = taskDisplayKey(boundedTasks);
     const previous = lastWrittenKeys.get(sessionId);
@@ -100,7 +105,8 @@ function writeNow(sessionId: string, tasks: BackgroundTaskInfo[], notify = true)
     if (notify && previous !== key) notifyChange(sessionId);
     return true;
   } catch {
-    /* best effort */
+    /* best effort: the cached inventory cannot outlive its write either */
+    cache.delete(sessionId);
     return false;
   }
 }
@@ -140,12 +146,40 @@ export function flushTaskInventory(): void {
   }
 }
 
+/**
+ * Load persisted inventories once at startup. The request paths read only the
+ * in-memory cache; a restarted server still knows what the previous writer
+ * reported before any new frame arrives.
+ */
+export async function preloadTaskInventory(): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(INVENTORY_DIR);
+  } catch {
+    return;
+  }
+  await Promise.all(
+    names.map(async (name) => {
+      if (!name.endsWith('.json')) return;
+      const sessionId = name.slice(0, -5);
+      const file = fileFor(sessionId);
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await readFile(file, 'utf8')) as unknown;
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+        const stored = parsed as Partial<StoredTaskInventory>;
+        if (!Array.isArray(stored.tasks) || typeof stored.updatedAt !== 'string') return;
+        cache.set(sessionId, { tasks: stored.tasks as BackgroundTaskInfo[], updatedAt: stored.updatedAt });
+      } catch {
+        /* unreadable or corrupt inventory is ignored; the next frame replaces it */
+      }
+    }),
+  );
+}
+
 export function readTaskInventory(sessionId: string): StoredTaskInventory | null {
-  const file = fileFor(sessionId);
-  if (!file) return null;
-  const stored = readJson<StoredTaskInventory | null>(file, null);
-  if (!stored || !Array.isArray(stored.tasks) || typeof stored.updatedAt !== 'string') return null;
-  return stored;
+  if (!fileFor(sessionId)) return null;
+  return cache.get(sessionId) ?? null;
 }
 
 /**
@@ -180,6 +214,7 @@ export function clearTaskInventory(sessionId: string): void {
   }
   lastWriteAt.delete(sessionId);
   lastWrittenKeys.delete(sessionId);
+  cache.delete(sessionId);
   const file = fileFor(sessionId);
   if (!file) return;
   try {

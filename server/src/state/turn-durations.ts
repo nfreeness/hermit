@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR, writeJsonAtomicAsync } from '../config.js';
 
@@ -98,6 +98,15 @@ function cloneStoredFile(file: StoredFile): StoredFile {
   return copy;
 }
 
+async function fileSignature(): Promise<string> {
+  try {
+    const info = await stat(FILE, { bigint: true });
+    return `${info.dev}:${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch {
+    return `missing:${FILE}`;
+  }
+}
+
 async function loadFromDisk(): Promise<StoredFile> {
   try {
     const raw: unknown = JSON.parse(await readFile(FILE, 'utf8'));
@@ -107,6 +116,40 @@ async function loadFromDisk(): Promise<StoredFile> {
     // data; a later successful write or reload repairs the snapshot.
     return emptyFile();
   }
+}
+
+/** Signature of the file content currently reflected in `committed`. */
+let committedSignature: string | null = null;
+
+/**
+ * Read the file and commit it only when the signature stayed stable across
+ * the read, so an external rewrite cannot be paired with a newer signature.
+ */
+async function loadCommitted(): Promise<void> {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const before = await fileSignature();
+    const file = await loadFromDisk();
+    const after = await fileSignature();
+    if (before === after || attempt === 1) {
+      committed = file;
+      committedSignature = after;
+      rebuildView();
+      return;
+    }
+  }
+}
+
+/**
+ * Refresh the snapshot when another process rewrote the file. Called at
+ * request entry through async fs; hot reads remain in-memory and serialized
+ * with pending writes so a reload never drops optimistic records.
+ */
+export async function refreshTurnDurations(): Promise<void> {
+  if ((await fileSignature()) === committedSignature) return;
+  await serialize(async () => {
+    if ((await fileSignature()) === committedSignature) return;
+    await loadCommitted();
+  });
 }
 
 function trimSessions(file: StoredFile, now: number): void {
@@ -157,7 +200,7 @@ function visibleTurnValue(file: StoredFile, sessionId: string, turnId: string, n
  */
 let committed: StoredFile = emptyFile();
 let view: StoredFile = emptyFile();
-let pending: PendingWrite[] = [];
+const pending: PendingWrite[] = [];
 let flushing: Promise<void> | null = null;
 let ioChain: Promise<unknown> = Promise.resolve();
 
@@ -196,6 +239,7 @@ async function drain(): Promise<void> {
         for (const command of batch) applyCommand(file, command);
         await writeJsonAtomicAsync(FILE, file);
         committed = file;
+        committedSignature = await fileSignature();
       } catch {
         failed = true;
       }
@@ -227,10 +271,7 @@ function scheduleDrain(): void {
  * the file externally.
  */
 export function loadTurnDurations(): Promise<void> {
-  return serialize(async () => {
-    committed = await loadFromDisk();
-    rebuildView();
-  });
+  return serialize(loadCommitted);
 }
 
 /** Resolve once every record queued so far has settled (written or rolled back). */

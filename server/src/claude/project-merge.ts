@@ -1,7 +1,7 @@
 import type { ProjectMerge } from '@hermit/protocol';
 import path from 'node:path';
 import { normalizeProjectMerges } from '../config.js';
-import { canonicalPath } from './fsutil.js';
+import { canonicalPath, canonicalPathAsync } from './fsutil.js';
 import type { WorktreeResolver } from './worktree-root.js';
 
 /**
@@ -46,15 +46,12 @@ function canonicalCache(): (value: string) => string {
   };
 }
 
-export function createProjectGroupIndex(value: unknown): ProjectGroupIndex {
-  const canonical = canonicalCache();
+function groupIndexFromEntries(canonicalEntries: readonly MergeEntry[]): ProjectGroupIndex {
   const bySource = new Map<string, MergeEntry>();
-  for (const merge of normalizeProjectMerges(value)) {
-    const fromCanonical = canonical(merge.from);
-    const toCanonical = canonical(merge.to);
-    if (fromCanonical === toCanonical) continue;
+  for (const entry of canonicalEntries) {
+    if (entry.fromCanonical === entry.toCanonical) continue;
     // One entry per canonical source; the first spelling wins.
-    if (!bySource.has(fromCanonical)) bySource.set(fromCanonical, { merge, fromCanonical, toCanonical });
+    if (!bySource.has(entry.fromCanonical)) bySource.set(entry.fromCanonical, entry);
   }
 
   // A target that is also a source would need a second hop. Drop that entry
@@ -83,13 +80,24 @@ export function createProjectGroupIndex(value: unknown): ProjectGroupIndex {
     groupMap.get(canonicalPathValue) ?? canonicalPathValue;
 
   return {
-    groupOf: (raw) => groupOfCanonical(canonical(raw)),
+    groupOf: (raw) => groupOfCanonical(canonicalCache()(raw)),
     groupOfCanonical,
     sourceCanonicals: validSources,
     targetCanonicals,
     sourcesOf: (target) => byTarget.get(target) ?? [],
     spellingOfCanonical: (target) => spelling.get(target),
   };
+}
+
+export function createProjectGroupIndex(value: unknown): ProjectGroupIndex {
+  const canonical = canonicalCache();
+  const entries: MergeEntry[] = normalizeProjectMerges(value).map((merge) => ({
+    merge,
+    fromCanonical: canonical(merge.from),
+    toCanonical: canonical(merge.to),
+  }));
+  const index = groupIndexFromEntries(entries);
+  return { ...index, groupOf: (raw) => index.groupOfCanonical(canonical(raw)) };
 }
 
 type ProjectMergeErrorCode =
@@ -212,6 +220,39 @@ export function createProjectResolver(value: unknown, worktrees: WorktreeResolve
     if (!spelling.has(to)) spelling.set(to, merge.to);
   }
   const index = createProjectGroupIndex(merges);
+  return {
+    ...index,
+    groupOf: (raw) => index.groupOfCanonical(worktrees.rootOf(raw)),
+    groupOfCanonical: (canonical) => index.groupOfCanonical(worktrees.rootOfCanonical(canonical)),
+    spellingOfCanonical: (target) => spelling.get(target) ?? index.spellingOfCanonical(target),
+  };
+}
+
+/**
+ * Async main-thread counterpart of {@link createProjectResolver}. Callers
+ * must canonicalize and warm candidate paths through the async worktree
+ * resolver before asking the returned index about them, so its sync lookups
+ * only read memory. Merge endpoints are canonicalized and resolved here.
+ */
+export async function createProjectResolverAsync(
+  value: unknown,
+  worktrees: WorktreeResolver,
+): Promise<ProjectGroupIndex> {
+  const entries: MergeEntry[] = [];
+  const spelling = new Map<string, string>();
+  for (const merge of normalizeProjectMerges(value)) {
+    const fromCanonical = await canonicalPathAsync(merge.from);
+    const toCanonical = await canonicalPathAsync(merge.to);
+    const from = await worktrees.rootOfCanonicalAsync(fromCanonical);
+    const to = await worktrees.rootOfCanonicalAsync(toCanonical);
+    // A worktree endpoint is a legacy entry; see effectiveProjectMerges.
+    if (from !== fromCanonical || to !== toCanonical) continue;
+    if (from === to) continue;
+    entries.push({ merge, fromCanonical: from, toCanonical: to });
+    if (!spelling.has(from)) spelling.set(from, merge.from);
+    if (!spelling.has(to)) spelling.set(to, merge.to);
+  }
+  const index = groupIndexFromEntries(entries);
   return {
     ...index,
     groupOf: (raw) => index.groupOfCanonical(worktrees.rootOf(raw)),

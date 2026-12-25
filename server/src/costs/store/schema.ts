@@ -282,6 +282,11 @@ export function ensureCostsDir(): void {
   fs.mkdirSync(COSTS_DIR, { recursive: true, mode: 0o700 });
 }
 
+/** Main-thread variant; the writer worker keeps the synchronous one. */
+export async function ensureCostsDirAsync(): Promise<void> {
+  await fs.promises.mkdir(COSTS_DIR, { recursive: true, mode: 0o700 });
+}
+
 /** Open the single writer connection, creating or replacing the schema. */
 export function openWriter(): DatabaseSync {
   ensureCostsDir();

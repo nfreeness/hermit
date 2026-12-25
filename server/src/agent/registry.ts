@@ -563,6 +563,17 @@ export const transcripts: TranscriptSource = {
     spyTranscriptPort('sessionsForProject', [projectPath]);
     return allHarnesses().flatMap((harness) => harness.transcript.sessionsForProject(projectPath));
   },
+  async sessionsForProjectAsync(projectPath: string): Promise<SessionSummary[]> {
+    spyTranscriptPort('sessionsForProjectAsync', [projectPath]);
+    const lists = await Promise.all(
+      allHarnesses().map((harness) =>
+        harness.transcript.sessionsForProjectAsync
+          ? harness.transcript.sessionsForProjectAsync(projectPath)
+          : Promise.resolve(harness.transcript.sessionsForProject(projectPath)),
+      ),
+    );
+    return lists.flat();
+  },
   projectIdFor(projectPath: string): string {
     spyTranscriptPort('projectIdFor', [projectPath]);
     // Project ids encode the directory, not the backend, so any harness's

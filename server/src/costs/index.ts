@@ -22,7 +22,7 @@ import { getConfigCommitRevision, loadConfig, STATE_DIR } from '../config.js';
 import { createLogger } from '../logging/index.js';
 import { dayKey, SERVER_TIME_ZONE, resolveTimeZone } from '../time.js';
 import { makePeriod, periodBounds, summarizeAggregates } from './aggregate.js';
-import { ensureCostsDir, SCHEMA_VERSION } from './store/schema.js';
+import { ensureCostsDirAsync, SCHEMA_VERSION } from './store/schema.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
 import { getPricingFingerprint, refreshPricing, startPricingWatch, stopPricingWatch } from './pricing.js';
 import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
@@ -258,7 +258,7 @@ function waitForReady(target: Worker): Promise<void> {
 async function start(): Promise<void> {
   if (startPromise) return startPromise;
   const run = (async () => {
-    ensureCostsDir();
+    await ensureCostsDirAsync();
     // External pricing.json edits are detected off the request path; the
     // handler notifies the indexer so the recost lands in the background.
     startPricingWatch(() => notifyPricingChanged());

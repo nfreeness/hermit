@@ -206,9 +206,15 @@ export interface AppStateStats {
   echoesIgnored: number;
 }
 
+const EMPTY_STORE: CommittedStore = buildStore({});
+
+function currentStore(): CommittedStore {
+  return store ?? EMPTY_STORE;
+}
+
 /** Aggregate counters for diagnostics/perf snapshots; never exposes session data. */
 export function appStateStats(): AppStateStats {
-  const current = ensureStore();
+  const current = currentStore();
   return {
     version: stateVersion,
     sessions: Object.keys(current.sessions).length,
@@ -218,14 +224,17 @@ export function appStateStats(): AppStateStats {
   };
 }
 
-function ensureStore(): CommittedStore {
-  if (!store) {
-    const disk = readDisk();
-    store = buildStore(disk.sessions);
-    lastFileHash = disk.hash;
-    ensureWatcher();
-  }
-  return store;
+/**
+ * Load the committed state and start watching external edits. Startup calls
+ * this before serving; after that, reads stay in memory and external writes
+ * arrive through the async watcher. Tests call it after dropping the store.
+ */
+export function initializeAppState(): void {
+  if (store) return;
+  const disk = readDisk();
+  store = buildStore(disk.sessions);
+  lastFileHash = disk.hash;
+  ensureWatcher();
 }
 
 /**
@@ -234,16 +243,16 @@ function ensureStore(): CommittedStore {
  * rows. The returned objects are read-only snapshots owned by the store.
  */
 export function sessionStatesSnapshot(): { states: Record<string, SessionState>; originIds: Set<string> } {
-  const current = ensureStore();
+  const current = currentStore();
   return { states: current.sessions, originIds: current.originIds };
 }
 
 export function getSessionState(sessionId: string): SessionState {
-  return ensureStore().sessions[sessionId] ?? {};
+  return currentStore().sessions[sessionId] ?? {};
 }
 
 export function allSessionStates(): Record<string, SessionState> {
-  return ensureStore().sessions;
+  return currentStore().sessions;
 }
 
 /* ------------------------------ write queue ------------------------------ */
@@ -287,7 +296,6 @@ function scheduleDrain(): void {
 }
 
 function enqueueMutation<T>(apply: (sessions: Record<string, SessionState>) => MutationOutcome<T>): Promise<T> {
-  ensureStore();
   return new Promise<T>((resolve, reject) => {
     queue.push({
       kind: 'mutation',
@@ -300,7 +308,6 @@ function enqueueMutation<T>(apply: (sessions: Record<string, SessionState>) => M
 }
 
 function enqueueSync(): Promise<void> {
-  ensureStore();
   return new Promise<void>((resolve, reject) => {
     queue.push({ kind: 'sync', resolve, reject });
     scheduleDrain();
@@ -452,8 +459,8 @@ function ensureWatcher(): void {
  * arrives after a newer write reads the newer file and cannot roll it back.
  */
 async function syncFromDisk(): Promise<void> {
-  await withFileLock(STATE_FILE, () => {
-    const disk = readDisk();
+  await withFileLock(STATE_FILE, async () => {
+    const disk = await readDiskAsync();
     if (!disk.valid) return;
     if (disk.missing) {
       if (lastFileHash !== null) {
@@ -949,6 +956,7 @@ export function __resetAppStateForTests(): void {
   }
   store = null;
   lastFileHash = null;
+  initializeAppState();
 }
 
 /** Wait until every queued mutation/sync before this call has settled. */

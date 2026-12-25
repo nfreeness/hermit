@@ -15,14 +15,18 @@ const empty: StoredTelemetry = {
   bySession: {},
 };
 
+let cached: StoredTelemetry | null = null;
+
 function load(): StoredTelemetry {
+  if (cached) return cached;
   const value = readJson<StoredTelemetry>(FILE, empty);
-  return {
+  cached = {
     totalCostUsd: Number(value.totalCostUsd) || 0,
     turns: Number(value.turns) || 0,
     durationMs: Number(value.durationMs) || 0,
     bySession: value.bySession && typeof value.bySession === 'object' ? value.bySession : {},
   };
+  return cached;
 }
 
 export function getTelemetry(): Telemetry {

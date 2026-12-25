@@ -35,6 +35,7 @@ export interface WorktreeResolver {
   isWorktree(raw: string): boolean;
   /** Async main-thread counterparts of {@link rootOf} and {@link rootOfFresh}. */
   rootOfAsync(raw: string): Promise<string>;
+  rootOfCanonicalAsync(canonical: string): Promise<string>;
   rootOfFreshAsync(raw: string): Promise<string>;
   clear(): void;
 }
@@ -212,6 +213,13 @@ export function createWorktreeResolver(): WorktreeResolver {
     },
     rootOfAsync: async (raw) => {
       const canonical = await canonicalPathAsync(raw);
+      const cached = cache.get(canonical);
+      if (cached !== undefined) return cached;
+      const resolved = await resolveCanonicalAsync(canonical);
+      cache.set(canonical, resolved);
+      return resolved;
+    },
+    rootOfCanonicalAsync: async (canonical) => {
       const cached = cache.get(canonical);
       if (cached !== undefined) return cached;
       const resolved = await resolveCanonicalAsync(canonical);

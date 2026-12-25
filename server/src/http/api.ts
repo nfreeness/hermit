@@ -89,7 +89,7 @@ import {
 } from '../claude/session-actions.js';
 import type { TranscriptSource } from '../agent/transcript.js';
 import { invalidateSession, sessionFilePath } from '../claude/store.js';
-import { readTurnDurations } from '../state/turn-durations.js';
+import { readTurnDurations, refreshTurnDurations } from '../state/turn-durations.js';
 import { parserVersionFor } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimesAsync } from '../claude/subagents.js';
@@ -188,6 +188,7 @@ import {
   readModelStatus,
   storeModelTailMeta,
 } from '../read-model/index.js';
+import { projectGroupPathsAsync } from '../read-model/model.js';
 import { currentDetailEpoch, fetchSessionTail } from '../transcript/tail-service.js';
 import { normalizeTailWindowRequest } from '../transcript/tail-window.js';
 import {
@@ -2470,20 +2471,25 @@ export function apiRouter(deps: ApiDeps): Router {
     return rest;
   };
 
-  const mergedSessionList = (projectId: string | null): SessionSummary[] | null => {
+  const mergedSessionList = async (projectId: string | null): Promise<SessionSummary[] | null> => {
     let sessions = deps.transcript.listSessions();
+    const states = allSessionStates();
     let matchesProject: ((projectPath: string) => boolean) | undefined;
     if (projectId) {
       const projectPath = deps.transcript.projectPathFromId(projectId);
       if (!projectPath) return null;
-      sessions = deps.transcript.sessionsForProject(projectPath);
+      sessions = deps.transcript.sessionsForProjectAsync
+        ? await deps.transcript.sessionsForProjectAsync(projectPath)
+        : deps.transcript.sessionsForProject(projectPath);
       // Same grouping as sessionsForProject: the root, its merged sources and
       // worktree spellings all belong to one project.
-      const groups = createProjectResolver(loadConfig().projectMerges, worktrees);
-      const target = groups.groupOfCanonical(canonicalPath(projectPath));
-      matchesProject = (candidate) => groups.groupOfCanonical(canonicalPath(candidate)) === target;
+      const originPaths: string[] = [];
+      for (const state of Object.values(states)) {
+        if (state.origin === 'run' && state.projectPath) originPaths.push(state.projectPath);
+      }
+      const matching = await projectGroupPathsAsync(projectPath, originPaths);
+      matchesProject = (candidate) => matching.has(candidate);
     }
-    const states = allSessionStates();
     const merged = withOriginRecords(sessions, states, matchesProject).map((session) =>
       mergeSummary(
         session,
@@ -2509,18 +2515,21 @@ export function apiRouter(deps: ApiDeps): Router {
   /** In-flight `/sessions/changes` builds, keyed by revision + sorted ids. */
   const sessionsChangesInFlight = new Map<string, Promise<SessionChanges>>();
 
-  router.get('/sessions', (req, res) => {
-    const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
-    // Capture the revision before projection so the header can never name a
-    // later revision than the rows it accompanies.
-    const revision = sessionsRevision();
-    const merged = mergedSessionList(projectId);
-    if (!merged) return sendError(res, 400, 'project_missing', 'bad project id');
-    const compact = req.query.compact === '1';
-    res.setHeader('X-Hermit-Index', indexHeader());
-    res.setHeader('X-Hermit-Sessions-Revision', String(revision));
-    void sendJson(req, res, compact ? merged.map(compactSummary) : merged);
-  });
+  router.get(
+    '/sessions',
+    asyncRoute(async (req, res) => {
+      const projectId = typeof req.query.projectId === 'string' ? req.query.projectId : null;
+      // Capture the revision before projection so the header can never name a
+      // later revision than the rows it accompanies.
+      const revision = sessionsRevision();
+      const merged = await mergedSessionList(projectId);
+      if (!merged) return sendError(res, 400, 'project_missing', 'bad project id');
+      const compact = req.query.compact === '1';
+      res.setHeader('X-Hermit-Index', indexHeader());
+      res.setHeader('X-Hermit-Sessions-Revision', String(revision));
+      void sendJson(req, res, compact ? merged.map(compactSummary) : merged);
+    }),
+  );
 
   /**
    * Incremental sidebar refresh: the current summary for a bounded set of ids
@@ -2946,6 +2955,7 @@ export function apiRouter(deps: ApiDeps): Router {
     if (!pool) return next();
     const requested = typeof req.query.version === 'string' ? req.query.version : null;
     void (async () => {
+      await refreshTurnDurations();
       const state = getSessionState(id);
       const listed = listedTranscript(id) !== null;
       const file = deps.transcript.transcriptFile?.(id) ?? null;
@@ -3152,6 +3162,7 @@ export function apiRouter(deps: ApiDeps): Router {
     const acceptMetadataPartial = explicitTail && req.query.acceptMetadataPartial === '1';
     const window = normalizeTailWindowRequest({ limit, maxBytes });
     void (async () => {
+      await refreshTurnDurations();
       const state = getSessionState(id);
       const listed = listedTranscript(id) !== null;
       const file = deps.transcript.transcriptFile?.(id) ?? null;
@@ -3251,6 +3262,7 @@ export function apiRouter(deps: ApiDeps): Router {
       res.off('close', onAbort);
     };
     void (async () => {
+      await refreshTurnDurations();
       const state = getSessionState(id);
       const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
       const listed = listedTranscript(id) !== null;
