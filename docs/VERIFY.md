@@ -39,7 +39,7 @@
 
 ### server / 协议 / 会话解析
 
-1. `pnpm -C server typecheck && pnpm test:server`；跨 `packages/protocol` 时加 `pnpm typecheck`。
+1. `pnpm -C server typecheck && pnpm test:server`（含 `src/interactivity-boundary.test.ts` 主线程同步调用守卫）；跨 `packages/protocol` 时加 `pnpm typecheck`。
 2. 起真实服务：`HERMIT_NO_DESKTOP=1 pnpm dev`（或复用已在跑的 dev）。
 3. 从 `<状态目录>/instance.json` 取端口和 token 路径，用 `curl` 检查受影响接口：
    `TOKEN=$(cat ~/.hermit-ai-dev/token); curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8788/api/...`
@@ -49,6 +49,7 @@
    - 权限/设置/设备：按改动面各取一条真实响应。
 4. 涉及 run / 权限 / 终端时，分别用真实 Claude 与 Codex 会话走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
 5. 解析器改动：`pnpm -C server view:corpus`（本机真实语料，增量 == 全量），再跑 `pnpm test:server`。
+6. 触及请求主线程、读模型回填、费用摘要或广播时：跑 `pnpm -C server exec tsx --test src/interactivity-boundary.test.ts`；性能门禁按 [PERF.md §3](PERF.md#3-分项账本与预算) 执行 `pnpm perf:interactivity --mode ci --observe --out tmp/perf-interactivity-observe.json`（本地未提交改动加 `--allow-dirty`；提交后干净树跑 `--check`），并跑 `pnpm perf:workload --check --mode ci` 确认既有基线不回归。报告留 `tmp/`，不要用正式状态目录；沙箱 `tmp/perf-interactivity` 运行结束自动清理。交互、鉴权、导出与恢复流程跑全量 `pnpm test:e2e`（或至少覆盖 auth/login、session open/detail、attachments/files、export、ws-resync、connection-resume 的 spec 并说明原因）。
 
 ### 会话尾窗口与打开流程
 

@@ -26,6 +26,8 @@
 协议 CostSummary (packages/protocol/src/costs.ts)
 ```
 
+主线程只做版本化缓存、状态组装与协调：费用目录在启动路径异步创建（`ensureCostsDirAsync`），请求路径不打开 SQLite、不读盘或执行 `parseFile`；允许的同步调用边界、原因与归属由 `server/src/interactivity-boundary.test.ts` allowlist 与 [decisions/2026-12-26-server-interactivity-isolation.md](decisions/2026-12-26-server-interactivity-isolation.md) 维护。
+
 核心只认 `costs/types.ts` 里的事件与事实，不知道任何 harness 的文件路径或行格式。Claude Code 的目录布局、`user`/`assistant`/`cost-state`/`custom-title`/`ai-title` 行、子代理文件，全部收在 `costs/sources/claude-code/`；Codex 的 `~/.codex/sessions` 与 `~/.codex/archived_sessions` 布局、`token_usage_record` / `token_count` 与 `turn_context` 行收在 `costs/sources/codex/`。换一个 harness 就是加一个适配器。
 
 每个来源在适配器入口声明自己的读取契约，索引器据此决定如何增量：
@@ -194,6 +196,7 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 - `pnpm -C server costs:bench --tier smoke` 用 32MB 合成语料，秒级完成；合成档自动把 `CODEX_HOME` 指向临时空目录（不索引本机 Codex 历史，`real` 档保持原语义）。
 - `--tier real` 读本机 `~/.claude/projects`，只读、不测追加。`--state` 复用账本（此时冷建库变成重启），`--keep` 保留临时语料与账本，`--json` 输出机器可读报告。
 - `--tier large --size 10GB`、`--tier huge --size 50GB` 用于本地夜间；`--timeout` 放宽大语料冷建库，`--budget-factor` 只用于临时放宽本机抖动。
+- 交互延迟门禁 `pnpm perf:interactivity`（协议、场景与预算见 [PERF.md](PERF.md)）在隔离沙箱完成费用索引预热后，于读模型全量回填期间并发探测 `GET /api/costs/summary?period=all`：首个 200 响应记 `interactivity.costSummaryColdMs`，后续仅记录 `coverage.summaryPending === false` 且无 `summaryError` 的热缓存响应（p50/p95/p99/max），同时记录事件循环延迟与 `cost` 车道活跃/排队；摘要冷响应仍遵守 worker 查询 + 旧快照/骨架语义，主线程不因回填阻塞在同步 SQLite 读取上。
 
 每次 smoke/real 运行同时把账本结果与 `buildCostSummary` 参考结果对比：总数、天、项目、模型、工具、会话，以及最近窗口的数量和当前窗口。浮点按 `1e-9` 相对误差比较，`unpricedModels` 按集合比较，分组行按 id 而不是顺序匹配。会话首末时刻与最老窗口不参与对比：前者在 `all` 周期起点会受首条计费行影响，后者受账本只查最近 70 小时事件影响；`corpus.test.ts` 仍逐字段固定它们。正确性失败时性能数字不算通过。`real` 档读取的是仍在写入的本机语料：参考解析前后会对比账本里的文件形状（size/mtime/ino）与磁盘，语料在检查期间变化就标记为 `skipped (corpus changed ...)` 而不算失败；合成语料冻结，始终做严格对比。
 

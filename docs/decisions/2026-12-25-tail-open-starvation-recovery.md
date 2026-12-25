@@ -13,7 +13,7 @@ Status: accepted (2026-12-25)
 ## 决定
 
 - 尾认证按单元内首个可见项判断是否以可见 user 开启；前导 parser 内部行不再误伤，截断/未归因可见 user 的既有拒绝规则保持不变。
-- 回填的入队与 freshness 使用内存版本登记做 O(1)/会话判断；被内存预算淘汰但保留版本字段的投影不重新入队，打开时从 SQLite 懒加载。仅交互路径和读取路径保留 live 探测。
+- 回填的入队与 freshness 使用内存版本登记做 O(1)/会话判断；被内存预算淘汰但保留版本字段的投影不重新入队，`metadata=complete` 与 watch 态帧按需从 SQLite 懒加载并校验快照，交互打开先校验快照再走有界尾读。仅交互路径和读取路径保留 live 探测。
 - 后台回填 pass 逐会话让路，批内吸收中途新请求，遇到 building 把剩余候选放回队列；单个后台 run 结束不再触发全量可见性刷新。后台有界结果为 `incomplete` 投影失败时直接标不可用（键为当前文件身份），不回退全量解析；`uncertified`（如 compaction seam）仍保留既有回退，`oversized` 仍跳过交 HTTP。
 - `transcriptFile`/`hasSession` 优先用 read-model 快照里的路径，只有快照未命中时才回退目录扫描；各端点仍通过既有 transcript 端口调用。
 - 客户端详情 HTTP 统一 10s 截止；冷打开 `waiting`/`reading-cache` 的瞬时失败保持等待并在 2s 后自动重试一次，取消与本请求无关的 `AbortError` 不报失败，重连/online/手动重试/内容到达清定时与预算。不新增客户端日志事件名，保持既有诊断白名单与未读门控语义。
