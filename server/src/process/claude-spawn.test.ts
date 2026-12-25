@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { resetLaunchEnvironment, stripHostSessionEnv } from './host-env.js';
-import { sanitizeEnv } from './claude-spawn.js';
+import { createClaudeSpawner, sanitizeEnv } from './claude-spawn.js';
 
 test.beforeEach(() => resetLaunchEnvironment());
 
@@ -79,4 +79,45 @@ test('SDK identity from the supplied env survives a host launch', () => {
     CLAUDE_CODE_ENTRYPOINT: 'sdk-ts',
     CLAUDE_AGENT_SDK_VERSION: '0.3.310',
   });
+});
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+test('aborting the run signal terminates the spawned child process group', { timeout: 10_000 }, async () => {
+  const controller = new AbortController();
+  const spawner = createClaudeSpawner({ runId: 'spawn-abort-test', sessionId: '' });
+  const child = spawner({
+    command: process.execPath,
+    args: ['-e', 'setInterval(() => {}, 1000)'],
+    cwd: process.cwd(),
+    env: process.env,
+    signal: controller.signal,
+  } as never);
+  const pid = (child as unknown as { pid: number }).pid;
+  try {
+    const started = Date.now();
+    while (!processAlive(pid) && Date.now() - started < 2000) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(processAlive(pid), true);
+    controller.abort();
+    const deadline = Date.now() + 5000;
+    while (processAlive(pid) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal(processAlive(pid), false, 'the child process group must be gone after abort');
+  } finally {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      /* already gone */
+    }
+  }
 });

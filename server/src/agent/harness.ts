@@ -125,6 +125,24 @@ export interface RunOptions {
    */
   onStage?: (stage: RunStage) => void;
   /**
+   * How long the harness may take from launch until it hands the prompt to
+   * the runtime. A harness that does not wait before handing the prompt over
+   * can ignore this. Claude Code defaults to a value covering the whole
+   * startup window; tests inject a shorter one.
+   */
+  startupTimeoutMs?: number;
+  /**
+   * Total best-effort budget for waiting on runtime readiness (Claude Code's
+   * MCP servers). Kept overridable for deterministic tests; the default stays
+   * 5 seconds.
+   */
+  mcpTotalTimeoutMs?: number;
+  /**
+   * Ceiling for one readiness probe (Claude Code's `mcpServerStatus()`),
+   * capped by the remaining total budget.
+   */
+  mcpStatusTimeoutMs?: number;
+  /**
    * The transcript writes of this turn are on disk (including Claude Code's
    * leaf checkpoint). Edit-and-resend uses this to re-read the branch before
    * letting another run start.

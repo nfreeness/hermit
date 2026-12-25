@@ -178,6 +178,17 @@ const STOP_SETTLE_MS = 3_000;
 const TASK_OUTPUT_TIMEOUT_MS = 15_000;
 /** One auxiliary model call; a stuck title request must not pin the run. */
 const TITLE_TIMEOUT_MS = 15_000;
+/**
+ * How long Claude Code may take from spawn until the first prompt is handed
+ * over. Covers the whole startup window (init + best-effort MCP wait) with
+ * headroom; after release the deadline is cleared and model output is not
+ * bounded by it.
+ */
+export const CLAUDE_STARTUP_TIMEOUT_MS = 30_000;
+/** Total best-effort budget for waiting on the run's MCP servers at startup. */
+export const CLAUDE_MCP_TOTAL_TIMEOUT_MS = 5_000;
+/** One `mcpServerStatus()` request; capped by the remaining MCP budget. */
+export const CLAUDE_MCP_STATUS_TIMEOUT_MS = 2_000;
 
 /** The SDK method exists at runtime but is not in the public Query type yet. */
 interface TaskOutputCapable {
@@ -207,6 +218,70 @@ function withTimeout<T>(promise: Promise<T>, ms: number, message = 'get_task_out
         reject(error);
       },
     );
+  });
+}
+
+type ProbeOutcome<T> =
+  | { kind: 'value'; value: T }
+  | { kind: 'error'; error: unknown }
+  | { kind: 'timeout' }
+  | { kind: 'stopped' };
+
+/**
+ * Await a startup probe with its own timeout and a stop signal. The probe's
+ * handlers are always attached, so a result that arrives after the timeout is
+ * ignored without becoming an unhandled rejection.
+ */
+function probeWithTimeout<T>(promise: Promise<T>, timeoutMs: number, signal: AbortSignal): Promise<ProbeOutcome<T>> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    const cleanup = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      signal.removeEventListener('abort', onAbort);
+    };
+    const finish = (outcome: ProbeOutcome<T>) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(outcome);
+    };
+    const onAbort = () => finish({ kind: 'stopped' });
+    signal.addEventListener('abort', onAbort, { once: true });
+    timer = setTimeout(() => finish({ kind: 'timeout' }), Math.max(0, timeoutMs));
+    timer.unref?.();
+    promise.then(
+      (value) => finish({ kind: 'value', value }),
+      (error: unknown) => finish({ kind: 'error', error }),
+    );
+    if (signal.aborted) finish({ kind: 'stopped' });
+  });
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    let timer: NodeJS.Timeout | null = null;
+    function onAbort() {
+      finish();
+    }
+    function finish() {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }
+    timer = setTimeout(finish, Math.max(0, ms));
+    timer.unref?.();
+    signal.addEventListener('abort', onAbort, { once: true });
   });
 }
 
@@ -301,21 +376,39 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   let interruptPending = false;
   let ended = false;
   let sawResult = false;
+  /** The run was closed by force (stdin closed, process aborted), as opposed to
+   * an interrupt that only ends the turn. */
+  let hardAborted = false;
+  /** False until `firstPrompt` is handed to the CLI; see `interrupt`. */
+  let firstPromptDelivered = false;
+  /** The CLI process exited; exit races stop waiting on readiness. */
+  let clientExited = false;
+  /** The SDK stream reader ended (normally or with an error). */
+  let streamEnded = false;
+  /** Whether the startup exit diagnostic was already written for this run. */
+  let startupExitLogged = false;
+  /**
+   * Resolves once startup must stop waiting (process exit, stream end or
+   * transport abort); readiness probes and sleeps race it so an exit does not
+   * wait for a stuck probe.
+   */
+  const halt = new AbortController();
+  let halted = false;
+  const noteHalt = () => {
+    if (halted) return;
+    halted = true;
+    halt.abort();
+  };
+  if (controller.signal.aborted) noteHalt();
+  else controller.signal.addEventListener('abort', noteHalt, { once: true });
   /** Last successful reply in this run, carried to the closing turn_end. */
   let lastReplyPreview: string | undefined;
   /** A new session gets at most one native title request. */
   let titleRequested = false;
   let stream: ReturnType<typeof query> | null = null;
-  /** The CLI process went away; startup bootstrap stops waiting on it. */
-  let resolveClientGone: () => void = () => {};
-  const clientGone = new Promise<void>((resolve) => {
-    resolveClientGone = resolve;
-  });
-  let streamClosed = false;
-  let resolveStreamDone: () => void = () => {};
-  const streamDone = new Promise<void>((resolve) => {
-    resolveStreamDone = resolve;
-  });
+  const startupTimeoutMs = options.startupTimeoutMs ?? CLAUDE_STARTUP_TIMEOUT_MS;
+  const mcpTotalTimeoutMs = options.mcpTotalTimeoutMs ?? CLAUDE_MCP_TOTAL_TIMEOUT_MS;
+  const mcpStatusTimeoutMs = options.mcpStatusTimeoutMs ?? CLAUDE_MCP_STATUS_TIMEOUT_MS;
   /** Startup bootstrap running alongside the frame reader. */
   let bootstrap: Promise<void> = Promise.resolve();
   let permissionMode = options.permissionMode;
@@ -369,6 +462,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   let reportedStage: RunStage | null = null;
   const runStartedAt = Date.now();
   const reportStage = (stage: RunStage): void => {
+    if (ended || hardAborted) return;
     if (reportedStage !== null && stageOrder[stage] <= stageOrder[reportedStage]) return;
     const from = reportedStage;
     reportedStage = stage;
@@ -376,15 +470,33 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     options.onStage?.(stage);
   };
   /** One line per terminal turn, plus the CLI tail when something went wrong. */
-  const logTurnEnd = (detail: { reason: string; aborted?: boolean; error?: string }) => {
+  const logTurnEnd = (detail: { reason: string; aborted?: boolean; error?: string; errorCode?: ServerErrorCode }) => {
     const failed = typeof detail.error === 'string';
     log('turn_end', {
       reason: detail.reason,
       aborted: detail.aborted === true,
       error: detail.error,
+      ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
       exit: exitInfo,
       ...(failed ? { stderr: tail() } : {}),
     });
+  };
+  /** Record a process exit or stream close before the prompt was handed over. */
+  const logStartupExitBeforeReady = (reason: 'client_exit' | 'stream_closed' | 'stream_error') => {
+    if (startupExitLogged || firstPromptDelivered || ended) return;
+    startupExitLogged = true;
+    log('startup_exit_before_ready', {
+      stage: reportedStage ?? 'starting',
+      reason,
+      elapsedMs: Date.now() - runStartedAt,
+      exit: exitInfo,
+    });
+  };
+  const markStreamEnded = (reason: 'stream_closed' | 'stream_error') => {
+    if (streamEnded) return;
+    streamEnded = true;
+    logStartupExitBeforeReady(reason);
+    noteHalt();
   };
 
   /**
@@ -465,8 +577,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const firstPrompt = buildUserMessage(options.text, options.images, options.sessionId, options.turnUuid);
   input.push(firstPrompt);
   input.hold();
-  /** False until `firstPrompt` is handed to the CLI; see `interrupt`. */
-  let firstPromptDelivered = false;
 
   /**
    * Wait until every MCP server the CLI is connecting has left `pending`.
@@ -477,29 +587,49 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * tool set lacks them — the terminal waits for the servers before its first
    * request. `mcpServerStatus()` reads the CLI's own state; a CLI that predates
    * the control request, or a server that never settles, falls through to the
-   * old behavior after a short ceiling instead of holding the turn.
+   * old behavior after a short ceiling instead of holding the turn. Each probe
+   * is bounded by its own timeout (capped by the remaining budget), so one
+   * stuck request falls back to releasing the prompt instead of pinning the
+   * run in `preparing`.
    */
-  const waitForMcpReady = async (
-    client: ReturnType<typeof query>,
-    signal: AbortSignal,
-    timeoutMs = 5000,
-  ): Promise<void> => {
+  const waitForMcpReady = async (client: ReturnType<typeof query>): Promise<void> => {
     const started = Date.now();
-    while (!signal.aborted && Date.now() - started < timeoutMs) {
-      let servers: { status?: string }[];
+    const stopped = () => halt.signal.aborted || controller.signal.aborted || ended || clientExited || streamEnded;
+    while (!stopped()) {
+      const remaining = mcpTotalTimeoutMs - (Date.now() - started);
+      if (remaining <= 0) break;
+      const timeoutMs = Math.max(1, Math.min(mcpStatusTimeoutMs, remaining));
+      let request: Promise<{ status?: string }[]>;
       try {
-        servers = await client.mcpServerStatus();
+        request = Promise.resolve(client.mcpServerStatus());
       } catch {
         return;
       }
+      const outcome = await probeWithTimeout(request, timeoutMs, halt.signal);
+      if (stopped()) return;
+      if (outcome.kind === 'stopped') return;
+      if (outcome.kind === 'error') return;
+      if (outcome.kind === 'timeout') {
+        log('mcp_status_timeout', {
+          stage: reportedStage ?? 'preparing',
+          reason: 'status_timeout',
+          timeoutMs,
+          elapsedMs: Date.now() - runStartedAt,
+          exit: exitInfo,
+        });
+        return;
+      }
+      const servers = outcome.value;
       if (!servers.some((server) => server.status === 'pending')) {
         const waitedMs = Date.now() - started;
         if (waitedMs >= 100) log('mcp_ready', { waitedMs, servers: servers.length });
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 50));
+      const wait = Math.min(50, mcpTotalTimeoutMs - (Date.now() - started));
+      if (wait <= 0) break;
+      await sleepAbortable(wait, halt.signal);
     }
-    log('mcp_wait_timeout', { timeoutMs });
+    if (!stopped()) log('mcp_wait_timeout', { timeoutMs: mcpTotalTimeoutMs });
   };
   log('start', {
     cwd: options.cwd,
@@ -700,13 +830,17 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * so a mark only counts when its run matches the notification's.
    */
   const cliKilledTasks = new Map<string, string>();
-  /**
-   * The run was closed by force (stdin closed, process aborted), as opposed to
-   * an interrupt that only ends the turn.
-   */
-  let hardAborted = false;
   /** Hard-abort watchdog for an interrupt the CLI never answered. */
   let stopTimer: NodeJS.Timeout | null = null;
+  /** Startup deadline from launch until the first prompt is released. */
+  let startupTimer: NodeJS.Timeout | null = null;
+
+  const clearStartupTimer = () => {
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+  };
 
   const clearStopTimer = () => {
     if (stopTimer) {
@@ -776,7 +910,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // An interrupted run keeps its stop marker unless the guard timed out:
     // the UI hides errors on aborted turns, which would swallow the timeout.
     const stopped = interrupted && !timedOut;
-    logTurnEnd({ reason, aborted: interrupted, error: reported?.error });
+    logTurnEnd({ reason, aborted: interrupted, error: reported?.error, errorCode: reported?.errorCode });
     emit({
       type: 'turn_end',
       runId,
@@ -879,6 +1013,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   };
 
   const closeTransport = () => {
+    clearStartupTimer();
     wake.clear();
     clearWakeTimer();
     finishTasks();
@@ -889,6 +1024,50 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       /* ignore */
     }
     controller.abort();
+    noteHalt();
+  };
+
+  const startupAlive = (): boolean =>
+    !hardAborted && !controller.signal.aborted && !ended && !clientExited && !streamEnded && !halted;
+
+  /**
+   * The startup deadline expired before the prompt was handed over. Close the
+   * transport (aborting the process group) and emit the single terminal
+   * `turn_end` directly: the deadline must not depend on the SDK stream ending.
+   */
+  const failStartupTimeout = () => {
+    if (ended || firstPromptDelivered) return;
+    if (clientExited || streamEnded) {
+      clearStartupTimer();
+      return;
+    }
+    // `starting` covers process launch before preparation begins; `preparing`
+    // covers the control handshake/MCP wait up to prompt delivery (no init wait).
+    const detail: 'init_timeout' | 'prepare_timeout' =
+      reportedStage === 'preparing' ? 'prepare_timeout' : 'init_timeout';
+    log('startup_timeout', {
+      stage: reportedStage ?? 'starting',
+      reason: detail,
+      elapsedMs: Date.now() - runStartedAt,
+      exit: exitInfo,
+    });
+    ended = true;
+    hardAborted = true;
+    aborted = true;
+    clearStopTimer();
+    clearWakeTimer();
+    clearStartupTimer();
+    closeTransport();
+    const error = '等待 Claude Code 启动超时，请稍后重试';
+    logTurnEnd({ reason: 'startup_timeout', error, errorCode: 'runtime_start_timeout' });
+    emit({
+      type: 'turn_end',
+      runId,
+      sessionId,
+      error,
+      errorCode: 'runtime_start_timeout',
+      detail,
+    });
   };
 
   const hardAbort = (source = 'handle') => {
@@ -905,6 +1084,14 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     clearStopTimer();
     clearWakeTimer();
     closeTransport();
+    // Before the prompt is handed over there is no turn to cut; close the run
+    // here so a stop does not wait for an SDK stream that may never settle.
+    if (!firstPromptDelivered && !ended) {
+      ended = true;
+      finishTasks();
+      logTurnEnd({ reason: source, aborted: true });
+      emit({ type: 'turn_end', runId, sessionId, aborted: true });
+    }
   };
 
   /**
@@ -1405,7 +1592,18 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           ],
         };
 
+  clearStartupTimer();
+  startupTimer = setTimeout(
+    () => {
+      startupTimer = null;
+      failStartupTimeout();
+    },
+    Math.max(0, startupTimeoutMs),
+  );
+  startupTimer.unref?.();
+
   void (async () => {
+    if (ended || hardAborted) return;
     try {
       const client = query({
         prompt: input,
@@ -1435,16 +1633,18 @@ export function startClaudeRun(options: RunOptions): RunHandle {
               },
               onExit: (info) => {
                 exitInfo = { code: info.code, signal: info.signal };
+                clientExited = true;
                 log('cli_exit', {
                   pid: info.pid,
                   code: info.code,
                   signal: info.signal,
                   ...(info.signal || info.code !== 0 ? { stderr: clip(redact(info.stderrTail)) } : {}),
                 });
+                logStartupExitBeforeReady('client_exit');
+                noteHalt();
                 // The CLI's exit stamp (`last-prompt`) is written before the
                 // process goes away. Edit runs re-read the branch here.
                 options.onProcessExit?.();
-                resolveClientGone();
               },
             },
           ),
@@ -1644,32 +1844,19 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // lets startRun return and publish `starting` before preparing replaces
       // it. A stop, exit or stream end while preparing closes the input
       // without ever delivering the prompt.
-      const abortedSignal = new Promise<void>((resolve) => {
-        if (controller.signal.aborted) resolve();
-        else controller.signal.addEventListener('abort', () => resolve(), { once: true });
-      });
       bootstrap = (async () => {
         await Promise.resolve();
-        if (hardAborted || controller.signal.aborted || ended || streamClosed || exitInfo !== null) {
+        if (!startupAlive()) {
           input.close();
           return;
         }
         reportStage('preparing');
-        const prepAbort = new AbortController();
-        const abortPrep = () => prepAbort.abort();
-        if (controller.signal.aborted) prepAbort.abort();
-        else controller.signal.addEventListener('abort', abortPrep, { once: true });
-        void streamDone.then(abortPrep);
-        void clientGone.then(abortPrep);
-        try {
-          // Hand the prompt over only after the MCP servers have settled, so
-          // this turn's tool set matches what the terminal would send.
-          await Promise.race([waitForMcpReady(client, prepAbort.signal), streamDone, clientGone, abortedSignal]);
-        } finally {
-          controller.signal.removeEventListener('abort', abortPrep);
-        }
-        if (!hardAborted && !controller.signal.aborted && !ended && !streamClosed && exitInfo === null) {
+        // Hand the prompt over only after the MCP servers have settled, so
+        // this turn's tool set matches what the terminal would send.
+        await waitForMcpReady(client);
+        if (startupAlive()) {
           firstPromptDelivered = true;
+          clearStartupTimer();
           input.release();
           reportStage('running');
         } else {
@@ -2638,7 +2825,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             result: typeof msg.result === 'string' ? clip(msg.result, 500) : undefined,
             errors: Array.isArray(msg.errors) ? msg.errors : undefined,
           });
-          logTurnEnd({ reason: 'result', aborted: turnAborted, error: reported });
+          logTurnEnd({ reason: 'result', aborted: turnAborted, error: reported, errorCode });
           // A user-typed `/effort` changes the CLI state without a control
           // response; reconcile it before the turn closes.
           publishEffort(await readEffortState(stream));
@@ -2660,8 +2847,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           break;
         }
       }
-      streamClosed = true;
-      resolveStreamDone();
+      markStreamEnded('stream_closed');
       await bootstrap;
 
       // The normal case is already in `turn_end`; this line adds the exit and
@@ -2693,7 +2879,16 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           (stopped || sawResult
             ? undefined
             : 'Claude Code 进程意外结束（未返回结果），本轮可能被中断。重新发送即可继续');
-        logTurnEnd({ reason: 'stream_closed', aborted: stopped, ...(closedError ? { error: closedError } : {}) });
+        logTurnEnd({
+          reason: 'stream_closed',
+          aborted: stopped,
+          ...(closedError ? { error: closedError } : {}),
+          ...(lost?.errorCode
+            ? { errorCode: lost.errorCode }
+            : !stopped && !sawResult
+              ? { errorCode: 'process_ended' as const }
+              : {}),
+        });
         emit({
           type: 'turn_end',
           runId,
@@ -2712,14 +2907,18 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         });
       }
     } catch (error) {
-      streamClosed = true;
-      resolveStreamDone();
+      markStreamEnded('stream_error');
       if (!ended) {
         const message = errorMessage(error);
         ended = true;
         finishTasks();
         const stopped = aborted || pausedAborted || hardAborted;
-        logTurnEnd({ reason: 'stream_error', aborted: stopped, error: stopped ? undefined : message });
+        logTurnEnd({
+          reason: 'stream_error',
+          aborted: stopped,
+          error: stopped ? undefined : message,
+          ...(!stopped ? { errorCode: 'run_crashed' as const } : {}),
+        });
         emit({
           type: 'turn_end',
           runId,
@@ -2730,6 +2929,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         });
       }
     } finally {
+      clearStartupTimer();
       clearStopTimer();
       clearWakeTimer();
       wake.clear();
