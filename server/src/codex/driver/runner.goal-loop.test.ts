@@ -5,7 +5,7 @@ import path from 'node:path';
 import { mock, test } from 'node:test';
 import type { GoalState } from '@hermit/protocol';
 import { CodedError } from '../../coded-error.js';
-import { CodexRpcError } from './client.js';
+import { CodexRequestTimeoutError, CodexRpcError } from './client.js';
 
 /**
  * A native goal loop is one long-lived run: the runtime starts its own turns,
@@ -644,7 +644,7 @@ test('a failed follow-up turn with no answer closes the connection', async () =>
 
   // A timeout may have opened a turn the run never saw. Only closing the
   // connection guarantees it cannot swallow the next prompt.
-  fake.turnStartError = new Error('socket closed');
+  fake.turnStartError = new CodexRequestTimeoutError('turn/start', 30_000);
   const turnId = await handle.steer({ text: '继续做', images: [], uuid: 'msg-timeout' });
   await waitFor(() => events.some((event) => event.type === 'turn_end'));
 

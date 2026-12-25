@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
-import { CodexClient, CodexRpcError, METHOD_NOT_FOUND } from './client.js';
+import { CodexClient, CodexRequestTimeoutError, CodexRpcError, METHOD_NOT_FOUND } from './client.js';
 
 interface Peer {
   client: CodexClient;
@@ -134,9 +134,18 @@ test('an unknown server request is refused instead of left hanging', async () =>
   p.client.dispose();
 });
 
-test('a request without a response times out', async () => {
+test('a request without a response times out with a distinguishable error type', async () => {
   const p = peer();
-  await keepAlive(assert.rejects(p.client.request('never/answers', {}, 10), /timed out/));
+  await keepAlive(
+    assert.rejects(p.client.request('never/answers', {}, 10), (error: unknown) => {
+      assert.ok(error instanceof CodexRequestTimeoutError);
+      assert.equal(error instanceof CodexRpcError, false, 'a timeout is not a runtime rejection');
+      assert.equal(error.method, 'never/answers');
+      assert.equal(error.timeoutMs, 10);
+      assert.match(error.message, /^codex never\/answers timed out after 10ms$/);
+      return true;
+    }),
+  );
   p.client.dispose();
 });
 

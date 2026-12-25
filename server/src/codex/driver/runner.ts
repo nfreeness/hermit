@@ -32,7 +32,7 @@ import {
   type CodexThreadSink,
 } from '../connection.js';
 import { codexGoalState } from '../goal-state.js';
-import { CodexRpcError, METHOD_NOT_FOUND } from './client.js';
+import { CodexRpcError, CodexRequestTimeoutError, METHOD_NOT_FOUND } from './client.js';
 import { loadCodexCapabilities } from './capabilities.js';
 import { policyForMode } from './policy.js';
 import {
@@ -457,6 +457,32 @@ export function startCodexRun(options: RunOptions): RunHandle {
   };
   reportStage('starting');
 
+  /**
+   * Startup RPCs (`ensure`, `thread/start|resume`) map their failure to a
+   * stable code only at these awaits: a timeout means the runtime did not
+   * start in time, any other non-RPC failure means it could not be started.
+   * Ordinary turn requests keep their existing timeout classification.
+   */
+  const startupRpc = async <T>(method: string, call: () => Promise<T>): Promise<T> => {
+    const startedAt = Date.now();
+    try {
+      return await call();
+    } catch (error) {
+      if (error instanceof CodedError) {
+        if (error.code === 'runtime_start_timeout') {
+          log('startup_rpc_timeout', { method, waitedMs: Date.now() - startedAt });
+        }
+        throw error;
+      }
+      if (error instanceof CodexRpcError) throw error;
+      if (error instanceof CodexRequestTimeoutError) {
+        log('startup_rpc_timeout', { method, waitedMs: Date.now() - startedAt });
+        throw new CodedError('runtime_start_timeout', error.message);
+      }
+      throw new CodedError('runtime_start_failed', errorMessage(error));
+    }
+  };
+
   const cleanupTemp = () => {
     if (!tempDir) return;
     try {
@@ -558,6 +584,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
         detail: event.detail,
       });
     }
+    log('turn_end', {
+      turnStatus: finalStatus,
+      aborted: interrupted,
+      ...(interrupted ? {} : { error: event.detail }),
+    });
     log('connection_closed', {
       reason: event.reason,
       intentional: event.intentional,
@@ -1892,7 +1923,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
 
       enterPhase('initialize');
       const initializeStartedAt = Date.now();
-      await connection.ensure();
+      await startupRpc('ensure', () => connection.ensure());
       enterPhase('thread');
       log('connection_acquired', {
         generation: connection.currentGeneration,
@@ -1913,12 +1944,16 @@ export function startCodexRun(options: RunOptions): RunHandle {
 
       const threadStartedAt = Date.now();
       const response = options.sessionId
-        ? await connection.request<Dict>(
-            'thread/resume',
-            { threadId: options.sessionId, ...threadParams() },
-            THREAD_TIMEOUT_MS,
+        ? await startupRpc('thread/resume', () =>
+            connection.request<Dict>(
+              'thread/resume',
+              { threadId: options.sessionId, ...threadParams() },
+              THREAD_TIMEOUT_MS,
+            ),
           )
-        : await connection.request<Dict>('thread/start', threadParams(), THREAD_TIMEOUT_MS);
+        : await startupRpc('thread/start', () =>
+            connection.request<Dict>('thread/start', threadParams(), THREAD_TIMEOUT_MS),
+          );
       if (aborted || ended) return;
 
       const thread = asObject(response?.thread);
@@ -2114,6 +2149,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         emit({ type: 'turn_end', runId, sessionId, aborted: true });
       } else if (error instanceof ThreadBusyError) {
         finalStatus = 'failed';
+        finalErrorCode = 'session_busy';
         emit({
           type: 'turn_end',
           runId,
@@ -2177,6 +2213,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
         });
         log('start_failed', { error: message });
       }
+      log('turn_end', {
+        turnStatus: finalStatus,
+        aborted,
+        ...(aborted ? {} : { error: errorMessage(error) }),
+      });
       if (threadId) {
         if (!retainEndedTasks(threadId)) connection.unsubscribe(threadId, sink);
       }

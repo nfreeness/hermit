@@ -22,6 +22,23 @@ export class CodexRpcError extends Error {
   }
 }
 
+/**
+ * A request got no answer within its deadline. It is deliberately not a
+ * `CodexRpcError`: no runtime rejection exists, so a timed-out `turn/start`
+ * stays unconfirmed and keeps its existing crash classification.
+ */
+export class CodexRequestTimeoutError extends Error {
+  readonly method: string;
+  readonly timeoutMs: number;
+
+  constructor(method: string, timeoutMs: number, message = `codex ${method} timed out after ${timeoutMs}ms`) {
+    super(message);
+    this.name = 'CodexRequestTimeoutError';
+    this.method = method;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
 export const METHOD_NOT_FOUND = -32601;
 /**
  * The app-server reports a request variant it does not know as an invalid
@@ -123,7 +140,7 @@ export class CodexClient {
         timeout > 0
           ? setTimeout(() => {
               if (!this.pending.delete(id)) return;
-              reject(new Error(`codex ${method} timed out after ${timeout}ms`));
+              reject(new CodexRequestTimeoutError(method, timeout));
             }, timeout)
           : null;
       timer?.unref?.();

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
 import type { BackgroundTaskInfo } from '@hermit/protocol';
+import { CodexRequestTimeoutError } from './client.js';
 
 /**
  * A hard abort must not release the thread's turn slot while the runtime turn
@@ -218,7 +219,7 @@ test('a completed turn republishes live background terminals after turn_end', as
 
 test('an unconfirmed turn/start rebuilds the connection instead of freeing the slot', async () => {
   fake = new FakeConnection();
-  fake.startError = new Error('turn/start timed out');
+  fake.startError = new CodexRequestTimeoutError('turn/start', 30_000);
   const events: RunEvent[] = [];
   startCodexRun({
     runId: 'run-unconfirmed-start',
