@@ -13,6 +13,7 @@ import type {
   PermissionMode,
   QueueState,
   RunSnapshot,
+  RunStage,
   ServerErrorCode,
   ServerMsg,
   SlashCommandInfo,
@@ -55,6 +56,11 @@ export interface RunView {
    */
   currentTurnId?: string;
   status: 'running' | 'requires_action' | 'idle';
+  /**
+   * Observable startup progress from the server. Absent means unknown: an
+   * older server, an external writer or a harness that reports none.
+   */
+  stage?: RunStage;
   items: Item[];
   permissions: PendingPermission[];
   questions: PendingQuestion[];
@@ -197,6 +203,7 @@ function baseRun(input: {
   turnActiveMs?: number;
   turnActiveAt?: number;
   status?: RunView['status'];
+  stage?: RunStage;
   permissionMode?: PermissionMode;
   planBaseMode?: PermissionMode | null;
   model?: string;
@@ -215,6 +222,7 @@ function baseRun(input: {
     ...(input.turnActiveMs !== undefined ? { turnActiveMs: input.turnActiveMs } : {}),
     ...(input.turnActiveAt !== undefined ? { turnActiveAt: input.turnActiveAt } : {}),
     status: input.status ?? 'running',
+    ...(input.stage ? { stage: input.stage } : {}),
     items: [],
     permissions: [],
     questions: [],
@@ -379,6 +387,19 @@ function applyItemEffect(run: RunView, effect: RunItemEffect): Item[] | null {
     default:
       return null;
   }
+}
+
+/** Drop the stage key so an authoritative absent value erases an older one. */
+function withoutStage(run: RunView): RunView {
+  if (!Object.hasOwn(run, 'stage')) return run;
+  const next = { ...run };
+  delete next.stage;
+  return next;
+}
+
+/** A newer server may send a stage this client does not know; treat it as unknown. */
+function knownStage(value: unknown): RunStage | undefined {
+  return value === 'starting' || value === 'preparing' || value === 'running' ? value : undefined;
 }
 
 function applyRunEvent(run: RunView, message: ServerMsg): RunView {
@@ -561,8 +582,9 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       };
     }
     case 'run_status': {
+      const stage = knownStage(message.stage);
       return {
-        ...run,
+        ...withoutStage(run),
         status: message.state,
         ...(message.sessionId ? { sessionId: message.sessionId } : {}),
         ...(message.permissionMode ? { permissionMode: message.permissionMode } : {}),
@@ -571,6 +593,8 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
         // Never clear here: only `run_removed` ends an edit anchor.
         ...(typeof message.editFrom === 'string' ? { editFrom: message.editFrom } : {}),
         ...(typeof message.editFromAt === 'string' ? { editFromAt: message.editFromAt } : {}),
+        // Authoritative: present sets the stage, absent clears an older value.
+        ...(stage ? { stage } : {}),
       };
     }
     case 'effort_update': {
@@ -594,7 +618,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // The reply for this stretch is finished but the run is not: the CLI
       // owns background work and will wake the session when it settles. Keep
       // the turn open so the wake-up answer lands in the same turn.
-      const settled = settleBlocks(run);
+      const settled = withoutStage(settleBlocks(run));
       return {
         ...settled,
         paused: true,
@@ -617,7 +641,7 @@ function applyRunEvent(run: RunView, message: ServerMsg): RunView {
       // The process is gone; keep the task list so the panel can still say what
       // ran and how it ended. A task the server never settled is stopped here.
       const settled: RunView = {
-        ...settleBlocks(run),
+        ...withoutStage(settleBlocks(run)),
         status: 'idle',
         ended: true,
         paused: false,
@@ -697,6 +721,10 @@ function replaySnapshot(snapshot: RunSnapshot): RunView {
   if (snapshot.planBaseMode !== undefined) run = { ...run, planBaseMode: snapshot.planBaseMode };
   if (snapshot.model) run = { ...run, model: snapshot.model };
   if (snapshot.effort !== undefined) run = { ...run, effort: snapshot.effort };
+  // The snapshot is authoritative for the stage: an absent field means the
+  // stage is unknown or was cleared, never a value carried by an older replay.
+  const snapshotStage = knownStage(snapshot.stage);
+  run = snapshotStage ? { ...run, stage: snapshotStage } : withoutStage(run);
   // The clock belongs to the snapshot, not to the event log: replaying a
   // `turn_pause` would put the bank back to the pause value and a `user_item`
   // would re-base the open segment. The snapshot's activity already includes
@@ -775,7 +803,7 @@ function mergeSnapshotRun(existing: RunView, replayed: RunView, snapshot: RunSna
   // authority). When the snapshot is from an older server and neither source
   // exists, `replaySnapshot` leaves the key out and the spread keeps existing.
   const merged: RunView = {
-    ...existing,
+    ...withoutStage(existing),
     ...replayed,
     items: mergeSnapshotItems(existing.items, replayed.items),
     ...(existing.local ? { local: true } : {}),
@@ -862,6 +890,7 @@ function runFromResync(payload: RunResyncPayload, existing: RunView | undefined)
     ...(snapshot.planBaseMode !== undefined ? { planBaseMode: snapshot.planBaseMode } : {}),
     ...(snapshot.model ? { model: snapshot.model } : {}),
     ...(snapshot.effort !== undefined ? { effort: snapshot.effort } : {}),
+    ...(knownStage(snapshot.stage) ? { stage: knownStage(snapshot.stage) } : {}),
     // The payload's items come from the server accumulator, which keeps an
     // older turn's blocks as they were when a steer cut it. Settle those
     // turns against the payload's current turn; keep local notices as-is.
