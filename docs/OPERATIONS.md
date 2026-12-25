@@ -97,7 +97,7 @@
 | `logs/last-run.json` | 服务端本轮启动标记（0600，原子写）：`bootId`/`pid`/`startedAt`/`owner`/`port`/`buildId`，`uncaughtException` 后带 `exitReason:'uncaught'`；正常退出写 `server_stopped` 后删除，崩溃或强杀后留在原地下次启动报 `boot_unclean`；可随时手动删除，只会丢失一次上次运行线索 |
 | `logs/desktop-run.json` | 桌面壳本轮启动标记（0600，原子写）：`bootId`/`pid`/`startedAt`/`version`，`uncaughtException` 后带 `exitReason:'uncaught'`；正常退出写 `desktop_stopped` 后删除，异常退出后留原地下次启动报 `desktop_previous_exit`；可随时手动删除 |
 | `token` | 本机令牌（0600） |
-| `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间） |
+| `devices.json` | 已配对设备（0600，只存令牌的 sha256、名称与最后在线时间）；鉴权按 mtime/size 缓存异步读取，瞬态不可读时 fail closed（HTTP 503 / WS 握手关闭） |
 | `audit.log` / `audit.log.1` | 安全事件流水（0600） |
 
 ### 读模型持久化与备份
@@ -289,7 +289,7 @@ curl -s -H "Authorization: Bearer $(cat ~/.hermit-ai/token)" \
 gunzip -c hermit-diagnostics.jsonl.gz | head -1 | jq .
 ```
 
-返回按新到旧排列。页面入口在 **设置 → 诊断**（状态与临时诊断开关、三来源日志列表、导出诊断包与打开日志目录）；脚本化查询仍用上面的 `curl` / `jq`，日志行也可以直接用 `rg` 在各 `*.jsonl` / `desktop.log` 里搜。写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
+返回按新到旧排列。页面入口在 **设置 → 诊断**（状态与临时诊断开关、三来源日志列表、导出诊断包与打开日志目录）；脚本化查询仍用上面的 `curl` / `jq`，日志行也可以直接用 `rg` 在各 `*.jsonl` / `desktop.log` 里搜。服务端日志与审计写入走有界有序异步队列（默认最多 4096 行/4 MiB，队满丢弃最早未写的旧行），轮转异步执行，进程退出时最多等 500ms flush 未写数据；写日志失败（状态目录只读、磁盘满）只会在 stderr 提示一次，不影响请求。
 
 桌面壳把结构化事件写入 `~/.hermit-ai/logs/desktop.log`（JSON lines，字段同 `server.jsonl`，`bindings:{module:'desktop', windowId}`，URL 去掉 token）；级别只由桌面进程启动时的 `HERMIT_LOG_LEVEL` 决定（模块 `desktop`，默认 `info`，不读 `logs/config.json`，不受服务端临时覆盖影响）；桌面壳拉起正式 server 子进程时会清除继承的 `HERMIT_LOG_LEVEL`，server 按自己的 `logs/config.json` 或默认决定级别，`renderer_gone` 为 error、`renderer_unresponsive` 为 warn、`renderer_memory` 阈值采样 warn / `periodic=true` info、其余 info。事件名为 snake_case：渲染进程崩溃 `renderer_gone`、无响应 `renderer_unresponsive`/`renderer_responsive`、内存采样 `renderer_memory`、堆快照 `renderer_heap_snapshot`；崩溃/无响应/内存采样带最近一次内存样本（`workingSetMb`、`heapMb`、`sampledSecAgo`），`renderer_memory` 的 `pid` 是渲染进程 pid（`webContents.getOSProcessId()`），soak 周期性采样行带 `periodic:true`。启动里程碑也写入同一日志：`window_created`（`loadPlan:skeleton|defer|load`、`show`）、`skeleton_loaded`、`window_ready_to_show`、`server_ready`、`window_loaded`（`deferred`、`shown`、`reason`：`server-ready|show|command|settings|retry|recovery`）、`window_load_deferred`（隐藏窗口保持待加载）、`window_load_retry`（`attempts`、`retryMs`），均带 `sinceStartMs`。旧纯文本格式的 `desktop.log` 在升级后首次获得单实例锁启动时改名为 `desktop.log.legacy`（拿不到锁的第二实例不迁移、不读写日志），新日志从空 JSONL 开始。
 
