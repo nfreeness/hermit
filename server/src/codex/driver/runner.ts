@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import type {
@@ -18,7 +18,7 @@ import { CodedError, errorMessage } from '../../coded-error.js';
 import { codexControlErrorCode } from '../control.js';
 import { asArray, asObject, asString } from '../../json-guards.js';
 import { createLogger } from '../../logging/index.js';
-import { readAttachment } from '../../state/attachments.js';
+import { readAttachmentAsync } from '../../state/attachments.js';
 import { isCompactCommand } from '../../agent/input.js';
 import { notificationPreview } from '../../agent/notification-preview.js';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from '../../agent/harness.js';
@@ -485,12 +485,11 @@ export function startCodexRun(options: RunOptions): RunHandle {
 
   const cleanupTemp = () => {
     if (!tempDir) return;
-    try {
-      rmSync(tempDir, { recursive: true, force: true });
-    } catch {
-      /* the temp directory is best effort */
-    }
+    const dir = tempDir;
     tempDir = null;
+    void rm(dir, { recursive: true, force: true }).catch(() => {
+      /* the temp directory is best effort */
+    });
   };
 
   /**
@@ -656,12 +655,12 @@ export function startCodexRun(options: RunOptions): RunHandle {
     });
   };
 
-  const imageInputs = (images: ImageRef[]): unknown[] => {
+  const imageInputs = async (images: ImageRef[]): Promise<unknown[]> => {
     const inputs: unknown[] = [];
     for (const image of images) {
-      const read = readAttachment(image.id);
+      const read = await readAttachmentAsync(image.id);
       if (!read) continue;
-      if (!tempDir) tempDir = mkdtempSync(path.join(tmpdir(), 'hermit-codex-'));
+      if (!tempDir) tempDir = await mkdtemp(path.join(tmpdir(), 'hermit-codex-'));
       const extension =
         read.mediaType === 'image/jpeg'
           ? '.jpg'
@@ -672,7 +671,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
               : '.webp';
       const file = path.join(tempDir, `${image.id}${extension}`);
       try {
-        writeFileSync(file, read.buffer, { mode: 0o600 });
+        await writeFile(file, read.buffer, { mode: 0o600 });
         inputs.push({ type: 'localImage', path: file });
       } catch {
         /* an unreadable attachment is left out rather than failing the turn */
@@ -681,7 +680,12 @@ export function startCodexRun(options: RunOptions): RunHandle {
     return inputs;
   };
 
-  const buildInput = (text: string, images: ImageRef[], parts?: InputPart[], context?: string | null): unknown[] => {
+  const buildInput = async (
+    text: string,
+    images: ImageRef[],
+    parts?: InputPart[],
+    context?: string | null,
+  ): Promise<unknown[]> => {
     const input: unknown[] = [];
     // Native skill items go first, the way the runtime's own composer orders
     // them; several ride one turn, so a message can invoke more than one.
@@ -693,7 +697,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
     // A session snapshot is user text here: the runtime has no prompt hook and
     // its resume path ignores developer instructions.
     if (context) input.push({ type: 'text', text: context });
-    input.push(...imageInputs(images));
+    input.push(...(await imageInputs(images)));
     if (input.length === 0) input.push({ type: 'text', text: '' });
     return input;
   };
@@ -1595,7 +1599,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         const started = await connection.request<Dict>(
           'turn/start',
           {
-            ...turnParams(buildInput(input.text, input.images, input.parts, referenceContext)),
+            ...turnParams(await buildInput(input.text, input.images, input.parts, referenceContext)),
             // The turn belongs to this message, not to the run's first prompt;
             // the read side aliases turns by this client id.
             clientUserMessageId: input.uuid,
@@ -1644,7 +1648,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       const response = await connection.request<Dict>('turn/steer', {
         threadId,
         expectedTurnId: expected,
-        input: buildInput(input.text, input.images, input.parts, referenceContext),
+        input: await buildInput(input.text, input.images, input.parts, referenceContext),
         clientUserMessageId: input.uuid,
       });
       const next = asString(asObject(response)?.turnId);
@@ -2112,7 +2116,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
           : null;
         const started = await connection.request<Dict>(
           'turn/start',
-          turnParams(buildInput(options.text, options.images, options.parts, referenceContext)),
+          turnParams(await buildInput(options.text, options.images, options.parts, referenceContext)),
           TURN_TIMEOUT_MS,
         );
         const startedTurnId = turnIdOf(started) ?? asString(asObject(started?.turn)?.id);

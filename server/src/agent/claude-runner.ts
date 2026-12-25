@@ -20,7 +20,7 @@ import { parseForkedSkillLaunches, stripLaunchRecords } from '../claude/subagent
 import { normalizeQuestions } from '../claude/questions.js';
 import { parseSkillInvocation, skillTitleSeed } from '../claude/title-seed.js';
 import { createClaudeSpawner } from '../process/claude-spawn.js';
-import { saveAttachmentBase64 } from '../state/attachments.js';
+import { saveAttachmentBase64Async } from '../state/attachments.js';
 import { BackgroundTaskTracker } from './background-tasks.js';
 import type { BackgroundTaskSource } from './task-source.js';
 import { readTaskOutputFile, rememberTaskOutputFile } from './task-outputs.js';
@@ -32,7 +32,8 @@ import { errorMessage } from '../coded-error.js';
 import { createLogger } from '../logging/index.js';
 import { notificationPreview } from './notification-preview.js';
 import { toSdkSystemPrompt } from './prompt.js';
-import { InputQueue, buildUserMessage } from './user-messages.js';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { InputQueue, buildUserMessage, buildUserMessageSync } from './user-messages.js';
 
 // Kept on this module because callers and tests use it alongside the runner.
 export { toSdkSystemPrompt };
@@ -319,7 +320,7 @@ function resultToText(content: unknown): string {
   return preview(parts.join('\n'));
 }
 
-function imagesFromToolResult(content: unknown): ImageRef[] {
+async function imagesFromToolResult(content: unknown): Promise<ImageRef[]> {
   if (!Array.isArray(content)) return [];
   const images: ImageRef[] = [];
   for (const block of content) {
@@ -328,7 +329,7 @@ function imagesFromToolResult(content: unknown): ImageRef[] {
     if (value.type !== 'image') continue;
     const source = value.source as Record<string, unknown> | undefined;
     if (!source || source.type !== 'base64' || typeof source.data !== 'string') continue;
-    const image = saveAttachmentBase64(
+    const image = await saveAttachmentBase64Async(
       source.data,
       typeof source.media_type === 'string' ? source.media_type : undefined,
     );
@@ -589,8 +590,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    * queued message cannot jump ahead of it; `hold()` keeps the CLI from reading
    * it until the MCP servers have connected (see `waitForMcpReady`).
    */
-  const firstPrompt = buildUserMessage(options.text, options.images, options.sessionId, options.turnUuid);
-  input.push(firstPrompt);
+  const firstPrompt = buildUserMessageSync(options.text, options.images, options.sessionId, options.turnUuid);
+  if (firstPrompt) input.push(firstPrompt);
+  else input.reserveHead(buildUserMessage(options.text, options.images, options.sessionId, options.turnUuid));
   input.hold();
 
   /**
@@ -1248,30 +1250,36 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     workedTime: 'hermit',
     steer: ({ text, images, uuid }) => {
       if (hardAborted || ended) return null;
-      if (!input.push(buildUserMessage(text, images, sessionId, uuid, 'now'))) {
-        return null;
-      }
-      turnId = uuid;
-      // A `now` message opens a turn of its own even when the run was paused on
-      // background work, so the pause, its settle timer and any earlier stop
-      // no longer describe this run.
-      interruptPending = false;
-      beginTurn();
-      aborted = false;
-      const slot: TurnSlot = {
-        turnId: uuid,
-        promptUuid: uuid,
-        aliases: new Set(),
-        seq: nextSlotSeq++,
-        closed: false,
+      const land = (message: SDKUserMessage): string | null => {
+        if (hardAborted || ended) return null;
+        if (!input.push(message)) {
+          return null;
+        }
+        turnId = uuid;
+        // A `now` message opens a turn of its own even when the run was paused on
+        // background work, so the pause, its settle timer and any earlier stop
+        // no longer describe this run.
+        interruptPending = false;
+        beginTurn();
+        aborted = false;
+        const slot: TurnSlot = {
+          turnId: uuid,
+          promptUuid: uuid,
+          aliases: new Set(),
+          seq: nextSlotSeq++,
+          closed: false,
+        };
+        openSlots.push(slot);
+        slotByUuid.set(uuid, slot);
+        // Registering a steered slot does not move an open cursor or close the
+        // cut turn's slot: that slot's result has not arrived yet. When the
+        // cursor is empty (a paused run cleared its slots) this slot becomes it.
+        if (!activeSlot || activeSlot.closed) activeSlot = slot;
+        return turnId;
       };
-      openSlots.push(slot);
-      slotByUuid.set(uuid, slot);
-      // Registering a steered slot does not move an open cursor or close the
-      // cut turn's slot: that slot's result has not arrived yet. When the
-      // cursor is empty (a paused run cleared its slots) this slot becomes it.
-      if (!activeSlot || activeSlot.closed) activeSlot = slot;
-      return turnId;
+      const sync = buildUserMessageSync(text, images, sessionId, uuid, 'now');
+      if (sync) return land(sync);
+      return buildUserMessage(text, images, sessionId, uuid, 'now').then(land);
     },
     setPermissionMode: async (mode) => {
       if (!stream) throw new Error('运行尚未开始');
@@ -2450,7 +2458,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
             if (launchedId && launchedCommand && tasks.observeTaskCommand(launchedId, launchedCommand)) {
               emitTasks(false);
             }
-            const images = imagesFromToolResult(block.content);
+            const images = await imagesFromToolResult(block.content);
             emit({
               type: 'tool_result',
               runId,

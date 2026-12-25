@@ -74,7 +74,7 @@ import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
 import { noteSessionTailDelivered } from '../state/unread-tail.js';
-import { attachmentById } from '../state/attachments.js';
+import { attachmentByIdAsync } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
 import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message.js';
@@ -3446,7 +3446,7 @@ export class Hub {
             ack({ error: '无效的图片引用', code: 'attachment_ref_invalid' });
             return;
           }
-          const image = attachmentById(id);
+          const image = await attachmentByIdAsync(id);
           if (!image) {
             ack({ error: '图片附件不存在，请重新上传', code: 'attachment_missing' });
             return;
@@ -3724,7 +3724,7 @@ export class Hub {
         this.reject(ws, '无效的图片引用', message.runId, 'attachment_ref_invalid', sessionId ?? undefined);
         return;
       }
-      const image = attachmentById(id);
+      const image = await attachmentByIdAsync(id);
       if (!image) {
         this.reject(ws, '图片附件不存在，请重新上传', message.runId, 'attachment_missing', sessionId ?? undefined);
         return;

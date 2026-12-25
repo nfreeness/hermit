@@ -1,14 +1,15 @@
 import assert from 'node:assert/strict';
+import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import test from 'node:test';
 import { InputQueue, buildUserMessage } from './user-messages.js';
 
-function message(uuid: string) {
+function message(uuid: string): Promise<SDKUserMessage> {
   return buildUserMessage('hi', [], null, uuid);
 }
 
 test('a held input queue delivers only after release', async () => {
   const queue = new InputQueue();
-  queue.push(message('m-1'));
+  queue.push(await message('m-1'));
   queue.hold();
   const iterator = queue[Symbol.asyncIterator]();
   let settled = false;
@@ -26,7 +27,7 @@ test('a held input queue delivers only after release', async () => {
 
 test('a closed input queue never hands out its queued prompt, release included', async () => {
   const queue = new InputQueue();
-  queue.push(message('m-2'));
+  queue.push(await message('m-2'));
   queue.hold();
   const iterator = queue[Symbol.asyncIterator]();
   const pending = iterator.next();
@@ -44,7 +45,7 @@ test('a closed input queue never hands out its queued prompt, release included',
 test('a closed input queue with an unread prompt stays empty', async () => {
   const queue = new InputQueue();
   queue.hold();
-  queue.push(message('m-3'));
+  queue.push(await message('m-3'));
   queue.close();
   const iterator = queue[Symbol.asyncIterator]();
   const result = await iterator.next();

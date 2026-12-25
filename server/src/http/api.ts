@@ -139,7 +139,7 @@ import {
   sessionStatesSnapshot,
   setWaitingAck,
 } from '../state/app-state.js';
-import { readAttachment, saveAttachmentBuffer } from '../state/attachments.js';
+import { readAttachmentAsync, saveAttachmentBufferAsync } from '../state/attachments.js';
 import { sessionExportFilename } from '@hermit/export/meta';
 import {
   finalizePrepareExport,
@@ -734,19 +734,23 @@ export function apiRouter(deps: ApiDeps): Router {
   };
 
   // Raw uploads must be parsed before the JSON body middleware.
-  router.post('/attachments', express.raw({ type: () => true, limit: '20mb' }), (req, res) => {
-    const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    if (!body.length) return sendError(res, 400, 'body_empty', '空的请求体');
-    if (body.length > 20 * 1024 * 1024) {
-      return sendError(res, 413, 'upload_too_large', '单次上传不能超过 20MB');
-    }
-    const name = typeof req.query.name === 'string' ? path.basename(req.query.name) : undefined;
-    const result = saveAttachmentBuffer(body, name);
-    if (!result.image) {
-      return sendError(res, 400, result.code ?? 'upload_failed', result.error ?? '上传失败');
-    }
-    res.json({ image: result.image });
-  });
+  router.post(
+    '/attachments',
+    express.raw({ type: () => true, limit: '20mb' }),
+    asyncRoute(async (req, res) => {
+      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      if (!body.length) return sendError(res, 400, 'body_empty', '空的请求体');
+      if (body.length > 20 * 1024 * 1024) {
+        return sendError(res, 413, 'upload_too_large', '单次上传不能超过 20MB');
+      }
+      const name = typeof req.query.name === 'string' ? path.basename(req.query.name) : undefined;
+      const result = await saveAttachmentBufferAsync(body, name);
+      if (!result.image) {
+        return sendError(res, 400, result.code ?? 'upload_failed', result.error ?? '上传失败');
+      }
+      res.json({ image: result.image });
+    }),
+  );
 
   router.use(express.json({ limit: '2mb' }));
 
@@ -1834,13 +1838,16 @@ export function apiRouter(deps: ApiDeps): Router {
     res.json(payload);
   });
 
-  router.get('/attachments/:id', (req, res) => {
-    const read = readAttachment(req.params.id);
-    if (!read) return sendError(res, 404, 'attachment_missing', '附件不存在');
-    res.setHeader('Content-Type', read.mediaType);
-    res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
-    res.send(read.buffer);
-  });
+  router.get(
+    '/attachments/:id',
+    asyncRoute(async (req, res) => {
+      const read = await readAttachmentAsync(req.params.id);
+      if (!read) return sendError(res, 404, 'attachment_missing', '附件不存在');
+      res.setHeader('Content-Type', read.mediaType);
+      res.setHeader('Cache-Control', 'private, max-age=31536000, immutable');
+      res.send(read.buffer);
+    }),
+  );
 
   router.get(
     '/extensions/icon',

@@ -31,7 +31,7 @@ import { CodedError } from '../coded-error.js';
 import { createLogger, type Logger } from '../logging/index.js';
 import type { ConnectionOrigin } from '../logging/connection-log.js';
 import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
-import { attachmentById } from '../state/attachments.js';
+import { attachmentsByIdsAsync } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
 import { recordTaskInventory, settleTaskInventory, taskDisplayKey } from '../state/task-inventory.js';
 import { recordTurn } from '../state/telemetry.js';
@@ -104,6 +104,8 @@ import {
 /** A queue item carries the prompt fixed when it was queued (server-only). */
 interface QueuedPromptMessage extends QueuedMessage {
   prompt?: SessionPromptBinding;
+  /** Image refs resolved at submit time; avoids re-reading attachment files on release. */
+  resolvedImages?: ImageRef[];
   /** Tokens parsed when the message was submitted; lowering still owns them. */
   parts?: InputPart[];
   /**
@@ -1029,7 +1031,7 @@ export class RunManager {
     text: string;
     /** Parsed tokens from the queued submission. */
     parts?: InputPart[];
-    imageIds: string[];
+    images: ImageRef[];
     permissionMode: PermissionMode;
     planBaseMode?: PermissionMode | null;
     model?: string;
@@ -1043,11 +1045,7 @@ export class RunManager {
     /** The connection that asked for this run; diagnostics only. */
     origin?: ConnectionOrigin;
   }): { ok: true; runId: string } | { ok: false; error: string; code?: ServerErrorCode } {
-    const images: ImageRef[] = [];
-    for (const id of input.imageIds) {
-      const image = attachmentById(id);
-      if (image) images.push(image);
-    }
+    const images = [...input.images];
     const runId = input.runId ?? randomUUID();
     const result = this.start({
       runId,
@@ -1214,7 +1212,7 @@ export class RunManager {
           cwd: input.cwd,
           text: input.text,
           ...(input.parts && input.parts.length > 0 ? { parts: input.parts } : {}),
-          imageIds: input.images.map((image) => image.id),
+          images: input.images,
           permissionMode: input.permissionMode,
           ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
           ...(input.model ? { model: input.model } : {}),
@@ -1239,6 +1237,7 @@ export class RunManager {
       ...(input.parts && input.parts.length > 0 ? { parts: input.parts } : {}),
       backend,
       imageIds: input.images.map((image) => image.id),
+      resolvedImages: input.images,
       permissionMode: input.permissionMode,
       ...(input.planBaseMode !== undefined ? { planBaseMode: input.planBaseMode } : {}),
       ...(input.model ? { model: input.model } : {}),
@@ -2061,7 +2060,7 @@ export class RunManager {
       cwd: item.cwd,
       text: item.text,
       ...(item.parts && item.parts.length > 0 ? { parts: item.parts } : {}),
-      imageIds: item.imageIds,
+      images: item.resolvedImages ?? [],
       permissionMode: this.releaseMode(target, item.permissionMode),
       ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
       effort: this.releaseEffort(target, item.effort),
@@ -2201,7 +2200,7 @@ export class RunManager {
         try {
           turnId = await active.handle.steer({
             text: lowered.text,
-            images: item.imageIds.map((id) => attachmentById(id)).filter((image): image is ImageRef => Boolean(image)),
+            images: item.resolvedImages ?? (await attachmentsByIdsAsync(item.imageIds)),
             uuid: item.id,
             ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
           });
@@ -2258,7 +2257,7 @@ export class RunManager {
         cwd: item.cwd,
         text: item.text,
         ...(item.parts && item.parts.length > 0 ? { parts: item.parts } : {}),
-        imageIds: item.imageIds,
+        images: item.resolvedImages ?? [],
         permissionMode: this.releaseMode(target, item.permissionMode),
         ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
         effort: this.releaseEffort(target, item.effort),
