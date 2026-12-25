@@ -3,6 +3,7 @@ import path from 'node:path';
 import { test, expect, chromium, type Page } from '@playwright/test';
 import { SESSION_IDS } from './corpus';
 import { readToken } from './token';
+import { disableTailCapability } from './tail';
 
 const token = readToken();
 const artifacts = path.join(process.cwd(), 'artifacts');
@@ -24,15 +25,28 @@ function liveTask(): Record<string, unknown> {
 
 async function injectTasks(page: Page) {
   await page.route('**/api/sessions/*', async (route) => {
-    const url = new URL(route.request().url());
-    if (route.request().method() !== 'GET' || !/^\/api\/sessions\/[^/]+$/.test(url.pathname)) {
-      await route.continue();
-      return;
+    try {
+      const url = new URL(route.request().url());
+      if (route.request().method() !== 'GET' || !/^\/api\/sessions\/[^/]+$/.test(url.pathname)) {
+        await route.continue();
+        return;
+      }
+      const response = await route.fetch();
+      const json = await response.json();
+      json.tasks = injected;
+      await route.fulfill({ response, json });
+    } catch (error) {
+      // A late background poll can still be in flight when the test finishes
+      // and Playwright tears the page down; the response is disposed then.
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        !page.isClosed() &&
+        !message.includes('Response has been disposed') &&
+        !message.includes('Target page, context or browser has been closed')
+      ) {
+        throw error;
+      }
     }
-    const response = await route.fetch();
-    const json = await response.json();
-    json.tasks = injected;
-    await route.fulfill({ response, json });
   });
 }
 
@@ -49,6 +63,7 @@ test('desktop title bar count opens the tasks tab', async ({ page }) => {
   injected = [liveTask()];
   const errors = await watchErrors(page);
   await injectTasks(page);
+  await disableTailCapability(page);
   await page.goto(`/session/${SESSION_IDS.group}?token=${encodeURIComponent(token)}`);
   await expect(page.locator('.messages')).toBeVisible();
 
@@ -113,6 +128,7 @@ test('phone badge rides the workbench toggle', async () => {
   const page = await context.newPage();
   const errors = await watchErrors(page);
   await injectTasks(page);
+  await disableTailCapability(page);
   await page.goto(`/session/${SESSION_IDS.group}?token=${encodeURIComponent(token)}`);
   await expect(page.locator('.mobile-chat-page')).toBeVisible();
 
