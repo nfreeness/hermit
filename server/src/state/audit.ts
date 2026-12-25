@@ -1,6 +1,6 @@
-import { appendFileSync, mkdirSync, renameSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { STATE_DIR } from '../config.js';
+import { AsyncLineFile } from '../logging/line-file.js';
 
 export const AUDIT_FILE = path.join(STATE_DIR, 'audit.log');
 export const AUDIT_PREVIOUS = `${AUDIT_FILE}.1`;
@@ -9,40 +9,39 @@ export const AUDIT_PREVIOUS = `${AUDIT_FILE}.1`;
 const MAX_BYTES = 2 * 1024 * 1024;
 
 /**
- * Whether this event may be appended. A full file is rotated first; if that
- * fails (a read-only directory, a rename held open), the write is dropped —
- * the log stays bounded and the next event retries the rotation. A security
+ * One ordered asynchronous writer for the audit log. A full file is rotated
+ * first (one previous generation kept); if rotation fails the event is
+ * dropped — the log stays bounded and the next event retries. A security
  * decision never depends on the log, so losing lines is the safe side.
  */
-function mayAppend(): boolean {
-  try {
-    if (statSync(AUDIT_FILE).size < MAX_BYTES) return true;
-  } catch {
-    return true; // no file yet
-  }
-  try {
-    // Overwrites the previous generation; rename is atomic on the same volume.
-    renameSync(AUDIT_FILE, AUDIT_PREVIOUS);
-    return true;
-  } catch {
-    return false;
-  }
-}
+const writer = new AsyncLineFile({
+  file: AUDIT_FILE,
+  maxBytes: MAX_BYTES,
+  keep: 1,
+  mode: 0o600,
+  maxQueueLines: 2048,
+  maxQueueBytes: MAX_BYTES,
+  dropOnRotateFailure: true,
+});
 
 /**
  * One JSON line per security-relevant event: token rotation, a blocked source,
  * a refused capability, a remote connection coming and going. Best effort by
- * design — an audit write must never turn a clean response into a 500.
+ * design — an audit write must never turn a clean response into a 500, and
+ * callers never receive a rejected promise.
  */
 export function audit(event: string, detail: Record<string, unknown> = {}): void {
   try {
-    mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
-    if (!mayAppend()) return;
     const line = JSON.stringify({ at: new Date().toISOString(), event, ...detail });
-    appendFileSync(AUDIT_FILE, line + '\n', { mode: 0o600 });
+    writer.write(line);
   } catch {
     /* best effort */
   }
+}
+
+/** Resolve once every queued audit line has been handed to the filesystem. */
+export function flushAudit(): Promise<void> {
+  return writer.flush();
 }
 
 /**

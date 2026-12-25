@@ -3355,7 +3355,7 @@ test('shutdown flushes a debounced queue removal', async () => {
   );
 });
 
-test('run_created carries the originating connection in bindings and data', () => {
+test('run_created carries the originating connection in bindings and data', async () => {
   const file = path.join(stateDir, 'run-origin.jsonl');
   const log = new Logger({ file, console: false, scope: 'run' });
   const { manager } = boundaryManager('claude-code', { log });
@@ -3368,6 +3368,7 @@ test('run_created carries the originating connection in bindings and data', () =
   };
   const result = manager.start(runInput({ runId: 'run-origin', sessionId: null, text: 'hi', origin }));
   assert.equal(result.ok, true);
+  await log.flush();
   const lines = fs
     .readFileSync(file, 'utf8')
     .trim()
@@ -3387,7 +3388,7 @@ test('run_created carries the originating connection in bindings and data', () =
   assert.equal(created.bindings.module, 'run');
 });
 
-test('run_abort carries the acting connection in bindings and data', () => {
+test('run_abort carries the acting connection in bindings and data', async () => {
   const file = path.join(stateDir, 'run-abort-actor.jsonl');
   const log = new Logger({ file, console: false, scope: 'run' });
   const manager = new RunManager(
@@ -3430,6 +3431,7 @@ test('run_abort carries the acting connection in bindings and data', () => {
   };
   assert.equal(manager.abort('run-actor', { reason: 'client', actor }), true);
   assert.deepEqual(calls, ['interrupt']);
+  await log.flush();
   const lines = fs
     .readFileSync(file, 'utf8')
     .trim()

@@ -12,9 +12,8 @@
  * its log line could not be written.
  */
 
-import { appendFileSync, mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
-import path from 'node:path';
 import { SERVER_LOG_LEVELS, type ServerLogLevel } from '@hermit/protocol';
+import { AsyncLineFile } from './line-file.js';
 import { redactRecord, redactText } from './redact.js';
 
 export const LOG_LEVELS = SERVER_LOG_LEVELS;
@@ -55,103 +54,42 @@ export interface LoggerOptions {
 const DEFAULT_MAX_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_KEEP = 3;
 export const DEFAULT_MAX_AGE_DAYS = 14;
-const DAY_MS = 24 * 60 * 60 * 1000;
 
 /**
  * One writer per process, shared by every child logger. Rotation renames the
  * active file aside and shifts older generations down; a log line lost during
  * a failed rotation is preferable to an ever-growing file. Rotated generations
- * past `maxAgeDays` are removed on first write and on every rotation.
+ * past `maxAgeDays` are removed on first write and on every rotation. Writes
+ * are queued and land asynchronously in call order.
  */
 class FileSink {
-  private dirReady = false;
-  private pruned = false;
-  private warned = false;
+  private readonly writer: AsyncLineFile;
 
-  constructor(
-    private readonly file: string,
-    private readonly maxBytes: number,
-    private readonly keep: number,
-    private readonly maxAgeDays: number,
-    private readonly now: () => number,
-  ) {}
+  constructor(file: string, maxBytes: number, keep: number, maxAgeDays: number, now: () => number) {
+    this.writer = new AsyncLineFile({
+      file,
+      maxBytes,
+      keep,
+      maxAgeDays,
+      mode: 0o600,
+      now,
+      onError: (error) => {
+        try {
+          const message = error instanceof Error ? error.message : String(error);
+          process.stderr.write(`[logging] 日志写入失败，后续日志只输出到控制台：${message}\n`);
+        } catch {
+          /* stderr itself may be gone */
+        }
+      },
+    });
+  }
 
   write(line: string): void {
-    const payload = `${line}\n`;
-    try {
-      if (!this.dirReady) {
-        mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-        this.dirReady = true;
-      }
-      if (!this.pruned) {
-        this.pruned = true;
-        this.pruneExpired();
-      }
-      this.rotateIfNeeded(Buffer.byteLength(payload));
-      appendFileSync(this.file, payload, { mode: 0o600 });
-    } catch (error) {
-      this.warnOnce(error);
-    }
+    this.writer.write(line);
   }
 
-  private pruneExpired(): void {
-    if (!(this.maxAgeDays > 0) || this.keep <= 0) return;
-    const cutoff = this.now() - this.maxAgeDays * DAY_MS;
-    for (let generation = 1; generation <= this.keep; generation += 1) {
-      const target = `${this.file}.${generation}`;
-      try {
-        if (statSync(target).mtimeMs < cutoff) unlinkSync(target);
-      } catch {
-        /* missing or unreadable generation */
-      }
-    }
-  }
-
-  private rotateIfNeeded(incoming: number): void {
-    let size: number;
-    try {
-      size = statSync(this.file).size;
-    } catch {
-      return; // no file yet
-    }
-    if (size + incoming <= this.maxBytes) return;
-    if (this.keep <= 0) {
-      try {
-        unlinkSync(this.file);
-      } catch {
-        /* the next append recreates it */
-      }
-      return;
-    }
-    try {
-      unlinkSync(`${this.file}.${this.keep}`);
-    } catch {
-      /* oldest generation may not exist yet */
-    }
-    for (let generation = this.keep - 1; generation >= 1; generation -= 1) {
-      try {
-        renameSync(`${this.file}.${generation}`, `${this.file}.${generation + 1}`);
-      } catch {
-        /* missing generation */
-      }
-    }
-    try {
-      renameSync(this.file, `${this.file}.1`);
-    } catch {
-      /* keep appending to the current file rather than lose the line */
-    }
-    this.pruneExpired();
-  }
-
-  private warnOnce(error: unknown): void {
-    if (this.warned) return;
-    this.warned = true;
-    try {
-      const message = error instanceof Error ? error.message : String(error);
-      process.stderr.write(`[logging] 日志写入失败，后续日志只输出到控制台：${message}\n`);
-    } catch {
-      /* stderr itself may be gone */
-    }
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 }
 
@@ -242,6 +180,11 @@ export class Logger {
    */
   logAlways(level: LogLevel, message: string, data?: LogData): void {
     this.write(level, message, data);
+  }
+
+  /** Resolve once every line queued so far has been written (or dropped). */
+  flush(): Promise<void> {
+    return this.sink ? this.sink.flush() : Promise.resolve();
   }
 
   private write(level: LogLevel, message: string, data?: LogData): void {

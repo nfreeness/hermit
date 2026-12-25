@@ -1011,7 +1011,7 @@ export function apiRouter(deps: ApiDeps): Router {
    * `client.jsonl`. A malformed envelope is a 400; individual bad events are
    * dropped and counted.
    */
-  router.post('/diagnostics/client-log', (req, res) => {
+  router.post('/diagnostics/client-log', async (req, res) => {
     const identity = identityOf(req);
     const deviceId = identity?.deviceId ?? 'legacy';
     const parsed = validateClientLogRequest(req.body);
@@ -1025,6 +1025,7 @@ export function apiRouter(deps: ApiDeps): Router {
           ? (rawClient as Record<string, unknown>).clientId
           : undefined;
       auditClientLog(deviceId, typeof clientId === 'string' ? clientId.slice(0, 64) : undefined, 'malformed');
+      await clientLogAudit.flush();
       return sendError(res, 400, 'request_malformed', parsed.error);
     }
     const { client, events } = parsed.request;
@@ -1052,6 +1053,8 @@ export function apiRouter(deps: ApiDeps): Router {
       accepted += 1;
     }
     if (rateLimited > 0) auditClientLog(deviceId, client.clientId, 'rate_limited', { dropped: rateLimited });
+    await clientLogWriter.flush();
+    await clientLogAudit.flush();
     const payload: ClientLogResponse = { accepted, dropped };
     res.status(202).json(payload);
   });

@@ -54,7 +54,7 @@ function chatRecord(input: {
   });
 }
 
-test('identity bindings come from the connection record', () => {
+test('identity bindings come from the connection record', async () => {
   const file = path.join(stateDir, 'identity.jsonl');
   const log = new Logger({ file, level: 'debug', console: false, scope: 'ws' });
   const throttle = new ConnectionEventThrottle({ now: () => 1_000 });
@@ -68,6 +68,7 @@ test('identity bindings come from the connection record', () => {
   });
   recordConnectionEvent(log, throttle, record, 'connected');
   recordConnectionEvent(log, throttle, record, 'closed', { reason: 'client', durationMs: 42 });
+  await log.flush();
 
   const lines = readLines(file);
   assert.deepEqual(
@@ -87,7 +88,7 @@ test('identity bindings come from the connection record', () => {
   assert.equal(lines[1]?.data?.durationMs, 42);
 });
 
-test('reconnect flutter keeps one connected, one closed and one frozen flutter line', () => {
+test('reconnect flutter keeps one connected, one closed and one frozen flutter line', async () => {
   const file = path.join(stateDir, 'flutter.jsonl');
   const log = new Logger({ file, level: 'debug', console: false, scope: 'ws' });
   let now = 10_000;
@@ -108,6 +109,7 @@ test('reconnect flutter keeps one connected, one closed and one frozen flutter l
     recordConnectionEvent(log, throttle, record, 'closed', { reason: 'client', durationMs: 5 });
     now += 5;
   }
+  await log.flush();
 
   const lines = readLines(file);
   assert.equal(lines.length, 3, 'window lines: connected + closed + one flutter');
@@ -139,12 +141,13 @@ test('reconnect flutter keeps one connected, one closed and one frozen flutter l
   now += 60_000;
   const next = chatRecord({ deviceId: 'dev-flap', clientId: 'tab-flap' });
   recordConnectionEvent(log, throttle, next, 'connected');
+  await log.flush();
   const after = readLines(file);
   assert.equal(after[after.length - 1]?.msg, 'ws_connected');
   assert.equal(after[after.length - 1]?.bindings.connectionId, next.id);
 });
 
-test('legacy windows keep separate buckets per clientId, and merge without one', () => {
+test('legacy windows keep separate buckets per clientId, and merge without one', async () => {
   const file = path.join(stateDir, 'legacy.jsonl');
   const log = new Logger({ file, level: 'debug', console: false, scope: 'ws' });
   const throttle = new ConnectionEventThrottle({ now: () => 2_000 });
@@ -160,6 +163,7 @@ test('legacy windows keep separate buckets per clientId, and merge without one',
   const bare2 = chatRecord({ deviceId: LEGACY_DEVICE_ID });
   recordConnectionEvent(log, throttle, bare1, 'connected');
   recordConnectionEvent(log, throttle, bare2, 'connected');
+  await log.flush();
 
   const connected = readLines(file).filter((line) => line.msg === 'ws_connected');
   assert.deepEqual(

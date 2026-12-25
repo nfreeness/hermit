@@ -67,6 +67,11 @@ export function createLogger(bindings: Record<string, unknown> = {}, scope = 'se
   return rootLogger.child(bindings, scope);
 }
 
+/** Resolve once every queued line of the process-wide file sink has landed. */
+export function flushLogs(): Promise<void> {
+  return rootLogger.flush();
+}
+
 export { Logger } from './logger.js';
 export { isServerLogLevel, isServerLogSource, normalizeLogLimit, readLogs } from './read.js';
 export { CLIENT_LOG_FILE, DESKTOP_LOG_FILE, SERVER_LOG_FILE } from '../config.js';

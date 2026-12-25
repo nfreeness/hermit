@@ -251,4 +251,9 @@ export class ClientLogWriter {
     if (event.sessionId) bindings.sessionId = event.sessionId;
     this.logger.child(bindings, 'client').logAlways(event.level, event.msg, event.data);
   }
+
+  /** Resolve once every event written so far has landed in `client.jsonl`. */
+  flush(): Promise<void> {
+    return this.logger.flush();
+  }
 }

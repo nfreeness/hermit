@@ -9,10 +9,11 @@ import { MAX_LOG_LIMIT, normalizeLogLimit, parseLogLine, readLogs } from './read
 const root = mkdtempSync(path.join(os.tmpdir(), 'hermit-log-read-'));
 test.after(() => rmSync(root, { recursive: true, force: true }));
 
-test('the newest matching lines come back first', () => {
+test('the newest matching lines come back first', async () => {
   const file = path.join(root, 'limit.jsonl');
   const log = new Logger({ file });
   for (let index = 0; index < 5; index += 1) log.info(`line-${index}`);
+  await log.flush();
 
   const entries = readLogs({ file, limit: 2 });
   assert.deepEqual(
@@ -21,12 +22,13 @@ test('the newest matching lines come back first', () => {
   );
 });
 
-test('runId filters on the binding the run wrote', () => {
+test('runId filters on the binding the run wrote', async () => {
   const file = path.join(root, 'run.jsonl');
   const log = new Logger({ file });
   log.child({ runId: 'run-a' }).info('a-1');
   log.child({ runId: 'run-b' }).info('b-1');
   log.child({ runId: 'run-a' }).warn('a-2');
+  await log.flush();
 
   const entries = readLogs({ file, runId: 'run-a' });
   assert.deepEqual(
@@ -36,12 +38,13 @@ test('runId filters on the binding the run wrote', () => {
   assert.ok(entries.every((entry) => entry.bindings.runId === 'run-a'));
 });
 
-test('id filters on connection, client, device, run and session bindings', () => {
+test('id filters on connection, client, device, run and session bindings', async () => {
   const file = path.join(root, 'id.jsonl');
   const log = new Logger({ file });
   log.child({ connectionId: 'conn-1', clientId: 'tab-1' }).info('ws_connected');
   log.child({ deviceId: 'dev-1' }).info('ws_action');
   log.child({ sessionId: 'session-1', runId: 'run-1' }).warn('ws_rejected');
+  await log.flush();
 
   assert.deepEqual(
     readLogs({ file, id: 'conn-1' }).map((entry) => entry.msg),
@@ -66,13 +69,14 @@ test('id filters on connection, client, device, run and session bindings', () =>
   assert.deepEqual(readLogs({ file, id: 'nobody' }), []);
 });
 
-test('level is a minimum severity, not an exact match', () => {
+test('level is a minimum severity, not an exact match', async () => {
   const file = path.join(root, 'level.jsonl');
   const log = new Logger({ file, level: 'debug' });
   log.debug('debug-line');
   log.info('info-line');
   log.warn('warn-line');
   log.error('error-line');
+  await log.flush();
 
   assert.deepEqual(
     readLogs({ file, level: 'warn' }).map((entry) => entry.msg),
@@ -80,12 +84,13 @@ test('level is a minimum severity, not an exact match', () => {
   );
 });
 
-test('rotated generations are read newest first', () => {
+test('rotated generations are read newest first', async () => {
   const file = path.join(root, 'rotate.jsonl');
   const log = new Logger({ file, maxBytes: 140, keep: 2 });
   log.info('oldest');
   log.info('middle', { pad: 'x'.repeat(80) });
   log.info('newest', { pad: 'x'.repeat(80) });
+  await log.flush();
 
   const entries = readLogs({ file, keep: 2 });
   assert.deepEqual(
@@ -96,10 +101,11 @@ test('rotated generations are read newest first', () => {
   assert.equal(entries[0]?.msg, 'newest');
 });
 
-test('a torn or malformed line is skipped instead of failing the read', () => {
+test('a torn or malformed line is skipped instead of failing the read', async () => {
   const file = path.join(root, 'torn.jsonl');
   const log = new Logger({ file });
   log.info('good');
+  await log.flush();
   appendFileSync(file, '{"ts":"2026-01-01T00:00:00.000Z","level":"info"\n');
   appendFileSync(file, 'not json at all\n');
 
@@ -181,12 +187,13 @@ test('source selects the file and stamps every entry', () => {
   );
 });
 
-test('identity bindings filter exactly and AND together', () => {
+test('identity bindings filter exactly and AND together', async () => {
   const file = path.join(root, 'bindings.jsonl');
   const log = new Logger({ file });
   log.child({ sessionId: 's1', connectionId: 'c1', clientId: 'tab-1', deviceId: 'dev-1', runId: 'r1' }).info('one');
   log.child({ sessionId: 's1', connectionId: 'c2', clientId: 'tab-2', deviceId: 'dev-2', runId: 'r2' }).warn('two');
   log.child({ sessionId: 's2', connectionId: 'c1' }).info('three');
+  await log.flush();
 
   assert.deepEqual(
     readLogs({ file, sessionId: 's1' }).map((entry) => entry.msg),

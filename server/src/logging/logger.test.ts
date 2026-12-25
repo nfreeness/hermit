@@ -16,10 +16,11 @@ function lines(file: string): Record<string, any>[] {
     .map((line) => JSON.parse(line));
 }
 
-test('a line carries ts, level, msg, bindings and per-event data', () => {
+test('a line carries ts, level, msg, bindings and per-event data', async () => {
   const file = path.join(root, 'format.jsonl');
   const log = new Logger({ file, level: 'info' }).child({ runId: 'run-1', sessionId: 's-1' });
   log.info('turn_end', { durationMs: 12, status: 'completed' });
+  await log.flush();
 
   const [line] = lines(file);
   assert.equal(typeof line.ts, 'string');
@@ -31,13 +32,14 @@ test('a line carries ts, level, msg, bindings and per-event data', () => {
   assert.deepEqual(Object.keys(line).sort(), ['bindings', 'data', 'level', 'msg', 'ts']);
 });
 
-test('the level floor drops quieter lines from the file', () => {
+test('the level floor drops quieter lines from the file', async () => {
   const file = path.join(root, 'levels.jsonl');
   const log = new Logger({ file, level: 'warn' });
   log.debug('debug-line');
   log.info('info-line');
   log.warn('warn-line');
   log.error('error-line');
+  await log.flush();
 
   assert.deepEqual(
     lines(file).map((line) => line.msg),
@@ -45,7 +47,7 @@ test('the level floor drops quieter lines from the file', () => {
   );
 });
 
-test('tokens, authorization headers, attachment signatures and API keys never reach disk', () => {
+test('tokens, authorization headers, attachment signatures and API keys never reach disk', async () => {
   const file = path.join(root, 'redact.jsonl');
   // Built at runtime so the fixture itself contains no credential-shaped text.
   const ownerToken = ['owner', 'secret', 'value'].join('-');
@@ -65,6 +67,7 @@ test('tokens, authorization headers, attachment signatures and API keys never re
     note: `key ${apiKey} and ${bearer}`,
     nested: { ['password']: nestedOne, ['access_token']: nestedTwo },
   });
+  await log.flush();
 
   const raw = readFileSync(file, 'utf8');
   for (const secret of [ownerToken, bearer, apiKey, signature, cookie, nestedOne, nestedTwo]) {
@@ -77,10 +80,11 @@ test('tokens, authorization headers, attachment signatures and API keys never re
   assert.match(line.data.url, /sig=\[redacted\]/);
 });
 
-test('rotation shifts generations and keeps only the configured number', () => {
+test('rotation shifts generations and keeps only the configured number', async () => {
   const file = path.join(root, 'rotate.jsonl');
   const log = new Logger({ file, maxBytes: 200, keep: 2 });
   for (let index = 0; index < 6; index += 1) log.info(`line-${index}`, { pad: 'x'.repeat(60) });
+  await log.flush();
 
   assert.equal(existsSync(file), true);
   assert.equal(existsSync(`${file}.1`), true);
@@ -93,7 +97,7 @@ test('rotation shifts generations and keeps only the configured number', () => {
   assert.ok(statSync(file).size <= 200);
 });
 
-test('a failed write warns once on stderr and never throws', () => {
+test('a failed write warns once on stderr and never throws', async () => {
   // The parent of the log file is a regular file, so mkdir fails.
   const blocker = path.join(root, 'blocker');
   writeFileSync(blocker, '');
@@ -108,6 +112,7 @@ test('a failed write warns once on stderr and never throws', () => {
     const log = new Logger({ file });
     assert.doesNotThrow(() => log.info('first'));
     assert.doesNotThrow(() => log.info('second'));
+    await log.flush();
   } finally {
     process.stderr.write = original;
   }
@@ -115,30 +120,32 @@ test('a failed write warns once on stderr and never throws', () => {
   assert.match(warnings[0] ?? '', /日志写入失败/);
 });
 
-test('an unserializable value still produces a line', () => {
+test('an unserializable value still produces a line', async () => {
   const file = path.join(root, 'circular.jsonl');
   const log = new Logger({ file });
   const circular: Record<string, unknown> = {};
   circular.self = circular;
   log.info('circular', { circular });
+  await log.flush();
   const [line] = lines(file);
   assert.equal(line.msg, 'circular');
   assert.equal(line.data.circular.self, '[circular]');
 });
 
-test('scope stamps module and child can override the scope', () => {
+test('scope stamps module and child can override the scope', async () => {
   const file = path.join(root, 'scope.jsonl');
   const log = new Logger({ file, scope: 'run' }, { runId: 'r1' });
   log.info('parent');
   log.child({ turnId: 't1' }).info('child-inherited');
   log.child({}, 'ws').info('child-overridden');
+  await log.flush();
   const entries = lines(file);
   assert.deepEqual(entries[0].bindings, { runId: 'r1', module: 'run' });
   assert.deepEqual(entries[1].bindings, { runId: 'r1', module: 'run', turnId: 't1' });
   assert.deepEqual(entries[2].bindings, { runId: 'r1', module: 'ws' });
 });
 
-test('levelFor resolves per module on every write and children inherit it', () => {
+test('levelFor resolves per module on every write and children inherit it', async () => {
   const file = path.join(root, 'dynamic.jsonl');
   const levels: Record<string, LogLevel> = { run: 'info', ws: 'debug' };
   const log = new Logger({ file, levelFor: (scope) => levels[scope] ?? 'info' });
@@ -150,6 +157,7 @@ test('levelFor resolves per module on every write and children inherit it', () =
   levels.ws = 'error';
   runLog.debug('run-debug-now-kept');
   wsLog.debug('ws-debug-now-dropped');
+  await log.flush();
   const entries = lines(file);
   assert.deepEqual(
     entries.map((line) => line.msg),
@@ -159,7 +167,7 @@ test('levelFor resolves per module on every write and children inherit it', () =
   assert.deepEqual(entries[1].bindings, { runId: 'r1', module: 'run' });
 });
 
-test('console mirror follows the dynamic level', () => {
+test('console mirror follows the dynamic level', async () => {
   const file = path.join(root, 'mirror.jsonl');
   const mirrored: string[] = [];
   const originalLog = console.log;
@@ -178,6 +186,7 @@ test('console mirror follows the dynamic level', () => {
     floor = 'warn';
     log.info('dropped-info');
     log.warn('kept-warn');
+    await log.flush();
   } finally {
     console.log = originalLog;
     console.warn = originalWarn;
@@ -191,7 +200,7 @@ test('console mirror follows the dynamic level', () => {
   assert.match(mirrored[1] ?? '', /kept-warn/);
 });
 
-test('logAlways bypasses the threshold, still redacts and mirrors', () => {
+test('logAlways bypasses the threshold, still redacts and mirrors', async () => {
   const file = path.join(root, 'always.jsonl');
   const mirrored: string[] = [];
   const originalLog = console.log;
@@ -202,6 +211,7 @@ test('logAlways bypasses the threshold, still redacts and mirrors', () => {
     const log = new Logger({ file, level: 'error', console: true, levelFor: () => 'error' });
     log.info('filtered');
     log.logAlways('info', 'log_level_changed', { reason: 'reset', token: 'secret-token-value' });
+    await log.flush();
   } finally {
     console.log = originalLog;
   }
@@ -216,7 +226,7 @@ test('logAlways bypasses the threshold, still redacts and mirrors', () => {
   assert.match(mirrored[0] ?? '', /log_level_changed/);
 });
 
-test('rotated generations older than maxAgeDays are removed on the first write', () => {
+test('rotated generations older than maxAgeDays are removed on the first write', async () => {
   const file = path.join(root, 'age.jsonl');
   const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
   const recent = new Date(Date.now() - 13 * 24 * 60 * 60 * 1000);
@@ -226,20 +236,23 @@ test('rotated generations older than maxAgeDays are removed on the first write',
   utimesSync(`${file}.2`, recent, recent);
   const log = new Logger({ file, keep: 3, maxAgeDays: 14 });
   log.info('hello');
+  await log.flush();
   assert.equal(existsSync(`${file}.1`), false);
   assert.equal(existsSync(`${file}.2`), true);
 });
 
-test('rotation also prunes expired generations', () => {
+test('rotation also prunes expired generations', async () => {
   const file = path.join(root, 'rotate-age.jsonl');
   writeFileSync(file, `{"seed":"${'x'.repeat(80)}"}\n`);
   writeFileSync(`${file}.1`, '{"generation":1}\n');
   const log = new Logger({ file, maxBytes: 300, keep: 3, maxAgeDays: 14 });
   log.info('first', { pad: 'a'.repeat(30) });
+  await log.flush();
   assert.equal(existsSync(`${file}.1`), true);
   const old = new Date(Date.now() - 15 * 24 * 60 * 60 * 1000);
   utimesSync(`${file}.1`, old, old);
   log.info('second', { pad: 'b'.repeat(30) });
+  await log.flush();
   assert.equal(existsSync(`${file}.2`), false);
   assert.equal(existsSync(`${file}.1`), true);
   assert.equal(existsSync(file), true);

@@ -134,12 +134,13 @@ function setOldMtime(file: string): number {
   return statSync(file).mtimeMs;
 }
 
-test('first boot writes the marker without boot_unclean and a clean exit removes it', () => {
+test('first boot writes the marker without boot_unclean and a clean exit removes it', async () => {
   const dir = tempDir('first');
   const logger = makeLogger(path.join(dir, 'server.jsonl'));
   const { lifecycle, markerFile, logFile } = makeLifecycle(dir, { logger });
   assert.equal(lifecycle.inspectPreviousBoot(), null);
   lifecycle.commitBoot(null);
+  await logger.flush();
 
   const marker = JSON.parse(readFileSync(markerFile, 'utf8')) as BootMarker;
   assert.deepEqual(marker, {
@@ -157,6 +158,7 @@ test('first boot writes the marker without boot_unclean and a clean exit removes
   );
 
   lifecycle.markCleanExit('SIGTERM', 1234);
+  await logger.flush();
   assert.equal(existsSync(markerFile), false);
   const stopped = readLines(logFile).at(-1);
   assert.equal(stopped?.msg, 'server_stopped');
@@ -164,19 +166,22 @@ test('first boot writes the marker without boot_unclean and a clean exit removes
   // Idempotent: a second exit report writes nothing and removes nothing.
   const before = stamp(logFile);
   lifecycle.markCleanExit('SIGTERM', 9999);
+  await logger.flush();
   assert.deepEqual(stamp(logFile), before);
 
   // The next boot sees no previous marker.
-  const next = makeLifecycle(dir, { logger: makeLogger(logFile), bootId: 'boot-next', pid: 999 });
+  const nextLogger = makeLogger(logFile);
+  const next = makeLifecycle(dir, { logger: nextLogger, bootId: 'boot-next', pid: 999 });
   assert.equal(next.lifecycle.inspectPreviousBoot(), null);
   next.lifecycle.commitBoot(null);
+  await nextLogger.flush();
   assert.equal(
     readLines(logFile).some((line) => line.msg === 'boot_unclean'),
     false,
   );
 });
 
-test('a leftover marker reports boot_unclean with the last log line as a clue', () => {
+test('a leftover marker reports boot_unclean with the last log line as a clue', async () => {
   const dir = tempDir('unclean');
   const { logFile } = seedOld(dir, ['run_started', 'turn_end']);
   const logger = makeLogger(logFile);
@@ -198,6 +203,7 @@ test('a leftover marker reports boot_unclean with the last log line as a clue', 
   );
 
   lifecycle.commitBoot(previous);
+  await logger.flush();
   const lines = readLines(logFile);
   assert.deepEqual(
     lines.map((line) => line.msg),
@@ -220,7 +226,7 @@ test('a leftover marker reports boot_unclean with the last log line as a clue', 
   });
 });
 
-test('startup order reads the old last line before this boot writes log_config_invalid', () => {
+test('startup order reads the old last line before this boot writes log_config_invalid', async () => {
   const dir = tempDir('order');
   const { logFile } = seedOld(dir, ['run_started', 'turn_end']);
   // An error floor still records the lifecycle lines through logAlways.
@@ -234,6 +240,7 @@ test('startup order reads the old last line before this boot writes log_config_i
   assert.equal((previous as PreviousBoot).lastLogMsg, 'turn_end');
 
   lifecycle.commitBoot(previous);
+  await logger.flush();
   const lines = readLines(logFile);
   assert.deepEqual(
     lines.map((line) => line.msg),
@@ -254,7 +261,7 @@ test('startup order reads the old last line before this boot writes log_config_i
   assert.equal(marker.exitReason, undefined);
 });
 
-test('server_stopped is written past an error level floor', () => {
+test('server_stopped is written past an error level floor', async () => {
   const dir = tempDir('always');
   const logFile = path.join(dir, 'server.jsonl');
   const logger = makeLogger(logFile, 'error');
@@ -262,6 +269,7 @@ test('server_stopped is written past an error level floor', () => {
   lifecycle.commitBoot(null);
   assert.equal(existsSync(markerFile), true);
   lifecycle.markCleanExit('SIGINT', 50);
+  await logger.flush();
   assert.equal(existsSync(markerFile), false);
   const lines = readLines(logFile);
   assert.deepEqual(
@@ -271,13 +279,14 @@ test('server_stopped is written past an error level floor', () => {
   assert.equal(lines[1]?.level, 'info');
 });
 
-test('an uncaught exit keeps the marker with exitReason and the next boot reports it', () => {
+test('an uncaught exit keeps the marker with exitReason and the next boot reports it', async () => {
   const dir = tempDir('crash');
   const logFile = path.join(dir, 'server.jsonl');
   const logger = makeLogger(logFile);
   const { lifecycle, markerFile } = makeLifecycle(dir, { logger });
   lifecycle.commitBoot(null);
   lifecycle.markCrashExit('uncaught');
+  await logger.flush();
   assert.equal(existsSync(markerFile), true);
   const marker = JSON.parse(readFileSync(markerFile, 'utf8')) as BootMarker;
   assert.equal(marker.exitReason, 'uncaught');
@@ -287,9 +296,10 @@ test('an uncaught exit keeps the marker with exitReason and the next boot report
   );
 
   const nextLog = path.join(dir, 'next.jsonl');
+  const nextLogger = makeLogger(nextLog);
   // The previous log clue still comes from the shared server log file.
   const nextLifecycle = createBootLifecycle({
-    logger: makeLogger(nextLog),
+    logger: nextLogger,
     markerFile,
     logFile,
     bootId: 'boot-next',
@@ -304,6 +314,7 @@ test('an uncaught exit keeps the marker with exitReason and the next boot report
   assert.equal(previous?.exitReason, 'uncaught');
   assert.equal(previous?.bootId, 'boot-new');
   nextLifecycle.commitBoot(previous);
+  await nextLogger.flush();
   const unclean = readLines(nextLog).find((line) => line.msg === 'boot_unclean');
   assert.equal(unclean?.data?.previous?.exitReason, 'uncaught');
   assert.equal(nextLifecycle.inspectPreviousBoot()?.bootId, 'boot-next');
@@ -330,12 +341,13 @@ test('ownership gate: exit marking before commitBoot leaves the old marker and l
   assert.match(warnings[0]!, /本次启动尚未提交/);
 });
 
-test('ownership gate: a marker rewritten with another pid or bootId is never touched', () => {
+test('ownership gate: a marker rewritten with another pid or bootId is never touched', async () => {
   const dir = tempDir('foreign');
   const logFile = path.join(dir, 'server.jsonl');
   const logger = makeLogger(logFile);
   const { lifecycle, markerFile } = makeLifecycle(dir, { logger });
   lifecycle.commitBoot(null);
+  await logger.flush();
   const foreign: BootMarker = { ...OLD_MARKER, pid: 9999, bootId: 'other-boot' };
   writeFileSync(markerFile, `${JSON.stringify(foreign, null, 2)}\n`);
   const markerMtime = setOldMtime(markerFile);
@@ -344,6 +356,7 @@ test('ownership gate: a marker rewritten with another pid or bootId is never tou
 
   lifecycle.markCleanExit('SIGTERM', 10);
   lifecycle.markCrashExit('uncaught');
+  await logger.flush();
 
   assert.equal(statSync(markerFile).mtimeMs, markerMtime);
   assert.deepEqual(readFileSync(markerFile), markerBefore);
@@ -352,12 +365,13 @@ test('ownership gate: a marker rewritten with another pid or bootId is never tou
   assert.match(warnings[0]!, /其他实例/);
 });
 
-test('abortBoot removes this boot marker without server_stopped and the next boot is clean', () => {
+test('abortBoot removes this boot marker without server_stopped and the next boot is clean', async () => {
   const dir = tempDir('abort');
   const logFile = path.join(dir, 'server.jsonl');
   const logger = makeLogger(logFile);
   const { lifecycle, markerFile } = makeLifecycle(dir, { logger });
   lifecycle.commitBoot(null);
+  await logger.flush();
   assert.equal(existsSync(markerFile), true);
 
   lifecycle.abortBoot();
@@ -369,21 +383,24 @@ test('abortBoot removes this boot marker without server_stopped and the next boo
   // Ended: a later exit path cannot write a stopped line for this boot.
   lifecycle.markCleanExit('SIGTERM', 10);
   lifecycle.markCrashExit('uncaught');
+  await logger.flush();
   assert.deepEqual(
     readLines(logFile).map((line) => line.msg),
     ['server_started'],
   );
 
-  const next = makeLifecycle(dir, { logger: makeLogger(logFile), bootId: 'boot-next', pid: 999 });
+  const nextLogger = makeLogger(logFile);
+  const next = makeLifecycle(dir, { logger: nextLogger, bootId: 'boot-next', pid: 999 });
   assert.equal(next.lifecycle.inspectPreviousBoot(), null);
   next.lifecycle.commitBoot(null);
+  await nextLogger.flush();
   assert.equal(
     readLines(logFile).some((line) => line.msg === 'boot_unclean'),
     false,
   );
 });
 
-test('ownership gate: abortBoot before commitBoot or with a foreign marker leaves files untouched', () => {
+test('ownership gate: abortBoot before commitBoot or with a foreign marker leaves files untouched', async () => {
   const dir = tempDir('abort-gate');
   const { markerFile, logFile } = seedOld(dir, ['run_started', 'turn_end']);
   const markerMtime = setOldMtime(markerFile);
@@ -403,17 +420,19 @@ test('ownership gate: abortBoot before commitBoot or with a foreign marker leave
   warnings = [];
   const committed = makeLifecycle(dir, { logger, bootId: 'boot-next', pid: 555 }).lifecycle;
   committed.commitBoot(null);
+  await logger.flush();
   const foreign: BootMarker = { ...OLD_MARKER, pid: 9999, bootId: 'other-boot' };
   writeFileSync(markerFile, `${JSON.stringify(foreign, null, 2)}\n`);
   const foreignBefore = readFileSync(markerFile);
   const logAfterCommit = stamp(logFile);
   committed.abortBoot();
+  await logger.flush();
   assert.deepEqual(readFileSync(markerFile), foreignBefore);
   assert.deepEqual(stamp(logFile), logAfterCommit);
   assert.match(warnings[0]!, /其他实例/);
 });
 
-test('unhandled rejection logs a redacted, bounded error line and leaves the marker intact', () => {
+test('unhandled rejection logs a redacted, bounded error line and leaves the marker intact', async () => {
   const dir = tempDir('rejection');
   const logFile = path.join(dir, 'server.jsonl');
   const logger = makeLogger(logFile);
@@ -424,6 +443,7 @@ test('unhandled rejection logs a redacted, bounded error line and leaves the mar
   error.name = 'DemoRejection';
   error.stack = `${error.name}: ${error.message}\n${'at frame\n'.repeat(400)}`;
   lifecycle.logUnhandledRejection(error);
+  await logger.flush();
 
   const lines = readLines(logFile);
   const last = lines.at(-1)!;
@@ -443,7 +463,7 @@ test('unhandled rejection logs a redacted, bounded error line and leaves the mar
   );
 });
 
-test('marker I/O failures warn once and never block startup or exit', () => {
+test('marker I/O failures warn once and never block startup or exit', async () => {
   const dir = tempDir('io-failure');
   const logFile = path.join(dir, 'server.jsonl');
   const blocker = path.join(dir, 'not-a-dir');
@@ -465,6 +485,7 @@ test('marker I/O failures warn once and never block startup or exit', () => {
   assert.equal(lifecycle.inspectPreviousBoot(), null);
   lifecycle.commitBoot(null);
   lifecycle.markCleanExit('SIGTERM', 1);
+  await logger.flush();
   assert.deepEqual(
     readLines(logFile).map((line) => line.msg),
     ['server_started'],

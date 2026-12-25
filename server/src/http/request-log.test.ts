@@ -32,8 +32,18 @@ function readLines(file: string): Entry[] {
     .map((line) => JSON.parse(line) as Entry);
 }
 
+const createdLoggers: Array<{ flush(): Promise<void> }> = [];
+
 function loggerFor(file: string, level: 'debug' | 'info') {
-  return (bindings: Record<string, unknown>) => new Logger({ file, level, scope: 'http' }, bindings);
+  return (bindings: Record<string, unknown>) => {
+    const log = new Logger({ file, level, scope: 'http' }, bindings);
+    createdLoggers.push(log);
+    return log;
+  };
+}
+
+async function flushLoggers(): Promise<void> {
+  await Promise.all(createdLoggers.splice(0).map((log) => log.flush()));
 }
 
 function gatedApp(file: string, level: 'debug' | 'info' = 'debug') {
@@ -93,6 +103,7 @@ test('authenticated failures bind deviceId and validated clientId with a full pa
   } finally {
     await close();
   }
+  await flushLoggers();
 
   const entries = readLines(file);
   const rejected = entries.find((entry) => entry.msg === 'http_rejected');
@@ -145,6 +156,7 @@ test('an unauthenticated 401 never binds deviceId or clientId even with the head
   } finally {
     await close();
   }
+  await flushLoggers();
   const requests = readLines(file).filter((entry) => entry.msg === 'http_request');
   assert.equal(requests.length, 1);
   assert.equal(requests[0]?.data?.status, 401);
@@ -167,6 +179,7 @@ test('an unauthenticated coded 4xx keeps both identity fields off the rejection 
   } finally {
     await close();
   }
+  await flushLoggers();
   const entries = readLines(file);
   const rejected = entries.find((entry) => entry.msg === 'http_rejected');
   assert.ok(rejected);
@@ -187,6 +200,7 @@ test('a malformed client header is dropped while the authenticated device remain
   } finally {
     await close();
   }
+  await flushLoggers();
   const rejected = readLines(file).find((entry) => entry.msg === 'http_rejected');
   assert.ok(rejected);
   assert.equal(rejected.bindings.deviceId, 'legacy');
@@ -204,6 +218,7 @@ test('http_request is only emitted at debug', async () => {
   } finally {
     await close();
   }
+  await flushLoggers();
   const entries = readLines(file);
   assert.equal(
     entries.some((entry) => entry.msg === 'http_request'),

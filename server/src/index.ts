@@ -122,12 +122,12 @@ import {
   markCleanExit,
   markCrashExit,
 } from './logging/lifecycle.js';
-import { BOOT_ID } from './logging/index.js';
+import { BOOT_ID, flushLogs } from './logging/index.js';
 import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
 import { killGroupNow, collectGroups, snapshot, type ProcessSnapshot } from './process/tree.js';
-import { audit } from './state/audit.js';
+import { audit, flushAudit } from './state/audit.js';
 import { LEGACY_DEVICE_ID, onDevicesChanged, removeDevice } from './state/devices.js';
 import { discardLegacyWsTickets } from './state/ws-tickets.js';
 import {
@@ -1235,6 +1235,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | null> {
   });
 }
 
+/** Let queued log/audit lines land before an explicit process exit. */
+async function flushDiagnostics(): Promise<void> {
+  await Promise.allSettled([withTimeout(flushLogs(), 500), withTimeout(flushAudit(), 500)]);
+}
+
 /**
  * Final deadline path. Too late for graceful waits, but not for the one
  * guarantee that matters: do not exit while our own groups are still alive.
@@ -1287,6 +1292,7 @@ async function hardExit(
   } catch {
     /* ignore */
   }
+  await flushDiagnostics();
   process.exit(exitCode);
 }
 
@@ -1430,7 +1436,7 @@ server.on('error', (error: NodeJS.ErrnoException) => {
     abortBoot();
     releaseInstanceLock();
   }
-  process.exit(1);
+  void flushDiagnostics().then(() => process.exit(1));
 });
 
 // One server owns a STATE_DIR. The guard also takes the exclusive lock before
@@ -1477,6 +1483,7 @@ try {
   console.error('[hermit] server 启动失败', error);
   abortBoot();
   releaseInstanceLock();
+  await flushDiagnostics();
   process.exit(1);
 }
 

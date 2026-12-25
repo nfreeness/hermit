@@ -229,7 +229,7 @@ test('controller validates ttlSeconds boundaries', () => {
   controller.dispose();
 });
 
-test('lifecycle lines still land when the logger floor is error', (t) => {
+test('lifecycle lines still land when the logger floor is error', async (t) => {
   const file = path.join(root, 'lifecycle.jsonl');
   const log = new Logger({ file, level: 'error' });
   assert.doesNotThrow(() => log.info('dropped'));
@@ -257,6 +257,7 @@ test('lifecycle lines still land when the logger floor is error', (t) => {
   t.mock.timers.tick(30_000);
   t.mock.timers.reset();
   log.logAlways('info', 'server_stopped', { reason: 'SIGTERM', uptimeMs: 100 });
+  await log.flush();
 
   const entries = readFileSync(file, 'utf8')
     .split('\n')

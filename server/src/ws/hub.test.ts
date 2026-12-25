@@ -230,6 +230,7 @@ test('a run for an id nothing owns still reports the session missing', async () 
   assert.equal(error?.runId, 'run-ghost');
   // The rejected message never reaches the transcript; the structured log
   // line is the only record of which id was addressed.
+  await log.flush();
   const lines = fs
     .readFileSync(logFile, 'utf8')
     .trim()

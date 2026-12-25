@@ -8,12 +8,13 @@ import test from 'node:test';
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-audit-test-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 
-const { AUDIT_FILE, AUDIT_PREVIOUS, audit } = await import('./audit.js');
+const { AUDIT_FILE, AUDIT_PREVIOUS, audit, flushAudit } = await import('./audit.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
-test('an event is one JSON line, and the file is private', () => {
+test('an event is one JSON line, and the file is private', async () => {
   audit('test.event', { address: '203.0.113.7' });
+  await flushAudit();
 
   const lines = fs.readFileSync(AUDIT_FILE, 'utf8').trim().split('\n');
   const last = JSON.parse(lines[lines.length - 1] ?? '{}') as Record<string, unknown>;
@@ -25,11 +26,12 @@ test('an event is one JSON line, and the file is private', () => {
   }
 });
 
-test('a full log is rotated and keeps recording', () => {
+test('a full log is rotated and keeps recording', async () => {
   const full = 2 * 1024 * 1024 + 1;
   fs.writeFileSync(AUDIT_FILE, 'x'.repeat(full));
 
   audit('test.after-rotation');
+  await flushAudit();
 
   assert.equal(fs.statSync(AUDIT_PREVIOUS).size, full);
   const lines = fs.readFileSync(AUDIT_FILE, 'utf8').trim().split('\n');
