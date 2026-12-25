@@ -14,7 +14,7 @@ import { extensions } from '../extensions/index.js';
 import { invalidateInventory, readInventory } from '../agent/inventory.js';
 import { invalidateExtensionCache } from '../extensions/cache.js';
 import { ExtensionWriteError, type ExtensionProvider } from '../extensions/provider.js';
-import { registeredProjectPath } from '../http/paths.js';
+import { registeredProjectPathAsync } from '../http/paths.js';
 import { sendError } from '../http/errors.js';
 
 function parseBackend(raw: unknown): AgentBackend | null {
@@ -34,13 +34,13 @@ export function extensionsRouter(deps: {
 }): Router {
   const router = Router();
 
-  const resolveCwd = (raw: unknown): string | null => {
+  const resolveCwd = async (raw: unknown): Promise<string | null> => {
     if (typeof raw !== 'string' || !raw.trim()) return null;
-    return registeredProjectPath(raw, () => deps.transcript.knownProjectPaths());
+    return registeredProjectPathAsync(raw, () => deps.transcript.knownProjectPaths());
   };
 
-  const rejectCwd = (res: Parameters<typeof sendError>[0], raw: unknown): boolean => {
-    if (typeof raw !== 'string' || !raw || resolveCwd(raw)) return false;
+  const rejectCwd = async (res: Parameters<typeof sendError>[0], raw: unknown): Promise<boolean> => {
+    if (typeof raw !== 'string' || !raw || (await resolveCwd(raw))) return false;
     sendError(res, 400, 'project_not_registered', '项目不在 Hermit 的项目列表中');
     return true;
   };
@@ -110,8 +110,8 @@ export function extensionsRouter(deps: {
   router.get('/extensions', async (req, res) => {
     const provider = providerFor(res, req.query.backend);
     if (!provider) return;
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       res.json(await provider.list({ cwd, force: wantsRefresh(req), modules: refreshModules(req) }));
     } catch (error) {
@@ -122,8 +122,8 @@ export function extensionsRouter(deps: {
   router.get('/extensions/overview', async (req, res) => {
     const provider = providerFor(res, req.query.backend);
     if (!provider) return;
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       res.json(
         await provider.list({
@@ -145,8 +145,8 @@ export function extensionsRouter(deps: {
     if (!provider.config) {
       return sendError(res, 400, 'extension_action_unsupported', '这个运行时没有只读配置视图');
     }
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       // The runtime reads this over its resident operations connection, so
       // there is no process to avoid starting and nothing to cache here.
@@ -164,8 +164,8 @@ export function extensionsRouter(deps: {
     }
     const module = typeof req.query.module === 'string' ? req.query.module.trim() : '';
     if (!module) return sendError(res, 400, 'extension_action_unsupported', '缺少模块 id');
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       const view = await provider.module({
         cwd,
@@ -198,8 +198,8 @@ export function extensionsRouter(deps: {
     ) {
       return sendError(res, 400, 'config_value_invalid', '配置版本无效');
     }
-    if (rejectCwd(res, body.cwd)) return;
-    const cwd = resolveCwd(body.cwd);
+    if (await rejectCwd(res, body.cwd)) return;
+    const cwd = await resolveCwd(body.cwd);
     try {
       const result = await provider.configWrite({
         backend,
@@ -228,7 +228,7 @@ export function extensionsRouter(deps: {
       return sendError(res, 400, 'extension_action_unsupported', '这个运行时不支持预览技能');
     }
     const file = typeof req.query.path === 'string' ? req.query.path : '';
-    const cwd = resolveCwd(req.query.cwd);
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       res.json(await provider.readSkill(file, cwd));
     } catch (error) {
@@ -244,8 +244,8 @@ export function extensionsRouter(deps: {
     }
     const id = typeof req.query.id === 'string' ? req.query.id.trim() : '';
     if (!id) return sendError(res, 400, 'plugin_id_required', '缺少插件 id');
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       // The same project set the page's overview reads: a plugin detail and
       // the module rows must come from one installed list.
@@ -269,7 +269,7 @@ export function extensionsRouter(deps: {
     if (typeof body.id !== 'string' || !body.id.trim()) {
       return sendError(res, 400, 'extension_id_required', '缺少扩展 id');
     }
-    const cwd = resolveCwd(body.cwd);
+    const cwd = await resolveCwd(body.cwd);
     if (typeof body.cwd === 'string' && body.cwd && !cwd) {
       return sendError(res, 400, 'project_not_registered', '项目不在 Hermit 的项目列表中');
     }
@@ -347,7 +347,7 @@ export function extensionsRouter(deps: {
     if (typeof body.id !== 'string' || !body.id.trim()) {
       return sendError(res, 400, 'plugin_id_required', '缺少插件 id');
     }
-    const cwd = resolveCwd(body.cwd);
+    const cwd = await resolveCwd(body.cwd);
     if (typeof body.cwd === 'string' && body.cwd && !cwd) {
       return sendError(res, 400, 'project_not_registered', '项目不在 Hermit 的项目列表中');
     }
@@ -381,8 +381,8 @@ export function extensionsRouter(deps: {
     }
     const name = typeof req.query.name === 'string' ? req.query.name.trim() : '';
     if (!name) return sendError(res, 400, 'extension_id_required', '缺少 MCP 服务器名称');
-    if (rejectCwd(res, req.query.cwd)) return;
-    const cwd = resolveCwd(req.query.cwd);
+    if (await rejectCwd(res, req.query.cwd)) return;
+    const cwd = await resolveCwd(req.query.cwd);
     try {
       res.json(await provider.readMcpConfig({ name, cwd }));
     } catch (error) {
@@ -406,8 +406,8 @@ export function extensionsRouter(deps: {
     if (!body.config || typeof body.config !== 'object' || Array.isArray(body.config)) {
       return sendError(res, 400, 'config_value_invalid', 'MCP 配置无效');
     }
-    if (rejectCwd(res, body.cwd)) return;
-    const cwd = resolveCwd(body.cwd);
+    if (await rejectCwd(res, body.cwd)) return;
+    const cwd = await resolveCwd(body.cwd);
     try {
       const written = await provider.writeMcp({
         backend: provider.id,
@@ -446,8 +446,8 @@ export function extensionsRouter(deps: {
     if (typeof body.name !== 'string' || !body.name.trim()) {
       return sendError(res, 400, 'extension_id_required', '缺少 MCP 服务器名称');
     }
-    if (rejectCwd(res, body.cwd)) return;
-    const cwd = resolveCwd(body.cwd);
+    if (await rejectCwd(res, body.cwd)) return;
+    const cwd = await resolveCwd(body.cwd);
     try {
       const written = await provider.removeMcp({
         backend: provider.id,
@@ -484,7 +484,7 @@ export function extensionsRouter(deps: {
     if (!provider.reloadMcp) {
       return sendError(res, 400, 'extension_action_unsupported', '这个运行时不支持重新加载 MCP');
     }
-    const cwd = resolveCwd(body.cwd);
+    const cwd = await resolveCwd(body.cwd);
     if (typeof body.cwd === 'string' && body.cwd && !cwd) {
       return sendError(res, 400, 'project_not_registered', '项目不在 Hermit 的项目列表中');
     }

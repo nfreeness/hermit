@@ -7,7 +7,7 @@ import test from 'node:test';
 // config.ts resolves state paths at import time; keep the test out of ~/.hermit-ai.
 process.env.HERMIT_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-policy-'));
 
-const { isBlockedPath } = await import('./path-policy.js');
+const { isBlockedPath, isBlockedPathAsync } = await import('./path-policy.js');
 
 const darwin = {
   platform: 'darwin' as const,
@@ -203,4 +203,22 @@ test('Windows admin-share and device spellings fold onto the drive path', () => 
 
 test.after(() => {
   rmSync(process.env.HERMIT_STATE_DIR!, { recursive: true, force: true });
+});
+
+test('async blocked-root check matches the sync policy through symlinked spellings', async () => {
+  const real = mkdtempSync(path.join(tmpdir(), 'hermit-policy-async-real-'));
+  const linkParent = mkdtempSync(path.join(tmpdir(), 'hermit-policy-async-link-'));
+  const link = path.join(linkParent, 'state');
+  symlinkSync(real, link);
+  try {
+    const options = { ...darwin, stateDir: link };
+    assert.equal(await isBlockedPathAsync(path.join(realpathSync(real), 'config.json'), options), true);
+    assert.equal(await isBlockedPathAsync('/etc/hosts', darwin), true);
+    assert.equal(await isBlockedPathAsync('/Users/me/.ssh/id_ed25519', darwin), true);
+    assert.equal(await isBlockedPathAsync('/Users/me/code/project/src/app.ts', darwin), false);
+    assert.equal(await isBlockedPathAsync('/etcetera/file.txt', darwin), false);
+  } finally {
+    rmSync(real, { recursive: true, force: true });
+    rmSync(linkParent, { recursive: true, force: true });
+  }
 });

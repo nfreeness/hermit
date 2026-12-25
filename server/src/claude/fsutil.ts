@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { existsSync, mkdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
+import { realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 
 /** Test/bench counters: hot paths assert that cached layout reads do no fs work. */
@@ -33,6 +34,25 @@ export function canonicalPath(target: string): string {
   canonicalCalls += 1;
   try {
     return realpathSync(target);
+  } catch {
+    return path.resolve(target);
+  }
+}
+
+/** Async main-thread counterparts of the two read-only probes. */
+export async function directoryExistsAsync(target: string): Promise<boolean> {
+  directoryExistsCalls += 1;
+  try {
+    return (await statAsync(target)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export async function canonicalPathAsync(target: string): Promise<string> {
+  canonicalCalls += 1;
+  try {
+    return await realpathAsync(target);
   } catch {
     return path.resolve(target);
   }

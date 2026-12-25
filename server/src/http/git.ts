@@ -1,4 +1,4 @@
-import { realpathSync } from 'node:fs';
+import { realpath } from 'node:fs/promises';
 import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Router, type Response } from 'express';
@@ -6,7 +6,7 @@ import { sendError } from './errors.js';
 import { requestSignal } from './request-signal.js';
 import type { GitDiff, GitFile, GitStatus } from '@hermit/protocol';
 import type { TranscriptSource } from '../agent/transcript.js';
-import { projectRoot, resolveWithin } from './paths.js';
+import { projectRootAsync, resolveWithinAsync } from './paths.js';
 import {
   CommandCanceledError,
   CommandQueueFullError,
@@ -343,7 +343,7 @@ export function gitRouter(transcript: TranscriptSource): Router {
   const knownProjects = () => transcript.knownProjectPaths();
 
   router.get('/git/status', async (req, res) => {
-    const cwd = projectRoot(req.query.cwd, knownProjects);
+    const cwd = await projectRootAsync(req.query.cwd, knownProjects);
     if (!cwd) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const signal = requestSignal(req, res);
     try {
@@ -360,16 +360,16 @@ export function gitRouter(transcript: TranscriptSource): Router {
   });
 
   router.get('/git/diff', async (req, res) => {
-    const cwd = projectRoot(req.query.cwd, knownProjects);
+    const cwd = await projectRootAsync(req.query.cwd, knownProjects);
     if (!cwd) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const raw = typeof req.query.path === 'string' ? req.query.path : null;
     let relative: string | null = null;
     if (raw) {
-      const target = resolveWithin(cwd, raw);
+      const target = await resolveWithinAsync(cwd, raw);
       if (!target) return sendError(res, 403, 'file_outside_project', '路径超出项目范围');
       let rootReal = cwd;
       try {
-        rootReal = realpathSync(cwd);
+        rootReal = await realpath(cwd);
       } catch {
         /* keep the original spelling */
       }

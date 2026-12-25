@@ -124,6 +124,14 @@ function harness(
   return { hub, ws, sent, started, interjects, deliver };
 }
 
+async function waitForCondition(check: () => boolean, label: string): Promise<void> {
+  for (let attempt = 0; attempt < 200; attempt += 1) {
+    if (check()) return;
+    await new Promise<void>((resolve) => setTimeout(resolve, 5));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
 test('a run for a live session without a readable transcript is accepted', async () => {
   const { sent, started, deliver } = harness();
   await deliver({
@@ -163,7 +171,7 @@ test('a run start awaits the exact metadata refresh on a session projection miss
     text: 'hi',
     permissionMode: 'default',
   });
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await waitForCondition(() => calls === 1, 'metadata refresh start');
   assert.equal(calls, 1);
   assert.equal(started.length, 0);
   resolveMeta();
@@ -979,11 +987,14 @@ test('a run whose metadata refresh races an external holder is rejected without 
   fs.mkdirSync(sessionsDir, { recursive: true });
   const registryFile = path.join(sessionsDir, 'live.json');
   let resolveMeta: () => void = () => {};
+  let metaStarted = false;
   const { sent, started, deliver, ws, hub } = harness({
-    ensureSessionMeta: () =>
-      new Promise<void>((resolve) => {
+    ensureSessionMeta: () => {
+      metaStarted = true;
+      return new Promise<void>((resolve) => {
         resolveMeta = resolve;
-      }),
+      });
+    },
   });
   let guardCalls = 0;
   hub.setControls({
@@ -1007,7 +1018,7 @@ test('a run whose metadata refresh races an external holder is rejected without 
       text: 'hi',
       permissionMode: 'default',
     });
-    await new Promise<void>((resolve) => setImmediate(resolve));
+    await waitForCondition(() => metaStarted, 'metadata refresh start');
     const now = Date.now();
     fs.writeFileSync(
       registryFile,
@@ -1040,11 +1051,14 @@ test('a run whose metadata refresh races an external holder is rejected without 
 
 test('a connection dropped during the metadata refresh never starts the run', async () => {
   let resolveMeta: () => void = () => {};
+  let metaStarted = false;
   const { started, deliver, ws, hub } = harness({
-    ensureSessionMeta: () =>
-      new Promise<void>((resolve) => {
+    ensureSessionMeta: () => {
+      metaStarted = true;
+      return new Promise<void>((resolve) => {
         resolveMeta = resolve;
-      }),
+      });
+    },
   });
   const delivery = deliver({
     type: 'run',
@@ -1054,7 +1068,7 @@ test('a connection dropped during the metadata refresh never starts the run', as
     text: 'hi',
     permissionMode: 'default',
   });
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await waitForCondition(() => metaStarted, 'metadata refresh start');
   (hub as unknown as { dropClient: (socket: unknown) => void }).dropClient(ws);
   resolveMeta();
   await delivery;
@@ -1087,12 +1101,15 @@ test('a backend permission change during metadata refresh is re-validated before
   });
   let backend: string | null = 'claude-code';
   let resolveMeta: () => void = () => {};
+  let metaStarted = false;
   const { sent, started, deliver, ws, hub } = harness({
     sessionBackend: () => backend,
-    ensureSessionMeta: () =>
-      new Promise<void>((resolve) => {
+    ensureSessionMeta: () => {
+      metaStarted = true;
+      return new Promise<void>((resolve) => {
         resolveMeta = resolve;
-      }),
+      });
+    },
   });
   const delivery = deliver({
     type: 'run',
@@ -1102,7 +1119,7 @@ test('a backend permission change during metadata refresh is re-validated before
     text: 'hi',
     permissionMode: 'bypassPermissions',
   });
-  await new Promise<void>((resolve) => setImmediate(resolve));
+  await waitForCondition(() => metaStarted, 'metadata refresh start');
   backend = 'codex';
   resolveMeta();
   await delivery;

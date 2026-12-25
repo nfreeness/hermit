@@ -78,7 +78,7 @@ import { attachmentByIdAsync } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
 import { parseClientMessage, WS_MAX_PAYLOAD_BYTES } from './parse-client-message.js';
-import { registeredProjectPath } from '../http/paths.js';
+import { registeredProjectPathAsync } from '../http/paths.js';
 import {
   CONNECTION_TIMEOUT_MS,
   closeConnection,
@@ -3178,7 +3178,7 @@ export class Hub {
         return;
       }
       case 'refresh_capabilities': {
-        const cwd = registeredProjectPath(message.cwd, () => this.transcript.knownProjectPaths());
+        const cwd = await registeredProjectPathAsync(message.cwd, () => this.transcript.knownProjectPaths());
         if (!cwd) {
           this.fail(ws, '请选择一个已添加的项目', { code: 'project_required' });
           return;
@@ -3233,7 +3233,9 @@ export class Hub {
           });
           return;
         }
-        const cwd = registeredProjectPath(sessionPath || message.cwd, () => this.transcript.knownProjectPaths());
+        const cwd = await registeredProjectPathAsync(sessionPath || message.cwd, () =>
+          this.transcript.knownProjectPaths(),
+        );
         if (!cwd) {
           this.fail(ws, '会话所属项目不在列表中', {
             requestId: message.requestId,
@@ -3419,7 +3421,9 @@ export class Hub {
         // A session owns its directory: the next turn runs where the transcript
         // was written, whatever cwd this client happens to be showing. Only a
         // draft, which has no transcript yet, chooses its project here.
-        const cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
+        const cwd = await registeredProjectPathAsync(sessionPath ?? message.cwd, () =>
+          this.transcript.knownProjectPaths(),
+        );
         if (!cwd) {
           ack({
             error: sessionId ? '会话所属项目不在列表中' : '请选择一个已添加的项目',
@@ -3687,7 +3691,7 @@ export class Hub {
     // A session owns its directory: resuming runs where the transcript was
     // written, whatever cwd this client happens to be showing. A draft has no
     // transcript yet, so it names its project here.
-    let cwd = registeredProjectPath(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
+    let cwd = await registeredProjectPathAsync(sessionPath ?? message.cwd, () => this.transcript.knownProjectPaths());
     if (!cwd) {
       this.reject(
         ws,
@@ -3769,7 +3773,7 @@ export class Hub {
         this.reject(ws, '会话不存在', message.runId, 'session_missing', sessionId);
         return;
       }
-      const freshCwd = registeredProjectPath(freshPath, () => this.transcript.knownProjectPaths());
+      const freshCwd = await registeredProjectPathAsync(freshPath, () => this.transcript.knownProjectPaths());
       if (!freshCwd) {
         this.reject(ws, '会话所属项目不在列表中', message.runId, 'session_project_missing', sessionId);
         return;
@@ -3787,7 +3791,7 @@ export class Hub {
         return;
       }
     } else {
-      const freshCwd = registeredProjectPath(message.cwd, () => this.transcript.knownProjectPaths());
+      const freshCwd = await registeredProjectPathAsync(message.cwd, () => this.transcript.knownProjectPaths());
       if (!freshCwd) {
         this.reject(ws, '请选择一个已添加的项目', message.runId, 'project_required');
         return;

@@ -15,7 +15,7 @@ import {
 } from '../claude/settings.js';
 import { invalidateExtensionCache } from '../extensions/cache.js';
 import { sendError } from './errors.js';
-import { registeredProjectPath } from './paths.js';
+import { registeredProjectPathAsync } from './paths.js';
 
 interface Deps {
   broadcast: (message: ServerMsg) => void;
@@ -36,12 +36,14 @@ interface Deps {
 export function claudeSettingsRouter(deps: Deps): Router {
   const router = Router();
 
-  const settingsCwd = (raw: unknown): { cwd: string | null } | { error: string; code: ServerErrorCode } => {
+  const settingsCwd = async (
+    raw: unknown,
+  ): Promise<{ cwd: string | null } | { error: string; code: ServerErrorCode }> => {
     if (raw === undefined || raw === null || raw === '') return { cwd: null };
     if (typeof raw !== 'string') {
       return { error: '项目路径必须是字符串', code: 'project_path_invalid' };
     }
-    const cwd = registeredProjectPath(raw, deps.knownProjects);
+    const cwd = await registeredProjectPathAsync(raw, deps.knownProjects);
     if (!cwd) return { error: '请选择一个已添加的项目', code: 'project_required' };
     return { cwd };
   };
@@ -86,7 +88,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
   };
 
   router.get('/claude-settings', async (req, res) => {
-    const resolved = settingsCwd(req.query.cwd);
+    const resolved = await settingsCwd(req.query.cwd);
     if ('error' in resolved) {
       return sendError(res, 400, resolved.code, resolved.error);
     }
@@ -94,8 +96,8 @@ export function claudeSettingsRouter(deps: Deps): Router {
   });
 
   /** Snapshots Hermit took of one tier before overwriting it, newest first. */
-  router.get('/claude-settings/history', (req, res) => {
-    const resolved = settingsCwd(req.query.cwd);
+  router.get('/claude-settings/history', async (req, res) => {
+    const resolved = await settingsCwd(req.query.cwd);
     if ('error' in resolved) {
       return sendError(res, 400, resolved.code, resolved.error);
     }
@@ -107,7 +109,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
   });
 
   router.post('/claude-settings/restore', async (req, res) => {
-    const resolved = settingsCwd(req.body?.cwd);
+    const resolved = await settingsCwd(req.body?.cwd);
     if ('error' in resolved) {
       return sendError(res, 400, resolved.code, resolved.error);
     }
@@ -152,7 +154,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
   });
 
   router.patch('/claude-settings', async (req, res) => {
-    const resolved = settingsCwd(req.body?.cwd);
+    const resolved = await settingsCwd(req.body?.cwd);
     if ('error' in resolved) {
       return sendError(res, 400, resolved.code, resolved.error);
     }
@@ -228,7 +230,7 @@ export function claudeSettingsRouter(deps: Deps): Router {
   });
 
   router.put('/claude-settings/file', async (req, res) => {
-    const resolved = settingsCwd(req.body?.cwd);
+    const resolved = await settingsCwd(req.body?.cwd);
     if ('error' in resolved) {
       return sendError(res, 400, resolved.code, resolved.error);
     }

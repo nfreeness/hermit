@@ -1,4 +1,5 @@
 import { realpathSync } from 'node:fs';
+import { realpath as realpathAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { HOME, STATE_DIR } from '../config.js';
 
@@ -179,8 +180,8 @@ interface PathPolicyOptions {
   env?: NodeJS.ProcessEnv;
 }
 
-/** Every root the open and preview routes refuse, for one host. */
-function blockedRoots(options: PathPolicyOptions = {}): string[] {
+/** Every root the open and preview routes refuse, for one host (raw spellings). */
+function rawBlockedRoots(options: PathPolicyOptions = {}): string[] {
   const platform = options.platform ?? process.platform;
   const home = options.home ?? HOME;
   const stateDir = options.stateDir ?? STATE_DIR;
@@ -194,7 +195,34 @@ function blockedRoots(options: PathPolicyOptions = {}): string[] {
   for (const dir of HOME_SECRET_DIRS) roots.push(join(home, ...dir.split('/')));
   for (const file of HOME_SECRET_FILES) roots.push(join(home, ...file.split('/')));
   roots.push(stateDir);
-  return canonicalRoots(roots);
+  return roots;
+}
+
+function blockedRoots(options: PathPolicyOptions = {}): string[] {
+  return canonicalRoots(rawBlockedRoots(options));
+}
+
+const asyncRootsCache = new Map<string, string[]>();
+
+async function blockedRootsAsync(options: PathPolicyOptions = {}): Promise<string[]> {
+  const raw = rawBlockedRoots(options);
+  const key = raw.join('\u0000');
+  const cached = asyncRootsCache.get(key);
+  if (cached) return cached;
+  const out = new Set(raw);
+  await Promise.all(
+    raw.map(async (root) => {
+      try {
+        out.add(await realpathAsync(root));
+      } catch {
+        /* root does not exist on this host */
+      }
+    }),
+  );
+  const roots = [...out];
+  if (asyncRootsCache.size >= 64) asyncRootsCache.clear();
+  asyncRootsCache.set(key, roots);
+  return roots;
 }
 
 /**
@@ -262,6 +290,24 @@ export function isBlockedPath(target: string, options: PathPolicyOptions = {}): 
   }
   const normalized = comparable(probe, platform);
   for (const root of blockedRoots(options)) {
+    const blocked = comparable(root, platform);
+    if (normalized === blocked || normalized.startsWith(blocked + p.sep)) return true;
+  }
+  return false;
+}
+
+/** Async main-thread counterpart of {@link isBlockedPath}. */
+export async function isBlockedPathAsync(target: string, options: PathPolicyOptions = {}): Promise<boolean> {
+  const platform = options.platform ?? process.platform;
+  const p = platform === 'win32' ? path.win32 : path.posix;
+  let probe = target;
+  if (platform === 'win32') {
+    const folded = windowsComparable(target);
+    if (folded.opaque) return true;
+    probe = folded.path;
+  }
+  const normalized = comparable(probe, platform);
+  for (const root of await blockedRootsAsync(options)) {
     const blocked = comparable(root, platform);
     if (normalized === blocked || normalized.startsWith(blocked + p.sep)) return true;
   }

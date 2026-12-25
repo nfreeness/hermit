@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, readFileSync, statSync, unlinkSync } from 'node:fs';
+import { readdir, readFile, stat, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import { createGzip } from 'node:zlib';
 import express, { Router } from 'express';
@@ -74,7 +74,7 @@ import { PromptStoreError, type PromptStore } from '../agent/system-prompts.js';
 import type { ServerRuntime } from '../state/instance.js';
 import { capabilitiesAreStale, getCapabilities } from '../agent/capabilities.js';
 import { hasInventorySource, readInventory } from '../agent/inventory.js';
-import { canonicalPath } from '../claude/fsutil.js';
+import { canonicalPath, canonicalPathAsync } from '../claude/fsutil.js';
 import { createProjectResolver, validateProjectMerge } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { externalSessions, externalSessionsFresh } from '../claude/session-registry.js';
@@ -217,7 +217,7 @@ import { claudeSettingsRouter } from './claude-settings-router.js';
 import { parseDefaultsBody, parseShortcutPatch } from './preferences-patch.js';
 import { remoteStatus } from './remote.js';
 import { probeTailscale, type TailscalePeer } from '../remote/probe.js';
-import { registeredProjectPath, resolveUserPath } from './paths.js';
+import { registeredProjectPathAsync, resolveUserPath } from './paths.js';
 import { openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from './shell.js';
 import { sendJson } from './send.js';
 import {
@@ -625,7 +625,16 @@ function parseSetLogLevelRequest(body: unknown): SetLogLevelParseResult {
   return { ok: true, request };
 }
 
-function diagnosticsStatus(req: Request): DiagnosticsStatus {
+async function pathExists(target: string): Promise<boolean> {
+  try {
+    await stat(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function diagnosticsStatus(req: Request): Promise<DiagnosticsStatus> {
   return {
     logLevel: getLogLevelStatus(),
     logDir: LOGS_DIR,
@@ -633,7 +642,7 @@ function diagnosticsStatus(req: Request): DiagnosticsStatus {
     // Client events are accepted by this server and written to client.jsonl;
     // the desktop shell writes desktop.log independently, so it is available
     // once that file exists.
-    sources: { server: true, client: true, desktop: existsSync(DESKTOP_LOG_FILE) },
+    sources: { server: true, client: true, desktop: await pathExists(DESKTOP_LOG_FILE) },
   };
 }
 
@@ -1067,29 +1076,35 @@ export function apiRouter(deps: ApiDeps): Router {
     res.status(202).json(payload);
   });
 
-  router.get('/diagnostics/status', (req, res) => {
-    res.json(diagnosticsStatus(req));
-  });
+  router.get(
+    '/diagnostics/status',
+    asyncRoute(async (req, res) => {
+      res.json(await diagnosticsStatus(req));
+    }),
+  );
 
-  router.post('/diagnostics/log-level', (req, res) => {
-    if (!isOwnerRequest(req)) {
-      return sendError(res, 403, 'local_only', '只能在本机修改日志级别');
-    }
-    const parsed = parseSetLogLevelRequest(req.body);
-    if (!parsed.ok) return sendError(res, 400, 'request_malformed', parsed.error);
-    if (parsed.request.mode === 'base') {
-      clearLogLevelOverride();
-    } else {
-      const modules =
-        parsed.request.modules ?? (parsed.request.default === undefined ? { ...DEFAULT_DIAGNOSTIC_MODULES } : {});
-      setLogLevelOverride({
-        ...(parsed.request.default !== undefined ? { default: parsed.request.default } : {}),
-        modules,
-        ...(parsed.request.ttlSeconds !== undefined ? { ttlSeconds: parsed.request.ttlSeconds } : {}),
-      });
-    }
-    res.json(diagnosticsStatus(req));
-  });
+  router.post(
+    '/diagnostics/log-level',
+    asyncRoute(async (req, res) => {
+      if (!isOwnerRequest(req)) {
+        return sendError(res, 403, 'local_only', '只能在本机修改日志级别');
+      }
+      const parsed = parseSetLogLevelRequest(req.body);
+      if (!parsed.ok) return sendError(res, 400, 'request_malformed', parsed.error);
+      if (parsed.request.mode === 'base') {
+        clearLogLevelOverride();
+      } else {
+        const modules =
+          parsed.request.modules ?? (parsed.request.default === undefined ? { ...DEFAULT_DIAGNOSTIC_MODULES } : {});
+        setLogLevelOverride({
+          ...(parsed.request.default !== undefined ? { default: parsed.request.default } : {}),
+          modules,
+          ...(parsed.request.ttlSeconds !== undefined ? { ttlSeconds: parsed.request.ttlSeconds } : {}),
+        });
+      }
+      res.json(await diagnosticsStatus(req));
+    }),
+  );
 
   if (deps.perfSnapshot) {
     router.get('/diagnostics/perf', (_req, res) => {
@@ -1110,28 +1125,31 @@ export function apiRouter(deps: ApiDeps): Router {
     res.json({ local: isLocalRequest(req), publicMode: publicMode(), port: PORT });
   });
 
-  router.get('/meta', (_req, res) => {
-    let agentSdkVersion: string | undefined;
-    try {
-      const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
-        dependencies?: Record<string, string>;
-      };
-      agentSdkVersion = pkg.dependencies?.['@anthropic-ai/claude-agent-sdk'];
-    } catch {
-      /* version is informational only */
-    }
-    res.json({
-      tokenRequired: true,
-      home: HOME,
-      projectsDir: CLAUDE_PROJECTS_DIR,
-      version: deps.runtime.version,
-      buildId: deps.runtime.buildId,
-      port: deps.runtime.port,
-      ...(agentSdkVersion ? { agentSdkVersion } : {}),
-      serverTime: serverNow(),
-      timeZone: SERVER_TIME_ZONE,
-    });
-  });
+  router.get(
+    '/meta',
+    asyncRoute(async (_req, res) => {
+      let agentSdkVersion: string | undefined;
+      try {
+        const pkg = JSON.parse(await readFile(new URL('../../package.json', import.meta.url), 'utf8')) as {
+          dependencies?: Record<string, string>;
+        };
+        agentSdkVersion = pkg.dependencies?.['@anthropic-ai/claude-agent-sdk'];
+      } catch {
+        /* version is informational only */
+      }
+      res.json({
+        tokenRequired: true,
+        home: HOME,
+        projectsDir: CLAUDE_PROJECTS_DIR,
+        version: deps.runtime.version,
+        buildId: deps.runtime.buildId,
+        port: deps.runtime.port,
+        ...(agentSdkVersion ? { agentSdkVersion } : {}),
+        serverTime: serverNow(),
+        timeZone: SERVER_TIME_ZONE,
+      });
+    }),
+  );
 
   /** How another device can reach this server; the QR code is built client-side. */
   router.get('/remote', async (req, res) => {
@@ -1800,7 +1818,7 @@ export function apiRouter(deps: ApiDeps): Router {
   });
 
   router.get('/capabilities', async (req, res) => {
-    const cwd = registeredProjectPath(req.query.cwd, knownProjects);
+    const cwd = await registeredProjectPathAsync(req.query.cwd, knownProjects);
     if (!cwd) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     // A model list belongs to the runtime that produced it; the picker asks for
     // the one its session runs on, and absent means Claude Code.
@@ -1902,19 +1920,32 @@ export function apiRouter(deps: ApiDeps): Router {
       const raw = typeof req.body?.path === 'string' ? req.body.path : '';
       if (!raw) return sendError(res, 400, 'request_malformed', 'path required');
       const target = resolveUserPath(raw);
-      if (!existsSync(target) || !statSync(target).isDirectory()) {
+      let info;
+      try {
+        info = await stat(target);
+      } catch {
+        info = null;
+      }
+      if (!info || !info.isDirectory()) {
         return sendError(res, 400, 'dir_missing', '目录不存在');
       }
-      const canonical = canonicalPath(target);
+      const canonical = await canonicalPathAsync(target);
       // Writes must not trust a cached relationship: the folder may have
       // become a worktree since the last read. The main root is the group a
       // claim on a worktree actually belongs to.
-      const root = worktrees.rootOfFresh(target);
-      await updateConfig((config) => {
+      const root = await worktrees.rootOfFreshAsync(target);
+      await updateConfig(async (config) => {
         let changed = false;
         // One claim per folder, whichever spelling reached it (symlinks, trailing
         // slash): the display list dedupes by canonical path too.
-        if (!config.projects.some((p) => canonicalPath(p.path) === canonical)) {
+        let present = false;
+        for (const p of config.projects) {
+          if ((await canonicalPathAsync(p.path)) === canonical) {
+            present = true;
+            break;
+          }
+        }
+        if (!present) {
           config.projects.push({
             path: target,
             name: path.basename(target) || target,
@@ -1930,7 +1961,10 @@ export function apiRouter(deps: ApiDeps): Router {
         const hidden = normalizeHiddenProjects(config.hiddenProjects);
         // Resolving to the group root also covers a tombstone stored under a
         // worktree spelling: it is the same folder group as the claim.
-        const nextHidden = hidden.filter((item) => worktrees.rootOfFresh(item) !== root);
+        const nextHidden: string[] = [];
+        for (const item of hidden) {
+          if ((await worktrees.rootOfFreshAsync(item)) !== root) nextHidden.push(item);
+        }
         if (nextHidden.length !== hidden.length) {
           config.hiddenProjects = nextHidden;
           changed = true;
@@ -1940,7 +1974,10 @@ export function apiRouter(deps: ApiDeps): Router {
         // as a source of a group the user just detached it from. A worktree
         // path stands for the main checkout here too.
         const merges = normalizeProjectMerges(config.projectMerges);
-        const nextMerges = merges.filter((merge) => worktrees.rootOfFresh(merge.from) !== root);
+        const nextMerges = [];
+        for (const merge of merges) {
+          if ((await worktrees.rootOfFreshAsync(merge.from)) !== root) nextMerges.push(merge);
+        }
         if (nextMerges.length !== merges.length) {
           config.projectMerges = nextMerges;
           changed = true;
@@ -1967,25 +2004,38 @@ export function apiRouter(deps: ApiDeps): Router {
       const raw = typeof req.body?.path === 'string' ? req.body.path : '';
       if (!raw) return sendError(res, 400, 'request_malformed', 'path required');
       const target = resolveUserPath(raw);
-      const canonical = canonicalPath(target);
+      const canonical = await canonicalPathAsync(target);
       // The folder may be gone; the default worktree layout still resolves a
       // deleted worktree to its main checkout.
-      const root = worktrees.rootOfFresh(target);
-      await updateConfig((config) => {
+      const root = await worktrees.rootOfFreshAsync(target);
+      await updateConfig(async (config) => {
         let changed = false;
         const hidden = normalizeHiddenProjects(config.hiddenProjects);
-        const nextHidden = hidden.filter((item) => worktrees.rootOfFresh(item) !== root);
+        const nextHidden: string[] = [];
+        for (const item of hidden) {
+          if ((await worktrees.rootOfFreshAsync(item)) !== root) nextHidden.push(item);
+        }
         if (nextHidden.length !== hidden.length) {
           config.hiddenProjects = nextHidden;
           changed = true;
         }
         const merges = normalizeProjectMerges(config.projectMerges);
-        const nextMerges = merges.filter((merge) => worktrees.rootOfFresh(merge.from) !== root);
+        const nextMerges = [];
+        for (const merge of merges) {
+          if ((await worktrees.rootOfFreshAsync(merge.from)) !== root) nextMerges.push(merge);
+        }
         if (nextMerges.length !== merges.length) {
           config.projectMerges = nextMerges;
           changed = true;
         }
-        if (!config.projects.some((p) => canonicalPath(p.path) === canonical)) {
+        let present = false;
+        for (const p of config.projects) {
+          if ((await canonicalPathAsync(p.path)) === canonical) {
+            present = true;
+            break;
+          }
+        }
+        if (!present) {
           config.projects.push({
             path: target,
             name: path.basename(target) || target,
@@ -2230,23 +2280,32 @@ export function apiRouter(deps: ApiDeps): Router {
   );
 
   // Opens on the machine running Hermit (the one that owns the terminal).
-  router.post('/projects/:id/open', (req, res) => {
-    const projectPath = deps.transcript.projectPathFromId(req.params.id);
-    if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
-    // Any visible project can be opened, discovered ones included; the helper
-    // also requires the directory to still exist.
-    const target = registeredProjectPath(projectPath, knownProjects);
-    if (!target) {
-      return sendError(res, 404, 'project_missing', '项目不在主侧栏中或目录不存在');
-    }
-    // The same rule as a prose file link: an application bundle is revealed
-    // instead of launched. A project is normally a plain directory.
-    const reveal = shouldRevealInsteadOfOpen(target, statSync(target));
-    void (reveal ? revealPathInSystem : openPathInSystem)(target).catch((error) => {
-      console.warn('[project] 打开项目目录失败:', error);
-    });
-    res.json({ ok: true });
-  });
+  router.post(
+    '/projects/:id/open',
+    asyncRoute(async (req, res) => {
+      const projectPath = deps.transcript.projectPathFromId(req.params.id);
+      if (!projectPath) return sendError(res, 400, 'project_missing', 'bad project id');
+      // Any visible project can be opened, discovered ones included; the helper
+      // also requires the directory to still exist.
+      const target = await registeredProjectPathAsync(projectPath, knownProjects);
+      if (!target) {
+        return sendError(res, 404, 'project_missing', '项目不在主侧栏中或目录不存在');
+      }
+      let info;
+      try {
+        info = await stat(target);
+      } catch {
+        return sendError(res, 404, 'project_missing', '项目不在主侧栏中或目录不存在');
+      }
+      // The same rule as a prose file link: an application bundle is revealed
+      // instead of launched. A project is normally a plain directory.
+      const reveal = shouldRevealInsteadOfOpen(target, info);
+      void (reveal ? revealPathInSystem : openPathInSystem)(target).catch((error) => {
+        console.warn('[project] 打开项目目录失败:', error);
+      });
+      res.json({ ok: true });
+    }),
+  );
 
   /**
    * The transcript summary for a session the read model actually lists. A
@@ -3391,117 +3450,120 @@ export function apiRouter(deps: ApiDeps): Router {
     })();
   });
 
-  router.get('/sessions/:id', asyncRoute(async (req, res) => {
-    const stored = deps.transcript.getSession(req.params.id);
-    const state = getSessionState(req.params.id);
-    const origin = state.origin === 'run' ? sessionOriginSummary(req.params.id, state) : null;
-    // A run-created session can be opened before its transcript enters the
-    // read model's list. Use the same source as GET /sessions: a transcript
-    // that is listed wins; while it is filtered out (control rows only, or no
-    // file yet) the origin record supplies the summary and an empty body. A
-    // non-origin session keeps the old parse-on-demand behavior.
-    const listedStored = stored && (origin === null || listedTranscript(req.params.id) !== null) ? stored : null;
-    const detail = listedStored
-      ? await withSubagentChangesAsync(req.params.id, listedStored)
-      : origin
-        ? { summary: origin, items: [], turns: [] }
-        : stored
-          ? await withSubagentChangesAsync(req.params.id, stored)
-          : null;
-    if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
-    const summary = mergeSummary(
-      detail.summary,
-      state,
-      deps.runManager.isWorking(req.params.id),
-      deps.runManager.isRunning(req.params.id),
-      prompts,
-      deps.runManager.sessionActivity(req.params.id),
-      deps.controls,
-    );
-    const live = sessionIsLive(req.params.id, deps.runManager);
-    // Reading the parent transcript is only worth it when a running agent task
-    // could be owned by a resume rather than its original launch.
-    const needsResumes =
-      detail.tasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
-    const tasks = settleStaleTasks(detail.tasks, {
-      alive: live,
-      ownerStartedAt: sessionOwnerStartedAt(req.params.id, deps.runManager),
-      ...(needsResumes ? { resumedAt: sessionResumeTimes(req.params.id) } : {}),
-    });
-    const taskView = sessionTaskView(req.params.id, tasks, deps.runManager);
-    const sessionTasks = taskView.tasks;
-    const tasksStale = taskView.tasksStale;
-    // The cursor item keeps changing under the client: a tool result folds
-    // into the assistant item it belongs to, and an external turn's pending
-    // tool flips to running. Both leave the item id alone, so a delta that
-    // starts after the cursor would never carry the change. Re-send it and let
-    // the client replace by id.
-    const externalTurn = summary.running === true && summary.runningSource !== 'hermit';
-    const items = withoutInternalRaw(externalTurn ? markPendingToolsRunning(detail.items) : detail.items);
-    const after = typeof req.query.after === 'string' && req.query.after ? req.query.after : null;
-    if (after) {
-      const index = items.findIndex((item) => item.id === after);
-      // The transcript now keeps every compaction era, so a compaction only
-      // appends rows and the client's window stays valid. A cursor that is
-      // gone (rewind, branch switch) is the remaining reason to start over.
-      if (index < 0) {
-        const reset: SessionDetailDelta = {
+  router.get(
+    '/sessions/:id',
+    asyncRoute(async (req, res) => {
+      const stored = deps.transcript.getSession(req.params.id);
+      const state = getSessionState(req.params.id);
+      const origin = state.origin === 'run' ? sessionOriginSummary(req.params.id, state) : null;
+      // A run-created session can be opened before its transcript enters the
+      // read model's list. Use the same source as GET /sessions: a transcript
+      // that is listed wins; while it is filtered out (control rows only, or no
+      // file yet) the origin record supplies the summary and an empty body. A
+      // non-origin session keeps the old parse-on-demand behavior.
+      const listedStored = stored && (origin === null || listedTranscript(req.params.id) !== null) ? stored : null;
+      const detail = listedStored
+        ? await withSubagentChangesAsync(req.params.id, listedStored)
+        : origin
+          ? { summary: origin, items: [], turns: [] }
+          : stored
+            ? await withSubagentChangesAsync(req.params.id, stored)
+            : null;
+      if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
+      const summary = mergeSummary(
+        detail.summary,
+        state,
+        deps.runManager.isWorking(req.params.id),
+        deps.runManager.isRunning(req.params.id),
+        prompts,
+        deps.runManager.sessionActivity(req.params.id),
+        deps.controls,
+      );
+      const live = sessionIsLive(req.params.id, deps.runManager);
+      // Reading the parent transcript is only worth it when a running agent task
+      // could be owned by a resume rather than its original launch.
+      const needsResumes =
+        detail.tasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
+      const tasks = settleStaleTasks(detail.tasks, {
+        alive: live,
+        ownerStartedAt: sessionOwnerStartedAt(req.params.id, deps.runManager),
+        ...(needsResumes ? { resumedAt: sessionResumeTimes(req.params.id) } : {}),
+      });
+      const taskView = sessionTaskView(req.params.id, tasks, deps.runManager);
+      const sessionTasks = taskView.tasks;
+      const tasksStale = taskView.tasksStale;
+      // The cursor item keeps changing under the client: a tool result folds
+      // into the assistant item it belongs to, and an external turn's pending
+      // tool flips to running. Both leave the item id alone, so a delta that
+      // starts after the cursor would never carry the change. Re-send it and let
+      // the client replace by id.
+      const externalTurn = summary.running === true && summary.runningSource !== 'hermit';
+      const items = withoutInternalRaw(externalTurn ? markPendingToolsRunning(detail.items) : detail.items);
+      const after = typeof req.query.after === 'string' && req.query.after ? req.query.after : null;
+      if (after) {
+        const index = items.findIndex((item) => item.id === after);
+        // The transcript now keeps every compaction era, so a compaction only
+        // appends rows and the client's window stays valid. A cursor that is
+        // gone (rewind, branch switch) is the remaining reason to start over.
+        if (index < 0) {
+          const reset: SessionDetailDelta = {
+            summary,
+            after: null,
+            items: [],
+            branches: detail.branches ?? [],
+            reset: true,
+          };
+          void sendJson(req, res, reset);
+          return;
+        }
+        const delta: SessionDetailDelta = {
           summary,
-          after: null,
-          items: [],
+          after,
+          items: items.slice(index),
+          ...(detail.turns ? { turns: detail.turns } : {}),
+          // Always sent: clients replace the whole task list each delta.
+          tasks: sessionTasks ?? [],
+          tasksStale,
+          // Always send the array: an empty one clears a branch badge that the
+          // server no longer reports (the client merges by replacement).
           branches: detail.branches ?? [],
-          reset: true,
         };
-        void sendJson(req, res, reset);
+        // Rows whose content changed in place; see `mutatedItems`.
+        const updated = mutatedItems(items, index);
+        if (updated.length > 0) delta.updatedItems = updated;
+        void sendJson(req, res, delta);
         return;
       }
-      const delta: SessionDetailDelta = {
-        summary,
-        after,
-        items: items.slice(index),
-        ...(detail.turns ? { turns: detail.turns } : {}),
-        // Always sent: clients replace the whole task list each delta.
-        tasks: sessionTasks ?? [],
-        tasksStale,
-        // Always send the array: an empty one clears a branch badge that the
-        // server no longer reports (the client merges by replacement).
-        branches: detail.branches ?? [],
-      };
-      // Rows whose content changed in place; see `mutatedItems`.
-      const updated = mutatedItems(items, index);
-      if (updated.length > 0) delta.updatedItems = updated;
-      void sendJson(req, res, delta);
-      return;
-    }
-    const pageQuery = resolvePageQuery(req.query);
-    if (pageQuery.before || pageQuery.limit !== null || pageQuery.maxBytes !== null) {
-      // A cursor the transcript no longer has (a branch switch) makes the
-      // prefix the client holds unusable; `sessionPage` reports that as reset.
-      const page = sessionPage(items, pageQuery);
+      const pageQuery = resolvePageQuery(req.query);
+      if (pageQuery.before || pageQuery.limit !== null || pageQuery.maxBytes !== null) {
+        // A cursor the transcript no longer has (a branch switch) makes the
+        // prefix the client holds unusable; `sessionPage` reports that as reset.
+        const page = sessionPage(items, pageQuery);
+        const payload: SessionDetail = {
+          summary,
+          items: page.items,
+          ...(detail.turns ? { turns: detail.turns } : {}),
+          ...(sessionTasks ? { tasks: sessionTasks } : {}),
+          ...(tasksStale ? { tasksStale: true } : {}),
+          branches: detail.branches ?? [],
+          ...(detail.historyTruncated ? { historyTruncated: true } : {}),
+          ...(page.reset ? { reset: true } : { hasMoreBefore: page.hasMoreBefore, before: page.before }),
+        };
+        void sendJson(req, res, payload);
+        return;
+      }
       const payload: SessionDetail = {
         summary,
-        items: page.items,
+        items,
         ...(detail.turns ? { turns: detail.turns } : {}),
         ...(sessionTasks ? { tasks: sessionTasks } : {}),
         ...(tasksStale ? { tasksStale: true } : {}),
         branches: detail.branches ?? [],
         ...(detail.historyTruncated ? { historyTruncated: true } : {}),
-        ...(page.reset ? { reset: true } : { hasMoreBefore: page.hasMoreBefore, before: page.before }),
       };
       void sendJson(req, res, payload);
-      return;
-    }
-    const payload: SessionDetail = {
-      summary,
-      items,
-      ...(detail.turns ? { turns: detail.turns } : {}),
-      ...(sessionTasks ? { tasks: sessionTasks } : {}),
-      ...(tasksStale ? { tasksStale: true } : {}),
-      branches: detail.branches ?? [],
-      ...(detail.historyTruncated ? { historyTruncated: true } : {}),
-    };
-    void sendJson(req, res, payload);
-  }));
+    }),
+  );
 
   /**
    * The runtime's current goal. A goal outlives the run that set it but not
@@ -3669,7 +3731,7 @@ export function apiRouter(deps: ApiDeps): Router {
                           sessionFilePath(newSessionId) ?? deps.transcript.transcriptFile?.(newSessionId) ?? null;
                         if (file) {
                           try {
-                            unlinkSync(file);
+                            await unlink(file);
                           } catch (error) {
                             console.warn('[session] 删除校验失败的分叉文件失败', errorMessage(error));
                           }
@@ -4221,42 +4283,50 @@ export function apiRouter(deps: ApiDeps): Router {
 
   // Directory picker used when adding a project. Not restricted to registered
   // projects: every request is authenticated.
-  router.get('/fs', (req, res) => {
-    const raw = typeof req.query.path === 'string' ? req.query.path : HOME;
-    const target = resolveUserPath(raw);
-    if (!existsSync(target)) return sendError(res, 404, 'dir_missing', '目录不存在');
-    let stat;
-    try {
-      stat = statSync(target);
-    } catch {
-      return sendError(res, 400, 'dir_read_failed', '无法读取目录');
-    }
-    if (!stat.isDirectory()) return sendError(res, 400, 'not_directory', '不是目录');
+  router.get(
+    '/fs',
+    asyncRoute(async (req, res) => {
+      const raw = typeof req.query.path === 'string' ? req.query.path : HOME;
+      const target = resolveUserPath(raw);
+      let info;
+      try {
+        info = await stat(target);
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === 'ENOENT') return sendError(res, 404, 'dir_missing', '目录不存在');
+        return sendError(res, 400, 'dir_read_failed', '无法读取目录');
+      }
+      if (!info.isDirectory()) return sendError(res, 400, 'not_directory', '不是目录');
 
-    let entries;
-    try {
-      entries = readdirSync(target, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
-        .map((entry) => {
-          const entryPath = path.join(target, entry.name);
-          return {
-            name: entry.name,
-            path: entryPath,
-            isGitRepo: existsSync(path.join(entryPath, '.git')),
-          };
-        })
-        .sort((a, b) => a.name.localeCompare(b.name));
-    } catch {
-      return sendError(res, 403, 'dir_unreadable', '没有权限读取该目录');
-    }
+      let entries;
+      let dirents;
+      try {
+        dirents = await readdir(target, { withFileTypes: true });
+      } catch {
+        return sendError(res, 403, 'dir_unreadable', '没有权限读取该目录');
+      }
+      entries = await Promise.all(
+        dirents
+          .filter((entry) => entry.isDirectory() && !entry.name.startsWith('.'))
+          .map(async (entry) => {
+            const entryPath = path.join(target, entry.name);
+            return {
+              name: entry.name,
+              path: entryPath,
+              isGitRepo: await pathExists(path.join(entryPath, '.git')),
+            };
+          }),
+      );
+      entries.sort((a, b) => a.name.localeCompare(b.name));
 
-    const parent = path.dirname(target);
-    res.json({
-      path: target,
-      parent: parent === target ? null : parent,
-      entries,
-    });
-  });
+      const parent = path.dirname(target);
+      res.json({
+        path: target,
+        parent: parent === target ? null : parent,
+        entries,
+      });
+    }),
+  );
 
   router.use(costsRouter());
   router.use(usageRouter());

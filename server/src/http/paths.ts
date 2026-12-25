@@ -1,7 +1,8 @@
 import { realpathSync } from 'node:fs';
+import { realpath as realpathAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { HOME } from '../config.js';
-import { canonicalPath, directoryExists } from '../claude/fsutil.js';
+import { canonicalPath, canonicalPathAsync, directoryExists, directoryExistsAsync } from '../claude/fsutil.js';
 import { worktrees } from '../claude/worktree-root.js';
 
 /** `~`, `~/…` and Windows' `~\…` all name the home directory. */
@@ -38,6 +39,20 @@ export function registeredProjectPath(raw: unknown, known: () => Set<string>): s
   return null;
 }
 
+/** Async main-thread counterpart of {@link registeredProjectPath}. */
+export async function registeredProjectPathAsync(raw: unknown, known: () => Set<string>): Promise<string | null> {
+  if (typeof raw !== 'string' || !raw.trim()) return null;
+  const target = resolveUserPath(raw);
+  if (!(await directoryExistsAsync(target))) return null;
+  const projects = known();
+  if (projects.has(target)) return target;
+  const canonical = await canonicalPathAsync(target);
+  for (const candidate of projects) {
+    if ((await canonicalPathAsync(candidate)) === canonical) return candidate;
+  }
+  return null;
+}
+
 function isInside(root: string, candidate: string): boolean {
   const rel = path.relative(root, candidate);
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
@@ -62,14 +77,46 @@ export function resolveWithin(root: string, input: string): string | null {
   return real;
 }
 
+/** Async main-thread counterpart of {@link resolveWithin}. */
+export async function resolveWithinAsync(root: string, input: string): Promise<string | null> {
+  let rootReal: string;
+  try {
+    rootReal = await realpathAsync(root);
+  } catch {
+    rootReal = path.resolve(root);
+  }
+  const candidate = path.resolve(rootReal, input || '.');
+  let real: string;
+  try {
+    real = await realpathAsync(candidate);
+  } catch {
+    real = candidate;
+  }
+  if (!isInside(rootReal, real)) return null;
+  return real;
+}
+
 export function projectRoot(raw: unknown, known: () => Set<string>): string | null {
   return registeredProjectPath(raw, known);
+}
+
+/** Async main-thread counterpart of {@link projectRoot}. */
+export async function projectRootAsync(raw: unknown, known: () => Set<string>): Promise<string | null> {
+  return registeredProjectPathAsync(raw, known);
 }
 
 /** The target's real path, or null when it does not exist. */
 function existingRealPath(target: string): string | null {
   try {
     return realpathSync(target);
+  } catch {
+    return null;
+  }
+}
+
+async function existingRealPathAsync(target: string): Promise<string | null> {
+  try {
+    return await realpathAsync(target);
   } catch {
     return null;
   }
@@ -102,6 +149,19 @@ export function resolveFileRequest(root: string, input: string): string | null {
   return existingRealPath(path.resolve(mainRoot, value));
 }
 
+/** Async main-thread counterpart of {@link resolveFileRequest}. */
+export async function resolveFileRequestAsync(root: string, input: string): Promise<string | null> {
+  const value = input.trim();
+  if (!value) return null;
+  if (isHomeRelative(value)) return existingRealPathAsync(resolveUserPath(value));
+  const direct = await existingRealPathAsync(path.resolve(root, value));
+  if (direct) return direct;
+  if (path.isAbsolute(value)) return null;
+  const [mainRoot, rootCanonical] = await Promise.all([worktrees.rootOfAsync(root), canonicalPathAsync(root)]);
+  if (mainRoot === rootCanonical) return null;
+  return existingRealPathAsync(path.resolve(mainRoot, value));
+}
+
 /**
  * A terminal may start in any directory that exists, not only a configured
  * project: once the shell is open it can `cd` anywhere, so restricting the
@@ -113,6 +173,14 @@ export function terminalCwd(raw: unknown): string {
   if (typeof raw === 'string' && raw.trim()) {
     const target = resolveUserPath(raw);
     if (directoryExists(target)) return target;
+  }
+  return HOME;
+}
+
+export async function terminalCwdAsync(raw: unknown): Promise<string> {
+  if (typeof raw === 'string' && raw.trim()) {
+    const target = resolveUserPath(raw);
+    if (await directoryExistsAsync(target)) return target;
   }
   return HOME;
 }

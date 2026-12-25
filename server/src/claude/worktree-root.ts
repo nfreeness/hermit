@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync } from 'node:fs';
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
-import { canonicalPath } from './fsutil.js';
+import { canonicalPath, canonicalPathAsync } from './fsutil.js';
 
 /**
  * Linked-worktree resolution for project grouping.
@@ -32,6 +33,9 @@ export interface WorktreeResolver {
   rootOfFresh(raw: string): string;
   /** Whether the raw path is a worktree spelling that resolves elsewhere. */
   isWorktree(raw: string): boolean;
+  /** Async main-thread counterparts of {@link rootOf} and {@link rootOfFresh}. */
+  rootOfAsync(raw: string): Promise<string>;
+  rootOfFreshAsync(raw: string): Promise<string>;
   clear(): void;
 }
 
@@ -118,6 +122,71 @@ function resolveCanonical(canonical: string): string {
   return rootFromLayout(canonical) ?? canonical;
 }
 
+async function isGitCheckoutAsync(dir: string): Promise<boolean> {
+  try {
+    if (!(await statAsync(dir)).isDirectory()) return false;
+    await statAsync(path.join(dir, '.git'));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function nearestGitFileAsync(dir: string): Promise<string | null> {
+  let current = dir;
+  for (;;) {
+    const entry = path.join(current, '.git');
+    try {
+      if ((await statAsync(entry)).isFile()) return current;
+      return null;
+    } catch {
+      /* keep walking */
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+async function readGitDirFileAsync(dir: string): Promise<string | null> {
+  try {
+    const text = await readFileAsync(path.join(dir, '.git'), 'utf8');
+    const match = /^gitdir:\s*(.+?)\s*$/m.exec(text);
+    if (!match?.[1]) return null;
+    return path.resolve(dir, match[1]);
+  } catch {
+    return null;
+  }
+}
+
+async function mainRootFromGitDirAsync(gitDir: string): Promise<string | null> {
+  const index = gitDir.indexOf(GIT_WORKTREES_SEGMENT);
+  if (index <= 0) return null;
+  const remainder = gitDir.slice(index + GIT_WORKTREES_SEGMENT.length);
+  if (remainder.includes(`${path.sep}modules${path.sep}`)) return null;
+  const root = gitDir.slice(0, index);
+  return (await isGitCheckoutAsync(root)) ? canonicalPathAsync(root) : null;
+}
+
+async function rootFromLayoutAsync(canonical: string): Promise<string | null> {
+  const index = canonical.indexOf(WORKTREE_SEGMENT);
+  if (index <= 0) return null;
+  const root = canonical.slice(0, index);
+  return (await isGitCheckoutAsync(root)) ? canonicalPathAsync(root) : null;
+}
+
+async function resolveCanonicalAsync(canonical: string): Promise<string> {
+  resolveCalls += 1;
+  try {
+    await statAsync(canonical);
+    const worktreeRoot = await nearestGitFileAsync(canonical);
+    const gitDir = worktreeRoot ? await readGitDirFileAsync(worktreeRoot) : null;
+    return (gitDir ? await mainRootFromGitDirAsync(gitDir) : null) || canonical;
+  } catch {
+    return (await rootFromLayoutAsync(canonical)) ?? canonical;
+  }
+}
+
 export function createWorktreeResolver(): WorktreeResolver {
   const cache = new Map<string, string>();
   const root = (canonical: string): string => {
@@ -140,6 +209,20 @@ export function createWorktreeResolver(): WorktreeResolver {
     isWorktree: (raw) => {
       const canonical = canonicalPath(raw);
       return resolveCanonical(canonical) !== canonical;
+    },
+    rootOfAsync: async (raw) => {
+      const canonical = await canonicalPathAsync(raw);
+      const cached = cache.get(canonical);
+      if (cached !== undefined) return cached;
+      const resolved = await resolveCanonicalAsync(canonical);
+      cache.set(canonical, resolved);
+      return resolved;
+    },
+    rootOfFreshAsync: async (raw) => {
+      const canonical = await canonicalPathAsync(raw);
+      const resolved = await resolveCanonicalAsync(canonical);
+      cache.set(canonical, resolved);
+      return resolved;
     },
     clear: () => cache.clear(),
   };

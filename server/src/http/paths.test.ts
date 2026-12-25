@@ -8,7 +8,14 @@ import test from 'node:test';
 process.env.HERMIT_STATE_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-paths-'));
 
 const { HOME } = await import('../config.js');
-const { registeredProjectPath, resolveFileRequest, terminalCwd } = await import('./paths.js');
+const {
+  registeredProjectPath,
+  registeredProjectPathAsync,
+  resolveFileRequest,
+  resolveFileRequestAsync,
+  terminalCwd,
+  terminalCwdAsync,
+} = await import('./paths.js');
 
 const workDir = mkdtempSync(path.join(tmpdir(), 'hermit-terminal-cwd-'));
 
@@ -116,6 +123,54 @@ test('a relative reference in a linked worktree falls back to the main checkout'
     // A path missing from both checkouts stays missing; the fallback is not a
     // same-name search across the repository.
     assert.equal(resolveFileRequest(worktree, 'artifacts/missing.png'), null);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+test('async path helpers keep the same resolution, fallback and rejection rules', async () => {
+  const project = mkdtempSync(path.join(tmpdir(), 'hermit-project-async-'));
+  const outside = mkdtempSync(path.join(tmpdir(), 'hermit-outside-async-'));
+  const insideFile = path.join(project, 'a.ts');
+  const outsideFile = path.join(outside, 'b.txt');
+  writeFileSync(insideFile, '');
+  writeFileSync(outsideFile, '');
+  try {
+    assert.equal(await registeredProjectPathAsync(project, () => new Set([project])), project);
+    assert.equal(await registeredProjectPathAsync(project, () => new Set()), null);
+    assert.equal(await registeredProjectPathAsync('', () => new Set([project])), null);
+    assert.equal(await registeredProjectPathAsync(path.join(project, 'missing'), () => new Set([project])), null);
+    assert.equal(await resolveFileRequestAsync(project, 'a.ts'), realpathSync(insideFile));
+    assert.equal(await resolveFileRequestAsync(project, insideFile), realpathSync(insideFile));
+    assert.equal(await resolveFileRequestAsync(project, outsideFile), realpathSync(outsideFile));
+    assert.equal(await resolveFileRequestAsync(project, '~'), realpathSync(HOME));
+    assert.equal(await resolveFileRequestAsync(project, 'missing.ts'), null);
+    assert.equal(await resolveFileRequestAsync(project, '  '), null);
+    assert.equal(await terminalCwdAsync(project), project);
+    assert.equal(await terminalCwdAsync(path.join(project, 'missing')), HOME);
+    assert.equal(await terminalCwdAsync(42), HOME);
+  } finally {
+    rmSync(project, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('async relative file resolution falls back to the main checkout in a linked worktree', async () => {
+  const repo = mkdtempSync(path.join(tmpdir(), 'hermit-repo-async-'));
+  const worktree = path.join(repo, '.claude', 'worktrees', 'feature');
+  mkdirSync(path.join(repo, '.git', 'worktrees', 'feature'), { recursive: true });
+  mkdirSync(path.join(worktree, 'artifacts'), { recursive: true });
+  writeFileSync(path.join(worktree, '.git'), `gitdir: ${path.join(repo, '.git', 'worktrees', 'feature')}\n`);
+  const mainShot = path.join(repo, 'artifacts', 'shot.png');
+  mkdirSync(path.dirname(mainShot), { recursive: true });
+  writeFileSync(mainShot, 'main');
+  try {
+    assert.equal(await resolveFileRequestAsync(worktree, 'artifacts/shot.png'), realpathSync(mainShot));
+    const localShot = path.join(worktree, 'artifacts', 'shot.png');
+    writeFileSync(localShot, 'worktree');
+    assert.equal(await resolveFileRequestAsync(worktree, 'artifacts/shot.png'), realpathSync(localShot));
+    rmSync(localShot);
+    assert.equal(await resolveFileRequestAsync(worktree, 'artifacts/missing.png'), null);
   } finally {
     rmSync(repo, { recursive: true, force: true });
   }

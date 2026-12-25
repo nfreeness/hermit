@@ -1,5 +1,5 @@
-import { closeSync, openSync, readSync, readdirSync, realpathSync, statSync } from 'node:fs';
-import { readdir, realpath, stat } from 'node:fs/promises';
+import { readdirSync, realpathSync, statSync } from 'node:fs';
+import { open as openAsync, readdir, realpath, stat } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { Router, type Response } from 'express';
@@ -15,32 +15,32 @@ import {
 import type { FileContent, FileEntry, FileListing, FileSearchResult } from '@hermit/protocol';
 import { matchPathQuery, parsePathListing } from '@hermit/protocol/search';
 import type { TranscriptSource } from '../agent/transcript.js';
-import { projectRoot, resolveFileRequest, resolveWithin } from './paths.js';
-import { isBlockedPath } from './path-policy.js';
+import { projectRootAsync, resolveFileRequest, resolveFileRequestAsync, resolveWithinAsync } from './paths.js';
+import { isBlockedPath, isBlockedPathAsync } from './path-policy.js';
 import { needsOpenConfirmation, openPathInSystem, revealPathInSystem, shouldRevealInsteadOfOpen } from './shell.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { sniffImageType } from '../state/attachments.js';
-import { fileImageRef, fileImageUrl } from './file-image-url.js';
+import { fileImageRefAsync, fileImageUrlAsync } from './file-image-url.js';
 import { childProcessEnv } from '../process/host-env.js';
 
 const MAX_BYTES = 1024 * 1024;
 
-function readPrefix(file: string, maxBytes: number): { buffer: Buffer; size: number } {
-  const stat = statSync(file);
-  const size = stat.size;
+async function readPrefix(file: string, maxBytes: number): Promise<{ buffer: Buffer; size: number }> {
+  const info = await stat(file);
+  const size = info.size;
   const length = Math.min(size, maxBytes);
   const buffer = Buffer.alloc(length);
-  const fd = openSync(file, 'r');
+  const handle = await openAsync(file, 'r');
   try {
     let offset = 0;
     while (offset < length) {
-      const read = readSync(fd, buffer, offset, length - offset, offset);
-      if (read <= 0) break;
-      offset += read;
+      const { bytesRead } = await handle.read(buffer, offset, length - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
     }
     return { buffer: offset === length ? buffer : buffer.subarray(0, offset), size };
   } finally {
-    closeSync(fd);
+    await handle.close().catch(() => undefined);
   }
 }
 
@@ -211,7 +211,7 @@ async function resolveBySuffixAsync(
   if (!value || path.isAbsolute(value) || value.startsWith('~') || value.startsWith('..')) return null;
   if (!RELATIVE_FILE_SUFFIX.test(value)) return null;
   const roots = [root];
-  const main = worktrees.rootOf(root);
+  const main = await worktrees.rootOfAsync(root);
   let rootReal = root;
   try {
     rootReal = await realpath(root);
@@ -225,7 +225,7 @@ async function resolveBySuffixAsync(
       if (file.startsWith('.claude/')) continue;
       try {
         const target = await realpath(path.resolve(base, file));
-        if (!isBlockedPath(target)) matches.add(target);
+        if (!(await isBlockedPathAsync(target))) matches.add(target);
       } catch {
         // The file disappeared between the listing and the lookup.
       }
@@ -243,9 +243,9 @@ export async function resolveFileTargetAsync(
   requested: string,
   signal?: AbortSignal,
 ): Promise<{ target: string } | { error: FileTargetError }> {
-  const target = resolveFileRequest(root, requested);
+  const target = await resolveFileRequestAsync(root, requested);
   if (target) {
-    if (isBlockedPath(target)) return { error: FILE_FORBIDDEN };
+    if (await isBlockedPathAsync(target)) return { error: FILE_FORBIDDEN };
     return { target };
   }
   const suffix = await resolveBySuffixAsync(root, requested, signal);
@@ -253,7 +253,7 @@ export async function resolveFileTargetAsync(
   if (suffix === 'ambiguous') {
     return { error: { status: 409, code: 'file_ambiguous', message: '有多个同名文件，请用完整路径' } };
   }
-  if (isBlockedPath(suffix)) return { error: FILE_FORBIDDEN };
+  if (await isBlockedPathAsync(suffix)) return { error: FILE_FORBIDDEN };
   return { target: suffix };
 }
 
@@ -660,7 +660,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
   const knownProjects = () => transcript.knownProjectPaths();
 
   router.get('/files/search', async (req, res) => {
-    const root = projectRoot(req.query.cwd, knownProjects);
+    const root = await projectRootAsync(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const query = typeof req.query.q === 'string' ? req.query.q : '';
     const limitRaw = Number(req.query.limit);
@@ -675,10 +675,10 @@ export function filesRouter(transcript: TranscriptSource): Router {
   });
 
   router.get('/files', async (req, res) => {
-    const root = projectRoot(req.query.cwd, knownProjects);
+    const root = await projectRootAsync(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '.';
-    const target = resolveWithin(root, requested);
+    const target = await resolveWithinAsync(root, requested);
     if (!target) return sendError(res, 403, 'file_outside_project', '路径超出项目范围');
 
     let info;
@@ -732,7 +732,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
   });
 
   router.get('/files/read', async (req, res) => {
-    const root = projectRoot(req.query.cwd, knownProjects);
+    const root = await projectRootAsync(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
@@ -753,17 +753,17 @@ export function filesRouter(transcript: TranscriptSource): Router {
     }
     const target = resolved.target;
 
-    let stat;
+    let info;
     try {
-      stat = statSync(target);
+      info = await stat(target);
     } catch (error) {
       return sendFileFailure(res, error);
     }
-    if (!stat.isFile()) return sendError(res, 400, 'not_file', '不是文件');
+    if (!info.isFile()) return sendError(res, 400, 'not_file', '不是文件');
 
     let prefix: { buffer: Buffer; size: number };
     try {
-      prefix = readPrefix(target, MAX_BYTES);
+      prefix = await readPrefix(target, MAX_BYTES);
     } catch (error) {
       return sendFileFailure(res, error);
     }
@@ -778,7 +778,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
       // The bytes go through the signed image route instead of base64 in this
       // JSON response: the 1 MB text cap would otherwise cut every phone photo
       // in half. A file over the image limit has no URL and says so.
-      const url = fileImageUrl(target);
+      const url = await fileImageUrlAsync(target);
       payload = {
         path: displayPath(root, target),
         name,
@@ -818,8 +818,8 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * revalidate instead of serving the old bytes for a day: unchanged files
    * answer a cheap 304, replaced or removed ones fail verification.
    */
-  router.get('/files/image', (req, res) => {
-    const ref = fileImageRef(req.query as Record<string, unknown>);
+  router.get('/files/image', async (req, res) => {
+    const ref = await fileImageRefAsync(req.query as Record<string, unknown>);
     if (!ref) return sendError(res, 404, 'file_missing', '文件不存在');
     res.setHeader('Content-Type', ref.mediaType);
     res.setHeader('Cache-Control', 'private, no-cache');
@@ -839,7 +839,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * launched, and web documents take a second, confirmed call.
    */
   router.post('/files/open', async (req, res) => {
-    const root = projectRoot(req.body?.cwd, knownProjects);
+    const root = await projectRootAsync(req.body?.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.body?.path === 'string' ? req.body.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
@@ -889,7 +889,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * the file it would actually open.
    */
   router.get('/files/resolve', async (req, res) => {
-    const root = projectRoot(req.query.cwd, knownProjects);
+    const root = await projectRootAsync(req.query.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.query.path === 'string' ? req.query.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
@@ -913,7 +913,7 @@ export function filesRouter(transcript: TranscriptSource): Router {
    * only selects the file inside its parent folder.
    */
   router.post('/files/reveal', async (req, res) => {
-    const root = projectRoot(req.body?.cwd, knownProjects);
+    const root = await projectRootAsync(req.body?.cwd, knownProjects);
     if (!root) return sendError(res, 400, 'project_required', '请选择一个已添加的项目');
     const requested = typeof req.body?.path === 'string' ? req.body.path : '';
     if (!requested) return sendError(res, 400, 'request_malformed', 'path required');
