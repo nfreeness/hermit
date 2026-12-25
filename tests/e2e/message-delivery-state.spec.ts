@@ -139,6 +139,88 @@ function runCount(mock: SocketMock): number {
   return mock.sent.filter((frame) => frame.type === 'run').length;
 }
 
+/** Every waiting label currently rendered on the live turn, in DOM order. */
+async function liveWaitLabels(page: Page): Promise<string[]> {
+  return page.evaluate(() => {
+    const labels: string[] = [];
+    for (const group of document.querySelectorAll('.focus-group.live')) {
+      for (const el of group.querySelectorAll('.turn-running-label')) {
+        if (el.closest('.turn-head-layer')?.getAttribute('aria-hidden') === 'true') continue;
+        const text = (el.textContent ?? '').trim();
+        if (text) labels.push(text);
+      }
+      for (const head of group.querySelectorAll('.turn-segment-head')) {
+        const line = [...head.querySelectorAll('.swap-line')].find(
+          (item) => item.getAttribute('aria-hidden') !== 'true',
+        );
+        const text = (line?.querySelector('.swap-label')?.textContent ?? '').trim();
+        if (text) labels.push(text);
+      }
+    }
+    return labels;
+  });
+}
+
+test('an in-flight send shows only 发送中 on the live turn and hands off to the stage on confirmation', async ({
+  page,
+}) => {
+  const mock = await installSocket(page);
+  await openSession(page, SESSION_ID);
+  const text = '发送中全页检查';
+  await sendFromComposer(page, text);
+  const run = await waitForRun(mock);
+  expect(run.text).toBe(text);
+
+  const live = page.locator('.focus-group.live');
+  await expect(live).toBeVisible();
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['发送中']);
+  await expect(live).not.toContainText('工作中');
+  await expect(live).not.toContainText('等待模型响应');
+
+  mock.send({
+    type: 'user_item',
+    runId: run.runId,
+    item: {
+      kind: 'user',
+      id: run.uuid,
+      turnId: run.uuid,
+      text,
+      timestamp: new Date().toISOString(),
+    },
+    currentTurnId: run.uuid,
+  });
+  mock.send({
+    type: 'run_status',
+    runId: run.runId,
+    sessionId: SESSION_ID,
+    state: 'running',
+    stage: 'starting',
+  });
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['正在启动运行时']);
+  await expect(live).not.toContainText('发送中');
+
+  mock.send({
+    type: 'run_status',
+    runId: run.runId,
+    sessionId: SESSION_ID,
+    state: 'running',
+    stage: 'preparing',
+  });
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['正在准备消息']);
+
+  mock.send({
+    type: 'run_status',
+    runId: run.runId,
+    sessionId: SESSION_ID,
+    state: 'running',
+    stage: 'running',
+  });
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['已交给运行时，等待输出']);
+
+  mock.send({ type: 'turn_end', runId: run.runId, sessionId: SESSION_ID });
+  await expect.poll(() => liveWaitLabels(page)).toEqual([]);
+});
+
 test('normal send is confirmed by a matching user_item and run_status, so a later disconnect restores nothing', async ({
   page,
 }) => {
