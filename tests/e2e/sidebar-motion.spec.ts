@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { test, expect, type APIRequestContext, type Locator, type Page } from '@playwright/test';
+import { test, expect, type APIRequestContext, type Locator, type Page, type Route } from '@playwright/test';
 import type { SessionDetail, SessionSummary } from '@hermit/protocol';
 import { readToken } from './token';
 
@@ -237,9 +237,26 @@ function idleProjectSessions(sessions: SessionSummary[], project: ProjectInfo): 
 async function shiftSessionsIntoActivityWindow(page: Page) {
   const newest = Date.parse('2026-11-15T09:00:00.000Z');
   const shift = Date.now() - newest;
+  // The app keeps polling while the test runs; a late request can still be in
+  // flight when Playwright tears the page down and disposes its response.
+  const guard = (handler: (route: Route) => Promise<void>) => async (route: Route) => {
+    try {
+      await handler(route);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (
+        page.isClosed() ||
+        message.includes('Response has been disposed') ||
+        message.includes('Target page, context or browser has been closed')
+      ) {
+        return;
+      }
+      throw error;
+    }
+  };
   await page.route(
     (url) => url.pathname === '/api/sessions',
-    async (route) => {
+    guard(async (route) => {
       const requestHeaders = { ...route.request().headers() };
       delete requestHeaders['if-none-match'];
       delete requestHeaders['if-modified-since'];
@@ -251,11 +268,11 @@ async function shiftSessionsIntoActivityWindow(page: Page) {
         updatedAt: new Date(Date.parse(row.updatedAt) + shift).toISOString(),
       }));
       await route.fulfill({ response, body: JSON.stringify(body) });
-    },
+    }),
   );
   await page.route(
     (url) => url.pathname === '/api/sessions/changes',
-    async (route) => {
+    guard(async (route) => {
       const response = await route.fetch();
       if (!response.ok()) {
         await route.fulfill({ response });
@@ -269,13 +286,13 @@ async function shiftSessionsIntoActivityWindow(page: Page) {
         }));
       }
       await route.fulfill({ response, json: payload });
-    },
+    }),
   );
   // Pin/unpin responses also carry the updated row (and later deltas), so the
   // same shift must apply or the row drops out of the recent-seven-days list.
   await page.route(
     (url) => /^\/api\/sessions\/[^/]+\/pin$/.test(url.pathname),
-    async (route) => {
+    guard(async (route) => {
       const response = await route.fetch();
       if (!response.ok()) {
         await route.fulfill({ response });
@@ -286,7 +303,7 @@ async function shiftSessionsIntoActivityWindow(page: Page) {
         payload.session.updatedAt = new Date(Date.parse(payload.session.updatedAt) + shift).toISOString();
       }
       await route.fulfill({ response, json: payload });
-    },
+    }),
   );
 }
 
