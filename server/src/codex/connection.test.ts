@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
-import test from 'node:test';
+import test, { mock } from 'node:test';
 
 /**
  * The connection owner is the part that must be right without a real CLI: one
@@ -21,8 +21,42 @@ fs.writeFileSync(fakeBinary, '#!/bin/sh\n');
 // CLI whose mtime would make the fingerprint test meaningless.
 process.env.CODEX_BIN = fakeBinary;
 
-const { CodexConnection, acquireExecutionConnection, aliasExecutionConnection, unclaimedServerRequestAnswer } =
-  await import('./connection.js');
+interface CapturedLog {
+  event: string;
+  level: string;
+  bindings: Record<string, unknown>;
+  data: Record<string, unknown>;
+}
+
+const capturedLogs: CapturedLog[] = [];
+
+function makeLogger(bindings: Record<string, unknown> = {}, level = 'info') {
+  return {
+    child: (extra: Record<string, unknown>) => makeLogger({ ...bindings, ...extra }, level),
+    info: (event: string, data: Record<string, unknown> = {}) =>
+      capturedLogs.push({ event, level, bindings: { ...bindings }, data: { ...data } }),
+    warn: (event: string, data: Record<string, unknown> = {}) =>
+      capturedLogs.push({ event, level: 'warn', bindings: { ...bindings }, data: { ...data } }),
+    debug: (event: string, data: Record<string, unknown> = {}) =>
+      capturedLogs.push({ event, level: 'debug', bindings: { ...bindings }, data: { ...data } }),
+    error: (event: string, data: Record<string, unknown> = {}) =>
+      capturedLogs.push({ event, level: 'error', bindings: { ...bindings }, data: { ...data } }),
+  };
+}
+
+mock.module('../logging/index.js', {
+  namedExports: {
+    createLogger: (bindings: Record<string, unknown> = {}, scope = 'server') => makeLogger(bindings, scope),
+  },
+});
+
+const {
+  CodexConnection,
+  acquireExecutionConnection,
+  aliasExecutionConnection,
+  codexOpsConnection,
+  unclaimedServerRequestAnswer,
+} = await import('./connection.js');
 
 test.after(() => {
   fs.rmSync(stateDir, { recursive: true, force: true });
@@ -46,6 +80,9 @@ class FakeAppServer {
   lastStderr = '';
   readonly kills: (string | undefined)[] = [];
   handler: (method: string, params: unknown) => unknown = () => ({});
+  /** Hold the next request with this method until `releaseHold()`. One-shot. */
+  holdMethod: string | null = null;
+  private held: { id: unknown; method: string; params: unknown }[] = [];
   private stream: PassThrough | null = null;
   private readonly exitListeners: ((info: {
     code: number | null;
@@ -96,7 +133,20 @@ class FakeAppServer {
     return this.responses.get(id);
   }
 
+  /** Answer the request held by `holdMethod`, if any. */
+  releaseHold(): void {
+    for (const held of this.held.splice(0)) this.answer(held);
+  }
+
   private responses = new Map<number, unknown>();
+
+  private answer(frame: { id: unknown; method: string; params: unknown }): void {
+    try {
+      this.write({ id: frame.id, result: this.handler(frame.method, frame.params) });
+    } catch (error) {
+      this.write({ id: frame.id, error: { code: -32603, message: String(error) } });
+    }
+  }
 
   private receive(chunk: string): void {
     for (const line of chunk.split('\n')) {
@@ -104,10 +154,11 @@ class FakeAppServer {
       const frame = JSON.parse(line) as Frame;
       if (frame.id !== undefined && frame.method) {
         this.requests.push({ method: frame.method, params: frame.params });
-        try {
-          this.write({ id: frame.id, result: this.handler(frame.method, frame.params) });
-        } catch (error) {
-          this.write({ id: frame.id, error: { code: -32603, message: String(error) } });
+        if (this.holdMethod === frame.method) {
+          this.holdMethod = null;
+          this.held.push({ id: frame.id, method: frame.method, params: frame.params });
+        } else {
+          this.answer({ id: frame.id, method: frame.method, params: frame.params });
         }
       } else if (frame.id !== undefined) {
         this.responses.set(Number(frame.id), frame.result);
@@ -125,14 +176,27 @@ class FakeAppServer {
 
 function connectionFor(
   fake: FakeAppServer,
-  options: { idleMs?: number; key?: string } = {},
+  options: { idleMs?: number; key?: string; processExitWaitMs?: number; handshakeTimeoutMs?: number } = {},
 ): InstanceType<typeof CodexConnection> {
   return new CodexConnection({
     key: options.key ?? 'test',
     cwd: stateDir,
     idleMs: options.idleMs ?? 0,
     spawn: fake.spawn,
+    ...(options.processExitWaitMs === undefined ? {} : { processExitWaitMs: options.processExitWaitMs }),
+    ...(options.handshakeTimeoutMs === undefined ? {} : { handshakeTimeoutMs: options.handshakeTimeoutMs }),
   });
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let i = 0; i < 8; i += 1) await Promise.resolve();
+}
+
+function assertNoBodyFields(record: CapturedLog): void {
+  const keys = [...Object.keys(record.bindings), ...Object.keys(record.data)];
+  for (const forbidden of ['text', 'params', 'message']) {
+    assert.equal(keys.includes(forbidden), false, `${record.event} must not log ${forbidden}`);
+  }
 }
 
 test('concurrent ensure calls share one process and later requests reuse it', async () => {
@@ -497,6 +561,298 @@ test('shutdown never rebuilds a connection parked on an exit', async () => {
   fake.exit(9, null, 0);
   await assert.rejects(rebuild, /关闭/);
   assert.equal(fake.spawnCount, 1);
+});
+
+test('ensure while closing waits for the old child and shares one rebuild', async () => {
+  const fake = new FakeAppServer();
+  const connection = connectionFor(fake);
+  await connection.ensure();
+  capturedLogs.length = 0;
+  // An in-flight close while the old child still holds the thread writer lock.
+  (connection as unknown as { state: string }).state = 'closing';
+  const first = connection.ensure();
+  const second = connection.ensure();
+  assert.equal(first, second, 'concurrent callers share one attempt');
+  await flushMicrotasks();
+  assert.equal(fake.spawnCount, 1, 'no second process before the old child exits');
+  const waiting = capturedLogs.filter((line) => line.event === 'connection_ensure_waiting');
+  assert.equal(waiting.length, 1);
+  assert.equal(waiting[0]?.data.connectionKey, 'test');
+  assert.equal(waiting[0]?.data.state, 'closing');
+  assert.ok(waiting[0]?.data.reason);
+  assertNoBodyFields(waiting[0]!);
+
+  fake.exit(9, null, 0);
+  await Promise.all([first, second]);
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(connection.currentGeneration, 2);
+  assert.equal(connection.ready, true);
+  await connection.close();
+});
+
+test('ensure arriving while a rebuild is starting joins the same attempt', async () => {
+  const fake = new FakeAppServer();
+  const connection = connectionFor(fake);
+  await connection.ensure();
+  fake.holdMethod = 'initialize';
+  await connection.close('closed');
+  const first = connection.ensure();
+  await flushMicrotasks();
+  assert.equal(fake.spawnCount, 1);
+  fake.exit(9, null, 0);
+  await flushMicrotasks();
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(
+    fake.requests.filter((request) => request.method === 'initialize').length,
+    2,
+    'the rebuild reached initialize',
+  );
+
+  const late = connection.ensure();
+  assert.equal(late, first);
+  assert.equal(fake.spawnCount, 2);
+  fake.releaseHold();
+  await Promise.all([first, late]);
+  assert.equal(connection.ready, true);
+  assert.equal(fake.spawnCount, 2);
+  await connection.close();
+});
+
+for (const stale of ['closing', 'starting'] as const) {
+  test(`ensure re-converges when the old exit leaves the owner ${stale}`, async () => {
+    const fake = new FakeAppServer();
+    const connection = connectionFor(fake);
+    await connection.ensure();
+    await connection.close('closed');
+    const internal = connection as unknown as {
+      state: string;
+      waitForExit: (ms: number) => Promise<boolean>;
+    };
+    const originalWait = internal.waitForExit.bind(connection);
+    let waits = 0;
+    internal.waitForExit = async (ms: number) => {
+      const exited = await originalWait(ms);
+      waits += 1;
+      if (waits === 1) internal.state = stale;
+      return exited;
+    };
+    const rebuild = connection.ensure();
+    await flushMicrotasks();
+    assert.equal(fake.spawnCount, 1);
+    fake.exit(9, null, 0);
+    await rebuild;
+    assert.equal(fake.spawnCount, 2);
+    assert.equal(connection.ready, true);
+    await connection.close();
+  });
+}
+
+test('a fingerprint rebuild shares waiting for the old exit across ensure callers', async () => {
+  const fake = new FakeAppServer();
+  const connection = connectionFor(fake);
+  await connection.ensure();
+  bumpBinary('v9');
+  try {
+    capturedLogs.length = 0;
+    const first = connection.ensure();
+    const second = connection.ensure();
+    assert.equal(first, second);
+    await flushMicrotasks();
+    assert.equal(fake.spawnCount, 1);
+    const waiting = capturedLogs.filter((line) => line.event === 'connection_ensure_waiting');
+    assert.equal(waiting.length, 1);
+    assert.equal(waiting[0]?.data.reason, 'fingerprint');
+    assertNoBodyFields(waiting[0]!);
+
+    fake.exit(9, null, 0);
+    await Promise.all([first, second]);
+    assert.equal(fake.spawnCount, 2);
+    assert.equal(connection.ready, true);
+    await connection.close();
+  } finally {
+    fs.writeFileSync(fakeBinary, '#!/bin/sh\n');
+  }
+});
+
+test('shutdown during closing wait rejects with runtime_start_failed and never spawns', async () => {
+  const fake = new FakeAppServer();
+  const connection = connectionFor(fake);
+  await connection.ensure();
+  await connection.close('closed');
+  capturedLogs.length = 0;
+  const rebuild = connection.ensure();
+  await flushMicrotasks();
+  await connection.close('shutdown');
+  fake.exit(9, null, 0);
+  await assert.rejects(rebuild, (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    assert.match((error as Error).message, /关闭/);
+    return true;
+  });
+  assert.equal(fake.spawnCount, 1);
+  const failed = capturedLogs.find((line) => line.event === 'connection_ensure_failed');
+  assert.ok(failed);
+  assert.equal(failed.data.connectionKey, 'test');
+  assert.equal(failed.data.state, 'closed');
+  assert.equal(typeof failed.data.waitedMs, 'number');
+  assert.equal(failed.data.reason, 'shutdown');
+  assertNoBodyFields(failed);
+
+  await assert.rejects(connection.ensure(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    assert.match((error as Error).message, /关闭/);
+    return true;
+  });
+  assert.equal(fake.spawnCount, 1);
+});
+
+test('waitForExit timeout maps to runtime_start_timeout and clears rebuild state', async () => {
+  const fake = new FakeAppServer();
+  const connection = connectionFor(fake, { processExitWaitMs: 10 });
+  await connection.ensure();
+  await connection.close('closed');
+  capturedLogs.length = 0;
+  await assert.rejects(connection.ensure(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_timeout');
+    assert.match((error as Error).message, /尚未退出/);
+    return true;
+  });
+  assert.equal(fake.spawnCount, 1);
+  const internal = connection as unknown as { starting: unknown; restartRequested: boolean };
+  assert.equal(internal.starting, null);
+  assert.equal(internal.restartRequested, false);
+  const failed = capturedLogs.find((line) => line.event === 'connection_ensure_failed');
+  assert.ok(failed);
+  assert.equal(failed.data.reason, 'wait_timeout');
+  assert.equal(failed.data.connectionKey, 'test');
+  assert.equal(typeof failed.data.waitedMs, 'number');
+  assertNoBodyFields(failed);
+
+  fake.exit(9, null, 0);
+  await connection.ensure();
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(connection.ready, true);
+  await connection.close();
+});
+
+test('a spawn failure reports runtime_start_failed and leaves a recoverable owner', async () => {
+  const fake = new FakeAppServer();
+  const baseSpawn = fake.spawn;
+  let fail = true;
+  const connection = new CodexConnection({
+    key: 'spawn-failure-code',
+    cwd: stateDir,
+    idleMs: 0,
+    spawn: (cwd, onExit) => {
+      if (fail) {
+        fail = false;
+        throw new Error('spawn failed');
+      }
+      return baseSpawn(cwd, onExit);
+    },
+  });
+  capturedLogs.length = 0;
+  await assert.rejects(connection.ensure(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    assert.match((error as Error).message, /spawn failed/);
+    return true;
+  });
+  const internal = connection as unknown as { starting: unknown; restartRequested: boolean };
+  assert.equal(internal.starting, null);
+  assert.equal(internal.restartRequested, false);
+  const failed = capturedLogs.find((line) => line.event === 'connection_ensure_failed');
+  assert.ok(failed);
+  assert.equal(failed.data.reason, 'start_failed');
+  assertNoBodyFields(failed);
+
+  await connection.ensure();
+  assert.equal(fake.spawnCount, 1);
+  assert.equal(connection.ready, true);
+  await connection.close();
+});
+
+test('an initialize failure reports runtime_start_failed and the next ensure recovers', async () => {
+  const fake = new FakeAppServer();
+  fake.handler = (method) => {
+    if (method === 'initialize') throw new Error('initialize refused');
+    return {};
+  };
+  const connection = connectionFor(fake);
+  await assert.rejects(connection.ensure(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    assert.match((error as Error).message, /initialize refused/);
+    return true;
+  });
+  assert.equal(connection.closed, true);
+  const internal = connection as unknown as { starting: unknown; restartRequested: boolean };
+  assert.equal(internal.starting, null);
+  assert.equal(internal.restartRequested, false);
+
+  fake.handler = () => ({});
+  fake.exit(9, null, 0);
+  await connection.ensure();
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(connection.ready, true);
+  await connection.close();
+});
+
+test('an initialize timeout reports runtime_start_failed and the next ensure recovers', async () => {
+  const fake = new FakeAppServer();
+  fake.holdMethod = 'initialize';
+  const connection = connectionFor(fake, { handshakeTimeoutMs: 10 });
+  await assert.rejects(connection.ensure(), (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    assert.match((error as Error).message, /timed out/);
+    return true;
+  });
+  const internal = connection as unknown as { starting: unknown; restartRequested: boolean };
+  assert.equal(internal.starting, null);
+  assert.equal(internal.restartRequested, false);
+
+  fake.exit(9, null, 0);
+  await connection.ensure();
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(connection.ready, true);
+  await connection.close();
+});
+
+test('a shutdown during initialize reports runtime_start_failed', async () => {
+  const fake = new FakeAppServer();
+  fake.holdMethod = 'initialize';
+  const connection = connectionFor(fake);
+  capturedLogs.length = 0;
+  const attempt = connection.ensure();
+  await flushMicrotasks();
+  await connection.close('shutdown');
+  await assert.rejects(attempt, (error: unknown) => {
+    assert.equal((error as { code?: string }).code, 'runtime_start_failed');
+    return true;
+  });
+  assert.equal(fake.spawnCount, 1);
+  const failed = capturedLogs.find((line) => line.event === 'connection_ensure_failed');
+  assert.ok(failed);
+  assert.equal(failed.data.reason, 'shutdown');
+  assertNoBodyFields(failed);
+  await connection.close('shutdown');
+  fake.exit(9, null, 0);
+});
+
+test('the shared ops connection waits for closing and shares one rebuild', async () => {
+  const fake = new FakeAppServer();
+  const ops = codexOpsConnection(fake.spawn);
+  await ops.ensure();
+  await ops.close('closed');
+  const first = ops.ensure();
+  const second = ops.ensure();
+  assert.equal(first, second);
+  await flushMicrotasks();
+  assert.equal(fake.spawnCount, 1);
+  fake.exit(9, null, 0);
+  await Promise.all([first, second]);
+  assert.equal(fake.spawnCount, 2);
+  assert.equal(ops.ready, true);
+  await ops.close('closed');
+  fake.exit(9, null, 0);
 });
 
 test('a forked thread is aliased to the connection that loaded it', async () => {

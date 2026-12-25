@@ -9,6 +9,7 @@ import { codexBinaryPath, codexCommand } from './binary.js';
 import { CodexClient, CodexRpcError, METHOD_NOT_FOUND } from './driver/client.js';
 import { CodexTaskBook, terminalsFromResponse } from './driver/tasks.js';
 import { codexHome } from './rollout/io.js';
+import { CodedError, errorMessage } from '../coded-error.js';
 import { createLogger } from '../logging/index.js';
 import { createClaudeSpawner } from '../process/claude-spawn.js';
 import { asObject, asString } from '../json-guards.js';
@@ -111,6 +112,10 @@ interface CodexConnectionOptions {
   onDisposed?: () => void;
   /** Test seam; the default spawns the real CLI. */
   spawn?: CodexConnectionSpawner;
+  /** Test seam for the old child's exit wait; defaults to `PROCESS_EXIT_WAIT_MS`. */
+  processExitWaitMs?: number;
+  /** Test seam for the initialize handshake; defaults to `HANDSHAKE_TIMEOUT_MS`. */
+  handshakeTimeoutMs?: number;
 }
 
 type ConnectionState = 'idle' | 'starting' | 'ready' | 'closing' | 'closed';
@@ -241,14 +246,20 @@ function configPath(): string {
 export class CodexConnection {
   private readonly cwd: string;
   private readonly idleMs: number;
+  private readonly processExitWaitMs: number;
+  private readonly handshakeTimeoutMs: number;
   private readonly onDisposed?: () => void;
   private readonly spawn: CodexConnectionSpawner;
   private log: ReturnType<typeof createLogger>;
+  private key: string;
 
   private state: ConnectionState = 'idle';
   private generation = 0;
   private child: CodexConnectionChild | null = null;
   private client: CodexClient | null = null;
+  /** Single in-flight ensure: wait, rebuild and start are shared by callers. */
+  private ensuring: Promise<void> | null = null;
+  /** The start attempt currently on the wire, if any. */
   private starting: Promise<void> | null = null;
   /** The transport loss was reported; subscribers have settled. */
   private settled = false;
@@ -285,8 +296,11 @@ export class CodexConnection {
   constructor(options: CodexConnectionOptions) {
     this.cwd = options.cwd;
     this.idleMs = options.idleMs ?? CODEX_IDLE_MS;
+    this.processExitWaitMs = options.processExitWaitMs ?? PROCESS_EXIT_WAIT_MS;
+    this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? HANDSHAKE_TIMEOUT_MS;
     this.onDisposed = options.onDisposed;
     this.spawn = options.spawn ?? realSpawner;
+    this.key = options.key;
     this.log = createLogger({ codexConnection: options.key, backend: 'codex' }, 'run');
     this.configFingerprint = fileFingerprint(configPath());
   }
@@ -319,6 +333,7 @@ export class CodexConnection {
 
   /** Re-key the log identity once the runtime names the session. */
   relabel(key: string): void {
+    this.key = key;
     this.log = createLogger({ codexConnection: key, backend: 'codex' }, 'run');
   }
 
@@ -342,65 +357,127 @@ export class CodexConnection {
   }
 
   /** Spawn and handshake if needed; concurrent callers share one attempt. */
-  async ensure(): Promise<void> {
-    if (this.shutdownRequested) throw new Error('Codex 连接已随服务关闭');
-    this.checkConfig();
-    if (this.state === 'ready') {
-      if (this.fingerprint !== binaryFingerprint()) {
-        if (this.canClose()) {
-          this.restartRequested = true;
-          try {
-            await this.close('restart');
-          } finally {
-            this.restartRequested = false;
-          }
-        }
+  ensure(): Promise<void> {
+    if (this.ensuring) return this.ensuring;
+    const tracked = Promise.resolve()
+      .then(() => this.converge())
+      .finally(() => {
+        this.ensuring = null;
+      });
+    this.ensuring = tracked;
+    return tracked;
+  }
+
+  /**
+   * Wait for any closing old child, then reuse a ready owner or start one.
+   * The loop re-checks state after each wait because a close can land in
+   * between; one `ensure` pass shares the same promise with every caller.
+   */
+  private async converge(): Promise<void> {
+    const startedAt = Date.now();
+    let waitReason: string | null = null;
+    for (;;) {
+      if (this.shutdownRequested) {
+        this.failEnsure('runtime_start_failed', 'shutdown', 'Codex 连接已随服务关闭', startedAt);
+      }
+      this.checkConfig();
+      if (this.state === 'ready') {
+        if (this.fingerprint === binaryFingerprint()) return;
         // A busy connection keeps serving the turn it owns; the next idle
         // check closes it, and the following ensure starts the new binary.
-      } else {
-        return;
+        if (!this.canClose()) return;
+        this.restartRequested = true;
+        waitReason = 'fingerprint';
+        await this.close('restart');
+        continue;
       }
+      if (this.state === 'starting' && this.starting) {
+        try {
+          await this.starting;
+        } catch (error) {
+          this.starting = null;
+          this.restartRequested = false;
+          this.logEnsureFailed(this.shutdownRequested ? 'shutdown' : 'start_failed', startedAt);
+          throw new CodedError('runtime_start_failed', errorMessage(error));
+        }
+        continue;
+      }
+      if ((this.state === 'closing' || this.state === 'starting') && this.processExited) {
+        // The waiter woke after the real exit; a stale closing/starting label
+        // with no live process converges by rebuilding.
+        this.state = 'closed';
+        continue;
+      }
+      // The process and its stdio transport are separate. A closed transport
+      // settles the runs at once, but the child may still hold the thread's
+      // writer lock; starting now would put two app-servers on one session.
+      // Wait for the real exit (the kill chain bounds it), then re-check what
+      // the wait changed.
+      if (this.state === 'closing' || (this.state === 'closed' && this.child !== null && !this.processExited)) {
+        this.restartRequested = true;
+        this.logEnsureWaiting(waitReason ?? (this.state === 'closing' ? 'closing' : 'process_exit'));
+        waitReason = null;
+        const exited = await this.waitForExit(this.processExitWaitMs);
+        if (this.shutdownRequested) {
+          this.failEnsure('runtime_start_failed', 'shutdown', 'Codex 连接已随服务关闭', startedAt);
+        }
+        if (!exited) {
+          this.failEnsure(
+            'runtime_start_timeout',
+            'wait_timeout',
+            '上一个 Codex 进程尚未退出，拒绝启动第二个进程',
+            startedAt,
+          );
+        }
+        continue;
+      }
+      if (this.state === 'idle' || this.state === 'closed') {
+        // A same-owner restart is still allowed here: the ops connection has
+        // no registry to re-acquire from, and a disposed execution owner is
+        // only reachable through a stale reference after its child has really
+        // exited.
+        this.starting = this.start().finally(() => {
+          this.starting = null;
+        });
+        try {
+          await this.starting;
+        } catch (error) {
+          this.starting = null;
+          this.restartRequested = false;
+          this.logEnsureFailed(this.shutdownRequested ? 'shutdown' : 'start_failed', startedAt);
+          throw new CodedError('runtime_start_failed', errorMessage(error));
+        }
+        this.starting = null;
+        this.restartRequested = false;
+        if ((this.state as ConnectionState) === 'ready') return;
+        continue;
+      }
+      this.failEnsure('runtime_start_failed', 'not_ready', 'Codex 连接当前不可用', startedAt);
     }
-    if (this.starting) return this.starting;
-    if (this.state === 'closing') return;
-    if (this.state !== 'idle' && this.state !== 'closed') return;
-    // The process and its stdio transport are separate. A closed transport
-    // settles the runs at once, but the child may still hold the thread's
-    // writer lock; starting now would put two app-servers on one session.
-    // Wait for the real exit (the kill chain bounds it), then re-check what
-    // the wait changed: a concurrent caller may already have restarted.
-    if (this.state === 'closed' && this.child !== null && !this.processExited) {
-      this.restartRequested = true;
-      const exited = await this.waitForExit(PROCESS_EXIT_WAIT_MS);
-      if (!exited) {
-        this.restartRequested = false;
-        throw new Error('上一个 Codex 进程尚未退出，拒绝启动第二个进程');
-      }
-      // The await let another caller (or a close) change the state; widen the
-      // type back to the full union before re-checking.
-      const stateAfterWait = this.state as string;
-      if (this.shutdownRequested) {
-        this.restartRequested = false;
-        throw new Error('Codex 连接已随服务关闭');
-      }
-      if (stateAfterWait === 'ready') {
-        this.restartRequested = false;
-        return;
-      }
-      if (this.starting) return this.starting;
-      if (stateAfterWait !== 'idle' && stateAfterWait !== 'closed') {
-        this.restartRequested = false;
-        return;
-      }
-    }
-    // A same-owner restart is still allowed here: the ops connection has no
-    // registry to re-acquire from, and a disposed execution owner is only
-    // reachable through a stale reference after its child has really exited.
-    this.starting = this.start().finally(() => {
-      this.starting = null;
-      this.restartRequested = false;
+  }
+
+  private failEnsure(
+    code: 'runtime_start_timeout' | 'runtime_start_failed',
+    reason: string,
+    message: string,
+    startedAt: number,
+  ): never {
+    this.restartRequested = false;
+    this.logEnsureFailed(reason, startedAt);
+    throw new CodedError(code, message);
+  }
+
+  private logEnsureWaiting(reason: string): void {
+    this.log.info('connection_ensure_waiting', { connectionKey: this.key, state: this.state, reason });
+  }
+
+  private logEnsureFailed(reason: string, startedAt: number): void {
+    this.log.warn('connection_ensure_failed', {
+      connectionKey: this.key,
+      state: this.state,
+      waitedMs: Date.now() - startedAt,
+      reason,
     });
-    return this.starting;
   }
 
   /** Resolve true on the next real child exit, false after `timeoutMs`. */
@@ -473,7 +550,7 @@ export class CodexConnection {
           // opt-in the runtime refuses them instead of doing the work.
           capabilities: { experimentalApi: true },
         },
-        HANDSHAKE_TIMEOUT_MS,
+        this.handshakeTimeoutMs,
       );
       if (this.state !== 'starting') throw new Error('codex connection closed during initialize');
       this.client.notify('initialized');
@@ -1127,11 +1204,12 @@ export function ownsLoadedThread(threadId: string): boolean {
  * Spawned in the user's home directory because thread-scoped work carries its
  * own cwd; the process's cwd never decides a thread's project layer.
  */
-export function codexOpsConnection(): CodexConnection {
+export function codexOpsConnection(spawn?: CodexConnectionSpawner): CodexConnection {
   if (!opsConnection) {
     opsConnection = new CodexConnection({
       key: 'ops',
       cwd: process.env.HOME && process.env.HOME.trim() ? process.env.HOME : process.cwd(),
+      ...(spawn ? { spawn } : {}),
     });
   }
   return opsConnection;
