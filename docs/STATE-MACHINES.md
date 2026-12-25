@@ -253,12 +253,12 @@
 | 发送中 | 内存 `inFlightSends` 有该 `runId` 记录（`itemId` 为该次发送的 `turnUuid`），本地 `RunView.delivery = 'sending'` |
 | 已接受 | 收到同 `runId` 且 `item.id === itemId` 的 `user_item`，或同 `runId` 的任意 `run_status`：删记录；reducer 清除 `delivery` |
 | 已结束 / 删除 | `turn_end` 清记录与 `delivery`；`run_removed` 兜底清记录；`error rejected`（含 `edit_confirm_failed`）先删记录，再走既有 `restoreRejectedRun`（删 run，`delivery` 随 run 消失） |
-| 断线 | `socket.status` 由 `open` 变非 `open`：取出全部记录；无记录直接返回、无副作用；有记录按目标视图恢复输入（见下）、释放对应草稿锁、`drop-run`、toast 一次 |
+| 断线 | `socket.status` 由 `open` 变非 `open`：取出全部记录；无记录直接返回、无副作用；有记录按目标视图恢复输入（见下）、释放对应草稿锁、`drop-run`、记 `delivery_disconnected`（info，`runIds`/`draft`/`restoredToComposer`）、toast 一次 |
 | 新连接 | `hello` 直接 `clearInFlightSends`，不保留、不对账；`mergeSnapshotRun` 合并 live 快照不保留 `delivery`，新建/`run_resync` 也不带 |
 
 转移规则：
 
 - WS 写入失败（`!sent`）不记录、不设 `delivery`，沿用现有 toast。
 - 确认清除必须显式：`applyRunEvent` 的 `user_item` 仅在 `message.item.id === run.currentTurnId` 时省略 `delivery`（不匹配时保留到 `run_status`）；`run_status` 与 `turn_end` 一律省略；`mergeSnapshotRun` 显式剔除；`drop-run` / `error rejected` 删除 run 时字段自然消失。草稿的 `run_status { sessionId: null }` 只视为服务端接受确认，不回填会话身份、不提升草稿。
-- 断线恢复：当前视图就是目标视图（草稿目标 `sessionId: null` 要求当前无会话；已知会话要求当前正看该会话）时先置 `composerDirtyRef = true`：空输入框直接填入，非空输入框把未确认文本按 `appendComposerText` 换行追加、图片用 `appendAttachments` 合并并守 `MAX_IMAGES`；非当前视图不改当前编辑器和 `composerDirtyRef`，只把文本/图片合并写入目标会话草稿（`getComposerDraft` → `saveComposerDraft` + `syncDraftPresence`）或全局新会话草稿（`loadDraft` → `saveDraft`）。每条记录若 `draftRef.current.runId` 匹配则清 `draftRef`/`draftRunId` 释放 `created`/`promptLocked`，再 `drop-run`；全部处理完 toast 一次，不自动重发。
+- 断线恢复：当前视图就是目标视图（草稿目标 `sessionId: null` 要求当前无会话；已知会话要求当前正看该会话）时先置 `composerDirtyRef = true`：空输入框直接填入，非空输入框把未确认文本按 `appendComposerText` 换行追加、图片用 `appendAttachments` 合并并守 `MAX_IMAGES`；非当前视图不改当前编辑器和 `composerDirtyRef`，只把文本/图片合并写入目标会话草稿（`getComposerDraft` → `saveComposerDraft` + `syncDraftPresence`）或全局新会话草稿（`loadDraft` → `saveDraft`）。每条记录若 `draftRef.current.runId` 匹配则清 `draftRef`/`draftRunId` 释放 `created`/`promptLocked`，再 `drop-run`；全部处理完记客户端日志 `delivery_disconnected`（info，data 仅 `runIds` 逗号串、`draft` 写回草稿条数与 `restoredToComposer` 写回当前输入框条数，不记正文）并 toast 一次，不自动重发。
 - 草稿提升仍只由 `session_started` / `turn_end` 触发；断线只释放草稿锁，不做提升。
