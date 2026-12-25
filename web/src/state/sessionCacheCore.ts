@@ -37,12 +37,16 @@ import { weighValue } from '@hermit/protocol/weigh';
 // 7: versioned tail segments live beside the legacy history transcript cache.
 // Schema 6 records stay readable as `legacy` history and are never treated as
 // an online current tail.
+// 8: tail records carry a single-segment bound sized for the worst legal frame
+// (12 MiB); an upgrade from 7 rebuilds only the tail stores, so history rows
+// stay at schema 7.
 const SCHEMA = 7;
 const LEGACY_SCHEMA = 6;
-const DB_VERSION = 7;
+const DB_VERSION = 8;
+export const TAIL_RECORD_SCHEMA = 8;
 export const TAIL_SEGMENT_MAX_SESSIONS = 80;
 export const TAIL_SEGMENT_MAX_BYTES = 16 * 1024 * 1024;
-const TAIL_SEGMENT_SINGLE_BYTES = 768 * 1024;
+export const TAIL_SEGMENT_SINGLE_BYTES = 12 * 1024 * 1024;
 // The list cache changed from "live state stripped but full-body ETag kept"
 // (which made a 304 paint without spinners) to "live state kept while the
 // snapshot is fresh, then stripped together with the ETag". A dedicated
@@ -176,6 +180,14 @@ function openDatabase(name: string): Promise<IDBDatabase | null> {
       const request = indexedDB.open(name, DB_VERSION);
       request.onupgradeneeded = (event) => {
         const db = request.result;
+        const oldVersion = event.oldVersion ?? (event as unknown as { oldVersion?: number }).oldVersion ?? 0;
+        // Tail records from schema 7 used the old single-segment bound and are
+        // ignored; rebuild only their stores. History stores keep schema 7.
+        if (oldVersion === 7 && request.transaction) {
+          for (const store of [STORE_TAILS, STORE_TAIL_INDEX, STORE_TAIL_STATE]) {
+            if (db.objectStoreNames.contains(store)) db.deleteObjectStore(store);
+          }
+        }
         if (!db.objectStoreNames.contains(STORE_TRANSCRIPTS)) {
           db.createObjectStore(STORE_TRANSCRIPTS, { keyPath: 'id' });
         }
@@ -200,7 +212,6 @@ function openDatabase(name: string): Promise<IDBDatabase | null> {
         // Only pre-6 shapes (JSON strings, then one object per transcript)
         // are unreadable. A 6 -> 7 upgrade preserves history records and keeps
         // them readable as legacy entries.
-        const oldVersion = event.oldVersion ?? (event as unknown as { oldVersion?: number }).oldVersion ?? 0;
         if (oldVersion > 0 && oldVersion < LEGACY_SCHEMA && request.transaction) {
           for (const store of [STORE_TRANSCRIPTS, STORE_CHUNKS, STORE_LISTS, STORE_INDEX]) {
             if (db.objectStoreNames.contains(store)) {
@@ -667,7 +678,7 @@ export async function writeTailSegment(
     const existing = (await readRequest(store.get(input.sessionId))) as CachedTailRecord | undefined;
     const now = Date.now();
     let next: CachedTailRecord;
-    if (existing && existing.schema === SCHEMA) {
+    if (existing && existing.schema === TAIL_RECORD_SCHEMA) {
       if (existing.currentEpoch === epoch) {
         if (existing.metaVersion === input.metaVersion) {
           if (existing.metadataComplete && !input.metadataComplete) {
@@ -690,7 +701,7 @@ export async function writeTailSegment(
           } else {
             next = {
               ...normalizeTailInput(input),
-              schema: SCHEMA,
+              schema: TAIL_RECORD_SCHEMA,
               currentEpoch: epoch,
               metadataComplete: input.metadataComplete,
               savedAt: now,
@@ -703,7 +714,7 @@ export async function writeTailSegment(
           if (cmp === null || cmp >= 0) return { accepted: false, reason: 'order' };
           next = {
             ...normalizeTailInput(input),
-            schema: SCHEMA,
+            schema: TAIL_RECORD_SCHEMA,
             currentEpoch: epoch,
             metadataComplete: input.metadataComplete,
             savedAt: now,
@@ -716,7 +727,7 @@ export async function writeTailSegment(
         // stamped with any other epoch is stale and is replaced.
         next = {
           ...normalizeTailInput(input),
-          schema: SCHEMA,
+          schema: TAIL_RECORD_SCHEMA,
           currentEpoch: epoch,
           metadataComplete: input.metadataComplete,
           savedAt: now,
@@ -727,7 +738,7 @@ export async function writeTailSegment(
     } else {
       next = {
         ...normalizeTailInput(input),
-        schema: SCHEMA,
+        schema: TAIL_RECORD_SCHEMA,
         currentEpoch: epoch,
         metadataComplete: input.metadataComplete,
         savedAt: now,
@@ -767,7 +778,7 @@ export async function readTailSegment(name: string, id: string): Promise<CachedT
     const record = (await readRequest(db.transaction(STORE_TAILS, 'readonly').objectStore(STORE_TAILS).get(id))) as
       | CachedTailRecord
       | undefined;
-    if (!record || record.schema !== SCHEMA || !record.summary || record.summary.id !== id) return null;
+    if (!record || record.schema !== TAIL_RECORD_SCHEMA || !record.summary || record.summary.id !== id) return null;
     if (!Array.isArray(record.items)) return null;
     if (Date.now() - record.savedAt > MAX_AGE_MS) return null;
     return record;

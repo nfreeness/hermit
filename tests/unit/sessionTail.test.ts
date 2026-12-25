@@ -183,7 +183,7 @@ test('ack current requires exact metaVersion and order; skipped ack releases the
   const runtime = connected();
   runtime.loadRecord({
     sessionId: 's1',
-    schema: 7,
+    schema: 8,
     currentEpoch: 'E1',
     metaVersion: 'm1',
     contentOrder: order(10),

@@ -13,7 +13,7 @@ import type {
 } from '@hermit/protocol';
 import { CLIENT_CAPABILITIES, SESSION_TAIL_CAPABILITY, compareOrder, orderEquals } from '@hermit/protocol';
 import { weighValue } from '@hermit/protocol/weigh';
-import type { CachedTailRecord, TailSegmentInput } from './sessionCacheCore';
+import { TAIL_RECORD_SCHEMA, type CachedTailRecord, type TailSegmentInput } from './sessionCacheCore';
 
 export const TAIL_GATE_TIMEOUT_MS = 2000;
 export const TAIL_WATCH_MAX_IDS = 60;
@@ -431,7 +431,7 @@ export class SessionTailRuntime {
     });
     const candidate: CachedTailRecord = {
       sessionId: message.sessionId,
-      schema: 7,
+      schema: TAIL_RECORD_SCHEMA,
       currentEpoch: this.epoch,
       metaVersion: message.metaVersion,
       contentOrder: message.contentOrder,

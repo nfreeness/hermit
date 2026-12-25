@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import 'fake-indexeddb/auto';
-import type { SessionSummary, TurnInfo } from '@hermit/protocol';
+import type { Item, SessionSummary, TurnInfo } from '@hermit/protocol';
+import type { TailSegmentInput } from '../../web/src/state/sessionCacheCore.ts';
+import { weighValue } from '@hermit/protocol/weigh';
 
 /**
  * Tail segments are the paint path now: a stale epoch, a partial frame
@@ -10,7 +12,10 @@ import type { SessionSummary, TurnInfo } from '@hermit/protocol';
  */
 
 const {
+  TAIL_RECORD_SCHEMA,
+  TAIL_SEGMENT_MAX_BYTES,
   TAIL_SEGMENT_MAX_SESSIONS,
+  TAIL_SEGMENT_SINGLE_BYTES,
   clearScope,
   deleteTailSegment,
   readTailCurrentEpoch,
@@ -141,9 +146,207 @@ test('cross-tab epoch state rejects a stale tab before it can overwrite newer co
   assert.equal(replaced?.items[0] && replaced.items[0].kind === 'user' ? replaced.items[0].text : undefined, 'epoch3');
 });
 
-test('tail segments stay within the single-segment and session budgets', async () => {
+const FRAME_JSON_LIMIT = 768 * 1024;
+const FRAME_JSON_BUDGET = FRAME_JSON_LIMIT - 1024;
+
+function segment(
+  id: string,
+  items: TailSegmentInput['items'],
+  extra: Partial<TailSegmentInput> = {},
+): TailSegmentInput {
+  return {
+    sessionId: id,
+    currentEpoch: 'E1',
+    metaVersion: 'm1',
+    contentOrder: { epoch: 'E1', ms: 1, seq: 1 },
+    metadataComplete: true,
+    updatedItemsComplete: true,
+    summary: summary(id),
+    items,
+    ...extra,
+  };
+}
+
+function fitSegmentCount(build: (count: number) => TailSegmentInput): TailSegmentInput {
+  let low = 1;
+  let high = 200_000;
+  while (low < high) {
+    const mid = Math.floor((low + high + 1) / 2);
+    if (Buffer.byteLength(JSON.stringify(build(mid))) <= FRAME_JSON_BUDGET) low = mid;
+    else high = mid - 1;
+  }
+  return build(low);
+}
+
+function toolFrame(id: string, count: number, extra: Partial<TailSegmentInput> = {}): TailSegmentInput {
+  const item: Item = {
+    kind: 'assistant',
+    id: 'a1',
+    timestamp: null,
+    turnId: 't1',
+    blocks: [
+      {
+        kind: 'tool',
+        id: 'tool1',
+        name: 'nested',
+        // At this depth each `[[[]]]` chain reaches the weigh depth cap as
+        // three 32-byte nodes for six JSON bytes.
+        input: Array.from({ length: count }, () => [[[]]]),
+      },
+    ],
+  };
+  return segment(id, [item], extra);
+}
+
+function internalFrame(id: string, count: number): TailSegmentInput {
+  const items: Item[] = Array.from({ length: count }, (_, index) => ({
+    kind: 'internal',
+    id: String(index),
+    timestamp: null,
+    type: '',
+    text: '',
+  }));
+  return segment(id, items);
+}
+
+function rawOpen(name: string, version?: number, upgrade?: (db: IDBDatabase) => void): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = version === undefined ? indexedDB.open(name) : indexedDB.open(name, version);
+    if (upgrade) request.onupgradeneeded = () => upgrade(request.result);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function rawRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function rawTransactionDone(transaction: IDBTransaction): Promise<void> {
+  return new Promise((resolve, reject) => {
+    transaction.oncomplete = () => resolve();
+    transaction.onerror = () => reject(transaction.error);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+test('T24: worst legal frames fit the 12MiB single-segment bound and are accepted', async () => {
+  assert.equal(TAIL_SEGMENT_SINGLE_BYTES, 12 * 1024 * 1024);
+  assert.equal(TAIL_RECORD_SCHEMA, 8);
+  assert.equal(TAIL_SEGMENT_MAX_SESSIONS, 80);
+  assert.equal(TAIL_SEGMENT_MAX_BYTES, 16 * 1024 * 1024);
+
+  const internal = fitSegmentCount((count) => internalFrame('internal', count));
+  const internalBytes = Buffer.byteLength(JSON.stringify(internal));
+  const internalWeight = weighValue(internal);
+  assert.ok(internalBytes <= FRAME_JSON_LIMIT);
+  assert.ok(internalWeight > 2 * 1024 * 1024, 'internal-row frame exceeds the old 768KiB cap');
+  assert.ok(internalWeight <= TAIL_SEGMENT_SINGLE_BYTES);
+
+  const nested = fitSegmentCount((count) => toolFrame('nested', count));
+  const nestedBytes = Buffer.byteLength(JSON.stringify(nested));
+  const nestedWeight = weighValue(nested);
+  assert.ok(nestedBytes <= FRAME_JSON_LIMIT);
+  assert.ok(nestedWeight > 10 * 1024 * 1024, 'nested-array tool input approaches the 12MiB upper bound');
+  assert.ok(nestedWeight <= TAIL_SEGMENT_SINGLE_BYTES);
+
+  const turns: TurnInfo[] = Array.from({ length: 200 }, (_, index) => ({
+    id: `t${index}`,
+    startedAt: null,
+    endedAt: null,
+    source: 'span',
+  }));
+  const updatedItems: Item[] = Array.from({ length: 200 }, (_, index) => ({
+    kind: 'user',
+    id: `upd${index}`,
+    timestamp: null,
+    text: '',
+  }));
+  const combined = fitSegmentCount((count) => toolFrame('combined', count, { turns, branches: [], updatedItems }));
+  const combinedBytes = Buffer.byteLength(JSON.stringify(combined));
+  const combinedWeight = weighValue(combined);
+  assert.ok(combinedBytes <= FRAME_JSON_LIMIT);
+  assert.ok(combinedWeight > 8 * 1024 * 1024);
+  assert.ok(combinedWeight <= TAIL_SEGMENT_SINGLE_BYTES, 'metadata and updatedItems stay within the same frame cap');
+
   const name = scope();
-  const oversized = await writeTailSegment(name, input('big', { text: 'x'.repeat(400 * 1024) }));
+  assert.equal((await writeTailSegment(name, internal)).accepted, true);
+  assert.equal((await writeTailSegment(name, nested)).accepted, true);
+  const stored = await readTailSegment(name, 'nested');
+  assert.equal(stored?.schema, TAIL_RECORD_SCHEMA);
+  assert.equal(stored?.schema, 8, 'an old client checking schema 7 ignores this record');
+
+  // The worst single segment consumes most of the 16MiB total, so writing a
+  // second one evicts the first (total budget unchanged).
+  const budgetName = scope();
+  assert.equal((await writeTailSegment(budgetName, nested)).accepted, true);
+  const second = await writeTailSegment(budgetName, toolFrame('nested2', 100_000));
+  assert.equal(second.accepted, true);
+  assert.deepEqual(second.evicted, ['nested']);
+  assert.equal(await readTailSegment(budgetName, 'nested'), null);
+  assert.notEqual(await readTailSegment(budgetName, 'nested2'), null);
+});
+
+test('T24: schema 7 tail records are ignored and the 7 -> 8 upgrade rebuilds only tail stores', async () => {
+  const name = scope();
+  const oldRecord = { ...input('s1'), schema: 7, savedAt: Date.now(), bytes: 1, usedAt: Date.now() };
+  const history = {
+    key: 'sentinel',
+    schema: 7,
+    listVersion: 1,
+    list: { projects: [], sessions: [] },
+    etag: null,
+    savedAt: Date.now(),
+  };
+  const v7 = await rawOpen(name, 7, (db) => {
+    db.createObjectStore('transcripts', { keyPath: 'id' });
+    db.createObjectStore('transcript-chunks', { keyPath: ['sessionId', 'index'] });
+    db.createObjectStore('lists', { keyPath: 'key' });
+    db.createObjectStore('transcript-index', { keyPath: 'id' });
+    db.createObjectStore('tail-segments', { keyPath: 'sessionId' });
+    db.createObjectStore('tail-index', { keyPath: 'id' });
+    db.createObjectStore('tail-state', { keyPath: 'key' });
+  });
+  const seed = v7.transaction(['lists', 'tail-segments', 'tail-index'], 'readwrite');
+  seed.objectStore('lists').put(history);
+  seed.objectStore('tail-segments').put(oldRecord);
+  seed.objectStore('tail-index').put({ id: 's1', bytes: 1, usedAt: Date.now() });
+  await rawTransactionDone(seed);
+  v7.close();
+
+  // Opening at DB_VERSION 8 deletes and recreates the tail stores only.
+  assert.equal(await readTailSegment(name, 's1'), null);
+  assert.deepEqual(await readTailIndex(name), []);
+
+  const after = await rawOpen(name);
+  assert.equal(after.version, 8);
+  const keptHistory = await rawRequest(after.transaction('lists', 'readonly').objectStore('lists').get('sentinel'));
+  assert.deepEqual(keptHistory, history);
+  // A schema-7 record written into the new database is still ignored.
+  const inject = after.transaction('tail-segments', 'readwrite');
+  inject.objectStore('tail-segments').put(oldRecord);
+  await rawTransactionDone(inject);
+  after.close();
+  assert.equal(await readTailSegment(name, 's1'), null);
+
+  assert.equal((await writeTailSegment(name, input('s1'))).accepted, true);
+  const stored = await readTailSegment(name, 's1');
+  assert.equal(stored?.schema, TAIL_RECORD_SCHEMA);
+});
+
+test('T24/T27: tail segments stay within the single-segment and session budgets', async () => {
+  const name = scope();
+  const oversized = await writeTailSegment(
+    name,
+    input('big', { text: 'x'.repeat(Math.ceil(TAIL_SEGMENT_SINGLE_BYTES / 2) + 1024) }),
+  );
+  assert.ok(
+    weighValue(input('big', { text: 'x'.repeat(Math.ceil(TAIL_SEGMENT_SINGLE_BYTES / 2) + 1024) })) >
+      TAIL_SEGMENT_SINGLE_BYTES,
+  );
   assert.deepEqual(oversized, { accepted: false, reason: 'oversized' });
 
   const results = [];
