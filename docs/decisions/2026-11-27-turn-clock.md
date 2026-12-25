@@ -3,6 +3,7 @@
 Status: accepted (2026-11-27)
 这不是现状依据；当前行为见 docs/CLI-PARITY.md 与 docs/ARCHITECTURE.md。
 2026-12-17 更新：Claude 的 `now` 立即发送会切开当前请求并由 CLI 记为新回合，live 回合 id 与时钟随新回合切换；下方「运行中插入的消息不改变 UI 的回合身份」只适用于并入当前回合的插话（如 Codex 的 `turn/steer`）。
+2026-12-25 更新：下方「完成时优先用 CLI 的原生时长」已被 [2026-12-25-turn-status-display.md](2026-12-25-turn-status-display.md) 取代（Hermit 时钟运行时以活动时钟为准）；回合起点事实与不借用 run 起点/首行的部分仍有效。
 
 ## 问题
 

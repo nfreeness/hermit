@@ -2,6 +2,7 @@
 
 Status: accepted (2026-12-17)
 当前行为见 [CLI-PARITY.md](../CLI-PARITY.md#1-会话与上下文)、[STATE-MACHINES.md](../STATE-MACHINES.md#11-回合时钟与用时记录) 与 [OPERATIONS.md](../OPERATIONS.md)。
+2026-12-25 更新：下方「`turn_end` 用 `message.durationMs ?? clock.activeMs`」已被 [2026-12-25-turn-status-display.md](2026-12-25-turn-status-display.md) 取代（Hermit 时钟运行时统一用结算后的活动时钟）；Hermit 记录、读侧叠加与 Codex 不写记录的部分仍有效。
 
 ## 问题
 
