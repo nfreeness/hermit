@@ -234,6 +234,7 @@ import {
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
+import { canAutoReadOpen } from './state/sessionOpen';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -1811,6 +1812,8 @@ export default function App() {
     applyTailSkip,
     applyTailState,
     buildTailWatch,
+    openState,
+    retryOpen,
     isTailConfirmed,
     isTailActive,
     isUnreadVisible,
@@ -2009,6 +2012,8 @@ export default function App() {
   const transcriptVisible = view === 'chat' && (!isMobile || mobileChatOpen);
   const transcriptVisibleRef = useRef(transcriptVisible);
   transcriptVisibleRef.current = transcriptVisible;
+  const openStateRef = useRef(openState);
+  openStateRef.current = openState;
   // Tell the other windows what this one is looking at. A hidden window uses
   // it to avoid marking a conversation unread that another window is reading.
   // The phone list keeps a conversation applied underneath, but that is not
@@ -5321,6 +5326,13 @@ export default function App() {
       clearMissing();
       return;
     }
+    // A cold open keeps the explicit missing state (retry/back). An open that
+    // already painted keeps the old cleanup: the loaded window is gone and the
+    // conversation must not strand the pane.
+    if (openStateRef.current.phase === 'missing') {
+      clearMissing();
+      return;
+    }
     const known = sessionsRef.current.some((session) => session.id === missing);
     if (!known) {
       activeSessionRef.current = null;
@@ -6560,6 +6572,8 @@ export default function App() {
         ids: watch.ids,
         ...(watch.known.length > 0 ? { known: watch.known } : {}),
         acceptMetadataPartial: true,
+        limit: watch.limit,
+        maxBytes: watch.maxBytes,
       });
     };
     const timer = window.setTimeout(sendWatch, 50);
@@ -7467,12 +7481,13 @@ export default function App() {
     if (document.visibilityState === 'hidden') return;
     if (typeof document.hasFocus === 'function' && !document.hasFocus()) return;
     if (manualUnreadRef.current.has(activeSessionId)) return;
+    if (!canAutoReadOpen(openStateRef.current)) return;
     const summary = findSession(activeSessionId);
     if (!summary?.unreadAt) return;
     if (readAttemptedRef.current.get(activeSessionId) === summary.unreadAt) return;
     readAttemptedRef.current.set(activeSessionId, summary.unreadAt);
     void markSessionRead(activeSessionId);
-  }, [activeSessionId, transcriptVisible, structureVersion, markSessionRead]);
+  }, [activeSessionId, transcriptVisible, structureVersion, markSessionRead, openState]);
 
   // Coming back to the window is reading the conversation that was already
   // open; without this the badge would survive until the user switched away.
@@ -7485,6 +7500,7 @@ export default function App() {
       // A manual "mark unread" is the user's explicit choice; regaining focus
       // must not undo it. Switching conversations still clears it.
       if (manualUnreadRef.current.has(id)) return;
+      if (!canAutoReadOpen(openStateRef.current)) return;
       void markSessionRead(id);
     };
     window.addEventListener('focus', clearActive);
@@ -10249,10 +10265,40 @@ export default function App() {
               }
             }}
           >
-            {loading ? null : loadingDetail && rows.length === 0 ? (
-              <div className="center-hint">
+            {loading ? null : openState.phase === 'reading-cache' ? (
+              <div className="center-hint" aria-hidden="true" />
+            ) : openState.phase === 'waiting' && rows.length === 0 ? (
+              <div className="center-hint" role="status" aria-live="polite">
                 <LoaderCircleIcon size={14} className="focus-spinner" />
                 <span>{t`加载会话…`}</span>
+              </div>
+            ) : openState.phase === 'missing' ? (
+              <div className="center-hint is-error" role="alert">
+                <span>{t`会话不存在或已被删除`}</span>
+                {openState.retryable && (
+                  <button className="btn-ghost small" onClick={retryOpen}>
+                    {t`重试`}
+                  </button>
+                )}
+                <button className="btn-ghost small" onClick={() => setActiveSessionId(null)}>
+                  {t`返回`}
+                </button>
+              </div>
+            ) : openState.phase === 'failed' ? (
+              <div className="center-hint is-error" role="alert">
+                <span>{t`会话加载失败`}</span>
+                {openState.retryable && (
+                  <button className="btn-ghost small" onClick={retryOpen}>
+                    {t`重试`}
+                  </button>
+                )}
+              </div>
+            ) : openState.phase === 'offline' ? (
+              <div className="center-hint is-error" role="alert">
+                <span>{t`当前离线，无法加载会话`}</span>
+                <button className="btn-ghost small" onClick={retryOpen}>
+                  {t`重试`}
+                </button>
               </div>
             ) : rows.length === 0 && !activeSessionId ? (
               <NewChatView

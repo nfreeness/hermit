@@ -589,7 +589,7 @@ export class SessionTailRuntime {
         metadataComplete,
         ...(metadataPartial ? { metadataPartial: true } : {}),
         ...(metadataOmitted ? { metadataOmitted } : {}),
-        updatedItemsComplete: detail.updatedItemsComplete !== false,
+        updatedItemsComplete: detail.updatedItemsComplete === true,
         tail: {
           summary: detail.summary,
           items: detail.items,

@@ -1853,6 +1853,10 @@ msgstr "工作階段內容正在寫入，請重試"
 msgid "会话创建时未记录提示词，后续按内置默认运行"
 msgstr "工作階段建立時未記錄提示詞，後續依內建預設執行。"
 
+#: src/App.tsx
+msgid "会话加载失败"
+msgstr "工作階段載入失敗"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "会话和费用显示在目标项目下。取消合并后执行目录不变。"
 msgstr "工作階段和費用顯示在目標專案下。取消合併後執行目錄不變。"
@@ -4911,6 +4915,10 @@ msgstr "目前環境無法複製圖片，請另存新檔"
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "目前檢視無法填入輸入框"
+
+#: src/App.tsx
+msgid "当前离线，无法加载会话"
+msgstr "目前離線，無法載入工作階段"
 
 #: src/i18n/server-errors.ts
 msgid "当前配置无法作为外部修改保留"
@@ -9188,6 +9196,7 @@ msgstr "近 30 天"
 msgid "近 7 天"
 msgstr "近 7 天"
 
+#: src/App.tsx
 #: src/components/mobile/MobileShell.tsx
 #: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
@@ -9820,6 +9829,7 @@ msgstr "重設所有快速鍵？"
 msgid "重置缩放"
 msgstr "重設縮放"
 
+#: src/App.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/CodexMcpDialog.tsx

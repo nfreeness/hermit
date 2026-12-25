@@ -562,9 +562,19 @@ export const api = {
    * into partial metadata explicitly; older servers ignore the unknown params
    * and return a normal page.
    */
-  sessionTail: (id: string, options: { acceptMetadataPartial?: boolean; signal?: AbortSignal } = {}) => {
+  sessionTail: (
+    id: string,
+    options: {
+      acceptMetadataPartial?: boolean;
+      limit?: number;
+      maxBytes?: number;
+      signal?: AbortSignal;
+    } = {},
+  ) => {
     const params = new URLSearchParams({ tail: '1' });
     if (options.acceptMetadataPartial !== false) params.set('acceptMetadataPartial', '1');
+    if (options.limit != null) params.set('limit', String(options.limit));
+    if (options.maxBytes != null) params.set('maxBytes', String(options.maxBytes));
     return request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}?${params.toString()}`, {
       signal: options.signal,
     });

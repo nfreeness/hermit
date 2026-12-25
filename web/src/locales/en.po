@@ -1853,6 +1853,10 @@ msgstr "Session content is being written, please retry"
 msgid "会话创建时未记录提示词，后续按内置默认运行"
 msgstr "This session did not record its prompt; later runs use the built-in default."
 
+#: src/App.tsx
+msgid "会话加载失败"
+msgstr "Failed to load session"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "会话和费用显示在目标项目下。取消合并后执行目录不变。"
 msgstr "Sessions and costs appear under the target project. Unmerging leaves the working directory unchanged."
@@ -4911,6 +4915,10 @@ msgstr "This environment cannot copy images. Save it instead."
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "Can't fill the input in the current view"
+
+#: src/App.tsx
+msgid "当前离线，无法加载会话"
+msgstr "You are offline and cannot load this session"
 
 #: src/i18n/server-errors.ts
 msgid "当前配置无法作为外部修改保留"
@@ -9188,6 +9196,7 @@ msgstr "Last 30 days"
 msgid "近 7 天"
 msgstr "Last 7 days"
 
+#: src/App.tsx
 #: src/components/mobile/MobileShell.tsx
 #: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
@@ -9820,6 +9829,7 @@ msgstr "Reset all shortcuts?"
 msgid "重置缩放"
 msgstr "Reset zoom"
 
+#: src/App.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/CodexMcpDialog.tsx

@@ -1853,6 +1853,10 @@ msgstr "会话内容正在写入，请重试"
 msgid "会话创建时未记录提示词，后续按内置默认运行"
 msgstr "会话创建时未记录提示词，后续按内置默认运行"
 
+#: src/App.tsx
+msgid "会话加载失败"
+msgstr "会话加载失败"
+
 #: src/components/settings/GeneralSection.tsx
 msgid "会话和费用显示在目标项目下。取消合并后执行目录不变。"
 msgstr "会话和费用显示在目标项目下。取消合并后执行目录不变。"
@@ -4911,6 +4915,10 @@ msgstr "当前环境无法复制图片，请另存为"
 #: src/components/message/blocks.tsx
 msgid "当前视图无法填入输入框"
 msgstr "当前视图无法填入输入框"
+
+#: src/App.tsx
+msgid "当前离线，无法加载会话"
+msgstr "当前离线，无法加载会话"
 
 #: src/i18n/server-errors.ts
 msgid "当前配置无法作为外部修改保留"
@@ -9188,6 +9196,7 @@ msgstr "近 30 天"
 msgid "近 7 天"
 msgstr "近 7 天"
 
+#: src/App.tsx
 #: src/components/mobile/MobileShell.tsx
 #: src/components/ModelSelector.tsx
 #: src/components/SearchPalette.tsx
@@ -9820,6 +9829,7 @@ msgstr "重置所有快捷键？"
 msgid "重置缩放"
 msgstr "重置缩放"
 
+#: src/App.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/costs/PlanUsageCard.tsx
 #: src/components/extensions/CodexMcpDialog.tsx
