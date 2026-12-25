@@ -93,6 +93,20 @@ function isVisibleUser(item: Item | undefined): boolean {
   return item !== undefined && item.kind === 'user';
 }
 
+/**
+ * A turn unit can carry leading internal rows (queue enqueue/dequeue and
+ * similar parser bookkeeping) before its opening prompt. The first visible
+ * row decides whether the newest unit still opens at a user prompt.
+ */
+function startsWithVisibleUser(items: Item[], unit: TurnUnit): boolean {
+  for (let i = unit.start; i < unit.end; i += 1) {
+    const item = items[i];
+    if (!isVisibleItem(item)) continue;
+    return isVisibleUser(item);
+  }
+  return false;
+}
+
 function fallbackUnits(items: Item[]): TurnUnit[] {
   const units: TurnUnit[] = [];
   for (let i = 0; i < items.length; i += 1) {
@@ -181,7 +195,7 @@ export function certifyTailRing(section: TailCertifyInput): TailWindowAuth {
     if (!section.ringTruncated) return { ok: true, latest: null, noPrompt: true };
     return { ok: false, reason: 'incomplete', detail: 'latest-prompt-missing' };
   }
-  if (!isVisibleUser(items[latest.start])) {
+  if (!startsWithVisibleUser(items, latest)) {
     return {
       ok: false,
       reason: 'incomplete',

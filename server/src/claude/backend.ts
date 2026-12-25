@@ -6,6 +6,7 @@ import { startClaudeRun } from '../agent/claude-runner.js';
 import { executableMissReason, resolveExecutable } from '../process/executable.js';
 import { warmCapabilities } from './capabilities.js';
 import { findSessionFile, sessionScan, sessionsRootReadable } from './parser.js';
+import { snapshotSessionFile } from '../read-model/model.js';
 import { CLAUDE_READ_MODEL } from './read-model-profile.js';
 import { claudeTranscript } from './store.js';
 import { getSubagent, listSubagents } from './subagents.js';
@@ -78,11 +79,11 @@ const claudeHarness: Harness = {
     return { files: scan.files, unreadableDirs: scan.unreadableDirs, readable: true };
   },
   rootReadable: sessionsRootReadable,
-  // Backend-local file discovery, not the projection: the registry probes this
-  // to decide which harness owns an id, and going through the projection would
-  // ask the same question again.
-  hasSession: (id) => findSessionFile(id) !== null,
-  transcriptFile: (id) => findSessionFile(id),
+  // Backend-local file discovery, with a read-model snapshot fast path: once a
+  // transcript is indexed, every detail/watch probe must not rescan all project
+  // directories. A snapshot miss still falls back to discovery for new ids.
+  hasSession: (id) => snapshotSessionFile(id) !== null || findSessionFile(id) !== null,
+  transcriptFile: (id) => snapshotSessionFile(id) ?? findSessionFile(id),
   // The one subagent implementation the product started with: each agent is
   // an `agent-*.jsonl` under the session's `subagents/` directory, and its
   // status is reconstructed from the parent transcript plus that file. The

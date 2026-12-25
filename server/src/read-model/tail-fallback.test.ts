@@ -57,12 +57,14 @@ const { getDetailVersions, transcriptVersionInputs, versionIdentityFor, TAIL_PRO
 const {
   __flushReadModelPersistForTests,
   __resetReadModelForTests,
+  __setReadModelForTests,
   __setTailMetaLoadGateForTests,
   __setTailPassPausedForTests,
   clearModelTail,
   ensureModelTail,
   loadModelTail,
   modelTailVersion,
+  notifySessionsChanged,
   promoteModelTail,
   readModelStatus,
   readModelStoreDiagnostics,
@@ -1369,6 +1371,172 @@ test('T26: tail diagnostics expose the hard budgets and new counters', () => {
     'updatedDropped',
   ] as const) {
     assert.equal(typeof diagnostics.metrics[key], 'number', `${key} is exposed`);
+  }
+});
+
+test('a bounded projection failure does not trigger a full-parse fallback', async () => {
+  await freshCorpus();
+  writeConfig();
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  try {
+    const id = 'tail-projection-incomplete';
+    const dir = path.join(projectsDir, `-tmp-${path.basename(projectPath)}`);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${id}.jsonl`);
+    const rows: unknown[] = [
+      {
+        type: 'user',
+        sessionId: id,
+        cwd: projectPath,
+        uuid: 'filler-u0',
+        timestamp: '2026-01-01T00:00:00.000Z',
+        message: { role: 'user', content: 'filler question' },
+      },
+      {
+        type: 'assistant',
+        sessionId: id,
+        cwd: projectPath,
+        uuid: 'filler-a0',
+        parentUuid: 'filler-u0',
+        timestamp: '2026-01-01T00:00:01.000Z',
+        message: {
+          id: 'filler-m0',
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: 'x'.repeat(4_300_000) }],
+        },
+      },
+      {
+        type: 'user',
+        sessionId: id,
+        cwd: projectPath,
+        uuid: 'latest-u0',
+        timestamp: '2026-01-01T00:01:00.000Z',
+        message: { role: 'user', content: 'latest question' },
+      },
+    ];
+    let parent = 'latest-u0';
+    for (let i = 0; i < 1600; i += 1) {
+      const uuid = `latest-a${i}`;
+      rows.push({
+        type: 'assistant',
+        sessionId: id,
+        cwd: projectPath,
+        uuid,
+        parentUuid: parent,
+        timestamp: `2026-01-01T00:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
+        message: {
+          id: `latest-m${i}`,
+          role: 'assistant',
+          model: 'claude-sonnet-5-5',
+          content: [{ type: 'text', text: `answer ${i}` }],
+        },
+      });
+      parent = uuid;
+    }
+    rows.push({ type: 'last-prompt', sessionId: id, lastPrompt: 'x', leafUuid: parent });
+    fs.writeFileSync(file, `${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+    const stat = fs.statSync(file);
+    const { parserVersionFor } = await import('../agent/registry.js');
+    __setReadModelForTests([
+      {
+        id,
+        backend: 'claude-code',
+        file,
+        key: `${stat.mtimeMs}:${stat.size}`,
+        parserVersion: parserVersionFor('claude-code'),
+        summary: summary(id),
+        substantive: true,
+      },
+    ]);
+    const before = readModelTailDiagnostics().metrics;
+    const outcome = await ensureModelTail(id, { background: true });
+    assert.equal(outcome.status, 'unavailable');
+    if (outcome.status === 'unavailable') assert.equal(outcome.reason, 'incomplete');
+    const after = readModelTailDiagnostics().metrics;
+    assert.ok(after.boundedOk >= before.boundedOk + 1, 'the bounded read itself succeeded');
+    assert.equal(after.fullIndexParses, before.fullIndexParses, 'a projection failure must not reparse the whole file');
+    assert.equal(after.boundedFallbacks, before.boundedFallbacks);
+    assert.equal(getSnapshot().sessions.get(id)?.tail, undefined);
+  } finally {
+    await shutdownReadModel();
+  }
+});
+
+test('tail backfill freshness checks stay O(1) per session without filesystem probes across every session', async () => {
+  await freshCorpus();
+  writeConfig();
+  const count = 16;
+  const ids = Array.from({ length: count }, (_, index) => `tail-backfill-${index}`);
+  for (const id of ids) transcript(id, 2);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitFor(() => ids.every((id) => Boolean(getSnapshot().sessions.get(id)?.tail)));
+  for (const id of ids) clearModelTail(id);
+
+  const { syncBuiltinESMExports } = await import('node:module');
+  const mutableFs = fs as unknown as {
+    statSync: typeof fs.statSync;
+    readdirSync: typeof fs.readdirSync;
+    existsSync: typeof fs.existsSync;
+  };
+  const originalStat = mutableFs.statSync;
+  const originalReaddir = mutableFs.readdirSync;
+  const originalExists = mutableFs.existsSync;
+  let probes = 0;
+  const inside = (value: unknown): boolean => typeof value === 'string' && value.startsWith(projectsDir);
+  mutableFs.statSync = ((pathValue: fs.PathLike, ...rest: unknown[]) => {
+    if (inside(pathValue)) probes += 1;
+    return (originalStat as (...args: unknown[]) => unknown)(pathValue, ...rest);
+  }) as typeof fs.statSync;
+  mutableFs.readdirSync = ((pathValue: fs.PathLike, ...rest: unknown[]) => {
+    if (inside(pathValue)) probes += 1;
+    return (originalReaddir as (...args: unknown[]) => unknown)(pathValue, ...rest);
+  }) as typeof fs.readdirSync;
+  mutableFs.existsSync = ((pathValue: fs.PathLike) => {
+    if (inside(pathValue)) probes += 1;
+    return originalExists(pathValue);
+  }) as typeof fs.existsSync;
+  syncBuiltinESMExports();
+  try {
+    notifySessionsChanged([], { reparse: false });
+    probes = 0;
+    await waitFor(() => ids.every((id) => Boolean(getSnapshot().sessions.get(id)?.tail)), 30_000);
+    assert.ok(probes <= count * 16, `tail pass issued ${probes} main-thread filesystem probes for ${count} sessions`);
+  } finally {
+    mutableFs.statSync = originalStat;
+    mutableFs.readdirSync = originalReaddir;
+    mutableFs.existsSync = originalExists;
+    syncBuiltinESMExports();
+  }
+});
+
+test('transcript file lookup uses the read-model snapshot without rescanning project directories', async () => {
+  await freshCorpus();
+  writeConfig();
+  const id = 'tail-file-snapshot';
+  const file = transcript(id, 2);
+  startReadModel({ notifySessionsChanged: () => {} });
+  await waitReady();
+  await waitTail(id);
+  const { transcripts } = await import('../agent/registry.js');
+  const { syncBuiltinESMExports } = await import('node:module');
+  const mutableFs = fs as unknown as { readdirSync: typeof fs.readdirSync };
+  const originalReaddir = mutableFs.readdirSync;
+  let readdirs = 0;
+  mutableFs.readdirSync = ((pathValue: fs.PathLike, ...rest: unknown[]) => {
+    if (typeof pathValue === 'string' && pathValue.startsWith(projectsDir)) readdirs += 1;
+    return (originalReaddir as (...args: unknown[]) => unknown)(pathValue, ...rest);
+  }) as typeof fs.readdirSync;
+  syncBuiltinESMExports();
+  try {
+    assert.ok(transcripts.transcriptFile);
+    assert.equal(transcripts.transcriptFile(id), file);
+    assert.equal(readdirs, 0, 'a known session must not rescan transcript directories per request');
+  } finally {
+    mutableFs.readdirSync = originalReaddir;
+    syncBuiltinESMExports();
   }
 });
 

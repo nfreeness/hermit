@@ -95,6 +95,37 @@ test('groupTurnUnits groups consecutive final turn ids and folds untagged rows i
   assert.equal(latestTurnUnit([]), null);
 });
 
+test('certification accepts a turn unit with leading internal rows before its visible user', () => {
+  // The parser can keep queue enqueue/dequeue internal rows at the head of the
+  // first/newest unit; the opening prompt is the first visible row.
+  const untruncated = certifyTailRing(
+    cert([internal('enqueue', 't1'), internal('dequeue', 't1'), user('u1', 'q', 't1'), assistant('a1', 't1')]),
+  );
+  assert.equal(untruncated.ok, true);
+  if (untruncated.ok) assert.equal(untruncated.latest?.turnId, 't1');
+
+  const truncated = certifyTailRing(
+    cert([internal('enqueue', 't1'), user('u1', 'q', 't1'), assistant('a1', 't1')], {
+      ringTruncated: true,
+      droppedTurnIds: new Set(['t0']),
+    }),
+  );
+  assert.equal(truncated.ok, true);
+
+  // Leading internal rows never hide a missing or dropped opening prompt.
+  const noUser = certifyTailRing(cert([internal('enqueue', 't1'), assistant('a1', 't1')], { ringTruncated: true }));
+  assert.equal(noUser.ok, false);
+  if (!noUser.ok) assert.equal(noUser.detail, 'latest-turn-cut');
+  const dropped = certifyTailRing(
+    cert([internal('enqueue', 't1'), user('u1', 'q', 't1'), assistant('a1', 't1')], {
+      ringTruncated: true,
+      droppedTurnIds: new Set(['t1']),
+    }),
+  );
+  assert.equal(dropped.ok, false);
+  if (!dropped.ok) assert.equal(dropped.detail, 'latest-turn-cut');
+});
+
 test('groupTurnUnits falls back to visible user units when no item carries a turn id', () => {
   const items: Item[] = [internal('i0'), user('u0'), internal('i1'), assistant('a0'), user('u1'), assistant('a1')];
   const units = groupTurnUnits(items);

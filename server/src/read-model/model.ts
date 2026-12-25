@@ -1023,9 +1023,14 @@ export function sessionsForProject(projectPath: string, backend?: AgentBackend):
  * lookup, because the read model's incremental window can lag a fork or a
  * session the CLI just created.
  */
-export function sessionFilePath(id: string): string | null {
+export function snapshotSessionFile(id: string): string | null {
   const snapshotFile = snapshot.sessions.get(id)?.file;
-  if (snapshotFile && existsSync(snapshotFile)) return snapshotFile;
+  return snapshotFile && existsSync(snapshotFile) ? snapshotFile : null;
+}
+
+export function sessionFilePath(id: string): string | null {
+  const snapshotFile = snapshotSessionFile(id);
+  if (snapshotFile) return snapshotFile;
   try {
     return findTranscriptFile(id, snapshot.sessions.get(id)?.backend);
   } catch {

@@ -1086,17 +1086,17 @@ function refreshVisibility(): boolean {
   for (const session of getSnapshot().sessions.values()) {
     const id = session.id;
     const needsTail =
-      !hasCurrentTail(session) &&
+      needsTailBackfill(session) &&
       visible.has(session.summary.projectPath) &&
       rootReadable &&
       hasFreshUnits(session) &&
       session.summary.messageCount > 0 &&
       session.substantive &&
       !retries.has(id) &&
-      existsSync(session.file) &&
       tailAttempted.get(id) !== session.key &&
       tailUnavailable.get(id)?.key !== session.key &&
-      (!abandoned.has(id) || abandoned.get(id) !== session.key);
+      (!abandoned.has(id) || abandoned.get(id) !== session.key) &&
+      (pendingTail.has(id) || existsSync(session.file));
     if (needsTail) pendingTail.add(id);
     else pendingTail.delete(id);
   }
@@ -1125,30 +1125,62 @@ function startTailPass(): Promise<void> {
   if (tailPassPromise) return tailPassPromise;
   const run = (async () => {
     if (building) return;
-    // One low-priority job at a time, most recently updated first.
-    const candidates = [...pendingTail]
-      .map((id) => getSnapshot().sessions.get(id))
-      .filter((session): session is ReadModelSession => !!session && !hasCurrentTail(session))
-      .filter((session) => !tailReads.has(session.id))
-      .sort((a, b) => (b.summary.updatedAt ?? '').localeCompare(a.summary.updatedAt ?? ''));
-    pendingTail.clear();
-    for (const session of candidates) {
-      if (building) {
-        pendingTail.add(session.id);
-        break;
+    const startedAt = Date.now();
+    const attemptedThisPass = new Set<string>();
+    let processed = 0;
+    let ready = 0;
+    let unavailable = 0;
+    // One low-priority job at a time, most recently updated first. New
+    // requests arriving mid-pass (for example from the watcher or an open)
+    // join the same pass instead of waiting for the next refresh.
+    logger.info('tail_backfill', { phase: 'start', pending: pendingTail.size });
+    for (;;) {
+      if (building) break;
+      const candidates = [...pendingTail]
+        .filter((id) => !attemptedThisPass.has(id))
+        .map((id) => getSnapshot().sessions.get(id))
+        .filter((session): session is ReadModelSession => !!session && needsTailBackfill(session))
+        .filter((session) => !tailReads.has(session.id))
+        .sort((a, b) => (b.summary.updatedAt ?? '').localeCompare(a.summary.updatedAt ?? ''));
+      pendingTail.clear();
+      if (candidates.length === 0) break;
+      for (let index = 0; index < candidates.length; index += 1) {
+        const session = candidates[index]!;
+        if (building) {
+          for (let rest = index; rest < candidates.length; rest += 1) {
+            pendingTail.add(candidates[rest]!.id);
+          }
+          break;
+        }
+        const current = getSnapshot().sessions.get(session.id);
+        if (!current || !needsTailBackfill(current)) continue;
+        if (tailReads.has(session.id)) continue;
+        if (tailAttempted.get(session.id) === current.key) continue;
+        if (attemptedThisPass.has(session.id)) continue;
+        attemptedThisPass.add(session.id);
+        const outcome = await ensureModelTail(session.id, { background: true });
+        const after = getSnapshot().sessions.get(session.id);
+        processed += 1;
+        if (outcome.status === 'ready') {
+          tailAttempted.delete(session.id);
+          ready += 1;
+        } else if (outcome.status === 'unavailable' && after) {
+          tailAttempted.set(session.id, after.key);
+          unavailable += 1;
+        }
+        // busy/superseded stay unmarked so a later pass or open retries.
+        // Yield between candidates so health checks and detail requests share
+        // the main thread during a long backfill.
+        await yieldToLoop();
       }
-      const current = getSnapshot().sessions.get(session.id);
-      if (!current || hasCurrentTail(current)) continue;
-      if (tailAttempted.get(session.id) === current.key) continue;
-      const outcome = await ensureModelTail(session.id, { background: true });
-      const after = getSnapshot().sessions.get(session.id);
-      if (outcome.status === 'ready') {
-        tailAttempted.delete(session.id);
-      } else if (outcome.status === 'unavailable' && after) {
-        tailAttempted.set(session.id, after.key);
-      }
-      // busy/superseded stay unmarked so a later pass or open retries.
     }
+    logger.info('tail_backfill', {
+      phase: 'done',
+      processed,
+      ready,
+      unavailable,
+      elapsedMs: Date.now() - startedAt,
+    });
   })()
     .catch((error: unknown) => {
       console.warn('[read-model] 尾投影回填失败', error);
@@ -1281,8 +1313,12 @@ function startTailRun(id: string, background: boolean): TailRun {
   run.promise = promise;
   void promise.finally(() => {
     if (tailReads.get(id) === run) tailReads.delete(id);
-    // A failed or evicted attempt may become eligible after a file change.
-    refreshVisibility();
+    // Background runs are driven by the tail pass, which computes eligibility
+    // once per candidate. A full visibility refresh per run turned a long
+    // backfill into O(N^2) main-thread filesystem probes and re-queued tails
+    // that had just been evicted. Interactive runs still refresh so a newly
+    // opened or changed session enters the queue promptly.
+    if (!background) refreshVisibility();
   });
   return run;
 }
@@ -1365,17 +1401,19 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
             ...(failure.detail ? { detail: failure.detail } : {}),
           };
         }
-        if (run.priority) {
-          tailMetrics.boundedUnavailable += 1;
-          logTailUnavailable(id, 'incomplete', failure.detail);
-          return {
-            status: 'unavailable',
-            reason: 'incomplete',
-            ...(failure.detail ? { detail: failure.detail } : {}),
-          };
-        }
-        fallback = { reason: 'incomplete', ...(failure.detail ? { detail: failure.detail } : {}) };
-        break;
+        // The bounded suffix parsed cleanly but its projection cannot advertise
+        // the newest turn within budget. Re-parsing the whole file produces the
+        // same tail window and burns the main thread on a deterministic failure;
+        // keep the session unavailable until its bytes or projection inputs move.
+        const after = getSnapshot().sessions.get(id);
+        if (after) markTailUnavailable(id, after.key, 'incomplete', failure.detail);
+        if (run.priority) tailMetrics.boundedUnavailable += 1;
+        logTailUnavailable(id, 'incomplete', failure.detail);
+        return {
+          status: 'unavailable',
+          reason: 'incomplete',
+          ...(failure.detail ? { detail: failure.detail } : {}),
+        };
       }
       // The file changed after the read started; retry once with the newer
       // snapshot before deciding the priority outcome or background fallback.
@@ -1448,6 +1486,12 @@ async function runTail(id: string, run: TailRun, background: boolean): Promise<T
   }
   if (!isCurrent()) return { status: 'superseded' };
   tailMetrics.boundedFallbacks += 1;
+  logger.info('tail_fallback', {
+    sessionId: id,
+    reason: fallback?.reason ?? 'parse-failed',
+    ...(fallback?.detail ? { detail: fallback.detail } : {}),
+    action: 'full-parse',
+  });
   try {
     await indexFile(
       { file: current.file, id, mtimeMs: stat.mtimeMs, size: stat.size, backend: current.backend },
@@ -3034,16 +3078,34 @@ function expectedMetaVersionFor(
 }
 
 /** Whether the in-memory tail matches the registry's current version. */
-function hasCurrentTail(session: ReadModelSession): boolean {
-  if (!session.tail || !session.tailMetaVersion || !session.tailContentOrder) return false;
+function registeredTailMatches(session: ReadModelSession): boolean {
+  if (!session.tailMetaVersion || !session.tailContentOrder) return false;
   const registered = detailVersions().currentFor(session.id);
-  if (
-    registered === null ||
-    registered.metaVersion !== session.tailMetaVersion ||
-    !orderEquals(registered.contentOrder, session.tailContentOrder)
-  ) {
-    return false;
-  }
+  return (
+    registered !== null &&
+    registered.metaVersion === session.tailMetaVersion &&
+    orderEquals(registered.contentOrder, session.tailContentOrder)
+  );
+}
+
+function hasRegisteredTail(session: ReadModelSession): boolean {
+  return Boolean(session.tail) && registeredTailMatches(session);
+}
+
+/**
+ * Whether the background pass should attempt to build this session's tail.
+ * An evicted in-memory projection keeps its version fields and is reloaded
+ * lazily from SQLite; re-queuing it would immediately re-evict another tail.
+ * A present projection whose registration matches needs no work.
+ */
+function needsTailBackfill(session: ReadModelSession): boolean {
+  if (session.tail) return !registeredTailMatches(session);
+  return !(session.tailMetaVersion && session.tailContentOrder);
+}
+
+/** Whether the in-memory tail matches the registry's current version. */
+function hasCurrentTail(session: ReadModelSession): boolean {
+  if (!hasRegisteredTail(session)) return false;
   // The registry can lag behind the file (watcher not yet reparsed) and a
   // restored row can predate a restart append. Only a projection whose
   // deterministic version still matches the current file/metadata is current.
