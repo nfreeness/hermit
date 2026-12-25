@@ -262,3 +262,15 @@
 - 确认清除必须显式：`applyRunEvent` 的 `user_item` 仅在 `message.item.id === run.currentTurnId` 时省略 `delivery`（不匹配时保留到 `run_status`）；`run_status` 与 `turn_end` 一律省略；`mergeSnapshotRun` 显式剔除；`drop-run` / `error rejected` 删除 run 时字段自然消失。草稿的 `run_status { sessionId: null }` 只视为服务端接受确认，不回填会话身份、不提升草稿。
 - 断线恢复：当前视图就是目标视图（草稿目标 `sessionId: null` 要求当前无会话；已知会话要求当前正看该会话）时先置 `composerDirtyRef = true`：空输入框直接填入，非空输入框把未确认文本按 `appendComposerText` 换行追加、图片用 `appendAttachments` 合并并守 `MAX_IMAGES`；非当前视图不改当前编辑器和 `composerDirtyRef`，只把文本/图片合并写入目标会话草稿（`getComposerDraft` → `saveComposerDraft` + `syncDraftPresence`）或全局新会话草稿（`loadDraft` → `saveDraft`）。每条记录若 `draftRef.current.runId` 匹配则清 `draftRef`/`draftRunId` 释放 `created`/`promptLocked`，再 `drop-run`；全部处理完记客户端日志 `delivery_disconnected`（info，data 仅 `runIds` 逗号串、`draft` 写回草稿条数与 `restoredToComposer` 写回当前输入框条数，不记正文）并 toast 一次，不自动重发。
 - 草稿提升仍只由 `session_started` / `turn_end` 触发；断线只释放草稿锁，不做提升。
+
+## 14. 会话打开与恢复（`sessionOpen`）
+
+状态：`new-chat | reading-cache | waiting | paintable | empty-session | failed | missing | offline`（`web/src/state/sessionOpen.ts`）。`select` 重置到 `reading-cache`（或记忆/历史缓存命中直接 `paintable` 且 `unconfirmed`）；`cache-hit`/`content` 进入 `paintable`（空会话为 `empty-session`），`content` 确认后清 `unconfirmed`；`missing`/`offline` 仅在未 settled 时生效；`online` 把 `offline` 转回 `waiting` 并触发重新加载。
+
+恢复规则：
+
+- 详情 HTTP（`sessionPage`/`sessionTail`/`sessionDelta`/`sessionMetadataComplete`/`session`）默认截止 `DETAIL_REQUEST_TIMEOUT_MS`＝10s；截止后以 `RequestTimeoutError` 失败，调用方主动取消保持 `AbortError`，两者不混淆。
+- 冷打开期间（`waiting`/`reading-cache`）遇到瞬时失败（`RequestTimeoutError`、网络 `TypeError`、HTTP 502–504）时保持 `waiting`，按 `planOpenRetry` 在 `OPEN_AUTO_RETRY_DELAY_MS`＝2s 后自动重试一次（`OPEN_AUTO_RETRY_MAX`＝1）；同窗口内其它并发请求失败不重复消耗预算或提前进入 `failed`。重试仍失败或非瞬时失败才进入 `failed`（retryable 由用户手动重试），`missing`/`offline`/已 settled 不自动重试。
+- 取消/被新请求取代/组件卸载的 `AbortError` 不报告为打开失败；收到内容、缓存命中、切换会话、用户手动重试或 `online` 会清掉待执行的自动重试并重置预算。
+- WS 断线重连（`setTailConnection` 换 epoch 清确认与 fallback 尝试）后重新 watch/tail 帧或重连触发的详情刷新继续推进同一会话，不需要用户切换会话；未确认缓存仍按既有规则不暴露未读，不因恢复流程提前标已读。
+

@@ -100,6 +100,7 @@ interface DesktopTokenBridge {
 }
 
 function desktopTokenBridge(): DesktopTokenBridge | null {
+  if (typeof window === 'undefined') return null;
   const bridge = (window as unknown as { hermitDesktop?: DesktopTokenBridge }).hermitDesktop;
   return bridge && typeof bridge.getToken === 'function' ? bridge : null;
 }
@@ -204,6 +205,50 @@ export function setToken(token: string): boolean {
 
 export class UnauthorizedError extends Error {}
 
+/** A session detail request that outlived its deadline. */
+export class RequestTimeoutError extends Error {
+  readonly code = 'timeout';
+  constructor() {
+    super('request timeout');
+    this.name = 'RequestTimeoutError';
+  }
+}
+
+/**
+ * Deadline for the requests that open or refresh a conversation. A server that
+ * stalls mid-request must not leave the pane loading forever; callers turn this
+ * into a retry or an explicit failure instead. Exported for tests and recovery
+ * timing.
+ */
+export const DETAIL_REQUEST_TIMEOUT_MS = 10_000;
+
+async function withRequestDeadline<T>(
+  timeoutMs: number,
+  callerSignal: AbortSignal | undefined,
+  run: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onAbort = () => controller.abort();
+  if (callerSignal) {
+    if (callerSignal.aborted) controller.abort();
+    else callerSignal.addEventListener('abort', onAbort, { once: true });
+  }
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  try {
+    return await run(controller.signal);
+  } catch (error) {
+    if (timedOut) throw new RequestTimeoutError();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export class ApiError extends Error {
   status: number;
   /** The server's structured body, which carries versions on a 409. */
@@ -290,22 +335,30 @@ function parseIndexHeader(value: string | null): IndexHeader | null {
   };
 }
 
-async function requestCached<T>(path: string, etag: string | null, signal?: AbortSignal): Promise<CachedResult<T>> {
+async function requestCached<T>(
+  path: string,
+  etag: string | null,
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): Promise<CachedResult<T>> {
   const token = getToken();
   const headers = new Headers();
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (etag) headers.set('If-None-Match', etag);
-  const response = await fetch(path, { headers, signal });
-  const index = parseIndexHeader(response.headers.get('x-hermit-index'));
-  const revision = parseRevisionHeader(response.headers.get('x-hermit-sessions-revision'));
-  if (response.status === 304) return { data: null, etag, index, revision };
-  if (!response.ok) await parseError(response);
-  return {
-    data: (await response.json()) as T,
-    etag: response.headers.get('etag'),
-    index,
-    revision,
+  const execute = async (requestSignal: AbortSignal | undefined): Promise<CachedResult<T>> => {
+    const response = await fetch(path, { headers, signal: requestSignal });
+    const index = parseIndexHeader(response.headers.get('x-hermit-index'));
+    const revision = parseRevisionHeader(response.headers.get('x-hermit-sessions-revision'));
+    if (response.status === 304) return { data: null, etag, index, revision };
+    if (!response.ok) await parseError(response);
+    return {
+      data: (await response.json()) as T,
+      etag: response.headers.get('etag'),
+      index,
+      revision,
+    };
   };
+  return timeoutMs === undefined ? execute(signal) : withRequestDeadline(timeoutMs, signal, execute);
 }
 
 function parseRevisionHeader(value: string | null): number | null {
@@ -338,19 +391,24 @@ async function requestWithIndex<T>(
   return requestWithIndexInit<T>(path, { signal });
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const token = getToken();
-  const headers = new Headers(init?.headers);
-  if (token) headers.set('Authorization', `Bearer ${token}`);
-  if (init?.body && !headers.has('Content-Type')) {
-    headers.set('Content-Type', 'application/json');
-  }
-  headers.set('X-Hermit-Client', clientId);
+async function request<T>(path: string, init?: RequestInit, timeoutMs?: number): Promise<T> {
+  const execute = async (signal: AbortSignal | undefined): Promise<T> => {
+    const token = getToken();
+    const headers = new Headers(init?.headers);
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    if (init?.body && !headers.has('Content-Type')) {
+      headers.set('Content-Type', 'application/json');
+    }
+    headers.set('X-Hermit-Client', clientId);
 
-  const response = await fetch(path, { ...init, headers });
-  if (!response.ok) await parseError(response);
-  if (response.status === 204) return undefined as T;
-  return (await response.json()) as T;
+    const response = await fetch(path, { ...init, headers, signal });
+    if (!response.ok) await parseError(response);
+    if (response.status === 204) return undefined as T;
+    return (await response.json()) as T;
+  };
+  return timeoutMs === undefined
+    ? execute(init?.signal ?? undefined)
+    : withRequestDeadline(timeoutMs, init?.signal ?? undefined, execute);
 }
 
 /** What every settings write returns: the file as written, and its new version. */
@@ -500,8 +558,8 @@ export const api = {
       body: JSON.stringify({ ids }),
       signal,
     }),
-  session: (id: string, etag: string | null = null, signal?: AbortSignal) =>
-    requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal),
+  session: (id: string, etag: string | null = null, signal?: AbortSignal, timeoutMs = DETAIL_REQUEST_TIMEOUT_MS) =>
+    requestCached<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}`, etag, signal, timeoutMs),
   /**
    * The runtime's own goal, read back when a conversation opens. A goal
    * outlives its run but not the window that saw its events; the transcript
@@ -546,6 +604,7 @@ export const api = {
       limit?: number;
       maxBytes?: number;
       signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ) => {
     const params = new URLSearchParams({ limit: String(options.limit ?? 160) });
@@ -553,9 +612,11 @@ export const api = {
     // A byte budget is opt-in: the server ignores it when absent, and a phone
     // on a slow link asks for less than a full screenful of rows.
     if (options.maxBytes) params.set('maxBytes', String(options.maxBytes));
-    return request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}?${params.toString()}`, {
-      signal: options.signal,
-    });
+    return request<SessionDetail>(
+      `/api/sessions/${encodeURIComponent(id)}?${params.toString()}`,
+      { signal: options.signal },
+      options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
+    );
   },
   /**
    * Standard newest-page tail (`tail=1`, 80 rows / 128 KiB). New clients opt
@@ -569,18 +630,21 @@ export const api = {
       limit?: number;
       maxBytes?: number;
       signal?: AbortSignal;
+      timeoutMs?: number;
     } = {},
   ) => {
     const params = new URLSearchParams({ tail: '1' });
     if (options.acceptMetadataPartial !== false) params.set('acceptMetadataPartial', '1');
     if (options.limit != null) params.set('limit', String(options.limit));
     if (options.maxBytes != null) params.set('maxBytes', String(options.maxBytes));
-    return request<SessionDetail>(`/api/sessions/${encodeURIComponent(id)}?${params.toString()}`, {
-      signal: options.signal,
-    });
+    return request<SessionDetail>(
+      `/api/sessions/${encodeURIComponent(id)}?${params.toString()}`,
+      { signal: options.signal },
+      options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
+    );
   },
   /** Complete metadata backfill for a partial tail version. */
-  sessionMetadataComplete: (id: string, version: string, signal?: AbortSignal) =>
+  sessionMetadataComplete: (id: string, version: string, signal?: AbortSignal, timeoutMs = DETAIL_REQUEST_TIMEOUT_MS) =>
     request<{
       sessionId: string;
       metaVersion: string;
@@ -594,12 +658,18 @@ export const api = {
       tasksStale?: boolean;
       tasksComplete?: boolean;
       metadataUncached?: boolean;
-    }>(`/api/sessions/${encodeURIComponent(id)}?metadata=complete&version=${encodeURIComponent(version)}`, { signal }),
+    }>(
+      `/api/sessions/${encodeURIComponent(id)}?metadata=complete&version=${encodeURIComponent(version)}`,
+      { signal },
+      timeoutMs,
+    ),
   /** Only the rows written after `after`; see SessionDetailDelta. */
-  sessionDelta: (id: string, after: string, signal?: AbortSignal) =>
-    request<SessionDetailDelta>(`/api/sessions/${encodeURIComponent(id)}?after=${encodeURIComponent(after)}`, {
-      signal,
-    }),
+  sessionDelta: (id: string, after: string, signal?: AbortSignal, timeoutMs = DETAIL_REQUEST_TIMEOUT_MS) =>
+    request<SessionDetailDelta>(
+      `/api/sessions/${encodeURIComponent(id)}?after=${encodeURIComponent(after)}`,
+      { signal },
+      timeoutMs,
+    ),
   /** Titles and message text across every configured project. */
   searchSessions: (
     query: string,

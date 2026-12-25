@@ -15,7 +15,7 @@ import type {
   ContentOrder,
 } from '@hermit/protocol';
 import { compareOrder } from '@hermit/protocol';
-import { api, ApiError, UnauthorizedError } from '../api';
+import { api, ApiError, RequestTimeoutError, UnauthorizedError } from '../api';
 import { logClientEvent } from '../diagnostics/clientLog';
 import { adoptServerDefaults, isDeviceDisplayReady, subscribeDevicePrefs } from '../prefs/store';
 import { isPhoneLayout } from '../utils/media';
@@ -83,6 +83,7 @@ import {
 } from './sessionTail';
 import {
   INITIAL_SESSION_OPEN,
+  planOpenRetry,
   reduceSessionOpen,
   type SessionOpenEvent,
   type SessionOpenMode,
@@ -147,6 +148,19 @@ export function tailWindowBudget(): { limit: number; maxBytes: number } {
 
 function openModeFor(runtime: SessionTailRuntime | null): SessionOpenMode {
   return runtime?.active ? 'tail' : 'legacy';
+}
+
+/**
+ * Failures that a single automatic retry can plausibly fix without user
+ * action: the request deadline, a broken socket, or a gateway saying the
+ * server is restarted/unreachable. 4xx, cancellation and parse errors are not.
+ */
+function isTransientOpenError(error: unknown): boolean {
+  if (error instanceof RequestTimeoutError) return true;
+  if (error instanceof ApiError) return error.status === 502 || error.status === 503 || error.status === 504;
+  if (error instanceof UnauthorizedError) return false;
+  if (error instanceof DOMException) return error.name === 'TimeoutError';
+  return error instanceof TypeError;
 }
 
 /**
@@ -431,15 +445,52 @@ export function useSessionsData(
   const [openState, setOpenState] = useState<SessionOpenState>(INITIAL_SESSION_OPEN);
   const openStateRef = useRef(openState);
   openStateRef.current = openState;
-  const dispatchOpen = useCallback((event: SessionOpenEvent) => {
-    const previous = openStateRef.current;
-    const next = reduceSessionOpen(previous, event);
-    if (next === previous) return;
-    openStateRef.current = next;
-    setOpenState(next);
+  const openRetryTimerRef = useRef<number | null>(null);
+  const openRetryAttemptsRef = useRef(0);
+  const reloadDetailRef = useRef<((id?: string | null, force?: boolean) => Promise<unknown>) | null>(null);
+  const clearOpenRetry = useCallback(() => {
+    if (openRetryTimerRef.current !== null) {
+      window.clearTimeout(openRetryTimerRef.current);
+      openRetryTimerRef.current = null;
+    }
   }, []);
+  const dispatchOpen = useCallback(
+    (event: SessionOpenEvent) => {
+      if (
+        event.sessionId === null ||
+        event.type === 'select' ||
+        event.type === 'content' ||
+        event.type === 'cache-hit' ||
+        event.type === 'online' ||
+        event.type === 'missing' ||
+        event.type === 'offline' ||
+        event.type === 'failed'
+      ) {
+        clearOpenRetry();
+        if (
+          event.type === 'select' ||
+          event.type === 'content' ||
+          event.type === 'cache-hit' ||
+          event.type === 'online' ||
+          event.type === 'missing'
+        ) {
+          openRetryAttemptsRef.current = 0;
+        }
+      }
+      const previous = openStateRef.current;
+      const next = reduceSessionOpen(previous, event);
+      if (next === previous) return;
+      openStateRef.current = next;
+      setOpenState(next);
+    },
+    [clearOpenRetry],
+  );
   const reportOpenFailure = useCallback(
     (id: string, error: unknown) => {
+      // A request canceled by supersession, a layout teardown or a session
+      // switch is not a server failure; surfacing it would flash the terminal
+      // error panel over the replacement request.
+      if (error instanceof Error && error.name === 'AbortError') return;
       const previous = openStateRef.current;
       if (error instanceof ApiError && error.status === 404) {
         dispatchOpen({ type: 'missing', sessionId: id });
@@ -458,7 +509,39 @@ export function useSessionsData(
         }
         return;
       }
-      const code = error instanceof ApiError ? `http_${error.status}` : 'network';
+      const transient = isTransientOpenError(error);
+      if (transient && previous.sessionId === id) {
+        // A retry already scheduled owns the next attempt; another concurrent
+        // request failing in the same window must not consume the budget or
+        // flash the terminal error while that retry is still pending.
+        if (openRetryTimerRef.current !== null) return;
+        const plan = planOpenRetry({
+          transient,
+          phase: previous.phase,
+          attempts: openRetryAttemptsRef.current,
+        });
+        if (plan.retry) {
+          clearOpenRetry();
+          openRetryAttemptsRef.current = plan.attempt;
+          // Keep the waiting phase: the retry replaces the timed-out request
+          // without flashing a terminal error or clearing a painted cache.
+          if (previous.phase === 'reading-cache') dispatchOpen({ type: 'request-start', sessionId: id });
+          openRetryTimerRef.current = window.setTimeout(() => {
+            openRetryTimerRef.current = null;
+            if (activeRef.current !== id || openStateRef.current.sessionId !== id) return;
+            const phase = openStateRef.current.phase;
+            if (phase !== 'waiting' && phase !== 'reading-cache') return;
+            void reloadDetailRef.current?.(id, true);
+          }, plan.delayMs);
+          return;
+        }
+      }
+      const code =
+        error instanceof RequestTimeoutError
+          ? 'timeout'
+          : error instanceof ApiError
+            ? `http_${error.status}`
+            : 'network';
       dispatchOpen({ type: 'failed', sessionId: id, error: code, retryable: true });
       const next = openStateRef.current;
       if (
@@ -469,7 +552,7 @@ export function useSessionsData(
         logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
       }
     },
-    [dispatchOpen],
+    [clearOpenRetry, dispatchOpen],
   );
   const [tailStateVersion, setTailStateVersion] = useState(0);
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
@@ -1496,6 +1579,9 @@ export function useSessionsData(
       transcript,
     ],
   );
+  useEffect(() => {
+    reloadDetailRef.current = reloadDetail;
+  }, [reloadDetail]);
 
   const refreshDetail = useCallback(
     async (id?: string | null, force = false) => {
@@ -2443,10 +2529,16 @@ export function useSessionsData(
     const current = openStateRef.current;
     if (current.phase !== 'failed' && current.phase !== 'offline' && current.phase !== 'missing') return;
     if (current.phase === 'failed' && !current.retryable) return;
+    clearOpenRetry();
+    openRetryAttemptsRef.current = 0;
     dispatchOpen({ type: 'retry', sessionId: target });
     setMissingSessionId(null);
     void reloadDetail(target, true);
-  }, [dispatchOpen, reloadDetail]);
+  }, [clearOpenRetry, dispatchOpen, reloadDetail]);
+
+  useEffect(() => {
+    return () => clearOpenRetry();
+  }, [clearOpenRetry]);
 
   useEffect(() => {
     const onOnline = () => {

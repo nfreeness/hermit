@@ -178,6 +178,31 @@ export function reduceSessionOpen(state: SessionOpenState, event: SessionOpenEve
   return state;
 }
 
+/** One bounded automatic retry while a cold open is still waiting. */
+export const OPEN_AUTO_RETRY_MAX = 1;
+export const OPEN_AUTO_RETRY_DELAY_MS = 2_000;
+
+export interface OpenRetryPlan {
+  retry: boolean;
+  /** The automatic attempt number this plan would run (1-based). */
+  attempt: number;
+  delayMs: number;
+}
+
+/**
+ * Decide whether a failed open request should be retried without user action.
+ * Only transient failures while no content has painted qualify; a painted or
+ * terminal state is never replaced, and the budget keeps a persistent stall
+ * from loading forever.
+ */
+export function planOpenRetry(input: { transient: boolean; phase: SessionOpenPhase; attempts: number }): OpenRetryPlan {
+  const eligiblePhase = input.phase === 'waiting' || input.phase === 'reading-cache';
+  const retry = input.transient && eligiblePhase && input.attempts >= 0 && input.attempts < OPEN_AUTO_RETRY_MAX;
+  return retry
+    ? { retry: true, attempt: input.attempts + 1, delayMs: OPEN_AUTO_RETRY_DELAY_MS }
+    : { retry: false, attempt: input.attempts, delayMs: 0 };
+}
+
 /** Whether the open view has server-credited content that may auto-read. */
 export function canAutoReadOpen(state: SessionOpenState): boolean {
   return isSettled(state.phase) && state.unconfirmed !== true;
