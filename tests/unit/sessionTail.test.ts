@@ -179,6 +179,48 @@ test('unread markers gate on a confirmed tail, a skip release, or the timeout', 
   assert.equal(runtime.isUnreadVisible({ id: 's4', unreadAt: row.unreadAt }, 1000), true);
 });
 
+test('unread gates before hello, then follows legacy, offline, tail and epoch semantics', () => {
+  const target = order(10);
+  const row = { id: 's1', unreadAt: '2026-01-01T00:00:10.000Z', unreadContentOrder: target };
+
+  // Before hello the capability is unknown: no marker while a cached tail may
+  // still be unconfirmed. The timeout keeps an offline start from hiding it
+  // forever.
+  const fresh = new SessionTailRuntime();
+  assert.equal(fresh.isUnreadVisible(row, 1000), false);
+  assert.equal(fresh.isUnreadVisible({ id: 'legacy', unreadAt: row.unreadAt }, 1000), true);
+  fresh.observeUnreadGates([row], 1000);
+  assert.equal(fresh.isUnreadVisible(row, 1000 + TAIL_GATE_TIMEOUT_MS - 1), false);
+  assert.equal(fresh.isUnreadVisible(row, 1000 + TAIL_GATE_TIMEOUT_MS), true);
+
+  // An explicit legacy hello (old server without the capability) releases.
+  fresh.reset();
+  fresh.setConnection({ epoch: null, supported: false, online: true });
+  assert.equal(fresh.active, false);
+  assert.equal(fresh.isUnreadVisible(row, 1000), true);
+
+  // Offline keeps that legacy behavior after the handshake was seen.
+  fresh.setConnection({ supported: false, online: false });
+  assert.equal(fresh.isUnreadVisible(row, 1000), true);
+
+  // A tail hello activates the gate until a confirmation or release arrives.
+  fresh.setConnection({ epoch: 'E1', supported: true, online: true });
+  assert.equal(fresh.isUnreadVisible(row, 1000), false);
+  fresh.acceptFrame(frame('s1', order(10), 'm1'));
+  assert.equal(fresh.isUnreadVisible(row, 1000), true);
+
+  // A new epoch invalidates the old confirmed tail and gates the old order
+  // until the timeout or a fresh list update.
+  fresh.setConnection({ epoch: 'E2', supported: true, online: true });
+  assert.equal(fresh.isUnreadVisible(row, 1000), false);
+  fresh.observeUnreadGates([row], 1000);
+  assert.equal(fresh.isUnreadVisible(row, 1000 + TAIL_GATE_TIMEOUT_MS), true);
+
+  // Dropping the socket after a tail hello returns to the offline legacy path.
+  fresh.setConnection({ supported: false, online: false });
+  assert.equal(fresh.isUnreadVisible(row, 1000), true);
+});
+
 test('ack current requires exact metaVersion and order; skipped ack releases the gate', () => {
   const runtime = connected();
   runtime.loadRecord({

@@ -259,6 +259,13 @@ export class SessionTailRuntime {
   supported = false;
   /** The chat socket is currently open. */
   online = false;
+  /**
+   * Whether hello established the connection's capability. Before that the
+   * server may still support tail, so unread rows gate instead of assuming
+   * the legacy path; an explicit legacy hello or an offline connection keeps
+   * the legacy behavior.
+   */
+  private helloSeen = false;
   private readonly records = new Map<string, CachedTailRecord>();
   private readonly confirmations = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
   private readonly releases = new Map<string, Order>();
@@ -296,6 +303,7 @@ export class SessionTailRuntime {
     }
     this.supported = next.supported;
     this.online = next.online;
+    if (next.online) this.helloSeen = true;
     return { changed, epochChanged };
   }
 
@@ -314,6 +322,7 @@ export class SessionTailRuntime {
     this.epoch = null;
     this.supported = false;
     this.online = false;
+    this.helloSeen = false;
   }
 
   /** Load a persisted record for offline/history paint; runtimes keep the newest. */
@@ -751,9 +760,11 @@ export class SessionTailRuntime {
 
   /**
    * Whether an unread row may show its marker. Legacy rows without a content
-   * order or an old server/offline connection never gate; otherwise the local
-   * confirmed tail or a same-epoch skip release at/after the unread order (or
-   * the gate timeout) is required.
+   * order or an old server/offline connection never gate; before hello the
+   * capability is still unknown, so the row gates like an unconfirmed tail
+   * until hello or the gate timeout. Once tail is active, the local confirmed
+   * tail or a same-epoch skip release at/after the unread order (or the gate
+   * timeout) is required.
    */
   isUnreadVisible(
     summary: Pick<SessionSummary, 'id' | 'unreadAt' | 'unreadContentOrder' | 'unreadEpoch'>,
@@ -762,7 +773,7 @@ export class SessionTailRuntime {
     if (!summary.unreadAt) return true;
     const target = summary.unreadContentOrder;
     if (!target) return true;
-    if (!this.active) return true;
+    if (!this.active) return this.helloSeen || this.gateTimeoutReached(summary.id, target, now);
     if (this.epoch && target.epoch !== this.epoch) {
       // Old-epoch order: server startup reconciliation will refresh it. Gate
       // until that list update or release timeout, never compare across epochs.
@@ -772,9 +783,12 @@ export class SessionTailRuntime {
       const release = this.releases.get(summary.id);
       if (release && isSameOrAfter(release, target)) return true;
     }
-    const seen = this.gateSeen.get(summary.id);
-    if (seen && seen.key === orderKey(target) && now - seen.since >= TAIL_GATE_TIMEOUT_MS) return true;
-    return false;
+    return this.gateTimeoutReached(summary.id, target, now);
+  }
+
+  private gateTimeoutReached(id: string, target: ContentOrder, now: number): boolean {
+    const seen = this.gateSeen.get(id);
+    return seen !== undefined && seen.key === orderKey(target) && now - seen.since >= TAIL_GATE_TIMEOUT_MS;
   }
 
   /** One fallback attempt per session/episode for a waiting active open. */
