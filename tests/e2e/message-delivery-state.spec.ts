@@ -161,9 +161,7 @@ async function liveWaitLabels(page: Page): Promise<string[]> {
   });
 }
 
-test('an in-flight send shows only 发送中 on the live turn and hands off to the stage on confirmation', async ({
-  page,
-}) => {
+test('an in-flight send shows 发送中 with the clock and hands off to 工作中 on confirmation', async ({ page }) => {
   const mock = await installSocket(page);
   await openSession(page, SESSION_ID);
   const text = '发送中全页检查';
@@ -176,6 +174,7 @@ test('an in-flight send shows only 发送中 on the live turn and hands off to t
   await expect.poll(() => liveWaitLabels(page)).toEqual(['发送中']);
   await expect(live).not.toContainText('工作中');
   await expect(live).not.toContainText('等待模型响应');
+  await expect(live.locator('.message-worked')).toBeVisible();
 
   mock.send({
     type: 'user_item',
@@ -196,8 +195,9 @@ test('an in-flight send shows only 发送中 on the live turn and hands off to t
     state: 'running',
     stage: 'starting',
   });
-  await expect.poll(() => liveWaitLabels(page)).toEqual(['正在启动运行时']);
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['工作中']);
   await expect(live).not.toContainText('发送中');
+  await expect(live).not.toContainText('正在启动运行时');
 
   mock.send({
     type: 'run_status',
@@ -206,7 +206,8 @@ test('an in-flight send shows only 发送中 on the live turn and hands off to t
     state: 'running',
     stage: 'preparing',
   });
-  await expect.poll(() => liveWaitLabels(page)).toEqual(['正在准备消息']);
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['工作中']);
+  await expect(live).not.toContainText('正在准备消息');
 
   mock.send({
     type: 'run_status',
@@ -215,7 +216,8 @@ test('an in-flight send shows only 发送中 on the live turn and hands off to t
     state: 'running',
     stage: 'running',
   });
-  await expect.poll(() => liveWaitLabels(page)).toEqual(['已交给运行时，等待输出']);
+  await expect.poll(() => liveWaitLabels(page)).toEqual(['工作中']);
+  await expect(live).not.toContainText('已交给运行时，等待输出');
 
   mock.send({ type: 'turn_end', runId: run.runId, sessionId: SESSION_ID });
   await expect.poll(() => liveWaitLabels(page)).toEqual([]);

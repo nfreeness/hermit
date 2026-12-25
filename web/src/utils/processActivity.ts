@@ -263,7 +263,7 @@ export function summarizeProcess(
       return { activity: 'questions', icon: 'questions', title: t`等待你处理` };
     }
     // A staged Hermit run names its startup/waiting phase in the live group
-    // head; the turn header then keeps only the clock.
+    // head; the turn header keeps its own 工作中/发送中 row with the clock.
     if (statusOverride) {
       return { activity: 'thinking', icon: 'thinking', title: statusOverride };
     }

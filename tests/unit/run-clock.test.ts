@@ -78,7 +78,9 @@ test('the server echo starts the clock for a prompt this window already shows', 
     images: [],
     permissionMode: 'default',
   });
-  assert.equal(state.runs['run-1']?.turnStartedAt, undefined, 'the local row has no clock yet');
+  const localTurnStart = state.runs['run-1']?.turnStartedAt;
+  assert.equal(typeof localTurnStart, 'number', 'the local send starts the clock immediately');
+  assert.ok(Math.abs((localTurnStart ?? 0) - Date.now()) < 5_000);
   assert.equal(state.runs['run-1']?.items.length, 1);
 
   state = send(state, {

@@ -1553,10 +1553,9 @@ function TurnViewImpl({
   // A paused run's turn stays open (header, fold control) but the model is
   // not working: process groups read as settled while `frozen` is set.
   const modelWorking = active && !frozen;
-  // One waiting derivation for the header, the live group head and the list.
-  // Only a known stage (or the Web-only delivery marker) takes the staged
-  // path; external writers, older servers and unknown stages keep the legacy
-  // wording.
+  // One waiting derivation for the live group head and the list. Only a known
+  // stage (or the Web-only delivery marker) takes the staged path; external
+  // writers, older servers and unknown stages keep the legacy wording.
   const waiting = useMemo(
     () =>
       waitingState(
@@ -1582,28 +1581,11 @@ function TurnViewImpl({
     waiting.kind === 'submitted' ||
     waiting.kind === 'awaiting' ||
     waiting.kind === 'working';
-  // Only a live process group head that is actually rendered (the turn is
-  // open and the group is live) owns the waiting label; the turn header then
-  // keeps just the clock. Folded, concise, non-live or group-less turns let
-  // the header carry the label.
-  const liveGroupHeadShown = useMemo(
-    () =>
-      staged &&
-      open &&
-      modelWorking &&
-      groups.some((group, index) => {
-        if (group.kind !== 'process') return false;
-        const hasRunning = group.nodes.some((node) => node.kind === 'tool' && node.block.running);
-        return processGroupLive({
-          active,
-          frozen: Boolean(frozen),
-          hasRunning,
-          isTail: index === lastVisibleGroupIndex,
-        });
-      }),
-    [staged, open, modelWorking, groups, lastVisibleGroupIndex, active, frozen],
-  );
-  const headerWaitingLabel = staged ? (liveGroupHeadShown ? null : waiting.label) : undefined;
+  // The turn header is the turn's clock: 工作中 with the ticking time, or
+  // 发送中 while the local send is still unconfirmed. Phases (startup, waiting
+  // for the model, a running tool) belong to the live group head and the
+  // session list, so a step change never rewrites the header label.
+  const headerWaitingLabel = waiting.kind === 'sending' ? waiting.label : undefined;
   const header = turnHeaderStatus({
     active,
     frozen,

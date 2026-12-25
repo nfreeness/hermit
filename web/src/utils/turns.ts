@@ -76,9 +76,8 @@ export interface TurnHeaderInput {
   items: readonly StampedItem[];
   startedAt?: string | null;
   /**
-   * Staged waiting label for a live turn. `undefined` keeps the legacy
-   * "工作中" wording; `null` or an empty string shows no label (the live group
-   * head owns the wait, or streaming prose has no wait to name).
+   * Optional label for a live turn (currently only 发送中 while the local send
+   * is unconfirmed). `undefined` keeps the "工作中" wording.
    */
   waitingLabel?: string | null;
 }

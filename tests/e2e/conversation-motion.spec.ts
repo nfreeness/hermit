@@ -784,10 +784,6 @@ function countWaitLabel(surfaces: WaitSurfaces, target: string): number {
   return surfaces.headerLabels.filter(matches).length + surfaces.segmentLabels.filter(matches).length;
 }
 
-function noWorkingClaim(surfaces: WaitSurfaces): boolean {
-  return ![...surfaces.headerLabels, ...surfaces.segmentLabels].some((text) => text.includes('工作中'));
-}
-
 function userEvent(runId = RUN_ID, turnId = TURN_ID, text = '看看启动反馈'): ServerMsg {
   const now = isoNow();
   return {
@@ -2261,7 +2257,7 @@ test.describe('phone shell motion layout', () => {
 });
 
 test.describe('waiting feedback', () => {
-  test('staged startup stream shows one waiting label and hands off to tool waiting', async ({ page }) => {
+  test('the turn header keeps 工作中 with the clock while the live group head names the phase', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
@@ -2273,9 +2269,9 @@ test.describe('waiting feedback', () => {
     const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
     await expect(placeholder).toBeVisible();
     let surfaces = await waitSurfaces(placeholder);
-    expect(surfaces.headerLabels).toEqual(['正在启动运行时']);
-    expect(countWaitLabel(surfaces, '正在启动运行时')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
+    expect(surfaces.hasWorked).toBe(true);
+    expect(countWaitLabel(surfaces, '正在启动运行时')).toBe(0);
 
     mock.send({
       type: 'run_status',
@@ -2284,9 +2280,9 @@ test.describe('waiting feedback', () => {
       state: 'running',
       stage: 'preparing',
     });
-    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['正在准备消息']);
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['工作中']);
     surfaces = await waitSurfaces(placeholder);
-    expect(countWaitLabel(surfaces, '正在准备消息')).toBe(1);
+    expect(countWaitLabel(surfaces, '正在准备消息')).toBe(0);
 
     mock.send({
       type: 'run_status',
@@ -2295,25 +2291,22 @@ test.describe('waiting feedback', () => {
       state: 'running',
       stage: 'running',
     });
-    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['已交给运行时，等待输出']);
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['工作中']);
     surfaces = await waitSurfaces(placeholder);
-    expect(countWaitLabel(surfaces, '已交给运行时，等待输出')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(countWaitLabel(surfaces, '已交给运行时，等待输出')).toBe(0);
 
     // The real turn entry takes over; an empty thinking block is not visible
-    // content, so the header still owns the single waiting label.
+    // content, so no process group exists yet and the header keeps its clock.
     mock.send(assistantStarted());
     const group = page.locator(focusGroup());
     await expect(group).toBeVisible();
     mock.send(blockStarted('e2e-live-a1:0', { kind: 'thinking', text: '', done: false }));
     await expect(group.locator('.turn-segment')).toHaveCount(0);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual(['已交给运行时，等待输出']);
-    expect(countWaitLabel(surfaces, '已交给运行时，等待输出')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
 
-    // First visible thinking: the live group head owns the label; the header
-    // keeps only its clock.
+    // First visible thinking: the live group head names the phase; the header
+    // still shows 工作中 and its ticking clock.
     mock.send({
       type: 'block_delta',
       runId: RUN_ID,
@@ -2325,23 +2318,21 @@ test.describe('waiting feedback', () => {
     await expect(group.locator('.turn-segment')).toHaveCount(1);
     await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
     expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
 
-    // Manual fold moves the label back to the header; reopening hands it back.
+    // Folding the live group does not move its phase into the turn header.
     const headerButton = group.locator('.turn-running-block > button');
     await headerButton.click();
     await expect(group.locator('.turn-segment')).toHaveCount(0);
-    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['正在思考']);
+    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['工作中']);
     surfaces = await waitSurfaces(group);
-    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(0);
     await headerButton.click();
     await expect(group.locator('.turn-segment')).toHaveCount(1);
     await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
-    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
 
     // A running tool names the concrete step with its detail.
     mock.send(
@@ -2355,9 +2346,8 @@ test.describe('waiting feedback', () => {
     );
     await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在运行命令 · 跑测试']);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
     expect(countWaitLabel(surfaces, '正在运行命令')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
 
     // The tool settles: the gap before the next model message reads as the
     // waiting label on the still-live tail group.
@@ -2371,9 +2361,8 @@ test.describe('waiting feedback', () => {
     });
     await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['等待模型响应']);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
     expect(countWaitLabel(surfaces, '等待模型响应')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
 
     mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID });
     await expect(group.locator('.turn-digest')).toBeVisible();
@@ -2383,7 +2372,7 @@ test.describe('waiting feedback', () => {
     expect(errors).toEqual([]);
   });
 
-  test('concise folds the live group so the header carries the waiting label', async ({ page }) => {
+  test('concise folds the live group while the header stays 工作中', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
@@ -2405,9 +2394,8 @@ test.describe('waiting feedback', () => {
     await expect(group).toBeVisible();
     await expect(group.locator('.turn-segment')).toHaveCount(0);
     let surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual(['正在思考']);
-    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(0);
 
     const headerButton = group.locator('.turn-running-block > button');
     await headerButton.click();
@@ -2415,18 +2403,18 @@ test.describe('waiting feedback', () => {
     await expect(group.locator('.turn-segment')).not.toHaveClass(/open/);
     await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
     surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
     expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
 
     await headerButton.click();
     await expect(group.locator('.turn-segment')).toHaveCount(0);
-    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['正在思考']);
+    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['工作中']);
     surfaces = await waitSurfaces(group);
-    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(0);
     expect(errors).toEqual([]);
   });
 
-  test('a non-live tail group leaves the waiting label to the header', async ({ page }) => {
+  test('a non-live tail group keeps its closed title and the header stays 工作中', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
@@ -2474,14 +2462,13 @@ test.describe('waiting feedback', () => {
     const group = page.locator(focusGroup());
     await expect(group).toBeVisible();
     const surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual(['等待模型响应']);
-    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(1);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
+    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(0);
     expect(surfaces.segmentLabels.some((label) => label.includes('等待模型响应'))).toBe(false);
-    expect(noWorkingClaim(surfaces)).toBe(true);
     expect(errors).toEqual([]);
   });
 
-  test('pure streaming prose shows the clock only and no 工作中', async ({ page }) => {
+  test('pure streaming prose keeps 工作中 with the clock and no phase label', async ({ page }) => {
     const errors: string[] = [];
     page.on('pageerror', (error) => errors.push(String(error)));
     page.on('console', (message) => {
@@ -2498,10 +2485,9 @@ test.describe('waiting feedback', () => {
     const group = page.locator(focusGroup());
     await expect(group).toBeVisible();
     const surfaces = await waitSurfaces(group);
-    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.headerLabels).toEqual(['工作中']);
     expect(surfaces.segmentLabels).toEqual([]);
     expect(surfaces.hasWorked).toBe(true);
-    expect(noWorkingClaim(surfaces)).toBe(true);
     expect(countWaitLabel(surfaces, '等待模型响应')).toBe(0);
     expect(errors).toEqual([]);
   });
@@ -2527,7 +2513,6 @@ test.describe('waiting feedback', () => {
     expect(surfaces.headerLabels).toEqual(['等待后台任务']);
     expect(surfaces.hasWorked).toBe(true);
     expect(countWaitLabel(surfaces, '等待后台任务')).toBe(1);
-    expect(noWorkingClaim(surfaces)).toBe(true);
     const worked = await group.locator('.message-worked').first().textContent();
     expect(worked).toContain('已工作');
     expect(errors).toEqual([]);
@@ -2563,7 +2548,7 @@ test.describe('waiting feedback screenshots (zh-CN light)', () => {
 test.describe('waiting feedback screenshots (en dark narrow)', () => {
   test.use({ locale: 'en-US', colorScheme: 'dark', viewport: { width: 720, height: 900 } });
 
-  test('captures the preparing stage header', async ({ page }) => {
+  test('captures the live header while preparing', async ({ page }) => {
     await seedDevice(page, {
       locale: 'en',
       appearance: { themeFamily: 'graphite', themeMode: 'dark', uiFontSize: 14, codeFontSize: 12 },
@@ -2573,7 +2558,7 @@ test.describe('waiting feedback screenshots (en dark narrow)', () => {
     await openSession(page);
     const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
     await expect(placeholder).toBeVisible();
-    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['Preparing message']);
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['Working']);
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     await page.screenshot({ path: path.join(artifacts, 'waiting-feedback-en-dark-narrow.png') });
   });
@@ -2582,7 +2567,7 @@ test.describe('waiting feedback screenshots (en dark narrow)', () => {
 test.describe('waiting feedback screenshots (zh-TW light)', () => {
   test.use({ locale: 'zh-TW', colorScheme: 'light' });
 
-  test('captures the starting stage header', async ({ page }) => {
+  test('captures the live header while starting', async ({ page }) => {
     await seedDevice(page, {
       locale: 'zh-TW',
       appearance: { themeFamily: 'graphite', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
@@ -2592,7 +2577,7 @@ test.describe('waiting feedback screenshots (zh-TW light)', () => {
     await openSession(page);
     const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
     await expect(placeholder).toBeVisible();
-    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['正在啟動執行環境']);
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['工作中']);
     await page.screenshot({ path: path.join(artifacts, 'waiting-feedback-zh-TW-light.png') });
   });
 });

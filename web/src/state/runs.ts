@@ -1181,6 +1181,9 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         ...(action.delivery ? { delivery: action.delivery } : {}),
         local: true,
         streaming: true,
+        // The local send time gives the optimistic row a clock before the
+        // server's `user_item` echo replaces it with the authoritative origin.
+        turnStartedAt: Date.now(),
       });
       run.currentTurnId = action.uuid;
       run.items = [
@@ -1540,9 +1543,10 @@ export function runRunningInList(run: Pick<RunView, 'ended' | 'paused' | 'backgr
 }
 
 /**
- * The single derivation of what a live run is waiting on. Shared by the turn
- * header, the live process group head, the session list and the phone list so
- * every surface says the same thing at the same moment.
+ * The single derivation of what a live run is waiting on. Shared by the live
+ * process group head, the session list and the phone list so every surface
+ * says the same thing at the same moment; the turn header only takes the
+ * `sending` label and otherwise shows 工作中 with its clock.
  *
  * - `ended` / `paused` / `requires_action` keep their existing contracts; the
  *   action label belongs to the session list, not the turn header.
@@ -1579,7 +1583,7 @@ export interface WaitingRun {
 
 export interface WaitingState {
   kind: WaitingKind;
-  /** Label for the turn header / live group head; null means show none. */
+  /** Label for the live group head (and the sending turn header); null means show none. */
   label: string | null;
   /** Second line for the session list (same source as `activityLabel`). */
   activity: string | null;
@@ -1603,7 +1607,7 @@ function workingLabel(items: readonly Item[], turnId?: string): string | null {
     if (block?.kind === 'tool' && block.running) return liveActivityLabel(toolCategory(block.name));
   }
   const last = blocks[blocks.length - 1];
-  // Streaming prose has no waiting label: the turn header keeps only the clock.
+  // Streaming prose has no waiting label; the group head stays out of the way.
   if (last?.kind === 'text' && last.text.trim()) return null;
   return liveActivityLabel('thinking');
 }
