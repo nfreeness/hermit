@@ -9,7 +9,6 @@ import type {
   SlashCommandInfo,
   Telemetry,
 } from '@hermit/protocol';
-import { t } from '@lingui/core/macro';
 import {
   EntityTable,
   SelectorCache,
@@ -19,8 +18,16 @@ import {
   type StoreStats,
 } from './clientStore';
 import { descFromItem, sameRowDesc, type RowDesc } from './rowDesc';
-import { emptyRuns, runsReducer, settleStaleItemBlocks, type RunsAction, type RunsState, type RunView } from './runs';
-import { awaitsModelResponse, latestStep } from '../utils/tools';
+import {
+  emptyRuns,
+  runsReducer,
+  settleStaleItemBlocks,
+  waitingState,
+  type RunsAction,
+  type RunsState,
+  type RunView,
+} from './runs';
+import { getLocale } from '../i18n/core';
 
 /** Structural run snapshot: row descriptors and their order only. */
 export interface RunStructure {
@@ -78,7 +85,7 @@ interface RunRecord {
   structureVersion: number;
   structureSnapshot: RunStructure | null;
   structureDirty: boolean;
-  activityCache: { contentVersion: number; metaVersion: number; text: string | null } | null;
+  activityCache: { contentVersion: number; metaVersion: number; locale: string; text: string | null } | null;
 }
 
 export interface RunsStoreOptions {
@@ -307,21 +314,19 @@ export class RunsStore {
     const meta = record.meta;
     if (meta.ended || meta.streaming !== true) return null;
     const contentVersion = record.items.getContentVersion();
+    const locale = getLocale();
     const cache = record.activityCache;
-    if (cache && cache.contentVersion === contentVersion && cache.metaVersion === record.metaVersion) {
+    if (
+      cache &&
+      cache.contentVersion === contentVersion &&
+      cache.metaVersion === record.metaVersion &&
+      cache.locale === locale
+    ) {
       return cache.text;
     }
-    let text: string | null;
-    if (meta.paused) {
-      text = (meta.backgroundTasks ?? 0) > 0 ? t`等待后台任务` : t`继续处理中`;
-    } else if (meta.permissions.length > 0 || meta.questions.length > 0 || meta.approvals.length > 0) {
-      text = t`等待你处理`;
-    } else {
-      const turnId = meta.currentTurnId;
-      const items = this.currentTurnAssistants(record);
-      text = awaitsModelResponse(items, turnId) ? t`等待模型响应` : latestStep(items, turnId);
-    }
-    record.activityCache = { contentVersion, metaVersion: record.metaVersion, text };
+    const items = this.currentTurnAssistants(record);
+    const text = waitingState(meta, items, meta.currentTurnId).activity;
+    record.activityCache = { contentVersion, metaVersion: record.metaVersion, locale, text };
     return text;
   }
 

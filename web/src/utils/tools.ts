@@ -1,4 +1,4 @@
-import type { Block, Item, SessionActivity } from '@hermit/protocol';
+import type { Block, Item, RunStage, SessionActivity } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { prettyJson } from './json';
 
@@ -247,7 +247,7 @@ export function toolCategory(name: string): ToolCategory {
   }
 }
 
-function assistantItems(items: Item[]): Extract<Item, { kind: 'assistant' }>[] {
+function assistantItems(items: readonly Item[]): Extract<Item, { kind: 'assistant' }>[] {
   const out: Extract<Item, { kind: 'assistant' }>[] = [];
   for (let i = items.length - 1; i >= 0; i -= 1) {
     const item = items[i];
@@ -265,7 +265,7 @@ function assistantItems(items: Item[]): Extract<Item, { kind: 'assistant' }>[] {
  * tail cannot displace the current turn. Without `turnId`, keep the trailing
  * run fallback for single-turn callers and pre-turn-id data.
  */
-function currentTurnAssistants(items: Item[], turnId?: string): Extract<Item, { kind: 'assistant' }>[] {
+export function currentTurnAssistants(items: readonly Item[], turnId?: string): Extract<Item, { kind: 'assistant' }>[] {
   if (turnId !== undefined) {
     return items.filter(
       (item): item is Extract<Item, { kind: 'assistant' }> => item.kind === 'assistant' && item.turnId === turnId,
@@ -315,7 +315,7 @@ function stepForBlock(block: Block): string | null {
  * Those gaps are why the digest used to fall back to a generic label: the last
  * block is a finished tool with nothing after it yet.
  */
-export function currentStep(items: Item[], turnId?: string): string | null {
+export function currentStep(items: readonly Item[], turnId?: string): string | null {
   const assistants = currentTurnAssistants(items, turnId);
   if (assistants.length === 0) return null;
   const blocks: Block[] = assistants.flatMap((item) => item.blocks);
@@ -352,7 +352,7 @@ function excerpt(text: string, max = 90): string {
  * there. Callers gate this on the turn actually being worked on — a finished
  * turn whose last call was interrupted also lacks a result.
  */
-export function awaitsModelResponse(items: Item[], turnId?: string): boolean {
+export function awaitsModelResponse(items: readonly Item[], turnId?: string): boolean {
   const assistants = currentTurnAssistants(items, turnId);
   const blocks = assistants.flatMap((item) => item.blocks);
   // Parallel calls return in any order: a settled last block does not mean the
@@ -375,7 +375,7 @@ export function awaitsModelResponse(items: Item[], turnId?: string): boolean {
  * with a static label. A running tool still wins: with parallel calls or a
  * streamed text block before the call, the call is what is happening now.
  */
-export function latestStep(items: Item[], turnId?: string): string | null {
+export function latestStep(items: readonly Item[], turnId?: string): string | null {
   const assistants = currentTurnAssistants(items, turnId);
   if (assistants.length === 0) return null;
   const blocks: Block[] = assistants.flatMap((item) => item.blocks);
@@ -415,6 +415,24 @@ export function waitingActivityLabel(backgroundTasks: number | undefined): strin
   return (backgroundTasks ?? 0) > 0 ? t`等待后台任务` : t`继续处理中`;
 }
 
+/**
+ * The label for a run that is waiting for the model, keyed by the server's
+ * startup stage. `running` means the prompt was handed over, not that the
+ * model has answered: for the session list it reads as waiting for the model.
+ * Absent or unknown stages keep the legacy wording.
+ */
+export function waitingStageLabel(stage: RunStage | undefined): string {
+  switch (stage) {
+    case 'starting':
+      return t`正在启动运行时`;
+    case 'preparing':
+      return t`正在准备消息`;
+    case 'running':
+    default:
+      return t`等待模型响应`;
+  }
+}
+
 /** The second-line label for a step the server derived from a transcript. */
 export function activityLabel(activity: SessionActivity): string | null {
   if (activity.kind === 'tool') {
@@ -430,7 +448,7 @@ export function activityLabel(activity: SessionActivity): string | null {
       case 'resume':
         return t`继续处理中`;
       case 'model':
-        return t`等待模型响应`;
+        return waitingStageLabel(activity.stage);
     }
   }
   const text = excerpt(activity.text);

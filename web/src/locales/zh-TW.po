@@ -3178,6 +3178,10 @@ msgstr "傳給模型時每條技能描述的最大字元數，超出會被截斷
 msgid "发送"
 msgstr "傳送"
 
+#: src/state/runs.ts
+msgid "发送中"
+msgstr "傳送中"
+
 #: src/components/RightSidebar/SideChatTab.tsx
 msgid "发送侧边问题"
 msgstr "傳送側邊問題"
@@ -4351,6 +4355,10 @@ msgstr "已於 {when} 重置"
 #: src/components/settings/NotificationsSection.tsx
 msgid "已交给系统通知。若 Hermit 在前台，macOS 可能只显示在通知中心。"
 msgstr "已交給系統通知。若 Hermit 在前景，macOS 可能只會顯示在通知中心。"
+
+#: src/state/runs.ts
+msgid "已交给运行时，等待输出"
+msgstr "已交給執行環境，等待輸出"
 
 #: src/App.tsx
 msgid "已从这条回复分叉"
@@ -6985,6 +6993,10 @@ msgstr "正在停止目前執行，隨後執行指令"
 msgid "正在写入文件"
 msgstr "正在寫入檔案"
 
+#: src/utils/tools.ts
+msgid "正在准备消息"
+msgstr "正在準備訊息"
+
 #: src/components/costs/PlanUsageCard.tsx
 msgid "正在刷新…"
 msgstr "正在重新整理…"
@@ -7028,6 +7040,10 @@ msgstr "正在載入設定…"
 #: src/utils/processActivity.ts
 msgid "正在协调子代理"
 msgstr "正在協調子代理"
+
+#: src/utils/tools.ts
+msgid "正在启动运行时"
+msgstr "正在啟動執行環境"
 
 #: src/utils/tools.ts
 msgid "正在回复"
@@ -8172,7 +8188,6 @@ msgid "等待你在外部会话中确认计划"
 msgstr "等待你在外部工作階段確認計畫"
 
 #: src/state/runs.ts
-#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待你处理"
@@ -8186,7 +8201,6 @@ msgstr "等待你的操作"
 msgid "等待你确认计划"
 msgstr "等待你確認計畫"
 
-#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "等待背景任務"
@@ -8208,8 +8222,6 @@ msgstr "等待子代理"
 msgid "等待时展示使用技巧"
 msgstr "等待時顯示使用技巧。"
 
-#: src/state/runs.ts
-#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待模型响应"
@@ -8392,7 +8404,6 @@ msgstr "終端裡 claude 的起始模式；Hermit 新工作階段沿用介面選
 msgid "继续"
 msgstr "繼續"
 
-#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "繼續處理中"

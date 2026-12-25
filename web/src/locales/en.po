@@ -3178,6 +3178,10 @@ msgstr "Maximum characters per skill description sent to the model; longer ones 
 msgid "发送"
 msgstr "Send"
 
+#: src/state/runs.ts
+msgid "发送中"
+msgstr "Sending"
+
 #: src/components/RightSidebar/SideChatTab.tsx
 msgid "发送侧边问题"
 msgstr "Send side question"
@@ -4351,6 +4355,10 @@ msgstr "Reset at {when}"
 #: src/components/settings/NotificationsSection.tsx
 msgid "已交给系统通知。若 Hermit 在前台，macOS 可能只显示在通知中心。"
 msgstr "Handed off to system notifications. If Hermit is in the foreground, macOS may only show it in Notification Center."
+
+#: src/state/runs.ts
+msgid "已交给运行时，等待输出"
+msgstr "Handed to the runtime, waiting for output"
 
 #: src/App.tsx
 msgid "已从这条回复分叉"
@@ -6985,6 +6993,10 @@ msgstr "Stopping the current run, then running the command"
 msgid "正在写入文件"
 msgstr "Writing files"
 
+#: src/utils/tools.ts
+msgid "正在准备消息"
+msgstr "Preparing message"
+
 #: src/components/costs/PlanUsageCard.tsx
 msgid "正在刷新…"
 msgstr "Refreshing…"
@@ -7028,6 +7040,10 @@ msgstr "Loading settings…"
 #: src/utils/processActivity.ts
 msgid "正在协调子代理"
 msgstr "Coordinating subagents"
+
+#: src/utils/tools.ts
+msgid "正在启动运行时"
+msgstr "Starting runtime"
 
 #: src/utils/tools.ts
 msgid "正在回复"
@@ -8172,7 +8188,6 @@ msgid "等待你在外部会话中确认计划"
 msgstr "Waiting for you to approve the plan in the external session"
 
 #: src/state/runs.ts
-#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待你处理"
@@ -8186,7 +8201,6 @@ msgstr "Waiting for you"
 msgid "等待你确认计划"
 msgstr "Waiting for you to approve the plan"
 
-#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "等待后台任务"
 msgstr "Waiting on background tasks"
@@ -8208,8 +8222,6 @@ msgstr "Waiting on subagent"
 msgid "等待时展示使用技巧"
 msgstr "Show tips while waiting."
 
-#: src/state/runs.ts
-#: src/state/runsStore.ts
 #: src/utils/processActivity.ts
 #: src/utils/tools.ts
 msgid "等待模型响应"
@@ -8392,7 +8404,6 @@ msgstr "Starting mode for claude in the terminal; a new Hermit conversation uses
 msgid "继续"
 msgstr "Resume"
 
-#: src/state/runsStore.ts
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "Still working"

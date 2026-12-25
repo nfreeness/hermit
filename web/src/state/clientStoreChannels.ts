@@ -1,4 +1,5 @@
 import type { Item, SessionSummary } from '@hermit/protocol';
+import { i18n } from '../i18n/core';
 import type { RunsDataSlice, RunsMetaIndex, RunsStore, RunStructure } from './runsStore';
 import type { EditAnchor, RunView, RunsState } from './runs';
 import type { LiveRowRef } from './rowDesc';
@@ -183,10 +184,14 @@ export function runActivityChannel(store: RunsStore, runId: string): SnapshotCha
       const offItems = store.subscribeRunItems(runId, listener);
       const offMeta = store.subscribeRunMeta(runId, listener);
       const offIndex = store.subscribeRunIndex(listener);
+      // Labels are translated at read time; a locale switch must repaint the
+      // row even though the run itself did not change.
+      const offLocale = i18n.on('change', listener);
       return () => {
         offItems();
         offMeta();
         offIndex();
+        offLocale();
       };
     },
     getSnapshot: () => (runId ? store.selectActivity(runId) : null),

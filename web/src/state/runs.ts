@@ -21,8 +21,17 @@ import type {
 } from '@hermit/protocol';
 import { computeRunItemEffect, type RunItemEffect, type RunItemLookup, type RunResyncPayload } from '@hermit/protocol';
 import { settleRunningTasks, runningTaskCount } from '../utils/tasks.ts';
-import { awaitsModelResponse, latestStep, waitingActivityLabel } from '../utils/tools.ts';
+import {
+  awaitsModelResponse,
+  currentTurnAssistants,
+  latestStep,
+  toolCategory,
+  waitingActivityLabel,
+  waitingStageLabel,
+} from '../utils/tools.ts';
+import { liveActivityLabel } from '../utils/processActivity.ts';
 import { backendOf, capabilityKey } from '../utils/backend.ts';
+import { getLocale } from '../i18n/core.ts';
 import { serverNowIso } from './serverClock.ts';
 import { isLocalRow } from './transcriptPage';
 import { t } from '@lingui/core/macro';
@@ -61,6 +70,12 @@ export interface RunView {
    * older server, an external writer or a harness that reports none.
    */
   stage?: RunStage;
+  /**
+   * Web-only in-flight send marker. Written and cleared by the local send
+   * path; never sent by or read from the server, snapshots or resync. While
+   * set, the run shows only "sending" instead of a stage or wait label.
+   */
+  delivery?: 'sending';
   items: Item[];
   permissions: PendingPermission[];
   questions: PendingQuestion[];
@@ -204,6 +219,7 @@ function baseRun(input: {
   turnActiveAt?: number;
   status?: RunView['status'];
   stage?: RunStage;
+  delivery?: 'sending';
   permissionMode?: PermissionMode;
   planBaseMode?: PermissionMode | null;
   model?: string;
@@ -223,6 +239,7 @@ function baseRun(input: {
     ...(input.turnActiveAt !== undefined ? { turnActiveAt: input.turnActiveAt } : {}),
     status: input.status ?? 'running',
     ...(input.stage ? { stage: input.stage } : {}),
+    ...(input.delivery ? { delivery: input.delivery } : {}),
     items: [],
     permissions: [],
     questions: [],
@@ -936,6 +953,7 @@ export type RunsAction =
       effort?: string | null;
       editFrom?: string;
       editFromAt?: string;
+      delivery?: 'sending';
     }
   | {
       /**
@@ -1144,6 +1162,7 @@ export function runsReducer(state: RunsState, action: RunsAction): RunsState {
         ...(action.effort !== undefined ? { effort: action.effort } : {}),
         ...(action.editFrom ? { editFrom: action.editFrom } : {}),
         ...(action.editFromAt ? { editFromAt: action.editFromAt } : {}),
+        ...(action.delivery ? { delivery: action.delivery } : {}),
         local: true,
         streaming: true,
       });
@@ -1505,6 +1524,121 @@ export function runRunningInList(run: Pick<RunView, 'ended' | 'paused' | 'backgr
 }
 
 /**
+ * The single derivation of what a live run is waiting on. Shared by the turn
+ * header, the live process group head, the session list and the phone list so
+ * every surface says the same thing at the same moment.
+ *
+ * - `ended` / `paused` / `requires_action` keep their existing contracts; the
+ *   action label belongs to the session list, not the turn header.
+ * - `delivery: 'sending'` is the only label while the local send is in flight.
+ * - A known stage names the startup phase; `running` without visible content
+ *   says the prompt was handed over, and with visible content falls back to
+ *   `awaitsModelResponse` for the gap between steps.
+ * - An absent or unknown stage degrades to the legacy labels (no stage label,
+ *   turn header keeps its old wording).
+ */
+export type WaitingKind =
+  | 'ended'
+  | 'paused'
+  | 'requires_action'
+  | 'sending'
+  | 'starting'
+  | 'preparing'
+  | 'submitted'
+  | 'awaiting'
+  | 'working'
+  | 'legacy';
+
+export interface WaitingRun {
+  paused: boolean;
+  ended: boolean;
+  status?: RunView['status'];
+  stage?: RunStage;
+  delivery?: 'sending';
+  permissions: readonly unknown[];
+  questions: readonly unknown[];
+  approvals: readonly unknown[];
+  backgroundTasks?: number;
+}
+
+export interface WaitingState {
+  kind: WaitingKind;
+  /** Label for the turn header / live group head; null means show none. */
+  label: string | null;
+  /** Second line for the session list (same source as `activityLabel`). */
+  activity: string | null;
+}
+
+function hasVisibleContent(items: readonly Item[], turnId?: string): boolean {
+  for (const item of currentTurnAssistants(items, turnId)) {
+    for (const block of item.blocks) {
+      if (block.kind === 'tool') return true;
+      if (block.text.trim()) return true;
+    }
+  }
+  return false;
+}
+
+/** The live group head's base label while a staged run is working. */
+function workingLabel(items: readonly Item[], turnId?: string): string | null {
+  const blocks = currentTurnAssistants(items, turnId).flatMap((item) => item.blocks);
+  for (let i = blocks.length - 1; i >= 0; i -= 1) {
+    const block = blocks[i];
+    if (block?.kind === 'tool' && block.running) return liveActivityLabel(toolCategory(block.name));
+  }
+  const last = blocks[blocks.length - 1];
+  // Streaming prose has no waiting label: the turn header keeps only the clock.
+  if (last?.kind === 'text' && last.text.trim()) return null;
+  return liveActivityLabel('thinking');
+}
+
+export function waitingState(run: WaitingRun, items: readonly Item[], turnId?: string): WaitingState {
+  if (run.ended) return { kind: 'ended', label: null, activity: null };
+  if (run.paused) {
+    // The spinner is already off for a paused run; name what it is waiting on.
+    // With no live task left, the run is waiting for the CLI to answer a
+    // settled notification — its wake-up turn can be preceded by real work
+    // (auto-compaction on a large transcript takes minutes).
+    const label = waitingActivityLabel(run.backgroundTasks);
+    return { kind: 'paused', label, activity: label };
+  }
+  if (
+    run.status === 'requires_action' ||
+    run.permissions.length > 0 ||
+    run.questions.length > 0 ||
+    run.approvals.length > 0
+  ) {
+    // Still running by status, but the next move is the reader's. The action
+    // label belongs to the session list; the turn header keeps its legacy row.
+    return { kind: 'requires_action', label: null, activity: t`等待你处理` };
+  }
+  if (run.delivery === 'sending') {
+    const label = t`发送中`;
+    return { kind: 'sending', label, activity: label };
+  }
+  const stage = knownStage(run.stage);
+  if (stage === 'starting' || stage === 'preparing') {
+    const label = waitingStageLabel(stage);
+    return { kind: stage, label, activity: label };
+  }
+  if (stage === 'running') {
+    if (!hasVisibleContent(items, turnId)) {
+      const label = t`已交给运行时，等待输出`;
+      return { kind: 'submitted', label, activity: label };
+    }
+    if (awaitsModelResponse(items, turnId)) {
+      const label = waitingStageLabel('running');
+      return { kind: 'awaiting', label, activity: label };
+    }
+    return { kind: 'working', label: workingLabel(items, turnId), activity: latestStep(items, turnId) };
+  }
+  // Absent or unknown stage: an older server, an external writer or a harness
+  // that reports none. Keep the legacy labels and let the turn header say 工作中.
+  const activity = awaitsModelResponse(items, turnId) ? waitingStageLabel('running') : latestStep(items, turnId);
+  return { kind: 'legacy', label: null, activity };
+}
+
+/**
  * The subset of a run a list row needs. Kept structural so a RunView is
  * assignable without the selector knowing about pending-request shapes.
  */
@@ -1514,6 +1648,9 @@ interface ActivityRun {
   streaming?: boolean;
   paused: boolean;
   ended: boolean;
+  status?: RunView['status'];
+  stage?: RunStage;
+  delivery?: 'sending';
   items: Item[];
   currentTurnId?: string;
   permissions: readonly unknown[];
@@ -1526,32 +1663,16 @@ interface ActivityRun {
  * A run's live step is a pure function of its own items, and the object
  * identity changes only when the run changed. Cache on that identity so a
  * render that touches every running session still scans only what moved.
+ * The active locale is part of the key because the labels are translated.
  */
-const activityByRun = new WeakMap<ActivityRun, string | null>();
+const activityByRun = new WeakMap<ActivityRun, { locale: string; text: string | null }>();
 
 function activityTextForRun(run: ActivityRun): string | null {
-  if (activityByRun.has(run)) return activityByRun.get(run) ?? null;
-  let text: string | null;
-  if (run.paused) {
-    // The spinner is already off for a paused run; name what it is waiting on.
-    // With no live task left, the run is waiting for the CLI to answer a
-    // settled notification — its wake-up turn can be preceded by real work
-    // (auto-compaction on a large transcript takes minutes).
-    text = waitingActivityLabel(run.backgroundTasks);
-  } else if (run.permissions.length > 0 || run.questions.length > 0 || run.approvals.length > 0) {
-    // Still running by status, but the next move is the reader's.
-    text = t`等待你处理`;
-  } else {
-    // The list's second line names what the turn is doing now: the concrete
-    // step while there is one, and the wait for the model's next message when
-    // the last step has already settled. `currentStep` stays the compact
-    // in-turn digest. Filter to the run's current turn so late rows appended
-    // from an older turn are never read as the live step.
-    text = awaitsModelResponse(run.items, run.currentTurnId)
-      ? t`等待模型响应`
-      : latestStep(run.items, run.currentTurnId);
-  }
-  activityByRun.set(run, text);
+  const locale = getLocale();
+  const cached = activityByRun.get(run);
+  if (cached && cached.locale === locale) return cached.text;
+  const text = waitingState(run, run.items, run.currentTurnId).activity;
+  activityByRun.set(run, { locale, text });
   return text;
 }
 

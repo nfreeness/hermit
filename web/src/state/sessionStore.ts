@@ -20,7 +20,7 @@ export function sameActivityValue(a: SessionSummary['activity'] | undefined, b: 
   const next = b ?? undefined;
   if (a === next) return true;
   if (!a || !next || a.kind !== next.kind) return false;
-  if (a.kind === 'waiting' && next.kind === 'waiting') return a.reason === next.reason;
+  if (a.kind === 'waiting' && next.kind === 'waiting') return a.reason === next.reason && a.stage === next.stage;
   if (a.kind === 'thinking' && next.kind === 'thinking') return a.text === next.text;
   if (a.kind === 'reply' && next.kind === 'reply') return a.text === next.text;
   if (a.kind === 'tool' && next.kind === 'tool') {

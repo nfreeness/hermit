@@ -81,7 +81,7 @@ function closedActivityLabel(activity: ProcessActivity): string {
  */
 type LiveActivity = 'thinking' | ToolCategory;
 
-function liveActivityLabel(activity: LiveActivity): string {
+export function liveActivityLabel(activity: LiveActivity): string {
   switch (activity) {
     case 'thinking':
       return t`正在思考`;
@@ -253,6 +253,7 @@ export function summarizeProcess(
   withDetail: boolean,
   awaitingModel = false,
   external?: ExternalLiveState,
+  statusOverride?: string | null,
 ): ProcessSummary {
   const ranked = rankedActivities(entries);
   if (live) {
@@ -260,6 +261,11 @@ export function summarizeProcess(
     // when the permission-pending call is marked running.
     if (external === 'waiting') {
       return { activity: 'questions', icon: 'questions', title: t`等待你处理` };
+    }
+    // A staged Hermit run names its startup/waiting phase in the live group
+    // head; the turn header then keeps only the clock.
+    if (statusOverride) {
+      return { activity: 'thinking', icon: 'thinking', title: statusOverride };
     }
     // An external writer blocked on a question is the step the reader has to
     // act on, even when an earlier call in the run is still marked running.
