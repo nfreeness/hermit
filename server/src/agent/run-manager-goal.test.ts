@@ -6,7 +6,6 @@ import test from 'node:test';
 import type { GoalState } from '@hermit/protocol';
 import type { RunHandle, StartRun } from './harness.js';
 import { mergeGoalState } from './goal-control.js';
-import { sameGoalLifecycle } from './mode-policy.js';
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-run-goal-race-'));
 process.env.HOME = path.join(root, 'home');
@@ -16,6 +15,7 @@ process.env.HERMIT_CONFIG_FILE = path.join(root, 'config.json');
 for (const dir of [process.env.HERMIT_STATE_DIR, process.env.HERMIT_DATA_DIR]) fs.mkdirSync(dir, { recursive: true });
 
 const { RunManager } = await import('./run-manager.js');
+const { sameGoalLifecycle } = await import('./mode-policy.js');
 const { PromptStore } = await import('./system-prompts.js');
 
 test.after(() => fs.rmSync(root, { recursive: true, force: true }));
