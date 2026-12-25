@@ -29,6 +29,8 @@ export interface FakeClientState {
     pending: Map<string, unknown>;
     pendingBytes: number;
     flushTimer: null;
+    sentStates: Map<string, unknown>;
+    pendingStates: Map<string, unknown>;
   };
 }
 
@@ -243,6 +245,8 @@ export async function createHubTailHarness(options: { sessions: string[] }): Pro
               pending: new Map<string, unknown>(),
               pendingBytes: 0,
               flushTimer: null,
+              sentStates: new Map(),
+              pendingStates: new Map(),
             },
           }
         : {}),

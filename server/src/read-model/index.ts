@@ -2570,18 +2570,51 @@ export function readModelTailMeta(id: string, metaVersion: string): TailMetaData
   return hit.meta as TailMetaData;
 }
 
+const tailMetaLoads = new Map<string, Promise<TailMetaData | null>>();
+
 export async function loadModelTailMeta(id: string, metaVersion: string): Promise<TailMetaData | null> {
   const memory = readModelTailMeta(id, metaVersion);
   if (memory) return memory;
   if (storeMode !== 'sqlite' || !storeClient?.isAvailable()) return null;
-  try {
-    const stored = await storeClient.readTailMeta(id, metaVersion);
-    if (!stored) return null;
-    storeModelTailMeta(id, metaVersion, stored, false);
-    return stored;
-  } catch {
-    return null;
-  }
+  const key = `${id}\u0000${metaVersion}`;
+  const running = tailMetaLoads.get(key);
+  if (running) return running;
+  const load = (async () => {
+    try {
+      const stored = await storeClient!.readTailMeta(id, metaVersion);
+      if (!stored) return null;
+      storeModelTailMeta(id, metaVersion, stored, false);
+      return stored;
+    } catch {
+      return null;
+    }
+  })();
+  tailMetaLoads.set(key, load);
+  void load.finally(() => {
+    if (tailMetaLoads.get(key) === load) tailMetaLoads.delete(key);
+  });
+  return load;
+}
+
+export type FullTailMetaResult = { stale: true } | { stale: false; meta: TailMetaData | null };
+
+/**
+ * Resolve complete metadata for a content version without mixing versions:
+ * a memory hit returns immediately; otherwise load once (single-flight) and
+ * recheck the view's version and content order after the await.
+ */
+export async function resolveFullTailMeta(
+  id: string,
+  metaVersion: string,
+  expectedContentOrder?: ContentOrder,
+): Promise<FullTailMetaResult> {
+  const memory = readModelTailMeta(id, metaVersion);
+  if (memory) return { stale: false, meta: memory };
+  const meta = await loadModelTailMeta(id, metaVersion);
+  const current = readModelTail(id);
+  if (!current || current.metaVersion !== metaVersion) return { stale: true };
+  if (expectedContentOrder && !orderEquals(current.contentOrder, expectedContentOrder)) return { stale: true };
+  return { stale: false, meta };
 }
 
 /** Cache complete metadata (≤1 MiB) and mark it for durable storage. */

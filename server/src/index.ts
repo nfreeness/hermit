@@ -79,6 +79,7 @@ import {
   setUnread,
 } from './state/app-state.js';
 import { setTurnDurationListener } from './state/turn-durations.js';
+import { setTaskInventoryChangeListener } from './state/task-inventory.js';
 import {
   initUnreadTail,
   noteTailWatchersIdle,
@@ -299,6 +300,7 @@ const runManager = new RunManager(
       notifyReadModel(ids, { reparse: true });
     },
     onSessionActivity: (sessionId, activity) => hub?.notifySessionActivity(sessionId, activity),
+    onSessionStateChanged: (sessionId) => hub?.notifySessionStateChanged([sessionId]),
     onTurnEnd: (sessionId, info) => {
       // A Codex rollout can be written again long after this turn's
       // `task_complete`; remember the turn id so the external tracker does not
@@ -437,6 +439,7 @@ const runManager = new RunManager(
   promptStore,
 );
 hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractivePool());
+setTaskInventoryChangeListener((sessionId) => hub?.notifySessionStateChanged([sessionId]));
 initUnreadTail({
   hasTailWatchers: (sessionId) => hub.tailWatcherCount(sessionId) > 0,
   hasVisibleViewer,
@@ -1343,6 +1346,7 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   // whatever it left gets a short group grace.
   const terminalClose = terminal.close();
   const abort = runManager.abortAllAndWait(5000);
+  setTaskInventoryChangeListener(null);
   const readModelClose = shutdownReadModel();
   const costsClose = shutdownCosts();
   try {

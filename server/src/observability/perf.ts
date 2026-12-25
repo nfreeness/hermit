@@ -68,6 +68,12 @@ const EMPTY_HUB_TAIL_STATS: ReturnType<Hub['tailStats']> = {
   maxPendingRefs: 0,
   watchers: 0,
   watchedSessions: 0,
+  stateFramesSent: 0,
+  stateFrameBytes: 0,
+  statePendingRefs: 0,
+  statePendingSkipped: 0,
+  statePendingExpired: 0,
+  statePendingDropped: 0,
 };
 
 export interface ServerPerfSnapshot {

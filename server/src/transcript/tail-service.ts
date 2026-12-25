@@ -1,13 +1,15 @@
 /**
- * Assembles `session_tail` frames and tail-first HTTP responses from the
- * versioned read-model projection. Static content (items + bounded metadata)
- * is versioned by `metaVersion`/`contentOrder`; only the dynamic pending-tool
- * overlay and `stateOrder` are applied per response.
+ * Assembles `session_tail` frames, dynamic `session_tail_state` frames, and
+ * tail-first HTTP responses from the versioned read-model projection. Static
+ * content (items + bounded metadata) is versioned by `metaVersion`/`contentOrder`;
+ * only the dynamic pending-tool overlay and `stateOrder` are applied per response.
  */
 import type {
+  BackgroundTaskInfo,
   ContentOrder,
   Order,
   ServerMsg,
+  SessionSummary,
   SessionTailData,
   SessionTailSkipReason,
   StateOrder,
@@ -19,8 +21,10 @@ import {
   loadModelTail,
   readModelTail,
   readModelTailMeta,
+  resolveFullTailMeta,
   type ReadModelTailView,
 } from '../read-model/index.js';
+import type { TailMetaData } from '../read-model/store.js';
 import { getSnapshot } from '../read-model/model.js';
 import { applyRecordedTurnDurations } from './turn-duration-overlay.js';
 import { withSubagentChanges } from '../claude/turn-review.js';
@@ -28,12 +32,19 @@ import {
   mergeSummaryFromSnapshot,
   sessionTaskViewFromSnapshot,
   settleSnapshotTasks,
+  sortTaskListPure,
+  stripStateDerivedFields,
   type TranscriptDynamicSnapshot,
 } from './detail-merge.js';
 import { readTurnDurations } from '../state/turn-durations.js';
 import { getDetailClock, hasDetailClock } from './detail-clock.js';
 import { getDetailVersions } from './detail-version.js';
 import { overlayTailData, fitTailMetadata, TAIL_FRAME_MAX_BYTES, type MetadataFit } from './tail-projection.js';
+
+export interface TailCapture {
+  snapshot: TranscriptDynamicSnapshot;
+  stateOrder: StateOrder;
+}
 
 export interface TailFrameOptions {
   acceptMetadataPartial: boolean;
@@ -43,6 +54,8 @@ export interface TailFrameOptions {
   currentCheck?: boolean;
   /** Dynamic snapshot for settling task status in the response overlay. */
   snapshot?: TranscriptDynamicSnapshot | (() => TranscriptDynamicSnapshot);
+  /** Shared capture: snapshot and state order assigned in one synchronous block. */
+  capture?: () => TailCapture;
   resumedAt?: ReadonlyMap<string, string> | (() => ReadonlyMap<string, string> | undefined);
 }
 
@@ -57,6 +70,12 @@ export interface BuiltTailFrame {
   bytes: number;
   stateOrder: StateOrder;
   releaseOrder: Order;
+  /** Captured dynamic snapshot used to assemble this frame (not serialized). */
+  snapshot: TranscriptDynamicSnapshot | undefined;
+  /** Merged task view from the same capture, for tail-first HTTP responses. */
+  tasks?: BackgroundTaskInfo[];
+  tasksStale: boolean;
+  tasksComplete: boolean;
 }
 
 export type TailFetchResult =
@@ -72,9 +91,21 @@ export type TailFetchResult =
       releaseOrder: Order;
     };
 
-function stateOrder(): StateOrder {
-  return getDetailVersions().nextStateOrder();
+export interface BuiltStateFrame {
+  epoch: string;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  stateOrder: StateOrder;
+  summary: SessionSummary;
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  tasksComplete: boolean;
+  bytes: number;
 }
+
+export type StateFrameBuildResult =
+  | { kind: 'state'; frame: BuiltStateFrame }
+  | { kind: 'base-oversized'; bytes: number };
 
 export function currentDetailEpoch(): string | null {
   return hasDetailClock() ? getDetailClock().epoch : null;
@@ -101,9 +132,13 @@ function skip(
   };
 }
 
-function cachedMetadataFit(
-  cached: { turns?: unknown[]; branches?: unknown[]; tasks?: unknown[] } | null,
-): MetadataFit | null {
+function captureNow(options: TailFrameOptions): TailCapture {
+  if (options.capture) return options.capture();
+  const snapshot = typeof options.snapshot === 'function' ? options.snapshot() : options.snapshot;
+  return { snapshot: snapshot as TranscriptDynamicSnapshot, stateOrder: getDetailVersions().nextStateOrder() };
+}
+
+function cachedMetadataFit(cached: TailMetaData | null): MetadataFit | null {
   if (!cached) return null;
   const metadata = {
     ...(Array.isArray(cached.turns) && cached.turns.length > 0
@@ -126,7 +161,7 @@ function cachedMetadataFit(
   } as MetadataFit & { _complete?: boolean };
 }
 
-function enrichedTailFor(view: ReadModelTailView): ReadModelTailView['tail'] {
+export function enrichedTailFor(view: ReadModelTailView): ReadModelTailView['tail'] {
   let turns = view.tail.turns;
   const recorded = readTurnDurations(view.id);
   if (turns && recorded) {
@@ -160,11 +195,10 @@ function enrichedTailFor(view: ReadModelTailView): ReadModelTailView['tail'] {
 
 function settleMetadataFor(
   metadata: MetadataFit['metadata'],
-  options: TailFrameOptions,
-): { metadata: MetadataFit['metadata']; tasksStale: boolean } {
-  const snapshot = typeof options.snapshot === 'function' ? options.snapshot() : options.snapshot;
+  snapshot: TranscriptDynamicSnapshot | undefined,
+  resumedAt: ReadonlyMap<string, string> | undefined,
+): { metadata: MetadataFit['metadata']; tasksStale: boolean; tasks?: BackgroundTaskInfo[] } {
   if (!snapshot) return { metadata, tasksStale: false };
-  const resumedAt = typeof options.resumedAt === 'function' ? options.resumedAt() : options.resumedAt;
   const settled = settleSnapshotTasks(metadata.tasks, snapshot, resumedAt);
   const taskView = sessionTaskViewFromSnapshot(settled, snapshot);
   const tasks = taskView.tasks ?? settled;
@@ -172,62 +206,225 @@ function settleMetadataFor(
   return {
     metadata: metadataChanged ? { ...metadata, ...(tasks ? { tasks } : {}) } : metadata,
     tasksStale: taskView.tasksStale,
+    ...(tasks ? { tasks } : {}),
   };
 }
 
-function buildFromView(view: ReadModelTailView, options: TailFrameOptions): TailFetchResult {
-  const order = stateOrder();
-  const baseTail = enrichedTailFor(view);
-  const snapshot = typeof options.snapshot === 'function' ? options.snapshot() : options.snapshot;
-  const summary = snapshot
-    ? mergeSummaryFromSnapshot(baseTail.summary, snapshot, snapshot.backgroundOwned === true)
-    : baseTail.summary;
-  const cachedMeta = readModelTailMeta(view.id, view.metaVersion);
-  let metadataFit: MetadataFit | null = null;
-  if (cachedMeta) {
-    metadataFit = cachedMetadataFit(cachedMeta);
+export function projectionTasksSource(view: ReadModelTailView): {
+  sourceTasks: BackgroundTaskInfo[] | undefined;
+  sourceComplete: boolean;
+} {
+  if (view.tail.metadataComplete === true && !((view.tail.metadataOmitted?.tasks ?? 0) > 0)) {
+    return { sourceTasks: view.tail.tasks ?? [], sourceComplete: true };
   }
-  if (!metadataFit) {
-    metadataFit = fitTailMetadata(
-      baseTail,
-      options.acceptMetadataPartial,
-      view.tail.metadataPartial ? view.tail.metadataOmitted : undefined,
+  return { sourceTasks: view.tail.tasks, sourceComplete: false };
+}
+
+/**
+ * Build the dynamic state frame from a captured snapshot, full metadata (when
+ * available) or the complete projection, applying the deterministic task trim.
+ */
+export function buildStateFrameFrom(
+  view: ReadModelTailView,
+  captured: TailCapture,
+  fullMeta: TailMetaData | null,
+  resumedAt?: ReadonlyMap<string, string>,
+): StateFrameBuildResult {
+  const snapshot = captured.snapshot;
+  const baseSummary = stripStateDerivedFields(view.tail.summary);
+  const summary = mergeSummaryFromSnapshot(baseSummary, snapshot, snapshot.backgroundOwned === true);
+
+  let sourceTasks: BackgroundTaskInfo[] | undefined;
+  let sourceComplete: boolean;
+  if (fullMeta) {
+    sourceTasks = Array.isArray(fullMeta.tasks) ? (fullMeta.tasks as BackgroundTaskInfo[]) : [];
+    sourceComplete = true;
+  } else {
+    const source = projectionTasksSource(view);
+    sourceTasks = source.sourceTasks;
+    sourceComplete = source.sourceComplete;
+  }
+  const settled = settleSnapshotTasks(sourceTasks, snapshot, resumedAt);
+  const taskView = sessionTaskViewFromSnapshot(settled, snapshot);
+  const merged = sourceComplete ? (taskView.tasks ?? []) : taskView.tasks;
+  const tasksStale = taskView.tasksStale;
+
+  const baseFields = {
+    type: 'session_tail_state' as const,
+    sessionId: view.id,
+    epoch: view.contentOrder.epoch,
+    metaVersion: view.metaVersion,
+    contentOrder: view.contentOrder,
+    stateOrder: captured.stateOrder,
+    summary,
+  };
+  const baseBytes = Buffer.byteLength(JSON.stringify({ ...baseFields, tasksComplete: sourceComplete }));
+  if (baseBytes > TAIL_FRAME_MAX_BYTES) return { kind: 'base-oversized', bytes: baseBytes };
+
+  const measure = (tasks: BackgroundTaskInfo[] | undefined, complete: boolean): number =>
+    Buffer.byteLength(
+      JSON.stringify({
+        ...baseFields,
+        ...(tasks !== undefined ? { tasks } : {}),
+        ...(tasksStale ? { tasksStale: true } : {}),
+        tasksComplete: complete,
+      }),
     );
+
+  const initialTasks = sourceComplete ? (merged ?? []) : merged;
+  if (measure(initialTasks, sourceComplete) <= TAIL_FRAME_MAX_BYTES) {
+    return {
+      kind: 'state',
+      frame: {
+        epoch: baseFields.epoch,
+        metaVersion: baseFields.metaVersion,
+        contentOrder: baseFields.contentOrder,
+        stateOrder: baseFields.stateOrder,
+        summary,
+        ...(initialTasks !== undefined ? { tasks: initialTasks } : {}),
+        ...(tasksStale ? { tasksStale: true } : {}),
+        tasksComplete: sourceComplete,
+        bytes: measure(initialTasks, sourceComplete),
+      },
+    };
   }
+
+  // Deterministic trim: running first in original order, settled newest first;
+  // keep the longest prefix that fits and mark the list incomplete.
+  const sorted = sortTaskListPure(initialTasks ?? []);
+  const kept: BackgroundTaskInfo[] = [];
+  for (const task of sorted) {
+    const next = [...kept, task];
+    if (measure(next, false) > TAIL_FRAME_MAX_BYTES) break;
+    kept.push(task);
+  }
+  const bytes = measure(kept, false);
+  if (bytes > TAIL_FRAME_MAX_BYTES) return { kind: 'base-oversized', bytes };
+  return {
+    kind: 'state',
+    frame: {
+      epoch: baseFields.epoch,
+      metaVersion: baseFields.metaVersion,
+      contentOrder: baseFields.contentOrder,
+      stateOrder: baseFields.stateOrder,
+      summary,
+      tasks: kept,
+      ...(tasksStale ? { tasksStale: true } : {}),
+      tasksComplete: false,
+      bytes,
+    },
+  };
+}
+
+export function stateFrameMessage(
+  sessionId: string,
+  frame: BuiltStateFrame,
+): Extract<ServerMsg, { type: 'session_tail_state' }> {
+  return {
+    type: 'session_tail_state',
+    sessionId,
+    epoch: frame.epoch,
+    metaVersion: frame.metaVersion,
+    contentOrder: frame.contentOrder,
+    stateOrder: frame.stateOrder,
+    summary: frame.summary,
+    ...(frame.tasks !== undefined ? { tasks: frame.tasks } : {}),
+    ...(frame.tasksStale ? { tasksStale: true } : {}),
+    tasksComplete: frame.tasksComplete,
+  };
+}
+
+interface BuildContext {
+  view: ReadModelTailView;
+  baseTail: ReadModelTailView['tail'];
+  captured: TailCapture;
+  fullMeta: TailMetaData | null;
+}
+
+function solveMetadataFit(context: BuildContext, acceptMetadataPartial: boolean): MetadataFit | null {
+  const { view, baseTail, fullMeta } = context;
+  if (fullMeta) return cachedMetadataFit(fullMeta);
+  const fit = fitTailMetadata(
+    baseTail,
+    acceptMetadataPartial,
+    view.tail.metadataPartial ? view.tail.metadataOmitted : undefined,
+  );
+  return fit;
+}
+
+type BuildOutcome = { kind: 'result'; result: TailFetchResult } | { kind: 'stale' };
+
+async function buildFromView(view: ReadModelTailView, options: TailFrameOptions, attempt = 0): Promise<BuildOutcome> {
+  const captured = captureNow(options);
+  const baseTail = enrichedTailFor(view);
+  let fullMeta: TailMetaData | null = null;
+  const memory = readModelTailMeta(view.id, view.metaVersion);
+  if (memory) {
+    fullMeta = memory;
+  } else if (!(view.tail.metadataComplete === true && !((view.tail.metadataOmitted?.tasks ?? 0) > 0))) {
+    const resolved = await resolveFullTailMeta(view.id, view.metaVersion, view.contentOrder);
+    if (resolved.stale) {
+      if (attempt < 1) {
+        const next = readModelTail(view.id) ?? (await loadModelTail(view.id)) ?? readModelTail(view.id);
+        if (next) return await buildFromView(next, options, attempt + 1);
+      }
+      // Never mix versions: fall back to the projection source of this view.
+      fullMeta = null;
+    } else {
+      fullMeta = resolved.meta;
+    }
+  }
+  const snapshot = captured.snapshot;
+  const order = captured.stateOrder;
+  const summary = snapshot
+    ? mergeSummaryFromSnapshot(stripStateDerivedFields(baseTail.summary), snapshot, snapshot.backgroundOwned === true)
+    : baseTail.summary;
+  const metadataFit = solveMetadataFit({ view, baseTail, captured, fullMeta }, options.acceptMetadataPartial);
   if (!metadataFit) {
-    return skip('budget', order, {
-      detail: 'metadata-partial-required',
-      metaVersion: view.metaVersion,
-      contentOrder: view.contentOrder,
-    });
+    return {
+      kind: 'result',
+      result: skip('budget', order, {
+        detail: 'metadata-partial-required',
+        metaVersion: view.metaVersion,
+        contentOrder: view.contentOrder,
+      }),
+    };
   }
-  const settled = settleMetadataFor(metadataFit.metadata, options);
+  const resumedAt = typeof options.resumedAt === 'function' ? options.resumedAt() : options.resumedAt;
+  const settled = settleMetadataFor(metadataFit.metadata, snapshot, resumedAt);
+  let finalFit = metadataFit;
   if (settled.metadata !== metadataFit.metadata) {
-    metadataFit = {
+    finalFit = {
       ...metadataFit,
       metadata: settled.metadata,
       bytes: Buffer.byteLength(JSON.stringify(settled.metadata)),
     };
   }
   const external = summary.running === true && summary.runningSource !== 'hermit';
-  const tail = overlayTailData(baseTail, metadataFit, external, {
+  const tail = overlayTailData(baseTail, finalFit, external, {
     summary,
     tasksStale: settled.tasksStale,
   });
-  const metadataComplete = metadataFit.metadataComplete;
+  const metadataComplete = finalFit.metadataComplete;
+  const sourceComplete =
+    fullMeta !== null || (view.tail.metadataComplete === true && !((view.tail.metadataOmitted?.tasks ?? 0) > 0));
   const frame: BuiltTailFrame = {
     metaVersion: view.metaVersion,
     contentOrder: view.contentOrder,
     metadataComplete,
-    ...(metadataFit.metadataPartial ? { metadataPartial: true } : {}),
-    ...(metadataFit.metadataOmitted ? { metadataOmitted: metadataFit.metadataOmitted } : {}),
+    ...(finalFit.metadataPartial ? { metadataPartial: true } : {}),
+    ...(finalFit.metadataOmitted ? { metadataOmitted: finalFit.metadataOmitted } : {}),
     updatedItemsComplete: baseTail.updatedItemsComplete,
     tail,
     bytes: 0,
     stateOrder: order,
     releaseOrder: view.contentOrder,
+    snapshot,
+    ...(settled.tasks !== undefined ? { tasks: settled.tasks } : {}),
+    tasksStale: settled.tasksStale,
+    tasksComplete:
+      sourceComplete && metadataComplete && !finalFit.metadataPartial && !((finalFit.metadataOmitted?.tasks ?? 0) > 0),
   };
-  // Measure the final frame shape including version/order fields.
   frame.bytes = Buffer.byteLength(
     JSON.stringify({
       type: 'session_tail',
@@ -244,13 +441,16 @@ function buildFromView(view: ReadModelTailView, options: TailFrameOptions): Tail
     }),
   );
   if (frame.bytes > TAIL_FRAME_MAX_BYTES) {
-    return skip('oversized', order, {
-      detail: 'frame-bytes',
-      metaVersion: view.metaVersion,
-      contentOrder: view.contentOrder,
-    });
+    return {
+      kind: 'result',
+      result: skip('oversized', order, {
+        detail: 'frame-bytes',
+        metaVersion: view.metaVersion,
+        contentOrder: view.contentOrder,
+      }),
+    };
   }
-  return { kind: 'tail', frame };
+  return { kind: 'result', result: { kind: 'tail', frame } };
 }
 
 /**
@@ -259,36 +459,49 @@ function buildFromView(view: ReadModelTailView, options: TailFrameOptions): Tail
  * the caller thread.
  */
 export async function fetchSessionTail(sessionId: string, options: TailFrameOptions): Promise<TailFetchResult> {
-  let view = readModelTail(sessionId);
-  if (!view) {
-    view = await loadModelTail(sessionId);
+  for (let round = 0; round < 2; round += 1) {
+    let view = readModelTail(sessionId);
+    if (!view) {
+      view = await loadModelTail(sessionId);
+    }
+    if (!view && isTailListable(sessionId)) {
+      // A listable historical session with no persisted projection is filled by
+      // the bounded newest-tail read before falling back to a skip; watch and
+      // HTTP share this single-flight path.
+      await ensureModelTail(sessionId);
+      view = readModelTail(sessionId);
+    }
+    if (!view) {
+      const order = getDetailVersions().nextStateOrder();
+      return skip(isHiddenSession(sessionId) ? 'hidden' : 'budget', order);
+    }
+    if (
+      options.known?.metaVersion === view.metaVersion &&
+      options.known.contentOrder &&
+      orderEquals(options.known.contentOrder, view.contentOrder)
+    ) {
+      // Ack-only state order: a current ack advances no client-visible
+      // dynamic watermark and does not capture a snapshot.
+      const order = getDetailVersions().nextStateOrder();
+      return {
+        kind: 'current',
+        metaVersion: view.metaVersion,
+        contentOrder: view.contentOrder,
+        stateOrder: order,
+        releaseOrder: view.contentOrder,
+      };
+    }
+    const outcome = await buildFromView(view, options);
+    if (outcome.kind === 'result') return outcome.result;
+    const latest = readModelTail(sessionId);
+    if (latest && latest.metaVersion === view.metaVersion && orderEquals(latest.contentOrder, view.contentOrder)) {
+      // Version did not move despite a stale recheck; build with projection.
+      const fallback = await buildFromView(latest, options, 1);
+      if (fallback.kind === 'result') return fallback.result;
+    }
   }
-  if (!view && isTailListable(sessionId)) {
-    // A listable historical session with no persisted projection is filled by
-    // the bounded newest-tail read before falling back to a skip; watch and
-    // HTTP share this single-flight path.
-    await ensureModelTail(sessionId);
-    view = readModelTail(sessionId);
-  }
-  if (!view) {
-    const order = stateOrder();
-    return skip(isHiddenSession(sessionId) ? 'hidden' : 'budget', order);
-  }
-  if (
-    options.known?.metaVersion === view.metaVersion &&
-    options.known.contentOrder &&
-    orderEquals(options.known.contentOrder, view.contentOrder)
-  ) {
-    const order = stateOrder();
-    return {
-      kind: 'current',
-      metaVersion: view.metaVersion,
-      contentOrder: view.contentOrder,
-      stateOrder: order,
-      releaseOrder: view.contentOrder,
-    };
-  }
-  return buildFromView(view, options);
+  const order = getDetailVersions().nextStateOrder();
+  return skip('budget', order, { detail: 'version-changed' });
 }
 
 export function tailFrameMessage(

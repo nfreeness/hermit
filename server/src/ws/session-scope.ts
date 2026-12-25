@@ -75,6 +75,7 @@ const FRAME_SCOPE: Record<ServerMsg['type'], FrameScopeKind> = {
   session_deleted: 'global',
   session_tail_ack: 'global',
   session_tail: 'global',
+  session_tail_state: 'global',
   session_tail_skip: 'global',
   ping: 'global',
   pong: 'global',

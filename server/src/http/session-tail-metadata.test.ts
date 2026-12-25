@@ -240,10 +240,17 @@ test('cold metadata=complete coalesces concurrent callers, returns full metadata
     metadataPartial?: boolean;
     metadataOmitted?: { turns?: number };
     turns?: TurnInfo[];
+    summary?: { id?: string };
+    stateOrder?: { epoch?: string; ms?: number; seq?: number };
+    tasks?: unknown[];
+    tasksComplete?: boolean;
   };
   assert.equal(tail.metadataComplete, false);
   assert.equal(tail.metadataPartial, true);
   assert.ok((tail.metadataOmitted?.turns ?? 0) > 0, 'long history metadata is trimmed to a partial suffix');
+  assert.equal(tail.summary?.id, MAIN, 'tail=1 returns the same response-captured summary');
+  assert.equal(typeof tail.stateOrder?.ms, 'number', 'tail=1 binds stateOrder to the response capture');
+  assert.equal(typeof tail.tasksComplete, 'boolean');
   const metaVersion = tail.metaVersion;
   assert.ok(metaVersion);
 
@@ -266,12 +273,20 @@ test('cold metadata=complete coalesces concurrent callers, returns full metadata
       metadataPartial?: boolean;
       metadataUncached?: boolean;
       turns?: TurnInfo[];
+      summary?: { id?: string };
+      stateOrder?: { epoch?: string; ms?: number; seq?: number };
+      tasks?: unknown[];
+      tasksComplete?: boolean;
     };
     assert.equal(body.metaVersion, metaVersion);
     assert.equal(body.metadataComplete, true);
     assert.equal(body.metadataPartial, undefined);
     assert.equal(body.metadataUncached, undefined);
     assert.equal(body.turns?.length, 500);
+    assert.equal(body.summary?.id, MAIN, 'metadata=complete carries the response-captured summary');
+    assert.equal(typeof body.stateOrder?.ms, 'number');
+    assert.deepEqual(body.tasks, [], 'complete metadata returns an authoritative task list');
+    assert.equal(body.tasksComplete, true);
   }
   assert.equal(detailInputs.length, 1);
 
@@ -290,17 +305,32 @@ test('cold metadata=complete coalesces concurrent callers, returns full metadata
     metadataComplete: boolean;
     metadataPartial?: boolean;
     turns?: TurnInfo[];
+    tasksComplete?: boolean;
+    tasks?: unknown[];
   };
   assert.equal(upgraded.metaVersion, metaVersion);
   assert.equal(upgraded.metadataComplete, true);
   assert.equal(upgraded.metadataPartial, undefined);
   assert.equal(upgraded.turns?.length, 500);
+  assert.equal(upgraded.tasksComplete, true);
+  assert.deepEqual(upgraded.tasks, []);
 
   const cachedRes = await fetch(url, { signal: AbortSignal.timeout(5000) });
   assert.equal(cachedRes.status, 200);
-  const cached = (await cachedRes.json()) as { metadataComplete: boolean; turns?: TurnInfo[] };
+  const cached = (await cachedRes.json()) as {
+    metadataComplete: boolean;
+    turns?: TurnInfo[];
+    summary?: { id?: string };
+    stateOrder?: { epoch?: string; ms?: number; seq?: number };
+    tasksComplete?: boolean;
+    tasks?: unknown[];
+  };
   assert.equal(cached.metadataComplete, true);
   assert.equal(cached.turns?.length, 500);
+  assert.equal(cached.summary?.id, MAIN);
+  assert.equal(typeof cached.stateOrder?.ms, 'number');
+  assert.equal(cached.tasksComplete, true);
+  assert.deepEqual(cached.tasks, []);
   assert.equal(detailInputs.length, 1, 'a cached version must not start another backfill');
 
   hold = false;
@@ -442,10 +472,18 @@ test('metadata above the 1 MiB single-version cache limit is returned but not pe
     metadataComplete: boolean;
     metadataUncached?: boolean;
     turns?: TurnInfo[];
+    tasksComplete?: boolean;
+    tasks?: unknown[];
+    summary?: { id?: string };
+    stateOrder?: { epoch?: string; ms?: number; seq?: number };
   };
   assert.equal(body.metadataComplete, true);
   assert.equal(body.metadataUncached, true);
   assert.equal(body.turns?.length, 80);
+  assert.equal(body.tasksComplete, true, 'uncached complete metadata is still authoritative');
+  assert.deepEqual(body.tasks, []);
+  assert.equal(body.summary?.id, OVERSIZED);
+  assert.equal(typeof body.stateOrder?.ms, 'number');
   await readModel.__flushReadModelPersistForTests();
   assert.equal(readModel.readModelStoreDiagnostics().stats?.tailMetaStoredRows ?? 0, rowsBefore);
 });

@@ -18,8 +18,10 @@ const {
   mergeTaskLists,
   readTaskInventory,
   recordTaskInventory,
+  setTaskInventoryChangeListener,
   settleTaskInventory,
   sortTaskList,
+  taskDisplayKey,
 } = await import('./task-inventory.js');
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
@@ -123,4 +125,55 @@ test('merge keeps tasks only one side knows and sorts running first', () => {
     sortTaskList([task('old', { status: 'completed', endedAt: T0 }), task('live')]).map((item) => item.taskId),
     ['live', 'old'],
   );
+});
+
+test('the inventory listener fires on display changes and successful writes only', async () => {
+  const events: string[] = [];
+  const id = 'session-notify';
+  setTaskInventoryChangeListener((sessionId) => events.push(sessionId));
+  try {
+    assert.equal(
+      taskDisplayKey([task('1', { progress: '10%', tokens: 1, toolUses: 1, durationMs: 10 })]),
+      taskDisplayKey([task('1', { progress: '90%', tokens: 9, toolUses: 4, durationMs: 90 })]),
+      'progress/usage counters must not shape the display key',
+    );
+    recordTaskInventory(id, [task('1', { progress: '10%', tokens: 1, durationMs: 10 })]);
+    assert.deepEqual(events, [id]);
+    events.length = 0;
+
+    // Progress-only update: key unchanged, no callback.
+    recordTaskInventory(id, [task('1', { progress: '50%', tokens: 3, durationMs: 50 })]);
+    assert.deepEqual(events, []);
+
+    // Structural change notifies immediately.
+    recordTaskInventory(id, [task('1', { status: 'completed', endedAt: T0 })]);
+    flushTaskInventory();
+    assert.deepEqual(events, [id]);
+    events.length = 0;
+
+    // Throttled write completion notifies when its display key changes.
+    recordTaskInventory(id, [task('1', { status: 'completed', endedAt: T0 }), task('2', { status: 'running' })]);
+    await new Promise((resolve) => setTimeout(resolve, 650));
+    assert.deepEqual(events, [id]);
+    events.length = 0;
+
+    // Settle always notifies (running record was rewritten to stopped).
+    settleTaskInventory(id);
+    assert.deepEqual(events, [id]);
+    events.length = 0;
+
+    // Clearing notifies; a failed write does not.
+    clearTaskInventory(id);
+    assert.deepEqual(events, [id]);
+    events.length = 0;
+
+    const file = path.join(stateDir, 'task-inventory', `${id}.json`);
+    fs.mkdirSync(file, { recursive: true });
+    recordTaskInventory(id, [task('3')]);
+    assert.deepEqual(events, []);
+    fs.rmSync(file, { recursive: true, force: true });
+  } finally {
+    setTaskInventoryChangeListener(null);
+    clearTaskInventory(id);
+  }
 });

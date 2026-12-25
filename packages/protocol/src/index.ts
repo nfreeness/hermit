@@ -922,6 +922,8 @@ export interface SessionDetail {
    * have ended with the process that owned them.
    */
   tasksStale?: boolean;
+  /** True when `tasks` is the full authoritative list (an empty list clears). */
+  tasksComplete?: boolean;
   /**
    * `items` starts mid-transcript: older rows exist before it. A paginated
    * read sets this; a full detail leaves it undefined, which reads as false.
@@ -1012,6 +1014,8 @@ export interface SessionDetailDelta {
   tasks?: BackgroundTaskInfo[];
   /** Whether those tasks are a stale memory; see `SessionDetail.tasksStale`. */
   tasksStale?: boolean;
+  /** True when `tasks` is the full authoritative list (an empty list clears). */
+  tasksComplete?: boolean;
   /** Branches of the selected view; the badge follows this without a reload. */
   branches?: Branch[];
   reset?: boolean;
@@ -1044,6 +1048,24 @@ export interface SessionTailData {
    * `updatedItemsComplete` is false; absence does not mean no change.
    */
   updatedItems?: Item[];
+}
+
+/**
+ * Dynamic tail state for an already-negotiated session watch. It carries the
+ * authoritative merged summary/tasks without transcript items or ack/skip
+ * control semantics; older clients never receive it.
+ */
+export interface SessionTailStateMessage {
+  type: 'session_tail_state';
+  sessionId: string;
+  epoch: string;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  stateOrder: StateOrder;
+  summary: SessionSummary;
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  tasksComplete: boolean;
 }
 
 export type SessionTailSkipReason =
@@ -2583,6 +2605,7 @@ export type ServerMsg =
       updatedItemsComplete: boolean;
       tail: SessionTailData;
     }
+  | SessionTailStateMessage
   | {
       type: 'session_tail_skip';
       sessionId: string;

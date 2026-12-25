@@ -188,19 +188,18 @@ export class WsOutboundQueue {
     this.budget = options.budget ?? new FragmentBufferBudget();
   }
 
-  enqueue(message: ServerMsg, payload: string, onSent?: () => void): void {
-    if (this.closed || !this.sink.isOpen()) return;
+  enqueue(message: ServerMsg, payload: string, onSent?: () => void): boolean {
+    if (this.closed || !this.sink.isOpen()) return false;
     const bytes = Buffer.byteLength(payload);
     if (isFragmentableFrame(this.limits, bytes, this.canFragment())) {
       const admission = this.budget.admit(bytes);
       if (!admission) {
         this.hardClose('bytes');
-        return;
+        return false;
       }
-      this.enqueueLarge(payload, bytes, onSent, admission);
-      return;
+      return this.enqueueLarge(payload, bytes, onSent, admission);
     }
-    this.enqueueNormal(message, payload, bytes, onSent);
+    return this.enqueueNormal(message, payload, bytes, onSent);
   }
 
   /**
@@ -216,15 +215,15 @@ export class WsOutboundQueue {
     this.enqueueLarge(payload, Buffer.byteLength(payload), onSent, admission);
   }
 
-  private enqueueNormal(message: ServerMsg, payload: string, bytes: number, onSent?: () => void): void {
+  private enqueueNormal(message: ServerMsg, payload: string, bytes: number, onSent?: () => void): boolean {
     const key = coalesceKeyOf(message);
     if (this.backlogBytes + bytes > this.limits.hardLimitBytes) {
       this.hardClose('bytes');
-      return;
+      return false;
     }
     if (this.backlogFrames + 1 > this.limits.maxFrames) {
       this.hardClose('frames');
-      return;
+      return false;
     }
     if (key && this.backlogBytes >= this.limits.highWaterBytes) {
       const tail = this.queue[this.queue.length - 1];
@@ -239,7 +238,7 @@ export class WsOutboundQueue {
           this.coalescedFrames += 1;
           this.noteHighWater();
           this.pump();
-          return;
+          return !this.closed;
         }
         // Merging would exceed the hard limit: leave the delta as its own
         // entry so normal/large rules decide instead of closing on merge.
@@ -260,6 +259,7 @@ export class WsOutboundQueue {
     this.backlogFrames += 1;
     this.noteHighWater();
     this.pump();
+    return !this.closed;
   }
 
   private enqueueLarge(
@@ -267,14 +267,14 @@ export class WsOutboundQueue {
     bytes: number,
     onSent: (() => void) | undefined,
     admission: FragmentAdmission,
-  ): void {
+  ): boolean {
     const chunkBudgetBytes = chunkBudgetFor(this.limits);
     const maxChars = chunkBudgetBytes === null ? 0 : frameChunkMaxChars(chunkBudgetBytes);
     const count = maxChars > 0 ? Math.max(1, Math.ceil(payload.length / maxChars)) : 0;
     if (chunkBudgetBytes === null || maxChars < 1 || !Number.isSafeInteger(count) || count < 1) {
       admission.release();
       this.hardClose('bytes');
-      return;
+      return false;
     }
     this.fragmentCounter += 1;
     const entry: QueueEntry = {
@@ -295,6 +295,7 @@ export class WsOutboundQueue {
     this.frames += 1;
     this.noteHighWater();
     this.pump();
+    return !this.closed;
   }
 
   private noteHighWater(): void {

@@ -184,7 +184,7 @@ import {
   ensureModelTail,
   indexHeader,
   loadModelTail,
-  loadModelTailMeta,
+  resolveFullTailMeta,
   isTailListable,
   readModelTail,
   readModelStatus,
@@ -238,9 +238,10 @@ import {
   mergeSummaryFromSnapshot,
   sessionTaskViewFromSnapshot,
   settleSnapshotTasks,
-  snapshotOwnerStartedAt,
+  stripStateDerivedFields,
   type TranscriptDynamicSnapshot,
 } from '../transcript/detail-merge.js';
+import { captureDynamicSnapshot, captureDynamicSnapshotWithOrder } from '../transcript/dynamic-snapshot.js';
 import { detailEtagFor } from '../transcript/detail-etag.js';
 import {
   InteractiveCanceledError,
@@ -413,72 +414,6 @@ function sessionTaskView(
     recordedBackend: null,
   };
   return sessionTaskViewFromSnapshot(transcriptTasks, snapshot);
-}
-
-/**
- * Capture every dynamic fact a detail response overlays on the transcript.
- * Called on the main thread at request start and handed to the interactive
- * worker as a serializable snapshot, so the worker computes the final merge
- * with the same pure functions the list routes use.
- */
-function captureDynamicSnapshot(
-  id: string,
-  runManager: RunManager,
-  prompts: PromptStore,
-  listed: boolean,
-  options: {
-    state?: ReturnType<typeof getSessionState>;
-    working?: boolean;
-    held?: boolean;
-    liveActivity?: SessionActivity | null;
-    backendHint?: AgentBackend | null;
-  } = {},
-  controls?: SessionControlService,
-): TranscriptDynamicSnapshot {
-  const state = options.state ?? getSessionState(id);
-  const ext = externalSessions().get(id) ?? null;
-  const external = ext
-    ? {
-        alive: ext.alive,
-        busy: ext.busy,
-        held: ext.held,
-        source: ext.source,
-        pid: ext.pid,
-        statusUpdatedAt: ext.statusUpdatedAt,
-        waitingFor: ext.waitingFor,
-        startedAt: ext.startedAt,
-      }
-    : null;
-  const working = options.working ?? runManager.isWorking(id);
-  const held = options.held ?? runManager.isRunning(id);
-  const runStartedAt = runManager.runStartedAt(id);
-  const sessionActivity = runManager.sessionActivity(id);
-  const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
-  // The recorded session backend wins; transcripts without a state record
-  // fall back to the backend their summary carries.
-  const binding = prompts.bindingForSummary(id, state.backend ?? options.backendHint ?? undefined) ?? null;
-  const control = controls?.current(id) ?? null;
-  return {
-    state,
-    external,
-    run: {
-      isWorking: working,
-      isRunning: held,
-      runStartedAt,
-      sessionActivity,
-      taskSnapshot: runManager.taskSnapshot(id),
-    },
-    promptBinding: binding,
-    liveActivity: options.liveActivity ?? sessionActivity,
-    taskInventory: readTaskInventory(id) ?? null,
-    projectionListed: listed,
-    originSummary: origin,
-    live: held || external?.alive === true,
-    ownerStartedAt: snapshotOwnerStartedAt(runStartedAt, external),
-    recordedBackend: state.backend ?? null,
-    control,
-    backgroundOwned: control?.holder === 'background',
-  };
 }
 
 function mergeSummary(
@@ -2335,31 +2270,6 @@ export function apiRouter(deps: ApiDeps): Router {
     return { base, listed: listed !== null };
   };
 
-  /**
-   * Keys that only app-state/dynamic overlays can produce. A raw transcript
-   * summary never carries them, and `mergeSummaryFromSnapshot` only spreads
-   * them conditionally, so leaving an old value on the base would survive a
-   * clear (unpin, read, archive restore, model/effort reset).
-   */
-  const STATE_DERIVED_SUMMARY_KEYS = [
-    'pinnedAt',
-    'archivedAt',
-    'unreadAt',
-    'unreadContentOrder',
-    'unreadEpoch',
-    'waitingEpisode',
-    'waitingAcked',
-    'effort',
-    'preferredEffort',
-    'backgroundOwned',
-  ] as const;
-
-  const stripStateDerivedFields = (base: SessionSummary): SessionSummary => {
-    const out: Record<string, unknown> = { ...base };
-    for (const key of STATE_DERIVED_SUMMARY_KEYS) delete out[key];
-    return out as unknown as SessionSummary;
-  };
-
   const mergeSessionDynamic = (base: SessionSummary, id: string, listed: boolean): SessionSummary => {
     const snapshot = captureDynamicSnapshot(
       id,
@@ -2957,29 +2867,54 @@ export function apiRouter(deps: ApiDeps): Router {
         });
         return;
       }
-      const cached = await loadModelTailMeta(id, view.metaVersion);
+      const cachedResult = await resolveFullTailMeta(id, view.metaVersion, view.contentOrder);
+      if (cachedResult.stale) {
+        const latest = readModelTail(id);
+        res.status(409).json({
+          error: 'stale',
+          code: 'stale',
+          ...(latest ? { metaVersion: latest.metaVersion, contentOrder: latest.contentOrder } : {}),
+          ...(epoch ? { epoch } : {}),
+        });
+        return;
+      }
+      const cached = cachedResult.meta;
       if (cached) {
-        const taskSnapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+        const captured = captureDynamicSnapshotWithOrder(
+          id,
+          deps.runManager,
+          prompts,
+          listed,
+          { state },
+          deps.controls,
+        );
+        const taskSnapshot = captured.snapshot;
         const cachedTasks = Array.isArray(cached.tasks) ? (cached.tasks as BackgroundTaskInfo[]) : undefined;
         const needsResumes =
           cachedTasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
         const settledTasks = settleSnapshotTasks(
-          cachedTasks,
+          cachedTasks ?? [],
           taskSnapshot,
           needsResumes ? sessionResumeTimes(id) : undefined,
         );
         const taskView = sessionTaskViewFromSnapshot(settledTasks, taskSnapshot);
-        const stateOrder = getDetailVersions().nextStateOrder();
+        const summary = mergeSummaryFromSnapshot(
+          stripStateDerivedFields(view.tail.summary),
+          taskSnapshot,
+          taskSnapshot.backgroundOwned === true,
+        );
         res.json({
           sessionId: id,
           metaVersion: view.metaVersion,
           contentOrder: view.contentOrder,
-          stateOrder,
+          stateOrder: captured.stateOrder,
           metadataComplete: true,
           ...(epoch ? { epoch } : {}),
+          summary,
           ...(Array.isArray(cached.turns) ? { turns: cached.turns } : {}),
           ...(Array.isArray(cached.branches) ? { branches: cached.branches } : {}),
-          ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
+          tasks: taskView.tasks ?? [],
+          tasksComplete: true,
           ...(taskView.tasksStale ? { tasksStale: true } : {}),
         });
         return;
@@ -3035,7 +2970,15 @@ export function apiRouter(deps: ApiDeps): Router {
           ...(detail.tasks ? { tasks: detail.tasks } : {}),
         };
         const cachedOk = storeModelTailMeta(id, view.metaVersion, meta);
-        const responseSnapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+        const captured = captureDynamicSnapshotWithOrder(
+          id,
+          deps.runManager,
+          prompts,
+          listed,
+          { state },
+          deps.controls,
+        );
+        const responseSnapshot = captured.snapshot;
         const detailTasks = detail.tasks as BackgroundTaskInfo[] | undefined;
         const needsResumes =
           detailTasks?.some((task) => task.status === 'running' && task.taskType === 'local_agent') === true;
@@ -3045,17 +2988,23 @@ export function apiRouter(deps: ApiDeps): Router {
           needsResumes ? sessionResumeTimes(id) : undefined,
         );
         const taskView = sessionTaskViewFromSnapshot(settledTasks, responseSnapshot);
-        const stateOrder = getDetailVersions().nextStateOrder();
+        const summary = mergeSummaryFromSnapshot(
+          stripStateDerivedFields(view.tail.summary),
+          responseSnapshot,
+          responseSnapshot.backgroundOwned === true,
+        );
         res.json({
           sessionId: id,
           metaVersion: view.metaVersion,
           contentOrder: view.contentOrder,
-          stateOrder,
+          stateOrder: captured.stateOrder,
           metadataComplete: true,
           ...(epoch ? { epoch } : {}),
+          summary,
           ...(detail.turns ? { turns: detail.turns } : {}),
           ...(detail.branches ? { branches: detail.branches } : {}),
-          ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
+          tasks: taskView.tasks ?? [],
+          tasksComplete: true,
           ...(taskView.tasksStale || detail.tasksStale ? { tasksStale: true } : {}),
           ...(cachedOk ? {} : { metadataUncached: true }),
         });
@@ -3101,18 +3050,20 @@ export function apiRouter(deps: ApiDeps): Router {
       const file = deps.transcript.transcriptFile?.(id) ?? null;
       if (!file && state.origin !== 'run') return next();
       let result;
+      const capture = () =>
+        captureDynamicSnapshotWithOrder(id, deps.runManager, prompts, listed, { state }, deps.controls);
       try {
-        result = await fetchSessionTail(id, { acceptMetadataPartial });
+        result = await fetchSessionTail(id, { acceptMetadataPartial, capture });
         if (result.kind !== 'tail' && isTailListable(id)) {
           await ensureModelTail(id);
-          result = await fetchSessionTail(id, { acceptMetadataPartial });
+          result = await fetchSessionTail(id, { acceptMetadataPartial, capture });
         }
       } catch {
         return next();
       }
       if (result.kind !== 'tail') return next();
       const frame = result.frame;
-      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+      const snapshot = frame.snapshot ?? capture().snapshot;
       const base = {
         summary: frame.tail.summary ?? listedTranscript(id) ?? sessionOriginSummary(id, snapshot.state)!,
         turns: frame.tail.turns,
@@ -3148,13 +3099,15 @@ export function apiRouter(deps: ApiDeps): Router {
         }
       }
       const updatedItems = frame.tail.updatedItems?.map((item) => transformDetailItem(item, external, lastTurnId));
+      const responseTasks = frame.tasksComplete ? (frame.tasks ?? []) : frame.tasks;
       const payload: Record<string, unknown> = {
         summary: detailSummary,
         items: built.items,
         ...(frame.tail.turns ? { turns: frame.tail.turns } : {}),
         ...(frame.tail.branches ? { branches: frame.tail.branches } : {}),
-        ...(built.tasks ? { tasks: built.tasks } : {}),
-        ...(built.tasksStale ? { tasksStale: true } : {}),
+        ...(responseTasks !== undefined ? { tasks: responseTasks } : {}),
+        ...(frame.tasksStale ? { tasksStale: true } : {}),
+        tasksComplete: frame.tasksComplete,
         hasMoreBefore: frame.tail.hasMoreBefore === true,
         before: frame.tail.before ?? null,
         ...(frame.tail.historyTruncated ? { historyTruncated: true } : {}),
@@ -3204,7 +3157,8 @@ export function apiRouter(deps: ApiDeps): Router {
         cleanup();
         return sendError(res, 404, 'session_missing', 'session not found');
       }
-      const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
+      const captured = captureDynamicSnapshotWithOrder(id, deps.runManager, prompts, listed, { state }, deps.controls);
+      const snapshot = captured.snapshot;
       const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
       // One authoritative read for this request: the pre-parse ETag check and
       // the worker payload (and its final ETag) share this same map.
@@ -3351,8 +3305,9 @@ export function apiRouter(deps: ApiDeps): Router {
                 ...(candidate as Record<string, unknown>),
                 metaVersion: version.metaVersion,
                 contentOrder: version.contentOrder,
-                stateOrder: getDetailVersions().nextStateOrder(),
+                stateOrder: captured.stateOrder,
                 metadataComplete: true,
+                tasksComplete: true,
               };
             } else {
               response = candidate;

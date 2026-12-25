@@ -23,7 +23,53 @@ const MAX_SETTLED = 100;
 const WRITE_THROTTLE_MS = 500;
 
 const lastWriteAt = new Map<string, number>();
+const lastWrittenKeys = new Map<string, string>();
 const pendingWrite = new Map<string, { tasks: BackgroundTaskInfo[]; timer: NodeJS.Timeout }>();
+let changeListener: ((sessionId: string) => void) | null = null;
+
+/** The structural/status shape of a task list; progress counters do not count. */
+const TASK_DISPLAY_FIELDS = [
+  'taskId',
+  'taskType',
+  'description',
+  'command',
+  'status',
+  'terminalReason',
+  'toolUseId',
+  'runId',
+  'subagentType',
+  'parentTaskId',
+  'ambient',
+  'startedAt',
+  'endedAt',
+  'summary',
+  'error',
+  'exitCode',
+] as const;
+
+export function taskDisplayKey(tasks: readonly BackgroundTaskInfo[] | undefined): string {
+  if (!tasks || tasks.length === 0) return '[]';
+  return JSON.stringify(
+    tasks.map((task) => {
+      const record = task as unknown as Record<string, unknown>;
+      return TASK_DISPLAY_FIELDS.map((field) => record[field] ?? null);
+    }),
+  );
+}
+
+/** Subscribe to successful inventory changes; one consumer (server wiring). */
+export function setTaskInventoryChangeListener(listener: ((sessionId: string) => void) | null): void {
+  changeListener = listener;
+}
+
+function notifyChange(sessionId: string): void {
+  if (!changeListener) return;
+  try {
+    changeListener(sessionId);
+  } catch {
+    /* a listener failure must not escape a timer */
+  }
+}
 
 function fileFor(sessionId: string): string | null {
   return SAFE_SESSION_ID.test(sessionId) ? path.join(INVENTORY_DIR, `${sessionId}.json`) : null;
@@ -38,17 +84,24 @@ function bounded(tasks: readonly BackgroundTaskInfo[]): BackgroundTaskInfo[] {
   return [...running, ...settled.slice(0, MAX_SETTLED)];
 }
 
-function writeNow(sessionId: string, tasks: BackgroundTaskInfo[]): void {
+function writeNow(sessionId: string, tasks: BackgroundTaskInfo[], notify = true): boolean {
   const file = fileFor(sessionId);
-  if (!file || tasks.length === 0) return;
+  if (!file || tasks.length === 0) return false;
   // The inventory is a memory, not evidence: a failed write (read-only state
   // dir, full disk) must not escape a throttle timer and take the server down
   // with every session it is running. The next frame tries again.
   try {
-    writeJsonAtomic(file, { tasks: bounded(tasks), updatedAt: new Date().toISOString() });
+    const boundedTasks = bounded(tasks);
+    writeJsonAtomic(file, { tasks: boundedTasks, updatedAt: new Date().toISOString() });
     lastWriteAt.set(sessionId, Date.now());
+    const key = taskDisplayKey(boundedTasks);
+    const previous = lastWrittenKeys.get(sessionId);
+    lastWrittenKeys.set(sessionId, key);
+    if (notify && previous !== key) notifyChange(sessionId);
+    return true;
   } catch {
     /* best effort */
+    return false;
   }
 }
 
@@ -107,14 +160,16 @@ export function settleTaskInventory(sessionId: string | null | undefined): void 
     pendingWrite.delete(sessionId);
   }
   const stored = readTaskInventory(sessionId);
-  if (!stored || !stored.tasks.some((task) => task.status === 'running')) return;
-  const endedAt = new Date().toISOString();
-  const tasks = stored.tasks.map((task) =>
-    task.status === 'running'
-      ? { ...task, status: 'stopped' as const, terminalReason: 'stopped' as const, endedAt }
-      : task,
-  );
-  writeNow(sessionId, tasks);
+  if (stored && stored.tasks.some((task) => task.status === 'running')) {
+    const endedAt = new Date().toISOString();
+    const tasks = stored.tasks.map((task) =>
+      task.status === 'running'
+        ? { ...task, status: 'stopped' as const, terminalReason: 'stopped' as const, endedAt }
+        : task,
+    );
+    writeNow(sessionId, tasks, false);
+  }
+  if (fileFor(sessionId)) notifyChange(sessionId);
 }
 
 export function clearTaskInventory(sessionId: string): void {
@@ -124,6 +179,7 @@ export function clearTaskInventory(sessionId: string): void {
     pendingWrite.delete(sessionId);
   }
   lastWriteAt.delete(sessionId);
+  lastWrittenKeys.delete(sessionId);
   const file = fileFor(sessionId);
   if (!file) return;
   try {
@@ -131,6 +187,7 @@ export function clearTaskInventory(sessionId: string): void {
   } catch {
     /* best effort: a leftover inventory is stale, not harmful */
   }
+  notifyChange(sessionId);
 }
 
 /**

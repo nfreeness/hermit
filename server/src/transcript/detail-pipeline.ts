@@ -186,6 +186,7 @@ export function buildDetailResponseFromSource(
       ...(base.turns ? { turns: base.turns } : {}),
       tasks: taskView.tasks ?? [],
       tasksStale,
+      tasksComplete: true,
       branches: base.branches ?? [],
     };
     const updated: Item[] = [];
@@ -211,6 +212,7 @@ export function buildDetailResponseFromSource(
       ...(base.turns ? { turns: base.turns } : {}),
       ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
       ...(tasksStale ? { tasksStale: true } : {}),
+      tasksComplete: true,
       branches: base.branches ?? [],
       ...(base.historyTruncated ? { historyTruncated: true } : {}),
       ...(window.reset ? { reset: true } : { hasMoreBefore: window.hasMoreBefore, before: window.before }),
@@ -223,6 +225,7 @@ export function buildDetailResponseFromSource(
     ...(base.turns ? { turns: base.turns } : {}),
     ...(taskView.tasks ? { tasks: taskView.tasks } : {}),
     ...(tasksStale ? { tasksStale: true } : {}),
+    tasksComplete: true,
     branches: base.branches ?? [],
     ...(base.historyTruncated ? { historyTruncated: true } : {}),
   };

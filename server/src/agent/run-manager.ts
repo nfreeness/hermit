@@ -32,7 +32,7 @@ import type { ConnectionOrigin } from '../logging/connection-log.js';
 import { getSessionState, setSessionContext, setSessionModeState } from '../state/app-state.js';
 import { attachmentById } from '../state/attachments.js';
 import { markRunEnded, markRunStarted } from '../state/run-state.js';
-import { recordTaskInventory, settleTaskInventory } from '../state/task-inventory.js';
+import { recordTaskInventory, settleTaskInventory, taskDisplayKey } from '../state/task-inventory.js';
 import { recordTurn } from '../state/telemetry.js';
 import { recordTurnDuration } from '../state/turn-durations.js';
 import {
@@ -190,6 +190,8 @@ const UNKNOWN_MESSAGE = '暂时无法确认会话状态，请稍后再试。';
 interface RunManagerCallbacks {
   broadcast: (message: ServerMsg) => void;
   onSessionChanged: (ids: string[]) => void;
+  /** Dynamic session state changed (tasks/context); tail watchers refresh state. */
+  onSessionStateChanged?: (sessionId: string) => void;
   /**
    * A live run's lightweight current-step summary changed (`null` when the
    * run ended). The hub coalesces and broadcasts it to every window so a
@@ -2713,9 +2715,13 @@ export class RunManager {
       },
       onContext: (sessionId, usage) => {
         entry.context = usage;
-        void setSessionContext(sessionId, usage).catch((error) => {
-          console.warn('[state] 保存上下文用量失败', error);
-        });
+        void setSessionContext(sessionId, usage)
+          .then(() => {
+            this.callbacks.onSessionStateChanged?.(sessionId);
+          })
+          .catch((error) => {
+            console.warn('[state] 保存上下文用量失败', error);
+          });
         this.emit(entry, { type: 'context_update', sessionId, usage });
       },
       onGoal: (sessionId, goal) => {
@@ -3154,12 +3160,19 @@ export class RunManager {
         if (message.permissionMode === 'bypassPermissions') entry.bypassAvailable = true;
         if (message.model) entry.model = message.model;
         break;
-      case 'background_tasks':
+      case 'background_tasks': {
         // Level state: the newest snapshot owns what the run is running now.
+        const previousTasks = entry.tasks;
         entry.tasks = message.tasks;
         // The persisted copy is what a restarted server can answer with.
-        if (entry.sessionId) recordTaskInventory(entry.sessionId, message.tasks);
+        if (entry.sessionId) {
+          recordTaskInventory(entry.sessionId, message.tasks);
+          if (taskDisplayKey(previousTasks) !== taskDisplayKey(message.tasks)) {
+            this.callbacks.onSessionStateChanged?.(entry.sessionId);
+          }
+        }
         break;
+      }
       case 'effort_update':
         if (message.effort !== undefined) entry.effort = message.effort;
         if (entry.preferredEffort !== undefined) {
@@ -3943,8 +3956,12 @@ export class RunManager {
     if (entry.endedAt && entry.handle.tasks.liveCount() === 0) return null;
     const tasks = await entry.handle.tasks.refresh();
     if (tasks) {
+      const previousTasks = entry.tasks;
       entry.tasks = tasks;
       recordTaskInventory(sessionId, tasks);
+      if (taskDisplayKey(previousTasks) !== taskDisplayKey(tasks)) {
+        this.callbacks.onSessionStateChanged?.(sessionId);
+      }
     }
     return tasks;
   }

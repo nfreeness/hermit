@@ -2629,11 +2629,14 @@ test('a queued draft keeps its runtime across a queue reload', async () => {
 
 function activityFixture() {
   const events: Array<{ sessionId: string; activity: unknown }> = [];
+  const stateChanges: string[] = [];
+  let refreshedTasks: unknown[] | null = null;
   const manager = new RunManager(
     {
       broadcast: () => {},
       onSessionChanged: () => {},
       onSessionActivity: (sessionId: string, activity: unknown) => events.push({ sessionId, activity }),
+      onSessionStateChanged: (sessionId: string) => stateChanges.push(sessionId),
     } as never,
     noHarness,
     promptStore,
@@ -2645,7 +2648,11 @@ function activityFixture() {
       interrupt: () => {},
       steer: () => null,
       answerPermission: () => true,
-      tasks: { liveCount: () => liveTasks, snapshot: () => [] },
+      tasks: {
+        liveCount: () => liveTasks,
+        snapshot: () => [],
+        refresh: async () => refreshedTasks,
+      },
     },
     runId: 'run-activity',
     sessionId: 'session-activity',
@@ -2671,9 +2678,13 @@ function activityFixture() {
     manager,
     entry,
     events,
+    stateChanges,
     emit,
     setLiveTasks: (count: number) => {
       liveTasks = count;
+    },
+    setRefreshedTasks: (tasks: unknown[] | null) => {
+      refreshedTasks = tasks;
     },
   };
 }
@@ -3718,4 +3729,45 @@ test('run cleanup clears step ownership on snapshot cleanup, rollback and shutdo
   assert.equal(shutdownState.itemTurns.size, 1);
   shutDown.manager.shutdown();
   assert.equal(shutdownState.itemTurns.size, 0);
+});
+
+test('background_tasks and refreshTasks notify state only when display fields change', async () => {
+  const fixture = activityFixture();
+  const running = {
+    taskId: 't1',
+    taskType: 'local_bash',
+    description: 'run',
+    command: 'echo run',
+    status: 'running',
+    startedAt: '2026-01-01T00:00:00.000Z',
+    progress: 'step 1',
+  };
+  fixture.emit({ type: 'background_tasks', runId: 'run-activity', sessionId: 'session-activity', tasks: [running] });
+  assert.deepEqual(fixture.stateChanges, ['session-activity']);
+  fixture.stateChanges.length = 0;
+
+  fixture.emit({
+    type: 'background_tasks',
+    runId: 'run-activity',
+    sessionId: 'session-activity',
+    tasks: [{ ...running, progress: 'step 2', tokens: 10, toolUses: 2, durationMs: 500 }],
+  });
+  assert.deepEqual(fixture.stateChanges, [], 'progress-only update must not trigger a state frame');
+
+  fixture.emit({
+    type: 'background_tasks',
+    runId: 'run-activity',
+    sessionId: 'session-activity',
+    tasks: [{ ...running, status: 'completed', endedAt: '2026-01-01T00:01:00.000Z' }],
+  });
+  assert.deepEqual(fixture.stateChanges, ['session-activity']);
+  fixture.stateChanges.length = 0;
+
+  fixture.setRefreshedTasks([{ ...running, status: 'completed', endedAt: '2026-01-01T00:01:00.000Z' }]);
+  await fixture.manager.refreshTasks('session-activity');
+  assert.deepEqual(fixture.stateChanges, [], 'identical refreshed list stays quiet');
+
+  fixture.setRefreshedTasks([running]);
+  await fixture.manager.refreshTasks('session-activity');
+  assert.deepEqual(fixture.stateChanges, ['session-activity']);
 });

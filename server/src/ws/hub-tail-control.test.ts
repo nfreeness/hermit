@@ -95,6 +95,8 @@ function setup() {
       pending: Map<string, unknown>;
       pendingBytes: number;
       flushTimer: null;
+      sentStates: Map<string, unknown>;
+      pendingStates: Map<string, unknown>;
     };
     capabilities?: Set<string>;
   } = {
@@ -218,6 +220,8 @@ test('watcher counting only includes connections that negotiated session_tail', 
     pending: new Map(),
     pendingBytes: 0,
     flushTimer: null,
+    sentStates: new Map(),
+    pendingStates: new Map(),
   };
   assert.equal(hub.tailWatcherCount('s1'), 0);
   state.capabilities = new Set(['session_tail']);

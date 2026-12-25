@@ -14,6 +14,25 @@ import { mergeRunStatus, mergeWaitingState } from '../http/summary-status.js';
 import { canonicalModel } from '../claude/parser-context.js';
 
 /**
+ * Keys that only app-state/dynamic overlays can produce. A raw transcript
+ * summary never carries them, and `mergeSummaryFromSnapshot` only spreads
+ * them conditionally, so leaving an old value on the base would survive a
+ * clear (unpin, read, archive restore, model/effort reset).
+ */
+export const STATE_DERIVED_SUMMARY_KEYS = [
+  'pinnedAt',
+  'archivedAt',
+  'unreadAt',
+  'unreadContentOrder',
+  'unreadEpoch',
+  'waitingEpisode',
+  'waitingAcked',
+  'effort',
+  'preferredEffort',
+  'backgroundOwned',
+] as const;
+
+/**
  * Serializable inputs the detail/state-write responses overlay on top of a
  * transcript summary. Captured on the main thread at request start, sent to
  * the interactive transcript worker, and folded there by the same pure
@@ -228,6 +247,12 @@ export function mergeSummaryFromSnapshot(
 }
 
 /** Settle transcript task ownership against the captured writer snapshot. */
+export function stripStateDerivedFields(base: SessionSummary): SessionSummary {
+  const out: Record<string, unknown> = { ...base };
+  for (const key of STATE_DERIVED_SUMMARY_KEYS) delete out[key];
+  return out as unknown as SessionSummary;
+}
+
 export function settleSnapshotTasks(
   tasks: BackgroundTaskInfo[] | undefined,
   snapshot: TranscriptDynamicSnapshot,

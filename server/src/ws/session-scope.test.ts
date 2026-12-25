@@ -44,6 +44,16 @@ test('global frames are never scoped', () => {
     { type: 'permission_request', runId: 'run-a', requestId: 'r', toolName: 'Bash', toolUseId: null, input: {} },
     { type: 'side_delta', requestId: 'r', text: 'x' },
     { type: 'session_activity', sessionId: 'session-a', activity: { kind: 'waiting', reason: 'model' } },
+    {
+      type: 'session_tail_state',
+      sessionId: 'session-a',
+      epoch: 'E1',
+      metaVersion: 'm1',
+      contentOrder: { epoch: 'E1', ms: 1, seq: 1 },
+      stateOrder: { epoch: 'E1', ms: 2, seq: 1 },
+      summary: { id: 'session-a' } as never,
+      tasksComplete: true,
+    },
     { type: 'ping' },
   ] satisfies ServerMsg[]) {
     assert.equal(scopeOfFrame(frame, sessionForRun), null, frame.type);
@@ -71,6 +81,7 @@ test('only restorable run frames are trimmable; local_output and other scopes st
     'permission_request',
     'goal_update',
     'session_activity',
+    'session_tail_state',
   ] as const satisfies ServerMsg['type'][]) {
     assert.equal(isTrimmableRunFrame(type), false, type);
   }

@@ -64,6 +64,23 @@ test('rejects empty, over-long and non-string efforts', () => {
 
 test('rejects unknown message types', () => {
   assert.equal(parseClientMessage(JSON.stringify({ type: 'exec_shell', command: 'rm -rf /' })), null);
+  // The new dynamic state frame is server -> client only; there is no client
+  // request counterpart and old servers must never see one on the wire.
+  assert.equal(
+    parseClientMessage(
+      JSON.stringify({
+        type: 'session_tail_state',
+        sessionId: 's1',
+        epoch: 'E1',
+        metaVersion: 'm1',
+        contentOrder: { epoch: 'E1', ms: 1, seq: 1 },
+        stateOrder: { epoch: 'E1', ms: 2, seq: 1 },
+        summary: { id: 's1' },
+        tasksComplete: true,
+      }),
+    ),
+    null,
+  );
 });
 
 test('rejects a missing required field', () => {
