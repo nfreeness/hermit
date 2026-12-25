@@ -4,13 +4,14 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import type { SessionSummary } from '@hermit/protocol';
-import { parseClaudeBoundedTail } from '../claude/parser.js';
-import { parseCodexBoundedTail } from '../codex/rollout/parse.js';
-import { projectTail } from './tail-projection.js';
 
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bounded-tail-'));
 process.env.HERMIT_STATE_DIR = stateDir;
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+
+const { parseClaudeBoundedTail } = await import('../claude/parser.js');
+const { parseCodexBoundedTail } = await import('../codex/rollout/parse.js');
+const { projectTail } = await import('./tail-projection.js');
 
 const CWD = '/private/tmp/hermit-bounded-tail';
 
