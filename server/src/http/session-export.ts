@@ -1,4 +1,5 @@
 import { statSync } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import type { Request, Response } from 'express';
 import {
   LOCALES,
@@ -62,6 +63,11 @@ export function requestOrigin(req: Request): string {
   return `${proto}://${host}`;
 }
 
+function summaryVersion(summary: SessionSummary, itemCount: number): string | null {
+  if (summary.updatedAt) return `${summary.updatedAt}:${itemCount}`;
+  return itemCount > 0 ? `items:${itemCount}` : null;
+}
+
 export function transcriptVersionForSummary(
   transcript: Pick<TranscriptSource, 'transcriptFile'>,
   id: string,
@@ -77,8 +83,26 @@ export function transcriptVersionForSummary(
       // Fall through to the summary-derived identity.
     }
   }
-  if (summary.updatedAt) return `${summary.updatedAt}:${itemCount}`;
-  return itemCount > 0 ? `items:${itemCount}` : null;
+  return summaryVersion(summary, itemCount);
+}
+
+/** Async main-thread counterpart of {@link transcriptVersionForSummary}. */
+export async function transcriptVersionForSummaryAsync(
+  transcript: Pick<TranscriptSource, 'transcriptFile'>,
+  id: string,
+  summary: SessionSummary,
+  itemCount: number,
+): Promise<string | null> {
+  const file = transcript.transcriptFile?.(id);
+  if (file) {
+    try {
+      const stat = await statAsync(file);
+      return `${stat.size}:${Math.trunc(stat.mtimeMs)}`;
+    } catch {
+      // Fall through to the summary-derived identity.
+    }
+  }
+  return summaryVersion(summary, itemCount);
 }
 
 export function transcriptVersionFor(
@@ -175,6 +199,26 @@ export function prepareSessionExport(deps: ExportDeps, id: string, query: Export
   if (!detail) return null;
   return finalizePrepareExport(deps, id, query, {
     transcriptVersion: transcriptVersionFor(deps.transcript, id, detail),
+    filename: sessionExportFilename(detail, query.format, query.locale),
+    identity: collectExportIdentity(detail.items),
+  });
+}
+
+/** Async main-thread counterpart of {@link prepareSessionExport}. */
+export async function prepareSessionExportAsync(
+  deps: ExportDeps,
+  id: string,
+  query: ExportQuery,
+): Promise<ExportPrepareResponse | null> {
+  let detail: SessionDetail | null;
+  try {
+    detail = deps.transcript.getSession(id);
+  } catch {
+    return null;
+  }
+  if (!detail) return null;
+  return finalizePrepareExport(deps, id, query, {
+    transcriptVersion: await transcriptVersionForSummaryAsync(deps.transcript, id, detail.summary, detail.items.length),
     filename: sessionExportFilename(detail, query.format, query.locale),
     identity: collectExportIdentity(detail.items),
   });

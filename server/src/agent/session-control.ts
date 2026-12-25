@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import type {
   AgentBackend,
   ServerErrorCode,
@@ -274,6 +275,16 @@ export class SessionControlService {
     }
   }
 
+  private async statFileAsync(file: string): Promise<{ mtimeMs: number; size: number } | null> {
+    if (this.deps.statFile) return this.deps.statFile(file);
+    try {
+      const stat = await statAsync(file);
+      return { mtimeMs: stat.mtimeMs, size: stat.size };
+    } catch {
+      return null;
+    }
+  }
+
   private readPulse(input: { sessionId: string; file: string; backend: AgentBackend }): Promise<SessionPulse | null> {
     if (this.deps.readPulse) return this.deps.readPulse(input);
     return readTranscriptPulse(input.file, input.sessionId, readModelProfileFor(input.backend));
@@ -407,7 +418,7 @@ export class SessionControlService {
     externalStartedAt: number | null,
   ): Promise<{ pulse: SessionPulse; fileKey: string; externalStartedAt: number | null } | null> {
     const backend = this.backendOf(sessionId);
-    const stat = this.statFile(file);
+    const stat = await this.statFileAsync(file);
     if (!stat) return null;
     const fileKey = `${stat.mtimeMs}:${stat.size}`;
     const key = `${sessionId}|${fileKey}|${externalStartedAt ?? 'none'}`;
@@ -443,7 +454,7 @@ export class SessionControlService {
     if (!occ && row?.alive && !row.busy && !waitCondition(row)) {
       const file = this.fileOf(sessionId, 'claude-code');
       if (file) {
-        const fileStat = this.statFile(file);
+        const fileStat = await this.statFileAsync(file);
         if (!fileStat) {
           return this.applyClaudeUnknown(sessionId, entry, 'transcript unavailable', 'refresh');
         }
@@ -990,7 +1001,7 @@ export class SessionControlService {
 
     if (backend === 'codex') {
       file = this.fileOf(sessionId, 'codex');
-      const stat = file ? this.statFile(file) : null;
+      const stat = file ? await this.statFileAsync(file) : null;
       fileKey = stat ? `${stat.mtimeMs}:${stat.size}` : 'none';
       allowFull = false;
       liveTasks = [];
@@ -1009,7 +1020,7 @@ export class SessionControlService {
         this.setForkError(sessionId, entry, 'transcript unavailable');
         return;
       }
-      const stat = this.statFile(file);
+      const stat = await this.statFileAsync(file);
       if (!stat) {
         if (stale()) return;
         this.setForkError(sessionId, entry, 'transcript unavailable');
@@ -1215,17 +1226,17 @@ export class SessionControlService {
       await this.invalidateFork(sessionId);
       return { ok: false };
     }
-    const before = this.statFile(file);
+    const before = await this.statFileAsync(file);
     let buffer: Buffer;
     try {
-      buffer = this.deps.readFile ? this.deps.readFile(file) : readFileSync(file);
+      buffer = this.deps.readFile ? this.deps.readFile(file) : await readFileAsync(file);
     } catch {
       await this.invalidateFork(sessionId);
       return { ok: false };
     }
     let matches = false;
     if (internal.mode === 'full') {
-      const after = this.statFile(file);
+      const after = await this.statFileAsync(file);
       if (before && after) {
         const summary = summarizeForkFile(buffer);
         if (

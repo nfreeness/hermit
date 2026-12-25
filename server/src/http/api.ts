@@ -144,10 +144,10 @@ import { sessionExportFilename } from '@hermit/export/meta';
 import {
   finalizePrepareExport,
   parseExportQuery,
-  prepareSessionExport,
+  prepareSessionExportAsync,
   requestOrigin,
   streamSessionExport,
-  transcriptVersionForSummary,
+  transcriptVersionForSummaryAsync,
   writeExportChunk,
 } from './session-export.js';
 import { extensionIconRefAsync, readExtensionIconAsync } from '../extensions/icons.js';
@@ -2633,71 +2633,74 @@ export function apiRouter(deps: ApiDeps): Router {
    * identities; the main thread performs no transcript parse. Tests without a
    * pool keep the legacy synchronous handler below.
    */
-  router.get('/sessions/:id/export/prepare', (req, res) => {
-    const query = parseExportQuery(req.query as Record<string, unknown>);
-    if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
-    const pool = deps.interactivePool;
-    if (!pool) {
-      const prepared = prepareSessionExport(
-        { transcript: deps.transcript, runManager: deps.runManager },
-        req.params.id,
-        query,
-      );
-      if (!prepared) return sendError(res, 404, 'session_missing', 'session not found');
-      res.setHeader('Cache-Control', 'no-store');
-      res.json(prepared);
-      return;
-    }
-    const id = req.params.id;
-    const abort = bindAbort(req, res);
-    void (async () => {
-      try {
-        const file = deps.transcript.transcriptFile?.(id) ?? null;
-        if (!file) {
-          abort.cleanup();
-          return sendError(res, 404, 'session_missing', 'session not found');
-        }
-        const backend = getSessionState(id).backend ?? backendOfSession(id) ?? 'claude-code';
-        let snapshot: Awaited<ReturnType<typeof pool.exportPrepare>> = null;
-        for (let attempt = 0; attempt < 2; attempt += 1) {
-          try {
-            snapshot = await pool.exportPrepare({ sessionId: id, file, backend, signal: abort.signal });
-            break;
-          } catch (error) {
-            if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt === 0) {
-              continue;
-            }
-            throw error;
-          }
-        }
-        abort.cleanup();
-        if (!snapshot) return sendError(res, 404, 'session_missing', 'session not found');
-        if (res.headersSent || res.writableEnded) return;
-        const transcriptVersion = transcriptVersionForSummary(
-          deps.transcript,
-          id,
-          snapshot.summary,
-          snapshot.itemCount,
+  router.get(
+    '/sessions/:id/export/prepare',
+    asyncRoute(async (req, res) => {
+      const query = parseExportQuery(req.query as Record<string, unknown>);
+      if (!query) return sendError(res, 400, 'export_format_invalid', 'unsupported export format');
+      const pool = deps.interactivePool;
+      if (!pool) {
+        const prepared = await prepareSessionExportAsync(
+          { transcript: deps.transcript, runManager: deps.runManager },
+          req.params.id,
+          query,
         );
-        const prepared = finalizePrepareExport({ runManager: deps.runManager }, id, query, {
-          transcriptVersion,
-          filename: sessionExportFilename({ summary: snapshot.summary }, query.format, query.locale),
-          identity: {
-            itemIds: snapshot.itemIds,
-            messageIds: snapshot.messageIds,
-            toolUseIds: snapshot.toolUseIds,
-          },
-        });
+        if (!prepared) return sendError(res, 404, 'session_missing', 'session not found');
         res.setHeader('Cache-Control', 'no-store');
         res.json(prepared);
-      } catch (error) {
-        abort.cleanup();
-        if (res.headersSent || res.writableEnded) return;
-        if (sendInteractiveError(res, error)) return;
-        sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+        return;
       }
-    })();
-  });
+      const id = req.params.id;
+      const abort = bindAbort(req, res);
+      void (async () => {
+        try {
+          const file = deps.transcript.transcriptFile?.(id) ?? null;
+          if (!file) {
+            abort.cleanup();
+            return sendError(res, 404, 'session_missing', 'session not found');
+          }
+          const backend = getSessionState(id).backend ?? backendOfSession(id) ?? 'claude-code';
+          let snapshot: Awaited<ReturnType<typeof pool.exportPrepare>> = null;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              snapshot = await pool.exportPrepare({ sessionId: id, file, backend, signal: abort.signal });
+              break;
+            } catch (error) {
+              if (error instanceof InteractiveJobError && error.code === 'transcript_changed' && attempt === 0) {
+                continue;
+              }
+              throw error;
+            }
+          }
+          abort.cleanup();
+          if (!snapshot) return sendError(res, 404, 'session_missing', 'session not found');
+          if (res.headersSent || res.writableEnded) return;
+          const transcriptVersion = await transcriptVersionForSummaryAsync(
+            deps.transcript,
+            id,
+            snapshot.summary,
+            snapshot.itemCount,
+          );
+          const prepared = finalizePrepareExport({ runManager: deps.runManager }, id, query, {
+            transcriptVersion,
+            filename: sessionExportFilename({ summary: snapshot.summary }, query.format, query.locale),
+            identity: {
+              itemIds: snapshot.itemIds,
+              messageIds: snapshot.messageIds,
+              toolUseIds: snapshot.toolUseIds,
+            },
+          });
+          res.setHeader('Cache-Control', 'no-store');
+          res.json(prepared);
+        } catch (error) {
+          abort.cleanup();
+          if (res.headersSent || res.writableEnded) return;
+          if (sendInteractiveError(res, error)) return;
+          sendError(res, 500, 'export_failed', error instanceof Error ? error.message : 'export failed');
+        }
+      })();
+    }),
+  );
 
   router.get('/sessions/:id/export/stream', (req, res) => {
     const query = parseExportQuery(req.query as Record<string, unknown>);
