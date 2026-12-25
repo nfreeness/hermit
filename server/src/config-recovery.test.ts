@@ -38,6 +38,7 @@ const {
   savePreferences,
   withFileLock,
   __resetConfigRecoveryForTests,
+  reloadConfigFromDisk,
 } = await import('./config.js');
 import type { PreferencesPatch } from './config.js';
 
@@ -283,6 +284,7 @@ test('an external config change is reported as pending and restore keeps the las
   const externalObject = { projects: [], projectVisibility: 'all' };
   const externalText = JSON.stringify(externalObject);
   fs.writeFileSync(CONFIG_FILE, externalText);
+  reloadConfigFromDisk();
 
   // A pure read reports pending without creating backups or rewriting config.
   const pure = getPreferences();
@@ -686,6 +688,7 @@ test('touching a pending external file bumps the snapshot revision once per cont
   const firstDetectedAt = first.configRecovery!.detectedAt;
   const future = new Date(Date.now() + 10_000);
   fs.utimesSync(CONFIG_FILE, future, future);
+  reloadConfigFromDisk();
 
   const touched = getPreferences();
   assert.notEqual(touched.configRecovery!.detectedAt, firstDetectedAt);
@@ -707,6 +710,7 @@ test('a permission-unreadable config with a baseline can be restored by quaranti
   const originalText = readConfigText();
   fs.chmodSync(CONFIG_FILE, 0o000);
   try {
+    reloadConfigFromDisk();
     const pending = getPreferences();
     assert.equal(pending.configRecovery?.reason, 'unreadable');
     assert.equal(pending.configRecovery?.adoptable, false);

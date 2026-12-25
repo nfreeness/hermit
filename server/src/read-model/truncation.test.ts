@@ -32,6 +32,7 @@ const {
 } = await import('./index.js');
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
+const { reloadConfigFromDisk } = await import('../config.js');
 const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
 const removeStoreFiles = () => {
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(`${READ_MODEL_DB_FILE}${suffix}`, { force: true });
@@ -52,6 +53,7 @@ function writeConfig(hidden: string[] = []): void {
       hiddenProjects: hidden,
     }),
   );
+  reloadConfigFromDisk();
 }
 
 function transcript(id: string, texts: string[]): string {

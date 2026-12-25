@@ -22,6 +22,7 @@ fs.mkdirSync(process.env.CLAUDE_CONFIG_DIR, { recursive: true });
 const { readSkillFile, scanExtensions, scanExtensionsOverview, toggleExtension, uninstallExtension } = await import(
   './extensions.js'
 );
+const { reloadConfigFromDisk } = await import('../config.js');
 
 const HOME = process.env.HOME;
 const CONFIG = process.env.CLAUDE_CONFIG_DIR;
@@ -35,6 +36,7 @@ let seq = 0;
 function writeJson(file: string, value: unknown): void {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(value, null, 2));
+  if (path.resolve(file) === path.resolve(process.env.HERMIT_CONFIG_FILE ?? '')) reloadConfigFromDisk();
 }
 
 function readJson(file: string): Record<string, unknown> {

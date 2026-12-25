@@ -28,6 +28,7 @@ const {
   CONFIG_FLOOR_FILE,
   initializeConfigRecovery,
   loadConfig,
+  reloadConfigFromDisk,
   __resetConfigRecoveryForTests,
 } = await import('../config.js');
 
@@ -163,6 +164,7 @@ test('GET reports pending recovery and config writes reject while session state 
   const externalObject = { projects: [], projectVisibility: 'all' };
   const externalText = JSON.stringify(externalObject);
   fs.writeFileSync(CONFIG_FILE, externalText);
+  reloadConfigFromDisk();
   const externalHash = semanticHash(externalObject);
 
   const preferences = await call('GET', '/preferences');
@@ -233,6 +235,7 @@ test('adopt through the API keeps a valid external config and rejects raw config
   const externalObject = { projects: [projectB], extraField: { keep: true } };
   const externalText = JSON.stringify(externalObject);
   fs.writeFileSync(CONFIG_FILE, externalText);
+  reloadConfigFromDisk();
   const externalHash = semanticHash(externalObject);
 
   const pending = await call('GET', '/preferences');
@@ -248,6 +251,7 @@ test('adopt through the API keeps a valid external config and rejects raw config
   assert.deepEqual(config.extraField, { keep: true });
 
   fs.writeFileSync(CONFIG_FILE, '{broken');
+  reloadConfigFromDisk();
   const rawPending = await call('GET', '/preferences');
   const rawRecovery = rawPending.body.configRecovery as Record<string, unknown>;
   assert.equal(rawRecovery.adoptable, false);
@@ -264,6 +268,7 @@ test('a restore whose backup cannot be written returns backupDir and leaves conf
   const externalObject = { projects: [projectB] };
   const externalText = JSON.stringify(externalObject);
   fs.writeFileSync(CONFIG_FILE, externalText);
+  reloadConfigFromDisk();
   const externalHash = semanticHash(externalObject);
   const backupPath = path.join(CONFIG_BACKUPS_DIR, `external-${externalHash}.json`);
   fs.mkdirSync(backupPath);

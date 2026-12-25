@@ -44,6 +44,7 @@ const {
 // The read model scans through the registry; register Claude Code as boot does.
 await import('../claude/backend.js');
 const { getSnapshot } = await import('./model.js');
+const { reloadConfigFromDisk } = await import('../config.js');
 const { sessionsRootReadable } = await import('../claude/parser.js');
 const { READ_MODEL_FILE, buildPersisted, readModelWriteStats, savePersisted } = await import('./persist.js');
 const { READ_MODEL_DB_FILE, loadStoredReadModelSync } = await import('./store.js');
@@ -65,6 +66,7 @@ function writeConfig(hidden: string[] = []): void {
       hiddenProjects: hidden,
     }),
   );
+  reloadConfigFromDisk();
 }
 
 function summary(id: string): SessionSummary {

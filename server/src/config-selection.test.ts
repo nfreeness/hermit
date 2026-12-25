@@ -12,7 +12,7 @@ process.env.HERMIT_STATE_DIR = dir;
 process.env.HERMIT_CONFIG_FILE = path.join(dir, 'config.json');
 process.env.HERMIT_LOG_FILE = path.join(dir, 'server.log');
 
-const { applyPreferencesPatch, getPreferences, updateConfig } = await import('./config.js');
+const { applyPreferencesPatch, getPreferences, reloadConfigFromDisk, updateConfig } = await import('./config.js');
 const CONFIG_FILE = path.join(dir, 'config.json');
 
 function reset(extra: Partial<AppConfig> = {}): void {
@@ -20,6 +20,7 @@ function reset(extra: Partial<AppConfig> = {}): void {
   rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
   rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   writeFileSync(CONFIG_FILE, JSON.stringify({ projects: [], ...extra }));
+  reloadConfigFromDisk();
 }
 
 test('a config written before per-backend memory migrates on read', () => {

@@ -14,6 +14,7 @@ process.env.CLAUDE_CONFIG_DIR = mkdtempSync(path.join(tmpdir(), 'hermit-costs-cl
 import type { SessionCostFact, SourceBatch, UsageEvent, UsageTokens } from './types.js';
 import { dayKey, SERVER_TIME_ZONE } from '../time.js';
 
+const { reloadConfigFromDisk } = await import('../config.js');
 const { buildCostSummary } = await import('./aggregate.js');
 const { __resetPricingForTests, __setRemotePricesForTests } = await import('./pricing.js');
 const { __setPricingSnapshotForTests } = await import('./tariffs/index.js');
@@ -146,6 +147,7 @@ beforeEach(() => {
   // Keep project claims/merges from leaking between tests; the merge test
   // writes its own config after this reset.
   writeFileSync(process.env.HERMIT_CONFIG_FILE!, JSON.stringify({ projects: [] }));
+  reloadConfigFromDisk();
 });
 
 test('cost-state buckets are summed per process start, not taken from the last record', () => {
@@ -664,6 +666,7 @@ test('a manual merge groups the project summary and keeps each session cwd', () 
       projectMerges: [{ from: '/repo/alpha-wt', to: '/repo/alpha' }],
     }),
   );
+  reloadConfigFromDisk();
   const tokens = usage({ input: 1_000_000 });
   const files = [
     file({ sessionId: 'a1', cwd: '/repo/alpha', messages: [message('m1', AT_10, MODEL, tokens)] }),
@@ -714,6 +717,7 @@ test('a linked worktree groups under the main checkout without a manual merge', 
       projects: [{ path: repo, name: 'Repo', addedAt: '2026-01-01T00:00:00.000Z' }],
     }),
   );
+  reloadConfigFromDisk();
   const tokens = usage({ input: 1_000_000 });
   const files = [
     file({ sessionId: 'm1', cwd: repo, messages: [message('m1', AT_10, MODEL, tokens)] }),
@@ -745,6 +749,7 @@ test('a tombstoned project is not offered as a merge source in costs', () => {
       hiddenProjects: ['/repo/gone'],
     }),
   );
+  reloadConfigFromDisk();
   const tokens = usage({ input: 1_000_000 });
   const result = summary([
     file({ sessionId: 'a1', cwd: '/repo/alpha', messages: [message('m1', AT_10, MODEL, tokens)] }),

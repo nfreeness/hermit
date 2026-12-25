@@ -37,7 +37,7 @@ fs.mkdirSync(projM, { recursive: true });
 
 const model = await import('../read-model/model.js');
 const { PromptStore } = await import('../agent/system-prompts.js');
-const { CONFIG_FILE } = await import('../config.js');
+const { CONFIG_FILE, reloadConfigFromDisk } = await import('../config.js');
 const { projectIdFor, projectPathFromId } = await import('../claude/project-id.js');
 const appState = await import('../state/app-state.js');
 const changesStats = await import('./sessions-changes-stats.js');
@@ -167,6 +167,7 @@ function install(rows: SessionSummary[], substantive = true): void {
 
 function writeConfig(value: unknown): void {
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(value));
+  reloadConfigFromDisk();
   model.refreshLayoutConfig();
 }
 
@@ -174,6 +175,7 @@ async function reset(rows?: SessionSummary[]): Promise<void> {
   fs.rmSync(stateFile, { force: true });
   appState.__resetAppStateForTests();
   fs.writeFileSync(CONFIG_FILE, JSON.stringify({ projects: [], projectVisibility: 'all', hiddenProjects: [] }));
+  reloadConfigFromDisk();
   model.refreshLayoutConfig();
   working.clear();
   running.clear();

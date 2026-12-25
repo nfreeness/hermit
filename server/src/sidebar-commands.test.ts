@@ -10,7 +10,9 @@ process.env.HERMIT_DATA_DIR = dataDir;
 process.env.HERMIT_STATE_DIR = path.join(dataDir, 'state');
 process.env.HERMIT_CONFIG_FILE = path.join(dataDir, 'config.json');
 
-const { CONFIG_FILE, applySidebarCommand, getPreferences, removePinnedOrderEntry } = await import('./config.js');
+const { CONFIG_FILE, applySidebarCommand, getPreferences, removePinnedOrderEntry, reloadConfigFromDisk } = await import(
+  './config.js'
+);
 
 test.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
 
@@ -21,6 +23,7 @@ function reset(config: Record<string, unknown> = {}): void {
   fs.rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
   fs.rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
+  reloadConfigFromDisk();
 }
 
 const projectPath = '/work/hermit';

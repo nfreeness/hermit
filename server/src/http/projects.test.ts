@@ -16,7 +16,7 @@ process.env.HERMIT_TOKEN = 'projects-route-test-token';
 fs.mkdirSync(process.env.HERMIT_STATE_DIR, { recursive: true });
 
 const { apiRouter } = await import('./api.js');
-const { CONFIG_FILE, getPreferences } = await import('../config.js');
+const { CONFIG_FILE, getPreferences, reloadConfigFromDisk } = await import('../config.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 
 interface FakeSession {
@@ -71,6 +71,7 @@ function reset(config: Record<string, unknown> = {}, sessions: FakeSession[] = [
   fs.rmSync(`${CONFIG_FILE}.intent.json`, { force: true });
   fs.rmSync(`${CONFIG_FILE}.revision-floor.json`, { force: true });
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(config));
+  reloadConfigFromDisk();
   transcriptSessions.length = 0;
   transcriptSessions.push(...sessions);
 }

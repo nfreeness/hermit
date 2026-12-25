@@ -47,6 +47,7 @@ const {
 // harness must be registered here exactly as the server registers it at boot.
 await import('../claude/backend.js');
 const { projectIdFor } = await import('../claude/project-id.js');
+const { reloadConfigFromDisk } = await import('../config.js');
 
 test.after(() => {
   fs.rmSync(root, { recursive: true, force: true });
@@ -54,6 +55,7 @@ test.after(() => {
 
 function setConfig(value: unknown): void {
   fs.writeFileSync(configFile, JSON.stringify(value));
+  reloadConfigFromDisk();
 }
 
 function summary(id: string, projectPath: string, overrides: Partial<SessionSummary> = {}): SessionSummary {

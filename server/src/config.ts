@@ -758,8 +758,15 @@ function readFloorFile(): number {
 
 let memoryFloor = 0;
 
+/** Refresh the cached floor from disk; only write/recovery/startup paths call it. */
+function refreshFloorFromDisk(): void {
+  const disk = readFloorFile();
+  if (disk > memoryFloor) memoryFloor = disk;
+}
+
+/** Hot-path floor: memory only after startup/commit/recovery published it. */
 function currentFloor(): number {
-  return Math.max(memoryFloor, readFloorFile());
+  return memoryFloor;
 }
 
 function persistFloorBestEffort(revision: number): void {
@@ -782,6 +789,8 @@ export function __resetConfigRecoveryForTests(): void {
   memoryFloor = 0;
   lastIssuedRevision = -1;
   lastIssuedFingerprint = null;
+  cachedConfigState = null;
+  publishedConfigFingerprint = null;
 }
 
 export function issuedFloor(): number {
@@ -1065,7 +1074,7 @@ function classifyConfig(
   return makeNormalState(config, false, currentHash, raw, null);
 }
 
-export function readConfigState(): ConfigReadState {
+function computeConfigState(): ConfigReadState {
   const raw = readRawConfig();
   const lastGood = readLastGood();
   if (raw.valid && raw.semanticHash && (!lastGood || raw.semanticHash === lastGood.entry.hash)) {
@@ -1113,6 +1122,41 @@ export function readConfigState(): ConfigReadState {
     );
   }
   return makeUnreadableState(fallbackRaw);
+}
+
+let cachedConfigState: ConfigReadState | null = null;
+let publishedConfigFingerprint: string | null = null;
+
+/**
+ * Publish a freshly read disk state into the in-process snapshot. Layout and
+ * read-model caches watch the commit counter; a changed state advances it.
+ */
+function publishConfigState(state: ConfigReadState): ConfigReadState {
+  refreshFloorFromDisk();
+  const previous = cachedConfigState;
+  cachedConfigState = state;
+  if (previous === null || previous.fingerprint !== state.fingerprint) {
+    publishedConfigFingerprint = state.fingerprint;
+    configCommitRevision += 1;
+  } else if (publishedConfigFingerprint === null) {
+    publishedConfigFingerprint = state.fingerprint;
+  }
+  return state;
+}
+
+/** Authoritative disk read; write/recovery/watcher/startup paths use this. */
+export function readConfigState(): ConfigReadState {
+  return publishConfigState(computeConfigState());
+}
+
+/** Re-read and publish the config snapshot (watcher and test helpers). */
+export function reloadConfigFromDisk(): ConfigReadState {
+  return readConfigState();
+}
+
+/** Current in-memory snapshot; lazily initializes once at startup. */
+function ensureConfigState(): ConfigReadState {
+  return cachedConfigState ?? readConfigState();
 }
 
 function repairIntentLocked(
@@ -1173,6 +1217,16 @@ export interface ConfigInspection {
  * to report state or reject a write. Never replaces a damaged config.
  */
 export function inspectAndRepairConfigLocked(): ConfigInspection {
+  try {
+    return inspectAndRepairConfigLockedInner();
+  } finally {
+    // A lock holder may repair/back up/commit; publish what the disk now says.
+    readConfigState();
+  }
+}
+
+function inspectAndRepairConfigLockedInner(): ConfigInspection {
+  refreshFloorFromDisk();
   let raw = readRawConfig();
   let lastGood = readLastGood();
   ({ lastGood } = repairIntentLocked(raw, lastGood));
@@ -1297,6 +1351,9 @@ function writeCommittedConfigLocked(config: AppConfig, finalRevision: number, pr
       /* ignore */
     }
   }
+  // The write is committed; publish it so request paths see the new config
+  // without touching disk again.
+  readConfigState();
 }
 
 const configWriteQueue = new SerialTaskQueue();
@@ -1339,7 +1396,7 @@ export async function updateConfig<T>(mutator: (config: AppConfig) => T | Promis
 }
 
 export function loadConfig(): AppConfig {
-  return readConfigState().config;
+  return ensureConfigState().config;
 }
 
 export async function assertConfigWritable(): Promise<void> {
@@ -1395,6 +1452,7 @@ export async function initializeConfigRecovery(): Promise<void> {
     }
     inspectAndRepairConfigLocked();
   });
+  reloadConfigFromDisk();
 }
 
 export async function applyConfigRecovery(
@@ -1615,7 +1673,7 @@ function buildPreferences(config: AppConfig, revision: number): Preferences {
 }
 
 export function getPreferences(): Preferences {
-  const state = readConfigState();
+  const state = ensureConfigState();
   const floor = currentFloor();
   let candidate: number;
   if (state.state === 'pending') {

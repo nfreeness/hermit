@@ -8,7 +8,7 @@ import {
   type IndexStatus,
   type SessionSummary,
 } from '@hermit/protocol';
-import { CONFIG_FILE, noteExternalConfigChange } from '../config.js';
+import { CONFIG_FILE, reloadConfigFromDisk } from '../config.js';
 import {
   anyRootReadable,
   backendOfSession,
@@ -2181,7 +2181,7 @@ function scheduleConfigRefresh(): void {
   if (configTimer) return;
   configTimer = setTimeout(() => {
     configTimer = null;
-    noteExternalConfigChange();
+    reloadConfigFromDisk();
     refreshVisibility();
     touchPersist();
     schedulePersist();

@@ -37,6 +37,7 @@ const fsutil = await import('../claude/fsutil.js');
 const worktreeRoot = await import('../claude/worktree-root.js');
 const { projectIdFor } = await import('../claude/project-id.js');
 const { setPinned, getStateVersion } = await import('../state/app-state.js');
+const { reloadConfigFromDisk } = await import('../config.js');
 
 test.after(() => {
   model.__setLayoutTtlForTests(null);
@@ -46,6 +47,7 @@ test.after(() => {
 
 function setConfig(value: unknown): void {
   fs.writeFileSync(configFile, JSON.stringify(value));
+  reloadConfigFromDisk();
 }
 
 function summary(id: string, projectPath: string, overrides: Partial<SessionSummary> = {}): SessionSummary {
