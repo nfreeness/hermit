@@ -11,7 +11,7 @@ fs.mkdirSync(projectDir, { recursive: true });
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.CLAUDE_CONFIG_DIR = configDir;
 
-const { listSubagents, sessionResumeTimes } = await import('./subagents.js');
+const { listSubagents, sessionResumeTimes, sessionResumeTimesAsync } = await import('./subagents.js');
 // Transcript files resolve through the harness registry, as at server boot.
 await import('./backend.js');
 const { parseTaskNotifications } = await import('./parser.js');
@@ -617,7 +617,7 @@ test('a failed SendMessage result does not fail the agent', () => {
   assert.equal(info?.status, 'completed');
 });
 
-test('the session exposes the resume time used for task liveness', () => {
+test('the session exposes the resume time used for task liveness', async () => {
   const session = useSession('status-resume-times', [
     toolCall('', 'toolu_resume', 'SendMessage', { to: 'bg' }, '2026-01-01T10:30:00.000Z'),
     toolResult(
@@ -628,6 +628,7 @@ test('the session exposes the resume time used for task liveness', () => {
     ),
   ]);
   assert.equal(sessionResumeTimes(session).get('bg'), '2026-01-01T10:30:02.000Z');
+  assert.equal((await sessionResumeTimesAsync(session)).get('bg'), '2026-01-01T10:30:02.000Z');
 });
 
 test('launch records are bounded by the run that owns them', () => {

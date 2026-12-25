@@ -1,5 +1,10 @@
 import { closeSync, existsSync, openSync, readdirSync, statSync } from 'node:fs';
-import { readdir as readdirAsync, readFile as readFileAsync } from 'node:fs/promises';
+import {
+  open as openAsync,
+  readdir as readdirAsync,
+  readFile as readFileAsync,
+  stat as statAsync,
+} from 'node:fs/promises';
 import path from 'node:path';
 import type { SubagentDetail, SubagentInfo, SubagentStatus, SubagentTerminalReason } from '@hermit/protocol';
 import { parseTaskNotifications } from './parser.js';
@@ -10,6 +15,8 @@ import {
   TranscriptChangedError,
   preservesSnapshotPrefix,
   snapshotFd,
+  snapshotFileHandle,
+  streamFdLinesAsync,
   streamFdLinesSync,
   type FdSnapshot,
 } from '../transcript/read.js';
@@ -773,6 +780,126 @@ function resultText(content: unknown): string {
   return parts.join('\n');
 }
 
+interface ParentCollector {
+  handleLine(line: string): void;
+  evidence: ParentEvidence;
+  launches(): LaunchRecord[];
+}
+
+function createParentCollector(): ParentCollector {
+  const launched = new Map<string, ForkedSkillLaunch & { startedAt: string | null }>();
+  const statuses = new Map<string, 'completed' | 'failed' | 'stopped'>();
+  const calls = new Map<string, { name: string; to: string | null }>();
+  const results = new Map<string, ParentResult>();
+  const byTool = new Map<string, ParentTaskState>();
+  const byTask = new Map<string, ParentTaskState>();
+  const resumes = new Map<string, string>();
+  /** Calls whose result can settle something: agent launches and resumes. */
+  const wantedResults = new Set<string>();
+
+  const handleLine = (line: string): void => {
+    if (!line.trim()) return;
+    const isResult = TOOL_RESULT_TYPE_RE.test(line);
+    if (isResult) {
+      // The id sits at the start of each result block; skip the 5 MB payloads
+      // of shell output that no agent will ever be matched against.
+      let wanted = false;
+      for (const match of line.matchAll(TOOL_RESULT_ID_RE)) {
+        if (wantedResults.has(match[1]!)) {
+          wanted = true;
+          break;
+        }
+      }
+      if (!wanted) return;
+    } else if (
+      !TOOL_USE_TYPE_RE.test(line) &&
+      !line.includes('<task-notification>') &&
+      !line.includes('forked-skill-launch')
+    ) {
+      return;
+    }
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (row.isSidechain === true) return;
+    const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
+    const message = row.message as Record<string, unknown> | undefined;
+    const text =
+      typeof row.content === 'string' ? row.content : typeof message?.content === 'string' ? message.content : '';
+
+    if (text.includes('forked-skill-launch')) {
+      for (const launch of parseForkedSkillLaunches(text)) {
+        if (!launched.has(launch.agentId)) {
+          launched.set(launch.agentId, { ...launch, startedAt: timestamp });
+        }
+      }
+    }
+    // Request blobs replay earlier messages, including old notifications, and
+    // carry no timestamp. Accepting one would overwrite a newer end with an
+    // undated older one that nothing can supersede.
+    if (timestamp && text.includes('<task-notification>')) {
+      for (const block of parseTaskNotifications(text)) {
+        if (!block.status || block.status === 'running' || block.status === 'unknown') continue;
+        const state: ParentTaskState = { status: block.status, endedAt: timestamp };
+        for (const taskId of block.taskIds) {
+          byTask.set(taskId, state);
+          statuses.set(taskId, block.status);
+        }
+        if (block.toolUseId) byTool.set(block.toolUseId, state);
+      }
+    }
+
+    if (!Array.isArray(message?.content)) return;
+    for (const rawBlock of message.content) {
+      if (!rawBlock || typeof rawBlock !== 'object') continue;
+      const block = rawBlock as Record<string, unknown>;
+      if (row.type === 'assistant' && block.type === 'tool_use') {
+        if (typeof block.id !== 'string') continue;
+        const input = block.input as Record<string, unknown> | undefined;
+        const name = typeof block.name === 'string' ? block.name : '';
+        calls.set(block.id, {
+          name,
+          to: typeof input?.to === 'string' && input.to ? input.to : null,
+        });
+        if (RESULT_TOOLS.has(name)) wantedResults.add(block.id);
+      } else if (row.type === 'user' && block.type === 'tool_result') {
+        if (typeof block.tool_use_id !== 'string') continue;
+        const call = calls.get(block.tool_use_id);
+        const body = resultText(block.content);
+        const isError = block.is_error === true;
+        const prior = results.get(block.tool_use_id);
+        // A replayed blob must not erase the time of the original result.
+        if (prior?.at && !timestamp) continue;
+        results.set(block.tool_use_id, {
+          toolName: call?.name ?? prior?.toolName ?? '',
+          isError,
+          text: body,
+          at: timestamp,
+        });
+        // A successful SendMessage to a finished agent opens a new run. Its
+        // result time is the only evidence the parent has for that run.
+        if (call?.name === 'SendMessage' && call.to && timestamp && !isError && isResumeAck(body)) {
+          const prior = resumes.get(call.to);
+          if (!prior || timestamp > prior) resumes.set(call.to, timestamp);
+        }
+      }
+    }
+  };
+
+  return {
+    handleLine,
+    evidence: { results, byTool, byTask, resumes },
+    launches: (): LaunchRecord[] =>
+      [...launched.values()].map((record) => ({
+        ...record,
+        ...(statuses.has(record.agentId) ? { status: statuses.get(record.agentId)! } : {}),
+      })),
+  };
+}
+
 /**
  * One pass over the parent transcript builds both the launch list and the
  * evidence that settles calls. It reads the whole file on purpose: the parsed
@@ -824,109 +951,8 @@ function parentScan(sessionId: string): ParentScan {
           throw new TranscriptChangedError('transcript size is not representable');
         }
 
-        const launched = new Map<string, ForkedSkillLaunch & { startedAt: string | null }>();
-        const statuses = new Map<string, 'completed' | 'failed' | 'stopped'>();
-        const calls = new Map<string, { name: string; to: string | null }>();
-        const results = new Map<string, ParentResult>();
-        const byTool = new Map<string, ParentTaskState>();
-        const byTask = new Map<string, ParentTaskState>();
-        const resumes = new Map<string, string>();
-        /** Calls whose result can settle something: agent launches and resumes. */
-        const wantedResults = new Set<string>();
-
-        const handleLine = (line: string): void => {
-          if (!line.trim()) return;
-          const isResult = TOOL_RESULT_TYPE_RE.test(line);
-          if (isResult) {
-            // The id sits at the start of each result block; skip the 5 MB payloads
-            // of shell output that no agent will ever be matched against.
-            let wanted = false;
-            for (const match of line.matchAll(TOOL_RESULT_ID_RE)) {
-              if (wantedResults.has(match[1]!)) {
-                wanted = true;
-                break;
-              }
-            }
-            if (!wanted) return;
-          } else if (
-            !TOOL_USE_TYPE_RE.test(line) &&
-            !line.includes('<task-notification>') &&
-            !line.includes('forked-skill-launch')
-          ) {
-            return;
-          }
-          let row: Record<string, unknown>;
-          try {
-            row = JSON.parse(line) as Record<string, unknown>;
-          } catch {
-            return;
-          }
-          if (row.isSidechain === true) return;
-          const timestamp = typeof row.timestamp === 'string' ? row.timestamp : null;
-          const message = row.message as Record<string, unknown> | undefined;
-          const text =
-            typeof row.content === 'string' ? row.content : typeof message?.content === 'string' ? message.content : '';
-
-          if (text.includes('forked-skill-launch')) {
-            for (const launch of parseForkedSkillLaunches(text)) {
-              if (!launched.has(launch.agentId)) {
-                launched.set(launch.agentId, { ...launch, startedAt: timestamp });
-              }
-            }
-          }
-          // Request blobs replay earlier messages, including old notifications, and
-          // carry no timestamp. Accepting one would overwrite a newer end with an
-          // undated older one that nothing can supersede.
-          if (timestamp && text.includes('<task-notification>')) {
-            for (const block of parseTaskNotifications(text)) {
-              if (!block.status || block.status === 'running' || block.status === 'unknown') continue;
-              const state: ParentTaskState = { status: block.status, endedAt: timestamp };
-              for (const taskId of block.taskIds) {
-                byTask.set(taskId, state);
-                statuses.set(taskId, block.status);
-              }
-              if (block.toolUseId) byTool.set(block.toolUseId, state);
-            }
-          }
-
-          if (!Array.isArray(message?.content)) return;
-          for (const rawBlock of message.content) {
-            if (!rawBlock || typeof rawBlock !== 'object') continue;
-            const block = rawBlock as Record<string, unknown>;
-            if (row.type === 'assistant' && block.type === 'tool_use') {
-              if (typeof block.id !== 'string') continue;
-              const input = block.input as Record<string, unknown> | undefined;
-              const name = typeof block.name === 'string' ? block.name : '';
-              calls.set(block.id, {
-                name,
-                to: typeof input?.to === 'string' && input.to ? input.to : null,
-              });
-              if (RESULT_TOOLS.has(name)) wantedResults.add(block.id);
-            } else if (row.type === 'user' && block.type === 'tool_result') {
-              if (typeof block.tool_use_id !== 'string') continue;
-              const call = calls.get(block.tool_use_id);
-              const body = resultText(block.content);
-              const isError = block.is_error === true;
-              const prior = results.get(block.tool_use_id);
-              // A replayed blob must not erase the time of the original result.
-              if (prior?.at && !timestamp) continue;
-              results.set(block.tool_use_id, {
-                toolName: call?.name ?? prior?.toolName ?? '',
-                isError,
-                text: body,
-                at: timestamp,
-              });
-              // A successful SendMessage to a finished agent opens a new run. Its
-              // result time is the only evidence the parent has for that run.
-              if (call?.name === 'SendMessage' && call.to && timestamp && !isError && isResumeAck(body)) {
-                const prior = resumes.get(call.to);
-                if (!prior || timestamp > prior) resumes.set(call.to, timestamp);
-              }
-            }
-          }
-        };
-
-        const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
+        const collector = createParentCollector();
+        const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, collector.handleLine);
         if (stream.bytesRead !== size) {
           throw new TranscriptChangedError('transcript ended before the snapshot size');
         }
@@ -942,14 +968,10 @@ function parentScan(sessionId: string): ParentScan {
           throw new TranscriptChangedError('transcript changed during parent scan');
         }
 
-        const launches = [...launched.values()].map((record) => ({
-          ...record,
-          ...(statuses.has(record.agentId) ? { status: statuses.get(record.agentId)! } : {}),
-        }));
         const scan: ParentScan = {
           key,
-          evidence: { results, byTool, byTask, resumes },
-          launches,
+          evidence: collector.evidence,
+          launches: collector.launches(),
         };
         parentScanCache.set(file, scan);
         while (parentScanCache.size > PARENT_SCAN_LIMIT) {
@@ -977,6 +999,99 @@ function parentScan(sessionId: string): ParentScan {
   }
 }
 
+async function parentScanAsync(sessionId: string): Promise<ParentScan> {
+  const empty = (): ParentScan => ({
+    key: '',
+    evidence: {
+      results: new Map(),
+      byTool: new Map(),
+      byTask: new Map(),
+      resumes: new Map(),
+    },
+    launches: [],
+  });
+  const file = parentTranscriptFile(sessionId);
+  if (!file) return empty();
+  try {
+    await statAsync(file);
+  } catch {
+    return empty();
+  }
+  let handle: Awaited<ReturnType<typeof openAsync>> | null = null;
+  try {
+    try {
+      handle = await openAsync(file, 'r');
+    } catch {
+      return empty();
+    }
+    for (let attempt = 0; ; attempt += 1) {
+      let beforeBig: FdSnapshot;
+      let key: string;
+      try {
+        beforeBig = await snapshotFileHandle(handle);
+        key = `${beforeBig.mtimeNs}:${beforeBig.ctimeNs}:${beforeBig.size}`;
+        const cached = parentScanCache.get(file);
+        if (cached && cached.key === key) {
+          parentScanCache.delete(file);
+          parentScanCache.set(file, cached);
+          return cached;
+        }
+        const size = Number(beforeBig.size);
+        if (!Number.isSafeInteger(size) || size < 0) {
+          throw new TranscriptChangedError('transcript size is not representable');
+        }
+
+        const collector = createParentCollector();
+        const stream = await streamFdLinesAsync(
+          { fd: handle.fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES },
+          collector.handleLine,
+        );
+        if (stream.bytesRead !== size) {
+          throw new TranscriptChangedError('transcript ended before the snapshot size');
+        }
+        if (stream.skippedLongLines > 0) {
+          console.warn('[transcript] 跳过长行', {
+            file,
+            scope: 'parentScan',
+            skippedLongLines: stream.skippedLongLines,
+          });
+        }
+        afterReadHook?.(file, 'parentScan');
+        if (!preservesSnapshotPrefix(beforeBig, await snapshotFileHandle(handle))) {
+          throw new TranscriptChangedError('transcript changed during parent scan');
+        }
+
+        const scan: ParentScan = {
+          key,
+          evidence: collector.evidence,
+          launches: collector.launches(),
+        };
+        parentScanCache.set(file, scan);
+        while (parentScanCache.size > PARENT_SCAN_LIMIT) {
+          const first = parentScanCache.keys().next().value;
+          if (first === undefined) break;
+          parentScanCache.delete(first);
+        }
+        return scan;
+      } catch (error) {
+        if (error instanceof TranscriptChangedError) {
+          if (attempt === 0) continue;
+          return empty();
+        }
+        return empty();
+      }
+    }
+  } finally {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        /* the descriptor is already gone */
+      }
+    }
+  }
+}
+
 /**
  * When this session last resumed each agent. The task view needs the same
  * evidence as the agent view: a task that predates the current writer is only
@@ -984,6 +1099,11 @@ function parentScan(sessionId: string): ParentScan {
  */
 export function sessionResumeTimes(sessionId: string): ReadonlyMap<string, string> {
   return parentScan(sessionId).evidence.resumes;
+}
+
+/** Async main-thread counterpart of {@link sessionResumeTimes}. */
+export async function sessionResumeTimesAsync(sessionId: string): Promise<ReadonlyMap<string, string>> {
+  return (await parentScanAsync(sessionId)).evidence.resumes;
 }
 
 /** A launch row has no transcript to read; the row and notification decide. */

@@ -69,7 +69,7 @@ import {
 import { cancelTailSession } from '../costs/worker-pool.js';
 import type { TailMetaData } from '../read-model/store.js';
 import { getDetailVersions } from '../transcript/detail-version.js';
-import { sessionResumeTimes } from '../claude/subagents.js';
+import { sessionResumeTimesAsync } from '../claude/subagents.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
@@ -1956,7 +1956,7 @@ export class Hub {
         );
         return { snapshot: captured.snapshot, stateOrder: captured.stateOrder };
       },
-      resumedAt: () => sessionResumeTimes(id),
+      resumedAt: () => sessionResumeTimesAsync(id),
     };
   }
 
@@ -2256,7 +2256,7 @@ export class Hub {
       {},
       this.controls ?? undefined,
     );
-    const built = buildStateFrameFrom(view, captured, fullMeta, sessionResumeTimes(sessionId));
+    const built = buildStateFrameFrom(view, captured, fullMeta, await sessionResumeTimesAsync(sessionId));
     if (built.kind === 'base-oversized') return { kind: 'oversized', bytes: built.bytes };
     return { kind: 'state', frame: built.frame, view };
   }

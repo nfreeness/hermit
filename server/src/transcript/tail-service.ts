@@ -59,7 +59,9 @@ export interface TailFrameOptions {
   snapshot?: TranscriptDynamicSnapshot | (() => TranscriptDynamicSnapshot);
   /** Shared capture: snapshot and state order assigned in one synchronous block. */
   capture?: () => TailCapture;
-  resumedAt?: ReadonlyMap<string, string> | (() => ReadonlyMap<string, string> | undefined);
+  resumedAt?:
+    | ReadonlyMap<string, string>
+    | (() => ReadonlyMap<string, string> | undefined | Promise<ReadonlyMap<string, string> | undefined>);
   /** Client soft window; defaults to the old-client 80 / 128 KiB shape. */
   window?: TailWindowRequest;
   /** Active/user-visible open: jumps the tail lane and bounds metadata waiting. */
@@ -434,7 +436,7 @@ async function buildFromView(view: ReadModelTailView, options: TailFrameOptions,
       }),
     };
   }
-  const resumedAt = typeof options.resumedAt === 'function' ? options.resumedAt() : options.resumedAt;
+  const resumedAt = typeof options.resumedAt === 'function' ? await options.resumedAt() : options.resumedAt;
   const settled = settleMetadataFor(metadataFit.metadata, snapshot, resumedAt);
   let finalFit = metadataFit;
   if (settled.metadata !== metadataFit.metadata) {

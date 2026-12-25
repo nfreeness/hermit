@@ -92,7 +92,7 @@ import { invalidateSession, sessionFilePath } from '../claude/store.js';
 import { readTurnDurations } from '../state/turn-durations.js';
 import { parserVersionFor } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
-import { sessionResumeTimes } from '../claude/subagents.js';
+import { sessionResumeTimesAsync } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
 import { turnDiffForReview, withSubagentChangesAsync } from '../claude/turn-review.js';
 import {
@@ -2993,7 +2993,7 @@ export function apiRouter(deps: ApiDeps): Router {
         const settledTasks = settleSnapshotTasks(
           cachedTasks ?? [],
           taskSnapshot,
-          needsResumes ? sessionResumeTimes(id) : undefined,
+          needsResumes ? await sessionResumeTimesAsync(id) : undefined,
         );
         const taskView = sessionTaskViewFromSnapshot(settledTasks, taskSnapshot);
         const summary = mergeSummaryFromSnapshot(
@@ -3094,7 +3094,7 @@ export function apiRouter(deps: ApiDeps): Router {
         const settledTasks = settleSnapshotTasks(
           detailTasks,
           responseSnapshot,
-          needsResumes ? sessionResumeTimes(id) : undefined,
+          needsResumes ? await sessionResumeTimesAsync(id) : undefined,
         );
         const taskView = sessionTaskViewFromSnapshot(settledTasks, responseSnapshot);
         const summary = mergeSummaryFromSnapshot(
@@ -3187,7 +3187,7 @@ export function apiRouter(deps: ApiDeps): Router {
         },
         snapshot,
         {},
-        needsResumes ? sessionResumeTimes(id) : undefined,
+        needsResumes ? await sessionResumeTimesAsync(id) : undefined,
       ) as Extract<ReturnType<typeof buildDetailResponse>, { summary: unknown }>;
       const detailSummary = built.summary;
       const external = detailSummary.running === true && detailSummary.runningSource !== 'hermit';
@@ -3490,7 +3490,7 @@ export function apiRouter(deps: ApiDeps): Router {
       const tasks = settleStaleTasks(detail.tasks, {
         alive: live,
         ownerStartedAt: sessionOwnerStartedAt(req.params.id, deps.runManager),
-        ...(needsResumes ? { resumedAt: sessionResumeTimes(req.params.id) } : {}),
+        ...(needsResumes ? { resumedAt: await sessionResumeTimesAsync(req.params.id) } : {}),
       });
       const taskView = sessionTaskView(req.params.id, tasks, deps.runManager);
       const sessionTasks = taskView.tasks;
