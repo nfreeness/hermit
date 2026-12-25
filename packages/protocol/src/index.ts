@@ -3368,6 +3368,7 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   ws_reconnect: 'debug',
   ws_resync_rejected: 'warn',
   ws_handler_failed: 'error',
+  delivery_disconnected: 'info',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;
@@ -3426,6 +3427,9 @@ export const CLIENT_LOG_DATA_KEYS = [
   'suppressed',
   'kind',
   'delayMs',
+  'runIds',
+  'draft',
+  'restoredToComposer',
 ] as const;
 
 export type ClientLogDataKey = (typeof CLIENT_LOG_DATA_KEYS)[number];

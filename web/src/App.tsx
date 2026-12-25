@@ -5883,20 +5883,28 @@ export default function App() {
   const recoverInFlightSends = useCallback(() => {
     const records = takeInFlightSends(inFlightSendsRef.current);
     if (records.length === 0) return;
+    const runIds: string[] = [];
+    let draft = 0;
+    let restoredToComposer = 0;
     for (const record of records) {
+      runIds.push(record.runId);
       const activeSessionId = activeSessionRef.current;
       const isCurrentView = record.sessionId === null ? activeSessionId === null : activeSessionId === record.sessionId;
       if (isCurrentView) {
+        restoredToComposer += 1;
         composerDirtyRef.current = true;
         const merged = mergeRestoredComposer(inputRef.current, attachmentsRef.current, record);
         if (merged.text !== inputRef.current) applyComposerText(merged.text);
         if (merged.attachments !== attachmentsRef.current) updateAttachments(() => merged.attachments);
-      } else if (record.sessionId) {
-        const stored = getComposerDraft(record.sessionId);
-        saveComposerDraft(record.sessionId, mergeRestoredDraft(stored, record));
-        syncDraftPresence(record.sessionId);
       } else {
-        saveDraft(mergeRestoredDraft(loadDraft(), record));
+        draft += 1;
+        if (record.sessionId) {
+          const stored = getComposerDraft(record.sessionId);
+          saveComposerDraft(record.sessionId, mergeRestoredDraft(stored, record));
+          syncDraftPresence(record.sessionId);
+        } else {
+          saveDraft(mergeRestoredDraft(loadDraft(), record));
+        }
       }
       if (draftRef.current?.runId === record.runId) {
         draftRef.current = null;
@@ -5904,6 +5912,12 @@ export default function App() {
       }
       dispatch({ type: 'drop-run', runId: record.runId });
     }
+    // Identifiers and counts only; prompt text, images and draft bodies stay local.
+    logClientEvent('info', 'delivery_disconnected', {
+      runIds: runIds.join(','),
+      draft,
+      restoredToComposer,
+    });
     setToast(t`连接断开，上一条消息状态未确认，已放回输入框`);
   }, [applyComposerText, dispatch, setToast, syncDraftPresence, updateAttachments]);
 
