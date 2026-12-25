@@ -57,13 +57,23 @@ async function waitIdle(): Promise<void> {
   assert.equal(status.state, 'idle', status.lastError?.message ?? 'indexer did not finish');
 }
 
+async function waitSummary() {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const summary = await getCostSummary({ kind: 'today' });
+    if (!summary.coverage.summaryPending && !summary.coverage.summaryError) return summary;
+    if (Date.now() >= deadline) return summary;
+    await sleep(20);
+  }
+}
+
 test('a scheduled warm start brings the indexer up without a page request', async () => {
   assert.equal(costsStarted(), false);
   scheduleCostsWarmStart(0);
   await waitStarted();
   await waitIdle();
 
-  const summary = await getCostSummary({ kind: 'today' });
+  const summary = await waitSummary();
   assert.equal(summary.totalMessages, 3);
   assert.ok(summary.totalCostUsd > 0, `cost ${summary.totalCostUsd}`);
 });
@@ -75,7 +85,7 @@ test('a transcript notification starts the indexer when none is running', async 
   await waitStarted();
   await waitIdle();
 
-  const summary = await getCostSummary({ kind: 'today' });
+  const summary = await waitSummary();
   assert.equal(summary.totalMessages, 3);
   assert.ok(summary.totalCostUsd > 0, `cost ${summary.totalCostUsd}`);
 });
@@ -97,7 +107,7 @@ test('scheduling twice keeps a single indexer', async () => {
   await waitStarted();
   await waitIdle();
 
-  const summary = await getCostSummary({ kind: 'today' });
+  const summary = await waitSummary();
   assert.equal(summary.totalMessages, 3);
   await shutdownCosts();
 });

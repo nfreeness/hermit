@@ -52,6 +52,18 @@ function writeTranscript(
 
 const tick = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+async function waitSummary(query: Parameters<typeof getCostSummary>[0]) {
+  const deadline = Date.now() + 15_000;
+  for (;;) {
+    const summary = await getCostSummary(query);
+    if (!summary.coverage.summaryPending && !summary.coverage.summaryError) return summary;
+    if (Date.now() >= deadline) {
+      assert.fail(`summary stayed pending: ${JSON.stringify(summary.coverage)}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
 test('concurrent identical queries share one run', async () => {
   const first = getCostSummary({ kind: 'today' });
   const second = getCostSummary({ kind: 'today' });
@@ -143,8 +155,8 @@ test('a forced sync reports complete coverage and indexed file counts', async ()
 test('sessions are paginated while totals stay whole', async () => {
   const all = await getCostSummary({ kind: 'all', force: true });
   assert.ok(all.totalSessions >= 3);
-  const first = await getCostSummary({ kind: 'all', limit: 1, offset: 0 });
-  const second = await getCostSummary({ kind: 'all', limit: 1, offset: 1 });
+  const first = await waitSummary({ kind: 'all', limit: 1, offset: 0 });
+  const second = await waitSummary({ kind: 'all', limit: 1, offset: 1 });
   assert.equal(first.sessions.length, 1);
   assert.equal(second.sessions.length, 1);
   assert.notEqual(first.sessions[0]?.sessionId, second.sessions[0]?.sessionId);
@@ -159,8 +171,8 @@ test('sessions with the same lastAt keep a stable page order', async () => {
   writeTranscript('tie-a', timestamp, 1_000_000, dir);
   await getCostSummary({ kind: 'all', force: true });
 
-  const first = await getCostSummary({ kind: 'all', limit: 500 });
-  const second = await getCostSummary({ kind: 'all', limit: 500 });
+  const first = await waitSummary({ kind: 'all', limit: 500 });
+  const second = await waitSummary({ kind: 'all', limit: 500 });
   assert.deepEqual(
     first.sessions.map((session) => session.sessionId),
     second.sessions.map((session) => session.sessionId),
@@ -182,14 +194,14 @@ test('session sort ranks the whole period before paging', async () => {
   const mine = (summary: Awaited<ReturnType<typeof getCostSummary>>) =>
     summary.sessions.filter((session) => session.sessionId.startsWith('sort-')).map((session) => session.sessionId);
 
-  const desc = await getCostSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'desc' });
-  const asc = await getCostSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'asc' });
+  const desc = await waitSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'desc' });
+  const asc = await waitSummary({ kind: 'all', sessionSort: 'costUsd', sessionOrder: 'asc' });
   assert.deepEqual(mine(desc), ['sort-b', 'sort-c', 'sort-a']);
   assert.deepEqual(mine(asc), ['sort-a', 'sort-c', 'sort-b']);
 
   // The first page must be the top of the ranking, not a sorted slice of the
   // default (last-active) page.
-  const firstPage = await getCostSummary({ kind: 'all', limit: 1, sessionSort: 'costUsd', sessionOrder: 'desc' });
+  const firstPage = await waitSummary({ kind: 'all', limit: 1, sessionSort: 'costUsd', sessionOrder: 'desc' });
   assert.equal(firstPage.sessions[0]?.sessionId, desc.sessions[0]?.sessionId);
 });
 

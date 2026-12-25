@@ -9,7 +9,7 @@
  * metadata (name, api, family) that maker and route resolution need.
  */
 import { createHash } from 'node:crypto';
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, readFileSync, statSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
 import type { CostPricingInfo, CostPricingOverride, CostProviderRoute } from '@hermit/protocol';
 import { STATE_DIR, writeJsonAtomic } from '../../config.js';
@@ -470,6 +470,48 @@ export function reloadPricingIfChanged(): boolean {
   loadedMtimeMs = mtime;
   applyStore(loadStore());
   return true;
+}
+
+const PRICING_WATCH_DEBOUNCE_MS = 100;
+let pricingWatcher: FSWatcher | null = null;
+let pricingWatchTimer: NodeJS.Timeout | null = null;
+
+/**
+ * Watch `pricing.json` outside the request path. The summary request reads
+ * only the in-memory store; external edits are detected here, reloaded on a
+ * short debounce, and announced so the indexer recosts and the main cache key
+ * moves to the new fingerprint.
+ */
+export function startPricingWatch(onChanged: () => void): void {
+  if (pricingWatcher) return;
+  try {
+    const file = path.basename(PRICING_FILE);
+    const watcher = watch(path.dirname(PRICING_FILE), { persistent: false }, (_event, filename) => {
+      if (filename && filename.toString() !== file) return;
+      if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
+      pricingWatchTimer = setTimeout(() => {
+        pricingWatchTimer = null;
+        if (reloadPricingIfChanged()) onChanged();
+      }, PRICING_WATCH_DEBOUNCE_MS);
+      pricingWatchTimer.unref?.();
+    });
+    watcher.on('error', () => {
+      watcher.close();
+      if (pricingWatcher === watcher) pricingWatcher = null;
+    });
+    watcher.unref?.();
+    pricingWatcher = watcher;
+  } catch {
+    pricingWatcher = null;
+  }
+}
+
+/** Test hook: stop watching and clear the pending debounce. */
+export function stopPricingWatchForTests(): void {
+  if (pricingWatchTimer) clearTimeout(pricingWatchTimer);
+  pricingWatchTimer = null;
+  pricingWatcher?.close();
+  pricingWatcher = null;
 }
 
 const MODELS_DEV = 'https://models.dev/api.json';

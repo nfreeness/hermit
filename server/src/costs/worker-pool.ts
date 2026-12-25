@@ -33,6 +33,7 @@ import type { IndexParseOutcome } from '../claude/parser.js';
 import { createLogger } from '../logging/index.js';
 import { sourceById } from './sources/index.js';
 import type { ParseOptions, SourceBatch, SourceFileRef } from './types.js';
+import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
 
 const logger = createLogger({}, 'costs');
 const readModelLogger = createLogger({}, 'read-model');
@@ -53,6 +54,15 @@ interface CostJob {
   source: string;
   file: SourceFileRef;
   options?: ParseOptions;
+  /** User-visible summary query: jump queued cost scans. */
+  priority?: boolean;
+}
+
+interface CostQueryJob {
+  kind: 'costQuery';
+  request: CostQueryRequest;
+  /** User-visible summary query: jump queued background jobs in the lane. */
+  priority?: boolean;
 }
 
 interface TailJob {
@@ -80,7 +90,7 @@ interface IndexJob {
   priority?: boolean;
 }
 
-type PoolJob = CostJob | IndexJob | TailJob;
+type PoolJob = CostJob | CostQueryJob | IndexJob | TailJob;
 
 interface QueueEntry {
   id: number;
@@ -102,7 +112,7 @@ interface WorkerJobStats {
 interface WorkerMessage {
   ready?: boolean;
   id?: number;
-  data?: SourceBatch | IndexParseOutcome | null;
+  data?: SourceBatch | IndexParseOutcome | CostQueryResponse | null;
   error?: string;
   stats?: WorkerJobStats;
 }
@@ -303,7 +313,7 @@ export function __workerJobErrorForTests(kind: 'cost' | 'index' | 'tail', messag
   return workerJobError(lane, message);
 }
 
-/** Cost jobs may finish on the main thread; index jobs never may. */
+/** Cost scan jobs may finish on the main thread; summary queries and other jobs never may. */
 function fallbackOnMain(entry: QueueEntry): void {
   if (entry.job.kind === 'cost') {
     const source = sourceById(entry.job.source);
@@ -311,11 +321,15 @@ function fallbackOnMain(entry: QueueEntry): void {
     void result.then(entry.resolve, entry.reject);
     return;
   }
+  if (entry.job.kind === 'costQuery') {
+    entry.reject(new Error('cost query worker unavailable'));
+    return;
+  }
   entry.reject(new Error(entry.job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
 }
 
 function jobPriority(job: PoolJob): boolean {
-  return (job.kind === 'index' || job.kind === 'tail') && job.priority === true;
+  return job.priority === true;
 }
 
 class WorkerLane {
@@ -354,6 +368,7 @@ class WorkerLane {
         const source = sourceById(job.source);
         return (source ? source.parseFile(job.file, job.options) : Promise.resolve(null)) as Promise<T>;
       }
+      if (job.kind === 'costQuery') return Promise.reject(new Error('cost query worker unavailable'));
       return Promise.reject(new Error(job.kind === 'tail' ? 'tail worker unavailable' : 'index worker unavailable'));
     }
     const slot = this.slotFor(job);
@@ -438,6 +453,10 @@ class WorkerLane {
     const job = entry.job;
     if (job.kind === 'cost') {
       worker.postMessage({ id: entry.id, kind: 'cost', source: job.source, file: job.file, options: job.options });
+      return;
+    }
+    if (job.kind === 'costQuery') {
+      worker.postMessage({ id: entry.id, kind: 'costQuery', request: job.request });
       return;
     }
     if (job.kind === 'tail') {
@@ -536,7 +555,9 @@ class WorkerLane {
       const context =
         entry.job.kind === 'index' || entry.job.kind === 'tail'
           ? { sessionId: entry.job.sessionId }
-          : { source: entry.job.source };
+          : entry.job.kind === 'cost'
+            ? { source: entry.job.source }
+            : {};
       entry.reject(workerJobError(this, message.error, context));
     } else {
       entry.resolve(message.data ?? null);
@@ -708,6 +729,7 @@ class WorkerLane {
 
 function jobInfo(job: PoolJob): BackgroundJobInfo {
   if (job.kind === 'index' || job.kind === 'tail') return { kind: job.kind, sessionId: job.sessionId, file: job.file };
+  if (job.kind === 'costQuery') return { kind: 'cost' };
   return { kind: 'cost', source: job.source, file: job.file.path };
 }
 
@@ -724,6 +746,21 @@ export function parseWorkerResourceLimits(): { maxOldGenerationSizeMb: number; m
     maxOldGenerationSizeMb: MAX_OLD_GENERATION_MB,
     maxYoungGenerationSizeMb: MAX_YOUNG_GENERATION_MB,
   };
+}
+
+/**
+ * Run one cost summary query in the cost lane. It never falls back to the main
+ * thread: the caller serves a cached snapshot or reports the summary unavailable.
+ */
+export function queryCostSummaryInPool(job: {
+  request: CostQueryRequest;
+  priority?: boolean;
+}): Promise<CostQueryResponse> {
+  return costLane.submit<CostQueryResponse>({
+    kind: 'costQuery',
+    request: job.request,
+    priority: job.priority !== false,
+  });
 }
 
 export function scanInPool(source: string, file: SourceFileRef, options?: ParseOptions): Promise<SourceBatch | null> {

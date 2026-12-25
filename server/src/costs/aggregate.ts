@@ -36,10 +36,11 @@ import type {
   CostToolUsage,
   CostWindow,
 } from '@hermit/protocol';
-import { loadConfig, normalizeHiddenProjects } from '../config.js';
+import { loadConfig, normalizeHiddenProjects, normalizeProjectVisibility } from '../config.js';
 import type { AppConfig } from '../config.js';
 import { listProjects } from '../read-model/model.js';
 import { createProjectResolver, type ProjectGroupIndex } from '../claude/project-merge.js';
+import { resolveVisibleProjects } from '../claude/project-visibility.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { projectIdFor } from '../claude/project-id.js';
 import { canonicalPath } from '../claude/fsutil.js';
@@ -250,6 +251,7 @@ function buildConversations(
   batches: SourceBatch[],
   groups: ProjectGroupIndex,
   config: AppConfig,
+  configuredRoots: Set<string>,
 ): ConversationRecord[] {
   const configuredByPath = new Map<string, string>();
   for (const project of config.projects) {
@@ -266,8 +268,6 @@ function buildConversations(
   // Grouping is independent of visibility, but the "未添加项目" label still
   // follows the visible roots: with discovery on, a discovered project is not
   // unadded even though it is not in `config.projects`.
-  const configuredRoots = new Set(listProjects(config).map((project) => canonicalPath(project.path)));
-
   const byConversation = new Map<string, ConversationRecord>();
   const bucketSet = new Set<string>();
 
@@ -1334,23 +1334,91 @@ export function summarizeAggregates(
       pendingSessions: 0,
       oldestPendingMtime: null,
       rollupSeq: 0,
+      summaryPending: false,
+      summaryError: false,
+      ledgerVersion: 0,
     },
   };
 }
 
-/** The config-derived pieces both summary paths need. */
-export function costSummaryContext(): {
+export interface CostSummaryContext {
   config: AppConfig;
   groups: ProjectGroupIndex;
   canMergeGroup: (groupKey: string) => boolean;
-} {
-  const config = loadConfig();
-  const groups = createProjectResolver(config.projectMerges, worktrees);
+  configuredRoots: Set<string>;
+}
+
+/** Visible project roots, without touching the read-model layout caches (worker path). */
+function workerConfiguredRoots(
+  config: AppConfig,
+  groups: ProjectGroupIndex,
+  discoveredProjectPaths: readonly string[],
+): Set<string> {
+  const claimed = new Set<string>();
+  for (const project of config.projects) {
+    claimed.add(groups.groupOfCanonical(canonicalPath(project.path)));
+  }
+  const discovered = new Set<string>();
+  for (const raw of discoveredProjectPaths) {
+    discovered.add(groups.groupOfCanonical(canonicalPath(raw)));
+  }
+  const hidden = new Set<string>();
+  for (const raw of normalizeHiddenProjects(config.hiddenProjects)) {
+    const canonical = canonicalPath(raw);
+    const root = worktrees.rootOfCanonical(canonical);
+    if (root !== canonical || groups.sourceCanonicals.has(root)) continue;
+    hidden.add(groups.groupOfCanonical(root));
+  }
+  const visible = resolveVisibleProjects({
+    claimed,
+    discovered,
+    hidden,
+    visibility: normalizeProjectVisibility(config.projectVisibility),
+  });
+  for (const target of groups.targetCanonicals) {
+    if (!hidden.has(target)) visible.add(target);
+  }
+  for (const source of groups.sourceCanonicals) visible.delete(source);
+  return visible;
+}
+
+/**
+ * The config-derived pieces both summary paths need.
+ *
+ * The request worker passes its committed config snapshot and the ledger's
+ * project paths so it never reads the main thread's layout or config caches;
+ * other callers keep the layout-backed visible project set.
+ */
+export function costSummaryContext(
+  config: AppConfig = loadConfig(),
+  options: { discoveredProjectPaths?: readonly string[] } = {},
+): CostSummaryContext {
+  let groups: ProjectGroupIndex;
+  let configuredRoots: Set<string>;
+  if (options.discoveredProjectPaths !== undefined) {
+    // Refresh worktree resolution before building merge groups so a newly
+    // created/removed linked worktree is grouped like the main layout would.
+    const candidates = new Set<string>();
+    for (const project of config.projects) candidates.add(project.path);
+    for (const value of normalizeHiddenProjects(config.hiddenProjects)) candidates.add(value);
+    for (const merge of config.projectMerges ?? []) {
+      candidates.add(merge.from);
+      candidates.add(merge.to);
+    }
+    for (const value of options.discoveredProjectPaths) candidates.add(value);
+    for (const raw of candidates) worktrees.rootOfFresh(raw);
+    groups = createProjectResolver(config.projectMerges, worktrees);
+    configuredRoots = workerConfiguredRoots(config, groups, options.discoveredProjectPaths);
+  } else {
+    groups = createProjectResolver(config.projectMerges, worktrees);
+    configuredRoots = new Set(listProjects(config).map((project) => canonicalPath(project.path)));
+  }
   const hiddenGroups = new Set(normalizeHiddenProjects(config.hiddenProjects).map(canonicalPath));
   return {
     config,
     groups,
     canMergeGroup: (groupKey) => !groups.targetCanonicals.has(groupKey) && !hiddenGroups.has(groupKey),
+    configuredRoots,
   };
 }
 
@@ -1372,8 +1440,9 @@ export function buildCostSummary(
   // One config read for the whole summary: grouping the conversations and
   // filtering by a merged project must use the same merge index, or a merge
   // landing between two reads silently drops a group's spend.
-  const { config, groups, canMergeGroup } = costSummaryContext();
-  const allSessions = buildConversations(batches, groups, config);
+  const context = costSummaryContext();
+  const { config, groups, canMergeGroup } = context;
+  const allSessions = buildConversations(batches, groups, config, context.configuredRoots);
   dedupeEvents(allSessions);
   const availableSources = [...new Set(allSessions.map((session) => session.source))].sort();
   const projectFilter = options.projectPath ? canonicalPath(options.projectPath) : null;

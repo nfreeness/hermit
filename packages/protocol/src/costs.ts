@@ -145,6 +145,12 @@ export interface CostCoverage {
   /** Earliest mtime among pending files; null when nothing is waiting. */
   oldestPendingMtime: string | null;
   rollupSeq: number;
+  /** The summary query is running in the cost lane; this snapshot may be stale. */
+  summaryPending: boolean;
+  /** The last query failed; the returned snapshot is the previous cached one. */
+  summaryError: boolean;
+  /** Monotonic ledger mutation version the summary was computed against. */
+  ledgerVersion: number;
 }
 
 /**
@@ -244,6 +250,8 @@ export interface CostStatus {
   lastError: { code: string; message: string } | null;
   pricing: { stale: boolean; version: string };
   db: { schemaVersion: number; rollupSeq: number; sizeBytes: number };
+  /** Latest ledger mutation version the indexer has published. */
+  ledgerVersion: number;
   /** Per-runtime progress and coverage; an empty list before the first pass. */
   sources: CostSourceInfo[];
 }

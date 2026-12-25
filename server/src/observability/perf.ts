@@ -13,7 +13,8 @@ import type { RunSpoolStats } from '../agent/run-spool.js';
 import { parserCacheStats } from '../claude/parser.js';
 import { poolDisabled, poolLaneStats, poolSize, poolStats } from '../costs/worker-pool.js';
 import { COST_MMAP_SIZE_BYTES, COST_READER_CACHE_KIB, COST_WRITER_CACHE_KIB, DB_PATH } from '../costs/store/schema.js';
-import { costQueryStats } from '../costs/store/read.js';
+import { costQueryStats } from '../costs/query-stats.js';
+import { costSummaryCacheStats } from '../costs/index.js';
 import {
   loadedReadModelVersion,
   readModelStatus,
@@ -117,6 +118,8 @@ export interface ServerPerfSnapshot {
   };
   /** Cost ledger summary query budget counters (bounded window rows + timings). */
   costQueries: ReturnType<typeof costQueryStats>;
+  /** Main-thread versioned cost summary snapshot cache. */
+  costSummaryCache: ReturnType<typeof costSummaryCacheStats>;
   /** App-state write queue: batches, writes, external syncs and ignored echoes. */
   appState: ReturnType<typeof appStateStats>;
   /** Search and cache budgets for session search, file search, git and extensions. */
@@ -307,6 +310,7 @@ export function createPerfObserver(deps: {
         lanes: poolLaneStats(),
       },
       costQueries: costQueryStats(),
+      costSummaryCache: costSummaryCacheStats(),
       appState: appStateStats(),
       search: {
         sessions: sessionSearchStats(),

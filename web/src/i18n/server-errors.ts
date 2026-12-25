@@ -194,6 +194,7 @@ const serverErrors: Record<ServerErrorCode, Translate> = {
   costs_range_required: () => t`自定义时段需要 start 和 end（YYYY-MM-DD）`,
   costs_source_invalid: () => t`未知的费用来源`,
   costs_unavailable: () => t`无法读取费用数据`,
+  costs_summary_unavailable: () => t`费用摘要暂时不可用，请稍后重试`,
   costs_patch_required: () => t`需要 overrides 或 routes`,
   usage_unavailable: () => t`加载订阅额度失败`,
   side_question_busy: () => t`当前会话已有一个侧边提问在进行`,

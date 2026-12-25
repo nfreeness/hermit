@@ -8,7 +8,6 @@
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import type { CostPeriodKind, CostSessionSort, CostSortOrder, CostSummary } from '@hermit/protocol';
-import { listProjects } from '../../read-model/model.js';
 import { canonicalPath } from '../../claude/fsutil.js';
 import { worktrees } from '../../claude/worktree-root.js';
 import { addDays, dayKey, daysBetween, resolveTimeZone, SERVER_TIME_ZONE } from '../../time.js';
@@ -27,6 +26,7 @@ import type { ProjectGroupIndex } from '../../claude/project-merge.js';
 import type { DatabaseSync } from 'node:sqlite';
 import type { CostCoverage, CostHourlyTokens, CostSourceInfo } from '@hermit/protocol';
 import { countIndexedFiles } from './write.js';
+import { recordCostQueryStats } from '../query-stats.js';
 
 const WINDOW_MS = 5 * 3_600_000;
 const WINDOW_QUERY_MS = 70 * 3_600_000;
@@ -35,39 +35,10 @@ export const COST_SUMMARY_LIMIT_MAX = 500;
 export const COST_QUERY_DAY_SPAN_MAX = 7_300;
 export const COST_QUERY_WINDOW_MAX_MS = WINDOW_QUERY_MS;
 
-export interface CostQueryStats {
-  queries: number;
-  totalMs: number;
-  maxMs: number;
-  lastMs: number;
-  lastWindowRows: number;
-  maxWindowRows: number;
-}
+export type { CostQueryStats } from '../query-stats.js';
+export { costQueryStats, __resetCostQueryStatsForTests } from '../query-stats.js';
 
-const queryStats: CostQueryStats = {
-  queries: 0,
-  totalMs: 0,
-  maxMs: 0,
-  lastMs: 0,
-  lastWindowRows: 0,
-  maxWindowRows: 0,
-};
-
-/** Aggregate query timings and recent-window row counts for diagnostics/perf. */
-export function costQueryStats(): CostQueryStats {
-  return { ...queryStats };
-}
-
-export function __resetCostQueryStatsForTests(): void {
-  queryStats.queries = 0;
-  queryStats.totalMs = 0;
-  queryStats.maxMs = 0;
-  queryStats.lastMs = 0;
-  queryStats.lastWindowRows = 0;
-  queryStats.maxWindowRows = 0;
-}
-
-interface StoreQuery {
+export interface StoreQuery {
   kind: CostPeriodKind;
   customStart?: string;
   customEnd?: string;
@@ -82,6 +53,11 @@ interface StoreQuery {
   coverage: CostCoverage;
   /** Per-runtime labels and coverage from the indexer status. */
   sourceInfo?: CostSourceInfo[];
+  /**
+   * Explicit config/context for worker queries. The main-thread default reads
+   * the committed config snapshot and the layout-backed visible roots.
+   */
+  context?: { config: AppConfig; worker?: boolean };
 }
 
 interface SessionRow {
@@ -179,6 +155,7 @@ function rawZone(query: StoreQuery): { key: 'local' | 'utc'; timeZone: string } 
 function naming(
   config: AppConfig,
   groups: ProjectGroupIndex,
+  configuredRoots: Set<string>,
 ): {
   configuredRoots: Set<string>;
   labelOf: (projectPath: string) => string;
@@ -194,7 +171,6 @@ function naming(
     if (!configuredByPath.has(canonical)) configuredByPath.set(canonical, name);
     if (!source && !worktree) configuredByPath.set(groupKey, name);
   }
-  const configuredRoots = new Set(listProjects(config).map((project) => canonicalPath(project.path)));
   return {
     configuredRoots,
     labelOf: (projectPath) => configuredByPath.get(projectPath) ?? (path.basename(projectPath) || projectPath),
@@ -283,9 +259,10 @@ function aggregatesFromRows(
   hourRows: HourDbRow[],
   groups: ProjectGroupIndex,
   config: AppConfig,
+  configuredRoots: Set<string>,
   allowed: Set<string> | null,
 ): SessionAggregate[] {
-  const { configuredRoots, labelOf, labelGroup } = naming(config, groups);
+  const { labelOf, labelGroup } = naming(config, groups, configuredRoots);
   const bySession = new Map<string, DayDbRow[]>();
   const modelsBySession = new Map<string, ModelDbRow[]>();
   const toolsBySession = new Map<string, ToolDbRow[]>();
@@ -427,22 +404,27 @@ export function readCostSummary(db: DatabaseSync, query: StoreQuery): CostSummar
     });
   } finally {
     const ms = performance.now() - started;
-    queryStats.queries += 1;
-    queryStats.totalMs += ms;
-    queryStats.maxMs = Math.max(queryStats.maxMs, ms);
-    queryStats.lastMs = ms;
-    queryStats.lastWindowRows = windowRowCount;
-    queryStats.maxWindowRows = Math.max(queryStats.maxWindowRows, windowRowCount);
+    recordCostQueryStats({
+      queries: 1,
+      totalMs: ms,
+      maxMs: ms,
+      lastMs: ms,
+      lastWindowRows: windowRowCount,
+      maxWindowRows: windowRowCount,
+    });
   }
 }
 
 function readCostSummaryInner(db: DatabaseSync, query: StoreQuery, onWindowRows: (count: number) => void): CostSummary {
-  const { config, groups, canMergeGroup } = costSummaryContext();
   const zone = rawZone(query);
   const now = new Date();
   const sessions = db
     .prepare('SELECT source, conversation_id, project_key, title, item_first_ms, item_last_ms FROM sessions')
     .all() as unknown as SessionRow[];
+  const { config, groups, canMergeGroup, configuredRoots } = costSummaryContext(
+    query.context?.config,
+    query.context?.worker ? { discoveredProjectPaths: sessions.map((session) => session.project_key) } : undefined,
+  );
   const allowed = allowedKeys(sessions, groups, query.projectPath, query.source);
   // The source filter's own options come from the ledger, not from the
   // filtered answer: a filtered page must still know every runtime exists.
@@ -500,7 +482,17 @@ function readCostSummaryInner(db: DatabaseSync, query: StoreQuery, onWindowRows:
     )
     .all(zone.key, startDay, endDay) as unknown as HourDbRow[];
 
-  const aggregates = aggregatesFromRows(candidates, dayRows, modelRows, toolRows, hourRows, groups, config, allowed);
+  const aggregates = aggregatesFromRows(
+    candidates,
+    dayRows,
+    modelRows,
+    toolRows,
+    hourRows,
+    groups,
+    config,
+    configuredRoots,
+    allowed,
+  );
 
   // Exact message times anchor the windows. A window that can appear in the
   // last 12 starts at most 60h before now; 70h leaves room for the 5h leading

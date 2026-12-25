@@ -43,6 +43,9 @@ const coverage = {
   pendingSessions: 0,
   oldestPendingMtime: null,
   rollupSeq: 1,
+  summaryPending: false,
+  summaryError: false,
+  ledgerVersion: 1,
 };
 
 function seedLedger(): void {

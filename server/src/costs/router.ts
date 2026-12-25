@@ -6,7 +6,13 @@ import type {
   CostSessionSort,
   CostSortOrder,
 } from '@hermit/protocol';
-import { getCostStatus, getCostSummary, notifyPricingChanged, warmPricing } from './index.js';
+import {
+  CostSummaryUnavailableError,
+  getCostStatus,
+  getCostSummary,
+  notifyPricingChanged,
+  warmPricing,
+} from './index.js';
 import { pricingInfo, pricingOverrides, pricingRoutes, savePricingOverrides, savePricingRoutes } from './pricing.js';
 import { SOURCES } from './sources/index.js';
 import { sendJson } from '../http/send.js';
@@ -129,6 +135,11 @@ export function costsRouter(): Router {
       });
       await sendJson(req, res, summary);
     } catch (error) {
+      if (error instanceof CostSummaryUnavailableError) {
+        res.setHeader('Retry-After', '2');
+        sendError(res, 503, 'costs_summary_unavailable', '费用摘要暂时不可用，请稍后重试');
+        return;
+      }
       sendError(res, 500, 'costs_unavailable', error instanceof Error ? error.message : '无法读取费用数据');
     }
   });

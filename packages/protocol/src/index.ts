@@ -3238,6 +3238,7 @@ export type ServerErrorCode =
   | 'costs_range_required'
   | 'costs_source_invalid'
   | 'costs_unavailable'
+  | 'costs_summary_unavailable'
   | 'costs_patch_required'
   | 'usage_unavailable'
   | 'side_question_busy'

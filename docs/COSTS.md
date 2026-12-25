@@ -15,8 +15,12 @@
   共享解析池；写事实表、重算事件胜者、物化会话 rollup
                      │ SQLite (WAL)
                      ▼
-只读查询 (costs/store/read.ts，主线程)
+只读查询 (costs/query-worker.ts，cost 车道 worker 内的只读连接)
   rollup 行 -> SessionAggregate -> summarizeAggregates
+                     │
+                     ▼
+主线程摘要服务 (costs/index.ts)
+  版本化 LRU 缓存 + 同 key 单飞 + 旧快照/冷启动骨架
                      │
                      ▼
 协议 CostSummary (packages/protocol/src/costs.ts)
@@ -55,13 +59,15 @@
 - `session_day` / `session_day_model` / `session_day_tool` / `session_hour` / `session_events` 是物化 rollup，按 `(source, conversationId)` 重建；`dirty_sessions` 用「原因集合 + 版本」记录待重算，避免同一会话并发写入时丢通知。`session_events` 的覆盖索引 `(at_ms, source, conversation_id, cost_usd)` 同时包含会话与金额，最近窗口查询只扫索引，不按事件回表。
 - `session_hour` 除金额外还存每小时的 input / output / cache read / cache write：只有单日周期在 `CostDayPoint.hourlyTokens` 里返回它，多日周期不带这 24 组桶，免得长周期响应被它撑大。它与日级 token 同一规则，cost-state 桶不计 token，只计金额。
 - 写连接使用 256MB 页缓存、只读连接使用 16MB 页缓存，两者都启用 2GB mmap 与 WAL（自动 checkpoint 1000 页，journal 上限 64MB）。事件与胜者行按随机 B-tree 叶插入；账本工作集超过页缓存后，每次插入都要等叶页读取，mmap 让这些读走 OS 页缓存而不在 SQLite 里再拷一份。冷建库的墙钟主要由这部分随机写决定，解析由并行 worker 承担并与之重叠。
-- 查询预算：`limit` 最大 500，按天聚合最多跨 7300 天，最近事件窗口最多 70 小时；`costQueryStats()` 记录查询次数、耗时与窗口扫描行数，接入 `/api/diagnostics/perf` 的 `costQueries` 与 perf 账本。
+- 查询预算：`limit` 最大 500，按天聚合最多跨 7300 天，最近事件窗口最多 70 小时；`costQueryStats()` 记录查询次数、耗时与窗口扫描行数，接入 `/api/diagnostics/perf` 的 `costQueries` 与 perf 账本；`costSummaryCacheStats()` 的条目/字节/命中/淘汰/在途统计对应 `/api/diagnostics/perf` 的 `costSummaryCache`。
+- 费用摘要查询在共享解析池的 `cost` 车道 worker 里以只读连接执行（`costs/query-worker.ts`），主线程不开 `DatabaseSync`、不读 SQLite。主线程用版本化 LRU 缓存保存最近结果（默认 128 条 / 32 MiB，超出按 LRU 淘汰）：缓存 key 含完整 query、`CostStatus.ledgerVersion`（`rollup_seq`）、价格指纹、配置提交版本、布局版本与 60 秒时间桶；数据、价格、配置、布局或时间桶任一变化都会换 key。同一完整 key 的非 force 并发请求共享一次 worker 查询；非 force 请求不等待查询，先返回同 query 的旧快照或冷启动骨架（`coverage.summaryPending = true`、`coverage.indexing = true`），查询完成后写入缓存供下一次请求读取。骨架的 `availableSources` 包含已注册来源、状态已报告的来源及本次请求筛选的合法来源，避免旧客户端误以为来源消失而清掉本地筛选记忆。`force: true` 先等待一次同步再执行并等待 worker 查询（5s 超时），成功刷新缓存；失败时若有旧快照则返回旧快照并标 `coverage.summaryError = true`，否则返回 503 `costs_summary_unavailable` 与 `Retry-After: 2`。非 force 查询失败会在 1 秒窗口内把同 key 的后续请求转到同样的旧快照+错误或 503，而不是热循环重查；失败记结构化日志 `cost_summary_query_failed`（不含查询结果与正文）。
+- 价格覆盖 `pricing.json` 由 `$STATE_DIR` 上的非持久 `fs.watch`（100ms debounce）在后台检测变更并重载价格、推进价格指纹、更新 `pricingStale` 与通知状态；请求路径只读内存里的价格与指纹，不再同步 stat/read 价格文件。写价格、启动加载与索引器进程内的价格同步属于写路径；外部变更在下一次摘要查询换 key 后失效。
 - 追加批次在满足条件时走快速 rollup：全部是未覆盖的新事件、没有新 cost-state、没有覆盖范围或会话元数据变化，且该会话没有待重算、价格与 rollup 版本都是当前值。此时只把新增事件并入涉及的日/模型/工具/小时行。任一条件不满足就退回整会话重建，包括：价格重算、pending dirty、重复 id、cost-state 到达；子代理事件落在父会话 cost-state 覆盖范围内；以及新事件所属模型在 cost-state 里是零成本或价表无法定价（全量会按成本状态清零或 blended 计价，快速路径不能只按价表算）。
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
 - 发现不完整时（目录读失败）不删除任何事实；完整发现时，除发现结果里标记为保留的会话外，把缺失文件当作删除处理。
 - 文件监听可能丢事件（网络盘、编辑器保存、`fs.watch` 自身）。索引器每 30 秒做一次静默发现：只比较元数据，不改变对外状态；发现变化才进入正常同步。`HERMIT_COST_WATCHDOG_MS` 可缩短间隔，测试用。
 - 索引器在 server 启动后等读模型的首次摘要与正文 pass 完成、并回收空闲解析 worker 后立即拉起（`scheduleCostsWarmStart(0)`；单独调用 `scheduleCostsWarmStart()` 默认延迟 5 秒，`HERMIT_COST_WARM_START_MS` 可调），不等费用页请求；transcript 变化也会在索引器未运行时把它拉起。这样两套解析池不会在启动时叠加峰值。启动后先跑一次发现，再按 mtime 从新到旧解析，最近的会话先出现在页面上；App 启动前积压的变更在后台消化，打开费用页只是读快照。
-- 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存（当前 `SCHEMA_VERSION=5`，升级覆盖索引时备份旧库）；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。普通请求（包括冷启动后的第一个请求）只读当前快照，不等索引完成；只有 `force: true` 会等待一次同步。
+- 账本可以删除；下一次启动会全量重建。schema 版本变化时旧账本会备份后重建，因为账本只是缓存（当前 `SCHEMA_VERSION=5`，升级覆盖索引时备份旧库）；首次建库的 DDL 与 `PRAGMA user_version` 在同一个事务里，建到一半崩溃留下的「有表但没有版本」也会备份后重建，不会永远卡在 `table already exists`。首次建库耗时与历史语料大小成正比，期间接口返回 `coverage.indexing = true` 和阶段性数据，Web 会继续轮询。非 force 请求只读主线程缓存或返回旧快照/骨架（标 `summaryPending` 并保持 `indexing = true`），不等索引完成也不阻塞在 worker 查询上；只有 `force: true` 会等待一次同步并等待查询结果。
 
 ### 覆盖状态与分页
 
@@ -69,12 +75,13 @@
 
 - `filesComplete`：请求周期内的文件与 rollup 都已处理完。
 - `indexing` / `pendingFiles` / `pendingSessions`：索引器仍在工作，页面应继续轮询。待解析文件按 mtime 判断是否落在请求周期内：只有 `mtime` 不早于周期起点（`oldestPendingMtime` / `latestPendingMtime` 中取后者）的文件才算 `pendingFiles`，所以冷建库时正在补历史不会让「今天」永远显示未完成；rollup 待算会话没有周期标记，保守计入。
+- `summaryPending` / `summaryError` / `ledgerVersion`：本次响应是否仍是旧快照或冷启动骨架（对应 worker 摘要查询尚未完成）、是否是查询失败时退回的旧快照，以及摘要对应的账本版本（与 `CostStatus.ledgerVersion` 同源）。`summaryPending` 会让 `indexing` 同时为真，旧客户端据此继续轮询；`summaryError` 只用于错误回退。
 - `pricingStale`：价格已变、重算未完成，数字仍是旧价。
-- `rollupSeq`：rollup 的单调序号，可用来判断两次响应之间是否有新结果。
+- `rollupSeq`：rollup 的单调序号，可用来判断两次响应之间是否有新结果；`ledgerVersion` 是摘要查询 key 使用的账本版本。
 
 `CostSummary.sourceInfo` 与 `CostStatus.sources` 按来源报告 `files` / `indexedFiles` / `pendingFiles` / `unreadableFiles` / `retainedFiles` / `lastError`。解析内容超限的文件在索引器进程内按 `source+path+mtime/ctime/size/ino/schemaVersion` 跳过，直到文件签名变化才重试；期间不计入 `pendingFiles`/`indexedFiles`，计入 `unreadableFiles`，`lastError.code` 为 `costs_source_content_limit`。`availableSources` 仍是来源筛选的权威集合：只有已索引数据里出现过的来源才可选，`sourceInfo` 用来补标签和覆盖提示，不能反过来扩大筛选。有不可读或保留文件时，费用页在筛选区下方提示「来源 X 有 N 个文件未计入」，待解析数量仍只看 `coverage`。
 
-`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。
+`GET /api/costs/status` 返回同一份状态的详细版（总文件数、最近一次发现时间、数据库大小、错误）。`GET /api/costs/summary` 默认只返回前 200 个会话行（`limit` 最大 500，`offset` 翻页），`totalSessions`、各 token 总数和金额始终是全量。Web 只取 100 个会话、不翻页：这是一份「刚做了什么」的短名单，不是归档；更早的会话靠筛选查看。Web 在 `indexing` 或 `pricingStale` 时每 1.5 秒重新读取只读快照；标签页隐藏时暂停请求，恢复可见后立即继续。摘要查询不可用且无旧快照时返回 503 `costs_summary_unavailable`（前端按错误码翻译，见 `web/src/i18n/server-errors.ts`），携带 `Retry-After: 2`。
 
 ## 2. 事件与事实
 
@@ -164,15 +171,16 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 | `costs/sources/index.ts` | 来源注册表 |
 | `costs/sources/claude-code/scan.ts` | Claude Code 布局与 jsonl 解析、标题、covered 行号、cost-state 折叠 |
 | `costs/sources/codex/scan.ts` | Codex rollout 布局与解析：`token_usage_record` 与 `token_count` 对账、`turn_context` 模型、缓存 token 拆分、压缩归档与子线程归属 |
-| `costs/index.ts` | 主线程服务：启动后预热索引器、变化时按需启动、只读连接、in-flight 合并、状态与覆盖组装 |
+| `costs/index.ts` | 主线程服务：启动后预热索引器、变化时按需启动、摘要 LRU 缓存、同 key 单飞、旧快照/骨架与错误映射、状态与覆盖组装、`pricing.json` watcher 接线 |
+| `costs/query-worker.ts`、`costs/query-stats.ts` | cost 车道 worker 内的只读查询连接、布局失效与事务；共享查询统计（主线程与 worker 同源） |
 | `costs/indexer.ts`、`indexer-worker.mjs` | 唯一写连接；文件发现、增量解析、胜者重算、rollup、价格重算 |
 | `costs/store/schema.ts` | SQLite schema、连接（writer/readOnly）、meta 与 schema 版本 |
 | `costs/store/statements.ts` | 按连接缓存预编译语句 |
 | `costs/store/write.ts` | 事实写入、追加检查点、去重胜者、dirty 会话、会话 rollup |
-| `costs/store/read.ts` | 只读汇总查询、项目过滤、窗口事件、分页 |
 | `costs/store/ipc.ts` | 主线程与索引器 worker 的消息类型 |
-| `costs/worker-pool.ts`、`parse-worker.mjs` | 共享解析池；worker 与主线程回退走同一个适配器 |
-| `costs/aggregate.ts` | 会话合并、去重、权威分配、时段/项目/模型/工具汇总、5 小时窗口 |
+| `costs/worker-pool.ts`、`parse-worker.mjs` | 共享解析池（`index`/`cost`/`tail` 车道）；解析与摘要查询走 worker，配置/布局随 job 传递 |
+| `costs/aggregate.ts` | 会话合并、去重、权威分配、时段/项目/模型/工具汇总、5 小时窗口；`costSummaryContext` 支持 worker 内按布局规则解析可见项目 |
+| `costs/store/read.ts` | 只读汇总查询、项目过滤、窗口事件、分页（接收已解析 context，不自行同步读配置/布局） |
 | `costs/pricing.ts`、`costs/tariffs/` | 供应商价表、峰谷、路由、覆盖与价格指纹 |
 | `costs/router.ts` | `/api/costs/summary`、`/api/costs/status`、价格读写 |
 | `costs/bench/`、`scripts/costs-bench.ts`、`scripts/costs-fixture.ts` | 合成语料、预算门槛与基准入口 |

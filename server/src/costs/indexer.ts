@@ -62,6 +62,7 @@ const status: CostStatus = {
   lastError: null,
   pricing: { stale: false, version: '' },
   db: { schemaVersion: SCHEMA_VERSION, rollupSeq: 0, sizeBytes: 0 },
+  ledgerVersion: 0,
   sources: [],
 };
 
@@ -137,7 +138,9 @@ function dbSize(): number {
 }
 
 function refreshDbStatus(): void {
-  status.db.rollupSeq = Number(getMeta(db, 'rollup_seq') ?? 0);
+  const rollupSeq = Number(getMeta(db, 'rollup_seq') ?? 0);
+  status.db.rollupSeq = rollupSeq;
+  status.ledgerVersion = rollupSeq;
   status.db.sizeBytes = dbSize();
   status.sessions.pending = dirtyCount(db);
   status.recentReady = status.files.pending === 0 && status.sessions.pending === 0;

@@ -8958,6 +8958,10 @@ msgstr "调用方式"
 msgid "费用"
 msgstr "费用"
 
+#: src/i18n/server-errors.ts
+msgid "费用摘要暂时不可用，请稍后重试"
+msgstr "费用摘要暂时不可用，请稍后重试"
+
 #: src/components/settings/claude-code/schema.ts
 msgid "超出部分写入文件，改返回预览与路径（4000–128000）"
 msgstr "超出部分写入文件，改返回预览与路径（4000–128000）"

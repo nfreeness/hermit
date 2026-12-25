@@ -1,14 +1,13 @@
 /**
  * Cost service façade (main thread).
  *
- * The indexer worker owns the ledger's only write connection. This module
- * starts it lazily, keeps a read-only snapshot connection for requests, and
- * forwards transcript/pricing notifications. A request never parses a
- * transcript and never scans the fact tables.
+ * The indexer worker owns the ledger's only write connection; summary queries
+ * run in the cost worker lane against a lazy read-only connection. The main
+ * thread keeps only a versioned in-memory snapshot cache: a request never
+ * opens SQLite, reads config from disk or parses a transcript.
  */
 import { existsSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import type { DatabaseSync } from 'node:sqlite';
 import { Worker } from 'node:worker_threads';
 import type {
   CostCoverage,
@@ -19,16 +18,19 @@ import type {
   CostStatus,
   CostSummary,
 } from '@hermit/protocol';
-import { STATE_DIR } from '../config.js';
+import { getConfigCommitRevision, loadConfig, STATE_DIR } from '../config.js';
 import { createLogger } from '../logging/index.js';
-import { SERVER_TIME_ZONE } from '../time.js';
-import { makePeriod, periodBounds } from './aggregate.js';
-import { ensureCostsDir, openReader, SCHEMA_VERSION } from './store/schema.js';
-import { readCostSummary } from './store/read.js';
+import { dayKey, SERVER_TIME_ZONE, resolveTimeZone } from '../time.js';
+import { makePeriod, periodBounds, summarizeAggregates } from './aggregate.js';
+import { ensureCostsDir, SCHEMA_VERSION } from './store/schema.js';
 import type { IndexerToMain, MainToIndexer } from './store/ipc.js';
-import { getPricingFingerprint, refreshPricing, reloadPricingIfChanged } from './pricing.js';
+import { getPricingFingerprint, refreshPricing, startPricingWatch } from './pricing.js';
+import type { CostQueryRequest, CostQueryResponse } from './query-worker.js';
 import { SOURCES } from './sources/index.js';
-import { parseWorkerResourceLimits } from './worker-pool.js';
+import { getLayoutVersion } from '../read-model/model.js';
+import { parseWorkerResourceLimits, queryCostSummaryInPool } from './worker-pool.js';
+import { recordCostQueryStats } from './query-stats.js';
+import { errorMessage } from '../coded-error.js';
 
 // The old per-file JSON cache is gone; remove it once so an upgrade does not
 // leave ~30 MB of unread files behind.
@@ -39,7 +41,7 @@ try {
   /* a read-only state dir is not a reason to fail */
 }
 
-interface CostQuery {
+export interface CostQuery {
   kind: CostPeriodKind;
   customStart?: string;
   customEnd?: string;
@@ -55,12 +57,25 @@ interface CostQuery {
   sessionOrder?: CostSortOrder;
 }
 
+/** Raised when no cached snapshot exists and the cost lane could not answer. */
+export class CostSummaryUnavailableError extends Error {
+  readonly code = 'costs_summary_unavailable';
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'CostSummaryUnavailableError';
+  }
+}
+
 const START_TIMEOUT_MS = 10_000;
 const FORCE_WAIT_MS = 5_000;
+const FORCE_QUERY_TIMEOUT_MS = 5_000;
+const FAILURE_RETRY_MS = 1_000;
+const NOW_BUCKET_MS = 60_000;
+let summaryCacheMaxEntries = 128;
+let summaryCacheMaxBytes = 32 * 1024 * 1024;
 const logger = createLogger({}, 'costs');
 
 let worker: Worker | null = null;
-let reader: DatabaseSync | null = null;
 let startPromise: Promise<void> | null = null;
 let nextSyncId = 1;
 const syncWaiters = new Map<number, () => void>();
@@ -86,8 +101,84 @@ let status: CostStatus = {
   lastError: null,
   pricing: { stale: false, version: '' },
   db: { schemaVersion: SCHEMA_VERSION, rollupSeq: 0, sizeBytes: 0 },
+  ledgerVersion: 0,
   sources: [],
 };
+
+/** 128-entry / 32 MiB LRU over the wire summary; the worker owns the SQL work. */
+interface SummaryCacheEntry {
+  key: string;
+  queryKey: string;
+  summary: CostSummary;
+  bytes: number;
+}
+
+const summaryCache = new Map<string, SummaryCacheEntry>();
+const latestSummaryKey = new Map<string, string>();
+let summaryCacheBytes = 0;
+let summaryCacheHits = 0;
+let summaryCacheMisses = 0;
+let summaryCacheStaleHits = 0;
+let summaryCacheEvictions = 0;
+
+/** Latest single-flight query job per full cache key. */
+const queryJobs = new Map<string, Promise<CostSummary>>();
+/** Recent failures per full cache key, to answer errors instead of hot-looping. */
+const failedQueries = new Map<string, { at: number; message: string }>();
+
+export interface CostSummaryCacheStats {
+  entries: number;
+  bytes: number;
+  maxEntries: number;
+  maxBytes: number;
+  hits: number;
+  misses: number;
+  staleHits: number;
+  evictions: number;
+  pending: number;
+}
+
+export function costSummaryCacheStats(): CostSummaryCacheStats {
+  return {
+    entries: summaryCache.size,
+    bytes: summaryCacheBytes,
+    maxEntries: summaryCacheMaxEntries,
+    maxBytes: summaryCacheMaxBytes,
+    hits: summaryCacheHits,
+    misses: summaryCacheMisses,
+    staleHits: summaryCacheStaleHits,
+    evictions: summaryCacheEvictions,
+    pending: queryJobs.size,
+  };
+}
+
+/** Test hook: insert a snapshot without running the worker, to exercise LRU bounds. */
+export function __storeSummaryForTests(query: CostQuery, summary: CostSummary): void {
+  const state = queryState(query);
+  storeSummary(state.key, state.queryKey, summary);
+}
+
+/** Test hook: shrink the LRU bounds and evict immediately. */
+export function __setCostSummaryCacheBudgetForTests(budget: { maxEntries?: number; maxBytes?: number }): void {
+  if (budget.maxEntries !== undefined) summaryCacheMaxEntries = budget.maxEntries;
+  if (budget.maxBytes !== undefined) summaryCacheMaxBytes = budget.maxBytes;
+  evictSummaryCache();
+}
+
+export function __resetCostSummaryCacheForTests(): void {
+  summaryCacheMaxEntries = 128;
+  summaryCacheMaxBytes = 32 * 1024 * 1024;
+  summaryCache.clear();
+  latestSummaryKey.clear();
+  failedQueries.clear();
+  queryJobs.clear();
+  inFlight.clear();
+  summaryCacheBytes = 0;
+  summaryCacheHits = 0;
+  summaryCacheMisses = 0;
+  summaryCacheStaleHits = 0;
+  summaryCacheEvictions = 0;
+}
 
 /**
  * The source list the page sees. Registered sources are named even before the
@@ -168,6 +259,9 @@ async function start(): Promise<void> {
   if (startPromise) return startPromise;
   const run = (async () => {
     ensureCostsDir();
+    // External pricing.json edits are detected off the request path; the
+    // handler notifies the indexer so the recost lands in the background.
+    startPricingWatch(() => notifyPricingChanged());
     const instance = new Worker(new URL('./indexer-worker.mjs', import.meta.url), {
       resourceLimits: parseWorkerResourceLimits(),
     });
@@ -186,14 +280,11 @@ async function start(): Promise<void> {
       if (worker === instance) {
         worker = null;
         startPromise = null;
-        reader?.close();
-        reader = null;
       }
     });
     worker = instance;
     try {
       await waitForReady(instance);
-      reader = openReader();
     } catch (error) {
       // A worker that never became ready must not survive: the next start
       // would open a second writer on the same ledger.
@@ -281,11 +372,10 @@ function periodStartMs(query: CostQuery): number {
 }
 
 /**
- * A price change is detected by the main thread as soon as the file changes,
- * but the worker applies it on its next pass. Comparing the persisted applied
- * version with the current fingerprint keeps the page polling through that
- * window; a busy worker can otherwise leave the old status saying "not
- * stale" after the one-shot notification was sent.
+ * A price change is detected by the main thread (watcher or write path) as
+ * soon as the file changes, but the worker applies it on its next pass.
+ * Comparing the persisted applied version with the current in-memory
+ * fingerprint keeps the page polling through that window.
  */
 function pricingIsStale(): boolean {
   if (status.pricing.stale) return true;
@@ -293,6 +383,15 @@ function pricingIsStale(): boolean {
   // No reported version yet: the first index is still running and
   // `indexing` already drives the poll.
   return applied !== '' && applied !== getPricingFingerprint();
+}
+
+function normalizeTimeZone(query: CostQuery): string {
+  const resolved = resolveTimeZone(query.timeZone);
+  const normalized = resolved === 'Etc/UTC' ? 'UTC' : resolved;
+  if (normalized !== 'UTC' && normalized !== SERVER_TIME_ZONE) {
+    throw new Error(`costs unsupported time zone: ${normalized}`);
+  }
+  return normalized;
 }
 
 /**
@@ -323,73 +422,303 @@ function coverage(query: CostQuery): CostCoverage {
     pendingSessions: status.sessions.pending,
     oldestPendingMtime: pendingInPeriod ? status.files.oldestPendingMtime : null,
     rollupSeq: status.db.rollupSeq,
+    summaryPending: false,
+    summaryError: false,
+    ledgerVersion: status.ledgerVersion,
   };
 }
 
-function readWithTransaction<T>(db: DatabaseSync, run: () => T): T {
-  db.exec('BEGIN');
-  try {
-    const result = run();
-    db.exec('COMMIT');
-    return result;
-  } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      /* the original error is the useful one */
-    }
-    throw error;
-  }
+function canonicalQuery(query: CostQuery): string {
+  return JSON.stringify([
+    query.kind,
+    query.customStart ?? '',
+    query.customEnd ?? '',
+    query.projectPath ?? '',
+    query.source ?? '',
+    query.timeZone ?? '',
+    query.limit ?? '',
+    query.offset ?? '',
+    query.sessionSort ?? '',
+    query.sessionOrder ?? '',
+  ]);
+}
+
+function queryKey(query: CostQuery): string {
+  return canonicalQuery(query);
+}
+
+interface QueryState {
+  key: string;
+  queryKey: string;
+  layoutVersion: string;
+  configRevision: number;
+}
+
+function queryState(query: CostQuery): QueryState {
+  const queryKeyValue = queryKey(query);
+  const layoutVersion = getLayoutVersion();
+  const configRevision = getConfigCommitRevision();
+  const pricingVersion = getPricingFingerprint();
+  const ledgerVersion = status.ledgerVersion;
+  const nowBucket = Math.floor(Date.now() / NOW_BUCKET_MS);
+  return {
+    key: `${queryKeyValue}|${ledgerVersion}|${pricingVersion}|${configRevision}|${layoutVersion}|${nowBucket}`,
+    queryKey: queryKeyValue,
+    layoutVersion,
+    configRevision,
+  };
 }
 
 const inFlight = new Map<string, Promise<CostSummary>>();
 
-function queryKey(query: CostQuery): string {
-  return `${query.kind}|${query.customStart ?? ''}|${query.customEnd ?? ''}|${query.projectPath ?? ''}|${
-    query.source ?? ''
-  }|${query.timeZone ?? ''}|${query.limit ?? ''}|${query.offset ?? ''}|${query.sessionSort ?? ''}|${
-    query.sessionOrder ?? ''
-  }`;
+function estimateSummaryBytes(summary: CostSummary): number {
+  try {
+    return Buffer.byteLength(JSON.stringify(summary), 'utf8');
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+function evictSummaryCache(): void {
+  while (summaryCache.size > summaryCacheMaxEntries || summaryCacheBytes > summaryCacheMaxBytes) {
+    const oldest = summaryCache.keys().next().value;
+    if (oldest === undefined) break;
+    const entry = summaryCache.get(oldest)!;
+    summaryCache.delete(oldest);
+    summaryCacheBytes -= entry.bytes;
+    summaryCacheEvictions += 1;
+    if (latestSummaryKey.get(entry.queryKey) === oldest) latestSummaryKey.delete(entry.queryKey);
+  }
+}
+
+function storeSummary(key: string, queryKeyValue: string, summary: CostSummary): void {
+  const bytes = estimateSummaryBytes(summary);
+  if (!Number.isFinite(bytes) || bytes > summaryCacheMaxBytes) return;
+  const previous = summaryCache.get(key);
+  if (previous) {
+    summaryCache.delete(key);
+    summaryCacheBytes -= previous.bytes;
+  }
+  summaryCache.set(key, { key, queryKey: queryKeyValue, summary, bytes });
+  summaryCacheBytes += bytes;
+  latestSummaryKey.set(queryKeyValue, key);
+  evictSummaryCache();
+}
+
+function cachedSummary(state: QueryState): CostSummary | null {
+  const entry = summaryCache.get(state.key);
+  if (!entry) return null;
+  summaryCache.delete(state.key);
+  summaryCache.set(state.key, entry);
+  return entry.summary;
+}
+
+function previousSummary(queryKeyValue: string): CostSummary | null {
+  const key = latestSummaryKey.get(queryKeyValue);
+  if (!key) return null;
+  return summaryCache.get(key)?.summary ?? null;
+}
+
+function overlayCoverage(query: CostQuery, coverageState: { pending: boolean; error: boolean }): CostCoverage {
+  const base = coverage(query);
+  return {
+    ...base,
+    summaryPending: coverageState.pending,
+    summaryError: coverageState.error,
+    indexing: base.indexing || coverageState.pending,
+  };
+}
+
+function overlaySummary(
+  summary: CostSummary,
+  query: CostQuery,
+  state: { pending: boolean; error: boolean },
+): CostSummary {
+  const cov = overlayCoverage(query, state);
+  return {
+    ...summary,
+    sourceInfo: sourceInfo(),
+    coverage: { ...cov, ledgerVersion: status.ledgerVersion },
+  };
+}
+
+/** Empty summary with the same shape, preserving the known source filter options. */
+function skeletonSummary(query: CostQuery, state: { pending: boolean; error: boolean }): CostSummary {
+  const zone = normalizeTimeZone(query);
+  const now = new Date();
+  let startDay: string;
+  let endDay: string;
+  if (query.kind === 'all') {
+    startDay = dayKey(now, zone);
+    endDay = startDay;
+  } else {
+    const bounds = periodBounds(query.kind, now, zone, query.customStart, query.customEnd);
+    startDay = bounds.startDay;
+    endDay = bounds.endDay;
+  }
+  const period = makePeriod(query.kind, startDay, endDay, zone);
+  const knownSources = new Set<string>();
+  for (const source of SOURCES) knownSources.add(source.id);
+  for (const source of status.sources) knownSources.add(source.id);
+  if (query.source) knownSources.add(query.source);
+  return summarizeAggregates([], {
+    kind: query.kind,
+    period,
+    timeZone: zone,
+    now,
+    canMergeGroup: () => false,
+    windowEvents: [],
+    indexedFiles: 0,
+    availableSources: [...knownSources].sort(),
+    sourceInfo: sourceInfo(),
+    coverage: overlayCoverage(query, state),
+  });
+}
+
+function buildRequest(query: CostQuery, state: QueryState): CostQueryRequest {
+  return {
+    kind: query.kind,
+    customStart: query.customStart,
+    customEnd: query.customEnd,
+    timeZone: query.timeZone,
+    projectPath: query.projectPath,
+    source: query.source,
+    limit: query.limit,
+    offset: query.offset,
+    sessionSort: query.sessionSort,
+    sessionOrder: query.sessionOrder,
+    coverage: coverage(query),
+    sourceInfo: sourceInfo(),
+    config: loadConfig(),
+    configRevision: state.configRevision,
+    layoutVersion: state.layoutVersion,
+  };
+}
+
+function logQueryFailure(query: CostQuery, error: unknown, startedAt: number): void {
+  logger.error('cost_summary_query_failed', {
+    kind: query.kind,
+    source: query.source ?? 'all',
+    filteredProject: query.projectPath ? true : false,
+    timeZone: query.timeZone ?? 'local',
+    elapsedMs: Math.round(Date.now() - startedAt),
+    reason: errorMessage(error),
+  });
+}
+
+function startQueryJob(query: CostQuery, state: QueryState): Promise<CostSummary> {
+  const startedAt = Date.now();
+  let job: Promise<CostSummary>;
+  job = queryCostSummaryInPool({ request: buildRequest(query, state), priority: true })
+    .then(
+      (result: CostQueryResponse) => {
+        recordCostQueryStats(result.stats);
+        failedQueries.delete(state.key);
+        storeSummary(state.key, state.queryKey, result.summary);
+        return result.summary;
+      },
+      (error: unknown) => {
+        logQueryFailure(query, error, startedAt);
+        failedQueries.set(state.key, { at: Date.now(), message: errorMessage(error) });
+        throw error;
+      },
+    )
+    .finally(() => {
+      if (queryJobs.get(state.key) === job) queryJobs.delete(state.key);
+    });
+  queryJobs.set(state.key, job);
+  void job.catch(() => undefined);
+  return job;
+}
+
+function unavailable(error: unknown): CostSummaryUnavailableError {
+  const message = errorMessage(error);
+  return new CostSummaryUnavailableError(message.includes('costs ') ? message : `费用摘要暂时不可用：${message}`, {
+    cause: error,
+  });
+}
+
+function respondWithCacheOrPending(query: CostQuery, state: QueryState): CostSummary {
+  const hit = cachedSummary(state);
+  if (hit) {
+    summaryCacheHits += 1;
+    return overlaySummary(hit, query, { pending: false, error: false });
+  }
+  summaryCacheMisses += 1;
+
+  const failure = failedQueries.get(state.key);
+  if (failure) {
+    if (Date.now() - failure.at < FAILURE_RETRY_MS) {
+      const previous = previousSummary(state.queryKey);
+      if (previous) return overlaySummary(previous, query, { pending: false, error: true });
+      throw new CostSummaryUnavailableError(failure.message);
+    }
+    failedQueries.delete(state.key);
+  }
+
+  if (!queryJobs.has(state.key)) startQueryJob(query, state);
+  const previous = previousSummary(state.queryKey);
+  if (previous) {
+    summaryCacheStaleHits += 1;
+    return overlaySummary(previous, query, { pending: true, error: false });
+  }
+  return skeletonSummary(query, { pending: true, error: false });
+}
+
+async function respondForced(query: CostQuery): Promise<CostSummary> {
+  const state = queryState(query);
+  const job = startQueryJob(query, state);
+  const timeout = new Promise<never>((_resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('cost summary query timed out')), FORCE_QUERY_TIMEOUT_MS);
+    timer.unref?.();
+  });
+  try {
+    const summary = await Promise.race([job, timeout]);
+    return overlaySummary(summary, query, { pending: false, error: false });
+  } catch (error) {
+    const previous = previousSummary(state.queryKey);
+    if (previous) return overlaySummary(previous, query, { pending: false, error: true });
+    throw unavailable(error);
+  }
+}
+
+function failureBeforeQuery(query: CostQuery, error: unknown): CostSummary {
+  const key = queryKey(query);
+  const previous = previousSummary(key);
+  if (previous) return overlaySummary(previous, query, { pending: false, error: true });
+  throw unavailable(error);
 }
 
 export function getCostSummary(query: CostQuery): Promise<CostSummary> {
+  const qk = queryKey(query);
   if (query.force !== true) {
-    const existing = inFlight.get(queryKey(query));
+    const existing = inFlight.get(qk);
     if (existing) return existing;
   }
   const run = (async () => {
-    await start();
-    // Edits made outside the app are picked up without waiting for the
-    // indexer's periodic check.
-    if (reloadPricingIfChanged()) notifyPricingChanged();
-    // A normal request answers from the current snapshot and reports coverage;
-    // the page polls while `coverage.indexing` is true. Only `force` waits for
-    // a fresh discovery pass.
-    if (query.force === true) await waitForSync(nextSyncId++, FORCE_WAIT_MS);
-    if (!reader) throw new Error('costs ledger is not ready');
-    return readWithTransaction(reader, () =>
-      readCostSummary(reader as DatabaseSync, {
-        kind: query.kind,
-        customStart: query.customStart,
-        customEnd: query.customEnd,
-        timeZone: query.timeZone,
-        projectPath: query.projectPath,
-        source: query.source,
-        limit: query.limit,
-        offset: query.offset,
-        sessionSort: query.sessionSort,
-        sessionOrder: query.sessionOrder,
-        coverage: coverage(query),
-        sourceInfo: sourceInfo(),
-      }),
-    );
+    normalizeTimeZone(query);
+    if (query.force === true) {
+      try {
+        await start();
+      } catch (error) {
+        return failureBeforeQuery(query, error);
+      }
+      await waitForSync(nextSyncId++, FORCE_WAIT_MS);
+      return respondForced(query);
+    }
+    try {
+      await start();
+    } catch (error) {
+      return failureBeforeQuery(query, error);
+    }
+    return respondWithCacheOrPending(query, queryState(query));
   })();
   if (query.force !== true) {
-    inFlight.set(queryKey(query), run);
+    inFlight.set(qk, run);
     void run
       .catch(() => undefined)
       .then(() => {
-        if (inFlight.get(queryKey(query)) === run) inFlight.delete(queryKey(query));
+        if (inFlight.get(qk) === run) inFlight.delete(qk);
       });
   }
   return run;
@@ -456,6 +785,12 @@ export async function shutdownCosts(): Promise<void> {
   notifyTimer = null;
   if (warmTimer) clearTimeout(warmTimer);
   warmTimer = null;
+  summaryCache.clear();
+  latestSummaryKey.clear();
+  failedQueries.clear();
+  queryJobs.clear();
+  inFlight.clear();
+  summaryCacheBytes = 0;
   const instance = worker;
   worker = null;
   if (instance) {
@@ -477,8 +812,6 @@ export async function shutdownCosts(): Promise<void> {
     });
     await instance.terminate().catch(() => undefined);
   }
-  reader?.close();
-  reader = null;
   startPromise = null;
   // Tests and in-process restarts start a new indexer after this call; a
   // permanent flag would make that worker ignore shutdown and notifications.

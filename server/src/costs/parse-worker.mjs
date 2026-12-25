@@ -5,6 +5,11 @@ register();
 
 const { sourceById } = await import('./sources/index.ts');
 const { parseIndexForBackend, parseBoundedTailForBackend } = await import('../agent/index-parse.ts');
+let queryWorker = null;
+const loadQueryWorker = () => {
+  queryWorker ??= import('./query-worker.ts');
+  return queryWorker;
+};
 
 function mb(bytes) {
   return Math.round((bytes / (1024 * 1024)) * 10) / 10;
@@ -38,6 +43,9 @@ parentPort.on('message', async (message) => {
               message.collectText === true,
               message.wantTail === true,
             );
+    } else if (message.kind === 'costQuery') {
+      const { readWorkerCostSummary } = await loadQueryWorker();
+      data = readWorkerCostSummary(message.request);
     } else {
       const source = sourceById(message.source);
       data = source ? await source.parseFile(message.file, message.options) : null;

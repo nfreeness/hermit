@@ -39,12 +39,23 @@ test.after(async () => {
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+async function waitSummary() {
+  const deadline = Date.now() + 30_000;
+  for (;;) {
+    const summary = await getCostSummary({ kind: 'today' });
+    if (!summary.coverage.summaryPending && !summary.coverage.summaryError) return summary;
+    if (Date.now() >= deadline) return summary;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 test('the first request reads the snapshot before the indexer goes idle', async () => {
   const summary = await getCostSummary({ kind: 'today' });
   // The old first request waited up to five seconds for global idle. The
   // answer now carries the coverage the page needs to keep polling.
   assert.equal(summary.coverage.indexing, true);
   assert.equal(summary.coverage.filesComplete, false);
+  assert.equal(summary.coverage.summaryPending, true);
 
   const deadline = Date.now() + 30_000;
   let status = await getCostStatus();
@@ -54,7 +65,8 @@ test('the first request reads the snapshot before the indexer goes idle', async 
   }
   assert.equal(status.state, 'idle');
 
-  const complete = await getCostSummary({ kind: 'today' });
+  const complete = await waitSummary();
+  assert.equal(complete.coverage.summaryPending, false);
   assert.equal(complete.coverage.indexing, false);
   assert.equal(complete.coverage.filesComplete, true);
   assert.equal(complete.totalMessages, 200);
