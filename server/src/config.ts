@@ -12,7 +12,12 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { mkdir as mkdirAsync, rename as renameAsync, unlink as unlinkAsync, writeFile as writeFileAsync } from 'node:fs/promises';
+import {
+  mkdir as mkdirAsync,
+  rename as renameAsync,
+  unlink as unlinkAsync,
+  writeFile as writeFileAsync,
+} from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { processAlive } from './process/alive.js';

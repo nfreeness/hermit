@@ -184,9 +184,7 @@ export async function saveAttachmentBase64Async(
   return refFor(id, mediaType, buffer.length, name);
 }
 
-export async function readAttachmentAsync(
-  id: string,
-): Promise<{ buffer: Buffer; mediaType: ImageMediaType } | null> {
+export async function readAttachmentAsync(id: string): Promise<{ buffer: Buffer; mediaType: ImageMediaType } | null> {
   if (!ID_PATTERN.test(id)) return null;
   try {
     const buffer = await readFileAsync(attachmentPath(id));

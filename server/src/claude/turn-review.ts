@@ -41,12 +41,7 @@ export async function withSubagentChangesAsync(sessionId: string, detail: Sessio
   if (!detail.turns || detail.turns.length === 0) return detail;
   const toolTurns = turnByToolUse(detail.items);
   if (toolTurns.size === 0) return detail;
-  const turns = await withSubagentTurnChangesAsync(
-    sessionId,
-    detail.turns,
-    toolTurns,
-    detail.summary.projectPath,
-  );
+  const turns = await withSubagentTurnChangesAsync(sessionId, detail.turns, toolTurns, detail.summary.projectPath);
   return turns === detail.turns ? detail : { ...detail, turns };
 }
 

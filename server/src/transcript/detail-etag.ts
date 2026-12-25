@@ -124,8 +124,7 @@ export async function captureDetailEtagSnapshotAsync(input: DetailEtagInput): Pr
   const file = input.file;
   return {
     fileVersion: file ? await transcriptFileVersionAsync(file) : '',
-    subagentsVersion:
-      input.includeSubagents === true ? await subagentDirectoryVersionAsync(file, input.sessionId) : '',
+    subagentsVersion: input.includeSubagents === true ? await subagentDirectoryVersionAsync(file, input.sessionId) : '',
   };
 }
 

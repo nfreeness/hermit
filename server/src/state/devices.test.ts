@@ -317,7 +317,6 @@ test('a temporarily unreadable file is never replaced by one new device', async 
   assert.equal((await resolveDeviceToken(added.token))?.id, added.device.id);
 });
 
-
 test('concurrent device mutations are serialized and none is lost', async () => {
   const added = await Promise.all([addDevice('c1'), addDevice('c2'), addDevice('c3')]);
   assert.ok(added.every((item) => item !== null));
@@ -326,8 +325,13 @@ test('concurrent device mutations are serialized and none is lost', async () => 
     assert.ok(item);
     assert.ok(listed.some((device) => device.id === item.device.id));
   }
-  const renamed = await Promise.all(added.map((item) => renameDevice(item!.device.id, `renamed-${item!.device.label}`)));
+  const renamed = await Promise.all(
+    added.map((item) => renameDevice(item!.device.id, `renamed-${item!.device.label}`)),
+  );
   assert.ok(renamed.every((device) => device?.renamed === true));
   for (const item of added) await removeDevice(item!.device.id);
-  assert.equal((await listDevices()).some((device) => device.label.startsWith('renamed-c')), false);
+  assert.equal(
+    (await listDevices()).some((device) => device.label.startsWith('renamed-c')),
+    false,
+  );
 });

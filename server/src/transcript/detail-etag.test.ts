@@ -155,7 +155,11 @@ test('async main-thread ETag helpers match the worker-side synchronous snapshot'
     query: {},
     includeSubagents: true,
   };
-  const missing: DetailEtagInput = { ...base, sessionId: 'session-async-missing', file: path.join(root, 'missing.jsonl') };
+  const missing: DetailEtagInput = {
+    ...base,
+    sessionId: 'session-async-missing',
+    file: path.join(root, 'missing.jsonl'),
+  };
   assert.equal(await detailEtagForAsync(base), detailEtagFor(base));
   assert.equal(await detailEtagForAsync(missing), detailEtagFor(missing));
   const before = await captureDetailEtagSnapshotAsync(base);

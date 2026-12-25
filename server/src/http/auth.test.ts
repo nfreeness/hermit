@@ -602,7 +602,6 @@ test('a forged file preview image query is refused', async () => {
   assert.equal(access.status, 401);
 });
 
-
 test('a transiently unreadable device store answers 503 for paired keys and fails closed on upgrade', async () => {
   const added = await addDevice('unreadable store device');
   assert.ok(added);
@@ -622,10 +621,7 @@ test('a transiently unreadable device store answers 503 for paired keys and fail
       503,
     );
     // The owner key does not need the device table and still works.
-    assert.equal(
-      (await checkHttpAccess(request({ authorization: 'Bearer auth-test-token' }))).status,
-      200,
-    );
+    assert.equal((await checkHttpAccess(request({ authorization: 'Bearer auth-test-token' }))).status, 200);
     // The WebSocket handshake refuses both header and ticket paths.
     assert.equal(
       (await checkUpgrade(request({ remote: '100.64.0.10', authorization: `Bearer ${added.token}` }))).status,

@@ -8,13 +8,8 @@ const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-turn-durations-')
 process.env.HERMIT_STATE_DIR = stateDir;
 process.env.HERMIT_DATA_DIR = stateDir;
 
-const {
-  readTurnDurations,
-  recordTurnDuration,
-  loadTurnDurations,
-  flushTurnDurations,
-  setTurnDurationListener,
-} = await import('./turn-durations.js');
+const { readTurnDurations, recordTurnDuration, loadTurnDurations, flushTurnDurations, setTurnDurationListener } =
+  await import('./turn-durations.js');
 
 const file = path.join(stateDir, 'turn-durations.json');
 
