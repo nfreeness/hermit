@@ -268,8 +268,10 @@ export type SessionActivity =
  * has seen, not what the runtime or model is doing beyond it:
  *
  * - `starting`: the run was accepted; the runtime is not confirmed ready yet.
- * - `preparing`: the runtime is ready (Claude's `system init` / a ready Codex
- *   thread), but the prompt has not been handed to it yet.
+ * - `preparing`: the prompt has not been handed to the runtime yet and its
+ *   pre-delivery preparation is underway (Claude's control handshake/MCP wait
+ *   or a ready Codex thread). Real Claude CLI sends `system init` only after
+ *   the first prompt, so Claude's `preparing` never waits for init.
  * - `running`: the prompt was handed to the runtime (Claude's input gate is
  *   open / Codex `turn/start` succeeded). It does not mean the model received
  *   or started answering it.

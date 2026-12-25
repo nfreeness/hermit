@@ -311,12 +311,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const clientGone = new Promise<void>((resolve) => {
     resolveClientGone = resolve;
   });
-  /** The first valid `system init` frame finished being handled. */
-  let initHandled = false;
-  let resolveInit: () => void = () => {};
-  const initReady = new Promise<void>((resolve) => {
-    resolveInit = resolve;
-  });
+  let streamClosed = false;
   let resolveStreamDone: () => void = () => {};
   const streamDone = new Promise<void>((resolve) => {
     resolveStreamDone = resolve;
@@ -1643,31 +1638,40 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       const subagentTaskIds = new Set<string>();
       let currentItemId: string | null = null;
 
-      // Wait for the first init handshake (or the stream/process going away)
-      // before reporting progress and releasing the prompt. A stop or exit
-      // before init ends the run without ever delivering the prompt. This
-      // runs alongside the frame loop below, so `system init` and control
-      // responses are consumed while the prompt is still held.
+      // The CLI emits `system init` only after it receives the first prompt,
+      // so startup must not wait for init before releasing the input gate:
+      // preparing covers the pre-prompt handshake/MCP wait instead. The tick
+      // lets startRun return and publish `starting` before preparing replaces
+      // it. A stop, exit or stream end while preparing closes the input
+      // without ever delivering the prompt.
       const abortedSignal = new Promise<void>((resolve) => {
         if (controller.signal.aborted) resolve();
         else controller.signal.addEventListener('abort', () => resolve(), { once: true });
       });
       bootstrap = (async () => {
-        if (!initHandled) {
-          await Promise.race([initReady, streamDone, clientGone, abortedSignal]);
+        await Promise.resolve();
+        if (hardAborted || controller.signal.aborted || ended || streamClosed || exitInfo !== null) {
+          input.close();
+          return;
         }
-        if (initHandled && !hardAborted && !controller.signal.aborted && !ended) {
-          reportStage('preparing');
+        reportStage('preparing');
+        const prepAbort = new AbortController();
+        const abortPrep = () => prepAbort.abort();
+        if (controller.signal.aborted) prepAbort.abort();
+        else controller.signal.addEventListener('abort', abortPrep, { once: true });
+        void streamDone.then(abortPrep);
+        void clientGone.then(abortPrep);
+        try {
           // Hand the prompt over only after the MCP servers have settled, so
           // this turn's tool set matches what the terminal would send.
-          await waitForMcpReady(client, controller.signal);
-          if (!hardAborted && !controller.signal.aborted && !ended) {
-            firstPromptDelivered = true;
-            input.release();
-            reportStage('running');
-          } else {
-            input.close();
-          }
+          await Promise.race([waitForMcpReady(client, prepAbort.signal), streamDone, clientGone, abortedSignal]);
+        } finally {
+          controller.signal.removeEventListener('abort', abortPrep);
+        }
+        if (!hardAborted && !controller.signal.aborted && !ended && !streamClosed && exitInfo === null) {
+          firstPromptDelivered = true;
+          input.release();
+          reportStage('running');
         } else {
           input.close();
         }
@@ -1741,10 +1745,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                 /* capabilities are best effort */
               }
             })();
-            if (!initHandled) {
-              initHandled = true;
-              resolveInit();
-            }
           }
           continue;
         }
@@ -2660,6 +2660,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           break;
         }
       }
+      streamClosed = true;
       resolveStreamDone();
       await bootstrap;
 
@@ -2711,6 +2712,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         });
       }
     } catch (error) {
+      streamClosed = true;
       resolveStreamDone();
       if (!ended) {
         const message = errorMessage(error);

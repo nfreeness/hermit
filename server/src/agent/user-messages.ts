@@ -39,6 +39,9 @@ export class InputQueue implements AsyncIterable<SDKUserMessage> {
   close(): void {
     if (this.closed) return;
     this.closed = true;
+    // Queued input must not leak to the consumer when the gate opens as part
+    // of closing (for example a stop before the held prompt was delivered).
+    this.queue.length = 0;
     this.release();
     for (const waiter of this.waiters.splice(0)) {
       waiter({ value: undefined, done: true });
@@ -49,10 +52,10 @@ export class InputQueue implements AsyncIterable<SDKUserMessage> {
     return {
       next: async () => {
         if (this.gate) await this.gate;
+        if (this.closed) return { value: undefined, done: true };
         if (this.queue.length > 0) {
           return { value: this.queue.shift()!, done: false };
         }
-        if (this.closed) return { value: undefined, done: true };
         return new Promise((resolve) => this.waiters.push(resolve));
       },
       return: () => {

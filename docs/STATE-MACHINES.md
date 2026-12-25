@@ -29,7 +29,7 @@
 
 - 取值 `starting` / `preparing` / `running`，缺省表示未知；`running` 只表示 prompt 已交给运行时，不代表模型已收到或开始输出。
 - 写入：仅 runner 的 `onStage`（只报真实前进，不重复、不回退）；manager 不预设 `starting`。`startRun` 返回前的回调只写字段，随初始 `run_status` 带出；之后经 `setStage` 广播 `run_status` 并刷新 `SessionActivity`；run 已结束或移除后的迟到回调丢弃。
-- 推进：Claude `starting`（发起）→ `preparing`（init 帧处理完）→ `running`（MCP ready 且首条 prompt 交给 SDK）；Codex `starting` → `preparing`（`thread/start|resume` 完成并公布 session）→ `running`（`turn/start`、`thread/compact/start` 或 `/goal` 的 `thread/goal/set` 成功）；goal 自动回合不改阶段；启动中止或失败停在上一个阶段并照常 `turn_end`。
+- 推进：Claude `starting`（发起）→ `preparing`（prompt 交出前的控制握手/MCP 等待；不等待 `system init`，真实 CLI 只在收到首条 prompt 后才发 init）→ `running`（MCP 准备完成且首条 prompt 交给 SDK）；init 在交付后由帧循环正常处理 `session_started`/`session_init` 与能力；Codex `starting` → `preparing`（`thread/start|resume` 完成并公布 session）→ `running`（`turn/start`、`thread/compact/start` 或 `/goal` 的 `thread/goal/set` 成功）；goal 自动回合不改阶段；启动中止、退出或失败停在当前阶段并照常 `turn_end`，release 前不交付 prompt。
 - 生命周期：`requires_action` 保留阶段；`turn_pause` / `turn_end` 清空（客户端 reducer 同）；暂停中的 run 接受 steer（`interject mode:'now'` / `queueSendNow`）后恢复 `running`；`local-run` 不设阶段；queued run 在派出启动前没有阶段（`queuedCount` 照常）。
 - 输出：所有 `run_status` 出口（初始、`broadcastRunMode`、`recomputeStatus`、`setModel`、`setStage`）字段集合一致且带 `stage`（有值时）；`RunSnapshot` / resync / hello 带 `stage`，等待模型的 `SessionActivity`（仅 `reason:'model'`）带 `stage`，hub 稳定键为 `waiting:<reason>[:<stage>]`；客户端 `run_status` 与快照为权威，缺省即移除旧值，未知字符串按未知忽略。
 
@@ -131,7 +131,7 @@
 
 单次 run 的 `ClaudeRun` 内部还有一组状态：
 
-- 首条 prompt：`held`（等 CLI init）→ `delivered`；初始化前中止则直接结束。
+- 首条 prompt：`held`（等启动准备：控制握手与 MCP 等待，不等 CLI init）→ `delivered`；交付前中止或退出则直接结束，关闭输入队列时未交付的排队消息不会泄漏给运行时的输入迭代器；`system init` 在交付后到达，由帧循环处理会话与能力。
 - 流：SDK `query` 的 `for await` 驱动；`turn_end` 只发一次。
 - 软停 `interrupt()`：发中断并等 CLI 结果；`INTERRUPT_TIMEOUT_MS` 后 `hardAbort`。
 - 硬停 `abort()`：关闭输入和进程；后台任务随进程消失。
