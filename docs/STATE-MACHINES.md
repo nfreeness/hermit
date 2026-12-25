@@ -243,3 +243,22 @@
 - `app-state`：整文件 read-modify-write 走文件锁；`clearUnreadIfMatches` 只清窗口看到的那一个标记，避免清掉重连期间的新未读。
 - 外部回合未读：`unreadAt` 与 `waitingAck` / `waitingEpisode` 按 episode 去重；ack 过的等待不再通知。
 - 实例声明：`server.json` 是状态目录/端口的唯一声明，`instance.lock` 是启动前取得的独占所有权锁（原子创建，按进程身份判陈旧）；启动先核对已有实例身份再 sweep 孤儿进程，确认存活的 Hermit 才拒绝第二实例，监听成功后写 `server.json`。
+
+## 13. Web 投递态（当前连接内）
+
+只覆盖当前连接内由 `sendChat` / `editResend` 发出的普通消息；不含命令类（`options.command`、`/compact`、native goal control）与 `interject` 等不经这两个入口的路径，不跨 `hello`/快照/`run_resync`/transcript 对账，也不改草稿提升。
+
+| 状态 | 字段 |
+| --- | --- |
+| 发送中 | 内存 `inFlightSends` 有该 `runId` 记录（`itemId` 为该次发送的 `turnUuid`），本地 `RunView.delivery = 'sending'` |
+| 已接受 | 收到同 `runId` 且 `item.id === itemId` 的 `user_item`，或同 `runId` 的任意 `run_status`：删记录；reducer 清除 `delivery` |
+| 已结束 / 删除 | `turn_end` 清记录与 `delivery`；`run_removed` 兜底清记录；`error rejected`（含 `edit_confirm_failed`）先删记录，再走既有 `restoreRejectedRun`（删 run，`delivery` 随 run 消失） |
+| 断线 | `socket.status` 由 `open` 变非 `open`：取出全部记录；无记录直接返回、无副作用；有记录按目标视图恢复输入（见下）、释放对应草稿锁、`drop-run`、toast 一次 |
+| 新连接 | `hello` 直接 `clearInFlightSends`，不保留、不对账；`mergeSnapshotRun` 合并 live 快照不保留 `delivery`，新建/`run_resync` 也不带 |
+
+转移规则：
+
+- WS 写入失败（`!sent`）不记录、不设 `delivery`，沿用现有 toast。
+- 确认清除必须显式：`applyRunEvent` 的 `user_item` 仅在 `message.item.id === run.currentTurnId` 时省略 `delivery`（不匹配时保留到 `run_status`）；`run_status` 与 `turn_end` 一律省略；`mergeSnapshotRun` 显式剔除；`drop-run` / `error rejected` 删除 run 时字段自然消失。草稿的 `run_status { sessionId: null }` 只视为服务端接受确认，不回填会话身份、不提升草稿。
+- 断线恢复：当前视图就是目标视图（草稿目标 `sessionId: null` 要求当前无会话；已知会话要求当前正看该会话）时先置 `composerDirtyRef = true`：空输入框直接填入，非空输入框把未确认文本按 `appendComposerText` 换行追加、图片用 `appendAttachments` 合并并守 `MAX_IMAGES`；非当前视图不改当前编辑器和 `composerDirtyRef`，只把文本/图片合并写入目标会话草稿（`getComposerDraft` → `saveComposerDraft` + `syncDraftPresence`）或全局新会话草稿（`loadDraft` → `saveDraft`）。每条记录若 `draftRef.current.runId` 匹配则清 `draftRef`/`draftRunId` 释放 `created`/`promptLocked`，再 `drop-run`；全部处理完 toast 一次，不自动重发。
+- 草稿提升仍只由 `session_started` / `turn_end` 触发；断线只释放草稿锁，不做提升。
