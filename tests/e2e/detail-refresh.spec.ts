@@ -839,6 +839,14 @@ test.describe('detail refresh catch-up', () => {
     const errors = watchConsole(page);
     await openFixture(page, first);
     await expect(page.locator('.markdown', { hasText: '首轮旧回复：切换源会话' })).toBeVisible();
+    // The page connects its socket independently of the first detail paint;
+    // wait for hello and its initial detail refresh to settle before the route
+    // below starts counting deltas.
+    await expect.poll(() => frames.some((frame) => frame.includes('"type":"hello"'))).toBe(true);
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    await page.waitForLoadState('networkidle');
 
     let deltaRequests = 0;
     const hold1 = gate();
