@@ -585,6 +585,8 @@ export class RunManager {
   private controls: RunManagerControlPort | null = null;
   private queues = new Map<string, QueueEntry>();
   private queueSaveTimer: NodeJS.Timeout | null = null;
+  /** In-flight attachment resolution for pre-`resolvedImages` queue items. */
+  private queuedImageResolutions = new WeakMap<QueuedPromptMessage, Promise<ImageRef[]>>();
   /** Last confirmed/known goal per session (never used for native pending). */
   private shutdownDone = false;
   private sessionGoals = new Map<string, GoalState | null>();
@@ -697,14 +699,81 @@ export class RunManager {
       if (!stored || !Array.isArray(stored.items) || stored.items.length === 0) continue;
       const key = this.queueKey(stored.sessionId, stored.runId);
       if (!key) continue;
+      const items = stored.items.filter((item) => item && typeof item.id === 'string');
       this.queues.set(key, {
         sessionId: stored.sessionId ?? null,
         ...(stored.runId ? { runId: stored.runId } : {}),
-        items: stored.items.filter((item) => item && typeof item.id === 'string'),
+        items,
         // Never auto-run work that was queued before a restart.
         paused: true,
       });
+      // Older queue files only carry `imageIds`; warm the refs off the event
+      // loop so a later resume or synchronous release has them ready.
+      for (const item of items) {
+        if (this.queuedImagesPending(item)) void this.resolveQueuedImages(item);
+      }
     }
+  }
+
+  private queuedImagesPending(item: QueuedPromptMessage): boolean {
+    return item.resolvedImages === undefined && item.imageIds.length > 0;
+  }
+
+  private queuedLog(item: QueuedPromptMessage): Logger {
+    return this.baseLog.child({
+      ...(item.sessionId ? { sessionId: item.sessionId } : {}),
+      ...(item.runId ? { runId: item.runId } : {}),
+    });
+  }
+
+  /**
+   * Resolve image ids for queue items restored from an older queue file that
+   * predates `resolvedImages`. Attachment reads are async, so callers that
+   * must start immediately await this; the synchronous dispatcher schedules it
+   * and retries after resolution.
+   */
+  private resolveQueuedImages(item: QueuedPromptMessage): Promise<ImageRef[]> {
+    if (item.resolvedImages !== undefined) return Promise.resolve(item.resolvedImages);
+    if (item.imageIds.length === 0) {
+      item.resolvedImages = [];
+      return Promise.resolve(item.resolvedImages);
+    }
+    const pending = this.queuedImageResolutions.get(item);
+    if (pending) return pending;
+    const promise = (async () => {
+      let images: ImageRef[] = [];
+      let failure: string | null = null;
+      try {
+        images = await attachmentsByIdsAsync(item.imageIds);
+      } catch (error) {
+        failure = error instanceof Error ? error.message : String(error);
+      }
+      item.resolvedImages = images;
+      try {
+        if (failure !== null) {
+          this.queuedLog(item).error('queue_images_failed', {
+            itemId: item.id,
+            requested: item.imageIds.length,
+            error: failure,
+          });
+        } else if (images.length === item.imageIds.length) {
+          this.queuedLog(item).info('queue_images_restored', { itemId: item.id, resolved: images.length });
+        } else {
+          this.queuedLog(item).warn('queue_images_incomplete', {
+            itemId: item.id,
+            requested: item.imageIds.length,
+            resolved: images.length,
+          });
+        }
+      } catch {
+        /* Logging is diagnostic only and must not block queue release. */
+      }
+      return images;
+    })().finally(() => {
+      this.queuedImageResolutions.delete(item);
+    });
+    this.queuedImageResolutions.set(item, promise);
+    return promise;
   }
 
   /** Serialize the queue map to `queue.json` (used by the debounce timer and by shutdown). */
@@ -774,6 +843,7 @@ export class RunManager {
           backend: _backend,
           newRunId: _newRunId,
           origin: _origin,
+          resolvedImages: _resolvedImages,
           ...item
         }) => item,
       ),
@@ -2049,7 +2119,12 @@ export class RunManager {
     }
     if (queue.paused) return null;
     if (this.activeEntry(sessionId, runId)) return null;
-    const item = queue.items.shift()!;
+    const item = queue.items[0]!;
+    if (this.queuedImagesPending(item)) {
+      void this.resolveQueuedImages(item).then(() => this.dispatchNext(sessionId, runId));
+      return null;
+    }
+    queue.items.shift();
     this.broadcastQueue(queue);
     const target = item.sessionId ?? sessionId;
     const storedEffort = this.storedEffort(target);
@@ -2200,7 +2275,7 @@ export class RunManager {
         try {
           turnId = await active.handle.steer({
             text: lowered.text,
-            images: item.resolvedImages ?? (await attachmentsByIdsAsync(item.imageIds)),
+            images: item.resolvedImages ?? (await this.resolveQueuedImages(item)),
             uuid: item.id,
             ...(lowered.parts.length > 0 ? { parts: lowered.parts } : {}),
           });
@@ -2247,7 +2322,14 @@ export class RunManager {
         this.broadcastQueue(queue);
         return { ok: true, runId: active.runId };
       }
-      queue.items.splice(index, 1);
+      let images = item.resolvedImages;
+      let removeAt = index;
+      if (this.queuedImagesPending(item)) {
+        images = await this.resolveQueuedImages(item);
+        removeAt = queue.items.indexOf(item);
+        if (removeAt < 0) return { ok: false, error: '这条排队消息已失效', code: 'queued_message_expired' };
+      }
+      queue.items.splice(removeAt, 1);
       const target = item.sessionId ?? sid;
       const storedEffort = this.storedEffort(target);
       const started = this.startQueued({
@@ -2257,7 +2339,7 @@ export class RunManager {
         cwd: item.cwd,
         text: item.text,
         ...(item.parts && item.parts.length > 0 ? { parts: item.parts } : {}),
-        images: item.resolvedImages ?? [],
+        images: images ?? [],
         permissionMode: this.releaseMode(target, item.permissionMode),
         ...(!target && item.planBaseMode !== undefined ? { planBaseMode: item.planBaseMode } : {}),
         effort: this.releaseEffort(target, item.effort),
@@ -2277,6 +2359,13 @@ export class RunManager {
       this.broadcastQueue(queue);
       return { ok: true, runId: started.runId };
     }
+    const head = queue.items[0];
+    if (head && this.queuedImagesPending(head)) {
+      await this.resolveQueuedImages(head);
+      if (this.queueOrExisting(sid, runId) !== queue) {
+        return { ok: false, error: '队列为空或消息已失效', code: 'queue_empty' };
+      }
+    }
     this.broadcastQueue(queue);
     const startedRunId = this.dispatchNext(sid, runId);
     return { ok: true, ...(startedRunId ? { runId: startedRunId } : {}) };
@@ -2293,6 +2382,11 @@ export class RunManager {
         return false;
       }
       if (guard.status === 'unknown') return false;
+    }
+    const head = queue.items[0];
+    if (head && this.queuedImagesPending(head)) {
+      await this.resolveQueuedImages(head);
+      if (this.queueOrExisting(sid, runId) !== queue) return false;
     }
     queue.paused = false;
     this.broadcastQueue(queue);

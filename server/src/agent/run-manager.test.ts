@@ -32,7 +32,8 @@ const { readTurnDurations, flushTurnDurations, loadTurnDurations } = await impor
 const { createTurnEndRefreshWindow, fileSignature, markTurnEndBaseline } = await import(
   '../claude/turn-end-refresh.js'
 );
-const { STATE_FILE, withFileLock } = await import('../config.js');
+const { QUEUE_FILE, STATE_FILE, withFileLock } = await import('../config.js');
+const { saveAttachmentBuffer } = await import('../state/attachments.js');
 const { registerHarness } = await import('./registry.js');
 const promptStore = new PromptStore();
 
@@ -2630,6 +2631,167 @@ test('a queued draft keeps its runtime across a queue reload', async () => {
     }
   ).queues.get('d:draft-run');
   assert.equal(restored?.items.find((entry) => entry.id === 'persisted-draft')?.backend, 'codex');
+});
+
+/* --------------------- 旧版 queue.json 的图片补解析 --------------------- */
+
+function legacyImageFixture() {
+  const buffer = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01]);
+  const saved = saveAttachmentBuffer(buffer, 'legacy.jpg');
+  assert.ok(saved.image);
+  return { image: saved.image, buffer };
+}
+
+/** The pre-`resolvedImages` queue format: only `imageIds` was persisted. */
+function writeLegacyImageQueue(options: { sessionId: string; itemId: string; imageIds: string[] }): void {
+  fs.writeFileSync(
+    QUEUE_FILE,
+    JSON.stringify({
+      queues: [
+        {
+          sessionId: options.sessionId,
+          paused: true,
+          items: [
+            {
+              id: options.itemId,
+              sessionId: options.sessionId,
+              cwd: stateDir,
+              text: 'legacy image message',
+              imageIds: options.imageIds,
+              permissionMode: 'default',
+              createdAt: new Date().toISOString(),
+            },
+          ],
+        },
+      ],
+    }),
+  );
+}
+
+function expectResolvedImage(images: unknown, image: { id: string }, buffer: Buffer): void {
+  assert.ok(Array.isArray(images));
+  assert.equal(images.length, 1);
+  const ref = images[0] as { id: string; mediaType: string; byteLength: number };
+  assert.equal(ref.id, image.id);
+  assert.equal(ref.mediaType, 'image/jpeg');
+  assert.equal(ref.byteLength, buffer.length);
+}
+
+test('a legacy queue restored from disk resolves its images on resume', async (t) => {
+  const { image, buffer } = legacyImageFixture();
+  writeLegacyImageQueue({ sessionId: 'legacy-resume', itemId: 'legacy-resume-item', imageIds: [image.id] });
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const { manager, starts } = queueReleaseFixture();
+
+  assert.equal(await manager.queueResume('legacy-resume', null), true);
+  assert.equal(starts.length, 1);
+  expectResolvedImage(starts[0]!.images, image, buffer);
+  assert.equal(starts[0]!.sessionId, 'legacy-resume');
+  manager.shutdown();
+});
+
+test('a legacy queue item sent now without a live run resolves its images', async (t) => {
+  const { image, buffer } = legacyImageFixture();
+  writeLegacyImageQueue({ sessionId: 'legacy-send', itemId: 'legacy-send-item', imageIds: [image.id] });
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const { manager, starts } = queueReleaseFixture();
+
+  assert.equal((await manager.queueSendNow('legacy-send', null, 'legacy-send-item')).ok, true);
+  assert.equal(starts.length, 1);
+  expectResolvedImage(starts[0]!.images, image, buffer);
+  manager.shutdown();
+});
+
+test('a legacy queue item with a missing attachment still sends the images it has', async (t) => {
+  const { image, buffer } = legacyImageFixture();
+  writeLegacyImageQueue({
+    sessionId: 'legacy-missing',
+    itemId: 'legacy-missing-item',
+    imageIds: ['0'.repeat(64), image.id],
+  });
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const { manager, starts } = queueReleaseFixture();
+
+  assert.equal(await manager.queueResume('legacy-missing', null), true);
+  assert.equal(starts.length, 1);
+  expectResolvedImage(starts[0]!.images, image, buffer);
+  manager.shutdown();
+});
+
+test('a legacy queue item sent now into a live run steers with its images', async (t) => {
+  const { image, buffer } = legacyImageFixture();
+  writeLegacyImageQueue({ sessionId: 'session-1', itemId: 'legacy-steer', imageIds: [image.id] });
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const { manager, entry } = codexActive();
+  const steered: Array<{ images?: unknown }> = [];
+  entry.handle.steer = (input: unknown) => {
+    steered.push(input as { images?: unknown });
+    return 'new-turn';
+  };
+
+  const result = await manager.queueSendNow('session-1', 'run-1', 'legacy-steer');
+  assert.equal(result.ok, true);
+  assert.equal(steered.length, 1);
+  expectResolvedImage(steered[0]!.images, image, buffer);
+  manager.shutdown();
+});
+
+test('a legacy queue item resolves its images before a synchronous dispatch', async (t) => {
+  const { image, buffer } = legacyImageFixture();
+  writeLegacyImageQueue({ sessionId: 'legacy-sync', itemId: 'legacy-sync-item', imageIds: [image.id] });
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const { manager, starts } = queueReleaseFixture();
+  const queues = (manager as unknown as { queues: Map<string, { paused: boolean }> }).queues;
+  const queue = queues.get('s:legacy-sync');
+  assert.ok(queue);
+  queue.paused = false;
+
+  (manager as unknown as { dispatchNext: (sessionId: string) => string | null }).dispatchNext('legacy-sync');
+  assert.equal(starts.length, 0, 'attachment resolution runs off the synchronous dispatch path');
+  for (let i = 0; i < 100 && starts.length === 0; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(starts.length, 1);
+  expectResolvedImage(starts[0]!.images, image, buffer);
+  manager.shutdown();
+});
+
+test('queue state broadcasts omit the server-only resolved images', (t) => {
+  const broadcasts: Array<Record<string, unknown>> = [];
+  const manager = new RunManager(
+    { broadcast: (message: Record<string, unknown>) => broadcasts.push(message), onSessionChanged: () => {} } as never,
+    noHarness,
+    promptStore,
+  );
+  t.after(() => fs.rmSync(QUEUE_FILE, { force: true }));
+  const queue = {
+    sessionId: 'wire-session',
+    items: [
+      {
+        id: 'wire-item',
+        sessionId: 'wire-session',
+        cwd: stateDir,
+        text: 'hello',
+        imageIds: ['img-wire'],
+        resolvedImages: [{ id: 'img-wire', url: '/api/attachments/img-wire', mediaType: 'image/jpeg', byteLength: 4 }],
+        permissionMode: 'default',
+        createdAt: new Date().toISOString(),
+      },
+    ],
+    paused: true,
+  };
+  (manager as unknown as { queues: Map<string, unknown> }).queues.set('s:wire-session', queue);
+
+  assert.equal(manager.queueEdit('wire-session', null, 'wire-item', 'edited'), true);
+  const state = manager.queueState('wire-session');
+  assert.ok(state);
+  assert.equal(Object.hasOwn(state.items[0]!, 'resolvedImages'), false);
+  assert.deepEqual(state.items[0]!.imageIds, ['img-wire']);
+  const frame = broadcasts.find((message) => message.type === 'queue_state') as
+    | { state?: { items: Record<string, unknown>[] } }
+    | undefined;
+  assert.ok(frame?.state);
+  assert.equal(Object.hasOwn(frame.state.items[0]!, 'resolvedImages'), false);
+  assert.equal(JSON.stringify(frame).includes('resolvedImages'), false);
+  manager.shutdown();
 });
 
 function activityFixture() {
