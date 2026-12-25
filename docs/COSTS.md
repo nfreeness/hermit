@@ -62,6 +62,7 @@
 - 查询预算：`limit` 最大 500，按天聚合最多跨 7300 天，最近事件窗口最多 70 小时；`costQueryStats()` 记录查询次数、耗时与窗口扫描行数，接入 `/api/diagnostics/perf` 的 `costQueries` 与 perf 账本；`costSummaryCacheStats()` 的条目/字节/命中/淘汰/在途统计对应 `/api/diagnostics/perf` 的 `costSummaryCache`。
 - 费用摘要查询在共享解析池的 `cost` 车道 worker 里以只读连接执行（`costs/query-worker.ts`），主线程不开 `DatabaseSync`、不读 SQLite。主线程用版本化 LRU 缓存保存最近结果（默认 128 条 / 32 MiB，超出按 LRU 淘汰）：缓存 key 含完整 query、`CostStatus.ledgerVersion`（`rollup_seq`）、价格指纹、配置提交版本、布局版本与 60 秒时间桶；数据、价格、配置、布局或时间桶任一变化都会换 key。同一完整 key 的非 force 并发请求共享一次 worker 查询；非 force 请求不等待查询，先返回同 query 的旧快照或冷启动骨架（`coverage.summaryPending = true`、`coverage.indexing = true`），查询完成后写入缓存供下一次请求读取。骨架的 `availableSources` 包含已注册来源、状态已报告的来源及本次请求筛选的合法来源，避免旧客户端误以为来源消失而清掉本地筛选记忆。`force: true` 先等待一次同步再执行并等待 worker 查询（5s 超时），成功刷新缓存；失败时若有旧快照则返回旧快照并标 `coverage.summaryError = true`，否则返回 503 `costs_summary_unavailable` 与 `Retry-After: 2`。非 force 查询失败会在 1 秒窗口内把同 key 的后续请求转到同样的旧快照+错误或 503，而不是热循环重查；失败记结构化日志 `cost_summary_query_failed`（不含查询结果与正文）。
 - 价格覆盖 `pricing.json` 由 `$STATE_DIR` 上的非持久 `fs.watch`（100ms debounce）在后台检测变更并重载价格、推进价格指纹、更新 `pricingStale` 与通知状态；请求路径只读内存里的价格与指纹，不再同步 stat/read 价格文件。写价格、启动加载与索引器进程内的价格同步属于写路径；外部变更在下一次摘要查询换 key 后失效。
+- 共享解析池按档位调度：费用摘要查询走 `cost` 车道前台（保留槽，不与后台扫描争用），文件解析走后台并受 `max(1, size-1)` 并发预算；池关闭或 worker 失败时解析/查询直接拒绝，不再回退主线程，解析失败由索引器记入 `sourceErrors`（`costs_source_parse_failed`）并在后续 watchdog 发现文件变化时重试，摘要查询失败按上面的旧快照/503 语义返回。
 - 追加批次在满足条件时走快速 rollup：全部是未覆盖的新事件、没有新 cost-state、没有覆盖范围或会话元数据变化，且该会话没有待重算、价格与 rollup 版本都是当前值。此时只把新增事件并入涉及的日/模型/工具/小时行。任一条件不满足就退回整会话重建，包括：价格重算、pending dirty、重复 id、cost-state 到达；子代理事件落在父会话 cost-state 覆盖范围内；以及新事件所属模型在 cost-state 里是零成本或价表无法定价（全量会按成本状态清零或 blended 计价，快速路径不能只按价表算）。
 - 价格指纹只包含价格规则本身（providers、extras、routes、overrides 与规则版本），不含 `fetchedAt` 或抓取 warning。指纹变化会把所有会话标脏并重算，旧数字在新价格算完前仍可读；重算目标写在 `pricing_target`，全部 rollup 完成后才写 `pricing_version`，所以重算中途重启会在下一次同步继续，而不是把旧价格当成已完成。
 - 发现不完整时（目录读失败）不删除任何事实；完整发现时，除发现结果里标记为保留的会话外，把缺失文件当作删除处理。
@@ -178,7 +179,7 @@ token 类型有三层：`costs/types.ts#UsageTokens`（扫描/聚合内部，含
 | `costs/store/statements.ts` | 按连接缓存预编译语句 |
 | `costs/store/write.ts` | 事实写入、追加检查点、去重胜者、dirty 会话、会话 rollup |
 | `costs/store/ipc.ts` | 主线程与索引器 worker 的消息类型 |
-| `costs/worker-pool.ts`、`parse-worker.mjs` | 共享解析池（`index`/`cost`/`tail` 车道）；解析与摘要查询走 worker，配置/布局随 job 传递 |
+| `costs/worker-pool.ts`、`parse-worker.mjs` | 共享解析池（`index`/`cost`/`tail` 车道，三档优先级与后台预算）；解析与摘要查询走 worker，配置/布局随 job 传递，无主线程回退 |
 | `costs/aggregate.ts` | 会话合并、去重、权威分配、时段/项目/模型/工具汇总、5 小时窗口；`costSummaryContext` 支持 worker 内按布局规则解析可见项目 |
 | `costs/store/read.ts` | 只读汇总查询、项目过滤、窗口事件、分页（接收已解析 context，不自行同步读配置/布局） |
 | `costs/pricing.ts`、`costs/tariffs/` | 供应商价表、峰谷、路由、覆盖与价格指纹 |
