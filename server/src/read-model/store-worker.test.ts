@@ -9,6 +9,7 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 import { READ_MODEL_VERSION, buildPersisted, readModelWriteStats } from './persist.js';
 import { STORE_CACHE_SIZE_KIB, STORE_MMAP_SIZE_BYTES, STORE_SCHEMA_VERSION } from './store.js';
 import { ReadModelStoreClient, type StoreLoadSummary } from './store-client.js';
+import { TAIL_PROJECTION_SCHEMA_VERSION } from '../transcript/detail-version.js';
 
 process.env.HERMIT_READ_MODEL_CHECKPOINT_IDLE_MS = '80';
 
@@ -402,7 +403,7 @@ test('store worker writes compressed tails and reads them back after a cold rest
   const first = await loadOnce(client);
   assert.equal(first.result?.source, 'fresh');
   const tailBody: Record<string, unknown> = {
-    schemaVersion: 2,
+    schemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
     summary: summary('s1'),
     items: [{ id: 'u1', kind: 'user', text: 'compress-me-'.repeat(2000), timestamp: null }],
     metadataComplete: false,

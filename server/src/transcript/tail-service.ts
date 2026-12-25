@@ -40,6 +40,7 @@ import { readTurnDurations } from '../state/turn-durations.js';
 import { getDetailClock, hasDetailClock } from './detail-clock.js';
 import { getDetailVersions } from './detail-version.js';
 import { overlayTailData, fitTailMetadata, TAIL_FRAME_MAX_BYTES, type MetadataFit } from './tail-projection.js';
+import { normalizeTailWindowRequest, sliceTailWindow, type TailWindowRequest } from './tail-window.js';
 
 export interface TailCapture {
   snapshot: TranscriptDynamicSnapshot;
@@ -57,6 +58,8 @@ export interface TailFrameOptions {
   /** Shared capture: snapshot and state order assigned in one synchronous block. */
   capture?: () => TailCapture;
   resumedAt?: ReadonlyMap<string, string> | (() => ReadonlyMap<string, string> | undefined);
+  /** Client soft window; defaults to the old-client 80 / 128 KiB shape. */
+  window?: TailWindowRequest;
 }
 
 export interface BuiltTailFrame {
@@ -401,7 +404,18 @@ async function buildFromView(view: ReadModelTailView, options: TailFrameOptions,
     };
   }
   const external = summary.running === true && summary.runningSource !== 'hermit';
-  const tail = overlayTailData(baseTail, finalFit, external, {
+  const sliced = sliceTailWindow(baseTail, options.window ?? normalizeTailWindowRequest());
+  if (!sliced.ok) {
+    return {
+      kind: 'result',
+      result: skip(sliced.reason, order, {
+        detail: sliced.detail,
+        metaVersion: view.metaVersion,
+        contentOrder: view.contentOrder,
+      }),
+    };
+  }
+  const tail = overlayTailData(sliced.tail, finalFit, external, {
     summary,
     tasksStale: settled.tasksStale,
   });
@@ -414,7 +428,7 @@ async function buildFromView(view: ReadModelTailView, options: TailFrameOptions,
     metadataComplete,
     ...(finalFit.metadataPartial ? { metadataPartial: true } : {}),
     ...(finalFit.metadataOmitted ? { metadataOmitted: finalFit.metadataOmitted } : {}),
-    updatedItemsComplete: baseTail.updatedItemsComplete,
+    updatedItemsComplete: sliced.tail.updatedItemsComplete,
     tail,
     bytes: 0,
     stateOrder: order,

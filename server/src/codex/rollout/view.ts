@@ -32,6 +32,7 @@ import {
   trimTailRing,
   type TailParseSection,
 } from '../../transcript/tail-ring.js';
+import { latestTurnUnit } from '../../transcript/tail-window.js';
 import { parentThreadIdOf } from './meta.js';
 
 /**
@@ -99,6 +100,8 @@ interface FoldOptions {
   wantTail?: boolean;
   /** Collect search units inline without retaining a full item array. */
   collectUnits?: boolean;
+  /** Head+tail gaps from the reader: index of the first row after each lost middle. */
+  gaps?: number[];
 }
 
 export function foldRollout(rows: RolloutRow[], truncated: boolean, options: FoldOptions): CodexFold {
@@ -128,6 +131,11 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
   const build = options.items || options.wantTail === true || options.collectUnits === true;
   const tailRing = options.wantTail === true ? createRingState() : null;
   const tailItems = new Set<Item>();
+  /** Original row index of each ring item, for gap-proof anchoring. */
+  const itemRows = new Map<Item, number>();
+  /** First row index of each runtime turn id's `turn_context` row. */
+  const contextFirstRow = new Map<string, number>();
+  let currentRowIndex = -1;
   const blockOwners = new WeakMap<Block, Item>();
   const unitCollector = options.collectUnits === true ? new UnitCollector() : null;
   const ringDrop = (dropped: Item): void => {
@@ -147,6 +155,7 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
   const pushItem = (item: Item): void => {
     if (tailRing) {
       tailItems.add(item);
+      if (currentRowIndex >= 0) itemRows.set(item, currentRowIndex);
       pushTailRingItem(tailRing, items, item, ringDrop);
       return;
     }
@@ -774,7 +783,9 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     return payload !== null && str(payload.type) === 'item_completed' && rec(payload.item) !== null;
   });
 
-  for (const row of rows) {
+  for (let rowIndex = 0; rowIndex < rows.length; rowIndex += 1) {
+    currentRowIndex = rowIndex;
+    const row = rows[rowIndex]!;
     const type = str(row.type);
     const payload = rec(row.payload);
     if (!payload) continue;
@@ -786,7 +797,10 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
       // A turn boundary in the file itself: later rows without their own turn
       // id belong to this turn until the next boundary.
       const turnId = str(payload.turn_id) ?? str(payload.turnId);
-      if (turnId) currentTurnId = turnId;
+      if (turnId) {
+        if (!contextFirstRow.has(turnId)) contextFirstRow.set(turnId, rowIndex);
+        currentTurnId = turnId;
+      }
     } else if (type === 'event_msg') {
       const event = str(payload.type);
       const namedTurnId = str(payload.turn_id) ?? str(payload.turnId);
@@ -940,11 +954,47 @@ export function foldRollout(rows: RolloutRow[], truncated: boolean, options: Fol
     // A truncated read is already a suffix of the file; even if the ring kept
     // every row it saw, it never reached the true file start.
     if (truncated) tailRing.dropped = true;
-    finalizeTailRing(tailRing, items, (item) => tailItems.delete(item));
+    finalizeTailRing(tailRing, items, ringDrop);
+    // Prove every head+tail gap sits before the newest turn boundary. The proof
+    // runs on final items (aliases applied, goal notices placed, ring finalized)
+    // and requires a real matching turn_context, never an empty universal.
+    const gaps = options.gaps ?? [];
+    if (gaps.length > 0) {
+      let valid = true;
+      for (const gap of gaps) {
+        if (!Number.isFinite(gap) || !Number.isInteger(gap) || gap < 0 || gap > rows.length) {
+          valid = false;
+          break;
+        }
+      }
+      const resolveTurnId = (id: string): string => turnAliases.get(id) ?? id;
+      if (!valid) {
+        tailRing.untrackedTruncation = true;
+      } else {
+        const lastGapAt = Math.max(...gaps);
+        const latest = latestTurnUnit(items);
+        const latestTurnId = latest?.turnId;
+        const startRow = latest ? itemRows.get(items[latest.start]!) : undefined;
+        const matching: number[] = [];
+        if (latestTurnId !== undefined) {
+          for (const [native, firstRow] of contextFirstRow) {
+            if (resolveTurnId(native) === latestTurnId) matching.push(firstRow);
+          }
+        }
+        const proven =
+          latestTurnId !== undefined &&
+          matching.length > 0 &&
+          matching.every((firstRow) => firstRow >= lastGapAt) &&
+          startRow !== undefined &&
+          startRow >= lastGapAt;
+        if (!proven) tailRing.untrackedTruncation = true;
+      }
+    }
     const lastTurnId = stats.lastTurnEnd?.turnId ?? aliasedTurns[aliasedTurns.length - 1]?.id;
     tail = tailSection(items, aliasedTurns, [], tailRing, {
       ...(truncated ? { historyTruncated: true } : {}),
       ...(lastTurnId ? { lastTurnId } : {}),
+      resolveTurnId: (id) => turnAliases.get(id) ?? id,
     });
   }
 

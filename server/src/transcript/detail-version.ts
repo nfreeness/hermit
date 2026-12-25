@@ -19,7 +19,7 @@ import { subagentDirectoryVersion, transcriptFileVersion } from './detail-etag.j
 import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
 
 export const TAIL_PARSER_VERSION = 1;
-export const TAIL_PROJECTION_SCHEMA_VERSION = 2;
+export const TAIL_PROJECTION_SCHEMA_VERSION = 3;
 
 export interface VersionInputs {
   fileIdentity: string;

@@ -20,21 +20,26 @@ import type {
   SessionTailSkipReason,
   TurnInfo,
 } from '@hermit/protocol';
-import { itemWireBytes, resolvePageWindow, type PageSource, type PageWindow } from '../http/session-page.js';
 import { transformDetailItem } from './detail-pipeline.js';
 import { TAIL_PROJECTION_SCHEMA_VERSION } from './detail-version.js';
+import type { TailParseSection } from './tail-ring.js';
 import {
-  TAIL_ALIGN_BACK,
-  TAIL_LIMIT,
-  TAIL_MAX_BYTES,
-  TAIL_RING_HORIZON_VISIBLE,
-  type TailParseSection,
-} from './tail-ring.js';
+  defaultTailUpdatedProvider,
+  finalizeTailWindow,
+  fitTailHard,
+  selectTailWindow,
+  TAIL_CANONICAL_WINDOW,
+  TAIL_METADATA_MAX_BYTES,
+  type TailWindowRequest,
+} from './tail-window.js';
 
-export const TAIL_SINGLE_ROW_MAX_BYTES = 512 * 1024;
-export const TAIL_PROJECTION_MAX_BYTES = 704 * 1024;
-export const TAIL_METADATA_MAX_BYTES = 48 * 1024;
-export const TAIL_FRAME_MAX_BYTES = 768 * 1024;
+export {
+  TAIL_FRAME_MAX_BYTES,
+  TAIL_METADATA_MAX_BYTES,
+  TAIL_PROJECTION_MAX_BYTES,
+  TAIL_SINGLE_ROW_MAX_BYTES,
+} from './tail-window.js';
+
 export const TAIL_MEMORY_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const TAIL_META_MEMORY_CACHE_MAX_BYTES = 16 * 1024 * 1024;
 export const TAIL_CONN_DATA_LIMIT_BYTES = 1024 * 1024;
@@ -50,6 +55,8 @@ export interface TailProjectionInput {
   tail: TailParseSection;
   /** Bounded read: metadata may omit rows older than the read window. */
   metadataIncomplete?: boolean;
+  /** Explicit soft request; canonical projections use the desktop maximum. */
+  request?: TailWindowRequest;
 }
 
 export type MetadataOmitted = { turns?: number; branches?: number; tasks?: number };
@@ -95,64 +102,6 @@ export interface ProjectedTail {
 export type TailProjectionOutcome =
   | { ok: true; tail: ProjectedTail }
   | { ok: false; reason: Extract<SessionTailSkipReason, 'incomplete' | 'oversized'>; detail: string };
-
-function tailPageSource(items: Item[]): PageSource {
-  return {
-    length: items.length,
-    idAt: (index) => items[index]?.id ?? '',
-    kindAt: (index) => items[index]?.kind,
-    bytesAt: (index) => itemWireBytes(items[index]!),
-    slice: (start, end) => items.slice(start, end),
-  };
-}
-
-export interface TailWindowCheck {
-  ok: boolean;
-  window?: PageWindow;
-  detail?: string;
-}
-
-/**
- * Resolve the standard newest-page window over the retained ring and prove it
- * equals the window over the full source.
- */
-export function resolveTailWindow(
-  section: Pick<TailParseSection, 'items' | 'ringTruncated' | 'visibleCount'>,
-): TailWindowCheck {
-  if (section.ringTruncated && section.visibleCount < TAIL_RING_HORIZON_VISIBLE) {
-    return { ok: false, detail: 'ring-horizon' };
-  }
-  const window = resolvePageWindow(tailPageSource(section.items), {
-    limit: TAIL_LIMIT,
-    maxBytes: TAIL_MAX_BYTES,
-  });
-  if (window.reset || window.end <= window.start) {
-    return { ok: false, detail: 'ring-empty-window' };
-  }
-  if (section.ringTruncated && window.start < TAIL_ALIGN_BACK) {
-    return { ok: false, detail: 'ring-align-margin' };
-  }
-  return { ok: true, window };
-}
-
-function updatedBefore(items: Item[], start: number): { items: Item[]; complete: boolean } {
-  const updated: Item[] = [];
-  for (let i = start - 1; i >= 0; i -= 1) {
-    if (items[i]?.kind !== 'plan') continue;
-    updated.push(transformDetailItem(items[i]!, false, null));
-    break;
-  }
-  for (let i = start - 1; i >= 0; i -= 1) {
-    if (items[i]?.kind !== 'assistant') continue;
-    updated.push(transformDetailItem(items[i]!, false, null));
-    break;
-  }
-  return { items: updated, complete: true };
-}
-
-function jsonBytes(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(value));
-}
 
 function turnDigestBytes(turnId: string): Buffer {
   return createHash('sha256').update(turnId).digest().subarray(0, 8);
@@ -359,6 +308,10 @@ export function fitTailMetadata(
   );
 }
 
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
 function fixStaticBytes(tail: ProjectedTail): number {
   tail.staticBytes = 0;
   let guess = jsonBytes(tail);
@@ -374,31 +327,9 @@ function fixStaticBytes(tail: ProjectedTail): number {
 
 export function projectTail(input: TailProjectionInput): TailProjectionOutcome {
   const section = input.tail;
-  const check = resolveTailWindow(section);
-  if (!check.ok || !check.window) return { ok: false, reason: 'incomplete', detail: check.detail ?? 'incomplete-ring' };
-  const window = check.window;
-  const rawWindow = section.items.slice(window.start, window.end);
-  for (const item of rawWindow) {
-    if (itemWireBytes(item) > TAIL_SINGLE_ROW_MAX_BYTES) {
-      return { ok: false, reason: 'oversized', detail: 'oversized-row' };
-    }
-  }
-  const items = rawWindow.map((item) => transformDetailItem(item, false, null));
-
-  // A ring that did not reach the source start may have evicted the newest
-  // plan/assistant row before the cursor. Missing is not "no changes".
-  let updated: { items: Item[]; complete: boolean };
-  if (!section.ringTruncated) {
-    updated = updatedBefore(section.items, window.start);
-  } else {
-    const found = updatedBefore(section.items, window.start);
-    const hasPlan = found.items.some((item) => item.kind === 'plan');
-    const hasAssistant = found.items.some((item) => item.kind === 'assistant');
-    // Both baselines must be proven retained: an absent kind could live
-    // outside the ring rather than not exist.
-    updated = hasPlan && hasAssistant ? found : { items: [], complete: false };
-  }
-  if (!updated.complete) updated = { items: [], complete: false };
+  const selected = selectTailWindow(section, input.request ?? TAIL_CANONICAL_WINDOW);
+  if (!selected.ok) return { ok: false, reason: selected.reason, detail: selected.detail };
+  const selection = selected.selection;
 
   const metadataFit = fitMetadataFromSource(
     {
@@ -413,44 +344,62 @@ export function projectTail(input: TailProjectionInput): TailProjectionOutcome {
 
   const canDigest = input.metadataIncomplete !== true && Array.isArray(section.turns) && section.turns.length > 0;
   const digests = canDigest ? digestTurnIds(section.turns) : undefined;
-  const tail: ProjectedTail = {
-    schemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
-    summary: input.summary,
-    items,
-    ...(metadataFit.metadata.turns ? { turns: metadataFit.metadata.turns } : {}),
-    branches: metadataFit.metadata.branches ?? [],
-    ...(metadataFit.metadata.tasks ? { tasks: metadataFit.metadata.tasks } : {}),
-    metadataComplete: metadataFit.metadataComplete,
-    metadataPartial: metadataFit.metadataPartial,
-    ...(metadataFit.metadataOmitted ? { metadataOmitted: metadataFit.metadataOmitted } : {}),
-    hasMoreBefore: window.hasMoreBefore || section.ringTruncated,
-    before: window.before,
-    ...(section.historyTruncated ? { historyTruncated: true } : {}),
-    ...(updated.complete && updated.items.length > 0 ? { updatedItems: updated.items } : {}),
-    updatedItemsComplete: updated.complete,
-    ...(digests ? { turnIdDigests: digests } : {}),
-    turnIdsComplete: digests !== undefined,
-    ...(section.lastTurnId ? { lastTurnId: section.lastTurnId } : {}),
-    ...(section.chainId ? { chainId: section.chainId } : {}),
-    ringTruncated: section.ringTruncated,
-    visibleCount: section.visibleCount,
-    staticBytes: 0,
-    ringRows: section.items.length,
-    ...(input.metadataIncomplete ? { metadataIncomplete: true } : {}),
+  const updatedProvider = defaultTailUpdatedProvider(section.items, section.ringTruncated);
+
+  const build = (state: {
+    start: number;
+    end: number;
+    dropUpdated: boolean;
+    dropDigests: boolean;
+  }): { tail: ProjectedTail; staticBytes: number } => {
+    const finalized = finalizeTailWindow({
+      sourceItems: section.items,
+      start: state.start,
+      end: state.end,
+      ringTruncated: section.ringTruncated,
+      sourceHasMoreBefore: section.historyTruncated === true,
+      dropUpdated: state.dropUpdated,
+      updatedProvider,
+    });
+    const includeDigests = !state.dropDigests && digests !== undefined;
+    const tail: ProjectedTail = {
+      schemaVersion: TAIL_PROJECTION_SCHEMA_VERSION,
+      summary: input.summary,
+      items: finalized.items,
+      ...(metadataFit.metadata.turns ? { turns: metadataFit.metadata.turns } : {}),
+      branches: metadataFit.metadata.branches ?? [],
+      ...(metadataFit.metadata.tasks ? { tasks: metadataFit.metadata.tasks } : {}),
+      metadataComplete: metadataFit.metadataComplete,
+      metadataPartial: metadataFit.metadataPartial,
+      ...(metadataFit.metadataOmitted ? { metadataOmitted: metadataFit.metadataOmitted } : {}),
+      hasMoreBefore: finalized.hasMoreBefore,
+      before: finalized.before ?? null,
+      ...(section.historyTruncated ? { historyTruncated: true } : {}),
+      ...(finalized.updatedItems ? { updatedItems: finalized.updatedItems } : {}),
+      updatedItemsComplete: finalized.updatedItemsComplete,
+      ...(includeDigests ? { turnIdDigests: digests } : {}),
+      turnIdsComplete: includeDigests,
+      ...(section.lastTurnId ? { lastTurnId: section.lastTurnId } : {}),
+      ...(section.chainId ? { chainId: section.chainId } : {}),
+      ringTruncated: section.ringTruncated,
+      visibleCount: section.visibleCount,
+      staticBytes: 0,
+      ringRows: section.items.length,
+      ...(input.metadataIncomplete ? { metadataIncomplete: true } : {}),
+    };
+    const staticBytes = fixStaticBytes(tail);
+    return { tail, staticBytes };
   };
 
-  let bytes = fixStaticBytes(tail);
-  if (bytes > TAIL_PROJECTION_MAX_BYTES && tail.turnIdDigests !== undefined) {
-    // The bounded digest is optional evidence; items and fitted metadata stay
-    // usable even when the full id digest cannot fit the projection budget.
-    delete tail.turnIdDigests;
-    tail.turnIdsComplete = false;
-    bytes = fixStaticBytes(tail);
-  }
-  if (bytes > TAIL_PROJECTION_MAX_BYTES) {
-    return { ok: false, reason: 'oversized', detail: 'oversized-frame' };
-  }
-  return { ok: true, tail };
+  const fit = fitTailHard(selection, (state) => ({ staticBytes: build(state).staticBytes }));
+  if (!fit.ok) return { ok: false, reason: 'oversized', detail: fit.detail };
+  const final = build({
+    start: fit.start,
+    end: fit.end,
+    dropUpdated: fit.dropUpdated,
+    dropDigests: fit.dropDigests,
+  });
+  return { ok: true, tail: final.tail };
 }
 
 /** Assemble the final tail data applying the live pending-tool overlay. */

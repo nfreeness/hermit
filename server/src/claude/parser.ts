@@ -50,7 +50,6 @@ import {
   pushTailRingItem,
   tailSection,
   trimTailRing,
-  TAIL_RING_HORIZON_VISIBLE,
   type TailParseSection,
   type TailRingState,
 } from '../transcript/tail-ring.js';
@@ -2949,7 +2948,7 @@ function finishParse(
   const tasks = taskSnapshot(state);
   let tail: TailParseSection | undefined;
   if (state.tailRing) {
-    finalizeTailRing(state.tailRing, state.items, (item) => state.tailItems.delete(item));
+    finalizeTailRing(state.tailRing, state.items, (item) => tailDropItem(state, item));
     const lastTurnId = state.pulse.lastTurnEnd?.turnId ?? lastTurn?.id;
     tail = tailSection(state.items, state.turns, view.branches, state.tailRing, {
       ...(tasks ? { tasks } : {}),
@@ -4616,6 +4615,10 @@ function parseFreshStreamed(
         skippedLongLines: pass1.skippedLongLines,
       });
     }
+    // Streaming can drop an overlong row before it ever reaches an item; that
+    // loss cannot be attributed to a ring eviction and must be rejected even
+    // when the ring kept every row it saw.
+    if (pass1.skippedLongLines > 0 && state.tailRing) state.tailRing.untrackedTruncation = true;
     const parsed = finishParse(state, parsedStat, file, id, view, titleSource, assistantPreview);
     const weight =
       remember && collectItems
@@ -4830,6 +4833,23 @@ export function parseClaudeBoundedTail(file: string, id: string, maxBytes = TAIL
       bytesRead: read.bytesRead,
     };
   }
+  // The first active prompt row must be a turn opening, not a steered/queued
+  // row continuing a turn whose opening lies outside the suffix. Missing or
+  // empty promptId is the legacy opening shape (enterUserTurn opens a turn);
+  // a non-empty promptId names its own opening row by uuid.
+  const startRow = rows[startIndex]!.row;
+  const startPromptId =
+    typeof startRow.promptId === 'string' && startRow.promptId.length > 0 ? startRow.promptId : null;
+  const startUuid = typeof startRow.uuid === 'string' && startRow.uuid ? startRow.uuid : null;
+  if (startPromptId !== null && startPromptId !== startUuid) {
+    return {
+      ok: false,
+      reason: 'uncertified',
+      detail: 'prompt-start-unproven',
+      fileIdentity: read.fileIdentity,
+      bytesRead: read.bytesRead,
+    };
+  }
   if (hasUnpairedToolResults(rows.slice(startIndex))) {
     return {
       ok: false,
@@ -4845,15 +4865,6 @@ export function parseClaudeBoundedTail(file: string, id: string, maxBytes = TAIL
       ok: false,
       reason: 'uncertified',
       detail: 'no-tail',
-      fileIdentity: read.fileIdentity,
-      bytesRead: read.bytesRead,
-    };
-  }
-  if (parsed.tail.visibleCount < TAIL_RING_HORIZON_VISIBLE) {
-    return {
-      ok: false,
-      reason: 'uncertified',
-      detail: 'ring-horizon',
       fileIdentity: read.fileIdentity,
       bytesRead: read.bytesRead,
     };

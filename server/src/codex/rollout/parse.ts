@@ -5,7 +5,6 @@ import type { SessionPulse } from '../../agent/turn-pulse.js';
 import { readRolloutRowsAsync, parseRolloutRowsText, readRolloutTailText } from './io.js';
 import { codexSummary, foldRollout } from './view.js';
 import { TAIL_READ_MAX_BYTES, type BoundedTailResult } from '../../transcript/bounded-read.js';
-import { TAIL_RING_HORIZON_VISIBLE } from '../../transcript/tail-ring.js';
 
 /**
  * The Codex-side half of the read model's index pass.
@@ -51,9 +50,10 @@ function turnIdOfRow(row: Record<string, unknown>): string | null {
 /**
  * Bounded newest-tail read for one Codex rollout. Small files parse whole.
  * A larger rollout keeps only the last 4 MiB; certification requires a turn
- * context row inside the suffix to anchor the active turn id, enough visible
- * rows for the tail horizon, and no ordinal-less compaction marker whose
- * generated id would depend on how much earlier history was read.
+ * context row inside the suffix to anchor the active turn id and no
+ * ordinal-less compaction marker whose generated id would depend on how much
+ * earlier history was read. The prefix cut is anchored at a turn boundary, so
+ * it carries no untracked gap (no `gaps` are passed to the fold).
  */
 export async function parseCodexBoundedTail(
   file: string,
@@ -131,15 +131,6 @@ export async function parseCodexBoundedTail(
       bytesRead: read.bytesRead,
     };
   }
-  if (fold.tail.visibleCount < TAIL_RING_HORIZON_VISIBLE) {
-    return {
-      ok: false,
-      reason: 'uncertified',
-      detail: 'ring-horizon',
-      fileIdentity: read.fileIdentity,
-      bytesRead: read.bytesRead,
-    };
-  }
   return {
     ok: true,
     tail: fold.tail,
@@ -174,6 +165,7 @@ export async function parseCodexIndexOutcome(
     items: false,
     collectUnits: collectText,
     wantTail,
+    gaps: read.gaps,
   });
   const summary = codexSummary(fold, { id: sessionId, size: stat.size, mtimeMs: stat.mtimeMs }, titleSource);
   // A readable rollout without session metadata (older pre-session_meta

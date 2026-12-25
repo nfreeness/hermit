@@ -498,12 +498,19 @@ export function readPackedTranscript(file: string, format: TranscriptFormat, max
   return decompress(compressed, { maxOutputLength: maxBytes });
 }
 
+export interface TranscriptWindowSegments {
+  /** Complete head rows (the incomplete trailing fragment is dropped). */
+  headText: string;
+  /** Tail rows after the partial leading row is dropped. */
+  tailText: string;
+}
+
 /**
- * Join the start and the end of a transcript's text, dropping the partial rows
- * a byte cut can leave. A windowed read presents exactly the rows a plain
- * file's head+tail read does.
+ * Split head and tail byte cuts into the exact complete-row segments that a
+ * joined window presents. Head and tail are parsed separately so a caller can
+ * know how many final rows precede the dropped middle.
  */
-export function joinTranscriptWindows(head: Buffer, tail: Buffer): string {
+export function splitTranscriptWindows(head: Buffer, tail: Buffer): TranscriptWindowSegments {
   const headText = head.toString('utf8');
   const headLines = headText.split('\n');
   // The cut can land inside a row; that fragment is not a row.
@@ -511,7 +518,17 @@ export function joinTranscriptWindows(head: Buffer, tail: Buffer): string {
   const tailText = tail.toString('utf8');
   const firstNewline = tailText.indexOf('\n');
   const tailBody = firstNewline >= 0 ? tailText.slice(firstNewline + 1) : '';
-  return `${headLines.join('\n')}\n${tailBody}`;
+  return { headText: headLines.join('\n'), tailText: tailBody };
+}
+
+/**
+ * Join the start and the end of a transcript's text, dropping the partial rows
+ * a byte cut can leave. A windowed read presents exactly the rows a plain
+ * file's head+tail read does.
+ */
+export function joinTranscriptWindows(head: Buffer, tail: Buffer): string {
+  const { headText, tailText } = splitTranscriptWindows(head, tail);
+  return `${headText}\n${tailText}`;
 }
 
 function openStream(file: string, format: TranscriptFormat, start: number): Readable {
@@ -540,6 +557,8 @@ interface PackedWindowRead {
   /** The whole text, or its head and tail with the middle dropped. */
   text: string;
   truncated: boolean;
+  /** When windowed: the separate head/tail row segments behind `text`. */
+  segments?: TranscriptWindowSegments;
 }
 
 /**
@@ -625,7 +644,12 @@ export async function readPackedTranscriptWindow(
   if (!windowed) return { text: Buffer.concat(whole).toString('utf8'), truncated: false };
   const tail = tailChunks.length === 0 ? Buffer.alloc(0) : Buffer.concat(tailChunks);
   const clipped = tail.subarray(Math.max(0, tail.length - tailBytes));
-  return { text: joinTranscriptWindows(head, clipped), truncated: true };
+  const segments = splitTranscriptWindows(head, clipped);
+  return {
+    text: `${segments.headText}\n${segments.tailText}`,
+    truncated: true,
+    segments,
+  };
 }
 
 export interface PackedPrefixWindowOptions {

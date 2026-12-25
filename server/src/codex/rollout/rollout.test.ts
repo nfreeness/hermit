@@ -13,7 +13,9 @@ import { codexRead } from './transcript.js';
 import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
 import { parseRolloutFileName } from './io.js';
 import { parseCodexForIndex, parseCodexIndexOutcome } from './parse.js';
-import { readCodexRollout } from './view.js';
+import { foldRollout, readCodexRollout } from './view.js';
+import { readRolloutRows, readRolloutRowsAsync, parseRolloutRowsText } from './io.js';
+import { selectTailWindow } from '../../transcript/tail-window.js';
 import { sessionIdFromRolloutFile } from '../watch.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-rollout-'));
@@ -1922,4 +1924,367 @@ test('an unknown goal status in tool output is ignored', async () => {
   ]);
   const result = await parseCodexForIndex(file, id, false);
   assert.equal(result?.summary.goal, undefined);
+});
+
+function ctxRow(turnId: string): unknown {
+  return { timestamp: T0, type: 'turn_context', payload: { turn_id: turnId, cwd: '/work/app', model: 'gpt-test' } };
+}
+
+function itemCompleted(item: unknown, turnId: string, timestamp = T2): unknown {
+  return { timestamp, type: 'event_msg', payload: { type: 'item_completed', turn_id: turnId, item } };
+}
+
+function userItem(id: string, text: string, clientId?: string): unknown {
+  return {
+    type: 'UserMessage',
+    id,
+    ...(clientId ? { client_id: clientId } : {}),
+    content: [{ type: 'text', text }],
+  };
+}
+
+function assistantItem(id: string, text: string): unknown {
+  return { type: 'AgentMessage', id, text };
+}
+
+function foldCodexRows(rows: unknown[], truncated: boolean, gaps?: number[]): ReturnType<typeof foldRollout> {
+  const parsed = parseRolloutRowsText(`${rows.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  return foldRollout(parsed, truncated, {
+    items: false,
+    wantTail: true,
+    ...(gaps ? { gaps } : {}),
+  });
+}
+
+test('a ring-trimmed Codex opening prompt with a client alias is rejected even when the steered user remains', () => {
+  const rows: unknown[] = [
+    sessionMeta(),
+    ctxRow('turn-1'),
+    itemCompleted(userItem('open-native', 'open', 'C1'), 'turn-1'),
+  ];
+  for (let i = 0; i < 1510; i += 1) {
+    rows.push(itemCompleted(assistantItem(`fill-${i}`, `filler ${i}`), `fill-turn-${i}`));
+  }
+  rows.push(itemCompleted(userItem('steer-native', 'steer text', 'steer-client'), 'turn-1'));
+  const fold = foldCodexRows(rows, false);
+  assert.ok(fold.tail);
+  if (!fold.tail) return;
+  assert.equal(fold.tail.ringTruncated, true);
+  assert.equal(fold.tail.droppedTurnIds.has('C1'), true);
+  assert.equal(fold.tail.droppedTurnIds.has('turn-1'), false, 'evidence is normalised to final ids');
+  assert.equal(fold.tail.items.at(-1)?.id, 'steer-client');
+  const window = selectTailWindow(fold.tail);
+  assert.equal(window.ok, false);
+  if (!window.ok) {
+    assert.equal(window.reason, 'incomplete');
+    assert.equal(window.detail, 'latest-turn-cut');
+  }
+});
+
+test('a ring-trimmed Codex history keeps the newest opening prompt and certifies', () => {
+  const rows: unknown[] = [sessionMeta(), ctxRow('turn-0'), itemCompleted(userItem('open-0', 'first', 'C0'), 'turn-0')];
+  for (let i = 0; i < 1510; i += 1) {
+    rows.push(itemCompleted(assistantItem(`fill-${i}`, `filler ${i}`), `fill-turn-${i}`));
+  }
+  rows.push(ctxRow('turn-1'));
+  rows.push(itemCompleted(userItem('open-1', 'newest prompt', 'C1'), 'turn-1'));
+  rows.push(itemCompleted(assistantItem('latest-answer', 'latest answer'), 'turn-1'));
+  const fold = foldCodexRows(rows, false);
+  assert.ok(fold.tail);
+  if (!fold.tail) return;
+  assert.equal(fold.tail.ringTruncated, true);
+  assert.equal(fold.tail.droppedTurnIds.has('C0'), true);
+  assert.equal(fold.tail.droppedTurnIds.has('C1'), false);
+  const window = selectTailWindow(fold.tail);
+  assert.equal(window.ok, true);
+  if (window.ok) {
+    assert.deepEqual(
+      window.selection.items.slice(-2).map((item) => item.id),
+      ['C1', 'latest-answer'],
+    );
+    assert.equal(window.selection.start > 0, true);
+  }
+});
+
+test('finalize ring trimming records evidence after client-id alias rewriting pushes bytes over 8 MiB', () => {
+  const hugeClientId = 'C'.repeat(100 * 1024);
+  const rows: unknown[] = [
+    sessionMeta(),
+    ctxRow('turn-1'),
+    itemCompleted(userItem('open-native', 'open', hugeClientId), 'turn-1'),
+  ];
+  for (let i = 0; i < 100; i += 1) {
+    rows.push(itemCompleted(assistantItem(`answer-${i}`, `short ${i}`), 'turn-1'));
+  }
+  const fold = foldCodexRows(rows, false);
+  assert.ok(fold.tail);
+  if (!fold.tail) return;
+  assert.equal(fold.tail.ringTruncated, true);
+  assert.equal(fold.tail.droppedVisibleUser, true);
+  assert.equal(fold.tail.droppedTurnIds.has(hugeClientId), true);
+  assert.ok(fold.tail.items.length < 101);
+  const window = selectTailWindow(fold.tail);
+  assert.equal(window.ok, false);
+  if (!window.ok) assert.equal(window.detail, 'latest-turn-cut');
+});
+
+test('Codex head+tail gaps prove the newest turn only with a matching context and opening after the last gap', () => {
+  // Latest context, opening and answer all come after the gap: proven.
+  const rows: unknown[] = [
+    sessionMeta(),
+    itemCompleted(assistantItem('old-answer', 'old'), 'turn-0'),
+    ctxRow('turn-2'),
+    itemCompleted(userItem('open-2', 'newest', 'C2'), 'turn-2'),
+    itemCompleted(assistantItem('answer-2', 'newest answer'), 'turn-2'),
+  ];
+  const proven = foldCodexRows(rows, true, [2]);
+  assert.ok(proven.tail);
+  if (!proven.tail) return;
+  assert.equal(proven.tail.untrackedTruncation, false);
+  assert.equal(proven.tail.ringTruncated, true);
+  const provenWindow = selectTailWindow(proven.tail);
+  assert.equal(provenWindow.ok, true);
+  if (provenWindow.ok) {
+    assert.deepEqual(
+      provenWindow.selection.items.slice(-2).map((item) => item.id),
+      ['C2', 'answer-2'],
+    );
+  }
+
+  // Multiple gaps are fine while the last gap stays before the newest turn.
+  const multiProven = foldCodexRows(rows, true, [1, 2]);
+  assert.ok(multiProven.tail);
+  if (multiProven.tail) assert.equal(multiProven.tail.untrackedTruncation, false);
+
+  // A gap inside the newest turn (after its context and opening) cannot be proven.
+  const cutRows = rows.slice(0, 4);
+  const cut = foldCodexRows(cutRows, true, [3]);
+  assert.ok(cut.tail);
+  if (!cut.tail) return;
+  assert.equal(cut.tail.untrackedTruncation, true);
+  const cutWindow = selectTailWindow(cut.tail);
+  assert.equal(cutWindow.ok, false);
+  if (!cutWindow.ok) {
+    assert.equal(cutWindow.reason, 'incomplete');
+    assert.equal(cutWindow.detail, 'unproven-truncation');
+  }
+
+  // A later gap after the newest turn boundary also fails closed.
+  const lateGapRows: unknown[] = [
+    sessionMeta(),
+    ctxRow('turn-2'),
+    itemCompleted(userItem('open-2', 'newest', 'C2'), 'turn-2'),
+    itemCompleted(assistantItem('answer-2', 'answer'), 'turn-2'),
+    itemCompleted(assistantItem('trailing', 'after gap'), 'turn-2'),
+  ];
+  const lateGap = foldCodexRows(lateGapRows, true, [1, 4]);
+  assert.ok(lateGap.tail);
+  if (lateGap.tail) assert.equal(lateGap.tail.untrackedTruncation, true);
+});
+
+test('a gap that swallows the newest turn context and opening is not vacuously proven by a remaining steered user', () => {
+  const variants: Array<{ name: string; rows: unknown[] }> = [
+    {
+      name: 'client-id alias',
+      rows: [
+        sessionMeta(),
+        itemCompleted(assistantItem('filler', 'old'), 'old-turn'),
+        itemCompleted(userItem('steer-native', 'steer', 'C-steer'), 'turn-2'),
+      ],
+    },
+    {
+      name: 'payload turn id',
+      rows: [
+        sessionMeta(),
+        itemCompleted(assistantItem('filler', 'old'), 'old-turn'),
+        itemCompleted(userItem('steer', 'steer'), 'turn-2'),
+      ],
+    },
+    {
+      name: 'legacy without turn context or turn id',
+      rows: [
+        sessionMeta(),
+        itemCompleted(assistantItem('filler', 'old'), ''),
+        {
+          timestamp: T2,
+          type: 'event_msg',
+          payload: { type: 'item_completed', item: userItem('steer', 'steer') },
+        },
+      ],
+    },
+  ];
+  for (const variant of variants) {
+    const fold = foldCodexRows(variant.rows, true, [2]);
+    assert.ok(fold.tail, variant.name);
+    if (!fold.tail) continue;
+    assert.equal(fold.tail.untrackedTruncation, true, variant.name);
+    const window = selectTailWindow(fold.tail);
+    assert.equal(window.ok, false, variant.name);
+    if (!window.ok) assert.equal(window.detail, 'unproven-truncation', variant.name);
+  }
+});
+
+test('Codex gaps fail closed when malformed and stay inert when empty', () => {
+  const rows: unknown[] = [
+    sessionMeta(),
+    itemCompleted(assistantItem('old-answer', 'old'), 'turn-0'),
+    ctxRow('turn-2'),
+    itemCompleted(userItem('open-2', 'newest', 'C2'), 'turn-2'),
+    itemCompleted(assistantItem('answer-2', 'newest answer'), 'turn-2'),
+  ];
+  for (const gaps of [[Number.NaN], [-1], [0.5], [rows.length + 1]]) {
+    const fold = foldCodexRows(rows, true, gaps);
+    assert.ok(fold.tail);
+    if (fold.tail) assert.equal(fold.tail.untrackedTruncation, true, `gaps=${String(gaps[0])}`);
+  }
+
+  // A bounded slice passes no gaps even though it is truncated: no proof runs.
+  const bounded = foldCodexRows(rows, true);
+  assert.ok(bounded.tail);
+  if (bounded.tail) {
+    assert.equal(bounded.tail.untrackedTruncation, false);
+    assert.equal(bounded.tail.ringTruncated, true);
+    assert.equal(selectTailWindow(bounded.tail).ok, true);
+  }
+});
+
+test('plain and packed rollouts above the read budget report matching head+tail gaps across sync and async reads', async () => {
+  const lines: unknown[] = [sessionMeta(), ctxRow('turn-1'), itemCompleted(userItem('open', 'open', 'C1'), 'turn-1')];
+  for (let i = 0; i < 4600; i += 1) {
+    lines.push(itemCompleted(assistantItem(`m${i}`, `${i}:${'x'.repeat(2048)}`), 'turn-1', T3));
+  }
+  const content = `${lines.map((row) => JSON.stringify(row)).join('\n')}\n`;
+  assert.ok(Buffer.byteLength(content) > 8 * 1024 * 1024);
+  const plain = path.join(dir, `plain-gaps-${randomUUID()}.jsonl`);
+  fs.writeFileSync(plain, content);
+  const packed = path.join(dir, `packed-gaps-${randomUUID()}.jsonl.zst`);
+  fs.writeFileSync(packed, zstdCompressSync(Buffer.from(content)));
+
+  const plainSync = readRolloutRows(plain);
+  const plainAsync = await readRolloutRowsAsync(plain);
+  const packedSync = readRolloutRows(packed);
+  const packedAsync = await readRolloutRowsAsync(packed);
+  for (const read of [plainSync, packedSync, packedAsync]) {
+    assert.equal(read.truncated, true);
+    assert.ok(read.gaps.length > 0, 'truncated reads always carry a gap');
+    assert.ok(read.rows.length > read.gaps[0]!);
+  }
+  assert.deepEqual(plainSync.gaps, plainAsync.gaps);
+  assert.deepEqual(plainSync.rows, plainAsync.rows);
+  assert.deepEqual(packedSync.gaps, plainSync.gaps);
+  assert.deepEqual(packedSync.rows, plainSync.rows);
+  assert.deepEqual(packedAsync.gaps, plainSync.gaps);
+  assert.deepEqual(packedAsync.rows, plainSync.rows);
+  let previous = -1;
+  for (const gap of plainSync.gaps) {
+    assert.ok(Number.isInteger(gap) && gap >= 0 && gap <= plainSync.rows.length);
+    assert.ok(gap > previous);
+    previous = gap;
+  }
+});
+
+test('a fork remaps inherited gaps after filtering and offsets its own gaps after inherited rows', async () => {
+  // A >8 MiB source whose head holds session_meta plus many ordinal rows.
+  const baseId = randomUUID();
+  const baseLines: unknown[] = [];
+  baseLines.push(withOrdinal(sessionMeta(), 0));
+  baseLines.push(withOrdinal(turnContext(), 1));
+  for (let i = 2; i < 3600; i += 1) {
+    baseLines.push(withOrdinal(completed(assistantItem(`base-${i}`, `${i}:${'b'.repeat(2800)}`), T3), i));
+  }
+  const base = writeRollout(baseLines, baseId);
+  const baseRead = readRolloutRows(base.file);
+  assert.equal(baseRead.truncated, true);
+  assert.ok(baseRead.gaps.length > 0);
+  const baseGap = baseRead.gaps[0]!;
+  const cutoff = 20;
+  const keep = (row: (typeof baseRead.rows)[number]) => {
+    if (row.type === 'session_meta') return false;
+    const ordinal = typeof row.ordinal === 'number' ? row.ordinal : undefined;
+    return ordinal === undefined ? true : ordinal < cutoff;
+  };
+  const expectedInheritedGap = baseRead.rows.slice(0, baseGap).filter(keep).length;
+  const expectedInheritedRows = baseRead.rows.filter(keep).length;
+
+  const fork = writeRollout([
+    {
+      timestamp: T8,
+      type: 'session_meta',
+      payload: {
+        id: randomUUID(),
+        cwd: '/work/app',
+        timestamp: T8,
+        history_base: { thread_id: baseId, end_ordinal_exclusive: cutoff },
+      },
+    },
+    completed(assistantItem('fork-own', 'fork own answer'), T8, 'turn-fork'),
+  ]);
+  const forkRead = readRolloutRows(fork.file);
+  const forkAsync = await readRolloutRowsAsync(fork.file);
+  assert.deepEqual(forkRead.gaps, [expectedInheritedGap]);
+  assert.deepEqual(forkAsync.gaps, forkRead.gaps);
+  assert.equal(forkRead.rows.slice(0, -1).filter(keep).length, expectedInheritedRows);
+  assert.equal(forkRead.rows.at(-1)?.type, 'event_msg');
+  assert.ok(forkRead.rows.length >= expectedInheritedRows);
+
+  // A fork file that is itself truncated offsets its own gap after inherited rows.
+  const ownBaseId = randomUUID();
+  const ownBase = writeRollout(
+    [
+      sessionMeta(),
+      turnContext(),
+      completed(userMessage, T2),
+      completed(assistantItem('base-answer', 'base answer'), T3),
+    ],
+    ownBaseId,
+  );
+  const inheritedFromBase = readRolloutRows(ownBase.file).rows.filter((row) => row.type !== 'session_meta');
+  const ownLines: unknown[] = [
+    {
+      timestamp: T0,
+      type: 'session_meta',
+      payload: {
+        id: randomUUID(),
+        cwd: '/work/app',
+        timestamp: T0,
+        history_base: { thread_id: ownBaseId, end_ordinal_exclusive: 100 },
+      },
+    },
+    ctxRow('turn-own'),
+    itemCompleted(userItem('own-open', 'own open', 'C-own'), 'turn-own'),
+  ];
+  for (let i = 0; i < 4600; i += 1) {
+    ownLines.push(itemCompleted(assistantItem(`own-${i}`, `${i}:${'o'.repeat(2048)}`), 'turn-own', T3));
+  }
+  const ownFork = writeRollout(ownLines, randomUUID());
+  const ownRefLines: unknown[] = ownLines.map((row, index) =>
+    index === 0
+      ? {
+          timestamp: T0,
+          type: 'session_meta',
+          payload: { id: randomUUID(), cwd: '/work/app', timestamp: T0 },
+        }
+      : row,
+  );
+  const ownRefPath = path.join(dir, `own-ref-${randomUUID()}.jsonl`);
+  fs.writeFileSync(ownRefPath, `${ownRefLines.map((row) => JSON.stringify(row)).join('\n')}\n`);
+  const ownRef = readRolloutRows(ownRefPath);
+  assert.equal(ownRef.truncated, true);
+  assert.ok(ownRef.gaps.length > 0);
+  const merged = readRolloutRows(ownFork.file);
+  const expectedRows = [...inheritedFromBase, ...ownRef.rows];
+  assert.equal(merged.truncated, true);
+  assert.equal(merged.rows.length, expectedRows.length);
+  // The fork's own session_meta carries history_base; every other row is identical.
+  for (let i = 0; i < expectedRows.length; i += 1) {
+    if (i === inheritedFromBase.length) {
+      assert.equal(merged.rows[i]?.type, 'session_meta');
+      continue;
+    }
+    assert.deepEqual(merged.rows[i], expectedRows[i]);
+  }
+  assert.deepEqual(
+    merged.gaps,
+    ownRef.gaps.map((gap) => gap + inheritedFromBase.length),
+  );
 });

@@ -2,10 +2,11 @@ import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, rea
 import os from 'node:os';
 import path from 'node:path';
 import {
-  joinTranscriptWindows,
   readPackedTranscript,
   readPackedTranscriptPrefixWindow,
   readPackedTranscriptWindow,
+  splitTranscriptWindows,
+  type TranscriptWindowSegments,
 } from '../../transcript/read.js';
 import { transcriptFormat, type TranscriptFormat } from '../../transcript/format.js';
 import {
@@ -72,10 +73,15 @@ export interface RolloutRow {
   [key: string]: unknown;
 }
 
-interface RolloutRead {
+export interface RolloutRead {
   rows: RolloutRow[];
   /** The file was larger than the read cap; the middle is missing. */
   truncated: boolean;
+  /**
+   * Ascending final-row indices of the first row after every dropped middle
+   * (0..rows.length). Empty exactly when the read was not truncated.
+   */
+  gaps: number[];
 }
 
 /** A fork references its source history instead of copying the rows. */
@@ -135,6 +141,57 @@ export async function readRolloutRowsAsync(file: string): Promise<RolloutRead> {
 /** Parse rollout JSONL text exactly as the reader does. */
 export function parseRolloutRowsText(raw: string): RolloutRow[] {
   return parseRows(raw);
+}
+
+function windowRowsFromSegments(segments: TranscriptWindowSegments): { rows: RolloutRow[]; gap: number } {
+  const head = parseRows(segments.headText);
+  const tail = parseRows(segments.tailText);
+  return { rows: [...head, ...tail], gap: head.length };
+}
+
+interface WindowTextRead {
+  text: string;
+  truncated: boolean;
+  segments?: TranscriptWindowSegments;
+}
+
+function rowsFromWindowRead(read: WindowTextRead): { rows: RolloutRow[]; gaps: number[] } {
+  if (!read.truncated) return { rows: parseRows(read.text), gaps: [] };
+  if (!read.segments) {
+    // Missing segment evidence is conservative: treat every retained row as
+    // preceding the gap so the gap proof can never pass on it.
+    const rows = parseRows(read.text);
+    return { rows, gaps: [rows.length] };
+  }
+  const { rows, gap } = windowRowsFromSegments(read.segments);
+  return { rows, gaps: [gap] };
+}
+
+function filterRowsWithGaps(
+  rows: RolloutRow[],
+  gaps: number[],
+  keep: (row: RolloutRow, index: number) => boolean,
+): { rows: RolloutRow[]; gaps: number[] } {
+  const keptPrefix = new Array<number>(rows.length + 1);
+  keptPrefix[0] = 0;
+  const out: RolloutRow[] = [];
+  for (let i = 0; i < rows.length; i += 1) {
+    if (keep(rows[i]!, i)) out.push(rows[i]!);
+    keptPrefix[i + 1] = out.length;
+  }
+  const mapped = gaps.map((gap) => {
+    if (!Number.isFinite(gap) || !Number.isInteger(gap) || gap < 0 || gap > rows.length) return gap;
+    return keptPrefix[gap]!;
+  });
+  return { rows: out, gaps: mapped };
+}
+
+function mergeRolloutReads(inherited: RolloutRead, own: RolloutRead): RolloutRead {
+  return {
+    rows: [...inherited.rows, ...own.rows],
+    truncated: inherited.truncated || own.truncated,
+    gaps: [...inherited.gaps, ...own.gaps.map((gap) => gap + inherited.rows.length)],
+  };
 }
 
 /**
@@ -206,10 +263,7 @@ async function readRolloutRowsAsyncRecursive(file: string, visited: Set<string>)
   if (!baseFile || baseFile === file || visited.has(baseFile)) return read;
   visited.add(file);
   const inherited = await readHistoryRowsAsync(baseFile, base, visited);
-  return {
-    rows: [...inherited.rows, ...read.rows],
-    truncated: read.truncated || inherited.truncated,
-  };
+  return mergeRolloutReads(inherited, read);
 }
 
 async function readFileRowsAsync(file: string): Promise<RolloutRead> {
@@ -220,14 +274,15 @@ async function readFileRowsAsync(file: string): Promise<RolloutRead> {
     headBytes: HEAD_BYTES,
     tailBytes: MAX_ROLLOUT_BYTES - HEAD_BYTES,
   });
-  return { rows: parseRows(packed.text), truncated: packed.truncated };
+  const read = rowsFromWindowRead(packed);
+  return { rows: read.rows, truncated: packed.truncated, gaps: read.gaps };
 }
 
 async function readHistoryRowsAsync(file: string, base: HistoryBase, visited: Set<string>): Promise<RolloutRead> {
   if (base.endOrdinalExclusive === undefined && base.endByteOffset !== undefined) {
     const format = transcriptFormat(file);
     const limit = Number.isFinite(base.endByteOffset) ? Math.max(0, Math.trunc(base.endByteOffset)) : 0;
-    const prefix =
+    const prefix: WindowTextRead =
       format === 'plain'
         ? readUpToByte(file, limit)
         : await readPackedTranscriptPrefixWindow(file, format, {
@@ -236,18 +291,19 @@ async function readHistoryRowsAsync(file: string, base: HistoryBase, visited: Se
             headBytes: HEAD_BYTES,
             tailBytes: MAX_ROLLOUT_BYTES - HEAD_BYTES,
           });
-    const rows = parseRows(prefix.text).filter((row) => row.type !== 'session_meta');
-    return { rows, truncated: prefix.truncated };
+    const read = rowsFromWindowRead(prefix);
+    const filtered = filterRowsWithGaps(read.rows, read.gaps, (row) => row.type !== 'session_meta');
+    return { rows: filtered.rows, truncated: prefix.truncated, gaps: filtered.gaps };
   }
   const read = await readRolloutRowsAsyncRecursive(file, visited);
   const cutoff = base.endOrdinalExclusive;
-  const rows = read.rows.filter((row) => {
+  const filtered = filterRowsWithGaps(read.rows, read.gaps, (row) => {
     if (row.type === 'session_meta') return false;
     if (cutoff === undefined) return true;
     const ordinal = typeof row.ordinal === 'number' ? row.ordinal : undefined;
     return ordinal === undefined ? true : ordinal < cutoff;
   });
-  return { rows, truncated: read.truncated };
+  return { rows: filtered.rows, truncated: read.truncated, gaps: filtered.gaps };
 }
 
 function readRolloutRowsRecursive(file: string, visited: Set<string>): RolloutRead {
@@ -258,10 +314,7 @@ function readRolloutRowsRecursive(file: string, visited: Set<string>): RolloutRe
   if (!baseFile || baseFile === file || visited.has(baseFile)) return read;
   visited.add(file);
   const inherited = readHistoryRows(baseFile, base, visited);
-  return {
-    rows: [...inherited.rows, ...read.rows],
-    truncated: read.truncated || inherited.truncated,
-  };
+  return mergeRolloutReads(inherited, read);
 }
 
 function readFileRows(file: string): RolloutRead {
@@ -271,18 +324,17 @@ function readFileRows(file: string): RolloutRead {
     // it whole loses nothing. The shared layer bounds the inflated size and
     // throws on a damaged archive, so a bad file never becomes rows.
     const packed = readPackedRowsText(file, format);
-    return { rows: parseRows(packed.text), truncated: packed.truncated };
+    const read = rowsFromWindowRead(packed);
+    return { rows: read.rows, truncated: packed.truncated, gaps: read.gaps };
   }
   const stat = statSync(file);
-  let raw: string;
-  let truncated = false;
   if (stat.size <= MAX_ROLLOUT_BYTES) {
-    raw = readFileSync(file, 'utf8');
-  } else {
-    truncated = true;
-    raw = readHeadAndTail(file, stat.size);
+    const raw = readFileSync(file, 'utf8');
+    return { rows: parseRows(raw), truncated: false, gaps: [] };
   }
-  return { rows: parseRows(raw), truncated };
+  const segments = readHeadAndTail(file, stat.size);
+  const { rows, gap } = windowRowsFromSegments(segments);
+  return { rows, truncated: true, gaps: [gap] };
 }
 
 /**
@@ -294,12 +346,13 @@ function readFileRows(file: string): RolloutRead {
  * a synchronous caller cannot stream it, and inventing rows is worse than
  * failing the read.
  */
-function readPackedRowsText(file: string, format: TranscriptFormat): { text: string; truncated: boolean } {
+function readPackedRowsText(file: string, format: TranscriptFormat): WindowTextRead {
   const buffer = readPackedTranscript(file, format, MAX_PACKED_ROLLOUT_BYTES);
   if (buffer.length <= MAX_ROLLOUT_BYTES) return { text: buffer.toString('utf8'), truncated: false };
   const head = buffer.subarray(0, HEAD_BYTES);
   const tailStart = buffer.length - (MAX_ROLLOUT_BYTES - HEAD_BYTES);
-  return { text: joinTranscriptWindows(head, buffer.subarray(tailStart)), truncated: true };
+  const segments = splitTranscriptWindows(head, buffer.subarray(tailStart));
+  return { text: `${segments.headText}\n${segments.tailText}`, truncated: true, segments };
 }
 
 /**
@@ -386,18 +439,19 @@ function readHistoryRows(file: string, base: HistoryBase, visited: Set<string>):
     // the fork's `session_meta` stays the only one the fold applies.
     const limit = Number.isFinite(base.endByteOffset) ? Math.max(0, Math.trunc(base.endByteOffset)) : 0;
     const prefix = readUpToByte(file, limit);
-    const rows = parseRows(prefix.text).filter((row) => row.type !== 'session_meta');
-    return { rows, truncated: prefix.truncated };
+    const read = rowsFromWindowRead(prefix);
+    const filtered = filterRowsWithGaps(read.rows, read.gaps, (row) => row.type !== 'session_meta');
+    return { rows: filtered.rows, truncated: prefix.truncated, gaps: filtered.gaps };
   }
   const read = readRolloutRowsRecursive(file, visited);
   const cutoff = base.endOrdinalExclusive;
-  const rows = read.rows.filter((row) => {
+  const filtered = filterRowsWithGaps(read.rows, read.gaps, (row) => {
     if (row.type === 'session_meta') return false;
     if (cutoff === undefined) return true;
     const ordinal = typeof row.ordinal === 'number' ? row.ordinal : undefined;
     return ordinal === undefined ? true : ordinal < cutoff;
   });
-  return { rows, truncated: read.truncated };
+  return { rows: filtered.rows, truncated: read.truncated, gaps: filtered.gaps };
 }
 
 function historyBaseOf(rows: RolloutRow[]): HistoryBase | null {
@@ -415,7 +469,7 @@ function historyBaseOf(rows: RolloutRow[]): HistoryBase | null {
   };
 }
 
-function readUpToByte(file: string, offset: number): { text: string; truncated: boolean } {
+function readUpToByte(file: string, offset: number): WindowTextRead {
   const format = transcriptFormat(file);
   if (format !== 'plain') {
     // The recorded cut is a byte offset in the source's own text; a packed copy
@@ -427,10 +481,8 @@ function readUpToByte(file: string, offset: number): { text: string; truncated: 
     }
     const headLength = HEAD_BYTES;
     const tailLength = MAX_ROLLOUT_BYTES - HEAD_BYTES;
-    return {
-      text: joinTranscriptWindows(buffer.subarray(0, headLength), buffer.subarray(limit - tailLength, limit)),
-      truncated: true,
-    };
+    const segments = splitTranscriptWindows(buffer.subarray(0, headLength), buffer.subarray(limit - tailLength, limit));
+    return { text: `${segments.headText}\n${segments.tailText}`, truncated: true, segments };
   }
   const fd = openSync(file, 'r');
   try {
@@ -447,7 +499,8 @@ function readUpToByte(file: string, offset: number): { text: string; truncated: 
     const tail = Buffer.allocUnsafe(tailLength);
     readFully(fd, head, 0, headLength, 0);
     readFully(fd, tail, 0, tailLength, limit - tailLength);
-    return { text: joinTranscriptWindows(head, tail), truncated: true };
+    const segments = splitTranscriptWindows(head, tail);
+    return { text: `${segments.headText}\n${segments.tailText}`, truncated: true, segments };
   } finally {
     closeSync(fd);
   }
@@ -621,7 +674,7 @@ function newest(candidates: RolloutCandidate[]): string | null {
   return best?.file ?? null;
 }
 
-function readHeadAndTail(file: string, size: number): string {
+function readHeadAndTail(file: string, size: number): TranscriptWindowSegments {
   const fd = openSync(file, 'r');
   try {
     const headLength = Math.min(HEAD_BYTES, size);
@@ -630,7 +683,7 @@ function readHeadAndTail(file: string, size: number): string {
     const tailLength = Math.min(MAX_ROLLOUT_BYTES - headLength, size - headLength);
     const tail = Buffer.allocUnsafe(tailLength);
     readFully(fd, tail, 0, tailLength, size - tailLength);
-    return joinTranscriptWindows(head, tail);
+    return splitTranscriptWindows(head, tail);
   } finally {
     closeSync(fd);
   }

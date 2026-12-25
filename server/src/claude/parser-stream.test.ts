@@ -22,6 +22,7 @@ const { TranscriptChangedError, __resetSkippedLongLinesForTests, skippedLongLine
   '../transcript/read.js'
 );
 const { readModelStatus } = await import('../read-model/index.js');
+const { selectTailWindow } = await import('../transcript/tail-window.js');
 
 test.after(() => {
   __setStreamThresholdForTests(null);
@@ -243,6 +244,70 @@ test('an overlong line is skipped by the streaming reader without entering the p
   assert.deepStrictEqual(streamed.summary.preview, plain.summary.preview);
   assert.deepStrictEqual(streamed.units, plain.units);
   assert.deepStrictEqual(streamed.pulse, plain.pulse);
+});
+
+test('an overlong skipped streaming row marks the tail untracked even when the ring is not trimmed', () => {
+  const giant = 'z'.repeat(17 * 1024 * 1024);
+  const base = [
+    rowBase('user', 'u1', '2026-10-31T12:00:00.000Z', {
+      promptId: 'p1',
+      message: { role: 'user', content: 'first prompt' },
+    }),
+    rowBase('assistant', 'a1', '2026-10-31T12:00:01.000Z', {
+      parentUuid: 'u1',
+      message: { id: 'm1', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'first answer' }] },
+    }),
+    rowBase('user', 'u2', '2026-10-31T12:00:02.000Z', {
+      parentUuid: 'a1',
+      promptId: 'p2',
+      message: { role: 'user', content: 'second prompt' },
+    }),
+    rowBase('assistant', 'a2', '2026-10-31T12:00:03.000Z', {
+      parentUuid: 'u2',
+      message: { id: 'm2', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'second answer' }] },
+    }),
+    rowBase('last-prompt', 'lp', '2026-10-31T12:00:04.000Z', { leafUuid: 'a2' }),
+  ];
+  const giantUserOpening = rowBase('user', 'u2', '2026-10-31T12:00:02.000Z', {
+    parentUuid: 'a1',
+    promptId: 'p2',
+    message: { role: 'user', content: giant },
+  });
+  const giantSteeredUser = rowBase('user', 'u2-steer', '2026-10-31T12:00:02.500Z', {
+    parentUuid: 'u2',
+    promptId: 'p2',
+    message: { role: 'user', content: giant },
+  });
+  const giantAssistant = rowBase('assistant', 'a2', '2026-10-31T12:00:03.000Z', {
+    parentUuid: 'u2',
+    message: { id: 'm2', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: giant }] },
+  });
+  const variants: Array<{ name: string; lines: unknown[] }> = [
+    { name: 'opening prompt', lines: [base[0], base[1], giantUserOpening, base[4]] },
+    { name: 'steered prompt', lines: [base[0], base[1], base[2], giantSteeredUser, base[3], base[4]] },
+    { name: 'assistant row', lines: [base[0], base[1], base[2], giantAssistant, base[4]] },
+  ];
+  __setStreamThresholdForTests(0);
+  try {
+    for (const variant of variants) {
+      const id = `overlong-tail-${variant.name.replace(/\s+/g, '-')}`;
+      const file = writeFile(id, variant.lines.map((line) => jsonLine(line)).join(''));
+      const parsed = parseForIndex(file, id, true, false, 'appended-line', false, true);
+      const tail = parsed.tail;
+      assert.ok(tail, variant.name);
+      if (!tail) continue;
+      assert.equal(tail.ringTruncated, false, `${variant.name}: ring was not trimmed`);
+      assert.equal(tail.untrackedTruncation, true, variant.name);
+      const window = selectTailWindow(tail);
+      assert.equal(window.ok, false, variant.name);
+      if (!window.ok) {
+        assert.equal(window.reason, 'incomplete', variant.name);
+        assert.equal(window.detail, 'unproven-truncation', variant.name);
+      }
+    }
+  } finally {
+    __setStreamThresholdForTests(null);
+  }
 });
 
 test('a snapshot parse rejects truncation and same-size rewrites between passes', () => {

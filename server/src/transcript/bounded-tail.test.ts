@@ -31,12 +31,22 @@ function summary(id: string): SessionSummary {
   };
 }
 
-function claudeLines(turns: number, opts: { tailPromptAtEnd?: boolean } = {}): string {
+function claudeLines(
+  turns: number,
+  opts: {
+    tailPromptAtEnd?: boolean;
+    promptIdMode?: 'uuid' | 'none' | 'empty' | 'shared';
+    assistantBytes?: number;
+  } = {},
+): string {
   const lines: string[] = [];
   let parent: string | null = null;
   for (let i = 0; i < turns; i += 1) {
     const u = `u${i}`;
     const a = `a${i}`;
+    const promptMode = opts.promptIdMode ?? 'uuid';
+    const promptId =
+      promptMode === 'none' ? undefined : promptMode === 'empty' ? '' : promptMode === 'shared' ? 'prompt-shared' : u;
     lines.push(
       JSON.stringify({
         sessionId: 'claude-bounded',
@@ -45,7 +55,7 @@ function claudeLines(turns: number, opts: { tailPromptAtEnd?: boolean } = {}): s
         isMeta: false,
         type: 'user',
         uuid: u,
-        promptId: `prompt-${u}`,
+        ...(promptId !== undefined ? { promptId } : {}),
         ...(parent ? { parentUuid: parent } : {}),
         timestamp: `2026-01-01T00:${String(Math.floor(i / 60) % 60).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}.000Z`,
         message: { role: 'user', content: `question ${i} ${'q'.repeat(2048)}` },
@@ -65,7 +75,7 @@ function claudeLines(turns: number, opts: { tailPromptAtEnd?: boolean } = {}): s
           id: `m${i}`,
           role: 'assistant',
           model: 'claude-sonnet-5-5',
-          content: [{ type: 'text', text: `answer ${i} ${'r'.repeat(6144)}` }],
+          content: [{ type: 'text', text: `answer ${i} ${'r'.repeat(opts.assistantBytes ?? 6144)}` }],
         },
       }),
     );
@@ -120,6 +130,39 @@ test('a bounded Claude tail read matches the full parse window for a >4 MiB tran
   assert.deepEqual(boundedProjected.tail.items, fullProjected.tail.items);
   assert.equal(boundedProjected.tail.before, fullProjected.tail.before);
   assert.equal(boundedProjected.tail.hasMoreBefore, fullProjected.tail.hasMoreBefore);
+});
+
+test('a bounded Claude suffix certifies legacy promptId openings and rejects a steered opening', () => {
+  for (const mode of ['none', 'empty'] as const) {
+    const file = write(`claude-prompt-${mode}.jsonl`, claudeLines(600, { promptIdMode: mode }));
+    const bounded = parseClaudeBoundedTail(file, 'claude-bounded');
+    assert.equal(bounded.ok, true, `mode=${mode}`);
+    if (bounded.ok) assert.equal(bounded.truncated, true);
+  }
+  const steered = write('claude-prompt-shared.jsonl', claudeLines(600, { promptIdMode: 'shared' }));
+  const rejected = parseClaudeBoundedTail(steered, 'claude-bounded');
+  assert.equal(rejected.ok, false);
+  if (!rejected.ok) {
+    assert.equal(rejected.reason, 'uncertified');
+    assert.equal(rejected.detail, 'prompt-start-unproven');
+  }
+});
+
+test('a bounded Claude suffix with fewer visible rows than the old horizon still projects', () => {
+  const file = write('claude-few-visible.jsonl', claudeLines(60, { assistantBytes: 70 * 1024 }));
+  assert.ok(fs.statSync(file).size > 4 * 1024 * 1024);
+  const bounded = parseClaudeBoundedTail(file, 'claude-bounded');
+  assert.equal(bounded.ok, true);
+  if (!bounded.ok) return;
+  assert.equal(bounded.truncated, true);
+  assert.ok(bounded.tail.visibleCount < 244);
+  assert.ok(bounded.tail.ringTruncated);
+  const projected = projectTail({
+    summary: summary('claude-bounded'),
+    tail: bounded.tail,
+    metadataIncomplete: true,
+  });
+  assert.equal(projected.ok, true);
 });
 
 test('a bounded Claude read without a checkpoint or with a compaction seam is uncertified', () => {
