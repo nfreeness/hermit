@@ -392,6 +392,67 @@ test('store client reports unavailable while the worker is alive but the store f
   fs.rmSync(root, { recursive: true, force: true });
 });
 
+test('store worker writes compressed tails and reads them back after a cold restart', async (t) => {
+  const makeClient = trackClients(t);
+  const root = rootDir();
+  const stateDir = path.join(root, 'state');
+  const dbFile = path.join(stateDir, 'read-model.sqlite');
+  const legacyFile = path.join(stateDir, 'read-model.json');
+  const client = makeClient({ dbFile, legacyFile });
+  const first = await loadOnce(client);
+  assert.equal(first.result?.source, 'fresh');
+  const tailBody: Record<string, unknown> = {
+    schemaVersion: 2,
+    summary: summary('s1'),
+    items: [{ id: 'u1', kind: 'user', text: 'compress-me-'.repeat(2000), timestamp: null }],
+    metadataComplete: false,
+    metadataPartial: true,
+    branches: [],
+    hasMoreBefore: false,
+    before: null,
+    updatedItemsComplete: true,
+    ringTruncated: false,
+    visibleCount: 1,
+    ringRows: 1,
+    staticBytes: 0,
+  };
+  let staticBytes = 0;
+  for (;;) {
+    tailBody.staticBytes = staticBytes;
+    const next = Buffer.byteLength(JSON.stringify(tailBody));
+    if (next === staticBytes) break;
+    staticBytes = next;
+  }
+  const record = {
+    metaVersion: 'm1',
+    contentOrder: { epoch: 'E1', ms: 1, seq: 1 },
+    tail: tailBody as never,
+    updatedAt: 123,
+  };
+  const meta = { turns: [{ id: 't1' }], branches: [] };
+  const written = await client.writeBatch({
+    sessions: [{ id: 's1', record: session('s1', 'hello') }],
+    tails: [{ id: 's1', record }],
+    tailMetas: [{ id: 's1', metaVersion: 'm1', meta }],
+    builtAt: '2026-09-01T00:00:00.000Z',
+  });
+  assert.equal(written.tailsUpserted, 1);
+  assert.ok(written.bytes < staticBytes, 'worker accounting uses compressed tail bytes');
+  assert.equal(written.stats.tailStoredBytes, staticBytes);
+  assert.deepEqual(await client.readTail('s1'), record);
+  assert.deepEqual(await client.readTailMeta('s1', 'm1'), meta);
+  await client.close();
+  client.dispose();
+
+  const reopened = makeClient({ dbFile, legacyFile });
+  const loaded = await loadOnce(reopened);
+  assert.equal(loaded.result?.source, 'sqlite');
+  assert.deepEqual(await reopened.readTail('s1'), record);
+  assert.deepEqual(await reopened.readTailMeta('s1', 'm1'), meta);
+  await reopened.close();
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
 test('worker error forwarding preserves SQLite structured fields for fatal classification', async () => {
   const { DatabaseSync } = await import('node:sqlite');
   const { isNonRetryableStoreError } = await import('./index.js');

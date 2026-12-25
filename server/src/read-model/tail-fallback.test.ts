@@ -4,6 +4,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { zstdCompressSync, zstdDecompressSync } from 'node:zlib';
 import test from 'node:test';
 import express from 'express';
 import type { Item, SessionSummary, TurnInfo } from '@hermit/protocol';
@@ -233,7 +234,37 @@ function seedDatabase(
   removeStoreFiles();
   const db = new DatabaseSync(READ_MODEL_DB_FILE);
   try {
-    db.exec(LEGACY_DDL);
+    if (version === STORE_SCHEMA_VERSION) {
+      db.exec(`
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT, WITHOUT ROWID;
+        CREATE TABLE sessions (
+          id TEXT PRIMARY KEY, backend TEXT NOT NULL, file TEXT NOT NULL, key TEXT NOT NULL,
+          parser_version INTEGER NOT NULL, summary_json TEXT NOT NULL, substantive INTEGER NOT NULL,
+          has_units INTEGER NOT NULL, units_truncated INTEGER, units_dropped INTEGER
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE units (
+          session_id TEXT NOT NULL, position INTEGER NOT NULL, id TEXT NOT NULL, item_id TEXT NOT NULL,
+          role TEXT NOT NULL, timestamp TEXT, turn_id TEXT, text TEXT NOT NULL,
+          PRIMARY KEY (session_id, position), FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
+        ) STRICT;
+        CREATE TABLE ignored (
+          id TEXT PRIMARY KEY, key TEXT NOT NULL, file TEXT NOT NULL, backend TEXT NOT NULL, parser_version INTEGER NOT NULL
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE discovered_paths (path TEXT PRIMARY KEY) STRICT, WITHOUT ROWID;
+        CREATE TABLE session_tails (
+          session_id TEXT PRIMARY KEY, meta_version TEXT NOT NULL, content_order_json TEXT NOT NULL,
+          tail_data BLOB NOT NULL, tail_bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE session_tail_meta (
+          session_id TEXT NOT NULL, meta_version TEXT NOT NULL, chunk INTEGER NOT NULL, data TEXT NOT NULL,
+          bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL, PRIMARY KEY (session_id, meta_version, chunk)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX idx_session_tails_updated ON session_tails(updated_at);
+        CREATE INDEX idx_session_tail_meta_updated ON session_tail_meta(updated_at);
+      `);
+    } else {
+      db.exec(LEGACY_DDL);
+    }
     db.exec(`PRAGMA user_version = ${version}`);
     const insertMeta = db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)');
     insertMeta.run('read_model_version', String(READ_MODEL_VERSION));
@@ -252,16 +283,25 @@ function seedDatabase(
         JSON.stringify(session.summary),
       );
     }
-    const insertTail = db.prepare(`
-      INSERT INTO session_tails (session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
+    const currentSchema = version === STORE_SCHEMA_VERSION;
+    const insertTail = db.prepare(
+      currentSchema
+        ? `INSERT INTO session_tails (session_id, meta_version, content_order_json, tail_data, tail_bytes, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`
+        : `INSERT INTO session_tails (session_id, meta_version, content_order_json, tail_json, tail_bytes, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+    );
     for (const tail of rows.tails) {
+      const stored = currentSchema
+        ? tail.tailJson.startsWith('{broken')
+          ? Buffer.from(tail.tailJson, 'utf8')
+          : zstdCompressSync(Buffer.from(tail.tailJson, 'utf8'))
+        : tail.tailJson;
       insertTail.run(
         tail.id,
         tail.metaVersion,
         JSON.stringify(tail.order),
-        tail.tailJson,
+        stored,
         tail.tailBytes ?? Buffer.byteLength(tail.tailJson),
         tail.updatedAt ?? 1,
       );
@@ -479,12 +519,14 @@ test('P1-1: stored tail keeps fitted partial metadata and exact bytes until meta
     const fittedTurns = tail.turns as TurnInfo[] | undefined;
     assert.ok(fittedTurns && fittedTurns.length > 0 && fittedTurns.length < 500);
 
-    const rows = queryRows<{ tail_json: string; tail_bytes: number }>(
-      'SELECT tail_json, tail_bytes FROM session_tails WHERE session_id = ?',
+    const rows = queryRows<{ tail_data: Uint8Array; tail_bytes: number }>(
+      'SELECT tail_data, tail_bytes FROM session_tails WHERE session_id = ?',
       id,
     );
     assert.equal(rows.length, 1);
-    const storedJson = rows[0]!.tail_json;
+    assert.ok(rows[0]!.tail_data instanceof Uint8Array);
+    assert.ok(rows[0]!.tail_data.byteLength < rows[0]!.tail_bytes, 'tail_data stores compressed bytes');
+    const storedJson = zstdDecompressSync(rows[0]!.tail_data).toString('utf8');
     const stored = JSON.parse(storedJson) as Record<string, unknown>;
     assert.equal(rows[0]!.tail_bytes, stored.staticBytes);
     assert.equal(rows[0]!.tail_bytes, Buffer.byteLength(storedJson));
@@ -578,9 +620,14 @@ test('P1-1: stored tail keeps fitted partial metadata and exact bytes until meta
     assert.ok(metaRows.length > 0);
     const fullMeta = JSON.parse(metaRows.map((row) => row.data).join('')) as { turns?: TurnInfo[] };
     assert.equal(fullMeta.turns?.length, 500);
-    const afterRows = queryRows<{ tail_json: string }>('SELECT tail_json FROM session_tails WHERE session_id = ?', id);
+    const afterRows = queryRows<{ tail_data: Uint8Array }>(
+      'SELECT tail_data FROM session_tails WHERE session_id = ?',
+      id,
+    );
     assert.equal(afterRows.length, 1);
-    const afterTail = JSON.parse(afterRows[0]!.tail_json) as { turns?: TurnInfo[] };
+    const afterTail = JSON.parse(zstdDecompressSync(afterRows[0]!.tail_data).toString('utf8')) as {
+      turns?: TurnInfo[];
+    };
     assert.ok((afterTail.turns?.length ?? 0) < 500, 'session_tails must stay partial after completion');
 
     const frame = await fetchSessionTail(id, { acceptMetadataPartial: true });

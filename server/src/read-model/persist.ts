@@ -6,6 +6,9 @@ import type { AgentBackend, SessionSummary } from '@hermit/protocol';
 import { STATE_DIR } from '../config.js';
 import type { SearchUnit } from '../search/session-search.js';
 import type { ReadModelSession, ReadModelSnapshot } from './model.js';
+import { READ_MODEL_VERSION } from './store-schema.js';
+
+export { READ_MODEL_VERSION } from './store-schema.js';
 
 /**
  * The read model's on-disk projection.
@@ -47,7 +50,6 @@ import type { ReadModelSession, ReadModelSnapshot } from './model.js';
 // goal, ...) bump PARSER_VERSION for that backend only. Persisted shape,
 // field validation or version recognition changes bump READ_MODEL_VERSION and
 // must either migrate old shapes or explicitly accept a rebuild.
-export const READ_MODEL_VERSION = 11;
 export const READ_MODEL_FILE = path.join(STATE_DIR, 'read-model.json');
 
 export interface PersistedSession {

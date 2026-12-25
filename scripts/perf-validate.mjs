@@ -22,6 +22,7 @@ import { DatabaseSync } from 'node:sqlite';
 import path from 'node:path';
 import { argValue, repoRoot, sleep, startPerfSandbox } from './perf-sandbox.mjs';
 import { enforcePerfNodeVersion } from './perf-node-version.mjs';
+import { READ_MODEL_VERSION, STORE_SCHEMA_VERSION } from '../server/src/read-model/store-schema.ts';
 
 enforcePerfNodeVersion({ repoRoot });
 
@@ -207,8 +208,8 @@ try {
   const dbFile = path.join(sandbox.sandbox, 'read-model.sqlite');
   const legacyFile = path.join(sandbox.sandbox, 'read-model.json');
   const budgets = JSON.parse(readFileSync(path.join(repoRoot, 'tests', 'perf', 'perf-budgets.json'), 'utf8'));
-  const expectedVersion = 11;
-  const expectedSchema = 2;
+  const expectedVersion = READ_MODEL_VERSION;
+  const expectedSchema = STORE_SCHEMA_VERSION;
 
   function inspectStore() {
     if (!existsSync(dbFile)) return null;

@@ -11,7 +11,7 @@ Status: accepted (2026-12-21)
 ## 决定
 
 - 服务端为可列出会话维护有界的同源头窗口投影，`session_tail` 通过 watch 推送；与完整详情共用窗口/转换逻辑，内容版本由文件身份、解析器与投影 schema 组成，登记在独立 epoch 时钟上只增不改。
-- 投影边界与记账一致：`session_tails` 只存窗口、按最新优先拟合进 48 KiB 的 partial 元数据与活跃分支的完整 turn id 摘要，`staticBytes`/`tail_bytes` 是实际序列化字节且单条 ≤704 KiB；完整元数据只在 `metadata=complete` 补齐后写 `session_tail_meta`（≤1 MiB/版本）与独立 16 MiB 元数据缓存，不混入投影或内存账本。投影内存、元数据内存、SQLite tail 与 SQLite meta 四本账各自按实际字节淘汰；启动恢复同样执行 16 MiB LRU 淘汰并保留行供懒加载；schema 4 打开旧版本时清空尾表而保留会话记录，损坏/超限行启动清理。
+- 投影边界与记账一致：`session_tails` 只存窗口、按最新优先拟合进 48 KiB 的 partial 元数据与活跃分支的完整 turn id 摘要，`staticBytes`/`tail_bytes` 是逻辑 JSON 字节且单条 ≤704 KiB；完整元数据只在 `metadata=complete` 补齐后写 `session_tail_meta`（≤1 MiB/版本）与独立 16 MiB 元数据缓存，不混入投影或内存账本。投影内存、元数据内存、SQLite tail 与 SQLite meta 四本账各自按实际字节淘汰；启动恢复同样执行 16 MiB LRU 淘汰并保留行供懒加载；schema 5 起尾投影以 zstd 压缩 BLOB 落盘（现状见 [2026-12-25-session-tail-zstd-schema5.md](2026-12-25-session-tail-zstd-schema5.md)），打开旧 schema 保留会话记录并重建空尾表，损坏/超限行启动清理。
 - 大文件首次打开走独立 4 MiB 后缀有界读并认证等价比；认证不了才回退 worker 完整解析。后台回填同样先试有界读。
 - 元数据与正文解耦：首帧只带最新优先的有界 partial（只对显式 opt-in 客户端），完整元数据按版本后台 single-flight 补齐，不阻塞首屏；旧客户端与完整详情契约仍要求完整元数据。
 - HTTP 详情每次重试都按当前 attempt 读取回合用时，前后比较文件、子代理与用时快照后才登记内容版本；worker 详情去重键包含这些快照证据，文件/子代理变化不复用旧快照的在途任务。
