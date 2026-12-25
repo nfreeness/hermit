@@ -353,6 +353,41 @@ test('per-device token bucket caps at 60 events per minute and audits once', asy
   assert.deepEqual(other.body, { accepted: 1, dropped: 0 });
 });
 
+test('delivery_disconnected accepts identifiers and counts, drops unknown keys, and never stores prompt text', async () => {
+  const bodyText = '断线恢复正文不要落盘';
+  const response = await post(
+    {
+      client: { clientId: 'tab-delivery', app: 'web' },
+      events: [
+        {
+          msg: 'delivery_disconnected',
+          ts: '2026-12-20T03:04:05.000Z',
+          data: { runIds: 'run-1,run-2', draft: 1, restoredToComposer: 1 },
+        },
+        {
+          msg: 'delivery_disconnected',
+          data: { runIds: 'run-3', draft: 0, restoredToComposer: 0, text: bodyText },
+        },
+      ],
+    },
+    tokens.a,
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(response.body, { accepted: 1, dropped: 1 });
+
+  const line = clientLines().find((entry) => entry.bindings.clientId === 'tab-delivery');
+  assert.ok(line);
+  assert.equal(line.level, 'info');
+  assert.equal(line.msg, 'delivery_disconnected');
+  assert.deepEqual(line.data, {
+    clientTs: '2026-12-20T03:04:05.000Z',
+    runIds: 'run-1,run-2',
+    draft: 1,
+    restoredToComposer: 1,
+  });
+  assert.ok(!readFileSync(clientLogFile, 'utf8').includes(bodyText));
+});
+
 test('tests never write to the real state directory by default', () => {
   assert.equal(defaultClientLogFile(), null);
 });

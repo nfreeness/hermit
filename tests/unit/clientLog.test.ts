@@ -159,6 +159,26 @@ test('unknown data keys and object values never leave the client', async () => {
   assert.ok(!JSON.stringify(events).includes('message body'));
 });
 
+test('delivery_disconnected keeps identifiers and counts, never message text', async () => {
+  const { logger, calls } = makeLogger();
+  logger.log('info', 'delivery_disconnected', {
+    runIds: 'run-1,run-2',
+    draft: 1,
+    restoredToComposer: 2,
+    // Unknown data keys are dropped by the sanitizer before the event leaves.
+    text: 'message body must not be sent',
+  });
+  const events = await flushAndEvents(logger, calls);
+  assert.equal(events[0]?.msg, 'delivery_disconnected');
+  assert.equal(events[0]?.level, 'info');
+  assert.deepEqual(events[0]?.data, {
+    runIds: 'run-1,run-2',
+    draft: 1,
+    restoredToComposer: 2,
+  });
+  assert.ok(!JSON.stringify(events).includes('message body'));
+});
+
 test('the buffer caps at 100 events and drops the oldest with a count', async () => {
   const { logger } = makeLogger({ fetchImpl: () => new Promise<Response>(() => {}) });
   for (let index = 0; index < 16; index += 1) {

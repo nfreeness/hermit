@@ -35,6 +35,27 @@ interface SocketMock {
   sent: Record<string, unknown>[];
 }
 
+interface CapturedClientLogEvent {
+  msg?: string;
+  level?: string;
+  data?: Record<string, unknown>;
+}
+
+function watchClientLog(page: Page): (msg: string) => Promise<CapturedClientLogEvent> {
+  const bodies: Array<{ events?: CapturedClientLogEvent[] }> = [];
+  page.on('request', (request) => {
+    if (request.method() !== 'POST' || !request.url().endsWith('/api/diagnostics/client-log')) return;
+    bodies.push(request.postDataJSON() as { events?: CapturedClientLogEvent[] });
+  });
+  return async (msg: string) => {
+    const find = () => bodies.flatMap((body) => body.events ?? []).find((event) => event.msg === msg) ?? null;
+    await expect.poll(find, { timeout: 8_000 }).not.toBeNull();
+    const found = find();
+    if (!found) throw new Error(`missing client log event ${msg}`);
+    return found;
+  };
+}
+
 async function installSocket(page: Page): Promise<SocketMock> {
   let sendRaw: ((payload: string) => void) | null = null;
   let closeRaw: (() => Promise<void>) | null = null;
@@ -182,6 +203,7 @@ test('a rejected send restores its text through the existing path and clears the
 
 test('a disconnect with an empty composer restores the unconfirmed text and does not resend it', async ({ page }) => {
   const mock = await installSocket(page);
+  const waitForLog = watchClientLog(page);
   await openSession(page, SESSION_ID);
   const text = '断线恢复空输入';
   await sendFromComposer(page, text);
@@ -192,6 +214,12 @@ test('a disconnect with an empty composer restores the unconfirmed text and does
   await mock.close();
   await expect(page.locator('.hm-toast')).toContainText('连接断开，上一条消息状态未确认，已放回输入框');
   await expect(page.locator('.composer-input')).toContainText(text);
+  const logged = await waitForLog('delivery_disconnected');
+  expect(logged).toMatchObject({
+    level: 'info',
+    data: { runIds: run.runId, draft: 0, restoredToComposer: 1 },
+  });
+  expect(JSON.stringify(logged)).not.toContain(text);
   await page.waitForTimeout(1200);
   expect(runCount(mock)).toBe(1);
 });
@@ -315,10 +343,11 @@ test('a disconnect while viewing another conversation writes the unconfirmed tex
   page,
 }) => {
   const mock = await installSocket(page);
+  const waitForLog = watchClientLog(page);
   await openSession(page, SESSION_ID);
   const pending = '目标会话未确认';
   await sendFromComposer(page, pending);
-  await waitForRun(mock);
+  const run = await waitForRun(mock);
   await expect(page.locator('.composer-input')).toHaveText('');
 
   // Seed a draft for the conversation we switch to: loading it must stay the
@@ -342,6 +371,12 @@ test('a disconnect while viewing another conversation writes the unconfirmed tex
     .poll(() => page.evaluate((key) => localStorage.getItem(key), `${DRAFT_PREFIX}${SESSION_ID}`))
     .toContain(pending);
   expect(runCount(mock)).toBe(1);
+  const logged = await waitForLog('delivery_disconnected');
+  expect(logged).toMatchObject({
+    level: 'info',
+    data: { runIds: run.runId, draft: 1, restoredToComposer: 0 },
+  });
+  expect(JSON.stringify(logged)).not.toContain(pending);
 
   await clickSidebarSession(page, SESSION_ID);
   await expect(page.locator('.composer-input')).toContainText(pending);
