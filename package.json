@@ -1,7 +1,7 @@
 {
   "name": "hermit",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "本地优先的 AI 工作台",
   "license": "MIT",
   "repository": {
