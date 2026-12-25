@@ -304,6 +304,17 @@ jobs:
         if: ${{ github.event_name == 'schedule' }}
         run: pnpm perf:multi-window --check --mode nightly --out tmp/perf-multi-window-nightly.json
 
+      # 交互延迟门禁按 REVIEW 规则先观察一轮（记录阈值超出但不拦截；采集、
+      # 报告结构或冻结场景校验失败仍非零）。确认无误报后再改为 --check，
+      # 并确保预算规则来自受信任基线而不是被评判分支。
+      - name: 交互延迟与回填预算（CI，观察）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm perf:interactivity --mode ci --observe --out tmp/perf-interactivity-ci.json
+
+      - name: 交互延迟与回填预算（nightly，观察）
+        if: ${{ github.event_name == 'schedule' }}
+        run: pnpm perf:interactivity --mode nightly --observe --out tmp/perf-interactivity-nightly.json
+
       # 8h 全量 soak 只能在自托管 runner 上显式触发；每日在固定硬件上用
       # 短时 smoke 兜住绝对预算与报告结构，漂移预算由 soak 作业与单测覆盖。
       - name: soak 门禁短时冒烟
@@ -325,6 +336,8 @@ jobs:
             tmp/perf-mobile-nightly.json
             tmp/perf-multi-window-ci.json
             tmp/perf-multi-window-nightly.json
+            tmp/perf-interactivity-ci.json
+            tmp/perf-interactivity-nightly.json
             tmp/perf-soak-smoke.json
           if-no-files-found: ignore
           retention-days: 14
