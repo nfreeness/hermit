@@ -1,7 +1,7 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { readFileSync, statSync } from 'node:fs';
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
-import { STATE_DIR, writeJsonAtomic } from '../config.js';
+import { STATE_DIR, writeJsonAtomicAsync } from '../config.js';
 import { audit } from './audit.js';
 
 /**
@@ -85,6 +85,12 @@ let cache: { file: DevicesFile; mtimeMs: number; size: number } | null = null;
  * over the file instead of replacing every key with one record.
  */
 let loadFailed = false;
+/** Bumped on every successful save so a load that raced a write cannot poison the cache. */
+let saveEpoch = 0;
+/** One in-flight read shared by concurrent requests waiting on the same change. */
+let inFlight: Promise<DevicesFile> | null = null;
+/** Device mutations are serialized so read-modify-write cannot lose an update. */
+let writeQueue: Promise<unknown> = Promise.resolve();
 
 function hashToken(token: string): string {
   return createHash('sha256').update(token).digest('hex');
@@ -151,12 +157,14 @@ export function sanitizeLabel(value: string): string {
   );
 }
 
-function load(): DevicesFile {
+async function loadOnce(): Promise<DevicesFile> {
+  const epochAtStart = saveEpoch;
   let stat;
   try {
-    stat = statSync(DEVICES_FILE);
+    stat = await statAsync(DEVICES_FILE);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
+    if (epochAtStart !== saveEpoch) return cache?.file ?? emptyFile();
     if (code === 'ENOENT') {
       // A fresh install, or an upgrade from the single-token model.
       loadFailed = false;
@@ -170,12 +178,12 @@ function load(): DevicesFile {
     cache = null;
     return emptyFile();
   }
-  // Auth reads this on every request; a stat is enough to notice a write.
+  // Auth reads this on every request; an async stat is enough to notice a write.
   if (cache && cache.mtimeMs === stat.mtimeMs && cache.size === stat.size) {
     return cache.file;
   }
   try {
-    const parsed = JSON.parse(readFileSync(DEVICES_FILE, 'utf8')) as Partial<DevicesFile>;
+    const parsed = JSON.parse(await readFileAsync(DEVICES_FILE, 'utf8')) as Partial<DevicesFile>;
     const devices = Array.isArray(parsed.devices)
       ? parsed.devices
           .map(normalizeDevice)
@@ -183,8 +191,14 @@ function load(): DevicesFile {
           .slice(0, MAX_DEVICES)
       : [];
     const file: DevicesFile = { version: 1, devices };
-    loadFailed = false;
-    cache = { file, mtimeMs: stat.mtimeMs, size: stat.size };
+    if (epochAtStart === saveEpoch) {
+      loadFailed = false;
+      cache = { file, mtimeMs: stat.mtimeMs, size: stat.size };
+    } else {
+      // A save landed while this read was in flight: its result is newer and
+      // already cached; never let the stale read overwrite it.
+      return cache?.file ?? file;
+    }
     return file;
   } catch (error) {
     // A file that exists but cannot be read is damage, not a fresh install:
@@ -200,6 +214,7 @@ function load(): DevicesFile {
     const code = (error as NodeJS.ErrnoException).code;
     const transient =
       code === 'EMFILE' || code === 'ENFILE' || code === 'EACCES' || code === 'EPERM' || code === 'EAGAIN';
+    if (epochAtStart !== saveEpoch) return cache?.file ?? file;
     loadFailed = transient;
     if (transient) {
       cache = null;
@@ -210,22 +225,41 @@ function load(): DevicesFile {
   }
 }
 
-function save(file: DevicesFile): void {
-  writeJsonAtomic(DEVICES_FILE, file);
+async function loadAsync(): Promise<DevicesFile> {
+  if (inFlight) return inFlight;
+  const pending = loadOnce().finally(() => {
+    if (inFlight === pending) inFlight = null;
+  });
+  inFlight = pending;
+  return pending;
+}
+
+async function saveAsync(file: DevicesFile): Promise<void> {
+  await writeJsonAtomicAsync(DEVICES_FILE, file);
+  saveEpoch += 1;
   try {
-    const stat = statSync(DEVICES_FILE);
+    const stat = await statAsync(DEVICES_FILE);
     cache = { file, mtimeMs: stat.mtimeMs, size: stat.size };
   } catch {
     cache = null;
   }
 }
 
+function serializedWrite<T>(run: () => Promise<T>): Promise<T> {
+  const next = writeQueue.then(run, run);
+  writeQueue = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
+
 /**
  * The file a writer may build on. A transient read failure is not "no
  * devices": saving the empty list it produced would erase every other key.
  */
-function writableFile(): DevicesFile {
-  const file = load();
+async function writableFileAsync(): Promise<DevicesFile> {
+  const file = await loadAsync();
   if (loadFailed) throw new Error('设备列表暂时无法加载');
   return file;
 }
@@ -240,26 +274,26 @@ export function devicesUnavailable(): boolean {
   return loadFailed;
 }
 
-export function listDevices(): DeviceRecord[] {
-  return load().devices;
+export async function listDevices(): Promise<DeviceRecord[]> {
+  return (await loadAsync()).devices;
 }
 
 /** Checked before a code is consumed, so a full list does not burn one. */
-export function deviceLimitReached(): boolean {
-  return load().devices.length >= MAX_DEVICES;
+export async function deviceLimitReached(): Promise<boolean> {
+  return (await loadAsync()).devices.length >= MAX_DEVICES;
 }
 
 /**
  * Match a presented token against the paired devices. Returns null for an
  * unknown token; the caller handles the owner token, which is not stored here.
  */
-export function resolveDeviceToken(token: string): DeviceRecord | null {
+export async function resolveDeviceToken(token: string): Promise<DeviceRecord | null> {
   const target = Buffer.from(hashToken(token), 'hex');
   let found: DeviceRecord | null = null;
   // Compare against every key rather than short-circuiting on the first hit:
   // the same shape as the owner-token check, and no timing signal about which
   // device matched.
-  for (const device of load().devices) {
+  for (const device of (await loadAsync()).devices) {
     const candidate = Buffer.from(device.hash, 'hex');
     if (candidate.length === target.length && timingSafeEqual(candidate, target)) {
       found ??= device;
@@ -268,77 +302,86 @@ export function resolveDeviceToken(token: string): DeviceRecord | null {
   return found;
 }
 
-export function deviceById(id: string): DeviceRecord | null {
-  return load().devices.find((device) => device.id === id) ?? null;
+export async function deviceById(id: string): Promise<DeviceRecord | null> {
+  return (await loadAsync()).devices.find((device) => device.id === id) ?? null;
 }
 
 /**
  * Refuse when full rather than evicting: silently dropping the oldest device
  * would revoke it on paper while leaving its open sockets and shells alive.
  */
-export function addDevice(label: string, origin: DeviceOrigin = {}): { device: DeviceRecord; token: string } | null {
-  const file = writableFile();
-  if (file.devices.length >= MAX_DEVICES) return null;
-  const token = randomBytes(24).toString('base64url');
-  // Ids are short (24 bits) because they are shown in the UI; a collision would
-  // make revoking one device delete both, so retry until it is unique.
-  let id = `dev_${randomBytes(3).toString('hex')}`;
-  while (file.devices.some((item) => item.id === id)) {
-    id = `dev_${randomBytes(3).toString('hex')}`;
-  }
-  // Empty is a valid label: the interface supplies its own localized name
-  // until the owner renames the device.
-  const autoLabel = sanitizeLabel(label);
-  // Parse the full header: the copy written below is truncated, and on Android
-  // that cut lands inside the trailing `HermitApp/<version>` marker.
-  const client = parseClient(origin.userAgent);
-  const device: DeviceRecord = {
-    id,
-    label: autoLabel,
-    autoLabel,
-    renamed: false,
-    hash: hashToken(token),
-    createdAt: new Date().toISOString(),
-    lastSeenAt: null,
-    address: origin.address ?? null,
-    platform: client.platform,
-    browser: client.browser,
-    userAgent: typeof origin.userAgent === 'string' ? origin.userAgent.slice(0, MAX_USER_AGENT) : null,
-    local: origin.local === true,
-  };
-  // Build a new file rather than mutating the cached one: if the write fails,
-  // the cache must keep matching what is actually on disk.
-  save({ version: 1, devices: [...file.devices, device] });
-  audit('device.paired', { id: device.id, label: device.label });
-  notifyDevicesChanged();
-  return { device, token };
-}
-
-export function renameDevice(id: string, label: string): DeviceRecord | null {
-  const file = writableFile();
-  const device = file.devices.find((item) => item.id === id);
-  if (!device) return null;
-  const next = sanitizeLabel(label);
-  if (!next) return null;
-  const renamed: DeviceRecord = { ...device, label: next, renamed: true };
-  save({
-    version: 1,
-    devices: file.devices.map((item) => (item.id === id ? renamed : item)),
+export function addDevice(
+  label: string,
+  origin: DeviceOrigin = {},
+): Promise<{ device: DeviceRecord; token: string } | null> {
+  return serializedWrite(async () => {
+    const file = await writableFileAsync();
+    if (file.devices.length >= MAX_DEVICES) return null;
+    const token = randomBytes(24).toString('base64url');
+    // Ids are short (24 bits) because they are shown in the UI; a collision would
+    // make revoking one device delete both, so retry until it is unique.
+    let id = `dev_${randomBytes(3).toString('hex')}`;
+    while (file.devices.some((item) => item.id === id)) {
+      id = `dev_${randomBytes(3).toString('hex')}`;
+    }
+    // Empty is a valid label: the interface supplies its own localized name
+    // until the owner renames the device.
+    const autoLabel = sanitizeLabel(label);
+    // Parse the full header: the copy written below is truncated, and on Android
+    // that cut lands inside the trailing `HermitApp/<version>` marker.
+    const client = parseClient(origin.userAgent);
+    const device: DeviceRecord = {
+      id,
+      label: autoLabel,
+      autoLabel,
+      renamed: false,
+      hash: hashToken(token),
+      createdAt: new Date().toISOString(),
+      lastSeenAt: null,
+      address: origin.address ?? null,
+      platform: client.platform,
+      browser: client.browser,
+      userAgent: typeof origin.userAgent === 'string' ? origin.userAgent.slice(0, MAX_USER_AGENT) : null,
+      local: origin.local === true,
+    };
+    // Build a new file rather than mutating the cached one: if the write fails,
+    // the cache must keep matching what is actually on disk.
+    await saveAsync({ version: 1, devices: [...file.devices, device] });
+    audit('device.paired', { id: device.id, label: device.label });
+    notifyDevicesChanged();
+    return { device, token };
   });
-  audit('device.renamed', { id, label: next });
-  notifyDevicesChanged();
-  return renamed;
 }
 
-export function removeDevice(id: string): DeviceRecord | null {
-  const file = writableFile();
-  const device = file.devices.find((item) => item.id === id) ?? null;
-  if (!device) return null;
-  save({ version: 1, devices: file.devices.filter((item) => item.id !== id) });
-  lastTouch.delete(id);
-  audit('device.revoked', { id: device.id, label: device.label });
-  notifyDevicesChanged();
-  return device;
+export function renameDevice(id: string, label: string): Promise<DeviceRecord | null> {
+  return serializedWrite(async () => {
+    const file = await writableFileAsync();
+    const device = file.devices.find((item) => item.id === id);
+    if (!device) return null;
+    const next = sanitizeLabel(label);
+    if (!next) return null;
+    const renamed: DeviceRecord = { ...device, label: next, renamed: true };
+    await saveAsync({
+      version: 1,
+      devices: file.devices.map((item) => (item.id === id ? renamed : item)),
+    });
+    audit('device.renamed', { id, label: next });
+    notifyDevicesChanged();
+    return renamed;
+  });
+}
+
+export function removeDevice(id: string): Promise<DeviceRecord | null> {
+  return serializedWrite(async () => {
+    const file = await writableFileAsync();
+    const device = file.devices.find((item) => item.id === id) ?? null;
+    if (!device) return null;
+    await saveAsync({ version: 1, devices: file.devices.filter((item) => item.id !== id) });
+    lastTouch.delete(id);
+    audit('device.revoked', { id: device.id, label: device.label });
+    notifyDevicesChanged();
+    return device;
+  });
 }
 
 /**
@@ -347,31 +390,33 @@ export function removeDevice(id: string): DeviceRecord | null {
  * freshest connection is the truest description, so each connect fills them in
  * — and only writes when something actually changed.
  */
-export function rememberDeviceOrigin(id: string, origin: DeviceOrigin): void {
-  const file = writableFile();
-  const device = file.devices.find((item) => item.id === id);
-  if (!device) return;
-  const address = origin.address ?? device.address;
-  const userAgent = origin.userAgent ? origin.userAgent.slice(0, MAX_USER_AGENT) : device.userAgent;
-  // Read the identity off the full header before it is cut: the marker is at
-  // the end, and the stored copy may not contain it at all.
-  const client = origin.userAgent ? parseClient(origin.userAgent) : null;
-  const platform = client ? client.platform : device.platform;
-  const browser = client ? client.browser : device.browser;
-  const local = origin.local ?? device.local;
-  if (
-    address === device.address &&
-    userAgent === device.userAgent &&
-    platform === device.platform &&
-    browser === device.browser &&
-    local === device.local
-  ) {
-    return;
-  }
-  const updated: DeviceRecord = { ...device, address, userAgent, platform, browser, local };
-  save({
-    version: 1,
-    devices: file.devices.map((item) => (item.id === id ? updated : item)),
+export function rememberDeviceOrigin(id: string, origin: DeviceOrigin): Promise<void> {
+  return serializedWrite(async () => {
+    const file = await writableFileAsync();
+    const device = file.devices.find((item) => item.id === id);
+    if (!device) return;
+    const address = origin.address ?? device.address;
+    const userAgent = origin.userAgent ? origin.userAgent.slice(0, MAX_USER_AGENT) : device.userAgent;
+    // Read the identity off the full header before it is cut: the marker is at
+    // the end, and the stored copy may not contain it at all.
+    const client = origin.userAgent ? parseClient(origin.userAgent) : null;
+    const platform = client ? client.platform : device.platform;
+    const browser = client ? client.browser : device.browser;
+    const local = origin.local ?? device.local;
+    if (
+      address === device.address &&
+      userAgent === device.userAgent &&
+      platform === device.platform &&
+      browser === device.browser &&
+      local === device.local
+    ) {
+      return;
+    }
+    const updated: DeviceRecord = { ...device, address, userAgent, platform, browser, local };
+    await saveAsync({
+      version: 1,
+      devices: file.devices.map((item) => (item.id === id ? updated : item)),
+    });
   });
 }
 
@@ -385,18 +430,20 @@ const lastTouch = new Map<string, number>();
 const TOUCH_INTERVAL_MS = 60_000;
 export const TOUCH_ON_CLOSE_MS = 5_000;
 
-export function touchDevice(id: string, minIntervalMs: number = TOUCH_INTERVAL_MS): void {
-  const now = Date.now();
-  if (now - (lastTouch.get(id) ?? 0) < minIntervalMs) return;
-  const file = writableFile();
-  const device = file.devices.find((item) => item.id === id);
-  if (!device) return;
-  const touched: DeviceRecord = { ...device, lastSeenAt: new Date().toISOString() };
-  save({
-    version: 1,
-    devices: file.devices.map((item) => (item.id === id ? touched : item)),
+export function touchDevice(id: string, minIntervalMs: number = TOUCH_INTERVAL_MS): Promise<void> {
+  return serializedWrite(async () => {
+    const now = Date.now();
+    if (now - (lastTouch.get(id) ?? 0) < minIntervalMs) return;
+    const file = await writableFileAsync();
+    const device = file.devices.find((item) => item.id === id);
+    if (!device) return;
+    const touched: DeviceRecord = { ...device, lastSeenAt: new Date().toISOString() };
+    await saveAsync({
+      version: 1,
+      devices: file.devices.map((item) => (item.id === id ? touched : item)),
+    });
+    lastTouch.set(id, now);
   });
-  lastTouch.set(id, now);
 }
 
 /**

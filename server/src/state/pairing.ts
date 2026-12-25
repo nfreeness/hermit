@@ -147,9 +147,10 @@ export function noteSecretFailure(source: string | null | undefined, reason: str
  * both the code and the source. Every failure is reported the same way.
  *
  * `consume: false` exists for the one caller that has more work to do before
- * the code is spent (creating the device record). That work is synchronous, so
- * no other request can slip in between the check and `consumePairingCode()`;
- * if it fails, the owner can retry the same code instead of minting a new one.
+ * the code is spent (creating the device record). That work is asynchronous,
+ * so the route holds a single-flight latch between the check and
+ * `consumePairingCode()`; if saving fails, the owner can retry the same code
+ * instead of minting a new one.
  */
 export function verifyPairingCode(
   raw: unknown,

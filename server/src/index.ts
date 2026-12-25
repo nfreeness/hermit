@@ -530,12 +530,12 @@ async function rotateAccessToken(presented: string | null): Promise<{ token: str
  * call cannot slip through the disconnect and survive; then its runs stop and
  * its sockets close, then the shells it opened are killed.
  */
-function revokeDevice(id: string): {
+async function revokeDevice(id: string): Promise<{
   closed: number;
   runs: number;
   terminals: number;
-} | null {
-  if (!removeDevice(id)) return null;
+} | null> {
+  if (!(await removeDevice(id))) return null;
   const chat = hub.disconnectDevice(id);
   const term = terminal.disconnectDevice(id);
   return {
@@ -614,16 +614,25 @@ app.use('/api', (req, res, next) => {
     next();
     return;
   }
-  const access = checkHttpAccess(req);
-  if (!access.ok) {
-    res.status(access.status).json({ error: access.error ?? 'unauthorized' });
-    return;
-  }
-  // Carry the key's identity to the route (the ticket mint needs to know which
-  // device the short-lived credential will speak for).
-  attachIdentity(req, access.identity);
-  if (draining) res.setHeader(SHUTDOWN_HEADER, '1');
-  next();
+  // Express 4 does not catch rejected async middleware: own the failure and
+  // fail closed with 503 rather than leaving the request hanging.
+  void checkHttpAccess(req).then(
+    (access) => {
+      if (!access.ok) {
+        res.status(access.status).json({ error: access.error ?? 'unauthorized' });
+        return;
+      }
+      // Carry the key's identity to the route (the ticket mint needs to know
+      // which device the short-lived credential will speak for).
+      attachIdentity(req, access.identity);
+      if (draining) res.setHeader(SHUTDOWN_HEADER, '1');
+      next();
+    },
+    (error: unknown) => {
+      console.error('[server] access check failed', error);
+      if (!res.headersSent) res.status(503).json({ error: 'access check unavailable' });
+    },
+  );
 });
 
 app.use(
@@ -727,25 +736,39 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy();
     return;
   }
-  const access = checkUpgrade(req);
-  if (!access.ok) {
-    socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
-    socket.destroy();
-    return;
-  }
-  // The connection handler reads the key this handshake was authorized with,
-  // so a revocation between here and there cannot leave an anonymous socket.
-  attachIdentity(req, access.identity);
-  if (pathname === '/ws/term') {
-    if (TERMINAL_DISABLED) {
-      socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
-      socket.destroy();
-      return;
-    }
-    terminal.handleUpgrade(req, socket, head);
-    return;
-  }
-  hub.handleUpgrade(req, socket, head);
+  // The handshake can consult the device table asynchronously; own the
+  // failure and fail closed, and never upgrade a socket that closed while the
+  // check was in flight.
+  void checkUpgrade(req).then(
+    (access) => {
+      if (socket.destroyed) return;
+      if (!access.ok) {
+        socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+      // The connection handler reads the key this handshake was authorized with,
+      // so a revocation between here and there cannot leave an anonymous socket.
+      attachIdentity(req, access.identity);
+      if (pathname === '/ws/term') {
+        if (TERMINAL_DISABLED) {
+          socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+          socket.destroy();
+          return;
+        }
+        terminal.handleUpgrade(req, socket, head);
+        return;
+      }
+      hub.handleUpgrade(req, socket, head);
+    },
+    (error: unknown) => {
+      console.error('[server] upgrade access check failed', error);
+      if (!socket.destroyed) {
+        socket.write('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n');
+        socket.destroy();
+      }
+    },
+  );
 });
 
 /* --------------------------- projects fs watcher -------------------------- */

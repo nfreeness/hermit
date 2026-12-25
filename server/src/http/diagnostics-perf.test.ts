@@ -134,8 +134,8 @@ const baseDeps = {
 
 function makeApp(deps: Parameters<typeof apiRouter>[0]) {
   const app = express();
-  app.use('/api', (req, res, next) => {
-    const access = checkHttpAccess(req);
+  app.use('/api', async (req, res, next) => {
+    const access = await checkHttpAccess(req);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error ?? 'unauthorized' });
       return;

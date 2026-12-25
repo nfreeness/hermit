@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { closeSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
+import { open as openAsync, realpath as realpathAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { ImageMediaType } from '@hermit/protocol';
 import { getToken } from '../config.js';
@@ -59,6 +60,37 @@ function sniffImageFile(file: string): ImageMediaType | null {
   }
 }
 
+async function sniffImageFileAsync(file: string): Promise<ImageMediaType | null> {
+  let handle: Awaited<ReturnType<typeof openAsync>> | null = null;
+  try {
+    handle = await openAsync(file, 'r');
+    const buffer = Buffer.alloc(HEADER_BYTES);
+    const { bytesRead } = await handle.read(buffer, 0, HEADER_BYTES, 0);
+    return sniffImageType(buffer.subarray(0, bytesRead));
+  } catch {
+    return null;
+  } finally {
+    if (handle) {
+      try {
+        await handle.close();
+      } catch {
+        /* the descriptor is already gone */
+      }
+    }
+  }
+}
+
+function buildImageUrl(real: string, size: number, mtimeMs: number): string {
+  const mtime = Math.trunc(mtimeMs);
+  const params = new URLSearchParams({
+    p: Buffer.from(real).toString('base64url'),
+    s: String(size),
+    m: String(mtime),
+    sig: signatureFor(real, size, mtime),
+  });
+  return `/api/files/image?${params.toString()}`;
+}
+
 /**
  * The capability URL for one previewable image, or null when the file is
  * missing, not a raster image, or too large to hand to a browser.
@@ -74,16 +106,22 @@ export function fileImageUrl(file: string): string | null {
   }
   if (!stats.isFile() || stats.size <= 0 || stats.size > MAX_IMAGE_PREVIEW_BYTES) return null;
   if (!sniffImageFile(real)) return null;
+  return buildImageUrl(real, stats.size, stats.mtimeMs);
+}
 
-  const size = stats.size;
-  const mtime = Math.trunc(stats.mtimeMs);
-  const params = new URLSearchParams({
-    p: Buffer.from(real).toString('base64url'),
-    s: String(size),
-    m: String(mtime),
-    sig: signatureFor(real, size, mtime),
-  });
-  return `/api/files/image?${params.toString()}`;
+/** Async main-thread counterpart of {@link fileImageUrl}. */
+export async function fileImageUrlAsync(file: string): Promise<string | null> {
+  let real: string;
+  let stats;
+  try {
+    real = await realpathAsync(file);
+    stats = await statAsync(real);
+  } catch {
+    return null;
+  }
+  if (!stats.isFile() || stats.size <= 0 || stats.size > MAX_IMAGE_PREVIEW_BYTES) return null;
+  if (!(await sniffImageFileAsync(real))) return null;
+  return buildImageUrl(real, stats.size, stats.mtimeMs);
 }
 
 interface FileImageRef {
@@ -91,13 +129,7 @@ interface FileImageRef {
   mediaType: ImageMediaType;
 }
 
-/**
- * Verify a preview URL. The signature is the only thing that makes a path
- * readable, so a URL cannot be edited to point elsewhere; the realpath and
- * stat checks keep a replaced file from being served under an old signature.
- * The media type is sniffed again, so it always matches the bytes on disk.
- */
-export function fileImageRef(query: Record<string, unknown>): FileImageRef | null {
+function parseFileImageQuery(query: Record<string, unknown>): { file: string; size: number; mtime: number } | null {
   const encoded = typeof query.p === 'string' ? query.p : '';
   const rawSize = typeof query.s === 'string' ? query.s : '';
   const rawMtime = typeof query.m === 'string' ? query.m : '';
@@ -114,7 +146,19 @@ export function fileImageRef(query: Record<string, unknown>): FileImageRef | nul
   if (!Number.isInteger(size) || !Number.isInteger(mtime)) return null;
   if (size <= 0 || size > MAX_IMAGE_PREVIEW_BYTES) return null;
   if (!signatureEquals(signatureFor(file, size, mtime), given)) return null;
+  return { file, size, mtime };
+}
 
+/**
+ * Verify a preview URL. The signature is the only thing that makes a path
+ * readable, so a URL cannot be edited to point elsewhere; the realpath and
+ * stat checks keep a replaced file from being served under an old signature.
+ * The media type is sniffed again, so it always matches the bytes on disk.
+ */
+export function fileImageRef(query: Record<string, unknown>): FileImageRef | null {
+  const parsed = parseFileImageQuery(query);
+  if (!parsed) return null;
+  const { file, size, mtime } = parsed;
   let real: string;
   let stats;
   try {
@@ -127,6 +171,27 @@ export function fileImageRef(query: Record<string, unknown>): FileImageRef | nul
   if (!stats.isFile() || stats.size !== size || Math.trunc(stats.mtimeMs) !== mtime) return null;
 
   const mediaType = sniffImageFile(file);
+  if (!mediaType) return null;
+  return { path: file, mediaType };
+}
+
+/** Async main-thread counterpart of {@link fileImageRef}. */
+export async function fileImageRefAsync(query: Record<string, unknown>): Promise<FileImageRef | null> {
+  const parsed = parseFileImageQuery(query);
+  if (!parsed) return null;
+  const { file, size, mtime } = parsed;
+  let real: string;
+  let stats;
+  try {
+    real = await realpathAsync(file);
+    stats = await statAsync(real);
+  } catch {
+    return null;
+  }
+  if (real !== file) return null;
+  if (!stats.isFile() || stats.size !== size || Math.trunc(stats.mtimeMs) !== mtime) return null;
+
+  const mediaType = await sniffImageFileAsync(file);
   if (!mediaType) return null;
   return { path: file, mediaType };
 }

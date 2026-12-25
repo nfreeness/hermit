@@ -11,8 +11,8 @@ import { CodedError } from '../coded-error.js';
 import { LEGACY_DEVICE_ID, deviceById, devicesUnavailable, resolveDeviceToken } from '../state/devices.js';
 import { consumeWsTicket } from '../state/ws-tickets.js';
 import { verifyAttachmentSignature } from './attachment-signature.js';
-import { extensionIconRef } from '../extensions/icons.js';
-import { fileImageRef } from './file-image-url.js';
+import { extensionIconRefAsync } from '../extensions/icons.js';
+import { fileImageRefAsync } from './file-image-url.js';
 import { isLoopbackHost, isPublicHost, publicMode } from '../state/public-access.js';
 
 /**
@@ -201,14 +201,14 @@ interface AuthIdentity {
 }
 
 /** The key-to-identity decision, shared by HTTP and the WebSocket handshake. */
-function authenticateCandidate(candidate: string | null): AuthIdentity | null {
+async function authenticateCandidate(candidate: string | null): Promise<AuthIdentity | null> {
   if (!candidate) return null;
   if (tokensEqual(candidate, activeToken)) return { deviceId: LEGACY_DEVICE_ID, legacy: true };
-  const device = resolveDeviceToken(candidate);
+  const device = await resolveDeviceToken(candidate);
   return device ? { deviceId: device.id, legacy: false } : null;
 }
 
-export function authenticate(req: IncomingMessage | Request): AuthIdentity | null {
+export async function authenticate(req: IncomingMessage | Request): Promise<AuthIdentity | null> {
   return authenticateCandidate(tokenFromRequest(req));
 }
 
@@ -403,7 +403,8 @@ export function sourceAllowedForRequest(req: IncomingMessage | Request): boolean
  */
 export function isOwnerRequest(req: IncomingMessage | Request): boolean {
   if (!isLocalRequest(req)) return false;
-  return authenticate(req)?.legacy === true;
+  const candidate = tokenFromRequest(req);
+  return candidate !== null && tokensEqual(candidate, activeToken);
 }
 
 /**
@@ -411,8 +412,8 @@ export function isOwnerRequest(req: IncomingMessage | Request): boolean {
  * dropping it cannot lock out another phone or the computer; managing someone
  * else's device still requires the owner.
  */
-export function isSelfDeviceRequest(req: IncomingMessage | Request, id: string): boolean {
-  const identity = authenticate(req);
+export async function isSelfDeviceRequest(req: IncomingMessage | Request, id: string): Promise<boolean> {
+  const identity = await authenticate(req);
   return identity !== null && !identity.legacy && identity.deviceId === id;
 }
 
@@ -421,8 +422,8 @@ export function isSelfDeviceRequest(req: IncomingMessage | Request, id: string):
  * its own. Kept here next to the two predicates so the route cannot drift back
  * to owner-only without a failing test.
  */
-export function mayRevokeDevice(req: IncomingMessage | Request, id: string): boolean {
-  return isOwnerRequest(req) || isSelfDeviceRequest(req, id);
+export async function mayRevokeDevice(req: IncomingMessage | Request, id: string): Promise<boolean> {
+  return isOwnerRequest(req) || (await isSelfDeviceRequest(req, id));
 }
 
 /**
@@ -581,7 +582,7 @@ export function checkPairAccess(req: IncomingMessage | Request): AccessDecision 
   return { ok: true, status: 200 };
 }
 
-export function checkHttpAccess(req: Request): AccessDecision {
+export async function checkHttpAccess(req: Request): Promise<AccessDecision> {
   const source = clientAddress(req);
   if (!sourceAllowedForRequest(req)) {
     noteSourceRejected(source);
@@ -614,7 +615,7 @@ export function checkHttpAccess(req: Request): AccessDecision {
   // A plugin logo is the same shape: an `<img>` URL. The signature covers the
   // path, size and mtime, so this reads one unmodified icon and nothing else.
   if (req.method === 'GET' && req.path === '/extensions/icon') {
-    if (extensionIconRef(req.query as Record<string, unknown>)) {
+    if (await extensionIconRefAsync(req.query as Record<string, unknown>)) {
       return { ok: true, status: 200 };
     }
   }
@@ -622,11 +623,11 @@ export function checkHttpAccess(req: Request): AccessDecision {
   // only after the normal path policy passed, and the signature keeps it bound
   // to that one image and unmodified bytes.
   if (req.method === 'GET' && req.path === '/files/image') {
-    if (fileImageRef(req.query as Record<string, unknown>)) {
+    if (await fileImageRefAsync(req.query as Record<string, unknown>)) {
       return { ok: true, status: 200 };
     }
   }
-  const identity = authenticate(req);
+  const identity = await authenticate(req);
   if (identity && identityAllowedFrom(identity, req)) {
     return { ok: true, status: 200, identity };
   }
@@ -647,7 +648,7 @@ interface UpgradeDecision {
   identity?: AuthIdentity;
 }
 
-export function checkUpgrade(req: IncomingMessage): UpgradeDecision {
+export async function checkUpgrade(req: IncomingMessage): Promise<UpgradeDecision> {
   const source = clientAddress(req);
   if (!sourceAllowedForRequest(req)) {
     noteSourceRejected(source);
@@ -672,7 +673,7 @@ export function checkUpgrade(req: IncomingMessage): UpgradeDecision {
     if (!identity) return { ok: false, status: 401, reason: 'Unauthorized' };
     // The ticket records who the key belonged to; the device may have been
     // revoked while it sat unused. Check the grant, not just the paper.
-    if (!identity.legacy && !deviceById(identity.deviceId)) {
+    if (!identity.legacy && !(await deviceById(identity.deviceId))) {
       return { ok: false, status: 401, reason: 'Unauthorized' };
     }
     if (identityAllowedFrom(identity, req)) return { ok: true, status: 200, identity };
@@ -685,7 +686,7 @@ export function checkUpgrade(req: IncomingMessage): UpgradeDecision {
   // headers.
   const header = req.headers.authorization;
   const candidate = typeof header === 'string' && header.startsWith('Bearer ') ? header.slice(7).trim() : null;
-  const identity = authenticateCandidate(candidate);
+  const identity = await authenticateCandidate(candidate);
   if (identity && identityAllowedFrom(identity, req)) {
     return { ok: true, status: 200, identity };
   }

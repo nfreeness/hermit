@@ -94,7 +94,7 @@ function upgradeRequest(ticket: string, remote = '127.0.0.1'): Request {
 const TAILNET_ORIGIN = 'https://box-1.tailnet-example.ts.net';
 const TAILNET_HOST = 'box-1.tailnet-example.ts.net';
 
-test('loopback means loopback only, not every local interface', () => {
+test('loopback means loopback only, not every local interface', async () => {
   assert.equal(isLoopback('127.0.0.1'), true);
   assert.equal(isLoopback('127.0.0.53'), true);
   assert.equal(isLoopback('::1'), true);
@@ -107,32 +107,32 @@ test('loopback means loopback only, not every local interface', () => {
   assert.equal(isLoopback(undefined), false);
 });
 
-test('no token is 401 even from loopback', () => {
-  const access = checkHttpAccess(request({}));
+test('no token is 401 even from loopback', async () => {
+  const access = await checkHttpAccess(request({}));
   assert.equal(access.ok, false);
   assert.equal(access.status, 401);
 });
 
-test('the owner token unlocks loopback, and a paired token unlocks remote', () => {
-  assert.equal(checkHttpAccess(request({ authorization: 'Bearer auth-test-token' })).status, 200);
-  const paired = addDevice('auth remote device');
+test('the owner token unlocks loopback, and a paired token unlocks remote', async () => {
+  assert.equal((await checkHttpAccess(request({ authorization: 'Bearer auth-test-token' }))).status, 200);
+  const paired = await addDevice('auth remote device');
   assert.ok(paired);
   assert.equal(
-    checkHttpAccess(request({ remote: '100.64.0.10', authorization: `Bearer ${paired.token}` })).status,
+    (await checkHttpAccess(request({ remote: '100.64.0.10', authorization: `Bearer ${paired.token}` }))).status,
     200,
   );
 });
 
-test('a wrong token is 401, not a loopback pass', () => {
-  const access = checkHttpAccess(request({ authorization: 'Bearer nope' }));
+test('a wrong token is 401, not a loopback pass', async () => {
+  const access = await checkHttpAccess(request({ authorization: 'Bearer nope' }));
   assert.equal(access.status, 401);
 });
 
-test('a discovered tailnet origin is accepted', () => {
+test('a discovered tailnet origin is accepted', async () => {
   setDynamicOrigins([TAILNET_ORIGIN]);
   try {
     assert.equal(originAllowed(TAILNET_ORIGIN, TAILNET_HOST), true);
-    const access = checkHttpAccess(
+    const access = await checkHttpAccess(
       request({
         // tailscale serve 把 tailnet 入口代理到本机 loopback。
         remote: '127.0.0.1',
@@ -147,8 +147,8 @@ test('a discovered tailnet origin is accepted', () => {
   }
 });
 
-test('an unknown origin is 403 even with a valid token', () => {
-  const access = checkHttpAccess(
+test('an unknown origin is 403 even with a valid token', async () => {
+  const access = await checkHttpAccess(
     request({
       remote: '100.64.0.10',
       origin: 'https://evil.example',
@@ -160,10 +160,10 @@ test('an unknown origin is 403 even with a valid token', () => {
   assert.equal(access.status, 403);
 });
 
-test('a tailnet IP origin on the server port is accepted with the token', () => {
+test('a tailnet IP origin on the server port is accepted with the token', async () => {
   setDynamicOrigins(['http://100.64.0.10:8787']);
   try {
-    const access = checkHttpAccess(
+    const access = await checkHttpAccess(
       request({
         // tailscale serve 把 tailnet 入口代理到本机 loopback。
         remote: '127.0.0.1',
@@ -178,7 +178,7 @@ test('a tailnet IP origin on the server port is accepted with the token', () => 
   }
 });
 
-test('the dev server port is allowed for the dev origin', () => {
+test('the dev server port is allowed for the dev origin', async () => {
   assert.equal(originAllowed('http://localhost:5173', 'localhost:5173'), true);
   assert.equal(originAllowed('http://localhost:4173', 'localhost:4173'), true);
   // A dev supervisor can move Vite (`HERMIT_WEB_PORT`); its page origin is
@@ -186,18 +186,18 @@ test('the dev server port is allowed for the dev origin', () => {
   assert.equal(originAllowed('http://localhost:5299', 'localhost:5299'), true);
 });
 
-test('a Host header outside the allow-list is rejected', () => {
+test('a Host header outside the allow-list is rejected', async () => {
   assert.equal(originAllowed('http://localhost:5173', 'evil.example:5173'), false);
 });
 
-test('a rejected origin asks the remote layer to re-probe, without turning 403 into 500', () => {
+test('a rejected origin asks the remote layer to re-probe, without turning 403 into 500', async () => {
   const seen: string[] = [];
   setOriginRejectedHandler((origin) => {
     seen.push(origin);
     throw new Error('probe failed');
   });
   try {
-    const access = checkHttpAccess(
+    const access = await checkHttpAccess(
       request({ origin: 'https://new-name.ts.net', authorization: 'Bearer auth-test-token' }),
     );
     assert.equal(access.status, 403);
@@ -209,7 +209,7 @@ test('a rejected origin asks the remote layer to re-probe, without turning 403 i
 
 /* --------------------------- source allow-list ---------------------------- */
 
-test('the default sources are this machine plus the tailnet', () => {
+test('the default sources are this machine plus the tailnet', async () => {
   const list = buildSourceList();
   assert.equal(sourceAllowedByList('127.0.0.1', list), true);
   assert.equal(sourceAllowedByList('::1', list), true);
@@ -223,7 +223,7 @@ test('the default sources are this machine plus the tailnet', () => {
   assert.equal(sourceAllowedByList(undefined, list), false);
 });
 
-test('extra sources extend the defaults and bad entries are reported', () => {
+test('extra sources extend the defaults and bad entries are reported', async () => {
   const invalid: string[] = [];
   const list = buildSourceList('192.168.3.0/24, 10.0.0.0/8, nonsense, 192.168.4.0/99', (value) => invalid.push(value));
   assert.equal(sourceAllowedByList('192.168.3.42', list), true);
@@ -234,7 +234,7 @@ test('extra sources extend the defaults and bad entries are reported', () => {
   assert.deepEqual(invalid, ['nonsense', '192.168.4.0/99']);
 });
 
-test('a missing or non-numeric prefix is rejected, never read as /0', () => {
+test('a missing or non-numeric prefix is rejected, never read as /0', async () => {
   const invalid: string[] = [];
   const list = buildSourceList('192.168.5.0/, 192.168.6.0/ 24, 10.0.0.0/8', (value) => invalid.push(value));
   // `Number('')` is 0: a trailing slash must not widen the list to every host.
@@ -244,52 +244,52 @@ test('a missing or non-numeric prefix is rejected, never read as /0', () => {
   assert.deepEqual(invalid, ['192.168.5.0/', '192.168.6.0/ 24']);
 });
 
-test('an IPv4-mapped address is recognized in its hex spelling too', () => {
+test('an IPv4-mapped address is recognized in its hex spelling too', async () => {
   const list = buildSourceList();
   assert.equal(sourceAllowedByList('::ffff:7f00:1', list), true); // 127.0.0.1
   assert.equal(sourceAllowedByList('::ffff:6440:000a', list), true); // 100.64.0.10
   assert.equal(sourceAllowedByList('::ffff:c0a8:0314', list), false); // 192.168.3.20
 });
 
-test('a LAN peer is refused before the token is even considered', () => {
-  const withToken = checkHttpAccess(request({ remote: '192.168.3.20', authorization: 'Bearer auth-test-token' }));
+test('a LAN peer is refused before the token is even considered', async () => {
+  const withToken = await checkHttpAccess(request({ remote: '192.168.3.20', authorization: 'Bearer auth-test-token' }));
   assert.equal(withToken.status, 403);
-  assert.equal(checkHttpAccess(request({ remote: '192.168.3.20' })).status, 403);
-  assert.equal(checkUpgrade(request({ remote: '192.168.3.20' })).status, 403);
+  assert.equal((await checkHttpAccess(request({ remote: '192.168.3.20' }))).status, 403);
+  assert.equal((await checkUpgrade(request({ remote: '192.168.3.20' }))).status, 403);
 });
 
-test('checkUpgrade carries the ticket client descriptor into the handshake identity', () => {
-  const added = addDevice('ticket client device');
+test('checkUpgrade carries the ticket client descriptor into the handshake identity', async () => {
+  const added = await addDevice('ticket client device');
   assert.ok(added);
   const client = { clientId: '0123456789abcdef01', app: 'desktop' as const, appVersion: '1.2.3' };
   const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false, client });
-  const decision = checkUpgrade(upgradeRequest(ticket));
+  const decision = await checkUpgrade(upgradeRequest(ticket));
   assert.equal(decision.status, 200);
   if (!decision.ok) return;
   assert.deepEqual(decision.identity, { deviceId: added.device.id, legacy: false, client });
 
   // A legacy ticket without a descriptor keeps the old shape.
-  const legacy = checkUpgrade(upgradeRequest(issueWsTicket({ deviceId: 'legacy', legacy: true })));
+  const legacy = await checkUpgrade(upgradeRequest(issueWsTicket({ deviceId: 'legacy', legacy: true })));
   assert.equal(legacy.status, 200);
   if (!legacy.ok) return;
   assert.deepEqual(legacy.identity, { deviceId: 'legacy', legacy: true });
 });
 
-test('a ticket for a device that was revoked in the meantime no longer upgrades', () => {
-  const added = addDevice('revoked ticket device');
+test('a ticket for a device that was revoked in the meantime no longer upgrades', async () => {
+  const added = await addDevice('revoked ticket device');
   assert.ok(added);
   const live = issueWsTicket({ deviceId: added.device.id, legacy: false });
   const stale = issueWsTicket({ deviceId: added.device.id, legacy: false });
-  assert.equal(checkUpgrade(upgradeRequest(live)).status, 200);
+  assert.equal((await checkUpgrade(upgradeRequest(live))).status, 200);
 
-  removeDevice(added.device.id);
+  await removeDevice(added.device.id);
 
   // The ticket itself is still unspent and unexpired; the grant behind it is gone.
-  assert.equal(checkUpgrade(upgradeRequest(stale)).status, 401);
+  assert.equal((await checkUpgrade(upgradeRequest(stale))).status, 401);
 });
 
-test('the upgrade check ignores unknown query capabilities for forward compatibility', () => {
-  const added = addDevice('capability query device');
+test('the upgrade check ignores unknown query capabilities for forward compatibility', async () => {
+  const added = await addDevice('capability query device');
   assert.ok(added);
   const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false });
   const req = {
@@ -297,13 +297,13 @@ test('the upgrade check ignores unknown query capabilities for forward compatibi
     url: `/ws?ticket=${encodeURIComponent(ticket)}&capabilities=frame_chunks`,
   } as unknown as Request;
   try {
-    assert.equal(checkUpgrade(req).status, 200);
+    assert.equal((await checkUpgrade(req)).status, 200);
   } finally {
-    removeDevice(added.device.id);
+    await removeDevice(added.device.id);
   }
 });
 
-test('X-Forwarded-For is only believed from loopback', () => {
+test('X-Forwarded-For is only believed from loopback', async () => {
   const proxied = {
     ...request({}),
     headers: { host: '127.0.0.1:8787', 'x-forwarded-for': '203.0.113.7' },
@@ -320,7 +320,7 @@ test('X-Forwarded-For is only believed from loopback', () => {
   assert.equal(isLocalRequest(spoofed), false);
 });
 
-test('a client cannot smuggle a local address through X-Forwarded-For', () => {
+test('a client cannot smuggle a local address through X-Forwarded-For', async () => {
   // Proxies append; the client's own value stays in front. Only the last entry
   // is the address the proxy actually saw.
   const spoofed = {
@@ -335,7 +335,7 @@ test('a client cannot smuggle a local address through X-Forwarded-For', () => {
   assert.equal(isLocalRequest(spoofed), false);
 });
 
-test('two same-host proxies do not turn a remote client into a local one', () => {
+test('two same-host proxies do not turn a remote client into a local one', async () => {
   // tailscale serve → nginx → hermit: the inner proxy appended its own loopback
   // address, so the rightmost entry is this machine, not the client.
   const chained = {
@@ -363,7 +363,7 @@ test('two same-host proxies do not turn a remote client into a local one', () =>
   assert.equal(isLocalRequest(local), true);
 });
 
-test('this machine is local whichever of its addresses the browser used', () => {
+test('this machine is local whichever of its addresses the browser used', async () => {
   const address = Object.values(networkInterfaces())
     .flat()
     .find((net) => net && !net.internal && net.family === 'IPv4')?.address;
@@ -375,7 +375,7 @@ test('this machine is local whichever of its addresses the browser used', () => 
   assert.equal(isLocalRequest(request({ remote: '192.0.2.10' })), false);
 });
 
-test('public mode only trusts a loopback Host for "this machine"', () => {
+test('public mode only trusts a loopback Host for "this machine"', async () => {
   publicEntry();
   // The desktop app and the recommended settings URL still look local.
   assert.equal(isLocalRequest(request({ host: '127.0.0.1:8787' })), true);
@@ -394,7 +394,7 @@ test('public mode only trusts a loopback Host for "this machine"', () => {
   assert.equal(isLocalRequest(request({ remote: '192.168.3.20', host: 'localhost:8787' })), false);
 });
 
-test('a tunnel on loopback is admitted by the public Host, not by XFF', () => {
+test('a tunnel on loopback is admitted by the public Host, not by XFF', async () => {
   publicEntry();
   // The probe would have added the public origin to the Host allow-list.
   setDynamicOrigins([`https://${TAILNET_HOST}`]);
@@ -412,7 +412,7 @@ test('a tunnel on loopback is admitted by the public Host, not by XFF', () => {
     ...throughFunnel,
     headers: { ...throughFunnel.headers, authorization: 'Bearer auth-test-token' },
   } as unknown as Request;
-  assert.equal(checkHttpAccess(owner).status, 401);
+  assert.equal((await checkHttpAccess(owner)).status, 401);
 
   // A LAN client speaking to the LAN port with a borrowed public Host is not
   // the tunnel: the peer is not loopback.
@@ -425,7 +425,7 @@ test('a tunnel on loopback is admitted by the public Host, not by XFF', () => {
   assert.equal(sourceAllowedForRequest(direct), false);
 });
 
-test('the Vite proxy keeps a remote client remote in public mode', () => {
+test('the Vite proxy keeps a remote client remote in public mode', async () => {
   publicEntry();
   // Vite forwards the browser's LAN Host and appends X-Forwarded-For; the
   // loopback peer alone must not turn that into a public entry.
@@ -439,7 +439,7 @@ test('the Vite proxy keeps a remote client remote in public mode', () => {
   assert.equal(isLocalRequest(viaVite), false);
 });
 
-test('loopback without a public Host keeps the source allow-list', () => {
+test('loopback without a public Host keeps the source allow-list', async () => {
   publicEntry();
   const local = {
     socket: { remoteAddress: '127.0.0.1' },
@@ -453,7 +453,7 @@ test('loopback without a public Host keeps the source allow-list', () => {
   assert.equal(sourceAllowedForRequest(request({ remote: '203.0.113.7' })), false);
 });
 
-test('only the owner key on this machine is the owner', () => {
+test('only the owner key on this machine is the owner', async () => {
   const owner = `Bearer ${process.env.HERMIT_TOKEN}`;
   assert.equal(isOwnerRequest(request({ authorization: owner })), true);
   // No key: local is not a credential.
@@ -461,44 +461,44 @@ test('only the owner key on this machine is the owner', () => {
   // The owner key from another machine is remote, whatever it can do there.
   assert.equal(isOwnerRequest(request({ remote: '100.64.0.9', authorization: owner })), false);
   // A paired key is not the owner even when it reaches us over loopback.
-  const added = addDevice('auth test device');
+  const added = await addDevice('auth test device');
   assert.ok(added);
   assert.equal(isOwnerRequest(request({ authorization: `Bearer ${added.token}` })), false);
 });
 
-test('a paired key may revoke only itself', () => {
-  const first = addDevice('auth self-revoke');
-  const second = addDevice('auth other device');
+test('a paired key may revoke only itself', async () => {
+  const first = await addDevice('auth self-revoke');
+  const second = await addDevice('auth other device');
   assert.ok(first);
   assert.ok(second);
   const asFirst = request({ authorization: `Bearer ${first.token}` });
-  assert.equal(isSelfDeviceRequest(asFirst, first.device.id), true);
-  assert.equal(isSelfDeviceRequest(asFirst, second.device.id), false);
+  assert.equal(await isSelfDeviceRequest(asFirst, first.device.id), true);
+  assert.equal(await isSelfDeviceRequest(asFirst, second.device.id), false);
   // The owner key is not a paired device; its authority is isOwnerRequest.
   assert.equal(
-    isSelfDeviceRequest(request({ authorization: `Bearer ${process.env.HERMIT_TOKEN}` }), first.device.id),
+    await isSelfDeviceRequest(request({ authorization: `Bearer ${process.env.HERMIT_TOKEN}` }), first.device.id),
     false,
   );
-  assert.equal(isSelfDeviceRequest(request({}), first.device.id), false);
+  assert.equal(await isSelfDeviceRequest(request({}), first.device.id), false);
 
   // What the route actually calls: the owner may remove any row, a paired key
   // only its own. Pinning the combination keeps `DELETE /devices/:id` from
   // drifting back to owner-only without a failing test.
   const owner = request({ authorization: `Bearer ${process.env.HERMIT_TOKEN}` });
-  assert.equal(mayRevokeDevice(owner, first.device.id), true);
-  assert.equal(mayRevokeDevice(owner, second.device.id), true);
-  assert.equal(mayRevokeDevice(asFirst, first.device.id), true);
-  assert.equal(mayRevokeDevice(asFirst, second.device.id), false);
-  assert.equal(mayRevokeDevice(request({}), first.device.id), false);
+  assert.equal(await mayRevokeDevice(owner, first.device.id), true);
+  assert.equal(await mayRevokeDevice(owner, second.device.id), true);
+  assert.equal(await mayRevokeDevice(asFirst, first.device.id), true);
+  assert.equal(await mayRevokeDevice(asFirst, second.device.id), false);
+  assert.equal(await mayRevokeDevice(request({}), first.device.id), false);
   // The phone reaches the server over the tailnet, not loopback; the source
   // address must not matter to a paired key removing itself.
   assert.equal(
-    mayRevokeDevice(request({ remote: '100.64.0.9', authorization: `Bearer ${first.token}` }), first.device.id),
+    await mayRevokeDevice(request({ remote: '100.64.0.9', authorization: `Bearer ${first.token}` }), first.device.id),
     true,
   );
 });
 
-test('pairing needs an allowed Host and never a public Origin', () => {
+test('pairing needs an allowed Host and never a public Origin', async () => {
   // The owner's machine, no Origin (a native client or same-origin form).
   assert.equal(checkPairAccess(request({})).ok, true);
   // DNS rebinding: the attacker's page sends its own Host.
@@ -509,12 +509,12 @@ test('pairing needs an allowed Host and never a public Origin', () => {
   assert.equal(checkPairAccess(request({ remote: '203.0.113.7' })).ok, false);
 });
 
-test('a token supplied by the environment cannot be rotated', () => {
+test('a token supplied by the environment cannot be rotated', async () => {
   // auth.test.ts sets HERMIT_TOKEN, which is exactly the managed case.
   assert.throws(() => rotateToken(), /HERMIT_TOKEN/);
 });
 
-test('current local addresses are allowed without a restart', () => {
+test('current local addresses are allowed without a restart', async () => {
   const address = Object.values(networkInterfaces())
     .flat()
     .find((net) => net && !net.internal && net.family === 'IPv4')?.address;
@@ -532,7 +532,7 @@ test('a signed plugin icon is readable without a header', async () => {
   const url = extensionIconUrl(file, home);
   assert.ok(url);
   const query = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
-  const access = checkHttpAccess({
+  const access = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/extensions/icon',
@@ -541,8 +541,8 @@ test('a signed plugin icon is readable without a header', async () => {
   assert.equal(access.ok, true);
 });
 
-test('a forged plugin icon query is refused', () => {
-  const access = checkHttpAccess({
+test('a forged plugin icon query is refused', async () => {
+  const access = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/extensions/icon',
@@ -560,7 +560,7 @@ test('a signed file preview image is readable without a header', async () => {
   const url = fileImageUrl(file);
   assert.ok(url);
   const query = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
-  const access = checkHttpAccess({
+  const access = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/files/image',
@@ -571,7 +571,7 @@ test('a signed file preview image is readable without a header', async () => {
   fs.writeFileSync(file, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00]));
   const future = new Date(Date.now() + 5000);
   fs.utimesSync(file, future, future);
-  const changed = checkHttpAccess({
+  const changed = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/files/image',
@@ -581,7 +581,7 @@ test('a signed file preview image is readable without a header', async () => {
   assert.equal(changed.status, 401);
 
   fs.rmSync(file);
-  const deleted = checkHttpAccess({
+  const deleted = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/files/image',
@@ -591,8 +591,8 @@ test('a signed file preview image is readable without a header', async () => {
   assert.equal(deleted.status, 401);
 });
 
-test('a forged file preview image query is refused', () => {
-  const access = checkHttpAccess({
+test('a forged file preview image query is refused', async () => {
+  const access = await checkHttpAccess({
     ...request({}),
     method: 'GET',
     path: '/files/image',
@@ -600,4 +600,65 @@ test('a forged file preview image query is refused', () => {
   } as unknown as Request);
   assert.equal(access.ok, false);
   assert.equal(access.status, 401);
+});
+
+
+test('a transiently unreadable device store answers 503 for paired keys and fails closed on upgrade', async () => {
+  const added = await addDevice('unreadable store device');
+  assert.ok(added);
+  const file = path.join(stateDir, 'devices.json');
+  fs.chmodSync(file, 0o000);
+  const later = new Date(Date.now() + 5_000);
+  try {
+    fs.utimesSync(file, later, later);
+    assert.equal(
+      (await checkHttpAccess(request({ remote: '100.64.0.10', authorization: `Bearer ${added.token}` }))).status,
+      503,
+    );
+    // An unknown paired key gets the same 503, not 401: the web client deletes
+    // its key on 401 and would lose a valid pairing to a transient read error.
+    assert.equal(
+      (await checkHttpAccess(request({ remote: '100.64.0.10', authorization: 'Bearer unknown-token' }))).status,
+      503,
+    );
+    // The owner key does not need the device table and still works.
+    assert.equal(
+      (await checkHttpAccess(request({ authorization: 'Bearer auth-test-token' }))).status,
+      200,
+    );
+    // The WebSocket handshake refuses both header and ticket paths.
+    assert.equal(
+      (await checkUpgrade(request({ remote: '100.64.0.10', authorization: `Bearer ${added.token}` }))).status,
+      503,
+    );
+    const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false });
+    assert.equal((await checkUpgrade(upgradeRequest(ticket, '100.64.0.10'))).status, 401);
+  } finally {
+    fs.chmodSync(file, 0o600);
+  }
+  // Once readable again the same key is accepted without a restart.
+  assert.equal(
+    (await checkHttpAccess(request({ remote: '100.64.0.10', authorization: `Bearer ${added.token}` }))).status,
+    200,
+  );
+  await removeDevice(added.device.id);
+});
+
+test('an external rewrite of the device file is noticed without a restart', async () => {
+  const added = await addDevice('external rewrite device');
+  assert.ok(added);
+  const token = added.token;
+  assert.equal((await checkHttpAccess(request({ authorization: `Bearer ${token}` }))).status, 200);
+
+  // Another process revokes the key by rewriting the file.
+  const file = path.join(stateDir, 'devices.json');
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as { devices: Array<{ id: string }> };
+  parsed.devices = parsed.devices.filter((device) => device.id !== added.device.id);
+  fs.writeFileSync(file, JSON.stringify(parsed));
+  const later = new Date(Date.now() + 5_000);
+  fs.utimesSync(file, later, later);
+
+  assert.equal((await checkHttpAccess(request({ authorization: `Bearer ${token}` }))).status, 401);
+  const ticket = issueWsTicket({ deviceId: added.device.id, legacy: false });
+  assert.equal((await checkUpgrade(upgradeRequest(ticket))).status, 401);
 });

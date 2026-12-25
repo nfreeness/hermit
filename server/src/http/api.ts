@@ -150,7 +150,7 @@ import {
   transcriptVersionForSummary,
   writeExportChunk,
 } from './session-export.js';
-import { extensionIconRef, readExtensionIcon } from '../extensions/icons.js';
+import { extensionIconRefAsync, readExtensionIconAsync } from '../extensions/icons.js';
 import { clearTaskInventory, markStaleTasks, readTaskInventory } from '../state/task-inventory.js';
 import { deviceConnections, onlineDevices, visibleDevices } from '../state/connections.js';
 import {
@@ -275,7 +275,7 @@ interface ApiDeps {
   /** `presented` is the token the request authenticated with, if any. */
   rotateAccessToken: (presented: string | null) => Promise<{ token: string }>;
   /** Remove one paired key and everything it authorized. Null when unknown. */
-  revokeDevice: (id: string) => { closed: number; runs: number; terminals: number } | null;
+  revokeDevice: (id: string) => Promise<{ closed: number; runs: number; terminals: number } | null>;
   /**
    * Force a fresh public-entry probe before minting a pairing code: whether a
    * six-digit code is enough is decided at that moment, not from a stale cache.
@@ -1231,7 +1231,7 @@ export function apiRouter(deps: ApiDeps): Router {
     // devices.json during authentication, so the flag is only current after
     // this call. A transient failure is not an empty table — answering [] would
     // tell the owner every paired key is gone.
-    const stored = listDevices();
+    const stored = await listDevices();
     if (devicesUnavailable()) {
       return sendError(res, 503, 'devices_unavailable', '设备列表暂时无法加载，请稍后重试');
     }
@@ -1255,13 +1255,13 @@ export function apiRouter(deps: ApiDeps): Router {
    * allowed to see.
    */
   router.get('/devices/self', async (req, res) => {
-    const identity = authenticate(req);
+    const identity = await authenticate(req);
     if (!identity) return sendError(res, 401, 'unauthorized', 'unauthorized');
     if (identity.legacy) return res.json({ device: null });
     // No 503 here: an unreadable device table makes `authenticate()` answer
     // null, and the /api gate has already turned that into 503 before this
     // route runs. A null identity here means a genuinely unknown key.
-    const device = deviceById(identity.deviceId);
+    const device = await deviceById(identity.deviceId);
     if (!device) return res.json({ device: null });
     try {
       const peers = (await probeTailscale()).peers;
@@ -1281,7 +1281,7 @@ export function apiRouter(deps: ApiDeps): Router {
       return sendError(res, 400, 'device_name_required', '设备名不能为空');
     }
     try {
-      const device = renameDevice(req.params.id, label);
+      const device = await renameDevice(req.params.id, label);
       if (!device) return sendError(res, 404, 'device_missing', '设备不存在');
       try {
         // Same shape as the list: the record's `hash` is the credential verifier
@@ -1302,32 +1302,35 @@ export function apiRouter(deps: ApiDeps): Router {
     }
   });
 
-  router.delete('/devices/:id', (req, res) => {
-    // A paired device can remove its own row (the phone's "退出" action) but
-    // not another device's; that remains the owner's job.
-    if (!mayRevokeDevice(req, req.params.id)) {
-      return sendError(
-        res,
-        403,
-        'pairing_revoke_forbidden',
-        '只能解除自己的配对，或在运行 Hermit 的这台机器上管理设备',
-      );
-    }
-    if (req.params.id === LEGACY_DEVICE_ID) {
-      return sendError(res, 400, 'local_token_not_revocable', '本机令牌不能撤销，只能轮换');
-    }
-    try {
-      const result = deps.revokeDevice(req.params.id);
-      if (!result) return sendError(res, 404, 'device_missing', '设备不存在');
-      res.json({ ok: true, ...result });
-    } catch (error) {
-      // The write failed, so nothing was revoked: the record is still on disk
-      // and the device's sockets are still open. Reporting success here would
-      // make the key come back after a restart.
-      console.error('[api] 撤销设备失败', error);
-      sendError(res, 500, 'device_revoke_failed', '解除配对失败，请检查状态目录是否可写');
-    }
-  });
+  router.delete(
+    '/devices/:id',
+    asyncRoute(async (req, res) => {
+      // A paired device can remove its own row (the phone's "退出" action) but
+      // not another device's; that remains the owner's job.
+      if (!(await mayRevokeDevice(req, req.params.id))) {
+        return sendError(
+          res,
+          403,
+          'pairing_revoke_forbidden',
+          '只能解除自己的配对，或在运行 Hermit 的这台机器上管理设备',
+        );
+      }
+      if (req.params.id === LEGACY_DEVICE_ID) {
+        return sendError(res, 400, 'local_token_not_revocable', '本机令牌不能撤销，只能轮换');
+      }
+      try {
+        const result = await deps.revokeDevice(req.params.id);
+        if (!result) return sendError(res, 404, 'device_missing', '设备不存在');
+        res.json({ ok: true, ...result });
+      } catch (error) {
+        // The write failed, so nothing was revoked: the record is still on disk
+        // and the device's sockets are still open. Reporting success here would
+        // make the key come back after a restart.
+        console.error('[api] 撤销设备失败', error);
+        sendError(res, 500, 'device_revoke_failed', '解除配对失败，请检查状态目录是否可写');
+      }
+    }),
+  );
 
   /**
    * The only route that works before a key exists. The code is the whole
@@ -1335,65 +1338,82 @@ export function apiRouter(deps: ApiDeps): Router {
    * per source and killed after ten wrong guesses. Failures are reported the
    * same way whatever went wrong.
    */
-  router.post('/pair', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store');
-    const body = (req.body ?? {}) as { code?: unknown; secret?: unknown };
-    const requireSecret = pairingRequiresSecret();
-    // Public entry: a six-digit code alone would let anyone burn the owner's
-    // code with ten guesses. Say so explicitly instead of the generic invalid
-    // answer, so the phone can tell the user to scan the QR code again.
-    if (requireSecret && (typeof body.secret !== 'string' || !body.secret)) {
-      noteSecretFailure(clientAddress(req), 'missing');
-      return sendError(
-        res,
-        400,
-        'pair_secret_required',
-        '公网入口开启期间请用电脑上的二维码重新配对；6 位码不能单独使用',
-      );
-    }
-    // Check without spending the code: if saving the device fails, the phone
-    // can retry the same code instead of asking the owner for a new one. The
-    // check-to-consume gap is synchronous, so two requests cannot both pass.
-    const result = verifyPairingCode(body.code, clientAddress(req), {
-      consume: false,
-      secret: body.secret,
-      requireSecret,
-    });
-    if (!result.ok) {
-      // Same status and wording whatever went wrong: throttling, expiry, a
-      // used code and a wrong guess must not be distinguishable here.
-      return sendError(res, 400, 'pair_code_invalid', '配对码无效或已过期');
-    }
-    // Only after the code proves itself: an unauthenticated caller must not be
-    // able to read the device count off the status code. The code is not spent
-    // here, so the owner can free a slot and the same code still works.
-    if (deviceLimitReached()) {
-      return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
-    }
-    const userAgent = req.headers['user-agent'];
-    let created: ReturnType<typeof addDevice>;
-    try {
-      created = addDevice(labelFromUserAgent(userAgent), {
-        address: clientAddress(req),
-        userAgent: userAgent ?? null,
-        local: isLocalRequest(req),
-      });
-    } catch (error) {
-      // The code is still valid — it is only spent below, after the save. Say
-      // the save failed rather than "bad code", so the phone retries the same
-      // code instead of asking the owner for a new one.
-      console.error('[api] 保存配对设备失败', error);
-      return sendError(res, 503, 'device_save_failed', '保存设备失败，请稍后重试');
-    }
-    if (!created) {
-      return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
-    }
-    consumePairingCode();
-    res.json({
-      token: created.token,
-      device: { id: created.device.id, label: created.device.label },
-    });
-  });
+  // Saving the device record is asynchronous now, so a single-flight latch
+  // owns the gap between verifying the code and consuming it. A second request
+  // during that window gets the same generic invalid answer; a failed save
+  // releases the latch so the same code can be retried.
+  let pairingInFlight = false;
+  router.post(
+    '/pair',
+    asyncRoute(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body ?? {}) as { code?: unknown; secret?: unknown };
+      const requireSecret = pairingRequiresSecret();
+      // Public entry: a six-digit code alone would let anyone burn the owner's
+      // code with ten guesses. Say so explicitly instead of the generic invalid
+      // answer, so the phone can tell the user to scan the QR code again.
+      if (requireSecret && (typeof body.secret !== 'string' || !body.secret)) {
+        noteSecretFailure(clientAddress(req), 'missing');
+        return sendError(
+          res,
+          400,
+          'pair_secret_required',
+          '公网入口开启期间请用电脑上的二维码重新配对；6 位码不能单独使用',
+        );
+      }
+      if (pairingInFlight) {
+        return sendError(res, 400, 'pair_code_invalid', '配对码无效或已过期');
+      }
+      pairingInFlight = true;
+      try {
+        // Check without spending the code: if saving the device fails, the
+        // phone can retry the same code instead of asking the owner for a new
+        // one.
+        const result = verifyPairingCode(body.code, clientAddress(req), {
+          consume: false,
+          secret: body.secret,
+          requireSecret,
+        });
+        if (!result.ok) {
+          // Same status and wording whatever went wrong: throttling, expiry, a
+          // used code and a wrong guess must not be distinguishable here.
+          return sendError(res, 400, 'pair_code_invalid', '配对码无效或已过期');
+        }
+        // Only after the code proves itself: an unauthenticated caller must not
+        // be able to read the device count off the status code. The code is not
+        // spent here, so the owner can free a slot and the same code still
+        // works.
+        if (await deviceLimitReached()) {
+          return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
+        }
+        const userAgent = req.headers['user-agent'];
+        let created: Awaited<ReturnType<typeof addDevice>>;
+        try {
+          created = await addDevice(labelFromUserAgent(userAgent), {
+            address: clientAddress(req),
+            userAgent: userAgent ?? null,
+            local: isLocalRequest(req),
+          });
+        } catch (error) {
+          // The code is still valid — it is only spent below, after the save.
+          // Say the save failed rather than "bad code", so the phone retries
+          // the same code instead of asking the owner for a new one.
+          console.error('[api] 保存配对设备失败', error);
+          return sendError(res, 503, 'device_save_failed', '保存设备失败，请稍后重试');
+        }
+        if (!created) {
+          return sendError(res, 409, 'device_limit', '设备数量已达上限，请先在电脑上解除不用的设备');
+        }
+        consumePairingCode();
+        res.json({
+          token: created.token,
+          device: { id: created.device.id, label: created.device.label },
+        });
+      } finally {
+        pairingInFlight = false;
+      }
+    }),
+  );
 
   router.get(
     '/preferences',
@@ -1822,17 +1842,20 @@ export function apiRouter(deps: ApiDeps): Router {
     res.send(read.buffer);
   });
 
-  router.get('/extensions/icon', (req, res) => {
-    const ref = extensionIconRef(req.query as Record<string, unknown>);
-    if (!ref) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
-    const buffer = readExtensionIcon(ref);
-    if (!buffer) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
-    res.setHeader('Content-Type', ref.mediaType);
-    // The signature is bound to the file's size and mtime, so the bytes
-    // behind it cannot change without a new URL.
-    res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
-    res.send(buffer);
-  });
+  router.get(
+    '/extensions/icon',
+    asyncRoute(async (req, res) => {
+      const ref = await extensionIconRefAsync(req.query as Record<string, unknown>);
+      if (!ref) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
+      const buffer = await readExtensionIconAsync(ref);
+      if (!buffer) return sendError(res, 404, 'extension_icon_missing', '插件图标不存在');
+      res.setHeader('Content-Type', ref.mediaType);
+      // The signature is bound to the file's size and mtime, so the bytes
+      // behind it cannot change without a new URL.
+      res.setHeader('Cache-Control', 'private, max-age=86400, immutable');
+      res.send(buffer);
+    }),
+  );
 
   /**
    * A browser cannot set headers on a WebSocket handshake, and the long-lived

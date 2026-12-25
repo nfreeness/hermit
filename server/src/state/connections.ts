@@ -139,21 +139,25 @@ export function openConnection(input: {
   const deviceId = trackedId(record);
   if (deviceId) {
     // Best-effort like the close path: a read-only or full state dir must not
-    // turn a socket opening into an uncaught exception.
-    try {
-      touchDevice(deviceId);
-      // A record paired before the source was kept, or a device that moved,
-      // gets its description from the connection that just opened. Hand over
-      // the full header, not the truncated copy on the record: identity is
-      // parsed from it, and the app marker is at the end.
-      rememberDeviceOrigin(deviceId, {
-        address: record.address,
-        userAgent: input.userAgent,
-        local: record.local,
-      });
-    } catch (error) {
-      console.error('[connections] failed to persist device state', error);
-    }
+    // turn a socket opening into an uncaught exception. Persistence is queued
+    // asynchronously, so failures are handled on the promise rather than by a
+    // surrounding try/catch.
+    void (async () => {
+      try {
+        await touchDevice(deviceId);
+        // A record paired before the source was kept, or a device that moved,
+        // gets its description from the connection that just opened. Hand over
+        // the full header, not the truncated copy on the record: identity is
+        // parsed from it, and the app marker is at the end.
+        await rememberDeviceOrigin(deviceId, {
+          address: record.address,
+          userAgent: input.userAgent,
+          local: record.local,
+        });
+      } catch (error) {
+        console.error('[connections] failed to persist device state', error);
+      }
+    })();
     // Online/offline is live in the settings list, so every paired socket counts.
     notifyDevicesChanged();
   }
@@ -207,11 +211,9 @@ export function closeConnection(record: ConnectionRecord): void {
   if (deviceId) {
     // Best-effort: a read-only or full state dir must not turn a routine
     // disconnect into an uncaught exception that takes the whole server down.
-    try {
-      touchDevice(deviceId, TOUCH_ON_CLOSE_MS);
-    } catch (error) {
+    void touchDevice(deviceId, TOUCH_ON_CLOSE_MS).catch((error: unknown) => {
       console.error('[connections] failed to persist last-seen', error);
-    }
+    });
     notifyDevicesChanged();
   }
   if (!record.local) {

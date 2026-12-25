@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readFile as readFileAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import { getToken } from '../config.js';
 
@@ -97,12 +98,9 @@ interface ExtensionIconRef {
   mediaType: string;
 }
 
-/**
- * Verify the query of an icon URL. The signature is the only thing that makes
- * a path readable, so a URL cannot be edited to point elsewhere; the stat check
- * keeps a replaced file from being served under an old signature.
- */
-export function extensionIconRef(query: Record<string, unknown>): ExtensionIconRef | null {
+function parseIconQuery(
+  query: Record<string, unknown>,
+): { file: string; size: number; mtime: number; mediaType: string } | null {
   const encoded = typeof query.p === 'string' ? query.p : '';
   const rawSize = typeof query.s === 'string' ? query.s : '';
   const rawMtime = typeof query.m === 'string' ? query.m : '';
@@ -122,19 +120,52 @@ export function extensionIconRef(query: Record<string, unknown>): ExtensionIconR
 
   const mediaType = MEDIA_TYPES[path.extname(file).toLowerCase()];
   if (!mediaType) return null;
+  return { file, size, mtime, mediaType };
+}
+
+/**
+ * Verify the query of an icon URL. The signature is the only thing that makes
+ * a path readable, so a URL cannot be edited to point elsewhere; the stat check
+ * keeps a replaced file from being served under an old signature.
+ */
+export function extensionIconRef(query: Record<string, unknown>): ExtensionIconRef | null {
+  const parsed = parseIconQuery(query);
+  if (!parsed) return null;
   try {
-    const stats = statSync(file);
-    if (!stats.isFile() || stats.size !== size || Math.trunc(stats.mtimeMs) !== mtime) return null;
+    const stats = statSync(parsed.file);
+    if (!stats.isFile() || stats.size !== parsed.size || Math.trunc(stats.mtimeMs) !== parsed.mtime) return null;
   } catch {
     return null;
   }
-  return { path: file, mediaType };
+  return { path: parsed.file, mediaType: parsed.mediaType };
+}
+
+/** Async main-thread counterpart of {@link extensionIconRef}. */
+export async function extensionIconRefAsync(query: Record<string, unknown>): Promise<ExtensionIconRef | null> {
+  const parsed = parseIconQuery(query);
+  if (!parsed) return null;
+  try {
+    const stats = await statAsync(parsed.file);
+    if (!stats.isFile() || stats.size !== parsed.size || Math.trunc(stats.mtimeMs) !== parsed.mtime) return null;
+  } catch {
+    return null;
+  }
+  return { path: parsed.file, mediaType: parsed.mediaType };
 }
 
 /** Read the bytes of a request that `extensionIconRef` already verified. */
 export function readExtensionIcon(ref: ExtensionIconRef): Buffer | null {
   try {
     return readFileSync(ref.path);
+  } catch {
+    return null;
+  }
+}
+
+/** Async main-thread counterpart of {@link readExtensionIcon}. */
+export async function readExtensionIconAsync(ref: ExtensionIconRef): Promise<Buffer | null> {
+  try {
+    return await readFileAsync(ref.path);
   } catch {
     return null;
   }

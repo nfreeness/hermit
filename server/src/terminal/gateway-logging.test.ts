@@ -93,14 +93,16 @@ async function withGateway(
     res.end();
   });
   server.on('upgrade', (req, socket, head) => {
-    const access = checkUpgrade(req);
-    if (!access.ok) {
-      socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
-      socket.destroy();
-      return;
-    }
-    attachIdentity(req, access.identity);
-    gateway.handleUpgrade(req, socket, head);
+    void checkUpgrade(req).then((access) => {
+      if (socket.destroyed) return;
+      if (!access.ok) {
+        socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+      attachIdentity(req, access.identity);
+      gateway.handleUpgrade(req, socket, head);
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;

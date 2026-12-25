@@ -38,8 +38,8 @@ function currentToken(): string {
 }
 
 /** Whether the gate would accept this request as the owner. */
-function ownerAccepted(req: Request): boolean {
-  return authenticate(req)?.legacy === true;
+async function ownerAccepted(req: Request): Promise<boolean> {
+  return (await authenticate(req))?.legacy === true;
 }
 
 function rotateRequest(authorization?: string): Request {
@@ -51,20 +51,20 @@ function rotateRequest(authorization?: string): Request {
   } as unknown as Request;
 }
 
-test('rotation writes the new token and invalidates the old one', () => {
+test('rotation writes the new token and invalidates the old one', async () => {
   const before = currentToken();
-  assert.equal(ownerAccepted(request(`Bearer ${before}`)), true);
+  assert.equal(await ownerAccepted(request(`Bearer ${before}`)), true);
 
   const next = rotateToken();
 
   assert.notEqual(next, before);
   assert.equal(currentToken(), next);
-  assert.equal(ownerAccepted(request(`Bearer ${before}`)), false);
-  assert.equal(ownerAccepted(request(`Bearer ${next}`)), true);
+  assert.equal(await ownerAccepted(request(`Bearer ${before}`)), false);
+  assert.equal(await ownerAccepted(request(`Bearer ${next}`)), true);
   assert.equal(fs.readFileSync(path.join(stateDir, 'token'), 'utf8').trim(), next);
 });
 
-test('a second click with the retired token gets the current one, not a third token', () => {
+test('a second click with the retired token gets the current one, not a third token', async () => {
   const before = currentToken();
   const first = rotateTokenUnlessDuplicate(before);
   assert.equal(first.rotated, true);
@@ -82,34 +82,34 @@ test('a second click with the retired token gets the current one, not a third to
   assert.notEqual(next.token, first.token);
 });
 
-test('the HTTP gate admits a retired token only for a duplicate local rotation', () => {
+test('the HTTP gate admits a retired token only for a duplicate local rotation', async () => {
   const before = rotateToken();
   const first = rotateTokenUnlessDuplicate(before);
   assert.equal(first.rotated, true);
 
   const retired = `Bearer ${before}`;
   assert.equal(isRetiredOwnerRequest(rotateRequest(retired)), true);
-  assert.equal(checkHttpAccess(rotateRequest(retired)).ok, true);
+  assert.equal((await checkHttpAccess(rotateRequest(retired))).ok, true);
 
   // The same retired token is not a credential anywhere else.
   const elsewhere = { ...rotateRequest(retired), path: '/health', url: '/api/health' };
-  assert.equal(checkHttpAccess(elsewhere as Request).status, 401);
+  assert.equal((await checkHttpAccess(elsewhere as Request)).status, 401);
 
   // Nor from another machine, even on the rotation path.
   const remote = {
     ...rotateRequest(retired),
     socket: { remoteAddress: '100.64.0.9' },
   } as Request;
-  assert.equal(checkHttpAccess(remote).ok, false);
+  assert.equal((await checkHttpAccess(remote)).ok, false);
 
   // After a second rotation the older token is outside the grace window: a
   // third tab holding it is rejected at the gate, never reaching the handler.
   const second = rotateTokenUnlessDuplicate(first.token);
   assert.equal(second.rotated, true);
-  assert.equal(checkHttpAccess(rotateRequest(retired)).status, 401);
+  assert.equal((await checkHttpAccess(rotateRequest(retired))).status, 401);
 });
 
-test('the token file stays private', () => {
+test('the token file stays private', async () => {
   if (process.platform === 'win32') return;
   const mode = fs.statSync(path.join(stateDir, 'token')).mode & 0o777;
   assert.equal(mode, 0o600);

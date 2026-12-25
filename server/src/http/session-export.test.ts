@@ -499,8 +499,8 @@ async function createExportApp(getDetail: () => SessionDetail | null, runManager
   };
   const app = express();
   app.use(express.json());
-  app.use('/api', (req, res, next) => {
-    const access = checkHttpAccess(req);
+  app.use('/api', async (req, res, next) => {
+    const access = await checkHttpAccess(req);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error ?? 'unauthorized' });
       return;

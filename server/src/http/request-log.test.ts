@@ -49,8 +49,8 @@ async function flushLoggers(): Promise<void> {
 function gatedApp(file: string, level: 'debug' | 'info' = 'debug') {
   const app = express();
   app.use('/api', createRequestLogMiddleware(loggerFor(file, level)));
-  app.use('/api', (req, res, next) => {
-    const access = checkHttpAccess(req);
+  app.use('/api', async (req, res, next) => {
+    const access = await checkHttpAccess(req);
     if (!access.ok) {
       res.status(access.status).json({ error: access.error ?? 'unauthorized' });
       return;

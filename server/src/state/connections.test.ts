@@ -23,6 +23,17 @@ const { addDevice, deviceById, labelFromUserAgent } = await import('./devices.js
 
 test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
 
+async function waitForDevice(
+  id: string,
+  matches: (device: Awaited<ReturnType<typeof deviceById>>) => boolean,
+): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    if (matches(await deviceById(id))) return;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.fail(`device ${id} was not persisted in time`);
+}
+
 test('a connection is registered while it is live', () => {
   const record = openConnection({
     kind: 'chat',
@@ -45,14 +56,14 @@ test('a connection is registered while it is live', () => {
   assert.equal(isLiveConnection(record), false);
 });
 
-test('a connect updates the device identity from the full user agent', () => {
+test('a connect updates the device identity from the full user agent', async () => {
   // The trailing marker falls past the 160-character copy kept on the device
   // record, so parsing the stored copy would read "Chrome" forever.
   const chrome =
     'Mozilla/5.0 (Linux; Android 12; ALN-AL00 Build/HUAWEIALN-AL00; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/114.0.5735.196 Mobile Safari/537.36';
-  const added = addDevice(labelFromUserAgent(chrome), { userAgent: chrome });
+  const added = await addDevice(labelFromUserAgent(chrome), { userAgent: chrome });
   assert.ok(added);
-  assert.equal(deviceById(added.device.id)?.browser, 'Chrome');
+  assert.equal((await deviceById(added.device.id))?.browser, 'Chrome');
 
   const record = openConnection({
     kind: 'chat',
@@ -62,7 +73,8 @@ test('a connect updates the device identity from the full user agent', () => {
     userAgent: `${chrome} HermitApp/0.1.0`,
   });
 
-  const device = deviceById(added.device.id);
+  await waitForDevice(added.device.id, (device) => device?.browser === 'Hermit App');
+  const device = await deviceById(added.device.id);
   assert.equal(device?.browser, 'Hermit App');
   assert.equal(device?.userAgent?.includes('HermitApp/'), false);
   closeConnection(record);

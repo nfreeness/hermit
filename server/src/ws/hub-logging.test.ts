@@ -45,7 +45,7 @@ registerHarness({
   transcriptFile: () => null,
 } as never);
 
-const paired = addDevice('hub logging test');
+const paired = await addDevice('hub logging test');
 assert.ok(paired);
 const deviceId = paired.device.id;
 
@@ -190,14 +190,16 @@ async function withHub(fn: (ctx: HubContext) => Promise<void>): Promise<void> {
     res.end();
   });
   server.on('upgrade', (req, socket, head) => {
-    const access = checkUpgrade(req);
-    if (!access.ok) {
-      socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
-      socket.destroy();
-      return;
-    }
-    attachIdentity(req, access.identity);
-    hub.handleUpgrade(req, socket, head);
+    void checkUpgrade(req).then((access) => {
+      if (socket.destroyed) return;
+      if (!access.ok) {
+        socket.write(`HTTP/1.1 ${access.status} ${access.reason ?? 'Unauthorized'}\r\nConnection: close\r\n\r\n`);
+        socket.destroy();
+        return;
+      }
+      attachIdentity(req, access.identity);
+      hub.handleUpgrade(req, socket, head);
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   const port = (server.address() as AddressInfo).port;
@@ -653,6 +655,9 @@ test('client_state logs ws_subscription only when the subscription changes; ping
   await withHub(async ({ connect, waitForLine, lines }) => {
     const client = await connect({ clientId: 'tab-state', app: 'web' });
     await client.waitFor((message) => message.type === 'hello');
+    // Log writes are queued asynchronously; wait for the connection line so
+    // the baseline does not race it landing on disk.
+    await waitForLine((line) => line.msg === 'ws_connected');
 
     const count = () => lines().length;
     const beforePing = count();
