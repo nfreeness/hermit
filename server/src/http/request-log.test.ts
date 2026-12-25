@@ -138,10 +138,14 @@ test('authenticated failures bind deviceId and validated clientId with a full pa
   );
 
   const requests = entries.filter((entry) => entry.msg === 'http_request');
-  assert.deepEqual(
-    requests.map((entry) => entry.data?.path),
-    ['/api/conflict', '/api/boom', '/api/ok', '/api/plain-404'],
-  );
+  // Response `finish` callbacks can land in either order when authorization is
+  // async; the queue preserves write order (covered in line-file tests).
+  assert.deepEqual(requests.map((entry) => entry.data?.path).sort(), [
+    '/api/boom',
+    '/api/conflict',
+    '/api/ok',
+    '/api/plain-404',
+  ]);
   assert.ok(requests.every((entry) => entry.level === 'debug'));
   assert.ok(requests.every((entry) => entry.bindings.deviceId === 'legacy'));
   assert.ok(requests.every((entry) => entry.bindings.clientId === 'client_abc-123'));
