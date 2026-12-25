@@ -21,6 +21,13 @@ import { isPhoneLayout } from '../utils/media';
 import { mergePartialProjects } from '../utils/projectPaths';
 import { paintCachedTranscript } from './cachePaint';
 import { runDetailFlight, type DetailFlight } from './detail-flight';
+import {
+  applyDynamicObservation,
+  isIncompleteDetailBlocked,
+  planVersionedLoadFull,
+  planVersionedReload,
+  TailMetadataGate,
+} from './sessionObservation';
 import { useClientStores } from './clientStoreProvider';
 import { MEMORY_ROWS, MEMORY_SESSIONS, WINDOW_ROWS, evictWeighted, totalWeight } from './memoryBudget';
 import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
@@ -71,6 +78,7 @@ import {
   type TailAckMessage,
   type TailFrameMessage,
   type TailSkipMessage,
+  type TailStateMessage,
 } from './sessionTail';
 
 /**
@@ -282,6 +290,7 @@ interface SessionsData {
   applyTailAck: (message: TailAckMessage) => void;
   applyTailFrame: (message: TailFrameMessage) => void;
   applyTailSkip: (message: TailSkipMessage) => void;
+  applyTailState: (message: TailStateMessage) => void;
   /** Ids + known versions for the next `session_watch` request. */
   buildTailWatch: (activeId: string | null) => {
     ids: string[];
@@ -388,6 +397,7 @@ export function useSessionsData(
   const tailConnectionRef = useRef(tailConnection);
   tailConnectionRef.current = tailConnection;
   const [unreadGateVersion, setUnreadGateVersion] = useState(0);
+  const [tailStateVersion, setTailStateVersion] = useState(0);
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
   const mutationErrorRef = useRef(mutationError);
   mutationErrorRef.current = mutationError;
@@ -485,7 +495,8 @@ export function useSessionsData(
    */
   const confirmedTailDetail = useCallback(
     (id: string): SessionDetail | null => {
-      const record = tailRuntimeRef.current?.getConfirmedRecord(id);
+      const runtime = tailRuntimeRef.current;
+      const record = runtime?.getConfirmedRecord(id);
       if (!record) return null;
       const derived = tailRecordToDetail(record);
       const row = store.get(id);
@@ -493,17 +504,24 @@ export function useSessionsData(
         const merged = mergeTailSummary(record.summary, row);
         if (merged) derived.summary = merged;
       }
-      return derived;
+      const obs = runtime?.getObservation(id);
+      return obs ? applyDynamicObservation(derived, obs) : derived;
     },
-    [store],
+    [store, tailStateVersion],
   );
+  const blockedByIncompleteDetail = useCallback((meta: TranscriptMeta, id: string): boolean => {
+    return isIncompleteDetailBlocked(tailRuntimeRef.current?.getConfirmedRecord(id) ?? null, meta);
+  }, []);
   const shownDetail = useMemo(() => {
     if (!activeSessionId) return null;
     // While tail mode is online an unconfirmed/replaced window must never be
     // painted from stale memory; wait for a confirmed tail or HTTP fallback.
     if (tailRuntimeRef.current?.active) {
       if (!tailRuntimeRef.current.isConfirmed(activeSessionId)) return null;
-      if (detail?.summary.id === activeSessionId) return detail;
+      if (detail?.summary.id === activeSessionId && !blockedByIncompleteDetail(detail, activeSessionId)) {
+        const obs = tailRuntimeRef.current.getObservation(activeSessionId);
+        return obs ? applyDynamicObservation(detail, obs) : detail;
+      }
       // The click's first render happens before the open effect applies the
       // confirmed record to the transcript store; read it synchronously so the
       // first frame is already the newest tail window.
@@ -513,19 +531,42 @@ export function useSessionsData(
     if (detail?.summary.id === activeSessionId) return detail;
     const remembered = memoryRef.current.get(activeSessionId);
     return remembered ? metaOfDetail(remembered) : null;
-  }, [activeSessionId, detail, tailConnection, unreadGateVersion, confirmedTailDetail]);
+  }, [
+    activeSessionId,
+    detail,
+    tailConnection,
+    unreadGateVersion,
+    tailStateVersion,
+    confirmedTailDetail,
+    blockedByIncompleteDetail,
+  ]);
   const shownStructure = useMemo(() => {
     if (!activeSessionId) return null;
     if (tailRuntimeRef.current?.active) {
       if (!tailRuntimeRef.current.isConfirmed(activeSessionId)) return null;
-      if (detail?.summary.id === activeSessionId && structureSnapshot) return structureSnapshot;
+      if (
+        detail?.summary.id === activeSessionId &&
+        structureSnapshot &&
+        !blockedByIncompleteDetail(detail, activeSessionId)
+      ) {
+        return structureSnapshot;
+      }
       const derived = confirmedTailDetail(activeSessionId);
       return derived ? structureOfDetail(derived) : null;
     }
     if (detail?.summary.id === activeSessionId && structureSnapshot) return structureSnapshot;
     const remembered = memoryRef.current.get(activeSessionId);
     return remembered ? structureOfDetail(remembered) : null;
-  }, [activeSessionId, detail, structureSnapshot, tailConnection, unreadGateVersion, confirmedTailDetail]);
+  }, [
+    activeSessionId,
+    detail,
+    structureSnapshot,
+    tailConnection,
+    unreadGateVersion,
+    tailStateVersion,
+    confirmedTailDetail,
+    blockedByIncompleteDetail,
+  ]);
   const detailRef = useRef<TranscriptMeta | null>(shownDetail);
   detailRef.current = shownDetail;
 
@@ -1245,9 +1286,6 @@ export function useSessionsData(
           if (reloadRef.current === current) reloadRef.current = null;
         },
         attempt: async (_key, current) => {
-          // A page in flight was computed against the old window; prepending it to
-          // the new one would leave a hole where the two no longer meet.
-          resetOlder();
           const seq = ++detailReq.current;
           const controller = beginDetailRequest();
           const goalStamp = goalDetail?.current?.stamp(target) ?? null;
@@ -1268,34 +1306,56 @@ export function useSessionsData(
               return { value: null, rerunAllowed: false };
             }
             const metaBefore = transcript.getMeta();
-            const knownOrder =
-              metaBefore?.contentOrder ??
-              (metaBefore?.summary.id === target ? runtime?.getRecord(target)?.contentOrder : undefined);
-            if (page.contentOrder && knownOrder) {
-              const cmp = compareOrder(knownOrder, page.contentOrder);
-              const sameVersionConflict =
-                cmp === 0 &&
-                page.metaVersion !== undefined &&
-                metaBefore?.metaVersion !== undefined &&
-                page.metaVersion !== metaBefore.metaVersion;
-              if ((cmp !== null && cmp > 0) || sameVersionConflict) {
+            const activeRuntime = runtime?.active && runtime.epoch ? runtime : null;
+            const versioned = Boolean(page.metaVersion && page.contentOrder);
+            if (activeRuntime && versioned) {
+              const plan = planVersionedReload(activeRuntime, target, page, metaBefore);
+              if (plan.kind === 'conflict') {
                 // Keep the newer window, but still run the catch-up round a
                 // join asked for: the response may predate that broadcast.
                 return { value: metaBefore, rerunAllowed: true };
               }
-            }
-            if (runtime?.active && page.metaVersion && page.contentOrder) {
-              runtime.observeDetailVersion(target, page.metaVersion, page.contentOrder);
-            }
-            setMissingSessionId(null);
-            scheduleCachedTranscript(target, page, null);
-            if (runtime?.active) {
-              const record = runtime.acceptDetail(page, runtime.epoch);
-              if (record) {
+              if (plan.kind === 'reject') {
+                return { value: metaBefore ?? detailRef.current, rerunAllowed: false };
+              }
+              const record = plan.record;
+              {
+                activeRuntime.observeDetailVersion(target, page.metaVersion, page.contentOrder);
+                scheduleCachedTranscript(target, page, null);
                 scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
+                activeRuntime.observeDetailResponse(page);
+                resetOlder();
+                setMissingSessionId(null);
+                const applied = apply(page);
+                if (goalStamp) {
+                  goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
+                }
+                setWindowEpoch((epoch) => epoch + 1);
                 if (!record.metadataComplete) tailRequestMetadataRef.current?.(record);
+                setTailStateVersion((value) => value + 1);
+                return { value: applied, rerunAllowed: true };
               }
             }
+            // Versionless responses from an older server never create or
+            // replace a tail record; a confirmed window stays on screen.
+            if (activeRuntime && !versioned) {
+              const existing = detailRef.current;
+              if (activeRuntime.isConfirmed(target) && existing?.summary.id === target) {
+                return { value: metaBefore ?? existing, rerunAllowed: false };
+              }
+              resetOlder();
+              setMissingSessionId(null);
+              scheduleCachedTranscript(target, page, null);
+              const applied = apply(page);
+              if (goalStamp) {
+                goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
+              }
+              setWindowEpoch((epoch) => epoch + 1);
+              return { value: applied, rerunAllowed: true };
+            }
+            resetOlder();
+            setMissingSessionId(null);
+            scheduleCachedTranscript(target, page, null);
             const applied = apply(page);
             if (goalStamp) {
               goalDetail?.current?.commit(target, page.summary.goal ?? null, goalStamp, page.summary.backend);
@@ -1406,9 +1466,6 @@ export function useSessionsData(
                 return { value: metaBefore, rerunAllowed: true };
               }
             }
-            if (delta.metaVersion && delta.contentOrder) {
-              tailRuntimeRef.current?.observeDetailVersion(target, delta.metaVersion, delta.contentOrder);
-            }
             if (delta.reset) {
               return { value: await reloadDetail(target, true), rerunAllowed: false };
             }
@@ -1457,6 +1514,7 @@ export function useSessionsData(
               ...(delta.turns ? { turns: delta.turns } : {}),
               ...(delta.tasks !== undefined ? { tasks: delta.tasks } : {}),
               ...(delta.tasksStale !== undefined ? { tasksStale: delta.tasksStale } : {}),
+              ...(delta.tasksComplete !== undefined ? { tasksComplete: delta.tasksComplete } : {}),
               ...(delta.branches !== undefined ? { branches: delta.branches } : {}),
               ...(delta.metaVersion ? { metaVersion: delta.metaVersion } : {}),
               ...(delta.contentOrder ? { contentOrder: delta.contentOrder } : {}),
@@ -1466,6 +1524,13 @@ export function useSessionsData(
             });
             const next = transcript.getMeta() ?? base;
             detailRef.current = next;
+            const activeRuntime = tailRuntimeRef.current;
+            if (activeRuntime?.observeDetailResponse(delta)) {
+              setTailStateVersion((value) => value + 1);
+            }
+            if (delta.metaVersion && delta.contentOrder) {
+              activeRuntime?.observeDetailVersion(target, delta.metaVersion, delta.contentOrder);
+            }
             setMissingSessionId(null);
             // A copy whose start cursor is unknown (the tail chunk painted before
             // the whole cache read) must not be written back: it would lose the
@@ -1638,11 +1703,10 @@ export function useSessionsData(
     async (id?: string | null) => {
       const target = id === undefined ? activeRef.current : id;
       if (!target) return null;
-      // The whole transcript replaces the window; an older page computed
-      // against the window it replaces must not be prepended to it, and any
-      // page/delta flight on the wire loses its registration and sequence.
+      // The whole transcript replaces the window; any older page computed
+      // against the window it replaces is dropped only once the response is
+      // accepted, and any page/delta flight on the wire loses its registration.
       supersedeDetailFlights();
-      resetOlder();
       const seq = ++detailReq.current;
       const controller = beginDetailRequest();
       const goalStamp = goalDetail?.current?.stamp(target) ?? null;
@@ -1651,8 +1715,55 @@ export function useSessionsData(
         const result = await api.session(target, null, controller.signal);
         if (seq !== detailReq.current || activeRef.current !== target) return null;
         if (!result.data) return null;
-        setMissingSessionId(null);
+        const runtime = tailRuntimeRef.current;
+        const versioned = Boolean(result.data.metaVersion && result.data.contentOrder);
+        if (runtime?.active && versioned) {
+          const plan = planVersionedLoadFull(runtime, result.data);
+          if (plan.kind === 'reject') return null;
+          const record = plan.record;
+          {
+            runtime.observeDetailVersion(target, result.data.metaVersion, result.data.contentOrder);
+            scheduleCachedTranscript(target, result.data, result.etag);
+            scheduleCachedTailSegment(target, recordToInput(record), record.currentEpoch);
+            runtime.observeDetailResponse(result.data);
+            resetOlder();
+            setMissingSessionId(null);
+            const applied = apply(result.data);
+            if (goalStamp) {
+              goalDetail?.current?.commit(
+                target,
+                result.data.summary.goal ?? null,
+                goalStamp,
+                result.data.summary.backend,
+              );
+            }
+            setWindowEpoch((epoch) => epoch + 1);
+            if (!record.metadataComplete) tailRequestMetadataRef.current?.(record);
+            setTailStateVersion((value) => value + 1);
+            return applied;
+          }
+        }
+        if (runtime?.active && !versioned) {
+          // An older server's full response carries no version: it feeds the
+          // window and cache but never creates or changes a tail record.
+          scheduleCachedTranscript(target, result.data, result.etag);
+          resetOlder();
+          setMissingSessionId(null);
+          const applied = apply(result.data);
+          if (goalStamp) {
+            goalDetail?.current?.commit(
+              target,
+              result.data.summary.goal ?? null,
+              goalStamp,
+              result.data.summary.backend,
+            );
+          }
+          setWindowEpoch((epoch) => epoch + 1);
+          return applied;
+        }
         scheduleCachedTranscript(target, result.data, result.etag);
+        resetOlder();
+        setMissingSessionId(null);
         const applied = apply(result.data);
         if (goalStamp) {
           goalDetail?.current?.commit(target, result.data.summary.goal ?? null, goalStamp, result.data.summary.backend);
@@ -1665,12 +1776,12 @@ export function useSessionsData(
         if (seq === detailReq.current && activeRef.current === target) setLoadingDetail(false);
       }
     },
-    [apply, beginDetailRequest, goalDetail, resetOlder, supersedeDetailFlights],
+    [apply, beginDetailRequest, goalDetail, resetOlder, scheduleCachedTailSegment, supersedeDetailFlights],
   );
 
   const tailWaitRef = useRef<{ id: string; timer: number } | null>(null);
   const tailRequestMetadataRef = useRef<((record: CachedTailRecord) => void) | null>(null);
-  const metadataFlightsRef = useRef(new Map<string, Promise<void>>());
+  const metadataGateRef = useRef(new TailMetadataGate());
   const appliedTailKeyRef = useRef(new Map<string, string>());
 
   const clearTailWait = useCallback((id?: string) => {
@@ -1722,33 +1833,40 @@ export function useSessionsData(
       const runtime = tailRuntimeRef.current;
       if (!runtime?.active || !runtime.epoch) return;
       const id = record.sessionId;
-      const flightKey = `${id}\u0000${record.metaVersion}`;
-      if (metadataFlightsRef.current.has(flightKey)) return;
+      const gate = metadataGateRef.current;
+      const flightKey = gate.begin(id, record.metaVersion);
+      if (!flightKey) return;
       const epoch = runtime.epoch;
-      const flight = api
+      api
         .sessionMetadataComplete(id, record.metaVersion)
         .then((response) => {
           if (!runtime.active || runtime.epoch !== epoch) return;
           if (response.metaVersion !== record.metaVersion) return;
           const current = runtime.getRecord(id);
           if (!current || current.metaVersion !== record.metaVersion) return;
+          gate.succeed(flightKey);
           const updated = runtime.acceptCompleteMetadata(id, record.metaVersion, {
             turns: response.turns ?? [],
             branches: response.branches ?? [],
-            ...(response.tasks !== undefined ? { tasks: response.tasks } : {}),
+            ...(response.tasks !== undefined || response.tasksComplete === true ? { tasks: response.tasks ?? [] } : {}),
           });
           if (!updated) return;
+          if (runtime.observeDetailResponse(response)) {
+            setTailStateVersion((value) => value + 1);
+          }
           scheduleCachedTailSegment(id, recordToInput(updated), updated.currentEpoch);
           if (activeRef.current === id) applyTailRecordToActive(updated);
+          setTailStateVersion((value) => value + 1);
         })
         .catch(() => {
           // 409 stale means a newer content version is already on its way via
-          // watch; other failures leave the partial metadata usable.
+          // watch; other failures leave the partial metadata usable and back
+          // off the same key instead of retrying on every render/push.
+          gate.fail(flightKey);
         })
         .finally(() => {
-          if (metadataFlightsRef.current.get(flightKey) === flight) metadataFlightsRef.current.delete(flightKey);
+          gate.finish(flightKey);
         });
-      metadataFlightsRef.current.set(flightKey, flight);
     },
     [applyTailRecordToActive],
   );
@@ -1781,11 +1899,12 @@ export function useSessionsData(
       if (epochChanged || !next.online || !next.supported) {
         clearTailWait();
         appliedTailKeyRef.current.clear();
-        metadataFlightsRef.current.clear();
+        metadataGateRef.current.clear();
       }
       if (runtime.epoch) void setCachedTailEpoch(runtime.epoch);
       setTailConnectionState({ epoch: runtime.epoch, supported: runtime.supported, online: runtime.online });
       setUnreadGateVersion((value) => value + 1);
+      setTailStateVersion((value) => value + 1);
     },
     [clearTailWait],
   );
@@ -1797,6 +1916,7 @@ export function useSessionsData(
       const result = runtime.applyAck(message);
       if (result.confirmed.length === 0 && result.skipped.length === 0) return;
       setUnreadGateVersion((value) => value + 1);
+      setTailStateVersion((value) => value + 1);
       for (const id of result.confirmed) {
         const record = runtime.getRecord(id);
         if (!record) continue;
@@ -1822,6 +1942,7 @@ export function useSessionsData(
       if (!result.accepted || !result.record) return;
       const record = result.record;
       setUnreadGateVersion((value) => value + 1);
+      setTailStateVersion((value) => value + 1);
       scheduleCachedTailSegment(record.sessionId, recordToInput(record), record.currentEpoch);
       if (record.sessionId === activeRef.current) {
         clearTailWait(record.sessionId);
@@ -1842,6 +1963,7 @@ export function useSessionsData(
       const result = runtime.acceptSkip(message);
       if (result.epochMismatch) return;
       setUnreadGateVersion((value) => value + 1);
+      setTailStateVersion((value) => value + 1);
       if (message.sessionId === activeRef.current) {
         const orderKey = result.releaseOrder
           ? `${result.releaseOrder.epoch}:${result.releaseOrder.ms}:${result.releaseOrder.seq}`
@@ -1851,6 +1973,12 @@ export function useSessionsData(
     },
     [triggerTailFallback],
   );
+
+  const applyTailState = useCallback((message: TailStateMessage) => {
+    const runtime = tailRuntimeRef.current;
+    if (!runtime) return;
+    if (runtime.acceptState(message)) setTailStateVersion((value) => value + 1);
+  }, []);
 
   const buildTailWatch = useCallback(
     (activeId: string | null) => {
@@ -2266,6 +2394,7 @@ export function useSessionsData(
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
+    applyTailState,
     buildTailWatch,
     isTailConfirmed,
     isTailActive,

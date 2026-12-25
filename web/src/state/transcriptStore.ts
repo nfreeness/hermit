@@ -36,6 +36,7 @@ export interface TranscriptDeltaInput {
   turns?: TurnInfo[];
   tasks?: BackgroundTaskInfo[];
   tasksStale?: boolean;
+  tasksComplete?: boolean;
   branches?: Branch[];
   /** Tail-window cap applied after the delta (same rules as `trimTailWindow`). */
   trim?: { maxRows: number; pinned?: ReadonlySet<string> | null } | null;
@@ -279,6 +280,7 @@ export class TranscriptStore {
         ...(input.turns ? { turns: input.turns } : {}),
         ...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
         ...(input.tasksStale !== undefined ? { tasksStale: input.tasksStale } : {}),
+        ...(input.tasksComplete !== undefined ? { tasksComplete: input.tasksComplete } : {}),
         ...(input.branches !== undefined ? { branches: input.branches } : {}),
         ...(input.metaVersion !== undefined ? { metaVersion: input.metaVersion } : {}),
         ...(input.contentOrder !== undefined ? { contentOrder: input.contentOrder } : {}),

@@ -1774,6 +1774,7 @@ export default function App() {
     applyTailAck,
     applyTailFrame,
     applyTailSkip,
+    applyTailState,
     buildTailWatch,
     isTailConfirmed,
     isTailActive,
@@ -5805,6 +5806,10 @@ export default function App() {
       }
       if (message.type === 'session_tail_skip') {
         applyTailSkip(message);
+        return;
+      }
+      if (message.type === 'session_tail_state') {
+        applyTailState(message);
         return;
       }
       if (isRunResyncServerFrame(message)) {

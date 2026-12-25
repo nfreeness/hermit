@@ -1,6 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { ContentOrder, GoalState, Item, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type {
+  BackgroundTaskInfo,
+  ContentOrder,
+  GoalState,
+  Item,
+  SessionDetail,
+  SessionSummary,
+} from '@hermit/protocol';
 import {
   BASE_CLIENT_CAPABILITIES,
   SessionTailRuntime,
@@ -369,11 +376,15 @@ test('HTTP tail detail is accepted only with the current epoch version', () => {
     stateOrder: order(11),
     metadataComplete: true,
   };
-  assert.equal(runtime.acceptDetail(detail, null), null);
-  assert.equal(runtime.acceptDetail({ ...detail, contentOrder: order(10, 1, 'E9') }, 'E1'), null);
-  const record = runtime.acceptDetail(detail, 'E1');
-  assert.ok(record);
-  assert.equal(record.metaVersion, 'm1');
+  const missing = runtime.acceptDetail(detail, null);
+  assert.equal(missing.accepted, false);
+  assert.equal(missing.reason, 'missing-version');
+  const wrongEpoch = runtime.acceptDetail({ ...detail, contentOrder: order(10, 1, 'E9') }, 'E1');
+  assert.equal(wrongEpoch.accepted, false);
+  assert.equal(wrongEpoch.reason, 'epoch');
+  const accepted = runtime.acceptDetail(detail, 'E1');
+  assert.ok(accepted.accepted);
+  assert.equal(accepted.record?.metaVersion, 'm1');
   assert.equal(runtime.isConfirmed('s1'), true);
 });
 
@@ -446,4 +457,243 @@ test('client_state capabilities are limited to what the connected server adverti
   assert.deepEqual(negotiatedClientCapabilities(['session_tail', 'unknown']), ['session_tail']);
   assert.deepEqual(negotiatedClientCapabilities(undefined), []);
   assert.deepEqual(BASE_CLIENT_CAPABILITIES, ['resync', 'frame_chunks']);
+});
+
+function stateMessage(
+  id: string,
+  opts: Partial<{
+    epoch: string;
+    metaVersion: string;
+    contentOrder: ContentOrder;
+    stateOrder: ContentOrder;
+    summary: SessionSummary;
+    tasks: BackgroundTaskInfo[];
+    tasksComplete: boolean;
+    tasksStale: boolean;
+  }> = {},
+) {
+  const epoch = opts.epoch ?? 'E1';
+  return {
+    type: 'session_tail_state' as const,
+    sessionId: id,
+    epoch,
+    metaVersion: opts.metaVersion ?? 'm1',
+    contentOrder: opts.contentOrder ?? order(10, 1, epoch),
+    stateOrder: opts.stateOrder ?? order(11, 1, epoch),
+    summary: opts.summary ?? summary(id),
+    tasksComplete: opts.tasksComplete ?? true,
+    ...(opts.tasks !== undefined ? { tasks: opts.tasks } : {}),
+    ...(opts.tasksStale ? { tasksStale: true } : {}),
+  };
+}
+
+test('acceptState validates epoch, order, summary and task shape', () => {
+  const runtime = connected();
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), epoch: 'E9' }), false);
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), contentOrder: order(1, 1, 'E9') }), false);
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), stateOrder: { epoch: 'E9', ms: 1, seq: 1 } }), false);
+  assert.equal(
+    runtime.acceptState({ ...stateMessage('s1'), stateOrder: { epoch: 'E1', ms: Number.NaN, seq: 1 } }),
+    false,
+  );
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), metaVersion: '' }), false);
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), summary: null as never }), false);
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), tasksComplete: 'yes' as never }), false);
+  assert.equal(runtime.acceptState({ ...stateMessage('s1'), tasks: 'bad' as never }), false);
+  assert.equal(runtime.getObservation('s1'), null);
+  assert.equal(runtime.acceptState(stateMessage('s1')), true);
+  assert.equal(runtime.getObservation('s1')?.tasksComplete, true);
+});
+
+test('observations advance within an epoch, allow equal stateOrder only for newer static versions and reject older or incomparable orders', () => {
+  const runtime = connected();
+  assert.equal(
+    runtime.acceptState(stateMessage('s1', { stateOrder: order(20), metaVersion: 'm2', contentOrder: order(10) })),
+    true,
+  );
+  // Older stateOrder is ignored even with a newer static version.
+  assert.equal(
+    runtime.acceptState(stateMessage('s1', { stateOrder: order(19), metaVersion: 'm3', contentOrder: order(30) })),
+    false,
+  );
+  assert.equal(runtime.getObservation('s1')?.metaVersion, 'm2');
+  // Newer stateOrder replaces across static versions.
+  assert.equal(
+    runtime.acceptState(stateMessage('s1', { stateOrder: order(21), metaVersion: 'm1', contentOrder: order(5) })),
+    true,
+  );
+  assert.equal(runtime.getObservation('s1')?.metaVersion, 'm1');
+  // Equal stateOrder only replaces when static content strictly advances.
+  assert.equal(
+    runtime.acceptState(stateMessage('s1', { stateOrder: order(21), metaVersion: 'm1', contentOrder: order(5) })),
+    false,
+  );
+  assert.equal(
+    runtime.acceptState(stateMessage('s1', { stateOrder: order(21), metaVersion: 'm1', contentOrder: order(6) })),
+    true,
+  );
+  assert.equal(runtime.getObservation('s1')?.contentOrder.ms, 6);
+  // Incomparable epoch orders never replace or create.
+  assert.equal(runtime.acceptState(stateMessage('s2', { stateOrder: { epoch: 'other', ms: 1, seq: 1 } })), false);
+  assert.equal(runtime.getObservation('s2'), null);
+});
+
+test('observations clear on offline, epoch changes and reset', () => {
+  const runtime = connected();
+  runtime.acceptState(stateMessage('s1'));
+  assert.ok(runtime.getObservation('s1'));
+  runtime.setConnection({ supported: true, online: false });
+  assert.equal(runtime.getObservation('s1'), null);
+  runtime.setConnection({ epoch: 'E1', supported: true, online: true });
+  runtime.acceptState(stateMessage('s1'));
+  runtime.setConnection({ epoch: 'E2', supported: true, online: true });
+  assert.equal(runtime.getObservation('s1'), null);
+  runtime.acceptState(
+    stateMessage('s1', { epoch: 'E2', contentOrder: order(1, 1, 'E2'), stateOrder: order(2, 1, 'E2') }),
+  );
+  runtime.reset();
+  assert.equal(runtime.getObservation('s1'), null);
+});
+
+test('current ack and legacy responses never create observations', () => {
+  const runtime = connected();
+  runtime.acceptFrame(frame('s1', order(10), 'm1'));
+  const ack = runtime.applyAck({
+    epoch: 'E1',
+    entries: [
+      {
+        id: 's1',
+        status: 'current',
+        releaseOrder: order(12),
+        stateOrder: order(12),
+        metaVersion: 'm1',
+        contentOrder: order(10),
+      },
+    ],
+  });
+  assert.deepEqual(ack.confirmed, ['s1']);
+  assert.equal(runtime.getObservation('s1'), null);
+  // A versionless legacy detail and one without stateOrder are ignored.
+  assert.equal(
+    runtime.observeDetailResponse({ summary: summary('s1'), metaVersion: 'm1', contentOrder: order(10) }),
+    false,
+  );
+  assert.equal(runtime.observeDetailResponse({ summary: summary('s1'), items: [] }), false);
+  assert.equal(runtime.getObservation('s1'), null);
+});
+
+test('observeDetailResponse keeps delta tasks when omitted and respects stateOrder CAS', () => {
+  const runtime = connected();
+  const tasks: BackgroundTaskInfo[] = [
+    { taskId: 't1', taskType: 'local_bash', description: 'work', status: 'running' },
+  ];
+  assert.equal(
+    runtime.observeDetailResponse({
+      summary: summary('s1'),
+      metaVersion: 'm1',
+      contentOrder: order(10),
+      stateOrder: order(20),
+      tasks: tasks as never,
+      tasksComplete: true,
+    }),
+    true,
+  );
+  // A delta without tasks keeps the previous task view instead of clearing it.
+  assert.equal(
+    runtime.observeDetailResponse({
+      summary: summary('s1'),
+      after: 'a1',
+      metaVersion: 'm1',
+      contentOrder: order(10),
+      stateOrder: order(21),
+      epoch: 'E1',
+    } as never),
+    true,
+  );
+  assert.equal(runtime.getObservation('s1')?.tasks?.length, 1);
+  assert.equal(runtime.getObservation('s1')?.tasksComplete, true);
+  // A delta with tasks applies its own completeness flag.
+  assert.equal(
+    runtime.observeDetailResponse({
+      summary: summary('s1'),
+      after: 'a1',
+      metaVersion: 'm1',
+      contentOrder: order(10),
+      stateOrder: order(22),
+      tasks: [],
+      tasksComplete: false,
+    } as never),
+    true,
+  );
+  assert.deepEqual(runtime.getObservation('s1')?.tasks, []);
+  assert.equal(runtime.getObservation('s1')?.tasksComplete, false);
+  // Older stateOrder response is rejected and leaves the observation intact.
+  assert.equal(
+    runtime.observeDetailResponse({
+      summary: summary('s1'),
+      metaVersion: 'm2',
+      contentOrder: order(30),
+      stateOrder: order(18),
+      tasks: [tasks[0]],
+      tasksComplete: true,
+    }),
+    false,
+  );
+  assert.equal(runtime.getObservation('s1')?.stateOrder.ms, 22);
+});
+
+test('acceptDetail rejects with no side effects and distinguishes every reason', () => {
+  const runtime = connected();
+  const base: SessionDetail = {
+    summary: summary('s1'),
+    items: [{ id: 'u1', kind: 'user', text: 'hi', timestamp: null }],
+    metaVersion: 'm1',
+    contentOrder: order(10),
+    stateOrder: order(11),
+    metadataComplete: false,
+    metadataPartial: true,
+  };
+  // Missing version: no record created.
+  const missing = runtime.acceptDetail({ summary: summary('s1'), items: [] }, 'E1');
+  assert.deepEqual(missing, { accepted: false, reason: 'missing-version', record: null });
+  // Wrong epoch: no side effects even when a record exists.
+  const wrongEpoch = runtime.acceptDetail({ ...base, contentOrder: order(10, 1, 'E2') }, 'E1');
+  assert.equal(wrongEpoch.accepted, false);
+  assert.equal(wrongEpoch.reason, 'epoch');
+  assert.equal(runtime.getRecord('s1'), null);
+  // Initial partial is accepted, then complete upgrades it.
+  const partial = runtime.acceptDetail(base, 'E1');
+  assert.equal(partial.accepted, true);
+  assert.equal(partial.reason, 'ok');
+  assert.equal(partial.record?.metadataComplete, false);
+  const complete = runtime.acceptDetail({ ...base, metadataComplete: true, metadataPartial: undefined }, 'E1');
+  assert.equal(complete.accepted, true);
+  assert.equal(complete.record?.metadataComplete, true);
+  const completeRecord = runtime.getRecord('s1');
+  // Same-version partial (or omitted count) is rejected with zero side effects.
+  const rejectedPartial = runtime.acceptDetail(
+    {
+      ...base,
+      metadataComplete: true,
+      metadataPartial: true,
+      items: [{ id: 'late', kind: 'user', text: 'late', timestamp: null }],
+    },
+    'E1',
+  );
+  assert.equal(rejectedPartial.accepted, false);
+  assert.equal(rejectedPartial.reason, 'partial');
+  assert.equal(rejectedPartial.record, completeRecord);
+  assert.equal(runtime.getRecord('s1'), completeRecord);
+  const rejectedOmitted = runtime.acceptDetail(
+    { ...base, metadataComplete: true, metadataOmitted: { turns: 2 } },
+    'E1',
+  );
+  assert.equal(rejectedOmitted.accepted, false);
+  assert.equal(rejectedOmitted.reason, 'partial');
+  assert.equal(runtime.getRecord('s1')?.items[0]?.id, 'u1');
+  // Older order is rejected and does not replace or confirm.
+  const orderReject = runtime.acceptDetail({ ...base, metaVersion: 'm2', contentOrder: order(9) }, 'E1');
+  assert.equal(orderReject.accepted, false);
+  assert.equal(orderReject.reason, 'order');
+  assert.equal(runtime.getRecord('s1'), completeRecord);
 });

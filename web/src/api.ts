@@ -42,6 +42,7 @@ import type {
   SessionDetail,
   SessionDetailDelta,
   ContentOrder,
+  StateOrder,
   BackgroundTaskInfo,
   Branch,
   TurnInfo,
@@ -574,12 +575,14 @@ export const api = {
       sessionId: string;
       metaVersion: string;
       contentOrder?: ContentOrder;
-      stateOrder?: unknown;
+      stateOrder?: StateOrder;
       metadataComplete: true;
+      summary?: SessionSummary;
       turns?: TurnInfo[];
       branches?: Branch[];
       tasks?: BackgroundTaskInfo[];
       tasksStale?: boolean;
+      tasksComplete?: boolean;
       metadataUncached?: boolean;
     }>(`/api/sessions/${encodeURIComponent(id)}?metadata=complete&version=${encodeURIComponent(version)}`, { signal }),
   /** Only the rows written after `after`; see SessionDetailDelta. */

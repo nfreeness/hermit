@@ -1,8 +1,10 @@
 import type {
+  BackgroundTaskInfo,
   Branch,
   ContentOrder,
   Order,
   SessionDetail,
+  SessionDetailDelta,
   SessionSummary,
   SessionTailAckEntry,
   SessionTailData,
@@ -85,6 +87,62 @@ export interface TailFrameResult {
   reason?: 'epoch' | 'partial' | 'order';
   record?: CachedTailRecord;
   completeUpgrade?: boolean;
+}
+
+export interface TailStateMessage {
+  type: 'session_tail_state';
+  sessionId: string;
+  epoch: string;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  stateOrder: Order;
+  summary: SessionSummary;
+  tasks?: BackgroundTaskInfo[];
+  tasksStale?: boolean;
+  tasksComplete: boolean;
+}
+
+export interface DynamicObservation {
+  epoch: string;
+  stateOrder: Order;
+  metaVersion: string;
+  contentOrder: ContentOrder;
+  summary: SessionSummary;
+  tasks?: BackgroundTaskInfo[];
+  tasksStale: boolean;
+  tasksComplete: boolean;
+}
+
+export type AcceptDetailResult =
+  | { accepted: true; reason: 'ok'; record: CachedTailRecord }
+  | {
+      accepted: false;
+      reason: 'epoch' | 'order' | 'partial' | 'missing-version';
+      record: CachedTailRecord | null;
+    };
+
+interface CompletenessShape {
+  metadataComplete?: boolean;
+  metadataPartial?: boolean;
+  metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
+}
+
+export function isMetadataComplete(input: CompletenessShape): boolean {
+  if (input.metadataComplete === false || input.metadataPartial === true) return false;
+  const omitted = input.metadataOmitted;
+  return !(omitted && ((omitted.turns ?? 0) > 0 || (omitted.branches ?? 0) > 0 || (omitted.tasks ?? 0) > 0));
+}
+
+function isValidOrder(value: unknown): value is Order {
+  if (!value || typeof value !== 'object') return false;
+  const order = value as { epoch?: unknown; ms?: unknown; seq?: unknown };
+  return (
+    typeof order.epoch === 'string' &&
+    typeof order.ms === 'number' &&
+    Number.isFinite(order.ms) &&
+    typeof order.seq === 'number' &&
+    Number.isFinite(order.seq)
+  );
 }
 
 export interface TailSnapshotSummary {
@@ -205,6 +263,7 @@ export class SessionTailRuntime {
   private readonly confirmations = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
   private readonly releases = new Map<string, Order>();
   private readonly gateSeen = new Map<string, { key: string; since: number }>();
+  private readonly observations = new Map<string, DynamicObservation>();
   private fallbackAttempts = new Set<string>();
   /** Highest content version observed from any current-epoch response/HTTP body. */
   private readonly versionFloors = new Map<string, { metaVersion: string; contentOrder: ContentOrder }>();
@@ -221,6 +280,7 @@ export class SessionTailRuntime {
       this.confirmations.clear();
       this.releases.clear();
       this.fallbackAttempts.clear();
+      this.observations.clear();
     }
     if (epochChanged) {
       this.epoch = next.epoch ?? null;
@@ -230,6 +290,7 @@ export class SessionTailRuntime {
       this.fallbackAttempts.clear();
       this.gateSeen.clear();
       this.versionFloors.clear();
+      this.observations.clear();
     } else if (next.epoch === null && this.epoch !== null) {
       this.epoch = null;
     }
@@ -249,6 +310,7 @@ export class SessionTailRuntime {
     this.gateSeen.clear();
     this.fallbackAttempts.clear();
     this.versionFloors.clear();
+    this.observations.clear();
     this.epoch = null;
     this.supported = false;
     this.online = false;
@@ -362,13 +424,18 @@ export class SessionTailRuntime {
       }
     }
     const summary = mergeTailSummary(message.tail.summary, baseSummary) ?? baseSummary;
+    const metadataComplete = isMetadataComplete({
+      metadataComplete: message.metadataComplete,
+      ...(message.metadataPartial ? { metadataPartial: true } : {}),
+      ...(message.metadataOmitted ? { metadataOmitted: message.metadataOmitted } : {}),
+    });
     const candidate: CachedTailRecord = {
       sessionId: message.sessionId,
       schema: 7,
       currentEpoch: this.epoch,
       metaVersion: message.metaVersion,
       contentOrder: message.contentOrder,
-      metadataComplete: message.metadataComplete,
+      metadataComplete,
       ...(message.metadataPartial ? { metadataPartial: true } : {}),
       ...(message.metadataOmitted ? { metadataOmitted: message.metadataOmitted } : {}),
       updatedItemsComplete: message.updatedItemsComplete,
@@ -487,15 +554,31 @@ export class SessionTailRuntime {
 
   /**
    * Accept a HTTP tail=1 response as a current frame for the current epoch if
-   * it carries a version/order; returns null for old servers/full legacy pages.
+   * it carries a version/order. Rejections have no side effects.
    */
   acceptDetail(
     detail: SessionDetail,
     epoch: string | null,
     metadata: { metadataPartial?: boolean; metadataOmitted?: CachedTailRecord['metadataOmitted'] } = {},
-  ): CachedTailRecord | null {
-    if (!detail.metaVersion || !detail.contentOrder || !epoch || detail.contentOrder.epoch !== epoch) return null;
-    if (!detail.summary) return null;
+  ): AcceptDetailResult {
+    if (!detail.metaVersion || !detail.contentOrder || !epoch) {
+      return { accepted: false, reason: 'missing-version', record: null };
+    }
+    const id = detail.summary?.id;
+    const existing = id ? (this.records.get(id) ?? null) : null;
+    if (!this.epoch || epoch !== this.epoch || detail.contentOrder.epoch !== this.epoch) {
+      return { accepted: false, reason: 'epoch', record: existing };
+    }
+    if (!detail.summary) {
+      return { accepted: false, reason: 'order', record: existing };
+    }
+    const metadataPartial = metadata.metadataPartial || detail.metadataPartial;
+    const metadataOmitted = metadata.metadataOmitted ?? detail.metadataOmitted;
+    const metadataComplete = isMetadataComplete({
+      metadataComplete: detail.metadataComplete !== undefined ? detail.metadataComplete : !metadataPartial,
+      ...(metadataPartial ? { metadataPartial: true } : {}),
+      ...(metadataOmitted ? { metadataOmitted } : {}),
+    });
     const result = this.acceptFrame(
       {
         sessionId: detail.summary.id,
@@ -503,14 +586,9 @@ export class SessionTailRuntime {
         metaVersion: detail.metaVersion,
         contentOrder: detail.contentOrder,
         ...(detail.stateOrder ? { stateOrder: detail.stateOrder } : {}),
-        metadataComplete:
-          detail.metadataComplete !== undefined
-            ? detail.metadataComplete
-            : !(metadata.metadataPartial || detail.metadataPartial),
-        ...(metadata.metadataPartial || detail.metadataPartial ? { metadataPartial: true } : {}),
-        ...(metadata.metadataOmitted || detail.metadataOmitted
-          ? { metadataOmitted: metadata.metadataOmitted ?? detail.metadataOmitted }
-          : {}),
+        metadataComplete,
+        ...(metadataPartial ? { metadataPartial: true } : {}),
+        ...(metadataOmitted ? { metadataOmitted } : {}),
         updatedItemsComplete: detail.updatedItemsComplete !== false,
         tail: {
           summary: detail.summary,
@@ -527,7 +605,109 @@ export class SessionTailRuntime {
       },
       detail.summary,
     );
-    return result.record ?? null;
+    if (!result.accepted || !result.record) {
+      const reason = result.reason === 'partial' ? 'partial' : result.reason === 'epoch' ? 'epoch' : 'order';
+      return { accepted: false, reason, record: this.records.get(detail.summary.id) ?? null };
+    }
+    return { accepted: true, reason: 'ok', record: result.record };
+  }
+
+  getObservation(id: string): DynamicObservation | null {
+    return this.observations.get(id) ?? null;
+  }
+
+  /** Apply a dynamic state frame to the in-memory observation overlay. */
+  acceptState(message: TailStateMessage): boolean {
+    if (!this.active || !this.epoch) return false;
+    if (message.epoch !== this.epoch || message.contentOrder.epoch !== this.epoch) return false;
+    if (!isValidOrder(message.stateOrder) || message.stateOrder.epoch !== this.epoch) return false;
+    if (typeof message.metaVersion !== 'string' || !message.metaVersion) return false;
+    if (!message.summary || typeof message.summary !== 'object') return false;
+    if (typeof message.tasksComplete !== 'boolean') return false;
+    if (message.tasks !== undefined && !Array.isArray(message.tasks)) return false;
+    const candidate: DynamicObservation = {
+      epoch: this.epoch,
+      stateOrder: message.stateOrder,
+      metaVersion: message.metaVersion,
+      contentOrder: message.contentOrder,
+      summary: message.summary,
+      ...(message.tasks !== undefined ? { tasks: message.tasks } : {}),
+      tasksStale: message.tasksStale === true,
+      tasksComplete: message.tasksComplete,
+    };
+    return this.applyObservation(message.sessionId, candidate);
+  }
+
+  /**
+   * Observe dynamic fields from an accepted detail/delta/metadata=complete
+   * response. Missing `tasks` on a delta keeps the previous tasks view.
+   */
+  observeDetailResponse(
+    detail:
+      | SessionDetail
+      | SessionDetailDelta
+      | {
+          sessionId?: string;
+          summary?: SessionSummary;
+          metaVersion?: string;
+          contentOrder?: ContentOrder;
+          stateOrder?: Order;
+          tasks?: BackgroundTaskInfo[];
+          tasksStale?: boolean;
+          tasksComplete?: boolean;
+          epoch?: string;
+          after?: string | null;
+        },
+  ): boolean {
+    if (!this.active || !this.epoch) return false;
+    if (!detail.summary || typeof detail.summary !== 'object' || typeof detail.summary.id !== 'string') return false;
+    const raw = detail as { epoch?: string; sessionId?: string };
+    const stateOrder = detail.stateOrder;
+    if (!isValidOrder(stateOrder) || stateOrder.epoch !== this.epoch) return false;
+    if (raw.epoch !== undefined && raw.epoch !== this.epoch) return false;
+    if (typeof detail.metaVersion !== 'string' || !detail.metaVersion) return false;
+    const contentOrder = detail.contentOrder;
+    if (!contentOrder || contentOrder.epoch !== this.epoch) return false;
+    if (raw.sessionId !== undefined && raw.sessionId !== detail.summary.id) return false;
+    const id = detail.summary.id;
+    const existing = this.observations.get(id);
+    const isDelta = 'after' in detail;
+    const hasTasks = detail.tasks !== undefined || !isDelta;
+    const tasks = hasTasks ? detail.tasks : existing?.tasks;
+    const tasksStale = hasTasks ? detail.tasksStale === true : (existing?.tasksStale ?? false);
+    const tasksComplete = hasTasks ? detail.tasksComplete === true : (existing?.tasksComplete ?? false);
+    const candidate: DynamicObservation = {
+      epoch: this.epoch,
+      stateOrder,
+      metaVersion: detail.metaVersion,
+      contentOrder,
+      summary: detail.summary,
+      ...(tasks !== undefined ? { tasks } : {}),
+      tasksStale,
+      tasksComplete,
+    };
+    return this.applyObservation(id, candidate);
+  }
+
+  private applyObservation(id: string, candidate: DynamicObservation): boolean {
+    const existing = this.observations.get(id);
+    if (!existing) {
+      this.observations.set(id, candidate);
+      return true;
+    }
+    const cmp = compareOrder(candidate.stateOrder, existing.stateOrder);
+    if (cmp === null) return false;
+    if (cmp > 0) {
+      this.observations.set(id, candidate);
+      return true;
+    }
+    if (cmp < 0) return false;
+    const staticCmp = compareOrder(candidate.contentOrder, existing.contentOrder);
+    if (staticCmp !== null && staticCmp > 0) {
+      this.observations.set(id, candidate);
+      return true;
+    }
+    return false;
   }
 
   private noteRelease(id: string, order: Order): void {
