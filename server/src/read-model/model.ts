@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs';
 import { stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { AgentBackend, ContentOrder, ProjectInfo, SessionSummary } from '@hermit/protocol';
@@ -58,6 +57,12 @@ export interface ReadModelSession {
   key: string;
   /** Parser projection version that produced the summary and units. */
   parserVersion: number;
+  /** File identity snapshot captured with the last parse/tail (no live fs). */
+  fileIdentity?: string;
+  /** Subagent directory digest captured with the last parse/tail. */
+  subagentsDigest?: string;
+  /** Recorded turn-duration digest captured with the last parse/tail. */
+  turnDurationsDigest?: string;
   summary: SessionSummary;
   substantive: boolean;
   /** Search text, present only while the session's project is visible. */
@@ -221,8 +226,14 @@ interface BaseOrderCache {
 const layoutByScope = new Map<string, LayoutState>();
 const groupStatsByScope = new Map<string, GroupStatsCache>();
 const baseOrderByScope = new Map<string, BaseOrderCache>();
+const pendingLayoutRebuilds = new Map<string, Promise<LayoutState | null>>();
+let layoutGeneration = 0;
+let layoutRebuildListener: ((scope: string) => void) | null = null;
+let layoutTtlTimer: NodeJS.Timeout | null = null;
 
 let layoutBuilds = 0;
+let layoutRebuilds = 0;
+let layoutRebuildFailures = 0;
 let baseOrderBuilds = 0;
 let statsRebuilds = 0;
 let statsIncrementalUpdates = 0;
@@ -267,8 +278,48 @@ function touchLayout(scope: string, layout: LayoutState): void {
 }
 
 function invalidateLayoutCaches(): void {
+  layoutGeneration += 1;
   layoutByScope.clear();
   groupStatsByScope.clear();
+  pendingLayoutRebuilds.clear();
+  clearLayoutTtlTimer();
+}
+
+function clearLayoutTtlTimer(): void {
+  if (layoutTtlTimer) clearTimeout(layoutTtlTimer);
+  layoutTtlTimer = null;
+}
+
+/** Reset the TTL timer to the earliest cached layout expiry. */
+function scheduleLayoutTtlTimer(): void {
+  clearLayoutTtlTimer();
+  if (!Number.isFinite(layoutTtlMs) || layoutTtlMs <= 0) return;
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const layout of layoutByScope.values()) {
+    earliest = Math.min(earliest, layout.builtAt + layoutTtlMs);
+  }
+  if (!Number.isFinite(earliest)) return;
+  const delay = Math.max(0, earliest - Date.now());
+  layoutTtlTimer = setTimeout(() => {
+    layoutTtlTimer = null;
+    const now = Date.now();
+    for (const [scope, layout] of [...layoutByScope]) {
+      if (now - layout.builtAt >= layoutTtlMs) void scheduleLayoutRebuild(scope);
+    }
+    scheduleLayoutTtlTimer();
+  }, delay);
+  layoutTtlTimer.unref?.();
+}
+
+/** Subscribe to completed background layout rebuilds (scope changed). */
+export function onLayoutRebuilt(listener: ((scope: string) => void) | null): void {
+  layoutRebuildListener = listener;
+}
+
+function sameKnownPaths(a: Set<string>, b: Set<string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const value of a) if (!b.has(value)) return false;
+  return true;
 }
 
 /**
@@ -284,6 +335,9 @@ export function refreshLayoutConfig(): void {
   if (signature !== lastConfigSignature) {
     lastConfigSignature = signature;
     layoutConfigRevision += 1;
+    // Config edits are explicit and rare: drop the stale layout so visibility
+    // changes apply immediately instead of waiting for an async rebuild.
+    invalidateLayoutCaches();
   }
 }
 
@@ -300,7 +354,9 @@ export function invalidateLayout(reason: 'config' | 'worktree' | 'pass1' = 'conf
     worktreeEpoch += 1;
     worktrees.clear();
   }
-  invalidateLayoutCaches();
+  // Keep the previous layout as a stale-while-revalidate snapshot: readers
+  // keep their cached authorization while the next layout is rebuilt off the
+  // request path. A cold cache still builds synchronously on first use.
 }
 
 function freshWorktreeCandidates(rawPaths: Iterable<string>, config: AppConfig): void {
@@ -504,40 +560,140 @@ function buildLayout(scope: string, config: AppConfig): LayoutState {
   }
   trimLayoutCache();
   layoutBuilds += 1;
+  scheduleLayoutTtlTimer();
   return layout;
+}
+
+function layoutNeedsRebuild(
+  cached: LayoutState | undefined,
+  options: { checkConfig?: boolean; signature?: string },
+  now: number,
+): boolean {
+  if (!cached) return true;
+  const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
+  if (cached.version !== version) return true;
+  if (options.checkConfig && cached.configSignature !== options.signature) return true;
+  if (layoutTtlMs <= 0) return true;
+  if (Number.isFinite(layoutTtlMs) && now - cached.builtAt > layoutTtlMs) return true;
+  return false;
+}
+
+function currentConfigSignature(config: AppConfig): string {
+  const signature = configSignatureOf(config);
+  if (signature !== lastConfigSignature) {
+    lastConfigSignature = signature;
+    layoutConfigRevision += 1;
+  }
+  return signature;
+}
+
+/**
+ * Async single-flight layout rebuild. The previous layout stays readable until
+ * the rebuild swaps it in; failures keep the previous snapshot and are retried
+ * on the next stale read/TTL tick.
+ */
+function previousChanged(previous: LayoutState, layout: LayoutState): boolean {
+  return (
+    previous.version !== layout.version ||
+    previous.configSignature !== layout.configSignature ||
+    !sameKnownPaths(previous.knownPaths, layout.knownPaths) ||
+    !samePathGroup(previous.pathGroup, layout.pathGroup)
+  );
+}
+
+function scheduleLayoutRebuild(scope: string): Promise<LayoutState | null> {
+  const existing = pendingLayoutRebuilds.get(scope);
+  if (existing) return existing;
+  let promise: Promise<LayoutState | null>;
+  const generation = layoutGeneration;
+  promise = Promise.resolve()
+    .then(() => {
+      if (generation !== layoutGeneration) return null;
+      const config = loadConfig();
+      const signature = currentConfigSignature(config);
+      const cached = layoutByScope.get(scope);
+      if (!layoutNeedsRebuild(cached, { checkConfig: true, signature }, Date.now())) {
+        return cached ?? null;
+      }
+      const previous = cached;
+      const layout = buildLayout(scope, config);
+      layoutRebuilds += 1;
+      const changed = !previous || previousChanged(previous, layout);
+      if (changed && layoutRebuildListener) {
+        try {
+          layoutRebuildListener(scope);
+        } catch (error) {
+          console.warn('[read-model] 布局重建回调失败', error);
+        }
+      }
+      return layout;
+    })
+    .catch((error: unknown) => {
+      layoutRebuildFailures += 1;
+      console.warn('[read-model] 布局重建失败，保留上一份快照', error);
+      return layoutByScope.get(scope) ?? null;
+    })
+    .finally(() => {
+      if (pendingLayoutRebuilds.get(scope) === promise) pendingLayoutRebuilds.delete(scope);
+      scheduleLayoutTtlTimer();
+    });
+  pendingLayoutRebuilds.set(scope, promise);
+  return promise;
 }
 
 function ensureLayout(scope: string, options: { checkConfig?: boolean; config?: AppConfig } = {}): LayoutState {
   syncConfigCommit();
   const now = Date.now();
+  let signature: string | undefined;
   if (options.checkConfig) {
     const config = options.config ?? loadConfig();
-    const signature = configSignatureOf(config);
-    if (signature !== lastConfigSignature) {
-      lastConfigSignature = signature;
-      layoutConfigRevision += 1;
-    }
+    signature = currentConfigSignature(config);
     const cached = layoutByScope.get(scope);
-    const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
-    if (
-      cached &&
-      cached.version === version &&
-      cached.configSignature === signature &&
-      layoutTtlMs > 0 &&
-      now - cached.builtAt <= layoutTtlMs
-    ) {
+    if (cached && cached.configSignature !== signature) {
+      // Explicit config changes still rebuild inline so visibility and hidden
+      // rules take effect on the same read; discovery/worktree/TTL staleness
+      // stays stale-while-revalidate.
+      layoutRebuilds += 1;
+      const layout = buildLayout(scope, config);
+      const changed = previousChanged(cached, layout);
+      if (changed && layoutRebuildListener) {
+        try {
+          layoutRebuildListener(scope);
+        } catch (error) {
+          console.warn('[read-model] 布局重建回调失败', error);
+        }
+      }
+      return layout;
+    }
+    if (!layoutNeedsRebuild(cached, { checkConfig: true, signature }, now) && cached) {
       touchLayout(scope, cached);
+      return cached;
+    }
+    if (cached) {
+      void scheduleLayoutRebuild(scope);
       return cached;
     }
     return buildLayout(scope, config);
   }
   const cached = layoutByScope.get(scope);
-  const version = `${layoutConfigRevision}:${discoveryRevision}:${worktreeEpoch}`;
-  if (cached && cached.version === version && layoutTtlMs > 0 && now - cached.builtAt <= layoutTtlMs) {
+  if (cached && !layoutNeedsRebuild(cached, { checkConfig: false }, now)) {
     touchLayout(scope, cached);
     return cached;
   }
+  if (cached) {
+    void scheduleLayoutRebuild(scope);
+    return cached;
+  }
   return buildLayout(scope, loadConfig());
+}
+
+/** Resolves after any scheduled layout rebuilds have settled. */
+export async function whenLayoutRebuilt(): Promise<void> {
+  for (let round = 0; round < 16; round += 1) {
+    const pending = [...pendingLayoutRebuilds.values()];
+    if (pending.length === 0) return;
+    await Promise.allSettled(pending);
+  }
 }
 
 function statsForLayout(layout: LayoutState): Map<string, GroupStat> {
@@ -929,7 +1085,12 @@ export async function listProjectsAsync(
   backend?: AgentBackend,
 ): Promise<ProjectInfo[]> {
   const scope = backend ?? '*';
-  const layout = ensureLayout(scope, { checkConfig: true, config });
+  let layout = ensureLayout(scope, { checkConfig: true, config });
+  const pending = pendingLayoutRebuilds.get(scope);
+  if (pending) {
+    const rebuilt = await pending;
+    if (rebuilt) layout = rebuilt;
+  }
   const stats = statsForLayout(layout);
   const needsAllPaths = layout.entries.some((entry) => (entry.paths?.length ?? 0) > 1);
   const existsMemo = new Map<string, Promise<boolean>>();
@@ -1024,8 +1185,9 @@ export function sessionsForProject(projectPath: string, backend?: AgentBackend):
  * session the CLI just created.
  */
 export function snapshotSessionFile(id: string): string | null {
-  const snapshotFile = snapshot.sessions.get(id)?.file;
-  return snapshotFile && existsSync(snapshotFile) ? snapshotFile : null;
+  // Trust the projection's snapshot pointer: a missing/moved file is reported
+  // by the read path (worker missing result), never by a main-thread probe.
+  return snapshot.sessions.get(id)?.file ?? null;
 }
 
 export function sessionFilePath(id: string): string | null {
@@ -1055,7 +1217,14 @@ export function projectionCacheStats(): {
   layout: { entries: number; bytes: number; budgetBytes: number };
   baseOrder: { entries: number; bytes: number; budgetBytes: number };
   stats: { entries: number; incrementalUpdates: number };
-  builds: { layout: number; baseOrder: number; stats: number };
+  builds: {
+    layout: number;
+    layoutRebuilds: number;
+    layoutRebuildFailures: number;
+    pendingLayoutRebuilds: number;
+    baseOrder: number;
+    stats: number;
+  };
   versions: {
     transcript: number;
     projection: number;
@@ -1075,7 +1244,14 @@ export function projectionCacheStats(): {
     layout: { entries: layoutByScope.size, bytes: layoutBytes, budgetBytes: layoutCacheBudgetBytes },
     baseOrder: { entries: baseOrderByScope.size, bytes: baseBytes, budgetBytes: baseOrderCacheBudgetBytes },
     stats: { entries: statsEntries, incrementalUpdates: statsIncrementalUpdates },
-    builds: { layout: layoutBuilds, baseOrder: baseOrderBuilds, stats: statsRebuilds },
+    builds: {
+      layout: layoutBuilds,
+      layoutRebuilds,
+      layoutRebuildFailures,
+      pendingLayoutRebuilds: pendingLayoutRebuilds.size,
+      baseOrder: baseOrderBuilds,
+      stats: statsRebuilds,
+    },
     versions: {
       transcript: transcriptVersion,
       projection: projectionRevision,
@@ -1094,6 +1270,7 @@ export function projectionCacheStats(): {
  */
 export function __setLayoutTtlForTests(ms: number | null): void {
   layoutTtlMs = ms ?? DEFAULT_LAYOUT_TTL_MS;
+  scheduleLayoutTtlTimer();
 }
 
 /**
@@ -1109,6 +1286,8 @@ export function __setProjectionCacheBudgetsForTests(
 
 export function __resetProjectionCountersForTests(): void {
   layoutBuilds = 0;
+  layoutRebuilds = 0;
+  layoutRebuildFailures = 0;
   baseOrderBuilds = 0;
   statsRebuilds = 0;
   statsIncrementalUpdates = 0;

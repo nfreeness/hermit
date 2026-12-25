@@ -214,12 +214,14 @@ test('project statistics update incrementally without rebuilding layout or stats
   assert.equal(afterState.builds.baseOrder, beforeState.builds.baseOrder);
 });
 
-test('moving a session between projects rebuilds the layout once and refreshes stats', () => {
+test('moving a session between projects rebuilds the layout once and refreshes stats', async () => {
   setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   install([record(summary('m1', projA)), record(summary('m2', projB))]);
   model.listProjects();
   const before = model.projectionCacheStats();
   model.getSnapshot().sessions.set('m2', record(summary('m2', projA, { updatedAt: '2026-01-04T00:00:00.000Z' })));
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   const moved = model.listProjects();
   assert.ok(model.projectionCacheStats().builds.layout > before.builds.layout);
   assert.deepEqual(
@@ -256,13 +258,15 @@ test('hidden rules and config changes invalidate the layout; exists is live', as
     hiddenProjects: [projB],
   });
   model.refreshLayoutConfig();
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   const afterConfig = model.listProjects();
   assert.ok(model.projectionCacheStats().builds.layout > beforeConfig.builds.layout);
   assert.deepEqual(afterConfig.map((project) => project.path).sort(), [projA, projC].sort());
   assert.equal(model.knownProjectPaths().has(projB), false);
 });
 
-test('worktree invalidation re-resolves candidates; auth hot path does no fs work', () => {
+test('worktree invalidation re-resolves candidates; auth hot path does no fs work', async () => {
   const repo = path.join(root, 'wt-repo');
   const worktree = path.join(repo, '.claude', 'worktrees', 'feature');
   const gitWorktree = path.join(repo, '.git', 'worktrees', 'feature');
@@ -287,6 +291,8 @@ test('worktree invalidation re-resolves candidates; auth hot path does no fs wor
   assert.ok(model.getWorktreeEpoch() > epochBefore);
   fsutil.resetFsProbeStatsForTests();
   worktreeRoot.resetWorktreeProbeStatsForTests();
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   const split = model.listProjects();
   assert.ok(worktreeRoot.worktreeProbeStats().resolveCalls > 0);
   assert.equal(split.length, 1);
@@ -311,7 +317,7 @@ test('worktree invalidation re-resolves candidates; auth hot path does no fs wor
   assert.equal(worktreeRoot.worktreeProbeStats().resolveCalls, 0);
 });
 
-test('layout TTL expiry rebuild refreshes worktree grouping and statistics', () => {
+test('layout TTL expiry rebuild refreshes worktree grouping and statistics', async () => {
   const repo = path.join(root, 'ttl-repo');
   const worktree = path.join(repo, '.claude', 'worktrees', 'feature');
   const gitWorktree = path.join(repo, '.git', 'worktrees', 'feature');
@@ -346,7 +352,7 @@ test('layout TTL expiry rebuild refreshes worktree grouping and statistics', () 
   fs.rmSync(path.join(worktree, '.git'));
   model.__setLayoutTtlForTests(0);
   const before = model.projectionCacheStats();
-  const split = model.listProjects();
+  const split = await model.listProjectsAsync();
   const after = model.projectionCacheStats();
   assert.equal(model.getLayoutVersion(), versionBefore);
   assert.equal(after.builds.layout, before.builds.layout + 1);
@@ -362,23 +368,26 @@ test('layout TTL expiry rebuild refreshes worktree grouping and statistics', () 
   // A TTL rebuild with an unchanged grouping keeps the statistics cache.
   const settled = model.projectionCacheStats();
   model.listProjects();
+  await model.whenLayoutRebuilt();
   const again = model.projectionCacheStats();
   assert.equal(again.builds.layout, settled.builds.layout + 1);
   assert.equal(again.builds.stats, settled.builds.stats);
   model.__setLayoutTtlForTests(null);
 });
 
-test('layout TTL is injectable and cache stats expose budgets', () => {
+test('layout TTL is injectable and cache stats expose budgets', async () => {
   setConfig({ projects: [], projectVisibility: 'all', hiddenProjects: [] });
   install([record(summary('t1', projA))]);
   model.listProjects();
   model.__setLayoutTtlForTests(0);
   const before = model.projectionCacheStats().builds.layout;
-  model.listProjects();
-  model.listProjects();
-  assert.ok(model.projectionCacheStats().builds.layout >= before + 2);
+  const [first, second] = await Promise.all([model.listProjectsAsync(), model.listProjectsAsync()]);
+  assert.ok(first.length > 0 && second.length === first.length);
+  assert.equal(model.projectionCacheStats().builds.layout, before + 1, 'concurrent stale reads share one rebuild');
   model.__setLayoutTtlForTests(null);
+  await model.whenLayoutRebuilt();
   model.listProjects();
+  await model.whenLayoutRebuilt();
   const cached = model.projectionCacheStats().builds.layout;
   model.listProjects();
   assert.equal(model.projectionCacheStats().builds.layout, cached);

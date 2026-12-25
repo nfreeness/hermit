@@ -375,9 +375,10 @@ test('sessionFilePath uses the snapshot and falls back to a targeted lookup', ()
   install([summary('s1', projA)]);
   assert.equal(sessionFilePath('s1'), file);
 
-  // A stale snapshot entry must not win over a file that no longer exists.
+  // The snapshot pointer is trusted until the worker reports the file missing;
+  // request paths never probe the filesystem on the main thread.
   fs.rmSync(file);
-  assert.equal(sessionFilePath('s1'), null);
+  assert.equal(sessionFilePath('s1'), file);
 
   const other = path.join(claude, 'projects', '-tmp-a', 'outside.jsonl');
   fs.writeFileSync(other, '');

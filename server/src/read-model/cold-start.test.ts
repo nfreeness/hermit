@@ -70,7 +70,7 @@ function record(item: SessionSummary, overrides: Partial<ReadModelSession> = {})
   };
 }
 
-test('a fresh snapshot tracks set/delete/clear without a replace or reset', () => {
+test('a fresh snapshot tracks set/delete/clear without a replace or reset', async () => {
   // The production first-boot path: nothing has called replace/reset yet.
   const initial = model.projectionCacheStats();
   assert.equal(model.listSessions().length, 0);
@@ -93,6 +93,8 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', () =
 
   const second = record(summary('c2', projB, { updatedAt: '2026-01-03T00:00:00.000Z' }));
   model.getSnapshot().sessions.set('c2', second);
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   assert.deepEqual(
     model.listSessions().map((item) => item.id),
     ['c2', 'c1'],
@@ -120,6 +122,8 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', () =
 
   // Deleting the only member of projB drops its path from discovery/known paths.
   model.getSnapshot().sessions.delete('c2');
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   assert.deepEqual(
     model.listSessions().map((item) => item.id),
     ['c1'],
@@ -136,6 +140,8 @@ test('a fresh snapshot tracks set/delete/clear without a replace or reset', () =
   const afterClear = model.projectionCacheStats();
   assert.ok(afterClear.versions.projection > beforeClear.versions.projection);
   assert.deepEqual(model.listSessions(), []);
+  model.listProjects();
+  await model.whenLayoutRebuilt();
   assert.deepEqual(model.listProjects(), []);
   assert.equal(model.knownProjectPaths().size, 0);
 });
