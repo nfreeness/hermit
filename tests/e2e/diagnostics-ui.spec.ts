@@ -28,7 +28,10 @@ test('owner can toggle diagnostic logging, read logs and export a bundle', async
   await openDiagnostics(page);
 
   await expect(page.getByTestId('diagnostics-status')).toContainText('基线：');
-  await expect(page.locator('.diagnostics-log-row').filter({ hasText: 'server_started' }).first()).toBeVisible();
+  // The panel shows the newest default-limit rows; the boot line can already
+  // be older than that after a long full-suite run. The export below still
+  // checks that server_started is present in the complete log archive.
+  await expect(page.locator('.diagnostics-log-row').first()).toBeVisible();
 
   await page.getByRole('button', { name: '开启诊断日志' }).click();
   await expect(page.getByTestId('diagnostics-status')).toContainText('临时诊断模式：剩余');
@@ -99,7 +102,7 @@ test('non-owner sees a read-only view with controls hidden', async ({ page, requ
   await expect(page.getByRole('button', { name: '停止诊断日志' })).toHaveCount(0);
   await expect(page.getByRole('button', { name: '导出诊断包' })).toHaveCount(0);
   await expect(page.getByTestId('diagnostics-status')).toContainText('基线：');
-  await expect(page.locator('.diagnostics-log-row').filter({ hasText: 'server_started' }).first()).toBeVisible();
+  await expect(page.locator('.diagnostics-log-row').first()).toBeVisible();
 });
 
 test.describe('phone layout', () => {
@@ -112,7 +115,7 @@ test.describe('phone layout', () => {
     await expect(page.locator('.mobile-settings-index')).toBeVisible();
     await page.locator('.mobile-settings-row', { hasText: '诊断' }).click();
     await expect(page.locator('.diagnostics-section')).toBeVisible();
-    await expect(page.locator('.diagnostics-log-row').filter({ hasText: 'server_started' }).first()).toBeVisible();
+    await expect(page.locator('.diagnostics-log-row').first()).toBeVisible();
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     expect(overflow).toBeLessThanOrEqual(0);
   });
