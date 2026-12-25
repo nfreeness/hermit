@@ -24,6 +24,10 @@ export interface DenseTranscriptOptions {
   /** Approximate body size of one row. */
   rowBytes?: number;
   seed?: number;
+  /** Project directory stamped on every row; defaults to `/tmp/dense`. */
+  cwd?: string;
+  /** Session id stamped on every row; defaults to `dense-<seed>`. */
+  sessionId?: string;
 }
 
 export interface ReadModelFixtureSummary {
@@ -56,9 +60,18 @@ function iso(ms: number): string {
   return new Date(ms).toISOString();
 }
 
-function makeRows(count: number, seed: number, startMs: number): Row[] {
+export interface SyntheticTranscriptOptions {
+  /** Project directory stamped on every row; defaults to `/tmp/bench-project-<n>`. */
+  cwd?: string;
+  /** Session id stamped on every row; defaults to `session-<seed>`. */
+  sessionId?: string;
+}
+
+function makeRows(count: number, seed: number, startMs: number, options: SyntheticTranscriptOptions = {}): Row[] {
   const rand = prng(seed);
   const rows: Row[] = [];
+  const cwd = options.cwd ?? `/tmp/bench-project-${seed % 2}`;
+  const sessionId = options.sessionId ?? `session-${seed}`;
   let parent: string | null = null;
   let turn = 0;
   for (let index = 0; index < count; index += 1) {
@@ -69,8 +82,8 @@ function makeRows(count: number, seed: number, startMs: number): Row[] {
       const text = `user prompt ${seed}-${turn} ${'x'.repeat(64 + Math.floor(rand() * 128))}`;
       rows.push({
         type: 'user',
-        sessionId: `session-${seed}`,
-        cwd: `/tmp/bench-project-${seed % 2}`,
+        sessionId,
+        cwd,
         uuid,
         ...(parent ? { parentUuid: parent } : {}),
         timestamp,
@@ -84,8 +97,8 @@ function makeRows(count: number, seed: number, startMs: number): Row[] {
       const reply = `assistant reply ${seed}-${turn} ${'y'.repeat(128 + Math.floor(rand() * 256))}`;
       rows.push({
         type: 'assistant',
-        sessionId: `session-${seed}`,
-        cwd: `/tmp/bench-project-${seed % 2}`,
+        sessionId,
+        cwd,
         uuid,
         ...(parent ? { parentUuid: parent } : {}),
         timestamp,
@@ -106,7 +119,7 @@ function makeRows(count: number, seed: number, startMs: number): Row[] {
                     type: 'tool_use',
                     id: `tool-${seed}-${index}`,
                     name: 'Read',
-                    input: { file_path: `/tmp/bench-project-${seed % 2}/file.txt` },
+                    input: { file_path: `${cwd}/file.txt` },
                   },
                 ]
               : []),
@@ -118,8 +131,8 @@ function makeRows(count: number, seed: number, startMs: number): Row[] {
         const toolUuid = `t-${seed}-${index}`;
         rows.push({
           type: 'user',
-          sessionId: `session-${seed}`,
-          cwd: `/tmp/bench-project-${seed % 2}`,
+          sessionId,
+          cwd,
           uuid: toolUuid,
           parentUuid: parent,
           timestamp,
@@ -147,9 +160,14 @@ function makeRows(count: number, seed: number, startMs: number): Row[] {
 }
 
 /** Write a single transcript of approximately `targetBytes` bytes. */
-export function writeSyntheticTranscript(file: string, targetBytes: number, seed = 1): number {
+export function writeSyntheticTranscript(
+  file: string,
+  targetBytes: number,
+  seed = 1,
+  options: SyntheticTranscriptOptions = {},
+): number {
   mkdirSync(path.dirname(file), { recursive: true });
-  const rows = makeRows(4_000, seed, Date.parse('2026-01-01T00:00:00.000Z'));
+  const rows = makeRows(4_000, seed, Date.parse('2026-01-01T00:00:00.000Z'), options);
   const lineBytes = rows.map((row) => Buffer.byteLength(`${JSON.stringify(row)}\n`, 'utf8'));
   const perCycle = lineBytes.reduce((sum, value) => sum + value, 0);
   const cycles = Math.max(1, Math.ceil(targetBytes / perCycle));
@@ -204,6 +222,8 @@ export function writeDenseTextTranscript(
   mkdirSync(path.dirname(file), { recursive: true });
   const rowBytes = Math.max(512, options.rowBytes ?? 48 * 1024);
   const seed = options.seed ?? 1;
+  const cwd = options.cwd ?? '/tmp/dense';
+  const sessionId = options.sessionId ?? `dense-${seed}`;
   const filler = 'x'.repeat(rowBytes);
   const target = Math.max(0, Math.floor(targetBytes));
   let written = 0;
@@ -219,8 +239,8 @@ export function writeDenseTextTranscript(
     const row: Row = isUser
       ? {
           type: 'user',
-          sessionId: `dense-${seed}`,
-          cwd: '/tmp/dense',
+          sessionId,
+          cwd,
           uuid,
           ...(index > 0 ? { parentUuid: `dense-${seed}-${index - 1}` } : {}),
           timestamp,
@@ -229,8 +249,8 @@ export function writeDenseTextTranscript(
         }
       : {
           type: 'assistant',
-          sessionId: `dense-${seed}`,
-          cwd: '/tmp/dense',
+          sessionId,
+          cwd,
           uuid,
           parentUuid: `dense-${seed}-${index - 1}`,
           timestamp,

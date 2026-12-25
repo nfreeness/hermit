@@ -47,6 +47,12 @@ export function validateWorkloadProvenance(
   options?: { allowDirty?: boolean },
 ): PerfWorkloadValidation;
 
+export function validateInteractivityReport(
+  report: unknown,
+  budgets: unknown,
+  options?: { allowDirty?: boolean },
+): PerfWorkloadValidation;
+
 export function checkPerfBudgets(
   kind: string,
   report: unknown,

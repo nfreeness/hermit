@@ -6,10 +6,17 @@ import { fileURLToPath } from 'node:url';
 import {
   checkPerfBudgets,
   perfReportValues,
+  validateInteractivityReport,
   validateWorkloadBaseline,
   validateWorkloadProvenance,
 } from '../../scripts/perf-budget.mjs';
-import { WORKLOAD_TRIALS, aggregateTrialMetrics } from '../../scripts/perf-workload-protocol.mjs';
+import {
+  INTERACTIVITY_REQUIRED_METRICS,
+  INTERACTIVITY_SCENARIO,
+  INTERACTIVITY_TRIALS,
+  WORKLOAD_TRIALS,
+  aggregateTrialMetrics,
+} from '../../scripts/perf-workload-protocol.mjs';
 import { summarizeLedgerSamples } from '../../scripts/perf-ledger-report.mjs';
 import {
   INTERACTIVE_WORKER_TRANSCRIPT_ENTRIES,
@@ -1510,4 +1517,166 @@ test('desktop startup budgets are tightened below the old 2s/2s/10s/15s ceilings
     assert.ok(absolute['desktopStartup.serverReadyMs'] <= 3000);
     assert.ok(absolute['desktopStartup.windowLoadedMs'] <= 5000);
   }
+});
+
+function interactivityReport(metrics: Record<string, number>, overrides: Record<string, any> = {}) {
+  return {
+    kind: 'interactivity',
+    ok: true,
+    metrics,
+    protocol: {
+      trials: INTERACTIVITY_TRIALS,
+      probeIntervalMs: INTERACTIVITY_SCENARIO.probeIntervalMs,
+      steadyMs: INTERACTIVITY_SCENARIO.steadyMs,
+      diagIntervalMs: INTERACTIVITY_SCENARIO.diagIntervalMs,
+      corpus: {
+        sessions: INTERACTIVITY_SCENARIO.sessions,
+        projects: INTERACTIVITY_SCENARIO.projects,
+        minMiB: INTERACTIVITY_SCENARIO.minMiB,
+        maxMiB: INTERACTIVITY_SCENARIO.maxMiB,
+        oversizedMiB: INTERACTIVITY_SCENARIO.oversizedMiB,
+      },
+      backfill: { staleParserVersion: 0, clearedTailTables: true },
+    },
+    provenance: { commit: 'b'.repeat(40), dirty: false },
+    server: { label: 'candidate', commit: 'b'.repeat(40), dirty: false },
+    environment: {
+      node: budgets.environment.node,
+      platform: budgets.environment.platform,
+    },
+    ...overrides,
+  };
+}
+
+test('interactivity budgets are absolute-only, pass at ceiling and fail closed over or missing in all tiers', () => {
+  for (const mode of ['ci', 'nightly', 'soak'] as const) {
+    const section = budgets[mode].interactivity;
+    assert.ok(section?.absolute, `${mode}.interactivity.absolute`);
+    assert.equal(section.relative, undefined, `${mode}.interactivity.relative must stay absent`);
+    assert.equal(section.relativeMin, undefined, `${mode}.interactivity.relativeMin must stay absent`);
+    for (const metric of INTERACTIVITY_REQUIRED_METRICS) {
+      assert.equal(typeof section.absolute[metric], 'number', `${mode} absolute ${metric}`);
+      assert.ok(section.absolute[metric] >= 0, `${mode} ${metric} is non-negative`);
+    }
+    const atCeiling = Object.fromEntries(
+      INTERACTIVITY_REQUIRED_METRICS.map((metric) => [metric, section.absolute[metric]]),
+    );
+    const passReport = interactivityReport(atCeiling);
+    assert.equal(checkPerfBudgets('interactivity', passReport, budgets, mode).pass, true, `${mode} at ceiling`);
+    for (const metric of INTERACTIVITY_REQUIRED_METRICS) {
+      const over = interactivityReport({ ...atCeiling, [metric]: section.absolute[metric] + 1 });
+      const result = checkPerfBudgets('interactivity', over, budgets, mode);
+      assert.equal(result.pass, false, `${mode} over ${metric}`);
+      assert.ok(
+        result.failures.some((failure: { metric: string; kind: string }) => {
+          return failure.metric === metric && failure.kind === 'absolute';
+        }),
+        `${mode} rejects over-limit ${metric}`,
+      );
+    }
+    const missingMetric = { ...atCeiling };
+    delete missingMetric['interactivity.tail.p99Ms'];
+    const missingResult = checkPerfBudgets('interactivity', interactivityReport(missingMetric), budgets, mode);
+    assert.equal(missingResult.pass, false, `${mode} missing metric`);
+    assert.ok(
+      missingResult.failures.some(
+        (failure: { metric: string; kind: string }) =>
+          failure.metric === 'interactivity.tail.p99Ms' && failure.kind === 'missing',
+      ),
+    );
+    const withoutSection = structuredClone(budgets);
+    delete withoutSection[mode].interactivity;
+    const missingBudget = checkPerfBudgets('interactivity', passReport, withoutSection, mode);
+    assert.equal(missingBudget.pass, false, `${mode} missing budget section`);
+    assert.ok(
+      missingBudget.failures.some(
+        (failure: { metric: string; kind: string }) =>
+          failure.metric === `budgets.${mode}.interactivity` && failure.kind === 'budget',
+      ),
+    );
+  }
+  const notOk = interactivityReport(Object.fromEntries(INTERACTIVITY_REQUIRED_METRICS.map((metric) => [metric, 0])), {
+    ok: false,
+  });
+  assert.equal(checkPerfBudgets('interactivity', notOk, budgets, 'ci').pass, false);
+});
+
+test('interactivity report validation rejects reduced scenarios, dirty trees and wrong provenance', () => {
+  const metrics = Object.fromEntries(INTERACTIVITY_REQUIRED_METRICS.map((metric) => [metric, 0]));
+  const base = interactivityReport(metrics);
+  assert.equal(validateInteractivityReport(base, budgets).pass, true);
+
+  const dirty = interactivityReport(metrics, {
+    provenance: { commit: 'b'.repeat(40), dirty: true },
+    server: { label: 'candidate', commit: 'b'.repeat(40), dirty: true },
+  });
+  assert.equal(validateInteractivityReport(dirty, budgets).pass, false);
+  assert.equal(validateInteractivityReport(dirty, budgets, { allowDirty: true }).pass, true);
+
+  const badCommit = interactivityReport(metrics, {
+    provenance: { commit: 'not-a-sha', dirty: false },
+    server: { label: 'candidate', commit: 'not-a-sha', dirty: false },
+  });
+  assert.equal(validateInteractivityReport(badCommit, budgets).pass, false);
+
+  const mismatchedServer = interactivityReport(metrics, {
+    server: { label: 'candidate', commit: 'c'.repeat(40), dirty: false },
+  });
+  assert.equal(validateInteractivityReport(mismatchedServer, budgets).pass, false);
+
+  for (const [section, mutate] of [
+    ['protocol', (report: any) => (report.protocol.trials = INTERACTIVITY_TRIALS - 1)],
+    ['corpus sessions', (report: any) => (report.protocol.corpus.sessions = 80)],
+    [
+      'corpus oversized',
+      (report: any) => (report.protocol.corpus.oversizedMiB = INTERACTIVITY_SCENARIO.oversizedMiB + 1),
+    ],
+    ['probe interval', (report: any) => (report.protocol.probeIntervalMs = 500)],
+    ['steady window', (report: any) => (report.protocol.steadyMs = 100)],
+    ['diag interval', (report: any) => (report.protocol.diagIntervalMs = 100)],
+    ['stale parser', (report: any) => (report.protocol.backfill.staleParserVersion = 2)],
+    ['tail tables', (report: any) => (report.protocol.backfill.clearedTailTables = false)],
+    ['node', (report: any) => (report.environment.node = 'v22.0.0')],
+    ['platform', (report: any) => (report.environment.platform = 'linux')],
+    ['ok', (report: any) => (report.ok = false)],
+    ['kind', (report: any) => (report.kind = 'workload')],
+  ] as const) {
+    const report = structuredClone(base);
+    mutate(report);
+    assert.equal(validateInteractivityReport(report, budgets).pass, false, section);
+  }
+});
+
+test('interactivity trial metrics aggregate by worst trial (max) including latency, event loop and lanes', () => {
+  const metric = (values: Record<string, number>) => values;
+  const trials = [
+    metric({
+      'interactivity.health.p99Ms': 10,
+      'interactivity.tail.p99Ms': 100,
+      'interactivity.eventLoopP99Ms': 30,
+      'interactivity.laneBackgroundActiveMax': 2,
+      'interactivity.requestErrors': 0,
+    }),
+    metric({
+      'interactivity.health.p99Ms': 30,
+      'interactivity.tail.p99Ms': 40,
+      'interactivity.eventLoopP99Ms': 12,
+      'interactivity.laneBackgroundActiveMax': 4,
+      'interactivity.requestErrors': 1,
+    }),
+    metric({
+      'interactivity.health.p99Ms': 20,
+      'interactivity.tail.p99Ms': 70,
+      'interactivity.eventLoopP99Ms': 25,
+      'interactivity.laneBackgroundActiveMax': 3,
+      'interactivity.requestErrors': 0,
+    }),
+  ];
+  const aggregated = aggregateTrialMetrics(trials);
+  assert.equal(aggregated['interactivity.health.p99Ms'], 30);
+  assert.equal(aggregated['interactivity.tail.p99Ms'], 100);
+  assert.equal(aggregated['interactivity.eventLoopP99Ms'], 30);
+  assert.equal(aggregated['interactivity.laneBackgroundActiveMax'], 4);
+  assert.equal(aggregated['interactivity.requestErrors'], 1);
+  assert.deepEqual(perfReportValues('interactivity', { metrics: aggregated }), aggregated);
 });

@@ -12,7 +12,52 @@
  */
 export const WORKLOAD_TRIALS = 5;
 
+/**
+ * Interactivity gate scenario and sampling protocol.
+ *
+ * Every trial reloads a projection whose stored parser version is stale and
+ * whose tail rows were cleared, so boot reparses every transcript while the
+ * interactive endpoints are probed. The large corpus and probe cadence are
+ * frozen here so `--check` cannot be satisfied by a smaller ad-hoc run.
+ */
+export const INTERACTIVITY_TRIALS = 3;
+
+export const INTERACTIVITY_SCENARIO = Object.freeze({
+  sessions: 800,
+  projects: 40,
+  minMiB: 1,
+  maxMiB: 5,
+  oversizedMiB: 12,
+  probeIntervalMs: 100,
+  steadyMs: 5000,
+  diagIntervalMs: 500,
+});
+
+const INTERACTIVITY_ENDPOINTS = ['health', 'list', 'tail', 'costSummary', 'costSummaryHot', 'changes', 'pin'];
+
+const INTERACTIVITY_PERCENTILES = ['p50', 'p95', 'p99', 'max'];
+
+const INTERACTIVITY_MAX_METRICS = [
+  ...INTERACTIVITY_ENDPOINTS.flatMap((endpoint) =>
+    INTERACTIVITY_PERCENTILES.map((stat) => `interactivity.${endpoint}.${stat}Ms`),
+  ),
+  'interactivity.costSummaryColdMs',
+  'interactivity.eventLoopP95Ms',
+  'interactivity.eventLoopP99Ms',
+  'interactivity.eventLoopMaxMs',
+  'interactivity.steadyEventLoopP99Ms',
+  'interactivity.steadyEventLoopMaxMs',
+  'interactivity.laneBackgroundActiveMax',
+  'interactivity.laneQueuedMax',
+  'interactivity.backfillMs',
+  'interactivity.requestErrors',
+  'interactivity.wsDisconnects',
+];
+
+export const INTERACTIVITY_REQUIRED_METRICS = Object.freeze([...INTERACTIVITY_MAX_METRICS]);
+
 export const METRIC_AGGREGATION = Object.freeze({
+  ...Object.fromEntries(INTERACTIVITY_MAX_METRICS.map((name) => [name, 'max'])),
   'workload.listMs': 'min',
   'workload.readyRssBytes': 'median',
   'workload.detailFirstMs': 'min',

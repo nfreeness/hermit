@@ -13,7 +13,7 @@
 import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
-import { WORKLOAD_TRIALS } from './perf-workload-protocol.mjs';
+import { INTERACTIVITY_SCENARIO, INTERACTIVITY_TRIALS, WORKLOAD_TRIALS } from './perf-workload-protocol.mjs';
 
 function workloadValues(report) {
   const values = {};
@@ -102,7 +102,7 @@ function hoursOf(report) {
 }
 
 export function perfReportValues(kind, report) {
-  if (kind === 'workload' || kind === 'export') return workloadValues(report);
+  if (kind === 'workload' || kind === 'export' || kind === 'interactivity') return workloadValues(report);
   // Renderer reports carry samples; ledger/desktop/mobile reports share the
   // summary {first,last,min,max,median,drift} shape.
   return kind === 'renderer' ? rendererValues(report) : ledgerValues(report);
@@ -213,6 +213,59 @@ export function validateWorkloadProvenance(report, budgets, options = {}) {
   return { pass: failures.length === 0, failures };
 }
 
+/**
+ * Interactivity runs must come from a clean committed checkout, use the frozen
+ * scenario (800 sessions / 40 projects, stale-parser boot, 100ms probes, 5s
+ * steady state) and the same Node/platform as the frozen budgets. Anything
+ * smaller is rejected so `--check` cannot pass by shrinking the workload.
+ */
+export function validateInteractivityReport(report, budgets, options = {}) {
+  const failures = [];
+  if (report?.kind !== 'interactivity') failures.push('report.kind must be interactivity');
+  if (report?.ok !== true) failures.push('report.ok must be true');
+  const reportProvenance = report?.provenance ?? report?.git;
+  failures.push(...provenance(reportProvenance, 'report provenance', { allowDirty: Boolean(options.allowDirty) }));
+  if (reportProvenance?.dirty !== false && !options.allowDirty) {
+    failures.push('report provenance is dirty (dirty candidate tree cannot be gated)');
+  }
+  if (report?.server?.commit !== reportProvenance?.commit) {
+    failures.push('report server.commit must match provenance.commit');
+  }
+  if (report?.server?.dirty !== false && !options.allowDirty) failures.push('report server.dirty must be false');
+  if (report?.protocol?.trials !== INTERACTIVITY_TRIALS) {
+    failures.push(`report protocol.trials must be ${INTERACTIVITY_TRIALS}`);
+  }
+  const corpus = report?.protocol?.corpus ?? {};
+  const expected = {
+    sessions: INTERACTIVITY_SCENARIO.sessions,
+    projects: INTERACTIVITY_SCENARIO.projects,
+    minMiB: INTERACTIVITY_SCENARIO.minMiB,
+    maxMiB: INTERACTIVITY_SCENARIO.maxMiB,
+    oversizedMiB: INTERACTIVITY_SCENARIO.oversizedMiB,
+  };
+  for (const [key, value] of Object.entries(expected)) {
+    if (corpus[key] !== value) failures.push(`report protocol.corpus.${key} must be ${value}`);
+  }
+  for (const key of ['probeIntervalMs', 'steadyMs', 'diagIntervalMs']) {
+    if (report?.protocol?.[key] !== INTERACTIVITY_SCENARIO[key]) {
+      failures.push(`report protocol.${key} must be ${INTERACTIVITY_SCENARIO[key]}`);
+    }
+  }
+  if (report?.protocol?.backfill?.staleParserVersion !== 0) {
+    failures.push('report protocol.backfill.staleParserVersion must be 0');
+  }
+  if (report?.protocol?.backfill?.clearedTailTables !== true) {
+    failures.push('report protocol.backfill.clearedTailTables must be true');
+  }
+  if (budgets?.environment?.node && report?.environment?.node !== budgets.environment.node) {
+    failures.push(`candidate node ${report?.environment?.node} != frozen ${budgets.environment.node}`);
+  }
+  if (budgets?.environment?.platform && report?.environment?.platform !== budgets.environment.platform) {
+    failures.push(`candidate platform ${report?.environment?.platform} != frozen ${budgets.environment.platform}`);
+  }
+  return { pass: failures.length === 0, failures };
+}
+
 export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
   const values = perfReportValues(kind, report);
   const hours = hoursOf(report);
@@ -221,7 +274,7 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
   const missing = [];
   const sections = mode === 'all' ? ['ci', 'nightly', 'soak'] : [mode];
   const baseline = budgets.baseline?.[kind] ?? {};
-  const strict = kind === 'workload' || kind === 'export' || kind === 'mobile';
+  const strict = kind === 'workload' || kind === 'export' || kind === 'mobile' || kind === 'interactivity';
   const soakLedger = kind === 'ledger' && mode === 'soak';
   const sustainedWindowSamples =
     Number.isInteger(budgets?.protocol?.earlyStop?.ledger?.absoluteConsecutiveSamples) &&
@@ -257,7 +310,7 @@ export function checkPerfBudgets(kind, report, budgets, mode = 'ci') {
       }
     }
   }
-  if ((kind === 'workload' || kind === 'export') && report?.ok !== true) {
+  if ((kind === 'workload' || kind === 'export' || kind === 'interactivity') && report?.ok !== true) {
     failures.push({ tier: mode, metric: 'report.ok', actual: report?.ok, allowed: true, kind: 'report' });
   }
 

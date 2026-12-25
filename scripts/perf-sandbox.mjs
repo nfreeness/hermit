@@ -82,16 +82,26 @@ export async function startPerfSandbox(name, options = {}) {
 
     const paths = projectPaths(repoRoot);
     const addedAt = '2026-10-01T00:00:00.000Z';
+    const projects = [
+      { path: paths.hermit, name: PROJECT_NAMES.hermit, addedAt },
+      { path: paths.packages, name: PROJECT_NAMES.packages, addedAt },
+      { path: paths.server, name: PROJECT_NAMES.server, addedAt },
+    ];
+    for (const project of options.extraProjects ?? []) {
+      if (!project || typeof project.path !== 'string' || !project.path) continue;
+      if (projects.some((item) => item.path === project.path)) continue;
+      projects.push({
+        path: project.path,
+        name: typeof project.name === 'string' && project.name ? project.name : path.basename(project.path),
+        addedAt: typeof project.addedAt === 'string' && project.addedAt ? project.addedAt : addedAt,
+      });
+    }
     writeFileSync(
       path.join(sandbox, 'config.json'),
       `${JSON.stringify(
         {
-          projects: [
-            { path: paths.hermit, name: PROJECT_NAMES.hermit, addedAt },
-            { path: paths.packages, name: PROJECT_NAMES.packages, addedAt },
-            { path: paths.server, name: PROJECT_NAMES.server, addedAt },
-          ],
-          projectOrder: [paths.hermit, paths.packages, paths.server],
+          projects,
+          projectOrder: projects.map((project) => project.path),
         },
         null,
         2,
