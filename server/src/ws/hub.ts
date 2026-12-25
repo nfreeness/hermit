@@ -15,7 +15,7 @@ import type {
   SessionTailAckEntry,
   StateOrder,
 } from '@hermit/protocol';
-import { compareOrder, isEffortLevel, orderAfter } from '@hermit/protocol';
+import { compareOrder, isEffortLevel, orderAfter, orderEquals } from '@hermit/protocol';
 import {
   CLIENT_CAPABILITIES,
   CLOSE_OUTBOUND_OVERFLOW,
@@ -54,23 +54,26 @@ import {
   TAIL_PENDING_MAX,
   TAIL_PENDING_MAX_BYTES,
 } from '../transcript/tail-projection.js';
+import { normalizeTailWindowRequest, type TailWindowRequest } from '../transcript/tail-window.js';
 import {
   captureSessionContentOrder,
   isTailListable,
   loadModelTail,
   modelTailVersion,
+  promoteModelTail,
   readModelTail,
   readModelTailMeta,
   resolveFullTailMeta,
   type ReadModelTailView,
 } from '../read-model/index.js';
+import { cancelTailSession } from '../costs/worker-pool.js';
 import type { TailMetaData } from '../read-model/store.js';
 import { getDetailVersions } from '../transcript/detail-version.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { getPreferences } from '../config.js';
 import { SERVER_TIME_ZONE, serverNow } from '../time.js';
 import { getSessionState, setSessionModel } from '../state/app-state.js';
-import { noteSessionViewed } from '../state/unread-tail.js';
+import { noteSessionTailDelivered } from '../state/unread-tail.js';
 import { attachmentById } from '../state/attachments.js';
 import { getTelemetry } from '../state/telemetry.js';
 import { clientAddress, identityOf, isLocalRequest } from '../http/auth.js';
@@ -159,6 +162,8 @@ interface ClientState {
   watch?: WatchState;
   /** Per-connection bounded control queue for tail acks/skips. */
   tailControl?: TailControlQueue;
+  /** Highest version actually delivered to this visible viewer while it was viewing. */
+  viewedCoverage?: { sessionId: string; order: Order };
 }
 
 interface TailControlAckItem {
@@ -193,16 +198,39 @@ interface PendingTailRef {
   bytes: number;
 }
 
-/** Fallback skip while the tail lane is saturated (retry scheduling lands with the watch queue). */
+/** Bounded tail-lane saturation skip (budget, no content parse on the caller). */
 function busyTailSkip(): Extract<TailFetchResult, { kind: 'skip' }> {
   const order = getDetailVersions().nextStateOrder();
   return { kind: 'skip', reason: 'budget', detail: 'tail-lane-busy', stateOrder: order, releaseOrder: order };
 }
 
+type WatchFetchReason = 'watch' | 'active' | 'push' | 'visible' | 'retry';
+
+interface WatchKnownEntry {
+  metaVersion?: string;
+  contentOrder?: ContentOrder;
+}
+
+interface WatchInflight {
+  token: number;
+  priority: boolean;
+  dirty: boolean;
+  dirtyPriority: boolean;
+  dirtyReason: WatchFetchReason | null;
+  retries: number;
+  timer: NodeJS.Timeout | null;
+}
+
 interface WatchState {
   ids: string[];
   acceptMetadataPartial: boolean;
+  /** Normalised soft window for this watch; default 80 rows / 128 KiB. */
+  window: TailWindowRequest;
+  /** Versions the client reported with `session_watch`, for current checks. */
+  known: Map<string, WatchKnownEntry>;
   generation: number;
+  /** Last viewing session observed by this watch (drives active priority). */
+  lastViewingId: string | null;
   /** Last version delivered per session so unchanged updates are not resent. */
   sent: Map<string, string>;
   /** Session references waiting for the connection's data byte budget. */
@@ -214,10 +242,29 @@ interface WatchState {
   sentStates: Map<string, SentStateRef>;
   /** Dynamic state references waiting for the connection's data byte budget. */
   pendingStates: Map<string, PendingStateRef>;
+  /** Per-id single-flight watch reads; at most one active slot and two bg slots. */
+  inflight: Map<string, WatchInflight>;
+  nextToken: number;
+  activeSlot: { id: string; token: number } | null;
+  bgSlots: Set<number>;
+  bgQueue: Array<{ id: string; reason: WatchFetchReason }>;
 }
 
 const TAIL_PENDING_MAX_AGE_MS = 5_000;
 const STATE_PUSH_DEBOUNCE_MS = 100;
+/** Busy retries: initial attempt plus at most three retries before a budget skip. */
+const WATCH_BUSY_RETRY_MS = 150;
+const WATCH_BUSY_MAX_RETRIES = 3;
+const WATCH_ACTIVE_SLOTS = 1;
+const WATCH_BG_SLOTS = 2;
+
+function sameWatchKnown(a: WatchKnownEntry | undefined, b: WatchKnownEntry | undefined): boolean {
+  if ((a?.metaVersion ?? '') !== (b?.metaVersion ?? '')) return false;
+  const ao = a?.contentOrder;
+  const bo = b?.contentOrder;
+  if (!ao || !bo) return !ao && !bo;
+  return orderEquals(ao, bo);
+}
 
 interface SentStateRef {
   fingerprint: string;
@@ -313,6 +360,8 @@ export class Hub {
     statePendingSkipped: 0,
     statePendingExpired: 0,
     statePendingDropped: 0,
+    watchActivePriority: 0,
+    watchBusyRetries: 0,
   };
   private activityTimers = new Map<string, NodeJS.Timeout>();
   private activityPending = new Map<string, SessionActivity | null>();
@@ -825,6 +874,8 @@ export class Hub {
     statePendingSkipped: number;
     statePendingExpired: number;
     statePendingDropped: number;
+    watchActivePriority: number;
+    watchBusyRetries: number;
   } {
     let controlPendingBytes = 0;
     let controlOutstandingBytes = 0;
@@ -870,6 +921,8 @@ export class Hub {
       statePendingSkipped: this.tailStats_.statePendingSkipped,
       statePendingExpired: this.tailStats_.statePendingExpired,
       statePendingDropped: this.tailStats_.statePendingDropped,
+      watchActivePriority: this.tailStats_.watchActivePriority,
+      watchBusyRetries: this.tailStats_.watchBusyRetries,
     };
   }
 
@@ -903,6 +956,46 @@ export class Hub {
   }
 
   /**
+   * Whether a visible connection viewing this session already received a
+   * tail frame, current ack or skip covering the target content order.
+   */
+  hasCoveredViewer(sessionId: string, targetOrder: ContentOrder): boolean {
+    const now = Date.now();
+    for (const state of this.clients.values()) {
+      const record = state.record;
+      if (!record.visible || record.viewingSessionId !== sessionId) continue;
+      if (now - record.lastSeen > CONNECTION_TIMEOUT_MS) continue;
+      const coverage = state.viewedCoverage;
+      if (!coverage || coverage.sessionId !== sessionId) continue;
+      const cmp = compareOrder(coverage.order, targetOrder);
+      if (cmp !== null && cmp >= 0) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Record that a session frame/ack/skip actually entered this connection's
+   * outbound path while it is visibly viewing the session, then let the
+   * unread gate cancel a covered pending mark.
+   */
+  private recordTailCoverage(ws: WebSocket, state: ClientState, sessionId: string, order: Order): void {
+    if (this.clients.get(ws) !== state) return;
+    if (!state.record.visible || state.record.viewingSessionId !== sessionId) return;
+    const epoch = currentDetailEpoch();
+    if (epoch && order.epoch !== epoch) return;
+    const previous = state.viewedCoverage;
+    if (previous && previous.sessionId === sessionId) {
+      const cmp = compareOrder(previous.order, order);
+      if (cmp === null || cmp < 0) state.viewedCoverage = { sessionId, order };
+    } else {
+      state.viewedCoverage = { sessionId, order };
+    }
+    void noteSessionTailDelivered(sessionId).catch((error: unknown) => {
+      console.warn('[unread] 取消已覆盖待暴露未读失败', error);
+    });
+  }
+
+  /**
    * Deliver the current tail (or a skip with the given release order) to every
    * watcher before an unread exposure writes the list mark. Callers use this
    * to preserve tail-before-list ordering on each connection.
@@ -920,10 +1013,12 @@ export class Hub {
     }
     if (targets.length === 0) return;
     for (const { ws, state, watch } of targets) {
-      const raw = await fetchSessionTail(sessionId, this.tailOptionsFor(sessionId, watch));
-      const result = raw.kind === 'busy' ? busyTailSkip() : raw;
-      if (this.clients.get(ws) !== state || state.watch !== watch || ws.readyState !== WebSocket.OPEN) continue;
-      if (!state.record.visible) continue;
+      const result = await this.fetchExposureTail(ws, state, watch, sessionId);
+      if (!result) {
+        if (this.clients.get(ws) !== state || ws.readyState !== WebSocket.OPEN) continue;
+        if (!state.record.visible) continue;
+        continue;
+      }
       if (!options.forceSkip && result.kind === 'tail') {
         const message = tailFrameMessage(sessionId, result.frame);
         const bytes = Buffer.byteLength(JSON.stringify(message));
@@ -933,6 +1028,7 @@ export class Hub {
           watch.sent.set(sessionId, this.tailKey(message));
           this.tailStats_.framesSent += 1;
           this.tailStats_.frameBytes += bytes;
+          this.recordTailCoverage(ws, state, sessionId, result.frame.contentOrder);
           continue;
         }
         // Exposure requires tail-before-list on this connection. When data
@@ -967,6 +1063,36 @@ export class Hub {
       // Control skip frames are tiny; enqueue directly so list updates queued
       // after this call cannot overtake them on the same connection.
       this.enqueueTailControl(state, ws, message);
+    }
+  }
+
+  /** Exposure fetch with bounded 150ms busy retries; null if the target went away. */
+  private async fetchExposureTail(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    sessionId: string,
+  ): Promise<TailFetchResult | null> {
+    const generation = watch.generation;
+    const valid = (): boolean =>
+      this.clients.get(ws) === state &&
+      state.watch === watch &&
+      watch.generation === generation &&
+      ws.readyState === WebSocket.OPEN &&
+      state.record.visible;
+    let retries = 0;
+    for (;;) {
+      if (!valid()) return null;
+      const result = await fetchSessionTail(sessionId, {
+        ...this.tailOptionsFor(sessionId, watch),
+        priority: true,
+      });
+      if (!valid()) return null;
+      if (result.kind !== 'busy') return result;
+      if (retries >= WATCH_BUSY_MAX_RETRIES) return busyTailSkip();
+      retries += 1;
+      this.tailStats_.watchBusyRetries += 1;
+      await new Promise((resolve) => setTimeout(resolve, WATCH_BUSY_RETRY_MS));
     }
   }
 
@@ -1273,7 +1399,14 @@ export class Hub {
     const state = this.clients.get(ws);
     if (!state) return;
     const viewingSessionId = state.record.viewingSessionId;
-    if (state.watch?.flushTimer) clearTimeout(state.watch.flushTimer);
+    state.viewedCoverage = undefined;
+    if (state.watch) {
+      this.ensureWatchState(state.watch);
+      if (state.watch.flushTimer) clearTimeout(state.watch.flushTimer);
+      state.watch.flushTimer = null;
+      state.watch.generation += 1;
+      this.invalidateAllWatchInflight(state.watch);
+    }
     const watchedIds = state.watch?.ids ?? [];
     if (state.watch) {
       state.watch.pending.clear();
@@ -1302,125 +1435,456 @@ export class Hub {
     if (!this.negotiatesTail(state)) return;
     if (!currentDetailEpoch()) return;
     const previous = state.watch;
-    if (previous?.flushTimer) clearTimeout(previous.flushTimer);
     // Only listable projection ids enter the watch set; invalid/hidden ids are
     // ignored without revealing whether a file exists.
     const ids = [...new Set(message.ids)].filter((id) => isTailListable(id)).slice(0, 60);
     const idSet = new Set(ids);
-    const previousIds = previous?.ids ?? [];
-    const known = new Map(
-      (message.known ?? []).filter((entry) => typeof entry.id === 'string').map((entry) => [entry.id, entry] as const),
-    );
-    const sent = new Map<string, string>();
-    for (const [id, key] of previous?.sent ?? []) {
-      if (idSet.has(id)) sent.set(id, key);
+    const known = new Map<string, WatchKnownEntry>();
+    for (const entry of message.known ?? []) {
+      if (typeof entry.id !== 'string' || !idSet.has(entry.id)) continue;
+      known.set(entry.id, {
+        ...(entry.metaVersion ? { metaVersion: entry.metaVersion } : {}),
+        ...(entry.contentOrder ? { contentOrder: entry.contentOrder } : {}),
+      });
     }
-    const watch: WatchState = {
-      ids,
-      acceptMetadataPartial: message.acceptMetadataPartial === true,
-      generation: (previous?.generation ?? 0) + 1,
-      sent,
-      pending: new Map(),
-      pendingBytes: 0,
-      flushTimer: null,
-      sentStates: new Map(),
-      pendingStates: new Map(),
-    };
-    state.watch = watch;
-    this.reportIdleWatchers(previousIds.filter((id) => !ids.includes(id)));
-    this.startWatchFetch(ws, state, watch, known);
+    const window = normalizeTailWindowRequest({ limit: message.limit, maxBytes: message.maxBytes });
+    const previousIds = previous?.ids ?? [];
+    const previousIdSet = new Set(previousIds);
+    let watch: WatchState;
+    if (previous) {
+      watch = previous;
+      this.ensureWatchState(watch);
+    } else {
+      watch = {
+        ids,
+        acceptMetadataPartial: false,
+        window,
+        known: new Map(),
+        generation: 0,
+        lastViewingId: state.record.viewingSessionId,
+        sent: new Map(),
+        pending: new Map(),
+        pendingBytes: 0,
+        flushTimer: null,
+        sentStates: new Map(),
+        pendingStates: new Map(),
+        inflight: new Map(),
+        nextToken: 1,
+        activeSlot: null,
+        bgSlots: new Set(),
+        bgQueue: [],
+      };
+      state.watch = watch;
+    }
+    const previousKnown = new Map(watch.known);
+    const windowChanged = watch.window.limit !== window.limit || watch.window.maxBytes !== window.maxBytes;
+    for (const id of previousIds) {
+      if (idSet.has(id)) continue;
+      this.invalidateWatchInflight(watch, id);
+      this.removeQueuedWatch(watch, id);
+      this.removePendingTail(watch, id);
+      watch.pendingStates.delete(id);
+      watch.sentStates.delete(id);
+      watch.sent.delete(id);
+    }
+    watch.ids = ids;
+    watch.acceptMetadataPartial = message.acceptMetadataPartial === true;
+    watch.window = window;
+    watch.known = known;
+    watch.lastViewingId = state.record.viewingSessionId;
+    watch.pendingStates.clear();
+    watch.sentStates.clear();
+    const changed: string[] = [];
+    if (windowChanged) {
+      for (const id of ids) {
+        watch.sent.delete(id);
+        changed.push(id);
+      }
+    } else {
+      for (const id of ids) {
+        if (!previousIdSet.has(id) || !sameWatchKnown(previousKnown.get(id), known.get(id))) {
+          watch.sent.delete(id);
+          changed.push(id);
+        }
+      }
+    }
+    this.reportIdleWatchers(previousIds.filter((id) => !idSet.has(id)));
+    const viewing = state.record.viewingSessionId;
+    const ordered =
+      viewing && changed.includes(viewing) ? [viewing, ...changed.filter((id) => id !== viewing)] : changed;
+    for (const id of ordered) {
+      this.scheduleWatchFetch(ws, state, watch, id, 'watch', id === viewing);
+    }
+    this.drainWatchQueue(ws, state, watch);
+    if (ids.length > 0) this.notifySessionStateChanged(ids);
+  }
+
+  private ensureWatchState(watch: WatchState): void {
+    const raw = watch as Partial<WatchState>;
+    if (!raw.window) watch.window = normalizeTailWindowRequest();
+    if (!raw.known) watch.known = new Map();
+    if (!raw.inflight) watch.inflight = new Map();
+    if (raw.nextToken === undefined) watch.nextToken = 1;
+    if (raw.activeSlot === undefined) watch.activeSlot = null;
+    if (!raw.bgSlots) watch.bgSlots = new Set();
+    if (!raw.bgQueue) watch.bgQueue = [];
+    if (raw.lastViewingId === undefined) watch.lastViewingId = null;
+  }
+
+  private clearInflightTimer(entry: WatchInflight): void {
+    if (!entry.timer) return;
+    clearTimeout(entry.timer);
+    entry.timer = null;
+  }
+
+  private invalidateWatchInflight(watch: WatchState, id: string): WatchInflight | null {
+    const entry = watch.inflight.get(id);
+    if (!entry) return null;
+    watch.inflight.delete(id);
+    this.clearInflightTimer(entry);
+    if (watch.activeSlot?.id === id && watch.activeSlot.token === entry.token) watch.activeSlot = null;
+    watch.bgSlots.delete(entry.token);
+    return entry;
+  }
+
+  private invalidateAllWatchInflight(watch: WatchState): void {
+    for (const id of [...watch.inflight.keys()]) this.invalidateWatchInflight(watch, id);
+    watch.bgQueue.length = 0;
+  }
+
+  private removeQueuedWatch(watch: WatchState, id: string): void {
+    if (watch.bgQueue.length === 0) return;
+    watch.bgQueue = watch.bgQueue.filter((entry) => entry.id !== id);
+  }
+
+  private hasOtherTailSubscriber(ws: WebSocket, sessionId: string): boolean {
+    for (const [otherWs, other] of this.clients) {
+      if (otherWs === ws) continue;
+      if (!other.record.visible || !this.negotiatesTail(other)) continue;
+      if (other.watch?.ids.includes(sessionId)) return true;
+    }
+    return false;
   }
 
   /**
-   * Fetch every watched session's current tail, then send one ack plus the
-   * tail/skip frames. A hidden connection gets no frames: the fetch is dropped
-   * and the resume path starts a fresh confirmation when visibility returns.
+   * Schedule one watched session's bounded fetch. Same-id requests coalesce
+   * into one dirty rerun; a priority request replaces a background run and
+   * promotes the read model synchronously onto the active slot.
    */
-  private startWatchFetch(
+  private scheduleWatchFetch(
     ws: WebSocket,
     state: ClientState,
     watch: WatchState,
-    known: Map<string, { metaVersion?: string; contentOrder?: Order }>,
+    id: string,
+    reason: WatchFetchReason,
+    priority: boolean,
+  ): void {
+    if (this.clients.get(ws) !== state || state.watch !== watch) return;
+    if (ws.readyState !== WebSocket.OPEN || !state.record.visible || !this.negotiatesTail(state)) return;
+    if (!watch.ids.includes(id) || !isTailListable(id)) return;
+    this.ensureWatchState(watch);
+    const existing = watch.inflight.get(id);
+    if (existing) {
+      if (priority && !existing.priority) {
+        this.invalidateWatchInflight(watch, id);
+        promoteModelTail(id);
+        this.removeQueuedWatch(watch, id);
+        this.startWatchAttempt(ws, state, watch, id, reason, true);
+        this.drainWatchQueue(ws, state, watch);
+        return;
+      }
+      if (!existing.dirty) {
+        existing.dirty = true;
+        existing.dirtyPriority = existing.priority || priority;
+        existing.dirtyReason = priority ? reason : (existing.dirtyReason ?? reason);
+      } else if (priority) {
+        existing.dirtyPriority = true;
+        existing.dirtyReason = reason;
+      }
+      return;
+    }
+    const queuedIndex = watch.bgQueue.findIndex((entry) => entry.id === id);
+    if (priority) {
+      if (queuedIndex >= 0) watch.bgQueue.splice(queuedIndex, 1);
+      this.startWatchAttempt(ws, state, watch, id, reason, true);
+      return;
+    }
+    if (queuedIndex >= 0) return;
+    if (watch.bgSlots.size < WATCH_BG_SLOTS) {
+      this.startWatchAttempt(ws, state, watch, id, reason, false);
+    } else {
+      watch.bgQueue.push({ id, reason });
+    }
+  }
+
+  private startWatchAttempt(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    id: string,
+    reason: WatchFetchReason,
+    priority: boolean,
+  ): void {
+    const existing = watch.inflight.get(id);
+    if (existing) this.invalidateWatchInflight(watch, id);
+    if (priority && WATCH_ACTIVE_SLOTS > 0) {
+      const active = watch.activeSlot;
+      if (active) {
+        const activeEntry = watch.inflight.get(active.id);
+        if (activeEntry && activeEntry.token === active.token) {
+          this.invalidateWatchInflight(watch, active.id);
+          this.removeQueuedWatch(watch, active.id);
+          if (active.id !== id && !this.hasOtherTailSubscriber(ws, active.id)) cancelTailSession(active.id);
+        } else {
+          watch.activeSlot = null;
+        }
+      }
+    }
+    const token = watch.nextToken;
+    watch.nextToken += 1;
+    const entry: WatchInflight = {
+      token,
+      priority,
+      dirty: false,
+      dirtyPriority: priority,
+      dirtyReason: null,
+      retries: 0,
+      timer: null,
+    };
+    if (priority) {
+      watch.activeSlot = { id, token };
+      this.tailStats_.watchActivePriority += 1;
+    } else {
+      watch.bgSlots.add(token);
+    }
+    watch.inflight.set(id, entry);
+    void this.runWatchFetch(ws, state, watch, id, entry, reason);
+  }
+
+  private drainWatchQueue(ws: WebSocket, state: ClientState, watch: WatchState): void {
+    while (watch.bgSlots.size < WATCH_BG_SLOTS && watch.bgQueue.length > 0) {
+      if (this.clients.get(ws) !== state || state.watch !== watch) return;
+      if (ws.readyState !== WebSocket.OPEN || !state.record.visible || !this.negotiatesTail(state)) return;
+      const next = watch.bgQueue.shift()!;
+      if (!watch.ids.includes(next.id) || watch.inflight.has(next.id)) continue;
+      this.startWatchAttempt(ws, state, watch, next.id, next.reason, false);
+    }
+  }
+
+  private async runWatchFetch(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    id: string,
+    entry: WatchInflight,
+    reason: WatchFetchReason,
+  ): Promise<void> {
+    const generation = watch.generation;
+    const knownEntry = reason === 'visible' ? undefined : watch.known.get(id);
+    const known =
+      knownEntry && (knownEntry.metaVersion || knownEntry.contentOrder)
+        ? {
+            known: {
+              ...(knownEntry.metaVersion ? { metaVersion: knownEntry.metaVersion } : {}),
+              ...(knownEntry.contentOrder ? { contentOrder: knownEntry.contentOrder } : {}),
+            },
+          }
+        : {};
+    let result: TailFetchResult;
+    try {
+      result = await fetchSessionTail(id, {
+        ...this.tailOptionsFor(id, watch),
+        priority: entry.priority,
+        stale: () => watch.inflight.get(id) !== entry || watch.generation !== generation,
+        ...known,
+      });
+    } catch {
+      const order = getDetailVersions().nextStateOrder();
+      result = {
+        kind: 'skip',
+        reason: 'parse-failed',
+        detail: 'watch-fetch-failed',
+        stateOrder: order,
+        releaseOrder: order,
+      };
+    }
+    this.handleWatchFetchResult(ws, state, watch, id, entry, reason, generation, result);
+  }
+
+  private handleWatchFetchResult(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    id: string,
+    entry: WatchInflight,
+    reason: WatchFetchReason,
+    generation: number,
+    result: TailFetchResult,
+  ): void {
+    if (watch.inflight.get(id) !== entry || watch.generation !== generation) return;
+    const deliverable =
+      this.clients.get(ws) === state &&
+      state.watch === watch &&
+      ws.readyState === WebSocket.OPEN &&
+      state.record.visible &&
+      this.negotiatesTail(state);
+    if (!deliverable) {
+      this.finishWatchInflight(ws, state, watch, id, entry, false);
+      return;
+    }
+    if (result.kind === 'busy') {
+      this.logWatchFetch(ws, id, reason, 'busy', entry, { retries: entry.retries });
+      if (entry.retries < WATCH_BUSY_MAX_RETRIES) {
+        entry.retries += 1;
+        this.tailStats_.watchBusyRetries += 1;
+        entry.timer = setTimeout(() => {
+          entry.timer = null;
+          if (watch.inflight.get(id) !== entry || watch.generation !== generation) return;
+          if (
+            this.clients.get(ws) !== state ||
+            state.watch !== watch ||
+            ws.readyState !== WebSocket.OPEN ||
+            !state.record.visible
+          ) {
+            this.finishWatchInflight(ws, state, watch, id, entry, false);
+            return;
+          }
+          void this.runWatchFetch(ws, state, watch, id, entry, 'retry');
+        }, WATCH_BUSY_RETRY_MS);
+        entry.timer.unref?.();
+        return;
+      }
+      const order = getDetailVersions().nextStateOrder();
+      const finalSkip: Extract<TailFetchResult, { kind: 'skip' }> = {
+        kind: 'skip',
+        reason: 'budget',
+        detail: 'tail-lane-busy',
+        stateOrder: order,
+        releaseOrder: order,
+      };
+      this.deliverWatchFetchResult(ws, state, watch, id, entry, reason, finalSkip);
+      this.finishWatchInflight(ws, state, watch, id, entry, true);
+      return;
+    }
+    this.deliverWatchFetchResult(ws, state, watch, id, entry, reason, result);
+    this.finishWatchInflight(ws, state, watch, id, entry, true);
+  }
+
+  private deliverWatchFetchResult(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    id: string,
+    entry: WatchInflight,
+    reason: WatchFetchReason,
+    result: TailFetchResult,
   ): void {
     const epoch = currentDetailEpoch();
-    if (!epoch) return;
-    if (!state.record.visible) return;
-    const generation = watch.generation;
-    void (async () => {
-      const results = await Promise.all(
-        watch.ids.map(async (id) => {
-          const knownEntry = known.get(id);
-          const raw = await fetchSessionTail(id, {
-            ...this.tailOptionsFor(id, watch),
-            ...(knownEntry
-              ? {
-                  known: {
-                    ...(knownEntry.metaVersion ? { metaVersion: knownEntry.metaVersion } : {}),
-                    ...(knownEntry.contentOrder ? { contentOrder: knownEntry.contentOrder } : {}),
-                  },
-                }
-              : {}),
-          });
-          return { id, result: raw.kind === 'busy' ? busyTailSkip() : raw };
-        }),
+    if (epoch) this.enqueueTailAck(ws, state, epoch, [this.ackEntryFor(id, result)]);
+    if (result.kind === 'tail') {
+      const message = tailFrameMessage(id, result.frame);
+      const key = this.tailKey(message);
+      if (this.deliverTailFrame(ws, state, message) && key) watch.sent.set(id, key);
+      this.logWatchFetch(ws, id, reason, 'frame', entry, {
+        ...(entry.retries > 0 ? { retries: entry.retries } : {}),
+      });
+      return;
+    }
+    if (result.kind === 'skip') {
+      const message = tailSkipMessage(id, result);
+      const key = this.tailKey(message);
+      if (this.deliverTailFrame(ws, state, message) && key) watch.sent.set(id, key);
+      this.logWatchFetch(ws, id, reason, 'skip', entry, {
+        skipReason: result.reason,
+        ...(entry.retries > 0 ? { retries: entry.retries } : {}),
+      });
+      return;
+    }
+    if (result.kind === 'current') {
+      watch.sent.set(
+        id,
+        `${result.metaVersion}:${result.contentOrder.epoch}:${result.contentOrder.ms}:${result.contentOrder.seq}`,
       );
-      if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) return;
-      if (ws.readyState !== WebSocket.OPEN) return;
-      if (!state.record.visible) return;
-      const entries: SessionTailAckEntry[] = [];
-      const frames: Array<{ id: string; frame: ServerMsg; key: string }> = [];
-      for (const { id, result } of results) {
-        entries.push(this.ackEntryFor(id, result));
-        let frame: ServerMsg | null = null;
-        let key = '';
-        if (result.kind === 'tail') {
-          frame = tailFrameMessage(id, result.frame);
-          key = `${result.frame.metaVersion}:${result.frame.contentOrder.epoch}:${result.frame.contentOrder.ms}:${result.frame.contentOrder.seq}`;
-        } else if (result.kind === 'skip') {
-          frame = tailSkipMessage(id, result);
-          key = `skip:${result.reason}:${result.stateOrder.epoch}:${result.stateOrder.ms}:${result.stateOrder.seq}`;
-        } else {
-          key = `${result.metaVersion}:${result.contentOrder.epoch}:${result.contentOrder.ms}:${result.contentOrder.seq}`;
-        }
-        if (frame && ws.readyState === WebSocket.OPEN) frames.push({ id, frame, key });
-        else if (key) watch.sent.set(id, key);
-      }
-      this.enqueueTailAck(ws, state, epoch, entries);
-      for (const { id, frame, key } of frames) {
-        if (ws.readyState !== WebSocket.OPEN) break;
-        if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) return;
-        if (!state.record.visible) return;
-        if (this.deliverTailFrame(ws, state, frame) && key) watch.sent.set(id, key);
-      }
-      if (
-        this.clients.get(ws) === state &&
-        state.watch === watch &&
-        watch.generation === generation &&
-        ws.readyState === WebSocket.OPEN &&
-        state.record.visible
-      ) {
-        void Promise.all(watch.ids.map((id) => this.pushSessionState(ws, state, watch, id, generation)));
-      }
-    })();
+      this.logWatchFetch(ws, id, reason, 'ack', entry, {
+        ...(entry.retries > 0 ? { retries: entry.retries } : {}),
+      });
+    }
+  }
+
+  private logWatchFetch(
+    ws: WebSocket,
+    sessionId: string,
+    reason: WatchFetchReason,
+    result: 'ack' | 'frame' | 'skip' | 'busy',
+    entry: WatchInflight,
+    extra: { skipReason?: string; retries?: number } = {},
+  ): void {
+    try {
+      this.wsLog(ws, { sessionId }).debug('watch_fetch', {
+        reason,
+        result,
+        ...(extra.skipReason ? { skipReason: extra.skipReason } : {}),
+        priority: entry.priority,
+        ...(extra.retries !== undefined ? { retries: extra.retries } : {}),
+      });
+    } catch {
+      /* diagnostics only */
+    }
+  }
+
+  private finishWatchInflight(
+    ws: WebSocket,
+    state: ClientState,
+    watch: WatchState,
+    id: string,
+    entry: WatchInflight,
+    allowDirty: boolean,
+  ): void {
+    if (watch.inflight.get(id) !== entry) return;
+    this.clearInflightTimer(entry);
+    watch.inflight.delete(id);
+    if (watch.activeSlot?.id === id && watch.activeSlot.token === entry.token) watch.activeSlot = null;
+    watch.bgSlots.delete(entry.token);
+    const canRerun =
+      allowDirty &&
+      entry.dirty &&
+      this.clients.get(ws) === state &&
+      state.watch === watch &&
+      ws.readyState === WebSocket.OPEN &&
+      state.record.visible &&
+      this.negotiatesTail(state) &&
+      watch.ids.includes(id);
+    if (canRerun) {
+      this.scheduleWatchFetch(ws, state, watch, id, entry.dirtyReason ?? 'push', entry.dirtyPriority);
+    }
+    this.drainWatchQueue(ws, state, watch);
   }
 
   /**
    * Visibility returned to a watched connection: drop pending references and
-   * re-confirm the current version with a fresh ack plus tail/skip frames.
+   * re-confirm every watched id per-id with a fresh ack plus tail/skip frames,
+   * active first.
    */
   private confirmVisibleWatch(ws: WebSocket, state: ClientState, watch: WatchState): void {
     if (!state.record.visible || !this.negotiatesTail(state)) return;
-    // Invalidate any fetch started while hidden or in flight before the resume.
+    this.ensureWatchState(watch);
     watch.generation += 1;
     if (watch.flushTimer) {
       clearTimeout(watch.flushTimer);
       watch.flushTimer = null;
     }
+    this.invalidateAllWatchInflight(watch);
     watch.pending.clear();
     watch.pendingBytes = 0;
     watch.pendingStates.clear();
     watch.sentStates.clear();
-    this.startWatchFetch(ws, state, watch, new Map());
+    const viewing = state.record.viewingSessionId;
+    const ids = [...watch.ids];
+    const ordered = viewing && ids.includes(viewing) ? [viewing, ...ids.filter((id) => id !== viewing)] : ids;
+    for (const id of ordered) {
+      this.scheduleWatchFetch(ws, state, watch, id, 'visible', id === viewing);
+    }
+    if (ids.length > 0) this.notifySessionStateChanged(ids);
   }
 
   private ackEntryFor(id: string, result: TailFetchResult): SessionTailAckEntry {
@@ -1477,8 +1941,10 @@ export class Hub {
   }
 
   private tailOptionsFor(id: string, watch: WatchState): TailFrameOptions {
+    this.ensureWatchState(watch);
     return {
       acceptMetadataPartial: watch.acceptMetadataPartial,
+      window: watch.window,
       capture: () => {
         const captured = captureDynamicSnapshotWithOrder(
           id,
@@ -1645,6 +2111,7 @@ export class Hub {
         if (!this.trySendTailControl(ws, state, item.message, item.bytes)) continue;
         q.pending.delete(key);
         q.pendingBytes = Math.max(0, q.pendingBytes - item.bytes);
+        this.recordTailCoverage(ws, state, item.message.sessionId, item.message.releaseOrder);
       }
       const acksByEpoch = new Map<string, Array<{ key: string; item: TailControlAckItem }>>();
       for (const [key, item] of q.pending) {
@@ -1677,6 +2144,9 @@ export class Hub {
             if (pending === entry.item) {
               q.pending.delete(entry.key);
               q.pendingBytes = Math.max(0, q.pendingBytes - pending.bytes);
+            }
+            if (entry.item.entry.status === 'current' && entry.item.entry.contentOrder) {
+              this.recordTailCoverage(ws, state, entry.item.entry.id, entry.item.entry.contentOrder);
             }
           }
           offset += count;
@@ -1967,6 +2437,7 @@ export class Hub {
       if (!this.enqueueMessage(ws, message)) return false;
       this.tailStats_.framesSent += 1;
       this.tailStats_.frameBytes += payloadBytes;
+      this.recordTailCoverage(ws, state, message.sessionId, message.contentOrder);
       return true;
     }
     const watch = state.watch;
@@ -2033,6 +2504,7 @@ export class Hub {
           watch.sent.set(ref.sessionId, this.tailKey(message));
           this.tailStats_.framesSent += 1;
           this.tailStats_.frameBytes += bytes;
+          this.recordTailCoverage(ws, state, ref.sessionId, result.frame.contentOrder);
           progressed = true;
         }
         if (!progressed || watch.pending.size === 0) break;
@@ -2113,7 +2585,7 @@ export class Hub {
     }
   }
 
-  private async pushWatchedTails(ids: string[]): Promise<void> {
+  private pushWatchedTails(ids: string[]): void {
     if (this.closed) return;
     for (const [ws, state] of [...this.clients]) {
       const watch = state.watch;
@@ -2124,22 +2596,11 @@ export class Hub {
         isTailListable(id),
       );
       if (targets.length === 0) continue;
-      const generation = watch.generation;
-      const results = await Promise.all(
-        targets.map(async (id) => {
-          const raw = await fetchSessionTail(id, this.tailOptionsFor(id, watch));
-          return { id, result: raw.kind === 'busy' ? busyTailSkip() : raw };
-        }),
-      );
-      if (this.clients.get(ws) !== state || state.watch !== watch || watch.generation !== generation) continue;
-      if (!state.record.visible) continue;
-      for (const { id, result } of results) {
-        if (ws.readyState !== WebSocket.OPEN || !state.record.visible) break;
-        if (result.kind === 'current') continue;
-        const message = result.kind === 'tail' ? tailFrameMessage(id, result.frame) : tailSkipMessage(id, result);
-        const key = this.tailKey(message);
-        if (key && watch.sent.get(id) === key) continue;
-        if (this.deliverTailFrame(ws, state, message) && key) watch.sent.set(id, key);
+      const viewing = state.record.viewingSessionId;
+      const ordered =
+        viewing && targets.includes(viewing) ? [viewing, ...targets.filter((id) => id !== viewing)] : targets;
+      for (const id of ordered) {
+        this.scheduleWatchFetch(ws, state, watch, id, 'push', id === viewing);
       }
     }
   }
@@ -2353,30 +2814,46 @@ export class Hub {
           const goalFrames = this.runManager.viewingGoalFrames?.(viewing) ?? [];
           for (const frame of goalFrames) this.send(ws, frame);
         }
-        // A visible window looking at this conversation cancels a pending
-        // unread by epoch. Visibility changes alone never clear an exposed
-        // mark: a manual "mark unread" must survive blur/focus and hide/show,
-        // and the explicit read path remains the only way to clear it.
-        if (typeof viewing === 'string' && state.record.visible) {
-          void noteSessionViewed(viewing)
-            .then((changed) => {
-              if (changed) this.notifySessionsChanged([viewing]);
-            })
-            .catch((error) => {
-              console.warn('[unread] 取消待暴露未读失败', error);
-            });
+        // The viewing session only drives active scheduling and connection
+        // state now. Unread cancellation waits for a frame/ack/skip covering
+        // the pending target to be delivered to a visible viewer.
+        const viewingChanged = viewing !== previousViewing;
+        if (viewingChanged) {
+          state.viewedCoverage = undefined;
+          if (state.watch) state.watch.lastViewingId = viewing;
         }
-        // Hidden connections stop being active watchers: when the last visible
-        // watcher goes away, expose pending unread immediately instead of
-        // waiting for the ready deadline.
-        if (becameHidden && state.watch) {
-          state.watch.pendingStates.clear();
-          state.watch.sentStates.clear();
-          this.reportIdleWatchers(state.watch.ids);
+        const detailEpoch = currentDetailEpoch();
+        if (state.viewedCoverage && detailEpoch && state.viewedCoverage.order.epoch !== detailEpoch) {
+          state.viewedCoverage = undefined;
+        }
+        // Hidden connections stop being active watchers: cancel in-flight
+        // confirmations and timers, then expose pending unread immediately if
+        // this was the last visible watcher instead of waiting for the deadline.
+        if (becameHidden) {
+          state.viewedCoverage = undefined;
+          if (state.watch) {
+            const watch = state.watch;
+            this.ensureWatchState(watch);
+            watch.generation += 1;
+            if (watch.flushTimer) {
+              clearTimeout(watch.flushTimer);
+              watch.flushTimer = null;
+            }
+            this.invalidateAllWatchInflight(watch);
+            watch.pendingStates.clear();
+            watch.sentStates.clear();
+            this.reportIdleWatchers(watch.ids);
+          }
         }
         // Re-confirm with a fresh ack + current tail when a hidden page comes
         // back; the visibilitychange ordering may deliver session_watch first.
-        if (becameVisible && state.watch) this.confirmVisibleWatch(ws, state, state.watch);
+        if (becameVisible && state.watch) {
+          this.confirmVisibleWatch(ws, state, state.watch);
+        } else if (viewingChanged && state.record.visible && state.watch && typeof viewing === 'string') {
+          const watch = state.watch;
+          this.ensureWatchState(watch);
+          if (watch.ids.includes(viewing)) this.scheduleWatchFetch(ws, state, watch, viewing, 'active', true);
+        }
         return;
       }
       case 'session_watch':

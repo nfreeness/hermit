@@ -442,7 +442,7 @@ hub = new Hub(runManager, transcripts, promptStore, sideQuestions, getInteractiv
 setTaskInventoryChangeListener((sessionId) => hub?.notifySessionStateChanged([sessionId]));
 initUnreadTail({
   hasTailWatchers: (sessionId) => hub.tailWatcherCount(sessionId) > 0,
-  hasVisibleViewer,
+  hasCoveredViewer: (sessionId, targetOrder) => hub.hasCoveredViewer(sessionId, targetOrder),
   deliverExposure: (sessionId, options) => hub.deliverExposure(sessionId, options),
   notifyChanged: (sessionId) => hub.notifySessionsChanged([sessionId]),
 });

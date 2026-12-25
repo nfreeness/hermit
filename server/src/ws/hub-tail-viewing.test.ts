@@ -3,10 +3,11 @@ import test from 'node:test';
 import { createHubTailHarness } from './hub-tail-test-harness.js';
 
 /**
- * Viewer-driven unread semantics: opening a conversation whose tail is still
- * pending cancels that pending by epoch, while visibility changes (blur/focus,
- * hide/show) never clear an exposed mark on their own so a manual "mark
- * unread" survives. Only the explicit read path clears an exposed unread.
+ * Unread exposure is gated by delivered coverage, not by `client_state`
+ * viewing alone. A visible page only cancels a pending mark once a tail frame,
+ * current ack or skip covering the pending target actually entered its
+ * outbound path; visibility changes still never clear an exposed mark and the
+ * explicit read path remains the only way to clear it.
  */
 const harness = await createHubTailHarness({
   sessions: [
@@ -17,9 +18,11 @@ const harness = await createHubTailHarness({
     'manual-unread',
     'exposed-open',
     'other-pending',
+    'covered-ack',
+    'covered-skip',
   ],
 });
-const { state, connections, unreadTail, readModel } = harness;
+const { state, connections, unreadTail, readModel, hub } = harness;
 const CAPABILITIES = ['resync', 'frame_chunks', 'session_tail'];
 
 test.after(async () => {
@@ -41,39 +44,42 @@ function clientState(message: {
   };
 }
 
-test('opening a conversation waiting for its tail cancels the pending unread', async () => {
+test('client_state viewing alone keeps pending; uncovered viewers do not cancel and exposure stays tail-first', async () => {
   const id = 'open-pending';
-  harness.addClient({ visible: true, watchIds: [id] });
+  const watcher = harness.addClient({ visible: true, watchIds: [id] });
   const gate = harness.deferred();
   harness.setDeliverGate(gate);
   try {
     await unreadTail.noteTurnEndUnread(id, {});
-    assert.ok(state.getSessionState(id).unreadPending, 'pending must wait for the tail/settle');
-    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    await harness.waitFor(() => Boolean(state.getSessionState(id).unreadPending));
     await harness.waitFor(() => harness.deliverCalls.includes(id));
-
+    const targetOrder = state.getSessionState(id).unreadPending!.targetContentOrder;
     const viewer = harness.addClient({ visible: true, viewing: null });
     const notifiedBefore = harness.notified.length;
     await viewer.deliver(clientState({ visible: true, sessionId: id }));
-    await harness.waitFor(() => state.getSessionState(id).unreadPending === undefined, 2000);
-    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(viewer.state.record.viewingSessionId, id);
+    assert.ok(state.getSessionState(id).unreadPending, 'viewing alone must keep the pending mark');
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    assert.equal(hub.hasCoveredViewer(id, targetOrder), false);
+    assert.equal(harness.tailMessages(viewer.sent).length, 0, 'a viewer without a watch gets no frame');
 
     gate.release();
-    await new Promise((resolve) => setTimeout(resolve, 40));
-    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    await harness.waitFor(() => state.getSessionState(id).unreadAt !== undefined, 2000);
     assert.equal(state.getSessionState(id).unreadPending, undefined);
-    assert.ok(
-      !harness.notified.slice(notifiedBefore).includes(id),
-      'cancelling a pending unread must not broadcast an unread mark',
-    );
+    assert.ok(harness.notified.slice(notifiedBefore).includes(id));
+    assert.equal(hub.hasCoveredViewer(id, targetOrder), false);
+    const tailIndex = watcher.sent.findIndex((frame) => frame.type === 'session_tail');
+    const listIndex = watcher.sent.findIndex((frame) => frame.type === 'sessions_changed');
+    assert.ok(tailIndex >= 0, 'the other watcher gets the exposure frame');
+    assert.ok(listIndex > tailIndex, 'exposure frame must precede the list update');
   } finally {
     harness.setDeliverGate(null);
     gate.release();
   }
 });
 
-test('settling a ready tail while a visible viewer is on the session cancels instead of marking unread', async () => {
+test('a covering tail frame delivered to a viewing watcher cancels pending without broadcasting unread', async () => {
   const id = 'settle-viewer';
   harness.addClient({ visible: true, watchIds: [id] });
   const gate = harness.deferred();
@@ -82,18 +88,83 @@ test('settling a ready tail while a visible viewer is on the session cancels ins
     await unreadTail.noteTurnEndUnread(id, {});
     await harness.waitFor(() => Boolean(state.getSessionState(id).unreadPending));
     await harness.waitFor(() => harness.deliverCalls.includes(id));
-    // A visible viewer appears while exposure is in flight, without the
-    // client_state cancellation path (for example a window that reported
-    // earlier and stayed open).
-    harness.addClient({ visible: true, viewing: id });
-    assert.equal(connections.hasVisibleViewer(id), true);
-    const notifiedBefore = harness.notified.length;
 
-    gate.release();
+    const viewer = harness.addClient({ visible: true, viewing: null, watchIds: [id] });
+    const notifiedBefore = harness.notified.length;
+    await viewer.deliver(clientState({ visible: true, sessionId: id }));
     await harness.waitFor(() => state.getSessionState(id).unreadPending === undefined, 2000);
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    assert.ok(viewer.sent.some((frame) => frame.type === 'session_tail' || frame.type === 'session_tail_skip'));
+    assert.ok(
+      !harness.notified.slice(notifiedBefore).includes(id),
+      'cancelling a covered pending unread must not broadcast an unread mark',
+    );
+    gate.release();
     await new Promise((resolve) => setTimeout(resolve, 40));
     assert.equal(state.getSessionState(id).unreadAt, undefined);
+  } finally {
+    harness.setDeliverGate(null);
+    gate.release();
+  }
+});
+
+test('a current ack covering the target cancels pending without broadcasting unread', async () => {
+  const id = 'covered-ack';
+  const viewer = harness.addClient({ visible: true, viewing: id, watchIds: [id] });
+  const view = readModel.readModelTail(id);
+  assert.ok(view);
+  viewer.state.watch!.known.set(id, { metaVersion: view.metaVersion, contentOrder: view.contentOrder });
+  const gate = harness.deferred();
+  harness.setDeliverGate(gate);
+  try {
+    await unreadTail.noteTurnEndUnread(id, {});
+    await harness.waitFor(() => Boolean(state.getSessionState(id).unreadPending));
+    await harness.waitFor(() => harness.deliverCalls.includes(id));
+    const notifiedBefore = harness.notified.length;
+
+    await harness.pushWatchedTails([id]);
+    await harness.waitFor(() => state.getSessionState(id).unreadPending === undefined, 2000);
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    assert.ok(
+      viewer.sent.some(
+        (frame) =>
+          frame.type === 'session_tail_ack' &&
+          (frame.entries as Array<{ id: string; status: string }>).some(
+            (entry) => entry.id === id && entry.status === 'current',
+          ),
+      ),
+    );
     assert.ok(!harness.notified.slice(notifiedBefore).includes(id));
+    gate.release();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
+  } finally {
+    harness.setDeliverGate(null);
+    gate.release();
+  }
+});
+
+test('a skip release covering the target cancels pending without broadcasting unread', async () => {
+  const id = 'covered-skip';
+  const viewer = harness.addClient({ visible: true, viewing: id, watchIds: [id] });
+  const view = readModel.readModelTail(id);
+  assert.ok(view);
+  const gate = harness.deferred();
+  harness.setDeliverGate(gate);
+  try {
+    await unreadTail.noteTurnEndUnread(id, {});
+    await harness.waitFor(() => Boolean(state.getSessionState(id).unreadPending));
+    await harness.waitFor(() => harness.deliverCalls.includes(id));
+    const notifiedBefore = harness.notified.length;
+
+    await hub.deliverExposure(id, { releaseOrder: view.contentOrder, forceSkip: true });
+    await harness.waitFor(() => state.getSessionState(id).unreadPending === undefined, 2000);
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
+    assert.ok(viewer.sent.some((frame) => frame.type === 'session_tail_skip'));
+    assert.ok(!harness.notified.slice(notifiedBefore).includes(id));
+    gate.release();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(state.getSessionState(id).unreadAt, undefined);
   } finally {
     harness.setDeliverGate(null);
     gate.release();
@@ -130,7 +201,7 @@ test('disconnecting the last visible viewer exposes pending unread instead of ca
     await harness.waitFor(() => Boolean(state.getSessionState(id).unreadPending) && harness.deliverCalls.includes(id));
     assert.equal(harness.hub.tailWatcherCount(id), 1);
     // The record became a viewer while the settle was in flight, then the
-    // socket dropped before any client_state cancellation could run.
+    // socket dropped before any covering frame reached it.
     connections.setConnectionViewing(watcher.state.record, id);
     assert.equal(connections.hasVisibleViewer(id), true);
 

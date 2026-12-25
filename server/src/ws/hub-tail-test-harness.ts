@@ -24,14 +24,23 @@ export interface FakeClientState {
   watch?: {
     ids: string[];
     acceptMetadataPartial: boolean;
+    window: { limit: number; maxBytes: number };
+    known: Map<string, { metaVersion?: string; contentOrder?: { epoch: string; ms: number; seq: number } }>;
     generation: number;
+    lastViewingId: string | null;
     sent: Map<string, string>;
     pending: Map<string, unknown>;
     pendingBytes: number;
     flushTimer: null;
     sentStates: Map<string, unknown>;
     pendingStates: Map<string, unknown>;
+    inflight: Map<string, unknown>;
+    nextToken: number;
+    activeSlot: { id: string; token: number } | null;
+    bgSlots: Set<number>;
+    bgQueue: Array<{ id: string; reason: string }>;
   };
+  viewedCoverage?: { sessionId: string; order: { epoch: string; ms: number; seq: number } };
 }
 
 export interface FakeClient {
@@ -179,7 +188,7 @@ export async function createHubTailHarness(options: { sessions: string[] }): Pro
   const hub = new Hub(runManager as never, transcript as never, promptStore);
   unreadTail.initUnreadTail({
     hasTailWatchers: (id) => hub.tailWatcherCount(id) > 0,
-    hasVisibleViewer: connections.hasVisibleViewer,
+    hasCoveredViewer: (id, order) => hub.hasCoveredViewer(id, order),
     deliverExposure: async (id, exposureOptions) => {
       deliverCalls.push(id);
       if (deliverGate && !exposureOptions.forceSkip) await deliverGate.promise;
@@ -240,13 +249,21 @@ export async function createHubTailHarness(options: { sessions: string[] }): Pro
             watch: {
               ids: [...clientOptions.watchIds],
               acceptMetadataPartial: true,
+              window: { limit: 80, maxBytes: 128 * 1024 },
+              known: new Map(),
               generation: 1,
+              lastViewingId: clientOptions.viewing ?? null,
               sent: new Map<string, string>(),
               pending: new Map<string, unknown>(),
               pendingBytes: 0,
               flushTimer: null,
               sentStates: new Map(),
               pendingStates: new Map(),
+              inflight: new Map(),
+              nextToken: 1,
+              activeSlot: null,
+              bgSlots: new Set<number>(),
+              bgQueue: [],
             },
           }
         : {}),
@@ -309,8 +326,10 @@ export async function createHubTailHarness(options: { sessions: string[] }): Pro
     dropClient: (client) => {
       (hub as unknown as { dropClient: (target: unknown) => void }).dropClient(client.ws);
     },
-    pushWatchedTails: (ids) =>
-      (hub as unknown as { pushWatchedTails: (targets: string[]) => Promise<void> }).pushWatchedTails(ids),
+    pushWatchedTails: (ids) => {
+      (hub as unknown as { pushWatchedTails: (targets: string[]) => void }).pushWatchedTails(ids);
+      return Promise.resolve();
+    },
     waitFor,
     tailMessages,
     close: async () => {

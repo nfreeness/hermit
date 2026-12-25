@@ -74,6 +74,8 @@ const EMPTY_HUB_TAIL_STATS: ReturnType<Hub['tailStats']> = {
   statePendingSkipped: 0,
   statePendingExpired: 0,
   statePendingDropped: 0,
+  watchActivePriority: 0,
+  watchBusyRetries: 0,
 };
 
 export interface ServerPerfSnapshot {

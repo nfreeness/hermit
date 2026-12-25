@@ -259,19 +259,26 @@ test('parked tail retries on the flush timer and releases pending states after b
     await harness.pushWatchedTails([ID_A]);
     const watch = client.state.watch;
     assert.ok(watch);
+    await harness.waitFor(() => watch.pending.has(ID_A), 2000);
     assert.equal(watch.pending.has(ID_A), true, 'tail should park while the budget is full');
 
     hub.notifySessionStateChanged([ID_A]);
     await harness.waitFor(() => watch.pendingStates.has(ID_A), 1500);
     assert.equal(watch.pending.has(ID_A), true);
-    assert.equal(harness.tailMessages(client.sent).length, 0);
+    assert.equal(
+      client.sent.filter((frame) => frame.type === 'session_tail' || frame.type === 'session_tail_skip').length,
+      0,
+    );
     assert.equal(stateFrames(client, ID_A).length, 0);
 
     // Let the first 150ms flush run while the budget is still exhausted.
     await new Promise((resolve) => setTimeout(resolve, 260));
     assert.equal(watch.pending.has(ID_A), true);
     assert.equal(watch.pendingStates.has(ID_A), true);
-    assert.equal(harness.tailMessages(client.sent).length, 0);
+    assert.equal(
+      client.sent.filter((frame) => frame.type === 'session_tail' || frame.type === 'session_tail_skip').length,
+      0,
+    );
     assert.equal(stateFrames(client, ID_A).length, 0);
     assert.notEqual(watch.flushTimer, null, 'flush must keep a retry timer while refs remain pending');
 

@@ -35,7 +35,8 @@ import { TAIL_READY_DEADLINE_MS, tailTargetPresence } from '../transcript/tail-p
 
 export interface UnreadTailDeps {
   hasTailWatchers(sessionId: string): boolean;
-  hasVisibleViewer(sessionId: string): boolean;
+  /** True when a visible connection already received a frame covering the target version. */
+  hasCoveredViewer(sessionId: string, targetOrder: ContentOrder): boolean;
   deliverExposure(sessionId: string, options: { releaseOrder: Order; forceSkip?: boolean }): Promise<void>;
   notifyChanged(sessionId: string): void;
 }
@@ -130,10 +131,11 @@ async function tryFastSettle(sessionId: string, epoch: string): Promise<void> {
  * touched here.
  */
 async function cancelPendingForViewer(sessionId: string, epoch?: string): Promise<boolean> {
-  if (!deps?.hasVisibleViewer(sessionId)) return false;
+  if (!deps) return false;
   const before = getSessionState(sessionId);
   const pending = before.unreadPending;
   if (!pending || (epoch !== undefined && pending.epoch !== epoch)) return false;
+  if (!deps.hasCoveredViewer(sessionId, pending.targetContentOrder)) return false;
   clearTimer(sessionId, pending.epoch);
   const cancelled = await cancelUnreadPending(sessionId, { epoch: pending.epoch });
   if (cancelled) return false;
@@ -144,12 +146,17 @@ async function cancelPendingForViewer(sessionId: string, epoch?: string): Promis
   return false;
 }
 
-/** A visible window reports it is reading this session. */
-export async function noteSessionViewed(sessionId: string): Promise<boolean> {
+/**
+ * A tail frame, current ack or skip covering the pending target was delivered
+ * to a visible viewer. Cancelling only a pending exposes nothing, so no list
+ * update is broadcast.
+ */
+export async function noteSessionTailDelivered(sessionId: string): Promise<boolean> {
   if (!deps) return false;
-  const changed = await cancelPendingForViewer(sessionId);
-  if (changed) deps.notifyChanged(sessionId);
-  return changed;
+  const pending = getSessionState(sessionId).unreadPending;
+  if (!pending) return false;
+  if (!deps.hasCoveredViewer(sessionId, pending.targetContentOrder)) return false;
+  return cancelPendingForViewer(sessionId, pending.epoch);
 }
 
 async function settleTailReady(
@@ -167,21 +174,21 @@ async function settleTailReady(
     if (!pending || pending.epoch !== epoch) return;
     if (!orderSatisfies(contentOrder, pending.targetContentOrder)) return;
     clearTimer(sessionId, epoch);
-    if (deps.hasVisibleViewer(sessionId)) {
+    if (deps.hasCoveredViewer(sessionId, pending.targetContentOrder)) {
       if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
       return;
     }
     await deps.deliverExposure(sessionId, { releaseOrder: contentOrder });
-    if (deps.hasVisibleViewer(sessionId)) {
+    const afterDeliver = getSessionState(sessionId).unreadPending;
+    if (!afterDeliver || afterDeliver.epoch !== epoch) return;
+    if (deps.hasCoveredViewer(sessionId, afterDeliver.targetContentOrder)) {
       if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
       return;
     }
-    const current = getSessionState(sessionId).unreadPending;
-    if (!current || current.epoch !== epoch) return;
     const settled = await settleUnreadPending(
       sessionId,
-      { epoch, targetTurnId: current.targetTurnId ?? null },
-      { contentOrder, turnId: current.targetTurnId ?? turnId ?? null },
+      { epoch, targetTurnId: afterDeliver.targetTurnId ?? null },
+      { contentOrder, turnId: afterDeliver.targetTurnId ?? turnId ?? null },
     );
     if (settled) deps.notifyChanged(sessionId);
   } finally {
@@ -202,22 +209,22 @@ async function settleNoTail(sessionId: string, epoch: string): Promise<void> {
   const pending = getSessionState(sessionId).unreadPending;
   if (!pending || pending.epoch !== epoch) return;
   clearTimer(sessionId, epoch);
-  if (deps.hasVisibleViewer(sessionId)) {
+  if (deps.hasCoveredViewer(sessionId, pending.targetContentOrder)) {
     if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
     return;
   }
   const releaseOrder = currentReleaseOrder(sessionId);
   await deps.deliverExposure(sessionId, { releaseOrder, forceSkip: true });
-  if (deps.hasVisibleViewer(sessionId)) {
+  const afterDeliver = getSessionState(sessionId).unreadPending;
+  if (!afterDeliver || afterDeliver.epoch !== epoch) return;
+  if (deps.hasCoveredViewer(sessionId, afterDeliver.targetContentOrder)) {
     if (await cancelPendingForViewer(sessionId, epoch)) deps.notifyChanged(sessionId);
     return;
   }
-  const current = getSessionState(sessionId).unreadPending;
-  if (!current || current.epoch !== epoch) return;
   const settled = await settleUnreadPending(
     sessionId,
-    { epoch, targetTurnId: current.targetTurnId ?? null },
-    { contentOrder: releaseOrder, turnId: current.targetTurnId ?? null },
+    { epoch, targetTurnId: afterDeliver.targetTurnId ?? null },
+    { contentOrder: releaseOrder, turnId: afterDeliver.targetTurnId ?? null },
   );
   if (settled) deps.notifyChanged(sessionId);
 }
@@ -293,7 +300,7 @@ export function noteUnreadCancelled(sessionId: string): void {
  */
 export async function reconcileUnreadOnStartup(): Promise<void> {
   if (!deps) return;
-  let changedIds: string[] = [];
+  const changedIds: string[] = [];
   for (const [id, state] of Object.entries(allSessionStates())) {
     const hasUnread =
       state.unreadAt !== undefined ||
