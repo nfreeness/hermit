@@ -57,12 +57,13 @@ let fakeRun: { frames: Frame[]; holdOpen: boolean; wake: (() => void) | null } =
 
 function fakeStream() {
   const run = fakeRun;
+  const init = { type: 'system', subtype: 'init', session_id: 'sess-test-1', cwd: process.cwd() };
   return {
     async *[Symbol.asyncIterator]() {
-      let index = 0;
+      let index = -1;
       while (true) {
         if (index < run.frames.length) {
-          yield run.frames[index];
+          yield index < 0 ? init : run.frames[index];
           index += 1;
           continue;
         }
@@ -83,6 +84,8 @@ function fakeStream() {
     setModel: async () => {},
     applyFlagSettings: async () => {},
     getContextUsage: async () => ({}),
+    mcpServerStatus: async () => [],
+    initializationResult: async () => ({ models: [], commands: [], agents: [] }),
     reinitialize: async () => null,
   };
 }

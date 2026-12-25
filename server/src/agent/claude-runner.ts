@@ -3,6 +3,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import type {
   ContextUsage,
   ImageRef,
+  RunStage,
   ServerErrorCode,
   ServerMsg,
   SubagentStatus,
@@ -305,6 +306,23 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   /** A new session gets at most one native title request. */
   let titleRequested = false;
   let stream: ReturnType<typeof query> | null = null;
+  /** The CLI process went away; startup bootstrap stops waiting on it. */
+  let resolveClientGone: () => void = () => {};
+  const clientGone = new Promise<void>((resolve) => {
+    resolveClientGone = resolve;
+  });
+  /** The first valid `system init` frame finished being handled. */
+  let initHandled = false;
+  let resolveInit: () => void = () => {};
+  const initReady = new Promise<void>((resolve) => {
+    resolveInit = resolve;
+  });
+  let resolveStreamDone: () => void = () => {};
+  const streamDone = new Promise<void>((resolve) => {
+    resolveStreamDone = resolve;
+  });
+  /** Startup bootstrap running alongside the frame reader. */
+  let bootstrap: Promise<void> = Promise.resolve();
   let permissionMode = options.permissionMode;
   /** Hermit's requested effort; undefined means the CLI should resolve it. */
   let preferredEffort = options.effort;
@@ -350,6 +368,17 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     } catch {
       /* ignore */
     }
+  };
+  /** Observable startup progress; forward-only and logged once per transition. */
+  const stageOrder: Record<RunStage, number> = { starting: 0, preparing: 1, running: 2 };
+  let reportedStage: RunStage | null = null;
+  const runStartedAt = Date.now();
+  const reportStage = (stage: RunStage): void => {
+    if (reportedStage !== null && stageOrder[stage] <= stageOrder[reportedStage]) return;
+    const from = reportedStage;
+    reportedStage = stage;
+    log('run_stage', { from, to: stage, elapsedMs: Date.now() - runStartedAt });
+    options.onStage?.(stage);
   };
   /** One line per terminal turn, plus the CLI tail when something went wrong. */
   const logTurnEnd = (detail: { reason: string; aborted?: boolean; error?: string }) => {
@@ -484,6 +513,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     resume: Boolean(options.sessionId) && !options.freshSession,
     turn: options.turnUuid,
   });
+  reportStage('starting');
   /**
    * Model turns whose `result` has not settled yet. A `now` steer cuts the
    * running request into a turn of its own; the CLI reports the cut turn's
@@ -1419,6 +1449,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                 // The CLI's exit stamp (`last-prompt`) is written before the
                 // process goes away. Edit runs re-read the branch here.
                 options.onProcessExit?.();
+                resolveClientGone();
               },
             },
           ),
@@ -1580,17 +1611,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       });
       stream = client;
 
-      // Hand the prompt over only after the MCP servers have settled, so this
-      // turn's tool set matches what the terminal would send. A stop while the
-      // prompt was still held ends the run instead of delivering it.
-      await waitForMcpReady(client, controller.signal);
-      if (hardAborted || controller.signal.aborted) {
-        input.close();
-      } else {
-        firstPromptDelivered = true;
-        input.release();
-      }
-
       // tool_use id -> rendered block id, so permission cards and tool results
       // update the block that streaming already created.
       const toolBlockIds = new Map<string, string>();
@@ -1622,6 +1642,36 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       const toolCommands = new Map<string, string>();
       const subagentTaskIds = new Set<string>();
       let currentItemId: string | null = null;
+
+      // Wait for the first init handshake (or the stream/process going away)
+      // before reporting progress and releasing the prompt. A stop or exit
+      // before init ends the run without ever delivering the prompt. This
+      // runs alongside the frame loop below, so `system init` and control
+      // responses are consumed while the prompt is still held.
+      const abortedSignal = new Promise<void>((resolve) => {
+        if (controller.signal.aborted) resolve();
+        else controller.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+      bootstrap = (async () => {
+        if (!initHandled) {
+          await Promise.race([initReady, streamDone, clientGone, abortedSignal]);
+        }
+        if (initHandled && !hardAborted && !controller.signal.aborted && !ended) {
+          reportStage('preparing');
+          // Hand the prompt over only after the MCP servers have settled, so
+          // this turn's tool set matches what the terminal would send.
+          await waitForMcpReady(client, controller.signal);
+          if (!hardAborted && !controller.signal.aborted && !ended) {
+            firstPromptDelivered = true;
+            input.release();
+            reportStage('running');
+          } else {
+            input.close();
+          }
+        } else {
+          input.close();
+        }
+      })();
 
       for await (const raw of stream) {
         const msg = raw as Record<string, any>;
@@ -1691,6 +1741,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
                 /* capabilities are best effort */
               }
             })();
+            if (!initHandled) {
+              initHandled = true;
+              resolveInit();
+            }
           }
           continue;
         }
@@ -2606,6 +2660,8 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           break;
         }
       }
+      resolveStreamDone();
+      await bootstrap;
 
       // The normal case is already in `turn_end`; this line adds the exit and
       // stderr context only when the stream closed without a result or a stop
@@ -2655,6 +2711,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         });
       }
     } catch (error) {
+      resolveStreamDone();
       if (!ended) {
         const message = errorMessage(error);
         ended = true;
