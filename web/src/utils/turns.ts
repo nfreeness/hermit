@@ -75,6 +75,12 @@ export interface TurnHeaderInput {
   durationMs?: number;
   items: readonly StampedItem[];
   startedAt?: string | null;
+  /**
+   * Staged waiting label for a live turn. `undefined` keeps the legacy
+   * "工作中" wording; `null` or an empty string shows no label (the live group
+   * head owns the wait, or streaming prose has no wait to name).
+   */
+  waitingLabel?: string | null;
 }
 
 export type TurnHeaderStatus =
@@ -106,7 +112,7 @@ function finishedText(aborted: boolean, shutdown: boolean, workedMs: number): st
  * from the same banked value.
  */
 export function turnHeaderStatus(input: TurnHeaderInput): TurnHeaderStatus {
-  const { active, frozen, aborted = false, shutdown = false, durationMs, items, startedAt } = input;
+  const { active, frozen, aborted = false, shutdown = false, durationMs, items, startedAt, waitingLabel } = input;
   if (!active) {
     const workedMs = workedDuration(items, durationMs, startedAt);
     return { kind: 'digest', text: finishedText(aborted, shutdown, workedMs), workedMs };
@@ -128,7 +134,7 @@ export function turnHeaderStatus(input: TurnHeaderInput): TurnHeaderStatus {
       workedText: workedLabel ? t`已工作 ${workedLabel}` : '',
     };
   }
-  return { kind: 'working', label: t`工作中` };
+  return { kind: 'working', label: waitingLabel === undefined ? t`工作中` : (waitingLabel ?? '') };
 }
 
 type TurnPart = { kind: 'items'; items: AssistantItem[] } | { kind: 'divider'; item: Item };

@@ -97,6 +97,7 @@ function liveSnapshot(
     status?: RunSnapshot['status'];
     paused?: boolean;
     turnActiveMs?: number;
+    stage?: RunSnapshot['stage'];
   } = {},
 ): RunSnapshot {
   const now = isoNow();
@@ -110,6 +111,7 @@ function liveSnapshot(
     currentTurnId: options.turnId ?? TURN_ID,
     status: options.status ?? 'running',
     paused: options.paused,
+    ...(options.stage ? { stage: options.stage } : {}),
     events: options.events ?? initialLiveEvents(options.turnId),
     tasks: options.tasks ?? [],
     seq: 1,
@@ -718,6 +720,104 @@ async function openSession(page: Page, sessionId: string = SESSION_ID): Promise<
 
 function focusGroup(turnId = TURN_ID) {
   return `.focus-group[data-turn-id="${turnId}"]`;
+}
+
+const DEVICE_PREFS_KEY = 'hermit.prefs.v1';
+
+/** Seeds device-local preferences before the app boots. */
+async function seedDevice(page: Page, values: Record<string, unknown>): Promise<void> {
+  await page.addInitScript(
+    ({ key, values }) => {
+      let existing: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(localStorage.getItem(key) ?? 'null') as {
+          version?: unknown;
+          values?: Record<string, unknown>;
+        } | null;
+        if (parsed?.version === 1 && parsed.values) existing = parsed.values;
+      } catch {
+        existing = {};
+      }
+      localStorage.setItem(key, JSON.stringify({ version: 1, values: { ...existing, ...values } }));
+    },
+    { key: DEVICE_PREFS_KEY, values },
+  );
+}
+
+async function seedTimeline(page: Page, timeline: 'concise' | 'standard' | 'detailed'): Promise<void> {
+  await seedDevice(page, {
+    display: { timeline, foldedReplies: 'final', showInternalEvents: false },
+  });
+}
+
+interface WaitSurfaces {
+  headerLabels: string[];
+  segmentLabels: string[];
+  hasWorked: boolean;
+}
+
+/** The visible waiting surfaces inside one turn: header label and segment heads. */
+async function waitSurfaces(group: Locator): Promise<WaitSurfaces> {
+  return group.evaluate((node) => {
+    const headerLabels = [...node.querySelectorAll('.turn-running-label')]
+      .filter((el) => el.closest('.turn-head-layer')?.getAttribute('aria-hidden') !== 'true')
+      .map((el) => (el.textContent ?? '').trim())
+      .filter(Boolean);
+    const segmentLabels = [...node.querySelectorAll('.turn-segment-head')]
+      .map((head) => {
+        const live = [...head.querySelectorAll('.swap-line')].find(
+          (line) => line.getAttribute('aria-hidden') !== 'true',
+        );
+        return (live?.querySelector('.swap-label')?.textContent ?? '').trim();
+      })
+      .filter(Boolean);
+    return {
+      headerLabels,
+      segmentLabels,
+      hasWorked: [...node.querySelectorAll('.message-worked')].some((el) => Boolean(el.textContent?.trim())),
+    };
+  });
+}
+
+function countWaitLabel(surfaces: WaitSurfaces, target: string): number {
+  const matches = (text: string) => text === target || text.startsWith(`${target} ·`);
+  return surfaces.headerLabels.filter(matches).length + surfaces.segmentLabels.filter(matches).length;
+}
+
+function noWorkingClaim(surfaces: WaitSurfaces): boolean {
+  return ![...surfaces.headerLabels, ...surfaces.segmentLabels].some((text) => text.includes('工作中'));
+}
+
+function userEvent(runId = RUN_ID, turnId = TURN_ID, text = '看看启动反馈'): ServerMsg {
+  const now = isoNow();
+  return {
+    type: 'user_item',
+    runId,
+    item: { kind: 'user', id: `user-${turnId}`, text, timestamp: now, turnId },
+    turnStartedAt: now,
+    turnActiveMs: 0,
+    currentTurnId: turnId,
+  };
+}
+
+function assistantStarted(runId = RUN_ID, itemId = 'e2e-live-a1', turnId = TURN_ID): ServerMsg {
+  return {
+    type: 'assistant_started',
+    runId,
+    itemId,
+    timestamp: isoNow(),
+    turnId,
+    currentTurnId: turnId,
+  };
+}
+
+function blockStarted(
+  blockId: string,
+  block: Record<string, unknown>,
+  itemId = 'e2e-live-a1',
+  runId = RUN_ID,
+): ServerMsg {
+  return { type: 'block_started', runId, itemId, blockId, block: block as never };
 }
 
 async function transcriptMetrics(page: Page) {
@@ -2157,5 +2257,342 @@ test.describe('phone shell motion layout', () => {
     await expect(page.locator('.composer-right .send-btn:not(.stop)')).toBeInViewport();
     await page.screenshot({ path: path.join(artifacts, 'conversation-motion-mobile.png') });
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
+  });
+});
+
+test.describe('waiting feedback', () => {
+  test('staged startup stream shows one waiting label and hands off to tool waiting', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await seedTimeline(page, 'standard');
+    const mock = await installSocket(page, [liveSnapshot({ stage: 'starting', events: [userEvent()] })]);
+    await openSession(page);
+    const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
+    await expect(placeholder).toBeVisible();
+    let surfaces = await waitSurfaces(placeholder);
+    expect(surfaces.headerLabels).toEqual(['正在启动运行时']);
+    expect(countWaitLabel(surfaces, '正在启动运行时')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    mock.send({
+      type: 'run_status',
+      runId: RUN_ID,
+      sessionId: SESSION_ID,
+      state: 'running',
+      stage: 'preparing',
+    });
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['正在准备消息']);
+    surfaces = await waitSurfaces(placeholder);
+    expect(countWaitLabel(surfaces, '正在准备消息')).toBe(1);
+
+    mock.send({
+      type: 'run_status',
+      runId: RUN_ID,
+      sessionId: SESSION_ID,
+      state: 'running',
+      stage: 'running',
+    });
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['已交给运行时，等待输出']);
+    surfaces = await waitSurfaces(placeholder);
+    expect(countWaitLabel(surfaces, '已交给运行时，等待输出')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    // The real turn entry takes over; an empty thinking block is not visible
+    // content, so the header still owns the single waiting label.
+    mock.send(assistantStarted());
+    const group = page.locator(focusGroup());
+    await expect(group).toBeVisible();
+    mock.send(blockStarted('e2e-live-a1:0', { kind: 'thinking', text: '', done: false }));
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual(['已交给运行时，等待输出']);
+    expect(countWaitLabel(surfaces, '已交给运行时，等待输出')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    // First visible thinking: the live group head owns the label; the header
+    // keeps only its clock.
+    mock.send({
+      type: 'block_delta',
+      runId: RUN_ID,
+      itemId: 'e2e-live-a1',
+      blockId: 'e2e-live-a1:0',
+      channel: 'thinking',
+      text: '先看调用方',
+    });
+    await expect(group.locator('.turn-segment')).toHaveCount(1);
+    await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    // Manual fold moves the label back to the header; reopening hands it back.
+    const headerButton = group.locator('.turn-running-block > button');
+    await headerButton.click();
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['正在思考']);
+    surfaces = await waitSurfaces(group);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    await headerButton.click();
+    await expect(group.locator('.turn-segment')).toHaveCount(1);
+    await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+
+    // A running tool names the concrete step with its detail.
+    mock.send(
+      blockStarted('e2e-live-a1:1', {
+        kind: 'tool',
+        id: 'tool-live-stage',
+        name: 'Bash',
+        input: { command: 'echo hi', description: '跑测试' },
+        running: true,
+      }),
+    );
+    await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在运行命令 · 跑测试']);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '正在运行命令')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    // The tool settles: the gap before the next model message reads as the
+    // waiting label on the still-live tail group.
+    mock.send({
+      type: 'tool_result',
+      runId: RUN_ID,
+      itemId: 'e2e-live-a1',
+      blockId: 'e2e-live-a1:1',
+      result: 'ok',
+      isError: false,
+    });
+    await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['等待模型响应']);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    mock.send({ type: 'turn_end', runId: RUN_ID, sessionId: SESSION_ID });
+    await expect(group.locator('.turn-digest')).toBeVisible();
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('concise folds the live group so the header carries the waiting label', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await seedTimeline(page, 'concise');
+    await installSocket(page, [
+      liveSnapshot({
+        stage: 'running',
+        events: [
+          userEvent(),
+          assistantStarted(),
+          blockStarted('e2e-live-a1:0', { kind: 'thinking', text: '先看调用方', done: false }),
+        ],
+      }),
+    ]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group).toBeVisible();
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    let surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual(['正在思考']);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+
+    const headerButton = group.locator('.turn-running-block > button');
+    await headerButton.click();
+    await expect(group.locator('.turn-segment')).toHaveCount(1);
+    await expect(group.locator('.turn-segment')).not.toHaveClass(/open/);
+    await expect.poll(async () => (await waitSurfaces(group)).segmentLabels).toEqual(['正在思考']);
+    surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+
+    await headerButton.click();
+    await expect(group.locator('.turn-segment')).toHaveCount(0);
+    await expect.poll(async () => (await waitSurfaces(group)).headerLabels).toEqual(['正在思考']);
+    surfaces = await waitSurfaces(group);
+    expect(countWaitLabel(surfaces, '正在思考')).toBe(1);
+    expect(errors).toEqual([]);
+  });
+
+  test('a non-live tail group leaves the waiting label to the header', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await seedTimeline(page, 'standard');
+    const notice: ServerMsg = {
+      type: 'notice',
+      runId: RUN_ID,
+      item: {
+        kind: 'notice',
+        id: 'e2e-notice-tail',
+        turnId: TURN_ID,
+        timestamp: isoNow(),
+        text: '记录提示',
+        level: 'info',
+      },
+    };
+    await installSocket(page, [
+      liveSnapshot({
+        stage: 'running',
+        events: [
+          userEvent(),
+          assistantStarted(),
+          blockStarted('e2e-live-a1:0', {
+            kind: 'tool',
+            id: 'tool-lived-tail',
+            name: 'Bash',
+            input: { command: 'echo hi', description: '跑测试' },
+            running: true,
+          }),
+          {
+            type: 'tool_result',
+            runId: RUN_ID,
+            itemId: 'e2e-live-a1',
+            blockId: 'e2e-live-a1:0',
+            result: 'ok',
+            isError: false,
+          },
+          notice,
+        ],
+      }),
+    ]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group).toBeVisible();
+    const surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual(['等待模型响应']);
+    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(1);
+    expect(surfaces.segmentLabels.some((label) => label.includes('等待模型响应'))).toBe(false);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(errors).toEqual([]);
+  });
+
+  test('pure streaming prose shows the clock only and no 工作中', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await seedTimeline(page, 'standard');
+    await installSocket(page, [
+      liveSnapshot({
+        stage: 'running',
+        events: [userEvent(), assistantStarted(), blockStarted('e2e-live-a1:0', { kind: 'text', text: '正在写答案' })],
+      }),
+    ]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group).toBeVisible();
+    const surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual([]);
+    expect(surfaces.segmentLabels).toEqual([]);
+    expect(surfaces.hasWorked).toBe(true);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+    expect(countWaitLabel(surfaces, '等待模型响应')).toBe(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('paused frozen keeps its waiting label and worked time', async ({ page }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (error) => errors.push(String(error)));
+    page.on('console', (message) => {
+      if (message.type() === 'error') errors.push(message.text());
+    });
+    await seedTimeline(page, 'standard');
+    await installSocket(page, [
+      liveSnapshot({
+        paused: true,
+        tasks: [makeTask('e2e-paused-task', 'running', '后台命令')],
+        events: initialLiveEvents(),
+      }),
+    ]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group).toBeVisible();
+    const surfaces = await waitSurfaces(group);
+    expect(surfaces.headerLabels).toEqual(['等待后台任务']);
+    expect(surfaces.hasWorked).toBe(true);
+    expect(countWaitLabel(surfaces, '等待后台任务')).toBe(1);
+    expect(noWorkingClaim(surfaces)).toBe(true);
+    const worked = await group.locator('.message-worked').first().textContent();
+    expect(worked).toContain('已工作');
+    expect(errors).toEqual([]);
+  });
+});
+
+test.describe('waiting feedback screenshots (zh-CN light)', () => {
+  test.use({ locale: 'zh-CN', colorScheme: 'light' });
+
+  test('captures a live thinking group head', async ({ page }) => {
+    await seedDevice(page, {
+      locale: 'zh-CN',
+      appearance: { themeFamily: 'graphite', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+    });
+    await installSocket(page, [
+      liveSnapshot({
+        stage: 'running',
+        events: [
+          userEvent(),
+          assistantStarted(),
+          blockStarted('e2e-live-a1:0', { kind: 'thinking', text: '先看调用方，再确认输出', done: false }),
+        ],
+      }),
+    ]);
+    await openSession(page);
+    const group = page.locator(focusGroup());
+    await expect(group.locator('.turn-segment')).toHaveCount(1);
+    await page.screenshot({ path: path.join(artifacts, 'waiting-feedback-zh-CN-light.png') });
+  });
+});
+
+test.describe('waiting feedback screenshots (en dark narrow)', () => {
+  test.use({ locale: 'en-US', colorScheme: 'dark', viewport: { width: 720, height: 900 } });
+
+  test('captures the preparing stage header', async ({ page }) => {
+    await seedDevice(page, {
+      locale: 'en',
+      appearance: { themeFamily: 'graphite', themeMode: 'dark', uiFontSize: 14, codeFontSize: 12 },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+    });
+    await installSocket(page, [liveSnapshot({ stage: 'preparing', events: [userEvent()] })]);
+    await openSession(page);
+    const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
+    await expect(placeholder).toBeVisible();
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['Preparing message']);
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+    await page.screenshot({ path: path.join(artifacts, 'waiting-feedback-en-dark-narrow.png') });
+  });
+});
+
+test.describe('waiting feedback screenshots (zh-TW light)', () => {
+  test.use({ locale: 'zh-TW', colorScheme: 'light' });
+
+  test('captures the starting stage header', async ({ page }) => {
+    await seedDevice(page, {
+      locale: 'zh-TW',
+      appearance: { themeFamily: 'graphite', themeMode: 'light', uiFontSize: 14, codeFontSize: 12 },
+      display: { timeline: 'standard', foldedReplies: 'final', showInternalEvents: false },
+    });
+    await installSocket(page, [liveSnapshot({ stage: 'starting', events: [userEvent()] })]);
+    await openSession(page);
+    const placeholder = page.locator('.focus-group[data-transcript-row="running"]');
+    await expect(placeholder).toBeVisible();
+    await expect.poll(async () => (await waitSurfaces(placeholder)).headerLabels).toEqual(['正在啟動執行環境']);
+    await page.screenshot({ path: path.join(artifacts, 'waiting-feedback-zh-TW-light.png') });
   });
 });

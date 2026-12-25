@@ -4554,6 +4554,16 @@ export default function App() {
   // the tasks the CLI keeps alive remain.
   const paused = Boolean(viewRun && !viewRun.ended && viewRun.paused);
   const working = running && !paused;
+  // A live run blocked on a permission, question or approval keeps the legacy
+  // turn header; the action label belongs to the session list.
+  const requiresAction = Boolean(
+    viewRun &&
+      !viewRun.ended &&
+      (viewRun.status === 'requires_action' ||
+        viewRun.permissions.length > 0 ||
+        viewRun.questions.length > 0 ||
+        viewRun.approvals.length > 0),
+  );
   // Every occupancy decision reads the server's single live `control` value;
   // a local Hermit run always wins (the server clears `control` for it).
   const controlState = deriveSessionControl(sessionSummary, running);
@@ -10206,6 +10216,9 @@ export default function App() {
                         turnActiveAt={paused ? undefined : viewRun?.turnActiveAt}
                         active
                         streaming={working}
+                        stage={viewRun?.stage}
+                        delivery={viewRun?.delivery}
+                        requiresAction={requiresAction}
                         activeSource={externalBusy || externalWaiting ? externalSourceName : undefined}
                         externalBusy={externalBusy}
                         externalWaiting={externalWaiting}
@@ -10251,6 +10264,9 @@ export default function App() {
                       // Only the live turn may render run state: an older turn
                       // can still hold a snapshot block marked unfinished.
                       streaming: isLiveTurn ? working : false,
+                      stage: isLiveTurn ? viewRun?.stage : undefined,
+                      delivery: isLiveTurn ? viewRun?.delivery : undefined,
+                      requiresAction: isLiveTurn ? requiresAction : false,
                       activeSource: externalHeld ? externalSourceName : undefined,
                       externalWaiting,
                       externalBusy,

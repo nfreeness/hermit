@@ -7,6 +7,7 @@ import type {
   FoldedReplies,
   ImageRef,
   Item,
+  RunStage,
   TimelineDetail,
   TurnChanges,
   TurnFileDiff,
@@ -23,6 +24,7 @@ import { awaitsModelResponse, toolRowLabel } from '../utils/tools';
 import { processKindOfActivity, type TurnActivity } from '../utils/activity';
 import { formatMessageTime } from '../utils/time';
 import { useServerClock } from '../state/serverClock';
+import { waitingState } from '../state/runs';
 import {
   closingAnswerKey,
   defaultGroupBodyOpen,
@@ -839,6 +841,7 @@ function TurnSegment({
   thinkingPreview,
   liveDetail,
   awaitingModel,
+  statusOverride = null,
   liveThinking = null,
   waitingToolIds,
   onPreviewFile,
@@ -872,6 +875,8 @@ function TurnSegment({
   liveDetail: boolean;
   /** No visible model output since the last step, so the live title names a wait. */
   awaitingModel: boolean;
+  /** Staged startup/waiting label that replaces the live title while it applies. */
+  statusOverride?: string | null;
   /** The thinking block still receiving Hermit-run tokens, if this run holds it. */
   liveThinking?: ThinkingBlockData | null;
   /** Calls the external writer is blocked on, so they do not read as done. */
@@ -925,8 +930,8 @@ function TurnSegment({
   // reads the old catalog; subscribing here re-renders again after activation,
   // and the memo follows the active locale.
   const summary = useMemo(
-    () => summarizeProcess(entries, live, liveDetail, awaitingModel, externalState),
-    [entries, live, liveDetail, awaitingModel, externalState, i18n.locale],
+    () => summarizeProcess(entries, live, liveDetail, awaitingModel, externalState, statusOverride),
+    [entries, live, liveDetail, awaitingModel, externalState, statusOverride, i18n.locale],
   );
   const shown = useStableLiveSummary(summary, live);
   const headRef = useRef<HTMLButtonElement | null>(null);
@@ -1168,6 +1173,9 @@ function TurnViewImpl({
   activeSource,
   externalWaiting = false,
   externalBusy = false,
+  stage,
+  delivery,
+  requiresAction = false,
   pendingQuestionId = null,
   messageId,
   turnId,
@@ -1232,6 +1240,12 @@ function TurnViewImpl({
    * live stream at telling that the model has not answered yet.
    */
   externalBusy?: boolean;
+  /** Server-reported startup stage of the live Hermit run; absent means unknown. */
+  stage?: RunStage;
+  /** Web-only in-flight send marker; while set the turn shows only 发送中. */
+  delivery?: 'sending';
+  /** The live run is blocked on a permission, question or approval. */
+  requiresAction?: boolean;
   /** The question the external writer is blocked on, when this turn holds it. */
   pendingQuestionId?: string | null;
   /** Transcript id the tap handler reports back, like a plain row's item id. */
@@ -1286,7 +1300,7 @@ function TurnViewImpl({
   // catalog. Subscribing to Lingui's context repaints this turn once activation
   // lands, and the status header (computed fresh each render) follows the new
   // language without waiting for an unrelated props or server update.
-  useLingui();
+  const { i18n } = useLingui();
   useServerClock();
   const items = useMemo(() => parts.flatMap((part) => (part.kind === 'items' ? part.items : [])), [parts]);
   const nodes = useMemo(
@@ -1536,17 +1550,88 @@ function TurnViewImpl({
           .filter((value) => Number.isFinite(value)),
       );
   const startNumber = Number.isFinite(startedMs) ? startedMs : null;
-  const header = turnHeaderStatus({ active, frozen, aborted, shutdown, durationMs, items, startedAt });
+  // A paused run's turn stays open (header, fold control) but the model is
+  // not working: process groups read as settled while `frozen` is set.
+  const modelWorking = active && !frozen;
+  // One waiting derivation for the header, the live group head and the list.
+  // Only a known stage (or the Web-only delivery marker) takes the staged
+  // path; external writers, older servers and unknown stages keep the legacy
+  // wording.
+  const waiting = useMemo(
+    () =>
+      waitingState(
+        {
+          paused: Boolean(frozen),
+          ended: !active,
+          status: requiresAction ? 'requires_action' : 'running',
+          stage,
+          delivery,
+          permissions: [],
+          questions: [],
+          approvals: [],
+          backgroundTasks: frozen?.backgroundTasks,
+        },
+        items,
+      ),
+    [active, frozen, requiresAction, stage, delivery, items, i18n.locale],
+  );
+  const staged =
+    waiting.kind === 'sending' ||
+    waiting.kind === 'starting' ||
+    waiting.kind === 'preparing' ||
+    waiting.kind === 'submitted' ||
+    waiting.kind === 'awaiting' ||
+    waiting.kind === 'working';
+  // Only a live process group head that is actually rendered (the turn is
+  // open and the group is live) owns the waiting label; the turn header then
+  // keeps just the clock. Folded, concise, non-live or group-less turns let
+  // the header carry the label.
+  const liveGroupHeadShown = useMemo(
+    () =>
+      staged &&
+      open &&
+      modelWorking &&
+      groups.some((group, index) => {
+        if (group.kind !== 'process') return false;
+        const hasRunning = group.nodes.some((node) => node.kind === 'tool' && node.block.running);
+        return processGroupLive({
+          active,
+          frozen: Boolean(frozen),
+          hasRunning,
+          isTail: index === lastVisibleGroupIndex,
+        });
+      }),
+    [staged, open, modelWorking, groups, lastVisibleGroupIndex, active, frozen],
+  );
+  const headerWaitingLabel = staged ? (liveGroupHeadShown ? null : waiting.label) : undefined;
+  const header = turnHeaderStatus({
+    active,
+    frozen,
+    aborted,
+    shutdown,
+    durationMs,
+    items,
+    startedAt,
+    waitingLabel: headerWaitingLabel,
+  });
   // A live stream reports the gap directly. A terminal's transcript only holds
   // finished rows, so its summary's `busy` flag is what makes the same gap
   // readable there: the turn is being worked on and no call is in flight.
   const awaitingModel = useMemo(
-    () => active && (streaming || externalBusy) && awaitsModelResponse(items),
-    [active, streaming, externalBusy, items],
+    () => active && (streaming || externalBusy) && (staged ? waiting.kind === 'awaiting' : awaitsModelResponse(items)),
+    [active, streaming, externalBusy, staged, waiting.kind, items],
   );
-  // A paused run's turn stays open (header, fold control) but the model is
-  // not working: process groups read as settled while `frozen` is set.
-  const modelWorking = active && !frozen;
+  // Staged startup/waiting phases replace the live group title; working keeps
+  // the concrete step (running tool with detail, or thinking).
+  const groupStatusOverride =
+    staged &&
+    (waiting.kind === 'sending' ||
+      waiting.kind === 'starting' ||
+      waiting.kind === 'preparing' ||
+      waiting.kind === 'submitted' ||
+      waiting.kind === 'awaiting')
+      ? waiting.label
+      : null;
   // An external writer's live phase. Its transcript only holds finished rows,
   // so `busy` plus "no call in flight" is what makes the gap readable.
   const externalReplying = active && externalBusy && !externalWaiting && awaitingModel;
@@ -1721,6 +1806,7 @@ function TurnViewImpl({
             thinkingPreview={policy.thinkingPreview}
             liveDetail={policy.liveDetail}
             awaitingModel={awaitingModel}
+            statusOverride={groupStatusOverride}
             liveThinking={liveThinking}
             entering={entering}
             onPreviewFile={onPreviewFile}
@@ -1789,6 +1875,7 @@ function TurnViewImpl({
       policy.thinkingPreview,
       policy.liveDetail,
       awaitingModel,
+      groupStatusOverride,
       liveThinking,
       entering,
       pendingToolIds,
@@ -1866,9 +1953,11 @@ function TurnViewImpl({
                         </span>
                       ) : (
                         <>
-                          <span className="turn-running-label" role="status" aria-live="polite">
-                            {header.kind === 'working' ? header.label : ''}
-                          </span>
+                          {header.kind === 'working' && header.label && (
+                            <span className="turn-running-label" role="status" aria-live="polite">
+                              {header.label}
+                            </span>
+                          )}
                           <Elapsed
                             active
                             startMs={startNumber}
@@ -1899,7 +1988,7 @@ function TurnViewImpl({
                         <span className="turn-running-label">{headerSnapshot.text}</span>
                       ) : (
                         <>
-                          <span className="turn-running-label">{headerSnapshot.label}</span>
+                          {headerSnapshot.label && <span className="turn-running-label">{headerSnapshot.label}</span>}
                           {snapshotElapsed && <span className="message-worked">{snapshotElapsed}</span>}
                         </>
                       )}
