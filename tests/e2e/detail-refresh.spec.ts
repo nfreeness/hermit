@@ -300,6 +300,70 @@ async function waitIndexed(request: APIRequestContext, id: string): Promise<Sess
   return detail!;
 }
 
+const CACHE_DB_PREFIX = 'hermit.cache.v1.';
+
+/** Whether one versioned cache record exists in IndexedDB for `sessionId`. */
+function hasCacheRecord(
+  page: Page,
+  store: 'tail-segments' | 'transcripts',
+  keyField: 'sessionId' | 'id',
+  sessionId: string,
+): Promise<boolean> {
+  return page.evaluate(
+    async ({ prefix, store, keyField, sessionId }) => {
+      const list = await indexedDB.databases();
+      for (const info of list) {
+        if (!info.name || !info.name.startsWith(prefix)) continue;
+        const db = await new Promise<IDBDatabase>((resolve, reject) => {
+          const request = indexedDB.open(info.name!);
+          request.onsuccess = () => resolve(request.result);
+          request.onerror = () => reject(request.error);
+        });
+        try {
+          if (!db.objectStoreNames.contains(store)) continue;
+          const record = await new Promise<unknown>((resolve, reject) => {
+            const request = db.transaction(store, 'readonly').objectStore(store).get(sessionId);
+            request.onsuccess = () => resolve(request.result);
+            request.onerror = () => reject(request.error);
+          });
+          if (record && (record as Record<string, unknown>)[keyField] === sessionId) return true;
+        } finally {
+          db.close();
+        }
+      }
+      return false;
+    },
+    { prefix: CACHE_DB_PREFIX, store, keyField, sessionId },
+  );
+}
+
+/** Drop the cached sidebar list so a reload must take its rows from the server response. */
+function clearCachedLists(page: Page): Promise<void> {
+  return page.evaluate(async (prefix) => {
+    const list = await indexedDB.databases();
+    for (const info of list) {
+      if (!info.name || !info.name.startsWith(prefix)) continue;
+      const db = await new Promise<IDBDatabase>((resolve, reject) => {
+        const request = indexedDB.open(info.name!);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      try {
+        if (!db.objectStoreNames.contains('lists')) continue;
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction('lists', 'readwrite');
+          tx.objectStore('lists').clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        });
+      } finally {
+        db.close();
+      }
+    }
+  }, CACHE_DB_PREFIX);
+}
+
 async function fetchDetail(request: APIRequestContext, id: string): Promise<SessionDetail> {
   const response = await request.get(`/api/sessions/${id}?limit=400&maxBytes=1048576`, { headers });
   expect(response.ok()).toBe(true);
@@ -1190,5 +1254,198 @@ test.describe('detail refresh catch-up', () => {
     await page.waitForTimeout(500);
     await expect(page.locator('.markdown', { hasText: '最新未读回复：未读首帧无需等待 HTTP' })).toBeVisible();
     expect(detailRequests).toBe(0);
+  });
+
+  test('an unconfirmed cached unread session keeps its sidebar dot hidden until hello and confirmation settle', async ({
+    page,
+    request,
+  }) => {
+    const fixture = makeFixture('未读延迟握手');
+    await waitIndexed(request, fixture.id);
+    const marker = '首轮旧回复：未读延迟握手';
+    const errors = watchConsole(page);
+    await withCompact(page, false);
+
+    // Warm both the history cache (painted by the legacy path before hello)
+    // and the versioned tail cache, then mark the session unread.
+    await page.goto(`/session/${fixture.id}${TOKEN_QUERY}`);
+    await expect(page.locator('.markdown', { hasText: marker })).toBeVisible({ timeout: 15_000 });
+    await expect.poll(() => hasCacheRecord(page, 'transcripts', 'id', fixture.id), { timeout: 10_000 }).toBe(true);
+    await expect
+      .poll(() => hasCacheRecord(page, 'tail-segments', 'sessionId', fixture.id), { timeout: 10_000 })
+      .toBe(true);
+    await clearCachedLists(page);
+    const marked = await request.post(`/api/sessions/${fixture.id}/unread`, {
+      headers,
+      data: { unread: true },
+    });
+    expect(marked.ok()).toBe(true);
+    expect(((await marked.json()) as { unreadContentOrder?: unknown }).unreadContentOrder).toBeTruthy();
+
+    let releaseHello!: () => void;
+    const helloGate = new Promise<void>((resolve) => {
+      releaseHello = resolve;
+    });
+    let releaseConfirm!: () => void;
+    const confirmGate = new Promise<void>((resolve) => {
+      releaseConfirm = resolve;
+    });
+    let helloHeld = 0;
+    let confirmHeld = 0;
+    let watchSeen = false;
+    type WsFrame = { type?: unknown; sessionId?: unknown; entries?: unknown; ids?: unknown };
+    const touchesSession = (frame: WsFrame): boolean => {
+      if (frame.sessionId === fixture.id) return true;
+      return (
+        frame.type === 'session_tail_ack' &&
+        Array.isArray(frame.entries) &&
+        frame.entries.some((entry) => (entry as { id?: unknown } | null)?.id === fixture.id)
+      );
+    };
+    const isConfirmation = (frame: WsFrame): boolean =>
+      touchesSession(frame) &&
+      (frame.type === 'session_tail' || frame.type === 'session_tail_ack' || frame.type === 'session_tail_skip');
+    await page.addInitScript(() => {
+      const state = { sawDot: false, firstDotAt: null as number | null };
+      (window as unknown as { __unreadDotProbe?: typeof state }).__unreadDotProbe = state;
+      const scan = () => {
+        if (state.sawDot || document.querySelector('.session-unread') === null) return;
+        state.sawDot = true;
+        state.firstDotAt = performance.now();
+      };
+      const start = () => {
+        scan();
+        new MutationObserver(scan).observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+        });
+        const tick = () => {
+          scan();
+          window.requestAnimationFrame(tick);
+        };
+        window.requestAnimationFrame(tick);
+      };
+      if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+      else start();
+    });
+    await page.routeWebSocket(/\/ws(\?|$)/, (ws) => {
+      const server = ws.connectToServer();
+      ws.onMessage((message) => {
+        const text = typeof message === 'string' ? message : message.toString('utf8');
+        try {
+          const frame = JSON.parse(text) as WsFrame;
+          if (frame?.type === 'session_watch' && Array.isArray(frame.ids) && frame.ids.includes(fixture.id)) {
+            watchSeen = true;
+          }
+        } catch {
+          /* forward as is */
+        }
+        server.send(text);
+      });
+      server.onMessage((message) => {
+        const text = typeof message === 'string' ? message : message.toString('utf8');
+        let frame: WsFrame | null = null;
+        try {
+          frame = JSON.parse(text) as WsFrame;
+        } catch {
+          /* forward as is */
+        }
+        if (frame?.type === 'hello') {
+          helloHeld += 1;
+          void helloGate.then(() => ws.send(text));
+          return;
+        }
+        if (frame && isConfirmation(frame)) {
+          confirmHeld += 1;
+          void confirmGate.then(() => ws.send(text));
+          return;
+        }
+        ws.send(text);
+      });
+    });
+
+    const readPosts: string[] = [];
+    page.on('request', (outgoing) => {
+      const url = new URL(outgoing.url());
+      if (outgoing.method() !== 'POST' || url.pathname !== `/api/sessions/${fixture.id}/unread`) return;
+      const body = outgoing.postDataJSON() as { unread?: unknown } | null;
+      if (body?.unread === false) readPosts.push(outgoing.postData() ?? '');
+    });
+    const listResponse = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.request().method() === 'GET' && url.pathname === '/api/sessions';
+    });
+    const probe = () =>
+      page.evaluate(
+        () =>
+          (window as unknown as { __unreadDotProbe?: { sawDot: boolean; firstDotAt: number | null } })
+            .__unreadDotProbe ?? null,
+      );
+    const row = page.locator(`.session-row[data-session-id="${fixture.id}"]`).first();
+    try {
+      await page.reload();
+      const listed = (await (await listResponse).json()) as Array<{
+        id: string;
+        unreadAt?: string;
+        unreadContentOrder?: unknown;
+      }>;
+      const listedRow = Array.isArray(listed) ? listed.find((item) => item.id === fixture.id) : undefined;
+      expect(listedRow?.unreadAt).toBeTruthy();
+      expect(listedRow?.unreadContentOrder).toBeTruthy();
+
+      // Pre-hello: the cached transcript is already on screen and the server
+      // list delivered the unread mark, yet no dot may render.
+      await expect(row).toBeVisible({ timeout: 15_000 });
+      await expect(page.locator('.markdown', { hasText: marker })).toBeVisible({ timeout: 15_000 });
+      expect(helloHeld).toBe(1);
+      await expect(row.locator('.session-unread')).toHaveCount(0);
+      await expect(page.locator('.session-unread')).toHaveCount(0);
+      expect(await probe()).toMatchObject({ sawDot: false, firstDotAt: null });
+      await page.screenshot({ path: path.join(artifacts, 'session-tail-open-fix2-unconfirmed-hello-held.png') });
+
+      // Hello processed but no confirmation delivered: still gated.
+      releaseHello();
+      await expect.poll(() => watchSeen, { timeout: 10_000 }).toBe(true);
+      await expect.poll(() => confirmHeld, { timeout: 10_000 }).toBeGreaterThan(0);
+      await expect(page.locator('.markdown', { hasText: marker })).toBeVisible({ timeout: 15_000 });
+      await expect(row.locator('.session-unread')).toHaveCount(0);
+      expect(readPosts).toHaveLength(0);
+      expect(await probe()).toMatchObject({ sawDot: false, firstDotAt: null });
+      await page.screenshot({ path: path.join(artifacts, 'session-tail-open-fix2-unconfirmed-confirm-held.png') });
+      const during = (await (await request.get('/api/sessions?compact=1', { headers })).json()) as Array<{
+        id: string;
+        unreadAt?: string;
+      }>;
+      expect(during.find((item) => item.id === fixture.id)?.unreadAt).toBeTruthy();
+
+      // Releasing the confirmation lets the normal settlement clear the mark.
+      releaseConfirm();
+      await expect
+        .poll(
+          async () => {
+            const response = await request.get('/api/sessions?compact=1', { headers });
+            const list = (await response.json()) as Array<{ id: string; unreadAt?: string }>;
+            return list.find((item) => item.id === fixture.id)?.unreadAt ?? null;
+          },
+          { timeout: 10_000 },
+        )
+        .toBeNull();
+      await expect.poll(() => readPosts.length, { timeout: 10_000 }).toBeGreaterThan(0);
+      await expect(page.locator('.markdown', { hasText: marker })).toBeVisible();
+      await expect(page.locator('.session-unread')).toHaveCount(0);
+      expect(await probe()).toMatchObject({ sawDot: false, firstDotAt: null });
+      expect(errors).toEqual([]);
+      await page.screenshot({ path: path.join(artifacts, 'session-tail-open-fix2-after-confirm.png') });
+    } finally {
+      releaseHello();
+      releaseConfirm();
+      await request
+        .post(`/api/sessions/${fixture.id}/unread`, {
+          headers,
+          data: { unread: false },
+        })
+        .catch(() => {});
+    }
   });
 });
