@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   captureDetailEtagSnapshot,
+  captureDetailEtagSnapshotAsync,
   detailEtagFor,
+  detailEtagForAsync,
   detailEtagFromSnapshot,
   type DetailEtagInput,
 } from './detail-etag.js';
@@ -139,4 +141,40 @@ test('recorded turn durations are part of the ETag fingerprint', () => {
   );
   // The pre-record ETag no longer revalidates once the record exists.
   assert.notEqual(detailEtagFor({ ...base, turnDurations: { 'turn-1': 35_000 } }), absent);
+});
+
+test('async main-thread ETag helpers match the worker-side synchronous snapshot', async () => {
+  const sessionId = 'session-async-etag';
+  const file = path.join(root, `${sessionId}.jsonl`);
+  fs.writeFileSync(file, '{"row":1}\n');
+  const base: DetailEtagInput = {
+    sessionId,
+    file,
+    backend: 'claude-code',
+    snapshot: snapshot(),
+    query: {},
+    includeSubagents: true,
+  };
+  const missing: DetailEtagInput = { ...base, sessionId: 'session-async-missing', file: path.join(root, 'missing.jsonl') };
+  assert.equal(await detailEtagForAsync(base), detailEtagFor(base));
+  assert.equal(await detailEtagForAsync(missing), detailEtagFor(missing));
+  const before = await captureDetailEtagSnapshotAsync(base);
+  assert.equal(detailEtagFromSnapshot(base, before), detailEtagFor(base));
+
+  fs.appendFileSync(file, '{"row":2}\n');
+  const subagents = path.join(root, sessionId, 'subagents');
+  fs.mkdirSync(subagents, { recursive: true });
+  fs.writeFileSync(path.join(subagents, 'agent-a.jsonl'), '{"child":1}\n');
+  const afterFile = await detailEtagForAsync(base);
+  assert.notEqual(afterFile, detailEtagFromSnapshot(base, before));
+  assert.equal(afterFile, detailEtagFor(base));
+
+  fs.writeFileSync(path.join(subagents, 'agent-a.jsonl'), '{"child":1}\n{"child":2}\n');
+  const afterChild = await detailEtagForAsync(base);
+  assert.notEqual(afterChild, afterFile);
+  assert.equal(afterChild, detailEtagFor(base));
+  assert.equal(
+    await detailEtagForAsync({ ...base, includeSubagents: false }),
+    detailEtagFor({ ...base, includeSubagents: false }),
+  );
 });

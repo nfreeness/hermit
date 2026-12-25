@@ -1,10 +1,13 @@
 import { closeSync, openSync } from 'node:fs';
+import { open as openAsync } from 'node:fs/promises';
 import path from 'node:path';
 import {
   MAX_INDEX_LINE_BYTES,
   TranscriptChangedError,
   preservesSnapshotPrefix,
   snapshotFd,
+  snapshotFileHandle,
+  streamFdLinesAsync,
   streamFdLinesSync,
 } from '../transcript/read.js';
 import type {
@@ -252,6 +255,57 @@ function hunksFromRow(result: Record<string, unknown>): TurnDiffHunk[] {
  * different file on every click, and re-reading a 10 MB transcript each time
  * would make browsing a turn feel broken.
  */
+function createEditCollector(includeSidechain: boolean): {
+  events: FileEditEvent[];
+  promptByTurn: Map<string, string>;
+  handleLine: (line: string) => void;
+} {
+  const events: FileEditEvent[] = [];
+  const promptByTurn = new Map<string, string>();
+  const handleLine = (line: string): void => {
+    if (!line.trim()) return;
+    let row: Record<string, unknown>;
+    try {
+      row = JSON.parse(line) as Record<string, unknown>;
+    } catch {
+      return;
+    }
+    if (row.type !== 'user') return;
+    // Agent transcripts are sidechain throughout; a main transcript can hold
+    // inline sidechain rows from older CLI versions.
+    if (!includeSidechain && row.isSidechain === true) return;
+    const promptId = typeof row.promptId === 'string' ? row.promptId : null;
+    if (typeof row.uuid === 'string' && promptId) promptByTurn.set(row.uuid, promptId);
+    const result = asObject(row.toolUseResult);
+    if (!result || typeof result.filePath !== 'string' || !result.filePath) return;
+    const message = asObject(row.message);
+    const content = Array.isArray(message?.content) ? message.content : [];
+    let isError = false;
+    for (const block of content) {
+      const entry = asObject(block);
+      if (entry?.type === 'tool_result' && entry.is_error === true) isError = true;
+    }
+    if (isError) return;
+    const hunks = hunksFromRow(result);
+    const counts = patchCounts(hunks);
+    if (result.type === 'create' && typeof result.content === 'string' && hunks.length === 0) {
+      counts.additions = countNewlines(result.content);
+    }
+    const binary = typeof result.content === 'string' && result.content.includes('\0');
+    events.push({
+      promptId,
+      timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
+      absolutePath: result.filePath,
+      status: result.type === 'create' ? 'added' : 'modified',
+      additions: counts.additions,
+      deletions: counts.deletions,
+      hunks,
+      ...(binary ? { binary: true as const } : {}),
+    });
+  };
+  return { events, promptByTurn, handleLine };
+}
+
 function transcriptEdits(file: string, includeSidechain = false): TranscriptEdits {
   const mode = includeSidechain ? 'side' : 'main';
   for (let attempt = 0; ; attempt += 1) {
@@ -270,49 +324,7 @@ function transcriptEdits(file: string, includeSidechain = false): TranscriptEdit
       if (!Number.isSafeInteger(size) || size < 0) {
         throw new TranscriptChangedError('transcript size is not representable');
       }
-      const events: FileEditEvent[] = [];
-      const promptByTurn = new Map<string, string>();
-      const handleLine = (line: string): void => {
-        if (!line.trim()) return;
-        let row: Record<string, unknown>;
-        try {
-          row = JSON.parse(line) as Record<string, unknown>;
-        } catch {
-          return;
-        }
-        if (row.type !== 'user') return;
-        // Agent transcripts are sidechain throughout; a main transcript can hold
-        // inline sidechain rows from older CLI versions.
-        if (!includeSidechain && row.isSidechain === true) return;
-        const promptId = typeof row.promptId === 'string' ? row.promptId : null;
-        if (typeof row.uuid === 'string' && promptId) promptByTurn.set(row.uuid, promptId);
-        const result = asObject(row.toolUseResult);
-        if (!result || typeof result.filePath !== 'string' || !result.filePath) return;
-        const message = asObject(row.message);
-        const content = Array.isArray(message?.content) ? message.content : [];
-        let isError = false;
-        for (const block of content) {
-          const entry = asObject(block);
-          if (entry?.type === 'tool_result' && entry.is_error === true) isError = true;
-        }
-        if (isError) return;
-        const hunks = hunksFromRow(result);
-        const counts = patchCounts(hunks);
-        if (result.type === 'create' && typeof result.content === 'string' && hunks.length === 0) {
-          counts.additions = countNewlines(result.content);
-        }
-        const binary = typeof result.content === 'string' && result.content.includes('\0');
-        events.push({
-          promptId,
-          timestamp: typeof row.timestamp === 'string' ? row.timestamp : null,
-          absolutePath: result.filePath,
-          status: result.type === 'create' ? 'added' : 'modified',
-          additions: counts.additions,
-          deletions: counts.deletions,
-          hunks,
-          ...(binary ? { binary: true as const } : {}),
-        });
-      };
+      const { events, promptByTurn, handleLine } = createEditCollector(includeSidechain);
       const stream = streamFdLinesSync({ fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
       if (stream.bytesRead !== size) {
         throw new TranscriptChangedError('transcript ended before the snapshot size');
@@ -338,6 +350,61 @@ function transcriptEdits(file: string, includeSidechain = false): TranscriptEdit
       if (fd >= 0) {
         try {
           closeSync(fd);
+        } catch {
+          /* the descriptor is already gone */
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Async main-thread counterpart of {@link transcriptEdits}: same cache,
+ * snapshot checks and parsing, but the transcript is read through a promise
+ * file handle so request paths never block the event loop on disk I/O.
+ */
+async function transcriptEditsAsync(file: string, includeSidechain = false): Promise<TranscriptEdits> {
+  const mode = includeSidechain ? 'side' : 'main';
+  for (let attempt = 0; ; attempt += 1) {
+    let handle: Awaited<ReturnType<typeof openAsync>> | null = null;
+    try {
+      handle = await openAsync(file, 'r');
+      const beforeBig = await snapshotFileHandle(handle);
+      const key = `${beforeBig.mtimeNs}:${beforeBig.ctimeNs}:${beforeBig.size}:${mode}`;
+      const cached = editCache.get(file);
+      if (cached && cached.key === key) {
+        editCache.delete(file);
+        editCache.set(file, cached);
+        return cached.value;
+      }
+      const size = Number(beforeBig.size);
+      if (!Number.isSafeInteger(size) || size < 0) {
+        throw new TranscriptChangedError('transcript size is not representable');
+      }
+      const { events, promptByTurn, handleLine } = createEditCollector(includeSidechain);
+      const stream = await streamFdLinesAsync({ fd: handle.fd, size, maxLineBytes: MAX_INDEX_LINE_BYTES }, handleLine);
+      if (stream.bytesRead !== size) {
+        throw new TranscriptChangedError('transcript ended before the snapshot size');
+      }
+      if (stream.skippedLongLines > 0) {
+        console.warn('[transcript] 跳过长行', {
+          file,
+          scope: 'transcriptEdits',
+          skippedLongLines: stream.skippedLongLines,
+        });
+      }
+      afterReadHook?.(file);
+      if (!preservesSnapshotPrefix(beforeBig, await snapshotFileHandle(handle))) {
+        throw new TranscriptChangedError('transcript changed during edit read');
+      }
+      return rememberEdits(file, key, { events, promptByTurn });
+    } catch (error) {
+      if (attempt === 0 && error instanceof TranscriptChangedError) continue;
+      throw error;
+    } finally {
+      if (handle) {
+        try {
+          await handle.close();
         } catch {
           /* the descriptor is already gone */
         }
@@ -426,8 +493,7 @@ export function turnFileDiff(
  * keep writing into the same transcript, so all of it counts as that launch's
  * work; the parent turn is identified by the tool_use id, not by timestamps.
  */
-export function agentFileChanges(transcript: string, cwd: string | null): TurnChangeFile[] {
-  const { events } = transcriptEdits(transcript, true);
+function wireAgentEvents(events: FileEditEvent[], cwd: string | null): TurnChangeFile[] {
   const merged = new Map<string, FileChange>();
   for (const event of events) {
     const change: FileChange = {
@@ -442,6 +508,17 @@ export function agentFileChanges(transcript: string, cwd: string | null): TurnCh
     merged.set(change.absolutePath, existing ? mergeFileChange(existing, change) : change);
   }
   return [...merged.values()].map((change) => toWireFile(change, cwd)).sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function agentFileChanges(transcript: string, cwd: string | null): TurnChangeFile[] {
+  const { events } = transcriptEdits(transcript, true);
+  return wireAgentEvents(events, cwd);
+}
+
+/** Async main-thread counterpart of {@link agentFileChanges}. */
+export async function agentFileChangesAsync(transcript: string, cwd: string | null): Promise<TurnChangeFile[]> {
+  const { events } = await transcriptEditsAsync(transcript, true);
+  return wireAgentEvents(events, cwd);
 }
 
 /** The diff one agent recorded for one file, over the whole transcript. */

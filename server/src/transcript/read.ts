@@ -1,4 +1,5 @@
 import { createReadStream, fstatSync, read as fsRead, readFileSync, readSync, statSync } from 'node:fs';
+import type { FileHandle } from 'node:fs/promises';
 import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream';
 import { promisify } from 'node:util';
@@ -69,6 +70,19 @@ export interface FdSnapshot {
 /** Identity of the file behind an open descriptor, for snapshot checks. */
 export function snapshotFd(fd: number): FdSnapshot {
   const stat = fstatSync(fd, { bigint: true });
+  return {
+    dev: stat.dev,
+    ino: stat.ino,
+    nlink: stat.nlink,
+    size: stat.size,
+    mtimeNs: stat.mtimeNs,
+    ctimeNs: stat.ctimeNs,
+  };
+}
+
+/** Async equivalent of {@link snapshotFd} for a main-thread file handle. */
+export async function snapshotFileHandle(handle: FileHandle): Promise<FdSnapshot> {
+  const stat = await handle.stat({ bigint: true });
   return {
     dev: stat.dev,
     ino: stat.ino,

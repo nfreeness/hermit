@@ -94,7 +94,7 @@ import { parserVersionFor } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimes } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
-import { turnDiffForReview, withSubagentChanges } from '../claude/turn-review.js';
+import { turnDiffForReview, withSubagentChangesAsync } from '../claude/turn-review.js';
 import {
   HOME,
   LOGS_DIR,
@@ -195,7 +195,7 @@ import {
   transformDetailItem,
   type DetailPipelineResponse,
 } from '../transcript/detail-pipeline.js';
-import { getDetailVersions, transcriptVersionInputs } from '../transcript/detail-version.js';
+import { getDetailVersions, transcriptVersionInputsAsync } from '../transcript/detail-version.js';
 import { noteUnreadCancelled } from '../state/unread-tail.js';
 import { TAIL_FRAME_MAX_BYTES } from '../transcript/tail-projection.js';
 import { TAIL_LIMIT, TAIL_MAX_BYTES } from '../transcript/tail-ring.js';
@@ -241,7 +241,11 @@ import {
   type TranscriptDynamicSnapshot,
 } from '../transcript/detail-merge.js';
 import { captureDynamicSnapshot, captureDynamicSnapshotWithOrder } from '../transcript/dynamic-snapshot.js';
-import { detailEtagFor } from '../transcript/detail-etag.js';
+import {
+  captureDetailEtagSnapshotAsync,
+  detailEtagForAsync,
+  detailEtagFromSnapshot,
+} from '../transcript/detail-etag.js';
 import {
   InteractiveCanceledError,
   InteractiveJobError,
@@ -2937,14 +2941,25 @@ export function apiRouter(deps: ApiDeps): Router {
         const snapshot = captureDynamicSnapshot(id, deps.runManager, prompts, listed, { state }, deps.controls);
         const backend = snapshot.recordedBackend ?? backendOfSession(id) ?? 'claude-code';
         const turnDurations = readTurnDurations(id);
+        const includeSubagents = backend === 'claude-code';
+        const versionInputs = await captureDetailEtagSnapshotAsync({
+          sessionId: id,
+          file,
+          snapshot,
+          includeSubagents,
+        });
         return await pool.detail({
           sessionId: id,
           file,
           backend,
           snapshot,
           query: {},
-          includeSubagents: backend === 'claude-code',
+          includeSubagents,
           turnDurations,
+          versionInputs: {
+            fileIdentity: versionInputs.fileVersion,
+            subagentsDigest: versionInputs.subagentsVersion,
+          },
           signal,
         });
       });
@@ -3199,7 +3214,7 @@ export function apiRouter(deps: ApiDeps): Router {
         if (fullLegacy) {
           // Revalidate from the pre-parse fingerprint so an unchanged client
           // gets a 304 without dispatching a worker parse or serialization.
-          const etag = detailEtagFor(input);
+          const etag = detailEtagFromSnapshot(input, await captureDetailEtagSnapshotAsync(input));
           res.setHeader('ETag', etag);
           res.vary('Accept-Encoding');
           if (req.fresh) {
@@ -3213,7 +3228,7 @@ export function apiRouter(deps: ApiDeps): Router {
               // A transcript_changed retry must not reuse the stale ETag from
               // the failed attempt; the worker also recomputes the final ETag
               // from the parsed snapshot and reports it in stream_meta.
-              const attemptEtag = attempt === 0 ? etag : detailEtagFor(input);
+              const attemptEtag = attempt === 0 ? etag : await detailEtagForAsync(input);
               await pool.detailStream(
                 { ...input, etag: attemptEtag },
                 {
@@ -3268,20 +3283,30 @@ export function apiRouter(deps: ApiDeps): Router {
             const attemptInput = { ...input, turnDurations: attemptDurations };
             const beforeInputs =
               !originNotListed && file
-                ? transcriptVersionInputs({
+                ? await transcriptVersionInputsAsync({
                     file,
                     sessionId: id,
                     parserVersion: parserVersionFor(backend),
                     turnDurations: attemptDurations,
                   })
                 : null;
-            const candidate = await pool.detail(attemptInput);
+            const candidate = await pool.detail(
+              beforeInputs
+                ? {
+                    ...attemptInput,
+                    versionInputs: {
+                      fileIdentity: beforeInputs.fileIdentity,
+                      subagentsDigest: beforeInputs.subagentsDigest ?? '',
+                    },
+                  }
+                : attemptInput,
+            );
             if (!candidate) {
               response = null;
               break;
             }
             if (beforeInputs) {
-              const afterInputs = transcriptVersionInputs({
+              const afterInputs = await transcriptVersionInputsAsync({
                 file,
                 sessionId: id,
                 parserVersion: parserVersionFor(backend),
@@ -3336,7 +3361,7 @@ export function apiRouter(deps: ApiDeps): Router {
     })();
   });
 
-  router.get('/sessions/:id', (req, res) => {
+  router.get('/sessions/:id', asyncRoute(async (req, res) => {
     const stored = deps.transcript.getSession(req.params.id);
     const state = getSessionState(req.params.id);
     const origin = state.origin === 'run' ? sessionOriginSummary(req.params.id, state) : null;
@@ -3347,11 +3372,11 @@ export function apiRouter(deps: ApiDeps): Router {
     // non-origin session keeps the old parse-on-demand behavior.
     const listedStored = stored && (origin === null || listedTranscript(req.params.id) !== null) ? stored : null;
     const detail = listedStored
-      ? withSubagentChanges(req.params.id, listedStored)
+      ? await withSubagentChangesAsync(req.params.id, listedStored)
       : origin
         ? { summary: origin, items: [], turns: [] }
         : stored
-          ? withSubagentChanges(req.params.id, stored)
+          ? await withSubagentChangesAsync(req.params.id, stored)
           : null;
     if (!detail) return sendError(res, 404, 'session_missing', 'session not found');
     const summary = mergeSummary(
@@ -3446,7 +3471,7 @@ export function apiRouter(deps: ApiDeps): Router {
       ...(detail.historyTruncated ? { historyTruncated: true } : {}),
     };
     void sendJson(req, res, payload);
-  });
+  }));
 
   /**
    * The runtime's current goal. A goal outlives the run that set it but not

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { readdirSync, statSync } from 'node:fs';
+import { readdir as readdirAsync, stat as statAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { DetailQueryInput, ParsedDetailBase } from './detail-pipeline.js';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
@@ -42,9 +43,28 @@ export function transcriptFileVersion(file: string): string {
   }
 }
 
+/** Async main-thread counterpart of {@link transcriptFileVersion}. */
+export async function transcriptFileVersionAsync(file: string): Promise<string> {
+  try {
+    const stat = await statAsync(file, { bigint: true });
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+  } catch {
+    return 'missing';
+  }
+}
+
 export function subagentDirectoryVersion(file: string | null | undefined, sessionId: string): string {
   if (!file) return '';
   return directoryVersion(path.join(path.dirname(file), sessionId, 'subagents'));
+}
+
+/** Async main-thread counterpart of {@link subagentDirectoryVersion}. */
+export async function subagentDirectoryVersionAsync(
+  file: string | null | undefined,
+  sessionId: string,
+): Promise<string> {
+  if (!file) return '';
+  return directoryVersionAsync(path.join(path.dirname(file), sessionId, 'subagents'));
 }
 
 function directoryVersion(dir: string): string {
@@ -68,12 +88,44 @@ function directoryVersion(dir: string): string {
   return parts.join('|');
 }
 
+async function directoryVersionAsync(dir: string): Promise<string> {
+  let names: string[];
+  try {
+    names = (await readdirAsync(dir)).sort();
+  } catch {
+    return '';
+  }
+  const parts = await Promise.all(
+    names.map(async (name) => {
+      let version = 'missing';
+      try {
+        const stat = await statAsync(path.join(dir, name), { bigint: true });
+        version = `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+      } catch {
+        /* vanished between readdir and stat; still a distinct fingerprint */
+      }
+      return `${name}=${version}`;
+    }),
+  );
+  return parts.join('|');
+}
+
 /** Capture the live evidence that a detail response must be built from. */
 export function captureDetailEtagSnapshot(input: DetailEtagInput): DetailEtagSnapshot {
   const file = input.file;
   return {
     fileVersion: file ? transcriptFileVersion(file) : '',
     subagentsVersion: input.includeSubagents === true ? subagentDirectoryVersion(file, input.sessionId) : '',
+  };
+}
+
+/** Async main-thread counterpart of {@link captureDetailEtagSnapshot}. */
+export async function captureDetailEtagSnapshotAsync(input: DetailEtagInput): Promise<DetailEtagSnapshot> {
+  const file = input.file;
+  return {
+    fileVersion: file ? await transcriptFileVersionAsync(file) : '',
+    subagentsVersion:
+      input.includeSubagents === true ? await subagentDirectoryVersionAsync(file, input.sessionId) : '',
   };
 }
 
@@ -96,4 +148,9 @@ export function detailEtagFromSnapshot(input: DetailEtagInput, snapshot: DetailE
 
 export function detailEtagFor(input: DetailEtagInput): string {
   return detailEtagFromSnapshot(input, captureDetailEtagSnapshot(input));
+}
+
+/** Async main-thread counterpart of {@link detailEtagFor}. */
+export async function detailEtagForAsync(input: DetailEtagInput): Promise<string> {
+  return detailEtagFromSnapshot(input, await captureDetailEtagSnapshotAsync(input));
 }

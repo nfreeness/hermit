@@ -1,4 +1,5 @@
 import { closeSync, existsSync, openSync, readdirSync, statSync } from 'node:fs';
+import { readdir as readdirAsync, readFile as readFileAsync } from 'node:fs/promises';
 import path from 'node:path';
 import type { SubagentDetail, SubagentInfo, SubagentStatus, SubagentTerminalReason } from '@hermit/protocol';
 import { parseTaskNotifications } from './parser.js';
@@ -1069,6 +1070,48 @@ export function agentTranscripts(
     toolUseId: typeof entry.meta.toolUseId === 'string' && entry.meta.toolUseId ? entry.meta.toolUseId : null,
     transcript: entry.transcript,
   }));
+}
+
+async function readJsonAsync<T>(file: string, fallback: T): Promise<T> {
+  try {
+    return JSON.parse(await readFileAsync(file, 'utf8')) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Async main-thread counterpart of {@link agentTranscripts}: same directory
+ * and metadata lookup without blocking the event loop.
+ */
+export async function agentTranscriptsAsync(
+  sessionId: string,
+): Promise<{ agentId: string; toolUseId: string | null; transcript: string }[]> {
+  const dir = subagentsDir(sessionId);
+  if (!dir) return [];
+  let names: string[];
+  try {
+    names = await readdirAsync(dir);
+  } catch {
+    return [];
+  }
+  const entries = await Promise.all(
+    names.map(async (name) => {
+      if (!name.startsWith('agent-') || !name.endsWith('.jsonl')) return null;
+      const agentId = name.slice('agent-'.length, -'.jsonl'.length);
+      if (!agentId) return null;
+      const transcript = path.join(dir, name);
+      const meta = (await readJsonAsync<SubagentMeta | null>(path.join(dir, `agent-${agentId}.meta.json`), null)) ?? {};
+      return {
+        agentId,
+        toolUseId: typeof meta.toolUseId === 'string' && meta.toolUseId ? meta.toolUseId : null,
+        transcript,
+      };
+    }),
+  );
+  return entries.filter(
+    (entry): entry is { agentId: string; toolUseId: string | null; transcript: string } => entry !== null,
+  );
 }
 
 export function getSubagent(

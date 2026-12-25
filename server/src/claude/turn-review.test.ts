@@ -14,6 +14,7 @@ process.env.CLAUDE_CONFIG_DIR = configDir;
 
 const {
   withSubagentChanges,
+  withSubagentChangesAsync,
   withSubagentTurnChanges,
   subagentChangeCacheStats,
   clearSubagentChangeCache,
@@ -140,6 +141,29 @@ test('withSubagentChanges recomputes when the child transcript grows while the p
   const toolTurns = turnByToolUse(parent.items);
   const compact = withSubagentTurnChanges(SESSION, parent.turns!, toolTurns, CWD);
   assert.deepEqual(compact[0]?.changes?.subagents?.[0], secondSub);
+});
+
+test('async subagent overlay matches the synchronous attribution', async () => {
+  clearSubagentChangeCache();
+  const childFile = path.join(subagentsDir, 'agent-child1.jsonl');
+  fs.writeFileSync(
+    path.join(subagentsDir, 'agent-child1.meta.json'),
+    JSON.stringify({ agentType: 'general-purpose', description: 'edit files', toolUseId: 'tu1', finished: true }),
+  );
+  fs.writeFileSync(childFile, childRow(`${CWD}/async-a.txt`, 1, 2, 2));
+  const parent = detail();
+  const sync = withSubagentChanges(SESSION, parent);
+  const asyncResult = await withSubagentChangesAsync(SESSION, parent);
+  assert.deepEqual(asyncResult, sync);
+  assert.equal(asyncResult.turns?.[0]?.changes?.subagents?.[0]?.files[0]?.path, 'async-a.txt');
+
+  fs.appendFileSync(childFile, childRow('/repo/async-b.txt', 0, 1, 1));
+  const childStat = fs.statSync(childFile);
+  const bumped = new Date(childStat.mtimeMs + 2000);
+  fs.utimesSync(childFile, bumped, bumped);
+  const grown = await withSubagentChangesAsync(SESSION, parent);
+  assert.equal(grown.turns?.[0]?.changes?.subagents?.[0]?.files.length, 2);
+  assert.deepEqual(grown, withSubagentChanges(SESSION, parent));
 });
 
 test('the subagent change cache is bounded independently and clears', () => {

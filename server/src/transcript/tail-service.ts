@@ -29,7 +29,7 @@ import {
 import type { TailMetaData } from '../read-model/store.js';
 import { getSnapshot } from '../read-model/model.js';
 import { applyRecordedTurnDurations } from './turn-duration-overlay.js';
-import { withSubagentChanges } from '../claude/turn-review.js';
+import { withSubagentChangesAsync } from '../claude/turn-review.js';
 import {
   mergeSummaryFromSnapshot,
   sessionTaskViewFromSnapshot,
@@ -174,7 +174,7 @@ function cachedMetadataFit(cached: TailMetaData | null): MetadataFit | null {
   } as MetadataFit & { _complete?: boolean };
 }
 
-export function enrichedTailFor(view: ReadModelTailView): ReadModelTailView['tail'] {
+export async function enrichedTailFor(view: ReadModelTailView): Promise<ReadModelTailView['tail']> {
   let turns = view.tail.turns;
   const recorded = readTurnDurations(view.id);
   if (turns && recorded) {
@@ -187,12 +187,14 @@ export function enrichedTailFor(view: ReadModelTailView): ReadModelTailView['tai
     view.backend === 'claude-code' && view.tail.ringTruncated && turns !== undefined && turns.length > 0;
   if (view.backend === 'claude-code' && !partialSubagents && turns && turns.length > 0 && view.tail.items.length > 0) {
     try {
-      turns = withSubagentChanges(view.id, {
-        summary: view.summary,
-        items: view.tail.items,
-        turns,
-        branches: view.tail.branches,
-      }).turns;
+      turns = (
+        await withSubagentChangesAsync(view.id, {
+          summary: view.summary,
+          items: view.tail.items,
+          turns,
+          branches: view.tail.branches,
+        })
+      ).turns;
     } catch {
       /* Subagent evidence is advisory; keep the parent transcript fields. */
     }
@@ -388,7 +390,7 @@ async function resolveTailMetaWithGrace(
 
 async function buildFromView(view: ReadModelTailView, options: TailFrameOptions, attempt = 0): Promise<BuildOutcome> {
   const captured = captureNow(options);
-  const baseTail = enrichedTailFor(view);
+  const baseTail = await enrichedTailFor(view);
   let fullMeta: TailMetaData | null = null;
   const active = options.priority !== false;
   const graceMs = active && options.acceptMetadataPartial ? TAIL_ACTIVE_META_GRACE_MS : null;

@@ -1,8 +1,9 @@
 import { statSync } from 'node:fs';
+import { stat as statAsync } from 'node:fs/promises';
 import type { Item, SessionDetail, TurnChangeFile, TurnChangeSubagent, TurnFileDiff } from '@hermit/protocol';
-import { agentFileChanges, subagentFileDiff, turnFileDiff } from './changes.js';
+import { agentFileChanges, agentFileChangesAsync, subagentFileDiff, turnFileDiff } from './changes.js';
 import { sessionFilePath } from './store.js';
-import { agentTranscripts } from './subagents.js';
+import { agentTranscripts, agentTranscriptsAsync } from './subagents.js';
 
 /** Which turn started the tool call behind each transcript tool block. */
 export function turnByToolUse(items: Item[]): Map<string, string> {
@@ -33,6 +34,38 @@ export function withSubagentChanges(sessionId: string, detail: SessionDetail): S
   if (toolTurns.size === 0) return detail;
   const turns = withSubagentTurnChanges(sessionId, detail.turns, toolTurns, detail.summary.projectPath);
   return turns === detail.turns ? detail : { ...detail, turns };
+}
+
+/** Async main-thread counterpart of {@link withSubagentChanges}. */
+export async function withSubagentChangesAsync(sessionId: string, detail: SessionDetail): Promise<SessionDetail> {
+  if (!detail.turns || detail.turns.length === 0) return detail;
+  const toolTurns = turnByToolUse(detail.items);
+  if (toolTurns.size === 0) return detail;
+  const turns = await withSubagentTurnChangesAsync(
+    sessionId,
+    detail.turns,
+    toolTurns,
+    detail.summary.projectPath,
+  );
+  return turns === detail.turns ? detail : { ...detail, turns };
+}
+
+function attachSubagentChanges(
+  turns: NonNullable<SessionDetail['turns']>,
+  byTurn: Map<string, TurnChangeSubagent[]>,
+): NonNullable<SessionDetail['turns']> {
+  if (byTurn.size === 0) return turns;
+  return turns.map((turn) => {
+    const subs = byTurn.get(turn.id);
+    if (!subs) return turn;
+    return {
+      ...turn,
+      changes: {
+        ...(turn.changes ?? { turnId: turn.id, files: [], total: 0, additions: 0, deletions: 0 }),
+        subagents: subs,
+      },
+    };
+  });
 }
 
 /**
@@ -80,19 +113,48 @@ export function withSubagentTurnChanges(
     });
     byTurn.set(turnId, list);
   }
-  if (byTurn.size === 0) return turns;
+  return attachSubagentChanges(turns, byTurn);
+}
 
-  return turns.map((turn) => {
-    const subs = byTurn.get(turn.id);
-    if (!subs) return turn;
-    return {
-      ...turn,
-      changes: {
-        ...(turn.changes ?? { turnId: turn.id, files: [], total: 0, additions: 0, deletions: 0 }),
-        subagents: subs,
-      },
-    };
-  });
+/** Async main-thread counterpart of {@link withSubagentTurnChanges}. */
+export async function withSubagentTurnChangesAsync(
+  sessionId: string,
+  turns: NonNullable<SessionDetail['turns']>,
+  toolTurns: Map<string, string>,
+  cwd: string | null,
+): Promise<NonNullable<SessionDetail['turns']>> {
+  if (turns.length === 0 || toolTurns.size === 0) return turns;
+  const byTurn = new Map<string, TurnChangeSubagent[]>();
+  for (const agent of await agentTranscriptsAsync(sessionId)) {
+    if (!agent.toolUseId) continue;
+    const turnId = toolTurns.get(agent.toolUseId);
+    if (!turnId) continue;
+    let files: TurnChangeFile[];
+    try {
+      files = await agentFileChangesCachedAsync(agent.transcript, cwd);
+    } catch {
+      // An unreadable or vanishing agent transcript must not take the session
+      // down; the parent turn still shows its own edits.
+      continue;
+    }
+    if (files.length === 0) continue;
+    let additions = 0;
+    let deletions = 0;
+    for (const file of files) {
+      additions += file.additions;
+      deletions += file.deletions;
+    }
+    const list = byTurn.get(turnId) ?? [];
+    list.push({
+      agentId: agent.agentId,
+      toolUseId: agent.toolUseId,
+      files,
+      additions,
+      deletions,
+    });
+    byTurn.set(turnId, list);
+  }
+  return attachSubagentChanges(turns, byTurn);
 }
 
 const CHANGE_CACHE_BYTES = Math.max(0, Number(process.env.HERMIT_SUBAGENT_CHANGE_CACHE_BYTES ?? 2 * 1024 * 1024) || 0);
@@ -125,8 +187,33 @@ function agentFileChangesCached(transcript: string, cwd: string | null): TurnCha
     return hit.value;
   }
   const value = agentFileChanges(transcript, cwd);
+  rememberChangeCache(transcript, key, value);
+  return value;
+}
+
+async function agentFileChangesCachedAsync(transcript: string, cwd: string | null): Promise<TurnChangeFile[]> {
+  if (CHANGE_CACHE_BYTES <= 0) return agentFileChangesAsync(transcript, cwd);
+  let key: string;
+  try {
+    const info = await statAsync(transcript, { bigint: true });
+    key = `${info.dev}:${info.ino}:${info.mtimeNs}:${info.ctimeNs}:${info.size}:${cwd ?? ''}`;
+  } catch {
+    return agentFileChangesAsync(transcript, cwd);
+  }
+  const hit = changeCache.get(transcript);
+  if (hit && hit.key === key) {
+    changeCache.delete(transcript);
+    changeCache.set(transcript, hit);
+    return hit.value;
+  }
+  const value = await agentFileChangesAsync(transcript, cwd);
+  rememberChangeCache(transcript, key, value);
+  return value;
+}
+
+function rememberChangeCache(transcript: string, key: string, value: TurnChangeFile[]): void {
   const weight = cacheWeight(value);
-  if (weight > CHANGE_CACHE_BYTES) return value;
+  if (weight > CHANGE_CACHE_BYTES) return;
   const previous = changeCache.get(transcript);
   if (previous) {
     changeCacheBytes -= previous.weight;
@@ -141,7 +228,6 @@ function agentFileChangesCached(transcript: string, cwd: string | null): TurnCha
     if (entry) changeCacheBytes -= entry.weight;
     changeCache.delete(first);
   }
-  return value;
 }
 
 export function subagentChangeCacheStats(): {

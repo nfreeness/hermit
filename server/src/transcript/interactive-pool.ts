@@ -5,7 +5,6 @@ import type { DetailPipelineResponse, DetailQueryInput, ParsedDetailBase } from 
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
 import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
-import { subagentDirectoryVersion, transcriptFileVersion } from './detail-etag.js';
 import {
   DEFAULT_DETAIL_CACHE_BYTES,
   MAX_INTERACTIVE_WORKERS,
@@ -1204,11 +1203,20 @@ export class InteractivePool {
     emptyBase?: ParsedDetailBase | null;
     includeSubagents?: boolean;
     turnDurations?: RecordedTurnDurations;
+    /**
+     * Request-start file/subagent evidence. Production callers capture this
+     * asynchronously and pass it so the main thread never stats synchronously
+     * and the pool does not stat a second time; without it the dedupe key
+     * falls back to the file path alone.
+     */
+    versionInputs?: { fileIdentity: string; subagentsDigest?: string };
     signal?: AbortSignal;
   }): Promise<DetailPipelineResponse | null> {
-    const fileIdentity = input.file ? transcriptFileVersion(input.file) : '';
+    const fileIdentity = input.versionInputs ? input.versionInputs.fileIdentity : (input.file ?? '');
     const subagentsDigest =
-      input.includeSubagents === true && input.file ? subagentDirectoryVersion(input.file, input.sessionId) : '';
+      input.versionInputs && input.includeSubagents === true && input.file
+        ? (input.versionInputs.subagentsDigest ?? '')
+        : '';
     const dedupeKey = contentKey('detail', {
       sessionId: input.sessionId,
       file: input.file,

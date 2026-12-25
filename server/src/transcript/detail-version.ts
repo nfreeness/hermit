@@ -15,7 +15,12 @@ import { createHash } from 'node:crypto';
 import type { AgentBackend, ContentOrder, StateOrder } from '@hermit/protocol';
 import { compareOrder, orderEquals } from '@hermit/protocol';
 import { getDetailClock, initDetailClock, type DetailClock } from './detail-clock.js';
-import { subagentDirectoryVersion, transcriptFileVersion } from './detail-etag.js';
+import {
+  subagentDirectoryVersion,
+  subagentDirectoryVersionAsync,
+  transcriptFileVersion,
+  transcriptFileVersionAsync,
+} from './detail-etag.js';
 import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
 
 export const TAIL_PARSER_VERSION = 1;
@@ -134,6 +139,33 @@ export function transcriptVersionInputs(input: {
     tailParserVersion: input.tailParserVersion ?? TAIL_PARSER_VERSION,
     projectionSchemaVersion: input.projectionSchemaVersion ?? TAIL_PROJECTION_SCHEMA_VERSION,
     subagentsDigest: subagentDirectoryVersion(input.file, input.sessionId),
+    turnDurationsDigest: turnDurationsDigest(input.turnDurations),
+    ...(input.taskInputsDigest ? { taskInputsDigest: input.taskInputsDigest } : {}),
+    ...(input.extraMetaDigest ? { extraMetaDigest: input.extraMetaDigest } : {}),
+  };
+}
+
+/** Async main-thread counterpart of {@link transcriptVersionInputs}. */
+export async function transcriptVersionInputsAsync(input: {
+  file: string | null | undefined;
+  sessionId: string;
+  parserVersion: number;
+  tailParserVersion?: number;
+  projectionSchemaVersion?: number;
+  turnDurations?: RecordedTurnDurations;
+  taskInputsDigest?: string;
+  extraMetaDigest?: string;
+}): Promise<VersionInputs> {
+  const [fileIdentity, subagentsDigest] = await Promise.all([
+    input.file ? transcriptFileVersionAsync(input.file) : Promise.resolve('missing'),
+    subagentDirectoryVersionAsync(input.file, input.sessionId),
+  ]);
+  return {
+    fileIdentity,
+    parserVersion: input.parserVersion,
+    tailParserVersion: input.tailParserVersion ?? TAIL_PARSER_VERSION,
+    projectionSchemaVersion: input.projectionSchemaVersion ?? TAIL_PROJECTION_SCHEMA_VERSION,
+    subagentsDigest,
     turnDurationsDigest: turnDurationsDigest(input.turnDurations),
     ...(input.taskInputsDigest ? { taskInputsDigest: input.taskInputsDigest } : {}),
     ...(input.extraMetaDigest ? { extraMetaDigest: input.extraMetaDigest } : {}),
