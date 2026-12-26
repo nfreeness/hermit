@@ -170,7 +170,8 @@ jobs:
     needs: scope
     if: ${{ github.event_name != 'schedule' }}
     runs-on: macos-latest
-    timeout-minutes: 30
+    # Full e2e has grown past 25 minutes; 45 keeps headroom on slower runners.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 
