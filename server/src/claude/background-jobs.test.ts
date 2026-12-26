@@ -40,7 +40,7 @@ test('stopping a background job releases the session on the next scan', () => {
   }
 });
 
-test('a done job with active background tasks still owns its session until stopped', () => {
+test('a done job with active background tasks still owns its session until stopped or removed', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-bg-jobs-'));
   try {
     writeJob(root, '01b3890b', {
@@ -48,8 +48,15 @@ test('a done job with active background tasks still owns its session until stopp
       sessionId: 'session-active-done',
       inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
     });
-    assert.deepEqual([...backgroundOwnedIds(root)], ['01b3890b']);
+    writeJob(root, '02c4901c', {
+      state: 'done',
+      sessionId: 'session-active-done-removed',
+      inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+    });
+    assert.deepEqual([...backgroundOwnedIds(root)].sort(), ['01b3890b', '02c4901c']);
     writeJob(root, '01b3890b', { state: 'stopped', sessionId: 'session-active-done' });
+    // `claude rm` removes the job directory; the ownership ends as well.
+    fs.rmSync(path.join(root, '02c4901c'), { recursive: true, force: true });
     assert.equal(backgroundOwnedIds(root).size, 0);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });

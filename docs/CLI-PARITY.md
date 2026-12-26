@@ -43,7 +43,7 @@
 | 后台任务 / 子代理 | SDK `task_*` 事件；后台工作可在回合结束后继续 | 合并 SDK 与 transcript 两份任务来源；右栏查看、逐个停止 | 一致，额外有工作台 |
 | 侧边提问 | `/btw` 是对会话的临时 resume，不落盘 | 底层保留；右栏不再提供新建入口，只有历史 sidechat tab | 有意偏离 |
 | 外部会话 | CLI / 其他客户端可以持有同一份 transcript | 统一识别为 `external` 占用控制（`running`/`waiting`/`idle`/`background`，含 Claude 后台任务与 Codex writer lock）；真实 CLI 写 `sdk-ts` 时按控制终端识别为交互式；写入与启动由统一守卫拒绝（`session_controlled`）或未知时阻塞（`session_state_unknown`），并保留输入 | 差异：只观察与守卫，不接管外部会话 |
-| 后台会话 | `claude --bg` 创建的任务持有会话，停止前普通 `--resume` 被 CLI 拒绝 | 按 `~/.claude/jobs/<shortId>/state.json` 识别后台 job 并统一归入 `background` 占用控制（`running`/`blocked`/`finished`，动作 `stop`/`release`；`done` 但仍有活跃后台任务按 `running`）；列表与详情带 live `control`，写操作被守卫拒绝；`POST /sessions/:id/control` 经 CLI 停止/释放并重扫验证，脏工作区返回 `session_background_dirty`；可安全分叉，不自动停止外部任务 | 一致；提供安全分叉与显式停止/释放，不自动停止 |
+| 后台会话 | `claude --bg` 创建的任务持有会话，停止前普通 `--resume` 被 CLI 拒绝 | 按 `~/.claude/jobs/<shortId>/state.json` 识别后台 job 并统一归入 `background` 占用控制（`running`/`blocked`/`finished`，动作 `stop`/`release`；`done` 但仍有活跃后台任务按 `running`）；列表与详情带 live `control`，写操作被守卫拒绝；`POST /sessions/:id/control` 经 CLI 停止/释放并重扫验证（`working`/`blocked` 停止走 `claude stop`；`done`+活跃任务与 `finished` 走 `claude rm`，与 CLI 对已退出会话的原生命令对齐），脏工作区返回 `session_background_dirty`；可安全分叉，不自动停止外部任务 | 一致；提供安全分叉与显式停止/释放，不自动停止 |
 | 会话文件 | 追加式 DAG，CLI 写入 | 默认只读；解析以 CLI `--resume` 为对照 | 一致 |
 
 运行模型见 [ARCHITECTURE.md §5](ARCHITECTURE.md#5-运行模型)，外部持有与计划折叠见 [CONVERSATION-INTEGRITY.md](CONVERSATION-INTEGRITY.md)。

@@ -26,8 +26,8 @@ export interface JobSnapshot {
   /**
    * Raw CLI state class. A `done` job can still have active background tasks
    * (`inFlight.tasks`/`queued` > 0); its `phase`/`action` are then
-   * `running`/`stop`, and only a `done` job with no active tasks is
-   * `finished`/`release`.
+   * `running`/`stop` (stopping it removes the exited job with `claude rm`), and
+   * only a `done` job with no active tasks is `finished`/`release`.
    */
   stateClass: BackgroundJobStateClass;
   /** Null for a stopped job (it owns nothing). */
@@ -325,8 +325,17 @@ function isDirtyOutput(result: { stdout: string; stderr: string }): boolean {
  * Execute stop/release for the given targets. Targets are re-validated against
  * the action: release only runs against finished jobs, and stop only against
  * running/blocked jobs (including a `done` job that still has active background
- * tasks). One job failing does not prevent the others from running; the
- * aggregate result is the most specific failure (dirty beats action_failed).
+ * tasks).
+ *
+ * CLI semantics (observed on `claude --bg` jobs): `claude stop` stops a live
+ * session (its daemon), but on a `done` job it only settles the daemon and
+ * hands the background shells off to `adopt.json`, leaving `state.json` and the
+ * job directory in place. `claude rm` removes an already-exited session — the
+ * job directory disappears and its background shells are terminated — so a
+ * `done` job with active tasks is stopped with `rm` (same native command as
+ * release), not with `stop`. One job failing does not prevent the others from
+ * running; the aggregate result is the most specific failure (dirty beats
+ * action_failed).
  */
 export async function runBackgroundJobAction(
   action: BackgroundJobAction,
@@ -354,14 +363,18 @@ export async function runBackgroundJobAction(
       sawFailed = true;
       continue;
     }
-    const command = action === 'stop' ? 'stop' : 'rm';
+    // A stop target whose CLI state is `done` is an exited session with active
+    // background tasks; `rm` is the CLI command that removes it. Live targets
+    // (working/blocked/unreadable) and release targets keep their semantics.
+    const remove = action === 'release' || target.stateClass === 'done';
+    const command = remove ? 'rm' : 'stop';
     const run = await runClaudeCli(binary, [command, target.shortId], {
       cwd: target.cwd ?? null,
       configDir,
       timeoutMs,
     });
     if (run.code !== 0) {
-      if (action === 'release' && isDirtyOutput(run)) {
+      if (remove && isDirtyOutput(run)) {
         results.push({ shortId: target.shortId, ok: false, code: 'session_background_dirty' });
         sawDirty = true;
       } else {
@@ -372,8 +385,8 @@ export async function runBackgroundJobAction(
     }
     const after = scanBackgroundJobs(jobsDir);
     const entry = after.ok ? after.jobs.find((job) => job.shortId === target.shortId) : undefined;
-    if (action === 'stop') {
-      const ok = after.ok && (entry === undefined || entry.stateClass === 'stopped');
+    if (remove) {
+      const ok = after.ok && entry === undefined;
       results.push(
         ok
           ? { shortId: target.shortId, ok: true }
@@ -381,7 +394,7 @@ export async function runBackgroundJobAction(
       );
       if (!ok) sawFailed = true;
     } else {
-      const ok = after.ok && entry === undefined;
+      const ok = after.ok && (entry === undefined || entry.stateClass === 'stopped');
       results.push(
         ok
           ? { shortId: target.shortId, ok: true }

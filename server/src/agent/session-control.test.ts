@@ -272,18 +272,16 @@ test('done job with active background tasks stays running until tasks drain, the
   );
 });
 
-test('controlAction allows stop on a done job with active tasks and refuses release', async () => {
+test('controlAction stops a done job with active tasks by removing it and refuses release', async () => {
   const active = job({ stateClass: 'done', phase: 'running', action: 'stop' });
-  const finished = job({ stateClass: 'done', phase: 'finished', action: 'release' });
   let currentJobs = [active];
   const actions: Array<{ action: BackgroundJobAction; targets: string[] }> = [];
   const h = harness({
     scanJobs: () => ({ ok: true, jobs: currentJobs }),
     jobAction: async (action, targets) => {
       actions.push({ action, targets: targets.map((target) => target.shortId) });
-      // Stopping leaves the done job in place with no active tasks: it still
-      // holds the session and must now be released.
-      currentJobs = [finished];
+      // The CLI `rm` removes the done job directory; the session is free.
+      currentJobs = [];
       return { ok: true, results: targets.map((target) => ({ shortId: target.shortId, ok: true })) };
     },
   });
@@ -299,15 +297,57 @@ test('controlAction allows stop on a done job with active tasks and refuses rele
   const stopped = await h.service.controlAction('sess-bg', 'stop', running.revision);
   assert.equal(stopped.ok, true);
   assert.deepEqual(actions, [{ action: 'stop', targets: ['aaaaaaaa'] }]);
-  const next = stopped.ok ? stopped.control : null;
-  assert.equal(next?.holder, 'background');
-  if (next?.holder === 'background') {
-    assert.equal(next.phase, 'finished');
-    assert.equal(next.action, 'release');
+  assert.equal(stopped.ok && stopped.control, null);
+  assert.equal(h.service.current('sess-bg'), null);
+  assert.equal(h.service.guardSync('sess-bg').status, 'clear');
+});
+
+test('controlAction keeps a done+active job retryable after a dirty or failed stop', async () => {
+  for (const failure of ['session_background_dirty', 'session_background_action_failed'] as BackgroundActionFailure[]) {
+    const active = job({ stateClass: 'done', phase: 'running', action: 'stop' });
+    let currentJobs = [active];
+    let attempts = 0;
+    const actions: Array<{ action: BackgroundJobAction; targets: string[] }> = [];
+    const h = harness({
+      scanJobs: () => ({ ok: true, jobs: currentJobs }),
+      jobAction: async (action, targets) => {
+        actions.push({ action, targets: targets.map((target) => target.shortId) });
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            ok: false,
+            code: failure,
+            results: targets.map((target) => ({ shortId: target.shortId, ok: false, code: failure })),
+          };
+        }
+        currentJobs = [];
+        return { ok: true, results: targets.map((target) => ({ shortId: target.shortId, ok: true })) };
+      },
+    });
+    await h.service.refreshOccupancy('sess-bg');
+    const before = h.service.current('sess-bg');
+    assert.ok(before);
+    const failed = await h.service.controlAction('sess-bg', 'stop', before.revision);
+    assert.deepEqual(failed, { ok: false, code: failure }, failure);
+    // The fact is unchanged, so the published control and revision stay valid.
+    const stillHeld = h.service.current('sess-bg');
+    assert.equal(stillHeld?.holder, 'background');
+    assert.equal(stillHeld?.revision, before.revision);
+    assert.equal(h.service.guardSync('sess-bg').status, 'held');
+
+    const retried = await h.service.controlAction('sess-bg', 'stop', before.revision);
+    assert.equal(retried.ok, true, failure);
+    assert.equal(retried.ok && retried.control, null);
+    assert.equal(h.service.current('sess-bg'), null);
+    assert.deepEqual(
+      actions,
+      [
+        { action: 'stop', targets: ['aaaaaaaa'] },
+        { action: 'stop', targets: ['aaaaaaaa'] },
+      ],
+      failure,
+    );
   }
-  assert.match(next?.revision ?? '', /^background:finished:release:/);
-  const current = h.service.current('sess-bg');
-  assert.equal(current?.holder === 'background' && current.phase, 'finished');
 });
 
 test('controlAction refuses stop on a done job without active tasks', async () => {

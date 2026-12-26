@@ -301,14 +301,17 @@ test('release refuses running and stop refuses done before invoking the CLI', as
   assert.deepEqual(readLog(logFile), []);
 });
 
-test('stop accepts a done job with active tasks and release refuses it before invoking the CLI', async () => {
+test('stop accepts a done job with active tasks via rm and release refuses it before invoking the CLI', async () => {
   const jobsDir = makeJobsDir('done-active-action');
   writeJob(jobsDir, '11111111', {
     state: 'done',
     sessionId: 's-active',
     inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
   });
-  const { binary, logFile } = fakeCli(root, jobsDir, { '11111111': { effect: 'stop' } });
+  // The real CLI `stop` on a done job kills the daemon, writes adopt.json and
+  // leaves state.json / the job directory in place; `rm` is the native command
+  // that removes an already-exited session (and its background shells).
+  const { binary, logFile } = fakeCli(root, jobsDir, { '11111111': { effect: 'remove' } });
   const scan = scanBackgroundJobs(jobsDir);
   assert.ok(scan.ok);
   const target = scan.jobs.find((job) => job.shortId === '11111111');
@@ -326,14 +329,17 @@ test('stop accepts a done job with active tasks and release refuses it before in
   assert.equal(stop.ok, true);
   assert.deepEqual(
     readLog(logFile).map((entry) => [entry.command, entry.shortId]),
-    [['stop', '11111111']],
+    [['rm', '11111111']],
   );
   const after = scanBackgroundJobs(jobsDir);
   assert.ok(after.ok);
-  assert.equal(after.jobs.find((job) => job.shortId === '11111111')?.stateClass, 'stopped');
+  assert.equal(
+    after.jobs.find((job) => job.shortId === '11111111'),
+    undefined,
+  );
 });
 
-test('stop on an active done job that stays done is reported as failed', async () => {
+test('stop on a done job whose rm leaves the job directory is reported as failed and retryable', async () => {
   const jobsDir = makeJobsDir('done-active-noeffect');
   writeJob(jobsDir, '11111111', {
     state: 'done',
@@ -350,7 +356,107 @@ test('stop on an active done job that stays done is reported as failed', async (
   assert.equal(result.ok, false);
   assert.equal(result.code, 'session_background_action_failed');
   assert.equal(result.results[0]?.ok, false);
-  assert.equal(readLog(logFile).length, 1);
+  assert.deepEqual(
+    readLog(logFile).map((entry) => [entry.command, entry.shortId]),
+    [['rm', '11111111']],
+  );
+  // The job stays a running/stop target, so a later retry is still possible.
+  const retryScan = scanBackgroundJobs(jobsDir);
+  assert.ok(retryScan.ok);
+  const retryTarget = retryScan.jobs.find((job) => job.shortId === '11111111');
+  assert.equal(retryTarget?.phase, 'running');
+  assert.equal(retryTarget?.action, 'stop');
+});
+
+test('stop on a done job maps rm exit failures and dirty worktrees to stable codes', async () => {
+  const jobsDir = makeJobsDir('done-active-failures');
+  const activeDone = (sessionId: string) => ({
+    state: 'done',
+    sessionId,
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+  });
+  writeJob(jobsDir, '11111111', activeDone('s-dirty-out'));
+  writeJob(jobsDir, '22222222', activeDone('s-dirty-err'));
+  writeJob(jobsDir, '33333333', activeDone('s-nonzero'));
+  writeJob(jobsDir, '44444444', activeDone('s-clean-fail'));
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { code: 1, stdout: 'branch kept due to uncommitted changes\n' },
+    '22222222': { code: 1, stderr: 'fatal: kept worktree\n' },
+    '33333333': { code: 2, stderr: 'boom' },
+    '44444444': { code: 1, stdout: 'boom' },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const target = (id: string) => {
+    const job = scan.jobs.find((entry) => entry.shortId === id);
+    assert.ok(job, id);
+    return job;
+  };
+
+  const dirtyOut = await runBackgroundJobAction('stop', [target('11111111')], { jobsDir, binary });
+  assert.equal(dirtyOut.ok, false);
+  assert.equal(dirtyOut.code, 'session_background_dirty');
+  assert.equal(dirtyOut.results[0]?.code, 'session_background_dirty');
+
+  const dirtyErr = await runBackgroundJobAction('stop', [target('22222222')], { jobsDir, binary });
+  assert.equal(dirtyErr.code, 'session_background_dirty');
+
+  const nonzero = await runBackgroundJobAction('stop', [target('33333333')], { jobsDir, binary });
+  assert.equal(nonzero.ok, false);
+  assert.equal(nonzero.code, 'session_background_action_failed');
+
+  // Dirty beats other failures in a mixed batch.
+  const mixed = await runBackgroundJobAction('stop', [target('44444444'), target('22222222')], { jobsDir, binary });
+  assert.equal(mixed.ok, false);
+  assert.equal(mixed.code, 'session_background_dirty');
+  assert.deepEqual(
+    mixed.results.map((result) => [result.shortId, result.ok, result.code]),
+    [
+      ['44444444', false, 'session_background_action_failed'],
+      ['22222222', false, 'session_background_dirty'],
+    ],
+  );
+  // None of the failed targets were removed.
+  const after = scanBackgroundJobs(jobsDir);
+  assert.ok(after.ok);
+  assert.equal(after.jobs.length, 4);
+  assert.equal(readLog(logFile).length, 5);
+  assert.equal(
+    readLog(logFile).every((entry) => entry.command === 'rm'),
+    true,
+  );
+});
+
+test('stop applies rm only to done+active targets and stop to working targets', async () => {
+  const jobsDir = makeJobsDir('mixed-targets');
+  writeJob(jobsDir, '11111111', { state: 'working', sessionId: 's-mixed' });
+  writeJob(jobsDir, '22222222', {
+    state: 'done',
+    sessionId: 's-mixed',
+    inFlight: { tasks: 1, queued: 0, kinds: ['local_bash'] },
+  });
+  const { binary, logFile } = fakeCli(root, jobsDir, {
+    '11111111': { effect: 'stop' },
+    '22222222': { effect: 'remove' },
+  });
+  const scan = scanBackgroundJobs(jobsDir);
+  assert.ok(scan.ok);
+  const result = await runBackgroundJobAction('stop', scan.jobs, { jobsDir, binary });
+  assert.equal(result.ok, true);
+  assert.deepEqual(
+    readLog(logFile).map((entry) => [entry.command, entry.shortId]),
+    [
+      ['stop', '11111111'],
+      ['rm', '22222222'],
+    ],
+  );
+  const after = scanBackgroundJobs(jobsDir);
+  assert.ok(after.ok);
+  assert.equal(after.jobs.find((job) => job.shortId === '11111111')?.stateClass, 'stopped');
+  assert.equal(
+    after.jobs.find((job) => job.shortId === '22222222'),
+    undefined,
+  );
 });
 
 test('dirty release output maps to session_background_dirty and beats other failures', async () => {
