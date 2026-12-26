@@ -17,6 +17,7 @@ import { foldRollout, readCodexRollout } from './view.js';
 import { readRolloutRows, readRolloutRowsAsync, parseRolloutRowsText } from './io.js';
 import { selectTailWindow } from '../../transcript/tail-window.js';
 import { sessionIdFromRolloutFile } from '../watch.js';
+import { refreshCodexNames } from './names.js';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-rollout-'));
 const previousHome = process.env.CODEX_HOME;
@@ -1276,14 +1277,22 @@ test('the native thread name overrides the prompt-derived title', async () => {
     builtAt: T0,
   });
 
+  // The read side only reads the in-memory index snapshot, so establish it
+  // from disk first. Without an index entry the prompt-derived title stays.
+  const index = path.join(process.env.CODEX_HOME as string, 'session_index.jsonl');
+  await refreshCodexNames({ force: true });
+  assert.equal(codexRead.transcript.getSession(id)?.summary.title, parsed.summary.title);
+  assert.equal(codexRead.transcript.listSessions()[0]?.title, parsed.summary.title);
+
   // `thread/name/set` only writes this index; the rollout keeps its first
   // prompt. The read side overlays the newest name, so a rename is visible.
-  const index = path.join(process.env.CODEX_HOME as string, 'session_index.jsonl');
   fs.writeFileSync(index, `${JSON.stringify({ id, thread_name: '运行时标题', updated_at: T2 })}\n`);
+  await refreshCodexNames({ force: true });
   assert.equal(codexRead.transcript.getSession(id)?.summary.title, '运行时标题');
   assert.equal(codexRead.transcript.listSessions()[0]?.title, '运行时标题');
 
   fs.appendFileSync(index, `${JSON.stringify({ id, thread_name: '第二次改名', updated_at: T3 })}\n`);
+  await refreshCodexNames({ force: true });
   assert.equal(codexRead.transcript.getSession(id)?.summary.title, '第二次改名');
 });
 

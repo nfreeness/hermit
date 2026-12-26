@@ -67,6 +67,7 @@ import {
   type WatchFlushEntry,
 } from './claude/turn-end-refresh.js';
 import { generateCodexSessionTitle } from './codex/title.js';
+import { scheduleCodexNamesRefresh, setCodexNamesChangeListener } from './codex/rollout/names.js';
 import { watchCodexSessions } from './codex/watch.js';
 import { consumeUnreadSuppression, suppressAutoUnread } from './claude/unread-guard.js';
 import {
@@ -1529,12 +1530,14 @@ server.listen(PORT, HOST, () => {
 
   // Build the read model in the background. The first list/search can answer
   // from the persisted projection while the passes catch up.
+  setCodexNamesChangeListener((ids) => notifyReadModel(ids, { reparse: false }));
   startReadModel({
     notifySessionsChanged: (ids) => hub.notifySessionsChanged(ids),
     onConfigExternalChange: () => {
       void inspectConfigFromWatch();
     },
   });
+  scheduleCodexNamesRefresh();
   setTurnDurationListener((id) => notifyReadModel([id], { reparse: true }));
 
   // Keep one interactive worker warm so the first session detail read does not

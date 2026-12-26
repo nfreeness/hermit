@@ -16,6 +16,7 @@ import { projectIdFor } from '../claude/project-id.js';
 import { createProjectResolver, createProjectResolverAsync } from '../claude/project-merge.js';
 import { worktrees } from '../claude/worktree-root.js';
 import { resolveVisibleProjects } from '../claude/project-visibility.js';
+import { clearAllTitleOverrides } from './title-overrides.js';
 
 /**
  * The projection every read goes through.
@@ -946,6 +947,7 @@ export function replaceSnapshot(next: ReadModelSnapshot): void {
 }
 
 export function resetSnapshot(): void {
+  clearAllTitleOverrides();
   snapshot = emptySnapshot();
   pathIndexes.clear();
   transcriptVersion += 1;

@@ -224,11 +224,6 @@ const REVIEWED_SINKS: Record<string, SinkExemption> = {
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
     owner: 'worker 模块（不迁移到主线程）',
   },
-  'codex/rollout/names.ts': {
-    sinks: { readFileSync: 1, statSync: 1 },
-    reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',
-    owner: 'worker 模块（不迁移到主线程）',
-  },
   'codex/rollout/parse.ts': {
     sinks: { statSync: 1 },
     reason: 'worker 线程内的解析/读取/SQLite 访问，主线程不调用（主线程走异步端口或 worker 结果）',

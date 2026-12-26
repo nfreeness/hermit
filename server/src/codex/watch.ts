@@ -1,6 +1,7 @@
 import { existsSync, watch, type FSWatcher } from 'node:fs';
 import path from 'node:path';
-import { archivedSessionsDir, parseRolloutFileName, sessionsDir } from './rollout/io.js';
+import { archivedSessionsDir, codexHome, parseRolloutFileName, sessionsDir } from './rollout/io.js';
+import { refreshCodexNames } from './rollout/names.js';
 
 /**
  * Watch the Codex transcript trees and report the session id of every write.
@@ -50,6 +51,34 @@ export function watchCodexSessions(onChange: (sessionId: string, file: string) =
         const drop = (): void => {
           if (watchers.get(root) !== instance) return;
           watchers.delete(root);
+          try {
+            instance.close();
+          } catch {
+            /* already closed */
+          }
+          scheduleRetry();
+        };
+        instance.on('error', drop);
+        instance.on('close', drop);
+      } catch {
+        pending = true;
+      }
+    }
+    // The rename index is its own file directly under CODEX_HOME. Watch the
+    // non-recursive parent so later file creation is seen too, and filter to
+    // that one name; no extra existsSync probe is needed (watch throws while
+    // the directory is missing, which reuses this loop's backoff).
+    const home = codexHome();
+    if (!watchers.has(home)) {
+      try {
+        const instance = watch(home, { recursive: false }, (_event, filename) => {
+          if (!filename || path.basename(String(filename)) !== 'session_index.jsonl') return;
+          void refreshCodexNames({ force: true }).catch(() => undefined);
+        });
+        watchers.set(home, instance);
+        const drop = (): void => {
+          if (watchers.get(home) !== instance) return;
+          watchers.delete(home);
           try {
             instance.close();
           } catch {

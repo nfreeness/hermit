@@ -17,17 +17,20 @@ import { readTranscriptPulse } from '../../agent/transcript-pulse.js';
 import type { CodexReadSide } from '../read.js';
 import { codexTranscriptFile, rootReadable, scanCodex } from './scan.js';
 import { CODEX_READ_MODEL } from '../read-model-profile.js';
-import { codexThreadName } from './names.js';
+import { resolveCodexTitleForSession } from './display-title.js';
+import { notifySessionsChanged } from '../../read-model/index.js';
 import { readCodexRollout } from './view.js';
 
 /**
  * The runtime's native name wins over the first prompt. A name lives outside
  * the rollout, so the stored summary keeps the prompt-derived fallback and the
- * overlay is applied wherever a summary leaves this module.
+ * overlay is applied wherever a summary leaves this module. A confirmed or
+ * expired override drops itself and names the id in the metadata broadcast.
  */
 function withNativeName(summary: SessionSummary): SessionSummary {
-  const name = codexThreadName(summary.id);
-  return name && name !== summary.title ? { ...summary, title: name } : summary;
+  const resolved = resolveCodexTitleForSession(summary.id, summary.title);
+  if (resolved.cleared) notifySessionsChanged([summary.id], { reparse: false });
+  return resolved.title !== summary.title ? { ...summary, title: resolved.title } : summary;
 }
 
 /**

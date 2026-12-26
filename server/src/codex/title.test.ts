@@ -11,12 +11,24 @@ import test from 'node:test';
  * lands mid-generation, and how malformed model output is cleaned up.
  */
 const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-title-'));
+const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'hermit-codex-title-home-'));
+const previousCodexHome = process.env.CODEX_HOME;
 process.env.HERMIT_STATE_DIR = stateDir;
+process.env.CODEX_HOME = codexHome;
 
 const { buildTitlePrompt, generateCodexSessionTitle, normalizeGeneratedTitle } = await import('./title.js');
 const { CodexRpcError } = await import('./driver/client.js');
+const { __resetCodexNamesForTests, refreshCodexNames, scheduleCodexNamesRefresh } = await import('./rollout/names.js');
 
-test.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+const codexIndex = path.join(codexHome, 'session_index.jsonl');
+
+test.after(() => {
+  __resetCodexNamesForTests();
+  if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+  else process.env.CODEX_HOME = previousCodexHome;
+  fs.rmSync(stateDir, { recursive: true, force: true });
+  fs.rmSync(codexHome, { recursive: true, force: true });
+});
 
 interface TitleSink {
   onNotification?: (method: string, params: unknown) => void;
@@ -39,6 +51,7 @@ class FakeTitleConnection {
   configReadError = false;
   emitToolItem = false;
   toolInTurn = false;
+  duringTurn: (() => void) | null = null;
 
   async ensure(): Promise<void> {}
 
@@ -65,6 +78,7 @@ class FakeTitleConnection {
       }
       queueMicrotask(() => {
         if (!this.complete) return;
+        this.duringTurn?.();
         if (this.emitToolItem) {
           this.sink?.onNotification?.('item/started', {
             threadId: 'title-thread',
@@ -378,4 +392,77 @@ test('a title is bounded and generic labels are rejected', () => {
   assert.equal(normalizeGeneratedTitle('新会话'), null);
   assert.equal(normalizeGeneratedTitle('   '), null);
   assert.equal(normalizeGeneratedTitle('```\n```'), null);
+});
+
+test('the default reader refreshes an existing manual name before generating', async () => {
+  __resetCodexNamesForTests();
+  fs.rmSync(codexIndex, { force: true });
+  fs.writeFileSync(codexIndex, `${JSON.stringify({ id: 'session-indexed', thread_name: '已有的手动标题' })}\n`);
+  const connection = new FakeTitleConnection();
+  let wrote = false;
+  const title = await generateCodexSessionTitle(input({ sessionId: 'session-indexed' }), {
+    connection,
+    writeName: async () => {
+      wrote = true;
+    },
+  });
+  assert.equal(title, null);
+  assert.equal(wrote, false);
+  assert.equal(connection.calls.length, 0);
+});
+
+test('the default reader re-reads a manual rename that lands while the model works', async () => {
+  __resetCodexNamesForTests();
+  fs.rmSync(codexIndex, { force: true });
+  const connection = new FakeTitleConnection();
+  connection.duringTurn = () => {
+    fs.writeFileSync(codexIndex, `${JSON.stringify({ id: 'session-race', thread_name: '生成期间手动改名' })}\n`);
+  };
+  let wrote = false;
+  const title = await generateCodexSessionTitle(input({ sessionId: 'session-race' }), {
+    connection,
+    writeName: async () => {
+      wrote = true;
+    },
+  });
+  assert.equal(title, null);
+  assert.equal(wrote, false);
+  assert.ok(connection.calls.some((call) => call.method === 'turn/start'));
+});
+
+test('a forced default read sees a name written after an earlier in-flight refresh began', async () => {
+  __resetCodexNamesForTests();
+  fs.rmSync(codexIndex, { force: true });
+  const earlier = refreshCodexNames();
+  fs.writeFileSync(codexIndex, `${JSON.stringify({ id: 'session-queued', thread_name: '刷新开始后才写入' })}\n`);
+  const connection = new FakeTitleConnection();
+  let wrote = false;
+  const title = await generateCodexSessionTitle(input({ sessionId: 'session-queued' }), {
+    connection,
+    writeName: async () => {
+      wrote = true;
+    },
+  });
+  await earlier;
+  assert.equal(title, null);
+  assert.equal(wrote, false);
+  assert.equal(connection.calls.length, 0);
+});
+
+test('the default reader sees an index that appears after a scheduled refresh', async () => {
+  __resetCodexNamesForTests();
+  fs.rmSync(codexIndex, { force: true });
+  scheduleCodexNamesRefresh();
+  fs.writeFileSync(codexIndex, `${JSON.stringify({ id: 'session-appeared', thread_name: '稍后出现的索引' })}\n`);
+  const connection = new FakeTitleConnection();
+  let wrote = false;
+  const title = await generateCodexSessionTitle(input({ sessionId: 'session-appeared' }), {
+    connection,
+    writeName: async () => {
+      wrote = true;
+    },
+  });
+  assert.equal(title, null);
+  assert.equal(wrote, false);
+  assert.equal(connection.calls.length, 0);
 });

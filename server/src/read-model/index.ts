@@ -70,6 +70,24 @@ import {
 import { captureFileMeta, type FileMetaSnapshot } from '../transcript/file-meta.js';
 import { initDetailClock } from '../transcript/detail-clock.js';
 import { getSessionState } from '../state/app-state.js';
+import { resolveCodexTitleForSession, CODEX_TITLE_OVERRIDE_TTL_MS } from '../codex/rollout/display-title.js';
+import { codexIndexPath, codexTitleMemoryFor } from '../codex/rollout/names.js';
+import {
+  clearCodexTitleOverride,
+  clearSessionTitleState,
+  clearTranscriptTitleOverride,
+  compareFileKeys,
+  getCodexTitleOverride,
+  getTranscriptTitleOverride,
+  getTranscriptTitleWatermark,
+  nextTitleToken,
+  parseFileKey,
+  resetTitleOverrideStateForTests,
+  setCodexTitleOverride,
+  setTranscriptTitleOverride,
+  setTranscriptTitleWatermark,
+  type FileKey,
+} from './title-overrides.js';
 
 function detailVersions() {
   try {
@@ -409,6 +427,9 @@ const firstPassWaiters: Array<() => void> = [];
 let configWatcher: FSWatcher | null = null;
 let configTimer: NodeJS.Timeout | null = null;
 let onConfigExternalChange: (() => void) | null = null;
+/** TTL timers are keyed by title domain (`transcript` or `codex`) and session. */
+const titleTtlTimers = new Map<string, NodeJS.Timeout>();
+let titleOverrideTtlMs = CODEX_TITLE_OVERRIDE_TTL_MS;
 
 function yieldToLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
@@ -493,6 +514,58 @@ function collectDiscoveredPaths(): string[] {
 
 function fileKey(mtimeMs: number, size: number): string {
   return `${mtimeMs}:${size}`;
+}
+
+type TitleDomain = 'transcript' | 'codex';
+
+function titleTimerKey(domain: TitleDomain, id: string): string {
+  return `${domain}\u0000${id}`;
+}
+
+function clearTitleTtlTimer(domain: TitleDomain, id: string): void {
+  const key = titleTimerKey(domain, id);
+  const timer = titleTtlTimers.get(key);
+  if (timer) {
+    clearTimeout(timer);
+    titleTtlTimers.delete(key);
+  }
+}
+
+function clearAllTitleTtlTimers(): void {
+  for (const timer of titleTtlTimers.values()) clearTimeout(timer);
+  titleTtlTimers.clear();
+}
+
+function scheduleTitleTtlTimer(id: string, domain: TitleDomain, token: number): void {
+  clearTitleTtlTimer(domain, id);
+  const key = titleTimerKey(domain, id);
+  const timer = setTimeout(() => {
+    titleTtlTimers.delete(key);
+    expireTitleOverride(id, domain, token);
+  }, titleOverrideTtlMs);
+  timer.unref?.();
+  titleTtlTimers.set(key, timer);
+}
+
+function expireTitleOverride(id: string, domain: TitleDomain, token: number): void {
+  if (domain === 'codex') {
+    const current = getCodexTitleOverride(id);
+    if (!current || current.token !== token) return;
+    if (!clearCodexTitleOverride(id, token)) return;
+    logger.info('title_override_expired', { sessionId: id, backend: 'codex' });
+    notifySessionsChanged([id], { reparse: false });
+    return;
+  }
+  const current = getTranscriptTitleOverride(id);
+  if (!current || current.token !== token) return;
+  if (!clearTranscriptTitleOverride(id, token)) return;
+  logger.info('title_override_expired', { sessionId: id, backend: 'claude-code' });
+  if (!started) return;
+  const session = getSnapshot().sessions.get(id);
+  if (!session) return;
+  dirty.set(id, session.file);
+  clearRetry(id);
+  scheduleDirtyFlush();
 }
 
 function isFreshParser(session: ReadModelSession): boolean {
@@ -948,6 +1021,9 @@ async function fallbackToLegacyJson(code: string, error: unknown): Promise<void>
 /* -------------------------------- helpers -------------------------------- */
 
 function removeSession(id: string): boolean {
+  clearSessionTitleState(id);
+  clearTitleTtlTimer('transcript', id);
+  clearTitleTtlTimer('codex', id);
   pendingText.delete(id);
   pendingTail.delete(id);
   tailAttempted.delete(id);
@@ -1651,6 +1727,64 @@ interface IndexEntry {
   size?: number;
 }
 
+export interface ParsedTitleDecision {
+  accept: boolean;
+  clearOverrideToken?: number;
+  advanceWatermark: boolean;
+  reason?: 'watermark' | 'write-key' | 'override';
+}
+
+function decideParsedTitle(
+  entry: Pick<IndexEntry, 'id' | 'backend'>,
+  parsedKey: FileKey | null,
+  parsedTitle: string,
+): ParsedTitleDecision {
+  const watermark = getTranscriptTitleWatermark(entry.id);
+  if (parsedKey && watermark && compareFileKeys(parsedKey, watermark.key) < 0) {
+    return { accept: false, advanceWatermark: false, reason: 'watermark' };
+  }
+  const override = entry.backend === 'codex' ? undefined : getTranscriptTitleOverride(entry.id);
+  if (!override) return { accept: true, advanceWatermark: parsedKey !== null };
+  if (override.writeKey) {
+    if (parsedKey && compareFileKeys(parsedKey, override.writeKey) >= 0) {
+      return { accept: true, clearOverrideToken: override.token, advanceWatermark: true };
+    }
+    if (!parsedKey && parsedTitle === override.title) {
+      return { accept: true, clearOverrideToken: override.token, advanceWatermark: false };
+    }
+    return { accept: false, advanceWatermark: false, reason: 'write-key' };
+  }
+  if (parsedTitle === override.title) {
+    return {
+      accept: true,
+      clearOverrideToken: override.token,
+      advanceWatermark: parsedKey !== null,
+    };
+  }
+  if (parsedKey && override.baseKey) {
+    if (compareFileKeys(parsedKey, override.baseKey) <= 0) {
+      return { accept: false, advanceWatermark: false, reason: 'override' };
+    }
+    return { accept: true, clearOverrideToken: override.token, advanceWatermark: true };
+  }
+  return { accept: false, advanceWatermark: false, reason: 'override' };
+}
+
+function deferIgnoredParse(entry: IndexEntry, reason: ParsedTitleDecision['reason']): false {
+  logger.debug('title_parse_deferred', {
+    sessionId: entry.id,
+    backend: entry.backend,
+    ...(reason ? { reason } : {}),
+  });
+  if (getSnapshot().sessions.has(entry.id)) {
+    markSessionDirty(entry.id);
+    schedulePersist();
+  }
+  dirty.set(entry.id, entry.file);
+  scheduleDirtyFlush();
+  return false;
+}
+
 function workerErrorMetaKey(error: unknown): string | undefined {
   const meta = (error as { fileMeta?: { key?: string } } | null)?.fileMeta;
   return meta && typeof meta.key === 'string' && meta.key.length > 0 ? meta.key : undefined;
@@ -1810,8 +1944,26 @@ async function indexFile(
     return removeSession(entry.id);
   }
 
-  forgetIgnored(entry.id);
   const previous = getSnapshot().sessions.get(entry.id);
+  const parsedFileKey = parseFileKey(parsedKey);
+  const titleDecision = decideParsedTitle(entry, parsedFileKey, result.summary.title);
+  if (!titleDecision.accept) return deferIgnoredParse(entry, titleDecision.reason);
+  if (titleDecision.clearOverrideToken !== undefined) {
+    clearTranscriptTitleOverride(entry.id, titleDecision.clearOverrideToken);
+    clearTitleTtlTimer('transcript', entry.id);
+    logger.info('title_override_cleared', {
+      sessionId: entry.id,
+      backend: entry.backend,
+      reason: 'parse',
+    });
+  }
+  if (titleDecision.advanceWatermark && parsedFileKey) {
+    setTranscriptTitleWatermark(entry.id, {
+      key: parsedFileKey,
+      title: result.summary.title,
+    });
+  }
+  forgetIgnored(entry.id);
   // Old units from a different parser version may describe text the new
   // parser no longer extracts; only reuse units from the same version.
   const incomingUnits = result.units ?? null;
@@ -1861,7 +2013,8 @@ async function indexFile(
     requireTail === true &&
     previous !== undefined &&
     previous.key === parsedKey &&
-    previous.parserVersion === parserVersion;
+    previous.parserVersion === parserVersion &&
+    titleDecision.clearOverrideToken === undefined;
   const effectiveSummary = keepSummary ? previous.summary : result.summary;
   const effectiveSubstantive = keepSummary ? previous.substantive : result.substantive;
   let tail: ProjectedTail | undefined;
@@ -2635,6 +2788,7 @@ async function finalizeLoadedProjection(loaded: StoreLoadSummary): Promise<void>
 
 function resetLoadedProjectionState(): void {
   resetSnapshot();
+  clearAllTitleTtlTimers();
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   ignored.clear();
@@ -2851,6 +3005,7 @@ export function startReadModel(options: {
   if (started) return;
   started = true;
   resetSnapshot();
+  clearAllTitleTtlTimers();
   notifySessions = options.notifySessionsChanged;
   onConfigExternalChange = options.onConfigExternalChange ?? null;
   onLayoutRebuilt(() => {
@@ -2924,6 +3079,124 @@ export function notifySessionsChanged(ids: string[], options: { reparse?: boolea
   scheduleBroadcast();
 }
 
+export interface AppliedSessionTitle {
+  token: number;
+  backend: AgentBackend;
+  /** Target file whose async stat binds the write key to the override. */
+  file: string | null;
+}
+
+/**
+ * Synchronously apply a successful native rename to the read projection.
+ *
+ * Claude transcript snapshots are written through: summary + tail summary
+ * switch to the new title immediately, persistence is marked dirty, and a
+ * reparse is scheduled so the file confirms the write. Codex keeps its rollout
+ * snapshot untouched and records an overlay in the independent index key
+ * domain. Never throws; failures are logged without the title text.
+ */
+export function applySessionTitle(id: string, title: string, backend: AgentBackend): AppliedSessionTitle | null {
+  try {
+    const token = nextTitleToken();
+    const appliedAt = Date.now();
+    if (backend === 'codex') {
+      const memory = codexTitleMemoryFor(id);
+      setCodexTitleOverride(id, {
+        title,
+        token,
+        baseKey: memory.initialized ? memory.indexKey : null,
+        writeKey: null,
+        appliedAt,
+      });
+      scheduleTitleTtlTimer(id, 'codex', token);
+      logger.info('session_title_applied', { sessionId: id, backend, result: 'override' });
+      return { token, backend, file: codexIndexPath() };
+    }
+    const session = getSnapshot().sessions.get(id);
+    if (!session) {
+      logger.warn('session_title_apply_missing_session', { sessionId: id, backend, result: 'missing' });
+      return null;
+    }
+    const summary = { ...session.summary, title };
+    const tail = session.tail ? { ...session.tail, summary: { ...session.tail.summary, title } } : undefined;
+    const next: ReadModelSession = {
+      ...session,
+      summary,
+      ...(tail ? { tail } : {}),
+    };
+    setTranscriptTitleOverride(id, {
+      title,
+      token,
+      baseKey: parseFileKey(session.key),
+      writeKey: null,
+      appliedAt,
+    });
+    getSnapshot().sessions.set(id, next);
+    changedIds.add(id);
+    markSessionDirty(id);
+    if (tail) markTailDirty(id);
+    schedulePersist();
+    if (started) {
+      dirty.set(id, session.file);
+      clearRetry(id);
+      scheduleDirtyFlush();
+    }
+    scheduleTitleTtlTimer(id, 'transcript', token);
+    logger.info('session_title_applied', { sessionId: id, backend, result: 'write-through' });
+    return { token, backend, file: session.file };
+  } catch (error) {
+    logger.warn('session_title_apply_failed', {
+      sessionId: id,
+      backend,
+      result: 'failed',
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+/**
+ * Bind the stat key of the file written by a rename to the current override.
+ * A stale token (the override was already confirmed/cleared/replaced) is
+ * ignored. Never throws.
+ */
+export function attachSessionTitleKey(id: string, token: number, key: FileKey | string | null | undefined): boolean {
+  try {
+    const parsed = typeof key === 'string' ? parseFileKey(key) : (key ?? null);
+    if (!parsed || !Number.isFinite(parsed.mtimeMs) || !Number.isFinite(parsed.size)) {
+      logger.warn('title_key_attach_failed', { sessionId: id, reason: 'invalid_key' });
+      return false;
+    }
+    const transcript = getTranscriptTitleOverride(id);
+    if (transcript && transcript.token === token) {
+      setTranscriptTitleOverride(id, {
+        ...transcript,
+        writeKey: { mtimeMs: parsed.mtimeMs, size: parsed.size },
+      });
+      logger.debug('title_key_attached', { sessionId: id, domain: 'transcript' });
+      return true;
+    }
+    const codex = getCodexTitleOverride(id);
+    if (codex && codex.token === token) {
+      setCodexTitleOverride(id, {
+        ...codex,
+        writeKey: { mtimeMs: parsed.mtimeMs, size: parsed.size },
+      });
+      logger.debug('title_key_attached', { sessionId: id, domain: 'codex' });
+      return true;
+    }
+    logger.info('title_key_ignored', { sessionId: id, reason: 'stale_token' });
+    return false;
+  } catch (error) {
+    logger.warn('title_key_attach_failed', {
+      sessionId: id,
+      reason: 'error',
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
 /** Stop timers; used by tests and a clean shutdown. */
 /** Register the transcript's current file identity and return its content order. */
 export function captureSessionContentOrder(id: string): ContentOrder | null {
@@ -2951,12 +3224,18 @@ export function readModelTail(id: string): ReadModelTailView | null {
   if (!session || !hasCurrentTail(session)) return null;
   if (!isListableTail(session)) return null;
   session.tailUsedAt = Date.now();
+  let summary = session.summary;
+  if (session.backend === 'codex') {
+    const resolved = resolveCodexTitleForSession(id, session.summary.title);
+    if (resolved.cleared) notifySessionsChanged([id], { reparse: false });
+    if (resolved.title !== summary.title) summary = { ...summary, title: resolved.title };
+  }
   return {
     id,
-    summary: session.summary,
+    summary,
     backend: session.backend,
     file: session.file,
-    tail: session.tail!,
+    tail: { ...session.tail!, summary },
     metaVersion: session.tailMetaVersion!,
     contentOrder: session.tailContentOrder!,
   };
@@ -3360,6 +3639,7 @@ export async function shutdownReadModel(): Promise<void> {
   broadcastTimer = null;
   persistTimer = null;
   reconcileTimer = null;
+  clearAllTitleTtlTimers();
   stopConfigWatch();
   onConfigExternalChange = null;
   for (const retry of retries.values()) {
@@ -3396,6 +3676,7 @@ export async function shutdownReadModel(): Promise<void> {
 /** Test hook: replace the projection without touching disk. */
 export function __setReadModelForTests(sessions: ReadModelSession[]): void {
   resetSnapshot();
+  clearAllTitleTtlTimers();
   projectionUnitChars = 0;
   projectionUnitCount = 0;
   for (const session of sessions) {
@@ -3415,6 +3696,9 @@ export function __setProjectionUnitBudgetForTests(budget: { chars: number; units
 /** Test hook: clear module state so a new corpus can be scanned in-process. */
 export function __resetReadModelForTests(): void {
   resetSnapshot();
+  clearAllTitleTtlTimers();
+  resetTitleOverrideStateForTests();
+  titleOverrideTtlMs = CODEX_TITLE_OVERRIDE_TTL_MS;
   projectionUnitBudget = { chars: MAX_PROJECTION_UNIT_CHARS, units: MAX_PROJECTION_UNITS };
   projectionUnitChars = 0;
   projectionUnitCount = 0;
@@ -3480,6 +3764,20 @@ export function __resetReadModelForTests(): void {
 /** Test hook: run one reconcile step. */
 export async function __reconcileForTests(): Promise<void> {
   await reconcile();
+}
+
+/** Test hook: shorten/restore the title override TTL timer window. */
+export function __setTitleOverrideTtlForTests(ms: number | null): void {
+  titleOverrideTtlMs = ms === null ? CODEX_TITLE_OVERRIDE_TTL_MS : Math.max(1, ms);
+}
+
+/** Test hook: exercise the parse-vs-title-override decision matrix directly. */
+export function __decideParsedTitleForTests(
+  entry: { id: string; backend: AgentBackend },
+  parsedKey: string | null,
+  parsedTitle: string,
+): ParsedTitleDecision {
+  return decideParsedTitle(entry, parseFileKey(parsedKey), parsedTitle);
 }
 
 /** Test hook: mark one session dirty for incremental persistence without a parse. */
