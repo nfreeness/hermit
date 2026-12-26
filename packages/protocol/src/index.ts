@@ -1060,6 +1060,34 @@ export interface SessionDetailDelta {
   metadataOmitted?: { turns?: number; branches?: number; tasks?: number };
 }
 
+/** One visible user-message entry in the read-only session outline. */
+export interface OutlineItem {
+  /** 0-based position among the whole session's visible user messages. */
+  index: number;
+  itemId: string;
+  turnId?: string;
+  /** Plain-text preview already clipped by the server (≤120 code points, ≤280 UTF-8 bytes). */
+  preview: string;
+  hasImages?: boolean;
+}
+
+/**
+ * Whole-session outline projection (`GET /api/sessions/:id/outline`).
+ * Read-only and independent of the loaded transcript window.
+ */
+export interface SessionOutlinePage {
+  sessionId: string;
+  /** Digest of visible user entries on the active branch; independent of `contentOrder`. */
+  outlineVersion: string;
+  total: number;
+  /** This page's entries in ascending transcript order (a contiguous suffix near the tail). */
+  items: OutlineItem[];
+  /** Opaque cursor for the next older page, or null when this page reached index 0. */
+  olderCursor: string | null;
+  /** The supplied cursor was invalid or belonged to another version; latest page returned. */
+  reset?: true;
+}
+
 /**
  * Bounded tail projection carried by `session_tail`. It uses the same
  * converters/overlays as a full detail response, scoped to the newest page.
@@ -3395,6 +3423,8 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   session_open_offline: 'warn',
   older_prefetch_stopped: 'info',
   session_restore_stopped: 'info',
+  outline_fetch_failed: 'warn',
+  outline_jump_stopped: 'info',
 } as const satisfies Record<string, ServerLogLevel>;
 
 export type ClientLogMsg = keyof typeof CLIENT_LOG_EVENT_LEVELS;
@@ -3463,6 +3493,7 @@ export const CLIENT_LOG_DATA_KEYS = [
   'rows',
   'budgetPages',
   'budgetRows',
+  'usedAround',
 ] as const;
 
 export type ClientLogDataKey = (typeof CLIENT_LOG_DATA_KEYS)[number];

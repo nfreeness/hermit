@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { Worker } from 'node:worker_threads';
 import type { SessionDetail, SessionSummary } from '@hermit/protocol';
 import type { DetailPipelineResponse, DetailQueryInput, ParsedDetailBase } from './detail-pipeline.js';
+import type { OutlineProjection } from './outline.js';
 import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
 import { turnDurationsDigest, type RecordedTurnDurations } from './turn-duration-overlay.js';
@@ -156,6 +157,7 @@ interface JobRequest {
   turnDurations?: RecordedTurnDurations;
   displayTitle?: string;
   etag?: string;
+  nativeGoalControl?: boolean;
   line?: number;
   agentId?: string;
   ownerStartedAt?: string | null;
@@ -1244,6 +1246,38 @@ export class InteractivePool {
         includeSubagents: input.includeSubagents === true,
         ...(input.turnDurations ? { turnDurations: input.turnDurations } : {}),
         ...(input.displayTitle !== undefined ? { displayTitle: input.displayTitle } : {}),
+      },
+      { dedupeKey, signal: input.signal },
+    );
+  }
+
+  outline(input: {
+    sessionId: string;
+    file: string | null;
+    backend?: string | null;
+    emptyBase?: ParsedDetailBase | null;
+    nativeGoalControl?: boolean;
+    /** Request-start file fingerprint for cache/single-flight keying. */
+    fileIdentity?: string;
+    signal?: AbortSignal;
+  }): Promise<OutlineProjection | null> {
+    const fileIdentity = input.fileIdentity ?? input.file ?? '';
+    const dedupeKey = contentKey('outline', {
+      sessionId: input.sessionId,
+      file: input.file,
+      fileIdentity,
+      backend: input.backend ?? null,
+      emptyBase: input.emptyBase ?? null,
+      nativeGoalControl: input.nativeGoalControl === true,
+    });
+    return this.request<OutlineProjection | null>(
+      {
+        kind: 'outline',
+        sessionId: input.sessionId,
+        file: input.file,
+        backend: input.backend,
+        ...(input.emptyBase ? { emptyBase: input.emptyBase } : {}),
+        ...(input.nativeGoalControl ? { nativeGoalControl: true } : {}),
       },
       { dedupeKey, signal: input.signal },
     );

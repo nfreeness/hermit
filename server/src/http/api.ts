@@ -94,6 +94,16 @@ import { parserVersionFor } from '../agent/registry.js';
 import { sessionOriginSummary, withOriginRecords } from '../agent/session-records.js';
 import { sessionResumeTimesAsync } from '../claude/subagents.js';
 import { readTranscriptRow, withoutInternalRaw } from './internal-raw.js';
+import {
+  OUTLINE_PAGE_LIMIT_MAX,
+  OutlineProjectionCache,
+  buildOutlinePage,
+  buildOutlineProjection,
+  emptyOutlineProjection,
+  outlineEtag,
+  type OutlineProjection,
+} from '../transcript/outline.js';
+import { transcriptFileVersionAsync } from '../transcript/detail-etag.js';
 import { turnDiffForReview, withSubagentChangesAsync } from '../claude/turn-review.js';
 import {
   HOME,
@@ -663,6 +673,7 @@ export function apiRouter(deps: ApiDeps): Router {
   const clientLogLimiter = new ClientLogRateLimiter();
   const clientLogAudit = deps.clientLogAudit ?? createLogger({}, 'http');
   const diagnosticsLog = createLogger({}, 'http');
+  const outlineCache = new OutlineProjectionCache();
   const auditClientLog = (
     deviceId: string,
     clientId: string | undefined,
@@ -3510,6 +3521,129 @@ export function apiRouter(deps: ApiDeps): Router {
         }
         if (res.writableEnded) return;
         if (sendInteractiveError(res, error)) return;
+        sendError(
+          res,
+          500,
+          'transcript_read_failed',
+          error instanceof Error ? error.message : 'transcript read failed',
+        );
+      }
+    })();
+  });
+
+  /**
+   * Read-only whole-session outline: visible user messages on the active branch.
+   * It is derived in the interactive worker (compact index when available) and
+   * never enters the tail frame/broadcast or persisted state. Pages are packed
+   * newest-to-oldest into a hard 64 KiB JSON budget; `outlineVersion` is a
+   * digest of the user entries only, so streaming assistant output and
+   * `contentOrder` never invalidate it.
+   */
+  router.get('/sessions/:id/outline', (req, res) => {
+    const pool = deps.interactivePool;
+    const id = req.params.id;
+    const rawLimit = req.query.limit;
+    if (rawLimit !== undefined && typeof rawLimit !== 'string') {
+      return sendError(res, 400, 'request_malformed', 'limit 格式非法');
+    }
+    let limit: number | undefined;
+    if (typeof rawLimit === 'string' && rawLimit.length > 0) {
+      if (!/^\d+$/.test(rawLimit)) return sendError(res, 400, 'request_malformed', 'limit 格式非法');
+      const parsed = Number(rawLimit);
+      if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+        return sendError(res, 400, 'request_malformed', 'limit 格式非法');
+      }
+      limit = Math.min(OUTLINE_PAGE_LIMIT_MAX, parsed);
+    }
+    const rawCursor = req.query.cursor;
+    if (rawCursor !== undefined && typeof rawCursor !== 'string') {
+      return sendError(res, 400, 'request_malformed', 'cursor 格式非法');
+    }
+    const cursor = typeof rawCursor === 'string' && rawCursor.length > 0 ? rawCursor : null;
+    const ifNoneMatchHeader = req.headers['if-none-match'];
+    const ifNoneMatch = typeof ifNoneMatchHeader === 'string' ? ifNoneMatchHeader : null;
+    const respond = (projection: OutlineProjection): void => {
+      const result = buildOutlinePage({
+        sessionId: id,
+        projection,
+        ...(limit !== undefined ? { limit } : {}),
+        cursor,
+        ifNoneMatch,
+      });
+      res.setHeader('ETag', outlineEtag(projection.outlineVersion));
+      res.vary('Accept-Encoding');
+      if (result.status === 304) {
+        res.status(304).end();
+        return;
+      }
+      res.type('json').send(JSON.stringify(result.body));
+    };
+
+    if (!pool) {
+      const stored = deps.transcript.getSession(id);
+      const state = getSessionState(id);
+      const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+      const listedStored = stored && (origin === null || listedTranscript(id) !== null) ? stored : null;
+      if (!listedStored && !origin) return sendError(res, 404, 'session_missing', 'session not found');
+      const backend = listedStored
+        ? (state.backend ?? backendOfSession(id) ?? 'claude-code')
+        : (state.backend ?? 'claude-code');
+      const nativeGoalControl = harnessForBackend(backend)?.goalControl === 'native';
+      const projection = listedStored
+        ? buildOutlineProjection(backend, listedStored.items, { nativeGoalControl })
+        : emptyOutlineProjection(backend);
+      return respond(projection);
+    }
+
+    const abort = bindAbort(req, res);
+    void (async () => {
+      try {
+        const state = getSessionState(id);
+        const origin = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
+        const listed = listedTranscript(id) !== null;
+        const file = deps.transcript.transcriptFile?.(id) ?? null;
+        const originNotListed = origin !== null && !listed;
+        if (!originNotListed && !file) {
+          abort.cleanup();
+          return sendError(res, 404, 'session_missing', 'session not found');
+        }
+        const backend = state.backend ?? backendOfSession(id) ?? 'claude-code';
+        const nativeGoalControl = harnessForBackend(backend)?.goalControl === 'native';
+        const fileIdentity = originNotListed || !file ? 'origin' : await transcriptFileVersionAsync(file);
+        const storageKey = JSON.stringify([backend, nativeGoalControl, fileIdentity, originNotListed]);
+        let projection = outlineCache.get(id, storageKey);
+        if (!projection) {
+          projection = await pool.outline({
+            sessionId: id,
+            file: originNotListed ? null : file,
+            backend,
+            ...(originNotListed && origin ? { emptyBase: { summary: origin, items: [], turns: [] } } : {}),
+            ...(nativeGoalControl ? { nativeGoalControl: true } : {}),
+            fileIdentity,
+            signal: abort.signal,
+          });
+          if (!projection) {
+            abort.cleanup();
+            if (res.headersSent || res.writableEnded || res.destroyed) return;
+            return sendError(res, 404, 'session_missing', 'session not found');
+          }
+          outlineCache.set(id, storageKey, projection);
+        }
+        abort.cleanup();
+        if (res.headersSent || res.writableEnded || res.destroyed) return;
+        respond(projection);
+      } catch (error) {
+        abort.cleanup();
+        if (res.headersSent) {
+          if (!res.writableEnded && !res.destroyed) res.destroy();
+          return;
+        }
+        if (res.writableEnded || res.destroyed) return;
+        if (sendInteractiveError(res, error)) return;
+        diagnosticsLog.warn('outline_read_failed', {
+          sessionId: id,
+          code: 'transcript_read_failed',
+        });
         sendError(
           res,
           500,

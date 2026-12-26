@@ -38,7 +38,7 @@ import {
 import { setSubagentParentFileResolver, listSubagents, getSubagent, sessionResumeTimes } from '../claude/subagents.js';
 import { withSubagentChanges, withSubagentTurnChanges, turnDiffForReview } from '../claude/turn-review.js';
 import { readCodexRollout } from '../codex/rollout/view.js';
-import type { Item, SessionDetail, SessionSummary } from '@hermit/protocol';
+import type { Item, OutlineItem, SessionDetail, SessionSummary } from '@hermit/protocol';
 import type { ExportRenderOptions } from '@hermit/export';
 import { inlineExportImages } from '../http/export-attachments.js';
 import {
@@ -56,6 +56,12 @@ import type { TranscriptDynamicSnapshot } from './detail-merge.js';
 import type { ExportJobOptions, ExportPrepareSnapshot } from './export-job.js';
 import { readValidLine, LineScanCanceledError } from './line-index.js';
 import { serializeJsonChunks } from './stream-serialize.js';
+import {
+  appendOutlineUserItem,
+  buildOutlineProjection,
+  projectionFromOutlineItems,
+  type OutlineProjection,
+} from './outline.js';
 
 export interface InteractiveJobMessage {
   type: 'run';
@@ -63,6 +69,7 @@ export interface InteractiveJobMessage {
   kind:
     | 'detail'
     | 'detailStream'
+    | 'outline'
     | 'exportPrepare'
     | 'exportStream'
     | 'meta'
@@ -93,6 +100,8 @@ export interface InteractiveJobMessage {
   displayTitle?: string;
   /** Precomputed conditional-request ETag from the request path. */
   etag?: string;
+  /** Whether the runtime consumes `/goal resume|clear|continue` as native controls. */
+  nativeGoalControl?: boolean;
   line?: number;
   agentId?: string;
   ownerStartedAt?: string | null;
@@ -1344,6 +1353,44 @@ function controlForkVerify(file: string, expected: ControlForkVerifyInput['expec
   return { ok: true };
 }
 
+async function buildOutlinePayload(
+  message: InteractiveJobMessage,
+  token: ActiveJob,
+): Promise<OutlineProjection | null> {
+  const backend = message.backend ?? 'claude-code';
+  const nativeGoalControl = message.nativeGoalControl === true;
+  if (message.emptyBase) {
+    if (token.canceled) throw new CooperativeParseCanceledError();
+    return buildOutlineProjection(backend, message.emptyBase.items, { nativeGoalControl });
+  }
+  const file = message.file;
+  if (!file) return null;
+  if (backend === 'codex') {
+    const base = parseCodexBase(file, message.sessionId);
+    if (!base) return null;
+    if (token.canceled) throw new CooperativeParseCanceledError();
+    return buildOutlineProjection(backend, base.items, { nativeGoalControl });
+  }
+  const result = await loadCooperativeDetail(file, message.sessionId, false, makeControl(token), true);
+  if (token.canceled) throw new CooperativeParseCanceledError();
+  if (result.kind === 'full') {
+    return buildOutlineProjection(backend, result.parsed.items, { nativeGoalControl });
+  }
+  const compact = result.compact;
+  const entries: OutlineItem[] = [];
+  const materializer = createCompactItemMaterializer(compact);
+  for (let index = 0; index < compact.itemRefs.length; index += 1) {
+    const ref = compact.itemRefs[index];
+    if (!ref || ref.kind !== 'user') continue;
+    if (token.canceled) throw new CooperativeParseCanceledError();
+    const item = materializer.itemAt(index);
+    if (item.kind !== 'user') continue;
+    appendOutlineUserItem(entries, item, nativeGoalControl);
+  }
+  if (token.canceled) throw new CooperativeParseCanceledError();
+  return projectionFromOutlineItems(backend, entries);
+}
+
 async function runJob(
   message: InteractiveJobMessage,
   token: ActiveJob,
@@ -1352,6 +1399,9 @@ async function runJob(
   switch (message.kind) {
     case 'ping':
       return { pong: true };
+    case 'outline': {
+      return buildOutlinePayload(message, token);
+    }
     case 'detail': {
       return buildDetailPayload(message, token);
     }
