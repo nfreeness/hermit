@@ -613,8 +613,12 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     const started = Date.now();
     const stopped = () => halt.signal.aborted || controller.signal.aborted || ended || clientExited || streamEnded;
     let timedOutAttempts = 0;
+    let grantedTimeoutMs = 0;
     while (!stopped()) {
-      const remaining = mcpTotalTimeoutMs - (Date.now() - started);
+      // Charge each timed-out probe's granted timeout so timers that fire a
+      // millisecond before Date.now() reaches the same instant cannot push
+      // the total past the budget.
+      const remaining = Math.min(mcpTotalTimeoutMs - (Date.now() - started), mcpTotalTimeoutMs - grantedTimeoutMs);
       if (remaining <= 0) break;
       const timeoutMs = Math.max(1, Math.min(mcpStatusTimeoutMs, remaining));
       let request: Promise<{ status?: string }[]>;
@@ -629,6 +633,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       if (outcome.kind === 'error') return;
       if (outcome.kind === 'timeout') {
         timedOutAttempts += 1;
+        grantedTimeoutMs += timeoutMs;
         log('mcp_status_timeout', {
           stage: reportedStage ?? 'preparing',
           reason: 'status_timeout',
