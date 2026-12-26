@@ -271,6 +271,87 @@ test('a hello handler exception fails the attempt and never goes online', async 
   assert.equal(harness.controller.currentStatus, 'connecting');
 });
 
+test('attempt deadlines self-fire without external tick and retry after backoff', async () => {
+  const connect = createHarness();
+  connect.controller.start();
+  await flush();
+  const stuck = connect.sockets[0];
+  connect.clock.advance(WS_CONNECT_TIMEOUT_MS - 1);
+  assert.equal(stuck.closed, false, 'not before the connect deadline');
+  connect.clock.advance(1);
+  assert.equal(stuck.closed, true, 'connect deadline closes the stuck socket');
+  assert.equal(connect.controller.currentStatus, 'connecting');
+  assert.equal(connect.sockets.length, 1);
+  // The backoff retry and the replacement attempt are driven by timers too.
+  connect.clock.advance(800);
+  await flush();
+  assert.equal(connect.sockets.length, 2);
+  assert.ok(
+    connect.events.some((event) => event.startsWith('log:debug:ws_reconnect:') && event.includes('connect_timeout')),
+  );
+
+  const hello = createHarness();
+  hello.controller.start();
+  await flush();
+  const silent = hello.sockets[0];
+  silent.open();
+  hello.clock.advance(HELLO_TIMEOUT_MS - 1);
+  assert.equal(silent.closed, false, 'not before the hello deadline');
+  hello.clock.advance(1);
+  assert.equal(silent.closed, true, 'hello deadline closes the silent socket');
+  assert.equal(hello.controller.isOnline, false);
+  hello.clock.advance(800);
+  await flush();
+  assert.equal(hello.sockets.length, 2);
+  assert.ok(
+    hello.events.some((event) => event.startsWith('log:debug:ws_reconnect:') && event.includes('hello_timeout')),
+  );
+  // The discarded socket's late frames cannot revive the old attempt.
+  silent.receive({ type: 'hello', connectionId: 'stale' });
+  hello.flushDeferred();
+  assert.equal(hello.controller.isOnline, false);
+});
+
+test('attempt deadline timers are cleared on phase advance, replacement and dispose', async () => {
+  const advancing = createHarness();
+  advancing.controller.start();
+  await flush();
+  const connecting = advancing.sockets[0];
+  advancing.clock.advance(5_000);
+  connecting.open();
+  connecting.receive({ type: 'hello', connectionId: 'conn-1' });
+  advancing.flushDeferred();
+  assert.equal(advancing.controller.isOnline, true);
+  advancing.clock.advance(WS_CONNECT_TIMEOUT_MS);
+  assert.equal(connecting.closed, false, 'the stale connect deadline no longer fires');
+  assert.equal(advancing.controller.isOnline, true);
+
+  const replacing = createHarness();
+  replacing.controller.start();
+  await flush();
+  const old = replacing.sockets[0];
+  replacing.clock.advance(5_000);
+  replacing.controller.retryNow('test');
+  await flush();
+  const fresh = replacing.sockets[1];
+  // The old connect deadline would fall in 5s; the replacement's in 10s.
+  replacing.clock.advance(WS_CONNECT_TIMEOUT_MS - 5_000);
+  assert.equal(old.closed, true);
+  assert.equal(fresh.closed, false, 'the replaced attempt timer was cleared');
+  replacing.clock.advance(5_000);
+  assert.equal(fresh.closed, true, 'the replacement attempt deadline still fires');
+
+  const disposed = createHarness();
+  disposed.controller.start();
+  await flush();
+  const socket = disposed.sockets[0];
+  disposed.controller.dispose();
+  assert.equal(socket.closed, true);
+  assert.equal(disposed.clock.pendingTimerCount, 0);
+  disposed.clock.advance(WS_CONNECT_TIMEOUT_MS * 3);
+  assert.equal(disposed.sockets.length, 1);
+});
+
 test('main tick alone enforces ticket, connect and hello deadlines with renderer timers frozen', async () => {
   const hanging = createHarness({ createTicket: () => new Promise<string>(() => {}) });
   hanging.controller.start();

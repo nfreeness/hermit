@@ -280,10 +280,10 @@
 状态只有 `connecting | online | reconnecting | unauthorized`（`connected` 仅 `online` 为真）；`navigator.onLine === false` 只是 `reconnecting` 的展示分支，不改变状态机，也不作为活性证据。
 
 - 两层就绪：当前 attempt 收到完整 `hello` 后立即 `protocolReady`，`hello` 处理函数内可发 `run_resync` 等协议控制帧；`hello` 处理返回并提交后才置 `online`，用户动作与 `client_state`/`session_watch` 等 UI 上报只在此层开放。
-- attempt 带 generation，覆盖取 ticket（8s）→ 建 WS（10s）→ 等 `hello`（10s），每阶段有 deadline；超时、取消、被替换都关闭旧 socket、abort ticket、清探测与定时器，旧代次的帧/回调/close 忽略。任意时刻最多一个当前 socket。
+- attempt 带 generation，覆盖取 ticket（8s）→ 建 WS（10s）→ 等 `hello`（10s），每阶段有 deadline；取 ticket 由 `TicketGate` 定时超时，建 WS 与等 `hello` 由控制器自设定时器推进（不依赖外部 `tick`）。超时、取消、被替换、阶段推进或 `dispose` 都清除/重设定时器并关闭旧 socket、abort ticket、清探测与定时器，旧代次的帧/回调/close 忽略。任意时刻最多一个当前 socket。
 - 探测：恢复事件（可见性/focus/online/pageshow/offline、`hermit:resume`）与心跳（25s）发起单飞 `ping{t}`；只有匹配本次 `t` 的 `pong` 清除 pending probe，服务端 `ping` 或其它入站帧只刷新被动活跃时间；探测 deadline（恢复 2.5s、心跳 10s）到期或 socket 关闭才替换。探测期间不离开 `online`。
 - 退避：`min(800ms * 2^n, 5s)` × 随机 `[0.5, 1]`；`hello` 完成并稳定在线 10s 后才把重试计数清零；手动重试与恢复事件立即单飞 attempt。4001 在可刷新桌面令牌时重连，否则与 4002 一样进入 `unauthorized`；4003 走普通重连；1006 先经 HTTP 健康检查区分令牌失效。
-- 外部时钟：桌面壳主进程按窗口的保活声明每 10s 发 `hermit:keepalive-tick(now)`；`tick(now)` 同时检查 pending probe、attempt deadline、到期退避、稳定窗口与心跳，因此渲染定时器被冻结时仍能推进重连/超时替换。主进程在 `powerMonitor.resume`/`unlock-screen`、窗口 show/restore/focus 发 `hermit:desktop-resume`，渲染层归一为 `hermit:resume`；旧壳缺方法时静默降级。
+- 外部时钟：定时器正常运行时由控制器自身定时器推进 attempt deadline、退避、探测、心跳与稳定窗口（浏览器、移动壳、旧桌面壳不需要 `tick`）；桌面壳主进程另按窗口的保活声明每 10s 发 `hermit:keepalive-tick(now)`，`tick(now)` 与内部定时器共用同一 deadline 判定，同时检查 pending probe、attempt deadline、到期退避、稳定窗口与心跳，因此隐藏窗口渲染定时器被冻结时仍能推进重连/超时替换，重复触发不会二次替换。主进程在 `powerMonitor.resume`/`unlock-screen`、窗口 show/restore/focus 发 `hermit:desktop-resume`，渲染层归一为 `hermit:resume`；旧壳缺方法时静默降级。
 - 离线动作：连接未 `online` 时所有产生服务端状态或外部动作的入口（发送、插话、队列、停止、审批/提问/权限、plan handoff、模型/推理档/模式切换、刷新能力等）不发帧、不乐观改本地状态，保留输入并 toast「连接已断开，正在重连」；`Composer` 只按无项目/无 cwd 等真实条件禁用。断线按 §13 回退未确认发送，新 `hello` 清空旧 in-flight；无离线 outbox/自动重发。
 - 状态条：聊天区 composer 上方一条 `role="status"`/`aria-live="polite"` 内联提示（重连中/网络不可用/重试，已知运行态时附「运行状态可能不是最新」），首次 `connecting` 1.5s 内完成不显示，`unauthorized` 仍走既有鉴权界面。
 - 日志：`ws_status`（`previous`/`status`/`reason`）、`ws_reconnect`（`attempt`/`delayMs`/`reason`）、`ws_ticket_failed`、`ws_open`、`ws_closed`、`ws_handler_failed`；不记消息正文、草稿或附件名。

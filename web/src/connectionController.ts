@@ -126,6 +126,7 @@ export class ConnectionController {
   private retry = 0;
   private retryAt: number | null = null;
   private retryTimer: number | null = null;
+  private deadlineTimer: number | null = null;
   private heartbeatTimer: number | null = null;
   private stableTimer: number | null = null;
   private onlineAt: number | null = null;
@@ -175,13 +176,7 @@ export class ConnectionController {
   tick(now = this.now()): void {
     if (this.disposed || this.revoked || this.status === 'unauthorized') return;
     if (this.probe && now >= this.probe.deadline) this.onProbeDeadline(this.probe);
-    if (this.attempt && !this.attempt.helloReceived && this.attempt.deadline !== null && now >= this.attempt.deadline) {
-      const phase = this.attempt.phase;
-      this.failAttempt(
-        this.attempt,
-        phase === 'ticket' ? 'ticket_timeout' : phase === 'connecting' ? 'connect_timeout' : 'hello_timeout',
-      );
-    }
+    this.checkAttemptDeadline(this.attempt, now);
     if (!this.attempt && this.retryAt !== null && now >= this.retryAt) {
       this.clearRetry();
       this.startAttempt('retry_due');
@@ -283,6 +278,7 @@ export class ConnectionController {
     this.clearProbe();
     this.clearHeartbeat();
     this.clearStable();
+    this.clearAttemptDeadline();
     const attempt = this.attempt;
     if (attempt) {
       this.attempt = null;
@@ -332,6 +328,50 @@ export class ConnectionController {
     this.status = next;
     this.log('info', 'ws_status', { previous, status: next, reason });
     this.deps.onStatus?.(next, previous, reason);
+  }
+
+  /** The deadline reason for an attempt phase; shared by the own timer and external tick. */
+  private static deadlineReason(phase: Attempt['phase']): string {
+    return phase === 'ticket' ? 'ticket_timeout' : phase === 'connecting' ? 'connect_timeout' : 'hello_timeout';
+  }
+
+  private checkAttemptDeadline(attempt: Attempt | null, now: number): boolean {
+    if (!attempt || this.attempt !== attempt || attempt.settled || attempt.helloReceived) return false;
+    if (attempt.deadline === null || now < attempt.deadline) return false;
+    this.failAttempt(attempt, ConnectionController.deadlineReason(attempt.phase));
+    return true;
+  }
+
+  private clearAttemptDeadline(): void {
+    if (this.deadlineTimer !== null) {
+      this.clearTimer(this.deadlineTimer);
+      this.deadlineTimer = null;
+    }
+  }
+
+  /**
+   * Own timer for the connect / hello deadline so browsers, mobile shells and
+   * old desktop shells (no main keepalive tick) still replace a stuck attempt.
+   */
+  private armAttemptDeadline(attempt: Attempt): void {
+    this.clearAttemptDeadline();
+    if (this.disposed || this.revoked || attempt.helloReceived || attempt.deadline === null) return;
+    const deadline = attempt.deadline;
+    this.deadlineTimer = this.setTimer(
+      () => {
+        this.deadlineTimer = null;
+        if (this.disposed || this.revoked || this.status === 'unauthorized') return;
+        if (this.attempt !== attempt || attempt.settled) return;
+        if (attempt.deadline !== deadline) return;
+        const now = this.now();
+        if (now < deadline) {
+          this.armAttemptDeadline(attempt);
+          return;
+        }
+        this.checkAttemptDeadline(attempt, now);
+      },
+      Math.max(0, deadline - this.now()),
+    );
   }
 
   private clearRetry(): void {
@@ -455,6 +495,7 @@ export class ConnectionController {
     if (!current || this.disposed || this.revoked) return;
     attempt.phase = 'connecting';
     attempt.deadline = this.now() + WS_CONNECT_TIMEOUT_MS;
+    this.armAttemptDeadline(attempt);
     let socket: SocketLike;
     try {
       socket = this.deps.createSocket(this.socketUrl(ticket));
@@ -486,6 +527,7 @@ export class ConnectionController {
       attempt.socketOpened = true;
       attempt.openAttempt = this.retry;
       attempt.deadline = this.now() + HELLO_TIMEOUT_MS;
+      this.armAttemptDeadline(attempt);
       this.lastInboundAt = this.now();
       this.lastHeartbeatAt = this.now();
       this.startHeartbeat();
@@ -603,6 +645,7 @@ export class ConnectionController {
         if (!attempt.helloReceived) {
           attempt.helloReceived = true;
           attempt.deadline = null;
+          this.clearAttemptDeadline();
           this.protocolReady = true;
           if (typeof message.connectionId === 'string') {
             this.deps.onConnectionId?.(message.connectionId);
@@ -679,6 +722,7 @@ export class ConnectionController {
     this.clearHeartbeat();
     this.clearProbe();
     this.clearStable();
+    this.clearAttemptDeadline();
   }
 
   private finishAttempt(attempt: Attempt): void {
