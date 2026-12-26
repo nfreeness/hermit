@@ -32,6 +32,7 @@
 | `HERMIT_WORKER_QUEUE_LIMIT` | `256` | 后台 worker 车道级总排队上限（整条车道的等待任务计数上限，不按 slot 分摊）；队列满返回 `ERR_WORKER_QUEUE_FULL` |
 | `HERMIT_INDEX_QUEUE_LIMIT` | 未设置（同 `HERMIT_WORKER_QUEUE_LIMIT`） | 仅覆盖 `index` 车道的排队上限 |
 | `HERMIT_COST_QUEUE_LIMIT` | 未设置（`min(64, HERMIT_WORKER_QUEUE_LIMIT)`） | 仅覆盖 `cost` 车道的排队上限 |
+| `HERMIT_COST_SCAN_CONCURRENCY` | 未设置（可用并行度一半，上限 4） | 费用索引器每轮扫描并发上限（1–4）；默认公式不变，测试用来在低核环境触发队列满 |
 | `HERMIT_TERM_QUEUE_HIGH_BYTES` | `1048576`（1 MiB） | `/ws/term` 每连接 outbound 队列高水位；达到时暂停该连接相关 PTY 读取 |
 | `HERMIT_TERM_QUEUE_LOW_BYTES` | `262144`（256 KiB） | 队列回落到低水位时恢复 PTY 读取 |
 | `HERMIT_TERM_QUEUE_HARD_BYTES` | `4194304`（4 MiB） | outbound 队列硬上限；超过时以 1013 断开慢连接，不静默丢弃字节 |

@@ -40,6 +40,12 @@ const ROLLUP_EVERY = 20;
  * quiet discovery pass catches those without waiting for the next request.
  */
 const WATCHDOG_MS = Math.max(100, Number(process.env.HERMIT_COST_WATCHDOG_MS) || 30_000);
+/** Per-pass scan concurrency; the override lets small runners exercise a full queue. */
+const configuredScanConcurrency = Number(process.env.HERMIT_COST_SCAN_CONCURRENCY);
+const SCAN_CONCURRENCY =
+  Number.isFinite(configuredScanConcurrency) && configuredScanConcurrency > 0
+    ? Math.max(1, Math.min(4, Math.floor(configuredScanConcurrency)))
+    : Math.max(1, Math.min(4, Math.floor((os.availableParallelism?.() ?? 4) / 2)));
 
 const db = openWriter();
 const startedAt = new Date().toISOString();
@@ -471,7 +477,7 @@ async function sync(): Promise<void> {
     // Newest first: the first page becomes useful before old history is done.
     pending.sort((a, b) => b.file.mtimeMs - a.file.mtimeMs);
     const interimTarget = pricingSnapshot().target;
-    const limit = Math.max(1, Math.min(4, Math.floor((os.availableParallelism?.() ?? 4) / 2)));
+    const limit = SCAN_CONCURRENCY;
     const remaining = new Set<Pending>(pending);
     const failed = new Set<string>();
     let processed = 0;

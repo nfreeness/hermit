@@ -16,6 +16,9 @@ process.env.HERMIT_STATE_DIR = path.join(root, 'state');
 process.env.CLAUDE_CONFIG_DIR = path.join(root, 'claude');
 process.env.HERMIT_COST_LANE_WORKERS = '1';
 process.env.HERMIT_COST_QUEUE_LIMIT = '1';
+// Bounded queue rejection needs one active scan, one queued scan and a third
+// rejected submission; small CI runners would otherwise serialize the pass.
+process.env.HERMIT_COST_SCAN_CONCURRENCY = '4';
 process.env.HERMIT_PARSE_WORKER_OLD_GEN_MB = '24';
 process.env.HERMIT_COST_WATCHDOG_MS = '2000';
 const projectsDir = path.join(process.env.CLAUDE_CONFIG_DIR, 'projects', '-tmp-cost-failure');
