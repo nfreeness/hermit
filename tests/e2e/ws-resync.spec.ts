@@ -379,6 +379,9 @@ test('an active run resyncs during hello on reconnect and converges before UI re
   await page.evaluate(() => window.dispatchEvent(new Event('online')));
   await expect.poll(() => mock.connections, { timeout: 8_000 }).toBe(2);
   await expect.poll(() => mock.requests.length, { timeout: 8_000 }).toBe(2);
+  // `client_state` is an action-layer report that unlocks only after React
+  // commits the hello snapshot; wait for it before reading wire order.
+  await expect.poll(() => mock.sent.some((frame) => frame.type === 'client_state'), { timeout: 8_000 }).toBe(true);
   const types = mock.sent.map((frame) => String(frame.type));
   const resyncIndex = types.indexOf('run_resync');
   expect(resyncIndex).toBeGreaterThanOrEqual(0);

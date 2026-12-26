@@ -154,6 +154,19 @@ function runCount(mock: SocketMock): number {
   return mock.sent.filter((frame) => frame.type === 'run').length;
 }
 
+/**
+ * The sandbox's short session is shared across specs, and another spec may
+ * leave it in plan mode, where the composer shows the plan chip instead of the
+ * permission chip. Enter the non-plan state through the UI so the test does
+ * not rely on spec order.
+ */
+async function ensurePermissionMode(page: Page): Promise<void> {
+  const planChip = page.locator('.plan-chip');
+  await expect(page.locator('.plan-chip, .permission-chip')).toBeVisible();
+  if ((await planChip.count()) > 0) await planChip.click();
+  await expect(page.locator('.permission-chip .permission-label')).toBeVisible();
+}
+
 /** Every waiting label currently rendered on the live turn, in DOM order. */
 async function liveWaitLabels(page: Page): Promise<string[]> {
   return page.evaluate(() => {
@@ -525,6 +538,10 @@ test('offline keeps the composer editable, shows the reconnect row, and gates se
 test('offline permission and plan controls give feedback without changing local state', async ({ page }) => {
   const mock = await installSocket(page);
   await openSession(page, SESSION_ID);
+  await ensurePermissionMode(page);
+  // Leaving plan mode talks to the live server above; only frames sent after
+  // going offline belong to this assertion.
+  mock.sent.length = 0;
   mock.setOffline(true);
   await mock.close();
   await expect(page.locator('.connection-status')).toBeVisible();
