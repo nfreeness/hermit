@@ -1,3 +1,4 @@
+import { useLayoutEffect } from 'react';
 import { MobileRootHeader } from '../mobile/MobileShell';
 import { ChevronLeftIcon } from '../Icons';
 import { Skeleton } from '../ui/Skeleton';
@@ -53,6 +54,19 @@ export function SettingsSkeleton({
   /** The detail skeleton keeps the real back button so a cold push can leave. */
   onBack?: () => void;
 }) {
+  // Same timing as the real page: the skeleton is already visible to the user
+  // and to automation, so a passive effect can lose an Escape from this frame.
+  useLayoutEffect(() => {
+    if (!onBack) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      onBack();
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [onBack]);
+
   if (mobile) {
     if (!page) {
       return (

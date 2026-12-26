@@ -401,7 +401,12 @@ function SettingsEntry(props: ComponentProps<typeof SettingsView>) {
         <SettingsSkeleton
           mobile={props.mobile}
           page={props.mobile ? (props.mobilePage ?? null) : null}
-          onBack={() => props.onMobilePageChange?.(null)}
+          // Match the real page's Escape semantics: a phone detail page pops
+          // first; everything else leaves settings.
+          onBack={() => {
+            if (props.mobile && props.mobilePage && props.onMobilePageChange) props.onMobilePageChange(null);
+            else props.onBack();
+          }}
         />
       }
     >

@@ -222,7 +222,9 @@ test.describe('shortcuts', () => {
       // Settings is a URL destination now, so a reload lands back on it; the
       // conversation — and the sidebar this shortcut toggles — is one Escape
       // away.
-      await expect(page.locator('.settings-view')).toBeVisible();
+      // The lazy-load skeleton shares `.settings-view`; wait for the real page
+      // so Escape lands after the settled view has registered its listener.
+      await expect(page.locator('.settings-view:not(.settings-skeleton)')).toBeVisible();
       await page.keyboard.press('Escape');
       await expect(page.locator('.sidebar')).toBeVisible();
       const shell = page.locator('.app-shell');

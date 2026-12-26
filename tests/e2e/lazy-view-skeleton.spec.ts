@@ -72,6 +72,34 @@ test('desktop settings paints its skeleton while the chunk is delayed', async ({
   expect(unexpected(errors)).toEqual([]);
 });
 
+test('Escape leaves a desktop settings skeleton before the chunk lands', async ({ page }) => {
+  const errors = watchErrors(page);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.route(MODULE.settings, async (route) => {
+    await gate;
+    await route.continue();
+  });
+  await openApp(page);
+
+  const settingsChunk = page.waitForResponse((response) => MODULE.settings.test(response.url()));
+  await page.locator('.app-rail button[aria-label="设置"]').click();
+  await expect(page.locator('.settings-skeleton')).toBeVisible();
+  await expect(page.locator('.settings-view:not(.settings-skeleton)')).toHaveCount(0);
+
+  await page.keyboard.press('Escape');
+  await expect(page.locator('.settings-skeleton')).toHaveCount(0);
+  await expect(page.locator('.sidebar')).toBeVisible();
+  await expect(page.locator('.settings-view')).toHaveCount(0);
+
+  // Let the delayed chunk finish before the test tears down the route.
+  release();
+  await settingsChunk;
+  expect(unexpected(errors)).toEqual([]);
+});
+
 test('a cold settings open keeps the same mounted view after the chunk lands', async ({ page }) => {
   const errors = watchErrors(page);
   await delayModule(page, MODULE.settings, 1_000);
