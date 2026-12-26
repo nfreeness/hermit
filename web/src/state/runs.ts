@@ -16,6 +16,7 @@ import type {
   RunStage,
   ServerErrorCode,
   ServerMsg,
+  SessionSummary,
   SlashCommandInfo,
   Telemetry,
 } from '@hermit/protocol';
@@ -30,6 +31,7 @@ import {
   waitingStageLabel,
 } from '../utils/tools.ts';
 import { liveActivityLabel } from '../utils/processActivity.ts';
+import { controlShowsRunning } from '../utils/sessionControl.ts';
 import { backendOf, capabilityKey } from '../utils/backend.ts';
 import { getLocale } from '../i18n/core.ts';
 import { serverNowIso } from './serverClock.ts';
@@ -1540,6 +1542,23 @@ export function activeRunForSession(state: RunsMetaLike, sessionId: string | nul
  */
 export function runRunningInList(run: Pick<RunView, 'ended' | 'paused' | 'backgroundTasks'>): boolean {
   return (run.backgroundTasks ?? 0) > 0 || (!run.ended && !run.paused);
+}
+
+/**
+ * Whether the session list shows this conversation as running. A local Hermit
+ * run always wins over the server-published control (which may lag), but only
+ * a live run or one that still holds running background tasks counts as a
+ * local hold: an ended run kept for its error/notice must not shadow what the
+ * server says the session is doing. Without a local hold the unified control
+ * decides.
+ */
+export function sessionRunningInList(
+  summary: Pick<SessionSummary, 'control' | 'turnEnded' | 'runningSource'>,
+  runs: readonly Pick<RunView, 'ended' | 'paused' | 'backgroundTasks'>[],
+): boolean {
+  const holds = runs.some((run) => !run.ended || (run.backgroundTasks ?? 0) > 0);
+  if (holds) return runs.some(runRunningInList);
+  return controlShowsRunning(summary);
 }
 
 /**

@@ -1888,7 +1888,7 @@ export function Sidebar({
     rowActivity?: string | null,
     rowSignal?: SessionRunSignal,
   ) => {
-    const running = runningSessionIds.has(session.id) || session.running === true;
+    const running = runningSessionIds.has(session.id);
     const pending = pendingCounts[session.id] ?? 0;
     const queued = queuedCounts[session.id] ?? 0;
     // An external CLI blocked on the reader is the yellow dot; a Hermit run's
@@ -2231,7 +2231,7 @@ export function Sidebar({
     // 空项目也能展开，列表里给出“暂无会话”提示。
     const isOpen = isProjectOpen(project.path);
     // 收起时只要项目内还有进行中的会话,文件夹图标就用橙色呼吸提示。
-    const hasRunning = !isOpen && list.some((session) => runningSessionIds.has(session.id) || session.running === true);
+    const hasRunning = !isOpen && list.some((session) => runningSessionIds.has(session.id));
     const active = activeProjectPath === project.path;
     // A transcript outlives its folder: a discovered project can still show
     // its history with nothing left to start a new chat in.

@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import type { SessionActivity } from '@hermit/protocol';
+import type { SessionActivity, SessionControl, SessionSummary } from '@hermit/protocol';
 
 import { sessionCardBody, sessionCardStatus } from '../../web/src/components/sidebar/sessionCard.ts';
-import { runRunningInList } from '../../web/src/state/runs.ts';
+import { runRunningInList, sessionRunningInList } from '../../web/src/state/runs.ts';
 
 test('a turn in flight or live background tasks keep the list row running', () => {
   assert.equal(runRunningInList({ ended: false, paused: false, backgroundTasks: 0 }), true);
@@ -17,6 +17,68 @@ test('a turn in flight or live background tasks keep the list row running', () =
   assert.equal(runRunningInList({ ended: true, paused: true, backgroundTasks: 1 }), true);
   assert.equal(runRunningInList({ ended: true, paused: false, backgroundTasks: 0 }), false);
   assert.equal(runRunningInList({ ended: true, paused: true, backgroundTasks: 0 }), false);
+});
+
+test('a session without a local hold follows the unified control running signal', () => {
+  const summary = (
+    control?: SessionControl,
+    extra: Partial<Pick<SessionSummary, 'turnEnded' | 'runningSource'>> = {},
+  ) => ({ control, ...extra });
+  const background = (phase: 'running' | 'blocked' | 'finished'): SessionControl => ({
+    holder: 'background',
+    phase,
+    action: phase === 'finished' ? 'release' : 'stop',
+    revision: 'r1',
+  });
+  const external = (phase: 'running' | 'waiting' | 'background' | 'idle'): SessionControl => ({
+    holder: 'external',
+    phase,
+    revision: 'r1',
+  });
+  assert.equal(sessionRunningInList(summary(), []), false);
+  assert.equal(sessionRunningInList(summary(background('running')), []), true);
+  assert.equal(sessionRunningInList(summary(background('blocked')), []), false);
+  assert.equal(sessionRunningInList(summary(background('finished')), []), false);
+  assert.equal(sessionRunningInList(summary(external('running')), []), true);
+  assert.equal(sessionRunningInList(summary(external('waiting')), []), false);
+  assert.equal(sessionRunningInList(summary(external('background')), []), true);
+  assert.equal(sessionRunningInList(summary(external('idle')), []), false);
+  // A finished external SDK turn can leave process-level busy behind.
+  assert.equal(
+    sessionRunningInList(summary(external('running'), { turnEnded: true, runningSource: 'external' }), []),
+    false,
+  );
+  assert.equal(
+    sessionRunningInList(summary(external('running'), { turnEnded: true, runningSource: 'terminal' }), []),
+    true,
+  );
+});
+
+test('a local hold wins over control, but a kept ended run with no tasks does not hold', () => {
+  const summary = (control?: SessionControl) => ({ control });
+  const background: SessionControl = {
+    holder: 'background',
+    phase: 'running',
+    action: 'stop',
+    revision: 'r1',
+  };
+  const live = { ended: false, paused: false, backgroundTasks: 0 };
+  const paused = { ended: false, paused: true, backgroundTasks: 0 };
+  const pausedWithTask = { ended: false, paused: true, backgroundTasks: 1 };
+  const endedWithTask = { ended: true, paused: true, backgroundTasks: 2 };
+  const keptEnded = { ended: true, paused: false, backgroundTasks: 0 };
+
+  // A live local turn is running regardless of a stale control.
+  assert.equal(sessionRunningInList(summary(), [live]), true);
+  // A paused run with no live task is idle and ignores a running control.
+  assert.equal(sessionRunningInList(summary(background), [paused]), false);
+  // Live background tasks keep the run running even while paused or ended.
+  assert.equal(sessionRunningInList(summary(), [pausedWithTask]), true);
+  assert.equal(sessionRunningInList(summary(), [endedWithTask]), true);
+  // A retained ended run without tasks is not a local hold: the control decides.
+  assert.equal(sessionRunningInList(summary(background), [keptEnded]), true);
+  assert.equal(sessionRunningInList(summary(), [keptEnded]), false);
+  assert.equal(sessionRunningInList(summary(), [keptEnded, paused]), false);
 });
 
 test('the hover card status names the run and its live background tasks', () => {

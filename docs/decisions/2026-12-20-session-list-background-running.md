@@ -41,3 +41,5 @@ Status: accepted (2026-12-20)
 - 实际运行输出：`pnpm verify` 通过；浏览器验证截图在 `artifacts/session-card-light.png`、`artifacts/session-card-dark.png`、`artifacts/session-card-phone.png`、`artifacts/project-card-light.png`、`artifacts/project-card-dark.png`。
 - 真实运行时：隔离 dev 实例中，真实 Claude Code 2.1.353 用 Bash `run_in_background` 产生 `sleep 120`，`/api/sessions/:id/tasks` 返回运行中，悬停卡显示「运行中 · 等待 1 个后台任务」且行有转圈，任务结束后回空闲（`artifacts/real-claude-paused-light.png`）；真实 Codex 0.178.0 用 `exec_command` 产生后台终端，首轮暴露 `turn_end` 后 `ended=true` 导致列表误显示空闲，修复后复验：`/api/sessions/:id/tasks` 运行中、`summary.running=false` / `turnEnded=true` 时行有转圈、悬停卡显示「运行中 · 等待 1 个后台任务」，运行中刷新页面重连后状态保持，终端结束后转圈消失并显示「空闲」（`artifacts/real-codex-background-task.png`、`artifacts/real-codex-background-task-reload.png`）。
 - 未覆盖：未在 macOS 桌面原生壳和 iOS/Android 原生壳上单独运行。
+
+后续：侧栏运行信号与统一 `control` 的合流见 [2026-12-26-sidebar-running-from-control.md](2026-12-26-sidebar-running-from-control.md)。

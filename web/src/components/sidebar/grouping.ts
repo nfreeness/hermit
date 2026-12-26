@@ -242,8 +242,8 @@ export interface ActivitySection {
 interface ActivityInput {
   projects: ProjectInfo[];
   sessions: SessionSummary[];
-  /** Live runs, including the one whose summary has not caught up yet. */
-  runningSessionIds?: ReadonlySet<string>;
+  /** The list's single running signal, already resolved from local runs and control. */
+  runningSessionIds: ReadonlySet<string>;
   /** Server clock and zone, so every client agrees on where "today" starts. */
   nowMs: number;
   timeZone: string;
@@ -334,7 +334,7 @@ export function buildActivitySections({
 
   for (const session of unique) {
     if (session.archivedAt) continue;
-    const isRunning = session.running === true || runningSessionIds?.has(session.id) === true;
+    const isRunning = runningSessionIds.has(session.id);
     if (isRunning) {
       running.push(session);
       continue;

@@ -179,6 +179,7 @@ import {
   queueKey,
   runForSession,
   runRunningInList,
+  sessionRunningInList,
   totalPending,
 } from './state/runs';
 import { RunResyncQueue, helloRunResyncTargets, snapshotRunResyncTargets } from './state/runResyncQueue';
@@ -5211,15 +5212,27 @@ export default function App() {
     return counts;
   }, [runsState.queues]);
 
-  // One running signal for the list: a turn in flight or live background
-  // tasks the CLI still owns. A paused run with no live task stays idle.
+  // One running signal for the list, derived for every list surface: a local
+  // Hermit run (in flight or still holding live background tasks) wins,
+  // otherwise the server-published control decides. Runs whose session is not
+  // in the snapshot yet keep their own signal.
   const runningSessionIds = useMemo(() => {
     const ids = new Set<string>();
-    for (const session of sessionsRef.current) {
-      if (session.running) ids.add(session.id);
-    }
+    const runsBySession = new Map<string, Array<{ ended: boolean; paused: boolean; backgroundTasks?: number }>>();
     for (const run of Object.values(runsState.runs)) {
-      if (run.sessionId && runRunningInList(run)) ids.add(run.sessionId);
+      if (!run.sessionId) continue;
+      const entry = { ended: run.ended, paused: run.paused, backgroundTasks: run.backgroundTasks };
+      const existing = runsBySession.get(run.sessionId);
+      if (existing) existing.push(entry);
+      else runsBySession.set(run.sessionId, [entry]);
+    }
+    const listed = new Set<string>();
+    for (const session of sessionsRef.current) {
+      listed.add(session.id);
+      if (sessionRunningInList(session, runsBySession.get(session.id) ?? [])) ids.add(session.id);
+    }
+    for (const [sessionId, runs] of runsBySession) {
+      if (!listed.has(sessionId) && runs.some(runRunningInList)) ids.add(sessionId);
     }
     return ids;
   }, [structureVersion, runsState.runs]);

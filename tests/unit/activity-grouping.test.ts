@@ -81,6 +81,33 @@ test('a running conversation appears only under running, even when updated today
   );
 });
 
+test('the running bucket reads only the resolved running set, not the legacy summary flag', () => {
+  const sections = buildActivitySections({
+    projects: [project],
+    sessions: [
+      session('legacy-flag', '2026-11-14T08:00:00.000Z', { running: true }),
+      session('resolved-running', '2026-11-14T07:00:00.000Z', {
+        control: { holder: 'background', phase: 'running', action: 'stop', revision: 'r1' },
+      }),
+    ],
+    // `legacy-flag` is not in the set even though its own flag is true; the
+    // resolved control member is.
+    runningSessionIds: new Set(['resolved-running']),
+    nowMs: NOW,
+    timeZone: ZONE,
+  });
+
+  assert.deepEqual(
+    sections.map((section) => [section.bucket, section.sessions.map((item) => item.id)]),
+    [
+      ['running', ['resolved-running']],
+      ['today', ['legacy-flag']],
+      ['yesterday', []],
+      ['week', []],
+    ],
+  );
+});
+
 test('archived and out-of-range sessions stay out; pinning does not make a group', () => {
   const sections = buildActivitySections({
     projects: [project],
@@ -89,6 +116,7 @@ test('archived and out-of-range sessions stay out; pinning does not make a group
       session('archived', '2026-11-14T09:00:00.000Z', { archivedAt: '2026-11-14T09:30:00.000Z' }),
       session('old', '2026-10-01T09:00:00.000Z'),
     ],
+    runningSessionIds: new Set(),
     nowMs: NOW,
     timeZone: ZONE,
   });
@@ -116,6 +144,7 @@ test('rows are newest first inside a bucket and duplicate ids collapse', () => {
       session('b', '2026-11-14T10:00:00.000Z'),
       session('a', '2026-11-14T09:00:00.000Z'),
     ],
+    runningSessionIds: new Set(),
     nowMs: NOW,
     timeZone: ZONE,
   });
@@ -135,6 +164,7 @@ test('a transcript from a project the sidebar does not list is dropped', () => {
       session('known', '2026-11-14T08:00:00.000Z'),
       session('elsewhere', '2026-11-14T09:00:00.000Z', { projectPath: '/tmp/other' }),
     ],
+    runningSessionIds: new Set(),
     nowMs: NOW,
     timeZone: ZONE,
   });

@@ -235,6 +235,24 @@ test('a running writer never becomes a group badge it would not show', () => {
   assert.equal(hiddenGroupAttention([session('running')], { ...input, pending: { running: 1 } }), 'waiting');
 });
 
+test('the hidden tail reads only the resolved running set, not the legacy summary flag', () => {
+  const legacy = session('legacy', { running: true });
+  // Not in the set: the row is unread, so the collapsed head still reports it.
+  assert.equal(
+    hiddenGroupAttention([legacy], { unread: new Set(['legacy']), pending: {}, running: new Set() }),
+    'unread',
+  );
+  // Pending still outranks a resolved running member.
+  assert.equal(
+    hiddenGroupAttention([session('live'), session('ask')], {
+      unread: new Set(['live', 'ask']),
+      pending: { ask: 1 },
+      running: new Set(['live']),
+    }),
+    'waiting',
+  );
+});
+
 test('a queued conversation is not a group badge either', () => {
   // The expanded row has a queue instead of an unread dot, so the collapsed
   // head must stay quiet for it.

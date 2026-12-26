@@ -123,7 +123,7 @@ export function hiddenGroupAttention(sessions: readonly SessionSummary[], input:
   let unread = false;
   for (const session of sessions) {
     const status = sessionStatus({
-      running: input.running.has(session.id) || session.running === true,
+      running: input.running.has(session.id),
       waiting: (input.pending[session.id] ?? 0) > 0 || isUnseenExternalWaiting(session),
       queued: (input.queued?.[session.id] ?? 0) > 0,
       unread: input.unread.has(session.id),
