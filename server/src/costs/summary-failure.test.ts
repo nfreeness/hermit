@@ -38,7 +38,11 @@ async function waitSummary(query: Parameters<typeof getCostSummary>[0], timeoutM
   const deadline = Date.now() + timeoutMs;
   for (;;) {
     const summary = await getCostSummary(query);
-    if (!summary.coverage.summaryPending && !summary.coverage.summaryError) return summary;
+    // The first query can settle before discovery has indexed the fixture;
+    // wait until the summary actually covers complete files.
+    if (!summary.coverage.summaryPending && !summary.coverage.summaryError && summary.coverage.filesComplete) {
+      return summary;
+    }
     if (Date.now() >= deadline) assert.fail(`summary stayed pending: ${JSON.stringify(summary.coverage)}`);
     await sleep(20);
   }
