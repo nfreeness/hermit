@@ -49,7 +49,7 @@
    - 权限/设置/设备：按改动面各取一条真实响应。
 4. 涉及 run / 权限 / 终端时，分别用真实 Claude 与 Codex 会话走一遍：发消息、权限询问、中断、重连；确认事件顺序与最终状态。
 5. 解析器改动：`pnpm -C server view:corpus`（本机真实语料，增量 == 全量），再跑 `pnpm test:server`。
-6. 触及请求主线程、读模型回填、费用摘要或广播时：跑 `pnpm -C server exec tsx --test src/interactivity-boundary.test.ts`；性能门禁按 [PERF.md §3](PERF.md#3-分项账本与预算) 执行 `pnpm perf:interactivity --mode ci --observe --out tmp/perf-interactivity-observe.json`（本地未提交改动加 `--allow-dirty`；提交后干净树跑 `--check`），并跑 `pnpm perf:workload --check --mode ci` 确认既有基线不回归。报告留 `tmp/`，不要用正式状态目录；沙箱 `tmp/perf-interactivity` 运行结束自动清理。交互、鉴权、导出与恢复流程跑全量 `pnpm test:e2e`（或至少覆盖 auth/login、session open/detail、attachments/files、export、ws-resync、connection-resume 的 spec 并说明原因）。
+6. 触及请求主线程、读模型回填、费用摘要或广播时：跑 `pnpm -C server exec tsx --test src/interactivity-boundary.test.ts`；性能门禁按 [PERF.md §3](PERF.md#3-分项账本与预算) 执行 `pnpm perf:interactivity --mode ci --check --trusted-base origin/main --out tmp/perf-interactivity-ci.json`（本地未提交改动加 `--allow-dirty`；提交后干净树去掉 `--allow-dirty` 并先跑 `pnpm -C server exec tsx ../scripts/check-interactivity-baseline.mjs --base origin/main` 确认守卫 allowlist 只收紧），并跑 `pnpm perf:workload --check --mode ci` 确认既有基线不回归。报告留 `tmp/`，不要用正式状态目录；沙箱 `tmp/perf-interactivity` 运行结束自动清理；`--check` 超限重跑时首次报告保留在同目录 `*-attempt1.json`。
 
 ### 会话尾窗口与打开流程
 
