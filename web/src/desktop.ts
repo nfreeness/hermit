@@ -167,6 +167,19 @@ interface HermitDesktopBridge {
    * Older shells ignore the channel and keep Chromium's default throttling.
    */
   setBackgroundBusy?(busy: boolean): void;
+  /**
+   * Optional: declare that this window holds an active chat connection. Main
+   * then ticks it on a timer that survives hidden-window throttling. Older
+   * shells ignore the channel.
+   */
+  setConnectionKeepalive?(active: boolean): void;
+  /** Optional: main's connection keepalive clock, carrying its wall time. */
+  onKeepaliveTick?(listener: (now: number) => void): () => void;
+  /**
+   * Optional: system resume / unlock / window restore wake-ups. The bridge
+   * normalises them to `hermit:resume`, which chat and terminal sockets share.
+   */
+  onResume?(listener: (reason?: string) => void): () => void;
   /** Resolves false where the platform has no numeric badge (Windows). */
   setBadge(count: number): Promise<boolean>;
   /** Windows only: match the native caption buttons to the current theme. */
@@ -205,5 +218,23 @@ export function desktopPathForFile(file: File): string {
     return desktopBridge?.pathForFile?.(file) ?? '';
   } catch {
     return '';
+  }
+}
+
+/**
+ * Normalise desktop shell wake-ups (sleep resume, unlock, window restore/focus)
+ * onto the same `hermit:resume` event mobile shells already fire. A browser or
+ * an older shell without `onResume` is a silent no-op.
+ */
+export function installDesktopResumeBridge(): () => void {
+  if (typeof window === 'undefined') return () => {};
+  try {
+    return (
+      desktopBridge?.onResume?.(() => {
+        window.dispatchEvent(new Event('hermit:resume'));
+      }) ?? (() => {})
+    );
+  } catch {
+    return () => {};
   }
 }

@@ -1,0 +1,461 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  ConnectionController,
+  type ConnectionStatus,
+  type ConnectionControllerDeps,
+  HEARTBEAT_MS,
+  HEARTBEAT_PROBE_MS,
+  HELLO_TIMEOUT_MS,
+  RESUME_PROBE_MS,
+  STABLE_ONLINE_MS,
+  WS_CONNECT_TIMEOUT_MS,
+  reconnectDelay,
+} from '../../web/src/connectionController.ts';
+
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+class FakeClock {
+  now = 1_000;
+  private seq = 0;
+  private timers = new Map<number, { at: number; cb: () => void }>();
+
+  setTimer = (cb: () => void, ms: number): number => {
+    const id = ++this.seq;
+    this.timers.set(id, { at: this.now + ms, cb });
+    return id;
+  };
+
+  clearTimer = (id: number): void => {
+    this.timers.delete(id);
+  };
+
+  /** Fire every timer whose deadline falls inside the window, in order. */
+  advance(ms: number): void {
+    const target = this.now + ms;
+    for (;;) {
+      let nextId: number | null = null;
+      let nextAt = Infinity;
+      for (const [id, entry] of this.timers) {
+        if (entry.at <= target && entry.at < nextAt) {
+          nextAt = entry.at;
+          nextId = id;
+        }
+      }
+      if (nextId === null) break;
+      const entry = this.timers.get(nextId)!;
+      this.timers.delete(nextId);
+      this.now = entry.at;
+      entry.cb();
+    }
+    this.now = target;
+  }
+
+  /** Move wall time without running any renderer timer (frozen renderer). */
+  jump(ms: number): void {
+    this.now += ms;
+  }
+
+  get pendingTimerCount(): number {
+    return this.timers.size;
+  }
+}
+
+class FakeSocket {
+  readyState = 0;
+  onopen: ((event: Event) => void) | null = null;
+  onclose: ((event: CloseEvent) => void) | null = null;
+  onerror: ((event: Event) => void) | null = null;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  sent: Array<Record<string, unknown>> = [];
+  closed = false;
+  readonly url: string;
+
+  constructor(url: string) {
+    this.url = url;
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.(new Event('open'));
+  }
+
+  receive(message: unknown): void {
+    this.onmessage?.({ data: JSON.stringify(message) } as MessageEvent);
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+  }
+
+  serverClose(code: number, reason = '', wasClean = false): void {
+    this.readyState = 3;
+    this.onclose?.({ code, wasClean, reason } as CloseEvent);
+  }
+}
+
+interface HarnessOptions {
+  onMessage?: (message: unknown) => void;
+  onHandlerError?: (error: unknown) => void;
+  createTicket?: (signal: AbortSignal) => Promise<string>;
+  tokenAccepted?: () => Promise<boolean>;
+  refreshDesktopToken?: () => string | null;
+}
+
+function createHarness(options: HarnessOptions = {}) {
+  const clock = new FakeClock();
+  const sockets: FakeSocket[] = [];
+  const messages: Array<Record<string, unknown>> = [];
+  const events: string[] = [];
+  const deferred: Array<() => void> = [];
+  let ticketSeq = 0;
+  const deps: ConnectionControllerDeps = {
+    createTicket: (signal) => {
+      ticketSeq += 1;
+      if (options.createTicket) return options.createTicket(signal);
+      return Promise.resolve(`ticket-${ticketSeq}`);
+    },
+    createSocket: (url) => {
+      const socket = new FakeSocket(url);
+      sockets.push(socket);
+      return socket;
+    },
+    onMessage: (message) => {
+      messages.push(message as unknown as Record<string, unknown>);
+      options.onMessage?.(message);
+    },
+    onStatus: (status, previous, reason) => events.push(`status:${previous}->${status}:${reason}`),
+    onOffline: () => events.push('offline'),
+    onAuthFailure: () => events.push('auth_failure'),
+    onTokenRevoked: () => events.push('token_revoked'),
+    onDeviceRevoked: () => events.push('device_revoked'),
+    onHandlerError: (error) => {
+      events.push('handler_error');
+      options.onHandlerError?.(error);
+    },
+    log: (level, msg, data) => events.push(`log:${level}:${msg}:${JSON.stringify(data ?? {})}`),
+    isUnauthorizedError: (error) => (error as { status?: number })?.status === 401,
+    tokenAccepted: options.tokenAccepted,
+    refreshDesktopToken: options.refreshDesktopToken,
+    now: () => clock.now,
+    random: () => 1,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+    defer: (callback) => deferred.push(callback),
+    location: { protocol: 'http:', host: 'localhost' },
+    capabilities: 'frame_chunks',
+  };
+  const controller = new ConnectionController(deps);
+  const flushDeferred = () => {
+    for (const callback of deferred.splice(0)) callback();
+  };
+  return { clock, sockets, messages, events, controller, flushDeferred, ticketSeq: () => ticketSeq };
+}
+
+async function bringOnline(harness: ReturnType<typeof createHarness>) {
+  harness.controller.start();
+  await flush();
+  const socket = harness.sockets.at(-1)!;
+  socket.open();
+  socket.receive({ type: 'hello', connectionId: 'conn-1' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.currentStatus, 'online');
+  return socket;
+}
+
+test('online opens only after the complete hello handler returns and commits', async () => {
+  const statuses: ConnectionStatus[] = [];
+  let protocolDuringHello: boolean | null = null;
+  let actionDuringHello: boolean | null = null;
+  const harness = createHarness({
+    onMessage: (message) => {
+      if ((message as { type: string }).type !== 'hello') return;
+      protocolDuringHello = harness.controller.send(
+        { type: 'run_resync', runId: 'r1', resyncId: 'x' } as never,
+        'protocol',
+      );
+      actionDuringHello = harness.controller.send({ type: 'run', runId: 'r1' } as never, 'action');
+    },
+  });
+  harness.controller.start();
+  await flush();
+  const socket = harness.sockets[0];
+  socket.open();
+  assert.equal(harness.controller.currentStatus, 'connecting');
+  socket.receive({ type: 'hello', connectionId: 'conn-1' });
+  assert.equal(protocolDuringHello, true, 'protocol frames open inside the hello handler');
+  assert.equal(actionDuringHello, false, 'user actions wait for the committed online state');
+  assert.equal(harness.controller.isProtocolReady, true);
+  assert.equal(harness.controller.isOnline, false, 'status stays connecting until the deferred commit');
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, true);
+  statuses.push(harness.controller.currentStatus);
+  assert.equal(harness.controller.send({ type: 'run', runId: 'r1' } as never, 'action'), true);
+  assert.equal(
+    socket.sent.some((frame) => frame.type === 'run_resync'),
+    true,
+  );
+  assert.deepEqual(statuses, ['online']);
+});
+
+test('hello chunks reassemble; an invalid chunk and an old generation are ignored', async () => {
+  const harness = createHarness();
+  harness.controller.start();
+  await flush();
+  const first = harness.sockets[0];
+  first.open();
+  const payload = JSON.stringify({ type: 'hello', connectionId: 'conn-1' });
+  const half = Math.floor(payload.length / 2);
+  first.receive({
+    type: 'frame_chunk',
+    id: 'hello-chunk',
+    index: 0,
+    count: 2,
+    totalBytes: payload.length,
+    data: payload.slice(0, half),
+  });
+  assert.equal(harness.controller.isOnline, false);
+  first.receive({
+    type: 'frame_chunk',
+    id: 'hello-chunk',
+    index: 1,
+    count: 2,
+    totalBytes: payload.length,
+    data: payload.slice(half),
+  });
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, true);
+
+  // An invalid frame chunk drops the partial assembly instead of delivering.
+  first.receive({ type: 'frame_chunk', id: 'bad', index: 0, count: 2, data: 'x' });
+  first.receive({ type: 'frame_chunk', id: 'other', index: 1, count: 2, data: 'y' });
+  assert.equal(harness.messages.length, 1);
+
+  // Force a replacement: the old socket's late hello and close are stale.
+  harness.controller.retryNow('test');
+  await flush();
+  const second = harness.sockets[1];
+  first.open();
+  first.receive({ type: 'hello', connectionId: 'old' });
+  first.serverClose(1006);
+  harness.flushDeferred();
+  assert.equal(harness.sockets.length, 2);
+  assert.equal(harness.controller.isOnline, false);
+  second.open();
+  second.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, true);
+  assert.equal(harness.messages.length, 2);
+});
+
+test('a hello handler exception fails the attempt and never goes online', async () => {
+  const harness = createHarness({
+    onMessage: (message) => {
+      if ((message as { type: string }).type === 'hello') throw new Error('boom');
+    },
+  });
+  harness.controller.start();
+  await flush();
+  const socket = harness.sockets[0];
+  socket.open();
+  socket.receive({ type: 'hello', connectionId: 'conn-1' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, false);
+  assert.equal(harness.events.includes('handler_error'), true);
+  assert.equal(socket.closed, true);
+  assert.equal(harness.controller.currentStatus, 'connecting');
+});
+
+test('main tick alone enforces ticket, connect and hello deadlines with renderer timers frozen', async () => {
+  const hanging = createHarness({ createTicket: () => new Promise<string>(() => {}) });
+  hanging.controller.start();
+  hanging.clock.jump(8_000);
+  hanging.controller.tick(hanging.clock.now);
+  assert.equal(hanging.sockets.length, 0);
+  assert.equal(hanging.controller.currentStatus, 'connecting');
+  assert.equal(
+    hanging.events.some((event) => event.startsWith('log:debug:ws_reconnect:') && event.includes('ticket_timeout')),
+    true,
+  );
+
+  const harness = createHarness();
+  harness.controller.start();
+  await flush();
+  const first = harness.sockets[0];
+  // Connect deadline: socket never opens.
+  harness.clock.jump(WS_CONNECT_TIMEOUT_MS);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(first.closed, true);
+  // Retry due: main tick starts the next attempt without any renderer timer.
+  harness.clock.jump(800);
+  harness.controller.tick(harness.clock.now);
+  await flush();
+  assert.equal(harness.sockets.length, 2);
+  const second = harness.sockets[1];
+  second.open();
+  // Hello deadline: socket opened, no hello.
+  harness.clock.jump(HELLO_TIMEOUT_MS);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(second.closed, true);
+  assert.equal(harness.controller.isOnline, false);
+});
+
+test('main tick drives a full reconnect after a probe timeout when renderer timers are frozen', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.controller.resume('visibility');
+  assert.equal(socket.sent.filter((frame) => frame.type === 'ping').length, 1);
+  harness.clock.jump(RESUME_PROBE_MS);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(socket.closed, true, 'unanswered probe replaces the socket');
+  await flush();
+  assert.equal(harness.sockets.length, 2);
+  const replacement = harness.sockets[1];
+  replacement.open();
+  replacement.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, true);
+});
+
+test('only a matching pong clears a probe; server ping and stale frames only refresh passive activity', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  const before = harness.controller.passiveActivityAt;
+  harness.clock.jump(100);
+  harness.controller.resume('visibility');
+  const ping = socket.sent.find((frame) => frame.type === 'ping')!;
+  const t = ping.t as number;
+  harness.clock.jump(100);
+  // Arbitrary inbound traffic does not prove the uplink works.
+  socket.receive({ type: 'ping', t: 1 });
+  socket.receive({ type: 'session_changed', sessionId: 's1' });
+  socket.receive({ type: 'pong', t: t - 1 });
+  assert.equal(harness.controller.passiveActivityAt > before, true);
+  harness.clock.jump(RESUME_PROBE_MS);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(socket.closed, true, 'still no matching pong: the probe deadline replaces the socket');
+
+  // A matching pong clears the probe; the socket survives past the deadline.
+  await flush();
+  const second = harness.sockets[1];
+  second.open();
+  second.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  harness.controller.resume('focus');
+  const secondPing = second.sent.find((frame) => frame.type === 'ping')!;
+  second.receive({ type: 'pong', t: secondPing.t });
+  harness.clock.jump(RESUME_PROBE_MS + 100);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(second.closed, false);
+  assert.equal(harness.controller.isOnline, true);
+});
+
+test('resume merges while a probe is pending and sends one ping', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.controller.resume('visibility');
+  harness.controller.resume('focus');
+  harness.controller.resume('hermit:resume');
+  assert.equal(socket.sent.filter((frame) => frame.type === 'ping').length, 1);
+});
+
+test('offline event triggers a probe without declaring the socket dead', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.controller.resume('offline');
+  assert.equal(socket.sent.filter((frame) => frame.type === 'ping').length, 1);
+  assert.equal(socket.closed, false);
+  assert.equal(harness.controller.isOnline, true);
+});
+
+test('backoff uses exponential tiers with jitter and resets only after a stable online window', async () => {
+  assert.equal(
+    reconnectDelay(0, () => 1),
+    800,
+  );
+  assert.equal(
+    reconnectDelay(1, () => 1),
+    1600,
+  );
+  assert.equal(
+    reconnectDelay(2, () => 1),
+    3200,
+  );
+  assert.equal(
+    reconnectDelay(3, () => 1),
+    5000,
+  );
+  assert.equal(
+    reconnectDelay(5, () => 0),
+    2500,
+  );
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  // Drop quickly before the stable window: retry count survives.
+  harness.clock.jump(STABLE_ONLINE_MS - 1);
+  socket.serverClose(1006);
+  await flush();
+  assert.equal(
+    harness.events.some((event) => event.startsWith('log:debug:ws_reconnect:') && event.includes('"attempt":1')),
+    true,
+  );
+  harness.clock.advance(800);
+  await flush();
+  const second = harness.sockets[1];
+  second.open();
+  second.receive({ type: 'hello', connectionId: 'conn-2' });
+  harness.flushDeferred();
+  assert.equal(harness.controller.isOnline, true);
+  // Stay online past the stable window: the retry count resets.
+  harness.clock.advance(STABLE_ONLINE_MS + 10);
+  second.serverClose(1006);
+  await flush();
+  const lastReconnect = [...harness.events].reverse().find((event) => event.startsWith('log:debug:ws_reconnect:'));
+  assert.ok(lastReconnect);
+  assert.equal(lastReconnect.includes('"attempt":1'), true, 'backoff restarts from attempt 1 after stability');
+});
+
+test('manual retry and system resume bypass backoff immediately and single-flight', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  socket.serverClose(1006);
+  assert.equal(harness.sockets.length, 1);
+  harness.controller.retryNow('manual');
+  await flush();
+  assert.equal(harness.sockets.length, 2, 'manual retry starts immediately');
+  harness.controller.retryNow('manual');
+  await flush();
+  assert.equal(harness.sockets.length, 3, 'replacement is single-flight, not doubled');
+});
+
+test('token rotation reconnects with a refreshed desktop token, otherwise asks for auth', async () => {
+  const refreshable = createHarness({ refreshDesktopToken: () => 'fresh' });
+  await bringOnline(refreshable);
+  refreshable.sockets[0].serverClose(4001);
+  assert.equal(refreshable.controller.currentStatus, 'reconnecting');
+  assert.equal(refreshable.events.includes('auth_failure'), false);
+
+  const locked = createHarness({ refreshDesktopToken: () => null });
+  await bringOnline(locked);
+  locked.sockets[0].serverClose(4001);
+  assert.equal(locked.controller.currentStatus, 'unauthorized');
+  assert.equal(locked.events.includes('auth_failure'), true);
+});
+
+test('heartbeat probes are driven by main tick and judged by matching pong', async () => {
+  const harness = createHarness();
+  const socket = await bringOnline(harness);
+  harness.clock.jump(HEARTBEAT_MS + 1);
+  harness.controller.tick(harness.clock.now);
+  const ping = socket.sent.find((frame) => frame.type === 'ping')!;
+  assert.ok(ping);
+  socket.receive({ type: 'pong', t: ping.t });
+  harness.clock.jump(HEARTBEAT_PROBE_MS + 1);
+  harness.controller.tick(harness.clock.now);
+  assert.equal(socket.closed, false);
+});

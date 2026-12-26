@@ -12,7 +12,13 @@ import App from './App';
 import { ClientStoreProvider } from './state/clientStoreProvider';
 import { PairPage } from './PairPage';
 import { setToken } from './api';
-import { desktopBridge, isDesktopShell, isMacDesktopShell, isWindowsDesktopShell } from './desktop';
+import {
+  desktopBridge,
+  installDesktopResumeBridge,
+  isDesktopShell,
+  isMacDesktopShell,
+  isWindowsDesktopShell,
+} from './desktop';
 import {
   chooseToken,
   getMobileBridge,
@@ -30,6 +36,7 @@ import './styles/index.css';
 // Keep the shell sized to the visible area while a phone keyboard is open.
 installVisualViewportMetrics();
 installClientLog();
+installDesktopResumeBridge();
 
 if (__HERMIT_PERF_OBSERVE__) installPerfObserver();
 

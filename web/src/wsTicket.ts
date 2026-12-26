@@ -36,13 +36,30 @@ export class TicketGate {
   } | null = null;
   private current = 0;
   private readonly options: TicketGateOptions;
+  private readonly timeoutMs: number;
 
   constructor(options: TicketGateOptions = {}) {
     this.options = options;
+    this.timeoutMs = options.timeoutMs ?? WS_TICKET_TIMEOUT_MS;
   }
 
   get isPending(): boolean {
     return this.pending !== null;
+  }
+
+  /** When the pending request started, or null when the gate is idle. */
+  pendingStartedAt(): number | null {
+    return this.pending?.startedAt ?? null;
+  }
+
+  /** The generation of the pending request, or null when idle. */
+  pendingGeneration(): number | null {
+    return this.pending?.generation ?? null;
+  }
+
+  /** Whether the pending request has reached its deadline at `now`. */
+  isExpired(now: number): boolean {
+    return this.pending !== null && now - this.pending.startedAt >= this.timeoutMs;
   }
 
   /**
@@ -55,7 +72,6 @@ export class TicketGate {
     if (this.pending) this.cancelPending();
     const generation = ++this.current;
     const abort = new AbortController();
-    const timeoutMs = this.options.timeoutMs ?? WS_TICKET_TIMEOUT_MS;
     const timer = setTimeout(() => {
       if (this.pending?.generation !== generation) return;
       this.pending = null;
@@ -64,7 +80,7 @@ export class TicketGate {
       this.current += 1;
       abort.abort();
       this.options.onTimeout?.();
-    }, timeoutMs);
+    }, this.timeoutMs);
     this.pending = {
       generation,
       startedAt: (this.options.now ?? Date.now)(),
@@ -79,6 +95,18 @@ export class TicketGate {
     if (!this.pending) return false;
     const now = (this.options.now ?? Date.now)();
     return now - this.pending.startedAt >= (this.options.staleMs ?? WS_TICKET_STALE_MS);
+  }
+
+  /**
+   * Abort a pending request without scheduling a retry. The generation is
+   * invalidated so a late settlement is ignored. With `generation`, only that
+   * request is cancelled.
+   */
+  cancel(generation?: number): void {
+    if (!this.pending) return;
+    if (generation !== undefined && this.pending.generation !== generation) return;
+    this.cancelPending();
+    this.current += 1;
   }
 
   /** Whether `generation` is still the latest attempt. */
