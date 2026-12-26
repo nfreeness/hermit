@@ -56,6 +56,7 @@
 |---|---|---|
 | `--z-preview` | 76 | 文件预览 |
 | `--z-lightbox` | 77 | 图片灯箱 |
+| `--z-hover-card` | 99 | 悬停卡（低于菜单与 tooltip） |
 | `--z-menu` | 100 | 菜单、下拉、手机动作面板 |
 | `--z-tooltip` | 110 | tooltip |
 | `--z-toast` | 120 | toast |
