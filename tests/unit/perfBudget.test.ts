@@ -111,6 +111,46 @@ test('CI relative budgets pass at baseline and fail when a metric grows past its
   assert.equal(result.failures[0]?.metric, 'client.heapUsedBytes');
 });
 
+test('CI cost ledger budget checks total bytes instead of the WAL checkpoint split', () => {
+  const relative = budgets.ci.ledger.relative;
+  const baseline = budgets.baseline.ledger;
+  assert.equal(relative['server.diskCostsBytes'], 1.5);
+  assert.equal(relative['server.diskCostsShmBytes'], 1.5);
+  assert.equal(relative['server.diskCostsDbBytes'], undefined);
+  assert.equal(relative['server.diskCostsWalBytes'], undefined);
+
+  const baseSummary = Object.fromEntries(Object.entries(baseline).map(([metric, max]) => [metric, { max, drift: 0 }]));
+  const checkpointedDb = baseline['server.diskCostsDbBytes'] * 2;
+  const checkpointedWal = baseline['server.diskCostsWalBytes'] * 0.5;
+  const checkpointed = {
+    durationMs: 60_000,
+    summary: {
+      ...baseSummary,
+      'server.diskCostsDbBytes': { max: checkpointedDb, drift: 0 },
+      'server.diskCostsWalBytes': { max: checkpointedWal, drift: 0 },
+      'server.diskCostsBytes': {
+        max: checkpointedDb + checkpointedWal + baseline['server.diskCostsShmBytes'],
+        drift: 0,
+      },
+    },
+  };
+  assert.equal(checkPerfBudgets('ledger', checkpointed, budgets, 'ci').pass, true);
+
+  const over = {
+    durationMs: 60_000,
+    summary: {
+      ...baseSummary,
+      'server.diskCostsBytes': { max: baseline['server.diskCostsBytes'] * 1.5 + 1, drift: 0 },
+    },
+  };
+  const result = checkPerfBudgets('ledger', over, budgets, 'ci');
+  assert.equal(result.pass, false);
+  assert.equal(
+    result.failures.some((failure) => failure.metric === 'server.diskCostsBytes'),
+    true,
+  );
+});
+
 test('frozen baselines match their saved source reports and hashes', () => {
   for (const kind of ['ledger', 'renderer']) {
     const source = budgets.baselineSources?.[kind];

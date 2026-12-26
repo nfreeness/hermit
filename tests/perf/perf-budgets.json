@@ -352,8 +352,6 @@
         "server.projectionBaseOrderBytes": 1.5,
         "server.projectionStatsEntries": 1.5,
         "server.diskReadModelBytes": 1.5,
-        "server.diskCostsDbBytes": 1.5,
-        "server.diskCostsWalBytes": 1.5,
         "server.diskCostsShmBytes": 1.5,
         "server.diskCostsBytes": 1.5,
         "diskTotalBytes": 1.5
