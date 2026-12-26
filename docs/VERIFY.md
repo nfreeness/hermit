@@ -57,6 +57,14 @@
 2. 隔离 dev 下取 `instance.json` 的端口与 token，用 `curl` 检查 `GET /api/sessions/:id?tail=1&limit=80&maxBytes=131072` 与 `?tail=1&limit=400&maxBytes=393216`：返回切片 `items`/`turns`/`before`/`hasMoreBefore` 与通用 `?before=` 分页不混用；`?tail=1` 遇 oversized/认证失败/忙碌时回退通用详情且 `acceptDetail` 可接受。检查 `/api/diagnostics/perf` 的 `tail` 段含 `tailLaneWorkers:2`、`tailLaneQueue:64`、`watchActivePriority`/`boundedBusy`/`windowTrims` 等新字段及未变的预算值。
 3. 浏览器走慢缓存/未确认缓存、失败、离线恢复与重试：打开历史会话先看到空容器（不出现「加载会话…」/欢迎页），确认后显示尾窗；未确认缓存不暴露未读也不清未读。短会话自动静默补到可滚动，长会话近顶触发一次；6 页/1200 行后出现手动「加载更早消息」，失败出现「加载失败，重试」，点击重开且不占布局；滚轮/触控/键盘手势只恢复 budget 停，程序化滚动不重试 failure。切 en/zh-TW 看三语与 `aria-label`；桌面/手机窄屏、浅/深色各留截图，console error 为空。
 
+### 连接生命周期与离线输入
+
+1. `pnpm test:unit`（含 `connectionController.test.ts`、`wsTicket.test.ts`）、`pnpm -C server exec tsx --test src/ws/hub-timeout.test.ts src/ws/hub-tail-visibility.test.ts`；隔离端口跑 `tests/e2e/connection-resume.spec.ts`、`tests/e2e/message-delivery-state.spec.ts`、`tests/e2e/ws-resync.spec.ts`。
+2. 隔离 dev（独立 `PORT`/`HERMIT_WEB_PORT`/`HERMIT_STATE_DIR`）打开会话后断开/拦截 `/ws`：聊天区 composer 上方出现状态条，输入框仍可编辑；发送、停止、队列、审批/权限/计划/模型控件点击有明确反馈且不产生本地乐观状态；断线后未确认发送回到原会话草稿、不覆盖新输入。
+3. 恢复连接并收到新 `hello`：状态条消失，已知运行态按快照/`run_resync` 收敛；未确认消息不自动重发。服务端日志出现 `ws_timeout`（隐藏宽限清理带 `visible:false`/`limitMs`），客户端日志有 `ws_status`/`ws_reconnect`，不含正文或草稿。
+4. 桌面壳：`pnpm -C desktop typecheck`；有/无生成时隐藏窗口后主进程仍按声明发 keepalive tick，窗口 show/restore/focus 与系统 resume/unlock 后立即探活；旧壳缺桥方法时静默降级。
+5. 记录：zh-CN/en/zh-TW 与浅/深色、桌面/窄屏状态条截图，console error 为空；无桌面/移动真机环境时在报告写明未验证项。
+
 ### web / 交互 / 布局 / CSS
 
 1. `pnpm -C web exec tsc --noEmit`；改 CSS 必须 `pnpm build`。

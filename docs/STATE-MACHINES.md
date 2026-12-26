@@ -231,7 +231,7 @@
 
 ## 11. WebSocket、视图与设备
 
-- 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。
+- 连接记录：`visible`（前后台）、`viewingSessionId`、`lastSeen`；心跳超时丢连接。可见连接沿用 `CONNECTION_TIMEOUT_MS`（70s）严格超时；隐藏连接给 `HIDDEN_CONNECTION_TIMEOUT_MS`（5 分钟，单点常量）有界宽限，宽限内不因节流被踢，到期仍 `dropClient('timeout')`；隐藏/可见的 viewer、watch、coverage 与未读判定仍只看 `visible`，不加宽限。tick 超时写 `ws_timeout`（`visible`、`idleMs`、`limitMs`）。
 - 可见且正在看某会话的窗口决定 turn_end 是否产生未读；半死 socket 超过 `CONNECTION_TIMEOUT_MS` 不算 viewer。
 - 回合结束/读侧刷新时序：`turn_end` 结算时钟、写用时记录并触发 `onSessionChanged` 的定点重解析，同时在内存登记 15s 补解析窗口（文件签名基线；仅 `markUnread=true` 的 `finishEditGate` 登记，失败/回滚的编辑 gate 不登记）。watcher flush 按事件绝对路径比较当前签名：变化即定点 reparse 并走既有 200ms 防抖/300ms 合批广播 `sessions_changed`，与未读抑制及外部 tracker 解耦；`running` 会话（如 queued follow-up 立即启动）每窗口至多一次补解析且不推进后续流式基线，窗口过期后未使用的机会可由下一次 flush 补做一次。无新增轮询/定时器，窗口外或事件丢失由后续 `turn_end` 与 60s 对账兜底。
 - 设备撤销：先关闭该设备所有 socket，再中止其发起的运行、删除其排队消息；其他设备保留。
@@ -254,7 +254,7 @@
 | 发送中 | 内存 `inFlightSends` 有该 `runId` 记录（`itemId` 为该次发送的 `turnUuid`），本地 `RunView.delivery = 'sending'` |
 | 已接受 | 收到同 `runId` 且 `item.id === itemId` 的 `user_item`，或同 `runId` 的任意 `run_status`：删记录；reducer 清除 `delivery` |
 | 已结束 / 删除 | `turn_end` 清记录与 `delivery`；`run_removed` 兜底清记录；`error rejected`（含 `edit_confirm_failed`）先删记录，再走既有 `restoreRejectedRun`（删 run，`delivery` 随 run 消失） |
-| 断线 | `socket.status` 由 `open` 变非 `open`：取出全部记录；无记录直接返回、无副作用；有记录按目标视图恢复输入（见下）、释放对应草稿锁、`drop-run`、记 `delivery_disconnected`（info，`runIds`/`draft`/`restoredToComposer`）、toast 一次 |
+| 断线 | 连接状态离开 `online`（控制器同步回调，先于任何新 attempt 的 `hello`）：取出全部记录；无记录直接返回、无副作用；有记录按目标视图恢复输入（见下）、释放对应草稿锁、`drop-run`、记 `delivery_disconnected`（info，`runIds`/`draft`/`restoredToComposer`）、toast 一次 |
 | 新连接 | `hello` 直接 `clearInFlightSends`，不保留、不对账；`mergeSnapshotRun` 合并 live 快照不保留 `delivery`，新建/`run_resync` 也不带 |
 
 转移规则：
@@ -274,4 +274,17 @@
 - 冷打开期间（`waiting`/`reading-cache`）遇到瞬时失败（`RequestTimeoutError`、网络 `TypeError`、HTTP 502–504）时保持 `waiting`，按 `planOpenRetry` 在 `OPEN_AUTO_RETRY_DELAY_MS`＝2s 后自动重试一次（`OPEN_AUTO_RETRY_MAX`＝1）；同窗口内其它并发请求失败不重复消耗预算或提前进入 `failed`。重试仍失败或非瞬时失败才进入 `failed`（retryable 由用户手动重试），`missing`/`offline`/已 settled 不自动重试。
 - 取消/被新请求取代/组件卸载的 `AbortError` 不报告为打开失败；收到内容、缓存命中、切换会话、用户手动重试或 `online` 会清掉待执行的自动重试并重置预算。
 - WS 断线重连（`setTailConnection` 换 epoch 清确认与 fallback 尝试）后重新 watch/tail 帧或重连触发的详情刷新继续推进同一会话，不需要用户切换会话；未确认缓存仍按既有规则不暴露未读，不因恢复流程提前标已读。
+
+## 15. Web 连接生命周期（`connectionController`）
+
+状态只有 `connecting | online | reconnecting | unauthorized`（`connected` 仅 `online` 为真）；`navigator.onLine === false` 只是 `reconnecting` 的展示分支，不改变状态机，也不作为活性证据。
+
+- 两层就绪：当前 attempt 收到完整 `hello` 后立即 `protocolReady`，`hello` 处理函数内可发 `run_resync` 等协议控制帧；`hello` 处理返回并提交后才置 `online`，用户动作与 `client_state`/`session_watch` 等 UI 上报只在此层开放。
+- attempt 带 generation，覆盖取 ticket（8s）→ 建 WS（10s）→ 等 `hello`（10s），每阶段有 deadline；超时、取消、被替换都关闭旧 socket、abort ticket、清探测与定时器，旧代次的帧/回调/close 忽略。任意时刻最多一个当前 socket。
+- 探测：恢复事件（可见性/focus/online/pageshow/offline、`hermit:resume`）与心跳（25s）发起单飞 `ping{t}`；只有匹配本次 `t` 的 `pong` 清除 pending probe，服务端 `ping` 或其它入站帧只刷新被动活跃时间；探测 deadline（恢复 2.5s、心跳 10s）到期或 socket 关闭才替换。探测期间不离开 `online`。
+- 退避：`min(800ms * 2^n, 5s)` × 随机 `[0.5, 1]`；`hello` 完成并稳定在线 10s 后才把重试计数清零；手动重试与恢复事件立即单飞 attempt。4001 在可刷新桌面令牌时重连，否则与 4002 一样进入 `unauthorized`；4003 走普通重连；1006 先经 HTTP 健康检查区分令牌失效。
+- 外部时钟：桌面壳主进程按窗口的保活声明每 10s 发 `hermit:keepalive-tick(now)`；`tick(now)` 同时检查 pending probe、attempt deadline、到期退避、稳定窗口与心跳，因此渲染定时器被冻结时仍能推进重连/超时替换。主进程在 `powerMonitor.resume`/`unlock-screen`、窗口 show/restore/focus 发 `hermit:desktop-resume`，渲染层归一为 `hermit:resume`；旧壳缺方法时静默降级。
+- 离线动作：连接未 `online` 时所有产生服务端状态或外部动作的入口（发送、插话、队列、停止、审批/提问/权限、plan handoff、模型/推理档/模式切换、刷新能力等）不发帧、不乐观改本地状态，保留输入并 toast「连接已断开，正在重连」；`Composer` 只按无项目/无 cwd 等真实条件禁用。断线按 §13 回退未确认发送，新 `hello` 清空旧 in-flight；无离线 outbox/自动重发。
+- 状态条：聊天区 composer 上方一条 `role="status"`/`aria-live="polite"` 内联提示（重连中/网络不可用/重试，已知运行态时附「运行状态可能不是最新」），首次 `connecting` 1.5s 内完成不显示，`unauthorized` 仍走既有鉴权界面。
+- 日志：`ws_status`（`previous`/`status`/`reason`）、`ws_reconnect`（`attempt`/`delayMs`/`reason`）、`ws_ticket_failed`、`ws_open`、`ws_closed`、`ws_handler_failed`；不记消息正文、草稿或附件名。
 
