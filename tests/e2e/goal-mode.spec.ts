@@ -253,6 +253,19 @@ async function openMockedGoal(
   await expect(page.locator('.goal-bar')).toBeVisible();
 }
 
+/**
+ * Resize into the compact width band and wait for the sidebar collapse to
+ * land. setViewportSize resolves before the app's matchMedia listener
+ * re-renders, so measuring straight after it can catch the wide layout.
+ */
+async function resizeToPhone(page: Page): Promise<void> {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.locator('.app-shell')).toHaveClass(/sidebar-collapsed/);
+  await expect
+    .poll(() => page.locator('.sidebar').evaluate((node) => node.getBoundingClientRect().width))
+    .toBeLessThanOrEqual(0.5);
+}
+
 async function expectGoalBarFits(page: Page) {
   const layout = await page.locator('.goal-bar').evaluate((bar) => {
     const rect = bar.getBoundingClientRect();
@@ -449,7 +462,7 @@ test('mock: a blocked goal with a reason shows title, reason and resume controls
   await page.keyboard.press('Escape');
   await expect(tip).toHaveCount(0);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await resizeToPhone(page);
   await expect(bar.locator('.interaction-title')).toBeVisible();
   await expect(bar.locator('.interaction-title')).toHaveText('目标已停滞');
   await expect(icon).toBeVisible();
@@ -486,7 +499,7 @@ test('mock: a usage-limited goal warns, keeps resume and shows its reason on des
   await page.keyboard.press('Escape');
   await expect(page.locator('.ui-tip')).toHaveCount(0);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await resizeToPhone(page);
   await expect(bar.locator('.interaction-title')).toBeVisible();
   await expect(bar.locator('.interaction-title')).toHaveText('目标使用受限');
   await expect(icon).toBeVisible();
@@ -515,7 +528,7 @@ test('mock: a paused goal with a reason shows title, reason and resume controls 
   await expect(bar.locator('button[aria-label="清除目标"]')).toBeVisible();
   await expectGoalReasonTruncated(page, MOCK_GOAL_REASON);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await resizeToPhone(page);
   await expect(bar.locator('.interaction-title')).toBeVisible();
   await expect(bar.locator('.interaction-title')).toHaveText('已暂停的目标');
   await expect(bar.locator('.goal-reason')).toBeVisible();
@@ -566,7 +579,7 @@ test('mock: a budget-limited goal shows token progress, warns and hides resume o
   await page.keyboard.press('Escape');
   await expect(tip).toHaveCount(0);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await resizeToPhone(page);
   await expect(bar.locator('.interaction-title')).toBeVisible();
   await expect(bar.locator('.interaction-title')).toHaveText('目标受限');
   await expect(icon).toBeVisible();
@@ -640,7 +653,7 @@ test('mock: a budget-limited goal with a long condition keeps token progress on 
   expect(desktop.progressHeight).toBeLessThanOrEqual(desktop.progressLineHeight * 1.5);
   expect(desktop.progressScrollWidth).toBeLessThanOrEqual(desktop.progressClientWidth + 1);
 
-  await page.setViewportSize({ width: 390, height: 844 });
+  await resizeToPhone(page);
   await expect(bar.locator('.goal-progress')).toBeVisible();
   const mobile = await measure();
   expect(mobile.left).toBeGreaterThanOrEqual(0);

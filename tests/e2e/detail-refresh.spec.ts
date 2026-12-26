@@ -1316,6 +1316,19 @@ test.describe('detail refresh catch-up', () => {
     await page.addInitScript(() => {
       const state = { sawDot: false, firstDotAt: null as number | null };
       (window as unknown as { __unreadDotProbe?: typeof state }).__unreadDotProbe = state;
+      // The unread gate falls back to showing the dot after a 2s timeout when
+      // hello or a tail confirmation never arrives. Hold the page clock at the
+      // reload instant while the test keeps both in flight, so a slow runner
+      // cannot trip that timeout before the assertions reach the handoff.
+      const realNow = Date.now.bind(Date);
+      const heldNow = realNow();
+      let clockHeld = true;
+      Date.now = () => (clockHeld ? heldNow : realNow());
+      (window as unknown as { __unreadClock?: { release: () => void } }).__unreadClock = {
+        release: () => {
+          clockHeld = false;
+        },
+      };
       const scan = () => {
         if (state.sawDot || document.querySelector('.session-unread') === null) return;
         state.sawDot = true;
@@ -1448,6 +1461,9 @@ test.describe('detail refresh catch-up', () => {
       expect(errors).toEqual([]);
       await page.screenshot({ path: path.join(artifacts, 'session-tail-open-fix2-after-confirm.png') });
     } finally {
+      await page
+        .evaluate(() => (window as unknown as { __unreadClock?: { release: () => void } }).__unreadClock?.release())
+        .catch(() => {});
       releaseHello();
       releaseConfirm();
       await request

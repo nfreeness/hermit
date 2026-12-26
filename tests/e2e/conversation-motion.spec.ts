@@ -26,8 +26,11 @@ const TOKEN_QUERY = `?token=${encodeURIComponent(token)}`;
 const artifacts = path.join(process.cwd(), 'artifacts');
 fs.mkdirSync(artifacts, { recursive: true });
 /** Runners can round text advances ~1px differently; keep the caret handoff
- *  assertion tight enough to catch real motion without failing on subpixels. */
-const CARET_LEFT_TOLERANCE = 1.5;
+ *  assertion tight enough to catch real motion without failing on subpixels.
+ *  Measured at the caret's horizontal centre: the fold rotates the caret
+ *  during the handoff, shifting its bounding-box edge while its layout
+ *  position stays put. */
+const CARET_HANDOFF_TOLERANCE = 1.5;
 const SESSION_ID = SESSION_IDS.short;
 const RUN_ID = 'e2e-motion-run';
 const TURN_ID = 'e2e-motion-turn';
@@ -287,6 +290,7 @@ interface HeaderLayoutMetrics {
   layerClass: string | null;
   textRight: number;
   caretLeft: number | null;
+  caretCenter: number | null;
   caretGap: number | null;
   layersGap: number | null;
   rowGap: number | null;
@@ -477,6 +481,7 @@ async function installMotionRecorder(page: Page): Promise<void> {
         layerClass: visible?.className ?? null,
         textRight,
         caretLeft: caretRect?.left ?? null,
+        caretCenter: caretRect ? caretRect.left + caretRect.width / 2 : null,
         caretGap: caretRect ? caretRect.left - textRight : null,
         layersGap: caretRect && layersRect ? caretRect.left - layersRect.right : null,
         rowGap: caretRect ? buttonRect.right - caretRect.right : null,
@@ -1167,7 +1172,9 @@ test.describe('with motion', () => {
     expect(cleared.layout.caretWithinButton).toBe(true);
     // The handoff window and the cleaned-up digest share the same geometry;
     // clearing the running snapshot must not move the caret.
-    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(CARET_LEFT_TOLERANCE);
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
     await expect(button).toContainText('已完成');
     await expect(button).toBeFocused();
@@ -1283,7 +1290,9 @@ test.describe('with motion', () => {
     expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
     expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
     expect(cleared.layout.rowGap).toBeGreaterThan(100);
-    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(CARET_LEFT_TOLERANCE);
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
     expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
     await expect(button).toBeFocused();
@@ -1387,7 +1396,9 @@ test.describe('with motion', () => {
     expect(cleared.layout.caretGap).toBeGreaterThanOrEqual(4);
     expect(cleared.layout.caretGap).toBeLessThanOrEqual(24);
     expect(cleared.layout.rowGap).toBeGreaterThan(100);
-    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(CARET_LEFT_TOLERANCE);
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
     expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
     expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
@@ -1505,7 +1516,9 @@ test.describe('with motion', () => {
     expect(cleared.layout.layerClass).toContain('turn-digest-layer');
     expect(cleared.layout.digestPosition).toBe('static');
     expect(cleared.layout.runningPosition).toBe('absolute');
-    expect(Math.abs(cleared.layout.caretLeft! - leave.layout.caretLeft!)).toBeLessThanOrEqual(CARET_LEFT_TOLERANCE);
+    expect(Math.abs(cleared.layout.caretCenter! - leave.layout.caretCenter!)).toBeLessThanOrEqual(
+      CARET_HANDOFF_TOLERANCE,
+    );
     expect(Math.abs(cleared.layout.layersWidth! - leave.layout.layersWidth!)).toBeLessThanOrEqual(0.5);
     expect(cleared.layout.buttonScrollWidth).toBeLessThanOrEqual(cleared.layout.buttonClientWidth);
     expect(cleared.layout.docScrollWidth).toBeLessThanOrEqual(cleared.layout.viewportWidth);
