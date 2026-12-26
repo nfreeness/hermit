@@ -79,29 +79,21 @@ test('resume supersedes a pending ticket only after the stale threshold', async 
   assert.equal(gate.isPending, false);
 });
 
-test('cancel invalidates the generation and isExpired reports the deadline', () => {
-  let now = 5_000;
-  const gate = new TicketGate({ timeoutMs: 2_000, now: () => now });
-  assert.equal(gate.pendingStartedAt(), null);
-  assert.equal(gate.pendingGeneration(), null);
+test('cancel invalidates the generation and ignores mismatched generations', () => {
+  const gate = new TicketGate();
   const first = gate.begin();
   assert.ok(first);
-  assert.equal(gate.pendingStartedAt(), 5_000);
-  assert.equal(gate.pendingGeneration(), first.generation);
-  assert.equal(gate.isExpired(6_999), false);
-  assert.equal(gate.isExpired(7_000), true);
   let aborted = false;
   first.signal.addEventListener('abort', () => {
     aborted = true;
   });
   gate.cancel(first.generation + 1);
   assert.equal(gate.isPending, true, 'a mismatched generation leaves the pending request alone');
+  assert.equal(gate.isCurrent(first.generation), true);
   gate.cancel(first.generation);
   assert.equal(gate.isPending, false);
   assert.equal(aborted, true);
   assert.equal(gate.isCurrent(first.generation), false, 'cancelled generation is invalidated');
-  assert.equal(gate.pendingStartedAt(), null);
-  assert.equal(gate.isExpired(99_999), false);
 });
 
 test('reset aborts an in-flight request on dispose', () => {

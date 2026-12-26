@@ -47,21 +47,6 @@ export class TicketGate {
     return this.pending !== null;
   }
 
-  /** When the pending request started, or null when the gate is idle. */
-  pendingStartedAt(): number | null {
-    return this.pending?.startedAt ?? null;
-  }
-
-  /** The generation of the pending request, or null when idle. */
-  pendingGeneration(): number | null {
-    return this.pending?.generation ?? null;
-  }
-
-  /** Whether the pending request has reached its deadline at `now`. */
-  isExpired(now: number): boolean {
-    return this.pending !== null && now - this.pending.startedAt >= this.timeoutMs;
-  }
-
   /**
    * Start a ticket request. Returns null when one is already pending and
    * `force` is false. With `force`, the pending request is aborted and its
