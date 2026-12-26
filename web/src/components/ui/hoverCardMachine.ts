@@ -114,7 +114,12 @@ export interface HoverCardControllerOptions {
   fadeMs?: () => number;
   reducedMotion?: () => boolean;
   group?: () => HoverCardGroupApi | null;
-  onPhase: (phase: HoverCardPhase) => void;
+  /**
+   * `instant` is true when the card opens over a card that was just visible
+   * (warm group handoff) or resumes a closing card, so the view can skip the
+   * enter fade and keep the opaque surface in place.
+   */
+  onPhase: (phase: HoverCardPhase, instant: boolean) => void;
   scheduler?: TimerScheduler;
 }
 
@@ -166,14 +171,14 @@ export function createHoverCardController(options: HoverCardControllerOptions): 
     clearGrace();
     clearFade();
   };
-  const setPhase = (next: HoverCardPhase) => {
+  const setPhase = (next: HoverCardPhase, instant = false) => {
     if (current === next) return;
     current = next;
-    options.onPhase(next);
+    options.onPhase(next, instant);
   };
-  const openNow = () => {
+  const openNow = (instant = false) => {
     clearAll();
-    setPhase('open');
+    setPhase('open', instant);
   };
   const closeImmediately = () => {
     clearAll();
@@ -234,13 +239,13 @@ export function createHoverCardController(options: HoverCardControllerOptions): 
       clearGrace();
       if (current === 'closing') {
         clearFade();
-        setPhase('open');
+        setPhase('open', true);
         return;
       }
       if (current === 'open') return;
       clearOpen();
       if (options.group?.()?.isWarm()) {
-        openNow();
+        openNow(true);
         return;
       }
       scheduleOpen();
@@ -254,7 +259,7 @@ export function createHoverCardController(options: HoverCardControllerOptions): 
       clearGrace();
       if (current === 'closing') {
         clearFade();
-        setPhase('open');
+        setPhase('open', true);
       }
     },
     cardLeave() {

@@ -437,10 +437,17 @@ test.describe('normal motion', () => {
       const card = page.locator('.ui-hover-card');
       await hermitGroup.locator('.project-row').hover();
       await expect(card).toBeVisible();
+      // The cold first card keeps its enter fade.
+      await expect(card).not.toHaveAttribute('data-instant', 'true');
+      await expect(card).toHaveCSS('animation-name', 'ui-hover-card-in');
       await projectGroup(page, temp.project.name).locator('.project-row').hover();
       await expect(card.locator('.project-card-title span')).toHaveText(temp.project.name, {
         timeout: 500,
       });
+      // Handing the card to another project skips the fade so the surface
+      // stays opaque while it is swapped.
+      await expect(card).toHaveAttribute('data-instant', 'true');
+      await expect(card).toHaveCSS('animation-name', 'none');
       await expect(page.locator('.ui-hover-card')).toHaveCount(1);
       await page.waitForTimeout(50);
       await expect(page.locator('.ui-hover-card')).toHaveCount(1);

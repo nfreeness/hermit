@@ -92,6 +92,7 @@ export function HoverCard({
 }: Props) {
   const id = useId();
   const [phase, setPhase] = useState<HoverCardPhase>('closed');
+  const [instant, setInstant] = useState(false);
   const contextGroup = useHoverCardGroup();
   const activeGroup = grouped ? contextGroup : null;
 
@@ -106,7 +107,10 @@ export function HoverCard({
       delayMs: () => delayRef.current,
       reducedMotion: prefersReducedMotion,
       group: () => groupRef.current,
-      onPhase: setPhase,
+      onPhase: (nextPhase, instantOpen) => {
+        setPhase(nextPhase);
+        setInstant(nextPhase === 'open' && instantOpen);
+      },
     });
   }
   const controller = controllerRef.current;
@@ -257,6 +261,7 @@ export function HoverCard({
             ref={setCardRef}
             role="tooltip"
             data-closing={phase === 'closing' || undefined}
+            data-instant={instant || undefined}
             className={className ? `ui-hover-card ${className}` : 'ui-hover-card'}
             style={{ ...floatingStyles, visibility: isPositioned ? 'visible' : 'hidden' }}
             onPointerEnter={(event) => {

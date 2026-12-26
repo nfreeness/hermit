@@ -42,22 +42,28 @@ function fakeClock() {
 function setup(options: { group?: HoverCardGroupApi | null; reduced?: boolean } = {}) {
   const clock = fakeClock();
   const phases: HoverCardPhase[] = [];
+  const events: { phase: HoverCardPhase; instant: boolean }[] = [];
   const controller = createHoverCardController({
     scheduler: clock.scheduler,
     reducedMotion: () => options.reduced ?? false,
     group: () => options.group ?? null,
-    onPhase: (phase) => phases.push(phase),
+    onPhase: (phase, instant) => {
+      phases.push(phase);
+      events.push({ phase, instant });
+    },
   });
-  return { clock, phases, controller };
+  return { clock, phases, events, controller };
 }
 
 test('first card waits 800ms and leaving before it cancels the dwell', () => {
-  const { clock, controller } = setup();
+  const { clock, events, controller } = setup();
   controller.pointerEnter();
   clock.advance(799);
   assert.equal(controller.phase(), 'closed');
   clock.advance(1);
   assert.equal(controller.phase(), 'open');
+  // A cold first card fades in; only handoffs skip the enter fade.
+  assert.deepEqual(events, [{ phase: 'open', instant: false }]);
 
   const second = setup();
   second.controller.pointerEnter();
@@ -76,11 +82,12 @@ test('a warm group opens immediately; replacement dismisses the old card at once
     release: () => undefined,
     containsCard: () => false,
   };
-  const { clock, controller } = setup({ group });
+  const { clock, events, controller } = setup({ group });
   warm = true;
   controller.pointerEnter();
   assert.equal(controller.phase(), 'open');
   assert.equal(clock.pending(), 0);
+  assert.deepEqual(events, [{ phase: 'open', instant: true }]);
 });
 
 test('leaving an open card waits 200ms, then fades 100ms before unmounting', () => {
@@ -100,7 +107,7 @@ test('leaving an open card waits 200ms, then fades 100ms before unmounting', () 
 });
 
 test('re-entering the row or card cancels grace and an in-flight fade', () => {
-  const { clock, controller } = setup();
+  const { clock, events, controller } = setup();
   controller.pointerEnter();
   clock.advance(800);
   controller.pointerLeave();
@@ -114,6 +121,8 @@ test('re-entering the row or card cancels grace and an in-flight fade', () => {
   assert.equal(controller.phase(), 'closing');
   controller.cardEnter();
   assert.equal(controller.phase(), 'open');
+  // Resuming the fading card keeps it opaque instead of restarting the fade.
+  assert.deepEqual(events.at(-1), { phase: 'open', instant: true });
   clock.advance(500);
   assert.equal(controller.phase(), 'open');
 });

@@ -1057,6 +1057,14 @@
   animation: ui-hover-card-in var(--motion-fast) var(--motion-ease-out);
 }
 
+/* A card handed over from one already on screen (neighbouring row in a warm
+   list, or resuming a closing card) opens without the enter fade, so the
+   opaque surface swaps in place instead of turning translucent over the
+   message-nav rail and the transcript beneath it. */
+.ui-hover-card[data-instant] {
+  animation: none;
+}
+
 .ui-hover-card[data-closing] {
   animation: ui-hover-card-out 100ms linear forwards;
   pointer-events: none;

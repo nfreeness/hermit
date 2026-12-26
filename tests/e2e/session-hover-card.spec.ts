@@ -155,6 +155,8 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await pausedRow.hover();
   const card = page.locator('.ui-hover-card');
   await expect(card).toBeVisible();
+  // The cold first card fades in; row handoffs below skip that enter fade.
+  await expect(card).not.toHaveAttribute('data-instant', 'true');
   // Pin / archive carry aria-labels only; hovering them must not pop a tip.
   await pausedRow.locator('xpath=..').locator('button[aria-label^="置顶："]').hover();
   await expect(page.locator('.ui-tip-group[data-show="true"]')).toHaveCount(0);
@@ -205,6 +207,9 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await activeRow.hover();
   await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.noTool);
   await expect(card.locator('.session-card-status')).toHaveText('运行中 · 另有 1 个后台任务');
+  // One row handing the card to the next swaps the opaque surface in place,
+  // without the enter fade that would show the message-nav rail through it.
+  await expect(card).toHaveAttribute('data-instant', 'true');
 
   await idleRow.hover();
   await expect(card.locator('.session-card-title-text')).toHaveText(TITLES.short);
