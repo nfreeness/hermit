@@ -1,26 +1,26 @@
 {
   "kind": "workload",
-  "createdAt": "2026-12-17T22:24:52.992Z",
-  "durationMs": 28873,
+  "createdAt": "2026-12-26T22:51:56.634Z",
+  "durationMs": 93576,
   "git": {
-    "commit": "41d2c5b540cb1e884bd119c278865bf8e55e528b",
-    "dirty": true
+    "commit": "76fd247b36aa40c3c2f6c80615082e607d18a1d7",
+    "dirty": false
   },
   "provenance": {
-    "commit": "8605bd479ea4b52d7cec8cc992918ec50e9729fa",
+    "commit": "76fd247b36aa40c3c2f6c80615082e607d18a1d7",
     "dirty": false
   },
   "protocol": {
     "trials": 5,
-    "aggregation": "timing/rss=min, disk/idle=median, throughput=max, anomalies=max",
+    "aggregation": "timing=min, rss/disk=median, throughput=max, anomalies=max",
     "fullTrial": 5
   },
   "server": {
     "label": "main",
-    "dir": "tmp/perf-ab-real-builds/main/stage/server",
-    "commit": "8605bd479ea4b52d7cec8cc992918ec50e9729fa",
+    "dir": "server",
+    "commit": "76fd247b36aa40c3c2f6c80615082e607d18a1d7",
     "dirty": false,
-    "runtimeCommit": "41d2c5b540cb1e884bd119c278865bf8e55e528b"
+    "runtimeCommit": "76fd247b36aa40c3c2f6c80615082e607d18a1d7"
   },
   "environment": {
     "node": "v24.24.0",
@@ -30,432 +30,1608 @@
     "totalMemBytes": 25769803776
   },
   "ok": true,
-  "exportAvailable": false,
+  "exportAvailable": true,
   "metrics": {
-    "workload.listMs": 3.11,
-    "workload.readyRssBytes": 530219008,
-    "workload.detailFirstMs": 7.72,
-    "workload.detailDistinctMedianMs": 5.3,
-    "workload.detailDistinctMaxMs": 24.1,
-    "workload.detailHotMedianMs": 0.56,
-    "workload.detailHotMaxMs": 0.64,
-    "workload.loadRssBytes": 535216128,
-    "workload.idleRssBytes": 375226368,
-    "workload.stateBytes": 17252541,
-    "workload.readModelBytes": 2140306,
-    "workload.costsBytes": 10597688
+    "workload.listMs": 3.95,
+    "workload.readyRssBytes": 590266368,
+    "workload.detailFirstMs": 10.06,
+    "workload.detailDistinctMedianMs": 13.31,
+    "workload.detailDistinctMaxMs": 162.61,
+    "workload.detailHotMedianMs": 1.44,
+    "workload.detailHotMaxMs": 2.06,
+    "workload.exportPrepareMs": 48.65,
+    "workload.exportFirstByteMs": 14.49,
+    "workload.exportTotalMs": 15.83,
+    "workload.exportMBps": 122.77,
+    "workload.exportBytes": 1943632,
+    "workload.exportChunks": 122,
+    "workload.exportRepeatPrepareMs": 1.39,
+    "workload.exportRepeatFirstByteMs": 3.93,
+    "workload.exportRepeatMs": 5.29,
+    "workload.exportRepeatMBps": 367.74,
+    "workload.exportRepeatBytes": 1943632,
+    "workload.loadRssBytes": 637173760,
+    "workload.idleRssBytes": 362086400,
+    "workload.stateBytes": 22574880,
+    "workload.readModelBytes": 3756032,
+    "workload.costsBytes": 14006728,
+    "workload.workerSpawns": 2,
+    "workload.workerSpawnMsMax": 106.38,
+    "workload.workerColdRequests": 1,
+    "workload.workerHotRequests": 13,
+    "workload.workerRequestWaitMsMax": 106.63,
+    "workload.workerTimeouts": 0,
+    "workload.workerRestarts": 0
   },
   "summary": {
     "workload.listMs": {
-      "min": 3.11,
-      "max": 4.48,
-      "avg": 3.57,
+      "min": 3.95,
+      "max": 6.05,
+      "median": 4.41,
+      "avg": 4.62,
       "count": 5
     },
     "workload.readyRssBytes": {
-      "min": 530219008,
-      "max": 560594944,
-      "avg": 543303270.4,
+      "min": 556482560,
+      "max": 598884352,
+      "median": 590266368,
+      "avg": 580265574.4,
       "count": 5
     },
     "workload.detailFirstMs": {
-      "min": 7.72,
-      "max": 10.11,
-      "avg": 8.86,
+      "min": 10.06,
+      "max": 83.66,
+      "median": 66.78,
+      "avg": 54.21,
       "count": 5
     },
     "workload.detailDistinctMedianMs": {
-      "min": 5.3,
-      "max": 6.61,
-      "avg": 5.99,
+      "min": 13.31,
+      "max": 15.38,
+      "median": 14.11,
+      "avg": 14.23,
       "count": 5
     },
     "workload.detailDistinctMaxMs": {
-      "min": 24.1,
-      "max": 32.13,
-      "avg": 28.16,
+      "min": 162.61,
+      "max": 221.82,
+      "median": 175.09,
+      "avg": 180.47,
       "count": 5
     },
     "workload.detailHotMedianMs": {
-      "min": 0.56,
-      "max": 1.07,
-      "avg": 0.78,
+      "min": 1.44,
+      "max": 2.15,
+      "median": 1.91,
+      "avg": 1.87,
       "count": 5
     },
     "workload.detailHotMaxMs": {
-      "min": 0.64,
-      "max": 2.43,
-      "avg": 1.49,
+      "min": 2.06,
+      "max": 2.66,
+      "median": 2.45,
+      "avg": 2.44,
+      "count": 5
+    },
+    "workload.exportPrepareMs": {
+      "min": 48.65,
+      "max": 64.3,
+      "median": 51.76,
+      "avg": 54.11,
+      "count": 5
+    },
+    "workload.exportFirstByteMs": {
+      "min": 14.49,
+      "max": 21.58,
+      "median": 16.19,
+      "avg": 16.96,
+      "count": 5
+    },
+    "workload.exportTotalMs": {
+      "min": 15.83,
+      "max": 25.75,
+      "median": 17.82,
+      "avg": 19.12,
+      "count": 5
+    },
+    "workload.exportMBps": {
+      "min": 75.48,
+      "max": 122.77,
+      "median": 109.09,
+      "avg": 104.79,
+      "count": 5
+    },
+    "workload.exportBytes": {
+      "min": 1943632,
+      "max": 1943632,
+      "median": 1943632,
+      "avg": 1943632,
+      "count": 5
+    },
+    "workload.exportChunks": {
+      "min": 122,
+      "max": 122,
+      "median": 122,
+      "avg": 122,
+      "count": 5
+    },
+    "workload.exportRepeatPrepareMs": {
+      "min": 1.39,
+      "max": 2.31,
+      "median": 1.48,
+      "avg": 1.67,
+      "count": 5
+    },
+    "workload.exportRepeatFirstByteMs": {
+      "min": 3.93,
+      "max": 4.91,
+      "median": 4.12,
+      "avg": 4.25,
+      "count": 5
+    },
+    "workload.exportRepeatMs": {
+      "min": 5.29,
+      "max": 8.63,
+      "median": 5.72,
+      "avg": 6.27,
+      "count": 5
+    },
+    "workload.exportRepeatMBps": {
+      "min": 225.2,
+      "max": 367.74,
+      "median": 339.73,
+      "avg": 319.33,
+      "count": 5
+    },
+    "workload.exportRepeatBytes": {
+      "min": 1943632,
+      "max": 1943632,
+      "median": 1943632,
+      "avg": 1943632,
       "count": 5
     },
     "workload.loadRssBytes": {
-      "min": 535216128,
-      "max": 556302336,
-      "avg": 544404275.2,
+      "min": 616824832,
+      "max": 652034048,
+      "median": 637173760,
+      "avg": 637111500.8,
       "count": 5
     },
     "workload.idleRssBytes": {
-      "min": 375226368,
-      "max": 375226368,
-      "avg": 375226368,
-      "count": 1
+      "min": 348946432,
+      "max": 514932736,
+      "median": 362086400,
+      "avg": 399831859.2,
+      "count": 5
     },
     "workload.stateBytes": {
-      "min": 17252541,
-      "max": 17252541,
-      "avg": 17252541,
-      "count": 1
+      "min": 22513424,
+      "max": 22648856,
+      "median": 22574880,
+      "avg": 22578198.4,
+      "count": 5
     },
     "workload.readModelBytes": {
-      "min": 2140306,
-      "max": 2140306,
-      "avg": 2140306,
-      "count": 1
+      "min": 3747840,
+      "max": 3756032,
+      "median": 3756032,
+      "avg": 3752755.2,
+      "count": 5
     },
     "workload.costsBytes": {
-      "min": 10597688,
-      "max": 10597688,
-      "avg": 10597688,
-      "count": 1
+      "min": 13953480,
+      "max": 14080720,
+      "median": 14006728,
+      "avg": 14013329.6,
+      "count": 5
+    },
+    "workload.workerSpawns": {
+      "min": 2,
+      "max": 2,
+      "median": 2,
+      "avg": 2,
+      "count": 5
+    },
+    "workload.workerSpawnMsMax": {
+      "min": 103.99,
+      "max": 143.03,
+      "median": 106.38,
+      "avg": 114.07,
+      "count": 5
+    },
+    "workload.workerColdRequests": {
+      "min": 1,
+      "max": 1,
+      "median": 1,
+      "avg": 1,
+      "count": 5
+    },
+    "workload.workerHotRequests": {
+      "min": 13,
+      "max": 13,
+      "median": 13,
+      "avg": 13,
+      "count": 5
+    },
+    "workload.workerRequestWaitMsMax": {
+      "min": 104.19,
+      "max": 144.03,
+      "median": 106.63,
+      "avg": 114.47,
+      "count": 5
+    },
+    "workload.workerTimeouts": {
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "avg": 0,
+      "count": 5
+    },
+    "workload.workerRestarts": {
+      "min": 0,
+      "max": 0,
+      "median": 0,
+      "avg": 0,
+      "count": 5
     }
   },
   "trials": [
     {
       "index": 0,
-      "full": false,
-      "exportAvailable": false,
+      "full": true,
+      "exportAvailable": true,
       "metrics": {
-        "workload.listMs": 4.48,
-        "workload.readyRssBytes": 530432000,
-        "workload.detailFirstMs": 10.11,
-        "workload.detailDistinctMedianMs": 5.42,
-        "workload.detailDistinctMaxMs": 27.14,
-        "workload.detailHotMedianMs": 0.81,
-        "workload.detailHotMaxMs": 1.05,
-        "workload.loadRssBytes": 535281664
+        "workload.listMs": 6.05,
+        "workload.readyRssBytes": 596017152,
+        "workload.detailFirstMs": 30.09,
+        "workload.detailDistinctMedianMs": 14.11,
+        "workload.detailDistinctMaxMs": 162.61,
+        "workload.detailHotMedianMs": 2.15,
+        "workload.detailHotMaxMs": 2.63,
+        "workload.exportPrepareMs": 64.3,
+        "workload.exportFirstByteMs": 17.47,
+        "workload.exportTotalMs": 19.8,
+        "workload.exportMBps": 98.16,
+        "workload.exportBytes": 1943632,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 1.79,
+        "workload.exportRepeatFirstByteMs": 4.23,
+        "workload.exportRepeatMs": 6.02,
+        "workload.exportRepeatMBps": 322.99,
+        "workload.exportRepeatBytes": 1943632,
+        "workload.loadRssBytes": 637173760,
+        "workload.idleRssBytes": 362086400,
+        "workload.stateBytes": 22603624,
+        "workload.readModelBytes": 3756032,
+        "workload.costsBytes": 14035472,
+        "workload.workerSpawns": 2,
+        "workload.workerSpawnMsMax": 104.83,
+        "workload.workerColdRequests": 1,
+        "workload.workerHotRequests": 13,
+        "workload.workerRequestWaitMsMax": 105.08,
+        "workload.workerTimeouts": 0,
+        "workload.workerRestarts": 0
       },
       "errors": []
     },
     {
       "index": 1,
-      "full": false,
-      "exportAvailable": false,
+      "full": true,
+      "exportAvailable": true,
       "metrics": {
-        "workload.listMs": 3.12,
-        "workload.readyRssBytes": 534855680,
-        "workload.detailFirstMs": 8.28,
-        "workload.detailDistinctMedianMs": 5.3,
-        "workload.detailDistinctMaxMs": 25.79,
-        "workload.detailHotMedianMs": 0.75,
-        "workload.detailHotMaxMs": 2.35,
-        "workload.loadRssBytes": 539721728
+        "workload.listMs": 4,
+        "workload.readyRssBytes": 556482560,
+        "workload.detailFirstMs": 10.06,
+        "workload.detailDistinctMedianMs": 13.31,
+        "workload.detailDistinctMaxMs": 175.09,
+        "workload.detailHotMedianMs": 1.91,
+        "workload.detailHotMaxMs": 2.45,
+        "workload.exportPrepareMs": 55.17,
+        "workload.exportFirstByteMs": 21.58,
+        "workload.exportTotalMs": 25.75,
+        "workload.exportMBps": 75.48,
+        "workload.exportBytes": 1943632,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 2.31,
+        "workload.exportRepeatFirstByteMs": 4.91,
+        "workload.exportRepeatMs": 8.63,
+        "workload.exportRepeatMBps": 225.2,
+        "workload.exportRepeatBytes": 1943632,
+        "workload.loadRssBytes": 652034048,
+        "workload.idleRssBytes": 514932736,
+        "workload.stateBytes": 22574880,
+        "workload.readModelBytes": 3756032,
+        "workload.costsBytes": 14006728,
+        "workload.workerSpawns": 2,
+        "workload.workerSpawnMsMax": 103.99,
+        "workload.workerColdRequests": 1,
+        "workload.workerHotRequests": 13,
+        "workload.workerRequestWaitMsMax": 104.19,
+        "workload.workerTimeouts": 0,
+        "workload.workerRestarts": 0
       },
       "errors": []
     },
     {
       "index": 2,
-      "full": false,
-      "exportAvailable": false,
+      "full": true,
+      "exportAvailable": true,
       "metrics": {
-        "workload.listMs": 3.87,
-        "workload.readyRssBytes": 560414720,
-        "workload.detailFirstMs": 8.89,
-        "workload.detailDistinctMedianMs": 6.47,
-        "workload.detailDistinctMaxMs": 31.65,
-        "workload.detailHotMedianMs": 0.7,
-        "workload.detailHotMaxMs": 0.96,
-        "workload.loadRssBytes": 556302336
+        "workload.listMs": 4.41,
+        "workload.readyRssBytes": 559677440,
+        "workload.detailFirstMs": 83.66,
+        "workload.detailDistinctMedianMs": 14.72,
+        "workload.detailDistinctMaxMs": 221.82,
+        "workload.detailHotMedianMs": 1.87,
+        "workload.detailHotMaxMs": 2.66,
+        "workload.exportPrepareMs": 51.76,
+        "workload.exportFirstByteMs": 16.19,
+        "workload.exportTotalMs": 17.82,
+        "workload.exportMBps": 109.09,
+        "workload.exportBytes": 1943632,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 1.48,
+        "workload.exportRepeatFirstByteMs": 4.12,
+        "workload.exportRepeatMs": 5.7,
+        "workload.exportRepeatMBps": 340.98,
+        "workload.exportRepeatBytes": 1943632,
+        "workload.loadRssBytes": 616824832,
+        "workload.idleRssBytes": 351961088,
+        "workload.stateBytes": 22550208,
+        "workload.readModelBytes": 3747840,
+        "workload.costsBytes": 13990248,
+        "workload.workerSpawns": 2,
+        "workload.workerSpawnMsMax": 143.03,
+        "workload.workerColdRequests": 1,
+        "workload.workerHotRequests": 13,
+        "workload.workerRequestWaitMsMax": 144.03,
+        "workload.workerTimeouts": 0,
+        "workload.workerRestarts": 0
       },
       "errors": []
     },
     {
       "index": 3,
-      "full": false,
-      "exportAvailable": false,
+      "full": true,
+      "exportAvailable": true,
       "metrics": {
-        "workload.listMs": 3.11,
-        "workload.readyRssBytes": 560594944,
-        "workload.detailFirstMs": 9.29,
-        "workload.detailDistinctMedianMs": 6.61,
-        "workload.detailDistinctMaxMs": 32.13,
-        "workload.detailHotMedianMs": 0.56,
-        "workload.detailHotMaxMs": 0.64,
-        "workload.loadRssBytes": 555499520
+        "workload.listMs": 3.95,
+        "workload.readyRssBytes": 590266368,
+        "workload.detailFirstMs": 80.45,
+        "workload.detailDistinctMedianMs": 13.64,
+        "workload.detailDistinctMaxMs": 176.34,
+        "workload.detailHotMedianMs": 1.97,
+        "workload.detailHotMaxMs": 2.42,
+        "workload.exportPrepareMs": 50.67,
+        "workload.exportFirstByteMs": 15.08,
+        "workload.exportTotalMs": 16.41,
+        "workload.exportMBps": 118.47,
+        "workload.exportBytes": 1943632,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 1.39,
+        "workload.exportRepeatFirstByteMs": 3.93,
+        "workload.exportRepeatMs": 5.29,
+        "workload.exportRepeatMBps": 367.74,
+        "workload.exportRepeatBytes": 1943632,
+        "workload.loadRssBytes": 636534784,
+        "workload.idleRssBytes": 421232640,
+        "workload.stateBytes": 22648856,
+        "workload.readModelBytes": 3756032,
+        "workload.costsBytes": 14080720,
+        "workload.workerSpawns": 2,
+        "workload.workerSpawnMsMax": 112.1,
+        "workload.workerColdRequests": 1,
+        "workload.workerHotRequests": 13,
+        "workload.workerRequestWaitMsMax": 112.44,
+        "workload.workerTimeouts": 0,
+        "workload.workerRestarts": 0
       },
       "errors": []
     },
     {
       "index": 4,
       "full": true,
-      "exportAvailable": false,
+      "exportAvailable": true,
       "metrics": {
-        "workload.listMs": 3.28,
-        "workload.readyRssBytes": 530219008,
-        "workload.detailFirstMs": 7.72,
-        "workload.detailDistinctMedianMs": 6.13,
-        "workload.detailDistinctMaxMs": 24.1,
-        "workload.detailHotMedianMs": 1.07,
-        "workload.detailHotMaxMs": 2.43,
-        "workload.loadRssBytes": 535216128,
-        "workload.idleRssBytes": 375226368,
-        "workload.stateBytes": 17252541,
-        "workload.readModelBytes": 2140306,
-        "workload.costsBytes": 10597688
+        "workload.listMs": 4.66,
+        "workload.readyRssBytes": 598884352,
+        "workload.detailFirstMs": 66.78,
+        "workload.detailDistinctMedianMs": 15.38,
+        "workload.detailDistinctMaxMs": 166.51,
+        "workload.detailHotMedianMs": 1.44,
+        "workload.detailHotMaxMs": 2.06,
+        "workload.exportPrepareMs": 48.65,
+        "workload.exportFirstByteMs": 14.49,
+        "workload.exportTotalMs": 15.83,
+        "workload.exportMBps": 122.77,
+        "workload.exportBytes": 1943632,
+        "workload.exportChunks": 122,
+        "workload.exportRepeatPrepareMs": 1.39,
+        "workload.exportRepeatFirstByteMs": 4.08,
+        "workload.exportRepeatMs": 5.72,
+        "workload.exportRepeatMBps": 339.73,
+        "workload.exportRepeatBytes": 1943632,
+        "workload.loadRssBytes": 642990080,
+        "workload.idleRssBytes": 348946432,
+        "workload.stateBytes": 22513424,
+        "workload.readModelBytes": 3747840,
+        "workload.costsBytes": 13953480,
+        "workload.workerSpawns": 2,
+        "workload.workerSpawnMsMax": 106.38,
+        "workload.workerColdRequests": 1,
+        "workload.workerHotRequests": 13,
+        "workload.workerRequestWaitMsMax": 106.63,
+        "workload.workerTimeouts": 0,
+        "workload.workerRestarts": 0
       },
       "errors": []
     }
   ],
   "errors": [],
-  "diagnostics": null,
+  "diagnostics": {
+    "interactiveWorkers": {
+      "disabled": false,
+      "configuredWorkers": 2,
+      "workers": 0,
+      "active": 0,
+      "queued": 0,
+      "maxQueue": 64,
+      "maxQueued": 128,
+      "jobs": {
+        "count": 14,
+        "totalMs": 179.5,
+        "maxMs": 61.1,
+        "canceled": 0,
+        "failures": 0,
+        "peakHeapUsedMB": 26.5,
+        "peakRssMB": 611.3,
+        "cacheEntries": 0,
+        "cacheBytes": 0,
+        "compactEntries": 0,
+        "compactBytes": 0,
+        "oversizedCompact": 0
+      },
+      "workerHeapMB": [],
+      "streamsActive": 0,
+      "streamsQueued": 0,
+      "maxStreams": 2,
+      "streamHighWaterBytes": 491504,
+      "streamBytesTotal": 3927497,
+      "streamCount": 12,
+      "workerSpawns": 2,
+      "workerSpawnFailures": 0,
+      "workerSpawnBackoffs": 0,
+      "workerCrashBackoffs": 0,
+      "workerSpawnMsLast": 104.82970799999998,
+      "workerSpawnMsMax": 104.82970799999998,
+      "workerSpawnMsTotal": 206.557708,
+      "workerColdRequests": 1,
+      "workerHotRequests": 13,
+      "workerRequestWaitMsTotal": 105.42725200000018,
+      "workerRequestWaitMsMax": 105.080917,
+      "workerTimeouts": 0,
+      "workerStartupTimeouts": 0,
+      "workerQueueTimeouts": 0,
+      "workerRestarts": 0,
+      "liveRuns": {
+        "runs": 0,
+        "items": 0,
+        "bytes": 0
+      }
+    },
+    "readModelStore": {
+      "schemaVersion": 5,
+      "projectionVersion": 11,
+      "mode": "sqlite",
+      "available": true,
+      "loading": false,
+      "fallback": false,
+      "fallbackReason": null,
+      "queued": {
+        "sessions": 0,
+        "ignored": 0,
+        "paths": false,
+        "touch": false,
+        "persistRunning": false
+      },
+      "dbBytes": 3723264,
+      "walBytes": 0,
+      "shmBytes": 32768,
+      "totalBytes": 3756032,
+      "cacheSizeKib": -2048,
+      "cacheBytes": 2097152,
+      "mmapSizeBytes": 1048576,
+      "walAutocheckpointPages": 256,
+      "journalMode": "wal",
+      "pageCount": 909,
+      "pageSize": 4096,
+      "freelistCount": 0,
+      "writes": 1,
+      "writeBytes": 2399403,
+      "checkpoints": 2,
+      "checkpointTruncates": 2,
+      "vacuumPagesFreed": 0
+    },
+    "readModel": {
+      "ready": true,
+      "building": false,
+      "textBuilding": false,
+      "indexed": 23,
+      "total": 23,
+      "textIndexed": 23,
+      "textTotal": 23,
+      "pending": 0,
+      "degraded": false,
+      "builtAt": "2026-12-26T22:50:31.809Z"
+    },
+    "disk": {
+      "readModelBytes": 0,
+      "readModelVersion": null,
+      "readModelWrites": 1,
+      "readModelWriteBytes": 2399403,
+      "costs": {
+        "dbBytes": 9347072,
+        "walBytes": 4655632,
+        "shmBytes": 32768,
+        "readerCacheKib": 16384,
+        "writerCacheKib": 262144,
+        "mmapSizeBytes": 2147483648
+      },
+      "sqlite": {
+        "cacheSizeKib": -2000,
+        "pageCount": 2282,
+        "pageSize": 4096,
+        "freelistCount": 18
+      }
+    },
+    "memory": {
+      "rssBytes": 362086400,
+      "heapTotalBytes": 53608448,
+      "heapUsedBytes": 51247264,
+      "externalBytes": 13571646,
+      "arrayBuffersBytes": 6231488
+    },
+    "maxRssBytes": 646217728
+  },
   "raw": [
     {
       "trial": 0,
       "phase": "ready",
-      "at": 1797546268386,
-      "rssBytes": 530432000,
-      "diagnostics": null
+      "at": 1798325424426,
+      "rssBytes": 596017152,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 1,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          0
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "workerSpawns": 1,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 101.72800000000001,
+        "workerSpawnMsMax": 101.72800000000001,
+        "workerSpawnMsTotal": 101.72800000000001,
+        "workerColdRequests": 0,
+        "workerHotRequests": 0,
+        "workerRequestWaitMsTotal": 0,
+        "workerRequestWaitMsMax": 0,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 0,
       "phase": "detail-first",
-      "at": 1797546268435,
+      "at": 1798325424651,
       "timesMs": [
-        10.11,
-        27.14,
+        30.09,
+        162.61,
+        6.46,
+        21.76,
+        3.4
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "detail-hot",
+      "at": 1798325424662,
+      "timesMs": [
+        2.16,
+        2.15,
+        2.12,
+        2.63,
+        1.83
+      ]
+    },
+    {
+      "trial": 0,
+      "phase": "export",
+      "at": 1798325424754,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 19.79975000000013,
+        "firstByteMs": 17.47120800000016,
+        "bytes": 1943632,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 6.017708000000084,
+        "firstByteMs": 4.228458000000046,
+        "bytes": 1943632,
+        "chunks": 122
+      }
+    },
+    {
+      "trial": 0,
+      "phase": "load",
+      "at": 1798325424885,
+      "rssBytes": 637173760
+    },
+    {
+      "trial": 0,
+      "phase": "idle",
+      "at": 1798325441154,
+      "rssBytes": 362086400,
+      "settledMs": 16135
+    },
+    {
+      "trial": 0,
+      "phase": "disk",
+      "at": 1798325441158,
+      "disk": {
+        "stateBytes": 22603624,
+        "readModelBytes": 3756032,
+        "costsBytes": 14035472,
+        "readModelFiles": [
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264"
+        ],
+        "files": [
+          "config-backups/last-good.json:764",
+          "config.json:558",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:4655632",
+          "costs/ledger.sqlite:9347072",
+          "detail-clock.sqlite-shm:32768",
+          "detail-clock.sqlite-wal:12392",
+          "detail-clock.sqlite:4096",
+          "instance.lock:119",
+          "inventory.json:5952",
+          "logs/last-run.json:142",
+          "logs/server.jsonl:704",
+          "models.json:98190",
+          "pricing.json:4655590",
+          "processes.json:350",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264",
+          "server.json:241",
+          "state.json:254"
+        ]
+      }
+    },
+    {
+      "trial": 0,
+      "phase": "pool-helpers",
+      "at": 1798325441158,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 14,
+          "totalMs": 179.5,
+          "maxMs": 61.1,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 26.5,
+          "peakRssMB": 611.3,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 491504,
+        "streamBytesTotal": 3927497,
+        "streamCount": 12,
+        "workerSpawns": 2,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 104.82970799999998,
+        "workerSpawnMsMax": 104.82970799999998,
+        "workerSpawnMsTotal": 206.557708,
+        "workerColdRequests": 1,
+        "workerHotRequests": 13,
+        "workerRequestWaitMsTotal": 105.42725200000018,
+        "workerRequestWaitMsMax": 105.080917,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "ready",
+      "at": 1798325443844,
+      "rssBytes": 556482560,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 1,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          0
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "workerSpawns": 1,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 95.89925,
+        "workerSpawnMsMax": 95.89925,
+        "workerSpawnMsTotal": 95.89925,
+        "workerColdRequests": 0,
+        "workerHotRequests": 0,
+        "workerRequestWaitMsTotal": 0,
+        "workerRequestWaitMsMax": 0,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "detail-first",
+      "at": 1798325444059,
+      "timesMs": [
+        10.06,
+        175.09,
+        6.75,
+        19.86,
+        3.74
+      ]
+    },
+    {
+      "trial": 1,
+      "phase": "detail-hot",
+      "at": 1798325444069,
+      "timesMs": [
         1.85,
-        8.98,
-        1.67
-      ]
-    },
-    {
-      "trial": 0,
-      "phase": "detail-hot",
-      "at": 1797546268440,
-      "timesMs": [
-        0.81,
-        1.05,
-        0.7,
-        0.83,
-        0.73
-      ]
-    },
-    {
-      "trial": 0,
-      "phase": "export-unavailable",
-      "at": 1797546268440,
-      "status": 404
-    },
-    {
-      "trial": 0,
-      "phase": "load",
-      "at": 1797546268575,
-      "rssBytes": 535281664
-    },
-    {
-      "trial": 1,
-      "phase": "ready",
-      "at": 1797546272820,
-      "rssBytes": 534855680,
-      "diagnostics": null
-    },
-    {
-      "trial": 1,
-      "phase": "detail-first",
-      "at": 1797546272866,
-      "timesMs": [
-        8.28,
-        25.79,
-        1.67,
-        8.89,
-        1.71
+        1.91,
+        1.96,
+        2.45,
+        1.86
       ]
     },
     {
       "trial": 1,
-      "phase": "detail-hot",
-      "at": 1797546272873,
-      "timesMs": [
-        2.34,
-        2.35,
-        0.75,
-        0.58,
-        0.65
-      ]
-    },
-    {
-      "trial": 1,
-      "phase": "export-unavailable",
-      "at": 1797546272874,
-      "status": 404
+      "phase": "export",
+      "at": 1798325444161,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 25.750207999997656,
+        "firstByteMs": 21.575082999999722,
+        "bytes": 1943632,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 8.630582999998296,
+        "firstByteMs": 4.905707999998413,
+        "bytes": 1943632,
+        "chunks": 122
+      }
     },
     {
       "trial": 1,
       "phase": "load",
-      "at": 1797546273006,
-      "rssBytes": 539721728
+      "at": 1798325444294,
+      "rssBytes": 652034048
+    },
+    {
+      "trial": 1,
+      "phase": "idle",
+      "at": 1798325460581,
+      "rssBytes": 514932736,
+      "settledMs": 16139
+    },
+    {
+      "trial": 1,
+      "phase": "disk",
+      "at": 1798325460586,
+      "disk": {
+        "stateBytes": 22574880,
+        "readModelBytes": 3756032,
+        "costsBytes": 14006728,
+        "readModelFiles": [
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264"
+        ],
+        "files": [
+          "config-backups/last-good.json:764",
+          "config.json:558",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:4643272",
+          "costs/ledger.sqlite:9330688",
+          "detail-clock.sqlite-shm:32768",
+          "detail-clock.sqlite-wal:12392",
+          "detail-clock.sqlite:4096",
+          "instance.lock:119",
+          "inventory.json:5952",
+          "logs/last-run.json:142",
+          "logs/server.jsonl:704",
+          "models.json:98190",
+          "pricing.json:4655590",
+          "processes.json:350",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264",
+          "server.json:241",
+          "state.json:254"
+        ]
+      }
+    },
+    {
+      "trial": 1,
+      "phase": "pool-helpers",
+      "at": 1798325460586,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 14,
+          "totalMs": 182.79999999999998,
+          "maxMs": 66.8,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 28.7,
+          "peakRssMB": 624,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 491504,
+        "streamBytesTotal": 3927496,
+        "streamCount": 12,
+        "workerSpawns": 2,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 103.99374999999986,
+        "workerSpawnMsMax": 103.99374999999986,
+        "workerSpawnMsTotal": 199.89299999999986,
+        "workerColdRequests": 1,
+        "workerHotRequests": 13,
+        "workerRequestWaitMsTotal": 104.57966599999986,
+        "workerRequestWaitMsMax": 104.19116600000007,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 2,
       "phase": "ready",
-      "at": 1797546277278,
-      "rssBytes": 560414720,
-      "diagnostics": null
+      "at": 1798325462341,
+      "rssBytes": 559677440,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 1,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          0
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "workerSpawns": 1,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 93.99616700000001,
+        "workerSpawnMsMax": 93.99616700000001,
+        "workerSpawnMsTotal": 93.99616700000001,
+        "workerColdRequests": 0,
+        "workerHotRequests": 0,
+        "workerRequestWaitMsTotal": 0,
+        "workerRequestWaitMsMax": 0,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 2,
       "phase": "detail-first",
-      "at": 1797546277332,
+      "at": 1798325462678,
       "timesMs": [
-        8.89,
-        31.65,
-        4.35,
-        8.59,
-        1.21
+        83.66,
+        221.82,
+        5.49,
+        23.95,
+        2.68
       ]
     },
     {
       "trial": 2,
       "phase": "detail-hot",
-      "at": 1797546277336,
+      "at": 1798325462688,
       "timesMs": [
-        0.96,
-        0.71,
-        0.7,
-        0.51,
-        0.57
+        1.94,
+        1.46,
+        1.49,
+        1.87,
+        2.66
       ]
     },
     {
       "trial": 2,
-      "phase": "export-unavailable",
-      "at": 1797546277336,
-      "status": 404
+      "phase": "export",
+      "at": 1798325462765,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 17.816750000005413,
+        "firstByteMs": 16.194374999999127,
+        "bytes": 1943632,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 5.700166000002355,
+        "firstByteMs": 4.119375000002037,
+        "bytes": 1943632,
+        "chunks": 122
+      }
     },
     {
       "trial": 2,
       "phase": "load",
-      "at": 1797546277468,
-      "rssBytes": 556302336
+      "at": 1798325462897,
+      "rssBytes": 616824832
+    },
+    {
+      "trial": 2,
+      "phase": "idle",
+      "at": 1798325479147,
+      "rssBytes": 351961088,
+      "settledMs": 16115
+    },
+    {
+      "trial": 2,
+      "phase": "disk",
+      "at": 1798325479151,
+      "disk": {
+        "stateBytes": 22550208,
+        "readModelBytes": 3747840,
+        "costsBytes": 13990248,
+        "readModelFiles": [
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3715072"
+        ],
+        "files": [
+          "config-backups/last-good.json:764",
+          "config.json:558",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:4626792",
+          "costs/ledger.sqlite:9330688",
+          "detail-clock.sqlite-shm:32768",
+          "detail-clock.sqlite-wal:12392",
+          "detail-clock.sqlite:4096",
+          "instance.lock:119",
+          "inventory.json:5952",
+          "logs/last-run.json:142",
+          "logs/server.jsonl:704",
+          "models.json:98190",
+          "pricing.json:4655590",
+          "processes.json:350",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3715072",
+          "server.json:241",
+          "state.json:254"
+        ]
+      }
+    },
+    {
+      "trial": 2,
+      "phase": "pool-helpers",
+      "at": 1798325479151,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 14,
+          "totalMs": 180.09999999999997,
+          "maxMs": 71.7,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 28.9,
+          "peakRssMB": 592.4,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 491504,
+        "streamBytesTotal": 3927495,
+        "streamCount": 12,
+        "workerSpawns": 2,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 143.03433300000006,
+        "workerSpawnMsMax": 143.03433300000006,
+        "workerSpawnMsTotal": 237.03050000000007,
+        "workerColdRequests": 1,
+        "workerHotRequests": 13,
+        "workerRequestWaitMsTotal": 144.40729399999987,
+        "workerRequestWaitMsMax": 144.03179099999988,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 3,
       "phase": "ready",
-      "at": 1797546281763,
-      "rssBytes": 560594944,
-      "diagnostics": null
+      "at": 1798325480885,
+      "rssBytes": 590266368,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 1,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          0
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "workerSpawns": 1,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 103.48500000000001,
+        "workerSpawnMsMax": 103.48500000000001,
+        "workerSpawnMsTotal": 103.48500000000001,
+        "workerColdRequests": 0,
+        "workerHotRequests": 0,
+        "workerRequestWaitMsTotal": 0,
+        "workerRequestWaitMsMax": 0,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 3,
       "phase": "detail-first",
-      "at": 1797546281819,
+      "at": 1798325481171,
       "timesMs": [
-        9.29,
-        32.13,
-        4.55,
-        8.67,
-        1.24
+        80.45,
+        176.34,
+        6.21,
+        21.07,
+        2.58
       ]
     },
     {
       "trial": 3,
       "phase": "detail-hot",
-      "at": 1797546281822,
+      "at": 1798325481182,
       "timesMs": [
-        0.61,
-        0.44,
-        0.56,
-        0.53,
-        0.64
+        2.29,
+        1.8,
+        1.97,
+        1.96,
+        2.42
       ]
     },
     {
       "trial": 3,
-      "phase": "export-unavailable",
-      "at": 1797546281822,
-      "status": 404
+      "phase": "export",
+      "at": 1798325481256,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 16.406583999996656,
+        "firstByteMs": 15.079334000001836,
+        "bytes": 1943632,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 5.2853329999998095,
+        "firstByteMs": 3.9296249999970314,
+        "bytes": 1943632,
+        "chunks": 122
+      }
     },
     {
       "trial": 3,
       "phase": "load",
-      "at": 1797546281956,
-      "rssBytes": 555499520
+      "at": 1798325481387,
+      "rssBytes": 636534784
+    },
+    {
+      "trial": 3,
+      "phase": "idle",
+      "at": 1798325497647,
+      "rssBytes": 421232640,
+      "settledMs": 16119
+    },
+    {
+      "trial": 3,
+      "phase": "disk",
+      "at": 1798325497651,
+      "disk": {
+        "stateBytes": 22648856,
+        "readModelBytes": 3756032,
+        "costsBytes": 14080720,
+        "readModelFiles": [
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264"
+        ],
+        "files": [
+          "config-backups/last-good.json:764",
+          "config.json:558",
+          "costs/ledger.sqlite-shm:32768",
+          "costs/ledger.sqlite-wal:4688592",
+          "costs/ledger.sqlite:9359360",
+          "detail-clock.sqlite-shm:32768",
+          "detail-clock.sqlite-wal:12392",
+          "detail-clock.sqlite:4096",
+          "instance.lock:117",
+          "inventory.json:5952",
+          "logs/last-run.json:140",
+          "logs/server.jsonl:700",
+          "models.json:98190",
+          "pricing.json:4655590",
+          "processes.json:344",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3723264",
+          "server.json:239",
+          "state.json:254"
+        ]
+      }
+    },
+    {
+      "trial": 3,
+      "phase": "pool-helpers",
+      "at": 1798325497651,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 14,
+          "totalMs": 168.6,
+          "maxMs": 59.8,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 27.1,
+          "peakRssMB": 608.7,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 491504,
+        "streamBytesTotal": 3927494,
+        "streamCount": 12,
+        "workerSpawns": 2,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 112.09912499999996,
+        "workerSpawnMsMax": 112.09912499999996,
+        "workerSpawnMsTotal": 215.58412499999997,
+        "workerColdRequests": 1,
+        "workerHotRequests": 13,
+        "workerRequestWaitMsTotal": 112.7722069999993,
+        "workerRequestWaitMsMax": 112.44029099999989,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 4,
       "phase": "ready",
-      "at": 1797546286171,
-      "rssBytes": 530219008,
-      "diagnostics": null
+      "at": 1798325499457,
+      "rssBytes": 598884352,
+      "diagnostics": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 1,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 0,
+          "totalMs": 0,
+          "maxMs": 0,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 0,
+          "peakRssMB": 0,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [
+          0
+        ],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 0,
+        "streamBytesTotal": 0,
+        "streamCount": 0,
+        "workerSpawns": 1,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 95.554375,
+        "workerSpawnMsMax": 95.554375,
+        "workerSpawnMsTotal": 95.554375,
+        "workerColdRequests": 0,
+        "workerHotRequests": 0,
+        "workerRequestWaitMsTotal": 0,
+        "workerRequestWaitMsMax": 0,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
+      }
     },
     {
       "trial": 4,
       "phase": "detail-first",
-      "at": 1797546286217,
+      "at": 1798325499724,
       "timesMs": [
-        7.72,
-        24.1,
-        2.81,
-        9.46,
-        1.7
+        66.78,
+        166.51,
+        6.34,
+        24.41,
+        3.04
       ]
     },
     {
       "trial": 4,
       "phase": "detail-hot",
-      "at": 1797546286223,
+      "at": 1798325499732,
       "timesMs": [
-        2.43,
-        1.39,
-        1.07,
-        0.65,
-        0.58
+        1.44,
+        1.35,
+        1.45,
+        2.06,
+        1.42
       ]
     },
     {
       "trial": 4,
-      "phase": "export-unavailable",
-      "at": 1797546286223,
-      "status": 404
+      "phase": "export",
+      "at": 1798325499804,
+      "first": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 15.83104099999764,
+        "firstByteMs": 14.490290999994613,
+        "bytes": 1943632,
+        "chunks": 122
+      },
+      "repeat": {
+        "ok": true,
+        "status": 200,
+        "totalMs": 5.721124999996391,
+        "firstByteMs": 4.084541999996873,
+        "bytes": 1943632,
+        "chunks": 122
+      }
     },
     {
       "trial": 4,
       "phase": "load",
-      "at": 1797546286358,
-      "rssBytes": 535216128
+      "at": 1798325499937,
+      "rssBytes": 642990080
     },
     {
       "trial": 4,
       "phase": "idle",
-      "at": 1797546292538,
-      "rssBytes": 375226368,
-      "settledMs": 6041
+      "at": 1798325516195,
+      "rssBytes": 348946432,
+      "settledMs": 16125
     },
     {
       "trial": 4,
       "phase": "disk",
-      "at": 1797546292541,
+      "at": 1798325516197,
       "disk": {
-        "stateBytes": 17252541,
-        "readModelBytes": 2140306,
-        "costsBytes": 10597688,
+        "stateBytes": 22513424,
+        "readModelBytes": 3747840,
+        "costsBytes": 13953480,
         "readModelFiles": [
-          "read-model.json:2140306"
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3715072"
         ],
         "files": [
-          "config-backups/last-good.json:944",
-          "config.json:738",
+          "config-backups/last-good.json:764",
+          "config.json:558",
           "costs/ledger.sqlite-shm:32768",
-          "costs/ledger.sqlite-wal:5145912",
-          "costs/ledger.sqlite:5419008",
-          "inventory.json:6312",
-          "logs/server.jsonl:366",
-          "models.json:98370",
-          "pricing.json:4407011",
-          "processes.json:350",
-          "read-model.json:2140306",
-          "server.json:202",
+          "costs/ledger.sqlite-wal:4643272",
+          "costs/ledger.sqlite:9277440",
+          "detail-clock.sqlite-shm:32768",
+          "detail-clock.sqlite-wal:12392",
+          "detail-clock.sqlite:4096",
+          "instance.lock:117",
+          "inventory.json:5952",
+          "logs/last-run.json:140",
+          "logs/server.jsonl:700",
+          "models.json:98190",
+          "pricing.json:4655590",
+          "processes.json:344",
+          "read-model.sqlite-shm:32768",
+          "read-model.sqlite-wal:0",
+          "read-model.sqlite:3715072",
+          "server.json:239",
           "state.json:254"
         ]
+      }
+    },
+    {
+      "trial": 4,
+      "phase": "pool-helpers",
+      "at": 1798325516197,
+      "pool": {
+        "disabled": false,
+        "configuredWorkers": 2,
+        "workers": 0,
+        "active": 0,
+        "queued": 0,
+        "maxQueue": 64,
+        "maxQueued": 128,
+        "jobs": {
+          "count": 14,
+          "totalMs": 163.49999999999997,
+          "maxMs": 56.3,
+          "canceled": 0,
+          "failures": 0,
+          "peakHeapUsedMB": 29,
+          "peakRssMB": 617.4,
+          "cacheEntries": 0,
+          "cacheBytes": 0,
+          "compactEntries": 0,
+          "compactBytes": 0,
+          "oversizedCompact": 0
+        },
+        "workerHeapMB": [],
+        "streamsActive": 0,
+        "streamsQueued": 0,
+        "maxStreams": 2,
+        "streamHighWaterBytes": 491504,
+        "streamBytesTotal": 3927499,
+        "streamCount": 12,
+        "workerSpawns": 2,
+        "workerSpawnFailures": 0,
+        "workerSpawnBackoffs": 0,
+        "workerCrashBackoffs": 0,
+        "workerSpawnMsLast": 106.37933399999997,
+        "workerSpawnMsMax": 106.37933399999997,
+        "workerSpawnMsTotal": 201.93370899999996,
+        "workerColdRequests": 1,
+        "workerHotRequests": 13,
+        "workerRequestWaitMsTotal": 106.93316500000037,
+        "workerRequestWaitMsMax": 106.62566599999991,
+        "workerTimeouts": 0,
+        "workerStartupTimeouts": 0,
+        "workerQueueTimeouts": 0,
+        "workerRestarts": 0,
+        "liveRuns": {
+          "runs": 0,
+          "items": 0,
+          "bytes": 0
+        }
       }
     }
   ]
