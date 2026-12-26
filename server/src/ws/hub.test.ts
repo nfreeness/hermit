@@ -280,6 +280,7 @@ test('a run and interject for a record-only session use the recorded directory',
     projectPath: projectDir,
     titleSeed: '第一条消息',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const { sent, started, interjects, deliver } = harness();
   // The client's cwd is ignored: the session belongs to the directory Hermit

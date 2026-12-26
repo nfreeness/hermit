@@ -253,6 +253,7 @@ test('origin not listed keeps origin summary and empty items on detail and pin f
       projectPath: `/repo/${item.id}`,
       titleSeed: `origin ${item.id}`,
       startedAt: '2026-01-02T00:00:00.000Z',
+      runId: 'run-test',
     });
     if (item.file === 'control') files.set(item.id, writeControlTranscript(item.id));
     if (item.file === 'written') files.set(item.id, writeSubstantiveTranscript(item.id));

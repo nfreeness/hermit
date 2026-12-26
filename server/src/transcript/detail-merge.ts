@@ -30,6 +30,7 @@ export const STATE_DERIVED_SUMMARY_KEYS = [
   'effort',
   'preferredEffort',
   'backgroundOwned',
+  'originRunId',
 ] as const;
 
 /**
@@ -62,6 +63,7 @@ export interface SnapshotSessionState {
   archivedAt?: string;
   backend?: AgentBackend;
   origin?: 'run';
+  originRunId?: string;
   projectPath?: string;
   titleSeed?: string;
   createdAt?: string;
@@ -218,13 +220,14 @@ export function mergeSummaryFromSnapshot(
   const systemPrompt = snapshot.promptBinding;
   const storedMode = isPermissionModeValue(state.permissionMode) ? state.permissionMode : null;
   const liveActivity = snapshot.liveActivity ?? snapshot.run.sessionActivity;
-  const { control: _previousControl, ...baseSummary } = summary;
+  const { control: _previousControl, originRunId: _previousOriginRunId, ...baseSummary } = summary;
   return {
     ...baseSummary,
     ...status,
     ...waiting,
     ...(backgroundOwned ? { backgroundOwned: true } : {}),
     ...(snapshot.control ? { control: snapshot.control } : {}),
+    ...(state.originRunId ? { originRunId: state.originRunId } : {}),
     ...(storedMode
       ? {
           permissionMode: storedMode,

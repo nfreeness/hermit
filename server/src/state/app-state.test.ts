@@ -66,6 +66,7 @@ test('reads use the committed store and the origin snapshot stays indexed', asyn
     projectPath: '/tmp/project',
     titleSeed: 'hello',
     startedAt: '2026-01-01T00:00:00.000Z',
+    runId: 'run-test',
   });
   const snapshot = sessionStatesSnapshot();
   assert.equal(snapshot.originIds.has('origin-read'), true);
@@ -274,6 +275,7 @@ test('a session origin record keeps its first start time and can fill its title 
     projectPath: '/repo',
     titleSeed: '',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const first = getSessionState('s-origin');
   assert.equal(first.origin, 'run');
@@ -287,6 +289,7 @@ test('a session origin record keeps its first start time and can fill its title 
     projectPath: '/repo',
     titleSeed: '第一条消息',
     startedAt: '2026-01-03T00:00:00.000Z',
+    runId: 'run-test',
   });
   const second = getSessionState('s-origin');
   assert.equal(second.titleSeed, '第一条消息');
@@ -298,6 +301,7 @@ test('a session origin record keeps its first start time and can fill its title 
     projectPath: '/repo',
     titleSeed: '后面的消息',
     startedAt: '2026-01-04T00:00:00.000Z',
+    runId: 'run-test',
   });
   assert.equal(getSessionState('s-origin').titleSeed, '第一条消息');
 
@@ -311,6 +315,7 @@ test('an origin record stores the cleaned one-line title and can replace it on a
     projectPath: '/repo',
     titleSeed: '  修一下 <tag>标题</tag>  ',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   assert.equal(getSessionState('s-origin-fresh').titleSeed, '修一下 标题');
 
@@ -320,6 +325,7 @@ test('an origin record stores the cleaned one-line title and can replace it on a
     titleSeed: '新的提示词',
     startedAt: '2026-02-02T00:00:00.000Z',
     replaceTitle: true,
+    runId: 'run-test',
   });
   const replaced = getSessionState('s-origin-fresh');
   assert.equal(replaced.titleSeed, '新的提示词');
@@ -334,6 +340,7 @@ test('clearing an origin drops only the origin fields and keeps other session st
     projectPath: '/repo',
     titleSeed: '标题',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   assert.equal(await clearSessionOrigin('s-origin-keep'), true);
   const kept = getSessionState('s-origin-keep');
@@ -348,6 +355,7 @@ test('clearing an origin drops only the origin fields and keeps other session st
     projectPath: '/repo',
     titleSeed: '标题',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   assert.equal(await clearSessionOrigin('s-origin-only'), true);
   const cleared = getSessionState('s-origin-only');
@@ -473,4 +481,42 @@ test('same-value writes are no-ops and do not bump the version or write', async 
   const final = appStateStats();
   assert.equal(final.writes, afterFirst.writes, 'repeating the same acknowledgement stays a no-op');
   assert.equal(getStateVersion(), versionAfterFirst);
+});
+
+test('an origin record persists the adopting run id, keeps the first write, replaces on fresh and clears with origin', async () => {
+  await recordSessionOrigin('s-origin-run', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '第一条',
+    startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-first',
+  } as never);
+  assert.equal(getSessionState('s-origin-run').originRunId, 'run-first');
+  const onDisk = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as {
+    sessions: Record<string, Record<string, unknown>>;
+  };
+  assert.equal(onDisk.sessions['s-origin-run']?.originRunId, 'run-first');
+
+  await recordSessionOrigin('s-origin-run', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '第二条',
+    startedAt: '2026-01-03T00:00:00.000Z',
+    runId: 'run-second',
+  } as never);
+  assert.equal(getSessionState('s-origin-run').originRunId, 'run-first');
+
+  await recordSessionOrigin('s-origin-run', {
+    backend: 'claude-code',
+    projectPath: '/repo',
+    titleSeed: '新的',
+    startedAt: '2026-02-03T00:00:00.000Z',
+    runId: 'run-second',
+    replaceTitle: true,
+  } as never);
+  assert.equal(getSessionState('s-origin-run').originRunId, 'run-second');
+
+  assert.equal(await clearSessionOrigin('s-origin-run'), true);
+  assert.equal(getSessionState('s-origin-run').originRunId, undefined);
+  await deleteSessionState('s-origin-run');
 });

@@ -1788,7 +1788,7 @@ test('a draft remembers its creation selection when the session id arrives', () 
 test('a run records each adopted session id with the opening prompt', () => {
   const adopted: {
     sessionId: string;
-    origin: { backend: string; cwd: string; titleSeed: string; startedAt: string };
+    origin: { backend: string; cwd: string; titleSeed: string; startedAt: string; runId: string };
   }[] = [];
   const released: string[] = [];
   let options: Record<string, unknown> = {};
@@ -1822,11 +1822,12 @@ test('a run records each adopted session id with the opening prompt', () => {
     promptStore,
   );
 
-  assert.equal(manager.start(runInput({ text: '修一下 /compact 的标题' })).ok, true);
+  assert.equal(manager.start(runInput({ runId: 'run-draft', text: '修一下 /compact 的标题' })).ok, true);
   const onSession = options.onSession as (sessionId: string) => void;
   onSession('session-new');
   assert.equal(adopted.length, 1);
   assert.equal(adopted[0]!.sessionId, 'session-new');
+  assert.equal(adopted[0]!.origin.runId, 'run-draft');
   assert.equal(adopted[0]!.origin.backend, 'claude-code');
   assert.equal(adopted[0]!.origin.cwd, stateDir);
   assert.equal(adopted[0]!.origin.titleSeed, '修一下 /compact 的标题');
@@ -1853,6 +1854,7 @@ test('a stale origin record restarts a fresh Claude session under the same id', 
     projectPath: stateDir,
     titleSeed: '旧提示词',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const starts: Record<string, unknown>[] = [];
   const released: string[] = [];
@@ -1901,6 +1903,7 @@ test('a stale origin record restarts a fresh Claude session under the same id', 
   onSession(sessionId);
   assert.equal(adopted.length, 1);
   assert.equal(adopted[0]!.origin.titleSeed, '新的提示词');
+  assert.equal(adopted[0]!.origin.runId, starts[0]!.runId);
   assert.equal(adopted[0]!.origin.replaceTitle, true);
 });
 
@@ -1911,6 +1914,7 @@ test('a stale origin record on a runtime without preset ids is released and refu
     projectPath: stateDir,
     titleSeed: '旧提示词',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const starts: Record<string, unknown>[] = [];
   const released: string[] = [];
@@ -1944,6 +1948,7 @@ test('a stale origin record with a real runtime session is resumed normally', as
     projectPath: stateDir,
     titleSeed: '旧提示词',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const starts: Record<string, unknown>[] = [];
   const released: string[] = [];

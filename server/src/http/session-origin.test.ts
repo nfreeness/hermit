@@ -136,14 +136,38 @@ async function call(url: string, method = 'GET'): Promise<{ status: number; body
   return { status: response.status, body: (await response.json()) as Record<string, unknown> };
 }
 
-async function record(id: string, projectPath: string, titleSeed = '第一条消息'): Promise<void> {
+async function record(id: string, projectPath: string, titleSeed = '第一条消息', runId = `run-${id}`): Promise<void> {
   await recordSessionOrigin(id, {
     backend: 'claude-code',
     projectPath,
     titleSeed,
     startedAt: originStartedAt,
+    runId,
   });
 }
+
+test('list, compact list, changes and detail carry the adopting run id', async () => {
+  reset();
+  await record('origin-run', A, '第一条消息', 'run-origin-route');
+
+  const list = await call('/sessions');
+  assert.equal((list.body as unknown as Record<string, unknown>[])[0]?.originRunId, 'run-origin-route');
+
+  const compact = await call('/sessions?compact=1');
+  assert.equal((compact.body as unknown as Record<string, unknown>[])[0]?.originRunId, 'run-origin-route');
+
+  const detail = await call('/sessions/origin-run');
+  assert.equal((detail.body.summary as Record<string, unknown>).originRunId, 'run-origin-route');
+
+  const changesRes = await fetch(`${base}/sessions/changes`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ ids: ['origin-run'] }),
+  });
+  assert.equal(changesRes.status, 200);
+  const changes = (await changesRes.json()) as { sessions: Record<string, unknown>[] };
+  assert.equal(changes.sessions[0]?.originRunId, 'run-origin-route');
+});
 
 test('a record-only session is listed and its detail is a synthetic empty transcript', async () => {
   reset();

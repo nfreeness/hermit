@@ -331,6 +331,7 @@ test('an unavailable pool degrades file-backed references to missing while a run
     projectPath,
     titleSeed: '起源会话',
     startedAt: '2026-12-01T00:00:00.000Z',
+    runId: 'run-ref-origin',
   });
   const referenceInputs: Array<{ sessionId: string; signal?: AbortSignal }> = [];
   const disabledPool = {

@@ -265,6 +265,7 @@ test('real WebSocket: 4003 overflow closes, reconnect restores the spilled run t
     await first.opened;
     const hello = (await first.waitFor((message) => message.type === 'hello')) as Extract<ServerMsg, { type: 'hello' }>;
     assert.ok(hello.capabilities?.includes('resync'));
+    assert.ok(hello.capabilities?.includes('session_origin_run'));
     first.ws.send(
       JSON.stringify({ type: 'client_state', visible: true, viewingOnly: false, capabilities: ['resync'] }),
     );

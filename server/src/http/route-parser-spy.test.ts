@@ -485,6 +485,7 @@ test('DELETE /sessions/:id record-only path counts its transcript probes', async
     projectPath: PROJECT,
     titleSeed: 'Origin only',
     startedAt: '2026-01-01T00:00:00.000Z',
+    runId: 'run-test',
   });
   calls = [];
   const response = await fetch(`${base}/sessions/sess-origin`, { method: 'DELETE' });
@@ -698,6 +699,7 @@ test('pool-injected routes keep getSession at zero on detail, state writes, side
       projectPath: PROJECT,
       titleSeed: 'Pool record only',
       startedAt: '2026-01-01T00:00:00.000Z',
+      runId: 'run-test',
     });
     const recordDelete = await request('DELETE', '/sessions/sess-pool-record');
     assert.equal(recordDelete.status, 200);

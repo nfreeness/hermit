@@ -662,3 +662,25 @@ test('T12: HTTP tail=1 falls back to the generic route when the tail lane is bus
     detailHandler = async (input) => ({ turns: expectedTurns.get(input.sessionId) ?? [], branches: [] });
   }
 });
+
+test('tail=1 summary captures originRunId from session state', async () => {
+  const { recordSessionOrigin, clearSessionOrigin } = await import('../state/app-state.js');
+  await recordSessionOrigin(MAIN, {
+    runId: 'run-tail-capture',
+    backend: 'claude-code',
+    projectPath,
+    titleSeed: 'tail factory',
+    startedAt: '2026-01-01T00:00:00.000Z',
+  } as never);
+  try {
+    const response = await fetch(`${base}/sessions/${MAIN}?tail=1&acceptMetadataPartial=1`, {
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.equal(response.status, 200);
+    const body = (await response.json()) as { summary?: { id?: string; originRunId?: string } };
+    assert.equal(body.summary?.id, MAIN);
+    assert.equal(body.summary?.originRunId, 'run-tail-capture');
+  } finally {
+    await clearSessionOrigin(MAIN);
+  }
+});

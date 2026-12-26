@@ -52,6 +52,16 @@ test('a record without a project directory cannot become a summary', () => {
   assert.equal(sessionOriginSummary('s-bad', originState({ projectPath: undefined })), null);
 });
 
+test('an origin summary carries the adopting run id only when the record has one', () => {
+  assert.equal(sessionOriginSummary('s-no-run', originState())?.originRunId, undefined);
+  const summary = sessionOriginSummary('s-run', originState({ originRunId: 'run-42' } as Partial<SessionState>));
+  assert.equal(summary?.originRunId, 'run-42');
+  const merged = withOriginRecords([], {
+    's-run': originState({ originRunId: 'run-42' } as Partial<SessionState>),
+  });
+  assert.equal(merged[0]?.originRunId, 'run-42');
+});
+
 test('origin records are merged in, but a transcript with the same id wins', () => {
   const states: Record<string, SessionState> = {
     s1: originState({ titleSeed: '旧种子' }),

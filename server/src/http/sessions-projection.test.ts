@@ -275,6 +275,7 @@ test('hidden, merged and origin rows have the same set and order in /sessions an
     projectPath: projB,
     titleSeed: 'origin title',
     startedAt: '2026-01-05T00:00:00.000Z',
+    runId: 'run-test',
   });
   await appState.setPinned('m1', true);
 
@@ -400,6 +401,7 @@ test('volatile overlay sources each change the response body and ETag', async ()
           projectPath: projA,
           titleSeed: 'origin seed',
           startedAt: '2026-02-03T00:00:00.000Z',
+          runId: 'run-test',
         });
       },
     },

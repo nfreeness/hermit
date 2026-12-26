@@ -160,6 +160,7 @@ test('删除无法解析的会话时用起点记录里的目录走原生删除',
     projectPath: '/work/codex',
     titleSeed: '旧标题',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
   const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
@@ -182,6 +183,7 @@ test('只删除还没有运行时文件的起点记录', async () => {
     projectPath: '/work/claude',
     titleSeed: '旧标题',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   await deleteSessionRecord('record-only', prompts);
   assert.deepEqual(getSessionState('record-only'), {});
@@ -193,6 +195,7 @@ test('池模式合成摘要不会让 record-only 删除发出原生 thread/delet
     projectPath: '/work/codex',
     titleSeed: '旧标题',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
   const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {
@@ -216,6 +219,7 @@ test('仍有实际转录文件或 listed 投影时，record-only 删除仍转交
       projectPath: '/work/codex',
       titleSeed: '旧标题',
       startedAt: '2026-01-02T00:00:00.000Z',
+      runId: 'run-test',
     });
     const calls: { method: string; params: Record<string, unknown>; cwd: string }[] = [];
     const codexRequest = async (request: { method: string; params: Record<string, unknown>; cwd: string }) => {

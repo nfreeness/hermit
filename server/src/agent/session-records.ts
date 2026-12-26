@@ -18,6 +18,7 @@ export function sessionOriginSummary(id: string, record: SessionState): SessionS
     projectId: projectIdFor(record.projectPath),
     projectPath: record.projectPath,
     ...(record.backend ? { backend: record.backend } : {}),
+    ...(record.originRunId ? { originRunId: record.originRunId } : {}),
     title: summarizeSessionTitle(record.titleSeed ?? ''),
     createdAt,
     // Newly adopted sessions sort by their start time; the transcript's own

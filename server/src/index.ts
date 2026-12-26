@@ -124,7 +124,8 @@ import {
   markCleanExit,
   markCrashExit,
 } from './logging/lifecycle.js';
-import { BOOT_ID, flushLogs } from './logging/index.js';
+import { BOOT_ID, createLogger, flushLogs } from './logging/index.js';
+import { clearSessionOriginWithLog, recordSessionOriginWithLog } from './state/session-origin-log.js';
 import { contentSecurityPolicy, inlineScriptHashes, scriptHash } from './http/csp.js';
 import { loopbackOnlyListener, refreshAllowedOrigins, refreshPublicMode, remoteStatus } from './http/remote.js';
 import { list as listProcessRecords, reapAll, sweepOrphans, type ProcessRecord } from './process/registry.js';
@@ -397,26 +398,32 @@ const runManager = new RunManager(
     // it, before the transcript has substantive rows. Broadcast after the write
     // so a client that looked while the session was still invisible gets it.
     onSessionAdopted: (sessionId, origin) => {
-      void recordSessionOrigin(sessionId, {
-        backend: origin.backend,
-        projectPath: origin.cwd,
-        titleSeed: origin.titleSeed,
-        startedAt: origin.startedAt,
-        ...(origin.replaceTitle ? { replaceTitle: true } : {}),
-      })
-        .then(() => hub?.notifySessionsChanged([sessionId]))
-        .catch((error) => {
-          console.warn('[state] 保存会话起点失败', error);
-        });
+      void recordSessionOriginWithLog({
+        log: createLogger({}, 'state'),
+        sessionId,
+        origin: {
+          backend: origin.backend,
+          projectPath: origin.cwd,
+          titleSeed: origin.titleSeed,
+          startedAt: origin.startedAt,
+          runId: origin.runId,
+          ...(origin.replaceTitle ? { replaceTitle: true } : {}),
+        },
+        record: recordSessionOrigin,
+        onRecorded: () => {
+          hub?.notifySessionsChanged([sessionId]);
+        },
+      });
     },
     onSessionReleased: (sessionId) => {
-      void clearSessionOrigin(sessionId)
-        .then((cleared) => {
-          if (cleared) hub?.notifySessionsChanged([sessionId]);
-        })
-        .catch((error) => {
-          console.warn('[state] 清理会话起点失败', error);
-        });
+      void clearSessionOriginWithLog({
+        log: createLogger({}, 'state'),
+        sessionId,
+        clear: clearSessionOrigin,
+        onCleared: () => {
+          hub?.notifySessionsChanged([sessionId]);
+        },
+      });
     },
     onEffortChanged: (sessionId, value) => {
       const current = getSessionState(sessionId);

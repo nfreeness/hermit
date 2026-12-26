@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { SessionControl, SessionSummary } from '@hermit/protocol';
-import { mergeSummaryFromSnapshot, type TranscriptDynamicSnapshot } from './detail-merge.js';
+import { mergeSummaryFromSnapshot, stripStateDerivedFields, type TranscriptDynamicSnapshot } from './detail-merge.js';
 
 const control: SessionControl = {
   holder: 'external',
@@ -27,9 +27,12 @@ function summary(withControl: boolean): SessionSummary {
   };
 }
 
-function snapshot(controlValue: SessionControl | null | undefined): TranscriptDynamicSnapshot {
+function snapshot(
+  controlValue: SessionControl | null | undefined,
+  state: TranscriptDynamicSnapshot['state'] = {},
+): TranscriptDynamicSnapshot {
   return {
-    state: {},
+    state,
     external: null,
     run: { isWorking: false, isRunning: false, runStartedAt: null, sessionActivity: null, taskSnapshot: null },
     promptBinding: null,
@@ -54,4 +57,19 @@ test('mergeSummaryFromSnapshot overlays live control and clears a stale one', ()
   assert.equal('control' in cleared, false);
   const omitted = mergeSummaryFromSnapshot(withControl, snapshot(undefined), false);
   assert.equal('control' in omitted, false);
+});
+
+test('mergeSummaryFromSnapshot overlays originRunId from state and strips a stale base value', () => {
+  const base = summary(false);
+  const withOrigin = mergeSummaryFromSnapshot(base, snapshot(undefined, { originRunId: 'run-9' }), false);
+  assert.equal(withOrigin.originRunId, 'run-9');
+  assert.equal('originRunId' in base, false);
+
+  const cleared = mergeSummaryFromSnapshot(withOrigin, snapshot(undefined, {}), false);
+  assert.equal('originRunId' in cleared, false);
+  assert.equal('originRunId' in withOrigin, true, 'base summary is not mutated');
+
+  const stale = { ...base, originRunId: 'run-old' } as SessionSummary;
+  assert.equal('originRunId' in stripStateDerivedFields(stale), false);
+  assert.equal('originRunId' in mergeSummaryFromSnapshot(stale, snapshot(undefined, {}), false), false);
 });

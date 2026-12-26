@@ -439,6 +439,7 @@ test('P1-3: each detail attempt reads durations before the pool call; exhausted 
       projectPath: '/repo/origin',
       titleSeed: 'origin',
       startedAt: '2026-01-01T00:00:00.000Z',
+      runId: 'run-test',
     });
     const originRes = await fetch(`${app.base}/sessions/${originId}?limit=10`);
     assert.equal(originRes.status, 200);

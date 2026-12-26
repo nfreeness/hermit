@@ -307,6 +307,7 @@ interface RunManagerCallbacks {
       cwd: string;
       titleSeed: string;
       startedAt: string;
+      runId: string;
       replaceTitle?: boolean;
     },
   ) => void;
@@ -994,6 +995,7 @@ export class RunManager {
         cwd: entry.cwd,
         titleSeed: carriesSeed ? this.titleSeedFor(entry.backend, entry.seedText ?? '') : '',
         startedAt: entry.startedAt,
+        runId: entry.runId,
         ...(fresh ? { replaceTitle: true } : {}),
       });
     }

@@ -189,6 +189,7 @@ test('origin session not listed by the projection keeps origin summary and unifi
     projectPath: '/repo/origin',
     titleSeed: 'origin seed',
     startedAt: '2026-01-02T00:00:00.000Z',
+    runId: 'run-test',
   });
   const app = await startApp(pool);
   try {
@@ -323,6 +324,7 @@ test('GET /sessions/:id/goal uses the native RPC for Codex and keeps Claude non-
       projectPath: '/repo/goal-codex',
       titleSeed: 'goal',
       startedAt: '2026-01-02T00:00:00.000Z',
+      runId: 'run-test',
     });
     const native = await fetch(`${app.base}/sessions/goal-codex/goal`);
     assert.equal(native.status, 200);

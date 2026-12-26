@@ -22,6 +22,13 @@ export interface SessionState {
    * record.
    */
   origin?: 'run';
+  /**
+   * The id of the Hermit run that first adopted this session. Stable for the
+   * life of the session across title changes, goal updates, restarts and run
+   * TTL cleanup; cleared with the rest of the origin fields when the run no
+   * longer owns the id.
+   */
+  originRunId?: string;
   /** The directory the session was started in; the transcript may not exist yet. */
   projectPath?: string;
   /** The opening prompt's one-line title until the transcript supplies its own. */
@@ -851,6 +858,7 @@ export async function recordSessionOrigin(
     projectPath: string;
     titleSeed: string;
     startedAt: string;
+    runId: string;
     replaceTitle?: boolean;
   },
 ): Promise<SessionState> {
@@ -860,6 +868,7 @@ export async function recordSessionOrigin(
     const next: SessionState = {
       ...current,
       origin: 'run',
+      originRunId: input.replaceTitle ? input.runId : current.originRunId || input.runId,
       backend: input.backend,
       projectPath: input.projectPath,
       titleSeed: input.replaceTitle ? titleSeed : current.titleSeed || titleSeed,
@@ -883,6 +892,7 @@ export async function clearSessionOrigin(sessionId: string): Promise<boolean> {
     const current = sessions[sessionId];
     if (!current || current.origin !== 'run') return { result: false, changed: false };
     delete current.origin;
+    delete current.originRunId;
     delete current.projectPath;
     delete current.titleSeed;
     delete current.createdAt;
