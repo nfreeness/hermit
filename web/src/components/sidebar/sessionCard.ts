@@ -1,5 +1,7 @@
+import type { SessionActivity } from '@hermit/protocol';
 import { t } from '@lingui/core/macro';
 import { sessionStatus } from '../../state/attention';
+import { activityLabel } from '../../utils/tools';
 
 export type SessionCardTone = 'waiting' | 'running' | 'unread' | 'idle';
 
@@ -51,4 +53,37 @@ export function sessionCardStatus(input: SessionCardStatusInput): SessionCardSta
   }
   if (status === 'unread') return { tone: 'unread', label: t`未读` };
   return { tone: 'idle', label: t`空闲` };
+}
+
+export interface SessionCardBody {
+  text: string;
+  /** The card is showing an open turn's reply text rather than a settled preview. */
+  live: boolean;
+}
+
+function normalizeCardText(text: string): string {
+  return text.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * The single text paragraph under the hover card's title. An open turn's
+ * server activity wins — the reply text itself, or the current tool / thinking
+ * / model-wait step while there is no reply text yet. Background-task and
+ * user waits fall back to the transcript preview so the status line and the
+ * last reply do not repeat each other. A settled session shows the preview.
+ */
+export function sessionCardBody(input: { preview?: string; activity?: SessionActivity }): SessionCardBody | null {
+  const { activity } = input;
+  if (activity) {
+    if (activity.kind === 'reply') {
+      const text = normalizeCardText(activity.text);
+      if (text) return { text, live: true };
+    } else if (activity.kind !== 'waiting' || activity.reason === 'model') {
+      const label = activityLabel(activity);
+      const text = normalizeCardText(label ?? '');
+      if (text) return { text, live: false };
+    }
+  }
+  const preview = normalizeCardText(input.preview ?? '');
+  return preview ? { text: preview, live: false } : null;
 }

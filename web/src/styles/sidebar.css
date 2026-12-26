@@ -1177,10 +1177,11 @@ img.brand-mark {
   box-shadow: inset 0 0 0 1.5px var(--warning);
 }
 
-/* Session hover card content: full title, project name only, relative time and
-   the status line. The row stays one line; this card carries the detail. */
+/* Session hover card content: full title, relative time, two lines of last /
+   live reply text, then the project name and status line. The row stays one
+   line; this card carries the detail. */
 .session-card-shell {
-  width: 244px;
+  width: 288px;
 }
 
 /* Project hover card: name, visible session count, a divider and the path. */
@@ -1242,14 +1243,59 @@ img.brand-mark {
 .session-card {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
+}
+
+.session-card-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
 }
 
 .session-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--text-md);
   font-weight: 500;
   line-height: var(--sidebar-text-line);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.session-card-time {
+  flex: 0 0 auto;
+  padding-top: 1px;
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.session-card-body {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  font-size: var(--text-base);
+  line-height: 1.55;
+  color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+
+.session-card-body.live {
+  color: var(--text-primary);
+}
+
+.session-card-divider {
+  height: var(--line-width);
+  background: var(--border-default);
+}
+
+.session-card-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .session-card-project {
@@ -1264,12 +1310,6 @@ img.brand-mark {
 .session-card-project svg {
   flex: 0 0 auto;
   color: var(--text-tertiary);
-}
-
-.session-card-time {
-  font-size: var(--text-sm);
-  line-height: 1.35;
-  color: var(--text-secondary);
 }
 
 .session-card-status {

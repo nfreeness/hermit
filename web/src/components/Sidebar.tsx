@@ -1993,6 +1993,8 @@ export function Sidebar({
         title={title}
         projectName={projectName}
         updatedAt={session.updatedAt}
+        preview={session.preview}
+        activity={session.activity}
         status={sessionCardStatus({
           waiting: pending > 0 || externalWaiting,
           running,
