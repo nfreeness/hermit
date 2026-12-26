@@ -113,10 +113,12 @@ export function buildUserMessageSync(
   sessionId: string | null,
   uuid: string,
   priority?: 'now' | 'next' | 'later',
+  referenceText?: string | null,
 ): SDKUserMessage | null {
   if (images.length > 0) return null;
   const content: Record<string, unknown>[] = [];
   if (text) content.push({ type: 'text', text });
+  if (referenceText) content.push({ type: 'text', text: referenceText });
   return wrapUserMessage(content, sessionId, uuid, priority);
 }
 
@@ -126,10 +128,12 @@ export async function buildUserMessage(
   sessionId: string | null,
   uuid: string,
   priority?: 'now' | 'next' | 'later',
+  referenceText?: string | null,
 ): Promise<SDKUserMessage> {
-  if (images.length === 0) return buildUserMessageSync(text, images, sessionId, uuid, priority)!;
+  if (images.length === 0) return buildUserMessageSync(text, images, sessionId, uuid, priority, referenceText)!;
   const content: Record<string, unknown>[] = [];
   if (text) content.push({ type: 'text', text });
+  if (referenceText) content.push({ type: 'text', text: referenceText });
   for (const image of images) {
     const read = await readAttachmentAsync(image.id);
     if (!read) continue;

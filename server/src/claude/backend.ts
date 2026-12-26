@@ -50,12 +50,12 @@ const claudeHarness: Harness = {
   startRun: startClaudeRun,
   // The CLI reads the sigil from the message itself: only a line-start `/name`
   // expands, and only the first skill does. `@path` is expanded into content by
-  // the CLI, and session mentions ride the UserPromptSubmit hook.
+  // the CLI, and session snapshots ride a separate user text block.
   input: {
     command: 'leading-slash',
     skill: { sigil: '/', leadingOnly: true, multiple: 'first', fidelity: 'text-token' },
     file: { reference: 'at-path', injectsContent: true, spaces: 'quoted' },
-    session: { injection: 'prompt-context', channel: 'UserPromptSubmit' },
+    session: { injection: 'prompt-context', channel: 'user-text' },
   },
   // The SDK ships its own CLI, so no override means the build can run. An
   // explicit CLAUDE_BIN must exist, because the runner hands it to the SDK

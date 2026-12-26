@@ -217,7 +217,7 @@ test('a legacy Codex rollout without session metadata is persisted as ignored', 
     key: `${stat.mtimeMs}:${stat.size}`,
     file,
     backend: 'codex',
-    parserVersion: 3,
+    parserVersion: 4,
   });
 
   __resetReadModelForTests();

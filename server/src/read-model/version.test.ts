@@ -284,7 +284,7 @@ test('v11 invalidates only the backend whose parser version changed', async () =
   const snapshot = {
     sessions: new Map([
       [claudeId, seededSession(claudeId, 'claude-code', claudeFile, projectA, 2, 'FRESH claude units')],
-      // Codex is on parser version 3 now; a row written by version 2 is stale.
+      // Codex is on parser version 4 now; a row written by version 2 is stale.
       [codexId, seededSession(codexId, 'codex', codexFile, codexProject, 2, 'STALE codex units')],
     ]),
     discoveredPaths: new Set([projectA, codexProject]),
@@ -298,7 +298,7 @@ test('v11 invalidates only the backend whose parser version changed', async () =
   await waitReady();
   await waitFor(() => {
     const codex = getSnapshot().sessions.get(codexId);
-    return codex?.parserVersion === 3 && codex.summary.title === 'codex fresh words';
+    return codex?.parserVersion === 4 && codex.summary.title === 'codex fresh words';
   });
 
   const claude = getSnapshot().sessions.get(claudeId);
@@ -309,7 +309,7 @@ test('v11 invalidates only the backend whose parser version changed', async () =
   assert.equal(claude.summary.title, 'SEEDED');
   assert.equal(claude.summary.messageCount, 99);
   assert.equal(claude.units?.[0]?.text, 'FRESH claude units');
-  assert.equal(codex.parserVersion, 3);
+  assert.equal(codex.parserVersion, 4);
   assert.equal(codex.summary.messageCount, 2);
   assert.ok(codex.units?.some((unit) => unit.text.includes('codex fresh words')));
   assert.equal(
@@ -345,7 +345,7 @@ test('a v10 projection loads as stale entries and rebuilds both backends once', 
     return (
       claude?.parserVersion === 2 &&
       claude.summary.title === 'v10 claude fresh' &&
-      codex?.parserVersion === 3 &&
+      codex?.parserVersion === 4 &&
       codex.summary.title === 'v10 codex fresh'
     );
   });
@@ -374,5 +374,5 @@ test('an unknown projection version triggers a full rebuild', async () => {
     const codex = getSnapshot().sessions.get(codexId);
     return claude?.summary.title === 'rebuilt claude words' && codex?.summary.title === 'rebuilt codex words';
   });
-  assert.equal(getSnapshot().sessions.get(codexId)?.parserVersion, 3);
+  assert.equal(getSnapshot().sessions.get(codexId)?.parserVersion, 4);
 });

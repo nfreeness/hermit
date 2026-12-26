@@ -22,6 +22,7 @@ import { readAttachmentAsync } from '../../state/attachments.js';
 import { isCompactCommand } from '../../agent/input.js';
 import { notificationPreview } from '../../agent/notification-preview.js';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from '../../agent/harness.js';
+import { resolveReferenceContext, type ReferenceContextOutcome } from '../../agent/reference-context.js';
 import type { BackgroundTaskSource } from '../../agent/task-source.js';
 import {
   acquireExecutionConnection,
@@ -328,6 +329,12 @@ export function startCodexRun(options: RunOptions): RunHandle {
 
   let ended = false;
   let aborted = false;
+  /** One-way terminal stop: pending reference reads cancel as soon as the run ends. */
+  const stop = new AbortController();
+  const isStopped = (): boolean => stop.signal.aborted;
+  const markStopped = () => {
+    if (!stop.signal.aborted) stop.abort();
+  };
   let processExitNotified = false;
   let currentTurnId: string | null = null;
   let turnStarted = false;
@@ -411,29 +418,54 @@ export function startCodexRun(options: RunOptions): RunHandle {
   const logBase = createLogger({ runId, backend: options.backend }, 'run');
   let boundKey = '';
   let boundLog = logBase;
-  const log = (event: string, detail?: Record<string, unknown>) => {
+  const log = (
+    event: string,
+    detail?: Record<string, unknown>,
+    logOptions?: { turnId?: string; level?: 'info' | 'warn' },
+  ) => {
     try {
       const now = Date.now();
-      const key = `${sessionId ?? ''}\u0000${currentTurnId ?? ''}`;
+      const eventTurnId = logOptions?.turnId ?? currentTurnId ?? '';
+      const key = `${sessionId ?? ''}\u0000${eventTurnId}`;
       if (key !== boundKey) {
         boundKey = key;
         boundLog = logBase.child({
           ...(sessionId ? { sessionId } : {}),
-          ...(currentTurnId ? { turnId: currentTurnId } : {}),
+          ...(eventTurnId ? { turnId: eventTurnId } : {}),
         });
       }
       // Standard fields win over a detail of the same name, so a caller cannot
       // accidentally overwrite the run's identity or phase.
-      boundLog.info(event, {
+      const data = {
         ...detail,
         phase,
         elapsedMs: now - runStartedAt,
         phaseMs: now - phaseStartedAt,
         ...(finalStatus ? { status: finalStatus } : {}),
         ...(finalErrorCode ? { errorCode: finalErrorCode } : {}),
-      });
+      };
+      if (logOptions?.level === 'warn') boundLog.warn(event, data);
+      else boundLog.info(event, data);
     } catch {
       /* diagnostics must never change how a run behaves */
+    }
+  };
+
+  const logReferenceOutcome = (outcome: ReferenceContextOutcome, turnIdOverride?: string) => {
+    if (outcome.kind === 'attached') {
+      log(
+        'reference_context_attached',
+        {
+          mentions: outcome.summary.mentions,
+          bytes: outcome.summary.bytes,
+          truncated: outcome.summary.truncated,
+          unavailable: outcome.summary.unavailable,
+          durationMs: outcome.durationMs,
+        },
+        turnIdOverride === undefined ? undefined : { turnId: turnIdOverride },
+      );
+    } else if (outcome.kind === 'failed') {
+      log('reference_context_failed', { reason: outcome.reason, durationMs: outcome.durationMs }, { level: 'warn' });
     }
   };
 
@@ -561,6 +593,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
   const onConnectionClosed = (event: CodexConnectionClosedEvent) => {
     if (ended) return;
     ended = true;
+    markStopped();
     finishingTurn = true;
     clearTimers();
     resolveApprovals(false);
@@ -694,8 +727,8 @@ export function startCodexRun(options: RunOptions): RunHandle {
       input.push({ type: 'skill', name: part.name, ...(part.path ? { path: part.path } : {}) });
     }
     if (text) input.push({ type: 'text', text });
-    // A session snapshot is user text here: the runtime has no prompt hook and
-    // its resume path ignores developer instructions.
+    // A session snapshot rides as its own user text item beside the user's
+    // message; the read side recognizes the envelope and keeps it out of bubbles.
     if (context) input.push({ type: 'text', text: context });
     input.push(...(await imageInputs(images)));
     if (input.length === 0) input.push({ type: 'text', text: '' });
@@ -1016,6 +1049,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
   const finishGoalLoop = (status: 'completed' | 'interrupted', closeConnection = false): void => {
     if (ended) return;
     ended = true;
+    markStopped();
     finishingTurn = true;
     goalLoop = false;
     clearTimers();
@@ -1132,6 +1166,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       log('goal_turn_complete', { turnStatus: status, durationMs });
       return;
     }
+    markStopped();
     // The runtime can end a goal turn by itself (interrupted/cancelled). Pause
     // the goal before settling, or it would keep starting turns after this
     // run's sink is gone. A user stop has already paused it; this is a no-op.
@@ -1149,6 +1184,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       // settled the run; a completion frame now would be a second `turn_end`.
       if (ended) return;
       ended = true;
+      markStopped();
       notifyProcessExit();
       // Release the turn slot before `turn_end` wakes the queue, so the next
       // run on this session can claim it immediately.
@@ -1483,6 +1519,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
     uuid: string;
     parts?: InputPart[];
   }): Promise<string | null> => {
+    if (ended || aborted || isStopped()) return null;
     // Compaction is its own RPC and cuts whatever turn is open, so it cannot
     // ride `turn/steer`. Without a goal loop, null tells the manager to queue
     // it; the next run compacts once this turn has ended. A goal loop never
@@ -1588,18 +1625,28 @@ export function startCodexRun(options: RunOptions): RunHandle {
     if (goalLoop && !currentTurnId && !turnStarted && goalAwaitPending === 0 && !goalEnding) {
       turnStarted = true;
       try {
-        const referenceContext = options.referenceContext
-          ? await options.referenceContext(input.text, options.sessionId ?? null).catch(() => null)
-          : null;
+        const outcome = await resolveReferenceContext({
+          text: input.text,
+          sessionId: options.sessionId ?? null,
+          prepare: options.referenceContext,
+          stopSignal: stop.signal,
+          isStopped,
+          timeoutMs: options.referenceContextTimeoutMs,
+        });
+        if (outcome.kind === 'cancelled') return null;
+        if (outcome.kind === 'failed') logReferenceOutcome(outcome);
         // A stop can land while the reference read is on the wire. `hardAbort`
         // then saw a turn start pending (we claimed `turnStarted` above) and
         // settled by closing the connection; starting a turn now would open
         // one nobody observes.
-        if (aborted || ended) return null;
+        if (aborted || ended || isStopped()) return null;
+        const referenceContext = outcome.kind === 'attached' ? outcome.text : null;
+        const turnInput = await buildInput(input.text, input.images, input.parts, referenceContext);
+        if (aborted || ended || isStopped()) return null;
         const started = await connection.request<Dict>(
           'turn/start',
           {
-            ...turnParams(await buildInput(input.text, input.images, input.parts, referenceContext)),
+            ...turnParams(turnInput),
             // The turn belongs to this message, not to the run's first prompt;
             // the read side aliases turns by this client id.
             clientUserMessageId: input.uuid,
@@ -1608,6 +1655,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
         );
         const startedTurnId = turnIdOf(started) ?? asString(asObject(started?.turn)?.id);
         if (startedTurnId) currentTurnId = startedTurnId;
+        if (outcome.kind === 'attached') logReferenceOutcome(outcome, startedTurnId ?? input.uuid);
         finishingTurn = false;
         // The turn is on the wire even when the answer omitted its id (an
         // older runtime): reporting null would make the manager queue the same
@@ -1641,17 +1689,28 @@ export function startCodexRun(options: RunOptions): RunHandle {
     // manager queues the text instead of showing a bubble that never lands.
     const expected = currentTurnId;
     try {
-      const referenceContext = options.referenceContext
-        ? await options.referenceContext(input.text, options.sessionId ?? null).catch(() => null)
-        : null;
-      if (aborted || ended) return null;
+      const outcome = await resolveReferenceContext({
+        text: input.text,
+        sessionId: options.sessionId ?? null,
+        prepare: options.referenceContext,
+        stopSignal: stop.signal,
+        isStopped,
+        timeoutMs: options.referenceContextTimeoutMs,
+      });
+      if (outcome.kind === 'cancelled') return null;
+      if (outcome.kind === 'failed') logReferenceOutcome(outcome);
+      if (aborted || ended || isStopped()) return null;
+      const referenceContext = outcome.kind === 'attached' ? outcome.text : null;
+      const steerInput = await buildInput(input.text, input.images, input.parts, referenceContext);
+      if (aborted || ended || isStopped()) return null;
       const response = await connection.request<Dict>('turn/steer', {
         threadId,
         expectedTurnId: expected,
-        input: await buildInput(input.text, input.images, input.parts, referenceContext),
+        input: steerInput,
         clientUserMessageId: input.uuid,
       });
       const next = asString(asObject(response)?.turnId);
+      if (outcome.kind === 'attached') logReferenceOutcome(outcome, expected);
       if (next) currentTurnId = next;
       return next || expected;
     } catch (error) {
@@ -1667,6 +1726,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
   const finishAbortLocally = (closeConnection: boolean) => {
     if (ended) return;
     ended = true;
+    markStopped();
     finishingTurn = true;
     clearTimers();
     if (threadId && turnClaimed) connection.endTurn(threadId);
@@ -1701,6 +1761,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
   const hardAbort = () => {
     if (ended || gapAbortPending) return;
     aborted = true;
+    markStopped();
     // Stop the automatic continuation before ending the run. The turn itself,
     // when one is in flight, is interrupted below like any other turn.
     const goalTurn = goalLoop && currentTurnId !== null;
@@ -1773,6 +1834,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       return;
     }
     aborted = true;
+    markStopped();
     // Stopping the run stops the loop with it; an active goal would otherwise
     // let the runtime start turns after this run's sink is gone.
     void pauseGoal();
@@ -1912,6 +1974,7 @@ export function startCodexRun(options: RunOptions): RunHandle {
       await Promise.resolve();
       if (aborted) {
         ended = true;
+        markStopped();
         finalStatus = 'interrupted';
         emit({ type: 'turn_end', runId, sessionId, aborted: true });
         enterPhase('close');
@@ -2108,25 +2171,31 @@ export function startCodexRun(options: RunOptions): RunHandle {
         log('compact_started', { durationMs: Date.now() - turnRequestedAt });
         reportStage('running');
       } else {
-        // The runtime has no prompt hook, so a referenced-session snapshot goes
-        // in the user text. The read side recognizes the block and keeps it out
-        // of the bubble; the user's own text is untouched.
-        const referenceContext = options.referenceContext
-          ? await options.referenceContext(options.text, options.sessionId ?? null).catch(() => null)
-          : null;
-        const started = await connection.request<Dict>(
-          'turn/start',
-          turnParams(await buildInput(options.text, options.images, options.parts, referenceContext)),
-          TURN_TIMEOUT_MS,
-        );
+        const outcome = await resolveReferenceContext({
+          text: options.text,
+          sessionId: options.sessionId ?? null,
+          prepare: options.referenceContext,
+          stopSignal: stop.signal,
+          isStopped,
+          timeoutMs: options.referenceContextTimeoutMs,
+        });
+        if (outcome.kind === 'cancelled') return;
+        if (outcome.kind === 'failed') logReferenceOutcome(outcome);
+        if (aborted || ended || isStopped()) return;
+        const referenceContext = outcome.kind === 'attached' ? outcome.text : null;
+        const turnInput = await buildInput(options.text, options.images, options.parts, referenceContext);
+        if (aborted || ended || isStopped()) return;
+        const started = await connection.request<Dict>('turn/start', turnParams(turnInput), TURN_TIMEOUT_MS);
         const startedTurnId = turnIdOf(started) ?? asString(asObject(started?.turn)?.id);
         if (startedTurnId) currentTurnId = startedTurnId;
+        if (outcome.kind === 'attached') logReferenceOutcome(outcome, startedTurnId ?? options.turnUuid);
         log('turn_started', { durationMs: Date.now() - turnRequestedAt });
         reportStage('running');
       }
     } catch (error) {
       if (ended) return;
       ended = true;
+      markStopped();
       finishingTurn = true;
       // A goal read back as active before this turn failed would keep starting
       // runtime turns with no sink once the thread idles. Pause it while the

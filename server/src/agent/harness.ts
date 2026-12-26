@@ -13,6 +13,7 @@ import type {
   SkillRef,
 } from '@hermit/protocol';
 import type { BackgroundTaskSource } from './task-source.js';
+import type { SessionReferenceContextOptions, SessionReferenceContextResult } from './session-reference.js';
 
 /**
  * The contract a harness implements so the run manager can drive a turn
@@ -112,10 +113,16 @@ export interface RunOptions {
   resumeSessionAt?: string;
   /**
    * Prepare the extra context one submitted prompt needs because it references
-   * other conversations. Returning null adds nothing; the user's text is never
-   * rewritten. A harness without prompt hooks may ignore this.
+   * other conversations. Returning null means the message has no canonical
+   * mentions, so no snapshot is attached and the user's text is never rewritten.
    */
-  referenceContext?: (text: string, sessionId: string | null) => Promise<string | null>;
+  referenceContext?: (
+    text: string,
+    sessionId: string | null,
+    options?: SessionReferenceContextOptions,
+  ) => Promise<SessionReferenceContextResult | null>;
+  /** Best-effort read deadline for referenced snapshots; tests inject a shorter one. */
+  referenceContextTimeoutMs?: number;
   emit: (msg: ServerMsg) => void;
   onSession: (sessionId: string) => void;
   /**

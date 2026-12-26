@@ -195,13 +195,16 @@ test('RunManager resume start wires hasRuntimeSession, mode info, goal and refer
   assert.deepEqual(portCallsFor('readGoal'), ['readGoal:codex-resume']);
   assert.equal(portCallsFor('getSession').length, 0);
 
-  const buildContext = captured.referenceContext as (text: string, sessionId: string | null) => Promise<string | null>;
+  const buildContext = captured.referenceContext as (
+    text: string,
+    sessionId: string | null,
+  ) => Promise<{ text: string } | null>;
   const context = await buildContext(
     `check ${formatSessionReferenceMention({ label: 'Ref', sessionId: 'claude-ref' })}`,
     'codex-resume',
   );
-  assert.equal(typeof context, 'string');
-  assert.equal(context?.includes('claude-ref'), true);
+  assert.equal(typeof context?.text, 'string');
+  assert.equal(context?.text.includes('claude-ref'), true);
   assert.deepEqual(portCallsFor('getSession'), ['getSession:claude-ref']);
 
   // turn_end reconciles the recorded goal once through the same callback.
@@ -299,8 +302,8 @@ test('pool-backed callbacks read reference detail and edit checkpoints through w
     `check ${formatSessionReferenceMention({ label: 'Ref', sessionId: 'claude-ref' })}`,
     'claude-idle',
   );
-  assert.equal(typeof context, 'string');
-  assert.equal(context?.includes('claude-ref'), true);
+  assert.equal(typeof context?.text, 'string');
+  assert.equal(context?.text.includes('claude-ref'), true);
   assert.deepEqual(referenceCalls, ['claude-ref']);
   assert.deepEqual(portCallsFor('getSession'), []);
 
@@ -319,4 +322,39 @@ test('pool-backed callbacks read reference detail and edit checkpoints through w
     Promise.resolve(failingCallbacks.verifyEditCheckpoint('claude-edit', 'edit-turn')),
     /worker down/,
   );
+});
+
+test('an unavailable pool degrades file-backed references to missing while a run-origin reference keeps its fallback snapshot', async () => {
+  const { recordSessionOrigin } = await import('../state/app-state.js');
+  await recordSessionOrigin('ref-origin', {
+    backend: 'codex',
+    projectPath,
+    titleSeed: '起源会话',
+    startedAt: '2026-12-01T00:00:00.000Z',
+  });
+  const referenceInputs: Array<{ sessionId: string; signal?: AbortSignal }> = [];
+  const disabledPool = {
+    reference: async (input: { sessionId: string; signal?: AbortSignal }) => {
+      referenceInputs.push({ sessionId: input.sessionId, ...(input.signal ? { signal: input.signal } : {}) });
+      throw new Error('pool disabled');
+    },
+  };
+  const callbacks = transcriptRunCallbacks(disabledPool as never);
+  const controller = new AbortController();
+  const context = await callbacks.referenceContext(
+    `${formatSessionReferenceMention({ label: 'Ref', sessionId: 'claude-ref' })} ${formatSessionReferenceMention({ label: 'Origin', sessionId: 'ref-origin' })}`,
+    'claude-idle',
+    { signal: controller.signal },
+  );
+  assert.ok(context);
+  assert.equal(context.summary.mentions, 2);
+  assert.equal(context.summary.unavailable, 1);
+  assert.ok(context.text.includes('"unavailable": "missing"'));
+  assert.ok(context.text.includes('ref-origin'));
+  assert.equal(context.text.includes('claude-ref'), true);
+  assert.deepEqual(
+    referenceInputs.map((input) => input.sessionId),
+    ['claude-ref'],
+  );
+  assert.equal(referenceInputs[0]?.signal, controller.signal);
 });

@@ -52,6 +52,7 @@ import {
 } from './run-spool.js';
 import type { RunResyncErrorCode } from '@hermit/protocol';
 import type { CapabilitiesPayload, ResolvedPrompt, RunHandle, SessionPromptBinding, StartRun } from './harness.js';
+import type { SessionReferenceContextOptions, SessionReferenceContextResult } from './session-reference.js';
 import {
   buildPlanApprovalOptions,
   normalizeStartMode,
@@ -254,7 +255,11 @@ interface RunManagerCallbacks {
    * Build the additional context for a prompt that names other conversations.
    * The harness calls it per submitted prompt; the run manager only forwards it.
    */
-  referenceContext?: (text: string, sessionId: string | null) => Promise<string | null>;
+  referenceContext?: (
+    text: string,
+    sessionId: string | null,
+    options?: SessionReferenceContextOptions,
+  ) => Promise<SessionReferenceContextResult | null>;
   /**
    * The runtime a run should use. An existing session's recorded backend wins
    * over what the client asked for; a draft uses the requested one.

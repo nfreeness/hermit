@@ -47,8 +47,8 @@ export const codexHarness: Harness = {
   // Skills are native items: the adapter sends `{type:'skill',name,path}` and
   // several ride one turn. `$name` is the runtime's own fallback sigil, honored
   // only here. A file mention is a path hint — the model reads it with a tool,
-  // so the CLI cannot inline content. Session snapshots have no prompt hook
-  // and ride the user text as a bounded context block.
+  // so the CLI cannot inline content. Session snapshots ride as a separate user
+  // text block beside the user's message.
   input: {
     command: 'leading-slash',
     skill: { sigil: '$', leadingOnly: false, multiple: 'all', fidelity: 'native-item' },

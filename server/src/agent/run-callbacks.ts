@@ -3,7 +3,12 @@ import { backendOfSession, transcripts } from './registry.js';
 import { readPermissionModeAvailability, type PermissionModeAvailability } from '../claude/settings.js';
 import { invalidateSession } from '../claude/store.js';
 import { getSessionState } from '../state/app-state.js';
-import { buildSessionReferenceContext, buildSessionReferenceContextAsync } from './session-reference.js';
+import {
+  buildSessionReferenceContext,
+  buildSessionReferenceContextAsync,
+  type SessionReferenceContextOptions,
+  type SessionReferenceContextResult,
+} from './session-reference.js';
 import type { InteractivePool } from '../transcript/interactive-pool.js';
 import { sessionOriginSummary } from './session-records.js';
 import type { SessionModeInfo } from './transcript.js';
@@ -30,7 +35,11 @@ export interface TranscriptRunCallbacks {
   /** Await worker metadata on a projection miss before exact entry points. */
   refreshSessionMeta: (sessionId: string) => Promise<{ cwd: string | null; modeInfo: SessionModeInfo | null } | null>;
   hasRuntimeSession: (sessionId: string) => boolean;
-  referenceContext: (text: string, sessionId: string | null) => Promise<string | null>;
+  referenceContext: (
+    text: string,
+    sessionId: string | null,
+    options?: SessionReferenceContextOptions,
+  ) => Promise<SessionReferenceContextResult | null>;
   verifyEditCheckpoint: (sessionId: string, turnUuid: string) => boolean | Promise<boolean>;
   resolveBackend: (sessionId: string | null, requested?: AgentBackend) => AgentBackend;
 }
@@ -87,30 +96,41 @@ export function transcriptRunCallbacks(pool?: InteractivePool): TranscriptRunCal
     // checks the recorded backend's files, not just the presence of an id.
     hasRuntimeSession: (sessionId) => transcripts.hasSession(sessionId),
     // A prompt that names other conversations gets a bounded snapshot of each
-    // one through the SDK's UserPromptSubmit hook; the user's text stays as typed.
+    // one as a separate text block before sending; the user's text stays as typed.
     // A run-created session whose transcript is not listed yet still resolves
     // from its origin record, matching what the sidebar shows.
-    referenceContext: async (text, sessionId) => {
+    referenceContext: async (text, sessionId, options) => {
       const originFallback = (id: string) => {
         const state = getSessionState(id);
         const summary = state.origin === 'run' ? sessionOriginSummary(id, state) : null;
         return summary ? { summary, items: [], turns: [] } : null;
       };
       if (pool) {
-        return buildSessionReferenceContextAsync(text, sessionId, async (id) => {
-          const file = transcripts.transcriptFile?.(id) ?? null;
-          if (file) {
-            const detail = await pool.reference({
-              sessionId: id,
-              file,
-              backend: backendOfSession(id) ?? undefined,
-            });
-            if (detail) return detail;
-          }
-          return originFallback(id);
-        });
+        return buildSessionReferenceContextAsync(
+          text,
+          sessionId,
+          async (id, signal) => {
+            const file = transcripts.transcriptFile?.(id) ?? null;
+            if (file) {
+              const detail = await pool.reference({
+                sessionId: id,
+                file,
+                backend: backendOfSession(id) ?? undefined,
+                signal,
+              });
+              if (detail) return detail;
+            }
+            return originFallback(id);
+          },
+          options,
+        );
       }
-      return buildSessionReferenceContext(text, sessionId, (id) => transcripts.getSession(id) ?? originFallback(id));
+      return buildSessionReferenceContext(
+        text,
+        sessionId,
+        (id) => transcripts.getSession(id) ?? originFallback(id),
+        options,
+      );
     },
     // Edit-and-resend: the CLI exit stamp must be on disk before the session
     // is released. Drop the parser copy so this read sees the new branch.

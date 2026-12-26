@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mock, test } from 'node:test';
 import type { GoalState } from '@hermit/protocol';
+import { formatSessionReferenceMention, renderSessionReferenceContext } from '@hermit/protocol/session-reference';
 import { CodedError } from '../../coded-error.js';
 import { CodexRequestTimeoutError, CodexRpcError } from './client.js';
 
@@ -806,10 +807,19 @@ test('a goal update during startup does not open a turn before the prompt', asyn
 
 test('two follow-ups in the same tick open only one gap turn', async () => {
   fake = new FakeConnection();
-  let releaseContext: (value: null) => void = () => {};
-  const contextGate = new Promise<null>((resolve) => {
+  const mention = formatSessionReferenceMention({ sessionId: 's-gap', label: 'GAP' });
+  const snapshot = renderSessionReferenceContext('{"entries":[{"sessionId":"s-gap"}]}');
+  let releaseContext!: (value: {
+    text: string;
+    summary: { mentions: number; bytes: number; truncated: boolean; unavailable: number };
+  }) => void;
+  const contextGate = new Promise<{
+    text: string;
+    summary: { mentions: number; bytes: number; truncated: boolean; unavailable: number };
+  }>((resolve) => {
     releaseContext = resolve;
   });
+  let contextCalls = 0;
   const events: RunEvent[] = [];
   const handle = startCodexRun({
     runId: 'run-gap-race',
@@ -828,7 +838,10 @@ test('two follow-ups in the same tick open only one gap turn', async () => {
     onCapabilities: () => {},
     onContext: () => {},
     onGoal: () => {},
-    referenceContext: () => contextGate,
+    referenceContext: () => {
+      contextCalls += 1;
+      return contextGate;
+    },
   });
   await waitFor(() => fake.calls.some((call) => call.method === 'thread/goal/set'));
   await sleep(10);
@@ -838,16 +851,21 @@ test('two follow-ups in the same tick open only one gap turn', async () => {
 
   // Both calls run on the same stack, while the first waits on reference
   // context. The gap must be claimed before that await, or both open turns.
-  const first = handle.steer({ text: 'A', images: [], uuid: 'msg-a' });
+  const first = handle.steer({ text: `A ${mention}`, images: [], uuid: 'msg-a' });
   const second = handle.steer({ text: 'B', images: [], uuid: 'msg-b' });
   assert.equal(await second, null);
+  assert.equal(contextCalls, 1);
   assert.equal(fake.calls.filter((call) => call.method === 'turn/start').length, 0);
 
-  releaseContext(null);
+  releaseContext({
+    text: snapshot,
+    summary: { mentions: 1, bytes: snapshot.length, truncated: false, unavailable: 0 },
+  });
   assert.ok(await first);
   const starts = fake.calls.filter((call) => call.method === 'turn/start');
   assert.equal(starts.length, 1);
-  assert.ok(JSON.stringify(starts[0]?.params).includes('"A"'));
+  assert.ok(JSON.stringify(starts[0]?.params).includes('"A'));
+  assert.ok(JSON.stringify(starts[0]?.params).includes('Referenced sessions'));
 });
 
 test('resuming a non-active goal is refused with the matching error code', async () => {

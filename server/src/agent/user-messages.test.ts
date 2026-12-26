@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import test from 'node:test';
-import { InputQueue, buildUserMessage } from './user-messages.js';
+import { InputQueue, buildUserMessage, buildUserMessageSync } from './user-messages.js';
 
 function message(uuid: string): Promise<SDKUserMessage> {
   return buildUserMessage('hi', [], null, uuid);
@@ -51,4 +51,14 @@ test('a closed input queue with an unread prompt stays empty', async () => {
   const result = await iterator.next();
   assert.equal(result.done, true);
   assert.equal(result.value, undefined);
+});
+
+test('the reference snapshot travels as a separate text block after the user text', () => {
+  const message = buildUserMessageSync('看看这个会话', [], 's1', 'u1', 'now', '## Referenced sessions\n\nsnapshot');
+  assert.ok(message);
+  const content = (message.message as { content: Array<{ type: string; text?: string }> }).content;
+  assert.deepEqual(content, [
+    { type: 'text', text: '看看这个会话' },
+    { type: 'text', text: '## Referenced sessions\n\nsnapshot' },
+  ]);
 });

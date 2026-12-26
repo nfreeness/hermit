@@ -232,7 +232,7 @@ export function readModelProfileFor(backend: AgentBackend | null | undefined): R
  */
 export const PARSER_VERSION: Record<AgentBackend, number> = {
   'claude-code': 2,
-  codex: 3,
+  codex: 4,
 };
 
 export function parserVersionFor(backend: AgentBackend): number {
@@ -261,7 +261,7 @@ const CLAUDE_INPUT_PROFILE: InputProfile = {
   command: 'leading-slash',
   skill: { sigil: '/', leadingOnly: true, multiple: 'first', fidelity: 'text-token' },
   file: { reference: 'at-path', injectsContent: true, spaces: 'quoted' },
-  session: { injection: 'prompt-context', channel: 'UserPromptSubmit' },
+  session: { injection: 'prompt-context', channel: 'user-text' },
 };
 
 /** The input declaration a session's runtime makes. */

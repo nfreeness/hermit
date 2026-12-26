@@ -14,7 +14,7 @@ import type {
   TurnInfo,
   UserQuestion,
 } from '@hermit/protocol';
-import { isSessionReferenceContext } from '@hermit/protocol/session-reference';
+import { stripSessionReferenceContent, stripSessionReferenceContext } from '@hermit/protocol/session-reference';
 import { weighValue } from '@hermit/protocol/weigh';
 import { notificationPreview } from '../../agent/notification-preview.js';
 import type { TurnEndPulse, TurnPulse } from '../../agent/turn-pulse.js';
@@ -1420,15 +1420,19 @@ function imageFromUserPart(part: Record_, materialize: boolean): { hasImage: boo
  * bubble once an image part is present.
  */
 function userContentOf(value: unknown, materialize: boolean): UserContent {
-  if (typeof value === 'string') return { text: value, images: [], hasImage: false };
+  if (typeof value === 'string') {
+    return { text: stripSessionReferenceContext(value), images: [], hasImage: false };
+  }
   if (!Array.isArray(value)) {
     const one = rec(value);
-    return { text: one ? (str(one.text) ?? '') : '', images: [], hasImage: false };
+    const text = one ? (str(one.text) ?? '') : '';
+    return { text: stripSessionReferenceContext(text), images: [], hasImage: false };
   }
   const texts: string[] = [];
   const images: ImageRef[] = [];
   let hasImage = false;
-  for (const raw of value) {
+  const cleaned = stripSessionReferenceContent(value);
+  for (const raw of cleaned) {
     if (typeof raw === 'string') {
       texts.push(raw);
       continue;
@@ -1447,8 +1451,10 @@ function userContentOf(value: unknown, materialize: boolean): UserContent {
       if (image.image) images.push(image.image);
       continue;
     }
-    const text = str(part.text);
-    if (!text || isSessionReferenceContext(text)) continue;
+    const rawText = str(part.text);
+    if (!rawText) continue;
+    const text = stripSessionReferenceContext(rawText);
+    if (!text.trim()) continue;
     texts.push(text);
   }
   const body = hasImage ? texts.filter((text) => !isImageWrapperTag(text.trim())) : texts;

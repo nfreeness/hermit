@@ -6,7 +6,7 @@ import test from 'node:test';
 import { randomUUID } from 'node:crypto';
 import { zstdCompressSync } from 'node:zlib';
 import type { Block, Item, SessionSummary } from '@hermit/protocol';
-import { SESSION_REFERENCE_CONTEXT_HEADER } from '@hermit/protocol/session-reference';
+import { renderSessionReferenceContext } from '@hermit/protocol/session-reference';
 import { projectIdFor } from '../../claude/project-id.js';
 import { replaceSnapshot, resetSnapshot } from '../../read-model/model.js';
 import { codexRead } from './transcript.js';
@@ -1185,7 +1185,7 @@ test('the transcript source lists only codex sessions and reads a detail from th
         {
           id,
           backend: 'codex',
-          parserVersion: 3,
+          parserVersion: 4,
           file,
           key: '1:1',
           summary: parsed.summary,
@@ -1231,7 +1231,9 @@ test('a user turn with a native skill reads back as the picked sigil, without th
       { type: 'text', text: '做这件事' },
       {
         type: 'text',
-        text: `${SESSION_REFERENCE_CONTEXT_HEADER}\n- @[sess-1|另一个会话]`,
+        text: renderSessionReferenceContext(
+          JSON.stringify([{ sessionId: 'sess-1', label: '另一个会话', unavailable: 'missing' }]),
+        ),
       },
     ],
   };
@@ -1265,7 +1267,7 @@ test('the native thread name overrides the prompt-derived title', async () => {
         {
           id,
           backend: 'codex',
-          parserVersion: 3,
+          parserVersion: 4,
           file,
           key: '1:1',
           summary: parsed.summary,
@@ -2296,4 +2298,70 @@ test('a fork remaps inherited gaps after filtering and offsets its own gaps afte
     merged.gaps,
     ownRef.gaps.map((gap) => gap + inheritedFromBase.length),
   );
+});
+
+test('Codex user messages filter reference envelopes from strings and text parts', async () => {
+  const envelope = renderSessionReferenceContext('{"entries":[{"secret":"SECRET_CODEX_REF"}]}');
+  const stringTurn = {
+    type: 'UserMessage',
+    id: 'item-ref-string',
+    content: `看下这个会话\n${envelope}`,
+  };
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed(stringTurn, T2),
+    taskComplete(),
+  ]);
+  const parsed = await parseCodexForIndex(file, id, false);
+  assert.ok(parsed);
+  assert.equal(parsed.summary.title, '看下这个会话');
+  assert.ok(!JSON.stringify(parsed).includes('SECRET_CODEX_REF'));
+  const detail = readCodexRollout(file, id);
+  assert.ok(detail);
+  assert.equal(detail.summary.title, '看下这个会话');
+  const users = userItems(detail.items);
+  assert.equal(users[0]?.text, '看下这个会话');
+  assert.ok(!JSON.stringify(detail).includes('SECRET_CODEX_REF'));
+
+  const blockTurn = {
+    type: 'UserMessage',
+    id: 'item-ref-blocks',
+    content: [
+      { type: 'text', text: `看下块\n${envelope}` },
+      { type: 'text', text: envelope },
+      { type: 'text', text: '补充' },
+    ],
+  };
+  const blocks = writeRollout([sessionMeta(), turnContext(), taskStarted(), completed(blockTurn, T2), taskComplete()]);
+  const blocksDetail = readCodexRollout(blocks.file, blocks.id);
+  assert.ok(blocksDetail);
+  assert.equal(userItems(blocksDetail.items)[0]?.text, '看下块\n补充');
+  assert.ok(blocksDetail.summary.preview?.includes('看下块'));
+  assert.ok(!JSON.stringify(blocksDetail).includes('SECRET_CODEX_REF'));
+  const blocksSummary = await parseCodexForIndex(blocks.file, blocks.id, false);
+  assert.ok(blocksSummary);
+  assert.ok(!JSON.stringify(blocksSummary).includes('SECRET_CODEX_REF'));
+  assert.ok(blocksSummary.summary.title.includes('看下块'));
+});
+
+test('a Codex user turn containing only a reference envelope does not title or leak', async () => {
+  const envelope = renderSessionReferenceContext('{"entries":[{"secret":"SECRET_ONLY_REF"}]}');
+  const { file, id } = writeRollout([
+    sessionMeta(),
+    turnContext(),
+    taskStarted(),
+    completed({ type: 'UserMessage', id: 'item-ref-only', content: envelope }, T2),
+    completed({ type: 'UserMessage', id: 'item-real', content: '真实问题' }, T3),
+    taskComplete(),
+  ]);
+  const detail = readCodexRollout(file, id);
+  assert.ok(detail);
+  assert.equal(detail.summary.title, '真实问题');
+  assert.deepEqual(
+    userItems(detail.items).map((item) => item.text),
+    ['真实问题'],
+  );
+  assert.ok(!JSON.stringify(detail).includes('SECRET_ONLY_REF'));
 });

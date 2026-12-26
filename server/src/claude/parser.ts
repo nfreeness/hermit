@@ -14,6 +14,11 @@ import path from 'node:path';
 import { deflateRawSync, inflateRawSync } from 'node:zlib';
 import { weighValue } from '@hermit/protocol/weigh';
 import { sessionReferencePlainText } from '@hermit/protocol/session-reference';
+import {
+  hasSessionReferenceContext,
+  stripSessionReferenceContent,
+  stripSessionReferenceContext,
+} from '@hermit/protocol/session-reference';
 import { isGoalClearCommand } from '../agent/goal-control.js';
 import type {
   BackgroundTaskInfo,
@@ -642,6 +647,7 @@ const INTERNAL_SKIP_ATTACHMENTS = new Set([
   'deferred_tools_delta',
   'agent_listing_delta',
   'skill_listing',
+  'hook_additional_context',
 ]);
 
 /** Hook plumbing: raw pass/fail rows, not a step the reader can act on. */
@@ -832,6 +838,36 @@ export function buildViewGraph(rows: RowEntry[]): ViewGraph {
   return graph;
 }
 
+function stripPromptContent(content: unknown): unknown {
+  if (typeof content === 'string') return stripSessionReferenceContent(content);
+  if (Array.isArray(content)) return stripSessionReferenceContent(content);
+  return content;
+}
+
+/**
+ * Top-level user text for a graph preview: top-level text blocks are filtered
+ * for reference envelopes, while tool_result content keeps its visible text
+ * untouched so an envelope quoted inside a tool result is never scanned.
+ */
+function previewSourceText(content: unknown): string {
+  if (typeof content === 'string') return stripSessionReferenceContext(content).trim();
+  if (!Array.isArray(content)) return '';
+  const parts: string[] = [];
+  for (const raw of content) {
+    if (!raw || typeof raw !== 'object') continue;
+    const block = raw as Record<string, unknown>;
+    if (block.type === 'text' && typeof block.text === 'string') {
+      const text = stripSessionReferenceContext(block.text);
+      if (text.trim()) parts.push(text);
+    } else if (block.type === 'image') {
+      parts.push('[image]');
+    } else if (block.type === 'tool_result') {
+      parts.push(contentToText(block.content));
+    }
+  }
+  return parts.join('\n').trim();
+}
+
 export function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
   const row = entry.row;
   const type = String(row.type ?? '');
@@ -873,10 +909,14 @@ export function appendViewRow(graph: ViewGraph, entry: RowEntry): void {
   const attachment = row.attachment as Record<string, unknown> | undefined;
   const attachmentType = typeof attachment?.type === 'string' ? attachment.type : undefined;
   const message = row.message as Record<string, unknown> | undefined;
-  const text = contentToText(message?.content).trim();
   const isQueued = attachmentType === 'queued_command';
-  const queuedText = isQueued ? contentToText(attachment?.prompt).trim() : '';
-  const preview = truncate(sessionReferencePlainText(isQueued ? queuedText : text), 200);
+  const queuedText = isQueued ? previewSourceText(attachment?.prompt) : '';
+  const previewText = isQueued
+    ? queuedText
+    : type === 'user'
+      ? previewSourceText(message?.content)
+      : contentToText(message?.content).trim();
+  const preview = truncate(sessionReferencePlainText(previewText), 200);
 
   graph.rows.set(uuid, {
     uuid,
@@ -952,7 +992,12 @@ interface ParseState {
   toolBlocks: Map<string, Extract<Block, { kind: 'tool' }>>;
   questionItems: Map<string, Extract<Item, { kind: 'question' }>>;
   assistantMessageIds: Set<string>;
-  title: string;
+  /** User-chosen title; always outranks the runtime-generated one. */
+  customTitle: string;
+  /** Runtime `ai-title` accepted while no reference envelope preceded it. */
+  generatedTitle: string;
+  /** An active user row or queued command carried a complete reference envelope. */
+  sawReferenceEnvelope: boolean;
   firstUserText: string;
   cwd: string | null;
   model: string | null;
@@ -1122,7 +1167,9 @@ function createParseState(
     toolBlocks: new Map(),
     questionItems: new Map(),
     assistantMessageIds: new Set(),
-    title: '',
+    customTitle: '',
+    generatedTitle: '',
+    sawReferenceEnvelope: false,
     firstUserText: '',
     cwd: null,
     model: null,
@@ -1698,10 +1745,10 @@ function forkMarkVisible(
 }
 
 function forkRowText(content: unknown): string {
-  if (typeof content === 'string') return content;
+  if (typeof content === 'string') return stripSessionReferenceContext(content);
   if (!Array.isArray(content)) return '';
   const parts: string[] = [];
-  for (const raw of content) {
+  for (const raw of stripSessionReferenceContent(content)) {
     if (!raw || typeof raw !== 'object') continue;
     const block = raw as Record<string, unknown>;
     if (block.type === 'text' && typeof block.text === 'string') parts.push(block.text);
@@ -1758,13 +1805,13 @@ function forkSettleNotifications(state: ParseState, content: string): void {
 function forkScanAttachment(state: ParseState, row: Record<string, unknown>): void {
   const attachment = row.attachment as Record<string, unknown> | undefined;
   if (!attachment || attachment.type !== 'queued_command') return;
-  const text = contentToText(attachment.prompt);
+  const text = contentToText(stripPromptContent(attachment.prompt));
   if (text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, text);
 }
 
 function forkScanUserTasks(state: ParseState, content: unknown, text: string, hasToolResult: boolean): void {
   if (typeof content === 'string') {
-    if (text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, content);
+    if (text.trimStart().startsWith('<task-notification>')) forkSettleNotifications(state, text);
     return;
   }
   if (!Array.isArray(content)) return;
@@ -1977,11 +2024,13 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   }
 
   if (type === 'custom-title' && typeof row.customTitle === 'string' && row.customTitle.trim()) {
-    state.title = row.customTitle.trim();
+    state.customTitle = row.customTitle.trim();
     return;
   }
   if (type === 'ai-title' && typeof row.aiTitle === 'string' && row.aiTitle.trim()) {
-    if (!state.title) state.title = row.aiTitle.trim();
+    if (!state.customTitle && !state.generatedTitle && !state.sawReferenceEnvelope) {
+      state.generatedTitle = row.aiTitle.trim();
+    }
     return;
   }
   if (type === 'permission-mode' && typeof row.permissionMode === 'string') {
@@ -2012,8 +2061,12 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     // open; its `source_uuid` is the uuid the client minted for the send,
     // which is why the live bubble and the transcript row share an id.
     if (attachment.type === 'queued_command' && active) {
-      const text = contentToText(attachment.prompt).trim();
+      const hadEnvelope = hasSessionReferenceContext(attachment.prompt);
+      if (hadEnvelope) state.sawReferenceEnvelope = true;
+      const prompt = stripPromptContent(attachment.prompt);
+      const text = contentToText(prompt).trim();
       const sourceUuid = typeof attachment.source_uuid === 'string' ? attachment.source_uuid : null;
+      if (hadEnvelope && !text) return;
       // Background-task wake-ups are absorbed as queued commands too. They
       // are addressed to the model, not typed by the user, so they must not
       // become a bubble or count as a prompt. A notification in this shape is
@@ -2458,14 +2511,16 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   // user rows: real prompts, slash commands, images or tool results
   const parentId = typeof row.parentUuid === 'string' && row.parentUuid ? row.parentUuid : undefined;
   if (typeof content === 'string') {
+    if (hasSessionReferenceContext(content)) state.sawReferenceEnvelope = true;
+    const filtered = stripSessionReferenceContent(content);
     // A stopped turn writes this row in place of a prompt. It is not
     // something the user said: mark the open turn cancelled and keep it out
     // of the transcript.
-    if (isInterruptMarker(content)) {
+    if (isInterruptMarker(filtered)) {
       markInterruptedTurn(state, row.interruptedByShutdown === true);
       return;
     }
-    const command = parseSlashCommand(content);
+    const command = parseSlashCommand(filtered);
     if (command) {
       resetTurnPulse(state, timestamp);
       state.messageCount++;
@@ -2497,12 +2552,12 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     // A task's wake-up row names the task it settles. It stays out of the
     // conversation, but it is the only end-of-task signal an externally
     // driven session writes. Settled tasks stay in `state.tasks` as history.
-    if (content.trimStart().startsWith('<task-notification>')) {
-      applyTaskNotification(state, content, timestamp);
+    if (filtered.trimStart().startsWith('<task-notification>')) {
+      applyTaskNotification(state, filtered, timestamp);
       resetTurnPulse(state, timestamp);
     }
-    if (looksLikeInjectedContext(content)) {
-      if (isWakeUpNotice(content) && !content.trimStart().startsWith('<task-notification>')) {
+    if (looksLikeInjectedContext(filtered)) {
+      if (isWakeUpNotice(filtered) && !filtered.trimStart().startsWith('<task-notification>')) {
         resetTurnPulse(state, timestamp);
       }
       return;
@@ -2510,7 +2565,7 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
     resetTurnPulse(state, timestamp);
     state.hasRealUserContent = true;
     state.messageCount++;
-    if (!state.firstUserText) state.firstUserText = content;
+    if (!state.firstUserText) state.firstUserText = filtered;
     if (state.collectItems) {
       const id = String(row.uuid ?? `user-${state.index}`);
       // A waiting compaction marker belongs above this prompt, not inside the
@@ -2521,7 +2576,7 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
         kind: 'user',
         id,
         timestamp,
-        text: content,
+        text: filtered,
         ...(parentId ? { parentId } : {}),
       });
     }
@@ -2530,10 +2585,12 @@ function consumeEntryInner(state: ParseState, entry: RowEntry, view: ResolvedVie
   }
 
   if (!Array.isArray(content)) return;
+  if (hasSessionReferenceContext(content)) state.sawReferenceEnvelope = true;
+  const filteredBlocks = stripSessionReferenceContent(content);
   const texts: string[] = [];
   const images: ImageRef[] = [];
   let hasToolResult = false;
-  for (const rawBlock of content) {
+  for (const rawBlock of filteredBlocks) {
     if (!rawBlock || typeof rawBlock !== 'object') continue;
     const block = rawBlock as Record<string, unknown>;
     if (block.type === 'tool_result') {
@@ -2849,12 +2906,12 @@ function sessionUpdatedAt(state: ParseState, mtimeMs: number): string {
  * lets a later row rewrite it, and `none` supplies no title at all.
  */
 function titleForSource(
-  state: { title: string; firstUserText: string },
+  state: { customTitle: string; generatedTitle: string; firstUserText: string },
   source: ReadModelProfile['title']['source'],
 ): string {
   switch (source) {
     case 'appended-line':
-      return state.title || summarizeTitle(state.firstUserText);
+      return state.customTitle || state.generatedTitle || summarizeTitle(state.firstUserText);
     case 'first-user-message':
       return summarizeTitle(state.firstUserText);
     case 'none':
@@ -3469,7 +3526,9 @@ export function buildCompactEntry(input: {
     }
   }
   const stateMeta: Partial<ParseState> = {
-    title: input.state.title,
+    customTitle: input.state.customTitle,
+    generatedTitle: input.state.generatedTitle,
+    sawReferenceEnvelope: input.state.sawReferenceEnvelope,
     firstUserText: input.state.firstUserText,
     cwd: input.state.cwd,
     model: input.state.model,
@@ -5009,10 +5068,11 @@ export function isPromptRow(row: Record<string, unknown>): boolean {
   const message = row.message as Record<string, unknown> | undefined;
   const content = message?.content;
   if (typeof content === 'string') {
-    if (!content.trim()) return false;
+    const filtered = stripSessionReferenceContext(content);
+    if (!filtered.trim()) return false;
     // A slash command is a prompt the reader typed, in either row order; it
     // feeds the list's last-prompt clock just like a plain message.
-    return parseSlashCommand(content) !== null || !looksLikeInjectedContext(content);
+    return parseSlashCommand(filtered) !== null || !looksLikeInjectedContext(filtered);
   }
   if (!Array.isArray(content)) return false;
   let hasToolResult = false;
@@ -5022,7 +5082,11 @@ export function isPromptRow(row: Record<string, unknown>): boolean {
     const block = rawBlock as Record<string, unknown>;
     if (block.type === 'tool_result') hasToolResult = true;
     else if (block.type === 'image') hasPrompt = true;
-    else if (block.type === 'text' && typeof block.text === 'string' && block.text.trim()) {
+    else if (
+      block.type === 'text' &&
+      typeof block.text === 'string' &&
+      stripSessionReferenceContext(block.text).trim()
+    ) {
       hasPrompt = true;
     }
   }

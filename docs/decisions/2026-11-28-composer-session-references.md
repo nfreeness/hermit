@@ -11,7 +11,7 @@ Status: accepted (2026-11-28)
 
 - 输入框换成 Lexical 纯文本编辑器，引用是原子的 `DecoratorNode`（`contenteditable=false`）。普通输入、换行、撤销、输入法仍由编辑器负责。
 - 输入框的值保持纯文本 wire 形式 `@[label](hermit-session:<base64url id>)`。草稿、发送、会话记录、服务端都只认这一种表示；DOM 里显示会话图标 + 标题，不显示 `@`。
-- 会话引用的展开在服务端做：用 SDK 的 `UserPromptSubmit` hook 返回 `additionalContext`，不改写用户消息。快照只含双方正文（不含工具调用），每条消息最多 3 个会话、每个会话最多 64 KiB，超出先丢最旧消息再截断最长消息。
+- 会话引用的展开在服务端做：用 SDK 的 `UserPromptSubmit` hook 返回 `additionalContext`，不改写用户消息。快照只含双方正文（不含工具调用），每条消息最多 3 个会话、每个会话最多 64 KiB，超出先丢最旧消息再截断最长消息。（注入通道与读侧过滤已被 [2026-12-26 的决定](2026-12-26-reference-context-text-block.md) 取代：改为独立用户文本块，不再使用 hook。）
 - 已发送消息里的引用渲染成图标 + 标题的一行文字（链接色，没有 chip 底色），点击走现有的 `openSessionById`；悬停时标题出现点状下划线。引用语法本身不新增导航状态。
 - 回复正文只解析带会话 id 的两种地址：`hermit-session:`（同一种引用）和 loopback 主机上的 `/session/<id>`（应用内打开，忽略 fragment）。`#local_…` 这类外部锚点按文字渲染，不再交给系统浏览器；其他客户端（Claude Desktop）的 `@[标题]` 与 `<session-mentions>` 不解析，按原文显示。
 - `@` 候选与 `/` 命令共用同一个行组件（`PaletteRow` + `menus.css` 的 `.menu-row`）：图标、名称、右侧说明列、行尾控制固定一套，说明贴右边缘成列；弹窗行不再各写一份样式。`/` 面板因此也带上了 Tab 采用、按名称匹配（不中再看说明）和行高亮跟随指针。

@@ -40,7 +40,7 @@ const claudeInput = {
   command: 'leading-slash' as const,
   skill: { sigil: '/' as const, leadingOnly: true, multiple: 'first' as const, fidelity: 'text-token' as const },
   file: { reference: 'at-path' as const, injectsContent: true, spaces: 'quoted' as const },
-  session: { injection: 'prompt-context' as const, channel: 'UserPromptSubmit' },
+  session: { injection: 'prompt-context' as const, channel: 'user-text' },
 };
 
 declare('codex', ['compact'], codexInput, 'native');

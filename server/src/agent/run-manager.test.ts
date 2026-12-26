@@ -2381,6 +2381,34 @@ test('a refused steer never shows a bubble; the text stays queued or in place', 
   );
 });
 
+test('a steer cancelled while assembling stays in the queue and send-now puts the item back', async () => {
+  const { manager, entry } = codexActive();
+  entry.handle.steer = () => Promise.resolve(null);
+  const mention = '@[旧会话](hermit-session:c2Vzc2lvbi0x)';
+  const result = await manager.interject({
+    sessionId: 'session-1',
+    cwd: stateDir,
+    text: `参考 ${mention}`,
+    images: [],
+    permissionMode: 'default',
+    mode: 'now',
+  });
+  assert.equal(result.ok, true);
+  const queues = (manager as unknown as { queues: Map<string, { items: { id: string; text: string }[] }> }).queues;
+  const queued = queues.get('s:session-1')!;
+  assert.deepEqual(
+    queued.items.map((item) => item.text),
+    [`参考 ${mention}`],
+  );
+  const id = queued.items[0]!.id;
+  const sent = await manager.queueSendNow('session-1', 'run-1', id);
+  assert.deepEqual(sent, { ok: false, error: '当前运行已结束，请重新发送', code: 'run_not_active' });
+  assert.deepEqual(
+    queued.items.map((item) => item.id),
+    [id],
+  );
+});
+
 test('Claude interject still accepts /compact', async () => {
   const { manager, entry } = seededRun();
   (entry as unknown as { backend?: string }).backend = 'claude-code';

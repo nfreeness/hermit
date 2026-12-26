@@ -11,7 +11,6 @@ import type {
 } from '@hermit/protocol';
 import { isKnownEffortLevel } from '@hermit/protocol';
 import type { UserDialogResult } from '@anthropic-ai/claude-agent-sdk';
-import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk';
 import type { CapabilitiesPayload, RunHandle, RunOptions } from './harness.js';
 import { mapSdkCapabilities, mapSkillNames } from '../claude/capabilities.js';
 import { exitPlanInput, resolvePlanPayload } from '../claude/plan-file.js';
@@ -34,6 +33,7 @@ import { notificationPreview } from './notification-preview.js';
 import { toSdkSystemPrompt } from './prompt.js';
 import type { SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { InputQueue, buildUserMessage, buildUserMessageSync } from './user-messages.js';
+import { needsReferenceContext, resolveReferenceContext, type ReferenceContextOutcome } from './reference-context.js';
 
 // Kept on this module because callers and tests use it alongside the runner.
 export { toSdkSystemPrompt };
@@ -389,6 +389,33 @@ export function startClaudeRun(options: RunOptions): RunHandle {
    */
   let interruptPending = false;
   let ended = false;
+  /**
+   * One-way terminal stop: once a run is aborted, closed or ends, pending
+   * reference reads and message assembly must stop writing into the SDK queue.
+   */
+  const stop = new AbortController();
+  const isStopped = (): boolean => stop.signal.aborted;
+  /** Each stop cuts only the generation it interrupted; later steers get a new one. */
+  let turnGeneration = 0;
+  let generationController = new AbortController();
+  const generationControllers = new Set<AbortController>([generationController]);
+  const captureGeneration = (): { generation: number; controller: AbortController } => ({
+    generation: turnGeneration,
+    controller: generationController,
+  });
+  const advanceTurnGeneration = () => {
+    const previous = generationController;
+    turnGeneration += 1;
+    generationController = new AbortController();
+    generationControllers.delete(previous);
+    generationControllers.add(generationController);
+    previous.abort();
+  };
+  const markStopped = () => {
+    if (!stop.signal.aborted) stop.abort();
+    for (const controller of generationControllers) controller.abort();
+    generationControllers.clear();
+  };
   /** `turn_end` has been emitted; late background reads must not emit after it. */
   let turnClosed = false;
   let sawResult = false;
@@ -460,15 +487,21 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const logBase = createLogger({ runId, backend: 'claude-code' }, 'run');
   let boundKey = '';
   let boundLog = logBase;
-  const log = (event: string, detail?: Record<string, unknown>) => {
+  const log = (
+    event: string,
+    detail?: Record<string, unknown>,
+    logOptions?: { turnId?: string; level?: 'info' | 'warn' },
+  ) => {
     // Diagnostics must never change how a run behaves.
     try {
-      const key = `${sessionId ?? ''}\u0000${turnId}`;
+      const eventTurnId = logOptions?.turnId ?? turnId;
+      const key = `${sessionId ?? ''}\u0000${eventTurnId}`;
       if (key !== boundKey) {
         boundKey = key;
-        boundLog = logBase.child({ ...(sessionId ? { sessionId } : {}), turnId });
+        boundLog = logBase.child({ ...(sessionId ? { sessionId } : {}), turnId: eventTurnId });
       }
-      boundLog.info(event, detail);
+      if (logOptions?.level === 'warn') boundLog.warn(event, detail);
+      else boundLog.info(event, detail);
     } catch {
       /* ignore */
     }
@@ -584,16 +617,93 @@ export function startClaudeRun(options: RunOptions): RunHandle {
   const approvals = new Map<string, PendingApproval>();
   const approvalByKey = new Map<string, PendingApproval>();
 
+  interface CapturedGeneration {
+    generation: number;
+    controller: AbortController;
+  }
+
+  interface PreparedUserMessage {
+    message: SDKUserMessage;
+    outcome: ReferenceContextOutcome;
+  }
+
+  const logReferenceOutcome = (outcome: ReferenceContextOutcome, turnIdOverride?: string) => {
+    if (outcome.kind === 'attached') {
+      log(
+        'reference_context_attached',
+        {
+          mentions: outcome.summary.mentions,
+          bytes: outcome.summary.bytes,
+          truncated: outcome.summary.truncated,
+          unavailable: outcome.summary.unavailable,
+          durationMs: outcome.durationMs,
+        },
+        turnIdOverride === undefined ? undefined : { turnId: turnIdOverride },
+      );
+    } else if (outcome.kind === 'failed') {
+      log('reference_context_failed', { reason: outcome.reason, durationMs: outcome.durationMs }, { level: 'warn' });
+    }
+  };
+
+  const prepareUserMessage = async (
+    text: string,
+    images: ImageRef[],
+    uuid: string,
+    priority: 'now' | undefined,
+    captured: CapturedGeneration,
+    targetSessionId: string | null,
+  ): Promise<PreparedUserMessage | null> => {
+    const outcome = await resolveReferenceContext({
+      text,
+      sessionId: targetSessionId,
+      prepare: options.referenceContext,
+      stopSignal: captured.controller.signal,
+      isStopped,
+      timeoutMs: options.referenceContextTimeoutMs,
+    });
+    if (isStopped() || captured.controller.signal.aborted || outcome.kind === 'cancelled') return null;
+    const referenceText = outcome.kind === 'attached' ? outcome.text : null;
+    const message =
+      images.length === 0
+        ? buildUserMessageSync(text, images, targetSessionId, uuid, priority, referenceText)
+        : await buildUserMessage(text, images, targetSessionId, uuid, priority, referenceText);
+    if (!message || isStopped() || captured.controller.signal.aborted) return null;
+    return { message, outcome };
+  };
+
   const input = new InputQueue();
   /**
    * The first prompt owns the head of the queue from the start, so a steer or
    * queued message cannot jump ahead of it; `hold()` keeps the CLI from reading
    * it until the MCP servers have connected (see `waitForMcpReady`).
    */
-  const firstPrompt = buildUserMessageSync(options.text, options.images, options.sessionId, options.turnUuid);
+  const firstGeneration = captureGeneration();
+  const firstHasReferences = needsReferenceContext(options.text, options.referenceContext);
+  const firstPrompt =
+    !firstHasReferences && options.images.length === 0
+      ? buildUserMessageSync(options.text, options.images, options.sessionId, options.turnUuid)
+      : null;
   if (firstPrompt) input.push(firstPrompt);
-  else input.reserveHead(buildUserMessage(options.text, options.images, options.sessionId, options.turnUuid));
+  else {
+    input.reserveHead(
+      prepareUserMessage(
+        options.text,
+        options.images,
+        options.turnUuid,
+        undefined,
+        firstGeneration,
+        options.sessionId,
+      ).then((prepared) => {
+        if (!prepared || isStopped() || firstGeneration.controller.signal.aborted) return null;
+        logReferenceOutcome(prepared.outcome);
+        return prepared.message;
+      }),
+    );
+  }
   input.hold();
+  /** Serializes steered message assembly and landing in arrival order. */
+  let steerChain: Promise<unknown> = Promise.resolve();
+  let steerInFlight = 0;
 
   /**
    * Wait until every MCP server the CLI is connecting has left `pending`.
@@ -924,6 +1034,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     if (reason === 'wake_released' && !wake.expired(Date.now())) return;
     if (reason === 'wake_settled' && wake.pending()) return;
     ended = true;
+    markStopped();
     wake.clear();
     clearWakeTimer();
     finishTasks();
@@ -1056,6 +1167,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       /* ignore */
     }
     controller.abort();
+    markStopped();
     noteHalt();
   };
 
@@ -1085,6 +1197,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     });
     ended = true;
     hardAborted = true;
+    markStopped();
     aborted = true;
     clearStopTimer();
     clearWakeTimer();
@@ -1121,6 +1234,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // here so a stop does not wait for an SDK stream that may never settle.
     if (!firstPromptDelivered && !ended) {
       ended = true;
+      markStopped();
       finishTasks();
       logTurnEnd({ reason: source, aborted: true });
       emit({ type: 'turn_end', runId, sessionId, aborted: true });
@@ -1161,6 +1275,9 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     }
     aborted = true;
     interruptPending = true;
+    // Only the cut turn's pending assembly is cancelled; the run stays usable
+    // and a later steer starts in a fresh generation.
+    advanceTurnGeneration();
     // The cut turn takes any TaskStop call it had not answered with it; the
     // call frame alone must not keep suppressing that task's later expiry.
     modelStopRequests.clear();
@@ -1258,12 +1375,17 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     // work and resumed on the first model frame after a wake-up.
     workedTime: 'hermit',
     steer: ({ text, images, uuid }) => {
-      if (hardAborted || ended) return null;
-      const land = (message: SDKUserMessage): string | null => {
-        if (hardAborted || ended) return null;
-        if (!input.push(message)) {
+      if (isStopped()) return null;
+      const captured = captureGeneration();
+      const targetSessionId = sessionId;
+      const land = (prepared: PreparedUserMessage): string | null => {
+        if (isStopped() || captured.controller.signal.aborted) return null;
+        if (!input.push(prepared.message)) {
           return null;
         }
+        // The attached/failed log belongs to the new turn, but must land before
+        // the bound turn id moves; explicit override keeps that ordering clear.
+        logReferenceOutcome(prepared.outcome, uuid);
         turnId = uuid;
         // A `now` message opens a turn of its own even when the run was paused on
         // background work, so the pause, its settle timer and any earlier stop
@@ -1286,9 +1408,31 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         if (!activeSlot || activeSlot.closed) activeSlot = slot;
         return turnId;
       };
-      const sync = buildUserMessageSync(text, images, sessionId, uuid, 'now');
-      if (sync) return land(sync);
-      return buildUserMessage(text, images, sessionId, uuid, 'now').then(land);
+      const syncEligible = images.length === 0 && !needsReferenceContext(text, options.referenceContext);
+      if (syncEligible && steerInFlight === 0) {
+        const message = buildUserMessageSync(text, images, targetSessionId, uuid, 'now');
+        if (!message) return null;
+        return land({ message, outcome: { kind: 'none' } });
+      }
+      steerInFlight += 1;
+      const task = steerChain.then(async (): Promise<string | null> => {
+        if (isStopped() || captured.controller.signal.aborted) return null;
+        const prepared: PreparedUserMessage | null = syncEligible
+          ? (() => {
+              const message = buildUserMessageSync(text, images, targetSessionId, uuid, 'now');
+              return message ? { message, outcome: { kind: 'none' as const } } : null;
+            })()
+          : await prepareUserMessage(text, images, uuid, 'now', captured, targetSessionId);
+        if (!prepared) return null;
+        return land(prepared);
+      });
+      steerChain = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task.finally(() => {
+        steerInFlight -= 1;
+      });
     },
     setPermissionMode: async (mode) => {
       if (!stream) throw new Error('运行尚未开始');
@@ -1597,41 +1741,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
     }
   };
 
-  /**
-   * The CLI's own extension point for per-prompt context: a referenced-session
-   * snapshot rides beside the user's message instead of rewriting it, so the
-   * transcript keeps exactly what the user typed.
-   */
-  const referenceHooks: Partial<Record<'UserPromptSubmit', HookCallbackMatcher[]>> | undefined =
-    options.referenceContext === undefined
-      ? undefined
-      : {
-          UserPromptSubmit: [
-            {
-              hooks: [
-                async (input) => {
-                  if (input.hook_event_name !== 'UserPromptSubmit') return {};
-                  try {
-                    const context = await options.referenceContext?.(input.prompt, input.session_id ?? null);
-                    if (!context) return {};
-                    return {
-                      hookSpecificOutput: {
-                        hookEventName: 'UserPromptSubmit' as const,
-                        additionalContext: context,
-                      },
-                    };
-                  } catch (error) {
-                    log('reference_context_failed', {
-                      error: error instanceof Error ? error.message : String(error),
-                    });
-                    return {};
-                  }
-                },
-              ],
-            },
-          ],
-        };
-
   clearStartupTimer();
   startupTimer = setTimeout(
     () => {
@@ -1662,7 +1771,6 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           permissionMode,
           // `none` omits the field entirely, exactly like the CLI default.
           ...(options.prompt.kind === 'none' ? {} : { systemPrompt: toSdkSystemPrompt(options.prompt) }),
-          ...(referenceHooks === undefined ? {} : { hooks: referenceHooks }),
           // Each run gets its own process group so stopping the turn can reap
           // the MCP servers and tool children it started.
           spawnClaudeCodeProcess: createClaudeSpawner(
@@ -2845,6 +2953,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           // Mark the run finished before leaving the loop: `break` closes the
           // iterator, and a close that throws must not emit a second turn_end.
           ended = true;
+          markStopped();
           sawResult = true;
           finishTasks();
           // A turn can come back "successful" with no assistant row when the
@@ -2915,6 +3024,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       // EOF, not a finished turn — say so instead of leaving the run "busy".
       if (!ended) {
         ended = true;
+        markStopped();
         finishTasks();
         // A paused run closes here when the CLI goes away instead of sending
         // the wake-up turn it owed. The failure that paused the run is then
@@ -2960,6 +3070,7 @@ export function startClaudeRun(options: RunOptions): RunHandle {
       if (!ended) {
         const message = errorMessage(error);
         ended = true;
+        markStopped();
         finishTasks();
         const stopped = aborted || pausedAborted || hardAborted;
         logTurnEnd({
