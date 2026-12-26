@@ -10,6 +10,7 @@ import {
 } from './clientStore';
 import type { ActivityOverrides, LocalOverlay } from './sessionListSync';
 import { applySessionPatch, compareSessions } from './sessionListSync';
+import { controlShowsRunning } from '../utils/sessionControl.ts';
 
 /**
  * Compare two live activity values; `null` clears the field. Kept here so the
@@ -37,7 +38,9 @@ export function sameActivityValue(a: SessionSummary['activity'] | undefined, b: 
  * badges, search palette) reads. Row-local fields such as `preview`,
  * `messageCount`, `activity` or `costUsd` are deliberately excluded: a row
  * subscribes to its own entity and updates without invalidating the structure
- * snapshot or notifying the rest of the list.
+ * snapshot or notifying the rest of the list. `control` itself is not listed:
+ * its revision and fork token churn with stream/refresh traffic, so only the
+ * derived running signal it contributes is compared below.
  */
 const STRUCTURE_FIELDS = [
   'projectId',
@@ -61,7 +64,10 @@ function sameStructure(a: SessionSummary, b: SessionSummary): boolean {
   for (const field of STRUCTURE_FIELDS) {
     if (a[field] !== b[field]) return false;
   }
-  return true;
+  // The sidebar's running set reads control; compare its derived signal so a
+  // running toggle notifies structure listeners while fork/revision-only
+  // changes stay row-local.
+  return controlShowsRunning(a) === controlShowsRunning(b);
 }
 
 export interface SessionListStoreOptions {
@@ -358,8 +364,9 @@ export class SessionListStore {
   /**
    * Apply a server-published control value to one row copy-on-write. This is
    * server state rather than a local overlay: a stale optimistic patch must
-   * never outlive the next list snapshot, and `control` is not a structure
-   * field, so only entity subscribers re-render.
+   * never outlive the next list snapshot. A change that flips the derived
+   * running signal is structural and notifies structure listeners; other
+   * control changes (revision, fork token) only reach entity subscribers.
    */
   applyServerControl(sessionId: string, control: SessionControl | null): boolean {
     if (this.disposed) return false;

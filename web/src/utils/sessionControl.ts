@@ -83,6 +83,25 @@ export function controlAction(control: SessionControl): ControlAction | null {
   return control.holder === 'background' ? control.action : null;
 }
 
+/**
+ * Whether the session list shows this conversation as working right now: a
+ * live background job (including an unreadable job the server keeps holding
+ * conservatively) or an external writer generating a reply. Waiting for the
+ * reader, a finished job still holding the session and idle occupancy are not
+ * running. An SDK registry row can report process-level busy after its turn
+ * ended, so a finished external turn is not generating; terminal and desktop
+ * writers keep their native semantics.
+ */
+export function controlShowsRunning(summary: Pick<SessionSummary, 'control' | 'turnEnded' | 'runningSource'>): boolean {
+  const control = summary.control;
+  if (!control) return false;
+  if (control.holder === 'background') return control.phase === 'running';
+  if (control.phase === 'running') {
+    return !(summary.turnEnded === true && summary.runningSource === 'external');
+  }
+  return control.phase === 'background';
+}
+
 export interface SessionControlState {
   control: SessionControl | null;
   controlled: boolean;

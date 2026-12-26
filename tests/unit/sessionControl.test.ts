@@ -15,6 +15,7 @@ import {
   controlGoalTitle,
   controlIdentity,
   controlPhaseKey,
+  controlShowsRunning,
   controlSuccessToast,
   deriveSessionControl,
   goalBarActivityFor,
@@ -348,12 +349,45 @@ test('pending actions settle only on a new server control identity', () => {
   assert.equal(controlIdentity(null), 'none');
 });
 
-test('control is row-local, not part of the sidebar structure-fields lock', () => {
+test('the sidebar running signal follows the unified control table', () => {
+  const summary = (extra: Partial<Pick<SessionSummary, 'control' | 'turnEnded' | 'runningSource'>> = {}) => ({
+    control: undefined,
+    ...extra,
+  });
+  // No control: nothing is known to be running.
+  assert.equal(controlShowsRunning(summary()), false);
+  assert.equal(controlShowsRunning(summary({ control: bg('running') })), true);
+  assert.equal(controlShowsRunning(summary({ control: bg('blocked') })), false);
+  assert.equal(controlShowsRunning(summary({ control: bg('finished') })), false);
+  assert.equal(controlShowsRunning(summary({ control: ext('running') })), true);
+  assert.equal(controlShowsRunning(summary({ control: ext('waiting') })), false);
+  assert.equal(controlShowsRunning(summary({ control: ext('background') })), true);
+  assert.equal(controlShowsRunning(summary({ control: ext('idle') })), false);
+});
+
+test('the SDK busy correction only drops a finished external SDK turn', () => {
+  const sdkFinished = { control: ext('running'), turnEnded: true, runningSource: 'external' as const };
+  assert.equal(controlShowsRunning(sdkFinished), false);
+  // Still generating, or the process reports busy before the turn closes.
+  assert.equal(controlShowsRunning({ ...sdkFinished, turnEnded: false }), true);
+  assert.equal(controlShowsRunning({ ...sdkFinished, turnEnded: undefined }), true);
+  // Interactive writers keep their own semantics.
+  assert.equal(controlShowsRunning({ ...sdkFinished, runningSource: 'terminal' }), true);
+  assert.equal(controlShowsRunning({ ...sdkFinished, runningSource: 'desktop' }), true);
+  assert.equal(controlShowsRunning({ ...sdkFinished, runningSource: undefined }), true);
+  // The correction is scoped to external/running; background work stays live.
+  assert.equal(controlShowsRunning({ control: ext('background'), turnEnded: true, runningSource: 'external' }), true);
+  assert.equal(controlShowsRunning({ control: bg('running'), turnEnded: true, runningSource: 'external' }), true);
+});
+
+test('raw control stays out of the sidebar structure-fields lock', () => {
   const source = readFileSync(join(import.meta.dirname, '../../web/src/state/sessionStore.ts'), 'utf8');
   const fields = /const STRUCTURE_FIELDS = \[([\s\S]*?)\] as const;/.exec(source)?.[1] ?? '';
   assert.ok(fields.length > 0);
   assert.doesNotMatch(fields, /'control'/);
   assert.doesNotMatch(fields, /"control"/);
+  // Only the derived running signal is compared outside the field list.
+  assert.match(source, /controlShowsRunning\(a\) === controlShowsRunning\(b\)/);
 });
 
 test('toasts match success, auto-transition and failure copy', () => {
