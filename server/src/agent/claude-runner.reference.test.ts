@@ -136,6 +136,22 @@ async function waitFor(check: () => boolean, label: string, timeoutMs = 2000): P
   }
 }
 
+function withinTimeout<T>(value: T | Promise<T>, label: string, timeoutMs = 2000): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`timeout waiting for ${label}`)), timeoutMs);
+    Promise.resolve(value).then(
+      (result) => {
+        clearTimeout(timer);
+        resolve(result);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
+
 function waitForPrompt(sc: Scenario, count: number): Promise<void> {
   if (sc.messages.length >= count) return Promise.resolve();
   return new Promise((resolve, reject) => {
@@ -213,6 +229,13 @@ function contentOf(message: any): Array<{ type: string; text?: string }> {
   return message.message.content;
 }
 
+function pushFrame(sc: Scenario, frame: Frame): void {
+  sc.frames.push(frame);
+  const wake = sc.wake;
+  sc.wake = null;
+  wake?.();
+}
+
 test('a message without references never calls the reader and registers no hooks', async () => {
   let calls = 0;
   const sc = launch({
@@ -281,6 +304,7 @@ test('a slow reference times out by sending the original text and logging a warn
   const failed = referenceLogs(sc, 'reference_context_failed');
   assert.equal(failed.length, 1);
   assert.equal(failed[0]!.level, 'warn');
+  assert.equal(failed[0]!.bindings.turnId, 'turn-uuid');
   assert.equal(failed[0]!.data?.reason, 'timeout');
   assert.equal(typeof failed[0]!.data?.durationMs, 'number');
   assert.equal(referenceLogs(sc, 'reference_context_attached').length, 0);
@@ -302,8 +326,56 @@ test('an immediate reader failure still sends the prompt and logs failed error',
   const failed = referenceLogs(sc, 'reference_context_failed');
   assert.equal(failed.length, 1);
   assert.equal(failed[0]!.level, 'warn');
+  assert.equal(failed[0]!.bindings.turnId, 'turn-uuid');
   assert.equal(failed[0]!.data?.reason, 'error');
   assert.ok(!JSON.stringify(referenceLogs(sc)).includes('SECRET_BOOM'));
+  sc.handle.abort();
+});
+
+test('a failed steer logs reference_context_failed under the new steer turn id', async () => {
+  const sc = launch({
+    text: 'initial',
+    referenceContext: async () => {
+      throw new Error('SECRET_STEER_BOOM');
+    },
+  });
+  await waitForPrompt(sc, 1);
+  const steer = sc.handle.steer({ text: `broken ${MENTION}`, images: [], uuid: 'steer-failed' });
+  assert.equal(await steer, 'steer-failed');
+  await waitForPrompt(sc, 2);
+  assert.deepEqual(contentOf(sc.messages[1]), [{ type: 'text', text: `broken ${MENTION}` }]);
+  const failed = referenceLogs(sc, 'reference_context_failed');
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]!.level, 'warn');
+  assert.equal(failed[0]!.bindings.turnId, 'steer-failed');
+  assert.equal(failed[0]!.data?.reason, 'error');
+  assert.ok(!JSON.stringify(referenceLogs(sc)).includes('SECRET_STEER_BOOM'));
+  assert.equal(referenceLogs(sc, 'reference_context_attached').length, 0);
+  sc.handle.abort();
+});
+
+test('a timed-out steer logs reference_context_failed under the new steer turn id', async () => {
+  const sc = launch({
+    text: 'initial',
+    referenceContextTimeoutMs: 20,
+    referenceContext: async (_text, _session, options) => {
+      await new Promise((_, reject) => {
+        options?.signal?.addEventListener('abort', () => reject(new Error('SECRET_STEER_TIMEOUT')));
+      });
+      return RESULT;
+    },
+  });
+  await waitForPrompt(sc, 1);
+  const steer = sc.handle.steer({ text: `slow ${MENTION}`, images: [], uuid: 'steer-timeout' });
+  assert.equal(await steer, 'steer-timeout');
+  await waitForPrompt(sc, 2);
+  assert.deepEqual(contentOf(sc.messages[1]), [{ type: 'text', text: `slow ${MENTION}` }]);
+  const failed = referenceLogs(sc, 'reference_context_failed');
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0]!.level, 'warn');
+  assert.equal(failed[0]!.bindings.turnId, 'steer-timeout');
+  assert.equal(failed[0]!.data?.reason, 'timeout');
+  assert.equal(referenceLogs(sc, 'reference_context_attached').length, 0);
   sc.handle.abort();
 });
 
@@ -391,6 +463,40 @@ test('interrupt cancels a pending steer immediately and the same run accepts lat
   assert.equal(attached[0]!.bindings.turnId, 'steer-async');
   assert.equal(referenceLogs(sc, 'reference_context_failed').length, 0);
   sc.handle.abort();
+});
+
+test('a referenced steer still reading when the cut turn result arrives returns null and never reaches the closed run', async () => {
+  let signal: AbortSignal | undefined;
+  let reads = 0;
+  const sc = launch({
+    text: 'initial',
+    referenceContext: async (_text, _session, options) => {
+      reads += 1;
+      signal = options?.signal;
+      await new Promise(() => {});
+      return RESULT;
+    },
+  });
+  await waitForPrompt(sc, 1);
+  sc.handle.interrupt();
+  const steer = sc.handle.steer({ text: `late ${MENTION}`, images: [], uuid: 'steer-late' });
+  assert.ok(steer && typeof (steer as Promise<unknown>).then === 'function');
+  await waitFor(() => reads === 1, 'late steer reference start');
+  // The cut turn's result settles while the referenced steer is still reading:
+  // no slot is open yet, so the run ends and cancels the in-flight assembly.
+  pushFrame(sc, {
+    type: 'result',
+    subtype: 'error_during_execution',
+    is_error: true,
+    num_turns: 1,
+    result: '[ede_diagnostic] request interrupted',
+    user_message_uuid: 'turn-uuid',
+  });
+  assert.equal(await withinTimeout(steer as Promise<string | null>, 'late steer to resolve'), null);
+  await waitFor(() => sc.emitted.some((message) => message.type === 'turn_end'), 'turn_end');
+  assert.equal(signal?.aborted, true);
+  assert.equal(sc.messages.length, 1, 'the steer is not written into the ended run');
+  assert.equal(referenceLogs(sc).length, 0);
 });
 
 test('abort while the first reference is pending resolves the queue head to null with no prompt or logs', async () => {

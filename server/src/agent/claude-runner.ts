@@ -641,7 +641,11 @@ export function startClaudeRun(options: RunOptions): RunHandle {
         turnIdOverride === undefined ? undefined : { turnId: turnIdOverride },
       );
     } else if (outcome.kind === 'failed') {
-      log('reference_context_failed', { reason: outcome.reason, durationMs: outcome.durationMs }, { level: 'warn' });
+      log(
+        'reference_context_failed',
+        { reason: outcome.reason, durationMs: outcome.durationMs },
+        turnIdOverride === undefined ? { level: 'warn' } : { level: 'warn', turnId: turnIdOverride },
+      );
     }
   };
 
@@ -2950,6 +2954,10 @@ export function startClaudeRun(options: RunOptions): RunHandle {
           const reported =
             error ?? (cut ? '本轮没有产生回复：Claude Code 提前结束了请求。重新发送即可继续' : undefined);
           const durationMs = typeof msg.duration_ms === 'number' ? msg.duration_ms : undefined;
+          // A referenced steer still reading when the cut turn's result arrives
+          // has not registered a slot yet, so no open slot remains and the run
+          // ends here: markStopped cancels the read, the steer returns null and
+          // RunManager keeps the message in the session queue for a new run.
           // Mark the run finished before leaving the loop: `break` closes the
           // iterator, and a close that throws must not emit a second turn_end.
           ended = true;
