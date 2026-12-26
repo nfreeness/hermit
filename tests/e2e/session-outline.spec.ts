@@ -591,6 +591,88 @@ test.describe('session outline navigation', () => {
     await expect(ticks.first()).toHaveAttribute('aria-label', '新版本问题 1');
   });
 
+  test('explicit load earlier after a partial auto-fill failure resumes auto-fill to budget', async ({
+    page,
+    request,
+  }) => {
+    const navId = SESSION_IDS.nav;
+    const realResponse = await request.get(`/api/sessions/${navId}/outline?limit=400`, { headers: auth });
+    expect(realResponse.status()).toBe(200);
+    const real = (await realResponse.json()) as SessionOutlinePage;
+    const total = 4010;
+    const items = outlineFixtureItems(real.items, total, 'synthetic', '合成');
+    let failuresRemaining = 1;
+    let cursorRequests = 0;
+    await page.route(
+      (url) => url.pathname === `/api/sessions/${navId}/outline`,
+      async (route) => {
+        const url = new URL(route.request().url());
+        const limitParam = url.searchParams.get('limit');
+        const limit = limitParam ? Number(limitParam) : 200;
+        const cursor = url.searchParams.get('cursor');
+        if (!cursor) {
+          const start = Math.max(0, total - limit);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify({
+              sessionId: navId,
+              outlineVersion: 'outline-synthetic-v1',
+              total,
+              items: items.slice(start, total),
+              olderCursor: start > 0 ? `c-${start}` : null,
+            }),
+          });
+          return;
+        }
+        cursorRequests += 1;
+        if (failuresRemaining > 0) {
+          failuresRemaining -= 1;
+          await route.fulfill({
+            status: 500,
+            contentType: 'application/json',
+            body: JSON.stringify({ error: 'outline failed', code: 'transcript_read_failed' }),
+          });
+          return;
+        }
+        const match = /^c-(\d+)$/.exec(cursor);
+        const end = match ? Number(match[1]) : 0;
+        const start = Math.max(0, end - limit);
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            sessionId: navId,
+            outlineVersion: 'outline-synthetic-v1',
+            total,
+            items: items.slice(start, end),
+            olderCursor: start > 0 ? `c-${start}` : null,
+          }),
+        });
+      },
+    );
+    await withCompact(page, false);
+    await page.goto(`/session/${navId}${TOKEN_QUERY}`);
+    await page.locator('.messages').waitFor();
+    const nav = page.locator('.message-nav');
+    const error = page.locator('[data-outline-status="error"]');
+    const more = page.locator('[data-outline-more]');
+    await expect(nav).toHaveAttribute('data-outline-total', String(total), { timeout: 20_000 });
+    await expect(error).toContainText('消息导航加载失败', { timeout: 10_000 });
+    await expect(nav).toHaveAttribute('data-outline-loaded', '200');
+    await expect(more).toBeVisible();
+    await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 3810 条）');
+    await more.click();
+    // The explicit page recovers from the error; auto-fill must then continue
+    // to the 4000-entry budget instead of hiding the control with no loop.
+    await expect(nav).toHaveAttribute('data-outline-loaded', '4000', { timeout: 20_000 });
+    await expect(error).toHaveCount(0);
+    await expect(more).toBeVisible();
+    await expect(more).toHaveAttribute('aria-label', '加载更早用户消息（还有 10 条）');
+    await expect(page.locator('.message-nav .message-tick').first()).toHaveAttribute('aria-label', '合成问题 11');
+    expect(cursorRequests).toBeGreaterThanOrEqual(18);
+  });
+
   test('repeated outline resets pause auto-fill but keep the load-earlier control usable', async ({
     page,
     request,

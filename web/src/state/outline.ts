@@ -138,6 +138,20 @@ export function finalizeOutlineFill(state: OutlineClientState): OutlineClientSta
   return settled;
 }
 
+/**
+ * Settle one explicit older-page load. When the appended state still wants
+ * automatic filling (for example the user recovered from a partial auto-fill
+ * failure by loading one page), hand back to the fill loop so the control is
+ * not hidden with no loop behind it; otherwise finalize normally.
+ */
+export function settleExplicitOutlinePage(state: OutlineClientState): {
+  state: OutlineClientState;
+  resume: boolean;
+} {
+  if (outlineAutoShouldContinue(state)) return { state, resume: true };
+  return { state: finalizeOutlineFill(state), resume: false };
+}
+
 /** Remaining entries not yet loaded (for the explicit "load earlier" control). */
 export function outlineRemainingCount(state: OutlineClientState): number {
   return Math.max(0, state.total - state.loadedCount);

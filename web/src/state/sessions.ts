@@ -50,6 +50,7 @@ import {
   finalizeOutlineFill,
   outlineAutoShouldContinue,
   outlineStateBytes,
+  settleExplicitOutlinePage,
   type OutlineClientState,
 } from './outline';
 import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
@@ -1791,7 +1792,7 @@ export function useSessionsData(
   }, []);
 
   const refreshOutline = useCallback(
-    async (id?: string | null, seed?: SessionOutlinePage): Promise<void> => {
+    async (id?: string | null, seed?: SessionOutlinePage | OutlineClientState): Promise<void> => {
       const target = id === undefined ? activeRef.current : id;
       if (!target || activeRef.current !== target) return;
       const previous = currentOutlineFor(target);
@@ -1811,7 +1812,16 @@ export function useSessionsData(
         autoPaused: false,
       });
       try {
-        let state = seed ? applyOutlineLatestPage(previous, seed) : currentOutlineFor(target);
+        let state: OutlineClientState;
+        if (seed && 'loadedCount' in seed) {
+          // Resume filling from an already-merged client state (for example
+          // after an explicit older page recovered from an auto-fill error).
+          state = { ...seed, status: 'idle', failureKind: undefined, loadingMore: false, autoPaused: false };
+        } else if (seed) {
+          state = applyOutlineLatestPage(previous, seed);
+        } else {
+          state = currentOutlineFor(target);
+        }
         if (seed) {
           outlineErrorLogRef.current = '';
           commitOutline(state);
@@ -1959,8 +1969,16 @@ export function useSessionsData(
           return true;
         }
         outlineErrorLogRef.current = '';
+        const settled = settleExplicitOutlinePage(merged);
         releaseOutlineFlight(flight);
-        commitOutline({ ...merged, status: 'idle', failureKind: undefined, loadingMore: false });
+        if (settled.resume) {
+          // Auto-fill had stopped on an error while the budget was still
+          // unmet; resume the fill loop from the merged state instead of
+          // committing an idle outline whose load-more control is hidden.
+          await refreshOutline(target, settled.state);
+          return true;
+        }
+        commitOutline(settled.state);
         return true;
       } catch (error) {
         if (

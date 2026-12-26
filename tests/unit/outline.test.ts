@@ -13,6 +13,7 @@ import {
   outlineEntryZone,
   outlineRemainingCount,
   sampleOutlineEntries,
+  settleExplicitOutlinePage,
   windowOutlineBounds,
 } from '../../web/src/state/outline.ts';
 import {
@@ -107,6 +108,37 @@ test('finalizeOutlineFill pauses auto-fill instead of hiding the load-more contr
   );
   assert.equal(complete.autoPaused, false);
   assert.equal(outlineAutoShouldContinue(complete), false);
+});
+
+test('settleExplicitOutlinePage resumes auto-fill after recovering from an error', () => {
+  const base = applyOutlineLatestPage(emptyOutlineState('s1'), page([entry(4009)], 4010, 'c4009'));
+  const failed = { ...base, status: 'error' as const, failureKind: 'http' };
+  assert.equal(outlineAutoShouldContinue(failed), false);
+  const recovered = appendOutlineOlderPage(failed, page([entry(4008)], 4010, 'c4008'));
+  assert.ok(recovered);
+  assert.equal(recovered.autoPaused, false);
+  assert.equal(outlineAutoShouldContinue(recovered), true);
+  const outcome = settleExplicitOutlinePage(recovered);
+  assert.equal(outcome.resume, true);
+  assert.equal(outlineAutoShouldContinue(outcome.state), true);
+  assert.equal(outcome.state.loadedCount, 2);
+
+  // Explicit pages loaded while paused (for example after repeated resets)
+  // stay paused so the "load earlier" control remains usable.
+  const paused = appendOutlineOlderPage({ ...recovered, autoPaused: true }, page([entry(4007)], 4010, 'c4007'));
+  assert.ok(paused);
+  const stay = settleExplicitOutlinePage(paused);
+  assert.equal(stay.resume, false);
+  assert.equal(stay.state.autoPaused, true);
+  assert.equal(stay.state.status, 'idle');
+  assert.equal(stay.state.olderCursor, 'c4007');
+
+  // Reaching the auto budget settles idle without a pause flag.
+  const atBudget = { ...recovered, loadedCount: OUTLINE_AUTO_MAX_ENTRIES };
+  const done = settleExplicitOutlinePage(atBudget);
+  assert.equal(done.resume, false);
+  assert.equal(done.state.status, 'idle');
+  assert.equal(done.state.autoPaused, false);
 });
 
 test('older page from another version or reset is rejected for merging', () => {
