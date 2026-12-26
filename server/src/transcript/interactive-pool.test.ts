@@ -985,13 +985,20 @@ test('idle reclaim clears per-worker cache stats and sums remaining workers', as
   const pool = new InteractivePool({
     workerCount: 2,
     route: (id) => (id === 'slot-a' ? 0 : 1),
-    idleMs: 250,
+    idleMs: 2000,
     keepWarmWorkers: 0,
     workerModule: fakeWorkerModule('idle-cache-worker'),
   });
+  const waitFor = async (predicate: () => boolean, timeoutMs = 4000): Promise<void> => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !predicate()) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(predicate(), 'condition reached before timeout');
+  };
   try {
     await pool.detail({ sessionId: 'slot-a', file: '/a.jsonl', backend: 'claude-code', snapshot: snapshot() });
-    await new Promise((resolve) => setTimeout(resolve, 80));
+    // Stagger the idle deadlines by half the window so slot-a reclaims with
+    // ample time to observe slot-b still alive even on a slow CI runner.
+    await new Promise((resolve) => setTimeout(resolve, 1000));
     await pool.detail({ sessionId: 'slot-b', file: '/b.jsonl', backend: 'claude-code', snapshot: snapshot() });
     const both = pool.statsSnapshot();
     assert.equal(both.workers, 2);
@@ -1001,7 +1008,7 @@ test('idle reclaim clears per-worker cache stats and sums remaining workers', as
     assert.equal(both.jobs.compactBytes, 100);
     assert.equal(both.jobs.oversizedCompact, 2);
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitFor(() => pool.statsSnapshot().workers === 1);
     const partial = pool.statsSnapshot();
     assert.equal(partial.workers, 1);
     assert.equal(partial.jobs.cacheBytes, 150);
@@ -1011,7 +1018,7 @@ test('idle reclaim clears per-worker cache stats and sums remaining workers', as
     assert.equal(partial.jobs.oversizedCompact, 1);
     assert.equal(partial.workerHeapMB.length, 1);
 
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitFor(() => pool.statsSnapshot().workers === 0);
     const reclaimed = pool.statsSnapshot();
     assert.equal(reclaimed.workers, 0);
     assert.equal(reclaimed.jobs.cacheBytes, 0);
