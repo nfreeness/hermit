@@ -874,6 +874,7 @@ async function headerLayoutFor(group: Locator): Promise<HeaderLayoutMetrics> {
         layerClass: visible?.className ?? null,
         textRight,
         caretLeft: caretRect.left,
+        caretCenter: caretRect.left + caretRect.width / 2,
         caretGap: caretRect.left - textRight,
         layersGap: caretRect.left - layersRect.right,
         rowGap: buttonRect.right - caretRect.right,
