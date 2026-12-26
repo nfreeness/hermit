@@ -7,6 +7,7 @@ import {
   CLIENT_LOG_EVENT_LEVELS,
   FRAME_CHUNKS_CAPABILITY,
   SERVER_CAPABILITIES,
+  SESSION_ORIGIN_RUN_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
 } from '@hermit/protocol';
 
@@ -63,7 +64,10 @@ test('T27: hard window, ring, memory, SQLite and client budgets stay fixed', () 
 test('T27: single tail variant, no new capability, and internal evidence stays off the wire', () => {
   // `tail=1` is the only variant; no window key or second capability exists.
   assert.deepEqual([...CLIENT_CAPABILITIES], ['resync', FRAME_CHUNKS_CAPABILITY, SESSION_TAIL_CAPABILITY]);
-  assert.deepEqual([...SERVER_CAPABILITIES], ['resync', FRAME_CHUNKS_CAPABILITY, SESSION_TAIL_CAPABILITY]);
+  assert.deepEqual(
+    [...SERVER_CAPABILITIES],
+    ['resync', FRAME_CHUNKS_CAPABILITY, SESSION_TAIL_CAPABILITY, SESSION_ORIGIN_RUN_CAPABILITY],
+  );
 
   const productionRoots = ['packages/protocol/src', 'server/src', 'web/src'];
   const files: string[] = [];

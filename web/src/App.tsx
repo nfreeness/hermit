@@ -16,6 +16,7 @@ import {
   DEFAULT_NOTIFICATIONS,
   SIDEBAR_BLOCK_PINNED,
   SIDEBAR_BLOCK_PROJECTS,
+  SESSION_ORIGIN_RUN_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
   applyShortcutPatch,
   mergeProjectOrder,
@@ -36,6 +37,7 @@ import type {
   PermissionMode,
   ProjectInfo,
   ProjectVisibility,
+  RunSnapshot,
   ServerMsg,
   SessionControl,
   SessionControlForkPlan,
@@ -187,6 +189,7 @@ import { useClientStores } from './state/clientStoreProvider';
 import {
   useRunsMetaIndex,
   useRunsSlice,
+  useRunStructure,
   useSessionEntity,
   useSessionLiveRows,
   useViewRowItem,
@@ -201,6 +204,7 @@ import {
   rowRenderKey,
   trimDescFromEdit,
   viewRowQuestionTools,
+  type LiveRowRef,
   type RowDesc,
   type RowRenderEntry,
   type RowTurnEntry,
@@ -217,6 +221,17 @@ import {
   isDraftStorageKey,
   saveComposerDraft,
 } from './state/drafts';
+import {
+  classifyDraftSnapshot,
+  draftEvidenceCandidates,
+  draftRestoreDecision,
+  reconcileDraftRun,
+  summarizeDraftTitle,
+  type DraftOwner,
+  type DraftRollbackReason,
+  type DraftSnapshotDecision,
+} from './state/draftRun';
+import { DraftUnconfirmedBar, type DraftUnconfirmedState } from './components/DraftUnconfirmedBar';
 import {
   appendAttachments,
   MAX_IMAGES,
@@ -431,6 +446,8 @@ const DELTA_FLUSH_MS = 32;
 const TYPING_DELTA_FLUSH_MS = 250;
 /** A draft write hits storage; coalesce keystrokes instead of writing each one. */
 const DRAFT_WRITE_MS = 400;
+/** Evidence detail reads for a draft reconcile time out after this long. */
+const DRAFT_DETAIL_TIMEOUT_MS = 10_000;
 
 const ACTIVE_KEY = 'hermit.active.v1';
 const DRAFT_KEY = 'hermit.draft.v1';
@@ -487,7 +504,7 @@ interface TranscriptRowShared {
   revealedMessage: string | null;
   onPreviewImage: (sources: string[], index: number, name?: string) => void;
   onPreviewFile: (path: string) => void;
-  onEditResend: (item: Extract<Item, { kind: 'user' }>, text: string, images: ImageRef[]) => void;
+  onEditResend?: (item: Extract<Item, { kind: 'user' }>, text: string, images: ImageRef[]) => void;
   onUsePrompt: (text: string) => void;
   onOpenSession: (id: string) => void;
 }
@@ -631,6 +648,8 @@ function TranscriptTurnRow({
 }
 const EMPTY_TURNS: TurnInfo[] = [];
 const EMPTY_ROWS: readonly RowDesc[] = [];
+const EMPTY_SESSIONS: readonly SessionSummary[] = [];
+const EMPTY_LIVE_ROWS: readonly LiveRowRef[] = [];
 
 type TranscriptContentRow =
   | { kind: 'entry'; key: string; entry: RowRenderEntry; index: number }
@@ -855,19 +874,6 @@ function uid(): string {
 function baseName(value: string | null): string {
   if (!value) return '';
   return value.split('/').filter(Boolean).pop() || value;
-}
-
-/**
- * Same cleaning and truncation as the server's `summarizeTitle`, used only for
- * the short window between `session_started` and the first transcript read.
- */
-function draftSessionTitle(text: string): string {
-  const cleaned = text
-    .replace(/<[^>]+>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!cleaned) return '';
-  return cleaned.length > 60 ? `${cleaned.slice(0, 60)}…` : cleaned;
 }
 
 function loadActive(): { projectPath: string | null; sessionId: string | null } {
@@ -1117,6 +1123,9 @@ export default function App() {
     return () => cancelAnimationFrame(frame);
   }, [instantLayout]);
   const [draftRunId, setDraftRunId] = useState<string | null>(null);
+  /** A draft whose run vanished from hello and whose session could not be confirmed yet. */
+  const [draftUnconfirmed, setDraftUnconfirmed] = useState<DraftUnconfirmedState | null>(null);
+  const [draftRechecking, setDraftRechecking] = useState(false);
   /**
    * Bumped whenever this component hands text to the editor. Typing never
    * bumps it: the editor owns the live text, and the value passed down is read
@@ -2066,7 +2075,13 @@ export default function App() {
   devicePrefsRef.current = devicePrefs;
   const invisibleIdsRef = useRef<Set<string>>(new Set());
   const sessionTitleRef = useRef('');
-  const draftRef = useRef<{ runId: string; cwd: string } | null>(null);
+  const draftRef = useRef<DraftOwner | null>(null);
+  const draftUnconfirmedRef = useRef<DraftUnconfirmedState | null>(null);
+  const draftRecheckingRef = useRef(false);
+  const draftReconcileSeqRef = useRef(0);
+  const draftReconcileAbortRef = useRef<AbortController | null>(null);
+  const lastHelloRevisionRef = useRef<number | undefined>(undefined);
+  const serverSupportsOriginRunRef = useRef(false);
   /** Ordinary sends this connection has not seen the server confirm yet. */
   const inFlightSendsRef = useRef(new Map<string, InFlightSend>());
   // The transcript writes question answers back onto an earlier row, which a
@@ -2820,6 +2835,56 @@ export default function App() {
   const persistComposerDraftRef = useRef(persistComposerDraft);
   persistComposerDraftRef.current = persistComposerDraft;
 
+  const setUnconfirmedDraft = useCallback((next: DraftUnconfirmedState | null) => {
+    const previous = draftUnconfirmedRef.current;
+    if (previous === next) return;
+    if (
+      previous &&
+      next &&
+      previous.runId === next.runId &&
+      previous.reason === next.reason &&
+      previous.code === next.code
+    ) {
+      return;
+    }
+    draftUnconfirmedRef.current = next;
+    setDraftUnconfirmed(next);
+  }, []);
+
+  /**
+   * Invalidate the in-flight draft reconciliation: late list or detail
+   * responses see a changed sequence/abort and discard themselves, and the
+   * unconfirmed notice disappears. Called on navigation, new input, a new
+   * hello, promotion or rollback.
+   */
+  const invalidateDraftReconcile = useCallback(() => {
+    draftReconcileSeqRef.current += 1;
+    draftReconcileAbortRef.current?.abort();
+    draftReconcileAbortRef.current = null;
+    if (draftRecheckingRef.current) {
+      draftRecheckingRef.current = false;
+      setDraftRechecking(false);
+    }
+    setUnconfirmedDraft(null);
+  }, [setUnconfirmedDraft]);
+
+  /**
+   * The user left an unconfirmed draft by opening another conversation (or a
+   * candidate / a new chat). Ownership ends without restoring input and
+   * without pretending the draft was promoted.
+   */
+  const endDraftOwnership = useCallback(
+    (source: 'candidate' | 'sidebar' | 'new_chat') => {
+      const draft = draftRef.current;
+      const unconfirmed = draftUnconfirmedRef.current;
+      if (draft && unconfirmed && unconfirmed.runId === draft.runId) {
+        logClientEvent('info', 'draft_abandoned', { source });
+      }
+      invalidateDraftReconcile();
+    },
+    [invalidateDraftReconcile],
+  );
+
   /**
    * Typing. The editor already holds the text; this only records it where the
    * send path, draft writer and session hand-off read it. No state update, so a
@@ -2827,12 +2892,13 @@ export default function App() {
    */
   const changeInput = useCallback(
     (value: string) => {
+      invalidateDraftReconcile();
       inputRef.current = value;
       composerDirtyRef.current = true;
       markComposerTyping();
       scheduleDraftWrite();
     },
-    [scheduleDraftWrite],
+    [invalidateDraftReconcile, scheduleDraftWrite],
   );
 
   /**
@@ -2848,29 +2914,38 @@ export default function App() {
     setAttachments(next);
   }, []);
 
-  const addImages = useCallback((incoming: IncomingAttachment[]): string[] => {
-    const { state, addedKeys } = appendAttachments(attachmentsRef.current, incoming, MAX_IMAGES);
-    if (addedKeys.length > 0) {
-      composerDirtyRef.current = true;
-      attachmentsRef.current = state;
-      setAttachments(state);
-    }
-    return addedKeys;
-  }, []);
+  const addImages = useCallback(
+    (incoming: IncomingAttachment[]): string[] => {
+      const { state, addedKeys } = appendAttachments(attachmentsRef.current, incoming, MAX_IMAGES);
+      if (addedKeys.length > 0) {
+        invalidateDraftReconcile();
+        composerDirtyRef.current = true;
+        attachmentsRef.current = state;
+        setAttachments(state);
+      }
+      return addedKeys;
+    },
+    [invalidateDraftReconcile],
+  );
 
-  const removeImage = useCallback((key: string) => {
-    const next = removeAttachment(attachmentsRef.current, key);
-    if (next === attachmentsRef.current) return;
-    composerDirtyRef.current = true;
-    attachmentsRef.current = next;
-    setAttachments(next);
-  }, []);
+  const removeImage = useCallback(
+    (key: string) => {
+      const next = removeAttachment(attachmentsRef.current, key);
+      if (next === attachmentsRef.current) return;
+      invalidateDraftReconcile();
+      composerDirtyRef.current = true;
+      attachmentsRef.current = next;
+      setAttachments(next);
+    },
+    [invalidateDraftReconcile],
+  );
 
   /** Drop every attachment and tell the composer this was a real clear (not a delete). */
   const clearImages = useCallback(() => {
+    invalidateDraftReconcile();
     updateAttachments(() => ({ images: [], imageKeys: [] }));
     setImagesClearRequest((value) => value + 1);
-  }, [updateAttachments]);
+  }, [invalidateDraftReconcile, updateAttachments]);
 
   /**
    * Fill the editor from the app: a loaded draft, a rejected run, a prompt.
@@ -2929,13 +3004,32 @@ export default function App() {
 
   /**
    * A fresh chat gets its identity from the CLI's init event, not from the
-   * send. Promote it the moment the server announces it: the URL, header and
-   * sidebar then all point at the real session while the first turn is still
-   * streaming, instead of waiting for `turn_end`.
+   * send. Promote it the moment any authoritative frame carries a session id:
+   * the URL, header and sidebar then all point at the real session while the
+   * first turn is still streaming, instead of waiting for `turn_end`.
+   *
+   * Only the window that still owns this draft may promote it, and only once:
+   * every frame source calls this synchronously with its own frame, while the
+   * render effect is a fallback for a store update no handler observed.
    */
   const promoteDraftSession = useCallback(
-    (sessionId: string, cwd: string) => {
-      if (activeSessionRef.current) return;
+    (
+      runId: string,
+      sessionId: string,
+      cwd: string,
+      source:
+        | 'session_started'
+        | 'turn_end'
+        | 'hello'
+        | 'run_snapshot'
+        | 'run_resync'
+        | 'run_event'
+        | 'session_list'
+        | 'effect',
+    ): boolean => {
+      const draft = draftRef.current;
+      if (!sessionId || !draft || draft.runId !== runId || activeSessionRef.current) return false;
+      invalidateDraftReconcile();
       const retry = missingRetryRef.current;
       if (retry.timer) window.clearTimeout(retry.timer);
       missingRetryRef.current = { id: '', attempt: 0, timer: null };
@@ -2959,13 +3053,247 @@ export default function App() {
       activeProjectRef.current = cwd;
       setActiveProjectPath(cwd);
       setActiveSessionId(sessionId);
+      logClientEvent('info', 'draft_promoted', { source });
       // The transcript may not be on disk yet; this request is retried by
       // `missingRetryRef` while the run is alive.
       void refreshList();
       void reloadDetail(sessionId);
+      return true;
     },
-    [refreshList, reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
+    [invalidateDraftReconcile, refreshList, reloadDetail, syncDraftPresence, layoutState.adoptDraftLayout],
   );
+
+  const promoteDraftFromRun = useCallback(
+    (
+      source:
+        | 'session_started'
+        | 'turn_end'
+        | 'hello'
+        | 'run_snapshot'
+        | 'run_resync'
+        | 'run_event'
+        | 'session_list'
+        | 'effect',
+      explicit?: { runId?: string; sessionId?: string | null },
+    ): boolean => {
+      const draft = draftRef.current;
+      if (!draft || activeSessionRef.current) return false;
+      if (explicit?.runId && explicit.runId !== draft.runId) return false;
+      const sessionId = explicit?.sessionId || clientStores.runs.getRun(draft.runId)?.sessionId || null;
+      if (!sessionId) return false;
+      return promoteDraftSession(draft.runId, sessionId, draft.cwd, source);
+    },
+    [clientStores, promoteDraftSession],
+  );
+
+  const rollbackDraftRun = useCallback(
+    (
+      runId: string,
+      options: {
+        reason: DraftRollbackReason;
+        code?: string;
+        message?: string;
+        actions?: ToastContent['actions'];
+        sent?: { text: string; images: readonly ImageRef[] };
+      },
+    ): boolean => {
+      const draft = draftRef.current;
+      if (!draft || draft.runId !== runId || activeSessionRef.current) return false;
+      invalidateDraftReconcile();
+      const run = clientStores.runs.getRun(runId);
+      const sentItem = run?.items.find((item): item is Extract<Item, { kind: 'user' }> => item.kind === 'user');
+      const sentText = sentItem?.text || options.sent?.text || draft.sentText;
+      const sentImages = sentItem ? (sentItem.images ?? []) : (options.sent?.images ?? draft.sentImages);
+      const decision = draftRestoreDecision({
+        owned: true,
+        sentText,
+        sentImageCount: sentImages.length,
+        currentText: inputRef.current,
+        currentImageCount: attachmentsRef.current.images.length,
+      });
+      if (decision.restoreText) {
+        composerDirtyRef.current = true;
+        applyComposerText(sentText);
+      }
+      if (decision.restoreImages) {
+        composerDirtyRef.current = true;
+        updateAttachments(() => reconcileAttachments([...sentImages]));
+      }
+      draftRef.current = null;
+      setDraftRunId(null);
+      dispatch({ type: 'drop-run', runId });
+      // Reasons and codes only; the prompt text and images stay local.
+      logClientEvent('info', 'draft_rollback', {
+        reason: options.reason,
+        ...(options.code ? { code: options.code } : {}),
+      });
+      if (options.message !== undefined) {
+        setToast({ message: options.message, ...(options.actions ? { actions: options.actions } : {}) });
+      }
+      return true;
+    },
+    [applyComposerText, clientStores, dispatch, invalidateDraftReconcile, setToast, updateAttachments],
+  );
+
+  const rollbackDraftFromSnapshot = useCallback(
+    (snapshot: RunSnapshot, decision: Extract<DraftSnapshotDecision, { kind: 'rollback' }>): boolean => {
+      const draft = draftRef.current;
+      if (!draft || draft.runId !== snapshot.runId || activeSessionRef.current) return false;
+      const run = clientStores.runs.getRun(snapshot.runId);
+      const code = snapshot.errorCode ?? run?.errorCode;
+      let message: string | undefined;
+      if (decision.reason === 'turn_end_error') {
+        message = errorText(
+          code,
+          decision.error ?? snapshot.error ?? run?.error ?? '',
+          snapshot.errorDetail ?? run?.errorDetail,
+        );
+      } else if (decision.reason === 'connection_lost') {
+        message = t`连接断开，上一条消息状态未确认，已放回输入框`;
+      }
+      return rollbackDraftRun(snapshot.runId, {
+        reason: decision.reason,
+        ...(code ? { code } : {}),
+        ...(message !== undefined ? { message } : {}),
+        sent: { text: draft.sentText, images: draft.sentImages },
+      });
+    },
+    [clientStores, rollbackDraftRun],
+  );
+
+  /**
+   * Apply one authoritative snapshot to an owned draft without waiting for the
+   * reducer's render: a session id promotes, a finished run with no session
+   * rolls back, and a live run with no session yet keeps waiting.
+   */
+  const applyOwnedDraftSnapshot = useCallback(
+    (snapshot: RunSnapshot, source: 'run_snapshot' | 'run_resync' | 'hello'): boolean => {
+      const draft = draftRef.current;
+      if (!draft || draft.runId !== snapshot.runId || activeSessionRef.current) return false;
+      const decision = classifyDraftSnapshot(snapshot);
+      if (decision.kind === 'promote') {
+        return promoteDraftSession(snapshot.runId, decision.sessionId, draft.cwd, source);
+      }
+      if (decision.kind === 'rollback') {
+        return rollbackDraftFromSnapshot(snapshot, decision);
+      }
+      return false;
+    },
+    [promoteDraftSession, rollbackDraftFromSnapshot],
+  );
+
+  /**
+   * Reconcile a draft whose run disappeared from hello against a fresh list
+   * and, when the server has no origin record, bounded item evidence. `hello`
+   * runs it automatically; the user's "recheck" reruns the same path.
+   */
+  const startDraftReconcile = useCallback(
+    (draft: DraftOwner, revision: number | undefined, source: 'hello' | 'recheck') => {
+      draftReconcileSeqRef.current += 1;
+      const seq = draftReconcileSeqRef.current;
+      draftReconcileAbortRef.current?.abort();
+      const controller = new AbortController();
+      draftReconcileAbortRef.current = controller;
+      if (source === 'recheck') {
+        draftRecheckingRef.current = true;
+        setDraftRechecking(true);
+      }
+      const runId = draft.runId;
+      const isCurrent = () =>
+        draftReconcileSeqRef.current === seq &&
+        !controller.signal.aborted &&
+        draftRef.current?.runId === runId &&
+        !activeSessionRef.current;
+      void reconcileDraftRun({
+        draft,
+        ...(revision !== undefined ? { revision } : {}),
+        supportsOriginRun: serverSupportsOriginRunRef.current,
+        signal: controller.signal,
+        isCurrent,
+        refreshList: (request) => refreshList(request),
+        readDetail: async (sessionId, signal) => {
+          const result = await api.session(sessionId, null, signal, DRAFT_DETAIL_TIMEOUT_MS);
+          if (!result.data) throw new Error('detail_unavailable');
+          return result.data.items;
+        },
+        sleep: (ms) => new Promise<void>((resolve) => window.setTimeout(resolve, ms)),
+      })
+        .then((outcome) => {
+          if (draftReconcileSeqRef.current !== seq || controller.signal.aborted) return;
+          if (source === 'recheck') {
+            draftRecheckingRef.current = false;
+            setDraftRechecking(false);
+          }
+          if (outcome.kind === 'discarded') {
+            if (!isCurrent()) setUnconfirmedDraft(null);
+            return;
+          }
+          if (!isCurrent()) return;
+          if (outcome.kind === 'promoted') {
+            const promoted = promoteDraftSession(runId, outcome.sessionId, draft.cwd, 'session_list');
+            if (source === 'recheck' && promoted) {
+              logClientEvent('info', 'draft_recheck', { result: 'promoted' });
+            }
+            return;
+          }
+          if (outcome.kind === 'rollback') {
+            const rolledBack = rollbackDraftRun(runId, {
+              reason: outcome.reason,
+              message: t`连接断开，上一条消息状态未确认，已放回输入框`,
+              sent: { text: draft.sentText, images: draft.sentImages },
+            });
+            if (source === 'recheck' && rolledBack) {
+              logClientEvent('info', 'draft_recheck', { result: 'rolled_back' });
+            }
+            return;
+          }
+          setUnconfirmedDraft({
+            runId,
+            reason: outcome.reason,
+            ...(outcome.code ? { code: outcome.code } : {}),
+          });
+          if (source === 'hello') {
+            logClientEvent('warn', 'draft_unconfirmed', {
+              reason: outcome.reason,
+              ...(outcome.code ? { code: outcome.code } : {}),
+              source: 'hello',
+            });
+          } else {
+            logClientEvent('info', 'draft_recheck', {
+              result: 'unconfirmed',
+              reason: outcome.reason,
+              ...(outcome.code ? { code: outcome.code } : {}),
+            });
+          }
+        })
+        .catch(() => {
+          if (draftReconcileSeqRef.current !== seq) return;
+          if (source === 'recheck') {
+            draftRecheckingRef.current = false;
+            setDraftRechecking(false);
+          }
+        });
+    },
+    [promoteDraftSession, refreshList, rollbackDraftRun, setUnconfirmedDraft],
+  );
+
+  const recheckDraftRun = useCallback(() => {
+    const draft = draftRef.current;
+    const unconfirmed = draftUnconfirmedRef.current;
+    if (!draft || !unconfirmed || unconfirmed.runId !== draft.runId || activeSessionRef.current) return;
+    if (draftRecheckingRef.current) return;
+    startDraftReconcile(draft, lastHelloRevisionRef.current, 'recheck');
+  }, [startDraftReconcile]);
+
+  const restoreUnconfirmedDraft = useCallback(() => {
+    const draft = draftRef.current;
+    const unconfirmed = draftUnconfirmedRef.current;
+    if (!draft || !unconfirmed || unconfirmed.runId !== draft.runId) return;
+    rollbackDraftRun(draft.runId, {
+      reason: 'user_restore',
+      sent: { text: draft.sentText, images: draft.sentImages },
+    });
+  }, [rollbackDraftRun]);
 
   // Keep the per-conversation draft in sync with what this window typed. Text
   // writes are scheduled by `changeInput`; this effect covers attachments,
@@ -3601,7 +3929,7 @@ export default function App() {
   // reader just opened, phones and iPads alike.
   const enteredChatPageRef = useRef<string | null>(null);
   useEffect(() => {
-    if (view !== 'chat' || touchFirst) {
+    if (view !== 'chat' || touchFirst || (isMobile && !mobileChatOpen)) {
       enteredChatPageRef.current = null;
       return;
     }
@@ -3618,7 +3946,7 @@ export default function App() {
       return;
     }
     setComposerFocusRequest((value) => value + 1);
-  }, [view, activeSessionId, touchFirst]);
+  }, [view, activeSessionId, touchFirst, isMobile, mobileChatOpen]);
   const [sidebarRenameRequest, setSidebarRenameRequest] = useState(0);
   const [searchOpen, setSearchOpen] = useState(false);
   // On a phone the palette fills the screen, so it is a pushed page: system
@@ -3744,8 +4072,48 @@ export default function App() {
    * same session) is known to this window.
    */
   const editAnchor = useMemo(() => editAnchorForSession(runsState, activeSessionId), [runsState, activeSessionId]);
-  const runLiveRows = useSessionLiveRows(activeSessionId, viewRun?.runId ?? null, null);
-  const anchorLiveRows = useSessionLiveRows(activeSessionId, viewRun?.runId ?? null, editAnchor);
+  // A new-conversation send stays in the conversation view while it is only a
+  // local run: its boundary still comes from the server, so the transcript has
+  // no session id yet. Read the same run structure hook the live session view
+  // reads and adapt it to the shared row shape instead of adding a second path.
+  const optimisticDraft = !activeSessionId && draftRunId !== null && draftRef.current?.runId === draftRunId;
+  // `hello` drops local runs once the reconnect snapshot has no draft run.
+  // Keep the sent user bubble visible from the ownership record alone: it is
+  // a view fallback for that gap, not another state store.
+  const fallbackDraft =
+    optimisticDraft && !draftRun && draftRef.current?.runId === draftRunId ? draftRef.current : null;
+  const fallbackDraftItem: Item | null =
+    fallbackDraft && (fallbackDraft.sentText || fallbackDraft.sentImages.length > 0)
+      ? {
+          kind: 'user',
+          id: fallbackDraft.itemId ?? `${fallbackDraft.runId}:draft`,
+          text: fallbackDraft.sentText,
+          timestamp: new Date(fallbackDraft.sentAt).toISOString(),
+          ...(fallbackDraft.sentImages.length > 0 ? { images: [...fallbackDraft.sentImages] } : {}),
+          local: true,
+        }
+      : null;
+  const unconfirmedDraft =
+    optimisticDraft && draftUnconfirmed && draftUnconfirmed.runId === draftRunId ? draftUnconfirmed : null;
+  const unconfirmedCandidates = unconfirmedDraft
+    ? draftEvidenceCandidates(sessions, draftRef.current!).candidates
+    : EMPTY_SESSIONS;
+  const draftStructure = useRunStructure(optimisticDraft ? draftRunId : null);
+  const draftLiveRows = useMemo<readonly LiveRowRef[]>(
+    () =>
+      optimisticDraft && draftRunId && draftStructure
+        ? draftStructure.rows.map((desc) => ({ runId: draftRunId, desc }))
+        : EMPTY_LIVE_ROWS,
+    [optimisticDraft, draftRunId, draftStructure],
+  );
+  const sessionRunLiveRows = useSessionLiveRows(optimisticDraft ? null : activeSessionId, viewRun?.runId ?? null, null);
+  const sessionAnchorLiveRows = useSessionLiveRows(
+    optimisticDraft ? null : activeSessionId,
+    viewRun?.runId ?? null,
+    editAnchor,
+  );
+  const runLiveRows = optimisticDraft ? draftLiveRows : sessionRunLiveRows;
+  const anchorLiveRows = optimisticDraft ? draftLiveRows : sessionAnchorLiveRows;
   const baseRows = useMemo(
     () => (editAnchor ? trimDescFromEdit(detailRows, editAnchor.editFrom, editAnchor.editFromAt) : detailRows),
     [detailRows, editAnchor],
@@ -3820,7 +4188,7 @@ export default function App() {
   // Show what the user just wrote instead of a generic "会话" header. A
   // goal-first session has no chat message, so its objective is the title.
   const provisionalTitle = useMemo(() => {
-    if (!activeSessionId || sessionSummary?.title) return null;
+    if ((!activeSessionId && !optimisticDraft) || sessionSummary?.title) return null;
     // A native goal command is an optimistic bubble with no transcript row;
     // titling the session `/goal …` would survive only until the reload.
     const first = runLiveRows.find(
@@ -3829,9 +4197,44 @@ export default function App() {
         (ref.desc.text ?? '').trim() &&
         !isNativeGoalCommand(backends, capabilitiesBackend, ref.desc.text ?? ''),
     );
-    if (first?.desc.text) return draftSessionTitle(first.desc.text) || null;
-    return goal?.condition ? draftSessionTitle(goal.condition) || null : null;
-  }, [activeSessionId, sessionSummary?.title, runLiveRows, goal?.condition, backends, capabilitiesBackend]);
+    if (first?.desc.text) return summarizeDraftTitle(first.desc.text) || null;
+    if (goal?.condition) return summarizeDraftTitle(goal.condition) || null;
+    for (const ref of runLiveRows) {
+      const text = (ref.desc.text ?? '').trim();
+      if (
+        ref.desc.kind !== 'user' ||
+        !text ||
+        !isNativeGoalCommand(backends, capabilitiesBackend, text) ||
+        isNativeGoalControlCommand(backends, capabilitiesBackend, text)
+      ) {
+        continue;
+      }
+      const condition = /^\s*\/goal(?:\s+([\s\S]*))?$/i.exec(text)?.[1]?.trim() ?? '';
+      if (!condition) continue;
+      const title = summarizeDraftTitle(condition);
+      if (title) return title;
+    }
+    return null;
+  }, [
+    activeSessionId,
+    optimisticDraft,
+    sessionSummary?.title,
+    runLiveRows,
+    goal?.condition,
+    backends,
+    capabilitiesBackend,
+  ]);
+
+  // Every handler promotes synchronously when its frame carries a session id;
+  // this only covers a store update that arrived without a handler observing
+  // it (for example a resync snapshot replayed after warm-up).
+  useEffect(() => {
+    const draft = draftRef.current;
+    if (activeSessionId || !draft || draft.runId !== draftRunId) return;
+    const sessionId = draftRun?.sessionId;
+    if (!sessionId) return;
+    promoteDraftSession(draft.runId, sessionId, draft.cwd, 'effect');
+  }, [activeSessionId, draftRunId, draftRun?.sessionId, promoteDraftSession]);
 
   // Claude Code stores the permission mode on the session, so switching
   // conversations must show that conversation's mode rather than the one just
@@ -5756,6 +6159,14 @@ export default function App() {
       // A compact turn is the command alone. The draft's images stay in the
       // composer: sending the command does not consume them.
       const compactTurn = COMPACT_COMMAND.test(trimmed);
+      const sessionId = activeSessionRef.current;
+      // `/compact` and native goal controls are session operations, not a
+      // prompt a new conversation can start with. Refuse before touching the
+      // draft so its images and text stay in the composer.
+      if (!sessionId && (compactTurn || isNativeGoalControlCommand(backends, capabilitiesBackend, trimmed))) {
+        setToast(t`先打开一个会话`);
+        return false;
+      }
       // A native goal is also a command: its condition is text, so images and
       // session references have no meaning inside it. Refuse before anything
       // is sent and leave the draft intact.
@@ -5769,12 +6180,11 @@ export default function App() {
       }
       const attachments = options?.command || compactTurn ? [] : sentImages;
       if (!trimmed && attachments.length === 0) return false;
+      const projectPath = activeProjectRef.current;
       // Commands and native goal controls are not ordinary prompts: they
       // neither show a delivery state nor get put back into the composer.
       const trackDelivery =
         !options?.command && !compactTurn && !isNativeGoalControlCommand(backends, capabilitiesBackend, trimmed);
-      const projectPath = activeProjectRef.current;
-      const sessionId = activeSessionRef.current;
       if (!projectPath) {
         setToast(t`先选择一个项目`);
         return false;
@@ -5863,7 +6273,18 @@ export default function App() {
         ...(trackDelivery ? { delivery: 'sending' as const } : {}),
       });
       if (!sessionId) {
-        draftRef.current = { runId, cwd: projectPath };
+        invalidateDraftReconcile();
+        draftRef.current = {
+          runId,
+          cwd: projectPath,
+          backend: draftBackend,
+          sentText: trimmed,
+          sentImages: attachments,
+          itemId: turnUuid,
+          expectsUserRow: !goalTurn && !options?.command,
+          sentAt: serverNowMs(),
+          knownSessionIds: sessionsRef.current.map((session) => session.id),
+        };
         setDraftRunId(runId);
       }
       followBottomIntent();
@@ -5890,6 +6311,7 @@ export default function App() {
       backends,
       capabilitiesBackend,
       isGoalTurn,
+      invalidateDraftReconcile,
     ],
   );
 
@@ -5924,12 +6346,13 @@ export default function App() {
         }
       }
       if (draftRef.current?.runId === runId) {
+        invalidateDraftReconcile();
         draftRef.current = null;
         setDraftRunId(null);
       }
       setToast({ message, ...(actions ? { actions } : {}) });
     },
-    [applyComposerText, clientStores],
+    [applyComposerText, clientStores, invalidateDraftReconcile],
   );
 
   const repairPromptBinding = useCallback(
@@ -6152,6 +6575,7 @@ export default function App() {
         }
       }
       if (draftRef.current?.runId === record.runId) {
+        invalidateDraftReconcile();
         draftRef.current = null;
         setDraftRunId(null);
       }
@@ -6164,7 +6588,7 @@ export default function App() {
       restoredToComposer,
     });
     setToast(t`连接断开，上一条消息状态未确认，已放回输入框`);
-  }, [applyComposerText, dispatch, setToast, syncDraftPresence, updateAttachments]);
+  }, [applyComposerText, dispatch, invalidateDraftReconcile, setToast, syncDraftPresence, updateAttachments]);
 
   const handleServerMessage = useCallback(
     (message: ServerMsg) => {
@@ -6233,6 +6657,7 @@ export default function App() {
           const runId = result.payload.run.runId;
           clearResync(message.resyncId);
           dispatch({ type: 'run-resync', payload: result.payload });
+          applyOwnedDraftSnapshot(result.payload.run, 'run_resync');
           resyncQueueRef.current?.done(runId);
           return;
         }
@@ -6240,7 +6665,12 @@ export default function App() {
         return;
       }
       if (message.type === 'run_snapshot') {
+        const draftRunIdAtSnapshot = draftRef.current?.runId;
+        const draftSnapshot = draftRunIdAtSnapshot
+          ? message.runs.find((snapshot) => snapshot.runId === draftRunIdAtSnapshot)
+          : undefined;
         dispatch({ type: 'run-snapshot', runs: message.runs });
+        if (draftSnapshot) applyOwnedDraftSnapshot(draftSnapshot, 'run_snapshot');
         if (serverSupportsResync.current) {
           for (const target of snapshotRunResyncTargets(message.runs)) {
             requestRunResync(target.runId, { priority: target.priority });
@@ -6264,11 +6694,33 @@ export default function App() {
           Array.isArray(message.capabilities) &&
           message.capabilities.includes(SESSION_TAIL_CAPABILITY);
         serverSupportsTailRef.current = tailSupported;
+        serverSupportsOriginRunRef.current =
+          Array.isArray(message.capabilities) && message.capabilities.includes(SESSION_ORIGIN_RUN_CAPABILITY);
+        lastHelloRevisionRef.current = message.revision;
         clientCapabilitiesRef.current = negotiatedClientCapabilities(message.capabilities);
         setTailConnection({ epoch: tailEpoch, supported: tailSupported, online: true });
         setTailHelloVersion((value) => value + 1);
         syncServerClock(message.serverTime, message.timeZone);
+        const draftAtHello = draftRef.current;
+        const draftSnapshotAtHello = draftAtHello
+          ? message.runs.find((snapshot) => snapshot.runId === draftAtHello.runId)
+          : undefined;
+        const draftDecisionAtHello = draftAtHello ? classifyDraftSnapshot(draftSnapshotAtHello) : null;
+        invalidateDraftReconcile();
         dispatch({ type: 'hello', message });
+        if (draftAtHello) {
+          if (draftDecisionAtHello?.kind === 'promote') {
+            promoteDraftSession(draftAtHello.runId, draftDecisionAtHello.sessionId, draftAtHello.cwd, 'hello');
+          } else if (draftDecisionAtHello?.kind === 'rollback' && draftSnapshotAtHello) {
+            rollbackDraftFromSnapshot(draftSnapshotAtHello, draftDecisionAtHello);
+          } else if (
+            draftDecisionAtHello?.kind === 'missing' &&
+            draftRef.current?.runId === draftAtHello.runId &&
+            !activeSessionRef.current
+          ) {
+            startDraftReconcile(draftAtHello, message.revision, 'hello');
+          }
+        }
         observeServerHello(message.revision);
         if (message.preferences) applyServerPreferences(message.preferences, 'hello');
         // Anything that changed while the socket was down (a phone paired,
@@ -6572,26 +7024,37 @@ export default function App() {
         const endedSessionId = message.sessionId;
         const draft = draftRef.current;
         if (draft && draft.runId === message.runId) {
-          // A brand-new conversation that failed before it produced a session
-          // never became anything: give the text back instead of leaving an
-          // empty bubble behind.
-          if (!endedSessionId && message.error) {
-            restoreRejectedRun(message.runId, message.error);
-            return;
-          }
-          if (endedSessionId && !activeSessionRef.current) {
-            // Fallback for a client that missed `session_started` (for example
-            // an older server): the transcript exists now, so the list can be
-            // refreshed before promoting.
-            const promotedCwd = draft.cwd;
-            void (async () => {
-              await refreshList();
-              if (activeSessionRef.current) return;
-              promoteDraftSession(endedSessionId, promotedCwd);
-            })();
-          } else {
-            draftRef.current = null;
-            setDraftRunId(null);
+          if (endedSessionId) {
+            // The session exists now: promote synchronously so a frame right
+            // after this turn end already sees the active session, and never
+            // clear ownership as if the draft had merely gone stale.
+            if (
+              !promoteDraftSession(draft.runId, endedSessionId, draft.cwd, 'turn_end') &&
+              draftRef.current?.runId === draft.runId
+            ) {
+              invalidateDraftReconcile();
+              draftRef.current = null;
+              setDraftRunId(null);
+            }
+          } else if (!promoteDraftFromRun('turn_end', { runId: message.runId })) {
+            if (message.error) {
+              const run = clientStores.runs.getRun(message.runId);
+              const code = message.errorCode ?? run?.errorCode;
+              rollbackDraftRun(message.runId, {
+                reason: 'turn_end_error',
+                ...(code ? { code } : {}),
+                message: errorText(code, message.error, message.detail ?? run?.errorDetail),
+              });
+              return;
+            }
+            if (message.aborted) {
+              rollbackDraftRun(message.runId, { reason: 'aborted' });
+            } else {
+              rollbackDraftRun(message.runId, {
+                reason: 'connection_lost',
+                message: t`连接断开，上一条消息状态未确认，已放回输入框`,
+              });
+            }
           }
         } else if (endedSessionId) {
           // Consume the marker here: a turn that ends in a background session
@@ -6662,11 +7125,18 @@ export default function App() {
         // The run remembers the session it was sent to; the toast may outlive a
         // switch to another conversation, so never repair the one now active.
         const repairTarget = runsRef.current.runs[message.runId]?.sessionId ?? message.sessionId;
-        restoreRejectedRun(
-          message.runId,
-          errorText(message.code, message.message, message.detail),
-          promptRepairActions(message.code, repairTarget),
-        );
+        const messageText = errorText(message.code, message.message, message.detail);
+        const actions = promptRepairActions(message.code, repairTarget);
+        if (draftRef.current?.runId === message.runId && !activeSessionRef.current) {
+          rollbackDraftRun(message.runId, {
+            reason: 'rejected',
+            ...(message.code ? { code: message.code } : {}),
+            message: messageText,
+            ...(actions ? { actions } : {}),
+          });
+        } else {
+          restoreRejectedRun(message.runId, messageText, actions);
+        }
         dispatch({ type: 'event', message });
         return;
       }
@@ -6688,8 +7158,8 @@ export default function App() {
         // Only the client that sent the prompt owns the draft. Other clients
         // update their sidebar through `sessions_changed` and stay where they
         // are, and a user who navigated away keeps the conversation they chose.
-        if (draft && draft.runId === message.runId && !activeSessionRef.current) {
-          promoteDraftSession(message.sessionId, draft.cwd);
+        if (draft && draft.runId === message.runId) {
+          promoteDraftSession(message.runId, message.sessionId, draft.cwd, 'session_started');
         }
         return;
       }
@@ -6745,6 +7215,10 @@ export default function App() {
         if (actions) setToast({ message: errorText(message.code, message.message, message.detail), actions });
       }
       dispatch({ type: 'event', message });
+      // Any frame that taught the run its session id (session_init, a status
+      // or pause event) promotes synchronously, before the next frame can be
+      // handled as an ordinary event for a still-owned draft.
+      promoteDraftFromRun('run_event');
     },
     [
       refreshList,
@@ -6763,6 +7237,13 @@ export default function App() {
       settlePlanExit,
       capabilitiesBackend,
       applyComposerText,
+      applyOwnedDraftSnapshot,
+      promoteDraftSession,
+      promoteDraftFromRun,
+      rollbackDraftFromSnapshot,
+      rollbackDraftRun,
+      startDraftReconcile,
+      invalidateDraftReconcile,
     ],
   );
 
@@ -7285,7 +7766,7 @@ export default function App() {
     setDraftSystemPromptPick(undefined);
   };
 
-  const applySession = (session: SessionSummary) => {
+  const applySession = (session: SessionSummary, source: 'candidate' | 'sidebar' = 'sidebar') => {
     const previousId = activeSessionRef.current;
     if (previousId) {
       if (composerDirtyRef.current) {
@@ -7298,6 +7779,7 @@ export default function App() {
     const draft = getComposerDraft(session.id);
     // Choosing another conversation abandons a first turn that has not been
     // promoted yet; its session_started must not pull the user back.
+    endDraftOwnership(source);
     clearAbandonedDraftPrompt();
     draftRef.current = null;
     setDraftRunId(null);
@@ -7314,11 +7796,11 @@ export default function App() {
     pendingBottomRef.current = true;
   };
 
-  const selectSession = (session: SessionSummary) => {
+  const selectSession = (session: SessionSummary, source: 'candidate' | 'sidebar' = 'sidebar') => {
     setView('chat');
     if (isMobile) setMobileChatOpen(true);
     pushSessionPath(session.id);
-    applySession(session);
+    applySession(session, source);
     // The 会话 tab's trail is desktop-only: a phone's own back gesture walks
     // the pages it pushed, and its rail replaces entries instead of stacking.
     if (!isMobile) commitNavigation('chat', { sessionId: session.id });
@@ -7341,6 +7823,7 @@ export default function App() {
       saveDraft({ text: inputRef.current, ...attachmentsRef.current });
     }
     const draft = getComposerDraft(id);
+    endDraftOwnership('sidebar');
     clearAbandonedDraftPrompt();
     draftRef.current = null;
     setView('chat');
@@ -7728,6 +8211,7 @@ export default function App() {
     }
     activeSessionRef.current = null;
     activeProjectRef.current = path;
+    endDraftOwnership('new_chat');
     draftRef.current = null;
     setDraftRunId(null);
     setActiveSessionId(null);
@@ -7985,6 +8469,7 @@ export default function App() {
         saveDraft({ text: inputRef.current, ...attachmentsRef.current });
       }
       const draft = getComposerDraft(id);
+      endDraftOwnership('sidebar');
       clearAbandonedDraftPrompt();
       draftRef.current = null;
       setDraftRunId(null);
@@ -9060,6 +9545,11 @@ export default function App() {
     // text; one attachment makes it an ordinary prompt. Send the command alone
     // and leave the draft's images in the composer.
     const compactTurn = COMPACT_COMMAND.test(trimmed);
+    const sessionId = activeSessionRef.current;
+    if (!sessionId && (compactTurn || isNativeGoalControlCommand(backends, capabilitiesBackend, trimmed))) {
+      setToast(t`先打开一个会话`);
+      return;
+    }
     // The same boundary applies to a native goal: its condition is text.
     const goalTurn = isGoalTurn(trimmed);
     if (goalTurn) {
@@ -9076,7 +9566,6 @@ export default function App() {
       setToast(t`先选择一个项目`);
       return;
     }
-    const sessionId = activeSessionRef.current;
     const current = sessionId ? activeRunForSession(runsState, sessionId) : draftRun;
     /** The server accepted the interjection: clear what it carried. */
     const settleSent = (clientId: string) => {
@@ -9278,7 +9767,7 @@ export default function App() {
     revealedMessage,
     onPreviewImage: previewImages,
     onPreviewFile: previewFile,
-    onEditResend: editResend,
+    onEditResend: optimisticDraft ? undefined : editResend,
     onUsePrompt: usePrompt,
     onOpenSession: openSessionLink,
   };
@@ -10017,13 +10506,14 @@ export default function App() {
 
   // A fresh chat has nothing to name yet; the header shows only its controls
   // instead of a placeholder title.
-  const headerTitle = sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : '');
+  const headerTitle =
+    sessionSummary?.title || provisionalTitle || (activeSessionId ? t`会话` : optimisticDraft ? t`新会话` : '');
   // The phone's navigation bar always names the page; a draft has no session
   // title yet, so it reads 新会话 instead of the generic fallback.
   const mobileHeaderTitle = headerTitle || (activeSessionId ? t`会话` : t`新会话`);
   // The new-chat page replaces the conversation column, so the title bar has
   // no pane boundary to draw there.
-  const newChatPage = !activeSessionId && rows.length === 0;
+  const newChatPage = !activeSessionId && !optimisticDraft && rows.length === 0;
   const shellSidebarOpen = isMobile ? true : leftColumnOpen;
   const sidebarNode = (
     <Sidebar
@@ -10254,7 +10744,7 @@ export default function App() {
       : null;
   const planHandoffCard = planHandoffState?.sessionId === activeSessionId ? planHandoffState : null;
 
-  const draftMode = !activeSessionId && rows.length === 0 && !loading;
+  const draftMode = !optimisticDraft && !activeSessionId && rows.length === 0 && !loading;
   // The macro does not pass values for named ICU plural arguments here, so the
   // count label picks its own singular message instead of a plural form.
   const newContentText = newContentCount === 1 ? t`1 条新内容` : t`${newContentCount} 条新内容`;
@@ -10466,7 +10956,7 @@ export default function App() {
           >
             {loading ? null : openState.phase === 'reading-cache' && !hasVisibleContent ? (
               <div className="center-hint" aria-hidden="true" />
-            ) : openState.phase === 'waiting' && rows.length === 0 && !hasVisibleContent ? (
+            ) : openState.phase === 'waiting' && rows.length === 0 && !hasVisibleContent && !optimisticDraft ? (
               <div className="center-hint" role="status" aria-live="polite">
                 <LoaderCircleIcon size={14} className="focus-spinner" />
                 <span>{t`加载会话…`}</span>
@@ -10499,7 +10989,7 @@ export default function App() {
                   {t`重试`}
                 </button>
               </div>
-            ) : rows.length === 0 && !activeSessionId ? (
+            ) : rows.length === 0 && !activeSessionId && !optimisticDraft ? (
               <NewChatView
                 projects={projects}
                 projectPath={activeProjectPath ?? cwd}
@@ -10507,7 +10997,7 @@ export default function App() {
                 onSelectProject={newChat}
                 onAddProject={() => void addProjectFromSystem()}
               />
-            ) : rows.length === 0 ? (
+            ) : rows.length === 0 && !optimisticDraft ? (
               <div className="welcome chat-welcome">
                 <LogoMark className="welcome-icon" />
                 <h1>{cwd ? t`在 ${projectName || baseName(cwd)} 开始` : t`选择项目`}</h1>
@@ -10526,6 +11016,25 @@ export default function App() {
                 data-has-more-before={detail?.hasMoreBefore ? 'true' : 'false'}
                 data-loading-older={loadingOlder ? 'true' : 'false'}
               >
+                {fallbackDraftItem && (
+                  <div
+                    className="message-anchor"
+                    data-item-id={fallbackDraftItem.id}
+                    data-message-id={fallbackDraftItem.id}
+                    data-draft-fallback="true"
+                  >
+                    <MessageItem
+                      item={fallbackDraftItem}
+                      revealed={false}
+                      onPreviewImage={previewImages}
+                      onPreviewFile={previewFile}
+                      onUsePrompt={usePrompt}
+                      onOpenSession={openSessionLink}
+                      backends={backends}
+                      backend={fallbackDraft?.backend ?? composerBackend}
+                    />
+                  </div>
+                )}
                 {renderItems.map((item) => {
                   if (item.kind === 'spacer') {
                     return (
@@ -10633,7 +11142,7 @@ export default function App() {
                       onOpenActivity: openActivity,
                       sessionId: activeSessionId,
                       forkCut: forkCutFor(backends, capabilitiesBackend),
-                      onFork: controlled ? undefined : forkFromMessage,
+                      onFork: controlled || optimisticDraft ? undefined : forkFromMessage,
                       onManualToggle: detachFromBottom,
                       onViewportWrite: acknowledgeViewport,
                       onPreviewImage: previewImages,
@@ -10772,6 +11281,17 @@ export default function App() {
             )}
 
             <div className={`composer${draftMode ? ' composer-draft' : ''}`}>
+              {unconfirmedDraft && (
+                <DraftUnconfirmedBar
+                  state={unconfirmedDraft}
+                  checking={draftRechecking}
+                  candidates={unconfirmedCandidates}
+                  showCandidates={isMobile}
+                  onRecheck={recheckDraftRun}
+                  onRestore={restoreUnconfirmedDraft}
+                  onOpenCandidate={(session) => selectSession(session, 'candidate')}
+                />
+              )}
               <ConnectionStatusBar status={socket.status} onRetry={socket.reconnect} hasKnownRun={hasKnownRun} />
               {goal?.active && canGoal && (
                 <GoalBar
@@ -10875,7 +11395,7 @@ export default function App() {
                   onSendQueueNow={sendQueueNow}
                   onResumeQueue={resumeQueue}
                   onPreviewImage={previewImages}
-                  draft={draftMode}
+                  draft={draftMode || optimisticDraft}
                 />
               )}
             </div>
@@ -11246,7 +11766,7 @@ export default function App() {
               hideTitle={view === 'settings' || !headerTitle}
               hideSidebarToggle={view === 'settings'}
               hidePanelControls={view === 'settings'}
-              hideRightToggle={newChatPage}
+              hideRightToggle={newChatPage || optimisticDraft}
               showHistory={!isMobile && view === 'chat' && !layout.rightMaximized}
               pendingCount={view === 'settings' ? 0 : totalPendingCount}
               runningTasks={view === 'chat' ? runningTasks : 0}

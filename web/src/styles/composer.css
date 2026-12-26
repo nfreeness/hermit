@@ -49,6 +49,56 @@
   margin-left: auto;
 }
 
+/* Persistent inline notice inside an optimistic draft whose run disappeared.
+   Shares the connection row's warning surface and spacing so both stay calm. */
+.draft-unconfirmed {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--warning-soft);
+  color: var(--text-primary);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.draft-unconfirmed-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.draft-unconfirmed-title {
+  font-weight: 500;
+}
+
+.draft-unconfirmed-hint {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
+.draft-unconfirmed-actions,
+.draft-unconfirmed-candidate-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.draft-unconfirmed-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-top: 8px;
+  border-top: var(--line-width) solid var(--border-default);
+}
+
+.draft-unconfirmed-candidates-label {
+  color: var(--text-secondary);
+  font-size: var(--text-xs);
+}
+
 /* The draft page shares the session column, so the input does not resize when
    the first message is sent; only its height differs. */
 .composer.composer-draft {

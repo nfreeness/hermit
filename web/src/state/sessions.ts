@@ -171,14 +171,17 @@ function isTransientOpenError(error: unknown): boolean {
  * `memoryBudget` keeps those conversations from adding up to a heap the window
  * cannot afford, and the conversation on screen is never evicted.
  */
-type ListResult = { projects: ProjectInfo[]; sessions: SessionSummary[] } | null;
+export type ListResult = { projects: ProjectInfo[]; sessions: SessionSummary[]; indexBuilding: boolean } | null;
 /**
  * A caller may name the server revision it already knows (the WebSocket
  * `hello` does). Joining an in-flight request then needs a follow-up only if
- * that response turns out to predate the revision.
+ * that response turns out to predate the revision. `fresh` starts an
+ * independent request that never joins an older flight; an older generation's
+ * late response does not touch the store and is not returned.
  */
 export interface ListRefreshOptions {
   revision?: number;
+  fresh?: boolean;
 }
 
 /**
@@ -266,9 +269,7 @@ interface SessionsData {
   windowEpoch: number;
   unauthorized: boolean;
   missingSessionId: string | null;
-  refreshList: (
-    options?: ListRefreshOptions,
-  ) => Promise<{ projects: ProjectInfo[]; sessions: SessionSummary[] } | null>;
+  refreshList: (options?: ListRefreshOptions) => Promise<ListResult>;
   /**
    * Apply a `sessions_changed` broadcast. Named ids are fetched incrementally
    * and coalesced; an empty id list still means "refresh everything". The
@@ -846,6 +847,8 @@ export function useSessionsData(
    * slow link duplicate responses starve every other request.
    */
   const listRef = useRef<Promise<ListResult> | null>(null);
+  /** Incremented for every list request; older generations never write state. */
+  const listGeneration = useRef(0);
   /**
    * A caller joined the list request that was already on the wire. Its body may
    * predate the change that caller is asking about, so one conditional GET runs
@@ -924,11 +927,14 @@ export function useSessionsData(
 
   const refreshList = useCallback(
     async (options?: ListRefreshOptions): Promise<ListResult> => {
+      const fresh = options?.fresh === true;
       // Every broadcast, reconnect and settings change asks for the list. On a
       // slow link the answer is the largest body the app fetches, so a second
       // caller waits for the one on the wire instead of paying for it twice.
+      // A fresh request never joins an older flight; it supersedes the
+      // generation so the older response cannot touch state when it lands.
       const inFlight = listRef.current;
-      if (inFlight) {
+      if (inFlight && !fresh) {
         const revision = options?.revision;
         if (typeof revision === 'number' && Number.isFinite(revision)) {
           listDirtyRevision.current = Math.max(listDirtyRevision.current ?? revision, revision);
@@ -938,8 +944,16 @@ export function useSessionsData(
         listDirty.current = true;
         return inFlight;
       }
+      if (fresh) {
+        listDirty.current = false;
+        listDirtyForce.current = false;
+        listDirtyRevision.current = null;
+      }
+      const generation = listGeneration.current + 1;
+      listGeneration.current = generation;
+      const isCurrent = () => generation === listGeneration.current;
       const run = (async (): Promise<ListResult> => {
-        listCompletedRevision.current = null;
+        if (isCurrent()) listCompletedRevision.current = null;
         try {
           // A delta already on the wire settles first, so the full response can
           // never overwrite a newer incremental update.
@@ -951,17 +965,31 @@ export function useSessionsData(
               /* the delta reports its own failure */
             }
           }
+          if (!isCurrent()) return null;
           const requestEpoch = store.localEpoch;
           const requestActivityClock = store.activityClock;
           const [nextProjects, result, nextPreferences] = await Promise.all([
             api.projectsWithIndex(),
-            api.sessions(store.etag),
+            api.sessions(fresh ? null : store.etag),
             api.preferences(),
           ]);
+          if (!isCurrent()) return null;
           if (typeof result.revision === 'number') {
             listCompletedRevision.current = result.revision;
           }
-          if (isStaleRevision(result.revision, store.appliedRevision)) {
+          if (fresh) {
+            // A response older than the hello it answers, or older than what
+            // already landed, is expired: discard it without touching state.
+            const helloRevision = options?.revision;
+            if (
+              (typeof helloRevision === 'number' &&
+                typeof result.revision === 'number' &&
+                result.revision < helloRevision) ||
+              isStaleRevision(result.revision, store.appliedRevision)
+            ) {
+              return null;
+            }
+          } else if (isStaleRevision(result.revision, store.appliedRevision)) {
             // A newer snapshot already landed while this request was in flight;
             // drop this one and retry once with a fresh ETag instead of rolling
             // the sidebar back.
@@ -970,7 +998,11 @@ export function useSessionsData(
             listDirtyForce.current = true;
             applyServerPreferences(nextPreferences, 'refresh');
             setUnauthorized(false);
-            return { projects: store.getProjects(), sessions: store.getListSnapshot() };
+            return {
+              projects: store.getProjects(),
+              sessions: store.getListSnapshot(),
+              indexBuilding: indexBuildingRef.current,
+            };
           }
           if (typeof result.revision === 'number') {
             store.observedRevision = Math.max(store.observedRevision, result.revision);
@@ -1012,7 +1044,7 @@ export function useSessionsData(
             if (mergedProjects.length > 0 || mergedSessions.length > 0) setLoading(false);
             applyServerPreferences(nextPreferences, 'refresh');
             setUnauthorized(false);
-            return { projects: mergedProjects, sessions: mergedSessions };
+            return { projects: mergedProjects, sessions: mergedSessions, indexBuilding: true };
           }
 
           setProjects(incomingProjects);
@@ -1059,8 +1091,10 @@ export function useSessionsData(
           return {
             projects: incomingProjects,
             sessions: nextSessions,
+            indexBuilding: false,
           };
         } catch (error) {
+          if (!isCurrent()) return null;
           if (error instanceof UnauthorizedError) setUnauthorized(true);
           // A failed refresh must not leave the app on the loading screen forever;
           // the next broadcast or reconnect retries.
@@ -1073,19 +1107,21 @@ export function useSessionsData(
         return await run;
       } finally {
         if (listRef.current === run) listRef.current = null;
-        if (listDirty.current) {
-          const completed = listCompletedRevision.current;
-          const needed = listDirtyRevision.current;
-          const satisfied = !listDirtyForce.current && completed !== null && needed !== null && completed >= needed;
-          listDirty.current = false;
-          listDirtyForce.current = false;
-          listDirtyRevision.current = null;
-          // Re-check after the joiners have been answered: their change may have
-          // landed while the request they joined was already in flight. A joiner
-          // that only needed a revision already covered by the response is done.
-          if (!satisfied) void refreshListRef.current();
-        } else if (store.pendingChangeIds.size > 0) {
-          flushChangesRef.current();
+        if (isCurrent()) {
+          if (listDirty.current) {
+            const completed = listCompletedRevision.current;
+            const needed = listDirtyRevision.current;
+            const satisfied = !listDirtyForce.current && completed !== null && needed !== null && completed >= needed;
+            listDirty.current = false;
+            listDirtyForce.current = false;
+            listDirtyRevision.current = null;
+            // Re-check after the joiners have been answered: their change may have
+            // landed while the request they joined was already in flight. A joiner
+            // that only needed a revision already covered by the response is done.
+            if (!satisfied) void refreshListRef.current();
+          } else if (store.pendingChangeIds.size > 0) {
+            flushChangesRef.current();
+          }
         }
       }
     },

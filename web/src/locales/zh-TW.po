@@ -1281,6 +1281,10 @@ msgstr "上一個符合項目 (Shift+Enter{0})"
 msgid "上一张"
 msgstr "上一張"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "上一条消息尚未确认进入哪个会话"
+msgstr "上一則訊息尚未確認進入哪個會話"
+
 #: src/components/FsPicker.tsx
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "上一级"
@@ -2605,6 +2609,10 @@ msgstr "其他裝置可以開啟"
 msgid "其他设备暂时无法访问"
 msgstr "其他裝置暫時無法存取"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "内容仍保留在草稿中。可以重新检查，或把内容放回输入框。"
+msgstr "內容仍保留在草稿中。可以重新檢查，或把內容放回輸入框。"
+
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
 msgstr "內容過大，只顯示前 1 MB"
@@ -3460,6 +3468,10 @@ msgstr "同步 claude.ai 插件"
 #: src/components/settings/claude-code/schema.ts
 msgid "同步会话到 claude.ai"
 msgstr "同步工作階段到 claude.ai"
+
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "同项目下的最近会话"
+msgstr "同專案下的最近會話"
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "名称"
@@ -5777,6 +5789,10 @@ msgstr "改為遞減"
 msgid "改快捷键"
 msgstr "修改快速鍵"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "放回输入框"
+msgstr "放回輸入框"
+
 #: src/components/preview/ImageLightbox.tsx
 msgid "放大"
 msgstr "放大"
@@ -6514,6 +6530,7 @@ msgid "未启动"
 msgstr "未啟動"
 
 #: src/components/costs/tables.tsx
+#: src/components/DraftUnconfirmedBar.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/Sidebar.tsx
 #: src/notificationCopy.ts
@@ -6927,6 +6944,7 @@ msgstr "桌面應用程式"
 msgid "桌面端会话保留上限"
 msgstr "桌面端工作階段保留上限"
 
+#: src/components/DraftUnconfirmedBar.tsx
 #: src/i18n/desktop-update.ts
 msgid "检查中…"
 msgstr "檢查中…"
@@ -9856,6 +9874,7 @@ msgid "重新启动"
 msgstr "重新啟動"
 
 #: src/components/ConfigRecoveryDialog.tsx
+#: src/components/DraftUnconfirmedBar.tsx
 msgid "重新检查"
 msgstr "重新檢查"
 

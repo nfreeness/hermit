@@ -1281,6 +1281,10 @@ msgstr "Previous match (Shift+Enter{0})"
 msgid "上一张"
 msgstr "Previous image"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "上一条消息尚未确认进入哪个会话"
+msgstr "The last message isn't confirmed as belonging to a session yet"
+
 #: src/components/FsPicker.tsx
 #: src/components/RightSidebar/FilesTab.tsx
 msgid "上一级"
@@ -2605,6 +2609,10 @@ msgstr "Other devices can open it"
 msgid "其他设备暂时无法访问"
 msgstr "Other devices can't reach it right now"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "内容仍保留在草稿中。可以重新检查，或把内容放回输入框。"
+msgstr "The content stays in the draft. Recheck, or put it back in the composer."
+
 #: src/components/preview/FilePreviewOverlay.tsx
 msgid "内容过大，只显示前 1 MB"
 msgstr "Too large to show in full. Showing the first 1 MB."
@@ -3460,6 +3468,10 @@ msgstr "Sync claude.ai plugins"
 #: src/components/settings/claude-code/schema.ts
 msgid "同步会话到 claude.ai"
 msgstr "Sync sessions to claude.ai"
+
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "同项目下的最近会话"
+msgstr "Recent sessions in this project"
 
 #: src/components/settings/SystemPromptsSection.tsx
 msgid "名称"
@@ -5777,6 +5789,10 @@ msgstr "Sort descending"
 msgid "改快捷键"
 msgstr "Change shortcuts"
 
+#: src/components/DraftUnconfirmedBar.tsx
+msgid "放回输入框"
+msgstr "Put back in composer"
+
 #: src/components/preview/ImageLightbox.tsx
 msgid "放大"
 msgstr "Zoom in"
@@ -6514,6 +6530,7 @@ msgid "未启动"
 msgstr "Not started"
 
 #: src/components/costs/tables.tsx
+#: src/components/DraftUnconfirmedBar.tsx
 #: src/components/SearchPalette.tsx
 #: src/components/Sidebar.tsx
 #: src/notificationCopy.ts
@@ -6927,6 +6944,7 @@ msgstr "Desktop app"
 msgid "桌面端会话保留上限"
 msgstr "Desktop session retention limit"
 
+#: src/components/DraftUnconfirmedBar.tsx
 #: src/i18n/desktop-update.ts
 msgid "检查中…"
 msgstr "Checking…"
@@ -9856,6 +9874,7 @@ msgid "重新启动"
 msgstr "Restart"
 
 #: src/components/ConfigRecoveryDialog.tsx
+#: src/components/DraftUnconfirmedBar.tsx
 msgid "重新检查"
 msgstr "Check again"
 

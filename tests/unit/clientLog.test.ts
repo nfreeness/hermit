@@ -438,3 +438,42 @@ test('pagehide summarizes suppressed socket events and flushes with keepalive', 
     logger.dispose();
   }
 });
+
+test('draft reconciliation events keep fixed levels, accept result, and drop content or unknown keys', async () => {
+  const { logger, calls } = makeLogger();
+  logger.log('error', 'draft_unconfirmed', {
+    reason: 'detail_failed',
+    code: 'http_409',
+    source: 'hello',
+    result: 'promoted',
+    text: '不要落盘的正文',
+    name: 'draft.png',
+  });
+  logger.log('error', 'draft_recheck', { result: 'unconfirmed', reason: 'partial_timeout', code: 'timeout' });
+  logger.log('info', 'draft_rollback', { reason: 'user_restore', name: 'draft.png' });
+  logger.log('error', 'draft_abandoned', { source: 'candidate', runId: 'run-1' });
+
+  const events = await flushAndEvents(logger, calls);
+  assert.deepEqual(
+    events.map((event) => ({ msg: event.msg, level: event.level })),
+    [
+      { msg: 'draft_unconfirmed', level: 'warn' },
+      { msg: 'draft_recheck', level: 'info' },
+      { msg: 'draft_rollback', level: 'info' },
+      { msg: 'draft_abandoned', level: 'info' },
+    ],
+  );
+  assert.deepEqual(events[0]?.data, {
+    result: 'promoted',
+    reason: 'detail_failed',
+    code: 'http_409',
+    source: 'hello',
+  });
+  assert.deepEqual(events[1]?.data, { result: 'unconfirmed', reason: 'partial_timeout', code: 'timeout' });
+  assert.deepEqual(events[2]?.data, { reason: 'user_restore' });
+  assert.deepEqual(events[3]?.data, { source: 'candidate' });
+  const serialized = JSON.stringify(events);
+  assert.equal(serialized.includes('不要落盘'), false);
+  assert.equal(serialized.includes('draft.png'), false);
+  assert.equal(serialized.includes('run-1'), false);
+});

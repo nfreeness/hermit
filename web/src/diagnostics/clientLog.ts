@@ -40,6 +40,8 @@ const MAX_BATCH = MAX_CLIENT_LOG_EVENTS;
 const MAX_DEDUP_ENTRIES = 100;
 
 const DATA_KEY_SET = new Set<string>(CLIENT_LOG_DATA_KEYS);
+/** Draft lifecycle events carry identifiers only: never prompt or attachment text. */
+const DRAFT_LOG_DATA_KEYS = new Set<string>(['reason', 'code', 'source', 'result', 'draft', 'restoredToComposer']);
 
 export interface ClientLogWindow {
   addEventListener(type: string, listener: (event: unknown) => void): void;
@@ -72,12 +74,15 @@ function clipString(value: string, max: number): string {
   return value.length > max ? value.slice(0, max) : value;
 }
 
-function sanitizeData(raw: Record<string, ClientLogDataValue> | undefined): Record<string, ClientLogDataValue> {
+function sanitizeData(
+  raw: Record<string, ClientLogDataValue> | undefined,
+  allowed: ReadonlySet<string> = DATA_KEY_SET,
+): Record<string, ClientLogDataValue> {
   const data: Record<string, ClientLogDataValue> = {};
   if (!raw) return data;
   let count = 0;
   for (const [key, value] of Object.entries(raw)) {
-    if (!DATA_KEY_SET.has(key) || count >= MAX_CLIENT_LOG_DATA_KEYS) continue;
+    if (!allowed.has(key) || count >= MAX_CLIENT_LOG_DATA_KEYS) continue;
     if (value === null) {
       data[key] = null;
       count += 1;
@@ -230,7 +235,7 @@ export class ClientLogger {
     msg: ClientLogMsg,
     data?: Record<string, ClientLogDataValue>,
   ): ClientLogEvent {
-    const sanitized = sanitizeData(data);
+    const sanitized = sanitizeData(data, msg.startsWith('draft_') ? DRAFT_LOG_DATA_KEYS : DATA_KEY_SET);
     let channel: 'chat' | 'terminal' | null = null;
     if (msg.startsWith('ws_')) {
       channel = sanitized.channel === 'terminal' ? 'terminal' : 'chat';
