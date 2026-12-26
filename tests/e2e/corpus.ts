@@ -337,8 +337,9 @@ function simple(
 }
 
 function directoryNameFor(cwd: string): string {
-  const name = cwd.replace(/[^A-Za-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
-  return `-${name || 'root'}`;
+  // Native renames locate the transcript by encoding every non-alphanumeric
+  // character one-for-one; collapsing runs would mismatch paths with `/.` etc.
+  return cwd.replace(/[^A-Za-z0-9]/g, '-');
 }
 
 function writeSessions(claudeDir: string, all: Row[]): void {

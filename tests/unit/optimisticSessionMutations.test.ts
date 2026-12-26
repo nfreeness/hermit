@@ -538,6 +538,28 @@ test('rename confirms the server title patch without overwriting other fields', 
   assert.equal(host.errors.length, 0);
 });
 
+test('rename confirmation uses the title the server actually wrote, not the optimistic text', async () => {
+  const host = new FakeHost();
+  const base = summary('s1', { title: '旧标题' });
+  host.rows.set('s1', base);
+  host.serverRows.set('s1', base);
+  const queue = new OptimisticSessionQueue(host);
+  const response = deferred<SessionMutationResponse>();
+  const pending = queue.enqueue({
+    sessionId: 's1',
+    kind: 'rename',
+    patch: { title: '乐观标题' },
+    request: () => response.promise,
+  });
+  assert.equal(host.rows.get('s1')?.title, '乐观标题', 'optimistic title while the PATCH is in flight');
+  response.resolve({ title: '服务端实际写入标题' });
+  assert.deepEqual(await pending, { ok: true, superseded: false });
+  assert.equal(host.rows.get('s1')?.title, '服务端实际写入标题');
+  assert.equal(host.serverRows.get('s1')?.title, '服务端实际写入标题');
+  assert.equal(host.rows.get('s1')?.title === '乐观标题', false);
+  assert.equal(host.errors.length, 0);
+});
+
 test('sticky overlay survives a later-epoch full list and reports blocked ids', () => {
   const current = [summary('a', { pinnedAt: '2026-01-01T00:00:00.000Z' })];
   const incoming = [summary('a')];
