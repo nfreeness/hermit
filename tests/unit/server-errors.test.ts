@@ -61,7 +61,10 @@ test('session control codes localize to the exact control copy', () => {
   assert.equal(errorText('session_fork_unavailable', 'fallback'), '当前没有可分叉的已完成对话。');
   assert.equal(errorText('session_fork_changed', 'fallback'), '会话状态已变化，请确认后再分叉。');
   assert.equal(errorText('session_job_state_changed', 'fallback'), '任务状态已变化，请查看最新状态后重试。');
-  assert.equal(errorText('session_background_dirty', 'fallback'), '任务工作区还有未提交改动，先提交或暂存后再释放。');
+  assert.equal(
+    errorText('session_background_dirty', 'fallback'),
+    '任务工作区还有未提交改动，先提交或暂存后再停止或释放。',
+  );
   assert.equal(errorText('session_background_action_failed', 'fallback'), '操作没有完成，请稍后重试。');
   // The legacy code stays mapped for older servers.
   assert.equal(errorText('session_background_owned', 'fallback'), '会话正在被后台任务占用，暂时不能在这里继续。');

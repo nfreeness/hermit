@@ -1779,8 +1779,8 @@ msgid "任务"
 msgstr "任務"
 
 #: src/i18n/server-errors.ts
-msgid "任务工作区还有未提交改动，先提交或暂存后再释放。"
-msgstr "任務工作區還有未提交的變更，請先提交或暫存後再釋放。"
+msgid "任务工作区还有未提交改动，先提交或暂存后再停止或释放。"
+msgstr "任務工作區還有未提交的變更，請先提交或暫存後再停止或釋放。"
 
 #: src/components/message/blocks.tsx
 msgid "任务清单"

@@ -295,7 +295,7 @@ test('释放确认、脏工作区失败可重试，并标识释放中', async ({
   await expect(card.locator('.session-hold-actions .btn')).toHaveText(['取消', '释放会话']);
 
   await card.locator('.session-hold-actions .btn').last().click();
-  await expect(page.locator('.hm-toast')).toContainText('任务工作区还有未提交改动，先提交或暂存后再释放。');
+  await expect(page.locator('.hm-toast')).toContainText('任务工作区还有未提交改动，先提交或暂存后再停止或释放。');
   await expect(card).toHaveAttribute('data-state', 'main');
   await expect(card.locator('.session-hold-actions .btn')).toHaveText(['释放会话']);
   expect(mock.controlRequests).toEqual([{ action: 'release', expectedRevision: 'r1' }]);

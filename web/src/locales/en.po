@@ -1779,8 +1779,8 @@ msgid "任务"
 msgstr "Task"
 
 #: src/i18n/server-errors.ts
-msgid "任务工作区还有未提交改动，先提交或暂存后再释放。"
-msgstr "The job workspace has uncommitted changes. Commit or stash them before releasing."
+msgid "任务工作区还有未提交改动，先提交或暂存后再停止或释放。"
+msgstr "The job workspace has uncommitted changes. Commit or stash them before stopping or releasing."
 
 #: src/components/message/blocks.tsx
 msgid "任务清单"
