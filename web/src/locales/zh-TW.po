@@ -179,11 +179,13 @@ msgid "{0} {title}"
 msgstr "{0} {title}"
 
 #. placeholder {0}: list.length
+#. placeholder {0}: sessionCount.toString()
 #. placeholder {0}: summary.totalSessions
 #: src/components/costs/charts.tsx
 #: src/components/costs/CostsView.tsx
 #: src/components/mobile/MobileCostsView.tsx
 #: src/components/Sidebar.tsx
+#: src/components/sidebar/ProjectHoverCard.tsx
 msgid "{0} 个会话"
 msgstr "{0} 個工作階段"
 

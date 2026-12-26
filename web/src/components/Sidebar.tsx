@@ -1,4 +1,13 @@
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from 'react';
 import { createPortal } from 'react-dom';
 import {
   reorderSubsequence,
@@ -51,8 +60,11 @@ import { useHeldModifier, useShortcutLabel } from '../shortcuts/useShortcut';
 import type { ShortcutModifierKey } from '../shortcuts/hints';
 import { ScrollingText } from './sidebar/ScrollingText';
 import { SessionHoverCard } from './sidebar/SessionHoverCard';
+import { ProjectHoverCard } from './sidebar/ProjectHoverCard';
 import { sessionCardStatus } from './sidebar/sessionCard';
 import { HoverCard } from './ui/HoverCard';
+import { HoverCardGroupProvider, useHoverCardGroupHost } from './ui/HoverCardGroup';
+import { useServerHome } from '../state/serverHome';
 import {
   buildSidebarSections,
   orderSidebarBlocks,
@@ -69,7 +81,7 @@ import {
   type SidebarArrivalTarget,
   type SidebarMotionAction,
 } from './sidebar/motion';
-import { hasMergedSources, projectForPath, projectMembership } from '../utils/projectPaths';
+import { abbreviateHome, hasMergedSources, projectForPath, projectMembership } from '../utils/projectPaths';
 import type { SidebarMode } from './sidebar/mode';
 import { Brand } from './Brand';
 import { MobileRootHeader } from './mobile/MobileShell';
@@ -502,6 +514,8 @@ export function Sidebar({
   const structureVersion = useSessionStructureVersion();
   const sessionsRef = useRef(sessionsStore.getStructureSnapshot());
   sessionsRef.current = sessionsStore.getStructureSnapshot();
+  const hoverCardGroup = useHoverCardGroupHost();
+  const serverHome = useServerHome();
   const searchShortcut = useShortcutLabel('search-conversations');
   const activityShortcut = useShortcutLabel('toggle-activity-view');
   const [expanded, setExpanded] = useState<Set<string>>(() =>
@@ -557,6 +571,30 @@ export function Sidebar({
   // Drag events can arrive in the same task as dragstart, before React commits
   // the state update. Refs keep the live drag usable in that window.
   const dragRef = useRef<DragState | null>(null);
+  // Chromium re-dispatches pointerover/pointerenter after dragend; that
+  // synthetic event must not arm a hover card until the pointer really moves.
+  const suppressHoverAfterDragRef = useRef(false);
+  const onSidebarPointerOverCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (suppressHoverAfterDragRef.current) {
+      event.stopPropagation();
+      return;
+    }
+    hoverCardGroup.onPointerOverCapture(event);
+  };
+  const onSidebarPointerOutCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (suppressHoverAfterDragRef.current) {
+      const target = event.target;
+      const related = event.relatedTarget;
+      const movedWithinTarget = target instanceof Node && related instanceof Node && target.contains(related);
+      if (!movedWithinTarget) suppressHoverAfterDragRef.current = false;
+    }
+    hoverCardGroup.onPointerOutCapture(event);
+  };
+  const onSidebarPointerMoveCapture = (event: ReactPointerEvent<HTMLDivElement>) => {
+    if (suppressHoverAfterDragRef.current && (event.movementX !== 0 || event.movementY !== 0)) {
+      suppressHoverAfterDragRef.current = false;
+    }
+  };
   const dropTargetRef = useRef<DropTarget | null>(null);
   // Rendered block/project rows are frozen for the whole gesture, so their
   // rectangles are measured once per scroll position instead of on every
@@ -1254,6 +1292,7 @@ export function Sidebar({
     dragRef.current = next;
     setDrag(next);
     if (!next) {
+      suppressHoverAfterDragRef.current = true;
       clearDragGhost();
       setDropTarget(null);
       blockRectsRef.current = null;
@@ -1270,6 +1309,7 @@ export function Sidebar({
     const finish = () => {
       if (!dragRef.current) return;
       dragRef.current = null;
+      suppressHoverAfterDragRef.current = true;
       dropTargetRef.current = null;
       setDrag(null);
       setDropTargetState(null);
@@ -2088,7 +2128,7 @@ export function Sidebar({
       </button>
     );
 
-    return (
+    const sessionRowElement = (
       <div
         key={session.id}
         className={`session-row-wrap ${active ? 'active' : ''} ${
@@ -2131,13 +2171,7 @@ export function Sidebar({
             }
           : {})}
       >
-        {page ? (
-          sessionButton
-        ) : (
-          <HoverCard className="session-card-shell" content={cardContent} delayMs={0}>
-            {sessionButton}
-          </HoverCard>
-        )}
+        {sessionButton}
         {!page && (
           <div className="session-actions">
             {!session.archivedAt && (
@@ -2168,6 +2202,20 @@ export function Sidebar({
           </div>
         )}
       </div>
+    );
+
+    if (page) return sessionRowElement;
+
+    return (
+      <HoverCard
+        className="session-card-shell"
+        content={cardContent}
+        disabled={menu?.session.id === session.id || drag !== null}
+        grouped
+        describedByTarget=".session-row"
+      >
+        {sessionRowElement}
+      </HoverCard>
     );
   };
 
@@ -2204,6 +2252,132 @@ export function Sidebar({
     const projectAttention = isOpen ? null : hiddenAttentionOf(list);
     const projectTarget: SidebarSessionTarget = { kind: 'project', id: project.path };
     const projectDrop = projectDropFor(project.path);
+    const projectRowElement = (
+      <div
+        className={`project-row ${active ? 'active' : ''}${missing ? ' missing' : ''}${
+          list.length > 0 ? ' has-sessions' : ''
+        }${projectMenu?.project.path === project.path ? ' menu-open' : ''}${
+          renamingProject === project.path ? ' renaming' : ''
+        }`}
+        {...dropTopProps(projectTarget)}
+        onContextMenu={(event) => {
+          // While renaming, leave the input's native text menu alone.
+          if (renamingProject === project.path) return;
+          if (page) {
+            // Android's long-press contextmenu would race the 500ms sheet.
+            event.preventDefault();
+            return;
+          }
+          openProjectMenuAt(event, project);
+        }}
+        onPointerDown={(event) => startProjectLongPress(event, project)}
+        onPointerMove={moveLongPress}
+        onPointerUp={cancelLongPress}
+        onPointerCancel={cancelLongPress}
+        onPointerLeave={cancelLongPress}
+      >
+        {renamingProject === project.path ? (
+          <div className="project-toggle project-rename">
+            <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
+              {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
+            </span>
+            <input
+              ref={projectRenameRef}
+              className="rename-input project-rename-input"
+              value={projectRenameValue}
+              maxLength={120}
+              aria-label={t`重命名项目`}
+              onChange={(event) => setProjectRenameValue(event.target.value)}
+              onClick={(event) => event.stopPropagation()}
+              onKeyDown={(event) => {
+                event.stopPropagation();
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  event.preventDefault();
+                  submitProjectRename(project);
+                } else if (event.key === 'Escape') {
+                  event.preventDefault();
+                  setRenamingProject(null);
+                }
+              }}
+              onBlur={() => submitProjectRename(project)}
+            />
+          </div>
+        ) : (
+          <>
+            <button
+              className="project-toggle"
+              onClick={() => toggleProject(project.path)}
+              aria-expanded={isOpen}
+              draggable={!page}
+              onDragStart={!page ? (event) => beginProjectDrag(event, project.path) : undefined}
+              onDragEnd={!page ? () => finishProjectDrag(false) : undefined}
+            >
+              <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
+                {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
+              </span>
+              <ScrollingText className="project-name" text={project.name} hoverRoot=".project-row" />
+              {page && list.length > 0 && (
+                <span className="project-count" aria-label={t`${list.length} 个会话`}>
+                  {list.length}
+                </span>
+              )}
+              {projectAttention && <span className="session-slot">{attentionDot(projectAttention)}</span>}
+            </button>
+            {!page && (
+              <div className="project-actions">
+                <TipGroup>
+                  <TipItem text={t`项目操作`} side="top">
+                    <button
+                      className="project-action"
+                      aria-label={t`项目操作：${project.name}`}
+                      aria-haspopup="menu"
+                      onClick={(event) => openProjectMenuUnder(event, project)}
+                    >
+                      <EllipsisIcon size={14} />
+                    </button>
+                  </TipItem>
+                  <TipItem text={missing ? t`目录不存在，无法新建会话` : t`在此项目新建会话`} side="top">
+                    <button
+                      className="project-action"
+                      aria-label={t`在 ${project.name} 新建会话`}
+                      disabled={missing}
+                      onClick={() => {
+                        onNewChat(project.path);
+                        onClose();
+                      }}
+                    >
+                      <SquarePenIcon size={14} />
+                    </button>
+                  </TipItem>
+                </TipGroup>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    );
+
+    const projectCard =
+      !page && renamingProject !== project.path ? (
+        <HoverCard
+          className="project-card-shell"
+          content={
+            <ProjectHoverCard
+              name={project.name}
+              sessionCount={list.length}
+              path={abbreviateHome(project.path, serverHome)}
+            />
+          }
+          disabled={projectMenu?.project.path === project.path || drag !== null}
+          grouped
+          describedByTarget=".project-toggle"
+        >
+          {projectRowElement}
+        </HoverCard>
+      ) : (
+        projectRowElement
+      );
+
     return (
       <div
         className={`project-group ${
@@ -2238,108 +2412,7 @@ export function Sidebar({
           finishProjectDrag(true);
         }}
       >
-        <div
-          className={`project-row ${active ? 'active' : ''}${missing ? ' missing' : ''}${
-            list.length > 0 ? ' has-sessions' : ''
-          }${projectMenu?.project.path === project.path ? ' menu-open' : ''}${
-            renamingProject === project.path ? ' renaming' : ''
-          }`}
-          {...dropTopProps(projectTarget)}
-          onContextMenu={(event) => {
-            // While renaming, leave the input's native text menu alone.
-            if (renamingProject === project.path) return;
-            if (page) {
-              // Android's long-press contextmenu would race the 500ms sheet.
-              event.preventDefault();
-              return;
-            }
-            openProjectMenuAt(event, project);
-          }}
-          onPointerDown={(event) => startProjectLongPress(event, project)}
-          onPointerMove={moveLongPress}
-          onPointerUp={cancelLongPress}
-          onPointerCancel={cancelLongPress}
-          onPointerLeave={cancelLongPress}
-        >
-          {renamingProject === project.path ? (
-            <div className="project-toggle project-rename">
-              <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
-                {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
-              </span>
-              <input
-                ref={projectRenameRef}
-                className="rename-input project-rename-input"
-                value={projectRenameValue}
-                maxLength={120}
-                aria-label={t`重命名项目`}
-                onChange={(event) => setProjectRenameValue(event.target.value)}
-                onClick={(event) => event.stopPropagation()}
-                onKeyDown={(event) => {
-                  event.stopPropagation();
-                  if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-                    event.preventDefault();
-                    submitProjectRename(project);
-                  } else if (event.key === 'Escape') {
-                    event.preventDefault();
-                    setRenamingProject(null);
-                  }
-                }}
-                onBlur={() => submitProjectRename(project)}
-              />
-            </div>
-          ) : (
-            <>
-              <button
-                className="project-toggle"
-                onClick={() => toggleProject(project.path)}
-                aria-expanded={isOpen}
-                draggable={!page}
-                onDragStart={!page ? (event) => beginProjectDrag(event, project.path) : undefined}
-                onDragEnd={!page ? () => finishProjectDrag(false) : undefined}
-              >
-                <span className={`project-folder-icon ${hasRunning ? 'running' : ''}`} aria-hidden>
-                  {isOpen ? <FolderOpenIcon size={15} /> : <FolderIcon size={15} />}
-                </span>
-                <ScrollingText className="project-name" text={project.name} hoverRoot=".project-row" />
-                {page && list.length > 0 && (
-                  <span className="project-count" aria-label={t`${list.length} 个会话`}>
-                    {list.length}
-                  </span>
-                )}
-                {projectAttention && <span className="session-slot">{attentionDot(projectAttention)}</span>}
-              </button>
-              {!page && (
-                <div className="project-actions">
-                  <TipGroup>
-                    <TipItem text={t`项目操作`} side="top">
-                      <button
-                        className="project-action"
-                        aria-label={t`项目操作：${project.name}`}
-                        aria-haspopup="menu"
-                        onClick={(event) => openProjectMenuUnder(event, project)}
-                      >
-                        <EllipsisIcon size={14} />
-                      </button>
-                    </TipItem>
-                    <TipItem text={missing ? t`目录不存在，无法新建会话` : t`在此项目新建会话`} side="top">
-                      <button
-                        className="project-action"
-                        aria-label={t`在 ${project.name} 新建会话`}
-                        disabled={missing}
-                        onClick={() => {
-                          onNewChat(project.path);
-                          onClose();
-                        }}
-                      >
-                        <SquarePenIcon size={14} />
-                      </button>
-                    </TipItem>
-                  </TipGroup>
-                </div>
-              )}
-            </>
-          )}
-        </div>
+        {projectCard}
         <Collapse fade open={isOpen}>
           <div className="project-sessions">
             {list.length === 0 && <div className="session-empty">{t`暂无会话`}</div>}
@@ -2840,6 +2913,9 @@ export function Sidebar({
           className={`sidebar-scroll hm-scroll-reserve${scrolled ? ' scrolled' : ''}${moreBelow ? ' more-below' : ''}`}
           ref={scrollRef}
           data-mobile-scroll=""
+          onPointerOverCapture={onSidebarPointerOverCapture}
+          onPointerOutCapture={onSidebarPointerOutCapture}
+          onPointerMoveCapture={onSidebarPointerMoveCapture}
           onDragOver={(event) => {
             // Blocks and project groups resolve their boundary from the
             // pointer, including the gaps between them. Without a child
@@ -2867,40 +2943,42 @@ export function Sidebar({
             else finishProjectDrag(true);
           }}
         >
-          {mode === 'activity' ? (
-            <>
-              {activitySections.map((section) =>
-                section.sessions.length === 0 ? null : (
-                  <section className="sidebar-section" key={section.bucket}>
-                    {sectionHead(
-                      activityOpen[section.bucket],
-                      activityLabel(section.bucket),
-                      () => toggleActivitySection(section.bucket),
-                      undefined,
-                      undefined,
-                      undefined,
-                      false,
-                      activityOpen[section.bucket] ? null : hiddenAttentionOf(section.sessions),
-                    )}
-                    <Collapse fade open={activityOpen[section.bucket]}>
-                      <VirtualList
-                        className="sidebar-session-list"
-                        scrollerRef={scrollRef}
-                        items={section.sessions}
-                        itemKey={(session) => session.id}
-                        estimateHeight={32}
-                        gap={1}
-                        renderItem={(session) => sessionRow(session, { activity: true })}
-                      />
-                    </Collapse>
-                  </section>
-                ),
-              )}
-              {!hasActivity && <div className="empty-hint">{t`最近没有会话`}</div>}
-            </>
-          ) : (
-            <>{orderedBlocks.map(renderBlock)}</>
-          )}
+          <HoverCardGroupProvider host={hoverCardGroup}>
+            {mode === 'activity' ? (
+              <>
+                {activitySections.map((section) =>
+                  section.sessions.length === 0 ? null : (
+                    <section className="sidebar-section" key={section.bucket}>
+                      {sectionHead(
+                        activityOpen[section.bucket],
+                        activityLabel(section.bucket),
+                        () => toggleActivitySection(section.bucket),
+                        undefined,
+                        undefined,
+                        undefined,
+                        false,
+                        activityOpen[section.bucket] ? null : hiddenAttentionOf(section.sessions),
+                      )}
+                      <Collapse fade open={activityOpen[section.bucket]}>
+                        <VirtualList
+                          className="sidebar-session-list"
+                          scrollerRef={scrollRef}
+                          items={section.sessions}
+                          itemKey={(session) => session.id}
+                          estimateHeight={32}
+                          gap={1}
+                          renderItem={(session) => sessionRow(session, { activity: true })}
+                        />
+                      </Collapse>
+                    </section>
+                  ),
+                )}
+                {!hasActivity && <div className="empty-hint">{t`最近没有会话`}</div>}
+              </>
+            ) : (
+              <>{orderedBlocks.map(renderBlock)}</>
+            )}
+          </HoverCardGroupProvider>
         </div>
       </aside>
 

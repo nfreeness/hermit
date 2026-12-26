@@ -1183,6 +1183,62 @@ img.brand-mark {
   width: 244px;
 }
 
+/* Project hover card: name, visible session count, a divider and the path. */
+.project-card-shell {
+  width: 244px;
+}
+
+.project-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.project-card-title {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-md);
+  font-weight: 500;
+  line-height: var(--sidebar-text-line);
+  overflow-wrap: anywhere;
+}
+
+.project-card-title svg,
+.project-card-count svg,
+.project-card-path svg {
+  flex: 0 0 auto;
+  color: var(--text-tertiary);
+}
+
+.project-card-count {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+}
+
+.project-card-divider {
+  height: var(--line-width);
+  background: var(--border-default);
+}
+
+.project-card-path {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  font-size: var(--text-sm);
+  line-height: 1.35;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.project-card-path svg {
+  margin-top: 2px;
+}
+
 .session-card {
   display: flex;
   flex-direction: column;

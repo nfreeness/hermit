@@ -1035,37 +1035,51 @@
   }
 }
 
-/* A hover card is the multi-line sibling of a tip: same portal layer and
-   pointer-transparent body, but its own elevated surface with the card shape
-   role. Content owns its internal layout. */
+/* A hover card is the multi-line sibling of a tip: its own elevated surface
+   with the card shape role, below menus and tooltips so those stay readable.
+   It receives the pointer so long content can scroll, and stays inside the
+   viewport via the positioning middleware plus the height cap here. */
 .ui-hover-card {
   position: fixed;
-  z-index: var(--z-tooltip);
+  z-index: var(--z-hover-card);
   box-sizing: border-box;
   max-width: calc(100vw - 16px);
+  max-height: calc(var(--app-view-height, 100dvh) - 16px);
   padding: 12px 16px;
   border: var(--line-width) solid var(--border-default);
   border-radius: var(--radius-surface);
   background: var(--surface-elevated);
   color: var(--text-primary);
   box-shadow: var(--shadow-popover);
-  pointer-events: none;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  pointer-events: auto;
   animation: ui-hover-card-in var(--motion-fast) var(--motion-ease-out);
+}
+
+.ui-hover-card[data-closing] {
+  animation: ui-hover-card-out 100ms linear forwards;
+  pointer-events: none;
 }
 
 @keyframes ui-hover-card-in {
   from {
     opacity: 0;
-    transform: translateY(2px);
   }
   to {
     opacity: 1;
-    transform: translateY(0);
+  }
+}
+
+@keyframes ui-hover-card-out {
+  to {
+    opacity: 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-hover-card {
+  .ui-hover-card,
+  .ui-hover-card[data-closing] {
     animation: none;
   }
 }

@@ -8,6 +8,7 @@ import {
   useState,
   type ComponentProps,
   type MouseEvent as ReactMouseEvent,
+  type PointerEvent as ReactPointerEvent,
   type ReactNode,
 } from 'react';
 import {
@@ -1659,10 +1660,22 @@ export default function App() {
     schedulePeek(false);
   }, [sidebarPeekAllowed, schedulePeek]);
 
-  const onPeekPanelLeave = useCallback(() => {
-    if (!sidebarPeekAllowed) return;
-    schedulePeek(false);
-  }, [sidebarPeekAllowed, schedulePeek]);
+  const onPeekPanelLeave = useCallback(
+    (event?: ReactPointerEvent<HTMLElement>) => {
+      if (!sidebarPeekAllowed) return;
+      // The hover card is a portal outside the aside's DOM subtree; moving
+      // into it (or back from it) must not dismiss a floating sidebar peek.
+      const related = event?.relatedTarget;
+      if (related instanceof Node && event?.currentTarget instanceof Node && event.currentTarget.contains(related)) {
+        return;
+      }
+      const relatedElement =
+        related instanceof Element ? related : related instanceof Node ? related.parentElement : null;
+      if (relatedElement?.closest('.ui-hover-card')) return;
+      schedulePeek(false);
+    },
+    [sidebarPeekAllowed, schedulePeek],
+  );
 
   // A destination change ends any preview from the old view. Clear the pending
   // hover timers too, so a scheduled open cannot land on the destination after

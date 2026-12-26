@@ -9,6 +9,21 @@ export function projectPaths(project: ProjectInfo): string[] {
 }
 
 /**
+ * Abbreviate a POSIX path under the server account's home for display.
+ * Only an absolute POSIX `home` and `path` qualify: Windows-style or relative
+ * paths, an empty home, `/` and sibling prefixes such as `/Users/u2` stay as
+ * written.
+ */
+export function abbreviateHome(path: string, home?: string | null): string {
+  if (!home || !home.startsWith('/') || !path.startsWith('/')) return path;
+  const root = home.replace(/\/+$/, '');
+  if (root === '') return path;
+  if (path.replace(/\/+$/, '') === root) return '~';
+  if (path.startsWith(`${root}/`)) return `~${path.slice(root.length)}`;
+  return path;
+}
+
+/**
  * The project a raw transcript cwd belongs to. This is the only lookup the UI
  * should use for labels, grouping and highlighting; execution code must keep
  * using the real cwd.

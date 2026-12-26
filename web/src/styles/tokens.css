@@ -43,6 +43,7 @@
      (90) and settings (95) keep their own values between the two groups. */
   --z-preview: 76;
   --z-lightbox: 77;
+  --z-hover-card: 99;
   --z-menu: 100;
   --z-tooltip: 110;
   --z-toast: 120;
