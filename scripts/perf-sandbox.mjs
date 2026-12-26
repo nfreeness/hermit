@@ -11,10 +11,35 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { PROJECT_NAMES, SESSION_IDS, projectPaths, writeCorpus } from '../tests/e2e/corpus.ts';
-import { codexHomeFor, writeCodexCorpus } from '../tests/e2e/codex-corpus.ts';
 
 export const repoRoot = fileURLToPath(new URL('..', import.meta.url)).replace(/\/+$/, '');
+
+let configuredHarness = null;
+let defaultHarness = null;
+
+/**
+ * Gates with trusted-mode rules pass base copies of the harness modules and
+ * server wrapper here so candidate corpus/fixture edits are never executed.
+ */
+export function setPerfSandboxHarness(harness) {
+  configuredHarness = harness;
+}
+
+async function getHarness() {
+  if (configuredHarness) return configuredHarness;
+  if (!defaultHarness) {
+    const [corpus, codexCorpus] = await Promise.all([
+      import('../tests/e2e/corpus.ts'),
+      import('../tests/e2e/codex-corpus.ts'),
+    ]);
+    defaultHarness = {
+      corpus,
+      codexCorpus,
+      serverScript: path.join(repoRoot, 'scripts', 'perf-server.mjs'),
+    };
+  }
+  return defaultHarness;
+}
 
 /** Source revision recorded in performance evidence. */
 export function gitInfo() {
@@ -59,6 +84,9 @@ async function freePort() {
  * on a free loopback port. The caller must call `stop()`.
  */
 export async function startPerfSandbox(name, options = {}) {
+  const harness = await getHarness();
+  const { PROJECT_NAMES, SESSION_IDS, projectPaths, writeCorpus } = harness.corpus;
+  const { codexHomeFor, writeCodexCorpus } = harness.codexCorpus;
   const sandbox = path.join(repoRoot, 'tmp', `perf-${name}`);
   const sandboxRoot = path.join(repoRoot, 'tmp') + path.sep;
   if (!sandbox.startsWith(sandboxRoot)) throw new Error(`refusing to wipe ${sandbox}`);
@@ -178,14 +206,14 @@ export async function startPerfSandbox(name, options = {}) {
     HERMIT_REMOTE: '0',
     HERMIT_PERF_OBSERVE: '1',
     HERMIT_PERF_PID_FILE: pidFile,
-    ...(options.serverDir ? { HERMIT_SERVER_DIR: path.resolve(repoRoot, options.serverDir) } : {}),
+    HERMIT_SERVER_DIR: path.resolve(repoRoot, options.serverDir ?? 'server'),
     ...options.env,
   });
 
   let output = '';
   // A wrapper process supervises the server so a gate killed outright cannot
   // leave it orphaned; see scripts/perf-server.mjs.
-  const child = spawn(process.execPath, [path.join(repoRoot, 'scripts', 'perf-server.mjs')], {
+  const child = spawn(process.execPath, [harness.serverScript], {
     cwd: path.join(repoRoot, 'server'),
     env,
     stdio: ['ignore', 'pipe', 'pipe'],

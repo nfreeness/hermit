@@ -447,7 +447,11 @@ function isPerfSensitive(p) {
 
 function isPerfVerification(command) {
   const c = normalize(command);
-  return /\bpnpm\s+(run\s+)?perf:(build|gate|renderer|ledger|workload|mobile|multi-window|desktop-run)\b/.test(c);
+  return (
+    /\bpnpm\s+(run\s+)?perf:(build|gate|renderer|ledger|workload|mobile|multi-window|desktop-run|interactivity)\b/.test(
+      c,
+    ) || /\bcheck-interactivity-baseline\.mjs\b/.test(c)
+  );
 }
 
 function pkgLabel(pkg) {

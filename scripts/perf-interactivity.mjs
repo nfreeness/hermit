@@ -19,28 +19,27 @@
  * After the backfill finishes the probes keep running for a steady window.
  * Reports aggregate the worst trial (`max`) for latency percentiles, event-loop
  * delay and lane occupancy; `--check` fails closed on missing metrics or
- * budgets. `--observe` reports budget failures without failing the process (the
- * first wiring stage required by docs/REVIEW.md), but still exits non-zero for
- * harness/capture errors.
+ * budgets. In trusted mode (CI env or `--trusted-base <ref>`) the budgets,
+ * frozen protocol and budget checker come from the trusted base commit and the
+ * worktree budgets may only tighten interactivity ceilings. A `--check` failure
+ * caused only by retryable wall-clock absolute thresholds runs one more full
+ * attempt with unchanged budgets, preserving the first report next to `--out`
+ * as `*-attempt1.json`; zero-tolerance counters and capture/structure errors
+ * are never retried. `--observe` still records absolute failures without
+ * failing the process for local diagnosis, but hard errors remain non-zero.
  *
- *   pnpm perf:interactivity --check --mode ci --out tmp/perf-interactivity-ci.json
+ *   pnpm perf:interactivity --check --mode ci --trusted-base origin/main --out tmp/perf-interactivity-ci.json
  */
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { cpus, totalmem } from 'node:os';
 import { DatabaseSync } from 'node:sqlite';
 import { once } from 'node:events';
 import path from 'node:path';
-import { writeDenseTextTranscript } from '../server/src/read-model/bench/fixture.ts';
-import { argValue, flag, gitInfo, repoRoot, sleep, startPerfSandbox } from './perf-sandbox.mjs';
-import { enforcePerfNodeVersion } from './perf-node-version.mjs';
-import { validateInteractivityReport, checkPerfBudgets } from './perf-budget.mjs';
-import {
-  INTERACTIVITY_REQUIRED_METRICS,
-  INTERACTIVITY_SCENARIO,
-  INTERACTIVITY_TRIALS,
-  aggregateTrialMetrics,
-} from './perf-workload-protocol.mjs';
+import { argValue, flag, gitInfo, repoRoot, setPerfSandboxHarness, sleep, startPerfSandbox } from './perf-sandbox.mjs';
+import { checkPerfNodeVersion, enforcePerfNodeVersion } from './perf-node-version.mjs';
+import { decideInteractivityRetry, firstAttemptReportPath } from './perf-interactivity-retry.mjs';
+import { importTrustedPerfHarness, loadTrustedPerfRules } from './perf-trusted-rules.mjs';
 
 const require = createRequire(new URL('../server/package.json', import.meta.url));
 const { WebSocket } = require('ws');
@@ -65,11 +64,11 @@ function errorMessage(error) {
   return error instanceof Error ? error.message : String(error);
 }
 
-const budgetFile = path.resolve(
-  repoRoot,
-  argValue('budgets', path.join(repoRoot, 'tests', 'perf', 'perf-budgets.json')),
-);
-enforcePerfNodeVersion({ repoRoot, budgetsFile: budgetFile });
+const directBudgetArg = argValue('budgets');
+const trustedBaseArg = argValue('trusted-base');
+const envBaseRef = process.env.PERF_GATE_BASE_REF;
+const inCi = Boolean(process.env.CI) || process.env.GITHUB_ACTIONS === 'true';
+const trustedMode = Boolean(trustedBaseArg) || inCi;
 
 const outFile = path.resolve(repoRoot, argValue('out', path.join(repoRoot, 'tmp', 'perf-interactivity.json')));
 const mode = argValue('mode', 'ci');
@@ -77,22 +76,105 @@ const check = flag('check');
 const observe = flag('observe');
 const preserve = flag('preserve');
 const allowDirty = flag('allow-dirty');
-const sessionsCount = Math.max(1, Math.round(positiveNumber('sessions', INTERACTIVITY_SCENARIO.sessions)));
-const projectCount = Math.max(1, Math.round(positiveNumber('projects', INTERACTIVITY_SCENARIO.projects)));
-const minMiB = positiveNumber('min-mib', INTERACTIVITY_SCENARIO.minMiB);
-const maxMiB = Math.max(minMiB, positiveNumber('max-mib', INTERACTIVITY_SCENARIO.maxMiB));
-const oversizedMiB = Math.max(maxMiB, positiveNumber('oversized-mib', INTERACTIVITY_SCENARIO.oversizedMiB));
-const trialsCount = Math.max(1, Math.min(5, Math.round(positiveNumber('trials', INTERACTIVITY_TRIALS))));
-const probeIntervalMs = Math.round(positiveNumber('interval-ms', INTERACTIVITY_SCENARIO.probeIntervalMs));
-const steadyMs = Math.round(positiveNumber('steady-ms', INTERACTIVITY_SCENARIO.steadyMs));
-const diagIntervalMs = Math.round(positiveNumber('diag-interval-ms', INTERACTIVITY_SCENARIO.diagIntervalMs));
 const backfillTimeoutMs = Math.round(positiveNumber('backfill-timeout-ms', 420_000));
 const prepTimeoutMs = Math.round(positiveNumber('prep-timeout-ms', 600_000));
 const requestTimeoutMs = Math.round(positiveNumber('request-timeout-ms', 30_000));
 const pinEveryRounds = 10;
 const sandboxName = 'interactivity';
 const sandboxDir = path.join(repoRoot, 'tmp', `perf-${sandboxName}`);
-const startedAt = Date.now();
+let startedAt = Date.now();
+
+let activeProtocol = null;
+let REQUIRED_TRIAL_METRICS = [];
+let sessionsCount = 0;
+let projectCount = 0;
+let minMiB = 0;
+let maxMiB = 0;
+let oversizedMiB = 0;
+let trialsCount = 0;
+let probeIntervalMs = 0;
+let steadyMs = 0;
+let diagIntervalMs = 0;
+
+function applyProtocol(protocol) {
+  const scenario = protocol.INTERACTIVITY_SCENARIO;
+  sessionsCount = Math.max(1, Math.round(positiveNumber('sessions', scenario.sessions)));
+  projectCount = Math.max(1, Math.round(positiveNumber('projects', scenario.projects)));
+  minMiB = positiveNumber('min-mib', scenario.minMiB);
+  maxMiB = Math.max(minMiB, positiveNumber('max-mib', scenario.maxMiB));
+  oversizedMiB = Math.max(maxMiB, positiveNumber('oversized-mib', scenario.oversizedMiB));
+  trialsCount = Math.max(1, Math.min(5, Math.round(positiveNumber('trials', protocol.INTERACTIVITY_TRIALS))));
+  probeIntervalMs = Math.round(positiveNumber('interval-ms', scenario.probeIntervalMs));
+  steadyMs = Math.round(positiveNumber('steady-ms', scenario.steadyMs));
+  diagIntervalMs = Math.round(positiveNumber('diag-interval-ms', scenario.diagIntervalMs));
+  activeProtocol = {
+    requiredMetrics: protocol.INTERACTIVITY_REQUIRED_METRICS,
+    aggregateTrialMetrics: protocol.aggregateTrialMetrics,
+  };
+  REQUIRED_TRIAL_METRICS = protocol.INTERACTIVITY_REQUIRED_METRICS;
+}
+
+let activeBudgetApi = null;
+let activeFixtureApi = null;
+let resolvedRules = null;
+
+async function prepareRules() {
+  if (trustedMode) {
+    if (directBudgetArg !== undefined) {
+      return {
+        ok: false,
+        failures: [
+          '--budgets cannot be used in trusted mode (CI or --trusted-base); budgets come from the trusted base',
+        ],
+        cleanup() {},
+      };
+    }
+    const baseRef = trustedBaseArg ?? envBaseRef;
+    const rules = await loadTrustedPerfRules({ repoRoot, baseRef });
+    if (!rules.ok) return rules;
+    const nodeCheck = checkPerfNodeVersion({
+      repoRoot,
+      nodeVersionFile: rules.nodeVersionFile,
+      budgetsFile: rules.budgetsFile,
+    });
+    if (!nodeCheck.ok) {
+      return { ok: false, failures: [nodeCheck.message ?? 'Node version check failed'], cleanup: rules.cleanup };
+    }
+    let harness;
+    try {
+      harness = await importTrustedPerfHarness(rules.harness);
+    } catch (error) {
+      return {
+        ok: false,
+        failures: [`cannot load trusted harness modules: ${errorMessage(error)}`],
+        cleanup: rules.cleanup,
+      };
+    }
+    setPerfSandboxHarness({
+      corpus: harness.corpus,
+      codexCorpus: harness.codexCorpus,
+      serverScript: harness.serverScript,
+    });
+    activeFixtureApi = harness.fixtureApi;
+    applyProtocol(rules.protocol);
+    activeBudgetApi = rules.budgetApi;
+    resolvedRules = { trusted: rules, budgetFileLabel: `trusted:${rules.baseRef}:tests/perf/perf-budgets.json` };
+    return rules;
+  }
+  const budgetFile = path.resolve(
+    repoRoot,
+    directBudgetArg ?? path.join(repoRoot, 'tests', 'perf', 'perf-budgets.json'),
+  );
+  const protocol = await import('./perf-workload-protocol.mjs');
+  const budgetApi = await import('./perf-budget.mjs');
+  const fixtureApi = await import('../server/src/read-model/bench/fixture.ts');
+  enforcePerfNodeVersion({ repoRoot, budgetsFile: budgetFile });
+  applyProtocol(protocol);
+  activeBudgetApi = budgetApi;
+  activeFixtureApi = fixtureApi;
+  resolvedRules = { trusted: null, budgetFile, budgetFileLabel: path.relative(repoRoot, budgetFile) };
+  return { ok: true, failures: [], cleanup() {} };
+}
 
 function sizeForSession(index) {
   if (index === 0) return oversizedMiB;
@@ -383,7 +465,6 @@ async function closeWebSocket(state) {
 }
 
 const ENDPOINTS = ['health', 'list', 'tail', 'costSummary', 'costSummaryHot', 'changes', 'pin'];
-const REQUIRED_TRIAL_METRICS = INTERACTIVITY_REQUIRED_METRICS;
 
 async function runTrial({ index, plan, cleanupOnStop }) {
   const errors = [];
@@ -754,7 +835,8 @@ async function runTrial({ index, plan, cleanupOnStop }) {
   };
 }
 
-async function main() {
+async function runAttempt({ attempt, outputFile }) {
+  startedAt = Date.now();
   const plan = buildPlan(sandboxDir);
   const errors = [];
   const results = [];
@@ -777,7 +859,7 @@ async function main() {
         for (let index = 0; index < plan.sessions.length; index += 1) {
           const session = plan.sessions[index];
           const dir = path.join(claudeDir, 'projects', directoryNameFor(session.cwd));
-          writeDenseTextTranscript(path.join(dir, `${session.id}.jsonl`), session.targetBytes, {
+          activeFixtureApi.writeDenseTextTranscript(path.join(dir, `${session.id}.jsonl`), session.targetBytes, {
             seed: 5000 + index,
             cwd: session.cwd,
             sessionId: session.id,
@@ -830,10 +912,10 @@ async function main() {
   for (const result of results) {
     for (const error of result.errors) errors.push(`trial ${result.index + 1}: ${error}`);
   }
-  const aggregated = aggregateTrialMetrics(results.map((result) => result.metrics));
+  const aggregated = activeProtocol.aggregateTrialMetrics(results.map((result) => result.metrics));
   const metrics = {};
   for (const [name, value] of Object.entries(aggregated)) metrics[name] = round(value);
-  const missing = INTERACTIVITY_REQUIRED_METRICS.filter((name) => typeof metrics[name] !== 'number');
+  const missing = activeProtocol.requiredMetrics.filter((name) => typeof metrics[name] !== 'number');
   if (missing.length > 0) errors.push(`missing required metrics: ${missing.join(', ')}`);
 
   const summary = {};
@@ -862,6 +944,7 @@ async function main() {
   const report = {
     kind: 'interactivity',
     version: 1,
+    attempt,
     createdAt: new Date().toISOString(),
     durationMs: Date.now() - startedAt,
     git,
@@ -910,10 +993,13 @@ async function main() {
 
   let budgetOutcome = null;
   if (check || observe) {
+    const budgetLabel = resolvedRules?.budgetFileLabel ?? 'tests/perf/perf-budgets.json';
     try {
-      const budgets = JSON.parse(readFileSync(budgetFile, 'utf8'));
-      const validation = validateInteractivityReport(report, budgets, { allowDirty });
-      const result = checkPerfBudgets('interactivity', report, budgets, mode);
+      const budgets = resolvedRules?.trusted
+        ? resolvedRules.trusted.budgets
+        : JSON.parse(readFileSync(resolvedRules?.budgetFile ?? path.join(repoRoot, budgetLabel), 'utf8'));
+      const validation = activeBudgetApi.validateInteractivityReport(report, budgets, { allowDirty });
+      const result = activeBudgetApi.checkPerfBudgets('interactivity', report, budgets, mode);
       const failures = [...validation.failures];
       for (const failure of result.failures) {
         failures.push(
@@ -923,7 +1009,7 @@ async function main() {
         );
       }
       budgetOutcome = {
-        file: path.relative(repoRoot, budgetFile),
+        file: budgetLabel,
         mode,
         validation,
         result,
@@ -932,7 +1018,7 @@ async function main() {
       };
     } catch (error) {
       budgetOutcome = {
-        file: path.relative(repoRoot, budgetFile),
+        file: budgetLabel,
         mode,
         validation: { pass: false, failures: [`cannot read budgets: ${errorMessage(error)}`] },
         result: { pass: false, failures: [], missing: [], checked: [] },
@@ -944,17 +1030,22 @@ async function main() {
   }
   report.pass = report.ok && (!budgetOutcome || budgetOutcome.pass);
 
-  mkdirSync(path.dirname(outFile), { recursive: true });
-  writeFileSync(outFile, `${JSON.stringify(report, null, 2)}\n`);
+  mkdirSync(path.dirname(outputFile), { recursive: true });
+  writeFileSync(outputFile, `${JSON.stringify(report, null, 2)}\n`);
+  return { report, budgetOutcome, metrics };
+}
+
+function reportOutcome({ report, budgetOutcome }, outputFile) {
   console.log(
     JSON.stringify(
       {
         ok: report.ok,
         pass: report.pass,
-        out: path.relative(repoRoot, outFile),
+        attempt: report.attempt,
+        out: path.relative(repoRoot, outputFile),
         durationMs: report.durationMs,
         trials: trialsCount,
-        metrics,
+        metrics: report.metrics,
         failures: budgetOutcome?.failures ?? [],
         errors: report.errors,
       },
@@ -989,6 +1080,50 @@ async function main() {
     }
   } else if (!report.ok) {
     process.exitCode = 1;
+  }
+}
+
+async function main() {
+  let rules;
+  try {
+    rules = await prepareRules();
+  } catch (error) {
+    console.error(`perf-interactivity: trusted rule setup failed: ${errorMessage(error)}`);
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    if (!rules.ok) {
+      for (const failure of rules.failures ?? []) console.error(`perf-interactivity: ${failure}`);
+      console.error('perf-interactivity: trusted rule check failed; refusing to sample or judge the run');
+      process.exitCode = 1;
+      return;
+    }
+    const attempt1Path = firstAttemptReportPath(outFile);
+    rmSync(attempt1Path, { force: true });
+
+    let outcome = await runAttempt({ attempt: 1, outputFile: outFile });
+    const decision = decideInteractivityRetry({
+      check,
+      observe,
+      attemptsDone: 0,
+      report: outcome.report,
+      validation: outcome.budgetOutcome?.validation,
+      budgetResult: outcome.budgetOutcome?.result,
+    });
+    if (decision.retry) {
+      copyFileSync(outFile, attempt1Path);
+      console.error(
+        `perf-interactivity: attempt 1 failed absolute thresholds (${outcome.budgetOutcome?.failures.join('; ')}); retrying once with unchanged budgets; first report preserved at ${path.relative(repoRoot, attempt1Path)}`,
+      );
+      outcome = await runAttempt({ attempt: 2, outputFile: outFile });
+    } else if (!outcome.report.pass && outcome.report.ok) {
+      console.error(`perf-interactivity: not retrying (${decision.reason})`);
+    }
+    reportOutcome(outcome, outFile);
+  } finally {
+    rules.cleanup?.();
+    resolvedRules?.trusted?.cleanup?.();
   }
 }
 

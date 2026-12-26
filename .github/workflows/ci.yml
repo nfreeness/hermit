@@ -244,8 +244,15 @@ jobs:
       }}
     runs-on: [self-hosted, macOS]
     timeout-minutes: 30
+    env:
+      # Trusted rules base: PRs compare against their base commit; schedule /
+      # manual runs compare against main.
+      PERF_GATE_BASE_REF: ${{ github.event.pull_request.base.sha || 'origin/main' }}
     steps:
+      # Full history so the trusted base commit is available for rule lookups.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: pnpm/action-setup@v6
         with:
@@ -260,6 +267,19 @@ jobs:
         run: |
           pnpm install --frozen-lockfile
           pnpm exec playwright install chromium
+
+      # 先由受信任代码校验门禁脚本：base 存在 perf-trusted-rules 时用它从 base
+      # 取出的副本执行，避免候选脚本在执行前就改写校验逻辑或直接退出。
+      - name: 门禁脚本受信任校验
+        run: |
+          preflight_dir="$(mktemp -d)"
+          trap 'rm -rf "$preflight_dir"' EXIT
+          if git cat-file -e "$PERF_GATE_BASE_REF:scripts/perf-trusted-rules.mjs" 2>/dev/null; then
+            git show "$PERF_GATE_BASE_REF:scripts/perf-trusted-rules.mjs" > "$preflight_dir/perf-trusted-rules.mjs"
+            node "$preflight_dir/perf-trusted-rules.mjs" --repo-root "$PWD" --base "$PERF_GATE_BASE_REF"
+          else
+            node scripts/perf-trusted-rules.mjs --repo-root "$PWD" --base "$PERF_GATE_BASE_REF"
+          fi
 
       - name: 性能观察构建
         run: pnpm perf:build
@@ -306,16 +326,20 @@ jobs:
         if: ${{ github.event_name == 'schedule' }}
         run: pnpm perf:multi-window --check --mode nightly --out tmp/perf-multi-window-nightly.json
 
-      # 交互延迟门禁按 REVIEW 规则先观察一轮（记录阈值超出但不拦截；采集、
-      # 报告结构或冻结场景校验失败仍非零）。确认无误报后再改为 --check，
-      # 并确保预算规则来自受信任基线而不是被评判分支。
-      - name: 交互延迟与回填预算（CI，观察）
-        if: ${{ github.event_name != 'schedule' }}
-        run: pnpm perf:interactivity --mode ci --observe --out tmp/perf-interactivity-ci.json
+      # 主线程同步调用守卫的 allowlist 只允许收紧（对照受信任基线）。
+      - name: 同步调用守卫基线只收紧校验
+        run: pnpm -C server exec tsx ../scripts/check-interactivity-baseline.mjs --base "$PERF_GATE_BASE_REF"
 
-      - name: 交互延迟与回填预算（nightly，观察）
+      # 交互延迟门禁：预算、冻结协议与判定逻辑来自受信任基线（PERF_GATE_BASE_REF），
+      # 被评判分支只能收紧互动阈值；墙钟类绝对阈值超标时脚本内整段重跑一次并保留
+      # 首次报告（-attempt1.json），零容忍计数与采集/结构错误不重试。
+      - name: 交互延迟与回填预算（CI）
+        if: ${{ github.event_name != 'schedule' }}
+        run: pnpm -C server exec tsx ../scripts/perf-interactivity.mjs --mode ci --check --trusted-base "$PERF_GATE_BASE_REF" --out tmp/perf-interactivity-ci.json
+
+      - name: 交互延迟与回填预算（nightly）
         if: ${{ github.event_name == 'schedule' }}
-        run: pnpm perf:interactivity --mode nightly --observe --out tmp/perf-interactivity-nightly.json
+        run: pnpm -C server exec tsx ../scripts/perf-interactivity.mjs --mode nightly --check --trusted-base "$PERF_GATE_BASE_REF" --out tmp/perf-interactivity-nightly.json
 
       # 8h 全量 soak 只能在自托管 runner 上显式触发；每日在固定硬件上用
       # 短时 smoke 兜住绝对预算与报告结构，漂移预算由 soak 作业与单测覆盖。
@@ -339,7 +363,9 @@ jobs:
             tmp/perf-multi-window-ci.json
             tmp/perf-multi-window-nightly.json
             tmp/perf-interactivity-ci.json
+            tmp/perf-interactivity-ci-attempt1.json
             tmp/perf-interactivity-nightly.json
+            tmp/perf-interactivity-nightly-attempt1.json
             tmp/perf-soak-smoke.json
           if-no-files-found: ignore
           retention-days: 14
