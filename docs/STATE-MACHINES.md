@@ -304,6 +304,17 @@
 - **窗口替换并发**：保留前缀的 `merged` tail 帧不递增 `windowEpoch`、不清恢复、不重置预算，下一页读取最新游标；`reloadDetail`/`loadFull` 或其他 tail 帧导致的整窗替换同理，只有可证明的分支切换（元数据完整且 `turns` 不含基窗最后回合）、`reset` 或 `historyTruncated` 才 `cancelLoadToTarget('reset')`，其结果按 `exhausted` 清记录回底；同分支、partial 或缺 `turns` 的替换保留恢复，在途旧页按新窗口游标重取或直接在新窗口找到锚点（旧页计入页预算；搜索跳转等显式目的地仍按 destinations 规则接管视口）。
 - **日志**：每个尝试 token 最多一次 `session_restore_stopped`（`reason`、`pages`、`rows`、`budgetPages`、`budgetRows`），不记锚点文本或消息内容。
 
+### 14.2 会话大纲与导航跳转（`outline` / `loadAround` / `MessageNav`）
+
+- **大纲状态**：每会话 `OutlineClientState = { sessionId, outlineVersion, total, items（升序连续后缀）, olderCursor, loadedCount, complete, status: idle|loading|error, failureKind?, loadingMore }`。打开首屏落定（`paintable`/已展示缓存或帧）才请求最新页；切会话中止在途请求并恢复该会话缓存（或空），页面隐藏时中止请求并把 `loading`/`loadingMore` 收回 `idle`，重新可见时若当前会话尚无版本或仍需自动补齐则续取一次（错误态不自动重试）；缓存为 16 会话/2 MiB LRU，当前会话受保护。
+- **加载与补齐**：`refreshOutline` 先取最新页（首个请求可带 `If-None-Match` 抑或已缓存版本），304 只保持既有条目并检查是否仍需补齐；随后按 `olderCursor` 单飞循环取更早页直到 `complete` 或自动预算 `min(total, 4000)`（`OUTLINE_AUTO_MAX_ENTRIES`）。`outlineVersion` 变化、`reset` 或版本不符的页整份丢弃并从最新页重取/应用（最多重置 2 次），旧页绝不跨版本合并；`loadMoreOutline` 由顶部控件显式触发，追加下一代更早条目且保留已加载条目，`loadingMore` 期间不重复发起。刷新入口只有：首屏落定一次、`turn_end`、detail `reset`/分支切换/`editFrom`/compaction 触发的 `invalidateOutline`、持久窗口出现大纲未含用户行的 300ms 去抖刷新、手动重试（`openState` 失败不触发）。助手流式 delta 不改变用户行，不发起大纲请求。
+- **失败与合并**：失败保留已加载大纲（不清空条目、不改 transcript/打开状态），`status='error'` 且首屏已落定时显示非阻塞重试；按 `sessionId|reason|code` 去重记 `outline_fetch_failed` warn（`reason` 为 `auth`/`missing`/`http`/`timeout`/`network`/`failed`，`code` 如 `http_404`/`timeout`/`network`；不含预览/正文）。合并视图 = 已加载大纲条目 + 已加载窗口用户行 + live 本地用户行，按 `itemId` 去重、窗口/本地预览优先；新 live 用户行立即成为 tick，落盘刷新后按 `itemId` 替换不重复；窗口裁剪/替换/尾帧只影响预览与几何。
+- **跳转阶段**：目标行已在窗口直接 `jumpToItem`（平滑锚定到所属回合头）；否则按大纲索引与窗口边界判上下方：
+  - 上方：捕获临时 `olderAnchor` 并调 `loadToTarget`（共享单次 6 页/1200 行预算，不超 `WINDOW_ROWS`）。`found` 落位；`budget` 且本页仍新增行时保留窗口与锚点、显示「继续加载到该消息」，重试开新预算继续；预算无进展（无新增行或窗口余量不足）转 `around`；`failed` 保留窗口与锚点、显示「无法跳转到该消息」可重试；`exhausted` 清保存视图、置跟随贴底并提示；`cancelled` 释放锚点。
+  - 下方或回退：`loadAround` 单飞调 `api.sessionPage(around=<itemId>, limit/maxBytes=现有页预算)`，成功整窗替换 transcript/`detailRef`/`memoryRef` 并清旧游标与 `olderAnchor`（窗口 ≤`WINDOW_ROWS`，遵守 `hasMoreBefore && !before` 不写缓存，绝不写 `tail-segments`），再挂目的地落位；`reset` 不改变窗口，调 `invalidateOutline` 重取大纲并显示「该消息已不存在」；`failed` 不改变窗口并显示「无法跳转到该消息」可重试；超过窗口行数的响应按失败处理。
+- **取消与并发**：新点击取代旧跳转（旧请求 abort、旧结果忽略），在途请求按会话/请求序号/大纲代次校验，切会话丢弃不串会话。加载期间读者滚轮/触摸/翻页键、发送或切回过取消当前跳转并恢复自由滚动；任务落定后释放手势监听。所有阶段不置 `openState=failed`、不清已显示内容。
+- **日志**：每次跳转结束按 `sessionId|reason|pages|rows|usedAround` 去重记 `outline_jump_stopped` info（`reason` 为 `found`/`exhausted`/`budget`/`failed`/`cancelled`/`reset`，`pages`/`rows` 为本次加载量，`usedAround` 表示是否走整窗替换），不记目标文本、预览或会话内容。服务端大纲读取失败记 `outline_read_failed` warn（`sessionId`/`code`）。
+
 ## 15. Web 连接生命周期（`connectionController`）
 
 状态只有 `connecting | online | reconnecting | unauthorized`（`connected` 仅 `online` 为真）；`navigator.onLine === false` 只是 `reconnecting` 的展示分支，不改变状态机，也不作为活性证据。
