@@ -443,6 +443,12 @@ export type SessionControl =
 
 export interface SessionSummary {
   id: string;
+  /**
+   * The run that created this session, persisted by Hermit when the runtime
+   * adopted the id. Stable across renames, goal updates, restarts and TTL
+   * cleanup; absent on sessions Hermit did not create or old servers.
+   */
+  originRunId?: string;
   projectId: string;
   projectPath: string;
   /**
@@ -3380,6 +3386,11 @@ export const CLIENT_LOG_EVENT_LEVELS = {
   ws_resync_rejected: 'warn',
   ws_handler_failed: 'error',
   delivery_disconnected: 'info',
+  draft_promoted: 'info',
+  draft_rollback: 'info',
+  draft_unconfirmed: 'warn',
+  draft_recheck: 'info',
+  draft_abandoned: 'info',
   session_open_failed: 'warn',
   session_open_offline: 'warn',
   older_prefetch_stopped: 'info',
@@ -3438,6 +3449,7 @@ export const CLIENT_LOG_DATA_KEYS = [
   'opened',
   'retryAttempt',
   'reason',
+  'result',
   'suppressed',
   'kind',
   'delayMs',

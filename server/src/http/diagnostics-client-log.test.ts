@@ -418,6 +418,77 @@ test('delivery_disconnected accepts identifiers and counts, drops unknown keys, 
   assert.ok(!readFileSync(clientLogFile, 'utf8').includes(bodyText));
 });
 
+test('draft lifecycle events accept source/reason/code, drop prompt text, and stay at info', async () => {
+  const bodyText = '乐观会话正文不要落盘';
+  const response = await post(
+    {
+      client: { clientId: 'tab-draft', app: 'web' },
+      events: [
+        { msg: 'draft_promoted', data: { source: 'session_started' } },
+        { msg: 'draft_rollback', data: { reason: 'turn_end_error', code: 'run_timeout' } },
+        { msg: 'draft_rollback', data: { reason: 'rejected', text: bodyText } },
+      ],
+    },
+    tokens.a,
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(response.body, { accepted: 2, dropped: 1 });
+
+  const lines = clientLines().filter((entry) => entry.bindings.clientId === 'tab-draft');
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0]?.level, 'info');
+  assert.equal(lines[0]?.msg, 'draft_promoted');
+  assert.deepEqual(lines[0]?.data, { source: 'session_started' });
+  assert.equal(lines[1]?.level, 'info');
+  assert.equal(lines[1]?.msg, 'draft_rollback');
+  assert.deepEqual(lines[1]?.data, { reason: 'turn_end_error', code: 'run_timeout' });
+  assert.ok(!readFileSync(clientLogFile, 'utf8').includes(bodyText));
+});
+
+test('draft reconciliation events use fixed levels, accept result, and drop content or unknown keys', async () => {
+  const bodyText = '对账日志不要包含正文';
+  const response = await post(
+    {
+      client: { clientId: 'tab-reconcile', app: 'web' },
+      events: [
+        {
+          msg: 'draft_unconfirmed',
+          data: { reason: 'detail_failed', code: 'http_409', source: 'hello' },
+        },
+        {
+          msg: 'draft_recheck',
+          data: { result: 'unconfirmed', reason: 'partial_timeout', code: 'timeout' },
+        },
+        { msg: 'draft_rollback', data: { reason: 'user_restore' } },
+        { msg: 'draft_abandoned', data: { source: 'candidate' } },
+        { msg: 'draft_unconfirmed', data: { reason: 'list_failed', text: bodyText, name: 'draft.png' } },
+        { msg: 'draft_unconfirmed', level: 'error', data: { reason: 'list_failed' } },
+      ],
+    },
+    tokens.a,
+  );
+  assert.equal(response.status, 202);
+  assert.deepEqual(response.body, { accepted: 4, dropped: 2 });
+
+  const lines = clientLines().filter((entry) => entry.bindings.clientId === 'tab-reconcile');
+  assert.deepEqual(
+    lines.map((entry) => ({ msg: entry.msg, level: entry.level })),
+    [
+      { msg: 'draft_unconfirmed', level: 'warn' },
+      { msg: 'draft_recheck', level: 'info' },
+      { msg: 'draft_rollback', level: 'info' },
+      { msg: 'draft_abandoned', level: 'info' },
+    ],
+  );
+  assert.deepEqual(lines[0]?.data, { reason: 'detail_failed', code: 'http_409', source: 'hello' });
+  assert.deepEqual(lines[1]?.data, { result: 'unconfirmed', reason: 'partial_timeout', code: 'timeout' });
+  assert.deepEqual(lines[2]?.data, { reason: 'user_restore' });
+  assert.deepEqual(lines[3]?.data, { source: 'candidate' });
+  const raw = readFileSync(clientLogFile, 'utf8');
+  assert.equal(raw.includes(bodyText), false);
+  assert.equal(raw.includes('draft.png'), false);
+});
+
 test('tests never write to the real state directory by default', () => {
   assert.equal(defaultClientLogFile(), null);
 });

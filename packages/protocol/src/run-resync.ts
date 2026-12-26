@@ -257,9 +257,15 @@ export const RUN_RESYNC_MAX_CONCURRENT_PER_CONNECTION = 2;
 export const CLOSE_OUTBOUND_OVERFLOW = 4003;
 
 export const SESSION_TAIL_CAPABILITY = 'session_tail';
+/** The server persists the run id that created a session as `originRunId` on summaries. */
+export const SESSION_ORIGIN_RUN_CAPABILITY = 'session_origin_run';
 
 export type ClientCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY | typeof SESSION_TAIL_CAPABILITY;
-export type ServerCapability = 'resync' | typeof FRAME_CHUNKS_CAPABILITY | typeof SESSION_TAIL_CAPABILITY;
+export type ServerCapability =
+  | 'resync'
+  | typeof FRAME_CHUNKS_CAPABILITY
+  | typeof SESSION_TAIL_CAPABILITY
+  | typeof SESSION_ORIGIN_RUN_CAPABILITY;
 export const CLIENT_CAPABILITIES: readonly ClientCapability[] = [
   'resync',
   FRAME_CHUNKS_CAPABILITY,
@@ -269,6 +275,7 @@ export const SERVER_CAPABILITIES: readonly ServerCapability[] = [
   'resync',
   FRAME_CHUNKS_CAPABILITY,
   SESSION_TAIL_CAPABILITY,
+  SESSION_ORIGIN_RUN_CAPABILITY,
 ];
 
 export type RunResyncErrorCode =
