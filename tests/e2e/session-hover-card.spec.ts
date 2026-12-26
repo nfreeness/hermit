@@ -162,11 +162,32 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await expect(card).toBeVisible();
   await expect(card).toHaveAttribute('role', 'tooltip');
   await expect(card.locator('.session-card-title')).toHaveText(TITLES.group);
+  await expect(card.locator('.session-card-title')).toHaveCSS('white-space', 'nowrap');
+  await expect(card.locator('.session-card-title')).toHaveCSS('text-overflow', 'ellipsis');
+  await expect(card.locator('.session-card-title')).toHaveCSS('overflow', 'hidden');
   await expect(card.locator('.session-card-project')).toHaveText('Hermit');
   await expect(card.locator('.session-card-project')).not.toContainText('/');
   await expect(card.locator('.session-card-time')).not.toBeEmpty();
   await expect(card.locator('.session-card-status')).toHaveText('运行中 · 等待 1 个后台任务');
   await expect(card.locator('.session-card-dot')).toHaveClass(/running/);
+  await expect(card.locator('.session-card-body')).toBeVisible();
+  await expect(card.locator('.session-card-body')).not.toHaveClass(/live/);
+  // Live activity replaces the transcript preview and keeps the body pure text.
+  sendFrame({
+    type: 'session_activity',
+    sessionId: SESSION_IDS.group,
+    activity: { kind: 'reply', text: '正在核对合并脚本。' },
+  });
+  await expect(card.locator('.session-card-body')).toHaveText('正在核对合并脚本。');
+  await expect(card.locator('.session-card-body')).toHaveClass(/live/);
+  sendFrame({
+    type: 'session_activity',
+    sessionId: SESSION_IDS.group,
+    activity: { kind: 'tool', name: 'Read', input: { file_path: 'scripts/merge-to-main.mjs' } },
+  });
+  await expect(card.locator('.session-card-body')).toHaveText('读取 merge-to-main.mjs');
+  await expect(card.locator('.session-card-body')).not.toHaveClass(/live/);
+  await expect(card.locator('.session-card-body svg')).toHaveCount(0);
   await expect(card).toHaveCSS('pointer-events', 'auto');
   const cardId = await card.getAttribute('id');
   expect(cardId).toBeTruthy();
@@ -174,7 +195,7 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   const box = await card.boundingBox();
   const rowBox = await pausedRow.boundingBox();
   if (!box || !rowBox) throw new Error('missing card or row box');
-  expect(box.width).toBeCloseTo(244, 0);
+  expect(box.width).toBeCloseTo(288, 0);
   expect(box.x).toBeGreaterThan(rowBox.x + rowBox.width - 1);
   expect(box.y).toBeLessThan(rowBox.y + rowBox.height);
   await page.screenshot({ path: path.join(artifacts, 'session-card-light.png') });
@@ -185,6 +206,7 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
 
   await idleRow.hover();
   await expect(card.locator('.session-card-title')).toHaveText(TITLES.short);
+  await expect(card.locator('.session-card-body')).toHaveText('这是一条很短的回答。');
   await expect(card.locator('.session-card-status')).toHaveText('空闲');
 
   await endedRow.hover();
