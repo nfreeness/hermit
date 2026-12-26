@@ -259,7 +259,17 @@ import {
 import { useSessionsData, type DetailGoalPolicy, type OlderPageSource } from './state/sessions';
 import { unreadClearTimestamp } from './state/unreadAck';
 import { BASE_CLIENT_CAPABILITIES, negotiatedClientCapabilities } from './state/sessionTail';
-import { canAutoReadOpen, hasVisibleOpenContent } from './state/sessionOpen';
+import { canAutoReadOpen, hasVisibleOpenContent, isPaintableOpen } from './state/sessionOpen';
+import {
+  emptyOutlineState,
+  mergeOutlineNavEntries,
+  outlineAutoShouldContinue,
+  outlineEntryZone,
+  outlineRemainingCount,
+  windowOutlineBounds,
+  type OutlineNavEntry,
+  type OutlineWindowRowInput,
+} from './state/outline';
 import { isSessionWatchedNow, usePresence } from './state/presence';
 import { rightSidebarKey, useLayout } from './state/layout';
 import { START_FOCUSED } from './state/focusedWindow';
@@ -1839,6 +1849,12 @@ export default function App() {
     discardOlder,
     loadToTarget,
     cancelLoadToTarget,
+    loadAround,
+    cancelLoadAround,
+    outline,
+    refreshOutline,
+    loadMoreOutline,
+    invalidateOutline,
     loadFull,
     patchSessionLocal,
     applyServerActivity,
@@ -2164,6 +2180,16 @@ export default function App() {
   const restoreRef = useRef<SessionView | null>(null);
   /** Non-blocking stop notice when a bounded restore spent its budget or failed. */
   const [restorePrompt, setRestorePrompt] = useState<{ sessionId: string; reason: 'budget' | 'failed' } | null>(null);
+  /** Non-blocking notice for an outline jump that could not land. */
+  const [jumpNotice, setJumpNotice] = useState<{
+    sessionId: string;
+    entry: OutlineNavEntry;
+    reason: 'budget' | 'failed' | 'reset' | 'exhausted';
+  } | null>(null);
+  /** Entry the rail keeps highlighted while an async jump is in flight. */
+  const [pendingJumpId, setPendingJumpId] = useState<string | null>(null);
+  const cancelNavJumpRef = useRef<(reason?: 'reader' | 'session' | 'send' | 'superseded') => void>(() => {});
+  const navJumpLogRef = useRef('');
   /** Bumped when a restore attempt is armed or a load result reruns landing. */
   const [restoreTick, setRestoreTick] = useState(0);
   const [restoreLoading, setRestoreLoading] = useState(false);
@@ -2307,6 +2333,7 @@ export default function App() {
     // The reader moved on their own: a restore still settling must not pull
     // the transcript back to the remembered row.
     cancelRestoreRef.current('reader');
+    cancelNavJumpRef.current?.('reader');
     restoreRef.current = null;
     pendingBottomRef.current = false;
     stickRef.current = false;
@@ -5220,13 +5247,13 @@ export default function App() {
   }, [planCandidateItems]);
 
   const jumpToItem = useCallback(
-    (itemId: string) => {
+    (itemId: string): Promise<boolean> => {
       const root = scrollRef.current;
-      if (!root) return;
+      if (!root) return Promise.resolve(false);
       const row = rows.find(
         (candidate) => candidate.desc.id === itemId || candidate.detailId === itemId || candidate.liveItemId === itemId,
       );
-      if (!row) return;
+      if (!row) return Promise.resolve(false);
       // A rail click is the reader leaving the tail. The jump owns the
       // viewport until it settles: the stream must not pin the transcript back
       // underneath it, and a pending session landing must not either.
@@ -5293,6 +5320,16 @@ export default function App() {
       };
 
       let cancelled = false;
+      let resolveJump: (landed: boolean) => void = () => {};
+      const result = new Promise<boolean>((resolve) => {
+        resolveJump = resolve;
+      });
+      let settledJump = false;
+      const settleJump = (landed: boolean) => {
+        if (settledJump) return;
+        settledJump = true;
+        resolveJump(landed);
+      };
       const timers: number[] = [];
       /** Stop the loop; the offset stays wherever the destination left it. */
       const detach = () => {
@@ -5308,10 +5345,12 @@ export default function App() {
       const cancel = () => {
         detach();
         cancelDestination(seq);
+        settleJump(false);
       };
       const finish = () => {
         detach();
         endDestination(seq);
+        settleJump(true);
       };
       // A deliberate scroll during the flight wins; never snap the reader back.
       const onUserIntent = () => cancel();
@@ -5376,6 +5415,7 @@ export default function App() {
         lastTop = root.scrollTop;
         timers.push(window.setTimeout(poll, 160));
       });
+      return result;
     },
     [
       rows,
@@ -5391,6 +5431,391 @@ export default function App() {
       writeViewport,
     ],
   );
+
+  /* -------------------------- session outline nav ------------------------- */
+
+  const rowsForNavRef = useRef(rows);
+  rowsForNavRef.current = rows;
+  const jumpToItemRef = useRef(jumpToItem);
+  jumpToItemRef.current = jumpToItem;
+
+  const navEntries = useMemo<OutlineNavEntry[]>(() => {
+    const windowInputs: OutlineWindowRowInput[] = [];
+    for (const row of visibleRows) {
+      if (row.desc.kind !== 'user') continue;
+      const text = (row.desc.text ?? '').trim();
+      const preview = text ? text.replace(/\s+/g, ' ') : row.desc.hasImages ? t`[图片]` : '';
+      const rowKey = rowKeyByItemId.get(row.desc.id) ?? row.key;
+      windowInputs.push({
+        rowKey,
+        itemId: row.desc.id,
+        preview,
+        ...(row.desc.turnId ? { turnId: row.desc.turnId } : {}),
+      });
+    }
+    const liveInputs: OutlineWindowRowInput[] = [];
+    for (const ref of liveRows) {
+      if (ref.desc.kind !== 'user') continue;
+      const text = (ref.desc.text ?? '').trim();
+      const preview = text ? text.replace(/\s+/g, ' ') : ref.desc.hasImages ? t`[图片]` : '';
+      const rowKey = rowKeyByItemId.get(ref.desc.id);
+      liveInputs.push({
+        ...(rowKey ? { rowKey } : {}),
+        itemId: ref.desc.id,
+        preview,
+        ...(ref.desc.turnId ? { turnId: ref.desc.turnId } : {}),
+      });
+    }
+    const outlineForView = outline.sessionId === activeSessionId ? outline : emptyOutlineState(activeSessionId);
+    return mergeOutlineNavEntries(outlineForView, windowInputs, liveInputs);
+  }, [visibleRows, liveRows, outline, activeSessionId, rowKeyByItemId]);
+
+  const navEntriesRef = useRef(navEntries);
+  navEntriesRef.current = navEntries;
+
+  const outlineForActive = outline.sessionId === activeSessionId ? outline : null;
+  const outlineOpenSettled =
+    Boolean(activeSessionId) && openState.sessionId === activeSessionId && isPaintableOpen(openState);
+  const outlineRemaining = outlineForActive ? outlineRemainingCount(outlineForActive) : 0;
+  const outlineCanLoadMore = Boolean(
+    outlineForActive && outlineForActive.olderCursor !== null && !outlineAutoShouldContinue(outlineForActive),
+  );
+  const outlineMoreLoading = Boolean(
+    outlineForActive && (outlineForActive.loadingMore || outlineForActive.status === 'loading'),
+  );
+  const outlineShowError = Boolean(outlineForActive && outlineForActive.status === 'error' && outlineOpenSettled);
+
+  const outlineFetchKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!outlineOpenSettled || !activeSessionId) return;
+    if (outlineFetchKeyRef.current === activeSessionId) return;
+    outlineFetchKeyRef.current = activeSessionId;
+    void refreshOutline(activeSessionId);
+    return () => {
+      if (outlineFetchKeyRef.current === activeSessionId) outlineFetchKeyRef.current = null;
+    };
+  }, [activeSessionId, outlineOpenSettled, refreshOutline]);
+
+  // A persisted window user row absent from the already-loaded outline means
+  // the outline is stale (new turn, external write, branch drift). Merge this
+  // into one debounced refresh per missing set/version; assistant deltas do
+  // not change user rows and therefore never schedule a request.
+  const outlineMissingKeyRef = useRef('');
+  useEffect(() => {
+    if (!activeSessionId || !outlineOpenSettled) return;
+    const current = outline.sessionId === activeSessionId ? outline : null;
+    if (
+      !current ||
+      current.outlineVersion === null ||
+      current.status !== 'idle' ||
+      current.loadingMore ||
+      outlineAutoShouldContinue(current)
+    ) {
+      return;
+    }
+    const known = new Set(current.items.map((item) => item.itemId));
+    const missing: string[] = [];
+    for (const row of baseRows) {
+      if (row.kind !== 'user') continue;
+      if (!known.has(row.id)) missing.push(row.id);
+    }
+    if (missing.length === 0) {
+      outlineMissingKeyRef.current = '';
+      return;
+    }
+    const key = `${activeSessionId}|${current.outlineVersion}|${missing.join(',')}`;
+    if (outlineMissingKeyRef.current === key) return;
+    const timer = window.setTimeout(() => {
+      if (activeSessionRef.current !== activeSessionId) return;
+      outlineMissingKeyRef.current = key;
+      void refreshOutline(activeSessionId);
+    }, 300);
+    return () => window.clearTimeout(timer);
+  }, [activeSessionId, outlineOpenSettled, outline, baseRows, refreshOutline]);
+
+  type OutlineJumpReason = 'found' | 'exhausted' | 'budget' | 'failed' | 'cancelled' | 'reset';
+  interface ActiveNavJump {
+    id: number;
+    sessionId: string;
+    entry: OutlineNavEntry;
+    controller: AbortController;
+    gestureCleanup: (() => void) | null;
+    cancelReason: 'reader' | 'session' | 'send' | 'superseded' | null;
+  }
+  const navJumpRef = useRef<ActiveNavJump | null>(null);
+  const navJumpSeqRef = useRef(0);
+
+  const logOutlineJump = useCallback(
+    (sessionId: string, reason: OutlineJumpReason, pages: number, rows: number, usedAround: boolean) => {
+      if (activeSessionRef.current !== sessionId) return;
+      const key = `${sessionId}|${reason}|${pages}|${rows}|${usedAround}`;
+      if (navJumpLogRef.current === key) return;
+      navJumpLogRef.current = key;
+      logClientEvent('info', 'outline_jump_stopped', { reason, pages, rows, usedAround });
+    },
+    [],
+  );
+
+  const cancelActiveNavJump = useCallback(
+    (reason: 'reader' | 'session' | 'send' | 'superseded' = 'reader') => {
+      const jump = navJumpRef.current;
+      if (!jump) return;
+      navJumpRef.current = null;
+      if (jump.cancelReason === null) jump.cancelReason = reason;
+      jump.gestureCleanup?.();
+      jump.gestureCleanup = null;
+      if (!jump.controller.signal.aborted) jump.controller.abort();
+      cancelLoadAround();
+      if (reason !== 'superseded') {
+        setPendingJumpId((cur) => (cur === jump.entry.id ? null : cur));
+      }
+    },
+    [cancelLoadAround],
+  );
+  cancelNavJumpRef.current = cancelActiveNavJump;
+
+  useEffect(() => {
+    cancelActiveNavJump('session');
+    setPendingJumpId(null);
+    setJumpNotice(null);
+    navJumpLogRef.current = '';
+    outlineMissingKeyRef.current = '';
+  }, [activeSessionId, cancelActiveNavJump]);
+
+  const waitForTargetAndJump = useCallback(
+    async (
+      sessionId: string,
+      targetId: string,
+      jump: ActiveNavJump,
+    ): Promise<'landed' | 'cancelled' | 'missing' | 'superseded'> => {
+      const hasRow = () =>
+        rowsForNavRef.current.some(
+          (row) => row.desc.id === targetId || row.detailId === targetId || row.liveItemId === targetId,
+        );
+      for (let attempt = 0; attempt < 30; attempt += 1) {
+        if (jump.cancelReason === 'superseded') return 'superseded';
+        if (jump.cancelReason !== null) return 'cancelled';
+        if (activeSessionRef.current !== sessionId || navJumpRef.current !== jump) return 'cancelled';
+        if (hasRow()) {
+          jump.gestureCleanup?.();
+          jump.gestureCleanup = null;
+          const landed = await jumpToItemRef.current(targetId);
+          if (jump.cancelReason === 'superseded') return 'superseded';
+          if (jump.cancelReason !== null) return 'cancelled';
+          if (landed) return 'landed';
+          return hasRow() ? 'cancelled' : 'missing';
+        }
+        await new Promise<void>((resolve) => {
+          window.requestAnimationFrame(() => resolve());
+        });
+      }
+      return 'missing';
+    },
+    [],
+  );
+
+  const performOutlineJump = useCallback(
+    async (clicked: OutlineNavEntry): Promise<void> => {
+      const sessionId = activeSessionRef.current;
+      if (!sessionId) return;
+      const entry = navEntriesRef.current.find((candidate) => candidate.id === clicked.id) ?? clicked;
+      cancelActiveNavJump('superseded');
+      cancelDestination();
+      cancelRestoreRef.current('reader');
+      cancelLoadAround();
+      releaseOlderAnchor();
+      setJumpNotice((current) => (current && current.sessionId === sessionId ? null : current));
+
+      const controller = new AbortController();
+      const jump: ActiveNavJump = {
+        id: ++navJumpSeqRef.current,
+        sessionId,
+        entry,
+        controller,
+        gestureCleanup: null,
+        cancelReason: null,
+      };
+      navJumpRef.current = jump;
+      setPendingJumpId(entry.id);
+
+      // Reading gestures during the asynchronous load cancel the jump; the
+      // smooth-scroll phase installs its own listeners inside jumpToItem.
+      const root = scrollRef.current;
+      const onGesture = () => cancelActiveNavJump('reader');
+      const onKeyDown = (event: KeyboardEvent) => {
+        const target = event.target;
+        if (target instanceof HTMLElement && target.closest('input, textarea, select, [contenteditable="true"]')) {
+          return;
+        }
+        if (!['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) {
+          return;
+        }
+        cancelActiveNavJump('reader');
+      };
+      root?.addEventListener('wheel', onGesture, { passive: true });
+      root?.addEventListener('touchstart', onGesture, { passive: true });
+      window.addEventListener('keydown', onKeyDown);
+      jump.gestureCleanup = () => {
+        root?.removeEventListener('wheel', onGesture);
+        root?.removeEventListener('touchstart', onGesture);
+        window.removeEventListener('keydown', onKeyDown);
+      };
+
+      const settleNotice = (reason: 'budget' | 'failed' | 'reset' | 'exhausted') => {
+        if (activeSessionRef.current !== sessionId) return;
+        setJumpNotice({ sessionId, entry, reason });
+      };
+
+      const runAround = async (): Promise<void> => {
+        releaseOlderAnchor();
+        const outcome = await loadAround(sessionId, entry.id);
+        if (jump.cancelReason === 'superseded') return;
+        if (outcome.result === 'cancelled') {
+          logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, true);
+          return;
+        }
+        if (jump.cancelReason !== null) {
+          logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, true);
+          return;
+        }
+        if (outcome.result === 'found') {
+          const landed = await waitForTargetAndJump(sessionId, entry.id, jump);
+          if (landed === 'superseded') return;
+          if (landed === 'landed') {
+            logOutlineJump(sessionId, 'found', outcome.pages, outcome.rows, true);
+          } else if (landed === 'cancelled') {
+            logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, true);
+          } else {
+            settleNotice('failed');
+            logOutlineJump(sessionId, 'failed', outcome.pages, outcome.rows, true);
+          }
+          return;
+        }
+        if (outcome.result === 'reset') {
+          invalidateOutline(sessionId);
+          settleNotice('reset');
+          logOutlineJump(sessionId, 'reset', outcome.pages, outcome.rows, true);
+          return;
+        }
+        settleNotice('failed');
+        logOutlineJump(sessionId, 'failed', outcome.pages, outcome.rows, true);
+      };
+
+      try {
+        const targetInRows = rowsForNavRef.current.some(
+          (row) => row.desc.id === entry.id || row.detailId === entry.id || row.liveItemId === entry.id,
+        );
+        if (targetInRows) {
+          jump.gestureCleanup?.();
+          jump.gestureCleanup = null;
+          const landed = await jumpToItemRef.current(entry.id);
+          if (jump.cancelReason === 'superseded') return;
+          if (jump.cancelReason !== null || !landed) {
+            logOutlineJump(sessionId, 'cancelled', 0, 0, false);
+          } else {
+            logOutlineJump(sessionId, 'found', 0, 0, false);
+          }
+          return;
+        }
+
+        const entriesNow = navEntriesRef.current;
+        const bounds = windowOutlineBounds(entriesNow);
+        const zone = outlineEntryZone(entry, bounds);
+        if (zone !== 'above') {
+          await runAround();
+          return;
+        }
+
+        const element = scrollRef.current;
+        const anchor = element ? captureOlderAnchor(element, RESTORE_ANCHOR_TTL_MS) : null;
+        if (anchor) armOlderAnchor(anchor, RESTORE_ANCHOR_TTL_MS);
+        else releaseOlderAnchor();
+        const outcome = await loadToTarget(sessionId, entry.id, { signal: controller.signal });
+        if (jump.cancelReason === 'superseded') {
+          keepOlderAnchor();
+          return;
+        }
+        if (jump.cancelReason !== null || outcome.result === 'cancelled') {
+          keepOlderAnchor();
+          logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, false);
+          return;
+        }
+        if (outcome.result === 'found') {
+          const landed = await waitForTargetAndJump(sessionId, entry.id, jump);
+          if (landed === 'superseded') return;
+          if (landed === 'landed') {
+            logOutlineJump(sessionId, 'found', outcome.pages, outcome.rows, false);
+          } else if (landed === 'cancelled') {
+            logOutlineJump(sessionId, 'cancelled', outcome.pages, outcome.rows, false);
+          } else {
+            keepOlderAnchor();
+            settleNotice('failed');
+            logOutlineJump(sessionId, 'failed', outcome.pages, outcome.rows, false);
+          }
+          return;
+        }
+        if (outcome.result === 'budget') {
+          // A budget stop that loaded rows waits for the reader's retry; once
+          // the window cannot take another page (no rows added or no budget
+          // left), switch to around-window lookup instead of looping forever.
+          if (outcome.budgetRows > 0 && outcome.rows > 0) {
+            keepOlderAnchor();
+            settleNotice('budget');
+            logOutlineJump(sessionId, 'budget', outcome.pages, outcome.rows, false);
+            return;
+          }
+          await runAround();
+          return;
+        }
+        if (outcome.result === 'failed') {
+          keepOlderAnchor();
+          settleNotice('failed');
+          logOutlineJump(sessionId, 'failed', outcome.pages, outcome.rows, false);
+          return;
+        }
+        // exhausted: older pages cannot supply the target; use the existing
+        // gone-target rule (forget the saved view and return to the tail).
+        clearSessionView(sessionId);
+        stickRef.current = true;
+        const scrollElement = scrollRef.current;
+        if (scrollElement) pinToBottom(scrollElement, true);
+        settleNotice('exhausted');
+        logOutlineJump(sessionId, 'exhausted', outcome.pages, outcome.rows, false);
+      } finally {
+        jump.gestureCleanup?.();
+        jump.gestureCleanup = null;
+        if (navJumpRef.current === jump) {
+          navJumpRef.current = null;
+          if (activeSessionRef.current === sessionId && jump.cancelReason === null) {
+            setPendingJumpId((cur) => (cur === entry.id ? null : cur));
+          }
+        }
+      }
+    },
+    [
+      armOlderAnchor,
+      cancelActiveNavJump,
+      cancelDestination,
+      cancelLoadAround,
+      captureOlderAnchor,
+      keepOlderAnchor,
+      invalidateOutline,
+      loadAround,
+      loadToTarget,
+      logOutlineJump,
+      pinToBottom,
+      refreshOutline,
+      releaseOlderAnchor,
+      waitForTargetAndJump,
+    ],
+  );
+
+  const retryOutlineJump = useCallback(() => {
+    const notice = jumpNotice;
+    if (!notice || notice.sessionId !== activeSessionRef.current) return;
+    const entry = navEntriesRef.current.find((candidate) => candidate.id === notice.entry.id) ?? notice.entry;
+    void performOutlineJump(entry);
+  }, [jumpNotice, performOutlineJump]);
 
   const running = Boolean(viewRun && !viewRun.ended);
   streamingRef.current = running;
@@ -6425,6 +6850,7 @@ export default function App() {
         return false;
       }
       cancelRestoreRef.current('reader');
+      cancelNavJumpRef.current('send');
       const runId = uid();
       // One uuid, three consumers: the server stamps it on the jsonl user row,
       // the live echo reuses it as the turn id, and the optimistic bubble below
@@ -7200,6 +7626,9 @@ export default function App() {
       }
       if (message.type === 'turn_end') {
         dispatch({ type: 'event', message });
+        if (message.sessionId && message.sessionId === activeSessionRef.current) {
+          void refreshOutline(message.sessionId);
+        }
         if (!message.sessionId || message.sessionId === activeSessionRef.current) {
           setSubagentVersion((value) => value + 1);
         }
@@ -7436,6 +7865,7 @@ export default function App() {
       sessionsChanged,
       reloadDetail,
       refreshDetail,
+      refreshOutline,
       patchSessionLocal,
       applyServerActivity,
       removeSessionLocal,
@@ -8108,6 +8538,7 @@ export default function App() {
       pushSessionPath(id);
       return;
     }
+    cancelNavJumpRef.current('reader');
     followBottomIntent();
     const element = scrollRef.current;
     if (element) pinToBottom(element, true);
@@ -9099,6 +9530,8 @@ export default function App() {
         setToast(t`连接已断开，正在重连，编辑内容已保留`);
         return;
       }
+      cancelNavJumpRef.current('send');
+      invalidateOutline(sessionId);
       recordInFlightSend(inFlightSendsRef.current, {
         runId,
         itemId: turnUuid,
@@ -9126,7 +9559,7 @@ export default function App() {
       followBottomIntent();
       setToast(t`已从这条消息重新生成`);
     },
-    [chatMode, permissionMode, selectedModel, selectedEffort, followBottomIntent],
+    [chatMode, permissionMode, selectedModel, selectedEffort, followBottomIntent, invalidateOutline],
   );
 
   const askSide = useCallback((text: string) => {
@@ -9825,6 +10258,7 @@ export default function App() {
     }
     const current = sessionId ? activeRunForSession(runsState, sessionId) : draftRun;
     cancelRestoreRef.current('reader');
+    cancelNavJumpRef.current('send');
     /** The server accepted the interjection: clear what it carried. */
     const settleSent = (clientId: string) => {
       // A rejected enqueue restores the draft, including images a compact
@@ -11153,6 +11587,7 @@ export default function App() {
                 // A real reader move takes ownership from a restore or clears
                 // its stop notice; our own prepend compensation is not a move.
                 cancelRestoreRef.current('reader');
+                if (destinationRef.current === null) cancelNavJumpRef.current('reader');
               }
               // Fold the reader's own movement into a pending anchor before
               // acknowledging it. The correction restores an absolute position,
@@ -11472,6 +11907,37 @@ export default function App() {
             </div>
           )}
 
+          {outlineShowError && activeSessionId && (
+            <div className="transcript-status" role="status" aria-live="polite" data-outline-status="error">
+              <span>{t`消息导航加载失败`}</span>
+              <button type="button" className="btn-ghost small" onClick={() => void refreshOutline(activeSessionId)}>
+                {t`重试`}
+              </button>
+            </div>
+          )}
+
+          {jumpNotice && jumpNotice.sessionId === activeSessionId && (
+            <div className="transcript-status" role="status" aria-live="polite" data-jump-status={jumpNotice.reason}>
+              {jumpNotice.reason === 'budget' ? (
+                <>
+                  <span>{t`该消息尚未加载`}</span>
+                  <button type="button" className="btn-ghost small" onClick={retryOutlineJump}>
+                    {t`继续加载到该消息`}
+                  </button>
+                </>
+              ) : jumpNotice.reason === 'failed' ? (
+                <>
+                  <span>{t`无法跳转到该消息`}</span>
+                  <button type="button" className="btn-ghost small" onClick={retryOutlineJump}>
+                    {t`重试`}
+                  </button>
+                </>
+              ) : (
+                <span>{t`该消息已不存在`}</span>
+              )}
+            </div>
+          )}
+
           {/* The manual history entry replaces the old in-flow loading chip.
           It overlays the top of the pane, pointer events only on the button,
           and appears only after automatic prefetch stopped on a budget or a
@@ -11508,8 +11974,25 @@ export default function App() {
             />
           )}
 
-          {visibleRows.length > 0 && (
-            <MessageNav rows={visibleRows} questionTools={questionTools} onJump={jumpToItem} rowTop={navRowTop} />
+          {(navEntries.length > 0 || outlineRemaining > 0) && (
+            <MessageNav
+              entries={navEntries}
+              rows={visibleRows}
+              questionTools={questionTools}
+              onJump={(entry) => {
+                void performOutlineJump(entry);
+              }}
+              rowTop={navRowTop}
+              outlineTotal={outlineForActive?.total ?? 0}
+              outlineLoaded={navEntries.length}
+              pendingJumpId={pendingJumpId}
+              outlineRemaining={outlineRemaining}
+              outlineLoadingMore={outlineMoreLoading}
+              outlineCanLoadMore={outlineCanLoadMore}
+              onLoadMoreOutline={() => {
+                if (activeSessionId) void loadMoreOutline(activeSessionId);
+              }}
+            />
           )}
 
           {/* Everything below the transcript: the jump-to-bottom pill is anchored
@@ -11529,6 +12012,7 @@ export default function App() {
                   aria-label={bottomLabel}
                   onClick={() => {
                     const element = scrollRef.current;
+                    cancelNavJumpRef.current('reader');
                     followBottomIntent();
                     if (element) pinToBottom(element, true);
                   }}

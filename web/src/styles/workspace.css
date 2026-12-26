@@ -701,6 +701,29 @@
   display: none;
 }
 
+.message-nav .outline-more {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  height: 24px;
+  padding: 3px 10px;
+  border-radius: var(--radius-pill);
+  background: var(--surface-elevated);
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+
+.message-nav .outline-more:hover:not(:disabled) {
+  color: var(--text-primary);
+}
+
+.message-nav .outline-more:disabled {
+  opacity: 0.6;
+}
+
 .message-rail {
   position: absolute;
   top: 50%;
@@ -3353,6 +3376,14 @@ img.welcome-icon {
 /* An open-status bar and a restore notice can both be present; stack them. */
 .transcript-status + .transcript-status {
   top: 38px;
+}
+
+.transcript-status ~ .transcript-status ~ .transcript-status {
+  top: 70px;
+}
+
+.transcript-status ~ .transcript-status ~ .transcript-status ~ .transcript-status {
+  top: 102px;
 }
 
 .transcript-status + .transcript-status ~ .older-entry {

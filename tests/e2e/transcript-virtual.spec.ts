@@ -1,5 +1,5 @@
 import { test, expect, type APIRequestContext, type Page } from '@playwright/test';
-import type { Block, Item, SessionDetail, TurnInfo } from '@hermit/protocol';
+import type { Block, Item, SessionDetail, SessionOutlinePage, TurnInfo } from '@hermit/protocol';
 import { readToken } from './token';
 import { withCompact } from './display';
 import { disableTailCapability } from './tail';
@@ -110,9 +110,25 @@ async function mockTranscript(
   const pageStart = options.pageStart ?? olderTurns;
   const initial = makeSyntheticDetail(base, options, { start: pageStart, end: turns }, pageStart > 0);
   const older = olderTurns > 0 ? makeSyntheticDetail(base, options, { start: 0, end: olderTurns }, false) : null;
+  const outline: SessionOutlinePage = {
+    sessionId: SESSION,
+    outlineVersion: 'synthetic-virtual-outline',
+    total: turns,
+    items: Array.from({ length: turns }, (_, index) => ({
+      index,
+      itemId: `u-${index}`,
+      turnId: `t-${index}`,
+      preview: `第 ${index} 轮提问：请检查第 ${index} 项配置并给出结论。`,
+    })),
+    olderCursor: null,
+  };
   let olderRequests = 0;
   await page.route(`**/api/sessions/${SESSION}**`, async (route) => {
     const url = new URL(route.request().url());
+    if (url.pathname === `/api/sessions/${SESSION}/outline`) {
+      await route.fulfill({ json: outline });
+      return;
+    }
     if (url.pathname !== `/api/sessions/${SESSION}`) {
       await route.continue();
       return;

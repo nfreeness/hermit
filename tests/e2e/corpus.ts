@@ -28,6 +28,8 @@ export const SESSION_IDS = {
   compactAlt: '6b379889-c40b-4b53-94a5-3badd35e6afb',
   /** Six prompts: the nav rail has plenty of ticks. */
   nav: '0304a8f1-2a41-4ef4-83d6-4c4a5568b39e',
+  /** 600 user prompts: outline auto-fill crosses the 200-entry page limit and samples to 80 DOM ticks. */
+  outline: '6d7e8f90-1a2b-4c3d-9e4f-5a6b7c8d9e0f',
   subagent: '74e43701-aad3-4cc4-860b-12f6b20a3354',
   /** Prose, tool calls, prose in one turn. */
   group: 'd0f70fd4-dc6c-4db6-8ae6-20ebed15a710',
@@ -89,6 +91,7 @@ export const TITLES = {
   duplicate: '重复渲染样本',
   compact: '上下文压缩样本',
   nav: '消息导航样本',
+  outline: '大纲长会话样本',
   group: '过程分组样本',
   subagent: '子代理样本',
   long: '长消息样本',
@@ -420,6 +423,21 @@ export function writeCorpus(options: { claudeConfigDir: string; repoRoot: string
     nav.endTurn();
   }
   all.push(...nav.take());
+
+  // 600 short turns with tool rows: exceeds the 200-entry outline page limit
+  // (client must auto-fill older pages) and makes the newest tail window too
+  // far from the first tick for one bounded target load, exercising budget
+  // retry and an around-window replacement.
+  const outline = new Session(SESSION_IDS.outline, paths.hermit, Date.UTC(2026, 9, 14, 9, 0));
+  for (let index = 0; index < 600; index += 1) {
+    outline.prompt(`大纲问题 ${index + 1}：用于全会话导航的稳定条目。`);
+    outline.text(`大纲回答 ${index + 1}。`);
+    for (let tool = 0; tool < 3; tool += 1) {
+      outline.tool('Bash', { command: `echo outline-${index}-${tool}` }, `outline-result-${index}-${tool}`);
+    }
+    outline.endTurn();
+  }
+  all.push(...outline.take());
 
   // Subagent: the parent launches a Task; the child transcript lives under
   // `<sessionId>/subagents`.

@@ -33,12 +33,23 @@ import { useClientStores } from './clientStoreProvider';
 import {
   MEMORY_ROWS,
   MEMORY_SESSIONS,
+  OUTLINE_CACHE_BYTES,
+  OUTLINE_CACHE_ENTRIES,
   RESTORE_MAX_PAGES,
   RESTORE_MAX_ROWS,
   WINDOW_ROWS,
   evictWeighted,
   totalWeight,
 } from './memoryBudget';
+import {
+  OUTLINE_PAGE_LIMIT,
+  appendOutlineOlderPage,
+  applyOutlineLatestPage,
+  emptyOutlineState,
+  outlineAutoShouldContinue,
+  outlineStateBytes,
+  type OutlineClientState,
+} from './outline';
 import { descFromItem, lastServerDesc, type RowDesc } from './rowDesc';
 import type { TranscriptMeta, TranscriptStructure } from './transcriptStore';
 import {
@@ -184,6 +195,26 @@ function isTransientOpenError(error: unknown): boolean {
   if (error instanceof UnauthorizedError) return false;
   if (error instanceof DOMException) return error.name === 'TimeoutError';
   return error instanceof TypeError;
+}
+
+function isAbortError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === 'AbortError') ||
+    (error instanceof Error && error.name === 'AbortError')
+  );
+}
+
+/** Stable reason/code pair for `outline_fetch_failed` (never content). */
+function outlineFailureOf(error: unknown): { reason: string; code: string } {
+  if (error instanceof UnauthorizedError) return { reason: 'auth', code: 'http_401' };
+  if (error instanceof ApiError) {
+    return { reason: error.status === 404 ? 'missing' : 'http', code: `http_${error.status}` };
+  }
+  if (error instanceof RequestTimeoutError || (error instanceof DOMException && error.name === 'TimeoutError')) {
+    return { reason: 'timeout', code: 'timeout' };
+  }
+  if (error instanceof TypeError) return { reason: 'network', code: 'network' };
+  return { reason: 'failed', code: 'failed' };
 }
 
 /**
@@ -378,6 +409,18 @@ interface SessionsData {
   ) => Promise<HistoryLoadOutcome>;
   /** Abort the active restore loop; `reset` settles as exhausted instead of cancelled. */
   cancelLoadToTarget: (reason?: HistoryCancelReason, id?: string | null) => void;
+  /** Whole-session user-message outline for the active session. */
+  outline: OutlineClientState;
+  /** Fetch the latest outline page (with `If-None-Match`) and auto-fill older pages. */
+  refreshOutline: (id?: string | null) => Promise<void>;
+  /** Explicit "load earlier user messages" control: append one older outline page. */
+  loadMoreOutline: (id?: string | null) => Promise<boolean>;
+  /** Discard the outline and any in-flight response (branch/reset/edit/compaction). */
+  invalidateOutline: (id?: string | null) => void;
+  /** Replace the loaded window around a jump target: single-flight `around` page. */
+  loadAround: (id: string | null, targetItemId: string) => Promise<AroundLoadOutcome>;
+  /** Abort an in-flight around replacement when the reader or sender takes over. */
+  cancelLoadAround: () => void;
   /**
    * Replace the loaded window with the whole transcript. Only a jump to a row
    * outside the window needs it; scrolling never does.
@@ -449,6 +492,13 @@ interface SessionsData {
   setUnauthorized: (value: boolean) => void;
 }
 
+/** Result of a bounded `around` window replacement triggered by a rail jump. */
+export interface AroundLoadOutcome {
+  result: 'found' | 'reset' | 'failed' | 'cancelled';
+  pages: number;
+  rows: number;
+}
+
 export interface DetailGoalStamp {
   connection: number;
   epoch: number;
@@ -510,6 +560,40 @@ export function useSessionsData(
   const openRetryTimerRef = useRef<number | null>(null);
   const openRetryAttemptsRef = useRef(0);
   const reloadDetailRef = useRef<((id?: string | null, force?: boolean) => Promise<unknown>) | null>(null);
+  const [outlineState, setOutlineState] = useState<OutlineClientState>(() => emptyOutlineState(activeSessionId));
+  const outlineStateRef = useRef(outlineState);
+  outlineStateRef.current = outlineState;
+  const outlineStoreRef = useRef(new Map<string, OutlineClientState>());
+  const outlineWeightsRef = useRef(new Map<string, number>());
+  const outlineAbortRef = useRef<{
+    id: string;
+    controller: AbortController;
+    seq: number;
+    kind: 'refresh' | 'older';
+  } | null>(null);
+  const outlineSeqRef = useRef(0);
+  const outlineErrorLogRef = useRef('');
+  const abortOutlineFlight = useCallback((id?: string | null) => {
+    const flight = outlineAbortRef.current;
+    if (!flight) return;
+    if (id && flight.id !== id) return;
+    outlineAbortRef.current = null;
+    outlineSeqRef.current += 1;
+    if (!flight.controller.signal.aborted) flight.controller.abort();
+  }, []);
+  const forgetOutline = useCallback(
+    (id: string) => {
+      abortOutlineFlight(id);
+      outlineStoreRef.current.delete(id);
+      outlineWeightsRef.current.delete(id);
+      if (outlineStateRef.current.sessionId === id || activeRef.current === id) {
+        const empty = emptyOutlineState(activeRef.current === id ? id : outlineStateRef.current.sessionId);
+        outlineStateRef.current = empty;
+        setOutlineState(empty);
+      }
+    },
+    [abortOutlineFlight],
+  );
   const clearOpenRetry = useCallback(() => {
     if (openRetryTimerRef.current !== null) {
       window.clearTimeout(openRetryTimerRef.current);
@@ -549,6 +633,7 @@ export function useSessionsData(
   );
   const handleOpen404 = useCallback(
     (id: string, fromDetailRefresh = false) => {
+      forgetOutline(id);
       const current = openStateRef.current;
       const stored = transcript.getMeta();
       const storedDetail = stored?.summary.id === id ? transcript.getDetail() : null;
@@ -596,7 +681,7 @@ export function useSessionsData(
         logClientEvent('warn', 'session_open_failed', { code: 'http_404', source: 'http' });
       }
     },
-    [dispatchOpen, transcript],
+    [dispatchOpen, forgetOutline, transcript],
   );
   const reportOpenFailure = useCallback(
     (id: string, error: unknown) => {
@@ -615,6 +700,7 @@ export function useSessionsData(
         hasVisibleOpenContent(previous) &&
         (previous.phase === 'paintable' || previous.phase === 'empty-session');
       if (offline) {
+        if (!visibleOnScreen) abortOutlineFlight(id);
         if (visibleOnScreen) {
           dispatchOpen({ type: 'degraded', sessionId: id, kind: 'offline' });
           const next = openStateRef.current;
@@ -657,6 +743,7 @@ export function useSessionsData(
         }
         return;
       }
+      abortOutlineFlight(id);
       const transient = isTransientOpenError(error);
       if (transient && previous.sessionId === id) {
         // A retry already scheduled owns the next attempt; another concurrent
@@ -694,7 +781,7 @@ export function useSessionsData(
         logClientEvent('warn', 'session_open_failed', { code, source: 'http' });
       }
     },
-    [clearOpenRetry, dispatchOpen, handleOpen404],
+    [abortOutlineFlight, clearOpenRetry, dispatchOpen, handleOpen404],
   );
   const [tailStateVersion, setTailStateVersion] = useState(0);
   const queueRef = useRef<OptimisticSessionQueue | null>(null);
@@ -950,6 +1037,14 @@ export function useSessionsData(
     controller: AbortController;
     reason: HistoryCancelReason | null;
   } | null>(null);
+  /** The single-flight `around` jump window replacement. */
+  const aroundFlightRef = useRef<{
+    id: string;
+    targetId: string;
+    controller: AbortController;
+    seq: number;
+  } | null>(null);
+  const aroundSeqRef = useRef(0);
 
   /**
    * Clear the in-flight registrations that a newer detail request replaces.
@@ -1628,6 +1723,331 @@ export function useSessionsData(
     [resetOlder],
   );
 
+  const currentOutlineFor = useCallback((target: string): OutlineClientState => {
+    if (activeRef.current === target && outlineStateRef.current.sessionId === target) return outlineStateRef.current;
+    return outlineStoreRef.current.get(target) ?? emptyOutlineState(target);
+  }, []);
+
+  const cacheOutline = useCallback((next: OutlineClientState, protect?: string | null) => {
+    const id = next.sessionId;
+    if (!id) return;
+    const map = outlineStoreRef.current;
+    const weights = outlineWeightsRef.current;
+    map.delete(id);
+    weights.delete(id);
+    const weight = outlineStateBytes(next);
+    if (weight <= OUTLINE_CACHE_BYTES) {
+      map.set(id, next);
+      weights.set(id, weight);
+    }
+    const victims = evictWeighted(
+      map.keys(),
+      weights,
+      totalWeight(weights),
+      { entries: OUTLINE_CACHE_ENTRIES, weight: OUTLINE_CACHE_BYTES },
+      protect ?? activeRef.current,
+    );
+    for (const victim of victims) {
+      map.delete(victim);
+      weights.delete(victim);
+    }
+  }, []);
+
+  const commitOutline = useCallback(
+    (next: OutlineClientState, options: { cache?: boolean } = {}) => {
+      if (options.cache !== false) cacheOutline(next);
+      if (next.sessionId === activeRef.current || next.sessionId === null) {
+        outlineStateRef.current = next;
+        setOutlineState(next);
+      }
+    },
+    [cacheOutline],
+  );
+
+  const startOutlineFlight = useCallback(
+    (target: string, kind: 'refresh' | 'older') => {
+      abortOutlineFlight();
+      const controller = new AbortController();
+      const flight = { id: target, controller, seq: ++outlineSeqRef.current, kind };
+      outlineAbortRef.current = flight;
+      return flight;
+    },
+    [abortOutlineFlight],
+  );
+
+  const releaseOutlineFlight = useCallback((flight: { seq: number }) => {
+    if (outlineAbortRef.current?.seq === flight.seq) outlineAbortRef.current = null;
+  }, []);
+
+  const logOutlineFailure = useCallback((target: string, error: unknown) => {
+    const info = outlineFailureOf(error);
+    const key = `${target}|${info.reason}|${info.code}`;
+    if (outlineErrorLogRef.current === key) return info;
+    outlineErrorLogRef.current = key;
+    logClientEvent('warn', 'outline_fetch_failed', { reason: info.reason, code: info.code });
+    return info;
+  }, []);
+
+  const refreshOutline = useCallback(
+    async (id?: string | null): Promise<void> => {
+      const target = id === undefined ? activeRef.current : id;
+      if (!target || activeRef.current !== target) return;
+      const previous = currentOutlineFor(target);
+      const flight = startOutlineFlight(target, 'refresh');
+      const signal = flight.controller.signal;
+      const isCurrent = () =>
+        outlineAbortRef.current === flight &&
+        flight.seq === outlineSeqRef.current &&
+        activeRef.current === target &&
+        !signal.aborted;
+      commitOutline({ ...previous, sessionId: target, status: 'loading', failureKind: undefined, loadingMore: false });
+      try {
+        let state = currentOutlineFor(target);
+        let needLatest = true;
+        let resets = 0;
+        while (true) {
+          if (needLatest) {
+            const etag = resets === 0 ? state.outlineVersion : null;
+            const result = await api.sessionOutline(target, {
+              limit: OUTLINE_PAGE_LIMIT,
+              ...(etag ? { etag } : {}),
+              signal,
+            });
+            if (!isCurrent()) return;
+            if (result.data === null) {
+              // 304: same version. Keep loaded entries and top up if an earlier
+              // attempt stopped short of the auto budget.
+              state = { ...state, status: 'idle', failureKind: undefined, loadingMore: false };
+              needLatest = false;
+              commitOutline(state);
+              if (!outlineAutoShouldContinue(state)) break;
+              continue;
+            }
+            state = applyOutlineLatestPage(state, result.data);
+            outlineErrorLogRef.current = '';
+            commitOutline(state);
+            needLatest = false;
+            if (!outlineAutoShouldContinue(state)) break;
+            continue;
+          }
+          if (!outlineAutoShouldContinue(state)) break;
+          const cursor = state.olderCursor;
+          if (!cursor) break;
+          const result = await api.sessionOutline(target, {
+            cursor,
+            limit: OUTLINE_PAGE_LIMIT,
+            signal,
+          });
+          if (!isCurrent()) return;
+          if (result.data === null) break;
+          const page = result.data;
+          if (page.reset) {
+            if (++resets > 2) break;
+            // Discard the old pagination and adopt the server's latest page.
+            state = applyOutlineLatestPage(state, page);
+            outlineErrorLogRef.current = '';
+            commitOutline(state);
+            if (!outlineAutoShouldContinue(state)) break;
+            continue;
+          }
+          if (page.outlineVersion !== state.outlineVersion) {
+            if (++resets > 2) break;
+            // A page from another version must never merge; drop old entries and
+            // fetch the latest page from scratch.
+            state = emptyOutlineState(target);
+            commitOutline({ ...state, status: 'loading' });
+            needLatest = true;
+            continue;
+          }
+          const merged = appendOutlineOlderPage(state, page);
+          if (!merged) {
+            if (++resets > 2) break;
+            state = emptyOutlineState(target);
+            commitOutline({ ...state, status: 'loading' });
+            needLatest = true;
+            continue;
+          }
+          state = merged;
+          outlineErrorLogRef.current = '';
+          commitOutline(state);
+        }
+        if (!isCurrent()) return;
+        releaseOutlineFlight(flight);
+        commitOutline({ ...state, status: 'idle', failureKind: undefined, loadingMore: false });
+      } catch (error) {
+        if (
+          outlineAbortRef.current !== flight ||
+          flight.seq !== outlineSeqRef.current ||
+          activeRef.current !== target ||
+          signal.aborted
+        ) {
+          return;
+        }
+        releaseOutlineFlight(flight);
+        if (isAbortError(error)) return;
+        const info = logOutlineFailure(target, error);
+        commitOutline({
+          ...currentOutlineFor(target),
+          sessionId: target,
+          status: 'error',
+          failureKind: info.reason,
+          loadingMore: false,
+        });
+      }
+    },
+    [commitOutline, currentOutlineFor, logOutlineFailure, releaseOutlineFlight, startOutlineFlight],
+  );
+
+  const loadMoreOutline = useCallback(
+    async (id?: string | null): Promise<boolean> => {
+      const target = id === undefined ? activeRef.current : id;
+      if (!target || activeRef.current !== target) return false;
+      const current = currentOutlineFor(target);
+      if (!current.olderCursor || current.loadingMore) return false;
+      const flight = startOutlineFlight(target, 'older');
+      const signal = flight.controller.signal;
+      const isCurrent = () =>
+        outlineAbortRef.current === flight &&
+        flight.seq === outlineSeqRef.current &&
+        activeRef.current === target &&
+        !signal.aborted;
+      commitOutline({ ...current, status: 'loading', failureKind: undefined, loadingMore: true });
+      try {
+        const result = await api.sessionOutline(target, {
+          cursor: current.olderCursor,
+          limit: OUTLINE_PAGE_LIMIT,
+          signal,
+        });
+        if (!isCurrent()) return false;
+        if (result.data === null) throw new Error('outline not modified');
+        const page = result.data;
+        if (page.reset) {
+          releaseOutlineFlight(flight);
+          const latest = applyOutlineLatestPage(current, page);
+          outlineErrorLogRef.current = '';
+          commitOutline({ ...latest, status: 'idle', failureKind: undefined, loadingMore: false });
+          return true;
+        }
+        if (page.outlineVersion !== current.outlineVersion) {
+          const empty = emptyOutlineState(target);
+          commitOutline({ ...empty, status: 'loading' });
+          releaseOutlineFlight(flight);
+          void refreshOutline(target);
+          return true;
+        }
+        const merged = appendOutlineOlderPage(current, page);
+        if (!merged) {
+          const empty = emptyOutlineState(target);
+          commitOutline({ ...empty, status: 'loading' });
+          releaseOutlineFlight(flight);
+          void refreshOutline(target);
+          return true;
+        }
+        outlineErrorLogRef.current = '';
+        releaseOutlineFlight(flight);
+        commitOutline({ ...merged, status: 'idle', failureKind: undefined, loadingMore: false });
+        return true;
+      } catch (error) {
+        if (
+          outlineAbortRef.current !== flight ||
+          flight.seq !== outlineSeqRef.current ||
+          activeRef.current !== target ||
+          signal.aborted
+        ) {
+          return false;
+        }
+        releaseOutlineFlight(flight);
+        if (isAbortError(error)) return false;
+        const info = logOutlineFailure(target, error);
+        commitOutline({
+          ...currentOutlineFor(target),
+          sessionId: target,
+          status: 'error',
+          failureKind: info.reason,
+          loadingMore: false,
+        });
+        return false;
+      }
+    },
+    [commitOutline, currentOutlineFor, logOutlineFailure, refreshOutline, releaseOutlineFlight, startOutlineFlight],
+  );
+
+  const invalidateOutline = useCallback(
+    (id?: string | null) => {
+      const target = id === undefined ? activeRef.current : id;
+      if (!target) return;
+      abortOutlineFlight(target);
+      outlineErrorLogRef.current = '';
+      outlineStoreRef.current.delete(target);
+      outlineWeightsRef.current.delete(target);
+      const empty = emptyOutlineState(target);
+      if (activeRef.current === target) {
+        outlineStateRef.current = empty;
+        setOutlineState(empty);
+        void refreshOutline(target);
+      }
+    },
+    [abortOutlineFlight, refreshOutline],
+  );
+
+  // Switching conversations drops in-flight outline work and restores the
+  // cached outline for the new one (or starts empty); the open-settled trigger
+  // in the app refreshes it.
+  useEffect(() => {
+    abortOutlineFlight();
+    outlineErrorLogRef.current = '';
+    if (!activeSessionId) {
+      const empty = emptyOutlineState(null);
+      outlineStateRef.current = empty;
+      setOutlineState(empty);
+      return;
+    }
+    const cached = outlineStoreRef.current.get(activeSessionId);
+    let next: OutlineClientState;
+    if (cached) {
+      next = {
+        ...cached,
+        status: cached.status === 'loading' ? 'idle' : cached.status,
+        loadingMore: false,
+      };
+      outlineStoreRef.current.delete(activeSessionId);
+      outlineStoreRef.current.set(activeSessionId, next);
+    } else {
+      next = emptyOutlineState(activeSessionId);
+    }
+    outlineStateRef.current = next;
+    setOutlineState(next);
+    return () => {
+      abortOutlineFlight();
+    };
+  }, [activeSessionId, abortOutlineFlight]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') {
+        abortOutlineFlight();
+        const current = outlineStateRef.current;
+        if (current.status === 'loading' || current.loadingMore) {
+          commitOutline({ ...current, status: 'idle', loadingMore: false });
+        }
+        return;
+      }
+      if (document.visibilityState !== 'visible') return;
+      const target = activeRef.current;
+      if (!target) return;
+      const current = outlineStateRef.current;
+      if (current.sessionId !== target || current.status !== 'idle') return;
+      // A hidden tab aborts in-flight outline work; continue it when the
+      // reader comes back instead of leaving the rail empty/partial.
+      if (current.outlineVersion === null || outlineAutoShouldContinue(current)) {
+        void refreshOutline(target);
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
+  }, [abortOutlineFlight, commitOutline, refreshOutline]);
+
   /**
    * Load the newest page and replace the loaded window. This is the only
    * full-size read a cold open does; the rest of the transcript follows the
@@ -1875,6 +2295,7 @@ export function useSessionsData(
               }
             }
             if (delta.reset) {
+              invalidateOutline(target);
               return { value: await reloadDetail(target, true), rerunAllowed: false };
             }
             const base = detailRef.current;
@@ -1908,6 +2329,7 @@ export function useSessionsData(
               // The cached copy is the old branch; painting it again would show
               // the replaced messages until the network answers.
               void deleteCachedTranscript(target);
+              invalidateOutline(target);
               return { value: await reloadDetail(target, true), rerunAllowed: false };
             }
             // Rows rewritten in place (the open turn's plan card) keep their
@@ -1932,6 +2354,9 @@ export function useSessionsData(
             });
             const next = transcript.getMeta() ?? base;
             detailRef.current = next;
+            if (delta.items.some((item) => item.kind === 'compact')) {
+              invalidateOutline(target);
+            }
             const activeRuntime = tailRuntimeRef.current;
             if (activeRuntime?.observeDetailResponse(delta)) {
               setTailStateVersion((value) => value + 1);
@@ -1992,6 +2417,7 @@ export function useSessionsData(
       dispatchOpen,
       goalDetail,
       handleOpen404,
+      invalidateOutline,
       reloadDetail,
       liveRowIds,
       reportOpenFailure,
@@ -2343,6 +2769,86 @@ export function useSessionsData(
     [apply, materializeCurrent, resetOlder, transcript],
   );
 
+  const cancelLoadAround = useCallback(() => {
+    const flight = aroundFlightRef.current;
+    if (!flight) return;
+    aroundFlightRef.current = null;
+    aroundSeqRef.current += 1;
+    if (!flight.controller.signal.aborted) flight.controller.abort();
+  }, []);
+
+  const loadAround = useCallback(
+    async (id: string | null, targetItemId: string): Promise<AroundLoadOutcome> => {
+      const target = id ?? activeRef.current;
+      if (!target || !targetItemId || activeRef.current !== target) {
+        return { result: 'cancelled', pages: 0, rows: 0 };
+      }
+      const previous = aroundFlightRef.current;
+      if (previous) {
+        aroundFlightRef.current = null;
+        previous.controller.abort();
+      }
+      // A restore loop and a jump window share the one transcript; the newer
+      // intent wins.
+      cancelLoadToTarget('reader', target);
+      const controller = new AbortController();
+      const flight = { id: target, targetId: targetItemId, controller, seq: ++aroundSeqRef.current };
+      aroundFlightRef.current = flight;
+      const isCurrent = () =>
+        aroundFlightRef.current === flight &&
+        flight.seq === aroundSeqRef.current &&
+        activeRef.current === target &&
+        !controller.signal.aborted;
+      const budget = pageBudget();
+      try {
+        const page = await api.sessionPage(target, {
+          around: targetItemId,
+          limit: budget.limit,
+          maxBytes: budget.maxBytes,
+          signal: controller.signal,
+        });
+        if (!isCurrent()) return { result: 'cancelled', pages: 0, rows: 0 };
+        if (page.reset) return { result: 'reset', pages: 1, rows: 0 };
+        if (page.items.length === 0 || page.items.length > WINDOW_ROWS) {
+          return { result: 'failed', pages: 1, rows: 0 };
+        }
+        supersedeDetailFlights();
+        detailReq.current += 1;
+        detailAbort.current?.abort();
+        detailAbort.current = null;
+        resetOlder();
+        cancelLoadToTarget('reader', target);
+        setMissingSessionId(null);
+        setLoadingDetail(false);
+        const applied = apply(page);
+        if (!(applied.hasMoreBefore && !applied.before)) {
+          scheduleCachedTranscript(
+            target,
+            () => {
+              const stored = transcript.getMeta();
+              if (!stored || stored.summary.id !== target) return null;
+              return transcript.getDetail();
+            },
+            null,
+          );
+        }
+        const runtime = tailRuntimeRef.current;
+        if (runtime?.active) {
+          runtime.observeDetailVersion(target, page.metaVersion, page.contentOrder);
+          if (runtime.observeDetailResponse(page)) setTailStateVersion((value) => value + 1);
+        }
+        setWindowEpoch((epoch) => epoch + 1);
+        return { result: 'found', pages: 1, rows: page.items.length };
+      } catch (error) {
+        if (!isCurrent() || isAbortError(error)) return { result: 'cancelled', pages: 0, rows: 0 };
+        return { result: 'failed', pages: 1, rows: 0 };
+      } finally {
+        if (aroundFlightRef.current === flight) aroundFlightRef.current = null;
+      }
+    },
+    [apply, cancelLoadToTarget, resetOlder, scheduleCachedTranscript, supersedeDetailFlights, transcript],
+  );
+
   const tailWaitRef = useRef<{ id: string; timer: number } | null>(null);
   const tailRequestMetadataRef = useRef<((record: CachedTailRecord) => void) | null>(null);
   const metadataGateRef = useRef(new TailMetadataGate());
@@ -2399,8 +2905,19 @@ export function useSessionsData(
       const remembered = memoryRef.current.get(id) ?? null;
       const base = selectTailMergeBase(id, currentStored, remembered);
       const merge = mergeTailWindowResult(base, detail);
-      if (base && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail)) {
+      const historyInvalidated =
+        base !== null && merge.kind === 'replaced' && tailReplacementInvalidatesHistory(base, detail);
+      if (historyInvalidated) {
         cancelLoadToTarget('reset');
+        invalidateOutline(id);
+      } else if (
+        currentStored &&
+        currentStored.summary.id === id &&
+        detail.items.some(
+          (item) => item.kind === 'compact' && !currentStored.items.some((previous) => previous.id === item.id),
+        )
+      ) {
+        invalidateOutline(id);
       }
       if (merge.kind !== 'merged') {
         resetOlder();
@@ -2433,6 +2950,7 @@ export function useSessionsData(
       cancelLoadToTarget,
       clearTailWait,
       dispatchOpen,
+      invalidateOutline,
       resetOlder,
       scheduleCachedTranscript,
       store,
@@ -2692,6 +3210,8 @@ export function useSessionsData(
     // A page request for the previous session must not land in this one, and
     // its bytes must stop competing for the link.
     cancelLoadToTarget('session');
+    cancelLoadAround();
+    abortOutlineFlight();
     resetOlder();
     detailAbort.current?.abort();
     supersedeDetailFlights();
@@ -2863,7 +3383,9 @@ export function useSessionsData(
     };
   }, [
     activeSessionId,
+    abortOutlineFlight,
     applyTailRecordToActive,
+    cancelLoadAround,
     cancelLoadToTarget,
     clearTailWait,
     dispatchOpen,
@@ -3094,6 +3616,12 @@ export function useSessionsData(
     discardOlder,
     loadToTarget,
     cancelLoadToTarget,
+    loadAround,
+    cancelLoadAround,
+    outline: outlineState.sessionId === activeSessionId ? outlineState : emptyOutlineState(activeSessionId),
+    refreshOutline,
+    loadMoreOutline,
+    invalidateOutline,
     loadFull,
     tailConnection,
     setTailConnection,

@@ -41,6 +41,7 @@ import type {
   SessionControl,
   SessionDetail,
   SessionDetailDelta,
+  SessionOutlinePage,
   ContentOrder,
   StateOrder,
   BackgroundTaskInfo,
@@ -608,6 +609,8 @@ export const api = {
     id: string,
     options: {
       before?: string | null;
+      /** Search target: return the page containing this item instead of the tail. */
+      around?: string | null;
       limit?: number;
       maxBytes?: number;
       signal?: AbortSignal;
@@ -616,6 +619,7 @@ export const api = {
   ) => {
     const params = new URLSearchParams({ limit: String(options.limit ?? 160) });
     if (options.before) params.set('before', options.before);
+    if (options.around) params.set('around', options.around);
     // A byte budget is opt-in: the server ignores it when absent, and a phone
     // on a slow link asks for less than a full screenful of rows.
     if (options.maxBytes) params.set('maxBytes', String(options.maxBytes));
@@ -624,6 +628,32 @@ export const api = {
       { signal: options.signal },
       options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
     );
+  },
+  /**
+   * Read-only whole-session user-message outline page. `etag` may come from a
+   * cached outline to ask for `304 Not Modified` (`data` is then null).
+   */
+  sessionOutline: async (
+    id: string,
+    options: {
+      cursor?: string | null;
+      limit?: number;
+      etag?: string | null;
+      signal?: AbortSignal;
+      timeoutMs?: number;
+    } = {},
+  ): Promise<{ data: SessionOutlinePage | null; etag: string | null }> => {
+    const params = new URLSearchParams();
+    if (options.cursor) params.set('cursor', options.cursor);
+    if (options.limit !== undefined) params.set('limit', String(options.limit));
+    const query = params.toString();
+    const result = await requestCached<SessionOutlinePage>(
+      `/api/sessions/${encodeURIComponent(id)}/outline${query ? `?${query}` : ''}`,
+      options.etag ?? null,
+      options.signal,
+      options.timeoutMs ?? DETAIL_REQUEST_TIMEOUT_MS,
+    );
+    return { data: result.data, etag: result.etag };
   },
   /**
    * Standard newest-page tail (`tail=1`, 80 rows / 128 KiB). New clients opt

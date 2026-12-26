@@ -9,6 +9,12 @@
     "viewport": "1440x900",
     "corpus": "tests/e2e/corpus.ts"
   },
+  "outline": {
+    "pageMaxBytes": 65536,
+    "concurrentRequests": 6,
+    "concurrentOutlineMaxMs": 1000,
+    "concurrentTailFirstOpenMaxMs": 1000
+  },
   "protocol": {
     "renderer": {
       "samples": 10,

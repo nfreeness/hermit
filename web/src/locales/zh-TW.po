@@ -158,7 +158,7 @@ msgstr "（空）"
 msgid "（部分已改绑）"
 msgstr "（部分已改綁）"
 
-#: src/components/MessageNav.tsx
+#: src/App.tsx
 msgid "[图片]"
 msgstr "[圖片]"
 
@@ -3014,6 +3014,10 @@ msgstr "載入提示"
 #: src/App.tsx
 msgid "加载更早消息"
 msgstr "載入更早訊息"
+
+#: src/components/MessageNav.tsx
+msgid "加载更早用户消息（还有 {remaining} 条）"
+msgstr "載入更早使用者訊息（還有 {remaining} 則）"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "加载磁盘版本"
@@ -6084,6 +6088,10 @@ msgstr "無法讀取資料夾"
 msgid "无法读取费用数据"
 msgstr "無法讀取費用資料"
 
+#: src/App.tsx
+msgid "无法跳转到该消息"
+msgstr "無法跳轉到該訊息"
+
 #: src/i18n/desktop-update.ts
 msgid "无法连接更新服务器，请检查网络。"
 msgstr "無法連線更新伺服器，請檢查網路。"
@@ -7598,6 +7606,10 @@ msgstr "訊息不能為空"
 msgid "消息导航"
 msgstr "訊息導覽"
 
+#: src/App.tsx
+msgid "消息导航加载失败"
+msgstr "訊息導覽載入失敗"
+
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
 msgid "消息数"
@@ -8482,6 +8494,10 @@ msgstr "繼續"
 msgid "继续加载"
 msgstr "繼續載入"
 
+#: src/App.tsx
+msgid "继续加载到该消息"
+msgstr "繼續載入到該訊息"
+
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "繼續處理中"
@@ -8884,6 +8900,14 @@ msgstr "該工作階段已在引用中"
 #: src/i18n/server-errors.ts
 msgid "该回合没有这个文件的 diff"
 msgstr "本輪沒有這個檔案的 diff"
+
+#: src/App.tsx
+msgid "该消息尚未加载"
+msgstr "該訊息尚未載入"
+
+#: src/App.tsx
+msgid "该消息已不存在"
+msgstr "該訊息已不存在"
 
 #: src/i18n/server-errors.ts
 msgid "该窗口的终端数量已达上限"

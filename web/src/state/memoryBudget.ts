@@ -54,6 +54,17 @@ export const WINDOW_ROWS = 2_000;
 export const RESTORE_MAX_PAGES = 6;
 export const RESTORE_MAX_ROWS = 1_200;
 
+/**
+ * Whole-session outline budgets. The outline is loaded latest-first in pages
+ * and automatically continues to this many newest entries; it is an
+ * automatic-fill budget, not a storage cap — an explicit "load earlier" click
+ * appends further pages.
+ */
+export const OUTLINE_AUTO_MAX_ENTRIES = 4_000;
+/** Outlines kept across conversations, bounded by entries and charged bytes. */
+export const OUTLINE_CACHE_ENTRIES = 16;
+export const OUTLINE_CACHE_BYTES = 2 * 1024 * 1024;
+
 interface CacheLimits {
   entries: number;
   weight: number;

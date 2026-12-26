@@ -158,7 +158,7 @@ msgstr "(empty)"
 msgid "（部分已改绑）"
 msgstr " (some rebound)"
 
-#: src/components/MessageNav.tsx
+#: src/App.tsx
 msgid "[图片]"
 msgstr "[Image]"
 
@@ -3014,6 +3014,10 @@ msgstr "Loading hint"
 #: src/App.tsx
 msgid "加载更早消息"
 msgstr "Load earlier messages"
+
+#: src/components/MessageNav.tsx
+msgid "加载更早用户消息（还有 {remaining} 条）"
+msgstr "Load earlier user messages ({remaining} remaining)"
 
 #: src/components/settings/ClaudeCodeSection.tsx
 msgid "加载磁盘版本"
@@ -6084,6 +6088,10 @@ msgstr "Could not read the folder"
 msgid "无法读取费用数据"
 msgstr "Could not read usage data"
 
+#: src/App.tsx
+msgid "无法跳转到该消息"
+msgstr "Could not jump to this message"
+
 #: src/i18n/desktop-update.ts
 msgid "无法连接更新服务器，请检查网络。"
 msgstr "Can't reach the update server. Check your connection."
@@ -7598,6 +7606,10 @@ msgstr "The message cannot be empty"
 msgid "消息导航"
 msgstr "Message navigation"
 
+#: src/App.tsx
+msgid "消息导航加载失败"
+msgstr "Failed to load message navigation"
+
 #: src/components/costs/charts.tsx
 #: src/components/mobile/MobileCostsView.tsx
 msgid "消息数"
@@ -8482,6 +8494,10 @@ msgstr "Resume"
 msgid "继续加载"
 msgstr "Load more"
 
+#: src/App.tsx
+msgid "继续加载到该消息"
+msgstr "Keep loading to this message"
+
 #: src/utils/tools.ts
 msgid "继续处理中"
 msgstr "Still working"
@@ -8884,6 +8900,14 @@ msgstr "This conversation is already referenced"
 #: src/i18n/server-errors.ts
 msgid "该回合没有这个文件的 diff"
 msgstr "This turn has no diff for that file"
+
+#: src/App.tsx
+msgid "该消息尚未加载"
+msgstr "This message is not loaded yet"
+
+#: src/App.tsx
+msgid "该消息已不存在"
+msgstr "This message no longer exists"
 
 #: src/i18n/server-errors.ts
 msgid "该窗口的终端数量已达上限"
