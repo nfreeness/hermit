@@ -466,9 +466,17 @@ test('menu ghost keeps its frozen rect when the action removes its anchor row', 
 
 async function openPhoneSessionSheet(page: Page) {
   await openApp(page);
-  const collapsed = page.locator('.project-toggle[aria-expanded="false"]');
-  while ((await collapsed.count()) > 0) await collapsed.first().click();
+  // The phone sidebar is an accordion: at most one project is open, so clicking
+  // every collapsed toggle would never finish. Open projects in order until a
+  // session row is visible.
   const session = page.locator('.session-row').first();
+  await expect(page.locator('.project-row').first()).toBeVisible();
+  const toggles = page.locator('.project-toggle');
+  const count = await toggles.count();
+  for (let index = 0; index < count && (await session.count()) === 0; index += 1) {
+    const toggle = toggles.nth(index);
+    if ((await toggle.getAttribute('aria-expanded')) === 'false') await toggle.click();
+  }
   test.skip((await session.count()) === 0, 'no conversation to open');
   await session.click();
   await expect(page.locator('.mobile-chat-page')).toBeVisible();

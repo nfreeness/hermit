@@ -1403,7 +1403,9 @@ test.describe('detail refresh catch-up', () => {
       expect(listedRow?.unreadContentOrder).toBeTruthy();
 
       // Pre-hello: the cached transcript is already on screen and the server
-      // list delivered the unread mark, yet no dot may render.
+      // list delivered the unread mark, yet no dot may render. A fresh window
+      // starts with every project collapsed.
+      await expandProjects(page);
       await expect(row).toBeVisible({ timeout: 15_000 });
       await expect(page.locator('.markdown', { hasText: marker })).toBeVisible({ timeout: 15_000 });
       expect(helloHeld).toBe(1);
