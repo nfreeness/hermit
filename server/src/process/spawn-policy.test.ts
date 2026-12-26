@@ -61,7 +61,10 @@ test('a non-reaping spawner stops the app-server but keeps its background child'
   const pid = (child as unknown as { pid?: number }).pid;
   assert.ok(pid);
 
-  assert.ok(await waitFor(() => existsSync(pidFile)), 'background child never started');
+  assert.ok(
+    await waitFor(() => existsSync(pidFile) && Number(readFileSync(pidFile, 'utf8')) > 0),
+    'background child never started',
+  );
   const grandchild = Number(readFileSync(pidFile, 'utf8'));
   assert.ok(grandchild > 0);
   assert.ok(isAlive(grandchild));
