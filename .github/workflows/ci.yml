@@ -170,8 +170,9 @@ jobs:
     needs: scope
     if: ${{ github.event_name != 'schedule' }}
     runs-on: macos-latest
-    # Full e2e has grown past 25 minutes; 45 keeps headroom on slower runners.
-    timeout-minutes: 45
+    # Full e2e runs ~410 tests serially and now takes ~50 minutes on hosted
+    # macOS; 90 keeps headroom without dropping coverage.
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
