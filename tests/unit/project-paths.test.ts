@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { ProjectInfo } from '@hermit/protocol';
 import {
+  abbreviateHome,
   hasMergedSources,
   mergePartialProjects,
   mergeTargets,
@@ -124,4 +125,20 @@ test('a partial list keeps rows the scan has not reached yet', () => {
   const early = project({ path: '/repo/early' });
   const late = project({ path: '/repo/late' });
   assert.equal(mergePartialProjects([early, late], [early]).length, 2);
+});
+
+test('abbreviateHome shortens only POSIX descendants of the home directory', () => {
+  assert.equal(abbreviateHome('/Users/u', '/Users/u'), '~');
+  assert.equal(abbreviateHome('/Users/u/', '/Users/u'), '~');
+  assert.equal(abbreviateHome('/Users/u/Documents/project', '/Users/u'), '~/Documents/project');
+  assert.equal(abbreviateHome('/Users/u/Documents/project', '/Users/u/'), '~/Documents/project');
+  assert.equal(abbreviateHome('/Users/u2/a.ts', '/Users/u'), '/Users/u2/a.ts');
+  assert.equal(abbreviateHome('/Users/ux', '/Users/u'), '/Users/ux');
+  assert.equal(abbreviateHome('/etc/hosts', '/'), '/etc/hosts');
+  assert.equal(abbreviateHome('/Users/u/a.ts', ''), '/Users/u/a.ts');
+  assert.equal(abbreviateHome('/Users/u/a.ts', null), '/Users/u/a.ts');
+  assert.equal(abbreviateHome('/Users/u/a.ts', undefined), '/Users/u/a.ts');
+  assert.equal(abbreviateHome('relative/path', '/Users/u'), 'relative/path');
+  assert.equal(abbreviateHome('C:\\Users\\u\\project', 'C:\\Users\\u'), 'C:\\Users\\u\\project');
+  assert.equal(abbreviateHome('C:/Users/u/project', 'C:/Users/u'), 'C:/Users/u/project');
 });

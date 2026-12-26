@@ -167,7 +167,10 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await expect(card.locator('.session-card-time')).not.toBeEmpty();
   await expect(card.locator('.session-card-status')).toHaveText('运行中 · 等待 1 个后台任务');
   await expect(card.locator('.session-card-dot')).toHaveClass(/running/);
-  await expect(card).toHaveCSS('pointer-events', 'none');
+  await expect(card).toHaveCSS('pointer-events', 'auto');
+  const cardId = await card.getAttribute('id');
+  expect(cardId).toBeTruthy();
+  await expect(pausedRow).toHaveAttribute('aria-describedby', new RegExp(`(^|\\s)${cardId}(\\s|$)`));
   const box = await card.boundingBox();
   const rowBox = await pausedRow.boundingBox();
   if (!box || !rowBox) throw new Error('missing card or row box');
@@ -261,8 +264,10 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
   await page.keyboard.press('Tab');
   await page.keyboard.press('Shift+Tab');
   await expect(card).toBeVisible();
+  await expect(pausedRow).toHaveAttribute('aria-describedby', new RegExp(cardId ?? ''));
   await page.keyboard.press('Escape');
   await expect(card).toHaveCount(0);
+  await expect(pausedRow).not.toHaveAttribute('aria-describedby', /./);
 
   // English catalog renders the same count with singular grammar.
   await setDevicePrefs(page, { appearance: original, locale: 'en' });
@@ -274,6 +279,17 @@ test('desktop session rows and hover card reflect background tasks', async ({ pa
     'Running · waiting on 1 background task',
   );
   await expect(page.locator('.ui-hover-card .session-card-title')).toHaveText(TITLES.group);
+
+  // Right-clicking the row opens its menu and dismisses the card immediately;
+  // closing the menu must not reopen it while the pointer stays over the row.
+  await pausedRow.click({ button: 'right' });
+  const menu = page.getByRole('menu');
+  await expect(menu).toBeVisible();
+  await expect(page.locator('.ui-hover-card')).toHaveCount(0);
+  await page.keyboard.press('Escape');
+  await expect(menu).toHaveCount(0);
+  await page.waitForTimeout(900);
+  await expect(page.locator('.ui-hover-card')).toHaveCount(0);
 
   expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
 });
@@ -312,6 +328,9 @@ test('phone rows show the running signal without a hover card', async () => {
     await expect(pausedRow.locator('.session-spinner')).toBeVisible();
     await pausedRow.hover();
     await page.waitForTimeout(700);
+    await expect(page.locator('.ui-hover-card')).toHaveCount(0);
+    await group.locator('.project-row').hover();
+    await page.waitForTimeout(900);
     await expect(page.locator('.ui-hover-card')).toHaveCount(0);
     await page.screenshot({ path: path.join(artifacts, 'session-card-phone.png') });
     expect(errors.filter((line) => !/Failed to load resource/.test(line))).toEqual([]);
